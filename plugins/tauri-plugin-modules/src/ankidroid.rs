@@ -207,6 +207,41 @@ mod tests {
         }
     }
 
+    /// The `version` action is the web layer's reachability probe, so it must
+    /// NOT answer unless AnkiDroid is really there. It used to return 6
+    /// unconditionally, which made the settings card report "connected" on a
+    /// phone with no AnkiDroid installed.
+    #[test]
+    fn dispatch_gates_every_action_on_ankidroid_being_installed() {
+        let source = kotlin_source();
+        assert!(
+            source.contains("private fun requireAnkiDroid()"),
+            "AnkiDroidModule.kt must declare the existence gate `requireAnkiDroid()`"
+        );
+        assert!(
+            source.contains("AddContentApi.getAnkiDroidPackageName(context) == null"),
+            "the gate must probe the AnkiDroid package"
+        );
+        assert!(
+            source.contains("apiHostSpecVersion < REQUIRED_PROVIDER_SPEC_VERSION"),
+            "the gate must reject a provider spec newer than this module supports"
+        );
+
+        let dispatch = source
+            .find("private fun dispatch(")
+            .expect("dispatch must exist");
+        let gate = source
+            .find("requireAnkiDroid()")
+            .expect("dispatch must call the gate");
+        let version_arm = source
+            .find("\"version\" -> API_VERSION")
+            .expect("the version arm must exist");
+        assert!(
+            dispatch < gate && gate < version_arm,
+            "the gate must run BEFORE the version arm answers"
+        );
+    }
+
     #[test]
     fn the_request_payload_names_are_what_kotlin_reads() {
         let payload = AnkiDroidRequestPayload {

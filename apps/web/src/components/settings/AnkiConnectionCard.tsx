@@ -45,9 +45,10 @@ const CONNECTION_POLL_MS = 15_000;
 /** Debounce so typing a new URL doesn't fire a request per keystroke. */
 const CONNECTION_DEBOUNCE_MS = 400;
 
-/** Status line colors (hand-drawn spec, OKLCH per the Entei color contract). */
-const STATUS_CONNECTED_COLOR = 'oklch(65% 0.17 145deg)';
-const STATUS_DISCONNECTED_COLOR = 'oklch(60% 0.22 25deg)';
+/** Status line colours live in settings.css, keyed off `data-status` — an
+ *  INLINE `oklch(...)` is ignored outright by older Android WebViews (Chrome
+ *  110 predates oklch), which left the text falling back to plain white. The
+ *  stylesheet ships a hex fallback declaration for exactly that case. */
 
 interface AnkiConnectionCardProps {
   dict: Dictionary['ankiConnection'];
@@ -139,9 +140,6 @@ export function AnkiConnectionCard({ dict, notEditable }: AnkiConnectionCardProp
   };
 
   const statusText = connected ? dict.statusConnected : dict.statusDisconnected;
-  const statusColor = connected
-    ? STATUS_CONNECTED_COLOR
-    : STATUS_DISCONNECTED_COLOR;
   const StatusIcon = connected ? Radio : RadioOff;
 
   return (
@@ -163,7 +161,7 @@ export function AnkiConnectionCard({ dict, notEditable }: AnkiConnectionCardProp
             <span className="entei-anki-connection-status-label">{dict.statusLabel}</span>
             <span
               className="entei-anki-connection-status-value"
-              style={{ color: statusColor }}
+              data-status={connected ? 'connected' : 'disconnected'}
             >
               <span>{statusText}</span>
               <StatusIcon className="entei-anki-connection-status-icon" aria-hidden="true" />

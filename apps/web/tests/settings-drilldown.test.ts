@@ -6,8 +6,9 @@
  * - Desktop (≥768px): always two panes, so a bare `/settings/` URL must still
  *   paint General in the content pane (`effectiveGroup` fallback).
  * - Mobile (<768px): the bare `/settings/` URL IS the full-screen menu of
- *   groups. Selecting a group drills into its detail pane, and the Modul row
- *   expands its child list inline instead of navigating away.
+ *   groups. Selecting a group drills into its detail pane — the Modul row
+ *   included, so a phone can reach the ON/OFF module shelf — while the
+ *   chevron button beside it opens the inline child list.
  *
  * These are the invariants that were broken before (the bare URL used to
  * resolve straight to `general`, so mobile opened General's detail pane and
@@ -99,13 +100,29 @@ describe('Settings mobile drill-down — back navigation', () => {
   });
 });
 
-describe('Settings mobile drill-down — Modul accordion', () => {
-  it('tapping Modul on mobile only expands the inline child list', () => {
+describe('Settings mobile drill-down — Modul row (drill-in + accordion)', () => {
+  it('tapping Modul on mobile drills into the Modules screen', () => {
     const start = appSource.indexOf('if (isMobile) {');
     expect(start).toBeGreaterThan(-1);
     const branch = appSource.slice(start, start + 400);
-    expect(branch).toContain('toggleModuleExpanded();');
+    // Was `toggleModuleExpanded()` — a dead end: the shelf was unreachable.
+    expect(branch).toContain("navigate('module', null);");
     expect(branch).toContain('return;');
+    expect(branch).not.toContain('toggleModuleExpanded();');
+  });
+
+  it('the chevron is its own sibling button, not nested in the label button', () => {
+    // A <button> inside a <button> is invalid HTML and unreachable by
+    // keyboard/screen readers, so the row is a flex container of two buttons.
+    expect(appSource).toContain('className="entei-settings-nav-row"');
+    const toggleStart = appSource.indexOf(
+      'className="entei-settings-nav-chevron-toggle"',
+    );
+    expect(toggleStart).toBeGreaterThan(-1);
+    const toggle = appSource.slice(toggleStart, toggleStart + 500);
+    expect(toggle).toContain('onClick={toggleModuleExpanded}');
+    expect(toggle).toContain('aria-expanded={moduleExpanded}');
+    expect(toggle).toContain('aria-controls={childrenId}');
   });
 
   it('the mobile stylesheet keeps the chevron and child list visible', () => {
@@ -130,6 +147,29 @@ describe('Settings mobile drill-down — Modul accordion', () => {
     );
     expect(settingsCss).toContain(
       ".entei-settings-shell[data-depth='detail'] .entei-settings-nav",
+    );
+  });
+
+  it('the Modul row splits into a label button and a chevron toggle', () => {
+    // Both halves keep a real 44px tap target: the label navigates, the
+    // chevron only opens the submenu.
+    expect(settingsCss).toMatch(
+      /\.entei-settings-nav-row\s*\{[^}]*display:\s*flex;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.entei-settings-nav-row \.entei-settings-nav-item\s*\{[^}]*flex:\s*1 1 auto;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.entei-settings-nav-chevron-toggle\s*\{[^}]*width:\s*var\(--entei-touch-min\)/,
+    );
+    // On mobile the surface pill moves to the ROW so the two buttons read as
+    // one control while each keeps its own action.
+    const mobile = mobileBlockContaining(
+      settingsCss,
+      ".entei-settings-shell[data-depth='menu']",
+    );
+    expect(mobile).toMatch(
+      /\.entei-settings-nav-row\s*\{[^}]*background-color:\s*var\(--entei-surface\)/,
     );
   });
 

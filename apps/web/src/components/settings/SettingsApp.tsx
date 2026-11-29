@@ -587,53 +587,83 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
           const isActive =
             effectiveGroup === id && (!isModule || selection.item === null);
           const Chevron = isModule && moduleExpanded ? ChevronDown : ChevronRight;
+          const childrenId = `entei-settings-nav-${id}-children`;
+
+          /* Plain groups: one row button, one destination. */
+          if (!isModule) {
+            return (
+              <div className="entei-settings-nav-group" key={id}>
+                <button
+                  type="button"
+                  className="entei-settings-nav-item"
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => navigate(id, null)}
+                >
+                  <Icon className="entei-settings-nav-icon" aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              </div>
+            );
+          }
+
+          /* Modul splits the click responsibilities across TWO sibling
+             buttons (never a nested <button>, which is invalid and
+             unreachable by keyboard/screen readers):
+               - the label button NAVIGATES (mobile: drill into the Modules
+                 screen with the ON/OFF shelf; desktop: the existing
+                 landing/accordion behaviour),
+               - the chevron button opens/closes the inline child list
+                 (Yomitan / Jimaku.cc / Nadeshiko), which stays reachable on
+                 a phone because the menu screen keeps it inline. */
           return (
             <div className="entei-settings-nav-group" key={id}>
-              <button
-                type="button"
-                className="entei-settings-nav-item"
-                aria-current={isActive ? 'page' : undefined}
-                aria-expanded={isModule ? moduleExpanded : undefined}
-                aria-label={isModule ? `${label} — ${settings.opensSubmenu}` : undefined}
-                onClick={() => {
-                  if (!isModule) {
-                    navigate(id, null);
-                    return;
-                  }
-                  if (isMobile) {
-                    /* Mobile: the nav IS the menu screen, so Modul only opens
-                       its inline child list (Yomitan / Jimaku.cc / Nadeshiko)
-                       — navigating here would replace the menu with the
-                       Modules grid and hide the accordion. */
-                    toggleModuleExpanded();
-                    return;
-                  }
-                  if (selection.group === 'module' && selection.item === null) {
-                    // Already on the Modules landing — toggle the accordion collapse
-                    toggleModuleExpanded();
-                  } else {
-                    // On a child page (Yomitan/Jimaku/Nadeshiko) or entering from another group —
-                    // ensure expanded and navigate to the Modules landing page
-                    expandModules();
-                    navigate('module', null);
-                  }
-                }}
-              >
-                <Icon className="entei-settings-nav-icon" aria-hidden="true" />
-                <span>{label}</span>
-                {isModule && (
+              <div className="entei-settings-nav-row">
+                <button
+                  type="button"
+                  className="entei-settings-nav-item"
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => {
+                    if (isMobile) {
+                      // Mobile: every group — Modules included — is a detail
+                      // pane, so a tap drills in. The accordion is not lost:
+                      // the chevron beside this row owns it.
+                      navigate('module', null);
+                      return;
+                    }
+                    if (selection.group === 'module' && selection.item === null) {
+                      // Already on the Modules landing — toggle the accordion collapse
+                      toggleModuleExpanded();
+                    } else {
+                      // On a child page (Yomitan/Jimaku/Nadeshiko) or entering from another group —
+                      // ensure expanded and navigate to the Modules landing page
+                      expandModules();
+                      navigate('module', null);
+                    }
+                  }}
+                >
+                  <Icon className="entei-settings-nav-icon" aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+                <button
+                  type="button"
+                  className="entei-settings-nav-chevron-toggle"
+                  aria-expanded={moduleExpanded}
+                  aria-controls={childrenId}
+                  aria-label={`${label} — ${settings.opensSubmenu}`}
+                  onClick={toggleModuleExpanded}
+                >
                   <Chevron
                     className="entei-settings-nav-chevron"
                     aria-hidden="true"
                   />
-                )}
-              </button>
+                </button>
+              </div>
 
               {/* Children render inline on BOTH layouts: desktop collapses them
                   via the group row, mobile expands them inside the menu
                   screen (the drill-down keeps the nav visible at that depth). */}
-              {isModule && moduleExpanded && (
-                <div className="entei-settings-nav-children">
+              {moduleExpanded && (
+                <div className="entei-settings-nav-children" id={childrenId}>
                   {moduleChildren.map(
                     ({ id: childId, label: childLabel, Icon: ChildIcon, iconPath }) => {
                       const childActive =

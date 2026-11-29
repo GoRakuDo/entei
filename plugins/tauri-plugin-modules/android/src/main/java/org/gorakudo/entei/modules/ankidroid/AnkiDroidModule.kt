@@ -139,6 +139,13 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      * list — can never leak a stale collection view into a later call.
      */
     private fun dispatch(action: String, params: JSObject): Any? {
+        // EXISTENCE GATE — AnkiDroid must actually be installed AND new enough
+        // before ANY action answers. `version` is the web layer's reachability
+        // probe, so answering it unconditionally reported "connected" on a
+        // phone with no AnkiDroid at all. Failing here turns the probe into a
+        // real error envelope, which the frontend classifies as disconnected.
+        requireAnkiDroid()
+
         val decks = DeckApi(context)
         val models = ModelApi(context)
         val notes = NoteApi(context, decks, models)
@@ -186,6 +193,25 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
             )
 
             else -> throw Exception("Unsupported action on Android: $action")
+        }
+    }
+
+    /**
+     * Fail unless AnkiDroid is installed and speaks a provider spec this module
+     * supports.
+     *
+     * The package probe runs FIRST: it is the only call that answers without
+     * throwing when AnkiDroid is absent, and [AddContentApi]'s constructor is
+     * not guaranteed to survive a missing provider. The message text is
+     * load-bearing — `classifyAnkidroidError` in the web layer reads the same
+     * "not installed" / "too old" wording to pick its error kind.
+     */
+    private fun requireAnkiDroid() {
+        if (AddContentApi.getAnkiDroidPackageName(context) == null) {
+            throw Exception(ANKIDROID_MISSING_MESSAGE)
+        }
+        if (AddContentApi(context).apiHostSpecVersion < REQUIRED_PROVIDER_SPEC_VERSION) {
+            throw Exception(ANKIDROID_OUTDATED_MESSAGE)
         }
     }
 
