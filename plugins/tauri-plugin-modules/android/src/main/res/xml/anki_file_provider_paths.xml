@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- Only the scratch directory the media module writes into is exposed:
-         screenshot and audio captures are transient by design, so nothing else
-         under the app's cache/files tree is reachable from AnkiDroid. -->
+    <!-- Only the scratch directories the modules write into are exposed:
+         screenshot and audio captures are transient by design, and the DenChou
+         installer's package is a downloaded file the user chose to import, so
+         nothing else under the app's cache/files tree is reachable from
+         AnkiDroid. Both entries are `<cache-path>` because that is the OS
+         root (`context.cacheDir`) the native side writes into. -->
     <cache-path name="anki_media_cache" path="anki_media/" />
+    <cache-path name="apkg_cache" path="apkg_cache/" />
 </paths>

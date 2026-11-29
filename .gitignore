@@ -69,6 +69,8 @@ plugins/*/android/.tauri/
 plugins/*/android/build/
 src-tauri/gen/android/build/
 src-tauri/gen/android/app/build/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/.gradle/
 .gradle/
 
 # Bundled runtime DLLs (libmpv-2.dll is ~117 MB, over GitHub's 100 MB file

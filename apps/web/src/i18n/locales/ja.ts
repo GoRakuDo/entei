@@ -455,7 +455,6 @@ export const ja: Dictionary = {
     profilesDescription:
       'デッキやノートタイプごとに Anki カードのフォーマットを追加・カスタマイズします。',
     addProfileLabel: 'デッキプロファイルを追加',
-    addDenChouProfileLabel: 'DenChou プロファイルを追加',
     nameFieldLabel: '名前',
     buttonFieldLabel: 'ボタン',
     deckFieldLabel: 'デッキ',
@@ -473,6 +472,17 @@ export const ja: Dictionary = {
     yomitanModuleControlLabel: 'Yomitanモジュール連動',
     yomitanModuleControlDescription:
       'YomitanモジュールからのAnki設定の変更・復元を許可します。',
+  },
+  ankiDenChouInstaller: {
+    title: 'DenChouノートタイプインストーラー',
+    label: 'DenChouのインストールとセットアップ',
+    description:
+      'AnkiにDenChouノートタイプを自動インストールし、デッキプロファイルに追加します',
+    buttonLabel: 'DenChouをインストール',
+    installingLabel: 'インストール中...',
+    successToast: 'DenChouノートタイプのインストールが完了しました！',
+    handoffToast:
+      'AnkiDroidへ送信しました。AnkiDroid側で取り込みを完了してください。',
   },
   language: {
     selectLabel: '言語',

@@ -140,7 +140,7 @@ Stage 2のmodeはMining Preview内のshadcn `ToggleGroup type="single"`で選ぶ
 | `src/components/player/AnkiFieldsTab.tsx`        | AnkiConnect auto-connect/retry、Deck/Note type/Field mapping、Preset保存                                                                  |
 | `src/components/player/ui/tabs.tsx`              | shadcn CLI生成 Tabs                                                                                                                       |
 | `src/components/player/ui/select.tsx`            | shadcn CLI生成 Select                                                                                                                     |
-| `src/features/player/anki-connect.ts`            | Typed read-only AnkiConnect client（version、requestPermission、deckNames、modelNames、modelFieldNames）                                  |
+| `src/features/player/anki-connect.ts`            | Typed AnkiConnect client（version、requestPermission、deckNames、modelNames、modelFieldNames、importPackage）                             |
 | `src/features/player/anki-miner-preferences.ts`  | `entei.player.anki-miner.v1` localStorage read/write + validation                                                                         |
 | `src/i18n/types.ts` + `locales/{en,ja,id}.ts`    | 全UI状態のtyped翻訳                                                                                                                       |
 | `src/styles/player.css`                          | Dialog、Tabs、Anki Fieldsのスタイル（OKLCH token使用）                                                                                    |

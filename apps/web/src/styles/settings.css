@@ -1665,7 +1665,8 @@ body[data-page='settings'] .entei-main {
      left edges line up with the inputs, selects and toggles above and below. */
   .entei-module-usage-btn,
   .entei-module-list-toolbar .entei-action-btn,
-  .entei-anki-profiles-toolbar .entei-action-btn {
+  .entei-anki-profiles-toolbar .entei-action-btn,
+  .entei-anki-denchou-installer-card .entei-action-btn {
     width: 15rem;
     min-width: 15rem;
   }

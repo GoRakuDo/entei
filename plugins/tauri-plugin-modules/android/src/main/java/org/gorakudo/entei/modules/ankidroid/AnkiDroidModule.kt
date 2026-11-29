@@ -254,6 +254,33 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         if (!answered) invoke.resolve(newStatus())
     }
 
+    /**
+     * Open a downloaded `.apkg` in AnkiDroid's import screen.
+     *
+     * Args: `path: String` (the absolute path `modules_download_apkg` answered).
+     *
+     * A package cannot travel through the ContentProvider — there is no import
+     * route there — so it reaches AnkiDroid the way a tapped `.apkg` does: as a
+     * `content://` URI on an `ACTION_VIEW` intent ([ApkgImport]). AnkiDroid
+     * shows its own confirmation dialog, so the import stays the user's
+     * decision; this command only hands the file over.
+     *
+     * Runs on the UI thread Tauri called it on (an `Intent` must start from
+     * there) and is wrapped in the same envelope as every other command, so a
+     * failure reaches the web layer's toast instead of a rejected invoke.
+     */
+    @Command
+    fun open_apkg(invoke: Invoke) {
+        try {
+            val path = invoke.getArgs().optString("path", "")
+            if (path.isEmpty()) throw Exception("an apkg path is required")
+            ApkgImport(context).open(path)
+            invoke.resolve(successEnvelope(true))
+        } catch (error: Throwable) {
+            invoke.resolve(errorEnvelope(error.message ?: error.toString()))
+        }
+    }
+
     /** Probe AnkiDroid and build the status the web layer validates. */
     private fun connectionStatus(): JSObject {
         val status = newStatus()

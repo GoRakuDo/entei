@@ -25,9 +25,19 @@ type ReadAction =
   | 'modelFieldNames'
   | 'findNotes';
 
+/**
+ * Every action this client can send.
+ *
+ * `importPackage` is the single WRITE: the DenChou installer imports a note-type
+ * `.apkg` the native plugin downloaded. The Stage 1A rule that keeps card and
+ * media writes out of this client still holds — nothing here creates or edits a
+ * note.
+ */
+type ClientAction = ReadAction | 'importPackage';
+
 /** Request shape sent to AnkiConnect. */
 interface AnkiRequest {
-  action: ReadAction;
+  action: ClientAction;
   version: number;
   params?: Record<string, unknown>;
   key?: string;
@@ -86,7 +96,7 @@ export class AnkiConnectClient {
 
   /** Build a request payload. */
   private buildRequest(
-    action: ReadAction,
+    action: ClientAction,
     params?: Record<string, unknown>,
   ): AnkiRequest {
     const req: AnkiRequest = { action, version: 6, params };
@@ -96,7 +106,7 @@ export class AnkiConnectClient {
 
   /** Execute a typed request against AnkiConnect. */
   private async request<T>(
-    action: ReadAction,
+    action: ClientAction,
     params?: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<T> {
@@ -271,6 +281,23 @@ export class AnkiConnectClient {
   async findNotes(query: string, signal?: AbortSignal): Promise<number[]> {
     const result = await this.request<number[]>('findNotes', { query }, signal);
     return Array.isArray(result) ? result : [];
+  }
+
+  /**
+   * Import an `.apkg` / `.colpkg` package into the collection.
+   *
+   * AnkiConnect resolves `path` on the machine Anki runs on — which is this one,
+   * both on desktop and inside the Tauri webview — so the caller passes the
+   * absolute path the native plugin downloaded to. AnkiConnect answers `null` on
+   * success and an error string otherwise (the shared response handling in
+   * `request` turns the latter into an `AnkiConnectError`).
+   */
+  async importPackage(path: string, signal?: AbortSignal): Promise<void> {
+    const trimmed = path.trim();
+    if (trimmed === '') {
+      throw new AnkiConnectError('No package path was given.', 'unknown-error');
+    }
+    await this.request<unknown>('importPackage', { path: trimmed }, signal);
   }
 }
 

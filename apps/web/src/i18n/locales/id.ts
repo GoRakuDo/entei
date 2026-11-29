@@ -457,7 +457,6 @@ export const id: Dictionary = {
     profilesDescription:
       'Tambahkan dan sesuaikan format kartu Anki untuk dek dan jenis catatan yang berbeda.',
     addProfileLabel: 'Tambah Profil Dek',
-    addDenChouProfileLabel: 'Tambah Profil DenChou',
     nameFieldLabel: 'Nama',
     buttonFieldLabel: 'Tombol',
     deckFieldLabel: 'Dek',
@@ -475,6 +474,17 @@ export const id: Dictionary = {
     yomitanModuleControlLabel: 'Kontrol Modul Yomitan',
     yomitanModuleControlDescription:
       'Izinkan Modul Yomitan menerapkan perubahan ke Pengaturan Anki.',
+  },
+  ankiDenChouInstaller: {
+    title: 'Pemasang Jenis Catatan DenChou',
+    label: 'Pasang dan Siapkan DenChou',
+    description:
+      'Pasang Jenis Catatan DenChou ke Anki secara otomatis dan tambahkan ke Opsi Profil Dek',
+    buttonLabel: 'Pasang DenChou',
+    installingLabel: 'Memasang...',
+    successToast: 'Jenis Catatan DenChou berhasil dipasang!',
+    handoffToast:
+      'Dikirim ke AnkiDroid. Silakan selesaikan pemasangan di AnkiDroid.',
   },
   language: {
     selectLabel: 'Bahasa',

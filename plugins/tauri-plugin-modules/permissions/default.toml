@@ -13,6 +13,8 @@ permissions = [
   "allow-modules-clipboard-read-text",
   "allow-modules-fetch-text",
   "allow-modules-write-text-file",
+  "allow-modules-download-apkg",
+  "allow-modules-open-apkg",
   "allow-yomitan-import-dictionary",
   "allow-yomitan-import-dictionary-dexie",
   "allow-yomitan-export-dictionary-dexie",

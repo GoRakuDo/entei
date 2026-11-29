@@ -53,6 +53,13 @@ pub const ANKIDROID_CLASS: &str = "AnkiDroidModule";
 pub const REQUEST_COMMAND: &str = "ankidroid_request";
 pub const CHECK_CONNECTION_COMMAND: &str = "ankidroid_check_connection";
 
+/// Open a downloaded `.apkg` in AnkiDroid's import screen (`modules_open_apkg`).
+///
+/// Not part of the AnkiConnect action table: the AnkiDroid ContentProvider has
+/// no import route, so a package travels through AnkiDroid's own import activity
+/// as a `content://` URI instead.
+pub const OPEN_APKG_COMMAND: &str = "open_apkg";
+
 /// What both commands answer on a target with no AnkiDroid ContentProvider.
 pub const UNSUPPORTED_PLATFORM: &str = "the ankidroid module is only available on Android";
 
@@ -199,7 +206,7 @@ mod tests {
     #[test]
     fn both_mobile_commands_exist_as_kotlin_methods() {
         let source = kotlin_source();
-        for command in [REQUEST_COMMAND, CHECK_CONNECTION_COMMAND] {
+        for command in [REQUEST_COMMAND, CHECK_CONNECTION_COMMAND, OPEN_APKG_COMMAND] {
             assert!(
                 source.contains(&format!("fun {command}(invoke: Invoke)")),
                 "AnkiDroidModule.kt must declare `fun {command}(invoke: Invoke)`"

@@ -16,6 +16,10 @@
 //! - `ankidroid` (`modules_ankidroid_request`, `modules_ankidroid_check_connection`) —
 //!   Android-only transport to AnkiDroid's ContentProvider; the desktop build
 //!   answers "only available on Android" and keeps using `tauri-plugin-anki`
+//! - `apkg` (`modules_download_apkg`, `modules_open_apkg`) — the DenChou note-type
+//!   installer: fetch a release `.apkg` into the app cache, then hand it to the
+//!   platform's Anki (AnkiConnect `importPackage` on desktop, AnkiDroid's import
+//!   screen on Android)
 
 pub mod ankidroid;
 pub mod clipboard;
@@ -28,6 +32,7 @@ pub mod ytdlp;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -149,6 +154,221 @@ async fn modules_write_text_file(path: String, contents: String) -> Result<(), S
         .await
         .map_err(|err| format!("file write task failed: {err}"))?
 }
+
+// --- DenChou note-type installer (`.apkg`) --------------------------------
+
+/// Default source of the DenChou note-type package: the asset the upstream
+/// repository attaches to its newest release.
+///
+/// A `latest/download/<asset>` URL always answers with the current release, so
+/// the installer never has to know a version number. GitHub redirects it to the
+/// storage host; `reqwest` follows redirects by default.
+pub const DENCHOU_APKG_URL: &str =
+    "https://github.com/GoRakuDo/DenChou/releases/latest/download/DenChou.apkg";
+
+/// Cache directory (under the app cache dir) the downloaded package lands in.
+///
+/// The cache is the right home: the package is a transient installer input, the
+/// OS may evict it at any time, and Android exposes exactly this subtree to
+/// AnkiDroid through the module's `FileProvider` (`apkg_cache/`).
+const APKG_CACHE_DIR_NAME: &str = "apkg_cache";
+
+/// File name the downloaded package keeps. Android derives the import MIME type
+/// from it, and Anki shows it in its own import dialog.
+const DENCHOU_APKG_FILE_NAME: &str = "DenChou.apkg";
+
+/// Timeout for one package download. A release asset is a few megabytes; a
+/// stalled connection should fail the install instead of freezing the button.
+const APKG_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Every download URL must start with this prefix: DenChou's own release assets.
+///
+/// The fetched file is written to the app cache and then handed to Anki's
+/// importer, so an unrestricted `url` would let any renderer bug (or a future
+/// embedded page) turn this command into "download anything into the cache and
+/// feed it to Anki". A prefix check keeps the command on the one repository it
+/// exists for; GitHub's redirect to the storage host still works because it is
+/// followed after this check.
+const DENCHOU_URL_PREFIX: &str = "https://github.com/GoRakuDo/DenChou/";
+
+/// Largest package the installer accepts (64 MiB).
+///
+/// A release asset is a few megabytes; the ceiling only stops a wrong or
+/// hostile answer (an HTML error page of unbounded size, a redirect to a huge
+/// object) from filling the app cache and the device's storage.
+const MAX_APKG_BYTES: usize = 64 * 1024 * 1024;
+
+/// An `.apkg` is a ZIP archive, so it starts with the local file header magic.
+///
+/// Checked before anything is written: a release that lost its asset, a captive
+/// portal or a truncated transfer answers 200 with a body that is not a package,
+/// and handing that to Anki produces a confusing import error instead of one
+/// honest "this is not a package" message here.
+fn is_zip_package(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x50, 0x4b, 0x03, 0x04])
+}
+
+/// Validate the package URL and answer it parsed.
+///
+/// Only an `https` URL inside [`DENCHOU_URL_PREFIX`] passes: a renderer-supplied
+/// `file://` must never turn this into a local file copier, and any other host
+/// is outside what the command is for.
+fn validate_apkg_url(url: &str) -> Result<reqwest::Url, String> {
+    let url = url.trim();
+    if !url.starts_with(DENCHOU_URL_PREFIX) {
+        return Err(format!(
+            "only DenChou release assets may be downloaded (expected a {DENCHOU_URL_PREFIX} URL)"
+        ));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|err| format!("invalid url: {err}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("unsupported url scheme: {}", parsed.scheme()));
+    }
+    Ok(parsed)
+}
+
+/// Read a response body, refusing anything past [`MAX_APKG_BYTES`].
+///
+/// The announced `Content-Length` is checked first so an oversized answer is
+/// rejected before a single byte is buffered; a response without a length (or
+/// one that lied) still stops at the cap while streaming.
+async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    let limit_message = || {
+        format!(
+            "the package is larger than the {} MiB download limit",
+            MAX_APKG_BYTES / (1024 * 1024)
+        )
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_APKG_BYTES as u64)
+    {
+        return Err(limit_message());
+    }
+
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("failed to read body: {err}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_APKG_BYTES {
+            return Err(limit_message());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// The failure message of an AnkiConnect-style envelope, if it carries one.
+///
+/// The Kotlin module answers `{ result, error }` and reports failures INSIDE the
+/// envelope (a rejected Tauri invoke would surface as a command error on a
+/// channel the Android plugin does not control). Unwrapping it here keeps one
+/// failure shape for the web layer: `modules_open_apkg` rejects with the reason
+/// on Android exactly as AnkiConnect does on the desktop.
+fn envelope_error(reply: &serde_json::Value) -> Option<String> {
+    reply
+        .get("error")
+        .and_then(|value| value.as_str())
+        .map(|message| message.to_string())
+}
+
+/// Download an `.apkg` package and answer the absolute path it was saved to.
+///
+/// `url` defaults to [`DENCHOU_APKG_URL`] and, when given, must stay inside
+/// [`DENCHOU_URL_PREFIX`] (see [`validate_apkg_url`]). The body is capped at
+/// [`MAX_APKG_BYTES`] and written to
+/// `<app_cache_dir>/apkg_cache/DenChou.apkg` on the blocking pool (a package is
+/// megabytes, and the async runtime's workers are shared with the torrent and
+/// yt-dlp engines).
+///
+/// The path is returned — not the bytes — because both consumers are native:
+/// desktop AnkiConnect imports a path on this machine, and Android's
+/// `FileProvider` publishes a cache file the process already owns.
+#[tauri::command]
+async fn modules_download_apkg<R: Runtime>(
+    app: AppHandle<R>,
+    url: Option<String>,
+) -> Result<String, String> {
+    let parsed = validate_apkg_url(url.as_deref().unwrap_or(DENCHOU_APKG_URL))?;
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("failed to resolve app_cache_dir: {err}"))?
+        .join(APKG_CACHE_DIR_NAME);
+    let target = dir.join(DENCHOU_APKG_FILE_NAME);
+
+    // `build()` instead of `Client::new()`: the latter panics when its TLS
+    // backend cannot initialise, and a command must answer an error, not abort.
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|err| format!("failed to create http client: {err}"))?;
+    let response = client
+        .get(parsed)
+        .timeout(APKG_DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .map_err(|err| format!("request failed: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("http status {status}"));
+    }
+    let bytes = read_capped_body(response).await?;
+    if !is_zip_package(&bytes) {
+        return Err("the downloaded file is not an apkg package".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+        std::fs::write(&target, &bytes)
+            .map_err(|err| format!("could not write {}: {err}", target.display()))?;
+        Ok(target.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|err| format!("package download task failed: {err}"))?
+}
+
+/// Hand a downloaded `.apkg` to the platform's Anki.
+///
+/// Android: the module's Kotlin `open_apkg` publishes the cache file as a
+/// `content://` URI and starts AnkiDroid's import screen — a `.apkg` reaches
+/// AnkiDroid's collection through its own import activity, never through a
+/// provider call, so this is the only route on a phone.
+///
+/// Desktop: nothing to do. The renderer already imported the package through
+/// AnkiConnect (`importPackage`) before calling this, and `Ok(())` keeps one
+/// call site on both platforms.
+#[tauri::command]
+async fn modules_open_apkg<R: Runtime>(app: AppHandle<R>, path: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        if path.trim().is_empty() {
+            return Err("no apkg path was given".to_string());
+        }
+        let handle = app.state::<ankidroid::AnkiDroidHandle<R>>();
+        let reply = handle
+            .0
+            .run_mobile_plugin_async(
+                ankidroid::OPEN_APKG_COMMAND,
+                serde_json::json!({ "path": path }),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        match envelope_error(&reply) {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 async fn modules_clipboard_read_text() -> Option<String> {
     tauri::async_runtime::spawn_blocking(clipboard::read_plain_text)
@@ -424,8 +644,75 @@ fn write_text_file(path: &str, contents: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_text_file;
+    use super::{
+        envelope_error, is_zip_package, validate_apkg_url, write_text_file, DENCHOU_APKG_URL,
+        MAX_APKG_BYTES,
+    };
     use std::path::PathBuf;
+
+    #[test]
+    fn an_envelope_error_is_only_read_from_a_string() {
+        // Success: the Kotlin envelope carries `error: null`.
+        assert_eq!(
+            envelope_error(&serde_json::json!({ "result": true, "error": null })),
+            None
+        );
+        // Failure: the message is what the settings card's toast shows.
+        assert_eq!(
+            envelope_error(&serde_json::json!({ "result": null, "error": "AnkiDroid is not installed" })),
+            Some("AnkiDroid is not installed".to_string())
+        );
+        // A reply with no envelope at all is not an error.
+        assert_eq!(envelope_error(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn only_a_zip_local_file_header_counts_as_a_package() {
+        // A real `.apkg` opens with `PK\x03\x04`.
+        assert!(is_zip_package(b"PK\x03\x04rest-of-the-archive"));
+        // An HTML error page, a JSON error body and an empty body are not.
+        assert!(!is_zip_package(b"<!doctype html><html>404</html>"));
+        assert!(!is_zip_package(b"{\"message\":\"Not Found\"}"));
+        assert!(!is_zip_package(b""));
+        // A centred ZIP end record is an archive of nothing, not a package.
+        assert!(!is_zip_package(b"PK\x05\x06\x00\x00"));
+    }
+
+    #[test]
+    fn a_package_url_must_stay_on_the_denchou_releases() {
+        // The default asset and a versioned asset are both accepted.
+        assert!(validate_apkg_url(DENCHOU_APKG_URL).is_ok());
+        assert!(validate_apkg_url(
+            "https://github.com/GoRakuDo/DenChou/releases/download/v1.2.0/DenChou.apkg"
+        )
+        .is_ok());
+        // Surrounding whitespace from a caller is not a different URL.
+        assert!(validate_apkg_url(&format!("  {DENCHOU_APKG_URL}\n")).is_ok());
+
+        for rejected in [
+            // A local file must never become the download source.
+            "file:///C:/Windows/System32/drivers/etc/hosts",
+            // Another host, including one whose path LOOKS like the prefix.
+            "https://evil.example/GoRakuDo/DenChou/DenChou.apkg",
+            "https://github.com/GoRakuDo/DenChouEvil/DenChou.apkg",
+            // A prefix inside a query string is not a prefix of the URL.
+            "https://evil.example/?u=https://github.com/GoRakuDo/DenChou/",
+            // Plain http, an empty value, and a sibling repository.
+            "http://github.com/GoRakuDo/DenChou/releases/latest/download/DenChou.apkg",
+            "",
+            "https://github.com/GoRakuDo/Other/DenChou.apkg",
+        ] {
+            assert!(
+                validate_apkg_url(rejected).is_err(),
+                "expected {rejected} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn the_package_size_limit_uses_an_explicit_unit() {
+        assert_eq!(MAX_APKG_BYTES, 64 * 1024 * 1024);
+    }
 
     /// A fresh directory under the OS temp dir, named for this test.
     fn scratch(name: &str) -> PathBuf {
@@ -483,6 +770,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             modules_clipboard_read_text,
             modules_fetch_text,
             modules_write_text_file,
+            modules_download_apkg,
+            modules_open_apkg,
             yomitan_import_dictionary,
             yomitan_import_dictionary_dexie,
             yomitan_export_dictionary_dexie,

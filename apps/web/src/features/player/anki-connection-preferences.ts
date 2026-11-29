@@ -371,6 +371,24 @@ export function readAnkiConnectionPreferences(): AnkiConnectionPreferences {
   }
 }
 
+/**
+ * Append the seeded DenChou profile when `formats` does not already hold it.
+ *
+ * Pure: the incoming list is never mutated, and the appended profile is a fresh
+ * copy of the preset (its `fields` map included) so later edits to one never
+ * leak into `DEFAULT_CARD_FORMATS`. An existing profile is left untouched — its
+ * id is what the DenChou installer checks, so a second install is a no-op that
+ * preserves the user's edited fields.
+ */
+export function withDenChouCardFormat(
+  formats: AnkiCardFormat[],
+): AnkiCardFormat[] {
+  if (formats.some((format) => format.id === 'denchou')) return formats;
+  const preset = DEFAULT_CARD_FORMATS.find((format) => format.id === 'denchou');
+  if (!preset) return formats;
+  return [...formats, { ...preset, fields: { ...preset.fields } }];
+}
+
 /** Persist the preferences. Failures are silently ignored (preference only). */
 export function writeAnkiConnectionPreferences(
   prefs: AnkiConnectionPreferences,

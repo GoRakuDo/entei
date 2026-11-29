@@ -458,7 +458,6 @@ export const en: Dictionary = {
     profilesDescription:
       'Add and customize Anki card formats for different decks and note types.',
     addProfileLabel: 'Add Deck Profile',
-    addDenChouProfileLabel: 'Add DenChou Profile',
     nameFieldLabel: 'Name',
     buttonFieldLabel: 'Button',
     deckFieldLabel: 'Deck',
@@ -476,6 +475,17 @@ export const en: Dictionary = {
     yomitanModuleControlLabel: 'Yomitan Module Control',
     yomitanModuleControlDescription:
       'Allowing Yomitan Module to apply changes to Anki Settings.',
+  },
+  ankiDenChouInstaller: {
+    title: 'Denchou NoteType Installer',
+    label: 'Install and Setup DenChou',
+    description:
+      'Automatically Install DenChou NoteType to Anki and add to the Deck Profile Option',
+    buttonLabel: 'Install DenChou',
+    installingLabel: 'Installing...',
+    successToast: 'DenChou NoteType installed successfully!',
+    handoffToast:
+      'Sent to AnkiDroid. Please complete the import in AnkiDroid.',
   },
   language: {
     selectLabel: 'Language',

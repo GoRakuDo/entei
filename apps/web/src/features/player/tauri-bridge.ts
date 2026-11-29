@@ -468,6 +468,48 @@ export async function writeTextFileDirect(
 }
 
 /* ---------------------------------------------------------------------------
+ * DenChou note-type installer (native `.apkg` download)
+ * --------------------------------------------------------------------------
+ * The package has to reach Anki as a FILE, not as bytes: desktop AnkiConnect's
+ * `importPackage` takes a path on the machine Anki runs on, and Android has to
+ * publish a `content://` URI out of a real cache file. So the download is
+ * native (`app_cache_dir()/apkg_cache/DenChou.apkg`) and the renderer only
+ * carries the path around.
+ */
+
+/**
+ * Download an `.apkg` package and return the absolute path it was saved to.
+ *
+ * `url` defaults to the DenChou release asset on the Rust side, so the caller
+ * that just wants the note type never has to know the repository layout. It
+ * rejects with the plugin's reason (bad status, not a package, unwritable
+ * cache), which the settings card shows in a toast.
+ */
+export async function downloadApkgDirect(url?: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error('tauri runtime unavailable');
+  }
+  return invokePluginCommand<string>('plugin:modules|modules_download_apkg', {
+    url,
+  });
+}
+
+/**
+ * Hand a downloaded `.apkg` to the platform's Anki.
+ *
+ * Android publishes the file as a `content://` URI and opens AnkiDroid's import
+ * screen (its confirmation dialog decides the import). Desktop resolves the
+ * call without doing anything — the package was already imported through
+ * AnkiConnect — so one call site serves both platforms.
+ */
+export async function openApkgDirect(path: string): Promise<void> {
+  if (!isTauri()) {
+    throw new Error('tauri runtime unavailable');
+  }
+  await invokePluginCommand<void>('plugin:modules|modules_open_apkg', { path });
+}
+
+/* ---------------------------------------------------------------------------
  * Yomitan dictionaries (native engine)
  * --------------------------------------------------------------------------
  * The dictionary database is Rust: `plugins/tauri-plugin-modules`

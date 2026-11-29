@@ -522,7 +522,6 @@ export interface Dictionary {
     profilesLabel: string;
     profilesDescription: string;
     addProfileLabel: string;
-    addDenChouProfileLabel: string;
     nameFieldLabel: string;
     buttonFieldLabel: string;
     deckFieldLabel: string;
@@ -534,6 +533,19 @@ export interface Dictionary {
     iconSmallCircle: string;
     iconBigSquare: string;
     iconBigDiamond: string;
+  };
+  /** /settings/ Anki page — “Denchou NoteType Installer” card (`.apkg` install). */
+  ankiDenChouInstaller: {
+    /** Card heading title (Lucide BookPlus). */
+    title: string;
+    label: string;
+    description: string;
+    buttonLabel: string;
+    installingLabel: string;
+    /** Desktop: AnkiConnect imported the package (install is complete). */
+    successToast: string;
+    /** Android: the package was handed to AnkiDroid's import screen. */
+    handoffToast: string;
   };
   language: {
     selectLabel: string;

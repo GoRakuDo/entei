@@ -52,6 +52,14 @@ const ENVELOPE_MIN_VERSION: u32 = 5;
 /// Upper bound for a whole read/write action (connect + response).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound for `importPackage`, which is not a read.
+///
+/// The action runs Anki's own importer over a whole `.apkg` and then saves the
+/// collection, so a package with media can legitimately take minutes; the
+/// generic 30 second budget would abort a healthy import. The web layer shows a
+/// busy button for the whole call, so a long wait is visible, not silent.
+const IMPORT_PACKAGE_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Connection checks are read-only and should return promptly when Anki stalls.
 const CONNECTION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -77,6 +85,11 @@ const ALLOWED_ACTIONS: &[&str] = &[
     "cardsInfo",
     "findCards",
     "apiReflect",
+    // The DenChou note-type installer: the package is downloaded by
+    // `tauri-plugin-modules` into the app cache and imported from that path.
+    // An `.apkg` reaches an Anki collection only through Anki's own importer,
+    // which is what this action runs (user-initiated, one file).
+    "importPackage",
 ];
 
 /// The failure classes the web layer can branch on.
@@ -296,7 +309,7 @@ impl AnkiClient {
         version: Option<u32>,
         params: Option<Value>,
     ) -> Result<Value, AnkiError> {
-        self.request_with_timeout(action, version, params, REQUEST_TIMEOUT)
+        self.request_with_timeout(action, version, params, action_timeout(action))
             .await
     }
 
@@ -448,6 +461,18 @@ impl AnkiClient {
         }
 
         Ok(parsed.result.unwrap_or(Value::Null))
+    }
+}
+
+/// The timeout budget for one action.
+///
+/// Only importing a package gets the long budget: it is the sole action that
+/// writes a whole file into the collection and saves it.
+fn action_timeout(action: &str) -> Duration {
+    if action == "importPackage" {
+        IMPORT_PACKAGE_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
     }
 }
 
@@ -730,6 +755,21 @@ fn validate_action(action: &str, params: Option<&Value>) -> Result<(), AnkiError
             AnkiErrorKind::PermissionDenied,
             "apiReflect is limited to action-list discovery.",
         ));
+    }
+
+    if action == "importPackage" {
+        let path = params
+            .and_then(Value::as_object)
+            .and_then(|params| params.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if path.is_none() {
+            return Err(AnkiError::new(
+                AnkiErrorKind::PermissionDenied,
+                "importPackage requires a non-empty path field naming the package to import.",
+            ));
+        }
     }
 
     if action == "storeMediaFile" {
@@ -1216,6 +1256,38 @@ mod tests {
     #[test]
     fn connection_check_timeout_is_bounded_to_ten_seconds() {
         assert_eq!(CONNECTION_CHECK_TIMEOUT, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn only_importing_a_package_gets_the_long_timeout() {
+        // A whole `.apkg` plus a collection save does not fit 30 seconds.
+        assert_eq!(action_timeout("importPackage"), Duration::from_secs(180));
+        // Every other action keeps the short budget.
+        assert_eq!(action_timeout("addNote"), REQUEST_TIMEOUT);
+        assert_eq!(action_timeout("deckNames"), REQUEST_TIMEOUT);
+    }
+
+    #[test]
+    fn import_package_needs_a_non_empty_path() {
+        let error = validate_action("importPackage", None).unwrap_err();
+        assert_eq!(error.kind(), AnkiErrorKind::PermissionDenied);
+
+        for params in [
+            json!({}),
+            json!({ "path": "" }),
+            json!({ "path": "   " }),
+            json!({ "path": 7 }),
+            json!(["C:/tmp/DenChou.apkg"]),
+        ] {
+            let error = validate_action("importPackage", Some(&params)).unwrap_err();
+            assert_eq!(error.kind(), AnkiErrorKind::PermissionDenied);
+        }
+
+        assert!(validate_action(
+            "importPackage",
+            Some(&json!({ "path": "C:/tmp/DenChou.apkg" }))
+        )
+        .is_ok());
     }
 
     #[test]

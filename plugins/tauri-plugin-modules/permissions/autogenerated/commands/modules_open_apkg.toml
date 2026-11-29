@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-open-apkg"
+description = "Enables the modules_open_apkg command without any pre-configured scope."
+commands.allow = ["modules_open_apkg"]
+
+[[permission]]
+identifier = "deny-modules-open-apkg"
+description = "Denies the modules_open_apkg command without any pre-configured scope."
+commands.deny = ["modules_open_apkg"]

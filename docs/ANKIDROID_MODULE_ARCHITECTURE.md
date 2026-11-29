@@ -213,6 +213,11 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     fun ankidroid_check_connection(invoke: Invoke) {
         // AnkiNativeConnectionStatus 互換オブジェクトを返却
     }
+
+    @Command
+    fun open_apkg(invoke: Invoke) {
+        // FileProvider URI と ACTION_VIEW Intent で AnkiDroid のパッケージインポート画面を起動
+    }
 }
 ```
 
@@ -240,6 +245,10 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      }
      ```
    - 状態 `state` は `'connected' | 'unavailable' | 'permission-denied' | 'api-key-required' | 'unknown-error'` の定義域に従う。
+3. **`modules_download_apkg(url: Option<String>)`**:
+   - GitHub Releases (`GoRakuDo/DenChou`) から `DenChou.apkg` をキャッシュディレクトリへ安全にダウンロード（URL prefix 検証、64MB サイズ上限、ZIP マジック検証）。
+4. **`modules_open_apkg(path: String)`**:
+   - Android では `open_apkg` コマンドを通じて AnkiDroid のインポートダイアログ（`ACTION_VIEW`）を起動。デスクトップでは no-op。
 
 ### 3.2 フロントエンド透過ルーティング (`tauri-bridge.ts` & クライアント層)
 1. **環境判定 `isAndroid()`**:
@@ -436,6 +445,8 @@ Entei Modules が受領し、AnkiDroid Connect モジュールへ中継するア
 <paths>
     <!-- アプリのキャッシュ内 anki_media サブディレクトリのみ提供を許可 -->
     <cache-path name="anki_media_cache" path="anki_media/" />
+    <!-- DenChou.apkg パッケージインポート用キャッシュ -->
+    <cache-path name="apkg_cache" path="apkg_cache/" />
 </paths>
 ```
 

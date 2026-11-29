@@ -14,6 +14,8 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-modules-clipboard-read-text`
 - `allow-modules-fetch-text`
 - `allow-modules-write-text-file`
+- `allow-modules-download-apkg`
+- `allow-modules-open-apkg`
 - `allow-yomitan-import-dictionary`
 - `allow-yomitan-import-dictionary-dexie`
 - `allow-yomitan-export-dictionary-dexie`
@@ -257,6 +259,32 @@ Denies the modules_clipboard_read_text command without any pre-configured scope.
 <tr>
 <td>
 
+`modules:allow-modules-download-apkg`
+
+</td>
+<td>
+
+Enables the modules_download_apkg command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-download-apkg`
+
+</td>
+<td>
+
+Denies the modules_download_apkg command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `modules:allow-modules-fetch-text`
 
 </td>
@@ -458,6 +486,32 @@ Enables the modules_nadeshiko_user_me command without any pre-configured scope.
 <td>
 
 Denies the modules_nadeshiko_user_me command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-open-apkg`
+
+</td>
+<td>
+
+Enables the modules_open_apkg command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-open-apkg`
+
+</td>
+<td>
+
+Denies the modules_open_apkg command without any pre-configured scope.
 
 </td>
 </tr>

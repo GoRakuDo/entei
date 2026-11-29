@@ -3,7 +3,9 @@ import {
   readAnkiConnectionPreferences,
   writeAnkiConnectionPreferences,
   updateAnkiConnectionPreferences,
+  withDenChouCardFormat,
   DEFAULT_ANKI_CONNECTION_PREFERENCES,
+  DEFAULT_CARD_FORMATS,
   DEFAULT_ANKI_SERVER,
   ANKI_CONNECTION_PREFS_KEY,
 } from '../src/features/player/anki-connection-preferences';
@@ -462,5 +464,56 @@ describe('settings-store registration', () => {
       '../src/features/settings/settings-store'
     );
     expect(SETTINGS_STORAGE_KEYS).toContain(ANKI_CONNECTION_PREFS_KEY);
+  });
+});
+
+/**
+ * The DenChou installer's own half of the install: after the note type reaches
+ * Anki, Entei has to own a profile for it. `withDenChouCardFormat` is that step,
+ * split out so it can be checked without a Tauri runtime.
+ */
+describe('withDenChouCardFormat', () => {
+  /** The seeded profile the helper appends, straight from the presets. */
+  const seededDenChou = DEFAULT_CARD_FORMATS.find((f) => f.id === 'denchou')!;
+
+  it('appends the complete 23-field DenChou profile', () => {
+    const formats = DEFAULT_CARD_FORMATS.filter((f) => f.id !== 'denchou');
+    const next = withDenChouCardFormat(formats);
+
+    expect(next).toHaveLength(formats.length + 1);
+    const added = next[next.length - 1]!;
+    expect(added.id).toBe('denchou');
+    expect(added.model).toBe('DenChou');
+    // The full field map, not a starter subset: a partial profile would drop
+    // every marker the note type's fields depend on.
+    expect(Object.keys(added.fields)).toHaveLength(23);
+    expect(added.fields).toEqual(seededDenChou.fields);
+    expect(added.fields.word).toBe('{expression}');
+    expect(added.fields.sentenceAudio).toBe('{sentence-audio}');
+    expect(added.fields.picture).toBe('{screenshot}');
+  });
+
+  it('leaves a list that already holds the profile untouched', () => {
+    const formats = DEFAULT_CARD_FORMATS.map((f) => ({ ...f, fields: { ...f.fields } }));
+    // Same array back: the caller uses identity to skip a pointless write.
+    expect(withDenChouCardFormat(formats)).toBe(formats);
+  });
+
+  it('does not revive user edits and never mutates the presets', () => {
+    const edited = DEFAULT_CARD_FORMATS.map((f) => ({
+      ...f,
+      fields: { ...f.fields },
+    }));
+    edited[1]!.fields.word = '{expression} (custom)';
+    expect(withDenChouCardFormat(edited)).toBe(edited);
+    expect(edited[1]!.fields.word).toBe('{expression} (custom)');
+
+    // The appended copy is detached from the preset map.
+    const withoutDenChou = DEFAULT_CARD_FORMATS.filter((f) => f.id !== 'denchou');
+    const next = withDenChouCardFormat(withoutDenChou);
+    next[next.length - 1]!.fields.word = '{edited}';
+    expect(DEFAULT_CARD_FORMATS.find((f) => f.id === 'denchou')!.fields.word).toBe(
+      '{expression}',
+    );
   });
 });
