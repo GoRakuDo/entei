@@ -2292,9 +2292,10 @@ body[data-page='settings'] .entei-main {
 }
 
 .entei-anki-profile-name svg {
-  width: 1rem;
-  height: 1rem;
+  width: 0.875rem;
+  height: 0.875rem;
   flex-shrink: 0;
+  stroke-width: 2.25;
   color: var(--entei-text-secondary);
 }
 
