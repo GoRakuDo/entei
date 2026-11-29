@@ -35,6 +35,7 @@
   --entei-timeline-avatar-column: 2.25rem; /* 36px */
   --entei-timeline-row-gap: var(--entei-space-12);
 
+  position: relative;
   grid-column: 1 / -1;
   width: 100%;
   max-width: 42rem;
@@ -270,9 +271,17 @@
 
 /* ===== PULL TO REFRESH (touch) ===== */
 
-/* Height is driven inline by the island (0 when idle), so this block only
-   owns the reveal styling. `overflow: hidden` clips the label mid-drag. */
+/* Floating overlay: positioned absolute so pulling down NEVER pushes or shifts
+   the content underneath (eliminating the bottom post pushing into the dock).
+   Height is driven inline by the island (0 when idle). `overflow: hidden` clips
+   the label mid-drag. */
 .entei-timeline-pull {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
