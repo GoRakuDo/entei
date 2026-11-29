@@ -1071,11 +1071,15 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
       const currentScrollY = window.scrollY;
       const delta = currentScrollY - lastScrollY;
 
-      // Near top of page: always show and start idle timer
-      if (currentScrollY <= 10) {
+      // When at/near the top (or pulled past the top during pull-to-refresh),
+      // lock the dock visible so pull gestures never cause it to shift or jitter.
+      const isPullingOrRefreshing = !!document.querySelector(
+        '.entei-timeline-pull[data-state="ready"], .entei-timeline-pull[data-state="refreshing"]',
+      );
+      if (currentScrollY <= 32 || isPullingOrRefreshing) {
         showDock();
         resetHideTimer();
-        lastScrollY = currentScrollY;
+        lastScrollY = Math.max(0, currentScrollY);
         return;
       }
 
