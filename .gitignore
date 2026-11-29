@@ -66,6 +66,10 @@ target/
 # tauri-api Kotlin project into android/.tauri on every Android build, so that
 # directory is generated, not source.
 plugins/*/android/.tauri/
+plugins/*/android/build/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+.gradle/
 
 # Bundled runtime DLLs (libmpv-2.dll is ~117 MB, over GitHub's 100 MB file
 # limit). They are fetched/installed at build time next to the executable and

@@ -3,12 +3,28 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Java and Kotlin must agree on one JVM target inside a module: the Kotlin
+// Gradle plugin defaults `compileDebugKotlin` to 17 while AGP defaults
+// `compileDebugJavaWithJavac` to 11 in this project, and the build aborts with
+// "Inconsistent JVM-target compatibility detected for tasks". The app module
+// pins 1.8 for both, so the library is pinned here in the same explicit way.
 android {
     namespace = "org.gorakudo.entei.modules.ankidroid"
     compileSdk = 36
 
     defaultConfig {
         minSdk = 26
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8
     }
 }
 

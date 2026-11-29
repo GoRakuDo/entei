@@ -12,9 +12,14 @@
 
     <application>
         <!-- 3. Media handoff to AnkiDroid: scoped storage means the app's cache
-             file has to travel as a content:// URI with a read grant. -->
+             file has to travel as a content:// URI with a read grant.
+             The provider class is a module-local `FileProvider` subclass
+             (`AnkiFileProvider`), not `androidx.core.content.FileProvider`: the
+             manifest merger keys providers by class name, so reusing the plain
+             class collides with the host app's own FileProvider entry and the
+             APK build fails at the merge step. -->
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="org.gorakudo.entei.modules.ankidroid.AnkiFileProvider"
             android:authorities="${applicationId}.anki.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">

@@ -50,8 +50,16 @@ tokio = { version = "1", features = [
     "process",
 ] }
 tokio-util = { version = "0.7", features = ["io"] }
+# `rust-tls` and not `default-tls`: librqbit's `default-tls` feature picks its
+# SHA-1 backend as `sha1w/sha1-crypto-hash`, which is the `crypto-hash` crate,
+# which links OpenSSL. That is fine on Windows but has no Android build (`openssl-sys`
+# aborts with "Could not find directory of OpenSSL installation"), so the Android
+# target could not compile the plugin at all. `rust-tls` selects `sha1w/sha1-ring`
+# (ring, pure Rust + NDK-friendly assembly) and asks reqwest for its `rustls`
+# feature; reqwest 0.13's `default-tls` is itself an alias for `rustls`, so the
+# HTTP behaviour is unchanged on every platform.
 librqbit = { version = "9.1", default-features = false, features = [
-    "default-tls",
+    "rust-tls",
 ] }
 thiserror = "2"
 
