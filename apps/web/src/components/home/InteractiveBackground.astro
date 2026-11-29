@@ -126,8 +126,12 @@
 
     const draw = (t: number, dt: number) => {
       ctx.clearRect(0, 0, w, h);
-      const accent = 'oklch(85.99% 0.071 282.16deg)'; // var(--entei-text-secondary)
-      const white = 'oklch(100% 0 0deg)';
+      // Canvas 2D fillStyle: Use hex/rgb strings (#ffffff and #c9ccff) for backward
+      // compatibility with WebView / Chrome <111 (e.g. Android WebViews), which do not
+      // support oklch() in Canvas 2D contexts (silently failing and falling back to #000000,
+      // rendering stars completely invisible against the dark background).
+      const accent = '#c9ccff'; // var(--entei-text-secondary)
+      const white = '#ffffff'; // pure white
 
       for (const p of stars) {
         if (dt > 0) {
