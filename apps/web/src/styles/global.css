@@ -99,6 +99,16 @@
     border: none;
     cursor: pointer;
   }
+
+  /* Native touch feel: kill gray/blue tap flashes and 300ms tap delay */
+  button,
+  a,
+  [role='button'] {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+  }
 }
 
 html {
@@ -255,6 +265,11 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+  /* Native app feel: Prevent accidental text selection and OS selection handles
+     (waterdrop icons, copy/share callouts) on UI chrome, labels, buttons, cards,
+     and toolbars. Inputs and readable text content explicitly override this to text. */
+  user-select: none;
+  -webkit-user-select: none;
   /* MUST be `clip`, never `hidden`.
      `html` owns the scrollport (`overflow-y: scroll !important`, see the
      Radix scroll-lock block at the top of this file), so <body>'s overflow is
@@ -276,6 +291,22 @@ h1,
 h2,
 h3 {
   text-wrap: balance;
+}
+
+/* ===== NATIVE APP FEEL: SELECTABLE TEXT OVERRIDES =====
+ * By default, the entire app UI is unselectable (user-select: none) to avoid
+ * accidental mobile selection handles and copy/share callouts on chrome labels.
+ * Only inputs, textareas, code blocks, and actual reading content permit selection.
+ */
+input,
+textarea,
+[contenteditable='true'],
+.selectable-text,
+.entei-timeline-post-body,
+.entei-timeline-detail-body,
+.entei-anki-code-textarea {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 p {

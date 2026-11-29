@@ -2524,6 +2524,16 @@ body[data-page='settings'] .entei-main {
     width: 100%;
   }
 
+  /* DenChou NoteType Installer button stretches full width on mobile */
+  .entei-anki-denchou-installer-card .entei-module-field-control {
+    width: 100%;
+  }
+
+  .entei-anki-denchou-installer-card .entei-action-btn {
+    width: 100%;
+    min-width: 0;
+  }
+
   /* Fit field/value grid inside narrow mobile cards without overflow */
   .entei-anki-profile-fields-header,
   .entei-anki-profile-field-row {
