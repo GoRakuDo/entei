@@ -1756,10 +1756,101 @@ body[data-page='settings'] .entei-main {
   border: 1px solid oklch(100% 0 0deg / 0.08);
   border-radius: var(--entei-radius-card);
   font-family: var(--entei-font-body);
-  font-size: 1.125rem;
+  /* 1rem (not 1.125rem) keeps the breadcrumb trail vertically centred inside
+     the 44px pill — a 14px chevron beside an 18px title broke the baseline. */
+  font-size: 1rem;
   font-weight: 600;
   color: var(--entei-text-secondary);
   line-height: 1;
+  /* Long module names ellipsis on the trailing crumb, never wrap. */
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* --- Shadcn Breadcrumb trail inside the pill (`Pengaturan > Anki`) --------
+ * The component ships Tailwind utilities (flex-wrap, gap, text-sm,
+ * text-muted-foreground). Those live in `@layer utilities` and lose to this
+ * unlayered stylesheet, so the rules below redefine the trail for the pill. */
+.entei-settings-breadcrumb {
+  width: 100%;
+  min-width: 0;
+}
+
+.entei-settings-breadcrumb-list {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--entei-space-8);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--entei-font-body);
+  font-size: 1rem;
+  color: var(--entei-text-muted);
+}
+
+.entei-settings-breadcrumb-item {
+  display: inline-flex;
+  align-items: center;
+  min-width: auto;
+  align-self: stretch;
+}
+
+.entei-settings-breadcrumb-item:last-child {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.entei-settings-breadcrumb-link {
+  /* Stretches to the full height of the 44px pill for comfortable touch interaction */
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  min-height: var(--entei-touch-min);
+  padding: 0;
+  background: none;
+  border: none;
+  font-family: inherit;
+  font-size: 1rem;
+  font-weight: 500;
+  color: var(--entei-text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-settings-breadcrumb-link:hover,
+.entei-settings-breadcrumb-link:focus-visible {
+  color: var(--entei-text-secondary);
+}
+
+.entei-settings-breadcrumb-link:focus-visible {
+  outline: 3px solid var(--entei-focus-ring);
+  outline-offset: 2px;
+}
+
+.entei-settings-breadcrumb-separator {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  color: var(--entei-text-muted);
+  opacity: 0.6;
+}
+
+.entei-settings-breadcrumb-separator svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.entei-settings-breadcrumb-current {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--entei-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .entei-settings-back {

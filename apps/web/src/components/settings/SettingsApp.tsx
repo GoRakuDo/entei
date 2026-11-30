@@ -32,7 +32,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { AnkiConnectionCard } from '@/components/settings/AnkiConnectionCard';
 import { AnkiCardManagementsCard } from '@/components/settings/AnkiCardManagementsCard';
 import { AnkiDenChouInstallerCard } from '@/components/settings/AnkiDenChouInstallerCard';
@@ -66,6 +66,14 @@ import {
   moduleHasSettings,
 } from '@/components/settings/ModuleSettingsRenderer';
 import { LanguageCombobox } from '@/components/home/LanguageCombobox';
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from '@/components/player/ui/breadcrumb';
 import { Switch } from '@/components/player/ui/switch';
 import { buildShortcuts } from '@/features/player/player-shortcuts';
 import {
@@ -541,6 +549,27 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
     }
   })();
 
+  /* Mobile header trail (Shadcn Breadcrumb, e.g. `Pengaturan > Anki`).
+     The trailing crumb is always the screen the user is on and carries no
+     action; every crumb before it navigates back up one level. The top-level
+     MENU screen is the root of the drill-down, so it has no trail at all and
+     keeps a plain title. */
+  const mobileCrumbs: ReadonlyArray<{ label: string; onSelect?: () => void }> =
+    selection.group === null
+      ? []
+      : [
+          { label: settings.title, onSelect: () => navigate(null, null) },
+          ...(selection.group === 'module' && selectedModule !== undefined
+            ? [
+                {
+                  label: settings.module,
+                  onSelect: () => navigate('module', null),
+                },
+              ]
+            : []),
+          { label: mobileTitle },
+        ];
+
   return (
     <div
       className="entei-settings-shell"
@@ -557,7 +586,41 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
         >
           <ArrowLeft className="entei-settings-back-icon" aria-hidden="true" />
         </button>
-        <span className="entei-settings-mobile-title">{mobileTitle}</span>
+        {mobileCrumbs.length === 0 ? (
+          <span className="entei-settings-mobile-title">{settings.title}</span>
+        ) : (
+          <div className="entei-settings-mobile-title">
+            <Breadcrumb className="entei-settings-breadcrumb">
+              <BreadcrumbList className="entei-settings-breadcrumb-list">
+                {mobileCrumbs.map((crumb, index) => (
+                  <Fragment key={`${index}-${crumb.label}`}>
+                    {index > 0 && (
+                      <BreadcrumbSeparator className="entei-settings-breadcrumb-separator">
+                        <ChevronRight size={14} aria-hidden="true" />
+                      </BreadcrumbSeparator>
+                    )}
+                    <BreadcrumbItem className="entei-settings-breadcrumb-item">
+                      {crumb.onSelect === undefined ? (
+                        <BreadcrumbPage className="entei-settings-breadcrumb-current">
+                          {crumb.label}
+                        </BreadcrumbPage>
+                      ) : (
+                        <BreadcrumbLink
+                          asChild
+                          className="entei-settings-breadcrumb-link"
+                        >
+                          <button type="button" onClick={crumb.onSelect}>
+                            {crumb.label}
+                          </button>
+                        </BreadcrumbLink>
+                      )}
+                    </BreadcrumbItem>
+                  </Fragment>
+                ))}
+              </BreadcrumbList>
+            </Breadcrumb>
+          </div>
+        )}
       </div>
 
       {/* ------------------------------------------------------------------

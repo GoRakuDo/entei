@@ -211,3 +211,57 @@ describe('Settings mobile drill-down — Modul row (drill-in + accordion)', () =
     );
   });
 });
+
+describe('Settings mobile drill-down — breadcrumb header', () => {
+  const trail = appSource.slice(
+    appSource.indexOf('const mobileCrumbs'),
+    appSource.indexOf('return (', appSource.indexOf('const mobileCrumbs')),
+  );
+
+  it('the header renders the Shadcn Breadcrumb primitives', () => {
+    expect(appSource).toContain("from '@/components/player/ui/breadcrumb'");
+    for (const part of [
+      '<Breadcrumb',
+      '<BreadcrumbList',
+      '<BreadcrumbItem',
+      '<BreadcrumbLink',
+      '<BreadcrumbPage',
+      '<BreadcrumbSeparator',
+    ]) {
+      expect(appSource).toContain(part);
+    }
+  });
+
+  it('the top-level MENU screen has no trail (bare title only)', () => {
+    // `group === null` is the menu — it is the root, so a breadcrumb would
+    // have nothing to point at.
+    expect(trail).toContain('selection.group === null');
+    expect(trail).toContain('? []');
+    expect(appSource).toContain(
+      '<span className="entei-settings-mobile-title">{settings.title}</span>',
+    );
+  });
+
+  it('every detail pane gets an interactive settings root crumb', () => {
+    expect(trail).toContain('label: settings.title, onSelect: () => navigate(null, null)');
+    // A module settings page inserts the Modules level between root and page.
+    expect(trail).toContain("navigate('module', null)");
+    // The trailing crumb is the current screen and is not clickable.
+    expect(trail).toContain('{ label: mobileTitle }');
+  });
+
+  it('the breadcrumb stylesheet keeps the trail on one line and truncated', () => {
+    expect(settingsCss).toMatch(
+      /\.entei-settings-breadcrumb-list\s*\{[^}]*flex-wrap:\s*nowrap;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.entei-settings-breadcrumb-list\s*\{[^}]*gap:\s*var\(--entei-space-8\);/,
+    );
+    expect(settingsCss).toMatch(
+      /\.entei-settings-breadcrumb-separator svg\s*\{[^}]*width:\s*14px;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.entei-settings-breadcrumb-current\s*\{[^}]*text-overflow:\s*ellipsis;/,
+    );
+  });
+});
