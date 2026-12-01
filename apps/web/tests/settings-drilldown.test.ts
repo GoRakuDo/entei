@@ -260,8 +260,64 @@ describe('Settings mobile drill-down — breadcrumb header', () => {
     expect(settingsCss).toMatch(
       /\.entei-settings-breadcrumb-separator svg\s*\{[^}]*width:\s*14px;/,
     );
+    // The current crumb stays on one line. It is never the level that yields
+    // space — that contract lives in the `:last-child` / `:first-child` tests
+    // below, so no ellipsis mechanism is asserted on it here.
     expect(settingsCss).toMatch(
-      /\.entei-settings-breadcrumb-current\s*\{[^}]*text-overflow:\s*ellipsis;/,
+      /\.entei-settings-breadcrumb-current\s*\{[^}]*white-space:\s*nowrap;/,
+    );
+  });
+
+  /** Body of a single rule, keyed by its exact selector. */
+  function ruleBody(selector: string): string {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = settingsCss.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+    expect(match).not.toBeNull();
+    const body = match?.[1];
+    if (body === undefined) throw new Error(`no rule body for ${selector}`);
+    return body;
+  }
+
+  it('the ROOT crumb is the one that shrinks and ellipsizes', () => {
+    // Regression: the shrink used to sit on `:last-child`, so a 3-level trail
+    // on a phone rendered `Pengaturan > Modul > Yo…` — it hid the page the
+    // user is actually looking at. Space must come from the LEFT instead.
+    const root = ruleBody('.entei-settings-breadcrumb-item:first-child:not(:last-child)');
+    expect(root).toMatch(/flex:\s*0 1 auto;/);
+    expect(root).toMatch(/min-width:\s*0;/);
+
+    // Every other level keeps its intrinsic width.
+    const base = ruleBody('.entei-settings-breadcrumb-item');
+    expect(base).toMatch(/flex:\s*0 0 auto;/);
+    expect(base).toMatch(/min-width:\s*auto;/);
+  });
+
+  it('the CURRENT page (last crumb) never shrinks', () => {
+    const last = ruleBody('.entei-settings-breadcrumb-item:last-child');
+    expect(last).toMatch(/flex:\s*0 0 auto;/);
+    expect(last).not.toMatch(/flex:\s*1 1 auto;/);
+    expect(last).not.toMatch(/min-width:\s*0;/);
+    // Guard: a single crumb wider than the pill clips, never escapes it.
+    expect(last).toMatch(/max-width:\s*100%;/);
+  });
+
+  it('the label ellipsizes through a min-width: 0 chain (li → button → span)', () => {
+    // Shrinking a flex item below its content width needs `min-width: 0` at
+    // EVERY level: the <li>, the <button> inside it, and the label <span>.
+    // The span is what actually clips, because Chromium will not apply
+    // `text-overflow` to a <button>'s bare text node.
+    const link = ruleBody('.entei-settings-breadcrumb-link');
+    expect(link).toMatch(/display:\s*flex;/);
+    expect(link).toMatch(/max-width:\s*100%;/);
+    expect(link).toMatch(/min-width:\s*0;/);
+
+    const text = ruleBody('.entei-settings-breadcrumb-link-text');
+    expect(text).toMatch(/min-width:\s*0;/);
+    expect(text).toMatch(/overflow:\s*hidden;/);
+    expect(text).toMatch(/text-overflow:\s*ellipsis;/);
+    expect(text).toMatch(/white-space:\s*nowrap;/);
+    expect(appSource).toContain(
+      '<span className="entei-settings-breadcrumb-link-text">',
     );
   });
 });

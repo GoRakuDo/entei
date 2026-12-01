@@ -610,7 +610,9 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
                           className="entei-settings-breadcrumb-link"
                         >
                           <button type="button" onClick={crumb.onSelect}>
-                            {crumb.label}
+                            <span className="entei-settings-breadcrumb-link-text">
+                              {crumb.label}
+                            </span>
                           </button>
                         </BreadcrumbLink>
                       )}

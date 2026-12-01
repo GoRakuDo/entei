@@ -1793,19 +1793,42 @@ body[data-page='settings'] .entei-main {
 .entei-settings-breadcrumb-item {
   display: inline-flex;
   align-items: center;
+  /* Crumb levels keep their intrinsic width; only the root may give space up
+     (see `:first-child` below, which starts the shrink chain). */
+  flex: 0 0 auto;
   min-width: auto;
   align-self: stretch;
 }
 
-.entei-settings-breadcrumb-item:last-child {
+/* Root crumb is the ONLY level that yields space: when the 44px pill is too
+ * narrow for `Pengaturan > Modul > Yomitan`, the trail truncates the LEFT-most
+ * level (`Peng… > Modul > Yomitan`) instead of the current page on the right.
+ * With a roomy 2-level trail (`Pengaturan > Anki`) nothing shrinks at all. */
+.entei-settings-breadcrumb-item:first-child:not(:last-child) {
+  flex: 0 1 auto;
   min-width: 0;
-  flex: 1 1 auto;
+}
+
+/* The current page must stay fully readable, so it never shrinks. `max-width:
+ * 100%` is the last-resort guard for a single pathological crumb that is wider
+ * than the pill on its own — it then clips instead of escaping the header. */
+.entei-settings-breadcrumb-item:last-child {
+  flex: 0 0 auto;
+  min-width: auto;
+  max-width: 100%;
 }
 
 .entei-settings-breadcrumb-link {
   /* Stretches to the full height of the 44px pill for comfortable touch interaction */
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  /* Shrink chain: `min-width: 0` must sit on EVERY level (this <li>, the
+     <button> and the label <span>) — a flex item clamps to its content width
+     as soon as one link in the chain keeps `min-width: auto`. `display: flex`
+     (not inline-flex) keeps the button a block container, which `text-overflow`
+     requires; Chromium never ellipsizes a button's bare text node. */
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: var(--entei-touch-min);
   padding: 0;
@@ -1830,6 +1853,15 @@ body[data-page='settings'] .entei-main {
   outline-offset: 2px;
 }
 
+.entei-settings-breadcrumb-link-text {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .entei-settings-breadcrumb-separator {
   display: inline-flex;
   align-items: center;
@@ -1848,6 +1880,9 @@ body[data-page='settings'] .entei-main {
   font-size: 1rem;
   font-weight: 600;
   color: var(--entei-text-secondary);
+  /* Not a truncation mechanism — the current crumb never shrinks. These only
+     clip the pathological single-crumb-wider-than-the-pill case that the
+     `:last-child` `max-width: 100%` guard admits. */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
