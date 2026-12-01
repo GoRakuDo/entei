@@ -3,6 +3,8 @@ package org.gorakudo.entei.modules.ankidroid
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.view.View
+import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
@@ -118,6 +120,15 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         } catch (error: RejectedExecutionException) {
             false
         }
+    }
+
+    /**
+     * Disable Android 12+ Stretch Overscroll to prevent the fixed bottom dock
+     * from being pulled out of position when the user drags the screen edge.
+     */
+    override fun load(webView: WebView) {
+        super.load(webView)
+        webView.overScrollMode = View.OVER_SCROLL_NEVER
     }
 
     /**
