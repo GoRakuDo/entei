@@ -16,10 +16,13 @@
  * 12. Home mobile has no sticky header (dock-only SNS feed)
  * 13. The Immersion Tools drawer replaces the direct Player destination
  *     (MODULE_ARCHITECTURE.md §4)
+ * 14. All non-Home, non-Settings routes render the unified back control header
+ *     (no wordmark, no language selector in the mobile header)
+ * 15. data-entei-mobile-dock-scroll-only applies to all non-media-player routes
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { applyLocale } from '../src/scripts/locale-switcher';
-import { dictionaries } from '../src/i18n/index';
+import { dictionaries, getDictionary } from '../src/i18n/index';
 import type { Locale } from '../src/i18n/types';
 
 /* -------------------------------------------------------------------------- */
@@ -140,15 +143,20 @@ const MOBILE_DESTINATIONS = [
  * Every other route: desktop pill zone. Players get the `--player` modifier
  * (fixed, hover-revealed); all the rest get `--autohide` + the scroll marker.
  * No desktop language combobox anywhere (language lives in Settings).
- * Mobile dock: always rendered.
+ * Mobile header: back control + route title (via `data-i18n`) on every
+ * non-Home, non-Settings route (no wordmark, no language selector).
+ * Mobile dock: always rendered. Scroll-only (no idle auto-hide) on all
+ * non-media-player routes.
  */
 function renderTopBarHtml(opts: {
   currentPath: string;
-  showLanguageSelector?: boolean;
 }): string {
-  const { currentPath, showLanguageSelector = true } = opts;
+  const { currentPath } = opts;
+  const dict = getDictionary('id');
   const activePath = normalisePath(currentPath);
-  const isPlayer = activePath === '/player';
+  const isVideoPlayer = activePath === '/player';
+  const isAudioPlayer = activePath === '/audio-player';
+  const isPlayer = isVideoPlayer || isAudioPlayer;
   const isHome = activePath === '/';
   const isSettings =
     activePath === '/settings' || activePath.startsWith('/settings/');
@@ -158,19 +166,40 @@ function renderTopBarHtml(opts: {
   const isModules =
     activePath === '/modules' || activePath.startsWith('/modules/');
 
-  // Mobile sticky header — not rendered on Home or Settings (dock-only mobile surfaces).
-  // `/modules/` swaps brand + language selector for a single back control.
+  // Mobile sticky header — not rendered on Home or Settings.
+  // ALL non-Home, non-Settings routes render back control + title.
   let html = '';
   if (!isHome && !isSettings) {
-    html += `<header class="entei-topbar-mobile" role="banner"><div class="entei-topbar-mobile-inner">`;
-    if (isModules) {
-      html += `<a class="entei-mobile-back" href="/" data-i18n="modulesPage.back"><span>Kembali</span></a>`;
+    let title: string;
+    let titleKey: string | undefined;
+    if (isAudioPlayer) {
+      title = dict.toolsDrawer.audioTitle;
+      titleKey = 'toolsDrawer.audioTitle';
+    } else if (isVideoPlayer) {
+      title = dict.toolsDrawer.videoTitle;
+      titleKey = 'toolsDrawer.videoTitle';
+    } else if (isModules) {
+      title = dict.modulesPage.title;
+      titleKey = 'modulesPage.title';
+    } else if (activePath === '/search') {
+      title = 'Yomitan Search';
+      titleKey = undefined;
+    } else if (activePath === '/profile' || activePath === '/tracker') {
+      title = dict.nav.destinationProfile;
+      titleKey = 'nav.destinationProfile';
+    } else if (activePath === '/thanks-to') {
+      title = dict.thanksTo.heading;
+      titleKey = 'thanksTo.heading';
     } else {
-      html += `<a class="entei-wordmark" href="/"><span class="entei-wordmark-text">Entei</span></a>`;
-      if (showLanguageSelector) {
-        html += `<div class="entei-language-selector"></div>`;
-      }
+      title = 'Entei';
+      titleKey = undefined;
     }
+    const titleAttr = titleKey ? ` data-i18n="${titleKey}"` : '';
+    html += `<header class="entei-topbar-mobile" role="banner"><div class="entei-topbar-mobile-inner">`;
+    html += `<div class="entei-topbar-mobile-back-group">`;
+    html += `<a class="entei-mobile-back" href="/" data-i18n="modulesPage.back" data-i18n-aria-label="modulesPage.back"><span>Kembali</span></a>`;
+    html += `<span class="entei-topbar-mobile-title"${titleAttr}>${title}</span>`;
+    html += `</div>`;
     html += `</div></header>`;
   }
 
@@ -219,7 +248,9 @@ function renderTopBarHtml(opts: {
   }
 
   // Mobile dock: MOBILE_DESTINATIONS (Home) + Immersion Tools + Settings entries.
-  html += `<nav class="entei-mobile-dock" aria-label="Page navigation" data-entei-mobile-dock data-i18n-aria-label="nav.mobileDockLabel"${isHome || isSettings ? ' data-entei-mobile-dock-scroll-only=""' : ''}>`;
+  // Scroll-only (no idle auto-hide) on all non-media-player routes.
+  const dockScrollOnly = !isVideoPlayer && !isAudioPlayer;
+  html += `<nav class="entei-mobile-dock" aria-label="Page navigation" data-entei-mobile-dock data-i18n-aria-label="nav.mobileDockLabel"${dockScrollOnly ? ' data-entei-mobile-dock-scroll-only=""' : ''}>`;
   for (const { route, labelKey } of MOBILE_DESTINATIONS) {
     const isActive = normalisePath(route) === activePath;
     html += `<a class="entei-mobile-dock-link" href="${route}"${isActive ? ' aria-current="page"' : ''} data-entei-nav-destination="${route}"><span data-i18n="nav.${labelKey}">${labelKey}</span></a>`;
@@ -420,9 +451,9 @@ describe('Mobile sticky header presence per route', () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/*  6c. Mobile dock on Home & Settings: scroll-only (no idle auto-hide)       */
+/*  6c. Mobile dock on non-media-player routes: scroll-only (no idle auto-hide) */
 /* -------------------------------------------------------------------------- */
-describe('Mobile dock scroll-only mode on Home', () => {
+describe('Mobile dock scroll-only mode', () => {
   it('Home: dock carries data-entei-mobile-dock-scroll-only', () => {
     const html = renderTopBarHtml({ currentPath: '/' });
     const root = parseHtml(html);
@@ -437,8 +468,29 @@ describe('Mobile dock scroll-only mode on Home', () => {
     expect(dock!.hasAttribute('data-entei-mobile-dock-scroll-only')).toBe(true);
   });
 
-  it('Profile: dock keeps the idle auto-hide behavior', () => {
+  it('Search: dock carries data-entei-mobile-dock-scroll-only (no idle auto-hide)', () => {
+    const html = renderTopBarHtml({ currentPath: '/search/' });
+    const root = parseHtml(html);
+    const dock = root.querySelector('[data-entei-mobile-dock]');
+    expect(dock!.hasAttribute('data-entei-mobile-dock-scroll-only')).toBe(true);
+  });
+
+  it('Profile: dock carries data-entei-mobile-dock-scroll-only (no idle auto-hide)', () => {
     const html = renderTopBarHtml({ currentPath: '/profile/' });
+    const root = parseHtml(html);
+    const dock = root.querySelector('[data-entei-mobile-dock]');
+    expect(dock!.hasAttribute('data-entei-mobile-dock-scroll-only')).toBe(true);
+  });
+
+  it('Player: dock does NOT carry data-entei-mobile-dock-scroll-only (idle auto-hide)', () => {
+    const html = renderTopBarHtml({ currentPath: '/player/' });
+    const root = parseHtml(html);
+    const dock = root.querySelector('[data-entei-mobile-dock]');
+    expect(dock!.hasAttribute('data-entei-mobile-dock-scroll-only')).toBe(false);
+  });
+
+  it('Audio Player: dock does NOT carry data-entei-mobile-dock-scroll-only', () => {
+    const html = renderTopBarHtml({ currentPath: '/audio-player/' });
     const root = parseHtml(html);
     const dock = root.querySelector('[data-entei-mobile-dock]');
     expect(dock!.hasAttribute('data-entei-mobile-dock-scroll-only')).toBe(false);
@@ -521,44 +573,54 @@ describe('TopBar prop contract', () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/*  10. Language selector condition preserved                                */
+/*  10. Mobile header: no language selector, no wordmark anywhere              */
 /* -------------------------------------------------------------------------- */
-describe('Language selector condition', () => {
-  it('Profile: language selector present when enabled', () => {
-    const html = renderTopBarHtml({
-      currentPath: '/profile/',
-      showLanguageSelector: true,
-    });
-    expect(html).toContain('entei-language-selector');
+describe('Mobile header: no language selector or wordmark', () => {
+  it.each(['/search/', '/profile/', '/thanks-to/', '/modules/', '/player/', '/audio-player/'] as const)(
+    '%s: mobile header has no entei-language-selector',
+    (route) => {
+      const html = renderTopBarHtml({ currentPath: route });
+      expect(html).not.toContain('entei-language-selector');
+    },
+  );
+
+  it.each(['/search/', '/profile/', '/thanks-to/', '/modules/', '/player/', '/audio-player/'] as const)(
+    '%s: mobile header has no .entei-wordmark',
+    (route) => {
+      const html = renderTopBarHtml({ currentPath: route });
+      expect(html).not.toContain('entei-wordmark');
+    },
+  );
+
+  it('TopBar.astro no longer imports LanguageSelector', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/home/TopBar.astro'),
+      'utf-8',
+    );
+    expect(src).not.toContain("import LanguageSelector from '@components/LanguageSelector.astro'");
   });
 
-  it('Player: language selector absent', () => {
-    const html = renderTopBarHtml({
-      currentPath: '/player/',
-      showLanguageSelector: false,
-    });
-    expect(html).not.toContain('entei-language-selector');
-  });
-
-  it('Home: no mobile header, so no mobile language selector', () => {
-    const html = renderTopBarHtml({
-      currentPath: '/',
-      showLanguageSelector: true,
-    });
-    expect(html).not.toContain('entei-language-selector');
+  it('TopBar.astro no longer accepts showLanguageSelector prop', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/home/TopBar.astro'),
+      'utf-8',
+    );
+    expect(src).not.toContain('showLanguageSelector');
   });
 });
 
 /* -------------------------------------------------------------------------- */
-/*  10b. /modules/ mobile TopBar = back control only                        */
+/*  10b. All non-Home, non-Settings mobile TopBar = unified back control       */
 /* -------------------------------------------------------------------------- */
-describe('/modules/ mobile TopBar back control', () => {
-  for (const route of ['/modules/', '/modules'] as const) {
-    it(`${route}: back control replaces brand + language selector`, () => {
-      const html = renderTopBarHtml({
-        currentPath: route,
-        showLanguageSelector: true,
-      });
+describe('Mobile TopBar unified back control', () => {
+  it.each(['/modules/', '/player/', '/audio-player/', '/search/', '/profile/', '/thanks-to/'] as const)(
+    '%s: back control + title, no wordmark, no language selector',
+    (route) => {
+      const html = renderTopBarHtml({ currentPath: route });
       const root = parseHtml(html);
       const header = root.querySelector('.entei-topbar-mobile');
       expect(header).not.toBeNull();
@@ -569,14 +631,61 @@ describe('/modules/ mobile TopBar back control', () => {
       expect(back).not.toBeNull();
       expect(back!.getAttribute('href')).toBe('/');
       expect(back!.getAttribute('data-i18n')).toBe('modulesPage.back');
-    });
-  }
 
-  it('non-modules route keeps the brand wordmark', () => {
+      const title = header!.querySelector('.entei-topbar-mobile-title');
+      expect(title).not.toBeNull();
+    },
+  );
+
+  it('Search title is Yomitan Search', () => {
+    const html = renderTopBarHtml({ currentPath: '/search/' });
+    const root = parseHtml(html);
+    const title = root.querySelector('.entei-topbar-mobile-title');
+    expect(title!.textContent).toBe('Yomitan Search');
+    expect(title!.hasAttribute('data-i18n')).toBe(false);
+  });
+
+  it('Profile title resolves to dictionary value', () => {
+    const dict = getDictionary('id');
     const html = renderTopBarHtml({ currentPath: '/profile/' });
     const root = parseHtml(html);
-    expect(root.querySelector('.entei-wordmark')).not.toBeNull();
-    expect(root.querySelector('.entei-mobile-back')).toBeNull();
+    const title = root.querySelector('.entei-topbar-mobile-title');
+    expect(title!.textContent).toBe(dict.nav.destinationProfile);
+    expect(title!.getAttribute('data-i18n')).toBe('nav.destinationProfile');
+  });
+
+  it('modules title resolves to dictionary value', () => {
+    const dict = getDictionary('id');
+    const html = renderTopBarHtml({ currentPath: '/modules/' });
+    const root = parseHtml(html);
+    const title = root.querySelector('.entei-topbar-mobile-title');
+    expect(title!.textContent).toBe(dict.modulesPage.title);
+    expect(title!.getAttribute('data-i18n')).toBe('modulesPage.title');
+  });
+
+  it('video player title resolves to dictionary value', () => {
+    const dict = getDictionary('id');
+    const html = renderTopBarHtml({ currentPath: '/player/' });
+    const root = parseHtml(html);
+    const title = root.querySelector('.entei-topbar-mobile-title');
+    expect(title!.textContent).toBe(dict.toolsDrawer.videoTitle);
+    expect(title!.getAttribute('data-i18n')).toBe('toolsDrawer.videoTitle');
+  });
+
+  it('audio player title resolves to dictionary value', () => {
+    const dict = getDictionary('id');
+    const html = renderTopBarHtml({ currentPath: '/audio-player/' });
+    const root = parseHtml(html);
+    const title = root.querySelector('.entei-topbar-mobile-title');
+    expect(title!.textContent).toBe(dict.toolsDrawer.audioTitle);
+    expect(title!.getAttribute('data-i18n')).toBe('toolsDrawer.audioTitle');
+  });
+
+  it('back button carries data-i18n-aria-label', () => {
+    const html = renderTopBarHtml({ currentPath: '/search/' });
+    const root = parseHtml(html);
+    const back = root.querySelector('.entei-mobile-back');
+    expect(back!.getAttribute('data-i18n-aria-label')).toBe('modulesPage.back');
   });
 
   it('mobile back button uses history.back() when history exists, falls back to href="/"', () => {
@@ -1101,6 +1210,36 @@ describe('Auto-hide pill CSS contract (TopBar owns the states)', () => {
     const css = await readRepoFile('src/styles/settings.css');
     expect(css).toMatch(
       /body\[data-page='settings'\] \.entei-desktop-pill-zone \{[^}]*position:\s*fixed;[^}]*top:\s*0;[^}]*padding:\s*var\(--entei-space-16\)/,
+    );
+  });
+
+  /* /search/ mobile sticky search header: pins below the mobile TopBar, not
+     at the viewport top (which would slide it under the TopBar, z-index 100). */
+  it('/search/ mobile: sticky search header pins below the TopBar', async () => {
+    const css = stripCssComments(
+      await readRepoFile('src/modules/yomitan/search/search.css'),
+    );
+
+    // Base (mobile) rule: top offset clears the sticky mobile TopBar.
+    const mobileRule = css.match(
+      /\.entei-yomitan-search \.entei-yomitan-search-header\[data-sticky-search-header='true'\] \{[^}]*top:\s*calc\(var\(--entei-topbar-height\) \+ var\(--entei-safe-top\)\);/,
+    );
+    expect(mobileRule).not.toBeNull();
+
+    // Desktop override: the floating pill is `position: fixed` (out of flow),
+    // so the header pins at the very top.
+    const desktopOverride = css.match(
+      /@media \(min-width: 768px\) \{\s*\.entei-yomitan-search \.entei-yomitan-search-header\[data-sticky-search-header='true'\] \{[^}]*top:\s*0;/,
+    );
+    expect(desktopOverride).not.toBeNull();
+  });
+
+  it('/search/ mobile: TopBar gets an opaque background on this page', async () => {
+    const css = stripCssComments(
+      await readRepoFile('src/modules/yomitan/search/search.css'),
+    );
+    expect(css).toMatch(
+      /@media \(max-width: 767px\) \{\s*body\[data-page='search'\] \.entei-topbar-mobile \{[^}]*background-color:\s*var\(--entei-bg\);/,
     );
   });
 });

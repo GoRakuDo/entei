@@ -207,19 +207,16 @@ body[data-page='search'] .entei-main-inner {
      carry. */
   display: flex;
   flex-flow: column nowrap;
-  /* The chrome's height, spent as this block's own top padding at EVERY scroll
-     position rather than only while pinned: padding that arrived WITH the pinned
-     state would yank the box downwards on the frame it sticks, and with the option
-     off there would be no clearance at all. Which chrome — mobile is the sticky
-     TopBar under the notch inset; desktop is the floating pill zone, whose box ends
-     at the 1rem inset + the pill + the zone's 0.25rem, so `--entei-topbar-height +
-     0.5rem` seals just past it. The page frame above adds only the air.
+  /* Mobile: the sticky TopBar occupies the top of the viewport in normal flow,
+     so this block only needs its own air above the title (16px). The mobile
+     sticky header pins BELOW the TopBar via `top: topbar-height + safe-top`
+     (see the `[data-sticky-search-header]` rule below), so no chrome clearance
+     is spent here on mobile.
 
-     Which reads as what it is — the air above the title, where the pill floats —
-     only because the heading is INSIDE the block. While the title sat in a block
-     of its own above, this same band landed between the title and the box and read
-     as a hole in the page. */
-  padding-block-start: calc(var(--entei-topbar-height) + var(--entei-safe-top));
+     Desktop (overridden in the @media block below): the floating pill zone is
+     `position: fixed` and overlays the top of the viewport, so this block must
+     carry the pill's height as its own top padding to stay clear of it. */
+  padding-block-start: var(--entei-space-16);
 }
 
 @media (min-width: 768px) {
@@ -289,37 +286,49 @@ body[data-page='search'] .entei-main-inner {
    within reach while the cards go by. The heading is inside the block, so it pins
    with them instead of being left behind at the top of the document.
 
-   TWO CHROME FORMS, hence two inset declarations (the base rule and the desktop
-   media query above it): the desktop TopBar is a
-   `position: fixed` pill (the pill-zone rule at the top of this file) whose box ends
-   at 1rem of top inset + 44px pill + 0.25rem of its own padding + the zone's
-   0.25rem, while the mobile one is a sticky bar of `--entei-topbar-height` under the
-   notch inset. Whichever is present, its height is spent as the block's own top
-   padding so the content starts clear of it.
+   TWO CHROME FORMS, hence two `top` declarations (the base rule and the desktop
+   media query below): on mobile the sticky TopBar (`.entei-topbar-mobile`,
+   z-index: 100) occupies the same `top: 0` position, so the header has to pin
+   BELOW it at `topbar-height + safe-top` or it slides under the bar. On desktop
+   the floating pill zone is `position: fixed` and does not occupy document flow,
+   so the header pins at `top: 0`.
 
-   ZERO OFFSET, WITH THE CHROME'S HEIGHT AS THE BLOCK'S OWN TOP PADDING — declared
-   on the base rule above, so it is already in place on the frame the block sticks,
-   and identical whether the option is on or off.
+   OPAQUE on purpose: the cards scroll behind this block, and `--background-color`
+   is the surface they are themselves drawn on, so the pinned header reads as the
+   page rather than as text over text. `z-index` stays at the layout's content
+   level, below `--entei-z-topbar`, so the mobile TopBar and the desktop pill are
+   never covered.
 
-   The header used to stop at `top: <chrome height>` instead, which left an UNPAINTED
-   strip between the top of the viewport and the pinned block: while the cards
-   scrolled, their text travelled through that strip and showed above the box
-   (and in the gap beside the desktop pill). Carrying the height as padding
-   instead makes the opaque box start at the very top of the viewport, so the
-   region above the search field is sealed at every scroll position, and the
-   content keeps exactly the offset it had.
-
-   OPAQUE on purpose: the cards scroll behind this block, and `--background-color` is
-   the surface they are themselves drawn on, so the pinned header reads as the page
-   rather than as text over text. `z-index` stays at the layout's content level, below
-   `--entei-z-topbar`, so the pill is never covered — it floats ON this block, whose
-   desktop top padding (`--entei-topbar-height + 0.5rem`) ends just past the pill's
-   own bottom edge. */
+   The mobile TopBar's own background is set to `--entei-bg` on this page (see the
+   rule below) so cards do not bleed through the transparent bar while scrolling
+   between the two sticky layers. */
 .entei-yomitan-search .entei-yomitan-search-header[data-sticky-search-header='true'] {
   position: sticky;
-  top: 0;
+  /* Mobile: pin below the sticky mobile TopBar (z-index: 100) so the two
+     never overlap. */
+  top: calc(var(--entei-topbar-height) + var(--entei-safe-top));
   z-index: var(--entei-z-content);
   background-color: var(--background-color);
+}
+
+@media (min-width: 768px) {
+  .entei-yomitan-search .entei-yomitan-search-header[data-sticky-search-header='true'] {
+    /* Desktop: the floating pill zone is `position: fixed` — it does not occupy
+       document flow, so the header pins at the very top of the viewport. */
+    top: 0;
+  }
+}
+
+/* Mobile TopBar on /search/: the bar is transparent by default, but on this
+   page the sticky search header pins below it. Without an opaque background
+   here, cards scrolling between the two sticky layers bleed through the
+   transparent bar. Use `--entei-bg` (Entei's near-black) since Yomitan's
+   `--background-color` is scoped to `.entei-yomitan-search` and not available
+   at the TopBar's level. */
+@media (max-width: 767px) {
+  body[data-page='search'] .entei-topbar-mobile {
+    background-color: var(--entei-bg);
+  }
 }
 
 /* The progress bar's own wrapper (display.css): sticky, zero-height, so the bar

@@ -204,13 +204,12 @@ NemotronはUI / CSSだけを担当する。
 ### 9.2 mobile HomeはDockのみ
 
 - `/` のmobile（<768px）は`.entei-topbar-mobile`をDOMごと描画しない（brand + native LanguageSelectorも出さない）。
-- DockはHomeでは`data-entei-mobile-dock-scroll-only`が付き、idleの6秒自動フェードをしない。下スクロールで即非表示、上スクロールで即表示だけが状態を変える（Homeには他chromeが無いため、idleで消えると操作手段が無くなる）。Profile / PlayerのDockは従来のidle auto-hideを維持する。
+- Dockは非メディアルート（Home / Settings / Search / Profile 等）では`data-entei-mobile-dock-scroll-only`が付き、idleの6秒自動フェードをしない。下スクロールで即非表示、上スクロールで即表示だけが状態を変える（6秒放置で消えてスクロール不能ページで戻せなくなるのを防止）。Player / AudioPlayer のDockは従来のidle auto-hideを維持する。
 
-### 9.3 locale選択はSettingsモーダルへ
+### 9.3 locale選択はSettingsページへ
 
-- desktopの`LanguageCombobox`（`entei-desktop-combobox`）は撤去。`EizouSettingsDialog`がタブの上に「Bahasa / 言語 / Language」行を出し、既存`LanguageCombobox` islandをそこへ置く（`LOCALE_REQUEST_EVENT` → `locale-switcher`の単一経路は不変）。
-- islandが描画するtrigger label / row labelは`entei:locale-change`を購読してdictionaryから更新する（`data-i18n`の静的差し替えはReact islandには届かないため）。
-- mobileのnative `LanguageSelector`はHome以外のTopBarに残す。
+- desktopの`LanguageCombobox`（`entei-desktop-combobox`）は撤去。設定画面（`/settings/`）のGeneralに「Bahasa / 言語 / Language」行を置き、`LOCALE_REQUEST_EVENT` → `locale-switcher`の単一経路で切り替える。
+- モバイルの旧TopBar（wordmark + native `LanguageSelector`）は全ルートで撤去済み（2026-12）。`/` と `/settings/` 以外の全モバイルルートは統一された戻るボタン＋ルート別タイトルヘッダー（`data-i18n`対応）を描画する。
 
 ### 9.4 timelineのaction高さ
 

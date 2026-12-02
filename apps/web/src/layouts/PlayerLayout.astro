@@ -7,7 +7,7 @@
  *
  * Preserved from BaseLayout:
  * - Skip link
- * - TopBar (sticky header with wordmark, no language selector on Player)
+ * - TopBar (sticky mobile back-control header; no wordmark or language selector)
  * - noindex
  * - FOUC prevention inline script
  * - Locale switching module script
@@ -84,7 +84,6 @@ const dictionary: Dictionary = getDictionary(locale);
     <TopBar
       locale={locale}
       dictionary={dictionary}
-      showLanguageSelector={false}
       currentPath={path}
       isPlayer={isPlayer}
     />

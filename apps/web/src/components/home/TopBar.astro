@@ -22,17 +22,18 @@
  * /player/, /audio-player/ and /modules/ from one shelf.
  *
  * Mobile (<768px):
- * - Sticky header with brand + optional native LanguageSelector — hidden
- *   entirely on Home (the dock is the only chrome there). Leaf surfaces
- *   (/modules/, /player/) replace both with a single "← Kembali" back control.
+ * - Sticky header with unified back control + route title on every non-Home,
+ *   non-Settings route. Home hides the header entirely (the dock is the only
+ *   chrome there). The language selector lives in /settings/ — the mobile
+ *   header no longer carries it.
  * - Floating bottom Dock: Home / Immersion Tools / Settings.
+ *   Scroll-only (no idle auto-hide) on all non-media-player routes.
  *   DOM-ordered from MOBILE_DESTINATIONS + the dialog entries.
  *
  * Wordmark uses Pixelify Sans (font-system) for a consistent game-accent
  * feel across all pages.
  */
 import HubEmblem from '@components/icons/HubEmblem.astro';
-import LanguageSelector from '@components/LanguageSelector.astro';
 import { ImmersionToolsDialog } from '@components/home/ImmersionToolsDialog';
 import { ArrowLeft, House, Settings, User } from '@lucide/astro';
 
@@ -69,9 +70,7 @@ const MOBILE_DESTINATIONS = [
 ] as const;
 
 const {
-  locale,
   dictionary,
-  showLanguageSelector = true,
   currentPath = '/',
   /** Treat this route like the video player (hover-reveal desktop pill zone). */
   isPlayer: playerLike = false,
@@ -121,66 +120,68 @@ const autoHidePill = !isHome;
  *  background just like Home/Profile. */
 const isSettings = activePath === '/settings' || activePath.startsWith('/settings/');
 /**
- * Leaf surfaces opened from the Immersion Tools drawer swap the mobile TopBar
- * brand + language selector for a single "← Kembali" back control: going back
- * is the only useful action there and language lives in the Settings modal.
- * `/player/` and `/audio-player/` join `/modules/`: on a phone the player
- * entry screens need the same back affordance instead of the wordmark.
- * Both reuse modulesPage.back, present in id/ja/en as Kembali / 戻る / Back
- * and resolved by the locale switcher through data-i18n.
+ * `/modules/` — one of the routes rendered with the unified mobile back-control
+ * header (all non-Home, non-Settings routes share the same "← Kembali" bar).
+ * Title resolves via `resolveMobileTitle()` below; back uses `modulesPage.back`
+ * and is locale-switched through `data-i18n-aria-label`.
  */
 const isModules = activePath === '/modules' || activePath.startsWith('/modules/');
-const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
+
+/**
+ * Resolve the mobile back header title for any route.
+ * Returns `{ key, text }` so the template can emit `data-i18n` for locale-switcher
+ * support. Brand-name fallbacks (`'Yomitan Search'`, `'Entei'`) carry `key: undefined`
+ * because they are not dictionary keys.
+ */
+function resolveMobileTitle(): { key?: string; text: string } {
+  if (isAudioPlayer)
+    return { key: 'toolsDrawer.audioTitle', text: dictionary.toolsDrawer.audioTitle };
+  if (isVideoPlayer)
+    return { key: 'toolsDrawer.videoTitle', text: dictionary.toolsDrawer.videoTitle };
+  if (isModules)
+    return { key: 'modulesPage.title', text: dictionary.modulesPage.title };
+  if (activePath === '/search') return { text: 'Yomitan Search' };
+  if (activePath === '/profile' || activePath === '/tracker')
+    return { key: 'nav.destinationProfile', text: dictionary.nav.destinationProfile };
+  if (activePath === '/thanks-to')
+    return { key: 'thanksTo.heading', text: dictionary.thanksTo.heading };
+  return { text: 'Entei' };
+}
+const mobileTitle = resolveMobileTitle();
 ---
 
 <!--
   ============================================================
-  MOBILE: sticky header with brand + optional LanguageSelector
+  MOBILE: unified back-control header (all non-Home, non-Settings routes)
   Hidden on desktop via CSS (display:none ≥768px).
+  Every route gets a back button + route-specific title.
+  The language selector lives in /settings/ — not in the mobile header.
   Rendered on every route including the video player: PlayerApp marks
   <html> with `entei-video-loaded` once media loads and player.css hides
   this header on <768px, so entry (file select) shows chrome and playback
   hides it. The DOM stays mounted for SEO and app-shell stability.
-  On the audio player the AudioPlayer wrapper marks the document with
-  `entei-audio-loaded` once a track loads; AudioPlayer.css hides this header
-  while keeping the DOM mounted for SEO and app-shell stability.
-  Home (/) does NOT render this header at all: the mobile Home surface is the
-  dock-only SNS feed (the language selector moved into the Settings modal).
+  Home (/) does NOT render this header at all: the mobile Home surface is
+  the dock-only SNS feed.
   ============================================================
 -->
 {
   !isHome && !isSettings && (
     <header class="entei-topbar-mobile" role="banner">
       <div class="entei-topbar-mobile-inner">
-        {isMobileBack ? (
-          <div class="entei-topbar-mobile-back-group">
-            <a
-              class="entei-mobile-back"
-              href="/"
-              aria-label={dictionary.modulesPage.back}
-            >
-              <ArrowLeft class="entei-mobile-back-icon" aria-hidden="true" />
-            </a>
-            <span class="entei-topbar-mobile-title">
-              {isAudioPlayer
-                ? dictionary.toolsDrawer.audioTitle
-                : isVideoPlayer
-                  ? dictionary.toolsDrawer.videoTitle
-                  : dictionary.modulesPage.title}
-            </span>
-          </div>
-        ) : (
-          <a class="entei-wordmark" href="/">
-            <HubEmblem class="entei-wordmark-emblem" />
-            <span class="entei-wordmark-text">Entei</span>
+        <div class="entei-topbar-mobile-back-group">
+          <a
+            class="entei-mobile-back"
+            href="/"
+            aria-label={dictionary.modulesPage.back}
+            data-i18n-aria-label="modulesPage.back"
+          >
+            <ArrowLeft class="entei-mobile-back-icon" aria-hidden="true" />
           </a>
-        )}
-        {showLanguageSelector && !isMobileBack && (
-          <LanguageSelector
-            currentLocale={locale}
-            selectLabel={dictionary.language.selectLabel}
-          />
-        )}
+          <span
+            class="entei-topbar-mobile-title"
+            data-i18n={mobileTitle.key}
+          >{mobileTitle.text}</span>
+        </div>
       </div>
     </header>
   )
@@ -378,7 +379,7 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
   aria-label={dictionary.nav.mobileDockLabel}
   data-entei-mobile-dock
   data-i18n-aria-label="nav.mobileDockLabel"
-  data-entei-mobile-dock-scroll-only={isHome || isSettings ? '' : undefined}
+  data-entei-mobile-dock-scroll-only={!isPlayer ? '' : undefined}
 >
   {
     MOBILE_DESTINATIONS.map(({ route, labelKey, Icon }) => {
@@ -473,34 +474,7 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
     }
   }
 
-  /* Wordmark */
-  .entei-wordmark {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--entei-space-12);
-    min-height: var(--entei-touch-min);
-    padding: var(--entei-space-8) 0;
-    color: var(--entei-text);
-    font-family: var(--entei-font-system);
-    font-size: 1.25rem;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    text-decoration: none;
-  }
-
-  .entei-wordmark:hover {
-    color: var(--entei-text);
-  }
-
-  .entei-wordmark-emblem {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-
-  .entei-wordmark-text {
-    line-height: 1;
-  }
-
+  /* Back group wraps the back button + title (all non-Home, non-Settings routes) */
   .entei-topbar-mobile-back-group {
     display: flex;
     align-items: center;
@@ -523,9 +497,12 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
     font-weight: 600;
     color: var(--entei-text-secondary);
     line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  /* Mobile back control (/modules/ + /player/ + /audio-player/): unified square icon button */
+  /* Mobile back control: unified square icon button */
   .entei-mobile-back {
     display: inline-flex;
     align-items: center;
@@ -1019,10 +996,12 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
    * - Direct dock interaction (touch, focus): keeps it revealed.
    * - Keyboard focus inside dock: stays revealed; idle timer restarts
    *   once focus leaves the dock.
-   * - Scroll-only mode (`data-entei-mobile-dock-scroll-only`, set on Home):
+   * - Scroll-only mode (`data-entei-mobile-dock-scroll-only`, set on all
+   *   non-media-player routes):
    *   NO idle timer at all — the dock is visible by default and only
-   *   scroll direction changes its state (Home has no mobile top bar, so an
-   *   idle auto-hide would leave the page with no chrome at all).
+   *   scroll direction changes its state (these pages have no immersive
+   *   media playback, so an idle auto-hide would leave the page with no
+   *   chrome when scroll can't restore it).
    * - Scroll events are coalesced via requestAnimationFrame to avoid
    *   layout thrashing on high-frequency scroll bursts.
    */
@@ -1031,7 +1010,7 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
     if (!dock || dock.dataset.autoHideBound) return;
     dock.dataset.autoHideBound = 'true';
 
-    /** Home: scroll direction only, never an idle fade-out. */
+    /** Non-media-player routes: scroll direction only, never an idle fade-out. */
     const scrollOnly = dock.hasAttribute('data-entei-mobile-dock-scroll-only');
     const AUTO_HIDE_DELAY_MS = 6000;
     const SCROLL_DELTA_THRESHOLD_PX = 6;
@@ -1055,7 +1034,7 @@ const isMobileBack = isModules || isVideoPlayer || isAudioPlayer;
       if (hideTimer !== null) {
         clearTimeout(hideTimer);
       }
-      // Home (scroll-only) never auto-hides while idle.
+      // Non-media-player routes (scroll-only) never auto-hide while idle.
       if (scrollOnly) {
         hideTimer = null;
         return;
