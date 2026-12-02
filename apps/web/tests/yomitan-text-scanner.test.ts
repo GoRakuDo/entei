@@ -10,6 +10,7 @@ import {
   getActiveModifiersAndButtons,
   getMatchingInputGroup,
   getMatchingInputGroupFromEvent,
+  initTextScanner,
   isScanPageEnabled,
   isScannableCharacter,
   isWheelScrolling,
@@ -594,5 +595,399 @@ describe('scanAt — the published scan result covers a miss too', () => {
        floating popup the word it was showing is no longer being read. */
     expect(published).toHaveLength(1);
     expect(published[0]?.text).toBe('無縁');
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * Touch scan DOM integration — real-device parity for MuMuPlayer / Android WebView
+ * ------------------------------------------------------------------------- */
+
+describe('Touch scan DOM integration', () => {
+  /** Monotonic mock clock — starts from real time to invalidate any prior cache. */
+  let mockBase = Date.now();
+  let mockTime: number;
+  const realDateNow = Date.now;
+  let disposeScanner: (() => void) | undefined;
+
+  /** Write a single touch-only input card to localStorage so readScanSettings picks it up. */
+  function installTouchInput(overrides: Record<string, unknown>): void {
+    const rawInput = {
+      include: '',
+      exclude: '',
+      types: { mouse: false, touch: true, pen: false },
+      options: {
+        searchTerms: true,
+        searchKanji: false,
+        scanOnTouchTap: false,
+        scanOnTouchMove: false,
+        scanOnTouchPress: false,
+        scanOnTouchRelease: false,
+        preventTouchScrolling: false,
+        minimumTouchTime: 0,
+        ...overrides,
+      },
+    };
+    const opts = writeOptionPath(
+      writeOptionPath(createDefaultOptions(), 'scanning.inputs', [rawInput]),
+      'scanning.layoutAwareScan',
+      false,
+    );
+    localStorage.setItem('entei.yomitan.options.v1', JSON.stringify(opts));
+  }
+
+  /** Mount a text node and mock caretRangeFromPoint so scans find Japanese text. */
+  function installTextAtPoint(text: string): Text {
+    const node = document.createTextNode(text);
+    document.body.replaceChildren(node);
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.collapse(true);
+      return range;
+    };
+    (document as unknown as Record<string, unknown>).elementFromPoint = () => node.parentElement;
+    return node;
+  }
+
+  /** Mount an empty body and make caretRangeFromPoint return null (non-text area). */
+  function installNonTextPoint(): void {
+    document.body.replaceChildren();
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => null;
+  }
+
+  function startScanner(): void {
+    disposeScanner = initTextScanner();
+  }
+
+  function touchPointer(type: string, x = 100, y = 100, extra: Record<string, unknown> = {}): PointerEvent {
+    return new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      isPrimary: true,
+      pointerType: 'touch',
+      pointerId: 1,
+      clientX: x,
+      clientY: y,
+      ...extra,
+    }) as PointerEvent;
+  }
+
+  function touchMoveEvent(x: number, y: number): TouchEvent {
+    const event = new Event('touchmove', { bubbles: true, cancelable: true }) as TouchEvent;
+    Object.defineProperty(event, 'touches', {
+      value: [{ clientX: x, clientY: y, identifier: 1 }],
+    });
+    return event;
+  }
+
+  /** Start listening for a scan result BEFORE dispatching events. */
+  function listenForScanResult(timeoutMs = 800): {
+    promise: Promise<YomitanScanResultDetail | null>;
+    cleanup: () => void;
+  } {
+    let timer: ReturnType<typeof setTimeout>;
+    let handler: (event: Event) => void;
+    const promise = new Promise<YomitanScanResultDetail | null>((resolve) => {
+      timer = setTimeout(() => {
+        window.removeEventListener(YOMITAN_SCAN_RESULT_EVENT, handler);
+        resolve(null);
+      }, timeoutMs);
+      handler = (event: Event): void => {
+        clearTimeout(timer);
+        window.removeEventListener(YOMITAN_SCAN_RESULT_EVENT, handler);
+        resolve((event as CustomEvent<YomitanScanResultDetail>).detail);
+      };
+      window.addEventListener(YOMITAN_SCAN_RESULT_EVENT, handler);
+    });
+    return {
+      promise,
+      cleanup: () => {
+        clearTimeout(timer);
+        window.removeEventListener(YOMITAN_SCAN_RESULT_EVENT, handler);
+      },
+    };
+  }
+
+  /** Dispatch a click and return true if the scanner suppressed it (preventDefault called). */
+  function isClickSuppressed(target: Element): boolean {
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    mockBase += 100_000; // monotonic: invalidates snapshotCache from prior test
+    mockTime = mockBase;
+    Date.now = () => mockTime;
+    (globalThis as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      invoke: async () => [],
+    };
+  });
+
+  afterEach(() => {
+    disposeScanner?.();
+    disposeScanner = undefined;
+    Date.now = realDateNow;
+    delete (globalThis as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = undefined;
+    (document as unknown as Record<string, unknown>).elementFromPoint = undefined;
+    document.body.replaceChildren();
+    document.getSelection()?.removeAllRanges();
+  });
+
+  it('1. Tap mode: 50ms quick tap fires scan even with minimumTouchTime: 180', async () => {
+    installTouchInput({ scanOnTouchTap: true, minimumTouchTime: 180 });
+    installTextAtPoint('タップ');
+    startScanner();
+
+    const { promise, cleanup } = listenForScanResult();
+    document.dispatchEvent(touchPointer('pointerdown'));
+    mockTime += 50; // advance clock 50ms
+    document.dispatchEvent(touchPointer('pointerup'));
+
+    const result = await promise;
+    cleanup();
+    expect(result).not.toBeNull();
+    expect(result?.text).toBe('タップ');
+  });
+
+  it('2a. Tap mode: 5px finger tremor does not cancel the tap', async () => {
+    installTouchInput({ scanOnTouchTap: true, minimumTouchTime: 180 });
+    installTextAtPoint('ブレ');
+    startScanner();
+
+    const { promise, cleanup } = listenForScanResult();
+    document.dispatchEvent(touchPointer('pointerdown', 100, 100));
+    // 5px move — within 10px tolerance
+    document.dispatchEvent(touchPointer('pointermove', 103, 104));
+    mockTime += 60;
+    document.dispatchEvent(touchPointer('pointerup', 103, 104));
+
+    const result = await promise;
+    cleanup();
+    expect(result).not.toBeNull();
+    expect(result?.text).toBe('ブレ');
+  });
+
+  it('2b. Tap mode: 25px scroll movement cancels the tap', async () => {
+    installTouchInput({ scanOnTouchTap: true, minimumTouchTime: 180 });
+    installTextAtPoint('スクロール');
+    startScanner();
+
+    const { promise, cleanup } = listenForScanResult();
+    document.dispatchEvent(touchPointer('pointerdown', 100, 100));
+    // 25px move — beyond 10px tolerance
+    document.dispatchEvent(touchPointer('pointermove', 115, 120));
+    mockTime += 60;
+    document.dispatchEvent(touchPointer('pointerup', 115, 120));
+
+    const result = await promise;
+    cleanup();
+    expect(result).toBeNull();
+  });
+
+  it('3. Release mode: 50ms short tap blocked, 300ms long-press fires and suppresses click', async () => {
+    installTouchInput({ scanOnTouchRelease: true, minimumTouchTime: 180 });
+    installTextAtPoint('リリース');
+    // Mount a post-card-like wrapper to test click suppression
+    const wrapper = document.createElement('div');
+    wrapper.className = 'entei-timeline-post-open';
+    wrapper.appendChild(document.body.firstChild!);
+    document.body.replaceChildren(wrapper);
+    // Re-install caretRangeFromPoint after DOM change
+    const node = wrapper.firstChild as Text;
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.collapse(true);
+      return range;
+    };
+    (document as unknown as Record<string, unknown>).elementFromPoint = () => wrapper;
+    startScanner();
+
+    // 50ms tap: release trigger must NOT fire
+    const shortListen = listenForScanResult();
+    wrapper.dispatchEvent(touchPointer('pointerdown'));
+    mockTime += 50;
+    wrapper.dispatchEvent(touchPointer('pointerup'));
+    const shortResult = await shortListen.promise;
+    shortListen.cleanup();
+    expect(shortResult).toBeNull(); // blocked by minimumTouchTime
+
+    // Also: click should NOT be suppressed for the short tap
+    expect(isClickSuppressed(wrapper)).toBe(false);
+
+    // Advance time to invalidate lastKey debounce
+    mockTime += 2000;
+
+    // 300ms long-press: release trigger MUST fire
+    const longListen = listenForScanResult();
+    wrapper.dispatchEvent(touchPointer('pointerdown'));
+    mockTime += 300;
+    wrapper.dispatchEvent(touchPointer('pointerup'));
+    const longResult = await longListen.promise;
+    longListen.cleanup();
+    expect(longResult).not.toBeNull();
+    expect(longResult?.text).toBe('リリース');
+
+    // Click on the post card must be suppressed after the scan
+    expect(isClickSuppressed(wrapper)).toBe(true);
+  });
+
+  it('4. Press mode: pointerdown fires scan immediately and suppresses subsequent click', async () => {
+    installTouchInput({ scanOnTouchPress: true, preventTouchScrolling: true });
+    installTextAtPoint('プレス');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'entei-timeline-post-open';
+    wrapper.appendChild(document.body.firstChild!);
+    document.body.replaceChildren(wrapper);
+    const node = wrapper.firstChild as Text;
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.collapse(true);
+      return range;
+    };
+    (document as unknown as Record<string, unknown>).elementFromPoint = () => wrapper;
+    startScanner();
+
+    const { promise, cleanup } = listenForScanResult();
+    wrapper.dispatchEvent(touchPointer('pointerdown'));
+    const result = await promise;
+    cleanup();
+    expect(result).not.toBeNull();
+    expect(result?.text).toBe('プレス');
+
+    // Click must be suppressed after press scan
+    expect(isClickSuppressed(wrapper)).toBe(true);
+  });
+
+  it('5a. Move mode (Press off): cancelable:false pointermove still fires scan', async () => {
+    installTouchInput({ scanOnTouchMove: true, preventTouchScrolling: true });
+    installTextAtPoint('ムーブ');
+    startScanner();
+
+    const { promise, cleanup } = listenForScanResult();
+    document.dispatchEvent(touchPointer('pointerdown', 100, 100));
+    // pointermove with cancelable: false (real browser behaviour)
+    const moveEvent = new PointerEvent('pointermove', {
+      bubbles: true,
+      cancelable: false,
+      isPrimary: true,
+      pointerType: 'touch',
+      pointerId: 1,
+      clientX: 120,
+      clientY: 100,
+    }) as PointerEvent;
+    document.dispatchEvent(moveEvent);
+
+    const result = await promise;
+    cleanup();
+    expect(result).not.toBeNull();
+    expect(result?.text).toBe('ムーブ');
+  });
+
+  it('5b. Move mode: non-text start does not preventScroll (touchmove not prevented)', () => {
+    installTouchInput({ scanOnTouchMove: true, preventTouchScrolling: true });
+    installNonTextPoint();
+    startScanner();
+
+    document.dispatchEvent(touchPointer('pointerdown', 100, 100));
+    // touchmove: preventScroll should NOT be set, so preventDefault must NOT be called
+    const tEvent = touchMoveEvent(120, 100);
+    const notPrevented = document.dispatchEvent(tEvent);
+    expect(notPrevented).toBe(true); // true = NOT prevented = scroll allowed
+  });
+
+  it('6. UI button protection: tap on <button> does not suppress click', async () => {
+    installTouchInput({ scanOnTouchPress: true, preventTouchScrolling: true });
+    const btn = document.createElement('button');
+    btn.textContent = '押す';
+    document.body.replaceChildren(btn);
+    // Mock caretRangeFromPoint to find text inside button (simulating text scan)
+    const node = btn.firstChild as Text;
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.collapse(true);
+      return range;
+    };
+    (document as unknown as Record<string, unknown>).elementFromPoint = () => btn;
+    startScanner();
+
+    // Tap on the button
+    const { promise, cleanup } = listenForScanResult();
+    const downEvent = touchPointer('pointerdown');
+    Object.defineProperty(downEvent, 'target', { value: btn });
+    document.dispatchEvent(downEvent);
+    await promise;
+    cleanup();
+
+    // Scan may or may not fire (button text is scannable), but click must NOT be suppressed
+    expect(isClickSuppressed(btn)).toBe(false);
+  });
+
+  it('7. Release mode: contextmenu fired during long-press is suppressed', async () => {
+    installTouchInput({ scanOnTouchRelease: true, minimumTouchTime: 180 });
+    installTextAtPoint('リリース');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'entei-timeline-post-open';
+    wrapper.appendChild(document.body.firstChild!);
+    document.body.replaceChildren(wrapper);
+    const node = wrapper.firstChild as Text;
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.collapse(true);
+      return range;
+    };
+    (document as unknown as Record<string, unknown>).elementFromPoint = () => wrapper;
+    startScanner();
+
+    // Simulate finger-down then contextmenu (long-press fires before finger-up)
+    wrapper.dispatchEvent(touchPointer('pointerdown'));
+    mockTime += 100; // still holding
+
+    // contextmenu fires while finger is still down (Android long-press)
+    const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    wrapper.dispatchEvent(ctxEvent);
+    expect(ctxEvent.defaultPrevented).toBe(true);
+
+    // Cleanup
+    wrapper.dispatchEvent(touchPointer('pointerup'));
+  });
+
+  it('8. Click suppression expires after 600ms timeout — later click passes through', async () => {
+    installTouchInput({ scanOnTouchPress: true, preventTouchScrolling: true });
+    installTextAtPoint('タイムアウト');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'entei-timeline-post-open';
+    wrapper.appendChild(document.body.firstChild!);
+    document.body.replaceChildren(wrapper);
+    const node = wrapper.firstChild as Text;
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
+      const range = document.createRange();
+      range.setStart(node, 0);
+      range.collapse(true);
+      return range;
+    };
+    (document as unknown as Record<string, unknown>).elementFromPoint = () => wrapper;
+    startScanner();
+
+    wrapper.dispatchEvent(touchPointer('pointerdown'));
+    const { promise, cleanup } = listenForScanResult();
+    // await the scan so it actually fires and arms suppression
+    await promise;
+    cleanup();
+
+    // Advance mock clock past the 600ms suppression window
+    mockTime += 700;
+
+    // Wait for the real setTimeout(600ms) to expire
+    await new Promise((r) => setTimeout(r, 650));
+
+    // Click now — suppression should have expired
+    expect(isClickSuppressed(wrapper)).toBe(false);
   });
 });

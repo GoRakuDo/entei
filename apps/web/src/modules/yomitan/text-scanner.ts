@@ -847,6 +847,22 @@ let scanTimerResolve: ((val: boolean) => void) | null = null;
 let scanTimerTimeout: ReturnType<typeof setTimeout> | null = null;
 let pendingLookup = false;
 
+/* Tap micro-movement tolerance: a finger resting on the screen drags 1–9 px
+   without the user intending a scroll, so only movement beyond this radius
+   invalidates a Tap. */
+const TOUCH_TAP_MOVE_TOLERANCE_PX = 10;
+let touchStartX = 0;
+let touchStartY = 0;
+
+/* Click / contextmenu suppression after a touch scan fires. Chromium fires
+   `pointerup` → `click` without waiting for the async lookup, so the
+   suppression must be armed in the SYNCHRONOUS phase of the triggering
+   handler. A timeout clears the flags so the NEXT tap is never swallowed. */
+const CLICK_SUPPRESS_TIMEOUT_MS = 600;
+let preventNextClick = false;
+let preventNextContextMenu = false;
+let clickSuppressTimer: ReturnType<typeof setTimeout> | null = null;
+
 /**
  * How long after the last `wheel` event the pointer still counts as scrolling.
  *
@@ -923,6 +939,83 @@ function getPointerEventType(e: PointerEvent): 'mouse' | 'touch' | 'pen' {
     return e.pointerType;
   }
   return 'mouse';
+}
+
+/**
+ * Synchronous check: is there Japanese text at `(x, y)` that a scan could read?
+ *
+ * Used to decide (a) whether `preventScroll` should engage and (b) whether a
+ * click should be suppressed — both decisions must happen in the synchronous
+ * phase of the touch handler, before the async lookup resolves.
+ */
+function hasScannableTextAt(x: number, y: number, settings: ScanSettings): boolean {
+  const point = caretPointAt(x, y);
+  if (point === null) return false;
+  if (settings.layoutAwareScan && !isTopmostTextAt(point.node, x, y, settings.deepContentScan)) {
+    return false;
+  }
+  return scanWindowAt(point.node, point.offset, settings.length) !== null;
+}
+
+/**
+ * Should a click on `target` be suppressed after a touch scan?
+ *
+ * UI controls (buttons, links, inputs, dock, etc.) must NEVER have their click
+ * swallowed — the user tapped them on purpose. Non-control text areas (timeline
+ * post cards, subtitle lines, article text) are the scanning surface, so a
+ * post-scan click there is a ghost from the scan gesture and gets suppressed.
+ */
+const UI_CONTROL_SELECTOR =
+  'button:not(.entei-subtitle-cue), a, input, textarea, select, label, ' +
+  '[role="switch"], [role="tab"], [role="menuitem"], ' +
+  '.entei-mobile-dock, .entei-topbar-mobile, .entei-settings-nav';
+
+function shouldSuppressClickOnTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return target.closest(UI_CONTROL_SELECTOR) === null;
+}
+
+/** Arm click + contextmenu suppression with a safety timeout. */
+function armContextMenuSuppression(): void {
+  preventNextContextMenu = true;
+  if (clickSuppressTimer !== null) clearTimeout(clickSuppressTimer);
+  clickSuppressTimer = setTimeout(() => {
+    preventNextClick = false;
+    preventNextContextMenu = false;
+    clickSuppressTimer = null;
+  }, CLICK_SUPPRESS_TIMEOUT_MS);
+}
+
+/** Arm full click + contextmenu suppression (when a trigger actually fires). */
+function armClickSuppression(): void {
+  armContextMenuSuppression();
+  preventNextClick = true;
+}
+
+/** Immediately clear click + contextmenu suppression (next pointerdown or cleanup). */
+function clearClickSuppression(): void {
+  preventNextClick = false;
+  preventNextContextMenu = false;
+  if (clickSuppressTimer !== null) {
+    clearTimeout(clickSuppressTimer);
+    clickSuppressTimer = null;
+  }
+}
+
+/** Primary touch from a TouchEvent, for coordinate reading in onTouchMove. */
+function getPrimaryTouch(event: TouchEvent): Touch | null {
+  if (primaryTouchIdentifier !== null) {
+    for (let i = 0; i < event.touches.length; ++i) {
+      const t = event.touches[i];
+      if (t && t.identifier === primaryTouchIdentifier) return t;
+    }
+  }
+  return event.touches[0] ?? null;
+}
+
+/** Has the finger moved beyond the tap tolerance radius from where it started? */
+function touchMovedBeyondTolerance(x: number, y: number): boolean {
+  return Math.hypot(x - touchStartX, y - touchStartY) > TOUCH_TAP_MOVE_TOLERANCE_PX;
 }
 
 async function runSearchAt(
@@ -1002,6 +1095,11 @@ export function initTextScanner(): () => void {
       scanTimerClear();
     }
     if (!event.isPrimary) return;
+    /* Clear any click suppression left over from a previous gesture so the
+       next independent tap is never swallowed. Placed after the isPrimary guard
+       so a second finger's pointerdown cannot clear the first finger's suppression. */
+    clearClickSuppression();
+
     const snapshot = readScanSnapshot();
     if (!snapshot.moduleEnabled) return;
 
@@ -1048,25 +1146,34 @@ export function initTextScanner(): () => void {
         snapshot.settings,
       );
     } else if (pType === 'touch') {
-      if (!preventScroll || !event.cancelable) {
-        return;
+      /* Micro-movement tolerance: a 1–9 px finger tremor must not kill a Tap. */
+      if (touchMovedBeyondTolerance(event.clientX, event.clientY)) {
+        touchTapValid = false;
       }
-      touchTapValid = false;
-      const match = getMatchingInputGroupFromEvent(
+
+      /* `cancelable` is omitted here: W3C spec says `pointermove.cancelable` is
+         `false` in real browsers (only `touchmove` is cancelable), so the old
+         `!event.cancelable` check rejected 100% of real touch-move events.
+         Scroll prevention is handled by `onTouchMove` → `preventDefault()`. */
+      const moveMatch = getMatchingInputGroupFromEvent(
         snapshot.settings.inputs,
         'touch',
         'touchMove',
         event,
       );
-      if (
-        match === null ||
-        !match.input.scanOnTouchMove
-      ) {
+      if (moveMatch === null || !moveMatch.input.scanOnTouchMove) {
         return;
       }
-      void runSearchAt(event.clientX, event.clientY, match, snapshot.settings);
+      /* Scan when we are in a scrolling-prevented gesture, or when the card
+         does not need scroll prevention at all. */
+      if (preventScroll || !moveMatch.input.preventTouchScrolling) {
+        void runSearchAt(event.clientX, event.clientY, moveMatch, snapshot.settings);
+      }
     } else if (pType === 'pen') {
-      if (penPointerState === 2 && (!preventScroll || !event.cancelable)) {
+      /* `cancelable` is omitted: like touch, `pointermove.cancelable` is `false`
+         in real browsers, so the old `!event.cancelable` gate rejected 100% of
+         real pen-move events. Scroll prevention is handled by `preventScroll`. */
+      if (penPointerState === 2 && !preventScroll) {
         return;
       }
       void handlePenEvent(event, 'pointerMove', true);
@@ -1125,7 +1232,17 @@ export function initTextScanner(): () => void {
   };
 
   const onTouchMove = (event: TouchEvent): void => {
-    touchTapValid = false;
+    /* Micro-movement tolerance: only invalidate a Tap when the finger moved
+       beyond the tolerance radius from where it started. */
+    const touch = getPrimaryTouch(event);
+    if (touch !== null) {
+      if (touchMovedBeyondTolerance(touch.clientX, touch.clientY)) {
+        touchTapValid = false;
+      }
+    } else {
+      touchTapValid = false;
+    }
+
     if (!preventScroll) return;
     if (event.cancelable) {
       event.preventDefault();
@@ -1142,6 +1259,21 @@ export function initTextScanner(): () => void {
     noteWheelScroll();
   };
 
+  /* Suppress the ghost `click` Chromium fires after a touch scan gesture.
+     Capture phase so this runs before any app-level click handler. */
+  const onClick = (event: MouseEvent): void => {
+    if (!preventNextClick) return;
+    clearClickSuppression();
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const onContextMenu = (event: MouseEvent): void => {
+    if (!preventNextContextMenu) return;
+    preventNextContextMenu = false;
+    event.preventDefault();
+  };
+
   document.addEventListener('pointerover', onPointerOver, { passive: true, capture: true });
   document.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true });
   document.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
@@ -1150,6 +1282,8 @@ export function initTextScanner(): () => void {
   document.addEventListener('pointerout', onPointerOut, { passive: true, capture: true });
   document.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
   document.addEventListener('wheel', onWheel, { passive: true, capture: true });
+  document.addEventListener('click', onClick, { capture: true });
+  document.addEventListener('contextmenu', onContextMenu, { capture: true });
 
   return () => {
     document.removeEventListener('pointerover', onPointerOver, { capture: true });
@@ -1160,6 +1294,9 @@ export function initTextScanner(): () => void {
     document.removeEventListener('pointerout', onPointerOut, { capture: true });
     document.removeEventListener('touchmove', onTouchMove, { capture: true });
     document.removeEventListener('wheel', onWheel, { capture: true });
+    document.removeEventListener('click', onClick, { capture: true });
+    document.removeEventListener('contextmenu', onContextMenu, { capture: true });
+    clearClickSuppression();
     if (debounce !== null) clearTimeout(debounce);
     debounce = null;
     scanTimerClear();
@@ -1179,21 +1316,66 @@ function handleTouchStart(
   touchTapValid = true;
   touchPressTime = Date.now();
   primaryTouchIdentifier = event.pointerId;
+  touchStartX = event.clientX;
+  touchStartY = event.clientY;
 
   if (pendingLookup) return;
 
-  const match = getMatchingInputGroupFromEvent(
-    settings.inputs,
-    'touch',
-    'touchStart',
-    event,
+  /* Resolve all relevant touch cards synchronously so `preventScroll` can be
+     set NOW — before the async press lookup resolves. Without this, a Move-only
+     configuration (scanOnTouchPress: false) never gets `preventScroll = true`
+     and the gesture is silently dropped. */
+  const pressMatch = getMatchingInputGroupFromEvent(
+    settings.inputs, 'touch', 'touchStart', event,
   );
-  if (match === null || !match.input.scanOnTouchPress) return;
+  const moveMatch = getMatchingInputGroupFromEvent(
+    settings.inputs, 'touch', 'touchMove', event,
+  );
+  /* The touchEnd card governs Release and Tap triggers; we need it here to
+     know whether a long-press contextmenu could fire before the finger lifts. */
+  const endMatch = getMatchingInputGroupFromEvent(
+    settings.inputs, 'touch', 'touchEnd', event,
+  );
+
+  const anyTriggerRelevant =
+    (pressMatch !== null && pressMatch.input.scanOnTouchPress) ||
+    (moveMatch !== null && moveMatch.input.scanOnTouchMove) ||
+    (endMatch !== null && (endMatch.input.scanOnTouchRelease || endMatch.input.scanOnTouchTap));
+
+  /* Only pay the layout cost of `hasScannableTextAt` when some touch trigger
+     could actually fire — avoids unnecessary caret/hit-testing on every tap
+     in a non-scanning area. */
+  const scannable = anyTriggerRelevant
+    ? hasScannableTextAt(event.clientX, event.clientY, settings)
+    : false;
+
+  if (scannable) {
+    const shouldPreventScroll =
+      (pressMatch !== null && pressMatch.input.scanOnTouchPress && pressMatch.input.preventTouchScrolling) ||
+      (moveMatch !== null && moveMatch.input.scanOnTouchMove && moveMatch.input.preventTouchScrolling);
+    if (shouldPreventScroll) {
+      preventScroll = true;
+    }
+
+    /* Android WebView fires `contextmenu` during a long-press BEFORE the finger
+       lifts. Pre-arm contextmenu suppression now so it is caught even when the
+       trigger is Release or Tap (not Press). `preventNextClick` is armed later
+       only when the actual trigger fires. */
+    if (anyTriggerRelevant && shouldSuppressClickOnTarget(event.target)) {
+      armContextMenuSuppression();
+    }
+  }
+
+  if (pressMatch === null || !pressMatch.input.scanOnTouchPress) return;
+
+  if (scannable && shouldSuppressClickOnTarget(event.target)) {
+    armClickSuppression();
+  }
 
   void runSearchAtFromTouchStart(
     event.clientX,
     event.clientY,
-    match,
+    pressMatch,
     settings,
   );
 }
@@ -1206,7 +1388,12 @@ async function runSearchAtFromTouchStart(
 ): Promise<void> {
   const shouldPrevent = inputInfo.input.preventTouchScrolling;
   await runSearchAt(x, y, inputInfo, settings);
-  preventScroll = shouldPrevent;
+  /* Only restore `preventScroll` if the finger is still down. If the gesture
+     already ended (`handleTouchEnd` set `preventScroll = false`), do not undo
+     that — otherwise the page would scroll-lock after the finger lifted. */
+  if (primaryTouchIdentifier !== null) {
+    preventScroll = shouldPrevent;
+  }
 }
 
 function handleTouchEnd(event: PointerEvent, allowSearch = true): void {
@@ -1227,15 +1414,22 @@ function handleTouchEnd(event: PointerEvent, allowSearch = true): void {
   );
   if (match === null) return;
 
+  /* Release and Tap have different time gates: Release is separated from
+     accidental taps and scrolls by `minimumTouchTime`; Tap must fire on a
+     quick tap (50–100 ms) and is guarded by the 10 px movement tolerance
+     instead. */
+  const heldMs = releaseTime - touchPressTime;
   const minTime = match.input.minimumTouchTime >= 0 ? match.input.minimumTouchTime : 0;
-  if (releaseTime - touchPressTime < minTime) {
-    return;
-  }
+  const releaseTrigger = match.input.scanOnTouchRelease && heldMs >= minTime;
+  const tapTrigger = match.input.scanOnTouchTap && touchTapValid;
 
-  if (
-    match.input.scanOnTouchRelease ||
-    (match.input.scanOnTouchTap && touchTapValid)
-  ) {
+  if (releaseTrigger || tapTrigger) {
+    if (
+      hasScannableTextAt(event.clientX, event.clientY, snapshot.settings) &&
+      shouldSuppressClickOnTarget(event.target)
+    ) {
+      armClickSuppression();
+    }
     void runSearchAt(event.clientX, event.clientY, match, snapshot.settings);
   }
 }
