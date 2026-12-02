@@ -13,7 +13,7 @@
  */
 ---
 
-<div class="entei-interactive-bg" aria-hidden="true">
+<div class="entei-interactive-bg" transition:persist="entei-interactive-bg" aria-hidden="true">
   <canvas id="entei-star-canvas"></canvas>
   <div class="entei-bg-radial" data-mouse></div>
   <div class="entei-bg-dots" data-mouse></div>
@@ -76,6 +76,16 @@
 
 <script>
   (() => {
+    // ClientRouter swap guard: `transition:persist` moves this element (with its
+    // live listeners) verbatim into the new page and does NOT re-run this script,
+    // so within one document this IIFE must only ever bind once. A `window` flag
+    // (not a dataset flag — persist would carry the attribute into the next
+    // document and wrongly skip a fresh hard load) scopes the guard to exactly
+    // one document lifetime.
+    const WIN_KEY = '__enteiInteractiveBgBound';
+    if ((window as unknown as Record<string, boolean>)[WIN_KEY]) return;
+    (window as unknown as Record<string, boolean>)[WIN_KEY] = true;
+
     // 1. Pointer Tracking (RAF throttled CSS variable updates)
     const mouseEls = Array.from(document.querySelectorAll<HTMLElement>('[data-mouse]'));
     let ptrRaf = 0;

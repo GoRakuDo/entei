@@ -953,7 +953,15 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
       ) {
         window.history.back();
       } else {
-        window.location.href = '/';
+        // ClientRouter SPA return to Home when available; hard navigation as a
+        // safe fallback (tests / non-Astro hosts / if navigate() rejects).
+        void import('astro:transitions/client')
+          .then((m) => {
+            m.navigate('/');
+          })
+          .catch(() => {
+            window.location.href = '/';
+          });
       }
     }
   }

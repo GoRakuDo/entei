@@ -1466,3 +1466,160 @@ describe('Immersion Tools drawer contract', () => {
     expect(src).toContain('SettingsApp client:only="react"');
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  16. ClientRouter SPA navigation contract                                  */
+/* -------------------------------------------------------------------------- */
+/* Home <-> /settings/ <-> /search/ <-> /profile/ must soft-navigate (no white
+   flash) while /player/ and /audio-player/ stay full-reload boundaries so the
+   native mpv HWND / <audio> element is torn down safely. */
+describe('ClientRouter SPA navigation contract', () => {
+  async function readRepoFile(relative: string): Promise<string> {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    return fs.readFileSync(
+      path.resolve(__dirname, '..', relative),
+      'utf-8',
+    );
+  }
+
+  it('BaseLayout enables the ClientRouter with the swap fallback', async () => {
+    const src = await readRepoFile('src/layouts/BaseLayout.astro');
+    expect(src).toContain("import { ClientRouter } from 'astro:transitions';");
+    expect(src).toContain('<ClientRouter fallback="swap" />');
+  });
+
+  it('PlayerLayout does NOT enable the ClientRouter (full-reload boundary)', async () => {
+    const src = await readRepoFile('src/layouts/PlayerLayout.astro');
+    expect(src).not.toContain('ClientRouter');
+  });
+
+  it('BaseLayout prevents first-paint white flash with a head-top inline dark bg', async () => {
+    const src = await readRepoFile('src/layouts/BaseLayout.astro');
+    const head = src.slice(src.indexOf('<head>'), src.indexOf('</head>'));
+    // `is:inline` is REQUIRED: without it Astro/Vite hoists this <style> into
+    // the global CSS bundle, the tag disappears from the head, and the dark bg
+    // only paints AFTER the bundle stylesheet loads (white flash returns).
+    const styleTagIdx = head.indexOf('<style is:inline>');
+    expect(styleTagIdx).toBeGreaterThan(-1);
+    // The rule sits inside that inline tag (a sync comment may precede it).
+    const rule = 'background-color:oklch(5% 0.005 270deg);color-scheme:dark;';
+    const styleIdx = head.indexOf(rule);
+    expect(styleIdx).toBeGreaterThan(-1);
+    expect(styleIdx).toBeGreaterThan(styleTagIdx);
+    // ... and the whole rule is still inside the inline <style>...</style>.
+    const inlineTagEnd = head.indexOf('</style>', styleTagIdx);
+    expect(inlineTagEnd).toBeGreaterThan(styleIdx);
+    const seoIdx = head.indexOf('<SeoHead');
+    expect(seoIdx).toBeGreaterThan(-1);
+    expect(styleIdx).toBeLessThan(seoIdx);
+  });
+
+  it('InteractiveBackground persists across soft navigation and guards double-init', async () => {
+    const src = await readRepoFile('src/components/home/InteractiveBackground.astro');
+    expect(src).toContain('transition:persist="entei-interactive-bg"');
+    expect(src).toContain('__enteiInteractiveBgBound');
+  });
+
+  it('locale-switcher re-applies the saved locale after a ClientRouter swap', async () => {
+    const src = await readRepoFile('src/scripts/locale-switcher.ts');
+    expect(src).toContain("document.addEventListener('astro:after-swap'");
+    expect(src).toContain("document.addEventListener('astro:page-load'");
+  });
+
+  it('TopBar re-initializes on astro:page-load and cleans up on astro:before-swap', async () => {
+    const src = await readRepoFile('src/components/home/TopBar.astro');
+    expect(src).toContain("document.addEventListener('astro:page-load'");
+    expect(src).toContain("document.addEventListener('astro:before-swap'");
+    // AbortController-based leak prevention for window-level listeners/timers.
+    expect(src).toContain('new AbortController()');
+    expect(src).toContain('{ passive: true, signal }');
+  });
+
+  it('ImmersionToolsDialog forces a full reload into the media players only', async () => {
+    const src = await readRepoFile('src/components/home/ImmersionToolsDialog.tsx');
+    expect(src).toContain("RELOAD_ROUTES = new Set(['/player/', '/audio-player/'])");
+    expect(src).toContain('data-astro-reload={isReloadRoute(href) ? \'\' : undefined}');
+  });
+
+  it('SettingsApp returns Home via the ClientRouter navigate() with a hard fallback', async () => {
+    const src = await readRepoFile('src/components/settings/SettingsApp.tsx');
+    expect(src).toContain("import('astro:transitions/client')");
+    expect(src).toContain("m.navigate('/')");
+    expect(src).toContain("window.location.href = '/';");
+  });
+
+  /* Real-behavior guard for the mobile back button across ClientRouter swaps.
+   * We pull the actual <script> out of TopBar.astro, transpile away its TS
+   * annotations, and run it against a live DOM — twice, with a DOM swap and a
+   * teardown in between — to prove the back control still fires history.back()
+   * after the second init. The old bug: a stale `data-back-bound` marker
+   * survived an aborted generation, so the re-run skipped re-binding and the
+   * fresh button was dead. */
+  it('mobile back button still calls history.back() after a swap + re-init', async () => {
+    const src = await readRepoFile('src/components/home/TopBar.astro');
+    // TopBar's last <script> block is the behaviors module; grab its body.
+    const blocks = [...src.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    expect(blocks.length).toBeGreaterThan(0);
+    const tsSource = blocks[blocks.length - 1] ?? '';
+    expect(tsSource).toContain('function initMobileBack');
+
+    // Strip the TS annotations at runtime. `Bun.Transpiler.transformSync` returns
+    // the transformed source STRING directly (not `{ code }`). `Bun.Transpiler`
+    // has no in-repo type (the suite deliberately does not pull in @types/bun),
+    // so it is typed via the ambient `Bun` declaration in bun-global.d.ts.
+    const code = new Bun.Transpiler({ loader: 'ts' }).transformSync(tsSource);
+    expect(typeof code).toBe('string');
+    expect(code.length).toBeGreaterThan(0);
+    const runTopBarScript = new Function(code) as () => void;
+
+    // The real DOM chrome the script queries for.
+    const CHROME = `
+      <nav class="entei-mobile-dock" data-entei-mobile-dock-scroll-only></nav>
+      <a class="entei-mobile-back" href="/"></a>
+    `;
+    document.body.innerHTML = CHROME;
+
+    let backCalls = 0;
+    const realHistory = window.history;
+    const historyStub = {
+      length: 3,
+      back: () => {
+        backCalls += 1;
+      },
+    };
+    Object.defineProperty(window, 'history', {
+      value: historyStub,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      // `document.referrer` is empty here (jsdom), so the script's
+      // `!document.referrer` branch holds and back() is the taken path.
+      // First generation: initial load.
+      runTopBarScript();
+      document.dispatchEvent(new Event('astro:page-load'));
+
+      // ClientRouter swap: tear the first generation down, replace <body>.
+      document.dispatchEvent(new Event('astro:before-swap'));
+      document.body.innerHTML = CHROME;
+
+      // Second generation: must re-bind the FRESH back button.
+      runTopBarScript();
+      document.dispatchEvent(new Event('astro:page-load'));
+
+      const freshBack = document.querySelector<HTMLAnchorElement>('.entei-mobile-back');
+      expect(freshBack).not.toBeNull();
+      freshBack!.click();
+
+      expect(backCalls).toBe(1);
+    } finally {
+      Object.defineProperty(window, 'history', {
+        value: realHistory,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});

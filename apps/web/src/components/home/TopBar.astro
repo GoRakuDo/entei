@@ -988,7 +988,23 @@ const mobileTitle = resolveMobileTitle();
 
 <script>
   /**
-   * Mobile floating dock auto-hide behavior:
+   * TopBar behaviors — re-initialized on every `astro:page-load` so the
+   * ClientRouter SPA swaps re-bind the fresh DOM.
+   *
+   * LEAK PREVENTION: every `window`-level listener (scroll) and every pending
+   * timer / animation frame is registered through a per-generation
+   * AbortController. `astro:before-swap` (and the top of each init cycle)
+   * aborts the previous generation, so navigating Home -> Profile -> Search
+   * never accumulates scroll handlers or stray timers.
+   */
+  let currentCleanup: (() => void) | null = null;
+
+  function cleanupTopBar(): void {
+    currentCleanup?.();
+    currentCleanup = null;
+  }
+
+  /** Mobile floating dock auto-hide behavior:
    * - On load: shown.
    * - Scrolling down: hides immediately.
    * - Scrolling up: reveals immediately and starts the 6-second idle timer.
@@ -1005,7 +1021,7 @@ const mobileTitle = resolveMobileTitle();
    * - Scroll events are coalesced via requestAnimationFrame to avoid
    *   layout thrashing on high-frequency scroll bursts.
    */
-  function initMobileDockAutoHide() {
+  function initMobileDockAutoHide(signal: AbortSignal): (() => void) | undefined {
     const dock = document.querySelector<HTMLElement>('.entei-mobile-dock');
     if (!dock || dock.dataset.autoHideBound) return;
     dock.dataset.autoHideBound = 'true';
@@ -1016,6 +1032,20 @@ const mobileTitle = resolveMobileTitle();
     const SCROLL_DELTA_THRESHOLD_PX = 6;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
     let lastScrollY = window.scrollY;
+
+    /** Every pending timer/frame is tracked so cleanup can sweep them all.
+     Each tracked timer removes itself from the set the moment it FIRES, so
+     the set only ever holds still-pending ids — teardown clearTimeouts exactly
+     the live ones and never resurrects an already-fired id. */
+    const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+    function trackTimer(callback: () => void, delay: number): ReturnType<typeof setTimeout> {
+      const id = setTimeout(() => {
+        pendingTimers.delete(id);
+        callback();
+      }, delay);
+      pendingTimers.add(id);
+      return id;
+    }
 
     function isFocusInsideDock(): boolean {
       return dock?.contains(document.activeElement) ?? false;
@@ -1030,16 +1060,19 @@ const mobileTitle = resolveMobileTitle();
       dock?.setAttribute('data-hidden', 'true');
     }
 
-    function resetHideTimer() {
+    function clearHideTimer() {
       if (hideTimer !== null) {
         clearTimeout(hideTimer);
-      }
-      // Non-media-player routes (scroll-only) never auto-hide while idle.
-      if (scrollOnly) {
+        pendingTimers.delete(hideTimer);
         hideTimer = null;
-        return;
       }
-      hideTimer = setTimeout(hideDock, AUTO_HIDE_DELAY_MS);
+    }
+
+    function resetHideTimer() {
+      clearHideTimer();
+      // Non-media-player routes (scroll-only) never auto-hide while idle.
+      if (scrollOnly) return;
+      hideTimer = trackTimer(hideDock, AUTO_HIDE_DELAY_MS);
     }
 
     // Initial state: visible on page load, auto-hides after 6s idle
@@ -1069,10 +1102,7 @@ const mobileTitle = resolveMobileTitle();
 
       if (delta > 0) {
         // Scrolling down: hide immediately, cancel idle timer
-        if (hideTimer !== null) {
-          clearTimeout(hideTimer);
-          hideTimer = null;
-        }
+        clearHideTimer();
         hideDock();
       } else {
         // Scrolling up: reveal immediately, start 6s idle timer
@@ -1086,6 +1116,7 @@ const mobileTitle = resolveMobileTitle();
     // rAF-coalesce scroll events: high-frequency scroll otherwise triggers
     // layout-thrashing work on every frame; coalesce to one read per paint.
     let scrollFrameQueued = false;
+    let scrollFrameId = 0;
     function onScrollRaf() {
       scrollFrameQueued = false;
       handleScroll();
@@ -1093,14 +1124,14 @@ const mobileTitle = resolveMobileTitle();
     function queuedHandleScroll() {
       if (scrollFrameQueued) return;
       scrollFrameQueued = true;
-      window.requestAnimationFrame(onScrollRaf);
+      scrollFrameId = requestAnimationFrame(onScrollRaf);
     }
 
     // Keep active when touching the dock
     dock.addEventListener(
       'touchstart',
       () => {
-        if (hideTimer !== null) clearTimeout(hideTimer);
+        clearHideTimer();
         showDock();
       },
       { passive: true },
@@ -1110,21 +1141,29 @@ const mobileTitle = resolveMobileTitle();
     // Keep dock revealed while keyboard focus is inside it (e.g. user tabs
     // through dock links); restart the idle timer when focus leaves.
     dock.addEventListener('focusin', () => {
-      if (hideTimer !== null) {
-        clearTimeout(hideTimer);
-        hideTimer = null;
-      }
+      clearHideTimer();
       showDock();
     });
     dock.addEventListener('focusout', () => {
       // focusout runs before the new focus target is set, so defer one
       // microtask to let activeElement settle before deciding.
-      setTimeout(() => {
+      trackTimer(() => {
         if (!isFocusInsideDock()) resetHideTimer();
       }, 0);
     });
 
-    window.addEventListener('scroll', queuedHandleScroll, { passive: true });
+    window.addEventListener('scroll', queuedHandleScroll, { passive: true, signal });
+
+    // Per-DOM teardown: sweep timers/frames bound to THIS element. (window
+    // scroll is cleaned by the shared signal abort.)
+    return () => {
+      clearHideTimer();
+      if (scrollFrameQueued) cancelAnimationFrame(scrollFrameId);
+      scrollFrameQueued = false;
+      for (const id of pendingTimers) clearTimeout(id);
+      pendingTimers.clear();
+      delete dock.dataset.autoHideBound;
+    };
   }
 
   /**
@@ -1155,7 +1194,7 @@ const mobileTitle = resolveMobileTitle();
    * events are rAF-coalesced for the dock's own reason — a fast flick is dozens
    * of events per frame.
    */
-  function initDesktopPillScrollAutoHide() {
+  function initDesktopPillScrollAutoHide(signal: AbortSignal): (() => void) | undefined {
     const zone = document.querySelector<HTMLElement>(
       '[data-entei-desktop-pill-auto-hide="scroll"]',
     );
@@ -1228,6 +1267,7 @@ const mobileTitle = resolveMobileTitle();
     if (window.scrollY > TOP_EXIT_PX) setPillOpen(false);
 
     let scrollFrameQueued = false;
+    let scrollFrameId = 0;
     function onScrollRaf() {
       scrollFrameQueued = false;
       handleScroll();
@@ -1235,10 +1275,16 @@ const mobileTitle = resolveMobileTitle();
     function queuedHandleScroll() {
       if (scrollFrameQueued) return;
       scrollFrameQueued = true;
-      window.requestAnimationFrame(onScrollRaf);
+      scrollFrameId = requestAnimationFrame(onScrollRaf);
     }
 
-    window.addEventListener('scroll', queuedHandleScroll, { passive: true });
+    window.addEventListener('scroll', queuedHandleScroll, { passive: true, signal });
+
+    return () => {
+      if (scrollFrameQueued) cancelAnimationFrame(scrollFrameId);
+      scrollFrameQueued = false;
+      delete zone.dataset.pillAutoHideBound;
+    };
   }
 
   /**
@@ -1247,7 +1293,7 @@ const mobileTitle = resolveMobileTitle();
    * /settings/ or /profile/ to player), clicking back goes back in browser
    * history rather than unconditionally dumping them onto the home feed.
    */
-  function initMobileBack() {
+  function initMobileBack(signal: AbortSignal): (() => void) | undefined {
     const backBtn = document.querySelector<HTMLAnchorElement>('.entei-mobile-back');
     if (!backBtn || backBtn.dataset.backBound) return;
     backBtn.dataset.backBound = 'true';
@@ -1259,18 +1305,58 @@ const mobileTitle = resolveMobileTitle();
         e.preventDefault();
         window.history.back();
       }
-    });
+    }, { signal });
+    // Consistent with the dock / pill teardowns: clear the bind guard so a
+    // fresh generation (post-abort, e.g. a second initTopBar on the same DOM)
+    // reliably re-binds a live click listener instead of silently no-op'ing on
+    // a stale `backBound` marker whose listener the abort already removed.
+    return () => {
+      delete backBtn.dataset.backBound;
+    };
   }
 
+  /**
+   * Re-initialize all TopBar behaviors on the current DOM. Safe to call on
+   * every astro:page-load: previous generation is aborted first, and each
+   * init re-binds only what the fresh DOM needs.
+   */
+  function initTopBar(): void {
+    cleanupTopBar();
+    const controller = new AbortController();
+    // Install the abort handle BEFORE binding anything, and rebuild it in a
+    // `finally` so that even if an init throws mid-way the generation always
+    // has a cleanup path (abort + whatever teardowns succeeded). Without this
+    // a half-bound generation would leak its scroll listeners / timers with no
+    // path registered for the next astro:before-swap.
+    let teardowns: Array<(() => void) | void> = [];
+    currentCleanup = () => {
+      controller.abort();
+      for (const teardown of teardowns) teardown?.();
+    };
+    try {
+      teardowns = [
+        initMobileDockAutoHide(controller.signal),
+        initDesktopPillScrollAutoHide(controller.signal),
+        initMobileBack(controller.signal),
+      ];
+    } finally {
+      currentCleanup = () => {
+        controller.abort();
+        for (const teardown of teardowns) teardown?.();
+      };
+    }
+  }
+
+  // ClientRouter: abort the previous generation BEFORE the old DOM is swapped
+  // out, so no scroll handler or timer survives into the next page.
+  document.addEventListener('astro:before-swap', cleanupTopBar);
+  // astro:page-load fires on initial load AND after every SPA navigation, so
+  // this is the single re-initialization hook.
+  document.addEventListener('astro:page-load', initTopBar);
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      initMobileDockAutoHide();
-      initDesktopPillScrollAutoHide();
-      initMobileBack();
-    });
+    document.addEventListener('DOMContentLoaded', initTopBar);
   } else {
-    initMobileDockAutoHide();
-    initDesktopPillScrollAutoHide();
-    initMobileBack();
+    initTopBar();
   }
 </script>

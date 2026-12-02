@@ -26,15 +26,6 @@ import {
 
 const ROOT = document.documentElement;
 
-/** Read the locale signalled by the inline <head> script, fallback to `id`. */
-function getCurrentLocale(): Locale {
-  const signalled = ROOT.dataset.enteiLocale;
-  if (isLocale(signalled)) {
-    return signalled;
-  }
-  return 'id';
-}
-
 /**
  * Apply a locale to the document: update text, lang, title, description,
  * and the Language Selector value. Does NOT persist — call `switchLocale`
@@ -146,14 +137,28 @@ function init(): void {
   // preference entirely — applyLocale() also refuses to mutate these pages,
   // so no DOM text can be rewritten after load. The selector below stays
   // bound so a choice made here is persisted for Home; persistence only.
+  //
+  // ALWAYS read the SAVED locale (localStorage, fallback 'id') — never
+  // getCurrentLocale(). revealPage() deletes `data-entei-locale` after the
+  // first apply, so re-reading the dataset on a second init (astro:page-load
+  // after a ClientRouter swap) would fall back to 'id' and roll the page back
+  // to Indonesian even though the user saved 'ja'/'en'.
   if (!ROOT.hasAttribute('data-static-locale')) {
-    applyLocale(getCurrentLocale());
+    applyLocale(getSavedLocale());
   }
 
+  // Re-bind the in-page Language Selector on every astro:page-load — ClientRouter
+  // replaces <body> on SPA navigation, so the previous <select> (and its
+  // 'change' listener) is discarded with the old DOM. The dataset guard keeps
+  // this idempotent for the SAME selector (e.g. the initial-load path where
+  // both the module bootstrap and astro:page-load run init): without it the
+  // 'change' listener would stack and each user switch would fire
+  // entei:locale-change / writePreference more than once.
   const select = document.querySelector<HTMLSelectElement>(
     '[data-entei-language-select]',
   );
-  if (select) {
+  if (select && !select.dataset.localeBound) {
+    select.dataset.localeBound = 'true';
     select.addEventListener('change', (event) => {
       const target = event.target as HTMLSelectElement;
       if (isLocale(target.value)) {
@@ -162,30 +167,66 @@ function init(): void {
     });
   }
 
-  // Listen for locale-request events from React islands (LanguageCombobox).
-  // This is the single source of truth for locale switching — islands
-  // dispatch a request, we own applyLocale + writePreference + event dispatch.
-  window.addEventListener(LOCALE_REQUEST_EVENT, ((event: CustomEvent<LocaleRequestDetail>) => {
-    if (event.detail?.locale && isLocale(event.detail.locale)) {
-      switchLocale(event.detail.locale);
-    }
-  }) as EventListener);
-
   revealPage();
 }
 
-// Run on DOMContentLoaded (module scripts are deferred, so DOM is ready).
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
-} else {
-  init();
+// ---------------------------------------------------------------------------
+// Listener registration — ALL window/document-level listeners are registered
+// EXACTLY ONCE at module evaluation. Module scripts are evaluated a single time
+// per document (ClientRouter SPA navigation swaps <body> but does NOT re-run
+// module scripts), so top-level registration here can never stack duplicates.
+// Per-DOM work (locale text re-apply, selector re-bind) happens inside init()
+// / onSwapLocale(), which are invoked from the astro lifecycle events below.
+// ---------------------------------------------------------------------------
+
+/** Apply the saved locale to the freshly-swapped DOM and reveal the page. */
+function onSwapLocale(): void {
+  // The swapped-in <body> is server-rendered (Indonesian) HTML. Re-apply the
+  // SAVED locale immediately (before paint) so there is no flash of
+  // unlocalized content. applyLocale() reads localStorage, NOT the dataset,
+  // so it is unaffected by revealPage() having cleared data-entei-locale.
+  // On static-locale pages applyLocale() is inert and we only reveal.
+  if (!ROOT.hasAttribute('data-static-locale')) {
+    applyLocale(getSavedLocale());
+  }
+  revealPage();
 }
 
-// Re-apply locale on browser back/forward (single URL, no routing change,
-// but the page may be served from bfcache).
+// Locale-request events from React islands (LanguageCombobox) — single source
+// of truth for locale switching. window survives SPA swaps, so one registration
+// serves every page.
+window.addEventListener(LOCALE_REQUEST_EVENT, ((event: CustomEvent<LocaleRequestDetail>) => {
+  if (event.detail?.locale && isLocale(event.detail.locale)) {
+    switchLocale(event.detail.locale);
+  }
+}) as EventListener);
+
+// Re-apply locale on browser back/forward (bfcache restore). Registered once;
+// the handler reads fresh state on every invocation.
 window.addEventListener('pageshow', (event: PageTransitionEvent) => {
   if (event.persisted) {
     const locale = getSavedLocale();
     applyLocale(locale);
   }
 });
+
+// ClientRouter SPA navigation: the new <body> arrives as server-rendered
+// (Indonesian) HTML. Immediately re-apply the saved locale and reveal — this
+// runs BEFORE astro:page-load and before the new page paints, so there is no
+// flash of unlocalized content.
+document.addEventListener('astro:after-swap', onSwapLocale);
+
+// astro:page-load fires on the INITIAL load as well as after every SPA
+// navigation, so it is the single re-initialization hook for per-DOM work
+// (locale text + selector binding). init() is idempotent.
+document.addEventListener('astro:page-load', init);
+
+// Initial load: module scripts are deferred, so the DOM is already parsed by
+// the time this runs. astro:page-load also covers this case, but firing init
+// here keeps behavior identical for environments/tests where the astro event
+// may not be dispatched.
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

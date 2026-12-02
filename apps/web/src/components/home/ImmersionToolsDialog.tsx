@@ -92,6 +92,19 @@ export interface ImmersionToolsDialogProps {
  *  there. Only the player routes are marked active. */
 const TOOL_ROUTES = ['/player', '/audio-player', '/search'] as const;
 
+/**
+ * Media-player routes must be EXCLUDED from the ClientRouter SPA swap: entering
+ * or leaving /player/ and /audio-player/ has to be a full browser navigation so
+ * the native mpv HWND / <audio> element is torn down and rebuilt cleanly.
+ * These cards therefore carry `data-astro-reload` (the /search/ card and the
+ * /settings/?group=module card stay fast SPA transitions).
+ */
+const RELOAD_ROUTES = new Set(['/player/', '/audio-player/']);
+
+function isReloadRoute(href: string): boolean {
+  return RELOAD_ROUTES.has(href);
+}
+
 function isToolRoute(path: string | undefined): boolean {
   if (!path) return false;
   const normalised = path === '/' ? '/' : path.replace(/\/+$/, '');
@@ -262,6 +275,7 @@ export function ImmersionToolsDialog({
                 className="entei-tools-card"
                 href={href}
                 data-entei-tools-card={href}
+                data-astro-reload={isReloadRoute(href) ? '' : undefined}
                 onClick={() => setOpen(false)}
               >
                 <span className="entei-tools-card-icon" aria-hidden="true">

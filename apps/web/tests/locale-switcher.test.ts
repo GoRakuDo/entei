@@ -359,3 +359,116 @@ describe('persisted pageshow restores saved locale (reviewer P1 #3)', () => {
     expect(document.documentElement.lang).toBe('id');
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  ClientRouter SPA navigation — real-behavior regression tests              */
+/* -------------------------------------------------------------------------- */
+/* The module registers astro:after-swap / astro:page-load listeners ONCE at
+   evaluation. These tests dispatch the real events on the live module (no
+   re-import) to prove the swapped-in DOM is localized from the SAVED
+   preference and never rolls back to 'id'. */
+describe('locale switcher across ClientRouter SPA navigation', () => {
+  /** Neutralize a lingering persisted-pageshow state from earlier tests. */
+  function clearPersistedPageshow(): void {
+    const reset = new Event('pageshow');
+    Object.defineProperty(reset, 'persisted', {
+      value: false,
+      configurable: true,
+    });
+    window.dispatchEvent(reset);
+  }
+
+  /** Simulate ClientRouter replacing <body> with server-rendered Indonesian. */
+  function simulateSwap(): void {
+    clearPersistedPageshow();
+    document.body.innerHTML = `
+      <p data-i18n="hub.lead">Apung awal</p>
+      <select data-entei-language-select autocomplete="off">
+        <option value="id">Bahasa Indonesia</option>
+        <option value="ja">日本語</option>
+        <option value="en">English</option>
+      </select>
+    `;
+  }
+
+  beforeEach(() => {
+    simulateSwap();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  it('astro:after-swap applies the SAVED locale to the swapped-in DOM', () => {
+    localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ schemaVersion: 1, locale: 'ja' }),
+    );
+
+    document.dispatchEvent(new Event('astro:after-swap'));
+
+    expect(document.documentElement.lang).toBe('ja');
+    expect(
+      document.querySelector('[data-i18n="hub.lead"]')?.textContent,
+    ).toBe('手元の映像・音声・本から学ぶための場所を、ここに作っています。');
+  });
+
+  it('astro:page-load does NOT roll the saved locale back to Indonesian', () => {
+    localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ schemaVersion: 1, locale: 'ja' }),
+    );
+    applyLocale('ja');
+    expect(document.documentElement.lang).toBe('ja');
+
+    // revealPage() already deleted data-entei-locale; a second init that read
+    // the dataset (the old bug) would fall back to 'id'. It must read the
+    // SAVED preference instead and stay Japanese.
+    document.dispatchEvent(new Event('astro:page-load'));
+
+    expect(document.documentElement.lang).toBe('ja');
+    expect(document.title).toBe('Entei — 日本語学習の拠点');
+    expect(
+      document.querySelector('[data-i18n="hub.lead"]')?.textContent,
+    ).toBe('手元の映像・音声・本から学ぶための場所を、ここに作っています。');
+
+    const select = document.querySelector<HTMLSelectElement>(
+      '[data-entei-language-select]',
+    );
+    expect(select?.value).toBe('ja');
+  });
+
+  it('a select change fires entei:locale-change exactly ONCE (no double binding)', () => {
+    localStorage.setItem(
+      PREFERENCES_KEY,
+      JSON.stringify({ schemaVersion: 1, locale: 'id' }),
+    );
+    // Two init passes (initial + astro:page-load) must not stack the
+    // 'change' listener via the dataset guard.
+    document.dispatchEvent(new Event('astro:page-load'));
+    document.dispatchEvent(new Event('astro:page-load'));
+
+    let changeEvents = 0;
+    const counter = (): void => {
+      changeEvents += 1;
+    };
+    window.addEventListener('entei:locale-change', counter);
+
+    const select = document.querySelector<HTMLSelectElement>(
+      '[data-entei-language-select]',
+    );
+    expect(select).not.toBeNull();
+    select!.value = 'ja';
+    select!.dispatchEvent(new Event('change', { bubbles: true }));
+
+    window.removeEventListener('entei:locale-change', counter);
+
+    expect(changeEvents).toBe(1);
+    expect(document.documentElement.lang).toBe('ja');
+    const saved = JSON.parse(
+      localStorage.getItem(PREFERENCES_KEY)!,
+    ) as { locale: string };
+    expect(saved.locale).toBe('ja');
+  });
+});
