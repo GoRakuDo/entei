@@ -369,6 +369,39 @@ async fn modules_open_apkg<R: Runtime>(app: AppHandle<R>, path: String) -> Resul
     }
 }
 
+/// Shared, lock-guarded handle to the dictionary-only database connection.
+///
+/// This is a *separate* SQLite file from `entei.db`: no dictionary byte is ever
+/// written into the user database.
+pub struct YomitanDbState(Arc<Mutex<rusqlite::Connection>>);
+
+impl YomitanDbState {
+    /// Open (creating if needed) the dictionary database at `path`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Ok(Self(Arc::new(Mutex::new(yomitan::open(path)?))))
+    }
+}
+
+/// Run a closure against the locked connection on the blocking pool, so an import
+/// (hundreds of thousands of inserts) never blocks the async runtime.
+///
+/// Declared BEFORE its callers: a `macro_rules!` macro is resolved by source
+/// order, so a function defined above this line cannot invoke it — which is how
+/// the Android export command (below) fails to find it on a real
+/// `aarch64-linux-android` build even though a desktop build compiles (there the
+/// calling function is `#[cfg(target_os = "android")]`-gated out entirely).
+macro_rules! with_yomitan_db {
+    ($state:expr, |$conn:ident| $body:expr) => {{
+        let db = $state.0.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let $conn = &mut *db.lock().map_err(|e| e.to_string())?;
+            $body
+        })
+        .await
+        .map_err(|err| format!("dictionary task failed: {err}"))?
+    }};
+}
+
 /// The SAF bridge commands live next to the other Android-only hand-off
 /// (`modules_open_apkg`): they exist only so a `content://` URI a phone's file
 /// picker produces can reach the same code paths the desktop path commands
@@ -376,6 +409,10 @@ async fn modules_open_apkg<R: Runtime>(app: AppHandle<R>, path: String) -> Resul
 
 /// Cache subdirectory a dictionary export writes into before it is handed to a
 /// picked `content://` URI. Mirrors the import side (`SafBridge.IMPORT_TMP_DIR_NAME`).
+///
+/// Only the Android export route reads it, so a desktop build would otherwise
+/// flag it unused.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const YOMITAN_EXPORT_TMP_DIR_NAME: &str = "yomitan_export_tmp";
 
 /// Stage a picked `content://` file into the app cache and answer the copy's path.
@@ -469,17 +506,25 @@ async fn modules_android_export_dictionaries_to_uri<R: Runtime>(
         // half-written `.part`, or a complete export that never reached the
         // hand-off). Both live under this one timestamped stem.
         let part = target.with_extension("json.part");
+        // Both `target` and `app` have to outlive the export call below: the
+        // temp file is handed to the SAF bridge (and swept) AFTER the write, and
+        // the hand-off progress is emitted on `app` after that. `with_yomitan_db!`
+        // moves its closure onto the blocking pool, so hand each of them a clone
+        // rather than the value itself — otherwise the command stops compiling on
+        // Android with "borrow of moved value".
+        let export_app = app.clone();
+        let export_target = target.clone();
 
         let count = with_yomitan_db!(state, |conn| yomitan::export_dictionaries_to_dexie_json_with_progress(
             conn,
-            &target,
+            &export_target,
             // Same dual-route emit as the desktop export: broadcast plus a copy
             // addressed to the one window, capped below 100 so 100 stays the
             // signal that the hand-off (not just the write) finished.
             &mut |percent: u32| {
                 let clamped = percent.min(99);
-                let _ = app.emit(YOMITAN_EXPORT_PROGRESS_EVENT, clamped);
-                let _ = app.emit_to(MAIN_WINDOW_LABEL, YOMITAN_EXPORT_PROGRESS_EVENT, clamped);
+                let _ = export_app.emit(YOMITAN_EXPORT_PROGRESS_EVENT, clamped);
+                let _ = export_app.emit_to(MAIN_WINDOW_LABEL, YOMITAN_EXPORT_PROGRESS_EVENT, clamped);
             },
         ));
         // The write is where a multi-gigabyte backup can die halfway (disk
@@ -562,33 +607,6 @@ async fn modules_clipboard_read_text() -> Option<String> {
         .await
         .ok()
         .flatten()
-}
-
-/// Shared, lock-guarded handle to the dictionary-only database connection.
-///
-/// This is a *separate* SQLite file from `entei.db`: no dictionary byte is ever
-/// written into the user database.
-pub struct YomitanDbState(Arc<Mutex<rusqlite::Connection>>);
-
-impl YomitanDbState {
-    /// Open (creating if needed) the dictionary database at `path`.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        Ok(Self(Arc::new(Mutex::new(yomitan::open(path)?))))
-    }
-}
-
-/// Run a closure against the locked connection on the blocking pool, so an import
-/// (hundreds of thousands of inserts) never blocks the async runtime.
-macro_rules! with_yomitan_db {
-    ($state:expr, |$conn:ident| $body:expr) => {{
-        let db = $state.0.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let $conn = &mut *db.lock().map_err(|e| e.to_string())?;
-            $body
-        })
-        .await
-        .map_err(|err| format!("dictionary task failed: {err}"))?
-    }};
 }
 
 // --- Yomitan dictionaries --------------------------------------------------
