@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-android-clear-staged-file"
+description = "Enables the modules_android_clear_staged_file command without any pre-configured scope."
+commands.allow = ["modules_android_clear_staged_file"]
+
+[[permission]]
+identifier = "deny-modules-android-clear-staged-file"
+description = "Denies the modules_android_clear_staged_file command without any pre-configured scope."
+commands.deny = ["modules_android_clear_staged_file"]

@@ -32,6 +32,8 @@ import {
   yomitanListDictionariesDirect,
   yomitanToggleDictionaryDirect,
   isTauri,
+  stageContentUriDirect,
+  clearStagedFileDirect,
   type YomitanDictionarySummary,
 } from '@/features/player/tauri-bridge';
 import {
@@ -185,15 +187,42 @@ export function invalidateInstalledDictionaries(): void {
 }
 
 /**
- * Import one dictionary archive from an absolute path.
+ * Import one dictionary archive from an absolute path (or an Android SAF
+ * `content://` URI the path picker handed back).
  *
  * A path, not bytes: the engine streams the ZIP off disk, so a huge dictionary
- * never lands in renderer memory. Re-importing replaces that dictionary's banks
- * and leaves it enabled.
+ * never lands in renderer memory. On Android a picked archive comes back as a
+ * `content://` URI the native engine cannot open, so it is first staged to a
+ * real cache file the engine CAN stream, and that staging copy is removed once
+ * the import settles (success or failure). Re-importing replaces that
+ * dictionary's banks and leaves it enabled.
  */
 export async function importDictionaryFromPath(
   zipPath: string,
 ): Promise<InstalledDictionary> {
+  // Android SAF: a `content://` URI has no filesystem path behind it, so the
+  // engine's streamer needs it copied to a real file first. Desktop/web paths
+  // skip the staging round-trip entirely.
+  if (zipPath.startsWith('content://')) {
+    const staged = await stageContentUriDirect(zipPath);
+    try {
+      const imported = toInstalledDictionary(
+        await yomitanImportDictionaryDirect({ zipPath: staged }),
+      );
+      invalidateInstalledDictionaries();
+      return imported;
+    } finally {
+      // The staged copy exists only to feed this one import; drop it whichever
+      // way the import resolves so the cache cannot fill up across imports.
+      // Best-effort: a failed cleanup must not mask the import's own result
+      // (success OR its error) with a secondary throw.
+      try {
+        await clearStagedFileDirect(staged);
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+  }
   const imported = toInstalledDictionary(
     await yomitanImportDictionaryDirect({ zipPath }),
   );

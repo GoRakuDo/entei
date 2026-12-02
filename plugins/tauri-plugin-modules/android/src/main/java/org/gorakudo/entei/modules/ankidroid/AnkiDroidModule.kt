@@ -292,6 +292,108 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Stage a picked `content://` file (dictionary ZIP / Dexie JSON) into the
+     * app cache and answer the copy's absolute path.
+     *
+     * Args: `uri: String`. The Rust side cannot open a `content://` URI with
+     * `std::fs`, so an Android import stages the bytes here first and then reads
+     * the returned path. Runs on [work] (a large backup is a real copy) and
+     * answers inside the same envelope as every other command.
+     */
+    @Command
+    fun stage_content_uri(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val uri = invoke.getArgs().optString("uri", "")
+                    if (uri.isEmpty()) throw Exception("a content uri is required")
+                    successEnvelope(SafBridge.copyContentUriToCache(context, uri))
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Copy a staged local file to a `content://` URI the user picked in a save
+     * dialog (the Android dictionary export hand-off).
+     *
+     * Args: `sourcePath: String`, `targetUri: String`.
+     */
+    @Command
+    fun copy_file_to_content_uri(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val args = invoke.getArgs()
+                    val sourcePath = args.optString("sourcePath", "")
+                    val targetUri = args.optString("targetUri", "")
+                    if (sourcePath.isEmpty()) throw Exception("a source path is required")
+                    if (targetUri.isEmpty()) throw Exception("a target uri is required")
+                    SafBridge.copyFileToContentUri(context, sourcePath, targetUri)
+                    successEnvelope(true)
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Write UTF-8 text to a `content://` URI the user picked (the Android
+     * settings export hand-off).
+     *
+     * Args: `targetUri: String`, `contents: String`.
+     */
+    @Command
+    fun write_text_to_content_uri(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val args = invoke.getArgs()
+                    val targetUri = args.optString("targetUri", "")
+                    if (targetUri.isEmpty()) throw Exception("a target uri is required")
+                    SafBridge.writeTextToContentUri(
+                        context,
+                        targetUri,
+                        args.optString("contents", ""),
+                    )
+                    successEnvelope(true)
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Read a picked `content://` URI as UTF-8 text (the Android settings import
+     * source).
+     *
+     * Args: `uri: String`. Bounded at 16 MiB by [SafBridge] so a wrong pick
+     * fails with a message instead of exhausting memory.
+     */
+    @Command
+    fun read_text_from_content_uri(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val uri = invoke.getArgs().optString("uri", "")
+                    if (uri.isEmpty()) throw Exception("a content uri is required")
+                    successEnvelope(SafBridge.readTextFromContentUri(context, uri))
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
     /** Probe AnkiDroid and build the status the web layer validates. */
     private fun connectionStatus(): JSObject {
         val status = newStatus()

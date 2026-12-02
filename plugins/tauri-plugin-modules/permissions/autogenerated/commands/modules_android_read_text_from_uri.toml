@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-android-read-text-from-uri"
+description = "Enables the modules_android_read_text_from_uri command without any pre-configured scope."
+commands.allow = ["modules_android_read_text_from_uri"]
+
+[[permission]]
+identifier = "deny-modules-android-read-text-from-uri"
+description = "Denies the modules_android_read_text_from_uri command without any pre-configured scope."
+commands.deny = ["modules_android_read_text_from_uri"]

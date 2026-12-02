@@ -1168,6 +1168,44 @@ body[data-page='settings'] .entei-main {
   display: none;
 }
 
+/* --------------------------------------------------------------------------
+   MOBILE (<768px) STANDALONE ACTION BUTTONS — full width.
+   --------------------------------------------------------------------------
+   Every single-action button on a mobile settings card stretches edge to edge
+   so a thumb reaches it and no button floats left/right of its card. The
+   desktop >=768px block below pins these same selectors to a 15rem right-hand
+   column, so this override is scoped to the mobile breakpoint and changes
+   nothing on desktop. The joined Import | Export group and the reset row are
+   handled by their own mobile block above (two 50/50 halves, full-width reset).
+   Spacing tokens only (#1641); OKLCH only (#1621); no negative margins (#2471).
+   ------------------------------------------------------------------------ */
+@media (max-width: 767px) {
+  /* The import button alone in a list block's header toolbar (Dictionaries,
+     Scanning, Audio): the toolbar spans the card and the button fills it. */
+  .entei-module-list-toolbar {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .entei-module-list-toolbar .entei-action-btn {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* The Storage usage row's Refresh button. */
+  .entei-module-usage-btn {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* The section empty-state card's single action (Yomitan > Anki's
+     "Open Anki Settings"). */
+  .entei-module-empty-card-btn {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
 /* ==========================================================================
    MODULE LIST MANAGER (the standard installed-item layout)
    ==========================================================================
@@ -1378,11 +1416,63 @@ body[data-page='settings'] .entei-main {
 }
 
 @media (max-width: 767px) {
-  /* Below 768px the row is one narrow column and the name needs the room, so the
-     select gives up width rather than pushing the switch and the delete button
-     off the card. The trigger clamps its label to one line. */
-  .entei-module-list-select {
-    width: 9rem;
+  /* Below 768px the row is one narrow column, so a 360px phone cannot fit the
+     handle + name + a 9rem select + switch + delete on ONE line — the name
+     collapsed to two characters and the delete button escaped the card. The row
+     becomes TWO grid rows instead, and every element keeps the DOM order the
+     component already emits (handle | text | actions), so this is CSS-only:
+
+       row 1  handle | dictionary name + metadata (full remaining width, fully
+                       readable — no more two-character squeeze)
+       row 2  actions spanning the whole row (select + switch + delete), all
+                       inside the card border — nothing overflows.
+
+     `.entei-module-list-row--importing` reuses this grid unchanged: its handle
+     is a non-draggable span, its text is the IMPORTING label + progress bar (which
+     now gets the full row-1 width), and its echo switch/delete land on row 2 like
+     a real row. */
+  .entei-module-list-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: var(--entei-space-8);
+  }
+
+  /* The handle spans BOTH rows so it stays vertically centred against the whole
+     (taller) two-row card, not just the name line. */
+  .entei-module-list-row > .entei-module-list-handle {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    align-self: center;
+  }
+
+  .entei-module-list-row-text {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .entei-module-list-row-actions {
+    /* Column 2 only, NOT `1 / -1`: the handle occupies column 1 across BOTH rows
+       (`grid-row: 1 / span 2`), so an actions box starting at column 1 would land
+       in cell (col 1, row 2) — directly under the handle's lower half — and on a
+       real device the Select's hit area overlapped the handle by ~6px, stealing
+       taps. Starting at column 2 keeps the actions in their own column, clear of
+       the handle by the row's column gap. Column 1 is `auto`, so on a row with NO
+       handle (e.g. a list that is not ordered) it collapses to 0 width and the
+       actions simply start at the card's left padding — still fully inside the
+       card either way. */
+    grid-column: 2 / -1;
+    grid-row: 2;
+    width: 100%;
+    gap: var(--entei-space-12);
+  }
+
+  /* The row's own control ("Definitions collapsible") fills the free space of
+     the actions row so its label is never cut off, while the switch and delete
+     keep their natural size at the trailing edge. `min-width: 0` lets it shrink
+     below its desktop 11rem floor; `width: auto` hands sizing to flex. */
+  .entei-module-list-row-actions .entei-module-list-select {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
   }
 }
 
@@ -2249,10 +2339,32 @@ body[data-page='settings'] .entei-main {
   .entei-module-audio-row {
     grid-template-columns: auto minmax(0, 1fr) auto;
     gap: var(--entei-space-8);
+    /* Reclaim horizontal room for the Combobox label: on a 360px phone the
+       default 12px row padding plus two 44px icon buttons left the source name
+       (e.g. "JapanesePod101") clipped mid-word. 8px padding + 36px compact
+       icon buttons give the trigger the width it needs to show the whole name
+       on one line. */
+    padding-inline: var(--entei-space-8);
+  }
+
+  /* Compact 36px icon buttons — still an easy tap target, but 8px narrower
+     each than the shared 44px handle/remove so the Combobox label fits. */
+  .entei-module-audio-row > .entei-module-list-handle,
+  .entei-module-audio-row .entei-module-list-remove {
+    width: 2.25rem;
+    height: 2.25rem;
+    min-width: 2.25rem;
   }
 
   .entei-module-audio-select {
     grid-column: 2;
+    /* Fill the free middle column so the trigger (shadcn SelectTrigger is
+       `w-fit` by default) grows to the space the compact handle/remove left,
+       instead of hugging its intrinsic label width and clipping it. The
+       trigger's own inline padding comes down to 8px to match the row. */
+    width: 100%;
+    padding-inline: var(--entei-space-8);
+    gap: var(--entei-space-8);
   }
 
   .entei-module-audio-url {

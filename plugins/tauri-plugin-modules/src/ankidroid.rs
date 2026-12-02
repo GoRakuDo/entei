@@ -7,13 +7,14 @@
 //! ContentProvider (`FlashCardsContract`) in-process — no HTTP server on the
 //! phone and no second APK.
 //!
-//! The frontend does **not** reach this module yet: `apps/web`'s
-//! `features/player/tauri-bridge.ts` still sends every AnkiConnect call to the
-//! desktop loopback plugin (`plugin:anki|anki_request`), so today these two
-//! commands are only reachable from Rust. Routing that bridge to
-//! `plugin:modules|modules_ankidroid_request` on Android is phase 3 of
-//! `docs/ANKIDROID_MODULE_ARCHITECTURE.md` §8, and it is the one gap left before
-//! the Android export flow runs end to end.
+//! The frontend reaches this module directly on Android: `apps/web`'s
+//! `features/player/tauri-bridge.ts` routes every AnkiConnect call to
+//! `plugin:modules|modules_ankidroid_request` (and the connection probe to
+//! `modules_ankidroid_check_connection`) when it detects an Android webview, so
+//! the TypeScript Anki clients run unchanged on a phone. The Storage Access
+//! Framework commands below are reached the same way — a picked dictionary ZIP,
+//! Dexie backup, or settings JSON arrives as a `content://` URI that
+//! `std::fs` cannot open, so they cross [`SafBridge`] first.
 //!
 //! The whole action surface is live (phase 2):
 //!
@@ -52,6 +53,23 @@ pub const ANKIDROID_CLASS: &str = "AnkiDroidModule";
 /// Kotlin **method** name, so these must match the `@Command` methods verbatim.
 pub const REQUEST_COMMAND: &str = "ankidroid_request";
 pub const CHECK_CONNECTION_COMMAND: &str = "ankidroid_check_connection";
+
+/// Android Storage Access Framework bridge commands (`SafBridge`).
+///
+/// A `@tauri-apps/plugin-dialog` pick on Android answers a `content://` URI,
+/// which `std::fs` cannot open; these hand the bytes across the
+/// `ContentResolver` instead. Names match the Kotlin `@Command` methods.
+pub const STAGE_CONTENT_URI_COMMAND: &str = "stage_content_uri";
+pub const COPY_FILE_TO_CONTENT_URI_COMMAND: &str = "copy_file_to_content_uri";
+pub const WRITE_TEXT_TO_CONTENT_URI_COMMAND: &str = "write_text_to_content_uri";
+pub const READ_TEXT_FROM_CONTENT_URI_COMMAND: &str = "read_text_from_content_uri";
+
+/// Cache subdirectory (under the app cache dir) a staged import lands in.
+///
+/// Shared with `lib.rs`, whose `modules_android_clear_staged_file` must stay
+/// inside exactly this subtree when it deletes a staged copy. Kept in sync with
+/// `SafBridge.IMPORT_TMP_DIR_NAME` by a contract test below.
+pub const IMPORT_TMP_DIR_NAME: &str = "yomitan_import_tmp";
 
 /// Open a downloaded `.apkg` in AnkiDroid's import screen (`modules_open_apkg`).
 ///
@@ -175,6 +193,111 @@ pub async fn modules_ankidroid_check_connection<R: Runtime>(
     }
 }
 
+/// Call one [`SafBridge`](../kotlin) Kotlin `@Command` and unwrap its envelope.
+///
+/// The SAF commands answer the same `{ result, error }` shape as the AnkiConnect
+/// transport, so a Kotlin-side failure reaches Rust as an `Err(String)` instead
+/// of a silent `null` result. Non-Android targets answer [`UNSUPPORTED_PLATFORM`],
+/// matching every other command in this module.
+#[cfg(target_os = "android")]
+async fn saf_bridge_command<R: Runtime>(
+    app: &AppHandle<R>,
+    command: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use tauri::Manager;
+
+    // The SAF commands answer the AnkiConnect envelope shape, so the failure
+    // reader lives in `lib.rs` next to the other envelope consumers.
+    use super::envelope_error;
+
+    let handle = app.state::<AnkiDroidHandle<R>>();
+    let reply = handle
+        .0
+        .run_mobile_plugin_async(command, args)
+        .await
+        .map_err(|err| err.to_string())?;
+    match envelope_error(&reply) {
+        Some(message) => Err(message),
+        None => Ok(reply
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)),
+    }
+}
+
+/// The SAF bridge has nothing to reach on desktop: there is no `ContentResolver`.
+#[cfg(not(target_os = "android"))]
+async fn saf_bridge_command<R: Runtime>(
+    app: &AppHandle<R>,
+    command: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let _ = (app, command, args);
+    Err(UNSUPPORTED_PLATFORM.to_string())
+}
+
+/// Stage a picked `content://` file into the app cache; answer the copy's path.
+pub async fn stage_content_uri<R: Runtime>(app: &AppHandle<R>, uri: String) -> Result<String, String> {
+    let reply = saf_bridge_command(
+        app,
+        STAGE_CONTENT_URI_COMMAND,
+        serde_json::json!({ "uri": uri }),
+    )
+    .await?;
+    reply
+        .as_str()
+        .map(|path| path.to_string())
+        .ok_or_else(|| "the staged file path was missing from the reply".to_string())
+}
+
+/// Copy a staged local file to a picked `content://` URI.
+pub async fn copy_file_to_content_uri<R: Runtime>(
+    app: &AppHandle<R>,
+    source_path: String,
+    target_uri: String,
+) -> Result<(), String> {
+    saf_bridge_command(
+        app,
+        COPY_FILE_TO_CONTENT_URI_COMMAND,
+        serde_json::json!({ "sourcePath": source_path, "targetUri": target_uri }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Write UTF-8 text to a picked `content://` URI.
+pub async fn write_text_to_content_uri<R: Runtime>(
+    app: &AppHandle<R>,
+    target_uri: String,
+    contents: String,
+) -> Result<(), String> {
+    saf_bridge_command(
+        app,
+        WRITE_TEXT_TO_CONTENT_URI_COMMAND,
+        serde_json::json!({ "targetUri": target_uri, "contents": contents }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Read a picked `content://` URI as UTF-8 text.
+pub async fn read_text_from_content_uri<R: Runtime>(
+    app: &AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    let reply = saf_bridge_command(
+        app,
+        READ_TEXT_FROM_CONTENT_URI_COMMAND,
+        serde_json::json!({ "uri": uri }),
+    )
+    .await?;
+    reply
+        .as_str()
+        .map(|text| text.to_string())
+        .ok_or_else(|| "the text content was missing from the reply".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +388,95 @@ mod tests {
                 "params": { "query": "nid:1" },
                 "key": "secret",
             })
+        );
+    }
+
+    /// The SAF bridge Kotlin source. Same name-based contract as the module
+    /// itself: Tauri resolves a command by the Kotlin method name, so a rename
+    /// on either side only fails on a device unless it fails here.
+    fn saf_bridge_source() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "android/src/main/java/org/gorakudo/entei/modules/ankidroid/SafBridge.kt",
+        );
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()))
+    }
+
+    #[test]
+    fn every_saf_bridge_command_exists_as_a_kotlin_method() {
+        let module = kotlin_source();
+        for command in [
+            STAGE_CONTENT_URI_COMMAND,
+            COPY_FILE_TO_CONTENT_URI_COMMAND,
+            WRITE_TEXT_TO_CONTENT_URI_COMMAND,
+            READ_TEXT_FROM_CONTENT_URI_COMMAND,
+        ] {
+            assert!(
+                module.contains(&format!("fun {command}(invoke: Invoke)")),
+                "AnkiDroidModule.kt must declare `fun {command}(invoke: Invoke)`"
+            );
+        }
+    }
+
+    #[test]
+    fn the_saf_bridge_implements_every_streaming_helper() {
+        let source = saf_bridge_source();
+        for helper in [
+            "copyContentUriToCache",
+            "copyFileToContentUri",
+            "writeTextToContentUri",
+            "readTextFromContentUri",
+        ] {
+            assert!(
+                source.contains(&format!("fun {helper}(")),
+                "SafBridge.kt must implement `{helper}`"
+            );
+        }
+    }
+
+    /// An import staged from a `content://` URI must never buffer the whole
+    /// payload: a multi-gigabyte Yomitan backup read in one `readBytes()` is how
+    /// the process gets killed for memory on a phone.
+    #[test]
+    fn the_saf_bridge_copies_through_a_fixed_buffer_not_a_whole_read() {
+        let source = saf_bridge_source();
+        assert!(
+            source.contains("ByteArray(COPY_BUFFER_BYTES)"),
+            "SafBridge.kt must stream through the fixed copy buffer"
+        );
+        assert!(
+            !source.contains("readBytes()"),
+            "SafBridge.kt must not buffer a whole content:// body into memory"
+        );
+    }
+
+    /// A staged import whose copy dies halfway must not leave a truncated file
+    /// a later import could mistake for a real archive.
+    #[test]
+    fn a_failed_import_copy_deletes_the_partial_staged_file() {
+        let source = saf_bridge_source();
+        let copy = source
+            .find("fun copyContentUriToCache(")
+            .expect("copyContentUriToCache must exist");
+        let body_end = source[copy..]
+            .find("return target.absolutePath")
+            .expect("the staged path must be returned");
+        let body = &source[copy..copy + body_end];
+        assert!(
+            body.contains("target.delete()"),
+            "a failed copy must delete the incomplete staged file"
+        );
+    }
+
+    /// `modules_android_clear_staged_file` deletes only inside the staging
+    /// directory `SafBridge` writes into, so the two names have to agree or the
+    /// guard either refuses a real staged file or allows one outside it.
+    #[test]
+    fn the_staging_directory_name_matches_the_kotlin_side() {
+        let source = saf_bridge_source();
+        assert!(
+            source.contains(&format!("IMPORT_TMP_DIR_NAME = \"{IMPORT_TMP_DIR_NAME}\"")),
+            "SafBridge.kt must stage imports into `{IMPORT_TMP_DIR_NAME}`"
         );
     }
 }

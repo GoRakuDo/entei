@@ -461,6 +461,16 @@ export async function writeTextFileDirect(
   if (!isTauri()) {
     throw new Error('tauri runtime unavailable');
   }
+  // On Android a save dialog answers a `content://` URI, which the filesystem
+  // write command cannot open; it goes through the Storage Access Framework
+  // bridge instead. Everywhere else this is an ordinary path.
+  if (path.startsWith('content://')) {
+    await invokePluginCommand<void>(
+      'plugin:modules|modules_android_write_text_to_uri',
+      { targetUri: path, contents },
+    );
+    return;
+  }
   await invokePluginCommand<void>('plugin:modules|modules_write_text_file', {
     path,
     contents,
@@ -612,6 +622,76 @@ export function exportDictionaryDexieDirect(path: string): Promise<number> {
   return invokePluginCommand<number>(
     'plugin:modules|yomitan_export_dictionary_dexie',
     { path },
+  );
+}
+
+/**
+ * Stage a picked `content://` file into the app cache (Android import).
+ *
+ * A phone's file dialog answers a `content://` URI, which the native
+ * filesystem importer cannot open; this hands it across the Storage Access
+ * Framework bridge and returns the staged copy's absolute path, which the
+ * ordinary import commands accept. Rejects outside Tauri.
+ */
+export async function stageContentUriDirect(uri: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error('tauri runtime unavailable');
+  }
+  return invokePluginCommand<string>(
+    'plugin:modules|modules_android_stage_content_uri',
+    { uri },
+  );
+}
+
+/**
+ * Delete a staged import copy once the import has finished (or failed).
+ *
+ * The staged file lives under the app cache; the command refuses anything
+ * outside that staging area, so this is safe to call unconditionally after an
+ * import. Rejects outside Tauri.
+ */
+export async function clearStagedFileDirect(path: string): Promise<void> {
+  if (!isTauri()) {
+    throw new Error('tauri runtime unavailable');
+  }
+  return invokePluginCommand<void>(
+    'plugin:modules|modules_android_clear_staged_file',
+    { path },
+  );
+}
+
+/**
+ * Export every dictionary to a picked `content://` URI (Android).
+ *
+ * The Android counterpart of `exportDictionaryDexieDirect`: the backup is
+ * streamed to the app cache, handed to the picked document, and the cache
+ * copy is cleaned up. Returns the number of dictionaries written and
+ * publishes the same export-progress event. Rejects outside Tauri.
+ */
+export async function exportDictionaryDexieToUriDirect(uri: string): Promise<number> {
+  if (!isTauri()) {
+    throw new Error('tauri runtime unavailable');
+  }
+  return invokePluginCommand<number>(
+    'plugin:modules|modules_android_export_dictionaries_to_uri',
+    { targetUri: uri },
+  );
+}
+
+/**
+ * Read a picked `content://` URI as UTF-8 text (Android settings import).
+ *
+ * The counterpart of `writeTextFileDirect` for a URI: a phone's file dialog
+ * cannot produce a path, so the text crosses the SAF bridge instead. Rejects
+ * outside Tauri.
+ */
+export async function readTextFromUriDirect(uri: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error('tauri runtime unavailable');
+  }
+  return invokePluginCommand<string>(
+    'plugin:modules|modules_android_read_text_from_uri',
+    { uri },
   );
 }
 

@@ -38,6 +38,11 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-stream-youtube`
 - `allow-modules-ankidroid-request`
 - `allow-modules-ankidroid-check-connection`
+- `allow-modules-android-stage-content-uri`
+- `allow-modules-android-clear-staged-file`
+- `allow-modules-android-export-dictionaries-to-uri`
+- `allow-modules-android-write-text-to-uri`
+- `allow-modules-android-read-text-from-uri`
 
 ## Permission Table
 
@@ -174,6 +179,136 @@ Enables the inspect_torrent_tracks command without any pre-configured scope.
 <td>
 
 Denies the inspect_torrent_tracks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-android-clear-staged-file`
+
+</td>
+<td>
+
+Enables the modules_android_clear_staged_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-android-clear-staged-file`
+
+</td>
+<td>
+
+Denies the modules_android_clear_staged_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-android-export-dictionaries-to-uri`
+
+</td>
+<td>
+
+Enables the modules_android_export_dictionaries_to_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-android-export-dictionaries-to-uri`
+
+</td>
+<td>
+
+Denies the modules_android_export_dictionaries_to_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-android-read-text-from-uri`
+
+</td>
+<td>
+
+Enables the modules_android_read_text_from_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-android-read-text-from-uri`
+
+</td>
+<td>
+
+Denies the modules_android_read_text_from_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-android-stage-content-uri`
+
+</td>
+<td>
+
+Enables the modules_android_stage_content_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-android-stage-content-uri`
+
+</td>
+<td>
+
+Denies the modules_android_stage_content_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-android-write-text-to-uri`
+
+</td>
+<td>
+
+Enables the modules_android_write_text_to_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-android-write-text-to-uri`
+
+</td>
+<td>
+
+Denies the modules_android_write_text_to_uri command without any pre-configured scope.
 
 </td>
 </tr>

@@ -369,6 +369,193 @@ async fn modules_open_apkg<R: Runtime>(app: AppHandle<R>, path: String) -> Resul
     }
 }
 
+/// The SAF bridge commands live next to the other Android-only hand-off
+/// (`modules_open_apkg`): they exist only so a `content://` URI a phone's file
+/// picker produces can reach the same code paths the desktop path commands
+/// serve.
+
+/// Cache subdirectory a dictionary export writes into before it is handed to a
+/// picked `content://` URI. Mirrors the import side (`SafBridge.IMPORT_TMP_DIR_NAME`).
+const YOMITAN_EXPORT_TMP_DIR_NAME: &str = "yomitan_export_tmp";
+
+/// Stage a picked `content://` file into the app cache and answer the copy's path.
+///
+/// Android only: `std::fs` cannot open a `content://` URI, so the SAF bridge
+/// copies the bytes out first. On desktop a `content://` URI is not something a
+/// file dialog ever produces, so a non-Android caller that somehow passed one
+/// still gets it echoed back unchanged (the import then fails with an honest
+/// "not a file" further down) while any ordinary path is passed through as-is.
+#[tauri::command]
+async fn modules_android_stage_content_uri<R: Runtime>(
+    app: AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::stage_content_uri(&app, uri).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(uri)
+    }
+}
+
+/// Delete a file a previous [`modules_android_stage_content_uri`] staged.
+///
+/// The staged import is a transient copy of a picked file; once the import has
+/// finished (or failed) the cache copy is dead weight. Only files inside the
+/// staging directory may go: the canonicalised target is compared against the
+/// canonicalised directory, so a caller cannot walk out of it with `../` and
+/// delete an arbitrary file.
+#[tauri::command]
+async fn modules_android_clear_staged_file<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+) -> Result<(), String> {
+    let staging = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("failed to resolve app_cache_dir: {err}"))?
+        .join(ankidroid::IMPORT_TMP_DIR_NAME);
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = match std::fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            // Already gone is already clean.
+            Err(_) => return Ok(()),
+        };
+        let staging = match std::fs::canonicalize(&staging) {
+            Ok(canonical) => canonical,
+            // No staging directory means nothing of ours exists to delete.
+            Err(_) => return Ok(()),
+        };
+        if target.parent() != Some(staging.as_path()) {
+            return Err(format!("refusing to delete a file outside the import staging area: {path}"));
+        }
+        std::fs::remove_file(&target).map_err(|err| format!("could not delete {}: {err}", target.display()))
+    })
+    .await
+    .map_err(|err| format!("staged-file cleanup task failed: {err}"))?
+}
+
+/// Export every dictionary to a picked `content://` URI, Android route.
+///
+/// The Dexie engine writes to a path, not a URI, so the backup is streamed into
+/// the app cache first, published to the URI through the SAF bridge, and the
+/// cache copy is deleted whether or not the hand-off succeeded (a failed export
+/// must not leave a partial backup behind). Progress is emitted on the same
+/// [`YOMITAN_EXPORT_PROGRESS_EVENT`] the desktop export uses, so the button
+/// draws the same bar. Returns the dictionary count.
+#[tauri::command]
+async fn modules_android_export_dictionaries_to_uri<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, YomitanDbState>,
+    target_uri: String,
+) -> Result<u64, String> {
+    #[cfg(target_os = "android")]
+    {
+        let dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|err| format!("failed to resolve app_cache_dir: {err}"))?
+            .join(YOMITAN_EXPORT_TMP_DIR_NAME);
+        let target = dir.join(format!("export_{}.json", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| format!("failed to compute a timestamp: {err}"))?
+            .as_millis()));
+        // The Dexie exporter writes to a sibling `.json.part` and renames into
+        // place only on success, so a failed export can leave EITHER file (a
+        // half-written `.part`, or a complete export that never reached the
+        // hand-off). Both live under this one timestamped stem.
+        let part = target.with_extension("json.part");
+
+        let count = with_yomitan_db!(state, |conn| yomitan::export_dictionaries_to_dexie_json_with_progress(
+            conn,
+            &target,
+            // Same dual-route emit as the desktop export: broadcast plus a copy
+            // addressed to the one window, capped below 100 so 100 stays the
+            // signal that the hand-off (not just the write) finished.
+            &mut |percent: u32| {
+                let clamped = percent.min(99);
+                let _ = app.emit(YOMITAN_EXPORT_PROGRESS_EVENT, clamped);
+                let _ = app.emit_to(MAIN_WINDOW_LABEL, YOMITAN_EXPORT_PROGRESS_EVENT, clamped);
+            },
+        ));
+        // The write is where a multi-gigabyte backup can die halfway (disk
+        // full, app killed); sweep both artifacts before the error leaves this
+        // command, so a failed export never leaves hundreds of megabytes in the
+        // cache for the OS to sit on.
+        if let Err(error) = &count {
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::remove_file(&part);
+            return Err(error.clone());
+        }
+        let count = count.unwrap();
+
+        // The hand-off is the other halfway-out: a ContentResolver failure must
+        // not strand a finished export in the cache, so the temp file goes
+        // first and the hand-off's own result propagates only afterwards.
+        let handed = ankidroid::copy_file_to_content_uri(
+            &app,
+            target.to_string_lossy().into_owned(),
+            target_uri,
+        )
+        .await;
+        let _ = std::fs::remove_file(&target);
+        handed?;
+
+        // Hand-off finished: 100 is now honest.
+        let _ = app.emit(YOMITAN_EXPORT_PROGRESS_EVENT, 100u32);
+        let _ = app.emit_to(MAIN_WINDOW_LABEL, YOMITAN_EXPORT_PROGRESS_EVENT, 100u32);
+
+        Ok(count)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state, target_uri);
+        Err("dictionary export to a content:// URI is only available on Android".to_string())
+    }
+}
+
+/// Write UTF-8 text to a picked `content://` URI (Android settings export).
+#[tauri::command]
+async fn modules_android_write_text_to_uri<R: Runtime>(
+    app: AppHandle<R>,
+    target_uri: String,
+    contents: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::write_text_to_content_uri(&app, target_uri, contents).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, target_uri, contents);
+        Err("writing to a content:// URI is only available on Android".to_string())
+    }
+}
+
+/// Read a picked `content://` URI as UTF-8 text (Android settings import).
+#[tauri::command]
+async fn modules_android_read_text_from_uri<R: Runtime>(
+    app: AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::read_text_from_content_uri(&app, uri).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri);
+        Err("reading a content:// URI is only available on Android".to_string())
+    }
+}
+
 #[tauri::command]
 async fn modules_clipboard_read_text() -> Option<String> {
     tauri::async_runtime::spawn_blocking(clipboard::read_plain_text)
@@ -793,7 +980,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             ytdlp::get_video_info,
             ytdlp::stream_youtube,
             ankidroid::modules_ankidroid_request,
-            ankidroid::modules_ankidroid_check_connection
+            ankidroid::modules_ankidroid_check_connection,
+            modules_android_stage_content_uri,
+            modules_android_clear_staged_file,
+            modules_android_export_dictionaries_to_uri,
+            modules_android_write_text_to_uri,
+            modules_android_read_text_from_uri
         ])
         .setup(|app, _api| {
             #[cfg(target_os = "android")]

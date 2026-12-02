@@ -33,6 +33,11 @@ const COMMANDS: &[&str] = &[
     "stream_youtube",
     "modules_ankidroid_request",
     "modules_ankidroid_check_connection",
+    "modules_android_stage_content_uri",
+    "modules_android_clear_staged_file",
+    "modules_android_export_dictionaries_to_uri",
+    "modules_android_write_text_to_uri",
+    "modules_android_read_text_from_uri",
 ];
 
 fn main() {

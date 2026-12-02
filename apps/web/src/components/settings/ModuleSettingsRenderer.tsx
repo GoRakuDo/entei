@@ -142,9 +142,14 @@ import {
 } from '@/modules/yomitan/dictionary-store';
 import {
   isTauri,
+  isAndroid,
   writeTextFileDirect,
   importDictionaryDexieDirect,
   exportDictionaryDexieDirect,
+  exportDictionaryDexieToUriDirect,
+  stageContentUriDirect,
+  clearStagedFileDirect,
+  readTextFromUriDirect,
   onYomitanImportProgress,
   onYomitanExportProgress,
 } from '@/features/player/tauri-bridge';
@@ -996,15 +1001,50 @@ function BackupRow({
     });
     if (chosenPath === null || chosenPath.length === 0) return false;
     // Note: Android answers with a SAF `content://` URI, which has no filesystem
-    // path behind it — `std::fs::write` cannot open one. There the webview's own
-    // download stays the sink (what the platform had before this dialog), rather
-    // than failing an export the user already aimed somewhere.
-    if (chosenPath.includes('://')) {
-      browserDownload(text, defaultFilename);
-      return true;
-    }
+    // path behind it for `std::fs::write`. `writeTextFileDirect` routes those to
+    // the plugin's stream/URI writer, so every scheme the picker can hand back
+    // (a real desktop path, an Android `content://`, any future one) is written
+    // through the ONE native sink rather than dropping an export the user aimed
+    // somewhere into the webview's own downloads folder.
     await writeTextFileDirect(chosenPath, text);
     return true;
+  }
+
+  /**
+   * Android's settings-import route: the `<input type="file">` behind the Import
+   * button is unreliable inside the Android webview, so the native dialog picks
+   * the `.json` instead. It comes back either as a real path (desktop parity) or
+   * as a SAF `content://` URI, which is read through the plugin's stream reader
+   * rather than a `File`.
+   */
+  async function handleImportSettingsAndroid(): Promise<void> {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    // A cancel is a decision, not a failure — stay silent.
+    if (typeof picked !== 'string' || picked.length === 0) return;
+    setSettingsImportPercent(0);
+    try {
+      // Android always answers a SAF `content://` URI here, which no `File`/
+      // `fetch` can open — the plugin's stream reader is the only way to the
+      // bytes. (A non-Android Tauri runtime would hand back a real path, but
+      // this route only runs when `isAndroid()`.)
+      if (!picked.startsWith('content://')) {
+        throw new Error('Unsupported file location. Pick the .json through the file picker.');
+      }
+      const text = await readTextFromUriDirect(picked);
+      const profileCount = await importSettingsFromJson(text);
+      setSettingsImportPercent(100);
+      toast.success(`Imported ${profileCount} profile${profileCount === 1 ? '' : 's'}.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Import failed.';
+      toast.error(message);
+    } finally {
+      scheduleSettingsIdleReset(setSettingsImportPercent);
+    }
   }
 
   async function handleImportSettingsFile(file: File): Promise<void> {
@@ -1068,40 +1108,61 @@ function BackupRow({
         ],
       });
       if (typeof picked !== 'string' || picked.length === 0) return;
-      if (picked.toLowerCase().endsWith('.json')) {
-        // A Yomitan "Export Database" backup carries every dictionary at once.
-        const restored = await importDictionaryDexieDirect(picked);
-        invalidateInstalledDictionaries();
-        // Mirror every restored dictionary into the options tree (priority
-        // order), the SAME contract the single-dictionary ZIP branch below
-        // follows. Without this the backup's dictionaries exist in the engine
-        // but never in `options.dictionaries`, so a later reorder / toggle
-        // writes a list that silently drops them and they read as disabled.
-        const restoredNames = new Set(
-          restored.map((summary) => summary.title).filter((name) => name.length > 0),
-        );
+      // Android SAF: a `content://` URI has no filesystem path behind it for the
+      // engine to open, so stage it to a real cache file (keeping the source's
+      // .json / .zip extension, which the branch below dispatches on) and clean
+      // that copy up once the import settles, whichever way it resolves.
+      let stagedPath: string | null = null;
+      if (picked.startsWith('content://')) {
+        stagedPath = await stageContentUriDirect(picked);
+      }
+      try {
+        const sourcePath = stagedPath ?? picked;
+        if (sourcePath.toLowerCase().endsWith('.json')) {
+          // A Yomitan "Export Database" backup carries every dictionary at once.
+          const restored = await importDictionaryDexieDirect(sourcePath);
+          invalidateInstalledDictionaries();
+          // Mirror every restored dictionary into the options tree (priority
+          // order), the SAME contract the single-dictionary ZIP branch below
+          // follows. Without this the backup's dictionaries exist in the engine
+          // but never in `options.dictionaries`, so a later reorder / toggle
+          // writes a list that silently drops them and they read as disabled.
+          const restoredNames = new Set(
+            restored.map((summary) => summary.title).filter((name) => name.length > 0),
+          );
+          const optionEntries = readOptionPath(options, 'dictionaries') as
+            DictionaryOptionEntry[] | undefined;
+          const next = writeOptionPath(options, 'dictionaries', [
+            ...(optionEntries ?? []).filter((entry) => !restoredNames.has(entry.name)),
+            ...[...restoredNames].map((name) => createDictionaryOptionEntry(name)),
+          ]);
+          onOptionsChange(next);
+          const count = restored.length;
+          toast.success(`Imported ${count} dictionar${count === 1 ? 'y' : 'ies'}.`);
+          return;
+        }
+        const record = await importDictionaryFromPath(sourcePath);
+        // Mirror the installed dictionary into the options tree (priority order),
+        // the same contract the Dictionaries list import follows.
         const optionEntries = readOptionPath(options, 'dictionaries') as
           DictionaryOptionEntry[] | undefined;
         const next = writeOptionPath(options, 'dictionaries', [
-          ...(optionEntries ?? []).filter((entry) => !restoredNames.has(entry.name)),
-          ...[...restoredNames].map((name) => createDictionaryOptionEntry(name)),
+          ...(optionEntries ?? []).filter((entry) => entry.name !== record.name),
+          createDictionaryOptionEntry(record.name),
         ]);
         onOptionsChange(next);
-        const count = restored.length;
-        toast.success(`Imported ${count} dictionar${count === 1 ? 'y' : 'ies'}.`);
-        return;
+        toast.success(`Imported dictionary: ${record.name}`);
+      } finally {
+        // Best-effort cleanup: a failed delete of the staged copy must not mask
+        // the import's own success toast or its error with a secondary throw.
+        if (stagedPath !== null) {
+          try {
+            await clearStagedFileDirect(stagedPath);
+          } catch {
+            /* best-effort cleanup */
+          }
+        }
       }
-      const record = await importDictionaryFromPath(picked);
-      // Mirror the installed dictionary into the options tree (priority order),
-      // the same contract the Dictionaries list import follows.
-      const optionEntries = readOptionPath(options, 'dictionaries') as
-        DictionaryOptionEntry[] | undefined;
-      const next = writeOptionPath(options, 'dictionaries', [
-        ...(optionEntries ?? []).filter((entry) => entry.name !== record.name),
-        createDictionaryOptionEntry(record.name),
-      ]);
-      onOptionsChange(next);
-      toast.success(`Imported dictionary: ${record.name}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Dictionary import failed.';
       toast.error(message);
@@ -1134,9 +1195,14 @@ function BackupRow({
       // A cancel is a decision, not a failure — stay silent.
       if (chosenPath === null || chosenPath.length === 0) return;
       // Note: Android answers with a SAF `content://` URI, which has no
-      // filesystem path behind it for the native engine to stream into.
-      if (chosenPath.includes('://')) {
-        toast.error('Dictionary export needs a real file path (not available on this platform).');
+      // filesystem path behind it for the native engine to stream into. There
+      // the dedicated URI exporter writes through Android's own stream rather
+      // than failing an export the user already aimed somewhere.
+      if (chosenPath.startsWith('content://')) {
+        const uriCount = await exportDictionaryDexieToUriDirect(chosenPath);
+        toast.success(
+          `Exported ${uriCount} dictionar${uriCount === 1 ? 'y' : 'ies'}.`,
+        );
         return;
       }
       const count = await exportDictionaryDexieDirect(chosenPath);
@@ -1295,7 +1361,11 @@ function BackupRow({
                   ? 'Import Yomitan settings'
                   : `Importing Yomitan settings, ${settingsImportPercent}%`
               }
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() =>
+                isAndroid()
+                  ? void handleImportSettingsAndroid()
+                  : fileInputRef.current?.click()
+              }
             >
               {settingsImportPercent === null
                 ? 'Import'

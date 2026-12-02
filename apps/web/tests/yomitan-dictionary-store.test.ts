@@ -139,6 +139,65 @@ describe('native dictionary engine adapter', () => {
     expect(installed.name).toBe('JMdict');
   });
 
+  it('stages an Android SAF content:// URI, imports the staged path, then clears it', async () => {
+    const stagedPath = '/data/user/0/entei/cache/staged/jmdict.zip';
+    const calls = installTauri((command) => {
+      if (command === 'plugin:modules|modules_android_stage_content_uri') return stagedPath;
+      if (command === 'plugin:modules|yomitan_import_dictionary') return SUMMARY;
+      return null;
+    });
+
+    const installed = await importDictionaryFromPath('content://com.android.providers.downloads/1');
+
+    expect(calls).toEqual([
+      {
+        command: 'plugin:modules|modules_android_stage_content_uri',
+        args: { uri: 'content://com.android.providers.downloads/1' },
+      },
+      {
+        command: 'plugin:modules|yomitan_import_dictionary',
+        args: { zipPath: stagedPath },
+      },
+      {
+        command: 'plugin:modules|modules_android_clear_staged_file',
+        args: { path: stagedPath },
+      },
+    ]);
+    expect(installed.name).toBe('JMdict');
+  });
+
+  it('still clears the staged file when the import fails', async () => {
+    const stagedPath = '/data/user/0/entei/cache/staged/broken.zip';
+    const calls = installTauri((command) => {
+      if (command === 'plugin:modules|modules_android_stage_content_uri') return stagedPath;
+      if (command === 'plugin:modules|yomitan_import_dictionary') {
+        throw new Error('bad archive');
+      }
+      return null;
+    });
+
+    await expect(
+      importDictionaryFromPath('content://com.android.providers.downloads/2'),
+    ).rejects.toThrow('bad archive');
+
+    // The staged copy is cleared even though the import threw — best-effort
+    // cleanup must run on the failure path too.
+    expect(calls).toEqual([
+      {
+        command: 'plugin:modules|modules_android_stage_content_uri',
+        args: { uri: 'content://com.android.providers.downloads/2' },
+      },
+      {
+        command: 'plugin:modules|yomitan_import_dictionary',
+        args: { zipPath: stagedPath },
+      },
+      {
+        command: 'plugin:modules|modules_android_clear_staged_file',
+        args: { path: stagedPath },
+      },
+    ]);
+  });
+
   it('toggles and deletes by engine id', async () => {
     const calls = installTauri(() => null);
 

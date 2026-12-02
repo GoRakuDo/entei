@@ -1772,9 +1772,12 @@ describe('ModuleSettingsRenderer — the Backup export sink', () => {
     expect(envelope.options.profiles.length).toBeGreaterThan(0);
   });
 
-  it('falls back to a browser download when the save dialog answers a SAF uri', async () => {
-    // Android hands back `content://…`, which no `std::fs::write` can open: the
-    // export must still reach the user, through the webview's own download.
+  it('writes a SAF uri export through the native writer, not a web download', async () => {
+    // Android hands back `content://…`, which no `std::fs::write` can open. The
+    // export must still reach the user, so the whole chosen target — a real
+    // desktop path OR a `content://` URI — is written through the ONE native
+    // sink (`writeTextFileDirect`); there is no `<a download>` fallback that
+    // silently drops the file into the webview's own downloads folder.
     const invoke = installTauri();
     dialogSpies.save.mockResolvedValue('content://com.android.providers.downloads/1');
     const clicked: string[] = [];
@@ -1783,26 +1786,178 @@ describe('ModuleSettingsRenderer — the Backup export sink', () => {
       .mockImplementation(function (this: HTMLAnchorElement) {
         clicked.push(this.download);
       });
-    const originalCreate = URL.createObjectURL;
-    const originalRevoke = URL.revokeObjectURL;
-    URL.createObjectURL = vi.fn(() => 'blob:mock') as typeof URL.createObjectURL;
-    URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL;
     try {
       renderSettings();
       clickExportSetting();
       await waitFor(() =>
         expect(toastSpies.success).toHaveBeenCalledWith('Settings exported.'),
       );
-      expect(writeCalls(invoke)).toHaveLength(0);
-      expect(clicked).toHaveLength(1);
-      expect(clicked[0]).toMatch(
-        /^yomitan-settings-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.json$/,
+      const writes = invoke.mock.calls.filter(
+        ([command]) =>
+          command === 'plugin:modules|modules_android_write_text_to_uri' ||
+          command === 'plugin:modules|modules_write_text_file',
       );
+      expect(writes).toHaveLength(1);
+      expect(writes[0]![0]).toBe(
+        'plugin:modules|modules_android_write_text_to_uri',
+      );
+      const args = writes[0]![1] as {
+        targetUri?: string;
+        path?: string;
+        contents: string;
+      };
+      expect(args.targetUri).toBe('content://com.android.providers.downloads/1');
+      // The envelope is the real settings payload, not a placeholder.
+      const envelope = JSON.parse(args.contents) as {
+        version: number;
+        options: { profiles: unknown[] };
+      };
+      expect(envelope.version).toBe(0);
+      expect(envelope.options.profiles.length).toBeGreaterThan(0);
+      // No webview download was triggered on the side.
+      expect(clicked).toHaveLength(0);
     } finally {
       clickSpy.mockRestore();
-      URL.createObjectURL = originalCreate;
-      URL.revokeObjectURL = originalRevoke;
     }
+  });
+});
+
+describe('ModuleSettingsRenderer — the Android SAF backup routes', () => {
+  type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+  const originalUserAgent = navigator.userAgent;
+
+  function installAndroidTauri(
+    impl: (command: string, args?: Record<string, unknown>) => unknown = () => null,
+  ): Invoke & { mock: { calls: [string, unknown?][] } } {
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) =>
+      impl(command, args),
+    ) as unknown as Invoke & { mock: { calls: [string, unknown?][] } };
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke };
+    // `isAndroid()` sniffs the UA — the only Android signal Tauri v2 exposes.
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36',
+      configurable: true,
+    });
+    return invoke;
+  }
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    Object.defineProperty(navigator, 'userAgent', {
+      value: originalUserAgent,
+      configurable: true,
+    });
+    dialogSpies.save.mockReset();
+    dialogSpies.open.mockReset();
+    toastSpies.success.mockReset();
+    toastSpies.error.mockReset();
+  });
+
+  it('imports a picked Dexie .json by staging the SAF uri, then clears the copy', async () => {
+    const stagedPath = '/data/user/0/entei/cache/staged/yomitan-dictionaries.json';
+    const invoke = installAndroidTauri((command) => {
+      if (command === 'plugin:modules|modules_android_stage_content_uri') return stagedPath;
+      if (command === 'plugin:modules|yomitan_import_dictionary_dexie') {
+        return [
+          {
+            id: 'a1b2c3',
+            title: 'JMdict',
+            revision: 'jmdict-3.5.0',
+            enabled: true,
+            hasFrequencyData: false,
+            createdAt: 1_700_000_000_000,
+            author: null,
+          },
+        ];
+      }
+      return null;
+    });
+    dialogSpies.open.mockResolvedValue('content://com.android.providers.downloads/backup.json');
+    renderSettings();
+    openSection(/Backup/i);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Import Yomitan dictionaries' }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(toastSpies.success).toHaveBeenCalledWith('Imported 1 dictionary.'),
+    );
+    const commands = invoke.mock.calls.map(([command]) => command);
+    expect(commands).toContain('plugin:modules|modules_android_stage_content_uri');
+    expect(commands).toContain('plugin:modules|yomitan_import_dictionary_dexie');
+    expect(commands).toContain('plugin:modules|modules_android_clear_staged_file');
+    // The Dexie import received the STAGED path, not the raw content:// uri.
+    const dexie = invoke.mock.calls.find(
+      ([command]) => command === 'plugin:modules|yomitan_import_dictionary_dexie',
+    );
+    expect((dexie![1] as { jsonPath: string }).jsonPath).toBe(stagedPath);
+    // The staged copy is cleaned up whichever way the import resolved.
+    const cleared = invoke.mock.calls.find(
+      ([command]) => command === 'plugin:modules|modules_android_clear_staged_file',
+    );
+    expect((cleared![1] as { path: string }).path).toBe(stagedPath);
+  });
+
+  it('exports every dictionary straight to a picked SAF uri', async () => {
+    const invoke = installAndroidTauri((command) =>
+      command === 'plugin:modules|modules_android_export_dictionaries_to_uri' ? 2 : null,
+    );
+    dialogSpies.save.mockResolvedValue('content://com.android.providers.downloads/yomitan.json');
+    renderSettings();
+    openSection(/Backup/i);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Export Yomitan dictionaries' }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(toastSpies.success).toHaveBeenCalledWith('Exported 2 dictionaries.'),
+    );
+    const exports = invoke.mock.calls.filter(
+      ([command]) => command === 'plugin:modules|modules_android_export_dictionaries_to_uri',
+    );
+    expect(exports).toHaveLength(1);
+    expect((exports[0]![1] as { targetUri: string }).targetUri).toBe(
+      'content://com.android.providers.downloads/yomitan.json',
+    );
+    // It did NOT fall back to the desktop disk-path exporter.
+    expect(
+      invoke.mock.calls.some(
+        ([command]) => command === 'plugin:modules|yomitan_export_dictionary_dexie',
+      ),
+    ).toBe(false);
+  });
+
+  it('reads the picked settings .json through the SAF text reader', async () => {
+    const invoke = installAndroidTauri((command) =>
+      command === 'plugin:modules|modules_android_read_text_from_uri'
+        ? JSON.stringify({ version: 0, options: { profiles: [] } })
+        : null,
+    );
+    dialogSpies.open.mockResolvedValue('content://com.android.providers.downloads/settings.json');
+    renderSettings();
+    openSection(/Backup/i);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Import Yomitan settings' }));
+    });
+
+    await waitFor(() =>
+      expect(toastSpies.success).toHaveBeenCalledWith('Imported 1 profile.'),
+    );
+    const reads = invoke.mock.calls.filter(
+      ([command]) => command === 'plugin:modules|modules_android_read_text_from_uri',
+    );
+    expect(reads).toHaveLength(1);
+    expect((reads[0]![1] as { uri: string }).uri).toBe(
+      'content://com.android.providers.downloads/settings.json',
+    );
   });
 });
 

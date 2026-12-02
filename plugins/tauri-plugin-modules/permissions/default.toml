@@ -37,4 +37,9 @@ permissions = [
   "allow-stream-youtube",
   "allow-modules-ankidroid-request",
   "allow-modules-ankidroid-check-connection",
+  "allow-modules-android-stage-content-uri",
+  "allow-modules-android-clear-staged-file",
+  "allow-modules-android-export-dictionaries-to-uri",
+  "allow-modules-android-write-text-to-uri",
+  "allow-modules-android-read-text-from-uri",
 ]
