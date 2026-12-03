@@ -1545,12 +1545,12 @@ body[data-page='settings'] .entei-main {
     grid-row: 2;
   }
 
-  /* The row's own control takes row 2's name column, left of the Trash.
-     `display: block` overrides the desktop `display: contents`. No control
-     (no wrapper) → no row 2, and the Trash stays on row 1 via the rule above. */
+  /* The row's own control spans row 2's handle + name columns (1 / 3), left of
+     the Trash. `display: block` overrides the desktop `display: contents`. No
+     control (no wrapper) → no row 2, and the Trash stays on row 1. */
   .entei-module-list-row > .entei-module-list-row-actions > .entei-module-list-row-control {
     display: block;
-    grid-column: 2;
+    grid-column: 1 / 3;
     grid-row: 2;
     min-width: 0;
   }
