@@ -126,6 +126,47 @@ export function switchLocale(locale: Locale): void {
   writePreference(locale);
 }
 
+/**
+ * Re-apply Android safe-area insets to `<html>` after a ClientRouter swap.
+ *
+ * Astro's `swapRootAttributes` resets ALL `<html>` attributes (including
+ * `style`) during SPA navigation, wiping the CSS custom properties that the
+ * `<head>` inline scripts pinned at 0 ms. This function reads the
+ * `__ENTEI_ANDROID_INSETS__` bridge (injected by MainActivity.kt before the
+ * first page load) and restores `--entei-safe-top` / `--entei-safe-bottom`.
+ * No-op on desktop / Tauri / iOS where the bridge is undefined.
+ */
+export function applyAndroidSafeInsets(): void {
+  try {
+    const insets = (
+      window as unknown as {
+        __ENTEI_ANDROID_INSETS__?: {
+          getTopPx?: () => number;
+          getBottomPx?: () => number;
+        };
+      }
+    ).__ENTEI_ANDROID_INSETS__;
+    if (
+      !insets ||
+      typeof insets.getTopPx !== 'function' ||
+      typeof insets.getBottomPx !== 'function'
+    ) {
+      return;
+    }
+    const top = Number(insets.getTopPx());
+    const bottom = Number(insets.getBottomPx());
+    const rootStyle = document.documentElement.style;
+    if (Number.isFinite(top) && top > 0) {
+      rootStyle.setProperty('--entei-safe-top', top + 'px');
+    }
+    if (Number.isFinite(bottom) && bottom > 0) {
+      rootStyle.setProperty('--entei-safe-bottom', bottom + 'px');
+    }
+  } catch {
+    /* Bridge missing or threw — keep env()/0px CSS defaults */
+  }
+}
+
 /** Reveal the page after hydration (removes FOUC hiding class). */
 function revealPage(): void {
   ROOT.classList.remove('entei-hydrating');
@@ -167,6 +208,9 @@ function init(): void {
     });
   }
 
+  // Restore Android safe-area insets wiped by Astro's swapRootAttributes.
+  applyAndroidSafeInsets();
+
   revealPage();
 }
 
@@ -189,6 +233,8 @@ function onSwapLocale(): void {
   if (!ROOT.hasAttribute('data-static-locale')) {
     applyLocale(getSavedLocale());
   }
+  // Restore Android safe-area insets wiped by Astro's swapRootAttributes.
+  applyAndroidSafeInsets();
   revealPage();
 }
 

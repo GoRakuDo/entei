@@ -914,3 +914,46 @@ svg {
   background-color: var(--entei-btn-color);
   color: var(--entei-status-locked);
 }
+
+/* ===== STATUS-BAR SCRIM (Android native shell only) =====
+ * The Android shell paints a transparent status bar (white clock / camera
+ * cutout) over the WebView surface, so scrolled content slides underneath the
+ * clock. The scrim is a fixed, pointer-events-none gradient that fades from
+ * the page background to transparent across the inset height, keeping the
+ * white clock legible without painting a solid black band across the zone.
+ *
+ * `--entei-safe-top` is set by the <head> inline script from the Android
+ * insets bridge and re-applied by locale-switcher after ClientRouter swaps;
+ * everywhere else it resolves to 0px (tokens.css default / desktop), so the
+ * scrim is zero-height and paints nothing.
+ *
+ * z-index: topbar (100) + 20 keeps the scrim above the TopBar's own safe-
+ * area padding but below the skip link (1000) and toaster.
+ *
+ * Declared here (not in either layout <style>) so both BaseLayout and
+ * PlayerLayout share one definition (DRY) — neither layout can inherit the
+ * other's scoped rule because each renders its own <body> subtree.
+ *
+ * OKLCH only — no hex/rgb/hsl/named colours (project rule #1621).
+ */
+.entei-status-bar-scrim {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--entei-safe-top);
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    oklch(5% 0.005 270deg / 0.55),
+    oklch(5% 0.005 270deg / 0)
+  );
+  z-index: calc(var(--entei-z-topbar) + 20);
+}
+
+/* Hide the scrim during native mpv playback: the status bar is transparent
+ * and the video occupies the full screen — a gradient overlay on the top edge
+ * would be visible on the native picture. */
+html.entei-native-video .entei-status-bar-scrim {
+  display: none;
+}

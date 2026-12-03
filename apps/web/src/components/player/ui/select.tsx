@@ -5,6 +5,34 @@ import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from 'lucide-react';
 import * as SelectPrimitive from '@radix-ui/react-select';
 
 import { cn } from '@/lib/utils';
+import { armTouchDismissGhostClickGuard } from '@/components/player/ui/dismiss-touch-guard';
+
+/** Radix's `onPointerDownOutside` payload: a discrete custom event wrapping the
+ *  native `pointerdown` that landed outside the content. */
+type PointerDownOutsideEvent = CustomEvent<{ originalEvent: PointerEvent }>;
+
+/**
+ * Compose the consumer's `onPointerDownOutside` with the touch ghost-click
+ * guard: after a touch/pen tap outside dismisses the dropdown, the SAME
+ * gesture's trailing `click` must not re-open it via
+ * `<SelectTrigger>`'s `onClick`-on-touch (the phone "open, open, open" loop).
+ *
+ * The consumer's handler runs first; if it `preventDefault()`s (keep the
+ * dropdown open) the guard is NOT armed. Mouse and in-overlay item taps are
+ * untouched — see `dismiss-touch-guard.ts`.
+ */
+function composeTouchDismissPointerDownOutside(
+  consumerHandler: ((event: PointerDownOutsideEvent) => void) | undefined,
+) {
+  return (event: PointerDownOutsideEvent): void => {
+    consumerHandler?.(event);
+    if (event.defaultPrevented) return;
+    const original = event.detail?.originalEvent;
+    if (original && original.type === 'pointerdown' && original.pointerType !== 'mouse') {
+      armTouchDismissGhostClickGuard();
+    }
+  };
+}
 
 function Select({
   ...props
@@ -57,6 +85,7 @@ function SelectContent({
   align = 'center',
   sideOffset = 4,
   collisionPadding = 16,
+  onPointerDownOutside,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Content>) {
   return (
@@ -74,6 +103,7 @@ function SelectContent({
         align={align}
         sideOffset={sideOffset}
         collisionPadding={collisionPadding}
+        onPointerDownOutside={composeTouchDismissPointerDownOutside(onPointerDownOutside)}
         {...props}
       >
         <SelectScrollUpButton />

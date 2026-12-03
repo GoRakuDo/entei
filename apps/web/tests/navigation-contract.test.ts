@@ -1623,3 +1623,116 @@ describe('ClientRouter SPA navigation contract', () => {
     }
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  16. Android safe-area insets restored after ClientRouter swap             */
+/* -------------------------------------------------------------------------- */
+/* Astro's `swapRootAttributes` clears ALL <html> attributes (including
+   `style`) during SPA navigation. The <head> inline scripts only run on
+   initial page load, so after the first ClientRouter transition the
+   `--entei-safe-top` / `--entei-safe-bottom` custom properties are gone.
+   `locale-switcher.ts` must re-apply them via `applyAndroidSafeInsets()` in
+   both `astro:after-swap` and `astro:page-load` handlers. */
+describe('Android safe insets restored after ClientRouter swap', () => {
+  const INSETS_BRIDGE = '__ENTEI_ANDROID_INSETS__';
+
+  /** Install a mock Android insets bridge on `window`. */
+  function mockBridge(top: number, bottom: number): void {
+    (window as unknown as Record<string, unknown>)[INSETS_BRIDGE] = {
+      getTopPx: () => top,
+      getBottomPx: () => bottom,
+    };
+  }
+
+  /** Remove the mock bridge and any inline style from <html>. */
+  function cleanup(): void {
+    delete (window as unknown as Record<string, unknown>)[INSETS_BRIDGE];
+    document.documentElement.removeAttribute('style');
+  }
+
+  afterEach(cleanup);
+
+  it('astro:after-swap re-applies --entei-safe-top and --entei-safe-bottom when bridge is present', () => {
+    // Simulate swapRootAttributes: removes the style attribute entirely.
+    document.documentElement.removeAttribute('style');
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('');
+
+    mockBridge(48, 24);
+
+    document.dispatchEvent(new Event('astro:after-swap'));
+
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('48px');
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-bottom'),
+    ).toBe('24px');
+  });
+
+  it('astro:page-load re-applies safe insets when bridge is present', () => {
+    document.documentElement.removeAttribute('style');
+
+    mockBridge(48, 24);
+
+    document.dispatchEvent(new Event('astro:page-load'));
+
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('48px');
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-bottom'),
+    ).toBe('24px');
+  });
+
+  it('does not set safe inset vars when bridge is absent (desktop / Tauri / iOS)', () => {
+    document.documentElement.removeAttribute('style');
+    // No __ENTEI_ANDROID_INSETS__ on window.
+
+    document.dispatchEvent(new Event('astro:after-swap'));
+
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('');
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-bottom'),
+    ).toBe('');
+  });
+
+  it('does not set vars when insets report zero', () => {
+    document.documentElement.removeAttribute('style');
+
+    mockBridge(0, 0);
+
+    document.dispatchEvent(new Event('astro:after-swap'));
+
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('');
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-bottom'),
+    ).toBe('');
+  });
+
+  it('safe inset vars survive across two consecutive swap cycles', () => {
+    mockBridge(48, 24);
+
+    // First swap
+    document.documentElement.removeAttribute('style');
+    document.dispatchEvent(new Event('astro:after-swap'));
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('48px');
+
+    // Second swap — simulates navigating to another page
+    document.documentElement.removeAttribute('style');
+    document.dispatchEvent(new Event('astro:page-load'));
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-top'),
+    ).toBe('48px');
+    expect(
+      document.documentElement.style.getPropertyValue('--entei-safe-bottom'),
+    ).toBe('24px');
+  });
+});

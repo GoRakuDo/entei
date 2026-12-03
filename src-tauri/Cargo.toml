@@ -32,3 +32,7 @@ tauri-plugin-database = { path = "../plugins/tauri-plugin-database" }
 tauri-plugin-mcp-bridge = "0.13.2"
 tauri-plugin-dialog = "2"
 open = "5.4"
+
+[profile.release]
+strip = true
+lto = "thin"

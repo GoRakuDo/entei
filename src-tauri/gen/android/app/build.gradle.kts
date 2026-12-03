@@ -48,6 +48,24 @@ android {
                   exclude("build/**")
                 }.files.toTypedArray()
             )
+            // Sign with keystore.properties (production) if present; otherwise fall
+            // back to the debug key so local release builds install directly on a
+            // device without a separate signing setup.
+            val keystorePropsFile = rootProject.file("keystore.properties")
+            if (keystorePropsFile.exists()) {
+                val keystoreProps = Properties().apply {
+                    keystorePropsFile.inputStream().use { load(it) }
+                }
+                signingConfigs.create("release") {
+                    storeFile = file(keystoreProps.getProperty("storeFile"))
+                    storePassword = keystoreProps.getProperty("storePassword")
+                    keyAlias = keystoreProps.getProperty("keyAlias")
+                    keyPassword = keystoreProps.getProperty("keyPassword")
+                }
+                signingConfig = signingConfigs.getByName("release")
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions {
@@ -56,6 +74,11 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+    lint {
+        // Anki-Android API AAR bundles AnkiDroid's internal lint rules, which
+        // fail on Tauri's generated strings.xml and RustWebChromeClient.kt.
+        disable += setOf("DuplicateCrowdInStrings", "DirectDateInstantiation")
     }
 }
 

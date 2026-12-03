@@ -267,6 +267,10 @@ async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, St
 /// channel the Android plugin does not control). Unwrapping it here keeps one
 /// failure shape for the web layer: `modules_open_apkg` rejects with the reason
 /// on Android exactly as AnkiConnect does on the desktop.
+///
+/// Only the Android invoke route reads it, so a desktop build would otherwise
+/// flag it unused (the unit tests still exercise it everywhere).
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 fn envelope_error(reply: &serde_json::Value) -> Option<String> {
     reply
         .get("error")

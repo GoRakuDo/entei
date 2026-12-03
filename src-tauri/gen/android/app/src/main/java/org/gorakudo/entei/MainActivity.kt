@@ -1,49 +1,72 @@
 package org.gorakudo.entei
 
+import android.annotation.SuppressLint
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlin.math.ceil
 
 class MainActivity : TauriActivity() {
-  // Entei base dark color (#0A0A0C). Used for window / webview / system-bar backgrounds
-  // so a white flash never appears on launch or page transitions, and status bar text
-  // stays white (visible) on top of the dark background.
+  // Entei base dark color (#0A0A0C). Used for window / webview backgrounds so a white
+  // flash never appears on launch or page transitions. System bars are fully transparent
+  // (see below) so the starfield / scrolling content shows through behind them.
   private val enteiBackground: Int = Color.rgb(0x0A, 0x0A, 0x0C)
+
+  // Live safe-area insets in CSS px, published to the WebView via the InsetsBridge and a
+  // --entei-safe-top / --entei-safe-bottom custom property. Android WebView does not always
+  // expose env(safe-area-inset-top), so we bridge the native value directly.
+  @Volatile
+  private var safeTopCssPx: Int = 0
+
+  @Volatile
+  private var safeBottomCssPx: Int = 0
+
+  private var activeWebView: WebView? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
     // Draw behind the system bars so the insets listener below is the single source of
-    // padding on every OS version (Android 11–17). Background + white system-bar icons
-    // are set below, so the status bar renders dark with white clock / icons.
+    // padding on every OS version (Android 11–17). The bars themselves are transparent, so
+    // the WebView (extended to y = 0 below) shows the starfield / content behind them.
     WindowCompat.setDecorFitsSystemWindows(window, false)
 
     // Dark window background: no white flash before the WebView paints.
     window.setBackgroundDrawable(ColorDrawable(enteiBackground))
 
-    // Dark system bars so the clock / status icons render white on the dark background.
+    // Fully transparent system bars: the status / navigation bar no longer paints an opaque
+    // black band, so scrolled cards and the starfield background show through behind them.
     @Suppress("DEPRECATION")
-    window.statusBarColor = enteiBackground
+    window.statusBarColor = Color.TRANSPARENT
     @Suppress("DEPRECATION")
-    window.navigationBarColor = enteiBackground
+    window.navigationBarColor = Color.TRANSPARENT
 
+    // Stop the OS from laying a semi-transparent contrast scrim over the transparent bars.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      window.isStatusBarContrastEnforced = false
+      window.isNavigationBarContrastEnforced = false
+    }
+
+    // Keep clock / status icons white on the transparent bars for legibility over the
+    // dark starfield and over scrolled content.
     WindowInsetsControllerCompat(window, window.decorView).apply {
       isAppearanceLightStatusBars = false
       isAppearanceLightNavigationBars = false
     }
 
     // Single source of padding on all OS versions (Android 15/16/17 enforce edge-to-edge
-    // for targetSdk >= 35, where setDecorFitsSystemWindows(true) is ignored). Padding the
-    // content view by systemBars + displayCutout keeps the app below the status bar /
-    // camera cut-out, and including the IME keeps inputs visible when the keyboard opens.
-    // Fullscreen playback (system bars hidden) naturally collapses the top inset to 0.
+    // for targetSdk >= 35, where setDecorFitsSystemWindows(true) is ignored). The WebView is
+    // extended to the very top (top = 0) so content scrolls behind the transparent status
+    // bar; only the left / right (landscape camera cut-outs) and the IME (keyboard) insets
+    // are applied as padding. Fullscreen playback (system bars hidden) collapses to no insets.
     val contentView = findViewById<View>(android.R.id.content)
     contentView?.let { root ->
       root.setBackgroundColor(enteiBackground)
@@ -52,7 +75,27 @@ class MainActivity : TauriActivity() {
           WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
         )
         val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-        view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+
+        val density = resources.displayMetrics.density
+        val topCssPx = ceil(bars.top / density).toInt()
+        // CSS var --entei-safe-bottom = system bottom bar (nav / gesture bar) only.
+        // The keyboard physically pushes the view via setPadding below; it must NOT
+        // leak into the CSS safe-area variable.
+        val safeBottom = bars.bottom
+        val keyboardPaddingBottom = if (ime.bottom > bars.bottom) ime.bottom else 0
+        val bottomCssPx = ceil(safeBottom / density).toInt()
+
+        safeTopCssPx = topCssPx
+        safeBottomCssPx = bottomCssPx
+
+        // top = 0 extends the WebView under the transparent status bar. The bottom padding
+        // is only non-zero while the soft keyboard is open, so it protects the input field.
+        view.setPadding(bars.left, 0, bars.right, keyboardPaddingBottom)
+
+        publishSafeAreaInsets()
+        // We forward exact insets to the web layer via __ENTEI_ANDROID_INSETS__ /
+        // evaluateJavascript, so returning CONSUMED prevents WebView from applying a
+        // second, duplicated env() inset on top of ours.
         WindowInsetsCompat.CONSUMED
       }
       ViewCompat.requestApplyInsets(root)
@@ -76,10 +119,43 @@ class MainActivity : TauriActivity() {
     } catch (_: Throwable) {}
   }
 
+  @SuppressLint("JavascriptInterface")
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     // Match the WebView background to the Entei dark color so no white frame is visible
     // while content loads or during transparent-WebView transitions.
     webView.setBackgroundColor(enteiBackground)
+
+    activeWebView = webView
+    webView.addJavascriptInterface(InsetsBridge(), "__ENTEI_ANDROID_INSETS__")
+    // Push the current insets in case they were resolved before the WebView existed.
+    publishSafeAreaInsets()
+  }
+
+  /** Push the latest safe-area insets into the WebView as CSS custom properties. */
+  private fun publishSafeAreaInsets() {
+    val webView = activeWebView ?: return
+    val js = buildString {
+      if (safeTopCssPx > 0) {
+        append("document.documentElement.style.setProperty('--entei-safe-top','${safeTopCssPx}px');")
+      } else {
+        append("document.documentElement.style.removeProperty('--entei-safe-top');")
+      }
+      if (safeBottomCssPx > 0) {
+        append("document.documentElement.style.setProperty('--entei-safe-bottom','${safeBottomCssPx}px');")
+      } else {
+        append("document.documentElement.style.removeProperty('--entei-safe-bottom');")
+      }
+    }
+    webView.post { webView.evaluateJavascript(js, null) }
+  }
+
+  /** Bridges native safe-area insets (CSS px) into the WebView. */
+  private inner class InsetsBridge {
+    @JavascriptInterface
+    fun getTopPx(): Int = safeTopCssPx
+
+    @JavascriptInterface
+    fun getBottomPx(): Int = safeBottomCssPx
   }
 }

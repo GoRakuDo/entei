@@ -69,7 +69,7 @@ const dictionary: Dictionary = getDictionary(locale);
   <head>
     <meta charset="utf-8" />
     <style is:inline>/* = tokens.css --entei-bg */html{background-color:oklch(5% 0.005 270deg);color-scheme:dark;}</style>
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <ClientRouter fallback="swap" />
     <SeoHead
       locale={locale}
@@ -118,9 +118,48 @@ const dictionary: Dictionary = getDictionary(locale);
         }
       })();
     </script>
+    {
+      /*
+       * Android transparent status-bar insets — pre-paint.
+       *
+       * MainActivity.kt sets `window.statusBarColor = TRANSPARENT` and exposes
+       * the on-display insets (clock/camera-cutout + gesture bar) via the
+       * `__ENTEI_ANDROID_INSETS__` JS bridge. The bridge is injected into the
+       * WebView before the first page load, so this synchronous head script can
+       * read `getTopPx()` / `getBottomPx()` and pin `--entei-safe-top` /
+       * `--entei-safe-bottom` on `<html>` at 0ms — before any layout paints —
+       * letting `tokens.css`'s `env(safe-area-inset-top, 0px)` default resolve
+       * to the real Android values (WebView does not populate `env()` for a
+       * transparent status bar).
+       *
+       * On desktop browsers, Tauri, iOS, or any non-Android surface the bridge
+       * is undefined and this is a no-op: the CSS defaults (`0px`) stay in
+       * force and layout is unchanged.
+       */
+    }
+    <script is:inline>
+      (function () {
+        try {
+          var insets = window.__ENTEI_ANDROID_INSETS__;
+          if (!insets || typeof insets.getTopPx !== 'function' || typeof insets.getBottomPx !== 'function') return;
+          var top = Number(insets.getTopPx());
+          var bottom = Number(insets.getBottomPx());
+          var rootStyle = document.documentElement.style;
+          if (Number.isFinite(top) && top > 0) {
+            rootStyle.setProperty('--entei-safe-top', top + 'px');
+          }
+          if (Number.isFinite(bottom) && bottom > 0) {
+            rootStyle.setProperty('--entei-safe-bottom', bottom + 'px');
+          }
+        } catch (e) {
+          /* Bridge missing or threw — keep env()/0px CSS defaults */
+        }
+      })();
+    </script>
   </head>
   <body data-page={pageId}>
     <InteractiveBackground />
+    <div class="entei-status-bar-scrim" aria-hidden="true"></div>
     <a class="entei-skip-link" href="#entei-main" data-i18n="nav.skipToMain">
       {dictionary.nav.skipToMain}
     </a>

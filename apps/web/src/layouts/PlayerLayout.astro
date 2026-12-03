@@ -48,7 +48,7 @@ const dictionary: Dictionary = getDictionary(locale);
 <html lang={locale}>
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <SeoHead locale={locale} path={path} noindex={noindex} />
 
     <script is:inline>
@@ -75,9 +75,40 @@ const dictionary: Dictionary = getDictionary(locale);
         }
       })();
     </script>
+    {
+      /*
+       * Android transparent status-bar insets — pre-paint.
+       * See BaseLayout.astro for the full comment. Reads the native
+       * `__ENTEI_ANDROID_INSETS__` bridge synchronously so Player's sticky
+       * media area and back-control header start below the camera cutout /
+       * clock at 0ms; no-op on desktop / Tauri / iOS where the bridge is
+       * undefined and tokens.css's `env(safe-area-inset-*, 0px)` defaults
+       * remain in force.
+       */
+    }
+    <script is:inline>
+      (function () {
+        try {
+          var insets = window.__ENTEI_ANDROID_INSETS__;
+          if (!insets || typeof insets.getTopPx !== 'function' || typeof insets.getBottomPx !== 'function') return;
+          var top = Number(insets.getTopPx());
+          var bottom = Number(insets.getBottomPx());
+          var rootStyle = document.documentElement.style;
+          if (Number.isFinite(top) && top > 0) {
+            rootStyle.setProperty('--entei-safe-top', top + 'px');
+          }
+          if (Number.isFinite(bottom) && bottom > 0) {
+            rootStyle.setProperty('--entei-safe-bottom', bottom + 'px');
+          }
+        } catch (e) {
+          /* Bridge missing or threw — keep env()/0px CSS defaults */
+        }
+      })();
+    </script>
   </head>
   <body>
     <InteractiveBackground />
+    <div class="entei-status-bar-scrim" aria-hidden="true"></div>
     <a class="entei-skip-link" href="#entei-main" data-i18n="nav.skipToMain">
       {dictionary.nav.skipToMain}
     </a>

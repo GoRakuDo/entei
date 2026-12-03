@@ -39,7 +39,8 @@ import '@styles/timeline.css';
 
   @media (max-width: 767px) {
     :global(#entei-main .entei-main-inner) {
-      padding-block: 0 calc(var(--entei-space-24) + var(--entei-dock-height));
+      /* --entei-dock-height already includes --entei-safe-bottom; do not add it again. */
+      padding-block: var(--entei-safe-top) calc(var(--entei-space-24) + var(--entei-dock-height));
     }
   }
 

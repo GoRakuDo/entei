@@ -241,7 +241,7 @@ body[data-page='settings'] .entei-main {
   display: flex;
   flex-direction: column;
   gap: var(--entei-space-8);
-  padding-inline-start: var(--entei-space-16);
+  padding-inline-start: var(--entei-space-32);
 }
 
 .entei-settings-nav-item--child {
@@ -2101,7 +2101,8 @@ body[data-page='settings'] .entei-main {
 
   .entei-settings-mobile-header {
     margin: 0;
-    padding: var(--entei-space-16) var(--entei-gutter) 0;
+    padding: calc(var(--entei-safe-top) + var(--entei-space-16))
+      var(--entei-gutter) 0;
   }
 
   .entei-settings-content {
