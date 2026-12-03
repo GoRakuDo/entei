@@ -1425,19 +1425,22 @@ body[data-page='settings'] .entei-main {
 }
 
 @media (max-width: 767px) {
-  /* Wireframe (mobile): each dictionary row is a TWO-LINE card.
+  /* Wireframe (mobile): each dictionary row is a TWO-LINE card on a THREE-column
+       grid — handle | name + revision (ONE truncated line) | trailing control.
 
-       row 1   handle | name + revision metadata (ONE truncated line) | Switch | Trash
+       row 1   handle (col 1) | name + revision metadata (col 2) | Switch (col 3)
        ----    subtle 1px divider (only when the row has its own control)
-       row 2   the row's own control ("Definitions collapsible"), full width
+       row 2   the row's own control ("Definitions collapsible", col 2) | Trash (col 3)
 
      The DOM order is handle | text | actions, and the actions box holds
      [control, Switch, Trash] — the control comes BEFORE the switch, the opposite
      of the visual order we want. So the actions box is `display: contents`, which
      promotes its children (the control wrapper, the Switch, the delete button) to
-     grid items of the row itself; each is then placed explicitly. The control
-     wrapper (`.entei-module-list-row-control`) drops to a full-width row 2 with the
-     divider as its `border-top`, while Switch + Trash sit on row 1 beside the name.
+     grid items of the row itself; each is then placed explicitly. Three columns
+     (not four/five) keeps the whole width for the name on row 1, and lets the
+     control and the Trash SHARE row 2's two right-hand columns instead of
+     squeezing the name on row 1. The divider is the row's own `::before`, spanning
+     the full card width.
      On desktop the wrapper is `display: contents` and the actions box is a normal
      flex row, so none of this applies.
 
@@ -1447,7 +1450,7 @@ body[data-page='settings'] .entei-main {
      and the row drops to a 2-column grid, so the label + bar get the full width
      and never truncate. */
   .entei-module-list-row {
-    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     row-gap: var(--entei-space-12);
   }
 
@@ -1516,33 +1519,59 @@ body[data-page='settings'] .entei-main {
     display: contents;
   }
 
-  /* Switch + Trash stay on row 1, to the right of the name, side by side and
-     never wrapping. Columns 3 and 4 are `auto`, so a row without a toggle or
-     without a delete simply leaves that column empty while the other keeps its
-     place at the card's right edge. */
+  /* Switch stays on row 1, in the single trailing control column to the right
+     of the name. Column 3 is `auto`, so a row without a toggle simply leaves
+     that column empty while the rest keep their place. */
   .entei-module-list-row > .entei-module-list-row-actions > [data-slot='switch'] {
     grid-column: 3;
     grid-row: 1;
   }
 
-  .entei-module-list-row > .entei-module-list-row-actions > .entei-module-list-remove {
-    grid-column: 4;
+  /* A row WITHOUT its own control keeps the Trash on row 1, in the same
+     trailing column as the Switch, exactly as before. */
+  .entei-module-list-row:not(:has(> .entei-module-list-row-actions > .entei-module-list-row-control))
+    > .entei-module-list-row-actions > .entei-module-list-remove {
+    grid-column: 3;
     grid-row: 1;
   }
 
-  /* The row's own control drops to a full-width row 2. The divider is the
-     wrapper's `border-top`; `row-gap` above it and `padding-top` below it give
-     even ~12px breathing room on both sides. `display: block` overrides the
-     desktop `display: contents`. No control (no wrapper) → no row 2, no divider. */
-  .entei-module-list-row > .entei-module-list-row-control {
-    display: block;
-    grid-column: 1 / -1;
+  /* With a control, the Trash drops to row 2's trailing column — directly
+     under the Switch — so it stops squeezing the dictionary name on row 1.
+     `auto` placement would resolve to row 1 after the switch, so it is
+     placed explicitly. */
+  .entei-module-list-row:has(> .entei-module-list-row-actions > .entei-module-list-row-control)
+    > .entei-module-list-row-actions > .entei-module-list-remove {
+    grid-column: 3;
     grid-row: 2;
-    padding-top: var(--entei-space-12);
+  }
+
+  /* The row's own control takes row 2's name column, left of the Trash.
+     `display: block` overrides the desktop `display: contents`. No control
+     (no wrapper) → no row 2, and the Trash stays on row 1 via the rule above. */
+  .entei-module-list-row > .entei-module-list-row-actions > .entei-module-list-row-control {
+    display: block;
+    grid-column: 2;
+    grid-row: 2;
+    min-width: 0;
+  }
+
+  /* Divider between row 1 and row 2. Drawn by the row's own `::before` (which
+     only exists once a row has a control — `:has`) so it spans the full card
+     width, not just the control's column. */
+  .entei-module-list-row:has(> .entei-module-list-row-actions > .entei-module-list-row-control)::before {
+    content: '';
+    grid-column: 1 / -1;
+    grid-row: 1;
+    justify-self: stretch;
+    align-self: end;
+    height: 0;
     border-top: 1px solid oklch(100% 0 0deg / 0.08);
   }
 
-  .entei-module-list-row > .entei-module-list-row-control .entei-module-list-select {
+  .entei-module-list-row
+    > .entei-module-list-row-actions
+    > .entei-module-list-row-control
+    .entei-module-list-select {
     width: 100%;
     min-width: 0;
   }
