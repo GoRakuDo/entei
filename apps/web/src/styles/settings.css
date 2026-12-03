@@ -1415,71 +1415,134 @@ body[data-page='settings'] .entei-main {
   color: var(--entei-text-secondary);
 }
 
+/* Wrapper around a row's own control (renderControl). On desktop it is
+   `display: contents`, so the control remains a direct flex child of the
+   actions row exactly as before — the wrapper is invisible and desktop is
+   pixel-identical. Only the mobile block below turns it into a real box so the
+   control can drop onto a full-width second line under a divider. */
+.entei-module-list-row-control {
+  display: contents;
+}
+
 @media (max-width: 767px) {
-  /* Below 768px the row is one narrow column, so a 360px phone cannot fit the
-     handle + name + a 9rem select + switch + delete on ONE line — the name
-     collapsed to two characters and the delete button escaped the card. The row
-     becomes TWO grid rows instead, and every element keeps the DOM order the
-     component already emits (handle | text | actions), so this is CSS-only:
+  /* Wireframe (mobile): each dictionary row is a TWO-LINE card.
 
-       row 1  handle | dictionary name + metadata (full remaining width, fully
-                       readable — no more two-character squeeze)
-       row 2  actions spanning the whole row (select + switch + delete), all
-                       inside the card border — nothing overflows.
+       row 1   handle | name + revision metadata (ONE truncated line) | Switch | Trash
+       ----    subtle 1px divider (only when the row has its own control)
+       row 2   the row's own control ("Definitions collapsible"), full width
 
-     `.entei-module-list-row--importing` reuses this grid unchanged: its handle
-     is a non-draggable span, its text is the IMPORTING label + progress bar (which
-     now gets the full row-1 width), and its echo switch/delete land on row 2 like
-     a real row. */
+     The DOM order is handle | text | actions, and the actions box holds
+     [control, Switch, Trash] — the control comes BEFORE the switch, the opposite
+     of the visual order we want. So the actions box is `display: contents`, which
+     promotes its children (the control wrapper, the Switch, the delete button) to
+     grid items of the row itself; each is then placed explicitly. The control
+     wrapper (`.entei-module-list-row-control`) drops to a full-width row 2 with the
+     divider as its `border-top`, while Switch + Trash sit on row 1 beside the name.
+     On desktop the wrapper is `display: contents` and the actions box is a normal
+     flex row, so none of this applies.
+
+     `.entei-module-list-row--importing` has no control wrapper: its text is the
+     IMPORTING label + progress bar (kept stacked, never inlined) on row 1. On a
+     phone its decorative `aria-hidden` Switch/delete echo is hidden (see below)
+     and the row drops to a 2-column grid, so the label + bar get the full width
+     and never truncate. */
   .entei-module-list-row {
-    grid-template-columns: auto minmax(0, 1fr);
-    row-gap: var(--entei-space-8);
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    row-gap: var(--entei-space-12);
   }
 
-  /* The handle spans BOTH rows so it stays vertically centred against the whole
-     (taller) two-row card, not just the name line. */
+  /* The importing PLACEHOLDER row is not a real item: its switch/delete are a
+     non-interactive `aria-hidden` echo of a real row's silhouette. Left in the
+     4-column grid they take columns 3 + 4 and squeeze "IMPORTING 100%" + the
+     progress bar down to ~110px (truncating the label). They carry no
+     information, so on a narrow phone we drop them and the 2-column grid above
+     gives the label + bar the full width. The child combinator (`row > actions`)
+     out-specifies the `display: contents` flatten rule below, so this wins
+     regardless of order. Safe to hide: they are `aria-hidden` and no test
+     asserts their visibility. */
+  .entei-module-list-row--importing {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .entei-module-list-row.entei-module-list-row--importing > .entei-module-list-row-actions {
+    display: none;
+  }
+
+  /* Compact handle frees width for the name on a 360px screen; still centred on
+     the 44px row line. When a row has NO handle the leading `auto` column
+     collapses to 0, but the base `column-gap` (space-8) still applies before the
+     text column, so the name is inset ~8px from the card's left padding. */
   .entei-module-list-row > .entei-module-list-handle {
     grid-column: 1;
-    grid-row: 1 / span 2;
+    grid-row: 1;
+    width: 2rem;
     align-self: center;
   }
 
-  .entei-module-list-row-text {
+  /* The text block is placed explicitly (it is NOT auto-placed) so the control
+     wrapper below can safely claim row 2. */
+  .entei-module-list-row .entei-module-list-row-text {
     grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+  }
+
+  /* Name + revision read as ONE line and truncate together ("JMdict [2025-11-01]
+     rev.JMd…"). The block carries the ellipsis; the two spans flow inline inside
+     it. Scoped to real rows only — the importing row keeps its stacked label +
+     progress bar. */
+  .entei-module-list-row:not(.entei-module-list-row--importing) .entei-module-list-row-text {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .entei-module-list-row:not(.entei-module-list-row--importing) .entei-module-list-row-name,
+  .entei-module-list-row:not(.entei-module-list-row--importing) .entei-module-list-row-meta {
+    display: inline;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .entei-module-list-row:not(.entei-module-list-row--importing) .entei-module-list-row-meta {
+    margin-inline-start: var(--entei-space-8);
+  }
+
+  /* Flatten the actions box so its children become row-grid items. Scoped to a
+     DIRECT child of the row (like the handle rule above) so it never leaks into
+     a nested list or a `.entei-module-list-row-actions` used elsewhere. */
+  .entei-module-list-row > .entei-module-list-row-actions {
+    display: contents;
+  }
+
+  /* Switch + Trash stay on row 1, to the right of the name, side by side and
+     never wrapping. Columns 3 and 4 are `auto`, so a row without a toggle or
+     without a delete simply leaves that column empty while the other keeps its
+     place at the card's right edge. */
+  .entei-module-list-row > .entei-module-list-row-actions > [data-slot='switch'] {
+    grid-column: 3;
     grid-row: 1;
   }
 
-  .entei-module-list-row-actions {
-    /* Column 2 only, NOT `1 / -1`: the handle occupies column 1 across BOTH rows
-       (`grid-row: 1 / span 2`), so an actions box starting at column 1 would land
-       in cell (col 1, row 2) — directly under the handle's lower half — and on a
-       real device the Select's hit area overlapped the handle by ~6px, stealing
-       taps. Starting at column 2 keeps the actions in their own column, clear of
-       the handle by the row's column gap. Column 1 is `auto`, so on a row with NO
-       handle (e.g. a list that is not ordered) it collapses to 0 width and the
-       actions simply start at the card's left padding — still fully inside the
-       card either way. */
-    grid-column: 2 / -1;
-    grid-row: 2;
-    width: 100%;
-    /* Wrapping layout: the Select takes a full line of its own and Switch +
-       Trash wrap onto the trailing line, right-aligned. This frees the Select
-       from the `44px switch + 44px trash + gaps` squeeze that truncated
-       "Not collapsible" to "Not colla…" on a 360px screen. */
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    align-items: center;
-    gap: var(--entei-space-8) var(--entei-space-12);
+  .entei-module-list-row > .entei-module-list-row-actions > .entei-module-list-remove {
+    grid-column: 4;
+    grid-row: 1;
   }
 
-  /* The row's own control ("Definitions collapsible") claims a FULL line so its
-     label is never cut off on a 360px phone (the DOM order already puts it
-     before the switch, so it lands on the first wrapped line). `min-width: 0`
-     releases its desktop 11rem floor; `width: 100%` + `flex-basis: 100%` force
-     the wrap. Switch and Trash keep their natural touch size on the line below,
-     still clear of the handle in column 1. */
-  .entei-module-list-row-actions .entei-module-list-select {
-    flex: 1 0 100%;
+  /* The row's own control drops to a full-width row 2. The divider is the
+     wrapper's `border-top`; `row-gap` above it and `padding-top` below it give
+     even ~12px breathing room on both sides. `display: block` overrides the
+     desktop `display: contents`. No control (no wrapper) → no row 2, no divider. */
+  .entei-module-list-row > .entei-module-list-row-control {
+    display: block;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-top: var(--entei-space-12);
+    border-top: 1px solid oklch(100% 0 0deg / 0.08);
+  }
+
+  .entei-module-list-row > .entei-module-list-row-control .entei-module-list-select {
     width: 100%;
     min-width: 0;
   }

@@ -492,7 +492,17 @@ export function ModuleListManager({
                   )}
                 </div>
                 <div className="entei-module-list-row-actions">
-                  {row.renderControl?.({ disabled: isRemoving })}
+                  {/* The row's own control is wrapped so the mobile layout can drop
+                      it onto a full-width second line (below a divider) while the
+                      switch + delete stay beside the name on the first line. On
+                      desktop the wrapper is `display: contents`, so the control is
+                      still a direct flex child of the actions row — desktop is
+                      pixel-identical. */}
+                  {row.renderControl && (
+                    <div className="entei-module-list-row-control">
+                      {row.renderControl({ disabled: isRemoving })}
+                    </div>
+                  )}
                   {onToggle !== undefined && (
                     <Switch
                       checked={row.enabled}
