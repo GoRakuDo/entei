@@ -1462,16 +1462,25 @@ body[data-page='settings'] .entei-main {
     grid-column: 2 / -1;
     grid-row: 2;
     width: 100%;
-    gap: var(--entei-space-12);
+    /* Wrapping layout: the Select takes a full line of its own and Switch +
+       Trash wrap onto the trailing line, right-aligned. This frees the Select
+       from the `44px switch + 44px trash + gaps` squeeze that truncated
+       "Not collapsible" to "Not colla…" on a 360px screen. */
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: var(--entei-space-8) var(--entei-space-12);
   }
 
-  /* The row's own control ("Definitions collapsible") fills the free space of
-     the actions row so its label is never cut off, while the switch and delete
-     keep their natural size at the trailing edge. `min-width: 0` lets it shrink
-     below its desktop 11rem floor; `width: auto` hands sizing to flex. */
+  /* The row's own control ("Definitions collapsible") claims a FULL line so its
+     label is never cut off on a 360px phone (the DOM order already puts it
+     before the switch, so it lands on the first wrapped line). `min-width: 0`
+     releases its desktop 11rem floor; `width: 100%` + `flex-basis: 100%` force
+     the wrap. Switch and Trash keep their natural touch size on the line below,
+     still clear of the handle in column 1. */
   .entei-module-list-row-actions .entei-module-list-select {
-    flex: 1 1 auto;
-    width: auto;
+    flex: 1 0 100%;
+    width: 100%;
     min-width: 0;
   }
 }

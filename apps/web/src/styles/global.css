@@ -643,6 +643,49 @@ svg {
     color: var(--entei-text-secondary) !important;
     border-color: oklch(100% 0 0deg / 0.08) !important;
   }
+
+  /* Action / Anki / Mining-Send buttons: on touch, :active gives a transient
+     gold glow + press-scale; on release it fades back to rest in <1s. The
+     desktop :hover rule is gated to (hover:hover) and (min-width:768px) in
+     settings-shared.css / player.css, so no sticky :hover glow can exist on
+     mobile. The 0.9s transition lives on the RESTING state so the finger-lift
+     fade is animated (transitions read from the destination state).
+     `:not(:disabled)` lifts specificity to (0,2,0) so it outranks the flat
+     (0,1,0) `transition` declarations in player.css, which loads after
+     global.css via PlayerLayout.astro — without it player.css's 150ms
+     fast-ease would win and the glow would snap off instead of fading. */
+  .entei-action-btn:not(:disabled),
+  .entei-anki-connect-btn:not(:disabled),
+  .entei-mining-export-send-btn:not(:disabled) {
+    transition:
+      color 0.9s var(--entei-ease-productive),
+      box-shadow 0.9s var(--entei-ease-productive),
+      opacity var(--entei-duration-fast) var(--entei-ease-productive),
+      transform var(--entei-duration-fast) var(--entei-ease-productive);
+  }
+
+  .entei-action-btn:active:not(:disabled),
+  .entei-anki-connect-btn:active:not(:disabled),
+  .entei-mining-export-send-btn:active:not(:disabled) {
+    transition: none;
+    transform: scale(0.98);
+    opacity: 0.95;
+    box-shadow: 0 4px 12px
+      color-mix(in oklch, var(--entei-accent) 20%, transparent);
+  }
+
+  /* Destructive reset keeps its red label on press; every other action-btn
+     flashes gold while pressed. */
+  .entei-action-btn:not(.entei-module-backup-reset-btn):active:not(:disabled),
+  .entei-anki-connect-btn:active:not(:disabled),
+  .entei-mining-export-send-btn:active:not(:disabled) {
+    color: var(--entei-status-locked);
+  }
+
+  .entei-action-btn:not(.entei-module-backup-reset-btn):active:not(:disabled) svg,
+  .entei-anki-connect-btn:active:not(:disabled) svg {
+    color: var(--entei-status-locked);
+  }
 }
 
 /* ===== DESKTOP LANGUAGE COMBOBOX (NAVIGATION_BAR.md §3) =====

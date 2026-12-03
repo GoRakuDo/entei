@@ -2113,17 +2113,19 @@ html.entei-native-video .entei-player-video {
   align-self: stretch;
 }
 
-.entei-action-btn:hover,
-.entei-anki-connect-btn:hover {
-  color: var(--entei-status-locked);
-  opacity: 0.92;
-  box-shadow: 0 4px 12px
-    color-mix(in oklch, var(--entei-accent) 20%, transparent);
-}
+@media (hover: hover) and (min-width: 768px) {
+  .entei-action-btn:hover,
+  .entei-anki-connect-btn:hover {
+    color: var(--entei-status-locked);
+    opacity: 0.92;
+    box-shadow: 0 4px 12px
+      color-mix(in oklch, var(--entei-accent) 20%, transparent);
+  }
 
-.entei-action-btn:hover svg,
-.entei-anki-connect-btn:hover svg {
-  color: var(--entei-status-locked);
+  .entei-action-btn:hover svg,
+  .entei-anki-connect-btn:hover svg {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-action-btn:active,
@@ -3871,10 +3873,12 @@ html.entei-player-immersive .entei-player-audio-area {
     box-shadow var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-mining-export-send-btn:hover:not(:disabled) {
-  opacity: 0.92;
-  box-shadow: 0 4px 12px
-    color-mix(in oklch, var(--entei-accent) 20%, transparent);
+@media (hover: hover) and (min-width: 768px) {
+  .entei-mining-export-send-btn:hover:not(:disabled) {
+    opacity: 0.92;
+    box-shadow: 0 4px 12px
+      color-mix(in oklch, var(--entei-accent) 20%, transparent);
+  }
 }
 
 .entei-mining-export-send-btn:disabled {
