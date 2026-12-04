@@ -617,7 +617,7 @@ CREATE TABLE IF NOT EXISTS kv_store (
 これまで Windows 版では `src-tauri/resources/windows/yt-dlp.exe`（約 18MB）をアプリ本体へ静的同梱し、Android 版では `yt-dlp` を実行する手段が無かった。
 また、YouTube は週単位で署名暗号化や抽出仕様を変更するため、アプリ本体（EXE / APK）を再ビルドせずに `yt-dlp` を最新化できる仕組みが必須である。
 
-そこで `ytdlp` モジュールを本体アプリから分離し、**別リポジトリ（`GoRakuDo/entei-ytdlp`）** と **公式 `yt-dlp/yt-dlp` GitHub Releases** から直接取得して、`tauri-plugin-modules`（Entei Modules プラグイン）へ動的に差し込み・ホットスワップ（無停止更新）できる設計とする。
+そこで `ytdlp` 実行バイナリの静的同梱を廃止し、**モノレポ内で管理しつつ本体ビルド（EXE / APK）には含めない独立モジュール** とし、**公式 `yt-dlp/yt-dlp` GitHub Releases**（および本モノレポのモジュールリリース）から直接取得して、`tauri-plugin-modules`（Entei Modules プラグイン）へ動的に差し込み・ホットスワップ（無停止更新）できる設計とする。
 
 ### 13.2 責務の分離と全体パイプライン
 
@@ -631,7 +631,7 @@ flowchart TD
     end
 
     GH["yt-dlp/yt-dlp GitHub Releases"] -->|"直接DL (.part → SHA-256検証 → rename)"| Hotswap
-    Repo["GoRakuDo/entei-ytdlp"] -->|"ytdlp.module.json / 設定定義"| Mod
+    Repo["モノレポ内モジュール管理 (ビルド除外)"] -->|"ytdlp.module.json / 設定定義"| Mod
 
     Mod -->|"#[cfg(windows)] 子プロセス実行"| BinWin
     Mod -->|"#[cfg(target_os = 'android')] Chaquopy Python 3.11 (sys.path 動的ロード)"| BinAnd
@@ -652,8 +652,8 @@ flowchart TD
    - **YouTube 署名解読用 JS ランタイム（EJS）の扱い**:
      - 2025.11 以降の `yt-dlp` はフルフォーマット（1080p DASH 等）抽出に外部 JS ランタイム（deno / quickjs 等）を要求する。
      - JS ランタイム無しでも progressive 形式等でフォールバック動作するが可用性が制限されるため、Phase D にて `jniLibs` 同梱 JS ランタイム（または Windows 側への deno/quickjs 併設）の `exec` 可否を実機ゲートとして検証・統合する。
-2. **`GoRakuDo/entei-ytdlp` リポジトリへ分離するもの**:
-   - モジュール定義（`ytdlp.module.json`：メタデータ・設定スキーマ・バージョン）およびスタンドアロンのモジュール更新配布物。
+2. **モノレポ管理 ＆ 本体ビルドからの除外**:
+   - モジュール定義（`ytdlp.module.json`）はモノレポ内で一元管理しつつ、実行バイナリは**本体ビルド（EXE / APK）には一切含めない**。
    - 本体（`src-tauri/resources/windows/yt-dlp.exe` および `tauri.windows.conf.json` のバンドル指定、§5.1/§8.1 の静的同梱前提）からは `yt-dlp.exe` の同梱を撤去する（§13 が §8.1.1/§8.1.2 の静的バンドル記述を置換）。
 3. **公式 GitHub Releases からの直接ダウンロード**:
    - **Windows**: `https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe`
@@ -662,7 +662,7 @@ flowchart TD
 ### 13.3 ホットスワップ（無停止差し替え）と安全性
 - **保存先**: OS キャッシュ自動削除で消えないよう `app.path().app_data_dir().join("modules").join("ytdlp")` に配置する。
 - **原子的書き込み ＆ 実行前検証**:
-  1. `reqwest::Url::parse` で `https` かつ `https://github.com/yt-dlp/yt-dlp/`（または `https://github.com/GoRakuDo/entei-ytdlp/`）の許可プレフィックスのみを受理（`validate_apkg_url` と同型の境界検証、サイズ上限 64MiB、チャンクストリーミング書き込み）。
+  1. `reqwest::Url::parse` で `https` かつ `https://github.com/yt-dlp/yt-dlp/`（または `https://github.com/GoRakuDo/entei/`）の許可プレフィックスのみを受理（`validate_apkg_url` と同型の境界検証、サイズ上限 64MiB、チャンクストリーミング書き込み）。
   2. 一時ファイル `*.part` へチャンクストリーミング保存し、進捗イベント **`modules:ytdlp-install-progress`**（コロン 1 つ、`0..100`）を broadcast ＋ `emit_to("main", ...)` の二重ルートで emit。
   3. **実行前検証（実行してから検証しない）**:
      - **整合性・署名検証**: アプリバイナリに埋め込んだ公開鍵／期待ハッシュ、または同一 release の `SHA2-256SUMS`（＋`SHA2-256SUMS.sig`）で SHA-256 を検証（同一オリジン信頼を単独の起点にしない）。
@@ -685,7 +685,7 @@ flowchart TD
 
 ### 13.5 段階的実装ロードマップ
 1. **Phase A（設計確定）**: 本設計書の独立コードレビュー（APPROVE 取得）。
-2. **Phase B（リポジトリ分離）**: `GoRakuDo/entei-ytdlp` への `ytdlp` モジュール定義切り出し ＆ 本体 `resources/windows/yt-dlp.exe` 同梱の撤去 ＆ §5.1/§8.1 の記述同期。
+2. **Phase B（本体ビルドからの静的同梱撤去）**: 本体 `resources/windows/yt-dlp.exe`（`tauri.windows.conf.json`）同梱の撤去 ＆ §5.1/§8.1 の記述同期（モジュール定義はモノレポ内維持・ビルド除外）。
 3. **Phase C（動的ダウンローダー ＆ ホットスワップ基盤）**: `tauri-plugin-modules` に `modules_ytdlp_install/status/remove` と SHA-256 検証・`.old` 掃除を実装し、Windows で無停止アップデートと再生を検証（JS ランタイム要件も確認）。
 4. **Phase D（Android Chaquopy 統合）**: まずビルドマシンの Python 3.11 可用性確認＋`Chaquopy 17.2.0 (Python 3.11)` + `AGP 9.3.1` + `Gradle 9.6.1` の空ビルド通過ゲートを検証し、続けて `YtdlpBridge.kt` 組み込み・公式 `yt-dlp`（3MB）のホットスワップ・JS ランタイム実機検証を実施。
 5. **Phase E（UI 連携）**: `YouTubeInput.tsx` への画質選択（`HD 720p` / `FHD 1080p`）追加と、オンボーディング／モジュール管理画面へのインストール導線接続。
