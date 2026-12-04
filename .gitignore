@@ -79,3 +79,8 @@ src-tauri/gen/android/.gradle/
 src-tauri/resources/windows/*.dll
 src-tauri/resources/*.dll
 __pycache__/
+
+# Local release build scripts and logs
+.release-build.ps1
+.release-build.log
+

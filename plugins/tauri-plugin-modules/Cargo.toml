@@ -77,7 +77,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Replaces the external yt-dlp subprocess AND the Android Chaquopy Python
 # runtime: `get_video_info` / `stream_youtube` call it in-process, so there is
 # no binary to download, verify, or hot-swap and no Python on any platform.
-entei-rustedtube-dlp = { path = "../../../entei-rustedtube-dlp" }
+entei-rustedtube-dlp = { path = "../../crates/entei-rustedtube-dlp" }
 
 # Free-space query behind the dictionary storage meter (`statvfs`). Windows asks
 # kernel32 directly and needs nothing here; libc is already in every Unix-shaped

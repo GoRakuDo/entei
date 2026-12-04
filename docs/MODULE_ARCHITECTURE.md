@@ -619,6 +619,8 @@ CREATE TABLE IF NOT EXISTS kv_store (
 そこで `ytdlp` 実行バイナリの静的同梱を廃止し、**モノレポ内で管理しつつ本体ビルド（EXE / APK）には含めない独立モジュール** とし、**公式 `yt-dlp/yt-dlp` GitHub Releases**（および本モノレポのモジュールリリース）から直接取得して、`tauri-plugin-modules`（Entei Modules プラグイン）へ動的に差し込み・ホットスワップ（無停止更新）できる設計とする。
 
 > **最新実装（現在のアーキテクチャ）**: Windows / Android 両プラットフォームで、外部 yt-dlp サブプロセス・Python ランタイムを一切使わない **in-process 純 Rust 抽出エンジン `entei-rustedtube-dlp`**（埋め込み QuickJS による署名解読対応）へ完全移行済み。`get_video_info` / `stream_youtube` は両プラットフォーム共通でこのエンジンを直接呼び出す（60 秒タイムアウト付き）。以下のホットスワップ基盤はレガシー動的ダウンロード経路として維持されているが、抽出コアとしては使用されない。
+>
+> **配置**: `entei-rustedtube-dlp` は Entei モノレポ内の `crates/entei-rustedtube-dlp` に統合済み（外部の兄弟リポジトリチェックアウトには依存しない）。`tauri-plugin-modules` は `path = "../../crates/entei-rustedtube-dlp"` で直接参照する。
 
 ### 13.2 責務の分離と全体パイプライン
 

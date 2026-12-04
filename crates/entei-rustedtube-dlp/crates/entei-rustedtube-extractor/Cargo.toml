@@ -1,0 +1,19 @@
+[package]
+name = "entei-rustedtube-extractor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+async-trait = "0.1"
+entei-rustedtube-core.workspace = true
+entei-rustedtube-jsruntime.workspace = true
