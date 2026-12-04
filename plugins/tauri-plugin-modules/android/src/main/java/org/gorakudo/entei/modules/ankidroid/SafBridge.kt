@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 
 /**
  * Streams bytes between `content://` URIs (Android's Storage Access Framework)
@@ -69,7 +70,7 @@ object SafBridge {
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IOException("could not open $uriString for reading")
         inputStream.use { input ->
-            val head = input.readNBytes(FILE_MAGIC_PROBE_BYTES)
+            val head = readUpTo(input, FILE_MAGIC_PROBE_BYTES)
             val fileName = resolveFileName(context, uri, head)
             // The timestamp prefix keeps concurrent imports (and two imports of two
             // files with the same display name) from colliding in the cache.
@@ -184,6 +185,29 @@ object SafBridge {
             }
             return buffer.toString("UTF-8")
         }
+    }
+
+    /**
+     * Read up to [maxBytes] from [input], returning however many bytes were
+     * available before EOF — possibly fewer than [maxBytes], never more.
+     *
+     * This is the streaming prefix read the Java 11 convenience overload
+     * would give us, which we cannot call: that overload only exists from
+     * Android API 33, but Entei's `minSdk` is 26, so it throws
+     * `NoSuchMethodError` on an Android 11 phone the moment a dictionary is
+     * imported. The plain `read(buffer, off, len)` loop below is available
+     * from API 1 and does the same job.
+     */
+    private fun readUpTo(input: InputStream, maxBytes: Int): ByteArray {
+        require(maxBytes >= 0) { "maxBytes must be non-negative" }
+        val buffer = ByteArray(maxBytes)
+        var totalRead = 0
+        while (totalRead < maxBytes) {
+            val read = input.read(buffer, totalRead, maxBytes - totalRead)
+            if (read == -1) break
+            totalRead += read
+        }
+        return buffer.copyOf(totalRead)
     }
 
     /**

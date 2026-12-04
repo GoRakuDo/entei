@@ -450,6 +450,24 @@ mod tests {
         );
     }
 
+    /// `SafBridge` streams bytes with plain `InputStream.read(buf, off, len)`.
+    /// The convenience readers `readAllBytes` / `readNBytes` / `transferTo` are
+    /// Java 9/11 additions that only exist from Android API 33, but Entei's
+    /// `minSdk` is 26 — so any of them compiles cleanly against `compileSdk 36`
+    /// and then throws `NoSuchMethodError` at runtime on an Android 11 phone
+    /// the moment a Yomitan dictionary is imported. Fail the build here instead.
+    #[test]
+    fn the_saf_bridge_uses_no_api_33_plus_input_stream_methods() {
+        let source = saf_bridge_source();
+        for forbidden in ["readNBytes", "readAllBytes", "transferTo"] {
+            assert!(
+                !source.contains(forbidden),
+                "SafBridge.kt must not call `{forbidden}` (API 33+ InputStream method; \
+                 breaks minSdk 26 / Android 11)"
+            );
+        }
+    }
+
     /// A staged import whose copy dies halfway must not leave a truncated file
     /// a later import could mistake for a real archive.
     #[test]
