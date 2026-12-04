@@ -78,3 +78,4 @@ src-tauri/gen/android/.gradle/
 # must never enter git history.
 src-tauri/resources/windows/*.dll
 src-tauri/resources/*.dll
+__pycache__/

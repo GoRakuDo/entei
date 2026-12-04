@@ -1190,9 +1190,97 @@ function parseStreamSource(raw: unknown): YtdlpStreamSource | null {
   };
 }
 
+/** Mirror of the plugin's `YtdlpStatus` struct (serde keeps Rust snake_case). */
+export interface YtdlpStatus {
+  /** True when a verified yt-dlp binary is resolvable (module dir, env override or `PATH`). */
+  installed: boolean;
+  /** Cached release version, or `null` when unknown (never a filesystem path). */
+  version: string | null;
+  platform: string;
+}
+
+/** Answer used outside Tauri or when the plugin is unreachable: not installed. */
+const YTDLP_STATUS_UNAVAILABLE: YtdlpStatus = {
+  installed: false,
+  version: null,
+  platform: 'unknown',
+};
+
+/** Shape check for a `YtdlpStatus` reply so a malformed one degrades to "absent". */
+function normalizeYtdlpStatus(raw: unknown): YtdlpStatus {
+  if (typeof raw !== 'object' || raw === null) return YTDLP_STATUS_UNAVAILABLE;
+  const value = raw as Record<string, unknown>;
+  return {
+    installed: value.installed === true,
+    version: typeof value.version === 'string' ? value.version : null,
+    platform: typeof value.platform === 'string' ? value.platform : 'unknown',
+  };
+}
+
+/**
+ * Report whether the native yt-dlp engine is installed and its version.
+ *
+ * Never rejects: outside Tauri (the standalone browser build has no engine to
+ * install) and on any plugin error it answers `{ installed: false }`, which is
+ * exactly the state that should make a caller offer/trigger the install flow.
+ */
+export async function getYtdlpStatusDirect(): Promise<YtdlpStatus> {
+  if (!isTauri()) return YTDLP_STATUS_UNAVAILABLE;
+  try {
+    const raw = await invokePluginCommand<unknown>(
+      'plugin:modules|modules_ytdlp_status',
+      {},
+    );
+    return normalizeYtdlpStatus(raw);
+  } catch {
+    return YTDLP_STATUS_UNAVAILABLE;
+  }
+}
+
+/**
+ * Download, verify and hot-swap the official yt-dlp release for this platform.
+ *
+ * Never rejects: the caller checks the returned `installed` flag rather than
+ * catching, so a failed/ offline download simply reports "still not installed"
+ * and the subsequent stream surfaces the plugin's own error. Progress is
+ * published on `modules:ytdlp-install-progress` (0..=100) by the plugin.
+ */
+export async function installYtdlpDirect(): Promise<YtdlpStatus> {
+  if (!isTauri()) return YTDLP_STATUS_UNAVAILABLE;
+  try {
+    const raw = await invokePluginCommand<unknown>(
+      'plugin:modules|modules_ytdlp_install',
+      {},
+    );
+    return normalizeYtdlpStatus(raw);
+  } catch {
+    return YTDLP_STATUS_UNAVAILABLE;
+  }
+}
+
+/**
+ * Remove the installed yt-dlp binary/archive and its version marker.
+ *
+ * Best-effort by contract: resolves outside Tauri and swallows a missing
+ * plugin or an already-removed binary, so a settings toggle never breaks on a
+ * no-op.
+ */
+export async function removeYtdlpDirect(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invokePluginCommand<unknown>('plugin:modules|modules_ytdlp_remove', {});
+  } catch {
+    /* Already gone or the plugin refused — the caller treats this as done. */
+  }
+}
+
 /**
  * Resolve a YouTube URL to a locally playable stream through the desktop
  * yt-dlp plugin.
+ *
+ * `maxHeight` caps the video height in pixels (e.g. `720` / `1080`); omit it
+ * to use the plugin's default cap. For `mode: 'audio'` it is ignored by the
+ * plugin's selector and is not sent.
  *
  * Throws when the runtime is not Tauri, when yt-dlp is missing/failing, or
  * when the plugin's reply does not match the contract. Callers map any throw
@@ -1202,10 +1290,12 @@ function parseStreamSource(raw: unknown): YtdlpStreamSource | null {
 export async function streamYouTubeDirect(
   url: string,
   mode: YtdlpStreamMode = 'video',
+  maxHeight?: number,
 ): Promise<YtdlpStreamSource> {
   const raw = await invokePluginCommand<unknown>('plugin:modules|stream_youtube', {
     url,
     mode,
+    maxHeight,
   });
   const source = parseStreamSource(raw);
   if (!source) throw new Error('invalid stream source reply');

@@ -670,7 +670,7 @@ flowchart TD
   4. `std::fs::rename` で原子的に差し替え（Windows で旧ファイルが実行中ロックされている場合は `.old` に退避し、`ytdlp::setup` および install/sweep 時に不要な `.old` を掃除。なお導入本体が欠損し `.old` だけが残る場合は `.old` から自動復元を試み、復元不可時は唯一のコピーとして保持する）。
 - **排他制御 ＆ Android Python 側の動的リロード**:
   - `INSTALL_LOCK`（`install`/`remove` 同士の直列化）と `SWAP_LOCK`（最終差し替え瞬間のみ write ロック、`run_ytdlp` 実行中は read ロック）を分離し、ダウンロード中に再生をブロックしないまま書き換え中の衝突を防止する。
-  - Kotlin `YtdlpBridge.kt`（`org.gorakudo.entei.modules.ytdlp` サブパッケージ）が Chaquopy `Python.getInstance()` 経由でランナーを呼び出す際、ランナーは毎回関数内で `yt_dlp` を遅延インポートし、世代番号が変わっていれば `sys.modules` の `yt_dlp.*`、`sys.path_importer_cache` の該当エントリ、`importlib.invalidate_caches()` をクリアして `sys.path` を更新する。これにより**アプリ再起動なしで即座に新バージョンへ切り替わる**。
+  - Kotlin `YtdlpBridge.kt`（`org.gorakudo.entei.modules.ankidroid` パッケージ）が Chaquopy `Python.getInstance()` 経由でランナーを呼び出す際、ランナーは毎回関数内で `yt_dlp` を遅延インポートし、アーカイブの `(mtime, size)` フィンガープリントが変わっていれば `sys.modules` の `yt_dlp.*`、`sys.path_importer_cache` の該当エントリ、`importlib.invalidate_caches()` をクリアして `sys.path` を更新する。これにより**アプリ再起動なしで即座に新バージョンへ切り替わる**。
 - **未導入時のフェイルセーフ**:
   - `yt-dlp` が未導入のまま再生が呼ばれた場合は `YtdlpError::NotInstalled`（旧 `BinaryNotFound` を統合置換）を返し、オンボーディングまたはモジュール管理からワンクリックで導入を促す（インラインエラー禁止・Toast 通知 #2443 準拠）。
 
@@ -680,7 +680,7 @@ flowchart TD
   - `modules_ytdlp_install()` → GitHub Releases から現在プラットフォーム用の最新アセットを取得・検証・ホットスワップ配置し、更新後ステータスを返却。
   - `modules_ytdlp_remove()` → `app_data_dir()/modules/ytdlp/` 配下の導入済みバイナリ／アーカイブを削除。
 - **Android 実行ディスパッチ**: `ytdlp.rs` に `#[cfg(target_os = "android")]` 分岐を設け、`run_mobile_plugin_async` 経由で `YtdlpBridge`（`--dump-json` / `-g` 相当の `YoutubeDL` パラメータ変換）を呼び出す。
-- **画質選択（`max_height`）契約更新**: `stream_youtube(url, mode, max_height?)` への引数拡張は `ytdlp.rs`（`format_selector_for`）、`tauri-bridge.ts`、`YouTubeInput.tsx`（`HD 720p` / `FHD 1080p` Select 新設）、`i18n`、および既存テスト 3 件（`youtube-input.test.tsx`, `tauri-modules-bridge.test.ts`, `audio-player.test.tsx`）の同期更新として Phase E で実施する。
+- **画質選択（`max_height`）契約**: `stream_youtube(url, mode, max_height?)` への引数拡張を `ytdlp.rs`（`format_selector_for`）、`tauri-bridge.ts`、`YouTubeInput.tsx`（`FHD 1080p` / `HD 720p` セグメントボタン新設）、`i18n`、および既存テスト 3 件（`youtube-input.test.tsx`, `tauri-modules-bridge.test.ts`, `audio-player.test.tsx`）に実装完了。未導入時はモーダル送信時に自動で `modules_ytdlp_install` を実行しゼロフリクションでストリーミング開始する。
 
 ### 13.5 段階的実装ロードマップ
 1. **Phase A（設計確定）**: 本設計書の独立コードレビュー（APPROVE 取得）。

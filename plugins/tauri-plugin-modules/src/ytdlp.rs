@@ -4,7 +4,7 @@
 //!
 //! - `get_video_info(url)`  -> runs `yt-dlp --dump-json <url>` and returns the
 //!   normalized metadata (title / duration / thumbnail / formats / subtitles).
-//! - `stream_youtube(url, mode)` -> runs `yt-dlp -g -f <selector> <url>`, then
+//! - `stream_youtube(url, mode, max_height?)` -> runs `yt-dlp -g -f <selector> <url>`, then
 //!   registers every resolved URL with the loopback relay (see [`relay`]) and
 //!   returns the local `http://127.0.0.1:<port>/stream/<id>` URL(s) that the
 //!   webview can feed into a `<video>` element.
@@ -440,13 +440,35 @@ fn validate_url(url: &str) -> Result<&str, YtdlpError> {
     Ok(trimmed)
 }
 
-async fn run_ytdlp(args: &[&str]) -> Result<String, YtdlpError> {
-    // Resolve via the SAME order `is_installed` uses (env override ->
-    // downloaded module -> the `YTDLP_EXE_NAME` fallback on `PATH`). We do NOT
-    // pre-check availability here: the documented 3rd fallback defers to
-    // `PATH`, and if yt-dlp is genuinely missing the spawn fails with
-    // `ErrorKind::NotFound`, which is mapped to `NotInstalled` below. This keeps
-    // `run_ytdlp` in agreement with `is_installed`/`modules_ytdlp_status`.
+/// Run one yt-dlp invocation, dispatching by platform.
+///
+/// Desktop: spawn the resolved binary as a child process (env override ->
+/// downloaded module -> `PATH`), exactly as documented. We do NOT pre-check
+/// availability here: the documented 3rd fallback defers to `PATH`, and if
+/// yt-dlp is genuinely missing the spawn fails with `ErrorKind::NotFound`, which
+/// is mapped to `NotInstalled` below. This keeps `run_ytdlp` in agreement with
+/// `is_installed`/`modules_ytdlp_status`.
+///
+/// Android: a binary under app data cannot be `exec()`'d (SELinux
+/// `app_data_file`), so the downloaded pure-Python ZIPIMPORT archive is run
+/// IN-PROCESS through Chaquopy's Python 3.11 runtime instead — see
+/// [`ankidroid::ytdlp_run`]. The archive must already be installed and verified
+/// (`installed_path()`), otherwise this returns [`YtdlpError::NotInstalled`];
+/// there is no `PATH` fallback on Android because there is no executable to
+/// look up. `app` is required here to reach the Kotlin plugin handle.
+#[cfg(not(target_os = "android"))]
+async fn run_ytdlp<R: Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<String, YtdlpError> {
+    let _ = app;
+    run_child_process(args).await
+}
+
+/// Resolve and spawn the desktop yt-dlp binary as a child process.
+///
+/// Split out from [`run_ytdlp`] so the binary-resolution contract can be unit
+/// tested without constructing an [`AppHandle`] (only the Android dispatch
+/// needs one, to reach the Kotlin plugin handle).
+#[cfg(not(target_os = "android"))]
+async fn run_child_process(args: &[&str]) -> Result<String, YtdlpError> {
     let binary = ytdlp_binary();
     // Hold the read lock for the whole subprocess so a concurrent install or
     // remove cannot hot-swap the binary out from under the running job.
@@ -495,6 +517,26 @@ async fn run_ytdlp(args: &[&str]) -> Result<String, YtdlpError> {
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Android dispatch of [`run_ytdlp`] — see that function's doc comment.
+#[cfg(target_os = "android")]
+async fn run_ytdlp<R: Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<String, YtdlpError> {
+    // The archive is the only thing Android can run: it is a pure-Python
+    // ZIPIMPORT loaded in-process, and there is no `PATH` fallback. A missing or
+    // not-yet-verified archive is exactly the `NotInstalled` case the module
+    // management UI prompts the user to fix.
+    let Some(archive_path) = installed_path() else {
+        return Err(YtdlpError::NotInstalled);
+    };
+    let archive = archive_path.to_string_lossy().into_owned();
+    // Hold the read lock across the in-process run so a concurrent install or
+    // remove cannot hot-swap the archive out from under a running job (mirrors
+    // the desktop child-process guard below).
+    let _guard = swap_lock().read().await;
+    crate::ankidroid::ytdlp_run(app, &archive, args)
+        .await
+        .map_err(YtdlpError::Process)
 }
 
 fn opt_string(value: Option<&serde_json::Value>) -> Option<String> {
@@ -592,14 +634,27 @@ fn parse_format(value: &serde_json::Value) -> Option<FormatInfo> {
     })
 }
 
+/// Default resolution cap (height in px) when the caller does not specify one.
+const DEFAULT_MAX_HEIGHT: u32 = 1080;
+
 /// Format selectors.
-fn format_selector_for(mode: &str) -> Result<&'static str, YtdlpError> {
+///
+/// `max_height` caps the video height (e.g. `Some(720)` / `Some(1080)`);
+/// `None` falls back to [`DEFAULT_MAX_HEIGHT`]. The video selector prefers a
+/// single muxed (progressive) stream at or under the cap first, so the relay
+/// hands the `<video>` element ONE URL that carries both picture and sound —
+/// matching `PlayerApp`'s `dual_stream` guard, which rejects a two-URL reply.
+/// Only when no muxed stream fits the cap does it fall back to a separate
+/// video+audio pair, then anything, so a DASH-only source still plays.
+fn format_selector_for(mode: &str, max_height: Option<u32>) -> Result<String, YtdlpError> {
     match mode {
-        "audio" => Ok("bestaudio/best"),
-        "video" => Ok("best[height>=720][height<=1080]\
-/best[height<=1080]\
-/bestvideo[height>=720][height<=1080]+bestaudio\
-/best"),
+        "audio" => Ok("bestaudio/best".to_string()),
+        "video" => {
+            let height = max_height.unwrap_or(DEFAULT_MAX_HEIGHT);
+            Ok(format!(
+                "best[height<={height}][ext=mp4]/best[height<={height}]/bestvideo[height<={height}]+bestaudio/best"
+            ))
+        }
         other => Err(YtdlpError::UnsupportedMode(other.to_string())),
     }
 }
@@ -623,17 +678,20 @@ fn parse_stream_urls(raw: &str) -> Result<Vec<String>, YtdlpError> {
 }
 
 #[tauri::command]
-pub async fn get_video_info(url: String) -> Result<VideoInfo, String> {
+pub async fn get_video_info<R: Runtime>(app: AppHandle<R>, url: String) -> Result<VideoInfo, String> {
     let url = validate_url(&url).map_err(|err| err.message())?;
-    let raw = run_ytdlp(&[
-        "--dump-json",
-        "--no-playlist",
-        "--no-warnings",
-        "--skip-download",
-        "--extractor-args",
-        YOUTUBE_EXTRACTOR_ARGS,
-        url,
-    ])
+    let raw = run_ytdlp(
+        &app,
+        &[
+            "--dump-json",
+            "--no-playlist",
+            "--no-warnings",
+            "--skip-download",
+            "--extractor-args",
+            YOUTUBE_EXTRACTOR_ARGS,
+            url,
+        ],
+    )
     .await
     .map_err(|err| err.message())?;
 
@@ -649,20 +707,28 @@ pub async fn get_video_info(url: String) -> Result<VideoInfo, String> {
 }
 
 #[tauri::command]
-pub async fn stream_youtube(url: String, mode: String) -> Result<StreamSource, String> {
+pub async fn stream_youtube<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+    mode: String,
+    max_height: Option<u32>,
+) -> Result<StreamSource, String> {
     let url = validate_url(&url).map_err(|err| err.message())?;
-    let selector = format_selector_for(mode.trim()).map_err(|err| err.message())?;
+    let selector = format_selector_for(mode.trim(), max_height).map_err(|err| err.message())?;
 
-    let raw = run_ytdlp(&[
-        "-g",
-        "-f",
-        selector,
-        "--no-playlist",
-        "--no-warnings",
-        "--extractor-args",
-        YOUTUBE_EXTRACTOR_ARGS,
-        url,
-    ])
+    let raw = run_ytdlp(
+        &app,
+        &[
+            "-g",
+            "-f",
+            &selector,
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args",
+            YOUTUBE_EXTRACTOR_ARGS,
+            url,
+        ],
+    )
     .await
     .map_err(|err| err.message())?;
 
@@ -688,7 +754,7 @@ pub async fn stream_youtube(url: String, mode: String) -> Result<StreamSource, S
         url: primary,
         urls,
         mode: mode.trim().to_string(),
-        format_selector: selector.to_string(),
+        format_selector: selector,
         relayed,
     })
 }
@@ -1223,8 +1289,11 @@ mod tests {
         assert!(!bad("https://github.com.evil.example/yt-dlp.exe"));
     }
 
-    /// With no env override and no downloaded binary, `run_ytdlp` must fail
-    /// with the clear `NotInstalled` error rather than a spawn failure.
+    /// With no env override and no downloaded binary, the desktop child-process
+    /// path must fail with the clear `NotInstalled` error rather than a spawn
+    /// failure. (The Android dispatch is in-process through Chaquopy and has no
+    /// binary-resolution/`PATH` fallback, so it is out of scope here.)
+    #[cfg(not(target_os = "android"))]
     #[tokio::test]
     async fn binary_resolution_reports_not_installed_without_override_or_module() {
         // This test asserts `is_installed` and `run_ytdlp` agree. It skips if
@@ -1241,7 +1310,7 @@ mod tests {
         // fail for unrelated reasons — a real network call — so only the
         // NotInstalled disagreement is a bug.)
         let available = is_installed().await;
-        let result = run_ytdlp(&["--version"]).await;
+        let result = run_child_process(&["--version"]).await;
         match (available, result) {
             (false, Err(YtdlpError::NotInstalled)) => {} // agree: absent
             (true, Ok(_)) => {}                          // agree: present
@@ -1271,19 +1340,30 @@ mod tests {
 
     #[test]
     fn maps_modes_to_selectors() {
-        assert_eq!(format_selector_for("audio").unwrap(), "bestaudio/best");
+        assert_eq!(format_selector_for("audio", None).unwrap(), "bestaudio/best");
 
-        let video = format_selector_for("video").unwrap();
-        // 1st choice: progressive muxed at 720p or better.
-        assert!(video.starts_with("best[height>=720][height<=1080]/"));
-        // 2nd choice: any muxed stream (YouTube only publishes 360p sometimes).
+        // `None` falls back to the 1080p cap (the historical default).
+        let video = format_selector_for("video", None).unwrap();
+        // 1st choice: single muxed mp4 stream at or under the cap — ONE URL that
+        // carries picture AND sound, which is what `PlayerApp`'s `dual_stream`
+        // guard requires (a two-URL reply is rejected there).
+        assert!(video.starts_with("best[height<=1080][ext=mp4]/"));
+        // 2nd choice: any muxed stream under the cap.
         assert!(video.contains("/best[height<=1080]/"));
-        // 3rd choice: separate streams, still 720p floor, then last resort.
-        assert!(video.contains("/bestvideo[height>=720][height<=1080]+bestaudio/"));
+        // Fallbacks: a separate video+audio pair under the cap, then anything.
+        assert!(video.contains("/bestvideo[height<=1080]+bestaudio/"));
         assert!(video.ends_with("/best"));
         assert_eq!(video.matches('/').count(), 3);
 
-        assert!(format_selector_for("4k").is_err());
+        // An explicit cap narrows every height-bound segment to that height.
+        let hd = format_selector_for("video", Some(720)).unwrap();
+        assert_eq!(
+            hd,
+            "best[height<=720][ext=mp4]/best[height<=720]/bestvideo[height<=720]+bestaudio/best"
+        );
+        assert!(!hd.contains("1080"));
+
+        assert!(format_selector_for("4k", None).is_err());
     }
 
     #[test]

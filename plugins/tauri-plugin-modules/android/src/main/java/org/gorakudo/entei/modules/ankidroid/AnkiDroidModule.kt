@@ -478,6 +478,43 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
     }
 
+    /**
+     * Run one yt-dlp invocation through the in-process Chaquopy Python runtime.
+     *
+     * Args: `archivePath: String` (the downloaded ZIPIMPORT archive at
+     * `app_data_dir/modules/ytdlp/yt-dlp`), `args: String[]` (the argv after the
+     * program name).
+     *
+     * Android cannot `exec()` a binary under app data (SELinux), so yt-dlp runs
+     * inside Chaquopy's Python 3.11 via [YtdlpBridge], which points `sys.path`
+     * at the archive and calls `yt_dlp.main()`. Runs on [work]: a real extraction
+     * is a network fetch that would ANR the UI thread. Answers the same envelope
+     * as every other command — `{ result: stdout }` on success, `{ error }` on
+     * failure — so the Rust dispatch maps it straight onto `YtdlpError`.
+     */
+    @Command
+    fun ytdlp_run(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val archivePath = args.optString("archivePath", "")
+        val ytArgs = args.optJSONArray("args")
+        val argv = if (ytArgs == null) emptyList<String>()
+                   else (0 until ytArgs.length()).map { ytArgs.optString(it, "") }
+
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    if (archivePath.isEmpty()) throw Exception("an archive path is required")
+                    YtdlpBridge.ensureStarted(context)
+                    val stdout = YtdlpBridge.run(archivePath, argv).getOrThrow()
+                    successEnvelope(stdout)
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
     /** Probe AnkiDroid and build the status the web layer validates. */
     private fun connectionStatus(): JSObject {
         val status = newStatus()

@@ -19,6 +19,8 @@ import {
 import { trace } from '@/features/trace/trace-logger';
 import {
   getVideoInfoDirect,
+  getYtdlpStatusDirect,
+  installYtdlpDirect,
   streamYouTubeDirect,
   type YtdlpStreamMode,
   type YtdlpStreamSource,
@@ -36,6 +38,14 @@ export interface YouTubeInputDict {
   youtubeInputSubmit: string;
   youtubeInputErrorInvalid: string;
   youtubeInputErrorGeneric: string;
+  /** Visible group label above the resolution selector (video mode only). */
+  youtubeResolutionLabel: string;
+  /** 1080p option label. */
+  youtubeResolution1080: string;
+  /** 720p option label. */
+  youtubeResolution720: string;
+  /** Submit-button copy shown while yt-dlp is being auto-installed. */
+  youtubeInstalling: string;
   dialogClose: string;
   firefoxUnsupported: string;
 }
@@ -140,6 +150,8 @@ export function YouTubeInput({
   const [url, setUrl] = useState('');
   const [isMobile, setIsMobile] = useState(isMobileLayout);
   const [submitting, setSubmitting] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [resolution, setResolution] = useState<'720' | '1080'>('1080');
   const [error, setError] = useState<YouTubeInputError>(null);
   const mountedRef = useRef(true);
   const openRef = useRef(open);
@@ -196,8 +208,20 @@ export function YouTubeInput({
     setSubmitting(true);
     setError(null);
     try {
+      // Zero-friction clean install: a fresh install has no yt-dlp yet, so
+      // resolve the engine (downloading + verifying it) before the first
+      // stream. `getYtdlpStatusDirect` is fail-soft, so an unreachable plugin
+      // just reports "not installed" and we attempt the install; a no-op
+      // install on an already-installed machine returns quickly.
+      const status = await getYtdlpStatusDirect();
+      if (!status.installed) {
+        setInstalling(true);
+        await installYtdlpDirect();
+        setInstalling(false);
+      }
+      const maxHeight = streamMode === 'video' ? parseInt(resolution, 10) : undefined;
       const [source, info] = await Promise.all([
-        streamYouTubeDirect(sanitizedUrl, streamMode),
+        streamYouTubeDirect(sanitizedUrl, streamMode, maxHeight),
         getVideoInfoDirect(sanitizedUrl).catch(() => null),
       ]);
       if (!mountedRef.current || !openRef.current) return;
@@ -209,9 +233,10 @@ export function YouTubeInput({
       trace('player', 'youtube_submit_failed', { reason: 'plugin' });
       setError('generic');
     } finally {
+      setInstalling(false);
       if (mountedRef.current) setSubmitting(false);
     }
-  }, [dict.firefoxUnsupported, onStreamAccepted, onVideoIdParsed, streamMode, url]);
+  }, [dict.firefoxUnsupported, onStreamAccepted, onVideoIdParsed, resolution, streamMode, url]);
 
   const orientation = isMobile ? 'vertical' : 'horizontal';
 
@@ -256,6 +281,34 @@ export function YouTubeInput({
               onChange={(event) => setUrl(event.target.value)}
             />
           </ButtonGroup>
+          {streamMode === 'video' && (
+            <div
+              className="entei-youtube-resolution"
+              role="group"
+              aria-label={dict.youtubeResolutionLabel}
+            >
+              <Button
+                type="button"
+                variant={resolution === '1080' ? 'default' : 'outline'}
+                className="entei-youtube-resolution-option"
+                aria-pressed={resolution === '1080'}
+                disabled={submitting}
+                onClick={() => setResolution('1080')}
+              >
+                {dict.youtubeResolution1080}
+              </Button>
+              <Button
+                type="button"
+                variant={resolution === '720' ? 'default' : 'outline'}
+                className="entei-youtube-resolution-option"
+                aria-pressed={resolution === '720'}
+                disabled={submitting}
+                onClick={() => setResolution('720')}
+              >
+                {dict.youtubeResolution720}
+              </Button>
+            </div>
+          )}
           <ButtonGroup
             orientation={orientation}
             className="entei-youtube-actions"
@@ -266,7 +319,9 @@ export function YouTubeInput({
               disabled={submitting || url.trim() === ''}
               aria-label={dict.youtubeInputSubmit}
             >
-              {submitting ? (
+              {installing ? (
+                dict.youtubeInstalling
+              ) : submitting ? (
                 <TypewriterLoading
                   aria-hidden="true"
                   className="entei-typewriter--btn"

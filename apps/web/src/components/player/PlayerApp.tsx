@@ -5586,6 +5586,10 @@ export default function PlayerApp() {
             youtubeInputSubmit: dict.youtubeInputSubmit,
             youtubeInputErrorInvalid: dict.youtubeInputErrorInvalid,
             youtubeInputErrorGeneric: dict.youtubeInputErrorGeneric,
+            youtubeResolutionLabel: dict.youtubeResolutionLabel,
+            youtubeResolution1080: dict.youtubeResolution1080,
+            youtubeResolution720: dict.youtubeResolution720,
+            youtubeInstalling: dict.youtubeInstalling,
             dialogClose: dict.dialogClose,
             firefoxUnsupported: dict.firefoxUnsupported,
           }}

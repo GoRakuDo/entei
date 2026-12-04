@@ -4,6 +4,8 @@ import {
   cancelTorrentDirect,
   getTorrentStatusDirect,
   getVideoInfoDirect,
+  getYtdlpStatusDirect,
+  installYtdlpDirect,
   jimakuDownloadSubtitleDirect,
   jimakuEntryFilesDirect,
   jimakuSearchEntriesCombinedDirect,
@@ -12,6 +14,7 @@ import {
   nadeshikoSegmentContextDirect,
   nadeshikoUserMeDirect,
   readClipboardTextDirect,
+  removeYtdlpDirect,
   selectTorrentFilesDirect,
   streamYouTubeDirect,
   yomitanDeleteDictionaryDirect,
@@ -244,6 +247,68 @@ describe('tauri-bridge modules commands', () => {
         args: { url: 'https://youtu.be/vid1' },
       },
     ]);
+  });
+
+  it('forwards an explicit maxHeight and omits it when absent', async () => {
+    const stream = {
+      url: 'http://127.0.0.1:41234/stream/s2',
+      urls: ['http://127.0.0.1:41234/stream/s2'],
+      mode: 'video',
+      format_selector: 'best[height<=720]',
+      relayed: true,
+    };
+    const calls = installTauri((command) =>
+      command === 'plugin:modules|stream_youtube' ? stream : null,
+    );
+
+    await expect(streamYouTubeDirect('https://youtu.be/vid1', 'video', 720)).resolves.toEqual(stream);
+    await expect(streamYouTubeDirect('https://youtu.be/vid1', 'audio')).resolves.toEqual(stream);
+
+    expect(calls).toStrictEqual([
+      {
+        command: 'plugin:modules|stream_youtube',
+        args: { url: 'https://youtu.be/vid1', mode: 'video', maxHeight: 720 },
+      },
+      {
+        command: 'plugin:modules|stream_youtube',
+        args: { url: 'https://youtu.be/vid1', mode: 'audio' },
+      },
+    ]);
+  });
+
+  it('routes yt-dlp engine status / install / remove through plugin:modules', async () => {
+    const installed = { installed: true, version: '2025.01.01', platform: 'windows' };
+    const calls = installTauri((command) => {
+      if (command === 'plugin:modules|modules_ytdlp_status') return installed;
+      if (command === 'plugin:modules|modules_ytdlp_install') return installed;
+      return { installed: false, version: null, platform: 'windows' };
+    });
+
+    await expect(getYtdlpStatusDirect()).resolves.toEqual(installed);
+    await expect(installYtdlpDirect()).resolves.toEqual(installed);
+    await expect(removeYtdlpDirect()).resolves.toBeUndefined();
+
+    expect(calls).toEqual([
+      { command: 'plugin:modules|modules_ytdlp_status', args: {} },
+      { command: 'plugin:modules|modules_ytdlp_install', args: {} },
+      { command: 'plugin:modules|modules_ytdlp_remove', args: {} },
+    ]);
+  });
+
+  it('answers yt-dlp engine wrappers fail-soft outside Tauri', async () => {
+    delete internals().__TAURI_INTERNALS__;
+
+    await expect(getYtdlpStatusDirect()).resolves.toEqual({
+      installed: false,
+      version: null,
+      platform: 'unknown',
+    });
+    await expect(installYtdlpDirect()).resolves.toEqual({
+      installed: false,
+      version: null,
+      platform: 'unknown',
+    });
+    await expect(removeYtdlpDirect()).resolves.toBeUndefined();
   });
 
   it('routes torrent lifecycle commands through plugin:modules', async () => {

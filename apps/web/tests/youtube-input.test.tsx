@@ -16,6 +16,10 @@ const dict: YouTubeInputDict = {
   youtubeInputSubmit: 'Stream Now',
   youtubeInputErrorInvalid: 'Invalid YouTube URL.',
   youtubeInputErrorGeneric: 'Something went wrong. Try again.',
+  youtubeResolutionLabel: 'Resolution',
+  youtubeResolution1080: 'FHD 1080p',
+  youtubeResolution720: 'HD 720p',
+  youtubeInstalling: 'Installing yt-dlp…',
   dialogClose: 'Close',
   firefoxUnsupported: 'Firefox is not yet supported.',
 };
@@ -128,6 +132,7 @@ describe('YouTubeInput — direct Tauri yt-dlp flow', () => {
     expect(invoke).toHaveBeenCalledWith('plugin:modules|stream_youtube', {
       url: 'https://youtu.be/abcdefghijk',
       mode: 'video',
+      maxHeight: 1080,
     });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.body).not.toHaveTextContent('tracking');
@@ -158,6 +163,72 @@ describe('YouTubeInput — direct Tauri yt-dlp flow', () => {
     expect(invoke).toHaveBeenCalledWith('plugin:modules|stream_youtube', {
       url: VALID_URL,
       mode: 'audio',
+    });
+  });
+
+  it('caps the stream to the selected resolution for video mode', async () => {
+    const invoke = vi.fn<Invoke>((command) => {
+      if (command === 'plugin:modules|stream_youtube') return Promise.resolve(STREAM);
+      if (command === 'plugin:modules|modules_ytdlp_status') {
+        return Promise.resolve({ installed: true, version: '2025.01.01', platform: 'windows' });
+      }
+      return Promise.resolve(INFO);
+    });
+    installTauri(invoke);
+    const onStreamAccepted = vi.fn();
+
+    render(
+      <YouTubeInput
+        open
+        onOpenChange={vi.fn()}
+        onStreamAccepted={onStreamAccepted}
+        dict={dict}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: VALID_URL } });
+    fireEvent.click(screen.getByRole('button', { name: dict.youtubeResolution720 }));
+    fireEvent.click(screen.getByRole('button', { name: dict.youtubeInputSubmit }));
+
+    await waitFor(() => expect(onStreamAccepted).toHaveBeenCalledWith(STREAM, INFO));
+    expect(invoke).toHaveBeenCalledWith('plugin:modules|stream_youtube', {
+      url: VALID_URL,
+      mode: 'video',
+      maxHeight: 720,
+    });
+  });
+
+  it('auto-installs yt-dlp before the first stream on a clean install', async () => {
+    const invoke = vi.fn<Invoke>((command) => {
+      if (command === 'plugin:modules|stream_youtube') return Promise.resolve(STREAM);
+      if (command === 'plugin:modules|modules_ytdlp_status') {
+        return Promise.resolve({ installed: false, version: null, platform: 'windows' });
+      }
+      if (command === 'plugin:modules|modules_ytdlp_install') {
+        return Promise.resolve({ installed: true, version: '2025.01.01', platform: 'windows' });
+      }
+      return Promise.resolve(INFO);
+    });
+    installTauri(invoke);
+    const onStreamAccepted = vi.fn();
+
+    render(
+      <YouTubeInput
+        open
+        onOpenChange={vi.fn()}
+        onStreamAccepted={onStreamAccepted}
+        dict={dict}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: VALID_URL } });
+    fireEvent.click(screen.getByRole('button', { name: dict.youtubeInputSubmit }));
+
+    await waitFor(() => expect(onStreamAccepted).toHaveBeenCalledWith(STREAM, INFO));
+    expect(invoke).toHaveBeenCalledWith('plugin:modules|modules_ytdlp_status', {});
+    expect(invoke).toHaveBeenCalledWith('plugin:modules|modules_ytdlp_install', {});
+    expect(invoke).toHaveBeenCalledWith('plugin:modules|stream_youtube', {
+      url: VALID_URL,
+      mode: 'video',
+      maxHeight: 1080,
     });
   });
 

@@ -5589,6 +5589,31 @@ html.entei-player-immersive .entei-player-audio-area {
   box-shadow: none;
 }
 
+/* Resolution selector (video mode only): a compact segmented pair sitting on
+   the same quiet surface as the URL field. The selected option is the filled
+   `default` variant, the other the `outline` variant — both share one
+   min-height so the row reads as a single control. */
+.entei-youtube-resolution {
+  display: flex;
+  width: 100%;
+  flex-direction: row;
+  align-items: stretch;
+  gap: var(--entei-space-8);
+}
+
+.entei-youtube-resolution > .entei-youtube-resolution-option {
+  flex: 1;
+  min-height: var(--entei-touch-min);
+  border-radius: var(--entei-radius-md);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.entei-youtube-resolution > .entei-youtube-resolution-option:focus-visible {
+  outline: 2px solid var(--entei-focus-ring);
+  outline-offset: 2px;
+}
+
 /* Actions row: right-aligned joined pair on desktop; separate stacked
  * buttons on mobile with Stream Now on top and Cancel below (mockup). */
 .entei-youtube-actions {

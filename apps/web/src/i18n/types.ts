@@ -355,6 +355,15 @@ export interface Dictionary {
     youtubeInputSubmit: string;
     youtubeInputErrorInvalid: string;
     youtubeInputErrorGeneric: string;
+    // YouTube resolution selector (video mode only) + clean-install prompt.
+    /** Visible group label above the resolution selector. */
+    youtubeResolutionLabel: string;
+    /** 1080p option label. */
+    youtubeResolution1080: string;
+    /** 720p option label. */
+    youtubeResolution720: string;
+    /** Submit-button copy shown while yt-dlp is being auto-installed. */
+    youtubeInstalling: string;
     // Tracker (IMMERSION_TRACKER Stage 2b)
     trackerLabel: string;
     trackerOn: string;

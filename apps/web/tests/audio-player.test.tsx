@@ -272,7 +272,8 @@ describe('AudioPlayer', () => {
       const promise = new Promise<string>((res) => {
         resolve = res;
       });
-      return { file: { text: () => promise }, resolve };
+      // A real subtitle File carries a name; `isSubtitleFile` reads it.
+      return { file: { name: 'sub.vtt', text: () => promise }, resolve };
     };
     const first = deferred();
     const second = deferred();
@@ -319,7 +320,7 @@ describe('AudioPlayer', () => {
       resolve = res;
     });
     fireEvent.change(screen.getByLabelText('Choose a subtitle file'), {
-      target: { files: [{ text: () => pending } as unknown as File] },
+      target: { files: [{ name: 'sub.vtt', text: () => pending } as unknown as File] },
     });
 
     // Media switch: a local audio file replaces the current track.
@@ -453,6 +454,9 @@ function getAudioElement(): HTMLAudioElement {
 
 describe('AudioPlayer cover cache and playback resume', () => {
   beforeEach(() => {
+    // The file-input label is locale-driven; pin English so these tests don't
+    // inherit a `ja` document language left by an earlier describe block.
+    document.documentElement.lang = 'en';
     vi.mocked(audioHistory.computeAudioMediaId).mockResolvedValue(
       'fingerprint-1',
     );

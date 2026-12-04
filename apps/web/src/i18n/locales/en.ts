@@ -252,6 +252,10 @@ export const en: Dictionary = {
     youtubeInputSubmit: 'Stream Now',
     youtubeInputErrorInvalid: 'Invalid YouTube URL.',
     youtubeInputErrorGeneric: 'Something went wrong. Try again.',
+    youtubeResolutionLabel: 'Resolution',
+    youtubeResolution1080: 'FHD 1080p',
+    youtubeResolution720: 'HD 720p',
+    youtubeInstalling: 'Installing yt-dlp…',
     // P2.1: Subtitle Appearance Settings
     settingsTabSubtitle: 'Subtitle',
     subtitleAppearance: 'Subtitle Appearance',
