@@ -5077,7 +5077,8 @@ export default function PlayerApp() {
         controlsHandleRef.current?.hide();
       }
 
-      // Only toggle play on desktop — touch uses the Play/Pause button only
+      // Both desktop click and touch tap on the bare center surface toggle
+      // play/pause (controls reveal then auto-hide during playback)
       if (effect.togglePlay) {
         // Delegated, never `media.play()`: in native mode the element cannot
         // decode the source, so it would leave libmpv paused forever.

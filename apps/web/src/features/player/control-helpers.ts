@@ -260,22 +260,17 @@ export function shouldScheduleAutoHide(
 
 /**
  * Determine the effect of a bare media surface click.
- * Touch: toggle control visibility (show if hidden, hide if shown).
- *        Never toggle play/pause — playback goes through custom buttons only.
+ * Touch: reveal controls AND toggle play/pause.
  * Desktop: reveal controls AND toggle play/pause.
+ * Both tap and click toggle playback; controls reveal then auto-hide during playback.
  */
 export function surfaceClickEffect(
-  isTouchDevice: boolean,
-  isVisible: boolean,
+  _isTouchDevice: boolean,
+  _isVisible: boolean,
 ): {
   togglePlay: boolean;
   setVisibility: 'show' | 'hide' | null;
 } {
-  if (isTouchDevice) {
-    return isVisible
-      ? { togglePlay: false, setVisibility: 'hide' }
-      : { togglePlay: false, setVisibility: 'show' };
-  }
   return { togglePlay: true, setVisibility: 'show' };
 }
 
