@@ -1425,6 +1425,14 @@ html.entei-native-video .entei-player-video {
   overflow: visible;
 }
 
+/* Mobile: tighten the seek-bar → play/time row gap so the controls stay
+   reachable within the reduced phone viewport. Desktop is untouched. */
+@media (max-width: 767px), (orientation: landscape) and (max-height: 500px) {
+  .entei-controls-bottom {
+    gap: var(--entei-space-4);
+  }
+}
+
 .entei-controls-bottom-left {
   display: flex;
   align-items: center;

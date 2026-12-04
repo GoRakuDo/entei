@@ -26,7 +26,10 @@ import {
 import {
   createMediaUrl,
   isAudioFile,
+  isSubtitleFile,
+  getFileExtension,
   revokeUrl,
+  SUBTITLE_ACCEPT,
 } from '@/features/player/media-url';
 import { trace } from '@/features/trace/trace-logger';
 import {
@@ -676,6 +679,15 @@ export default function AudioPlayer({
       const file = event.target.files?.[0];
       event.target.value = '';
       if (!file) return;
+      // `SUBTITLE_ACCEPT` deliberately lists generic MIME types
+      // (`application/octet-stream` / `text/plain`) for Android's picker, so
+      // the extension check stays the real gate (parity with PlayerApp).
+      if (!isSubtitleFile(file)) {
+        toast.error(
+          `${youtubeDict.unsupportedFormat}: .${getFileExtension(file)}`,
+        );
+        return;
+      }
       const epoch = ++subtitleEpochRef.current;
       try {
         const text = await file.text();
@@ -1000,7 +1012,7 @@ export default function AudioPlayer({
                     ref={subtitleInputRef}
                     className="audio-player__file-input"
                     type="file"
-                    accept=".srt,.vtt"
+                    accept={SUBTITLE_ACCEPT}
                     aria-label={t.subtitleFileInput}
                     onChange={(event) => void handleSubtitleFileChange(event)}
                   />

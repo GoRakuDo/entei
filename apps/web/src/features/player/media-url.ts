@@ -242,4 +242,9 @@ export const SUBTITLE_ACCEPT = [
   'application/x-subrip',
   'text/x-ssa',
   'application/x-ssa',
+  // Android DocumentsUI classifies .ass (and sometimes .srt) as either of these
+  // generic types, so without them the native picker greys the files out.
+  // `isSubtitleFile` still validates the real extension after selection.
+  'application/octet-stream',
+  'text/plain',
 ].join(',');

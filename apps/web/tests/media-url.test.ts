@@ -475,4 +475,10 @@ describe('accept constants', () => {
     expect(SUBTITLE_ACCEPT).toContain('text/x-ssa');
     expect(SUBTITLE_ACCEPT).toContain('application/x-ssa');
   });
+
+  it('SUBTITLE_ACCEPT includes .ass and Android generic MIME types', () => {
+    expect(SUBTITLE_ACCEPT).toContain('.ass');
+    expect(SUBTITLE_ACCEPT).toContain('application/octet-stream');
+    expect(SUBTITLE_ACCEPT).toContain('text/plain');
+  });
 });
