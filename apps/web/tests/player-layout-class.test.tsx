@@ -326,7 +326,46 @@ function loadMedia() {
 }
 
 describe('PlayerApp layout class — mobile', () => {
-  it('renders --with-panel when media loaded and subtitle panel visible', async () => {
+  describe('PlayerApp layout class — landscape immersive', () => {
+  it('renders --no-panel when isLandscapeImmersive is true even with subtitle panel visible', async () => {
+    mocks.runAnkiConnectionFlow.mockResolvedValue({
+      decks: ['Japanese'],
+      models: ['Basic'],
+      requireApiKey: false,
+    });
+
+    // Override matchMedia: landscape immersive query returns true
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches:
+        query === '(min-width: 768px)'
+          ? false // phone, not desktop
+          : query === '(orientation: landscape) and (max-height: 500px)'
+            ? true // landscape immersive active
+            : false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+
+    const { container } = render(<PlayerApp />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    loadMedia();
+
+    // In landscape immersive the RightPanel is CSS-hidden (player.css landscape query),
+    // so layout must be --no-panel (no empty side column) even though isSubtitlePanelVisible is true.
+    expect(
+      container.querySelector('.entei-player-layout--with-panel'),
+    ).toBeNull();
+    expect(
+      container.querySelector('.entei-player-layout--no-panel'),
+    ).not.toBeNull();
+  });
+});
+
+it('renders --with-panel when media loaded and subtitle panel visible', async () => {
     mocks.runAnkiConnectionFlow.mockResolvedValue({
       decks: ['Japanese'],
       models: ['Basic'],

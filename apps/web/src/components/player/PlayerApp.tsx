@@ -5174,7 +5174,11 @@ export default function PlayerApp() {
   }, [hasLoadedMedia]);
 
   // --- Layout class ---
-  const layoutClass = `entei-player-layout${isSubtitlePanelVisible ? ' entei-player-layout--with-panel' : ' entei-player-layout--no-panel'}`;
+  // In landscape immersive mode the RightPanel is hidden by CSS
+  // (player.css landscape query), so the layout must use --no-panel to avoid
+  // reserving an empty side column.
+  const hasVisibleRightPanel = isSubtitlePanelVisible && !isLandscapeImmersive;
+  const layoutClass = `entei-player-layout${hasVisibleRightPanel ? ' entei-player-layout--with-panel' : ' entei-player-layout--no-panel'}`;
 
   // --- Mobile sticky player height observer ---
   // Sets --entei-sticky-player-height on the player container so the mobile
