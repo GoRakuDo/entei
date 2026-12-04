@@ -529,14 +529,19 @@ html.entei-native-video .entei-player-video {
  * z-index: 15 (controls layer is z-index: 10).
  * Uses normal DOM text — user-select: text for Yomitan scan compatibility.
  * Pointer events enabled for text selection and content-script access.
- * P2.1: Inline styles from SubtitleOverlay component now drive:
- *   - bottom (verticalPosition)
+ * P2.1: Inline styles from SubtitleOverlay now drive:
+ *   - --entei-subtitle-bottom (verticalPosition) → bottom
  *   - padding (backgroundPadding)
  *   - background-color (backgroundColor)
- *   - font-size / color on .entei-subtitle-overlay-text (fontSize, textColor) */
+ *   - --entei-subtitle-font-size (fontSize) / color on .entei-subtitle-overlay-text
+ *   Position and font size use custom properties so player.css breakpoints
+ *   and the controls-hidden drop can override/animate them. */
 .entei-subtitle-overlay {
   position: absolute;
-  bottom: var(--entei-space-96); /* fallback default; inline style overrides */
+  /* Vertical position is driven by the --entei-subtitle-bottom custom
+     property set inline by SubtitleOverlay (verticalPosition). Drops down
+     smoothly when the controls layer auto-hides (see :has rule below). */
+  bottom: var(--entei-subtitle-bottom, var(--entei-space-96));
   left: 50%;
   transform: translateX(-50%);
   z-index: 15;
@@ -546,14 +551,39 @@ html.entei-native-video .entei-player-video {
   background-color: oklch(0% 0 0 / 0.72); /* fallback; inline style overrides */
   pointer-events: auto;
   user-select: text;
+  transition: bottom var(--entei-duration-normal) var(--entei-ease-productive);
   /* Prevent overlay from obstructing controls touch targets */
+}
+
+/* YouTube-style drop: when the controls layer auto-hides, slide the subtitle
+   down toward the bottom edge (default 96px → 24px) so it does not float in
+   the middle of an unobstructed video. */
+.entei-player-surface:has(.entei-controls-layer--hidden) .entei-subtitle-overlay {
+  /* min() guards against an upward jump when the user sets a small
+     verticalPosition (< 16px): the drop can only move the subtitle DOWN. */
+  bottom: min(
+    var(--entei-subtitle-bottom, var(--entei-space-96)),
+    max(
+      var(--entei-space-16),
+      calc(
+        var(--entei-subtitle-bottom, var(--entei-space-96)) -
+          (var(--entei-space-96) - var(--entei-space-24))
+      )
+    )
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .entei-subtitle-overlay {
+    transition: none;
+  }
 }
 
 .entei-subtitle-overlay-text {
   margin: 0;
   padding: 0;
   font-family: var(--entei-font-ui);
-  font-size: var(--entei-text-body-lg); /* fallback; inline style overrides */
+  font-size: var(--entei-subtitle-font-size, 1.125rem); /* fallback; inline custom property overrides */
   line-height: 1.5;
   color: oklch(98% 0 0deg); /* fallback; inline style overrides */
   white-space: pre-wrap;
@@ -577,6 +607,48 @@ html.entei-native-video .entei-player-video {
   .entei-subtitle-overlay-text {
   filter: none;
   user-select: text;
+}
+
+/* --- Subtitle Overlay: mobile / small-viewport tuning ---
+ * Portrait phones and wide landscape phones both get nearly the full video
+ * width (avoids the narrow 640px cap on 820px+ landscape phones and prevents
+ * 3-line tall stacks on narrow portrait phones). Narrow portrait additionally
+ * caps the font size and lowers the resting bottom so the subtitle never
+ * collides with the top video title. */
+@media (max-width: 767px), (orientation: landscape) and (max-height: 500px) {
+  .entei-subtitle-overlay {
+    max-width: calc(100% - var(--entei-space-24));
+  }
+}
+
+/* Portrait / tall-narrow phones: cap the effective font size (prevents 3-line
+   stacks on 360px screens) while still scaling with the user's font-size
+   slider (clamp around an 0.8× factor), and lower the resting bottom so the
+   subtitle never collides with the top video title. Scoped to portrait AND
+   tall-narrow (min-height 501px) so small landscape-immersive phones (e.g.
+   667x375) fall through to the landscape full-height rules instead. */
+@media (max-width: 767px) and (orientation: portrait),
+  (max-width: 767px) and (min-height: 501px) {
+  .entei-subtitle-overlay-text {
+    font-size: clamp(
+      0.875rem,
+      calc(var(--entei-subtitle-font-size, 1.125rem) * 0.8),
+      1.75rem
+    );
+    line-height: 1.4;
+  }
+
+  .entei-subtitle-overlay {
+    bottom: max(
+      calc(var(--entei-space-96) - var(--entei-space-24)),
+      calc(var(--entei-subtitle-bottom, var(--entei-space-96)) - var(--entei-space-24))
+    );
+  }
+
+  .entei-player-surface:has(.entei-controls-layer--hidden)
+    .entei-subtitle-overlay {
+    bottom: var(--entei-space-12);
+  }
 }
 
 /* --- Subtitle Panel --- */

@@ -506,8 +506,11 @@ describe('SubtitleOverlay — appearance inline styles', () => {
     const overlay = document.querySelector('[data-entei-subtitle-overlay]');
     expect(overlay).not.toBeNull();
 
-    // Bottom offset
-    expect(overlay!.getAttribute('style')).toContain('bottom: 60px');
+    // Bottom offset — now a CSS custom property (inline `bottom` removed so
+    // player.css can override/animate it per breakpoint / controls state).
+    expect(overlay!.getAttribute('style')).toContain(
+      '--entei-subtitle-bottom: 60px',
+    );
     // Background color — jsdom normalizes oklch (%/deg removed)
     expect(overlay!.getAttribute('style')).toContain(
       'background-color: oklch(',
@@ -517,7 +520,9 @@ describe('SubtitleOverlay — appearance inline styles', () => {
 
     const text = overlay!.querySelector('p');
     expect(text).not.toBeNull();
-    expect(text!.style.fontSize).toBe('28px');
+    expect(text!.style.getPropertyValue('--entei-subtitle-font-size')).toBe(
+      '28px',
+    );
     // jsdom normalizes oklch: removes %, deg → oklch(0.5 0.15 300)
     expect(text!.style.color).toContain('0.5');
     expect(text!.style.color).toContain('0.15');

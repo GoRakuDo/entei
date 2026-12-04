@@ -94,17 +94,20 @@ export function SubtitleOverlay({
     .filter(Boolean)
     .join(' ');
 
-  // Inline styles for configurable appearance (all oklch values)
-  const overlayStyle: React.CSSProperties = {
-    bottom: `${appearance.verticalPosition}px`,
+  // Inline styles for configurable appearance (all oklch values).
+  // Position/size are exposed as CSS custom properties (not inline `bottom`/
+  // `fontSize`) so player.css can override them per breakpoints and animate
+  // the subtitle downward when the controls layer auto-hides.
+  const overlayStyle = {
+    '--entei-subtitle-bottom': `${appearance.verticalPosition}px`,
     padding: `${appearance.backgroundPadding}px ${appearance.backgroundPadding * 2}px`,
     backgroundColor: appearance.backgroundColor,
-  };
+  } as React.CSSProperties;
 
-  const textStyle: React.CSSProperties = {
-    fontSize: `${appearance.fontSize}px`,
+  const textStyle = {
+    '--entei-subtitle-font-size': `${appearance.fontSize}px`,
     color: appearance.textColor,
-  };
+  } as React.CSSProperties;
 
   return (
     <div
