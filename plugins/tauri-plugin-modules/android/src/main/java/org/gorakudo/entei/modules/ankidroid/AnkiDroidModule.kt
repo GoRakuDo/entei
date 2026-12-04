@@ -138,6 +138,10 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      * provider finish, so an in-flight note or media write is never cut in half.
      */
     override fun onDestroy(activity: AppCompatActivity) {
+        // Release the loopback media server's port and socket before the worker
+        // shuts down: a live server would hold the fd (and a stale token) open
+        // after the webview that requested it is gone.
+        ContentUriHttpServer.stop()
         work.shutdown()
         super.onDestroy(activity)
     }
@@ -386,6 +390,86 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
                     val uri = invoke.getArgs().optString("uri", "")
                     if (uri.isEmpty()) throw Exception("a content uri is required")
                     successEnvelope(SafBridge.readTextFromContentUri(context, uri))
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Show or hide the Android status bar (the `/player/` immersive mode).
+     *
+     * Args: `visible: Boolean`. Runs on the UI thread because window inset
+     * changes must happen there. Uses [WindowInsetsControllerCompat] so the
+     * behaviour is consistent across API 26+; when hidden, the system bars
+     * come back on a swipe from the edge (`BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`).
+     */
+    @Command
+    fun set_status_bar_visible(invoke: Invoke) {
+        val visible = invoke.getArgs().optBoolean("visible", true)
+        activity.runOnUiThread {
+            try {
+                val controller = androidx.core.view.WindowInsetsControllerCompat(
+                    activity.window, activity.window.decorView,
+                )
+                if (!visible) {
+                    controller.systemBarsBehavior =
+                        androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                } else {
+                    controller.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                }
+                invoke.resolve(successEnvelope(true))
+            } catch (error: Throwable) {
+                invoke.resolve(errorEnvelope(error.message ?: error.toString()))
+            }
+        }
+    }
+
+    /**
+     * Resolve a picked `content://` URI to a human-readable display name.
+     *
+     * Args: `uri: String`. Returns the file's display name (e.g.
+     * `[SubsPlease] Some Anime - 01.mkv`) with path separators stripped, so
+     * the frontend can show it as the video title.
+     */
+    @Command
+    fun resolve_content_uri_name(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val uri = invoke.getArgs().optString("uri", "")
+                    if (uri.isEmpty()) throw Exception("a content uri is required")
+                    successEnvelope(
+                        SafBridge.queryDisplayNamePublic(context, android.net.Uri.parse(uri)),
+                    )
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Start serving a picked `content://` URI over a loopback HTTP server with
+     * Range support, returning the URL the `<video>` element should use as `src`.
+     *
+     * Args: `uri: String`. Only one URI is served at a time; calling this again
+     * stops the previous server. The URL carries a random token that rotates
+     * on every call.
+     */
+    @Command
+    fun serve_content_uri(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val uri = invoke.getArgs().optString("uri", "")
+                    if (uri.isEmpty()) throw Exception("a content uri is required")
+                    val url = ContentUriHttpServer.register(context, uri)
+                    successEnvelope(url)
                 } catch (error: Throwable) {
                     errorEnvelope(error.message ?: error.toString())
                 }

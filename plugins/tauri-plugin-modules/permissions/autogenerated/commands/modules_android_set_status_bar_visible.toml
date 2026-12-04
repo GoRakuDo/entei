@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-android-set-status-bar-visible"
+description = "Enables the modules_android_set_status_bar_visible command without any pre-configured scope."
+commands.allow = ["modules_android_set_status_bar_visible"]
+
+[[permission]]
+identifier = "deny-modules-android-set-status-bar-visible"
+description = "Denies the modules_android_set_status_bar_visible command without any pre-configured scope."
+commands.deny = ["modules_android_set_status_bar_visible"]

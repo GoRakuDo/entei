@@ -194,6 +194,22 @@ const dictionary: Dictionary = getDictionary(locale);
     <script>
       import '../scripts/trace-boot.ts';
     </script>
+    {
+      /* Android status-bar restore — every NON-Player route shows the system
+        status bar again. `/player/` hides it while it is mounted (see
+        PlayerApp's mount effect); PlayerLayout has no ClientRouter, so coming
+        back from the Player is a full page load and this handler runs at
+        `astro:page-load` on the new page. The bridge call is a fail-soft no-op
+        outside Android, so desktop / browser builds never touch IPC. */
+    }
+    <script>
+      import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+
+      const showAndroidStatusBar = () => {
+        void setAndroidStatusBarVisibleDirect(true);
+      };
+      document.addEventListener('astro:page-load', showAndroidStatusBar);
+    </script>
   </body>
 </html>
 

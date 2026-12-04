@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-android-resolve-content-uri-name"
+description = "Enables the modules_android_resolve_content_uri_name command without any pre-configured scope."
+commands.allow = ["modules_android_resolve_content_uri_name"]
+
+[[permission]]
+identifier = "deny-modules-android-resolve-content-uri-name"
+description = "Denies the modules_android_resolve_content_uri_name command without any pre-configured scope."
+commands.deny = ["modules_android_resolve_content_uri_name"]

@@ -71,6 +71,12 @@ pub const READ_TEXT_FROM_CONTENT_URI_COMMAND: &str = "read_text_from_content_uri
 /// `SafBridge.IMPORT_TMP_DIR_NAME` by a contract test below.
 pub const IMPORT_TMP_DIR_NAME: &str = "yomitan_import_tmp";
 
+/// Kotlin `@Command` names for the Android video/status-bar support commands.
+/// These must match the `@Command` method names in `AnkiDroidModule.kt` verbatim.
+pub const SET_STATUS_BAR_VISIBLE_COMMAND: &str = "set_status_bar_visible";
+pub const RESOLVE_CONTENT_URI_NAME_COMMAND: &str = "resolve_content_uri_name";
+pub const SERVE_CONTENT_URI_COMMAND: &str = "serve_content_uri";
+
 /// Open a downloaded `.apkg` in AnkiDroid's import screen (`modules_open_apkg`).
 ///
 /// Not part of the AnkiConnect action table: the AnkiDroid ContentProvider has
@@ -298,6 +304,57 @@ pub async fn read_text_from_content_uri<R: Runtime>(
         .ok_or_else(|| "the text content was missing from the reply".to_string())
 }
 
+/// Call the Kotlin `set_status_bar_visible` command to show/hide the status bar.
+///
+/// On non-Android this is a silent no-op (`Ok(())`), so the frontend can call it
+/// unconditionally without branching on the platform.
+pub async fn set_status_bar_visible<R: Runtime>(
+    app: &AppHandle<R>,
+    visible: bool,
+) -> Result<(), String> {
+    saf_bridge_command(
+        app,
+        SET_STATUS_BAR_VISIBLE_COMMAND,
+        serde_json::json!({ "visible": visible }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Call the Kotlin `resolve_content_uri_name` command and return the display name.
+pub async fn resolve_content_uri_name<R: Runtime>(
+    app: &AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    let reply = saf_bridge_command(
+        app,
+        RESOLVE_CONTENT_URI_NAME_COMMAND,
+        serde_json::json!({ "uri": uri }),
+    )
+    .await?;
+    reply
+        .as_str()
+        .map(|name| name.to_string())
+        .ok_or_else(|| "the display name was missing from the reply".to_string())
+}
+
+/// Call the Kotlin `serve_content_uri` command and return the loopback HTTP URL.
+pub async fn serve_content_uri<R: Runtime>(
+    app: &AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    let reply = saf_bridge_command(
+        app,
+        SERVE_CONTENT_URI_COMMAND,
+        serde_json::json!({ "uri": uri }),
+    )
+    .await?;
+    reply
+        .as_str()
+        .map(|url| url.to_string())
+        .ok_or_else(|| "the served media URL was missing from the reply".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +553,61 @@ mod tests {
             source.contains(&format!("IMPORT_TMP_DIR_NAME = \"{IMPORT_TMP_DIR_NAME}\"")),
             "SafBridge.kt must stage imports into `{IMPORT_TMP_DIR_NAME}`"
         );
+    }
+
+    /// The three video/status-bar support commands must exist as Kotlin
+    /// `@Command` methods — same name-based contract as every other mobile
+    /// command: a mismatch only fails at runtime on a device.
+    #[test]
+    fn the_three_video_support_commands_exist_as_kotlin_methods() {
+        let source = kotlin_source();
+        for command in [
+            SET_STATUS_BAR_VISIBLE_COMMAND,
+            RESOLVE_CONTENT_URI_NAME_COMMAND,
+            SERVE_CONTENT_URI_COMMAND,
+        ] {
+            assert!(
+                source.contains(&format!("fun {command}(invoke: Invoke)")),
+                "AnkiDroidModule.kt must declare `fun {command}(invoke: Invoke)`"
+            );
+        }
+    }
+
+    /// `queryDisplayNamePublic` must exist in `SafBridge.kt` — the Kotlin
+    /// `resolve_content_uri_name` command delegates to it.
+    #[test]
+    fn saf_bridge_exposes_query_display_name_public() {
+        let source = saf_bridge_source();
+        assert!(
+            source.contains("fun queryDisplayNamePublic("),
+            "SafBridge.kt must declare `fun queryDisplayNamePublic(`"
+        );
+    }
+
+    /// `ContentUriHttpServer.kt` must exist and expose the `register` entry
+    /// point the Kotlin `serve_content_uri` command calls. The URL it returns
+    /// must be a loopback address.
+    #[test]
+    fn content_uri_http_server_has_register_entry_point() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "android/src/main/java/org/gorakudo/entei/modules/ankidroid/ContentUriHttpServer.kt",
+        );
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()));
+        assert!(
+            source.contains("fun register(context: Context, uriString: String): String"),
+            "ContentUriHttpServer.kt must declare `fun register(context: Context, uriString: String): String`"
+        );
+        assert!(
+            source.contains("http://127.0.0.1:"),
+            "ContentUriHttpServer.kt must return a 127.0.0.1 loopback URL"
+        );
+        // ContentUriHttpServer must not use API 33+ InputStream methods either.
+        for forbidden in ["readNBytes", "readAllBytes", "transferTo"] {
+            assert!(
+                !source.contains(forbidden),
+                "ContentUriHttpServer.kt must not call `{forbidden}` (API 33+; breaks minSdk 26)"
+            );
+        }
     }
 }

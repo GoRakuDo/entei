@@ -4,6 +4,9 @@ import {
   ankiRequestDirect,
   isAndroid,
   isTauri,
+  resolveContentUriNameDirect,
+  serveContentUriDirect,
+  setAndroidStatusBarVisibleDirect,
 } from '../src/features/player/tauri-bridge';
 import { getTraceRecent, resetTraceState } from '../src/features/trace/trace-logger';
 
@@ -316,5 +319,136 @@ describe('Anki clients reach the AnkiDroid module transparently', () => {
 
     expect(error).toBeInstanceOf(AnkiConnectError);
     expect(error.state).toBe('permission-denied');
+  });
+});
+
+describe('tauri-bridge Android status bar + content:// media bridge', () => {
+  it('invokes the status-bar command with the requested visibility on Android', async () => {
+    const calls = installTauri(null);
+    setUserAgent(ANDROID_UA);
+
+    await expect(
+      setAndroidStatusBarVisibleDirect(false),
+    ).resolves.toBeUndefined();
+    await expect(
+      setAndroidStatusBarVisibleDirect(true),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      {
+        command: 'plugin:modules|modules_android_set_status_bar_visible',
+        args: { visible: false },
+      },
+      {
+        command: 'plugin:modules|modules_android_set_status_bar_visible',
+        args: { visible: true },
+      },
+    ]);
+  });
+
+  it('never touches IPC for the status bar outside Android', async () => {
+    const calls = installTauri(null);
+    setUserAgent(DESKTOP_UA);
+
+    await expect(
+      setAndroidStatusBarVisibleDirect(false),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it('swallows a refused status-bar command instead of rejecting', async () => {
+    const calls: InvokeArgs[] = [];
+    internals().__TAURI_INTERNALS__ = {
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        calls.push({ command, args });
+        throw new Error('plugin unavailable');
+      }),
+    };
+    setUserAgent(ANDROID_UA);
+
+    await expect(
+      setAndroidStatusBarVisibleDirect(false),
+    ).resolves.toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('resolves a content:// pick to its real display name on Android', async () => {
+    const calls = installTauri('[SubsPlease] Show - 01 (1080p) [JA].mkv');
+    setUserAgent(ANDROID_UA);
+
+    await expect(
+      resolveContentUriNameDirect(
+        'content://com.android.providers.downloads.documents/document/primary%3A%5BSubsPlease%5D...mkv',
+      ),
+    ).resolves.toBe('[SubsPlease] Show - 01 (1080p) [JA].mkv');
+    expect(calls).toEqual([
+      {
+        command: 'plugin:modules|modules_android_resolve_content_uri_name',
+        args: {
+          uri: 'content://com.android.providers.downloads.documents/document/primary%3A%5BSubsPlease%5D...mkv',
+        },
+      },
+    ]);
+  });
+
+  it('returns null for a content:// name on desktop, non-content paths and failures', async () => {
+    const calls = installTauri('ignored');
+    setUserAgent(DESKTOP_UA);
+
+    await expect(
+      resolveContentUriNameDirect('content://provider/document/1'),
+    ).resolves.toBeNull();
+    expect(calls).toEqual([]);
+
+    setUserAgent(ANDROID_UA);
+    await expect(
+      resolveContentUriNameDirect('/storage/emulated/0/Movies/a.mkv'),
+    ).resolves.toBeNull();
+    await expect(resolveContentUriNameDirect('')).resolves.toBeNull();
+    expect(calls).toEqual([]);
+
+    installTauri(null);
+    await expect(
+      resolveContentUriNameDirect('content://provider/document/1'),
+    ).resolves.toBeNull();
+    installTauri(42);
+    await expect(
+      resolveContentUriNameDirect('content://provider/document/1'),
+    ).resolves.toBeNull();
+  });
+
+  it('serves a content:// pick as a loopback stream URL on Android', async () => {
+    const calls = installTauri('http://127.0.0.1:4322/media/abc123');
+    setUserAgent(ANDROID_UA);
+
+    await expect(
+      serveContentUriDirect('content://provider/document/primary%3Aa.mkv'),
+    ).resolves.toBe('http://127.0.0.1:4322/media/abc123');
+    expect(calls).toEqual([
+      {
+        command: 'plugin:modules|modules_android_serve_content_uri',
+        args: { uri: 'content://provider/document/primary%3Aa.mkv' },
+      },
+    ]);
+  });
+
+  it('returns null for a content:// stream URL on desktop, non-content paths and failures', async () => {
+    const calls = installTauri('http://127.0.0.1:4322/media/abc123');
+    setUserAgent(DESKTOP_UA);
+
+    await expect(
+      serveContentUriDirect('content://provider/document/1'),
+    ).resolves.toBeNull();
+    expect(calls).toEqual([]);
+
+    setUserAgent(ANDROID_UA);
+    await expect(
+      serveContentUriDirect('Z:\\Anime\\a.mkv'),
+    ).resolves.toBeNull();
+    expect(calls).toEqual([]);
+
+    installTauri(null);
+    await expect(
+      serveContentUriDirect('content://provider/document/1'),
+    ).resolves.toBeNull();
   });
 });

@@ -278,6 +278,25 @@ object SafBridge {
     }
 
     /**
+     * The display name a document provider publishes for [uri], stripped of any
+     * path separators and safe to show as a title.
+     *
+     * Public wrapper for [queryDisplayName]: the video player needs the picked
+     * file's real name (e.g. `[SubsPlease] Some Anime - 01.mkv`) to show as the
+     * title. Path separators are stripped the same way [sanitizeFileName] does,
+     * but unlike [sanitizeFileName] no character substitution is applied —
+     * brackets, spaces, and dots are preserved so the extension stays intact.
+     *
+     * @return the display name with no `/` or `\\` in it, never empty.
+     */
+    @JvmStatic
+    fun queryDisplayNamePublic(context: Context, uri: Uri): String {
+        val raw = queryDisplayName(context, uri)
+        val stripped = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        return stripped.ifEmpty { FALLBACK_DISPLAY_NAME }
+    }
+
+    /**
      * Strip everything but the file name and drop characters unsafe for a cache
      * entry, keeping the extension intact.
      *

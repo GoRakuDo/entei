@@ -38,6 +38,9 @@ const COMMANDS: &[&str] = &[
     "modules_android_export_dictionaries_to_uri",
     "modules_android_write_text_to_uri",
     "modules_android_read_text_from_uri",
+    "modules_android_set_status_bar_visible",
+    "modules_android_resolve_content_uri_name",
+    "modules_android_serve_content_uri",
 ];
 
 fn main() {

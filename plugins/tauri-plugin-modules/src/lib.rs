@@ -605,6 +605,63 @@ async fn modules_android_read_text_from_uri<R: Runtime>(
     }
 }
 
+/// Show or hide the Android status bar (player immersive mode).
+///
+/// Non-Android: silent no-op, so the frontend can call this unconditionally.
+#[tauri::command]
+async fn modules_android_set_status_bar_visible<R: Runtime>(
+    app: AppHandle<R>,
+    visible: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::set_status_bar_visible(&app, visible).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, visible);
+        Ok(())
+    }
+}
+
+/// Resolve a picked `content://` URI to a human-readable display name (Android).
+#[tauri::command]
+async fn modules_android_resolve_content_uri_name<R: Runtime>(
+    app: AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::resolve_content_uri_name(&app, uri).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri);
+        Err("resolving a content:// URI name is only available on Android".to_string())
+    }
+}
+
+/// Start serving a picked `content://` URI over a loopback HTTP server with Range
+/// support (Android). Returns the URL the `<video>` element should use as `src`.
+#[tauri::command]
+async fn modules_android_serve_content_uri<R: Runtime>(
+    app: AppHandle<R>,
+    uri: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::serve_content_uri(&app, uri).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri);
+        Err("serving a content:// URI is only available on Android".to_string())
+    }
+}
+
 #[tauri::command]
 async fn modules_clipboard_read_text() -> Option<String> {
     tauri::async_runtime::spawn_blocking(clipboard::read_plain_text)
@@ -1007,7 +1064,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             modules_android_clear_staged_file,
             modules_android_export_dictionaries_to_uri,
             modules_android_write_text_to_uri,
-            modules_android_read_text_from_uri
+            modules_android_read_text_from_uri,
+            modules_android_set_status_bar_visible,
+            modules_android_resolve_content_uri_name,
+            modules_android_serve_content_uri
         ])
         .setup(|app, _api| {
             #[cfg(target_os = "android")]

@@ -134,6 +134,23 @@ const dictionary: Dictionary = getDictionary(locale);
       import '../scripts/locale-switcher.ts';
     </script>
     {
+      /* Android status-bar restore — the audio-player route is served by this
+        same layout, so leaving the immersive /player/ (which is a full page
+        load across layouts) would otherwise keep the clock / camera-cutout bar
+        hidden. Restore it on every load that is NOT the immersive video
+        player. Fail-soft no-op outside Android (see
+        `setAndroidStatusBarVisibleDirect`); for /player/ the PlayerApp mount
+        effect hides the bar again right after hydration. */
+    }
+    <script>
+      import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+
+      const pathname = window.location.pathname;
+      if (pathname !== '/player/' && pathname !== '/player') {
+        void setAndroidStatusBarVisibleDirect(true);
+      }
+    </script>
+    {
       /* Trace instrumentation — user action → system reaction journal.
         Player routes need it too: file picks, seeks, IPC and errors. */
     }

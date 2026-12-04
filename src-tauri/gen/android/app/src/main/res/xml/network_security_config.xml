@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Permit cleartext HTTP ONLY to the loopback media bridge (ContentUriHttpServer
+  serves a picked content:// file over http://127.0.0.1 so the WebView's <video>
+  element can seek into it). Everything else keeps the release default of
+  cleartext denied. Referenced by android:networkSecurityConfig in
+  AndroidManifest.xml — this is a refinement of, not a replacement for,
+  android:usesCleartextTraffic.
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

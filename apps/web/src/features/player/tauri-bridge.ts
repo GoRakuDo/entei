@@ -644,6 +644,84 @@ export async function stageContentUriDirect(uri: string): Promise<string> {
 }
 
 /**
+ * Show or hide the Android system status bar.
+ *
+ * `/player/` hides the bar while it is the active route so the immersive video
+ * area is not overlapped by the transparent clock/camera-cutout bar; every other
+ * page restores it. The call is a no-op outside Android (desktop and the
+ * standalone browser build have no system status bar to toggle) and never
+ * rejects: a missing `modules` plugin or a refused command is a cosmetic no-op,
+ * not a playback failure.
+ */
+export async function setAndroidStatusBarVisibleDirect(
+  visible: boolean,
+): Promise<void> {
+  if (!isAndroid()) return;
+  try {
+    await invokePluginCommand<void>(
+      'plugin:modules|modules_android_set_status_bar_visible',
+      { visible },
+    );
+  } catch {
+    /* No plugin (an older build) or a rejected command: the bar keeps its
+       current visibility, which is never worth breaking a route over. */
+  }
+}
+
+/**
+ * Resolve the display name of a picked Android `content://` URI.
+ *
+ * Android's file dialog answers a `content://…/document/primary%3A…` URI rather
+ * than a path, so the percent-encoded tail is not a usable media name (and the
+ * encoded title leaks into the subtitle panel and the watch history). The
+ * `modules` plugin asks the Storage Access Framework for the real display name.
+ *
+ * Returns `null` when the caller must fall back to its own decoding: outside
+ * Android, for a non-`content://` URI, or when the plugin is unavailable /
+ * refuses. Never rejects.
+ */
+export async function resolveContentUriNameDirect(
+  uri: string,
+): Promise<string | null> {
+  if (!isAndroid() || !uri.startsWith('content://')) return null;
+  try {
+    const raw = await invokePluginCommand<unknown>(
+      'plugin:modules|modules_android_resolve_content_uri_name',
+      { uri },
+    );
+    return typeof raw === 'string' && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Open a picked Android `content://` URI as a locally playable stream URL.
+ *
+ * `convertFileSrc` cannot read a `content://` URI (the asset protocol has no
+ * SAF bridge), so a picked MKV/MP4 mounted that way reports `00:00 / 00:00` and
+ * never plays. The `modules` plugin opens the URI through the Storage Access
+ * Framework and relays it over a loopback HTTP URL the `<video>` element can
+ * stream directly.
+ *
+ * Returns `null` outside Android, for a non-`content://` URI, or when the
+ * plugin is unavailable / refuses (the caller keeps its previous behaviour).
+ * Never rejects.
+ */
+export async function serveContentUriDirect(uri: string): Promise<string | null> {
+  if (!isAndroid() || !uri.startsWith('content://')) return null;
+  try {
+    const raw = await invokePluginCommand<string>(
+      'plugin:modules|modules_android_serve_content_uri',
+      { uri },
+    );
+    return typeof raw === 'string' && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Delete a staged import copy once the import has finished (or failed).
  *
  * The staged file lives under the app cache; the command refuses anything

@@ -154,6 +154,10 @@ import {
   parseSubtitleDirect,
   parseMediaFilenameDirect,
   installTauriDragDropPaths,
+  resolveContentUriNameDirect,
+  serveContentUriDirect,
+  setAndroidStatusBarVisibleDirect,
+  isAndroid,
 } from '@/features/player/tauri-bridge';
 import {
   computeNativePictureRect,
@@ -365,6 +369,18 @@ export default function PlayerApp() {
   // object, so the native `tauri://drag-drop` event is the only source of
   // `Z:\...` paths. Subscribe once, for the lifetime of the Player.
   useEffect(() => installTauriDragDropPaths(), []);
+
+  // Android only: hide the system status bar while the immersive Player route
+  // is active (the transparent bar otherwise overlaps the top video overlay),
+  // and restore it when the Player unmounts so every other page keeps its
+  // clock / camera-cutout bar. Both calls are fail-soft no-ops on desktop and
+  // in the standalone browser build (see `setAndroidStatusBarVisibleDirect`).
+  useEffect(() => {
+    void setAndroidStatusBarVisibleDirect(false);
+    return () => {
+      void setAndroidStatusBarVisibleDirect(true);
+    };
+  }, []);
 
   // --- Preferences ---
   const prefsRef = useRef(readPlayerPreferences());
@@ -1864,6 +1880,11 @@ export default function PlayerApp() {
    * (WebView2 never exposes `File.path`), so `file` is null there and every
    * `File`-only step — object URL, tracker fingerprint — is skipped while the
    * path itself still goes straight to libmpv.
+   *
+   * Android exception: a phone's dialog answers a `content://` URI, which
+   * libmpv cannot open and the asset protocol cannot serve. That branch
+   * resolves the real display name and a loopback relay URL through the
+   * `modules` plugin and keeps playback on the HTML element.
    */
   const selectLocalMedia = useCallback(
     async (input: {
@@ -1873,14 +1894,46 @@ export default function PlayerApp() {
       file: File | null;
       physicalPath: string | null;
     }) => {
-      const { name, mime, bytes, file, physicalPath } = input;
+      const { name, mime, bytes, file, physicalPath: rawPhysicalPath } = input;
+      // Pick epoch: the native filename parse and the Android content:// relay
+      // are IPC round-trips, so a newer pick can resolve first. Everything that
+      // happens after an await below is gated on this generation, so a stale
+      // pick never updates mediaName / mediaUrl / isLoading / jimakuAutoLoad.
+      const pickEpoch = ++mediaSelectEpochRef.current;
+      // Android's file dialog answers a `content://` URI rather than a real
+      // path: the percent-encoded tail is not a usable name and the asset
+      // protocol cannot open it (the pick plays as `00:00 / 00:00`). Resolve
+      // the real display name and a loopback stream URL through the `modules`
+      // plugin before anything downstream sees them; every other platform
+      // (and every non-`content://` path) keeps the values it was handed.
+      const isAndroidContentUri =
+        isAndroid() && rawPhysicalPath !== null && rawPhysicalPath.startsWith('content://');
+      let resolvedName: string = name;
+      if (isAndroidContentUri && rawPhysicalPath !== null) {
+        resolvedName =
+          (await resolveContentUriNameDirect(rawPhysicalPath)) ??
+          (function fallbackContentUriName(): string {
+            // A malformed `%` tail must not throw a URIError, and the decoded
+            // tail may still carry a `content://` prefix — keep the basename.
+            try {
+              return (
+                decodeURIComponent(rawPhysicalPath.split('/').pop() ?? '')
+                  .split(':')
+                  .pop() || 'media'
+              );
+            } catch {
+              return 'media';
+            }
+          })();
+      }
+      if (pickEpoch !== mediaSelectEpochRef.current) return;
       // A local media selection ends any active in-process torrent session.
       void torrentSession.cancelActiveSession();
       activeTorrentUrlRef.current = null;
 
       const admission = file
         ? classifyMediaFile(file)
-        : classifyMediaName(name);
+        : classifyMediaName(resolvedName);
 
       if (admission.kind === 'rejected') {
         setLoadError(
@@ -1888,7 +1941,7 @@ export default function PlayerApp() {
         );
         setIsLoading(false);
         trace('player', 'media_select_rejected', {
-          name,
+          name: resolvedName,
           ext: admission.ext,
           bytes,
         });
@@ -1904,11 +1957,11 @@ export default function PlayerApp() {
       }
 
       trace('player', 'media_select', {
-        name,
+        name: resolvedName,
         kind: admission.kind,
         mime,
         bytes,
-        nativePath: physicalPath !== null,
+        nativePath: rawPhysicalPath !== null,
       });
 
       setIsLoading(true);
@@ -1927,7 +1980,7 @@ export default function PlayerApp() {
         tmdbId: null,
         titleNative: null,
       };
-      void jimakuAutoLoad.runAutoLoad(name, `local:${name}`);
+      void jimakuAutoLoad.runAutoLoad(resolvedName, `local:${resolvedName}`);
       // AM-2: Invalidate any prior screenshot when selecting new media
       clearScreenshot();
       // AM-3: Invalidate any prior audio clip when selecting new media
@@ -1942,21 +1995,46 @@ export default function PlayerApp() {
       // `Z:\...` natively — no blob conversion, no HTTP relay, and SMB/CIFS
       // seeks are answered by the OS cache directly.
       const oldUrl = activeUrlRef.current;
-      const newUrl = file
+      // Android `content://` has no asset-protocol form: the loopback relay URL
+      // is the only playable source, so no intermediate convertFileSrc URL is
+      // built for it. Every other native path goes straight to libmpv via the
+      // asset protocol (mpv opens `Z:\...` natively — no blob conversion, no
+      // HTTP relay, and SMB/CIFS seeks are answered by the OS cache directly).
+      let newUrl = file
         ? createMediaUrl(file, oldUrl)
-        : physicalPath
-          ? convertFileSrc(physicalPath)
+        : rawPhysicalPath && !isAndroidContentUri
+          ? convertFileSrc(rawPhysicalPath)
           : '';
+      if (isAndroidContentUri && rawPhysicalPath !== null) {
+        // The relay URL is opened for this generation only, so a newer pick
+        // that lands while the IPC is in flight drops this stale result.
+        const served = await serveContentUriDirect(rawPhysicalPath);
+        if (pickEpoch !== mediaSelectEpochRef.current) return;
+        if (served === null) {
+          // Nothing playable to mount: an unplayable `content://` URI would
+          // surface as MEDIA_ELEMENT_ERROR. Fail loudly instead.
+          setLoadError(dictRef.current.playerUI.failedToRead);
+          setIsLoading(false);
+          trace('player', 'media_select_content_uri_failed', {
+            name: resolvedName,
+          });
+          return;
+        }
+        newUrl = served;
+      }
       if (file) {
         activeUrlRef.current = newUrl;
       } else {
-        // An asset URL is not an object URL: never hand it to revokeUrl.
+        // An asset / relay URL is not an object URL: never hand it to revokeUrl.
         revokeUrl(oldUrl);
         activeUrlRef.current = null;
       }
       setMediaUrl(newUrl);
       setMediaType(admission.kind);
-      if (physicalPath) {
+      // libmpv is desktop-only: on Android the HTML element owns every source
+      // (the `content://` relay URL above, or the browser pick's object URL),
+      // so the native-engine path is skipped entirely.
+      if (rawPhysicalPath && !isAndroid()) {
         const mpvEpoch = ++mpvLoadEpochRef.current;
         mpvNativeLoadPendingRef.current = true;
         mpvActiveRef.current = false;
@@ -1970,14 +2048,15 @@ export default function PlayerApp() {
         // The HTML element may still hold the previous frame while the native
         // engine opens this source. Keep capture disabled until load + pause
         // finish for this generation.
-        void loadMpvPaused(physicalPath, mpvEpoch);
+        void loadMpvPaused(rawPhysicalPath, mpvEpoch);
       } else {
-        // A `blob:` object URL is not resolvable by libmpv: the element owns
-        // this source and the engine is released so it cannot keep sounding
-        // behind the webview.
+        // A `blob:` object URL is not resolvable by libmpv, and neither is an
+        // Android `content://` relay stream (libmpv is desktop-only): the HTML
+        // element owns both sources and the engine is released so it cannot
+        // keep sounding behind the webview.
         releaseMpv();
       }
-      setMediaName(name);
+      setMediaName(resolvedName);
       torrentSubtitleTextRef.current = null;
       setHasTorrentReferenceSubtitle(false);
       watchHistoryRecordedRef.current = false;
@@ -1989,9 +2068,8 @@ export default function PlayerApp() {
       // parser. That parse is one IPC round-trip, so a newer pick can land
       // in between — the epoch guard drops a stale result instead of
       // starting a watch session for the wrong media.
-      const selectEpoch = ++mediaSelectEpochRef.current;
-      const parsed = await parseMediaFilenameDirect(name);
-      if (selectEpoch !== mediaSelectEpochRef.current) return;
+      const parsed = await parseMediaFilenameDirect(resolvedName);
+      if (pickEpoch !== mediaSelectEpochRef.current) return;
       startWatchSession(null, parsed.episode);
       if (file) {
         const sessionId = watchSessionRef.current?.sessionId;
