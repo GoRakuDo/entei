@@ -36,6 +36,9 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-cancel-torrent`
 - `allow-get-video-info`
 - `allow-stream-youtube`
+- `allow-modules-ytdlp-status`
+- `allow-modules-ytdlp-install`
+- `allow-modules-ytdlp-remove`
 - `allow-modules-ankidroid-request`
 - `allow-modules-ankidroid-check-connection`
 - `allow-modules-android-stage-content-uri`
@@ -754,6 +757,84 @@ Enables the modules_write_text_file command without any pre-configured scope.
 <td>
 
 Denies the modules_write_text_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-ytdlp-install`
+
+</td>
+<td>
+
+Enables the modules_ytdlp_install command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-ytdlp-install`
+
+</td>
+<td>
+
+Denies the modules_ytdlp_install command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-ytdlp-remove`
+
+</td>
+<td>
+
+Enables the modules_ytdlp_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-ytdlp-remove`
+
+</td>
+<td>
+
+Denies the modules_ytdlp_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-ytdlp-status`
+
+</td>
+<td>
+
+Enables the modules_ytdlp_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-ytdlp-status`
+
+</td>
+<td>
+
+Denies the modules_ytdlp_status command without any pre-configured scope.
 
 </td>
 </tr>

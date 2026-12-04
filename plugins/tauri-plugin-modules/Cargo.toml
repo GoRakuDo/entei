@@ -62,6 +62,16 @@ librqbit = { version = "9.1", default-features = false, features = [
     "rust-tls",
 ] }
 thiserror = "2"
+# Integrity + format verification of the dynamically downloaded yt-dlp release
+# asset (SHA2-256SUMS cross-check) and hex rendering of the digest. Both are
+# already in the dependency graph (librqbit/ring pull `sha2`, `hex` via others);
+# declaring them directly just pins the versions this plugin compiles against.
+sha2 = "0.10"
+hex = "0.4"
+# `download_to_part` iterates the reqwest response body stream to cap bytes and
+# emit progress. `futures-util` is already in the graph via reqwest; declaring
+# it directly just makes the `StreamExt` use explicit for this crate.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # Free-space query behind the dictionary storage meter (`statvfs`). Windows asks
 # kernel32 directly and needs nothing here; libc is already in every Unix-shaped

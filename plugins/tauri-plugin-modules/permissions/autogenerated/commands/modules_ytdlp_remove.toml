@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-ytdlp-remove"
+description = "Enables the modules_ytdlp_remove command without any pre-configured scope."
+commands.allow = ["modules_ytdlp_remove"]
+
+[[permission]]
+identifier = "deny-modules-ytdlp-remove"
+description = "Denies the modules_ytdlp_remove command without any pre-configured scope."
+commands.deny = ["modules_ytdlp_remove"]

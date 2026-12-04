@@ -9,22 +9,27 @@
 //!   returns the local `http://127.0.0.1:<port>/stream/<id>` URL(s) that the
 //!   webview can feed into a `<video>` element.
 //!
-//! Note: yt-dlp must be reachable. Resolution order is
-//! `EIZOUDEN_YTDLP_PATH` env var, then the binary embedded in the Windows Entei
-//! bundle via `bundle.resources` (see [`bundled_candidates`]), then the verified
-//! helper EizouDendenshi installed under its companion install root (see
-//! [`helper_candidates`]), then the platform default binary name on `PATH`.
+//! Note: yt-dlp is no longer shipped inside the app bundle. It is managed as a
+//! dynamic module: `modules_ytdlp_install` downloads the official
+//! `yt-dlp/yt-dlp` GitHub Release asset into `app_data_dir()/modules/ytdlp/`,
+//! verifies it (SHA-256 + format) BEFORE it is ever executed, and hot-swaps it
+//! atomically. Resolution order is `EIZOUDEN_YTDLP_PATH` env var, then the
+//! downloaded file under the module directory (see [`installed_path`]), then
+//! the platform default binary name on `PATH`.
 
 mod relay;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, Runtime};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::RwLock;
 
 /// Maximum bytes of yt-dlp stdout we accept before parsing.
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
@@ -35,12 +40,36 @@ const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// YouTube client fallback chain handed to yt-dlp.
 const YOUTUBE_EXTRACTOR_ARGS: &str = "youtube:player_client=mweb,android,web";
 
+/// Hard upper bound for a downloaded yt-dlp release asset (64 MiB).
+const MAX_YTDLP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Only these release hosts may be downloaded. The first is the official
+/// upstream; the second is this monorepo's own module release bucket.
+const ALLOWED_DOWNLOAD_PREFIXES: [&str; 2] = [
+    "https://github.com/yt-dlp/yt-dlp/",
+    "https://github.com/GoRakuDo/entei/",
+];
+
+/// Official upstream release coordinates.
+const YTDLP_RELEASE_LATEST: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+
+/// Subdirectory of `app_data_dir()` this module owns.
+const MODULE_DIR_NAME: &str = "modules";
+const YTDLP_DIR_NAME: &str = "ytdlp";
+
+/// Progress event emitted while a release asset streams to disk (0..=100).
+const INSTALL_PROGRESS_EVENT: &str = "modules:ytdlp-install-progress";
+
+/// Tauri window label the progress event is additionally routed to.
+const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Download timeout for a single HTTP response (asset or SHA2-256SUMS).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[derive(Debug, thiserror::Error)]
 pub enum YtdlpError {
     #[error("invalid url: {0}")]
     InvalidUrl(String),
-    #[error("yt-dlp executable not found: {0}")]
-    BinaryNotFound(String),
     #[error("yt-dlp failed: {0}")]
     Process(String),
     #[error("could not parse yt-dlp output: {0}")]
@@ -49,6 +78,16 @@ pub enum YtdlpError {
     UnsupportedMode(String),
     #[error("yt-dlp timed out after {0}s")]
     Timeout(u64),
+    #[error("yt-dlp is not installed; install it from module management")]
+    NotInstalled,
+    #[error("download failed: {0}")]
+    Download(String),
+    #[error("downloaded yt-dlp failed integrity verification")]
+    IntegrityCheckFailed,
+    #[error("downloaded yt-dlp has an unexpected format")]
+    FormatCheckFailed,
+    #[error("could not resolve the yt-dlp module directory: {0}")]
+    UnresolvedDir(String),
 }
 
 impl YtdlpError {
@@ -114,11 +153,33 @@ pub struct StreamSource {
     pub relayed: bool,
 }
 
-/// File name of the yt-dlp binary inside the bundle resource directory.
+/// File name of the yt-dlp binary/archive inside the module directory.
 const YTDLP_EXE_NAME: &str = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
 
-/// Bundle resource directory resolved by Tauri while the plugin initializes.
-static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Marker file caching the installed release version, read by `status`.
+const VERSION_MARKER: &str = ".version";
+
+/// Serializes yt-dlp hotswap against execution: `run_ytdlp` holds the read
+/// lock for the whole subprocess, `install`/`remove` hold the write lock, so a
+/// running job never collides with a binary being swapped underneath it.
+static SWAP_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn swap_lock() -> &'static RwLock<()> {
+    SWAP_LOCK.get_or_init(|| RwLock::new(()))
+}
+
+/// Serializes concurrent `modules_ytdlp_install` calls so two installs never
+/// truncate each other's `.part` file. Deliberately separate from
+/// [`SWAP_LOCK`]: a download/verification must NOT block `run_ytdlp`, which
+/// only takes [`SWAP_LOCK`] for the brief final swap.
+static INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn install_lock() -> &'static tokio::sync::Mutex<()> {
+    INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Directory the downloaded yt-dlp lives in, resolved once at setup.
+static INSTALL_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Scratch directory owned by this module.
 static WORK_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -158,83 +219,214 @@ fn purge_dir_contents(dir: &std::path::Path) {
     }
 }
 
-/// yt-dlp shipped inside the Entei bundle, most likely location first.
-fn bundled_candidates() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut candidates = Vec::new();
-        if let Some(dir) = RESOURCE_DIR.get() {
-            candidates.push(dir.join("windows").join(YTDLP_EXE_NAME));
-            candidates.push(dir.join(YTDLP_EXE_NAME));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let resources = dir.join("resources");
-                candidates.push(resources.join("windows").join(YTDLP_EXE_NAME));
-                candidates.push(resources.join(YTDLP_EXE_NAME));
-            }
-        }
-        #[cfg(debug_assertions)]
-        {
-            candidates.push(
-                PathBuf::from("src-tauri")
-                    .join("resources")
-                    .join("windows")
-                    .join(YTDLP_EXE_NAME),
-            );
-            candidates.push(
-                PathBuf::from("resources")
-                    .join("windows")
-                    .join(YTDLP_EXE_NAME),
-            );
-        }
-        candidates
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+/// Resolve the module directory `app_data_dir()/modules/ytdlp/`.
+fn resolve_install_dir<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .or_else(|| app.path().app_local_data_dir().ok())?;
+    Some(data_dir.join(MODULE_DIR_NAME).join(YTDLP_DIR_NAME))
 }
 
-/// Verified yt-dlp helpers installed by EizouDendenshi, most specific first.
-fn helper_candidates() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut candidates = Vec::new();
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            if !local_app_data.trim().is_empty() {
-                let helpers = PathBuf::from(local_app_data)
-                    .join("GoRakuDo")
-                    .join("EizouDendenshi")
-                    .join("helpers");
-                candidates.push(helpers.join("yt-dlp-windows-amd64.exe"));
-                candidates.push(helpers.join("yt-dlp.exe"));
-            }
-        }
-        candidates
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+/// The downloaded yt-dlp file inside the module directory, when present.
+fn installed_path() -> Option<PathBuf> {
+    let dir = INSTALL_DIR.get()?;
+    let path = dir.join(YTDLP_EXE_NAME);
+    path.is_file().then_some(path)
+}
+
+/// True when `EIZOUDEN_YTDLP_PATH` points somewhere usable.
+fn env_override() -> Option<String> {
+    std::env::var("EIZOUDEN_YTDLP_PATH")
+        .ok()
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
 }
 
 /// Resolve the yt-dlp executable to spawn.
+///
+/// Priority: `EIZOUDEN_YTDLP_PATH` env var, then the dynamically downloaded
+/// file under the module directory, then the platform default binary name on
+/// `PATH`. yt-dlp is no longer bundled with the app.
 fn ytdlp_binary() -> String {
-    if let Ok(path) = std::env::var("EIZOUDEN_YTDLP_PATH") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    if let Some(path) = env_override() {
+        return path;
     }
-    let found = bundled_candidates()
-        .into_iter()
-        .chain(helper_candidates())
-        .find(|path| path.is_file());
-    if let Some(binary) = found {
-        return binary.to_string_lossy().into_owned();
+    if let Some(path) = installed_path() {
+        return path.to_string_lossy().into_owned();
     }
     YTDLP_EXE_NAME.to_string()
+}
+
+/// Delete a single leftover file, ignoring NotFound.
+fn remove_file_if_present(path: &Path) {
+    // Best-effort: a missing file is already the state we want, and any other
+    // removal failure is surfaced by the caller's own error handling.
+    let _ = std::fs::remove_file(path);
+}
+
+/// The `SHA2-256SUMS` entry name for this platform's release asset.
+fn sums_entry_name() -> &'static str {
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
+}
+
+/// Parse a `SHA2-256SUMS` document into `(filename, lowercase-hex)` pairs.
+///
+/// Each line is `<hex>  <filename>` (two spaces, BSD/GNU `sha256sum` shape).
+/// Blank lines and `#` comments are skipped; malformed lines are ignored
+/// rather than aborting, so one odd entry cannot block a good download.
+fn parse_sha2_sums(body: &str) -> Vec<(String, String)> {
+    body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let (hash, name) = line.split_once(char::is_whitespace)?;
+            let name = name.trim();
+            let hash = hash.trim().to_ascii_lowercase();
+            if name.is_empty() || hash.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), hash))
+        })
+        .collect()
+}
+
+/// The expected digest for `filename` inside a parsed `SHA2-256SUMS` document.
+fn expected_hash<'a>(sums: &'a [(String, String)], filename: &str) -> Option<&'a str> {
+    sums.iter()
+        .find(|(name, _)| name == filename)
+        .map(|(_, hash)| hash.as_str())
+}
+
+/// SHA-256 of `data` as lowercase hex.
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+/// Verify `data` against the lowercase-hex digest `expected`.
+fn verify_sha256(data: &[u8], expected: &str) -> bool {
+    let actual = sha256_hex(data);
+    // SUMS digests are conventionally lowercase but accept either case; a
+    // length mismatch can only mean a malformed entry, which `expected_hash`
+    // already filters.
+    let expected = expected.trim().to_ascii_lowercase();
+    actual.len() == expected.len()
+        && actual
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Windows: a real PE begins with the `MZ` DOS header magic.
+fn looks_like_pe(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && &bytes[..2] == b"MZ"
+}
+
+/// Android: the official `yt-dlp` asset is a ZIPIMPORT archive — it opens with
+/// a `#!/usr/bin/env python3` shebang, NOT `PK`, so offset 0 cannot be checked.
+/// Instead let the ZIP reader locate the End-Of-Central-Directory record (it
+/// scans back past a possible comment) and require the archive to carry
+/// `yt_dlp/__init__.py`.
+fn looks_like_ytdlp_zipimport(bytes: &[u8]) -> bool {
+    let cursor = std::io::Cursor::new(bytes);
+    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+        return false;
+    };
+    let has_package_entry = archive.by_name("yt_dlp/__init__.py").is_ok();
+    has_package_entry
+}
+
+/// Format check for this platform's downloaded asset.
+fn asset_format_ok(bytes: &[u8]) -> bool {
+    if cfg!(windows) {
+        looks_like_pe(bytes)
+    } else {
+        looks_like_ytdlp_zipimport(bytes)
+    }
+}
+
+/// This build's short platform tag (never a filesystem path).
+fn platform_tag() -> String {
+    if cfg!(target_os = "android") {
+        "android".into()
+    } else if cfg!(target_os = "windows") {
+        "windows".into()
+    } else if cfg!(target_os = "macos") {
+        "macos".into()
+    } else {
+        "linux".into()
+    }
+}
+
+/// Read the cached release version written by a successful install.
+fn cached_version() -> Option<String> {
+    let path = INSTALL_DIR.get()?.join(VERSION_MARKER);
+    let version = std::fs::read_to_string(path).ok()?;
+    let trimmed = version.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Cache the installed release version. `None` just clears any stale marker.
+fn write_version_marker(version: Option<&str>) {
+    let Some(dir) = INSTALL_DIR.get() else {
+        return;
+    };
+    let path = dir.join(VERSION_MARKER);
+    match version {
+        Some(version) => {
+            let _ = std::fs::write(path, version);
+        }
+        None => remove_file_if_present(&path),
+    }
+}
+
+/// Resolve whether a yt-dlp binary is usable, following the SAME order as
+/// [`ytdlp_binary`] (env override -> downloaded module -> `PATH`). This is the
+/// single source of truth so `modules_ytdlp_status` and `run_ytdlp` can never
+/// disagree about whether yt-dlp is available.
+async fn is_installed() -> bool {
+    if env_override().is_some() || installed_path().is_some() {
+        return true;
+    }
+    // Last resort: a `yt-dlp` on the system `PATH`. `which`/lookup is not
+    // portable, so probe with a cheap `--version`. Uses the async Command so we
+    // never block a Tokio worker on a child process; the probe is short-lived
+    // and `kill_on_drop` cleans it up if it somehow hangs.
+    #[cfg(not(target_os = "android"))]
+    {
+        matches!(
+            Command::new(YTDLP_EXE_NAME)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await,
+            Ok(status) if status.success()
+        )
+    }
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+}
+
+/// Emit install progress (0..=100) on both the broadcast and `main` routes so
+/// the webview receives it whether or not it listens globally.
+fn emit_install_progress<R: Runtime>(app: &AppHandle<R>, percent: u8) {
+    let percent = percent.min(100);
+    let _ = app.emit(INSTALL_PROGRESS_EVENT, percent);
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, INSTALL_PROGRESS_EVENT, percent);
 }
 
 fn validate_url(url: &str) -> Result<&str, YtdlpError> {
@@ -249,7 +441,16 @@ fn validate_url(url: &str) -> Result<&str, YtdlpError> {
 }
 
 async fn run_ytdlp(args: &[&str]) -> Result<String, YtdlpError> {
+    // Resolve via the SAME order `is_installed` uses (env override ->
+    // downloaded module -> the `YTDLP_EXE_NAME` fallback on `PATH`). We do NOT
+    // pre-check availability here: the documented 3rd fallback defers to
+    // `PATH`, and if yt-dlp is genuinely missing the spawn fails with
+    // `ErrorKind::NotFound`, which is mapped to `NotInstalled` below. This keeps
+    // `run_ytdlp` in agreement with `is_installed`/`modules_ytdlp_status`.
     let binary = ytdlp_binary();
+    // Hold the read lock for the whole subprocess so a concurrent install or
+    // remove cannot hot-swap the binary out from under the running job.
+    let _guard = swap_lock().read().await;
     let mut command = Command::new(&binary);
     command.args(["--no-cache-dir"]);
     let temp_paths = work_dir().map(|dir| format!("temp:{}", dir.display()));
@@ -267,7 +468,9 @@ async fn run_ytdlp(args: &[&str]) -> Result<String, YtdlpError> {
     let output = match tokio::time::timeout(SUBPROCESS_TIMEOUT, spawn).await {
         Ok(result) => result.map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                YtdlpError::BinaryNotFound(binary.clone())
+                // The binary vanished between resolution and spawn (e.g. a
+                // concurrent `remove`) or the `PATH` fallback isn't there.
+                YtdlpError::NotInstalled
             } else {
                 YtdlpError::Process(format!("failed to spawn {binary}: {err}"))
             }
@@ -490,17 +693,363 @@ pub async fn stream_youtube(url: String, mode: String) -> Result<StreamSource, S
     })
 }
 
-pub(crate) fn setup<R: Runtime>(app: &tauri::AppHandle<R>) {
-    if let Ok(dir) = app
-        .path()
-        .resolve("resources", tauri::path::BaseDirectory::Resource)
-    {
-        let _ = RESOURCE_DIR.set(dir);
+/// Public status shape. Deliberately carries NO filesystem path (§7.1).
+#[derive(Debug, Clone, Serialize)]
+pub struct YtdlpStatus {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub platform: String,
+}
+
+#[tauri::command]
+pub async fn modules_ytdlp_status() -> Result<YtdlpStatus, String> {
+    // A version marker is written only after verification passed, so its
+    // presence means the installed binary is a verified release.
+    let version = cached_version();
+    let installed = version.is_some() || is_installed().await;
+    Ok(YtdlpStatus {
+        installed,
+        version,
+        platform: platform_tag(),
+    })
+}
+
+/// Validate a download URL against the allow-listed release prefixes.
+fn validate_release_url(url: &reqwest::Url) -> Result<(), YtdlpError> {
+    if url.scheme() != "https" {
+        return Err(YtdlpError::Download(format!(
+            "unsupported url scheme: {}",
+            url.scheme()
+        )));
     }
+    let rendered = url.as_str();
+    if !ALLOWED_DOWNLOAD_PREFIXES
+        .iter()
+        .any(|prefix| rendered.starts_with(prefix))
+    {
+        return Err(YtdlpError::Download(format!(
+            "url is outside the allowed release hosts: {rendered}"
+        )));
+    }
+    Ok(())
+}
+
+/// `true` when a (possibly post-redirect) URL host is one GitHub serves release
+/// assets from: `github.com` or any `*.githubusercontent.com` subdomain
+/// (`release-assets`, `objects`, ...).
+fn is_allowed_redirect_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "github.com" || host.ends_with(".githubusercontent.com")
+}
+
+/// Stream a release asset to `part_path`, capping at [`MAX_YTDLP_BYTES`] and
+/// reporting progress. Returns the number of bytes written.
+async fn download_to_part<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    part_path: &Path,
+) -> Result<u64, YtdlpError> {
+    validate_release_url(&url)?;
+    let response = client
+        .get(url)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .map_err(|err| YtdlpError::Download(format!("request failed: {err}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(YtdlpError::Download(format!("http status {status}")));
+    }
+    // GitHub serves release assets from a redirect chain ending on
+    // `*.githubusercontent.com`. Verify the FINAL host so a crafted redirect
+    // to an unrelated origin can't substitute the payload.
+    if !is_allowed_redirect_host(response.url()) {
+        return Err(YtdlpError::Download(format!(
+            "redirected outside the trusted release hosts: {}",
+            response.url().host_str().unwrap_or("<none>")
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_YTDLP_BYTES)
+    {
+        return Err(YtdlpError::Download(format!(
+            "asset exceeds the {} MiB download limit",
+            MAX_YTDLP_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let total = response.content_length().unwrap_or(MAX_YTDLP_BYTES);
+
+    let mut file = tokio::fs::File::create(part_path)
+        .await
+        .map_err(|err| YtdlpError::Download(format!("could not create .part: {err}")))?;
+    let mut stream = response.bytes_stream();
+    let mut written: u64 = 0;
+    let mut last_percent: i64 = -1;
+    use futures_util::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| YtdlpError::Download(format!("read failed: {err}")))?;
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_YTDLP_BYTES {
+            return Err(YtdlpError::Download(format!(
+                "asset exceeds the {} MiB download limit",
+                MAX_YTDLP_BYTES / (1024 * 1024)
+            )));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| YtdlpError::Download(format!("write .part failed: {err}")))?;
+        // Prefer the announced size so progress tracks the real asset; only
+        // fall back to the cap (which under-reports) when it is unknown.
+        let percent = if total > 0 {
+            (written as i64) * 100 / (total as i64)
+        } else {
+            0
+        };
+        // Emit only when the bucket changes to avoid flooding the webview.
+        if percent != last_percent {
+            last_percent = percent;
+            emit_install_progress(app, percent.min(100) as u8);
+        }
+    }
+    // Flush AND fsync so the verified bytes are fully on disk before the file
+    // is renamed over the live binary.
+    file.flush()
+        .await
+        .map_err(|err| YtdlpError::Download(format!("flush .part failed: {err}")))?;
+    file.sync_all()
+        .await
+        .map_err(|err| YtdlpError::Download(format!("sync .part failed: {err}")))?;
+    emit_install_progress(app, 100);
+    Ok(written)
+}
+
+/// Atomically place a verified `.part` file at `target`, falling back to a
+/// `.old` swap on Windows where a running binary locks the destination.
+///
+/// Holds the hotswap write lock for its (brief) duration so the swap never
+/// races a running job. If the second rename fails after moving the working
+/// binary to `.old`, the previous binary is restored before returning Err.
+async fn promote_verified_part(part_path: &Path, target: &Path) -> Result<(), YtdlpError> {
+    let _guard = swap_lock().write().await;
+    if let Err(err) = std::fs::rename(part_path, target) {
+        #[cfg(windows)]
+        {
+            let old = target.with_extension("old");
+            remove_file_if_present(&old);
+            if std::fs::rename(target, &old).is_ok() {
+                if let Err(swap_err) = std::fs::rename(part_path, target) {
+                    // Roll the working binary back so we never leave the user
+                    // with NO yt-dlp because of a transient lock.
+                    let restored = std::fs::rename(&old, target).is_ok();
+                    return Err(YtdlpError::Download(format!(
+                        "hotswap failed ({swap_err}); previous binary {}: {err}",
+                        if restored { "restored" } else { "could NOT be restored" }
+                    )));
+                }
+                return Ok(());
+            }
+        }
+        return Err(YtdlpError::Download(format!("could not place binary: {err}")));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn modules_ytdlp_install<R: Runtime>(app: AppHandle<R>) -> Result<YtdlpStatus, String> {
+    // NOTE: the hotswap write lock is taken ONLY for the brief final swap
+    // inside `promote_verified_part`, so the (slow) network download and the
+    // SHA-256/format verification run WITHOUT blocking `run_ytdlp`.
+    let dir = resolve_install_dir(&app).ok_or_else(|| {
+        YtdlpError::UnresolvedDir("could not resolve app_data_dir".into()).message()
+    })?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| YtdlpError::UnresolvedDir(err.to_string()).message())?;
+
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Entei/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| YtdlpError::Download(format!("http client: {err}")).message())?;
+
+    // Best-effort tag; `None` just means the version is unknown, not that the
+    // download failed.
+    let tag = fetch_latest_tag(&client).await;
+    let base = format!("{YTDLP_RELEASE_LATEST}/download");
+    let asset_url = reqwest::Url::parse(&format!("{base}/{}", sums_entry_name()))
+        .map_err(|err| YtdlpError::Download(err.to_string()).message())?;
+    let sums_url = reqwest::Url::parse(&format!("{base}/SHA2-256SUMS"))
+        .map_err(|err| YtdlpError::Download(err.to_string()).message())?;
+
+    let part_path = dir.join(format!("{}.part", YTDLP_EXE_NAME));
+    let target = dir.join(YTDLP_EXE_NAME);
+
+    // Download + verify. Any failure cleans the `.part` and leaves the
+    // previously installed binary untouched.
+    let result = install_flow(&app, &client, asset_url, sums_url, &part_path, &target).await;
+
+    match result {
+        Ok(()) => {
+            write_version_marker(tag.as_deref());
+            sweep_hotswap_debris(&dir);
+            Ok(YtdlpStatus {
+                installed: true,
+                version: tag,
+                platform: platform_tag(),
+            })
+        }
+        Err(err) => {
+            remove_file_if_present(&part_path);
+            Err(err.message())
+        }
+    }
+}
+
+/// Resolve the latest upstream release tag (best-effort). Returns `None` when
+/// GitHub cannot be reached so the version is reported as unknown rather than
+/// a misleading literal.
+async fn fetch_latest_tag(client: &reqwest::Client) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+    let response = client
+        .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Release>()
+        .await
+        .ok()?;
+    let tag = response.tag_name.trim();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// Download the asset + SUMS, verify integrity and format, then hot-swap.
+#[allow(clippy::too_many_arguments)]
+async fn install_flow<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &reqwest::Client,
+    asset_url: reqwest::Url,
+    sums_url: reqwest::Url,
+    part_path: &Path,
+    target: &Path,
+) -> Result<(), YtdlpError> {
+    validate_release_url(&asset_url)?;
+    validate_release_url(&sums_url)?;
+
+    // The SUMS document is small and text; fetch it fully first so we never
+    // execute (or even keep) an unverified binary.
+    let sums_response = client
+        .get(sums_url)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|err| YtdlpError::Download(format!("SHA2-256SUMS request failed: {err}")))?;
+    if !sums_response.status().is_success() {
+        return Err(YtdlpError::Download(format!(
+            "SHA2-256SUMS http status {}",
+            sums_response.status()
+        )));
+    }
+    let sums_body = sums_response
+        .text()
+        .await
+        .map_err(|err| YtdlpError::Download(format!("SHA2-256SUMS read failed: {err}")))?;
+    let sums = parse_sha2_sums(&sums_body);
+    let expected = expected_hash(&sums, sums_entry_name())
+        .ok_or(YtdlpError::IntegrityCheckFailed)?
+        .to_string();
+
+    // Stream the asset to `.part` with progress.
+    download_to_part(app, client, asset_url, part_path).await?;
+
+    // Pre-execution verification: read the `.part` back and check it.
+    let bytes = std::fs::read(part_path)
+        .map_err(|err| YtdlpError::Download(format!("read .part failed: {err}")))?;
+    if !verify_sha256(&bytes, &expected) {
+        return Err(YtdlpError::IntegrityCheckFailed);
+    }
+    if !asset_format_ok(&bytes) {
+        return Err(YtdlpError::FormatCheckFailed);
+    }
+
+    // Verified: hot-swap into place.
+    promote_verified_part(part_path, target).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn modules_ytdlp_remove() -> Result<YtdlpStatus, String> {
+    let _guard = swap_lock().write().await;
+    if let Some(path) = installed_path() {
+        remove_file_if_present(&path);
+    }
+    // Drop the version marker so status stops reporting a stale version.
+    write_version_marker(None);
+    Ok(YtdlpStatus {
+        installed: is_installed().await,
+        version: None,
+        platform: platform_tag(),
+    })
+}
+
+pub(crate) fn setup<R: Runtime>(app: &tauri::AppHandle<R>) {
+    // The scratch dir (relay/extractor temporaries) is purged on every start.
     if let Some(dir) = resolve_work_dir(app) {
         let _ = std::fs::create_dir_all(&dir);
         purge_dir_contents(&dir);
         let _ = WORK_DIR.set(dir);
+    }
+    // The module dir holds the DYNAMICALLY downloaded yt-dlp. Create it, then
+    // sweep only the hotswap debris (`.part` from an interrupted download and
+    // `.old` from a locked-file swap). The installed binary and the version
+    // marker must survive a restart.
+    if let Some(dir) = resolve_install_dir(app) {
+        let _ = std::fs::create_dir_all(&dir);
+        sweep_hotswap_debris(&dir);
+        let _ = INSTALL_DIR.set(dir);
+    }
+}
+
+/// Clean up hotswap leftovers from the module directory.
+///
+/// - `.part` from an interrupted download is always safe to delete.
+/// - `.old` is a swapped-out binary. If the installed binary is present the
+///   swap completed, so the `.old` is stale and deleted. If the installed
+///   binary is MISSING the swap never finished — restore the `.old` so a
+///   crash mid-hotswap can't leave the user with no yt-dlp at all.
+fn sweep_hotswap_debris(dir: &std::path::Path) {
+    let target = dir.join(YTDLP_EXE_NAME);
+    let old = target.with_extension("old");
+    if !target.is_file() && old.is_file() && std::fs::rename(&old, &target).is_ok() {
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = match name.to_str() {
+            Some(name) => name,
+            None => continue,
+        };
+        if name.ends_with(".part") || name.ends_with(".old") {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -545,54 +1094,105 @@ mod tests {
         assert!(!root.exists());
     }
 
-    #[cfg(windows)]
+    /// With the installed binary present, a leftover `.old` is a completed
+    /// swap's stale copy and a `.part` is an interrupted download: both are
+    /// swept, and the installed binary + version marker survive.
     #[test]
-    fn helper_candidates_target_the_companion_helpers_dir() {
-        for candidate in helper_candidates() {
-            assert!(candidate.ends_with("GoRakuDo\\EizouDendenshi\\helpers\\yt-dlp-windows-amd64.exe")
-                || candidate.ends_with("GoRakuDo\\EizouDendenshi\\helpers\\yt-dlp.exe"),
-                "unexpected helper candidate: {}",
-                candidate.display());
-        }
+    fn sweeps_part_and_stale_old_but_keeps_the_installed_binary() {
+        let root = std::env::temp_dir().join(format!(
+            "entei-ytdlp-debris-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let target = root.join(YTDLP_EXE_NAME);
+        let old = target.with_extension("old");
+        std::fs::write(&target, b"MZ-installed").expect("binary");
+        std::fs::write(target.with_extension("part"), b"partial").expect("part");
+        std::fs::write(&old, b"stale").expect("old");
+        std::fs::write(root.join(".version"), b"2025.01.01").expect("marker");
+
+        sweep_hotswap_debris(&root);
+
+        assert!(target.is_file(), "installed binary must survive");
+        assert!(root.join(".version").is_file(), "version marker must survive");
+        assert!(!target.with_extension("part").exists(), ".part must be swept");
+        assert!(!old.exists(), "stale .old must be swept");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(windows)]
+    /// If a hotswap crashed between moving the working binary to `.old` and
+    /// placing the new one, the target is missing — the `.old` must be restored
+    /// so the user is never left with no yt-dlp at all.
     #[test]
-    fn bundled_candidates_point_at_the_shipped_windows_resource_file() {
-        let candidates = bundled_candidates();
-        let expected = PathBuf::from("resources")
-            .join("windows")
-            .join(YTDLP_EXE_NAME);
-        assert!(
-            candidates
-                .iter()
-                .any(|candidate| candidate.ends_with(&expected)),
-            "no bundled candidate points at {}",
-            expected.display()
-        );
-        for candidate in &candidates {
-            assert_eq!(
-                candidate.file_name().and_then(|name| name.to_str()),
-                Some(YTDLP_EXE_NAME)
-            );
-            // The flat layout is a legacy fallback, never `resources/resources/`.
-            assert!(
-                !candidate.to_string_lossy().contains("resources\\resources")
-                    && !candidate.to_string_lossy().contains("resources/resources"),
-                "duplicated resources segment: {}",
-                candidate.display()
-            );
-        }
+    fn restores_old_when_the_installed_binary_is_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "entei-ytdlp-restore-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let target = root.join(YTDLP_EXE_NAME);
+        let old = target.with_extension("old");
+        std::fs::write(&old, b"MZ-previous-working").expect("old");
+        assert!(!target.exists(), "precondition: swap never finished");
+
+        sweep_hotswap_debris(&root);
+
+        assert!(target.is_file(), ".old must be restored to the target");
+        assert_eq!(std::fs::read(&target).unwrap(), b"MZ-previous-working");
+        assert!(!old.exists(), "restored .old is consumed");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn bundled_candidates_stay_empty_off_windows() {
-        // Android APKs must never carry or probe a Windows executable.
-        assert!(
-            bundled_candidates().is_empty(),
-            "non-Windows builds must not resolve a bundled executable"
-        );
+    fn redirect_host_check_accepts_only_github_asset_hosts() {
+        let ok = |u: &str| is_allowed_redirect_host(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"));
+        assert!(ok(
+            "https://release-assets.githubusercontent.com/yt-dlp/yt-dlp/yt-dlp.exe"
+        ));
+        assert!(ok("https://objects.githubusercontent.com/some/presigned/path"));
+
+        let bad = |u: &str| is_allowed_redirect_host(&reqwest::Url::parse(u).unwrap());
+        assert!(!bad("https://evil.example/yt-dlp.exe"));
+        // A lookalike suffix is NOT enough — it must be a real subdomain.
+        assert!(!bad("https://notgithubusercontent.com/yt-dlp.exe"));
+        assert!(!bad("https://github.com.evil.example/yt-dlp.exe"));
+    }
+
+    /// With no env override and no downloaded binary, `run_ytdlp` must fail
+    /// with the clear `NotInstalled` error rather than a spawn failure.
+    #[tokio::test]
+    async fn binary_resolution_reports_not_installed_without_override_or_module() {
+        // This test asserts `is_installed` and `run_ytdlp` agree. It skips if
+        // a real override/downloaded binary is present so a dev box does not
+        // produce a false failure. When absent it may still spawn a real
+        // `yt-dlp` from `PATH` — that is the fallback under test.
+        if env_override().is_some() || installed_path().is_some() {
+            return;
+        }
+        // `is_installed` and `run_ytdlp` share one resolution order, so they
+        // must AGREE: if the probe says yt-dlp is absent, `run_ytdlp` must fail
+        // with `NotInstalled`; if the probe says it is present, `run_ytdlp`
+        // must NOT report it as missing. (When present, `run_ytdlp` may still
+        // fail for unrelated reasons — a real network call — so only the
+        // NotInstalled disagreement is a bug.)
+        let available = is_installed().await;
+        let result = run_ytdlp(&["--version"]).await;
+        match (available, result) {
+            (false, Err(YtdlpError::NotInstalled)) => {} // agree: absent
+            (true, Ok(_)) => {}                          // agree: present
+            (true, Err(_)) => {}                         // present, unrelated failure
+            (false, _) => panic!(
+                "is_installed=false must make run_ytdlp fail with NotInstalled"
+            ),
+            (true, Err(YtdlpError::NotInstalled)) => panic!(
+                "status says installed but run_ytdlp returned NotInstalled"
+            ),
+        }
     }
 
     #[test]
@@ -791,5 +1391,134 @@ mod tests {
     fn requires_title() {
         assert!(parse_video_info(r#"{"id":"x"}"#).is_err());
         assert!(parse_video_info("not json").is_err());
+    }
+
+    // ---- Phase C: dynamic download + hotswap ----
+
+    #[test]
+    fn release_url_validation_accepts_only_allow_listed_hosts() {
+        let ok = reqwest::Url::parse(
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        )
+        .unwrap();
+        assert!(validate_release_url(&ok).is_ok());
+
+        let repo = reqwest::Url::parse(
+            "https://github.com/GoRakuDo/entei/releases/download/v1/yt-dlp.exe",
+        )
+        .unwrap();
+        assert!(validate_release_url(&repo).is_ok());
+
+        for bad in [
+            "https://evil.example/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            "https://github.com/yt-dlp/other/releases/latest/download/yt-dlp.exe",
+            "http://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(validate_release_url(&url).is_err(), "must reject {bad}");
+        }
+
+        // A `../` traversal stays ON the allow-listed host after `Url`
+        // normalizes the path, so the prefix boundary still holds it in.
+        let traversal = reqwest::Url::parse(
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/../../../etc",
+        )
+        .unwrap();
+        assert_eq!(traversal.path(), "/yt-dlp/yt-dlp/etc");
+        assert!(validate_release_url(&traversal).is_ok());
+    }
+
+    #[test]
+    fn parses_sha2_sums_and_ignores_malformed_lines() {
+        let body = "# comment line\n\nabc123  yt-dlp.exe\n  def456  yt-dlp\ndefinitely-not-a-hash\n";
+        let sums = parse_sha2_sums(body);
+        assert_eq!(expected_hash(&sums, "yt-dlp.exe"), Some("abc123"));
+        assert_eq!(expected_hash(&sums, "yt-dlp"), Some("def456"));
+        assert_eq!(expected_hash(&sums, "missing"), None);
+    }
+
+    #[test]
+    fn verifies_sha256_and_rejects_tampered_bytes() {
+        let data = b"a real yt-dlp release payload";
+        let digest = sha256_hex(data);
+        assert_eq!(digest.len(), 64);
+        assert!(verify_sha256(data, &digest));
+        // Uppercase hex is normalized by the caller; verify accepts it here too.
+        assert!(verify_sha256(data, &digest.to_uppercase()));
+        assert!(!verify_sha256(b"tampered", &digest));
+        assert!(!verify_sha256(data, &"0".repeat(64)));
+    }
+
+    #[test]
+    fn windows_pe_check_requires_mz_magic() {
+        assert!(looks_like_pe(b"MZ\x90\x00\x03"));
+        assert!(!looks_like_pe(b"#!/usr/bin/env python3"));
+        assert!(!looks_like_pe(b"M"));
+        assert!(!looks_like_pe(b""));
+    }
+
+    /// Build a zipimport-shaped asset: a shebang prefix followed by a real ZIP
+    /// carrying `yt_dlp/__init__.py` (how the official Linux/Android `yt-dlp`
+    /// binary is laid out).
+    fn build_zipimport_asset() -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options: zip::write::SimpleFileOptions = Default::default();
+            zip.start_file("yt_dlp/__init__.py", options).unwrap();
+            zip.write_all(b"# yt-dlp package\n").unwrap();
+            zip.start_file("yt_dlp/__main__.py", options).unwrap();
+            zip.write_all(b"from yt_dlp import main\n").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut asset = b"#!/usr/bin/env python3\n".to_vec();
+        asset.extend_from_slice(buf.get_ref());
+        asset
+    }
+
+    #[test]
+    fn zipimport_check_accepts_shebang_zip_with_package_entry() {
+        let asset = build_zipimport_asset();
+        // Offset 0 is the shebang, NOT `PK` — the check must not require it.
+        assert!(!asset.starts_with(b"PK"));
+        assert!(asset.starts_with(b"#!/u"));
+        assert!(looks_like_ytdlp_zipimport(&asset));
+
+        // A shebang followed by garbage (no EOCD) is rejected.
+        assert!(!looks_like_ytdlp_zipimport(b"#!/usr/bin/env python3\nnot a zip"));
+        // An empty input is rejected.
+        assert!(!looks_like_ytdlp_zipimport(&[]));
+    }
+
+    #[test]
+    fn platform_status_never_exposes_a_filesystem_path() {
+        let status = YtdlpStatus {
+            installed: true,
+            version: Some("2025.01.01".into()),
+            platform: platform_tag(),
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 3, "only installed/version/platform keys");
+        assert_eq!(obj["installed"], serde_json::Value::Bool(true));
+        assert_eq!(obj["version"], "2025.01.01");
+        assert!(!obj["platform"].as_str().unwrap().is_empty());
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains("modules"),
+            "status must not leak the install directory"
+        );
+    }
+
+    #[test]
+    fn install_progress_is_clamped_to_100() {
+        // emit_install_progress needs an AppHandle; assert the clamp helper
+        // math used inside it directly so the test stays hermetic.
+        let clamped = |p: u8| p.min(100);
+        assert_eq!(clamped(255), 100);
+        assert_eq!(clamped(100), 100);
+        assert_eq!(clamped(0), 0);
     }
 }

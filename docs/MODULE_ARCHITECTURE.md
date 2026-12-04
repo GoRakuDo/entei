@@ -137,7 +137,7 @@ export interface EnteiModuleManifest {
 
 | id | version | 実体の根拠 |
 | --- | --- | --- |
-| `ytdlp` | `2026.07.04` | 同梱 yt-dlp helper（`bundle.resources`）の `--version`（§8.1.1） |
+| `ytdlp` | `2026.07.04` | 旧同梱 yt-dlp の参照値（§13 により動的 GitHub Release 取得・ホットスワップへ移行） |
 | `torrent` | `9.1.0` | `librqbit` crate（`plugins/tauri-plugin-torrent/Cargo.toml` の `9.1` が解決する実バージョン、`Cargo.lock` 実測）。8.1.1 から上げた理由は §7.2 の Windows DHT 停止バグ（`librqbit-dht` 5.3.1 → 9.1.0 で修正済み） |
 | `yomitan` | `0.1.1` | `@gorakudo/yomitan-headless` の公開バージョン |
 
@@ -230,11 +230,8 @@ export interface EnteiModuleManifest {
 `ytdlp_binary()` は次の順で解決する（2026-08-20 修正・アプリ内蔵バイナリ対応）:
 
 1. `EIZOUDEN_YTDLP_PATH`（明示 override）
-2. **アプリに同梱した yt-dlp（`bundle.resources`）** — 下記 8.1.1
-3. EizouDendenshi が導入した検証済み helper
-   — Windows: `%LOCALAPPDATA%\GoRakuDo\EizouDendenshi\helpers\yt-dlp-windows-amd64.exe` →
-   `…\helpers\yt-dlp.exe`（存在するものだけ採用。companion の update plan は `helpers\` 配下に
-   release asset 名のまま配置するため、この 2 つが実在しうる名前）
+2. **アプリに同梱した yt-dlp（`bundle.resources`）** — ※ §13 により廃止（動的 `app_data_dir/modules/ytdlp/` 取得へ置換）
+3. EizouDendenshi が導入した検証済み helper — ※ §13 により廃止
 4. `PATH` 上の `yt-dlp.exe` / `yt-dlp`
 
 **背景（実測）**: Windows の `PATH` 先頭に python の Scripts 配下のランチャー
@@ -246,6 +243,8 @@ yt-dlp 呼び出しが失敗していた。実際に動く実体は
 候補を持たない。
 
 ### 8.1.1 アプリ内蔵（完全スタンドアロン）
+
+> **※ §13 により置換済み**: Windows 向け `yt-dlp.exe` の静的同梱（`bundled_candidates()`）および `helper_candidates()` は §13（動的ダウンロード＆ホットスワップ）へ移行し、`tauri.windows.conf.json` には `libmpv-2.dll` のみを同梱する（解決順は `EIZOUDEN_YTDLP_PATH` → `app_data_dir/modules/ytdlp/` → `PATH`）。以下は旧実装の記録。
 
 新しい PC に Entei を入れるだけで YouTube 再生が動くよう、Windows ビルドには yt-dlp 本体を同梱する。
 Python も EizouDendenshi も `PATH` 設定も不要。
