@@ -667,12 +667,12 @@ flowchart TD
      - **整合性・署名検証**: アプリバイナリに埋め込んだ公開鍵／期待ハッシュ、または同一 release の `SHA2-256SUMS`（＋`SHA2-256SUMS.sig`）で SHA-256 を検証（同一オリジン信頼を単独の起点にしない）。
      - **形式検証**: Windows は PE ヘッダ（`MZ`）、Android は先頭 `PK` ではなく **EOCD 探索による ZIP 構造検証 ＋ 中央ディレクトリ内の `yt_dlp/__init__.py` 存在確認**（公式バイナリは先頭 4 bytes が `#!/u` のシバン付き ZIP のため）。
      - `modules_ytdlp_status().version` は、上記検証**完了後**に安全なメタ情報（または `--version` 出力）から取得・キャッシュする。
-  4. `std::fs::rename` で原子的に差し替え（Windows で旧ファイルが実行中ロックされている場合は `.old` に退避し、`ytdlp::setup` 起動時に `app_data_dir/modules/ytdlp` 内の `.old` を掃除）。
+  4. `std::fs::rename` で原子的に差し替え（Windows で旧ファイルが実行中ロックされている場合は `.old` に退避し、`ytdlp::setup` および install/sweep 時に不要な `.old` を掃除。なお導入本体が欠損し `.old` だけが残る場合は `.old` から自動復元を試み、復元不可時は唯一のコピーとして保持する）。
 - **排他制御 ＆ Android Python 側の動的リロード**:
-  - インストール／差し替え処理と `run_ytdlp` 実行の間で排他ロック（install 中は実行を待機または拒否）を取り、書き換え中の衝突を防止する。
+  - `INSTALL_LOCK`（`install`/`remove` 同士の直列化）と `SWAP_LOCK`（最終差し替え瞬間のみ write ロック、`run_ytdlp` 実行中は read ロック）を分離し、ダウンロード中に再生をブロックしないまま書き換え中の衝突を防止する。
   - Kotlin `YtdlpBridge.kt`（`org.gorakudo.entei.modules.ytdlp` サブパッケージ）が Chaquopy `Python.getInstance()` 経由でランナーを呼び出す際、ランナーは毎回関数内で `yt_dlp` を遅延インポートし、世代番号が変わっていれば `sys.modules` の `yt_dlp.*`、`sys.path_importer_cache` の該当エントリ、`importlib.invalidate_caches()` をクリアして `sys.path` を更新する。これにより**アプリ再起動なしで即座に新バージョンへ切り替わる**。
 - **未導入時のフェイルセーフ**:
-  - `yt-dlp` が未導入のまま再生が呼ばれた場合は `YtdlpError::NotInstalled`（既存 `BinaryNotFound` を拡張または置換）を返し、オンボーディングまたはモジュール管理からワンクリックで導入を促す（インラインエラー禁止・Toast 通知 #2443 準拠）。
+  - `yt-dlp` が未導入のまま再生が呼ばれた場合は `YtdlpError::NotInstalled`（旧 `BinaryNotFound` を統合置換）を返し、オンボーディングまたはモジュール管理からワンクリックで導入を促す（インラインエラー禁止・Toast 通知 #2443 準拠）。
 
 ### 13.4 Tauri IPC コマンド契約（`plugins/tauri-plugin-modules`）
 - `build.rs` の `COMMANDS` および `permissions/default.toml` の `allow-*` に以下 3 コマンドを登録する：

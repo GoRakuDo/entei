@@ -862,9 +862,12 @@ async fn promote_verified_part(part_path: &Path, target: &Path) -> Result<(), Yt
 
 #[tauri::command]
 pub async fn modules_ytdlp_install<R: Runtime>(app: AppHandle<R>) -> Result<YtdlpStatus, String> {
-    // NOTE: the hotswap write lock is taken ONLY for the brief final swap
-    // inside `promote_verified_part`, so the (slow) network download and the
-    // SHA-256/format verification run WITHOUT blocking `run_ytdlp`.
+    // Serialize concurrent installs so two callers never truncate each other's
+    // `.part`. This is a SEPARATE lock from [`SWAP_LOCK`]: holding it does NOT
+    // block `run_ytdlp` — the write lock is taken only for the brief final
+    // swap inside `promote_verified_part`, so the (slow) network download and
+    // the SHA-256/format verification run WITHOUT blocking playback.
+    let _install_guard = install_lock().lock().await;
     let dir = resolve_install_dir(&app).ok_or_else(|| {
         YtdlpError::UnresolvedDir("could not resolve app_data_dir".into()).message()
     })?;
@@ -894,16 +897,28 @@ pub async fn modules_ytdlp_install<R: Runtime>(app: AppHandle<R>) -> Result<Ytdl
 
     match result {
         Ok(()) => {
-            write_version_marker(tag.as_deref());
+            // Only overwrite the version marker when we actually resolved a
+            // tag. A transient GitHub API timeout must not wipe a known-good
+            // `.version` for a binary that IS installed and verified.
+            if let Some(resolved) = tag.as_deref() {
+                write_version_marker(Some(resolved));
+            }
             sweep_hotswap_debris(&dir);
             Ok(YtdlpStatus {
                 installed: true,
-                version: tag,
+                // Keep the resolved tag when we have one, else fall back to the
+                // cached marker so the status matches `modules_ytdlp_status()`
+                // when `fetch_latest_tag` transiently failed.
+                version: tag.or_else(cached_version),
                 platform: platform_tag(),
             })
         }
         Err(err) => {
             remove_file_if_present(&part_path);
+            // If `promote_verified_part` failed and even its rollback failed,
+            // the leftover `.old` is the only copy — recover it now rather
+            // than leaving yt-dlp broken until the next app restart.
+            sweep_hotswap_debris(&dir);
             Err(err.message())
         }
     }
@@ -989,6 +1004,10 @@ async fn install_flow<R: Runtime>(
 
 #[tauri::command]
 pub async fn modules_ytdlp_remove() -> Result<YtdlpStatus, String> {
+    // Serialize against `modules_ytdlp_install` with the SAME lock order
+    // (INSTALL_LOCK -> SWAP_LOCK) so a concurrent install can't re-write a
+    // `.version` after this command deleted the binary.
+    let _install_guard = install_lock().lock().await;
     let _guard = swap_lock().write().await;
     if let Some(path) = installed_path() {
         remove_file_if_present(&path);
@@ -1030,8 +1049,18 @@ pub(crate) fn setup<R: Runtime>(app: &tauri::AppHandle<R>) {
 fn sweep_hotswap_debris(dir: &std::path::Path) {
     let target = dir.join(YTDLP_EXE_NAME);
     let old = target.with_extension("old");
-    if !target.is_file() && old.is_file() && std::fs::rename(&old, &target).is_ok() {
-        return;
+    // A `.old` with no installed binary means a hotswap crashed mid-way: try to
+    // restore the previous working binary. Whether or not the restore succeeds
+    // we still fall through to sweep the remaining debris, but we only delete
+    // the `.old` if the restore worked (otherwise it is the ONLY copy left).
+    let mut preserve_old = false;
+    if !target.is_file() && old.is_file() {
+        if std::fs::rename(&old, &target).is_ok() {
+            // The restored binary now occupies `target`; sweep the rest below.
+            preserve_old = false;
+        } else {
+            preserve_old = true;
+        }
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -1047,7 +1076,7 @@ fn sweep_hotswap_debris(dir: &std::path::Path) {
             Some(name) => name,
             None => continue,
         };
-        if name.ends_with(".part") || name.ends_with(".old") {
+        if name.ends_with(".part") || (name.ends_with(".old") && !preserve_old) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -1147,6 +1176,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// If the `.old -> target` restore cannot succeed, the `.old` is the only
+    /// copy left so it must be preserved — but an unrelated `.part` must STILL
+    /// be swept (no early return).
+    #[test]
+    fn preserves_old_and_still_sweeps_part_when_restore_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "entei-ytdlp-restore-fail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let target = root.join(YTDLP_EXE_NAME);
+        let old = target.with_extension("old");
+        // A DIRECTORY at `target` makes the `.old -> target` rename fail on
+        // every platform (can't overwrite a dir with a file).
+        std::fs::create_dir_all(&target).expect("target dir blocks restore");
+        std::fs::write(&old, b"MZ-only-copy").expect("old");
+        std::fs::write(root.join(format!("{YTDLP_EXE_NAME}.part")), b"partial").expect("part");
+
+        sweep_hotswap_debris(&root);
+
+        assert!(old.is_file(), "failed restore must preserve the only .old copy");
+        assert_eq!(std::fs::read(&old).unwrap(), b"MZ-only-copy");
+        assert!(
+            !root.join(format!("{YTDLP_EXE_NAME}.part")).exists(),
+            ".part must still be swept even though restore failed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn redirect_host_check_accepts_only_github_asset_hosts() {
         let ok = |u: &str| is_allowed_redirect_host(&reqwest::Url::parse(u).unwrap());
@@ -1185,12 +1245,14 @@ mod tests {
         match (available, result) {
             (false, Err(YtdlpError::NotInstalled)) => {} // agree: absent
             (true, Ok(_)) => {}                          // agree: present
-            (true, Err(_)) => {}                         // present, unrelated failure
+            // The specific disagreement arm must precede the unrelated
+            // `(true, Err(_))` arm or it is unreachable.
+            (true, Err(err @ YtdlpError::NotInstalled)) => panic!(
+                "status says installed but run_ytdlp returned NotInstalled: {err:?}"
+            ),
+            (true, Err(_)) => {} // present, unrelated failure
             (false, _) => panic!(
                 "is_installed=false must make run_ytdlp fail with NotInstalled"
-            ),
-            (true, Err(YtdlpError::NotInstalled)) => panic!(
-                "status says installed but run_ytdlp returned NotInstalled"
             ),
         }
     }
