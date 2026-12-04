@@ -1,7 +1,6 @@
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
-    id("com.chaquo.python")
 }
 
 // Java and Kotlin must agree on one JVM target inside a module: the Kotlin
@@ -23,13 +22,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
-    }
-}
-
-chaquopy {
-    defaultConfig {
-        version = "3.11"
-        buildPython("C:/Users/yosia/AppData/Roaming/uv/python/cpython-3.11-windows-x86_64-none/python.exe")
     }
 }
 

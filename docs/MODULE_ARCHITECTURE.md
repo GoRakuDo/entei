@@ -618,39 +618,29 @@ CREATE TABLE IF NOT EXISTS kv_store (
 
 そこで `ytdlp` 実行バイナリの静的同梱を廃止し、**モノレポ内で管理しつつ本体ビルド（EXE / APK）には含めない独立モジュール** とし、**公式 `yt-dlp/yt-dlp` GitHub Releases**（および本モノレポのモジュールリリース）から直接取得して、`tauri-plugin-modules`（Entei Modules プラグイン）へ動的に差し込み・ホットスワップ（無停止更新）できる設計とする。
 
+> **最新実装（現在のアーキテクチャ）**: Windows / Android 両プラットフォームで、外部 yt-dlp サブプロセス・Python ランタイムを一切使わない **in-process 純 Rust 抽出エンジン `entei-rustedtube-dlp`**（埋め込み QuickJS による署名解読対応）へ完全移行済み。`get_video_info` / `stream_youtube` は両プラットフォーム共通でこのエンジンを直接呼び出す（60 秒タイムアウト付き）。以下のホットスワップ基盤はレガシー動的ダウンロード経路として維持されているが、抽出コアとしては使用されない。
+
 ### 13.2 責務の分離と全体パイプライン
 
 ```mermaid
 flowchart TD
-    UI["YouTubeInput.tsx<br/>URL + 画質選択 (720p / 1080p)"] -->|"Tauri IPC (plugin:modules)"| Mod["tauri-plugin-modules / ytdlp.rs<br/>引数構築・日本語字幕選定・モジュール解決"]
+    UI["YouTubeInput.tsx<br/>URL + 画質選択 (720p / 1080p)"] -->|"Tauri IPC (plugin:modules)"| Mod["tauri-plugin-modules / ytdlp.rs<br/>引数構築・日本語字幕選定・タイムアウト管理"]
 
-    subgraph Hotswap ["app_data_dir()/modules/ytdlp/ (動的インストール＆ホットスワップ)"]
-        BinWin["Windows: yt-dlp.exe (~18MB)"]
-        BinAnd["Android: yt-dlp (シバン付きZIP ~3MB)"]
-    end
+    Engine["entei-rustedtube-dlp (in-process 純 Rust + 埋め込み QuickJS)<br/>Windows / Android 共通・サブプロセスなし・Python ランタイムなし"]
+    Mod -->|"extract_video_info / extract_stream_urls (60s timeout)"| Engine
 
-    GH["yt-dlp/yt-dlp GitHub Releases"] -->|"直接DL (.part → SHA-256検証 → rename)"| Hotswap
-    Repo["モノレポ内モジュール管理 (ビルド除外)"] -->|"ytdlp.module.json / 設定定義"| Mod
-
-    Mod -->|"#[cfg(windows)] 子プロセス実行"| BinWin
-    Mod -->|"#[cfg(target_os = 'android')] Chaquopy Python 3.11 (sys.path 動的ロード)"| BinAnd
-
-    BinWin -->|"動画URL / 字幕 / メタデータ"| Relay["ytdlp/relay.rs (127.0.0.1 Range 中継・共通)"]
-    BinAnd -->|"同じ動画URL / 字幕 / メタデータ"| Relay
-
+    Engine -->|"動画URL / 字幕 / メタデータ / thumbnails"| Relay["ytdlp/relay.rs (127.0.0.1 Range 中継・共通)"]
     Relay -->|"ローカルストリーム URL"| Player["Entei プレイヤー (&lt;video&gt; / libmpv)"]
 ```
 
 1. **Entei 本体（`plugins/tauri-plugin-modules`）に残すもの**:
    - `ytdlp.rs` の引数構築・日本語字幕選定・`ytdlp/relay.rs`（`127.0.0.1` HTTP Range 中継サーバー、PC/Android 共通）。
-   - 動的モジュールローダー ＆ GitHub Release ダウンローダー（`app_data_dir()/modules/ytdlp/` 管理）。
-   - **Android 最小 Python ランタイム（Chaquopy 17.2.0 / Python 3.11 固定）**:
-     - Android OS（SELinux `app_data_file` 制限）ではデータ領域に保存した実行ファイルを `exec()` できないため、APK には無改造の純 Python 版 `yt-dlp` を動かすための Chaquopy ランタイムのみを `plugins/tauri-plugin-modules/android/` へ同梱する（`buildscript { classpath("com.chaquo.python:gradle:17.2.0") }` を root に配置し、AGP 9.3.1 + configuration-cache 対応）。
-     - **Python 3.11 固定の必須理由**: Chaquopy 既定の Python 3.10 では最新 `yt-dlp`（3.11+ 必須）が `ImportError` になる一方、3.12+ は Chaquopy が 64bit 限定になり本リポジトリの 4 ABI flavor（`RustPlugin.kt`）と衝突するため、**`version = "3.11"`** が唯一の適合解である。
-     - **Gradle / ビルドマシン要件**: `chaquopy { defaultConfig { version = "3.11"; buildPython(...); ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64") } } }` を必須とする。ビルドマシン／CI には Python 3.11（例: `uv` 管理または `py -3.11`）の事前準備が必要。また Chaquopy は同梱の CA バンドル経由で HTTPS を検証するため、Android 側で追加の SSL 依存は不要。
-   - **YouTube 署名解読用 JS ランタイム（EJS）の扱い**:
-     - 2025.11 以降の `yt-dlp` はフルフォーマット（1080p DASH 等）抽出に外部 JS ランタイム（deno / quickjs 等）を要求する。
-     - JS ランタイム無しでも progressive 形式等でフォールバック動作するが可用性が制限されるため、Phase D にて `jniLibs` 同梱 JS ランタイム（または Windows 側への deno/quickjs 併設）の `exec` 可否を実機ゲートとして検証・統合する。
+   - **in-process 純 Rust 抽出エンジン `entei-rustedtube-dlp`**:
+     - 外部 yt-dlp サブプロセスも Python ランタイムも使わず、Rust コード内で直接抽出を実行する。Windows / Android 両プラットフォームで同一コードパスを通る。
+     - YouTube 署名解読は埋め込み QuickJS による JS ランタイムで処理するため、追加の外部依存（deno / quickjs バイナリ等）は不要。
+     - `get_video_info` / `stream_youtube` はいずれも `tokio::time::timeout(Duration::from_secs(60), ...)` でラップされ、タイムアウト時は `YtdlpError::Timeout(60)` を返す。
+     - `best_thumbnail_url` ヘルパーが `thumbnails` 配列から `(preference, area, position)` の優先順で最高解像度サムネイル URL を 1 つ選択し、フロントエンド契約の単一 `thumbnail` フィールドへ正規化する。
+   - **動的モジュールローダー（レガシー・維持）**: `app_data_dir()/modules/ytdlp/` の管理・GitHub Release ダウンローダー・ホットスワップ基盤は、ユーザーが手動で yt-dlp バイナリを管理したい場合のオプション経路として維持される（`modules_ytdlp_install` / `modules_ytdlp_status` / `modules_ytdlp_remove`）。抽出コアとしては使用されない。
 2. **モノレポ管理 ＆ 本体ビルドからの除外**:
    - モジュール定義（`ytdlp.module.json`）はモノレポ内で一元管理しつつ、実行バイナリは**本体ビルド（EXE / APK）には一切含めない**。
    - 本体（`src-tauri/resources/windows/yt-dlp.exe` および `tauri.windows.conf.json` のバンドル指定、§5.1/§8.1 の静的同梱前提）からは `yt-dlp.exe` の同梱を撤去する（§13 が §8.1.1/§8.1.2 の静的バンドル記述を置換）。
@@ -668,9 +658,9 @@ flowchart TD
      - **形式検証**: Windows は PE ヘッダ（`MZ`）、Android は先頭 `PK` ではなく **EOCD 探索による ZIP 構造検証 ＋ 中央ディレクトリ内の `yt_dlp/__init__.py` 存在確認**（公式バイナリは先頭 4 bytes が `#!/u` のシバン付き ZIP のため）。
      - `modules_ytdlp_status().version` は、上記検証**完了後**に安全なメタ情報（または `--version` 出力）から取得・キャッシュする。
   4. `std::fs::rename` で原子的に差し替え（Windows で旧ファイルが実行中ロックされている場合は `.old` に退避し、`ytdlp::setup` および install/sweep 時に不要な `.old` を掃除。なお導入本体が欠損し `.old` だけが残る場合は `.old` から自動復元を試み、復元不可時は唯一のコピーとして保持する）。
-- **排他制御 ＆ Android Python 側の動的リロード**:
-  - `INSTALL_LOCK`（`install`/`remove` 同士の直列化）と `SWAP_LOCK`（最終差し替え瞬間のみ write ロック、`run_ytdlp` 実行中は read ロック）を分離し、ダウンロード中に再生をブロックしないまま書き換え中の衝突を防止する。
-  - Kotlin `YtdlpBridge.kt`（`org.gorakudo.entei.modules.ankidroid` パッケージ）が Chaquopy `Python.getInstance()` 経由でランナーを呼び出す際、ランナーは毎回関数内で `yt_dlp` を遅延インポートし、アーカイブの `(mtime, size)` フィンガープリントが変わっていれば `sys.modules` の `yt_dlp.*`、`sys.path_importer_cache` の該当エントリ、`importlib.invalidate_caches()` をクリアして `sys.path` を更新する。これにより**アプリ再起動なしで即座に新バージョンへ切り替わる**。
+- **排他制御**:
+  - `INSTALL_LOCK`（`install`/`remove` 同士の直列化）と `SWAP_LOCK`（最終差し替え瞬間のみ write ロック）を分離し、ダウンロード中に再生をブロックしないまま書き換え中の衝突を防止する。
+  - 抽出実行は in-process（`entei_rustedtube_dlp`）で完結するため、実行中バイナリのロックや Python `sys.path` の動的リロードは不要。
 - **未導入時のフェイルセーフ**:
   - `yt-dlp` が未導入のまま再生が呼ばれた場合は `YtdlpError::NotInstalled`（旧 `BinaryNotFound` を統合置換）を返し、オンボーディングまたはモジュール管理からワンクリックで導入を促す（インラインエラー禁止・Toast 通知 #2443 準拠）。
 
@@ -679,14 +669,14 @@ flowchart TD
   - `modules_ytdlp_status()` → `{ installed: bool, version: string | null, platform: string }`（§7.1 規約に従いフルパスは webview へ返さない）
   - `modules_ytdlp_install()` → GitHub Releases から現在プラットフォーム用の最新アセットを取得・検証・ホットスワップ配置し、更新後ステータスを返却。
   - `modules_ytdlp_remove()` → `app_data_dir()/modules/ytdlp/` 配下の導入済みバイナリ／アーカイブを削除。
-- **Android 実行ディスパッチ**: `ytdlp.rs` に `#[cfg(target_os = "android")]` 分岐を設け、`run_mobile_plugin_async` 経由で `YtdlpBridge`（`--dump-json` / `-g` 相当の `YoutubeDL` パラメータ変換）を呼び出す。
+- **Android 実行ディスパッチ**: `#[cfg(target_os = "android")]` 分岐は廃止。全プラットフォーム共通で `entei_rustedtube_dlp::extract_video_info` / `extract_stream_urls` を直接呼び出す（60 秒タイムアウト付き）。
 - **画質選択（`max_height`）契約**: `stream_youtube(url, mode, max_height?)` への引数拡張を `ytdlp.rs`（`format_selector_for`）、`tauri-bridge.ts`、`YouTubeInput.tsx`（`FHD 1080p` / `HD 720p` セグメントボタン新設）、`i18n`、および既存テスト 3 件（`youtube-input.test.tsx`, `tauri-modules-bridge.test.ts`, `audio-player.test.tsx`）に実装完了。未導入時はモーダル送信時に自動で `modules_ytdlp_install` を実行しゼロフリクションでストリーミング開始する。
 
 ### 13.5 段階的実装ロードマップ
 1. **Phase A（設計確定）**: 本設計書の独立コードレビュー（APPROVE 取得）。
 2. **Phase B（本体ビルドからの静的同梱撤去）**: 本体 `resources/windows/yt-dlp.exe`（`tauri.windows.conf.json`）同梱の撤去 ＆ §5.1/§8.1 の記述同期（モジュール定義はモノレポ内維持・ビルド除外）。
 3. **Phase C（動的ダウンローダー ＆ ホットスワップ基盤）**: `tauri-plugin-modules` に `modules_ytdlp_install/status/remove` と SHA-256 検証・`.old` 掃除を実装し、Windows で無停止アップデートと再生を検証（JS ランタイム要件も確認）。
-4. **Phase D（Android Chaquopy 統合）**: まずビルドマシンの Python 3.11 可用性確認＋`Chaquopy 17.2.0 (Python 3.11)` + `AGP 9.3.1` + `Gradle 9.6.1` の空ビルド通過ゲートを検証し、続けて `YtdlpBridge.kt` 組み込み・公式 `yt-dlp`（3MB）のホットスワップ・JS ランタイム実機検証を実施。
+4. **Phase D（抽出エンジン移行 — 完了）**: 外部 yt-dlp サブプロセス・Chaquopy Python ランタイムを廃止し、`entei-rustedtube-dlp`（純 Rust + 埋め込み QuickJS）による in-process 抽出へ完全移行。全プラットフォームで同一コードパスを通る構成に統一。
 5. **Phase E（UI 連携）**: `YouTubeInput.tsx` への画質選択（`HD 720p` / `FHD 1080p`）追加と、オンボーディング／モジュール管理画面へのインストール導線接続。
 
 

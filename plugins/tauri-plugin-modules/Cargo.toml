@@ -73,6 +73,12 @@ hex = "0.4"
 # it directly just makes the `StreamExt` use explicit for this crate.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
+# Pure-Rust YouTube/media extractor (embedded QuickJS for player challenges).
+# Replaces the external yt-dlp subprocess AND the Android Chaquopy Python
+# runtime: `get_video_info` / `stream_youtube` call it in-process, so there is
+# no binary to download, verify, or hot-swap and no Python on any platform.
+entei-rustedtube-dlp = { path = "../../../entei-rustedtube-dlp" }
+
 # Free-space query behind the dictionary storage meter (`statvfs`). Windows asks
 # kernel32 directly and needs nothing here; libc is already in every Unix-shaped
 # build (Android/Termux, Linux, macOS) through the runtime crates above.

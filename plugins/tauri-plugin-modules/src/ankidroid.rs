@@ -84,14 +84,6 @@ pub const SERVE_CONTENT_URI_COMMAND: &str = "serve_content_uri";
 /// as a `content://` URI instead.
 pub const OPEN_APKG_COMMAND: &str = "open_apkg";
 
-/// Run one yt-dlp invocation through the in-process Chaquopy Python runtime
-/// (`YtdlpBridge`). Name matches the Kotlin `@Command` method verbatim.
-///
-/// Android cannot `exec()` a binary under app data (SELinux `app_data_file`), so
-/// yt-dlp is not spawned as a child process there — the official pure-Python
-/// ZIPIMPORT archive is loaded into Chaquopy's Python 3.11 runtime instead.
-pub const YTDLP_RUN_COMMAND: &str = "ytdlp_run";
-
 /// What both commands answer on a target with no AnkiDroid ContentProvider.
 pub const UNSUPPORTED_PLATFORM: &str = "the ankidroid module is only available on Android";
 
@@ -363,57 +355,6 @@ pub async fn serve_content_uri<R: Runtime>(
         .ok_or_else(|| "the served media URL was missing from the reply".to_string())
 }
 
-/// Run one yt-dlp invocation on Android through Chaquopy's in-process Python
-/// runtime (`YtdlpBridge` -> `ytdlp_runner.run_ytdlp`).
-///
-/// `archive_path` is the downloaded pure-Python ZIPIMPORT archive under
-/// `app_data_dir/modules/ytdlp/`; `args` is the argv AFTER the program name (the
-/// Rust side already builds `--dump-json` / `-g` / url, exactly as it does for
-/// the desktop child process).
-///
-/// Android cannot `exec()` a binary under app data (SELinux `app_data_file`), so
-/// the subprocess spawn used on desktop is unavailable here. This dispatches the
-/// same argv through the Kotlin `ytdlp_run` command and unwraps its
-/// `{ result, error }` envelope: a Kotlin-side failure (import error, non-zero
-/// yt-dlp exit, exception) becomes `Err(String)`, and success yields the
-/// captured stdout string. Non-Android targets answer
-/// [`UNSUPPORTED_PLATFORM`].
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub async fn ytdlp_run<R: Runtime>(
-    app: &AppHandle<R>,
-    archive_path: &str,
-    args: &[&str],
-) -> Result<String, String> {
-    #[cfg(target_os = "android")]
-    {
-        use tauri::Manager;
-
-        let handle = app.state::<AnkiDroidHandle<R>>();
-        let reply = handle
-            .0
-            .run_mobile_plugin_async(
-                YTDLP_RUN_COMMAND,
-                serde_json::json!({ "archivePath": archive_path, "args": args }),
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        if let Some(message) = envelope_error(&reply) {
-            return Err(message);
-        }
-        reply
-            .get("result")
-            .and_then(|value| value.as_str())
-            .map(|text| text.to_string())
-            .ok_or_else(|| "the yt-dlp stdout was missing from the reply".to_string())
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (app, archive_path, args);
-        Err(UNSUPPORTED_PLATFORM.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,89 +609,5 @@ mod tests {
                 "ContentUriHttpServer.kt must not call `{forbidden}` (API 33+; breaks minSdk 26)"
             );
         }
-    }
-
-    /// The Android yt-dlp runner is bundled Python (`ytdlp_runner.py`), read
-    /// straight out of the repository. Chaquopy resolves `getModule("ytdlp_runner")`
-    /// and `callAttr("run_ytdlp", ...)` by NAME, so a rename on either side only
-    /// fails at runtime on a device — it has to fail here instead.
-    fn ytdlp_runner_source() -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "android/src/main/python/ytdlp_runner.py",
-        );
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()))
-    }
-
-    /// The Chaquopy entry point must exist with the exact name and parameter
-    /// order the Kotlin `YtdlpBridge.run` calls: `run_ytdlp(archive_path, args)`.
-    #[test]
-    fn ytdlp_runner_exposes_the_bridged_entry_point() {
-        let source = ytdlp_runner_source();
-        assert!(
-            source.contains("def run_ytdlp(archive_path, args)"),
-            "ytdlp_runner.py must declare `def run_ytdlp(archive_path, args)`"
-        );
-        // Success/failure envelope the Rust dispatch unwraps (`stdout` on
-        // success, `error` on failure).
-        assert!(
-            source.contains("return {\"stdout\":") && source.contains("{\"error\":"),
-            "ytdlp_runner.py must answer the stdout / error envelope dict"
-        );
-    }
-
-    /// yt-dlp is HOT-SWAPPED on disk without an app restart, so the runner must
-    /// re-point `sys.path` and evict the cached `yt_dlp.*` modules when the
-    /// archive fingerprint (mtime, size) changes — otherwise a swapped-in
-    /// version never takes effect until the process restarts.
-    #[test]
-    fn ytdlp_runner_reloads_the_archive_on_hotswap() {
-        let source = ytdlp_runner_source();
-        assert!(
-            source.contains("sys.path.insert(0, archive_path)"),
-            "ytdlp_runner.py must point `sys.path` at the downloaded archive"
-        );
-        assert!(
-            source.contains("_archive_fingerprint") && source.contains("st_mtime") && source.contains("st_size"),
-            "ytdlp_runner.py must check archive (mtime, size) fingerprint to detect hotswap"
-        );
-        assert!(
-            source.contains("sys.path_importer_cache.pop"),
-            "ytdlp_runner.py must clear sys.path_importer_cache for the archive"
-        );
-        assert!(
-            source.contains("importlib.invalidate_caches()"),
-            "ytdlp_runner.py must invalidate import caches when the archive moves"
-        );
-        assert!(
-            source.contains("startswith(\"yt_dlp.\")") || source.contains("del sys.modules"),
-            "ytdlp_runner.py must evict cached `yt_dlp.*` modules on hotswap"
-        );
-    }
-
-    /// `ytdlp_run` must exist as a Kotlin `@Command` method (name-based contract
-    /// with [`YTDLP_RUN_COMMAND`]) and `YtdlpBridge` must exist and start Python
-    /// before calling into the runner.
-    #[test]
-    fn the_ytdlp_run_command_and_bridge_exist() {
-        let module = kotlin_source();
-        assert!(
-            module.contains(&format!("fun {YTDLP_RUN_COMMAND}(invoke: Invoke)")),
-            "AnkiDroidModule.kt must declare `fun {YTDLP_RUN_COMMAND}(invoke: Invoke)`"
-        );
-
-        let bridge_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "android/src/main/java/org/gorakudo/entei/modules/ankidroid/YtdlpBridge.kt",
-        );
-        let bridge = std::fs::read_to_string(&bridge_path)
-            .unwrap_or_else(|err| panic!("could not read {}: {err}", bridge_path.display()));
-        assert!(
-            bridge.contains("Python.isStarted()") && bridge.contains("Python.start(AndroidPlatform(context))"),
-            "YtdlpBridge.kt must start Chaquopy's Python with an AndroidPlatform"
-        );
-        assert!(
-            bridge.contains("\"ytdlp_runner\"") && bridge.contains("callAttr(\"run_ytdlp\""),
-            "YtdlpBridge.kt must call `run_ytdlp` on the `ytdlp_runner` module"
-        );
     }
 }

@@ -1,26 +1,25 @@
 //! `ytdlp` module inside `tauri-plugin-modules`.
 //!
-//! Decoupled yt-dlp bridge for Entei. Exposes two commands:
+//! Decoupled YouTube bridge for Entei. Exposes two commands:
 //!
-//! - `get_video_info(url)`  -> runs `yt-dlp --dump-json <url>` and returns the
-//!   normalized metadata (title / duration / thumbnail / formats / subtitles).
-//! - `stream_youtube(url, mode, max_height?)` -> runs `yt-dlp -g -f <selector> <url>`, then
-//!   registers every resolved URL with the loopback relay (see [`relay`]) and
-//!   returns the local `http://127.0.0.1:<port>/stream/<id>` URL(s) that the
-//!   webview can feed into a `<video>` element.
+//! - `get_video_info(url)` -> extracts metadata in-process through
+//!   [`entei_rustedtube_dlp::extract_video_info`] (pure Rust + embedded QuickJS)
+//!   and returns the normalized shape (title / duration / thumbnail / formats /
+//!   subtitles).
+//! - `stream_youtube(url, mode, max_height?)` -> resolves direct media URLs
+//!   through [`entei_rustedtube_dlp::extract_stream_urls`], registers each with
+//!   the loopback relay (see [`relay`]) and returns the local
+//!   `http://127.0.0.1:<port>/stream/<id>` URL(s) that the webview can feed
+//!   into a `<video>` element.
 //!
-//! Note: yt-dlp is no longer shipped inside the app bundle. It is managed as a
-//! dynamic module: `modules_ytdlp_install` downloads the official
-//! `yt-dlp/yt-dlp` GitHub Release asset into `app_data_dir()/modules/ytdlp/`,
-//! verifies it (SHA-256 + format) BEFORE it is ever executed, and hot-swaps it
-//! atomically. Resolution order is `EIZOUDEN_YTDLP_PATH` env var, then the
-//! downloaded file under the module directory (see [`installed_path`]), then
-//! the platform default binary name on `PATH`.
+//! Extraction is fully in-process on every platform (desktop AND Android):
+//! there is no external yt-dlp subprocess and no Python runtime, so the old
+//! binary hotswap / Chaquopy dispatch is gone. The `modules_ytdlp_*`
+//! download/status commands below remain as a separate dynamic-module feature.
 
 mod relay;
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -28,17 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::RwLock;
-
-/// Maximum bytes of yt-dlp stdout we accept before parsing.
-const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
-
-/// Hard upper bound for a single yt-dlp invocation.
-const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// YouTube client fallback chain handed to yt-dlp.
-const YOUTUBE_EXTRACTOR_ARGS: &str = "youtube:player_client=mweb,android,web";
 
 /// Hard upper bound for a downloaded yt-dlp release asset (64 MiB).
 const MAX_YTDLP_BYTES: u64 = 64 * 1024 * 1024;
@@ -76,10 +65,6 @@ pub enum YtdlpError {
     Parse(String),
     #[error("unsupported mode: {0}")]
     UnsupportedMode(String),
-    #[error("yt-dlp timed out after {0}s")]
-    Timeout(u64),
-    #[error("yt-dlp is not installed; install it from module management")]
-    NotInstalled,
     #[error("download failed: {0}")]
     Download(String),
     #[error("downloaded yt-dlp failed integrity verification")]
@@ -88,6 +73,8 @@ pub enum YtdlpError {
     FormatCheckFailed,
     #[error("could not resolve the yt-dlp module directory: {0}")]
     UnresolvedDir(String),
+    #[error("yt-dlp extraction timed out after {0}s")]
+    Timeout(u64),
 }
 
 impl YtdlpError {
@@ -159,9 +146,8 @@ const YTDLP_EXE_NAME: &str = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }
 /// Marker file caching the installed release version, read by `status`.
 const VERSION_MARKER: &str = ".version";
 
-/// Serializes yt-dlp hotswap against execution: `run_ytdlp` holds the read
-/// lock for the whole subprocess, `install`/`remove` hold the write lock, so a
-/// running job never collides with a binary being swapped underneath it.
+/// Serializes the yt-dlp binary hotswap (install/remove) so a running job
+/// never collides with a binary being swapped underneath it.
 static SWAP_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
 
 fn swap_lock() -> &'static RwLock<()> {
@@ -170,8 +156,7 @@ fn swap_lock() -> &'static RwLock<()> {
 
 /// Serializes concurrent `modules_ytdlp_install` calls so two installs never
 /// truncate each other's `.part` file. Deliberately separate from
-/// [`SWAP_LOCK`]: a download/verification must NOT block `run_ytdlp`, which
-/// only takes [`SWAP_LOCK`] for the brief final swap.
+/// [`SWAP_LOCK`]: a download/verification must NOT block the brief final swap.
 static INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn install_lock() -> &'static tokio::sync::Mutex<()> {
@@ -234,29 +219,6 @@ fn installed_path() -> Option<PathBuf> {
     let dir = INSTALL_DIR.get()?;
     let path = dir.join(YTDLP_EXE_NAME);
     path.is_file().then_some(path)
-}
-
-/// True when `EIZOUDEN_YTDLP_PATH` points somewhere usable.
-fn env_override() -> Option<String> {
-    std::env::var("EIZOUDEN_YTDLP_PATH")
-        .ok()
-        .map(|path| path.trim().to_string())
-        .filter(|path| !path.is_empty())
-}
-
-/// Resolve the yt-dlp executable to spawn.
-///
-/// Priority: `EIZOUDEN_YTDLP_PATH` env var, then the dynamically downloaded
-/// file under the module directory, then the platform default binary name on
-/// `PATH`. yt-dlp is no longer bundled with the app.
-fn ytdlp_binary() -> String {
-    if let Some(path) = env_override() {
-        return path;
-    }
-    if let Some(path) = installed_path() {
-        return path.to_string_lossy().into_owned();
-    }
-    YTDLP_EXE_NAME.to_string()
 }
 
 /// Delete a single leftover file, ignoring NotFound.
@@ -389,38 +351,6 @@ fn write_version_marker(version: Option<&str>) {
     }
 }
 
-/// Resolve whether a yt-dlp binary is usable, following the SAME order as
-/// [`ytdlp_binary`] (env override -> downloaded module -> `PATH`). This is the
-/// single source of truth so `modules_ytdlp_status` and `run_ytdlp` can never
-/// disagree about whether yt-dlp is available.
-async fn is_installed() -> bool {
-    if env_override().is_some() || installed_path().is_some() {
-        return true;
-    }
-    // Last resort: a `yt-dlp` on the system `PATH`. `which`/lookup is not
-    // portable, so probe with a cheap `--version`. Uses the async Command so we
-    // never block a Tokio worker on a child process; the probe is short-lived
-    // and `kill_on_drop` cleans it up if it somehow hangs.
-    #[cfg(not(target_os = "android"))]
-    {
-        matches!(
-            Command::new(YTDLP_EXE_NAME)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await,
-            Ok(status) if status.success()
-        )
-    }
-    #[cfg(target_os = "android")]
-    {
-        false
-    }
-}
-
 /// Emit install progress (0..=100) on both the broadcast and `main` routes so
 /// the webview receives it whether or not it listens globally.
 fn emit_install_progress<R: Runtime>(app: &AppHandle<R>, percent: u8) {
@@ -438,105 +368,6 @@ fn validate_url(url: &str) -> Result<&str, YtdlpError> {
         return Err(YtdlpError::InvalidUrl(trimmed.to_string()));
     }
     Ok(trimmed)
-}
-
-/// Run one yt-dlp invocation, dispatching by platform.
-///
-/// Desktop: spawn the resolved binary as a child process (env override ->
-/// downloaded module -> `PATH`), exactly as documented. We do NOT pre-check
-/// availability here: the documented 3rd fallback defers to `PATH`, and if
-/// yt-dlp is genuinely missing the spawn fails with `ErrorKind::NotFound`, which
-/// is mapped to `NotInstalled` below. This keeps `run_ytdlp` in agreement with
-/// `is_installed`/`modules_ytdlp_status`.
-///
-/// Android: a binary under app data cannot be `exec()`'d (SELinux
-/// `app_data_file`), so the downloaded pure-Python ZIPIMPORT archive is run
-/// IN-PROCESS through Chaquopy's Python 3.11 runtime instead — see
-/// [`ankidroid::ytdlp_run`]. The archive must already be installed and verified
-/// (`installed_path()`), otherwise this returns [`YtdlpError::NotInstalled`];
-/// there is no `PATH` fallback on Android because there is no executable to
-/// look up. `app` is required here to reach the Kotlin plugin handle.
-#[cfg(not(target_os = "android"))]
-async fn run_ytdlp<R: Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<String, YtdlpError> {
-    let _ = app;
-    run_child_process(args).await
-}
-
-/// Resolve and spawn the desktop yt-dlp binary as a child process.
-///
-/// Split out from [`run_ytdlp`] so the binary-resolution contract can be unit
-/// tested without constructing an [`AppHandle`] (only the Android dispatch
-/// needs one, to reach the Kotlin plugin handle).
-#[cfg(not(target_os = "android"))]
-async fn run_child_process(args: &[&str]) -> Result<String, YtdlpError> {
-    let binary = ytdlp_binary();
-    // Hold the read lock for the whole subprocess so a concurrent install or
-    // remove cannot hot-swap the binary out from under the running job.
-    let _guard = swap_lock().read().await;
-    let mut command = Command::new(&binary);
-    command.args(["--no-cache-dir"]);
-    let temp_paths = work_dir().map(|dir| format!("temp:{}", dir.display()));
-    if let Some(temp_paths) = temp_paths.as_deref() {
-        command.args(["--paths", temp_paths]);
-    }
-    let spawn = command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-
-    let output = match tokio::time::timeout(SUBPROCESS_TIMEOUT, spawn).await {
-        Ok(result) => result.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                // The binary vanished between resolution and spawn (e.g. a
-                // concurrent `remove`) or the `PATH` fallback isn't there.
-                YtdlpError::NotInstalled
-            } else {
-                YtdlpError::Process(format!("failed to spawn {binary}: {err}"))
-            }
-        })?,
-        Err(_) => return Err(YtdlpError::Timeout(SUBPROCESS_TIMEOUT.as_secs())),
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("no stderr output")
-            .trim()
-            .to_string();
-        return Err(YtdlpError::Process(detail));
-    }
-
-    if output.stdout.len() > MAX_STDOUT_BYTES {
-        return Err(YtdlpError::Parse("yt-dlp output too large".into()));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Android dispatch of [`run_ytdlp`] — see that function's doc comment.
-#[cfg(target_os = "android")]
-async fn run_ytdlp<R: Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<String, YtdlpError> {
-    // The archive is the only thing Android can run: it is a pure-Python
-    // ZIPIMPORT loaded in-process, and there is no `PATH` fallback. A missing or
-    // not-yet-verified archive is exactly the `NotInstalled` case the module
-    // management UI prompts the user to fix.
-    let Some(archive_path) = installed_path() else {
-        return Err(YtdlpError::NotInstalled);
-    };
-    let archive = archive_path.to_string_lossy().into_owned();
-    // Hold the read lock across the in-process run so a concurrent install or
-    // remove cannot hot-swap the archive out from under a running job (mirrors
-    // the desktop child-process guard below).
-    let _guard = swap_lock().read().await;
-    crate::ankidroid::ytdlp_run(app, &archive, args)
-        .await
-        .map_err(YtdlpError::Process)
 }
 
 fn opt_string(value: Option<&serde_json::Value>) -> Option<String> {
@@ -634,6 +465,24 @@ fn parse_format(value: &serde_json::Value) -> Option<FormatInfo> {
     })
 }
 
+/// Pick the most representative thumbnail URL from an extractor's
+/// `thumbnails` array. yt-dlp orders these by ascending `preference`, so the
+/// LAST entry is usually the highest-resolution one; ties fall back to the
+/// largest declared area. Returns `None` when the extractor published none.
+fn best_thumbnail_url(thumbnails: &[entei_rustedtube_dlp::Thumbnail]) -> Option<String> {
+    thumbnails
+        .iter()
+        .enumerate()
+        .max_by_key(|(index, thumb)| {
+            let preference = thumb.preference.unwrap_or(0);
+            let area = thumb.width.unwrap_or(0) as i64 * thumb.height.unwrap_or(0) as i64;
+            // Sort by (preference, area, position) so a later equal-quality
+            // entry wins stably and the max is deterministic.
+            (preference, area, *index as i64)
+        })
+        .map(|(_, thumb)| thumb.url.clone())
+}
+
 /// Default resolution cap (height in px) when the caller does not specify one.
 const DEFAULT_MAX_HEIGHT: u32 = 1080;
 
@@ -659,43 +508,30 @@ fn format_selector_for(mode: &str, max_height: Option<u32>) -> Result<String, Yt
     }
 }
 
-/// Collect the non-empty lines yt-dlp printed for `-g`.
-fn parse_stream_urls(raw: &str) -> Result<Vec<String>, YtdlpError> {
-    let urls: Vec<String> = raw
-        .lines()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .map(|line| line.to_string())
-        .collect();
-
-    match urls.len() {
-        0 => Err(YtdlpError::Parse("yt-dlp returned no stream url".into())),
-        1 | 2 => Ok(urls),
-        other => Err(YtdlpError::Parse(format!(
-            "yt-dlp returned {other} stream urls, expected 1 or 2"
-        ))),
-    }
-}
-
 #[tauri::command]
-pub async fn get_video_info<R: Runtime>(app: AppHandle<R>, url: String) -> Result<VideoInfo, String> {
+pub async fn get_video_info<R: Runtime>(_app: AppHandle<R>, url: String) -> Result<VideoInfo, String> {
     let url = validate_url(&url).map_err(|err| err.message())?;
-    let raw = run_ytdlp(
-        &app,
-        &[
-            "--dump-json",
-            "--no-playlist",
-            "--no-warnings",
-            "--skip-download",
-            "--extractor-args",
-            YOUTUBE_EXTRACTOR_ARGS,
-            url,
-        ],
+    let extracted = tokio::time::timeout(
+        Duration::from_secs(60),
+        entei_rustedtube_dlp::extract_video_info(url),
     )
     .await
-    .map_err(|err| err.message())?;
+    .map_err(|_| YtdlpError::Timeout(60).message())?
+    .map_err(|err| YtdlpError::Process(err.to_string()).message())?;
 
-    let mut info = parse_video_info(&raw).map_err(|err| err.message())?;
+    // `InfoDict`'s serde field names mirror yt-dlp's info dict exactly, so
+    // serializing it and reusing the existing JSON parser keeps the
+    // subtitle-language / Japanese-VTT / format handling byte-identical to the
+    // path that was tested against real yt-dlp output.
+    let mut root = serde_json::to_value(&extracted)
+        .map_err(|err| YtdlpError::Parse(err.to_string()).message())?;
+    // `InfoDict` carries a `thumbnails` array (yt-dlp shape) but the frontend
+    // contract wants one `thumbnail` URL — pick the highest-preference entry.
+    if let Some(thumbnail) = best_thumbnail_url(&extracted.thumbnails) {
+        root["thumbnail"] = serde_json::Value::String(thumbnail);
+    }
+
+    let mut info = parse_video_info(&root.to_string()).map_err(|err| err.message())?;
 
     if let Some(upstream) = info.subtitle_vtt_url.clone() {
         if let Ok(relay) = relay::ensure().await {
@@ -708,7 +544,7 @@ pub async fn get_video_info<R: Runtime>(app: AppHandle<R>, url: String) -> Resul
 
 #[tauri::command]
 pub async fn stream_youtube<R: Runtime>(
-    app: AppHandle<R>,
+    _app: AppHandle<R>,
     url: String,
     mode: String,
     max_height: Option<u32>,
@@ -716,23 +552,17 @@ pub async fn stream_youtube<R: Runtime>(
     let url = validate_url(&url).map_err(|err| err.message())?;
     let selector = format_selector_for(mode.trim(), max_height).map_err(|err| err.message())?;
 
-    let raw = run_ytdlp(
-        &app,
-        &[
-            "-g",
-            "-f",
-            &selector,
-            "--no-playlist",
-            "--no-warnings",
-            "--extractor-args",
-            YOUTUBE_EXTRACTOR_ARGS,
-            url,
-        ],
+    let upstream_urls = tokio::time::timeout(
+        Duration::from_secs(60),
+        entei_rustedtube_dlp::extract_stream_urls(url, Some(&selector)),
     )
     .await
-    .map_err(|err| err.message())?;
+    .map_err(|_| YtdlpError::Timeout(60).message())?
+    .map_err(|err| YtdlpError::Process(err.to_string()).message())?;
 
-    let upstream_urls = parse_stream_urls(&raw).map_err(|err| err.message())?;
+    if upstream_urls.is_empty() {
+        return Err(YtdlpError::Parse("extractor returned no stream url".into()).message());
+    }
 
     let (urls, relayed) = match relay::ensure().await {
         Ok(relay) => (
@@ -748,7 +578,7 @@ pub async fn stream_youtube<R: Runtime>(
     let primary = urls
         .first()
         .cloned()
-        .ok_or_else(|| YtdlpError::Parse("yt-dlp returned no stream url".into()).message())?;
+        .ok_or_else(|| YtdlpError::Parse("extractor returned no stream url".into()).message())?;
 
     Ok(StreamSource {
         url: primary,
@@ -769,12 +599,13 @@ pub struct YtdlpStatus {
 
 #[tauri::command]
 pub async fn modules_ytdlp_status() -> Result<YtdlpStatus, String> {
-    // A version marker is written only after verification passed, so its
-    // presence means the installed binary is a verified release.
+    // Extraction now runs in-process through `entei_rustedtube_dlp`, so the
+    // engine is ALWAYS available — there is no external binary to install.
+    // A cached version marker (from the legacy dynamic-download flow) is still
+    // reported when present so the UI shows a meaningful version string.
     let version = cached_version();
-    let installed = version.is_some() || is_installed().await;
     Ok(YtdlpStatus {
-        installed,
+        installed: true,
         version,
         platform: platform_tag(),
     })
@@ -930,7 +761,7 @@ async fn promote_verified_part(part_path: &Path, target: &Path) -> Result<(), Yt
 pub async fn modules_ytdlp_install<R: Runtime>(app: AppHandle<R>) -> Result<YtdlpStatus, String> {
     // Serialize concurrent installs so two callers never truncate each other's
     // `.part`. This is a SEPARATE lock from [`SWAP_LOCK`]: holding it does NOT
-    // block `run_ytdlp` — the write lock is taken only for the brief final
+    // block the final swap — the write lock is taken only for the brief final
     // swap inside `promote_verified_part`, so the (slow) network download and
     // the SHA-256/format verification run WITHOUT blocking playback.
     let _install_guard = install_lock().lock().await;
@@ -1081,7 +912,9 @@ pub async fn modules_ytdlp_remove() -> Result<YtdlpStatus, String> {
     // Drop the version marker so status stops reporting a stale version.
     write_version_marker(None);
     Ok(YtdlpStatus {
-        installed: is_installed().await,
+        // The in-process engine cannot be removed, so the module always stays
+        // installed regardless of any legacy downloaded binary.
+        installed: true,
         version: None,
         platform: platform_tag(),
     })
@@ -1289,48 +1122,6 @@ mod tests {
         assert!(!bad("https://github.com.evil.example/yt-dlp.exe"));
     }
 
-    /// With no env override and no downloaded binary, the desktop child-process
-    /// path must fail with the clear `NotInstalled` error rather than a spawn
-    /// failure. (The Android dispatch is in-process through Chaquopy and has no
-    /// binary-resolution/`PATH` fallback, so it is out of scope here.)
-    #[cfg(not(target_os = "android"))]
-    #[tokio::test]
-    async fn binary_resolution_reports_not_installed_without_override_or_module() {
-        // This test asserts `is_installed` and `run_ytdlp` agree. It skips if
-        // a real override/downloaded binary is present so a dev box does not
-        // produce a false failure. When absent it may still spawn a real
-        // `yt-dlp` from `PATH` — that is the fallback under test.
-        if env_override().is_some() || installed_path().is_some() {
-            return;
-        }
-        // `is_installed` and `run_ytdlp` share one resolution order, so they
-        // must AGREE: if the probe says yt-dlp is absent, `run_ytdlp` must fail
-        // with `NotInstalled`; if the probe says it is present, `run_ytdlp`
-        // must NOT report it as missing. (When present, `run_ytdlp` may still
-        // fail for unrelated reasons — a real network call — so only the
-        // NotInstalled disagreement is a bug.)
-        let available = is_installed().await;
-        let result = run_child_process(&["--version"]).await;
-        match (available, result) {
-            (false, Err(YtdlpError::NotInstalled)) => {} // agree: absent
-            (true, Ok(_)) => {}                          // agree: present
-            // The specific disagreement arm must precede the unrelated
-            // `(true, Err(_))` arm or it is unreachable.
-            (true, Err(err @ YtdlpError::NotInstalled)) => panic!(
-                "status says installed but run_ytdlp returned NotInstalled: {err:?}"
-            ),
-            (true, Err(_)) => {} // present, unrelated failure
-            (false, _) => panic!(
-                "is_installed=false must make run_ytdlp fail with NotInstalled"
-            ),
-        }
-    }
-
-    #[test]
-    fn resolves_to_a_non_empty_binary_name() {
-        assert!(!ytdlp_binary().trim().is_empty());
-    }
-
     #[test]
     fn rejects_non_http_urls() {
         assert!(validate_url("").is_err());
@@ -1366,11 +1157,6 @@ mod tests {
         assert!(format_selector_for("4k", None).is_err());
     }
 
-    #[test]
-    fn youtube_requests_pin_the_client_fallback_chain() {
-        assert_eq!(YOUTUBE_EXTRACTOR_ARGS, "youtube:player_client=mweb,android,web");
-    }
-
     #[tokio::test]
     async fn relay_serves_loopback_urls_and_rejects_unknown_sessions() {
         let relay = relay::ensure().await.expect("relay starts");
@@ -1387,27 +1173,6 @@ mod tests {
             .await
             .expect("relay answers");
         assert_eq!(response.status().as_u16(), 404);
-    }
-
-    #[test]
-    fn parses_single_muxed_stream() {
-        let urls = parse_stream_urls("https://cdn.example/muxed.mp4\n").expect("parses");
-        assert_eq!(urls, vec!["https://cdn.example/muxed.mp4"]);
-    }
-
-    #[test]
-    fn keeps_video_first_for_separate_streams() {
-        let urls = parse_stream_urls("https://cdn.example/video.mp4\nhttps://cdn.example/audio.webm\n")
-            .expect("parses");
-        assert_eq!(urls.len(), 2);
-        assert_eq!(urls[0], "https://cdn.example/video.mp4");
-        assert_eq!(urls[1], "https://cdn.example/audio.webm");
-    }
-
-    #[test]
-    fn rejects_empty_or_overlong_stream_output() {
-        assert!(parse_stream_urls("\n\n").is_err());
-        assert!(parse_stream_urls("a\nb\nc").is_err());
     }
 
     #[test]
@@ -1652,6 +1417,95 @@ mod tests {
                 .contains("modules"),
             "status must not leak the install directory"
         );
+    }
+
+    #[test]
+    fn best_thumbnail_url_prefers_preference_then_area_then_position() {
+        use entei_rustedtube_dlp::Thumbnail;
+
+        // Empty array -> None
+        assert_eq!(best_thumbnail_url(&[]), None);
+
+        // Preference priority: higher preference wins regardless of area.
+        let thumbs = vec![
+            Thumbnail {
+                url: "large-but-low-pref".into(),
+                width: Some(1920),
+                height: Some(1080),
+                preference: Some(-1),
+                ..Default::default()
+            },
+            Thumbnail {
+                url: "small-but-high-pref".into(),
+                width: Some(640),
+                height: Some(480),
+                preference: Some(1),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            best_thumbnail_url(&thumbs),
+            Some("small-but-high-pref".to_string())
+        );
+
+        // Area tie-break: equal preference, larger area wins.
+        let thumbs = vec![
+            Thumbnail {
+                url: "small".into(),
+                width: Some(320),
+                height: Some(180),
+                preference: Some(0),
+                ..Default::default()
+            },
+            Thumbnail {
+                url: "large".into(),
+                width: Some(1280),
+                height: Some(720),
+                preference: Some(0),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(best_thumbnail_url(&thumbs), Some("large".to_string()));
+
+        // Position tie-break: equal preference AND area, later entry wins
+        // (deterministic max_by_key behavior on the index component).
+        let thumbs = vec![
+            Thumbnail {
+                url: "first".into(),
+                width: Some(640),
+                height: Some(480),
+                preference: Some(0),
+                ..Default::default()
+            },
+            Thumbnail {
+                url: "second".into(),
+                width: Some(800),
+                height: Some(384),
+                preference: Some(0),
+                ..Default::default()
+            },
+        ];
+        // Both have area 307200: later position wins.
+        assert_eq!(best_thumbnail_url(&thumbs), Some("second".to_string()));
+
+        // None preference defaults to 0 — a Some(1) entry outranks None.
+        let thumbs = vec![
+            Thumbnail {
+                url: "default".into(),
+                width: Some(1920),
+                height: Some(1080),
+                preference: None,
+                ..Default::default()
+            },
+            Thumbnail {
+                url: "preferred".into(),
+                width: Some(120),
+                height: Some(90),
+                preference: Some(1),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(best_thumbnail_url(&thumbs), Some("preferred".to_string()));
     }
 
     #[test]
