@@ -26,6 +26,7 @@
   min-width: 0;
   grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr);
   gap: clamp(var(--entei-space-24), 5vw, var(--entei-space-64));
+  row-gap: var(--entei-space-24);
   align-items: start;
 }
 
@@ -128,11 +129,21 @@
   gap: var(--entei-space-16);
 }
 
-/* Desktop view-mode: bio belongs INSIDE the right column (never the
-   narrow mobile full-width row). The mobile full-width rule below
-   (<=767px) is the only place .entei-profile-bio spans both columns. */
-.entei-profile-view > .entei-profile-bio {
+/* Bio is a direct grid child of .entei-profile-identity so it can span
+   the full width on mobile (grid-column: 1 / -1) while staying in the
+   right column on desktop (grid-column: 2). */
+.entei-profile-identity > .entei-profile-bio-field,
+.entei-profile-identity > .entei-profile-bio {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.entei-profile-bio {
+  display: block;
   max-width: 100%;
+  color: var(--entei-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 
@@ -163,39 +174,10 @@
   background-color: var(--entei-btn-color);
 }
 
-/* Bio lives OUTSIDE .entei-profile-view so long text never squeezes the
-   avatar/name row. Full width below the identity grid, wraps freely. */
-.entei-profile-bio {
-  display: block;
-  max-width: 100%;
-  color: var(--entei-text-secondary);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 .entei-profile-edit-actions {
   flex-shrink: 0;
 }
 
-.entei-profile-edit-actions--mobile {
-  display: none;
-}
-
-@media (max-width: 767px) {
-  .entei-profile-edit-actions--desktop {
-    display: none;
-  }
-
-  .entei-profile-edit-actions--mobile {
-    display: flex;
-    width: 100%;
-  }
-
-  .entei-profile-edit-actions--mobile > button {
-    width: 100%;
-    justify-content: center;
-  }
-}
 
 
 .entei-profile-field {
@@ -648,15 +630,37 @@
     align-items: start;
   }
 
-  .entei-profile-identity > .entei-profile-bio-field--mobile,
-  .entei-profile-identity > .entei-profile-bio--mobile-view {
+  .entei-profile-identity > .entei-profile-bio-field,
+  .entei-profile-identity > .entei-profile-bio {
     grid-column: 1 / -1;
     min-width: 0;
   }
 
-  .entei-profile-bio-field--desktop,
-  .entei-profile-bio--desktop-view {
-    display: none;
+  .entei-profile-edit-actions {
+    flex-direction: column;
+    width: 100%;
+  }
+
+  /* Stacked vertically, the horizontal-orientation group's rounded-l/r-none
+     leaves the wrong corners square. Restore a joined vertical group:
+     top corners on the first, bottom corners on the last, none between. */
+  .entei-profile-edit-actions > button:first-child {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .entei-profile-edit-actions > button:last-child {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .entei-profile-edit-actions > button:not(:first-child) {
+    border-top-width: 0;
+  }
+
+  .entei-profile-edit-actions > button {
+    width: 100%;
+    justify-content: center;
   }
 
   .entei-profile-fields {
@@ -720,14 +724,3 @@
   }
 }
 
-.entei-profile-bio-field--mobile,
-.entei-profile-bio--mobile-view {
-  display: none;
-}
-
-@media (max-width: 767px) {
-  .entei-profile-bio-field--mobile,
-  .entei-profile-bio--mobile-view {
-    display: block;
-  }
-}

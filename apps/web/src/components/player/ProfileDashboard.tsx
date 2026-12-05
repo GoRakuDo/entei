@@ -253,7 +253,7 @@ function ProfileHeader({
                     onChange={(event) => setNameDraft(event.target.value)}
                     aria-label={t.nameLabel}
                   />
-                  <ButtonGroup className="entei-profile-edit-actions entei-profile-edit-actions--desktop">
+                  <ButtonGroup className="entei-profile-edit-actions">
                     <Button
                       type="button"
                       variant="secondary"
@@ -274,46 +274,7 @@ function ProfileHeader({
                       <X aria-hidden="true" />
                     </Button>
                   </ButtonGroup>
-                  <ButtonGroup
-                    className="entei-profile-edit-actions entei-profile-edit-actions--mobile"
-                    orientation="vertical"
-                  >
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      className="entei-profile-solid-btn"
-                      onClick={saveProfile}
-                    >
-                      <Save aria-hidden="true" />
-                      {t.saveProfile}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      onClick={closeEditing}
-                      aria-label={t.closeEdit}
-                      title={t.closeEdit}
-                    >
-                      <X aria-hidden="true" />
-                      {t.closeEdit}
-                    </Button>
-                  </ButtonGroup>
                 </div>
-              </div>
-              <div className="entei-profile-field entei-profile-bio-field--desktop">
-                <textarea
-                  id="profile-bio-desktop"
-                  className="entei-profile-textarea"
-                  value={bioDraft}
-                  maxLength={PROFILE_BIO_MAX_LENGTH}
-                  onChange={(event) => updateBio(event.target.value)}
-                  aria-label={t.bioLabel}
-                  aria-describedby="profile-bio-count-desktop"
-                  rows={4}
-                />
-                <span id="profile-bio-count-desktop" className="entei-profile-counter" aria-live="polite">
-                  {t.bioCount(bioDraft.length)}
-                </span>
               </div>
               {avatarError !== null && (
                 <p className="entei-profile-avatar-error" role="alert">
@@ -342,14 +303,11 @@ function ProfileHeader({
                   {avatarError}
                 </p>
               )}
-              {profile.bio !== '' && (
-                <p className="entei-profile-bio entei-profile-bio--desktop-view">{profile.bio}</p>
-              )}
             </div>
           )}
         </div>
         {isEditing && (
-          <div className="entei-profile-field entei-profile-bio-field--mobile">
+          <div className="entei-profile-field entei-profile-bio-field">
             <textarea
               id="profile-bio"
               className="entei-profile-textarea"
@@ -366,7 +324,7 @@ function ProfileHeader({
           </div>
         )}
         {!isEditing && profile.bio !== '' && (
-          <p className="entei-profile-bio entei-profile-bio--mobile-view">{profile.bio}</p>
+          <p className="entei-profile-bio">{profile.bio}</p>
         )}
       </div>
     </section>

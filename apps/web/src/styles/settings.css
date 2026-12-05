@@ -1789,10 +1789,10 @@
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
-  border: none !important;
-  background-color: transparent !important;
-  box-shadow: none !important;
-  outline: none !important;
+  border: none;
+  background-color: transparent;
+  box-shadow: none;
+  outline: none;
   padding: 0;
 }
 
@@ -2751,9 +2751,9 @@
 }
 .entei-anki-marker-combobox-input:focus,
 .entei-anki-marker-combobox-input:focus-visible {
-  outline: none !important;
-  box-shadow: none !important;
-  border: none !important;
+  outline: none;
+  box-shadow: none;
+  border: none;
 }
 
 .entei-anki-marker-combobox-input::placeholder {
