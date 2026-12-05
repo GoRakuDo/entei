@@ -5565,7 +5565,7 @@ html.entei-player-immersive .entei-player-audio-area {
   background-color: transparent;
   border: none;
   box-shadow: none;
-  color: var(--entei-text);
+  color: var(--entei-status-locked);
   font-family: var(--entei-font-system);
   font-size: 0.9375rem;
 }
@@ -5598,7 +5598,7 @@ html.entei-player-immersive .entei-player-audio-area {
   width: calc(12rem - 1px);
   padding-inline: var(--entei-space-12);
   border-left: 1px solid oklch(100% 0 0deg / 0.08);
-  color: var(--entei-text-secondary);
+  color: var(--entei-status-locked);
 }
 
 .entei-youtube-input-group .entei-youtube-quality:hover {
@@ -5682,31 +5682,20 @@ html.entei-player-immersive .entei-player-audio-area {
     border-left: none;
     border-radius: 0;
     background-color: transparent;
-    color: var(--entei-text-secondary);
+    color: var(--entei-status-locked);
   }
 
   .entei-youtube-actions {
+    /* DOM order is Stream Now → Cancel, which is also the stacked order. */
     flex-direction: column;
-    gap: 0;
-    width: 100%;
-    border-radius: var(--entei-radius-md);
-    overflow: hidden;
-    border: 1px solid oklch(1 0 0deg / 0.1);
+    gap: var(--entei-space-8);
   }
 
+  .entei-youtube-actions > .entei-youtube-cancel,
   .entei-youtube-actions > .entei-youtube-form-submit {
     width: 100%;
     min-height: var(--entei-touch-min);
-    border-radius: 0;
-    border: none;
-    border-bottom: 1px solid oklch(1 0 0deg / 0.1);
-  }
-
-  .entei-youtube-actions > .entei-youtube-cancel {
-    width: 100%;
-    min-height: var(--entei-touch-min);
-    border-radius: 0;
-    border: none;
+    border-radius: var(--entei-radius-md);
   }
 }
 
