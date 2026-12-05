@@ -21,39 +21,31 @@ import TimelineFeed from '@components/home/TimelineFeed';
 import '@styles/timeline.css';
 ---
 
-<BaseLayout locale="id" path="/">
+<BaseLayout
+  locale="id"
+  path="/"
+  contentPadding="none"
+  contentMaxWidth="narrow"
+>
   <TimelineFeed client:load />
 </BaseLayout>
 
 <style>
   /*
-   * The shared 32px top / 64px (desktop) bottom padding from BaseLayout + global.css leaves dead space above and below the feed.
-   * Zero both on desktop so the timeline starts right under the Top Bar; on
-   * mobile still clear the fixed dock so it never covers the last post's
-   * actions. The `#entei-main` prefix outranks the single-class rule in
-   * global.css.
+   * The content shell's desktop geometry is declared on the layout itself
+   * (`contentPadding="none" contentMaxWidth="narrow"`): zero block padding so
+   * the timeline starts right under the Top Bar, and a 42rem reading column.
+   *
+   * The ONE remaining page-scoped rule is mobile-only Dock clearance — Home is
+   * the only route with a fixed bottom Dock, and a generic layout variant would
+   * be over-engineering for a single page. The `#entei-main` id keeps this
+   * ahead of the layout's `data-padding` rule by specificity, not source order.
+   * --entei-dock-height already includes --entei-safe-bottom; do not add it again.
    */
-  :global(#entei-main .entei-main-inner) {
-    padding-block: 0;
-  }
-
   @media (max-width: 767px) {
     :global(#entei-main .entei-main-inner) {
-      /* --entei-dock-height already includes --entei-safe-bottom; do not add it again. */
+      padding-inline: var(--entei-gutter);
       padding-block: var(--entei-safe-top) calc(var(--entei-space-24) + var(--entei-dock-height));
-    }
-  }
-
-  /*
-   * Keep the 42rem reading column centered in the available viewport.
-   * On wide screens, keeping margin-inline: auto centers the feed naturally,
-   * while the fixed sidebar sits comfortably in the left gutter without cramping.
-   */
-  @media (min-width: 768px) {
-    :global(#entei-main .entei-main-inner) {
-      max-width: 42rem;
-      width: 100%;
-      padding-inline: 0;
     }
   }
 </style>

@@ -42,10 +42,6 @@
  * Page frame
  * ========================================================================== */
 
-/* ==========================================================================
- * Page frame
- * ========================================================================== */
-
 /* Floating TopBar pill (desktop only). Anchored `position: fixed` so it is a
    floating overlay that reserves no vertical space — identical to /settings/.
    Pointer events stay scoped to the pill itself, and to the TopBar's own
@@ -86,22 +82,6 @@
   body[data-page='search'] .entei-desktop-pill-trigger-zone {
     height: calc(var(--entei-topbar-height) + var(--entei-space-16));
   }
-}
-
-/* The search page is a full-page tool, not an article, so it steps out of the
-   layout's content shell. BaseLayout caps that shell at
-   max-width: var(--entei-content-max) (72rem) and gutters it, which on a 2K
-   display left the sheet as a 1152px column with the wallpaper showing
-   down both sides and nothing at all below the last card. Scoped through
-   body[data-page='search'] — the layout's own hook (pageId="search"), the same
-   one /settings/ uses for the same reason — so no other route is touched. */
-body[data-page='search'] .entei-main-inner {
-  max-width: none;
-  /* !important: beats the BaseLayout-scoped .entei-main-inner padding and the
-     mobile-only bottom padding in global.css, both of which would otherwise win
-     on this route (identical reasoning to settings.css). */
-  padding: 0 !important;
-  width: 100%;
 }
 
 :root .entei-yomitan-search {

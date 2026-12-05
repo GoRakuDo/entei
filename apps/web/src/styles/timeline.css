@@ -35,7 +35,6 @@
   --entei-timeline-avatar-column: 2.25rem; /* 36px */
   --entei-timeline-row-gap: var(--entei-space-12);
 
-  grid-column: 1 / -1;
   width: 100%;
   max-width: 42rem;
   /* Mobile (<768px): centered within the shared page gutter. Desktop (>=768px)

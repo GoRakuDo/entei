@@ -2694,46 +2694,17 @@ html.entei-native-video .entei-player-video {
 /* ===========================================================================
  * Select Dropdown (Radix) — Scroll Cap
  * ---------------------------------------------------------------------------
- * Retains standard shadcn Select visual classes from select.tsx.
- * Only adds a bounded scroll capacity for long lists via data-slot selector.
+ * Visual tokens (surface, border, item highlight) now live directly in
+ * select.tsx as Entei Tailwind utilities, so no CSS override is needed here.
+ * This file only adds a bounded scroll capacity for long lists and removes the
+ * border for the Anki tab scope (.entei-anki-select-content).
  * z-[202] on select-content is the sole stacking correction (Dialog = 201).
- * Border is removed only for .entei-anki-select-content (Anki tab scope).
  * =========================================================================== */
 
 /* Viewport: bounded scroll for long lists, natural height for short lists */
 [data-slot='select-viewport'] {
   max-height: min(20rem, calc(100dvh - 4rem));
   overflow-y: auto;
-}
-
-/* Popover surface: subtle muted border + matching radius (DESIGN.md 8.9).
-   Portaled content sits outside [data-entei-player-root], so the border and
-   opaque surface are declared explicitly.
-   Hover / checked highlight is shared with the settings page (mirror:
-   settings-shared.css) — --entei-btn-color surface, --entei-status-locked text. */
-[data-slot='select-content'] {
-  background-color: var(--entei-surface) !important;
-  border: 1px solid oklch(100% 0 0deg / 0.12);
-  border-radius: var(--entei-radius-md);
-  box-shadow: 0 10px 25px oklch(0% 0 0deg / 0.5);
-}
-
-[data-slot='select-item'] {
-  color: var(--entei-text-secondary);
-  border: none !important;
-  outline: none !important;
-  box-shadow: none !important;
-}
-
-[data-slot='select-item']:hover,
-[data-slot='select-item']:focus,
-[data-slot='select-item'][data-highlighted],
-[data-slot='select-item'][data-state='checked'] {
-  background-color: var(--entei-btn-color) !important;
-  color: var(--entei-status-locked) !important;
-  border: none !important;
-  outline: none !important;
-  box-shadow: none !important;
 }
 
 /* W14: Remove white border from Player Select popup — keep Entei dark surface */
@@ -5598,12 +5569,29 @@ html.entei-player-immersive .entei-player-audio-area {
   width: calc(12rem - 1px);
   padding-inline: var(--entei-space-12);
   border-left: 1px solid oklch(100% 0 0deg / 0.08);
-  color: var(--entei-status-locked);
+  color: var(--entei-text-secondary);
 }
 
-.entei-youtube-input-group .entei-youtube-quality:hover {
-  background-color: var(--entei-btn-hover-bg);
-  color: var(--entei-text);
+.entei-youtube-input-group .entei-youtube-quality svg {
+  color: var(--entei-text-muted);
+  opacity: 0.7;
+  transition: color var(--entei-duration-fast) var(--entei-ease-productive),
+              opacity var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+/* Hovering the resolution segment lights ONLY the chevron gold — the segment
+   surface, its hairline divider and the displayed value keep their resting
+   tone (the joined input group must never flash gold as a whole). The doubled
+   class + :not(:disabled) outranks global.css's
+   `[data-slot='select-trigger']:hover` gold so the value text stays neutral. */
+.entei-youtube-input-group .entei-youtube-quality:hover:not(:disabled) {
+  background-color: transparent;
+  color: var(--entei-text-secondary);
+}
+
+.entei-youtube-input-group .entei-youtube-quality:hover:not(:disabled) svg {
+  color: var(--entei-status-locked);
+  opacity: 1;
 }
 
 /* Actions row: right-aligned joined pair on desktop; separate stacked

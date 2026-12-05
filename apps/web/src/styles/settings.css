@@ -23,25 +23,12 @@
    Scoped via `body[data-page='settings']` (pageId="settings" on BaseLayout)
    so the rules reach past the shared layout without leaking to other routes.
 
-   BaseLayout's `.entei-main-inner` is a centered `max-width:
-   var(--entei-content-max)` column. If the settings shell stayed inside it,
-   the whole sidebar+content shell would be boxed into that centered column —
-   the sidebar would float mid-page instead of docking to the left edge, and
-   the content pane would sit left-of-center inside the boxed column leaving a
-   dead void to its right. So we drop the ceiling/padding and make `.entei-main`
-   a plain block so the shell spans the full page width below the TopBar. */
-body[data-page='settings'] .entei-main-inner {
-  max-width: none;
-  /* `!important` — beats the BaseLayout-scoped `.entei-main-inner` padding
-     (32px top / gutter / 64px bottom) and the mobile-only bottom padding in
-     global.css, both of which otherwise win by source order on this route. */
-  padding: 0 !important;
-  width: 100%;
-}
-
-body[data-page='settings'] .entei-main {
-  display: block;
-}
+   The shell's full-bleed geometry is declared ON the layout itself —
+   `mainDisplay="block" contentPadding="none" contentMaxWidth="full"` in
+   `pages/settings/index.astro` — so `.entei-main` becomes a plain block and
+   `.entei-main-inner` drops its ceiling/padding without any override here.
+   That lets the sidebar dock to the left edge and the content pane fill the
+   rest of the page, instead of both being boxed into a centered column. */
 
 /* Floating TopBar pill (desktop only). Anchored `position: fixed` so it is a
    floating overlay that reserves no vertical space — the shell starts at the

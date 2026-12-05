@@ -24,28 +24,17 @@ const dictionary = getDictionary('id');
 </BaseLayout>
 
 <style>
-  /* Fill the viewport below the TopBar and center the card stack */
+  /* Fill the flex column left by BaseLayout's `.entei-main-inner` and center
+     the card stack in the true remaining viewport. The shell is itself a flex
+     column (BaseLayout.astro), so `flex: 1` grows this page to fill it — no
+     `calc(100dvh - ...)` magic numbers, no scroll at any viewport height. */
   .entei-thanks-page {
-    grid-column: 1 / -1;
+    flex: 1 1 auto;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     justify-content: center;
-    width: 100%;
-  }
-
-  @media (min-width: 768px) {
-    .entei-thanks-page {
-      /* Subtract TopBar (64px) and main-inner padding (32px + 64px) */
-      min-height: calc(
-        100dvh - var(--entei-topbar-height) - var(--entei-space-32) -
-          var(--entei-space-64)
-      );
-    }
-  }
-
-  /* Neutralize ThanksTo's multi-section top margin for visual centering */
-  .entei-thanks-page :global(.entei-thanks-to) {
-    margin-top: 0;
+    align-items: center;
     width: 100%;
   }
 </style>

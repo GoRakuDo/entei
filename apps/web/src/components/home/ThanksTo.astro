@@ -86,10 +86,10 @@ const fallbackAvatar = (i: number) => `/avatars/${(i % 15) + 1}.webp`;
 
 <style>
   /* Thanks To section — visual sibling of the roadmap heading: gold Pixelify
-     title, then a responsive grid of member chips (DESIGN.md OKLCH tokens). */
-  :global(.entei-main-inner) :global(.entei-thanks-to) {
-    grid-column: 1 / -1;
-    margin-top: var(--entei-space-32);
+     title, then a responsive grid of member chips (DESIGN.md OKLCH tokens).
+     The shell is a flex column (BaseLayout), so no grid-column is needed. */
+  .entei-thanks-to {
+    width: 100%;
   }
 
   .entei-thanks-to-heading {

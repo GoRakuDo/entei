@@ -47,6 +47,24 @@ interface Props {
    *  (e.g. `body[data-page='settings']`) reach past the shared layout without
    *  leaking styles to other routes. Omit on pages that need no body scope. */
   pageId?: string;
+  /** Vertical rhythm of the `.entei-main-inner` content shell.
+   *  - `normal` (default): `space-32` top / gutter inline / `space-64` bottom.
+   *  - `none`: zero padding — the page owns every edge (full-bleed shells like
+   *    /settings/, or pages that start flush under the TopBar like Home).
+   *  Declaring the intent here replaces the old per-page `!important` /
+   *  `#entei-main` / `:global()` overrides of the shared shell. */
+  contentPadding?: 'normal' | 'none';
+  /** Width ceiling of the `.entei-main-inner` content shell.
+   *  - `default`: `var(--entei-content-max)` (72rem), centered.
+   *  - `narrow`: 42rem reading column, centered (Home timeline).
+   *  - `full`: no ceiling — the shell spans the full page width (full-bleed
+   *    app shells like /settings/). */
+  contentMaxWidth?: 'default' | 'narrow' | 'full';
+  /** Display mode of the `<main id="entei-main">` element itself.
+   *  - `flex` (default): the shell is a centered flex column.
+   *  - `block`: a plain block, so a full-bleed child (the /settings/ sidebar +
+   *    content shell) can dock to the left edge instead of centering. */
+  mainDisplay?: 'flex' | 'block';
 }
 
 const {
@@ -59,6 +77,9 @@ const {
   alternates,
   staticLocale = false,
   pageId,
+  contentPadding = 'normal',
+  contentMaxWidth = 'default',
+  mainDisplay = 'flex',
 } = Astro.props;
 
 const dictionary: Dictionary = getDictionary(locale);
@@ -164,8 +185,17 @@ const dictionary: Dictionary = getDictionary(locale);
       {dictionary.nav.skipToMain}
     </a>
     {showChrome && <TopBar locale={locale} dictionary={dictionary} currentPath={path} />}
-    <main id="entei-main" class="entei-main" tabindex="-1">
-      <div class="entei-main-inner">
+    <main
+      id="entei-main"
+      class="entei-main"
+      tabindex="-1"
+      data-display={mainDisplay}
+    >
+      <div
+        class="entei-main-inner"
+        data-padding={contentPadding}
+        data-max-width={contentMaxWidth}
+      >
         <slot />
       </div>
     </main>
@@ -220,10 +250,20 @@ const dictionary: Dictionary = getDictionary(locale);
     outline: none;
   }
 
+  .entei-main[data-display='block'] {
+    display: block;
+  }
+
   /* Single-column content shell. The old desktop 5fr/7fr hero grid was
      removed (2026-08) — it squashed every non-Home page into the narrow left
      column and left the right column as an empty void. Pages now own their
-     own width, capped by --entei-content-max. */
+     own width, capped by --entei-content-max.
+
+     The `data-padding` / `data-max-width` variants below are the ONLY sanctioned
+     way to change this shell. They carry a higher specificity than the bare
+     `.entei-main-inner` rules here and in global.css (mobile dock padding), so
+     a page never needs an `!important`, an `#entei-main` prefix, or a
+     `:global()` override to shape its own content area. */
   .entei-main-inner {
     display: flex;
     flex-direction: column;
@@ -231,6 +271,20 @@ const dictionary: Dictionary = getDictionary(locale);
     max-width: var(--entei-content-max);
     margin-inline: auto;
     width: 100%;
+  }
+
+  /* --- contentPadding variants --- */
+  .entei-main-inner[data-padding='none'] {
+    padding: 0;
+  }
+
+  /* --- contentMaxWidth variants --- */
+  .entei-main-inner[data-max-width='narrow'] {
+    max-width: 42rem;
+  }
+
+  .entei-main-inner[data-max-width='full'] {
+    max-width: none;
   }
 
   /* Focus target for skip link — visible focus indicator */
