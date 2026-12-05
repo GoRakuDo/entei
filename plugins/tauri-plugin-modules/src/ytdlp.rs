@@ -503,19 +503,21 @@ const DEFAULT_MAX_HEIGHT: u32 = 1080;
 /// Format selectors.
 ///
 /// `max_height` caps the video height (e.g. `Some(720)` / `Some(1080)`);
-/// `None` falls back to [`DEFAULT_MAX_HEIGHT`]. The video selector prefers a
-/// single muxed (progressive) stream at or under the cap first, so the relay
-/// hands the `<video>` element ONE URL that carries both picture and sound —
-/// matching `PlayerApp`'s `dual_stream` guard, which rejects a two-URL reply.
-/// Only when no muxed stream fits the cap does it fall back to a separate
-/// video+audio pair, then anything, so a DASH-only source still plays.
+/// `None` falls back to [`DEFAULT_MAX_HEIGHT`]. The video selector now prefers
+/// a separate MP4/H.264 (avc1) video + AAC (m4a) audio pair at or under the
+/// cap first. Chromium's MSE decodes avc1/mp4a in hardware, and the two fMP4
+/// DASH streams are muxed client-side by `mse-stream-player.ts`, so the relay
+/// hands back TWO URLs (`[video, audio]`) and `PlayerApp` routes them to the
+/// MSE path instead of rejecting them. Only when no MP4 pair fits the cap does
+/// it fall back to any video+audio pair, then a muxed MP4 stream, then
+/// anything, so a source with an unusual format mix still plays.
 fn format_selector_for(mode: &str, max_height: Option<u32>) -> Result<String, YtdlpError> {
     match mode {
         "audio" => Ok("bestaudio/best".to_string()),
         "video" => {
             let height = max_height.unwrap_or(DEFAULT_MAX_HEIGHT);
             Ok(format!(
-                "best[height<={height}][ext=mp4]/best[height<={height}]/bestvideo[height<={height}]+bestaudio/best"
+                "bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}][ext=mp4]/best[height<={height}]/best"
             ))
         }
         other => Err(YtdlpError::UnsupportedMode(other.to_string())),
@@ -1171,22 +1173,25 @@ mod tests {
 
         // `None` falls back to the 1080p cap (the historical default).
         let video = format_selector_for("video", None).unwrap();
-        // 1st choice: single muxed mp4 stream at or under the cap — ONE URL that
-        // carries picture AND sound, which is what `PlayerApp`'s `dual_stream`
-        // guard requires (a two-URL reply is rejected there).
-        assert!(video.starts_with("best[height<=1080][ext=mp4]/"));
-        // 2nd choice: any muxed stream under the cap.
-        assert!(video.contains("/best[height<=1080]/"));
-        // Fallbacks: a separate video+audio pair under the cap, then anything.
+        // 1st choice: a separate MP4/H.264 video + AAC (m4a) audio pair under
+        // the cap — TWO URLs (`[video, audio]`) that `PlayerApp` routes to the
+        // MSE path (Chromium hardware-decodes avc1/mp4a).
+        assert!(video
+            .starts_with("bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"));
+        // 2nd choice: any video+audio pair under the cap (format-agnostic).
         assert!(video.contains("/bestvideo[height<=1080]+bestaudio/"));
+        // Fallbacks: a muxed MP4 stream under the cap, then any muxed stream
+        // under the cap, then anything.
+        assert!(video.contains("/best[height<=1080][ext=mp4]/"));
+        assert!(video.contains("/best[height<=1080]/"));
         assert!(video.ends_with("/best"));
-        assert_eq!(video.matches('/').count(), 3);
+        assert_eq!(video.matches('/').count(), 4);
 
         // An explicit cap narrows every height-bound segment to that height.
         let hd = format_selector_for("video", Some(720)).unwrap();
         assert_eq!(
             hd,
-            "best[height<=720][ext=mp4]/best[height<=720]/bestvideo[height<=720]+bestaudio/best"
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best"
         );
         assert!(!hd.contains("1080"));
 

@@ -103,6 +103,7 @@ import {
   cancelActiveRecording,
   checkAudioClipCapabilities,
 } from '@/features/player/audio-clip';
+import { MseStreamPlayer, MseStreamError } from '@/features/player/mse-stream-player';
 import { AudioClipPreviewDialog } from '@/components/player/AudioClipPreviewDialog';
 import type { DirectTorrentHandoff } from '@/components/player/MagnetInput';
 import { MagnetInput } from '@/components/player/MagnetInput';
@@ -1139,6 +1140,10 @@ export default function PlayerApp() {
       });
       endWatchSession();
       setIsYouTubeStream(false);
+      // Leaving a YouTube MSE session: release it before the torrent source
+      // takes over the element (prevents leaked buffers and a second audio
+      // output during mining capture).
+      teardownMse();
       setMediaName(sanitizeDisplayName(selectedName));
       mediaFileRef.current = null;
       torrentSubtitleTextRef.current = null;
@@ -1185,6 +1190,26 @@ export default function PlayerApp() {
   const mediaContainerRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const sharedMediaRef = useRef<HTMLMediaElement | null>(null);
+  /** Active MSE dual-stream controller (YouTube video+audio DASH). */
+  const msePlayerRef = useRef<MseStreamPlayer | null>(null);
+  /** Audio-only relay URL for the active MSE source — lets AM-3/AM-4 audio
+   *  capture bypass the MediaSource blob URL and record the high-quality
+   *  audio track directly. */
+  const mseAudioRelayUrlRef = useRef<string | null>(null);
+  /** Video-only relay URL for the active MSE source — lets Video Clip mining
+   *  (AM-2) bypass the MediaSource blob URL and record the high-quality video
+   *  track directly, mirroring `mseAudioRelayUrlRef` for audio capture. */
+  const mseVideoRelayUrlRef = useRef<string | null>(null);
+
+  /** Tear down the active MSE dual-stream session, if any. Plain function so
+   *  every media-entry callback (magnet / local / YouTube) can call it without
+   *  a hook-dependency chain — it only touches refs. */
+  function teardownMse(): void {
+    msePlayerRef.current?.destroy();
+    msePlayerRef.current = null;
+    mseAudioRelayUrlRef.current = null;
+    mseVideoRelayUrlRef.current = null;
+  }
 
   // Native mode makes the media surface genuinely transparent so libmpv's
   // child HWND (created from `wid`) shows through the webview. The class is
@@ -1554,6 +1579,13 @@ export default function PlayerApp() {
       if (displayMediaType === 'video') {
         layoutMediaElementRef.current = el;
       }
+      // A layout-branch swap or fullscreen change remounts the <video>. Rebind
+      // the active MSE controller to the replacement element so the feed keeps
+      // playing through the new node (`attach` is idempotent per element and
+      // moves its listeners off the old one).
+      if (el && msePlayerRef.current) {
+        msePlayerRef.current.attach(el);
+      }
     },
     [displayMediaType, torrentSession.attachMediaElement],
   );
@@ -1567,6 +1599,27 @@ export default function PlayerApp() {
       }
     },
     [displayMediaType],
+  );
+
+  // Attach the active MSE dual-stream controller to the mounted <video>.
+  // The element's `src` is the MediaSource blob URL (rendered by VideoPlayer);
+  // once the browser opens the source, the controller appends the video+audio
+  // fMP4 tracks. Re-runs when the source (blob URL) changes so a new session
+  // binds to the freshly-mounted element.
+  useEffect(() => {
+    const player = msePlayerRef.current;
+    const el = videoRef.current;
+    if (!player || !el) return;
+    player.attach(el);
+  }, [displayMediaUrl]);
+
+  // Release the MSE session when the component unmounts (the per-source
+  // teardown happens in the media-entry handlers when the source changes).
+  useEffect(
+    () => () => {
+      teardownMse();
+    },
+    [],
   );
 
   // Layout branch swaps remount the media element; restore position/pause
@@ -1788,22 +1841,55 @@ export default function PlayerApp() {
         });
         return;
       }
-      // Dual-stream guard: `urls.length > 1` is yt-dlp's video+audio fallback
-      // (`bestvideo+bestaudio`). The player mounts a single <video> element, so
-      // urls[0] would play a silent picture. The plugin's selector prefers a
-      // muxed stream first, so this only happens for videos with no muxed
-      // format at all — fail loudly instead of playing silent video.
-      // Note: attaching a separate audio track is deferred (needs a second
-      // media element plus drift correction inside VideoPlayer).
+      // Dual-stream (video+audio DASH): route through MSE so a single <video>
+      // muxes both tracks in sync. The selector now prefers an MP4/H.264 + AAC
+      // pair, so this is the common YouTube path. The MSE controller owns a
+      // MediaSource whose blob URL becomes the element's src; the audio relay
+      // URL is kept aside so AM-3/AM-4 audio capture can bypass the blob and
+      // record the high-quality audio track directly.
+      let mediaUrlForElement = source.url;
       if (source.urls.length > 1) {
-        setIsYouTubeDialogOpen(false);
-        notifySubtitleSyncError(p.youtubeInputErrorGeneric);
-        trace('player', 'youtube_stream_rejected', {
-          reason: 'dual_stream',
-          videoId: youtubeVideoIdRef.current,
-          urlCount: source.urls.length,
-        });
-        return;
+        const videoRelayUrl = source.urls[0];
+        const audioRelayUrl = source.urls[1];
+        if (!videoRelayUrl || !audioRelayUrl) {
+          // Defensive: a malformed two-URL reply must never reach MSE.
+          setIsYouTubeDialogOpen(false);
+          notifySubtitleSyncError(p.youtubeInputErrorGeneric);
+          return;
+        }
+        // Tear down any previous MSE session before opening a new one.
+        teardownMse();
+        try {
+          const player = new MseStreamPlayer({
+            video: videoRelayUrl,
+            audio: audioRelayUrl,
+          }, { duration: info?.duration });
+          player.setOnError((err: MseStreamError) => {
+            notifySubtitleSyncError(p.youtubeInputErrorGeneric);
+            trace('player', 'youtube_mse_error', { code: err.code });
+            // The MediaSource is dead — tear it down so no broken blob URL or
+            // stale spinner lingers on the element.
+            teardownMse();
+          });
+          msePlayerRef.current = player;
+          mseAudioRelayUrlRef.current = audioRelayUrl;
+          mseVideoRelayUrlRef.current = videoRelayUrl;
+          mediaUrlForElement = player.blobUrl;
+          trace('player', 'youtube_mse_stream_created', {
+            videoId: youtubeVideoIdRef.current,
+            urlCount: source.urls.length,
+          });
+        } catch (err) {
+          // MediaSource unavailable or a non-fMP4 source — fail loudly.
+          mseAudioRelayUrlRef.current = null;
+          mseVideoRelayUrlRef.current = null;
+          setIsYouTubeDialogOpen(false);
+          notifySubtitleSyncError(p.youtubeInputErrorGeneric);
+          trace('player', 'youtube_mse_unavailable', { reason: String(err) });
+          return;
+        }
+      } else {
+        teardownMse();
       }
       trace('player', 'youtube_stream_accepted', {
         videoId: youtubeVideoIdRef.current,
@@ -1832,8 +1918,8 @@ export default function PlayerApp() {
       // Release the previous local blob URL before switching sources, otherwise
       // every YouTube source switch leaks the prior object URL until unmount.
       revokeUrl(activeUrlRef.current);
-      activeUrlRef.current = source.url;
-      setMediaUrl(source.url);
+      activeUrlRef.current = mediaUrlForElement;
+      setMediaUrl(mediaUrlForElement);
       setMediaType('video');
       // Native engine: the resolved relay stream stays on the HTML
       // element. mpv is only attached to a local file with an absolute path,
@@ -1847,7 +1933,11 @@ export default function PlayerApp() {
       // via the loopback relay. Fetch it through the shared parser pipeline.
       const subtitleUrl = info?.subtitle_vtt_url;
       if (subtitleUrl) {
-        const requestedMediaUrl = source.url;
+        // Guard against a stale track: compare against the URL actually mounted
+        // on the element (the MediaSource blob URL for MSE, not the upstream
+        // relay URL), otherwise the Japanese VTT is discarded on every MSE
+        // stream and the subtitle never applies.
+        const requestedMediaUrl = mediaUrlForElement;
         void fetch(subtitleUrl)
           .then((response) => (response.ok ? response.text() : ''))
           .then((text) => {
@@ -1930,6 +2020,10 @@ export default function PlayerApp() {
       // A local media selection ends any active in-process torrent session.
       void torrentSession.cancelActiveSession();
       activeTorrentUrlRef.current = null;
+      // Leaving a YouTube MSE session: release it so its MediaSource buffers,
+      // blob URL, and audio relay URL cannot leak or keep sounding behind the
+      // newly-selected local source.
+      teardownMse();
 
       const admission = file
         ? classifyMediaFile(file)
@@ -3188,7 +3282,9 @@ export default function PlayerApp() {
     setHasAudioClipError(false);
 
     const result = await recordAudioClip({
-      mediaUrl: displayMediaUrl,
+      // MSE dual-stream: record the dedicated audio relay track (high quality)
+      // instead of the MediaSource blob URL, which a detached element can't play.
+      mediaUrl: mseAudioRelayUrlRef.current ?? displayMediaUrl,
       start: activeCue.start,
       end: activeCue.end,
       playbackRate,
@@ -3465,7 +3561,7 @@ export default function PlayerApp() {
           // Video Clip mode: record silent WebM instead of JPEG screenshot
           try {
             videoClipResult = await recordVideoClip({
-              mediaUrl: displayMediaUrl,
+              mediaUrl: mseVideoRelayUrlRef.current ?? displayMediaUrl,
               start: targetCue.start,
               end: targetCue.end,
               playbackRate,
@@ -3603,7 +3699,7 @@ export default function PlayerApp() {
 
       // Audio
       const audioResult = await recordAudioClip({
-        mediaUrl: displayMediaUrl,
+        mediaUrl: mseAudioRelayUrlRef.current ?? displayMediaUrl,
         start: targetCue.start,
         end: targetCue.end,
         playbackRate,
@@ -3804,7 +3900,7 @@ export default function PlayerApp() {
 
           if (mediaMode === 'video') {
             const clipResult = await recordVideoClip({
-              mediaUrl: displayMediaUrl!,
+              mediaUrl: mseVideoRelayUrlRef.current ?? displayMediaUrl,
               start: committedStart,
               end: committedEnd,
               signal: abortController.signal,
@@ -3867,7 +3963,7 @@ export default function PlayerApp() {
         if (!hasAudio || !audioClipCaps.supported)
           return { ok: false, errorMsg: 'unsupported' };
         const result = await recordAudioClip({
-          mediaUrl: displayMediaUrl,
+          mediaUrl: mseAudioRelayUrlRef.current ?? displayMediaUrl,
           start: committedStart,
           end: committedEnd,
           playbackRate,
@@ -4189,7 +4285,7 @@ export default function PlayerApp() {
 
           if (mode === 'video') {
             const clipResult = await recordVideoClip({
-              mediaUrl: displayMediaUrl!,
+              mediaUrl: mseVideoRelayUrlRef.current ?? displayMediaUrl!,
               start: currentRange[0],
               end: currentRange[1],
               signal,
