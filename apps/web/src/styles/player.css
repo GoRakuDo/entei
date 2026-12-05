@@ -5565,7 +5565,7 @@ html.entei-player-immersive .entei-player-audio-area {
   background-color: transparent;
   border: none;
   box-shadow: none;
-  color: var(--entei-status-locked);
+  color: var(--entei-text);
   font-family: var(--entei-font-system);
   font-size: 0.9375rem;
 }
@@ -5598,6 +5598,7 @@ html.entei-player-immersive .entei-player-audio-area {
   width: calc(12rem - 1px);
   padding-inline: var(--entei-space-12);
   border-left: 1px solid oklch(100% 0 0deg / 0.08);
+  color: var(--entei-text-secondary);
 }
 
 .entei-youtube-input-group .entei-youtube-quality:hover {
@@ -5651,43 +5652,61 @@ html.entei-player-immersive .entei-player-audio-area {
   }
 }
 
-/* Mobile (<768px): the joined groups split into separate, fully rounded
- * controls (mockup). ButtonGroup's vertical join rules are overridden here — this
- * block is emitted after the Tailwind utilities, so equal-specificity
- * declarations win. */
+/* Mobile (<768px): Joined ButtonGroup stacks vertically as shown in mockup.
+   The wrapper keeps its single surface and border; the inner divider separates
+   the top and bottom segments cleanly without extra colorful blocks. */
 @media (max-width: 767px) {
-  .entei-youtube-input-group,
-  .entei-youtube-actions {
-    gap: var(--entei-space-8);
-  }
-
-  /* Stacked layout: the shared wrapper surface is dropped and each control
-     carries its own border/radius so the two never read as one block. */
   .entei-youtube-input-group {
     flex-direction: column;
-    background-color: transparent;
+    gap: 0;
+    width: 100%;
+    background-color: var(--entei-surface);
+    border: 1px solid oklch(100% 0 0deg / 0.08);
+    border-radius: var(--entei-radius-md);
+    overflow: hidden;
+  }
+
+  .entei-youtube-input-group > .entei-youtube-url-input {
+    width: 100%;
+    min-height: var(--entei-touch-min);
     border: none;
-    overflow: visible;
+    border-bottom: 1px solid oklch(100% 0 0deg / 0.08);
+    border-radius: 0;
+    background-color: transparent;
+  }
+
+  .entei-youtube-input-group > .entei-youtube-quality {
+    width: 100%;
+    min-height: var(--entei-touch-min);
+    border: none;
+    border-left: none;
+    border-radius: 0;
+    background-color: transparent;
+    color: var(--entei-text-secondary);
   }
 
   .entei-youtube-actions {
-    /* DOM order is Stream Now → Cancel, which is also the stacked order. */
     flex-direction: column;
+    gap: 0;
+    width: 100%;
+    border-radius: var(--entei-radius-md);
+    overflow: hidden;
+    border: 1px solid oklch(1 0 0deg / 0.1);
   }
 
-  .entei-youtube-input-group > .entei-youtube-url-input,
-  .entei-youtube-input-group > .entei-youtube-quality,
-  .entei-youtube-actions > .entei-youtube-cancel,
   .entei-youtube-actions > .entei-youtube-form-submit {
     width: 100%;
     min-height: var(--entei-touch-min);
-    border-radius: var(--entei-radius-md);
+    border-radius: 0;
+    border: none;
+    border-bottom: 1px solid oklch(1 0 0deg / 0.1);
   }
 
-  .entei-youtube-input-group > .entei-youtube-url-input,
-  .entei-youtube-input-group > .entei-youtube-quality {
-    border: 1px solid oklch(100% 0 0deg / 0.08);
-    background-color: var(--entei-surface-2);
+  .entei-youtube-actions > .entei-youtube-cancel {
+    width: 100%;
+    min-height: var(--entei-touch-min);
+    border-radius: 0;
+    border: none;
   }
 }
 
