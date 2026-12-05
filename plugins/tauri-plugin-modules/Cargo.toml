@@ -13,6 +13,11 @@ name = "tauri_plugin_modules"
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# `log` facade: yt-dlp extraction failures are logged through it so they reach
+# logcat on Android (the app initializes `android_logger` with the
+# "EnteiTrace" target) and the desktop trace pipeline, without this plugin
+# needing its own subscriber.
+log = "0.4"
 # Yomitan dictionary ZIP import (term/kanji/meta/tag banks are DEFLATE entries).
 # `default-features = false` keeps only DEFLATE: bzip2/zstd/lzma/ppmd/AES are
 # never used by Yomitan dictionaries and would add C build steps per platform.

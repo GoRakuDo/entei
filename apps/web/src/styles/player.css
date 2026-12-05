@@ -5544,22 +5544,22 @@ html.entei-player-immersive .entei-player-audio-area {
   line-height: 1.4;
 }
 
-/* URL input shares the single ButtonGroup surface. */
-/* Quiet dark field surface — `--entei-surface-2` reads as a saturated
-   blue block inside the dialog, so the group sits on `--entei-surface`
-   with a hairline border instead. */
+/* URL input + resolution Select share the single ButtonGroup surface.
+   DESIGN.md 8.9: one wrapper owns the border and surface; segments stay
+   borderless and transparent. */
 .entei-youtube-input-group {
   width: 100%;
   min-height: var(--entei-touch-min);
   background-color: var(--entei-surface);
-  border: 1px solid oklch(100% 0 0deg / 0.1);
+  border: 1px solid oklch(100% 0 0deg / 0.08);
   border-radius: var(--entei-radius-md);
   overflow: hidden;
 }
 
 /* Both children share the exact same box: same min-height, same typography,
    no border, no ring — a single flat surface. */
-.entei-youtube-input-group .entei-youtube-url-input {
+.entei-youtube-input-group .entei-youtube-url-input,
+.entei-youtube-input-group .entei-youtube-quality {
   height: auto;
   min-height: calc(var(--entei-touch-min) - 2px);
   background-color: transparent;
@@ -5582,36 +5582,27 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 /* Focus stays visible but inset, so it never reads as a thick double outline
-   around the joined group. */
-.entei-youtube-input-group .entei-youtube-url-input:focus-visible {
+   around the joined group (DESIGN.md 8.13). */
+.entei-youtube-input-group .entei-youtube-url-input:focus-visible,
+.entei-youtube-input-group .entei-youtube-quality:focus-visible {
   outline: 2px solid var(--entei-focus-ring);
   outline-offset: -2px;
   box-shadow: none;
 }
 
-/* Resolution selector (video mode only): a compact segmented pair sitting on
-   the same quiet surface as the URL field. The selected option is the filled
-   `default` variant, the other the `outline` variant — both share one
-   min-height so the row reads as a single control. */
-.entei-youtube-resolution {
-  display: flex;
-  width: 100%;
-  flex-direction: row;
-  align-items: stretch;
-  gap: var(--entei-space-8);
+/* Quality Select trigger: fixed width so its left divider aligns with the
+   Cancel | Stream Now divider below (DESIGN.md 8.10.1 — the 1px wrapper
+   border is compensated: calc(12rem - 1px), never the bare 12rem). */
+.entei-youtube-input-group .entei-youtube-quality {
+  flex-shrink: 0;
+  width: calc(12rem - 1px);
+  padding-inline: var(--entei-space-12);
+  border-left: 1px solid oklch(100% 0 0deg / 0.08);
 }
 
-.entei-youtube-resolution > .entei-youtube-resolution-option {
-  flex: 1;
-  min-height: var(--entei-touch-min);
-  border-radius: var(--entei-radius-md);
-  font-size: 0.875rem;
-  font-weight: 600;
-}
-
-.entei-youtube-resolution > .entei-youtube-resolution-option:focus-visible {
-  outline: 2px solid var(--entei-focus-ring);
-  outline-offset: 2px;
+.entei-youtube-input-group .entei-youtube-quality:hover {
+  background-color: var(--entei-btn-hover-bg);
+  color: var(--entei-text);
 }
 
 /* Actions row: right-aligned joined pair on desktop; separate stacked
@@ -5667,12 +5658,13 @@ html.entei-player-immersive .entei-player-audio-area {
 @media (max-width: 767px) {
   .entei-youtube-input-group,
   .entei-youtube-actions {
-    gap: var(--entei-space-12);
+    gap: var(--entei-space-8);
   }
 
   /* Stacked layout: the shared wrapper surface is dropped and each control
      carries its own border/radius so the two never read as one block. */
   .entei-youtube-input-group {
+    flex-direction: column;
     background-color: transparent;
     border: none;
     overflow: visible;
@@ -5684,6 +5676,7 @@ html.entei-player-immersive .entei-player-audio-area {
   }
 
   .entei-youtube-input-group > .entei-youtube-url-input,
+  .entei-youtube-input-group > .entei-youtube-quality,
   .entei-youtube-actions > .entei-youtube-cancel,
   .entei-youtube-actions > .entei-youtube-form-submit {
     width: 100%;
@@ -5691,9 +5684,10 @@ html.entei-player-immersive .entei-player-audio-area {
     border-radius: var(--entei-radius-md);
   }
 
-  .entei-youtube-input-group > .entei-youtube-url-input {
-    border: 1px solid oklch(100% 0 0deg / 0.1);
-    background-color: var(--entei-surface);
+  .entei-youtube-input-group > .entei-youtube-url-input,
+  .entei-youtube-input-group > .entei-youtube-quality {
+    border: 1px solid oklch(100% 0 0deg / 0.08);
+    background-color: var(--entei-surface-2);
   }
 }
 

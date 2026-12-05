@@ -35,6 +35,32 @@ pub fn run() {
     #[cfg(windows)]
     install_console_ctrl_handler();
 
+    // Android only: route the Rust `log` facade to logcat. After this, every
+    // `log::error!`/`log::info!` in the app and its plugins reaches `adb
+    // logcat`, and the trace journal is mirrored live under the `EnteiTrace`
+    // tag (see `trace::emit_to_logcat`). Without it a Release APK's internal
+    // errors and panics are invisible — `run-as` is unavailable there, so the
+    // on-disk trace file cannot be pulled over `adb` either.
+    // `Trace`-level noise from dependencies stays suppressed; the `EnteiTrace`
+    // target is opened up to Info so the full journal (emitted at Info) flows.
+    #[cfg(target_os = "android")]
+    {
+        use log::LevelFilter;
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(LevelFilter::Info)
+                .with_tag("EnteiTrace")
+                // Default everything to Warn, but let the trace journal's
+                // "EnteiTrace" target through at Info so the full journal
+                // streams while dependency noise stays suppressed.
+                .with_filter(
+                    android_logger::FilterBuilder::new()
+                        .parse("warn,EnteiTrace=info")
+                        .build(),
+                ),
+        );
+    }
+
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_mpv::init())
         // Native subtitle parsing / media filename parsing / LazySync offset

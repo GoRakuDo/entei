@@ -60,11 +60,16 @@ function lastErrorToast(): string | undefined {
   return calls.length ? (calls[calls.length - 1] as [string])[0] : undefined;
 }
 
+// Radix Select calls scrollIntoView internally; jsdom does not implement it.
+// Save the original once so afterEach can restore it even when a test fails.
+const originalScrollIntoView = Element.prototype.scrollIntoView;
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   removeTauri();
+  Element.prototype.scrollIntoView = originalScrollIntoView;
 });
 
 describe('YouTube URL helpers', () => {
@@ -177,6 +182,10 @@ describe('YouTubeInput — direct Tauri yt-dlp flow', () => {
     installTauri(invoke);
     const onStreamAccepted = vi.fn();
 
+    // Radix Select calls scrollIntoView internally; jsdom does not implement it.
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
     render(
       <YouTubeInput
         open
@@ -186,7 +195,9 @@ describe('YouTubeInput — direct Tauri yt-dlp flow', () => {
       />,
     );
     fireEvent.change(screen.getByRole('textbox'), { target: { value: VALID_URL } });
-    fireEvent.click(screen.getByRole('button', { name: dict.youtubeResolution720 }));
+    // Open the resolution Select, then pick 720p.
+    fireEvent.click(screen.getByRole('combobox', { name: dict.youtubeResolutionLabel }));
+    fireEvent.click(await screen.findByRole('option', { name: dict.youtubeResolution720 }));
     fireEvent.click(screen.getByRole('button', { name: dict.youtubeInputSubmit }));
 
     await waitFor(() => expect(onStreamAccepted).toHaveBeenCalledWith(STREAM, INFO));

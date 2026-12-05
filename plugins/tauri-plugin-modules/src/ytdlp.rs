@@ -29,6 +29,20 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 
+/// Log a yt-dlp failure and hand back the message the command returns.
+///
+/// Every terminal error in [`get_video_info`] / [`stream_youtube`] funnels
+/// through here so the reason reaches the trace pipeline: on Android the app's
+/// `android_logger` routes `log::error!` to logcat under the `"EnteiTrace"`
+/// tag, so `adb logcat -s EnteiTrace` shows *why* an extraction failed instead
+/// of only the generic copy the UI is allowed to display. The returned string
+/// is unchanged, so the frontend contract (and its URL-redaction rules) still
+/// holds.
+fn log_ytdlp_failure(operation: &str, url: &str, message: &str) -> String {
+    log::error!(target: "EnteiTrace", "ytdlp {operation} failed for {url}: {message}");
+    message.to_string()
+}
+
 /// Hard upper bound for a downloaded yt-dlp release asset (64 MiB).
 const MAX_YTDLP_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -510,28 +524,38 @@ fn format_selector_for(mode: &str, max_height: Option<u32>) -> Result<String, Yt
 
 #[tauri::command]
 pub async fn get_video_info<R: Runtime>(_app: AppHandle<R>, url: String) -> Result<VideoInfo, String> {
-    let url = validate_url(&url).map_err(|err| err.message())?;
+    let url = validate_url(&url).map_err(|err| log_ytdlp_failure("get_video_info", &url, &err.message()))?;
     let extracted = tokio::time::timeout(
         Duration::from_secs(60),
         entei_rustedtube_dlp::extract_video_info(url),
     )
-    .await
-    .map_err(|_| YtdlpError::Timeout(60).message())?
-    .map_err(|err| YtdlpError::Process(err.to_string()).message())?;
+    .await;
+    let extracted = match extracted {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            let message = YtdlpError::Process(err.to_string()).message();
+            return Err(log_ytdlp_failure("get_video_info", &url, &message));
+        }
+        Err(_) => {
+            let message = YtdlpError::Timeout(60).message();
+            return Err(log_ytdlp_failure("get_video_info", &url, &message));
+        }
+    };
 
     // `InfoDict`'s serde field names mirror yt-dlp's info dict exactly, so
     // serializing it and reusing the existing JSON parser keeps the
     // subtitle-language / Japanese-VTT / format handling byte-identical to the
     // path that was tested against real yt-dlp output.
     let mut root = serde_json::to_value(&extracted)
-        .map_err(|err| YtdlpError::Parse(err.to_string()).message())?;
+        .map_err(|err| log_ytdlp_failure("get_video_info", &url, &YtdlpError::Parse(err.to_string()).message()))?;
     // `InfoDict` carries a `thumbnails` array (yt-dlp shape) but the frontend
     // contract wants one `thumbnail` URL — pick the highest-preference entry.
     if let Some(thumbnail) = best_thumbnail_url(&extracted.thumbnails) {
         root["thumbnail"] = serde_json::Value::String(thumbnail);
     }
 
-    let mut info = parse_video_info(&root.to_string()).map_err(|err| err.message())?;
+    let mut info = parse_video_info(&root.to_string())
+        .map_err(|err| log_ytdlp_failure("get_video_info", &url, &err.message()))?;
 
     if let Some(upstream) = info.subtitle_vtt_url.clone() {
         if let Ok(relay) = relay::ensure().await {
@@ -549,19 +573,31 @@ pub async fn stream_youtube<R: Runtime>(
     mode: String,
     max_height: Option<u32>,
 ) -> Result<StreamSource, String> {
-    let url = validate_url(&url).map_err(|err| err.message())?;
-    let selector = format_selector_for(mode.trim(), max_height).map_err(|err| err.message())?;
+    let url = validate_url(&url)
+        .map_err(|err| log_ytdlp_failure("stream_youtube", &url, &err.message()))?;
+    let selector = format_selector_for(mode.trim(), max_height)
+        .map_err(|err| log_ytdlp_failure("stream_youtube", &url, &err.message()))?;
 
     let upstream_urls = tokio::time::timeout(
         Duration::from_secs(60),
         entei_rustedtube_dlp::extract_stream_urls(url, Some(&selector)),
     )
-    .await
-    .map_err(|_| YtdlpError::Timeout(60).message())?
-    .map_err(|err| YtdlpError::Process(err.to_string()).message())?;
+    .await;
+    let upstream_urls = match upstream_urls {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            let message = YtdlpError::Process(err.to_string()).message();
+            return Err(log_ytdlp_failure("stream_youtube", &url, &message));
+        }
+        Err(_) => {
+            let message = YtdlpError::Timeout(60).message();
+            return Err(log_ytdlp_failure("stream_youtube", &url, &message));
+        }
+    };
 
     if upstream_urls.is_empty() {
-        return Err(YtdlpError::Parse("extractor returned no stream url".into()).message());
+        let message = YtdlpError::Parse("extractor returned no stream url".into()).message();
+        return Err(log_ytdlp_failure("stream_youtube", &url, &message));
     }
 
     let (urls, relayed) = match relay::ensure().await {
@@ -575,10 +611,10 @@ pub async fn stream_youtube<R: Runtime>(
         Err(_) => (upstream_urls, false),
     };
 
-    let primary = urls
-        .first()
-        .cloned()
-        .ok_or_else(|| YtdlpError::Parse("extractor returned no stream url".into()).message())?;
+    let primary = urls.first().cloned().ok_or_else(|| {
+        let message = YtdlpError::Parse("extractor returned no stream url".into()).message();
+        log_ytdlp_failure("stream_youtube", &url, &message)
+    })?;
 
     Ok(StreamSource {
         url: primary,

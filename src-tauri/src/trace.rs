@@ -193,6 +193,23 @@ fn append(app: &AppHandle, entries: Vec<TraceEntry>) -> Result<(), String> {
     append_to_dir(&dir, entries)
 }
 
+/// Mirror one trace entry to Android logcat in real time.
+///
+/// On Android the on-disk trace file lives in the app's private storage, which
+/// a Release APK cannot expose (`run-as` is unavailable), so the file alone
+/// makes the journal unreachable over `adb`. Emitting every entry through the
+/// `log` facade under the `"EnteiTrace"` target (which `android_logger` turns
+/// into the logcat tag) lets `adb logcat -s EnteiTrace` stream the exact same
+/// journal live — frontend user actions, IPC results and errors alike.
+///
+/// The payload is already sanitized and size-capped by [`encode_line`], so the
+/// logcat line cannot leak secrets or flood the ring buffer. Best-effort: a
+/// logging failure must never break the write path.
+#[cfg(target_os = "android")]
+fn emit_to_logcat(line: &str) {
+    log::info!(target: "EnteiTrace", "{line}");
+}
+
 /// The write path itself, split out from the `AppHandle` so it can be tested
 /// against a real directory: create the folder, sweep expired files, append
 /// one JSONL line per entry to `trace-<UTC day>.log`.
@@ -210,6 +227,8 @@ fn append_to_dir(dir: &Path, entries: Vec<TraceEntry>) -> Result<(), String> {
     let mut body = String::new();
     for entry in entries.into_iter().take(MAX_BATCH) {
         if let Some(line) = encode_line(entry, now) {
+            #[cfg(target_os = "android")]
+            emit_to_logcat(&line);
             body.push_str(&line);
             body.push('\n');
         }

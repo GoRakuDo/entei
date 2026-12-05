@@ -9,6 +9,13 @@ import {
 import { Button } from '@/components/player/ui/button';
 import { ButtonGroup } from '@/components/player/ui/button-group';
 import { Input } from '@/components/player/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/player/ui/select';
 import { YouTubeMark } from '@/components/player/YouTubeMark';
 import { TypewriterLoading } from '@/components/player/TypewriterLoading';
 import { isFirefox } from '@/features/player/browser-detect';
@@ -16,7 +23,7 @@ import {
   notifyPlayerInputError,
   notifyFirefoxUnsupported,
 } from '@/features/player/eizouden-toast';
-import { trace } from '@/features/trace/trace-logger';
+import { trace, traceError } from '@/features/trace/trace-logger';
 import {
   getVideoInfoDirect,
   getYtdlpStatusDirect,
@@ -207,6 +214,9 @@ export function YouTubeInput({
     });
     setSubmitting(true);
     setError(null);
+    // Declared before the `try` so the `catch` below can journal the exact
+    // resolution the failed stream was requested at.
+    const maxHeight = streamMode === 'video' ? parseInt(resolution, 10) : undefined;
     try {
       // Zero-friction clean install: a fresh install has no yt-dlp yet, so
       // resolve the engine (downloading + verifying it) before the first
@@ -219,7 +229,6 @@ export function YouTubeInput({
         await installYtdlpDirect();
         setInstalling(false);
       }
-      const maxHeight = streamMode === 'video' ? parseInt(resolution, 10) : undefined;
       const [source, info] = await Promise.all([
         streamYouTubeDirect(sanitizedUrl, streamMode, maxHeight),
         getVideoInfoDirect(sanitizedUrl).catch(() => null),
@@ -228,9 +237,17 @@ export function YouTubeInput({
       setUrl('');
       onVideoIdParsed?.(videoId);
       onStreamAccepted(source, info);
-    } catch {
-      // The native error may include an upstream URL; only show generic copy.
-      trace('player', 'youtube_submit_failed', { reason: 'plugin' });
+    } catch (err) {
+      // The native error may include an upstream URL, so the UI still shows
+      // only generic copy — but the raw error (message + name) is journalled
+      // through `traceError` so the trace log keeps the real failure reason
+      // instead of a lossy `{ reason: 'plugin' }` marker.
+      traceError('player', 'youtube_submit_failed', err, {
+        reason: 'plugin',
+        url: sanitizedUrl,
+        mode: streamMode,
+        maxHeight,
+      });
       setError('generic');
     } finally {
       setInstalling(false);
@@ -280,35 +297,25 @@ export function YouTubeInput({
               value={url}
               onChange={(event) => setUrl(event.target.value)}
             />
+            {streamMode === 'video' && (
+              <Select
+                value={resolution}
+                onValueChange={(value) => setResolution(value as '720' | '1080')}
+              >
+                <SelectTrigger
+                  className="entei-youtube-quality"
+                  aria-label={dict.youtubeResolutionLabel}
+                  disabled={submitting}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1080">{dict.youtubeResolution1080}</SelectItem>
+                  <SelectItem value="720">{dict.youtubeResolution720}</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
           </ButtonGroup>
-          {streamMode === 'video' && (
-            <div
-              className="entei-youtube-resolution"
-              role="group"
-              aria-label={dict.youtubeResolutionLabel}
-            >
-              <Button
-                type="button"
-                variant={resolution === '1080' ? 'default' : 'outline'}
-                className="entei-youtube-resolution-option"
-                aria-pressed={resolution === '1080'}
-                disabled={submitting}
-                onClick={() => setResolution('1080')}
-              >
-                {dict.youtubeResolution1080}
-              </Button>
-              <Button
-                type="button"
-                variant={resolution === '720' ? 'default' : 'outline'}
-                className="entei-youtube-resolution-option"
-                aria-pressed={resolution === '720'}
-                disabled={submitting}
-                onClick={() => setResolution('720')}
-              >
-                {dict.youtubeResolution720}
-              </Button>
-            </div>
-          )}
           <ButtonGroup
             orientation={orientation}
             className="entei-youtube-actions"
