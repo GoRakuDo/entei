@@ -1861,9 +1861,13 @@ export function isMpvResolvableSource(url: string): boolean {
 /**
  * Load a source into the native engine (`loadfile <url> replace`).
  *
- * Only an absolute local path is ever loaded by the Player: relay streams stay
- * on the HTML element so mpv cannot add a second audio output. The `blob:`
- * guard remains because an object URL is never resolvable by mpv.
+ * The Player hands mpv both absolute local paths (a native desktop pick) and
+ * relay URLs (`http(s)://` torrent / YouTube streams served by the companion):
+ * on platforms whose WebView cannot decode the source, mpv becomes the only
+ * renderer and the HTML element is paused so it never opens a second Range
+ * request against the relay. Only `blob:` object URLs are refused — an object
+ * URL is never resolvable by mpv, and a failed `loadfile … replace` would
+ * still clear the engine's current file and track state.
  */
 export async function mpvLoad(url: string): Promise<void> {
   if (!isMpvResolvableSource(url)) return;

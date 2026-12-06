@@ -12,5 +12,12 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
-    tauri_plugin::Builder::new(COMMANDS).build();
+    tauri_plugin::Builder::new(COMMANDS)
+        // Android source set (`android/`, a Gradle library module): the Kotlin
+        // half that owns the real mpv instance through the
+        // `io.github.midasvo:libmpv` AAR. Tauri points the app's Android
+        // project at it, so registering the plugin and the Gradle module stay
+        // one declaration.
+        .android_path("android")
+        .build();
 }

@@ -62,7 +62,15 @@ export function useTorrentSession() {
     }
   }, [endSession]);
 
-  const attachMediaElement = useCallback((element: HTMLVideoElement | null) => {
+  const attachMediaElement = useCallback(
+    (
+      element: HTMLVideoElement | null,
+      options?: {
+        /** Live read of native mpv playback; when true the element is only a
+         *  hidden shim and must not be reloaded. */
+        isNativePlaybackActive?: () => boolean;
+      },
+    ) => {
     const current = sourceRef.current;
     if (!element || !current || attachedRef.current) return;
     attachedRef.current = true;
@@ -111,6 +119,11 @@ export function useTorrentSession() {
       if (sourceRef.current !== current || resetCountRef.current >= MEDIA_RESET_LIMIT) {
         return;
       }
+      // Native mpv owns the stream while it is active; reloading the hidden
+      // element here would open a SECOND Range request against the relay
+      // alongside mpv's own, doubling the load for a picture that is never
+      // shown. Leave recovery to mpv and retry only once it is released.
+      if (options?.isNativePlaybackActive?.()) return;
       if (resetTimerRef.current !== null) return;
       resetCountRef.current += 1;
       resumeAt = lastPositionRef.current;
@@ -143,7 +156,9 @@ export function useTorrentSession() {
         resetTimerRef.current = null;
       }
     };
-  }, []);
+    },
+    [],
+  );
 
   useEffect(
     () => () => {

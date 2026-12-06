@@ -13,12 +13,19 @@ name = "tauri_plugin_mpv"
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# libmpv is loaded at runtime (`libmpv-2.dll` / `libmpv.so`) instead of being
-# linked, so the app still starts on machines that never installed mpv.
-libloading = "0.8"
 thiserror = "2"
 base64 = "0.23.1"
 getrandom = "0.3.4"
+# libmpv is loaded at runtime (`libmpv-2.dll` / `libmpv.so`) instead of being
+# linked, so the app still starts on machines that never installed mpv.
+#
+# Android is the exception: there libmpv ships inside the Gradle AAR
+# (`io.github.midasvo:libmpv`) and is opened by the Kotlin half through its own
+# JNI wrapper. `libloading` is therefore not compiled for Android at all — a
+# second Rust-side `dlopen("libmpv.so")` would create a second, headless mpv
+# instance next to the Kotlin one.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+libloading = "0.8"
 
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }

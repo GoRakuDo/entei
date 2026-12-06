@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      The mpv plugin needs no permissions of its own. It decodes whatever the
+      app hands it through the localhost companion bridge or a local file, and
+      renders into a SurfaceView owned by the activity. Network access is
+      already declared by the app module; audio output needs none.
+    -->
+</manifest>

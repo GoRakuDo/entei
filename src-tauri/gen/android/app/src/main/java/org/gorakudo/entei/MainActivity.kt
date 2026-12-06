@@ -122,9 +122,15 @@ class MainActivity : TauriActivity() {
   @SuppressLint("JavascriptInterface")
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
-    // Match the WebView background to the Entei dark color so no white frame is visible
-    // while content loads or during transparent-WebView transitions.
-    webView.setBackgroundColor(enteiBackground)
+    // Transparent WebView background: the native mpv SurfaceView (added by
+    // tauri-plugin-mpv at index 0 of the content view, directly BEHIND this
+    // WebView) shows through exactly where the player's HTML media frame paints
+    // nothing. An opaque background here would hide the native picture and
+    // black out HEVC 10-bit / TrueHD / DTS playback. The page's own HTML/CSS
+    // still paints every opaque surface (home, tracker, settings), so the app
+    // never looks see-through — only the player's transparent video frame
+    // becomes a window onto the native renderer.
+    webView.setBackgroundColor(Color.TRANSPARENT)
 
     activeWebView = webView
     webView.addJavascriptInterface(InsetsBridge(), "__ENTEI_ANDROID_INSETS__")

@@ -5,6 +5,16 @@
 //! a machine without mpv still starts the app and every command reports an
 //! explicit error instead of aborting the process.
 //!
+//! **Android is the exception.** There libmpv ships inside the Gradle AAR
+//! (`io.github.midasvo:libmpv`) and is owned by the Kotlin half
+//! (`MpvPlugin`, in `android/`), which renders into a `SurfaceView` sitting
+//! directly behind the WebView. The Rust side never opens a second mpv there:
+//! it registers the Kotlin plugin during `setup` and every command below
+//! forwards to it through `run_mobile_plugin_async`, so the web layer keeps
+//! speaking the same `plugin:mpv|mpv_*` protocol while exactly one engine
+//! exists on the device. This is what makes HEVC Main 10 / Dolby TrueHD /
+//! DTS playable on a phone, which the system WebView cannot decode.
+//!
 //! Ten commands are exposed:
 //!
 //! - `mpv_load(url)`          -> `loadfile <url> replace`
@@ -60,50 +70,80 @@
 //! the lifetime of the process. A failed lookup is not cached, so dropping the
 //! library next to the executable and retrying works without a restart.
 
+#[cfg(not(target_os = "android"))]
+use std::sync::Arc;
+#[cfg(not(target_os = "android"))]
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+#[cfg(not(target_os = "android"))]
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(target_os = "android"))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_os = "android"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_os = "android"))]
 use base64::Engine;
-use libloading::Library;
 use tauri::plugin::{Builder, TauriPlugin};
+#[cfg(target_os = "android")]
+use tauri::AppHandle;
 use tauri::{Manager, Runtime};
 
+// `libloading` is the desktop transport only. On Android libmpv ships inside
+// the Gradle AAR and is opened by the Kotlin half's JNI wrapper, so the Rust
+// side never links or `dlopen`s it there — a second Rust-side handle would be
+// a second, headless mpv instance next to the Kotlin one. Every symbol below
+// is therefore compiled out on Android.
+#[cfg(not(target_os = "android"))]
+use libloading::Library;
+
 /// Opaque `mpv_handle *`.
+#[cfg(not(target_os = "android"))]
 type MpvHandle = *mut c_void;
 
+// The C entry-point signatures the desktop transport binds from libmpv. They
+// reference `MpvHandle` / `c_void`, which do not exist on Android, so the whole
+// block is compiled out there.
+#[cfg(not(target_os = "android"))]
 type MpvCreate = unsafe extern "C" fn() -> MpvHandle;
+#[cfg(not(target_os = "android"))]
 type MpvInitialize = unsafe extern "C" fn(MpvHandle) -> c_int;
+#[cfg(not(target_os = "android"))]
 type MpvCommand = unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int;
+#[cfg(not(target_os = "android"))]
 type MpvCommandString = unsafe extern "C" fn(MpvHandle, *const c_char) -> c_int;
+#[cfg(not(target_os = "android"))]
 type MpvSetString = unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int;
+#[cfg(not(target_os = "android"))]
 type MpvGetPropertyString = unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char;
+#[cfg(not(target_os = "android"))]
 type MpvFree = unsafe extern "C" fn(*mut c_void);
+#[cfg(not(target_os = "android"))]
 type MpvTerminateDestroy = unsafe extern "C" fn(MpvHandle);
 /// `const char *mpv_error_string(int error)`. The returned string is owned by
 /// libmpv (static storage), so it is never freed here.
+#[cfg(not(target_os = "android"))]
 type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 
 /// Shared library file names tried on each candidate directory.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 const LIB_NAMES: &[&str] = &["libmpv-2.dll"];
-/// On Linux/Android the runtime package usually ships only the versioned
-/// soname, so the plain `.so` dev symlink is tried first but not required.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 const LIB_NAMES: &[&str] = &["libmpv.so", "libmpv.so.2", "libmpv.so.1"];
 
 /// Primary GPU video output. `gpu-next` needs libplacebo; builds that lack it
 /// fall back to `gpu`, which is still a real GPU VO and still honours `wid`.
+#[cfg(not(target_os = "android"))]
 const VIDEO_OUTPUT: &str = "gpu-next";
+#[cfg(not(target_os = "android"))]
 const VIDEO_OUTPUT_FALLBACK: &str = "gpu";
 
 /// WASAPI is the native Windows output and keeps FLAC bit-exact. Every other
 /// platform (and any build without WASAPI) lets mpv pick its own backend.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "android")))]
 const AUDIO_OUTPUT: &str = "wasapi";
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 const AUDIO_OUTPUT: &str = "auto";
+#[cfg(not(target_os = "android"))]
 const AUDIO_OUTPUT_FALLBACK: &str = "auto";
 
 /// mpv options applied once, right after `mpv_create` and before
@@ -139,6 +179,8 @@ const AUDIO_OUTPUT_FALLBACK: &str = "auto";
 ///   painted over the video — even if a track is selected later.
 /// - `idle = yes`: keep the playloop alive between files, so a second
 ///   `mpv_load` after the previous media reached EOF still starts playback.
+#[cfg(not(target_os = "android"))]
+#[cfg(not(target_os = "android"))]
 const BASE_OPTIONS: &[(&str, &str)] = &[
     ("osc", "no"),
     ("osd-level", "0"),
@@ -160,6 +202,8 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
 /// `set_property("pause", "yes")` asserted on the live handle after
 /// `mpv_initialize` (and again after every `loadfile`), so a build that rejects
 /// the start-time option must not take the whole engine down.
+#[cfg(not(target_os = "android"))]
+#[cfg(not(target_os = "android"))]
 fn is_contract_option(name: &str) -> bool {
     matches!(name, "osc" | "osd-level" | "vo" | "ao" | "wid")
 }
@@ -673,6 +717,10 @@ fn apply_surface_bounds(bounds: SurfaceBounds) -> Result<(), MpvError> {
 ///
 /// Mirrors the `resources/windows/*` entry in `tauri.windows.conf.json`, the
 /// same layout the yt-dlp plugin uses for its bundled binary.
+///
+/// Desktop only: Android resolves libmpv through the Gradle AAR, not a bundled
+/// resource, so there is nothing to look up.
+#[cfg(not(target_os = "android"))]
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Lazy resolver for the native HWND of the Tauri main window.
@@ -706,6 +754,7 @@ fn embedded_window_hwnd() -> Result<i64, MpvError> {
 
 /// Lazily created singleton instance. `None` means "not created yet" or "the
 /// last creation attempt failed" (the error is returned, never cached).
+#[cfg(not(target_os = "android"))]
 static INSTANCE: OnceLock<Mutex<Option<Arc<MpvInstance>>>> = OnceLock::new();
 
 #[derive(Debug, thiserror::Error)]
@@ -735,6 +784,7 @@ impl MpvError {
 /// Human readable text for an `mpv_error` code, resolved through libmpv's own
 /// `mpv_error_string` so the wording always matches the loaded build instead of
 /// a hand-maintained table that can drift from the C API.
+#[cfg(not(target_os = "android"))]
 fn error_text(error_string: MpvErrorString, code: c_int) -> String {
     // Safety: `error_string` was bound from `mpv_error_string`, which returns a
     // NUL-terminated string with static storage duration (never freed by us).
@@ -753,6 +803,7 @@ fn error_text(error_string: MpvErrorString, code: c_int) -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn check_rc(error_string: MpvErrorString, op: &str, code: c_int) -> Result<(), MpvError> {
     if code < 0 {
         return Err(MpvError::Command {
@@ -764,6 +815,7 @@ fn check_rc(error_string: MpvErrorString, op: &str, code: c_int) -> Result<(), M
 }
 
 /// One loaded libmpv plus the C entry points the plugin uses.
+#[cfg(not(target_os = "android"))]
 struct MpvInstance {
     /// Kept alive for as long as any symbol pointer below is called.
     _library: Library,
@@ -786,9 +838,12 @@ struct MpvInstance {
 // Safety: the mpv client API is documented as thread-safe for the calls used
 // here (`mpv_command*`, `mpv_set_*`) on a single `mpv_handle`; the handle is
 // only ever touched through `&self`, and libloading `Library` is Send + Sync.
+#[cfg(not(target_os = "android"))]
 unsafe impl Send for MpvInstance {}
+#[cfg(not(target_os = "android"))]
 unsafe impl Sync for MpvInstance {}
 
+#[cfg(not(target_os = "android"))]
 impl Drop for MpvInstance {
     fn drop(&mut self) {
         // A null handle means `mpv_create` already failed; terminating it
@@ -803,6 +858,7 @@ impl Drop for MpvInstance {
 }
 
 /// Candidate locations for the shared library, most specific first.
+#[cfg(not(target_os = "android"))]
 fn library_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
@@ -843,6 +899,7 @@ fn library_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+#[cfg(not(target_os = "android"))]
 fn load_library() -> Result<Library, MpvError> {
     let mut last_error: Option<String> = None;
     for path in library_candidates() {
@@ -865,6 +922,7 @@ fn load_library() -> Result<Library, MpvError> {
 }
 
 /// Bind one symbol from the library, keeping the C type at the call site.
+#[cfg(not(target_os = "android"))]
 unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, MpvError> {
     let symbol = library.get::<T>(name).map_err(|_| {
         MpvError::MissingSymbol(
@@ -876,11 +934,14 @@ unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, MpvE
     Ok(*symbol)
 }
 
+#[cfg(not(target_os = "android"))]
 fn c_string(value: &str, what: &str) -> Result<CString, MpvError> {
     CString::new(value).map_err(|_| MpvError::Invalid(format!("{what} contains a NUL byte")))
 }
 
+#[cfg(not(target_os = "android"))]
 impl MpvInstance {
+    #[cfg(not(target_os = "android"))]
     fn create() -> Result<Self, MpvError> {
         let library = load_library()?;
 
@@ -934,6 +995,7 @@ impl MpvInstance {
         Ok(instance)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn apply_options(&self) -> Result<(), MpvError> {
         for (name, value) in BASE_OPTIONS {
             match self.set_option(name, value) {
@@ -981,6 +1043,7 @@ impl MpvInstance {
         Ok(())
     }
 
+    #[cfg(not(target_os = "android"))]
     fn command(&self, args: &[&str]) -> Result<(), MpvError> {
         let owned = args
             .iter()
@@ -997,6 +1060,7 @@ impl MpvInstance {
         )
     }
 
+    #[cfg(not(target_os = "android"))]
     fn command_string(&self, command: &str) -> Result<(), MpvError> {
         let command = c_string(command, "command string")?;
         // Safety: NUL-terminated string outlives the call.
@@ -1004,6 +1068,7 @@ impl MpvInstance {
         check_rc(self.error_string, "mpv_command_string", code)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn set_option(&self, name: &str, value: &str) -> Result<(), MpvError> {
         let name_c = c_string(name, "option name")?;
         let value_c = c_string(value, "option value")?;
@@ -1013,6 +1078,7 @@ impl MpvInstance {
         check_rc(self.error_string, name, code)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn set_property(&self, name: &str, value: &str) -> Result<(), MpvError> {
         let name_c = c_string(name, "property name")?;
         let value_c = c_string(value, "property value")?;
@@ -1028,6 +1094,7 @@ impl MpvInstance {
     /// track is selected), `sid = no` additionally keeps mpv from decoding a
     /// track at all. Both are properties, so they also hold after a later
     /// `loadfile` or track switch.
+    #[cfg(not(target_os = "android"))]
     fn disable_native_subtitles(&self) -> Result<(), MpvError> {
         let mut failures = Vec::new();
         for (property, value) in [("sub-visibility", "no"), ("sid", "no")] {
@@ -1049,6 +1116,7 @@ impl MpvInstance {
     ///
     /// None means "the engine has no value yet" (idle, file still opening),
     /// which is not an error: the web layer keeps its previous clock.
+    #[cfg(not(target_os = "android"))]
     fn get_number(&self, name: &str) -> Result<Option<f64>, MpvError> {
         let name_c = c_string(name, "property name")?;
         // Safety: name_c is NUL-terminated and outlives the call; the returned
@@ -1069,6 +1137,7 @@ impl MpvInstance {
 }
 
 /// The process-wide instance, created on first use.
+#[cfg(not(target_os = "android"))]
 fn instance() -> Result<Arc<MpvInstance>, MpvError> {
     let slot = INSTANCE.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().map_err(|_| MpvError::Command {
@@ -1083,6 +1152,67 @@ fn instance() -> Result<Arc<MpvInstance>, MpvError> {
     Ok(created)
 }
 
+// ---------------------------------------------------------------------- //
+// Android transport                                                       //
+//                                                                        //
+// On Android the real mpv lives in the Kotlin half (`MpvPlugin`, backed by
+// the `io.github.midasvo:libmpv` AAR). The Rust commands below do not touch
+// libmpv there: they forward to the registered Kotlin plugin through
+// `run_mobile_plugin_async`, so the web layer keeps speaking the exact same
+// `plugin:mpv|mpv_*` protocol on every platform while exactly one engine
+// exists on the device.
+// ---------------------------------------------------------------------- //
+
+/// Gradle namespace the Kotlin plugin is registered under.
+#[cfg(target_os = "android")]
+const MPV_IDENTIFIER: &str = "org.gorakudo.entei.mpv";
+
+/// Kotlin `@TauriPlugin` class name.
+#[cfg(target_os = "android")]
+const MPV_CLASS: &str = "MpvPlugin";
+
+/// The registered Kotlin plugin handle, managed at plugin setup on Android.
+///
+/// Named `MpvPluginHandle` (not `MpvHandle`) because the desktop half already
+/// uses `MpvHandle` for libmpv's opaque `mpv_handle *` type alias.
+#[cfg(target_os = "android")]
+pub struct MpvPluginHandle<R: Runtime>(pub tauri::plugin::PluginHandle<R>);
+
+/// Register the Kotlin [`MPV_CLASS`] inside [`MPV_IDENTIFIER`].
+///
+/// Must run while the Android webview exists: Tauri instantiates the Kotlin
+/// plugin on the Android main thread and loads it into the `PluginManager`.
+#[cfg(target_os = "android")]
+pub fn init_android<R: Runtime, C: serde::de::DeserializeOwned>(
+    _app: &tauri::AppHandle<R>,
+    api: &tauri::plugin::PluginApi<R, C>,
+) -> tauri::Result<tauri::plugin::PluginHandle<R>> {
+    Ok(api.register_android_plugin(MPV_IDENTIFIER, MPV_CLASS)?)
+}
+
+/// Forward one command to the Kotlin [`MpvPlugin`] and unwrap its envelope.
+///
+/// The Kotlin side answers `{ "result": any }` (or rejects, which surfaces as
+/// the `Err` half here). Void commands answer an empty object; value commands
+/// put their payload under `result`.
+#[cfg(target_os = "android")]
+async fn mpv_mobile<R: Runtime>(
+    app: &AppHandle<R>,
+    command: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let handle = app.state::<MpvPluginHandle<R>>();
+    let reply: serde_json::Value = handle
+        .0
+        .run_mobile_plugin_async(command, args)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(reply
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
 fn require_finite(seconds: f64, what: &str) -> Result<f64, MpvError> {
     if !seconds.is_finite() {
         return Err(MpvError::Invalid(format!("{what} must be a finite number")));
@@ -1092,6 +1222,7 @@ fn require_finite(seconds: f64, what: &str) -> Result<f64, MpvError> {
 
 /// Parse a libmpv numeric property string. Non-finite values are rejected so
 /// the web layer never receives NaN/Infinity from the engine.
+#[cfg(not(target_os = "android"))]
 fn parse_number_property(text: &str) -> Option<f64> {
     let value = text.trim().parse::<f64>().ok()?;
     value.is_finite().then_some(value)
@@ -1107,6 +1238,7 @@ fn validate_screenshot_mode(mode: Option<String>) -> Result<&'static str, MpvErr
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn screenshot_command_args(path: &Path, mode: &str) -> Result<[String; 3], MpvError> {
     let path = path.to_str().ok_or_else(|| {
         MpvError::Screenshot("temporary image path is not valid UTF-8".to_string())
@@ -1118,6 +1250,7 @@ fn screenshot_command_args(path: &Path, mode: &str) -> Result<[String; 3], MpvEr
     ])
 }
 
+#[cfg(not(target_os = "android"))]
 fn new_screenshot_path() -> Result<PathBuf, MpvError> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1134,11 +1267,15 @@ fn new_screenshot_path() -> Result<PathBuf, MpvError> {
     Ok(std::env::temp_dir().join(format!("entei-screenshot-{timestamp}-{random}.jpg")))
 }
 
+/// Desktop-only RAII guard for the temporary screenshot file. On Android the
+/// Kotlin plugin owns the capture pipeline, so this is compiled out there.
+#[cfg(not(target_os = "android"))]
 struct ScreenshotFileCleanup {
     path: PathBuf,
     armed: bool,
 }
 
+#[cfg(not(target_os = "android"))]
 impl ScreenshotFileCleanup {
     fn new(path: &Path) -> Self {
         Self {
@@ -1156,6 +1293,7 @@ impl ScreenshotFileCleanup {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for ScreenshotFileCleanup {
     fn drop(&mut self) {
         if self.armed {
@@ -1166,6 +1304,7 @@ impl Drop for ScreenshotFileCleanup {
 
 /// Keep command execution injectable so the file/read/cleanup contract can be
 /// tested without loading libmpv or opening a native window.
+#[cfg(not(target_os = "android"))]
 fn capture_screenshot(
     path: &Path,
     mode: &str,
@@ -1180,8 +1319,27 @@ fn capture_screenshot(
     Ok(format!("data:image/jpeg;base64,{encoded}"))
 }
 
+/// `mpv_load(url)` -> `loadfile <url> replace`, then hold (`pause = yes`).
+///
+/// Android forwards to the Kotlin plugin; every other platform drives the
+/// Rust-owned libmpv instance directly. The `app` handle is only needed on the
+/// Android path, so it is declared there and the desktop signature stays
+/// argument-free.
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_load(url: String) -> Result<(), String> {
+async fn mpv_load<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(MpvError::Invalid("empty url".to_string()).message());
+    }
+    mpv_mobile(&app, "mpv_load", serde_json::json!({ "url": url }))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_load(url: String) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
         return Err(MpvError::Invalid("empty url".to_string()).message());
@@ -1198,24 +1356,52 @@ fn mpv_load(url: String) -> Result<(), String> {
         .map_err(|err| err.message())
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_play() -> Result<(), String> {
+async fn mpv_play<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    mpv_mobile(&app, "mpv_play", serde_json::json!({}))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_play() -> Result<(), String> {
     let instance = instance().map_err(|err| err.message())?;
     instance
         .set_property("pause", "no")
         .map_err(|err| err.message())
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_pause() -> Result<(), String> {
+async fn mpv_pause<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    mpv_mobile(&app, "mpv_pause", serde_json::json!({}))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_pause() -> Result<(), String> {
     let instance = instance().map_err(|err| err.message())?;
     instance
         .set_property("pause", "yes")
         .map_err(|err| err.message())
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_seek(seconds: f64) -> Result<(), String> {
+async fn mpv_seek<R: Runtime>(app: AppHandle<R>, seconds: f64) -> Result<(), String> {
+    let seconds = require_finite(seconds, "seek target").map_err(|err| err.message())?;
+    mpv_mobile(&app, "mpv_seek", serde_json::json!({ "seconds": seconds }))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_seek(seconds: f64) -> Result<(), String> {
     let seconds = require_finite(seconds, "seek target").map_err(|err| err.message())?;
     let instance = instance().map_err(|err| err.message())?;
     // The value is formatted here, so no quoting of user input reaches mpv.
@@ -1227,27 +1413,55 @@ fn mpv_seek(seconds: f64) -> Result<(), String> {
 /// Current playback position in seconds (time-pos), or None while the engine
 /// has no file open.
 ///
-/// Needed because WebView2 cannot decode every container/codec libmpv can
-/// (HEVC 4:4:4 10-bit, FLAC in MKV): the HTML element never fires timeupdate
+/// Needed because the system WebView cannot decode every container/codec libmpv
+/// can (HEVC 4:4:4 10-bit, FLAC in MKV): the HTML element never fires timeupdate
 /// for those sources, so the native clock becomes the only position the web
 /// layer can render subtitles and the seek bar from.
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_get_time() -> Result<Option<f64>, String> {
+async fn mpv_get_time<R: Runtime>(app: AppHandle<R>) -> Result<Option<f64>, String> {
+    mpv_mobile(&app, "mpv_get_time", serde_json::json!({}))
+        .await
+        .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_get_time() -> Result<Option<f64>, String> {
     let instance = instance().map_err(|err| err.message())?;
     instance.get_number("time-pos").map_err(|err| err.message())
 }
 
 /// Media duration in seconds (duration), or None while unknown.
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_get_duration() -> Result<Option<f64>, String> {
+async fn mpv_get_duration<R: Runtime>(app: AppHandle<R>) -> Result<Option<f64>, String> {
+    mpv_mobile(&app, "mpv_get_duration", serde_json::json!({}))
+        .await
+        .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_get_duration() -> Result<Option<f64>, String> {
     let instance = instance().map_err(|err| err.message())?;
     instance.get_number("duration").map_err(|err| err.message())
 }
 
 /// Capture an mpv frame to a uniquely named temporary JPEG, return it as a
 /// data URL, and remove the temporary file before returning.
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_screenshot(mode: Option<String>) -> Result<String, String> {
+async fn mpv_screenshot<R: Runtime>(app: AppHandle<R>, mode: Option<String>) -> Result<String, String> {
+    let mode = validate_screenshot_mode(mode).map_err(|err| err.message())?;
+    mpv_mobile(&app, "mpv_screenshot", serde_json::json!({ "mode": mode }))
+        .await
+        .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_screenshot(mode: Option<String>) -> Result<String, String> {
     let mode = validate_screenshot_mode(mode).map_err(|err| err.message())?;
     let path = new_screenshot_path().map_err(|err| err.message())?;
     let instance = instance().map_err(|err| err.message())?;
@@ -1258,8 +1472,18 @@ fn mpv_screenshot(mode: Option<String>) -> Result<String, String> {
     .map_err(|err| err.message())
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_set_sub_delay(seconds: f64) -> Result<(), String> {
+async fn mpv_set_sub_delay<R: Runtime>(app: AppHandle<R>, seconds: f64) -> Result<(), String> {
+    let seconds = require_finite(seconds, "sub-delay").map_err(|err| err.message())?;
+    mpv_mobile(&app, "mpv_set_sub_delay", serde_json::json!({ "seconds": seconds }))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_set_sub_delay(seconds: f64) -> Result<(), String> {
     let seconds = require_finite(seconds, "sub-delay").map_err(|err| err.message())?;
     let instance = instance().map_err(|err| err.message())?;
     instance
@@ -1267,8 +1491,25 @@ fn mpv_set_sub_delay(seconds: f64) -> Result<(), String> {
         .map_err(|err| err.message())
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_set_tracks(aid: Option<String>, sid: Option<String>) -> Result<(), String> {
+async fn mpv_set_tracks<R: Runtime>(
+    app: AppHandle<R>,
+    aid: Option<String>,
+    sid: Option<String>,
+) -> Result<(), String> {
+    mpv_mobile(
+        &app,
+        "mpv_set_tracks",
+        serde_json::json!({ "aid": aid, "sid": sid }),
+    )
+    .await
+    .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_set_tracks(aid: Option<String>, sid: Option<String>) -> Result<(), String> {
     let instance = instance().map_err(|err| err.message())?;
     for (property, value) in [("aid", aid), ("sid", sid)] {
         let Some(value) = value else { continue };
@@ -1306,8 +1547,32 @@ fn validate_bounds(width: i32, height: i32) -> Result<(), MpvError> {
 ///
 /// A rectangle without area hides the surface: the media frame is gone (no
 /// media, immersive mode exited), so no stale picture may stay on screen.
+///
+/// On Android the rectangle moves the Kotlin plugin's `SurfaceView`; on Windows
+/// it moves the plugin-owned surface window; other desktop platforms keep the
+/// mpv window filling its parent.
+#[cfg(target_os = "android")]
 #[tauri::command]
-fn mpv_set_bounds(x: i32, y: i32, width: i32, height: i32) -> Result<(), String> {
+async fn mpv_set_bounds<R: Runtime>(
+    app: AppHandle<R>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<(), String> {
+    validate_bounds(width, height).map_err(|err| err.message())?;
+    mpv_mobile(
+        &app,
+        "mpv_set_bounds",
+        serde_json::json!({ "x": x, "y": y, "width": width, "height": height }),
+    )
+    .await
+    .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_set_bounds(x: i32, y: i32, width: i32, height: i32) -> Result<(), String> {
     validate_bounds(width, height).map_err(|err| err.message())?;
     #[cfg(windows)]
     {
@@ -1321,8 +1586,8 @@ fn mpv_set_bounds(x: i32, y: i32, width: i32, height: i32) -> Result<(), String>
     }
     #[cfg(not(windows))]
     {
-        // The native surface is a Windows-only concern; other platforms keep
-        // the mpv window filling its parent.
+        // The native surface is a Windows-only concern; other desktop
+        // platforms keep the mpv window filling its parent.
         let _ = (x, y);
         Ok(())
     }
@@ -1331,14 +1596,27 @@ fn mpv_set_bounds(x: i32, y: i32, width: i32, height: i32) -> Result<(), String>
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("mpv")
         .setup(|app, _api| {
-            // Resolve the bundle resource directory once so library discovery
-            // can stay synchronous. Failure is not fatal: the executable-local
-            // and loader-path fallbacks still apply.
-            if let Ok(dir) = app
-                .path()
-                .resolve("resources", tauri::path::BaseDirectory::Resource)
+            #[cfg(target_os = "android")]
             {
-                let _ = RESOURCE_DIR.set(dir);
+                // The Kotlin mpv plugin is instantiated here and only here: the
+                // handle is the only way the commands below reach it, so a failed
+                // registration fails plugin setup instead of leaving them answering
+                // into a void. There is exactly one mpv on the device — the Kotlin
+                // one — and every command forwards to it.
+                let handle = init_android(app, &_api)?;
+                app.manage(MpvPluginHandle(handle));
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // Resolve the bundle resource directory once so library discovery
+                // can stay synchronous. Failure is not fatal: the executable-local
+                // and loader-path fallbacks still apply.
+                if let Ok(dir) = app
+                    .path()
+                    .resolve("resources", tauri::path::BaseDirectory::Resource)
+                {
+                    let _ = RESOURCE_DIR.set(dir);
+                }
             }
             #[cfg(windows)]
             {
@@ -1387,6 +1665,44 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_mode_defaults_to_video_and_rejects_unknown_values() {
+        assert_eq!(validate_screenshot_mode(None).unwrap(), "video");
+        assert_eq!(
+            validate_screenshot_mode(Some("video".to_string())).unwrap(),
+            "video"
+        );
+        assert_eq!(
+            validate_screenshot_mode(Some("subtitles".to_string())).unwrap(),
+            "subtitles"
+        );
+        assert!(validate_screenshot_mode(Some("window".to_string())).is_err());
+    }
+
+    #[test]
+    fn non_finite_seconds_are_rejected() {
+        assert!(require_finite(1.5, "seek").is_ok());
+        assert!(require_finite(f64::NAN, "seek").is_err());
+        assert!(require_finite(f64::INFINITY, "seek").is_err());
+    }
+
+    #[test]
+    fn surface_bounds_reject_negative_sizes() {
+        assert!(validate_bounds(320, 180).is_ok());
+        assert!(validate_bounds(0, 0).is_ok());
+        assert!(validate_bounds(-1, 180).is_err());
+        assert!(validate_bounds(320, -1).is_err());
+    }
+}
+
+/// Desktop-only engine tests. On Android the Rust half never opens libmpv —
+/// the Kotlin plugin owns it — so `error_text`, `check_rc`, `BASE_OPTIONS`,
+/// `library_candidates` and the screenshot file pipeline are compiled out
+/// there, and the tests that exercise them are too.
+#[cfg(all(test, not(target_os = "android")))]
+mod desktop_tests {
     use super::*;
 
     /// Stand-in for libmpv's `mpv_error_string`, so the mapping can be tested
@@ -1467,20 +1783,6 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_mode_defaults_to_video_and_rejects_unknown_values() {
-        assert_eq!(validate_screenshot_mode(None).unwrap(), "video");
-        assert_eq!(
-            validate_screenshot_mode(Some("video".to_string())).unwrap(),
-            "video"
-        );
-        assert_eq!(
-            validate_screenshot_mode(Some("subtitles".to_string())).unwrap(),
-            "subtitles"
-        );
-        assert!(validate_screenshot_mode(Some("window".to_string())).is_err());
-    }
-
-    #[test]
     fn screenshot_command_uses_mpvs_file_command_and_mode_argument() {
         let path = std::env::temp_dir().join("entei-test-screenshot.jpg");
         let args = screenshot_command_args(&path, "subtitles").unwrap();
@@ -1529,13 +1831,6 @@ mod tests {
         assert_eq!(parse_number_property("inf"), None);
         assert_eq!(parse_number_property(""), None);
         assert_eq!(parse_number_property("no"), None);
-    }
-
-    #[test]
-    fn non_finite_seconds_are_rejected() {
-        assert!(require_finite(1.5, "seek").is_ok());
-        assert!(require_finite(f64::NAN, "seek").is_err());
-        assert!(require_finite(f64::INFINITY, "seek").is_err());
     }
 
     #[test]
@@ -1589,14 +1884,6 @@ mod tests {
         // No language auto-selection either: a track would only be decoded
         // for nothing.
         assert_eq!(value_of("slang"), None);
-    }
-
-    #[test]
-    fn surface_bounds_reject_negative_sizes() {
-        assert!(validate_bounds(320, 180).is_ok());
-        assert!(validate_bounds(0, 0).is_ok());
-        assert!(validate_bounds(-1, 180).is_err());
-        assert!(validate_bounds(320, -1).is_err());
     }
 
     /// The surface is the `wid` parent libmpv paints into, and it has to

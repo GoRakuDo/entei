@@ -159,6 +159,8 @@ import {
   serveContentUriDirect,
   setAndroidStatusBarVisibleDirect,
   isAndroid,
+  isTauri,
+  isMpvResolvableSource,
 } from '@/features/player/tauri-bridge';
 import {
   computeNativePictureRect,
@@ -969,7 +971,10 @@ export default function PlayerApp() {
   // replacing a newer one after its generation has been superseded.
   const mpvLoadQueueRef = useRef<Promise<void>>(Promise.resolve());
 
-  // Desktop native engine: hand a local file to libmpv and hold it paused.
+  // Native engine: hand a source to libmpv and hold it paused. Both absolute
+  // local files and relay URLs (torrent / YouTube streams the WebView cannot
+  // decode) go to the engine here; the HTML element stays paused so it never
+  // opens a second Range request alongside mpv's own.
   // `loadfile … replace` starts the engine's own clock, so without the explicit
   // pause the engine would begin playing on its own — audible in parallel with
   // the HTML element once the user presses Play (the "two engines singing"
@@ -977,6 +982,16 @@ export default function PlayerApp() {
   // operations have completed for the still-current media generation.
   const loadMpvPaused = useCallback((url: string, epoch: number) => {
     const load = mpvLoadQueueRef.current.then(async () => {
+      // A `blob:` object URL is not resolvable by libmpv: handing it over
+      // would leave the engine holding an unplayable source while the HTML
+      // element owns the real one. Clear the pending flag so a source that
+      // can never go native does not wedge the load lifecycle.
+      if (!isMpvResolvableSource(url)) {
+        mpvNativeLoadPendingRef.current = false;
+        setMpvNativeCaptureLoading(false);
+        setIsLoading(false);
+        return;
+      }
       if (mpvLoadEpochRef.current !== epoch) return;
       await mpvLoad(url);
       if (mpvLoadEpochRef.current !== epoch) return;
@@ -1155,7 +1170,26 @@ export default function PlayerApp() {
         videoUrl: direct.videoUrl,
         subtitleUrl: direct.subtitleUrl,
       });
-      releaseMpv();
+      // In Tauri the native mpv engine renders the torrent relay stream
+      // (`http://127.0.0.1/.../video`) instead of the HTML element, so HEVC
+      // 10-bit video and FLAC/Dolby/DTS audio decode correctly instead of
+      // surfacing as a black frame with no sound. The relay URL is resolvable
+      // by mpv (`isMpvResolvableSource` only excludes `blob:`).
+      if (isTauri() && direct.videoUrl) {
+        const mpvEpoch = ++mpvLoadEpochRef.current;
+        mpvNativeLoadPendingRef.current = true;
+        mpvActiveRef.current = false;
+        setMpvNativeCaptureLoading(true);
+        setMpvNativeActive(false);
+        setIsMpvNative(false);
+        setMpvTime(null);
+        mpvTimeRef.current = null;
+        setMpvDuration(null);
+        setNativePictureReady(false);
+        void loadMpvPaused(direct.videoUrl, mpvEpoch);
+      } else {
+        releaseMpv();
+      }
       setIsMagnetDialogOpen(false);
       if (direct.subtitleUrl) {
         const subtitleUrl = direct.subtitleUrl;
@@ -1174,7 +1208,7 @@ export default function PlayerApp() {
         void jimakuAutoLoad.runAutoLoad(selectedName, `magnet:${torrentId}`);
       }
     },
-    [endWatchSession, handleSubtitleText, jimakuAutoLoad, releaseMpv, torrentSession],
+    [endWatchSession, handleSubtitleText, jimakuAutoLoad, loadMpvPaused, releaseMpv, torrentSession],
   );
 
   // Torrent relay subtitles are read directly when selected; local and
@@ -1574,7 +1608,14 @@ export default function PlayerApp() {
   const videoCallbackRef = useCallback(
     (el: HTMLVideoElement | null) => {
       videoRef.current = el;
-      if (el) torrentSession.attachMediaElement(el);
+      if (el) {
+        torrentSession.attachMediaElement(el, {
+          // Native mpv owns the relay stream while active; the error recovery
+          // in the session must not reload the hidden element behind mpv's
+          // back (it would open a second Range request against the relay).
+          isNativePlaybackActive: () => mpvActiveRef.current,
+        });
+      }
       sharedMediaRef.current = displayMediaType === 'video' ? el : null;
       if (displayMediaType === 'video') {
         layoutMediaElementRef.current = el;
@@ -2125,10 +2166,18 @@ export default function PlayerApp() {
       }
       setMediaUrl(newUrl);
       setMediaType(admission.kind);
-      // libmpv is desktop-only: on Android the HTML element owns every source
-      // (the `content://` relay URL above, or the browser pick's object URL),
-      // so the native-engine path is skipped entirely.
-      if (rawPhysicalPath && !isAndroid()) {
+      // libmpv owns the picture and sound for every Tauri video source. On
+      // desktop that is the native file path (mpv opens `Z:\...` via the asset
+      // protocol); on Android it is the loopback `content://` relay URL, which
+      // mpv opens over HTTP. Only a non-Tauri browser or a non-video pick
+      // leaves the HTML element in charge.
+      const nativePlaybackUrl = isAndroid() ? newUrl : rawPhysicalPath;
+      if (
+        isTauri() &&
+        nativePlaybackUrl &&
+        isMpvResolvableSource(nativePlaybackUrl) &&
+        admission.kind === 'video'
+      ) {
         const mpvEpoch = ++mpvLoadEpochRef.current;
         mpvNativeLoadPendingRef.current = true;
         mpvActiveRef.current = false;
@@ -2142,12 +2191,11 @@ export default function PlayerApp() {
         // The HTML element may still hold the previous frame while the native
         // engine opens this source. Keep capture disabled until load + pause
         // finish for this generation.
-        void loadMpvPaused(rawPhysicalPath, mpvEpoch);
+        void loadMpvPaused(nativePlaybackUrl, mpvEpoch);
       } else {
-        // A `blob:` object URL is not resolvable by libmpv, and neither is an
-        // Android `content://` relay stream (libmpv is desktop-only): the HTML
-        // element owns both sources and the engine is released so it cannot
-        // keep sounding behind the webview.
+        // A `blob:` object URL is not resolvable by libmpv: the HTML element
+        // owns that source and the engine is released so it cannot keep
+        // sounding behind the webview.
         releaseMpv();
       }
       setMediaName(resolvedName);
@@ -2553,9 +2601,11 @@ export default function PlayerApp() {
    * and the element-event funnel above can never reach libmpv — a bare
    * `media.play()` would leave the picture and the sound paused forever. The
    * intent therefore goes straight to the engine and `isPlaying` is updated
-   * here, because no element event will ever report it. The element is still
-   * nudged (it is muted in native mode) so it stays a live frame source for
-   * mining captures; an undecodable element rejects harmlessly.
+   * here, because no element event will ever report it. The element is paused,
+   * not played: it is muted in native mode and cannot decode the source, so
+   * playing it would only open a second Range request against a relay stream
+   * (or restart an undecodable local file from 0:00) for a picture that is
+   * never shown behind the native surface.
    * No seek is sent to the engine: mpv's own position is authoritative in
    * native mode, and a seek to the element's `currentTime` would restart an
    * undecodable source from 0:00.
@@ -2573,7 +2623,17 @@ export default function PlayerApp() {
         handlePause();
       } else {
         void mpvPlay();
-        void media?.play().catch(() => {});
+        // Nudge the element only for a locally-decodable native source. For a
+        // torrent/YouTube relay the element cannot decode the stream either,
+        // and playing it would open a SECOND Range request against the relay
+        // alongside mpv's own — doubling the load on the anacrolix engine for
+        // a picture that is never shown (the element is muted and hidden
+        // behind the native surface).
+        if (isMpvNative) {
+          media?.pause();
+        } else {
+          void media?.play().catch(() => {});
+        }
         handlePlay();
       }
       return;
@@ -2584,7 +2644,7 @@ export default function PlayerApp() {
     } else {
       media.pause();
     }
-  }, [handlePlay, handlePause]);
+  }, [handlePlay, handlePause, isMpvNative]);
 
   const handleLoaded = useCallback(() => {
     setIsLoading(false);
