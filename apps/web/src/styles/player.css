@@ -5261,45 +5261,48 @@ html.entei-player-immersive .entei-player-audio-area {
   }
 }
 
-/* Mobile: stacked 100%-width buttons, Stream Now on top (mockup). */
+/* Mobile: the input row stays a joined horizontal group (mockup), and the
+   action pair stacks full-width and pins to the bottom of the sheet. */
 @media (max-width: 767px) {
-  .entei-magnet-input-row,
   .entei-magnet-actions {
     gap: var(--entei-space-12);
   }
 
-  .entei-magnet-input-row {
-    background-color: transparent;
-    border: none;
-    overflow: visible;
+  /* Same joined one-box group as desktop: the row keeps its own surface and
+     hairline border, the field flexes and the icon button holds a fixed
+     rail (no 100%-width stacking). */
+
+  .entei-magnet-input-row > .entei-magnet-add-btn {
+    flex-shrink: 0;
   }
 
+  /* Pin the actions to the bottom of the full-height form so they sit at the
+     base of the sheet whether or not a file list is showing (mockup). */
   .entei-magnet-actions {
     flex-direction: column;
+    margin-top: auto;
   }
 
-  .entei-magnet-input-row > .entei-magnet-input,
-  .entei-magnet-input-row > .entei-magnet-add-btn,
   .entei-magnet-actions > button {
     width: 100%;
     min-height: var(--entei-touch-min);
     border-radius: var(--entei-radius-md);
   }
 
-  .entei-magnet-input-row > .entei-magnet-input {
-    border: 1px solid oklch(100% 0 0deg / 0.1);
-    background-color: var(--entei-surface);
-  }
-
-  .entei-magnet-input-row > .entei-magnet-add-btn {
-    border: 1px solid oklch(100% 0 0deg / 0.1);
-  }
-
-  /* Full-screen sheet: the form scrolls, the list keeps its own bounded
-     scroll area so the actions stay reachable. */
+  /* Full-screen sheet: the form fills the 100dvh box, the file list takes the
+     central region with its own bounded scroll, and the pinned actions stay
+     reachable. */
   .entei-magnet-dialog .entei-magnet-form {
+    height: 100%;
     flex: 1;
     min-height: 0;
+    overflow-y: auto;
+  }
+
+  .entei-magnet-dialog .entei-magnet-list {
+    flex: 1;
+    min-height: 0;
+    max-height: none;
     overflow-y: auto;
   }
 }

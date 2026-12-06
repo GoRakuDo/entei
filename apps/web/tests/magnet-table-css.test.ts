@@ -113,7 +113,7 @@ describe('Magnet dialog CSS contract (mockup shell)', () => {
 
   it('joins Cancel | Stream Now with a single divider on desktop', () => {
     const start = css.indexOf('/* Desktop: right-aligned joined pair.');
-    const desktop = css.slice(start, css.indexOf('/* Mobile: stacked 100%-width buttons', start));
+    const desktop = css.slice(start, css.indexOf('/* Mobile: the input row stays', start));
     expect(desktop).toContain('.entei-magnet-actions > .entei-magnet-cancel');
     expect(desktop).toContain('.entei-magnet-actions > .entei-magnet-select-play');
     expect(desktop).toContain('flex-direction: row-reverse');
@@ -132,7 +132,7 @@ describe('Magnet dialog CSS contract (mockup shell)', () => {
     // content-sized button would animate its own shrink. Fixed `width` keeps
     // the button (and its Cancel neighbour) pixel-stable.
     const start = css.indexOf('/* Desktop: right-aligned joined pair.');
-    const desktop = css.slice(start, css.indexOf('/* Mobile: stacked 100%-width buttons', start));
+    const desktop = css.slice(start, css.indexOf('/* Mobile: the input row stays', start));
     const play = /(\.entei-magnet-actions > \.entei-magnet-select-play)\s*\{([^}]*)\}/.exec(
       desktop,
     );

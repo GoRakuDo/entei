@@ -173,14 +173,6 @@ export function buildBreadcrumb(
   ];
 }
 
-function isMobileLayout(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(max-width: 767px)').matches
-  );
-}
-
 const errorMessages: Record<Exclude<ErrorKind, null>, (dict: MagnetInputDict) => string> = {
   invalid: (dict) => dict.magnetErrorInvalid,
   generic: (dict) => dict.magnetInputErrorGeneric,
@@ -277,7 +269,6 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
   const [subtitleId, setSubtitleId] = useState('');
   const [error, setError] = useState<ErrorKind>(null);
   const [torrentName, setTorrentName] = useState('');
-  const [isMobile, setIsMobile] = useState(isMobileLayout);
   const [folderPath, setFolderPath] = useState('');
   const dictRef = useRef(dict);
   dictRef.current = dict;
@@ -307,14 +298,6 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
     openRef.current = open;
     if (!open && !settleRef.current) setPhase('input');
   }, [open]);
-
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return;
-    const mediaQuery = window.matchMedia('(max-width: 767px)');
-    const handleChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
-    mediaQuery.addEventListener('change', handleChange);
-    return () => mediaQuery.removeEventListener('change', handleChange);
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -560,7 +543,6 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
   const showLoading = phase === 'creating' || phase === 'checking';
   const showFiles = showTable || showLoading;
   const crumbs = buildBreadcrumb(torrentName || dict.magnetBreadcrumbRoot, folderPath);
-  const orientation = isMobile ? 'vertical' : 'horizontal';
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -573,7 +555,7 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
           <label className="entei-magnet-form-label" htmlFor="entei-magnet-input">
             {dict.magnetInputLabel}
           </label>
-          <ButtonGroup orientation={orientation} className="entei-magnet-input-row">
+          <ButtonGroup orientation="horizontal" className="entei-magnet-input-row">
             <Input
               id="entei-magnet-input"
               className="entei-magnet-input"
@@ -677,7 +659,7 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
               )}
             </div>
           )}
-          <ButtonGroup orientation={orientation} className="entei-magnet-actions">
+          <ButtonGroup orientation="horizontal" className="entei-magnet-actions">
             <Button type="button" className="entei-magnet-select-play" onClick={() => void handleSelect()} disabled={busy || !showTable || !hasVideoSelected} aria-label={dict.magnetSelectSubmit}>
               {phase === 'submitting' ? <TypewriterLoading aria-hidden="true" className="entei-typewriter--btn" /> : dict.magnetSelectSubmit}
             </Button>
