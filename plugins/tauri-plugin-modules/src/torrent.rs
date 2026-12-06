@@ -211,7 +211,27 @@ impl TorrentState {
         if let Some(session) = guard.as_ref() {
             return Ok(session.clone());
         }
-        let session = Session::new(self.download_dir.clone())
+        // `Session::new` uses `SessionOptions::default()`, whose DHT persistence
+        // resolves `dht.json` through the OS home directory. Android has no
+        // `%APPDATA%`/XDG home, so `ProjectDirs` returns `None` and session
+        // creation dies with "cannot determine project directory". Point the
+        // DHT state file at the app cache dir (the download dir's parent) so it
+        // is writable everywhere. It lives outside `download_dir` on purpose:
+        // `purge_download_dir` clears that folder on startup and exit.
+        let mut opts = librqbit::SessionOptions::default();
+        if let Some(dht) = opts.dht.as_mut() {
+            let dht_dir = self
+                .download_dir
+                .parent()
+                .unwrap_or(&self.download_dir)
+                .to_path_buf();
+            let _ = std::fs::create_dir_all(&dht_dir);
+            dht.persistence = Some(librqbit::dht::DhtPersistenceConfig {
+                config_filename: Some(dht_dir.join("dht.json")),
+                dump_interval: None,
+            });
+        }
+        let session = Session::new_with_opts(self.download_dir.clone(), opts)
             .await
             .map_err(|err| TorrentError::Session(format!("{err:#}")))?;
         *guard = Some(session.clone());
