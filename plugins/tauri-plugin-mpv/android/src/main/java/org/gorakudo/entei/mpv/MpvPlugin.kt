@@ -280,6 +280,10 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
             val reqId = nextReqId.getAndIncrement()
             val message = MpvIpc.msg(what, reqId)
             configure(message.data)
+            // Every command must carry our reply messenger, or `:mpv`'s
+            // `sendResult` has nowhere to send the result and the parked
+            // invoke can only ever time out.
+            message.replyTo = replyMessenger
             val timeoutMs = timeoutFor(what)
             synchronized(pendingOutbound) {
                 pendingOutbound.addLast(OutboundCommand(message, reqId, invoke, timeoutMs))
@@ -295,6 +299,9 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         val reqId = nextReqId.getAndIncrement()
         val message = MpvIpc.msg(what, reqId)
         configure(message.data)
+        // Reply address for `:mpv`'s `sendResult`; without it the result is
+        // dropped on the service side and the invoke times out.
+        message.replyTo = replyMessenger
         parkInvoke(reqId, invoke, timeoutFor(what))
         if (!sendToService(message)) {
             cancelTimeout(reqId)

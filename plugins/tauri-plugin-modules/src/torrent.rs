@@ -23,7 +23,7 @@ mod relay;
 
 pub use mkv::{MkvTrackInfo, MkvTrackReport};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -68,7 +68,22 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// queue and block the player for minutes. A second stream parked at the tail
 /// interleaves with the head stream (`iter_next_pieces` round-robins every open
 /// stream), so the Cues land on disk within seconds.
-const TAIL_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
+const TAIL_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Bytes of the head a background bootstrap stream pulls before it exits.
+///
+/// Normally `mpv`'s own first Range GET (via the relay) drives the head stream
+/// and librqbit priority-queues whatever that stream reads. But the player only
+/// issues that GET once `wait_streamable` sees data flowing, and on a cold,
+/// peer-starved swarm there may be no head stream at all in the first seconds —
+/// leaving nothing to pull the Matroska EBML header and Cluster 0. This stream
+/// starts at byte 0 and stays alive for the whole playback, so the head is
+/// always being requested from peers alongside the tail and any player-driven
+/// reads, regardless of what `mpv` does.
+const HEAD_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Wall-clock budget for one head bootstrap.
+const HEAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Files at or below this size are already covered by the head stream's 32 MiB
 /// lookahead, so a tail stream would be pure overhead.
@@ -191,14 +206,14 @@ enum Metadata {
     Failed(String),
 }
 
-/// The single background tail-prefetch task, wrapped so only the *last* owner
-/// aborts it. `tauri::async_runtime::JoinHandle` is neither `Clone` nor
-/// `Drop`-aware, so it lives behind an `Arc` here and aborts in its `Drop` —
-/// which only runs once the final `Arc` (and therefore the final
-/// [`TailPrefetchGuard`]) is gone.
-struct TailPrefetchTask(tauri::async_runtime::JoinHandle<()>);
+/// The single background prefetch task (head bootstrap or tail prefetch),
+/// wrapped so only the *last* owner aborts it.
+/// `tauri::async_runtime::JoinHandle` is neither `Clone` nor `Drop`-aware, so it
+/// lives behind an `Arc` here and aborts in its `Drop` — which only runs once
+/// the final `Arc` (and therefore the final guard) is gone.
+struct PrefetchTask(tauri::async_runtime::JoinHandle<()>);
 
-impl Drop for TailPrefetchTask {
+impl Drop for PrefetchTask {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -207,17 +222,36 @@ impl Drop for TailPrefetchTask {
 /// An owned handle to the background tail-prefetch task.
 ///
 /// `tauri::async_runtime::JoinHandle` is not `Clone`, but [`Entry`] is, so the
-/// join handle lives behind an `Arc` ([`TailPrefetchTask`]) and is aborted when
-/// the *last* reference drops. That makes the prefetch self-cleaning:
+/// join handle lives behind an `Arc` ([`PrefetchTask`]) and is aborted when the
+/// *last* reference drops. That makes the prefetch self-cleaning:
 /// re-selecting a file, switching torrents, `cancel_torrent` and app teardown
 /// all drop the old `Entry` and the stale `FileStream` is aborted even without
 /// an explicit [`TailPrefetchGuard::abort`] call. Cloning a guard (as reading
 /// the entry does) never aborts the task — only dropping the last reference or
 /// an explicit `abort()` does.
 #[derive(Clone)]
-struct TailPrefetchGuard(Arc<TailPrefetchTask>);
+struct TailPrefetchGuard(Arc<PrefetchTask>);
 
 impl TailPrefetchGuard {
+    /// Abort the background task now, regardless of how many guards remain.
+    fn abort(&self) {
+        self.0.0.abort();
+    }
+}
+
+/// An owned handle to the background head-bootstrap task.
+///
+/// Same self-cleaning contract as [`TailPrefetchGuard`]: the join handle lives
+/// behind an `Arc` ([`PrefetchTask`]) and is aborted when the last
+/// reference drops, so re-selecting a file, switching torrents,
+/// `cancel_torrent` and app teardown all stop the stale stream without an
+/// explicit `abort()`. The struct is a distinct type (rather than a
+/// `TailPrefetchGuard` alias) so the two guards cannot be mixed up when an
+/// `Entry` holds both.
+#[derive(Clone)]
+struct HeadBootstrapGuard(Arc<PrefetchTask>);
+
+impl HeadBootstrapGuard {
     /// Abort the background task now, regardless of how many guards remain.
     fn abort(&self) {
         self.0.0.abort();
@@ -241,6 +275,12 @@ enum Entry {
         /// `cancel_torrent` and session teardown so no stale `FileStream`
         /// outlives its session.
         tail_prefetch: Option<TailPrefetchGuard>,
+        /// Background head-bootstrap stream (byte 0 .. [`HEAD_WINDOW_BYTES`])
+        /// kept alive for the whole playback so the Matroska header and Cluster
+        /// 0 are always being requested, even before `mpv` issues its first
+        /// Range GET. Aborted through [`HeadBootstrapGuard`]'s drop like the
+        /// tail stream.
+        head_bootstrap: Option<HeadBootstrapGuard>,
     },
 }
 
@@ -381,16 +421,18 @@ impl TorrentState {
             if other_id == id {
                 return true;
             }
-            if let Entry::Active { torrent_id: other, tail_prefetch, .. } = entry {
+            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, .. } = entry {
                 if *other == torrent_id {
                     abort_tail_prefetch(tail_prefetch);
+                    abort_head_bootstrap(head_bootstrap);
                     return false;
                 }
             }
             true
         });
-        if let Some(Entry::Active { tail_prefetch, .. }) = entries.get_mut(id) {
+        if let Some(Entry::Active { tail_prefetch, head_bootstrap, .. }) = entries.get_mut(id) {
             abort_tail_prefetch(tail_prefetch);
+            abort_head_bootstrap(head_bootstrap);
         }
         entries.insert(
             id.to_string(),
@@ -398,8 +440,28 @@ impl TorrentState {
                 torrent_id,
                 handle,
                 tail_prefetch: None,
+                head_bootstrap: None,
             },
         );
+        Ok(())
+    }
+
+    /// Install (replacing and aborting any previous) the head-bootstrap task
+    /// for an already-active torrent.
+    fn set_head_bootstrap(
+        &self,
+        id: &str,
+        bootstrap: Option<HeadBootstrapGuard>,
+    ) -> Result<(), TorrentError> {
+        let mut entries = self.entries_lock()?;
+        let Some(Entry::Active { head_bootstrap, .. }) = entries.get_mut(id) else {
+            // The entry can only be Metadata here; drop the fresh guard so it
+            // aborts the just-spawned task instead of leaking it.
+            drop(bootstrap);
+            return Ok(());
+        };
+        abort_head_bootstrap(head_bootstrap);
+        *head_bootstrap = bootstrap;
         Ok(())
     }
 
@@ -422,14 +484,21 @@ impl TorrentState {
         Ok(())
     }
 
-    /// Abort the tail prefetch of an entry that is being torn down.
+    /// Abort every background prefetch (tail + head) of an entry that is being
+    /// torn down.
     ///
-    /// Dropping the `Entry` alone already aborts through the guard, so this is
-    /// only an explicit belt-and-braces call on the paths that replace or
-    /// discard an active entry.
+    /// Dropping the `Entry` alone already aborts both through their guards, so
+    /// this is only an explicit belt-and-braces call on the paths that replace
+    /// or discard an active entry.
     fn abort_entry_tail_prefetch(entry: &mut Entry) {
-        if let Entry::Active { tail_prefetch, .. } = entry {
+        if let Entry::Active {
+            tail_prefetch,
+            head_bootstrap,
+            ..
+        } = entry
+        {
             abort_tail_prefetch(tail_prefetch);
+            abort_head_bootstrap(head_bootstrap);
         }
     }
 }
@@ -582,6 +651,36 @@ fn remaining(deadline: tokio::time::Instant) -> Duration {
     deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
+/// Read a stream forward from its current position until `target` bytes have
+/// been pulled, EOF, an error, or `budget` elapses — whichever comes first.
+/// Returns the number of bytes actually read. Only the individual
+/// `stream.read()` await is bounded by the remaining budget, so the total wall
+/// clock never exceeds `budget` (plus one in-flight read).
+async fn read_forward<S>(stream: &mut S, target: u64, budget: Duration) -> u64
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut pulled = 0u64;
+    let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
+    let deadline = tokio::time::Instant::now() + budget;
+    while pulled < target {
+        let left = remaining(deadline);
+        if left.is_zero() {
+            break;
+        }
+        let read = match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+            Ok(Ok(read)) => read,
+            _ => break,
+        };
+        if read == 0 {
+            break;
+        }
+        pulled += read as u64;
+    }
+    pulled
+}
+
 /// Offset a tail-prefetch stream should start at, or `None` when the file is
 /// small enough that the head stream already covers the tail.
 fn tail_prefetch_offset(file_len: u64) -> Option<u64> {
@@ -601,6 +700,13 @@ fn abort_tail_prefetch(handle: &mut Option<TailPrefetchGuard>) {
     }
 }
 
+/// Abort a still-running head bootstrap, if any.
+fn abort_head_bootstrap(handle: &mut Option<HeadBootstrapGuard>) {
+    if let Some(guard) = handle.take() {
+        guard.abort();
+    }
+}
+
 /// Park a background `FileStream` at the file's tail so the container's
 /// end-of-file metadata is fetched alongside the head.
 ///
@@ -614,64 +720,122 @@ fn spawn_tail_prefetch(
 ) -> Option<TailPrefetchGuard> {
     let tail_offset = tail_prefetch_offset(file_len)?;
     let task = tauri::async_runtime::spawn(async move {
-        let label = |done: bool| {
+        // Bound only the *setup* (`stream()` initialization await, which may
+        // never return on a no-peer torrent) with a timeout, so the task can
+        // never park forever waiting for a stream that will not open. The read
+        // pass is bounded separately by `read_forward`'s own budget.
+        let opened = tokio::time::timeout(TAIL_PREFETCH_TIMEOUT, async {
+            handle
+                .clone()
+                .stream(video_index)
+                .await
+                .ok()
+                .filter(|stream| stream.len() > 0)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(mut stream) = opened else {
             log::info!(
                 target: "EnteiTrace",
-                "torrent_tail_prefetch file_len={} tail_offset={} done={}",
+                "torrent_tail_prefetch file_len={} tail_offset={} done=false",
                 file_len,
-                tail_offset,
-                done
+                tail_offset
             );
+            return;
         };
-        // Wrap the whole body — including the `handle.stream()` call — in one
-        // timeout. `stream()` has to initialize the file's piece priorities
-        // before it returns, which on a stalled (no-peer) torrent may never
-        // complete; without this outer budget the task would park on that
-        // `await` forever and hold the prefetch slot. The inner per-read
-        // deadline still bounds the read loop itself.
-        let completed = tokio::time::timeout(TAIL_PREFETCH_TIMEOUT, async {
-            let Ok(mut stream) = handle.clone().stream(video_index).await else {
-                return false;
-            };
-            if stream.len() == 0 {
-                return false;
-            }
-            use tokio::io::AsyncSeekExt;
-            if stream.seek(std::io::SeekFrom::Start(tail_offset)).await.is_err() {
-                return false;
-            }
+        use tokio::io::AsyncSeekExt;
+        let ok = if stream.seek(std::io::SeekFrom::Start(tail_offset)).await.is_err() {
+            false
+        } else {
             let target = TAIL_PREFETCH_BYTES.min(stream.len().saturating_sub(tail_offset));
-            let mut pulled = 0u64;
-            let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
-            let deadline = tokio::time::Instant::now() + TAIL_PREFETCH_TIMEOUT;
-            while pulled < target {
-                let budget = remaining(deadline);
-                if budget.is_zero() {
-                    break;
-                }
-                let read = match tokio::time::timeout(budget, stream.read(&mut chunk)).await {
-                    Ok(Ok(read)) => read,
-                    _ => break,
-                };
-                if read == 0 {
-                    break;
-                }
-                pulled += read as u64;
-            }
+            let pulled = read_forward(&mut stream, target, TAIL_PREFETCH_TIMEOUT).await;
+            // The tail stream is dropped here on purpose: once the Cues /
+            // SeekHead have landed it has no further job, so release the peer
+            // slot instead of holding it for the rest of the playback.
             drop(stream);
             pulled >= target
-        })
-        .await;
-        match completed {
-            Ok(done) => label(done),
-            Err(_) => {
-                // The whole budget elapsed (most likely `stream()` never
-                // returned); report and let the task exit and free the slot.
-                label(false);
-            }
-        }
+        };
+        log::info!(
+            target: "EnteiTrace",
+            "torrent_tail_prefetch file_len={} tail_offset={} done={}",
+            file_len,
+            tail_offset,
+            ok
+        );
     });
-    Some(TailPrefetchGuard(Arc::new(TailPrefetchTask(task))))
+    Some(TailPrefetchGuard(Arc::new(PrefetchTask(task))))
+}
+
+/// Hold a background `FileStream` open on the file's head (byte 0 ..
+/// [`HEAD_WINDOW_BYTES`]) so the Matroska header and Cluster 0 are pulled and
+/// kept requested for the whole playback.
+///
+/// While the stream's read position is inside that window, librqbit treats those
+/// pieces as priority pieces (`iter_next_pieces`), interleaving them with the
+/// tail stream and the player's own stream. The task first reads through the
+/// window (so the bytes land on disk even if the player never issues an early
+/// GET), then parks while holding the stream — keeping the priority window —
+/// until the guard's `abort()` drops it. This is the long-lived counterpart to
+/// [`spawn_tail_prefetch`] and guarantees the head is requested from peers
+/// immediately on selection, not only once `mpv`'s first Range GET arrives.
+fn spawn_head_bootstrap(
+    handle: TorrentHandle,
+    video_index: usize,
+    file_len: u64,
+) -> Option<HeadBootstrapGuard> {
+    if file_len == 0 {
+        return None;
+    }
+    let task = tauri::async_runtime::spawn(async move {
+        // Bound only the *setup* (the `stream()` initialization await, which may
+        // never return on a no-peer torrent) with a timeout. The read pass is
+        // bounded separately by `read_forward`'s own budget, and the hold phase
+        // that follows is intentionally unbounded: this stream stays alive for
+        // the whole playback, keeping its priority window until the guard's
+        // `abort()` cancels the task and drops the stream.
+        let opened = tokio::time::timeout(HEAD_BOOTSTRAP_TIMEOUT, async {
+            handle
+                .clone()
+                .stream(video_index)
+                .await
+                .ok()
+                .filter(|stream| stream.len() > 0)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(mut stream) = opened else {
+            // Either `stream()` never returned inside the budget or the file is
+            // empty; report and exit so the task frees its peer slot.
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_head_bootstrap file_len={} window={} pulled=0 parked=false",
+                file_len,
+                HEAD_WINDOW_BYTES
+            );
+            return;
+        };
+        // Read forward through the head window (clamped to file length) to pull
+        // the Matroska header and early clusters onto disk. This pass is bounded
+        // by HEAD_BOOTSTRAP_TIMEOUT via `read_forward`'s per-read deadline.
+        let target = HEAD_WINDOW_BYTES.min(stream.len());
+        let pulled = read_forward(&mut stream, target, HEAD_BOOTSTRAP_TIMEOUT).await;
+        log::info!(
+            target: "EnteiTrace",
+            "torrent_head_bootstrap file_len={} window={} pulled={} parked=true",
+            file_len,
+            HEAD_WINDOW_BYTES,
+            pulled
+        );
+        // Park while holding the stream so its priority window stays alive for
+        // the rest of the playback. Aborting the guard cancels this future,
+        // dropping `stream` and freeing the peer slot. This hold is NOT
+        // bounded by any timeout — the only way out is `abort()`.
+        let _hold = stream;
+        std::future::pending::<()>().await;
+    });
+    Some(HeadBootstrapGuard(Arc::new(PrefetchTask(task))))
 }
 
 /// Is this path a Matroska-family container whose header we can inspect?
@@ -956,22 +1120,29 @@ pub async fn select_torrent_files(
         None => None,
     };
 
-    let mut only_files: HashSet<usize> = HashSet::new();
-    only_files.insert(video.index);
-    if let Some(subtitle) = &subtitle {
-        only_files.insert(subtitle.index);
-    }
+    // `only_files` is deliberately left EMPTY (`Some(vec![])`). Passing the
+    // selected file indices here would add their pieces — hundreds of MB to >1
+    // GB — to librqbit's normal download queue (`iter_queued_pieces`), making
+    // every peer pull the whole file in the background and starving the
+    // playback-critical head/tail pieces of bandwidth. An empty set queues
+    // nothing, while `FileStream` (used by the relay for both video and
+    // subtitle) is independent of `only_files`: whatever a stream reads becomes
+    // a priority piece in `acquire_piece`, which is tried before the queue.
+    // The `initial_peers` carried over from the `list_only` resolution keep
+    // peer discovery fast. The chosen video/subtitle indices therefore do not
+    // need to be recorded anywhere — the head + tail streams spawned below (and
+    // the player's own reads) fetch exactly the pieces that are needed.
+    let only_files: Vec<usize> = Vec::new();
 
     let session = state.session().await.map_err(|err| err.message())?;
     let handle = match &source {
         SelectionSource::Metadata(pending) => {
-            let only: Vec<usize> = only_files.iter().copied().collect();
             let response = session
                 .add_torrent(
                     AddTorrent::TorrentFileBytes(pending.torrent_bytes.clone()),
                     Some(AddTorrentOptions {
                         overwrite: true,
-                        only_files: Some(only),
+                        only_files: Some(only_files),
                         // Carry over the peers discovered during `list_only` so
                         // the real add skips the (slow) peer re-discovery.
                         initial_peers: Some(pending.seen_peers.clone()),
@@ -990,12 +1161,13 @@ pub async fn select_torrent_files(
         }
         SelectionSource::Active(handle) => {
             let handle = handle.clone();
-            // Re-selecting a file in an already-live torrent: push the new
-            // `only_files` so the freshly chosen video/subtitle starts
-            // downloading (and a de-selected one stops). Unlike the
-            // `Metadata` branch above, this handle is `Live`, so the call
-            // succeeds.
-            let _ = session.update_only_files(&handle, &only_files).await;
+            // Re-selecting a file in an already-live torrent: deliberately do
+            // NOT call `update_only_files` here. Pushing the newly chosen
+            // indices would re-fill the normal download queue with the whole
+            // file and reintroduce the bandwidth starvation this change
+            // removes; the FileStream-driven priority pieces (head + tail
+            // streams spawned below) already cover on-demand fetching for any
+            // file the player reads.
             handle
         }
     };
@@ -1015,13 +1187,22 @@ pub async fn select_torrent_files(
         let _ = session.unpause(&handle).await;
     }
 
-    // Kick off the tail prefetch right away: the tail stream interleaves with
-    // the head stream, so the container's end-of-file seek table is fetched
-    // while the head is still arriving and `mpv`'s tail Range GET is served
-    // immediately instead of stalling for minutes.
+    // Kick off BOTH prefetch streams right away so head and tail pieces are
+    // requested from peers immediately, before the player has even received the
+    // URL. With the normal download queue left empty (`only_files = Some(vec![])
+    //`), these two `FileStream`s are the ONLY thing pulling pieces — each
+    // stream's read window becomes a priority piece in `acquire_piece`, which is
+    // tried before the (now-empty) queue. The tail stream (8 MiB) fetches the
+    // Matroska Cues / SeekHead so `mpv`'s tail Range GET is served instantly;
+    // the head stream (4 MiB) keeps the EBML header and Cluster 0 warm so
+    // playback can start the moment `mpv` sends its first GET.
     let tail_prefetch = spawn_tail_prefetch(handle.clone(), video.index, video.length);
     state
         .set_tail_prefetch(&id, tail_prefetch)
+        .map_err(|err| err.message())?;
+    let head_bootstrap = spawn_head_bootstrap(handle.clone(), video.index, video.length);
+    state
+        .set_head_bootstrap(&id, head_bootstrap)
         .map_err(|err| err.message())?;
 
     // Hand the URL to the player immediately. The relay's `wait_streamable`
@@ -1348,7 +1529,7 @@ mod tests {
             // Park until aborted; a healthy prefetch would exit on its own.
             sleep(Duration::from_secs(3600)).await;
         });
-        let guard = TailPrefetchGuard(Arc::new(TailPrefetchTask(task)));
+        let guard = TailPrefetchGuard(Arc::new(PrefetchTask(task)));
 
         // Clone, then drop the clone: the task must still be parked (running),
         // because the surviving guard keeps a reference alive.

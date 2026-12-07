@@ -1022,6 +1022,12 @@ export default function PlayerApp() {
       setMpvNativeActive(true);
       setIsMpvNative(true);
       setIsLoading(false);
+      // The engine now owns the picture (load resolved, paused at the first
+      // frame). Mark the native picture ready and re-measure the wallpaper
+      // hole against the current layout so the frame shows through instead
+      // of a black rectangle while the poll loop is still catching up.
+      setNativePictureReady(true);
+      nativeSurfaceSyncRef.current?.();
       // A Play press that landed while the load was in flight parked its
       // intent in `pendingMpvPlayRef` (instead of driving the HTML element).
       // mpv now owns the picture, so replay it here.
@@ -2687,7 +2693,15 @@ export default function PlayerApp() {
         mpvGetDuration(),
       ]);
       if (cancelled) return;
-      if (duration !== null) setMpvDuration(duration);
+      if (duration !== null) {
+        setMpvDuration(duration);
+        // A paused-at-open source reports its duration as soon as the header
+        // is parsed, before any frame advances `time-pos`. The file is open
+        // and rendering at that point, so the native picture is on screen;
+        // waiting for a non-null `time` would delay opening the wallpaper
+        // hole and can leave the frame black until the first seek.
+        setNativePictureReady(true);
+      }
       if (time !== null) {
         mpvTimeRef.current = time;
         setMpvTime(time);

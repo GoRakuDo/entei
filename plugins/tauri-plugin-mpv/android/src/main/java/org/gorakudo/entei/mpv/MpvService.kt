@@ -368,9 +368,12 @@ class MpvService : Service() {
         if (!ok) {
             Log.e(TAG, "command $reqId failed", outcome.exceptionOrNull())
         }
-        if (replyTo == null) return
+        // Normally the command message carries our reply address; fall back to
+        // the registered client so a result is never silently dropped when a
+        // command arrives without one.
+        val target = replyTo ?: clientMessenger ?: return
         val error = outcome.exceptionOrNull()?.message ?: outcome.exceptionOrNull()?.toString()
-        runCatching { replyTo.send(MpvIpc.resultMessage(reqId, ok, error, path)) }
+        runCatching { target.send(MpvIpc.resultMessage(reqId, ok, error, path)) }
     }
 
     /** Destroy the engine on [handler]'s thread, then end the `:mpv` process. */
