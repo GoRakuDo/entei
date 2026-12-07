@@ -277,6 +277,42 @@ describe('native surface update order (no desktop through the hole)', () => {
     expect(plan.holeDuringMove).toBe('');
     expect(plan.holeAfterMove).toContain('M0 29H1457V1080H0Z');
   });
+
+  it('keeps the full new hole while moving when the overlap mask is skipped', () => {
+    // Android re-creates the SurfaceView during a move; a shrunken hole
+    // would flash the wallpaper for 1-2 frames. With `skipOverlapMask` the
+    // hole follows the new picture straight away.
+    const plan = planNativeSurfaceUpdate(narrow, moved, true);
+    expect(plan.movePicture).toEqual(moved.bounds);
+    expect(plan.holeDuringMove).toBe(plan.holeAfterMove);
+    expect(plan.holeDuringMove).toContain('M0 200H1457V1251H0Z');
+  });
+
+  it('still opens the hole immediately when the frame already matches (skip mode)', () => {
+    const plan = planNativeSurfaceUpdate(narrow, narrow, true);
+    expect(plan.movePicture).toBeNull();
+    expect(plan.holeDuringMove).toBe(plan.holeAfterMove);
+  });
+
+  it('opens the full hole on first placement when the overlap mask is skipped', () => {
+    // First placement (current = null): with the mask skipped the hole is the
+    // full new picture straight away — Android does not need to wait for the
+    // IPC .then() to open it, and a shrunken initial hole would flash the
+    // wallpaper before the surface is positioned.
+    const plan = planNativeSurfaceUpdate(null, narrow, true);
+    expect(plan.movePicture).toEqual(narrow.bounds);
+    expect(plan.holeDuringMove).toBe(plan.holeAfterMove);
+    expect(plan.holeDuringMove).toContain('M0 29H1457V1080H0Z');
+  });
+
+  it('defaults to the overlap mask (desktop behaviour unchanged)', () => {
+    // The two-argument call has to keep the desktop safety net.
+    const masked = planNativeSurfaceUpdate(narrow, moved);
+    const skipped = planNativeSurfaceUpdate(narrow, moved, false);
+    expect(masked.holeDuringMove).toBe(skipped.holeDuringMove);
+    // And it is smaller than the full new picture: the overlap only.
+    expect(masked.holeDuringMove).not.toBe(masked.holeAfterMove);
+  });
 });
 
 describe('native wallpaper CSS contract', () => {

@@ -319,6 +319,18 @@
           "markdownDescription": "Denies the mpv_get_time command without any pre-configured scope."
         },
         {
+          "description": "Enables the mpv_get_video_size command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mpv-get-video-size",
+          "markdownDescription": "Enables the mpv_get_video_size command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mpv_get_video_size command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mpv-get-video-size",
+          "markdownDescription": "Denies the mpv_get_video_size command without any pre-configured scope."
+        },
+        {
           "description": "Enables the mpv_load command without any pre-configured scope.",
           "type": "string",
           "const": "allow-mpv-load",

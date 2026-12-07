@@ -215,10 +215,20 @@ export function intersectRects(
  *
  * `current` is the state the picture is known to be in (null when there is
  * no picture on screen), `next` the state the media frame asks for.
+ *
+ * `skipOverlapMask` keeps the hole at the FULL new picture while the move is
+ * in flight instead of shrinking it to the old/new overlap. Desktop keeps
+ * the default (`false`): there the picture move is an in-process HWND
+ * reposition, so the overlap mask is a free safety net. On Android the
+ * `SurfaceView` re-layout tears down and re-creates the native surface, and
+ * during that gap a shrunken hole would expose the wallpaper for 1–2 frames
+ * (a visible flash). Passing `true` there trades the (theoretical) desktop
+ * leak window for a stable picture.
  */
 export function planNativeSurfaceUpdate(
   current: NativePictureState | null,
   next: NativePictureState,
+  skipOverlapMask = false,
 ): NativeSurfaceUpdate {
   const same =
     current !== null &&
@@ -232,6 +242,16 @@ export function planNativeSurfaceUpdate(
     // immediately, there is nothing to wait for.
     return {
       movePicture: null,
+      holeDuringMove: holeAfterMove,
+      holeAfterMove,
+    };
+  }
+  if (skipOverlapMask) {
+    // The hole follows the new picture straight away: on a surface whose
+    // move re-creates the native view, holding the overlap would leave the
+    // wallpaper covering the frame for a couple of frames.
+    return {
+      movePicture: next.bounds,
       holeDuringMove: holeAfterMove,
       holeAfterMove,
     };

@@ -69,7 +69,11 @@ class MainActivity : TauriActivity() {
     // are applied as padding. Fullscreen playback (system bars hidden) collapses to no insets.
     val contentView = findViewById<View>(android.R.id.content)
     contentView?.let { root ->
-      root.setBackgroundColor(enteiBackground)
+      // Keep android.R.id.content transparent: the window background (set above) already
+      // provides the dark base, and the native mpv SurfaceView (added at index 0, directly
+      // behind the WebView) must show through. An opaque background here would paint over
+      // the native picture and black out playback.
+      root.setBackgroundColor(Color.TRANSPARENT)
       ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
         val bars = insets.getInsets(
           WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
@@ -131,11 +135,30 @@ class MainActivity : TauriActivity() {
     // never looks see-through — only the player's transparent video frame
     // becomes a window onto the native renderer.
     webView.setBackgroundColor(Color.TRANSPARENT)
+    // At onWebViewCreate the WebView is not yet attached (webView.parent == null), so the
+    // parent walk would be a no-op. Post it so it runs after attach, when the intermediate
+    // containers between the WebView and android.R.id.content actually exist.
+    webView.post { clearBackgroundsAboveWebView(webView) }
 
     activeWebView = webView
     webView.addJavascriptInterface(InsetsBridge(), "__ENTEI_ANDROID_INSETS__")
     // Push the current insets in case they were resolved before the WebView existed.
     publishSafeAreaInsets()
+  }
+
+  /**
+   * Walk from the WebView up to (but excluding) android.R.id.content and force every
+   * intermediate container's background transparent, so nothing opaque paints over the
+   * native mpv SurfaceView that sits behind the WebView. android.R.id.content itself is
+   * already transparent (see onCreate); the window background supplies the dark base.
+   */
+  private fun clearBackgroundsAboveWebView(webView: WebView) {
+    val contentId = android.R.id.content
+    var parent = webView.parent as? View
+    while (parent != null && parent.id != contentId) {
+      parent.setBackgroundColor(Color.TRANSPARENT)
+      parent = parent.parent as? View
+    }
   }
 
   /** Push the latest safe-area insets into the WebView as CSS custom properties. */

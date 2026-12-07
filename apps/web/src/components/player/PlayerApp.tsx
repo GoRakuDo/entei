@@ -145,6 +145,7 @@ import {
   setMpvNativeLoading as setMpvNativeCaptureLoading,
   mpvGetDuration,
   mpvGetTime,
+  mpvGetVideoSize,
   mpvLoad,
   mpvPause,
   mpvPlay,
@@ -967,6 +968,22 @@ export default function PlayerApp() {
   // that has already been replaced must never reactivate native capture.
   const mpvLoadEpochRef = useRef(0);
   const mpvNativeLoadPendingRef = useRef(false);
+  // A Play press that lands while a native load is still in flight must not
+  // fall through to the HTML element: the source is already (being) handed to
+  // mpv, so `media.play()` there would open a second decode path. The intent
+  // is parked here and replayed the moment `loadMpvPaused` activates mpv.
+  const pendingMpvPlayRef = useRef(false);
+  // `handlePlay` is declared further down; the load callback reads it through
+  // a ref so replaying a parked Play intent never goes stale.
+  const handlePlayRef = useRef<() => void>(() => {});
+  // The real video size the native engine reports (Android fires it as the
+  // `mpv-video-size` event). libmpv letterboxes inside the surface exactly
+  // like `object-fit: contain`, so the wallpaper hole has to be built from
+  // this size — not from the surface, which may be a different aspect ratio.
+  const nativeVideoSizeRef = useRef<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
   // Serialize load/pause IPC pairs so an older native file cannot finish
   // replacing a newer one after its generation has been superseded.
   const mpvLoadQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -995,7 +1012,8 @@ export default function PlayerApp() {
       if (mpvLoadEpochRef.current !== epoch) return;
       await mpvLoad(url);
       if (mpvLoadEpochRef.current !== epoch) return;
-      await mpvPause();
+      // `mpv_load` already sets `pause=yes` on Desktop AND Android, so the
+      // extra `mpvPause()` round-trip here only burned one IPC round-trip.
       if (mpvLoadEpochRef.current !== epoch || !mountedRef.current) return;
 
       mpvNativeLoadPendingRef.current = false;
@@ -1004,10 +1022,19 @@ export default function PlayerApp() {
       setMpvNativeActive(true);
       setIsMpvNative(true);
       setIsLoading(false);
+      // A Play press that landed while the load was in flight parked its
+      // intent in `pendingMpvPlayRef` (instead of driving the HTML element).
+      // mpv now owns the picture, so replay it here.
+      if (pendingMpvPlayRef.current) {
+        pendingMpvPlayRef.current = false;
+        void mpvPlay();
+        handlePlayRef.current();
+      }
     });
     const settledLoad = load.catch(() => {
       if (mpvLoadEpochRef.current !== epoch) return;
       mpvNativeLoadPendingRef.current = false;
+      pendingMpvPlayRef.current = false;
       setMpvNativeCaptureLoading(false);
       setIsLoading(false);
     });
@@ -1040,6 +1067,11 @@ export default function PlayerApp() {
       mpvActiveRef.current || mpvNativeLoadPendingRef.current;
     mpvLoadEpochRef.current += 1;
     mpvNativeLoadPendingRef.current = false;
+    pendingMpvPlayRef.current = false;
+    nativeVideoSizeRef.current = { width: 0, height: 0 };
+    // The engine no longer owns playback: dropping a stale "playing" state
+    // keeps the background→foreground sync from resuming a released engine.
+    setIsPlaying(false);
     if (wasActiveOrLoading) {
       const pause = mpvLoadQueueRef.current.then(() => mpvPause());
       mpvLoadQueueRef.current = pause.catch(() => {});
@@ -1178,7 +1210,13 @@ export default function PlayerApp() {
       if (isTauri() && direct.videoUrl) {
         const mpvEpoch = ++mpvLoadEpochRef.current;
         mpvNativeLoadPendingRef.current = true;
+        pendingMpvPlayRef.current = false;
+        nativeVideoSizeRef.current = { width: 0, height: 0 };
         mpvActiveRef.current = false;
+        // Drop any stale "playing" UI state from the previous media: if the
+        // engine comes up paused, a still-true `isPlaying` would auto-resume
+        // it on the next background→foreground sync.
+        setIsPlaying(false);
         setMpvNativeCaptureLoading(true);
         setMpvNativeActive(false);
         setIsMpvNative(false);
@@ -1350,15 +1388,26 @@ export default function PlayerApp() {
       // `object-fit: contain`, so a hole built from the surface alone would
       // be bigger than the picture and expose the desktop.
       const video = videoRef.current;
+      // The real video size comes from the native engine (`mpv-video-size` on
+      // Android); the HTML element's own size is the desktop fallback. The
+      // letterboxed picture — and therefore the hole — has to match THAT
+      // aspect ratio, or the wallpaper strips show the desktop.
       const pictureRect = computeNativePictureRect(
         rect,
-        video?.videoWidth ?? 0,
-        video?.videoHeight ?? 0,
+        nativeVideoSizeRef.current.width || (video?.videoWidth ?? 0),
+        nativeVideoSizeRef.current.height || (video?.videoHeight ?? 0),
       );
-      const plan = planNativeSurfaceUpdate(lastPicture, {
-        bounds,
-        picture: pictureRect,
-      });
+      const plan = planNativeSurfaceUpdate(
+        lastPicture,
+        {
+          bounds,
+          picture: pictureRect,
+        },
+        // Android re-creates the SurfaceView on a move, so holding the overlap
+        // would flash the wallpaper for 1-2 frames; desktop keeps the overlap
+        // mask (default).
+        isAndroid(),
+      );
       const move = plan.movePicture;
       // Without a picture on screen there is no hole at all: the wallpaper
       // covers the frame and the desktop can never come through.
@@ -1414,15 +1463,70 @@ export default function PlayerApp() {
     // mobile), so the surface has to follow every scroll.
     window.addEventListener('scroll', schedule, true);
 
+    // Android's `MpvPlugin.onPause` pauses mpv when the app goes to the
+    // background but nothing resumes it: the UI stays "playing" while mpv
+    // holds a paused clock. Sync the engine (and the SurfaceView bounds) the
+    // moment the app comes back to the foreground. Both gates are explicit:
+    // the engine must actually own playback AND the UI must want it playing,
+    // otherwise the sync would resume a released / intentionally-paused
+    // engine.
+    const onVisibilityChangeSync = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (mpvActiveRef.current && isPlayingRef.current) void mpvPlay();
+      schedule();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChangeSync);
+
     return () => {
       if (frame) cancelAnimationFrame(frame);
       observer?.disconnect();
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
+      document.removeEventListener(
+        'visibilitychange',
+        onVisibilityChangeSync,
+      );
       nativeSurfaceSyncRef.current = null;
       hideSurface();
     };
   }, [isMpvNative]);
+
+  // Android reports the real video size once the engine has opened the
+  // source (`mpv-video-size`). The letterboxed wallpaper hole needs that
+  // aspect ratio — the surface alone may be a different one. This subscribes
+  // ONCE for the component's lifetime (not gated on `isMpvNative`): the
+  // engine can fire the first size event a tick BEFORE the native flag flips,
+  // and gating the subscription on `isMpvNative` would drop exactly that
+  // first event. A size landing while nothing is native is harmless — the
+  // sync callback is a no-op when there is no surface to measure.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const off = await listen<{ width?: number; height?: number }>(
+          'mpv-video-size',
+          (event) => {
+            const width = event.payload?.width ?? 0;
+            const height = event.payload?.height ?? 0;
+            if (width <= 0 || height <= 0) return;
+            nativeVideoSizeRef.current = { width, height };
+            nativeSurfaceSyncRef.current?.();
+          },
+        );
+        if (disposed) off();
+        else unlisten = off;
+      } catch {
+        // No event bridge: fall back to the element's own video size.
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   // The native picture just appeared (or vanished): re-measure so the
   // wallpaper hole opens exactly when the picture is on screen.
@@ -2180,7 +2284,13 @@ export default function PlayerApp() {
       ) {
         const mpvEpoch = ++mpvLoadEpochRef.current;
         mpvNativeLoadPendingRef.current = true;
+        pendingMpvPlayRef.current = false;
+        nativeVideoSizeRef.current = { width: 0, height: 0 };
         mpvActiveRef.current = false;
+        // Drop any stale "playing" UI state from the previous media: if the
+        // engine comes up paused, a still-true `isPlaying` would auto-resume
+        // it on the next background→foreground sync.
+        setIsPlaying(false);
         setMpvNativeCaptureLoading(true);
         setMpvNativeActive(false);
         setIsMpvNative(false);
@@ -2416,6 +2526,7 @@ export default function PlayerApp() {
     setIsPlaying(true);
     trace('player', 'play', { at: round2(traceMediaRef.current.time) });
   }, []);
+  handlePlayRef.current = handlePlay;
   const handlePause = useCallback(() => {
     watchSessionIsPlayingRef.current = false;
     watchSessionLastTimeRef.current = null;
@@ -2583,6 +2694,18 @@ export default function PlayerApp() {
         setNativePictureReady(true);
         handleTimeUpdateRef.current(time);
       }
+      // The real video size drives the wallpaper hole's aspect ratio. The
+      // one-shot `mpv-video-size` event can miss (its listener may mount a
+      // tick late); polling here while the cached size is still zero makes
+      // landing the real dimensions 100% reliable.
+      if (isTauri() && nativeVideoSizeRef.current.width === 0) {
+        const size = await mpvGetVideoSize();
+        if (cancelled) return;
+        if (size && size.width > 0 && size.height > 0) {
+          nativeVideoSizeRef.current = { width: size.width, height: size.height };
+          nativeSurfaceSyncRef.current?.();
+        }
+      }
     };
     void tick();
     const id = setInterval(tick, 200);
@@ -2616,6 +2739,17 @@ export default function PlayerApp() {
    */
   const togglePlayback = useCallback(() => {
     const media = sharedMediaRef.current;
+    // A native load is still in flight: mpv owns (or is about to own) this
+    // source, so driving the HTML element here would open a second decode
+    // path. Park the latest intent instead — `loadMpvPaused` replays a parked
+    // play the moment it activates mpv.
+    if (mpvNativeLoadPendingRef.current) {
+      // Toggle the parked intent itself (not `isPlayingRef`, which may still
+      // hold the PREVIOUS episode's state): the flag is reset to `false` on
+      // every new load, so click 1 parks a play and click 2 cancels it.
+      pendingMpvPlayRef.current = !pendingMpvPlayRef.current;
+      return;
+    }
     if (mpvActiveRef.current) {
       if (isPlayingRef.current) {
         void mpvPause();

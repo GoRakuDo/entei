@@ -42,3 +42,18 @@
 -keepclassmembers class org.gorakudo.entei.MainActivity$InsetsBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# ---------------------------------------------------------------------------
+# Entei: mpv engine (belt-and-suspenders alongside the plugin's
+# consumer-rules.pro). The io.github.midasvo:libmpv:1.4.0 AAR ships an empty
+# proguard.txt, so on a minified Release APK R8 would strip the JNI callbacks
+# that libplayer.so calls back into and rename the reflected plugin/Service
+# classes. Without these, observeProperty never fires and the seekbar stays
+# pinned at 00:00.
+# ---------------------------------------------------------------------------
+
+# libmpv JNI native methods and callbacks invoked from libplayer.so
+-keep class dev.jdtech.mpv.** { *; }
+
+# Tauri mpv plugin (reflected by PluginManager) and :mpv isolated Service
+-keep class org.gorakudo.entei.mpv.** { *; }

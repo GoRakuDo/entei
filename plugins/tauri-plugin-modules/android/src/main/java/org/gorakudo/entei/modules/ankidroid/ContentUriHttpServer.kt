@@ -13,7 +13,12 @@ import java.net.Socket
 import java.net.SocketException
 import java.security.SecureRandom
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A lightweight singleton HTTP/1.1 server that serves a single `content://`
@@ -73,39 +78,83 @@ private class ServerImpl(
 ) {
     private val uri: Uri = Uri.parse(uriString)
     private var serverSocket: ServerSocket? = null
-    private val executor: ExecutorService = Executors.newFixedThreadPool(4) { task ->
-        Thread(task, "content-uri-http").apply { isDaemon = true }
-    }
+
+    /** Worker pool for client connections — bounded at 16, idle threads reap after 60s. */
+    private val clientExecutor: ExecutorService = ThreadPoolExecutor(
+        0, MAX_CLIENT_WORKERS,
+        60L, TimeUnit.SECONDS,
+        SynchronousQueue(),
+        numberedDaemonFactory("content-uri-http"),
+    )
+
+    /** Dedicated accept-loop thread so client handling never starves acceptance. */
+    private var acceptThread: Thread? = null
+
     @Volatile private var running = false
     private lateinit var token: String
+
+    // Metadata resolved lazily on the first media request (never during start(),
+    // which would block the caller on a synchronous ContentResolver IPC) and then
+    // cached. Re-queried only while the cached value is still unresolved.
+    @Volatile private var cachedFileSize: Long = -1L
+    @Volatile private var cachedContentType: String? = null
 
     /** Open the socket, start the accept loop, and return the public URL. */
     fun start(): String {
         val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        serverSocket = socket
-        running = true
-        token = generateToken()
-        val port = socket.localPort
-        executor.execute {
-            while (running) {
-                try {
-                    val client = socket.accept()
-                    executor.execute { handleClient(client) }
-                } catch (_: SocketException) {
-                    break // server socket was closed by stop()
-                } catch (_: IOException) {
+        try {
+            serverSocket = socket
+            running = true
+            token = generateToken()
+            val port = socket.localPort
+            acceptThread = Thread({ acceptLoop(socket) }, "content-uri-accept").apply {
+                isDaemon = true
+                start()
+            }
+            return "http://127.0.0.1:$port/media/$token"
+        } catch (e: Exception) {
+            // Socket was opened but startup failed before the accept loop took
+            // ownership — release the fd so it is not leaked.
+            try { socket.close() } catch (_: IOException) {}
+            serverSocket = null
+            running = false
+            throw e
+        }
+    }
+
+    private fun acceptLoop(socket: ServerSocket) {
+        while (running) {
+            var client: Socket? = null
+            try {
+                client = socket.accept()
+                // stop() may flip `running` between accept() returning and the
+                // executor accepting the task — hand the socket back instead of
+                // dispatching into a shutting-down pool.
+                if (!running) {
+                    try { client.close() } catch (_: IOException) {}
                     break
                 }
+                clientExecutor.execute { handleClient(client) }
+            } catch (_: RejectedExecutionException) {
+                // Pool is saturated or shut down — close the socket so the client
+                // sees a connection reset rather than hanging.
+                try { client?.close() } catch (_: IOException) {}
+                if (!running) break
+            } catch (_: SocketException) {
+                break // server socket was closed by stop()
+            } catch (_: IOException) {
+                break
             }
         }
-        return "http://127.0.0.1:$port/media/$token"
     }
 
     /** Close the server socket and shut down the thread pool. */
     fun stop() {
         running = false
         try { serverSocket?.close() } catch (_: IOException) {}
-        executor.shutdownNow()
+        clientExecutor.shutdownNow()
+        acceptThread?.join(200)
+        acceptThread = null
     }
 
     // ── Request handling ────────────────────────────────────────────────────
@@ -113,6 +162,8 @@ private class ServerImpl(
     private fun handleClient(client: Socket) {
         try {
             client.use { socket ->
+                socket.soTimeout = CLIENT_SO_TIMEOUT_MS
+                socket.tcpNoDelay = true
                 val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                 val requestLine = reader.readLine() ?: return
                 val parts = requestLine.split(" ")
@@ -167,8 +218,19 @@ private class ServerImpl(
     }
 
     private fun handleMediaRequest(out: OutputStream, method: String, rangeHeader: String?) {
-        val contentType = resolveContentType(appContext, uri)
-        val fileSize = resolveFileSize(appContext, uri)
+        // Prefer the cached values resolved at start(); fall back to a per-request
+        // query only when the cached resolution failed. Avoids a ContentResolver
+        // round-trip on every seek.
+        var contentType = cachedContentType
+        var fileSize = cachedFileSize
+        if (fileSize < 0) {
+            fileSize = resolveFileSize(appContext, uri)
+            if (fileSize >= 0) cachedFileSize = fileSize
+        }
+        if (contentType == null) {
+            contentType = resolveContentType(appContext, uri)
+            cachedContentType = contentType
+        }
 
         if (fileSize < 0) {
             writeResponse(out, 500, "Internal Server Error", emptyMap(), null)
@@ -177,7 +239,10 @@ private class ServerImpl(
 
         // Parse Range header: "bytes=start-end" (end is optional) or
         // "bytes=-suffix" (last N bytes). end is inclusive.
-        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=") && !rangeHeader.substring(6).contains(',')) {
+            // Multi-range ("bytes=0-100,200-300") is intentionally ignored per
+            // RFC 9110 §14.2: a server MAY disregard Range when it cannot satisfy
+            // every part, falling back to a single 200 OK full-body response.
             val spec = rangeHeader.substring(6) // after "bytes="
             val dashIdx = spec.indexOf('-')
             var start = 0L
@@ -269,6 +334,20 @@ private class ServerImpl(
     private companion object {
         /** Bytes read per I/O call — 64 KiB. */
         const val STREAM_BUFFER_BYTES = 64 * 1024
+
+        /** Client socket read timeout — frees a worker when a seek abandons the connection. */
+        const val CLIENT_SO_TIMEOUT_MS = 30_000
+
+        /** Hard cap on concurrent client worker threads — prevents unbounded growth. */
+        const val MAX_CLIENT_WORKERS = 16
+
+        /** Daemon thread factory with a stable name prefix and incrementing index. */
+        fun numberedDaemonFactory(prefix: String): ThreadFactory {
+            val counter = AtomicInteger(0)
+            return ThreadFactory { task ->
+                Thread(task, "$prefix-${counter.incrementAndGet()}").apply { isDaemon = true }
+            }
+        }
     }
 
     /**

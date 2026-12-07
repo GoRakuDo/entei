@@ -5,4 +5,17 @@
       renders into a SurfaceView owned by the activity. Network access is
       already declared by the app module; audio output needs none.
     -->
+
+    <!--
+      `:mpv` is a separate process (see MpvService's class doc: isolating
+      libmpv's `vo = gpu` context from the WebView's Chromium GPU thread is the
+      whole point). `exported = false` keeps it private to this app; only the
+      main process binds to it over the Messenger in MpvIpc.
+    -->
+    <application>
+        <service
+            android:name="org.gorakudo.entei.mpv.MpvService"
+            android:exported="false"
+            android:process=":mpv" />
+    </application>
 </manifest>

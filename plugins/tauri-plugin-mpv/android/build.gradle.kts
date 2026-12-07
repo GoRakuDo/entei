@@ -14,6 +14,13 @@ android {
 
     defaultConfig {
         minSdk = 26
+        // Ship keep rules to consumers so that when the app module builds with
+        // `isMinifyEnabled = true` (Release APK), R8 does not strip the libmpv
+        // JNI callbacks (`dev.jdtech.mpv.MPVLib.eventProperty` / `event` /
+        // `logMessage`) nor this plugin's reflection-discovered classes. The
+        // io.github.midasvo:libmpv:1.4.0 AAR ships a 0-byte proguard.txt, so
+        // without these rules `observeProperty` never fires on Release.
+        consumerProguardFiles("consumer-rules.pro")
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
         }

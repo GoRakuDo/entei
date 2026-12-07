@@ -79,6 +79,32 @@ Denies the mpv_get_time command without any pre-configured scope.
 <tr>
 <td>
 
+`mpv:allow-mpv-get-video-size`
+
+</td>
+<td>
+
+Enables the mpv_get_video_size command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-get-video-size`
+
+</td>
+<td>
+
+Denies the mpv_get_video_size command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `mpv:allow-mpv-load`
 
 </td>

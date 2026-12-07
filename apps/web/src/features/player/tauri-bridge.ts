@@ -1855,6 +1855,38 @@ export async function mpvGetDuration(): Promise<number | null> {
 }
 
 /**
+ * The video's real size as the engine reports it (`dwidth` / `dheight`).
+ *
+ * Returns `{ width: 0, height: 0 }` outside Tauri or while the engine has no
+ * video open — the caller polls this only while the size is unknown and treats
+ * a zero as "not ready yet", so a missing native half never becomes a failure.
+ * Polling (rather than relying on the one-shot `mpv-video-size` event) is what
+ * makes the real size land 100% of the time even when the event's listener
+ * mounts a tick late.
+ */
+export async function mpvGetVideoSize(): Promise<{
+  width: number;
+  height: number;
+} | null> {
+  if (!isTauri()) return null;
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== 'function') return null;
+  try {
+    const raw = (await invoke('plugin:mpv|mpv_get_video_size')) as {
+      width?: unknown;
+      height?: unknown;
+    } | null;
+    const width = typeof raw?.width === 'number' ? raw.width : 0;
+    const height = typeof raw?.height === 'number' ? raw.height : 0;
+    return { width, height };
+  } catch {
+    // No native half (or a rejected command): the caller keeps waiting and the
+    // `mpv-video-size` event remains the primary path.
+    return null;
+  }
+}
+
+/**
  * True when a Player source URL is something libmpv can resolve by itself.
  *
  * Local file picks reach the Player as `blob:` object URLs. mpv cannot open

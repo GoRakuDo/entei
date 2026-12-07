@@ -1448,6 +1448,38 @@ async fn mpv_get_duration() -> Result<Option<f64>, String> {
     instance.get_number("duration").map_err(|err| err.message())
 }
 
+/// The video's real size (`dwidth` / `dheight`), as the engine reports it.
+///
+/// Both are `0` while the engine has no video open. Android forwards to the
+/// Kotlin plugin's push-cache; the desktop half reads the properties off the
+/// live handle. The web layer polls this while the size is unknown so the
+/// wallpaper hole is built from the true aspect ratio even when the one-shot
+/// size event is missed.
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn mpv_get_video_size<R: Runtime>(app: AppHandle<R>) -> Result<serde_json::Value, String> {
+    mpv_mobile(&app, "mpv_get_video_size", serde_json::json!({}))
+        .await
+        .map(|value| {
+            serde_json::json!({
+                "width": value.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
+                "height": value.get("height").and_then(|v| v.as_i64()).unwrap_or(0),
+            })
+        })
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_get_video_size() -> Result<serde_json::Value, String> {
+    let instance = instance().map_err(|err| err.message())?;
+    let width = instance.get_number("dwidth").map_err(|err| err.message())?;
+    let height = instance.get_number("dheight").map_err(|err| err.message())?;
+    Ok(serde_json::json!({
+        "width": width.unwrap_or(0.0) as i64,
+        "height": height.unwrap_or(0.0) as i64,
+    }))
+}
+
 /// Capture an mpv frame to a uniquely named temporary JPEG, return it as a
 /// data URL, and remove the temporary file before returning.
 #[cfg(target_os = "android")]
@@ -1655,6 +1687,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             mpv_seek,
             mpv_get_time,
             mpv_get_duration,
+            mpv_get_video_size,
             mpv_screenshot,
             mpv_set_sub_delay,
             mpv_set_tracks,
