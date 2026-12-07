@@ -12,12 +12,6 @@ import android.os.Messenger
 import android.os.Process
 import android.util.Log
 import android.view.Surface
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.GLES20
-import android.opengl.GLES30
 import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -29,13 +23,23 @@ import java.util.concurrent.TimeUnit
  *
  * Why a separate process: on the Infinix X693 (MediaTek Helio G95 / Mali-G76)
  * the app's WebView runs its own Chromium GPU thread in the main process. A
- * libmpv driven with `vo = gpu` there opens a second EGL context that collides
+ * libmpv driven with a GPU VO there opens a second EGL context that collides
  * with Chromium's and faults the GPU — every frame flickers
  * `GL_UNKNOWN_CONTEXT_RESET_KHR` black-and-white. Running libmpv here isolates
  * the two GPU contexts into separate address spaces, so a reset can only take
  * down this process's picture, never the WebView's UI. [MpvPlugin] hands this
  * process the [android.view.Surface] over a [Messenger], which is all the
  * cross-process GPU plumbing needed.
+ *
+ * VO lifecycle (matching `BaseMPVView.kt` / ephyra `MPVPlayer.kt`): the engine
+ * is created with `vo = null` and `force-window = no` so NO video output is
+ * opened before a Surface exists — opening a GPU VO with no surface is exactly
+ * the *"...would mess up VO init before surfaceCreated() is called"* failure
+ * `BaseMPVView` warns about, and it renders pure black. The real VO
+ * ([ACTIVE_VO] = `gpu-next`) is only set in [MSG_ATTACH_SURFACE], and is torn
+ * back down to `null` in [MSG_DETACH_SURFACE] so a background/foreground cycle
+ * or a reload re-opens a fresh VO on the newly-arrived surface instead of
+ * faulting on a stale `Missing surface pointer`.
  *
  * Threading: `MPVLib` is created and owned on [handler], a single-thread
  * [HandlerThread]. Every inbound command lands on that one looper, so
@@ -74,6 +78,15 @@ class MpvService : Service() {
      */
     private var currentSurface: Surface? = null
 
+    /**
+     * Handler-thread-only: is a live video output currently open? Set once
+     * [MSG_ATTACH_SURFACE] has bound a Surface and opened [ACTIVE_VO], and
+     * cleared on detach / engine teardown. Gates [MSG_SURFACE_SIZE] so a size
+     * push is only sent while there is an open VO to size. Only ever touched on
+     * [handler]'s looper, so no locking.
+     */
+    private var voOpen = false
+
     /** Fires the `media ready` diagnostic once per load (see [maybeLogMediaReady]). */
     @Volatile
     private var mediaReadyLogged = false
@@ -87,6 +100,41 @@ class MpvService : Service() {
 
         override fun eventProperty(property: String, value: Boolean) =
             pushProp(property, flagValue = value)
+    }
+
+    /**
+     * Surface VO/[vo] diagnostics on-device. `requestLogMessages("v")` in
+     * [ensureMpv] routes mpv's internal logging here; without it a black frame
+     * is invisible in logcat because the `[vo/...]` lines that explain it are
+     * swallowed. We forward anything from the video-output subsystem or at
+     * WARN-or-worse severity.
+     */
+    private val logObserver = object : MPVLib.LogObserver {
+        // Suppresses a runaway mpv repeating the identical line every frame.
+        private var lastPrefix: String? = null
+        private var lastLevel = -1
+        private var lastText: String? = null
+
+        override fun logMessage(prefix: String, level: Int, text: String) {
+            runCatching {
+                val interesting = prefix.startsWith("vo") ||
+                    level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN
+                if (!interesting) return
+                val trimmed = text.trim()
+                if (trimmed.isEmpty()) return
+                // Drop exact consecutive repeats; a faulting VO can otherwise
+                // spam the same line per frame and bury the rest of logcat.
+                if (prefix == lastPrefix && level == lastLevel && trimmed == lastText) return
+                lastPrefix = prefix
+                lastLevel = level
+                lastText = trimmed
+                if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
+                    Log.e(TAG, "[$prefix:$level] $trimmed")
+                } else {
+                    Log.i(TAG, "[$prefix:$level] $trimmed")
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ //
@@ -135,18 +183,40 @@ class MpvService : Service() {
                 currentSurface = surface
                 try {
                     val engine = ensureMpv()
-                    // Attach the NEW surface before releasing the old one: with
-                    // `vo = gpu` both surfaces briefly share the same EGL
-                    // display, and releasing the old buffer queue mid-attach
-                    // can tear the just-bound one. Attach-then-release keeps a
-                    // valid surface bound at every instant.
-                    if (surface != null) engine.attachSurface(surface)
-                    engine.setPropertyString("android-surface-size", "${width}x${height}")
-                    if (old != null && old !== surface) {
-                        old.release()
+                    if (surface != null) {
+                        engine.attachSurface(surface)
+                        if (width > 0 && height > 0) {
+                            engine.setPropertyString("android-surface-size", "${width}x${height}")
+                        }
+                        // Only now, with a live Surface bound, is it safe to
+                        // open a video output. Setting `force-window` first
+                        // gives the VO a window to render into, then `vo`
+                        // opens it.
+                        engine.setPropertyString("force-window", "yes")
+                        engine.setPropertyString("vo", ACTIVE_VO)
+                        // If the load landed before this attach (or the track
+                        // was dropped), mpv can sit with `vid = no` and the
+                        // freshly-opened VO renders nothing. Nudge it back to
+                        // `auto` every time the VO opens.
+                        val vid = runCatching { engine.getPropertyString("vid") }.getOrNull()
+                        if (vid.isNullOrEmpty() || vid == "no") {
+                            engine.setPropertyString("vid", "auto")
+                        }
+                        voOpen = true
+                        Log.i(TAG, "surface attached (${width}x${height}, vo=$ACTIVE_VO)")
                     }
                 } catch (error: Throwable) {
                     Log.e(TAG, "attach surface failed", error)
+                } finally {
+                    // Attach-then-release: with a GPU VO both surfaces briefly
+                    // share the same EGL display, and releasing the old buffer
+                    // queue mid-attach can tear the just-bound one. A valid
+                    // surface is bound at every instant, and the old one is
+                    // freed even if attach above threw (otherwise its
+                    // BufferQueue leaks for the life of the process).
+                    if (old != null && old !== surface) {
+                        old.release()
+                    }
                 }
             }
 
@@ -154,7 +224,9 @@ class MpvService : Service() {
                 val width = bundle.getInt(MpvIpc.KEY_WIDTH)
                 val height = bundle.getInt(MpvIpc.KEY_HEIGHT)
                 try {
-                    mpv?.setPropertyString("android-surface-size", "${width}x${height}")
+                    mpv?.takeIf { voOpen }?.setPropertyString(
+                        "android-surface-size", "${width}x${height}"
+                    )
                 } catch (error: Throwable) {
                     Log.w(TAG, "surface size push failed", error)
                 }
@@ -162,13 +234,20 @@ class MpvService : Service() {
 
             MpvIpc.MSG_DETACH_SURFACE -> {
                 val reqId = bundle.getLong(MpvIpc.KEY_REQ_ID)
-                try {
-                    mpv?.detachSurface()
-                } catch (error: Throwable) {
-                    Log.w(TAG, "detach failed", error)
+                mpv?.let { engine ->
+                    // Tear the VO down BEFORE dropping the Surface: leaving
+                    // `vo = gpu-next` bound to a destroyed surface is what
+                    // faults `[vo/gpu/android:fatal] Missing surface pointer`
+                    // on the next background/foreground or reload, killing the
+                    // picture entirely (`Video: no video`).
+                    runCatching { engine.setPropertyString("vo", "null") }
+                    runCatching { engine.setPropertyString("force-window", "no") }
+                    runCatching { engine.detachSurface() }
                 }
                 currentSurface?.release()
                 currentSurface = null
+                voOpen = false
+                if (mpv != null) Log.i(TAG, "surface detached (vo=null)")
                 // The main thread blocks up to 1s in `surfaceDestroyed` waiting
                 // for this ack before it lets Android recycle the surface, so
                 // it must always be sent — even if detach above threw.
@@ -263,12 +342,22 @@ class MpvService : Service() {
     /**
      * Create and initialise mpv exactly once, on [handler]'s looper. Options
      * must land between `create` and `init`, or mpv has already started and
-     * ignores them.
+     * ignores them. The engine is deliberately left with `vo = null` and
+     * `force-window = no`: no video output is opened until a Surface arrives in
+     * [MSG_ATTACH_SURFACE] (see the class doc for why).
      */
     private fun ensureMpv(): MPVLib {
         mpv?.let { return it }
         val instance = MPVLib.create(applicationContext)
             ?: throw IllegalStateException("MPVLib.create returned null: libmpv could not start")
+        // Route mpv's internal logs to [logObserver] so VO/GPU faults are
+        // visible in logcat instead of a black frame being a silent mystery.
+        // Failure is logged, not swallowed: a dropped observer is exactly how a
+        // black frame ends up with nothing in logcat to explain it.
+        runCatching { instance.requestLogMessages("v") }
+            .onFailure { Log.w(TAG, "requestLogMessages failed", it) }
+        runCatching { instance.addLogObserver(logObserver) }
+            .onFailure { Log.w(TAG, "addLogObserver failed", it) }
         for ((name, value) in BASE_OPTIONS) {
             // A rejected option is not fatal (mpv keeps going with its
             // default), but on a device whose build rejects one of these the
@@ -277,40 +366,13 @@ class MpvService : Service() {
             val rc = instance.setOptionString(name, value)
             if (rc != 0) Log.w(TAG, "option rejected: $name=$value (rc=$rc)")
         }
-        // 10-bit (yuv420p10) source on a GPU lacking `GL_EXT_texture_norm16`
-        // cannot sample the 16-bit UNORM textures mpv's `gpu` VO uses both to
-        // upload the decoded planes and as its render target, so every frame
-        // comes out pure black. Probe once per process lifetime: supported
-        // GPUs keep native 10-bit rendering untouched, unsupported ones get an
-        // explicit down-conversion to 8-bit so the picture is actually visible.
-        // Trade-off: on those GPUs (measured Infinix X693 / Mali-G52 MC2) the
-        // `format=yuv420p` filter runs in libswscale on the CPU, adding a
-        // 10-bit -> 8-bit conversion cost, and `screenshot-to-file` is also
-        // captured from the 8-bit 4:2:0 chain. That beats a black frame.
-        val probe = probeGpuNorm16Support()
-        val hasNorm16 = probe is GpuProbe && probe.hasNorm16
-        val renderer = (probe as? GpuProbe)?.renderer ?: "unknown"
-        if (!hasNorm16) {
-            val vfRc = instance.setOptionString("vf", "format=yuv420p")
-            if (vfRc != 0) Log.w(TAG, "option rejected: vf=format=yuv420p (rc=$vfRc)")
-        }
-        Log.i(
-            TAG,
-            "gpu probe: renderer=$renderer norm16=$hasNorm16 " +
-                "vf=${if (hasNorm16) "none" else "format=yuv420p"}"
-        )
         instance.init()
-        // Read back what mpv actually settled on. If the down-conversion filter
-        // was rejected above, this logs `null` instead of us assuming it took —
-        // the only way to catch a silent fallback that would leave 10-bit black.
-        val effectiveVf = runCatching { instance.getPropertyString("vf") }.getOrNull()
-        Log.i(TAG, "gpu probe effective vf=$effectiveVf")
         instance.addObserver(eventObserver)
         for ((name, format) in OBSERVED_PROPERTIES) {
             instance.observeProperty(name, format)
         }
         mpv = instance
-        Log.i(TAG, "mpv initialised (vo=${BASE_OPTIONS_VALUE_VO} hwdec=${BASE_OPTIONS_VALUE_HWDEC})")
+        Log.i(TAG, "mpv initialised (vo=null until surface attach, hwdec=${BASE_OPTIONS_VALUE_HWDEC})")
         return instance
     }
 
@@ -388,7 +450,16 @@ class MpvService : Service() {
         val engine = mpv ?: return
         val hwdec = runCatching { engine.getPropertyString("hwdec-current") }.getOrNull() ?: "?"
         val vo = runCatching { engine.getPropertyString("vo") }.getOrNull() ?: "?"
-        Log.i(TAG, "media ready: duration=$duration hwdec=$hwdec vo=$vo")
+        // `current-vo` / `vo-configured` are what mpv actually opened, not the
+        // `vo` option we asked for — without them a `vo=gpu-next` that failed
+        // to come up reads as a healthy `vo` here.
+        val currentVo = runCatching { engine.getPropertyString("current-vo") }.getOrNull() ?: "?"
+        val voConfigured = runCatching { engine.getPropertyString("vo-configured") }.getOrNull() ?: "?"
+        Log.i(
+            TAG,
+            "media ready: duration=$duration hwdec=$hwdec vo=$vo " +
+                "current-vo=$currentVo vo-configured=$voConfigured"
+        )
     }
 
     private fun sendResult(
@@ -409,186 +480,13 @@ class MpvService : Service() {
         runCatching { target.send(MpvIpc.resultMessage(reqId, ok, error, path)) }
     }
 
-    // ------------------------------------------------------------------ //
-    // GPU capability probe                                                //
-    // ------------------------------------------------------------------ //
-
-    /**
-     * The GPU's `GL_EXT_texture_norm16` support and its renderer name.
-     */
-    private data class GpuProbe(val hasNorm16: Boolean, val renderer: String)
-
-    /**
-     * Cached result of [probeGpuNorm16Support]. INVARIANT: touched only from
-     * [handler]'s thread (the sole thread that runs [ensureMpv]), and only
-     * ever read/written before `instance.init()` — so it needs no locking and
-     * no `@Volatile`. A *definitive* probe result is cached here; a transient
-     * failure to probe (no EGL display, no config, context refused) is NOT —
-     * see [probeGpuNorm16Support], so a bad-moment EGL error cannot permanently
-     * downgrade a capable GPU to 8-bit.
-     */
-    private var cachedGpuProbe: GpuProbe? = null
-
-    /**
-     * Does this device's GLES renderer expose `GL_EXT_texture_norm16`?
-     *
-     * The extension is what lets a shader sample and target 16-bit UNORM
-     * textures — the format mpv's `gpu` VO uses to upload the decoded 10-bit
-     * planes and to render into. Without it (Mali-G52 / mid-range Mali and
-     * some older Adreno) the sample reads zero and the picture is solid black.
-     *
-     * To read the extension list we need a current GLES context, so this spins
-     * up a throwaway 1x1 pbuffer context on the default display. It tears
-     * everything down in a `finally` (release-current, destroy
-     * surface/context, terminate display, release the thread's EGL state) so
-     * mpv's own context creation right after sees a clean EGL state.
-     *
-     * A definitive result is cached; a transient probe failure is logged and
-     * returns `null` WITHOUT caching, so it is retried on the next [ensureMpv]
-     * call rather than pinning a capable GPU to 8-bit for the life of the
-     * process. Callers that only need a yes/no read [GpuProbe.hasNorm16] and
-     * treat `null` as false — the safe side, since a working down-conversion
-     * still beats a black frame.
-     */
-    private fun probeGpuNorm16Support(): GpuProbe? {
-        cachedGpuProbe?.let { return it }
-        val result = runCatching { probeGpuNorm16SupportUncached() }
-            .getOrElse { error ->
-                Log.w(TAG, "gpu probe failed; assuming no norm16", error)
-                null
-            }
-        if (result != null) cachedGpuProbe = result
-        return result
-    }
-
-    /**
-     * The live probe. Returns `null` when support could not be determined
-     * (transient EGL failure) — the caller decides whether to cache.
-     */
-    private fun probeGpuNorm16SupportUncached(): GpuProbe? {
-        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (display == EGL14.EGL_NO_DISPLAY) {
-            Log.w(TAG, "gpu probe: eglGetDisplay returned EGL_NO_DISPLAY")
-            return null
-        }
-        if (!EGL14.eglInitialize(display, IntArray(1), 0, IntArray(1), 0)) {
-            Log.w(TAG, "gpu probe: eglInitialize failed")
-            return null
-        }
-        try {
-            val configAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-                EGL14.EGL_NONE,
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            if (!EGL14.eglChooseConfig(
-                    display, configAttribs, 0, configs, 0, configs.size, numConfigs, 0
-                ) || numConfigs[0] < 1 || configs[0] == null
-            ) {
-                Log.w(TAG, "gpu probe: eglChooseConfig returned no config")
-                return null
-            }
-            val config = configs[0]!!
-            val pbufferAttribs = intArrayOf(
-                EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE
-            )
-            val surface = EGL14.eglCreatePbufferSurface(display, config, pbufferAttribs, 0)
-            if (surface == EGL14.EGL_NO_SURFACE) {
-                Log.w(TAG, "gpu probe: eglCreatePbufferSurface failed")
-                return null
-            }
-            try {
-                val context = createProbeContext(display, config)
-                if (context == null) {
-                    Log.w(TAG, "gpu probe: eglCreateContext failed for ES2 and ES3")
-                    return null
-                }
-                try {
-                    if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
-                        Log.w(TAG, "gpu probe: eglMakeCurrent failed")
-                        return null
-                    }
-                    try {
-                        val renderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: "unknown"
-                        val esVersion = GLES20.glGetString(GLES20.GL_VERSION) ?: ""
-                        val isEs3 = esVersion.contains("OpenGL ES 3")
-                        val hasNorm16 = queryNorm16(isEs3)
-                        return GpuProbe(hasNorm16, renderer)
-                    } finally {
-                        // Drop our context before mpv makes its own.
-                        EGL14.eglMakeCurrent(
-                            display,
-                            EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
-                        )
-                    }
-                } finally {
-                    EGL14.eglDestroyContext(display, context)
-                }
-            } finally {
-                EGL14.eglDestroySurface(display, surface)
-            }
-        } finally {
-            EGL14.eglTerminate(display)
-            // Hand this thread's EGL state back to the driver. mpv's VO is
-            // about to bind its own context on this same HandlerThread; a
-            // lingering per-thread binding is exactly the kind of invisible
-            // state that turns a second context creation into a GPU fault.
-            EGL14.eglReleaseThread()
-        }
-    }
-
-    /**
-     * Is `GL_EXT_texture_norm16` exposed by the current context? On an ES3
-     * context the modern `glGetStringi` enumeration is authoritative — the
-     * classic `glGetString(GL_EXTENSIONS)` blob can be empty or truncated on
-     * some drivers — so we read `GL_NUM_EXTENSIONS` and match each name
-     * exactly. If that path yields nothing (ES2 context, or a driver that
-     * reports no extensions) fall back to the whitespace-token match on the
-     * classic string. Either way the match is a whole token, never a
-     * substring, so a longer extension sharing the prefix cannot false-positive.
-     */
-    private fun queryNorm16(isEs3: Boolean): Boolean {
-        if (isEs3) {
-            val numBuf = IntArray(1)
-            GLES20.glGetIntegerv(GLES30.GL_NUM_EXTENSIONS, numBuf, 0)
-            val count = numBuf[0]
-            if (count > 0) {
-                for (i in 0 until count) {
-                    if (GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i) == "GL_EXT_texture_norm16") {
-                        return true
-                    }
-                }
-            }
-        }
-        // Fallback: classic extension string, whole-token match.
-        return (GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: "")
-            .split(' ')
-            .any { it == "GL_EXT_texture_norm16" }
-    }
-
-    /**
-     * Try a GLES 3 context first, fall back to GLES 2 — the extension list is
-     * readable from either, so the lower floor keeps the probe working on
-     * devices where ES3 context creation is somehow unavailable. `null` when
-     * neither version could be created.
-     */
-    private fun createProbeContext(display: EGLDisplay, config: EGLConfig): EGLContext? {
-        for (version in intArrayOf(3, 2)) {
-            val attribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, version, EGL14.EGL_NONE)
-            val ctx = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, attribs, 0)
-            if (ctx != EGL14.EGL_NO_CONTEXT) return ctx
-        }
-        return null
-    }
-
     /** Destroy the engine on [handler]'s thread, then end the `:mpv` process. */
     private fun shutdownOnMpvThread() {
         runCatching { mpv?.destroy() }
         mpv = null
         currentSurface?.release()
         currentSurface = null
+        voOpen = false
     }
 
     override fun onDestroy() {
@@ -622,26 +520,43 @@ class MpvService : Service() {
         /** How long `onDestroy` waits for the mpv-thread destroy before exiting. */
         private const val SHUTDOWN_LATCH_WAIT_MS = 500L
 
-        private const val BASE_OPTIONS_VALUE_VO = "gpu"
+        /**
+         * The video output opened once a Surface is attached. `gpu-next`
+         * (libplacebo) is what the upstream ephyra app ships on this same
+         * `io.github.midasvo:libmpv:1.4.0` build (mpv 0.42.0 / libplacebo
+         * 7.387.0) and renders 10-bit correctly on Mali GPUs via GLES 3.2,
+         * which the older `gpu` VO does not. NOT set at `init()` time — see
+         * the class doc.
+         */
+        private const val ACTIVE_VO = "gpu-next"
+
         private const val BASE_OPTIONS_VALUE_HWDEC = "mediacodec-copy"
 
         /**
          * mpv options applied once, between `create` and `init`.
          *
-         * Video: `vo = gpu` renders through this process's own OpenGL ES
-         * context (`gpu-context = android`, `opengl-es = yes`), with no
-         * Chromium context in this process to collide with. `hwdec =
-         * mediacodec-copy` decodes 8-bit H.264/HEVC on the media codec and
-         * copies the frame into the GL pipeline; a 10-bit HEVC file the codec
-         * cannot open falls back to FFmpeg software decode feeding the same GL
-         * output, which the Helio G95 sustains at 1080p24. `check-hw-profile`
-         * is left at its default ON so the profile gate decides this per file.
+         * Video: `vo = null` + `force-window = no` open NO video output here —
+         * the real VO ([ACTIVE_VO]) is only set in [MSG_ATTACH_SURFACE] once a
+         * Surface is bound, matching `BaseMPVView.kt`'s rule that opening a VO
+         * before `surfaceCreated()` "would mess up VO init". `gpu-context =
+         * android` + `opengl-es = yes` make that later VO use this process's
+         * own GLES context, with no Chromium context in this process to collide
+         * with. `profile = fast` and `vd-lavc-film-grain = cpu` are ephyra's
+         * settings for Mali: they keep libplacebo off the film-grain shader
+         * path that stalls these GPUs. `hwdec = mediacodec-copy` decodes
+         * H.264/HEVC on the media codec and copies the frame into the render
+         * pipeline; a codec the device cannot open falls back to FFmpeg
+         * software decode feeding the same output.
          */
         private val BASE_OPTIONS: List<Pair<String, String>> = listOf(
-            "vo" to BASE_OPTIONS_VALUE_VO,
+            "vo" to "null",
+            "force-window" to "no",
             "gpu-context" to "android",
             "opengl-es" to "yes",
+            "profile" to "fast",
+            "vd-lavc-film-grain" to "cpu",
             "hwdec" to BASE_OPTIONS_VALUE_HWDEC,
+            "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
             "ao" to "audiotrack,opensles",
             "audio-channels" to "stereo",
             "osc" to "no",

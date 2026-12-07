@@ -74,7 +74,7 @@ flowchart TD
    - **退避時の必須不変条件（`Patch 1` で原子実行）**:
      1. `piece_tracker` 側で `inflight` および `hashing` でないことを確認。
      2. `have[piece] = false`、`chunk_status` クリア、**`queue_pieces[piece] = false` を明示**（Entei は `only_files = Some(vec![])` 運用。ここで `queue_pieces` を立てると窓外ピースが即再取得され「退避→再DL→退避」の無限ループになるため絶対に立てない。再取得は stream 窓 `priority_pieces` 経由のみ）。
-     3. 統計の整合更新: `hns.have_bytes -= piece_len`（`selected` なら `needed_bytes += piece_len`）、`stats.have_bytes -= piece_len`、`per_file_bytes[file] -= size_in_file`（再取得時の二重加算防止）。※累積メトリクス `downloaded_and_checked_bytes` は減算しない。
+     3. 統計の整合更新: `hns.have_bytes -= piece_len`（`selected` なら `needed_bytes += piece_len`）、`stats.have_bytes -= piece_len`、`per_file_bytes[file] -= size_in_file`（完了側 `update_file_have_on_piece_completed` も先頭で `have` ビットを確認して冪等化し、再取得・競合時でも二重加算を防止）。※累積メトリクス `downloaded_and_checked_bytes` は減算しない。
      4. `RamPieceStore` が 256 KiB チャンクを `ChunkPool` へ返却し `state = Empty`。
 2. **保護ウィンドウ（`protected_windows`）と予算計算（Entei 補正を明記）**:
    - 本家式 `protected = budget / max(n, 1) * 85 / 100` を採用。Android `64 MiB`・同時ストリーム `n = 3`（head + tail + player）時は 1 ストリームあたり保護上限 ≈ `18 MiB` となるため、**Patch 2 の可変 `readahead_bytes` を Phase 1 と同時に導入**して 32 MiB 固定窓による予算超過（退避候補 0 件）を防ぐ。
@@ -130,18 +130,19 @@ flowchart TD
 
 ---
 
-### 3.6 Android サブ秒（< 1.0s）再生開始へのロードマップ（承認要否の分離）
+### 3.6 Android サブ秒（< 1.0s）再生開始と選択時 1 ファイル Warmup Cache（ユーザー確定仕様）
 
-実機（Infinix X693 / Android 11）で「Streaming Sekarang」押下から **1 秒未満** で 1 フレーム目を表示するための 3 施策：
+実機（Infinix X693 / Android 11）で「Streaming Sekarang」押下から **1 秒未満** で 1 フレーム目を表示するための 3 施策（すべて実装承認済み）：
 
-1. **`:mpv` サービスの `/player/` 事前ウォームアップ（承認不要・すぐ導入可）**:
+1. **`:mpv` サービスの `/player/` 事前ウォームアップ**:
    - `/player/` マウント時に裏で `:mpv` サービスを `bindService` ＋ `MPVLib.create/init`（GPU `norm16` プローブ含む）まで完了させて待機し、再生ボタン押下時の起動遅延（約 180 ms）を **0 ms** に削減。`onPause` / `/player/` 離脱時は即解放しバッテリー・メモリ負荷ゼロ。
-2. **Responsive 即返し ＋ MKV 71MB 仮想 Void スキップ ＋ mpv 最小プローブ（Phase 0〜3 で導入）**:
+2. **Responsive 即返し ＋ MKV 71MB 仮想 Void スキップ ＋ mpv 最小プローブ（Phase 0〜3）**:
    - 71.5 MB フォント待ちと SHA-1 完了待ちを排除。
-3. **【要ユーザー承認・#2473 の仕様拡張】モーダルで動画ファイルにチェックを入れた瞬間の RAM プリウォーム**:
-   - 既存制約 #2473（「モーダル一覧表示では `list_only: true` でメタデータのみ解決し、ダウンロードを開始しない。再生開始時は選択した動画と字幕のみ取得」）の明示的拡張案。
-   - **提案内容**: `list_only` 一覧表示までは 0 バイト維持。ユーザーが動画 1 本に**チェックを入れた瞬間**（「Streaming Sekarang」押下前の 1〜4 秒の操作時間）にのみ、RAM 上の `RamPieceStore` へ短命 `FileStream`（`only_files = Some(vec![])` のまま、ファイル粒度 DL は絶対に行わない）で **先頭 128 KiB（MKV 判定）→ Attachments 後 2 MiB ＋ 末尾 Cues 2 MiB** を先行取得。キャンセル・別ファイル選択時は RAM を 0 ms で即破棄（ディスク書き込み 0 バイト）。
-   - **扱い**: モバイル回線で再生確定前に数 MB 通信が発生するため、**ユーザーの明示承認を得るまで実装スコープ外（Phase 5 オプション）** とする。
+3. **選択中 1 ファイル限定 Warmup Cache（L2 Head + L3 Tail・チェック時作成・切替時即置換）**:
+   - **モーダル一覧表示（`list_only` / 未チェック状態）**: **ダウンロード 0 バイト**を維持。
+   - **動画 1 本にチェックを入れた瞬間**: その 1 ファイル分のみに限定し、`only_files = Some(vec![])`（全ファイル DL 禁止）のまま短命 `FileStream` で **先頭 128 KiB（MKV 判定）→ Attachments 後の先頭 Head ゾーン（4〜8 MiB）＋ 末尾 Tail ゾーン（MKV Cues 用 4〜8 MiB）** を先行取得し、RAM（`RamPieceStore`）およびアプリキャッシュ配下の `warmup/`（本家 `internal/warmup` 相当）へ保存する。
+   - **別の動画ファイルへチェックを切り替えた瞬間**: 前のファイルの Warmup Cache（RAM チャンクおよび一時 warmup ファイル）を **0 ms で即座に破棄・削除** し、新しくチェックした 1 ファイルの Warmup Cache へ即座に切り替える（常に最大 1 ファイル分のみ保持）。
+   - **モーダルキャンセル・再生停止・アプリ終了・次回起動時**: 既存の自動クリーンアップ方針に従い、残存する Warmup Cache をすべて削除する。
 
 ---
 
@@ -165,7 +166,7 @@ flowchart TD
 | **Phase 2（Seek-Master）** | `SeekSession`（旧 HTTP Range 強制中断・Tail probe 非干渉）＋ **Patch 2 後半（`StreamKind` / `Demand` ピン）** ＋ `:mpv` `/player/` プレウォーム | ① ランダム 5 連続シークで旧ストリーム即 drop を `EnteiTrace` で実測 ② 末尾 Cues 読みで `playhead_off` が飛ばないテスト通過 ③ `:mpv` 起動遅延 0ms |
 | **Phase 3（Responsive & Shield）** | **Patch 2 残（`readable_run` ＋ `write_chunk` wake）** ＋ `AdaptiveShield`（2 回目破損 STRICT・30s→30m 復帰）＋ **Patch 4（セッション内 Peer Ban）** | ① 1 回目破損 FAST 維持・2 回目 STRICT・クリーン復帰のユニットテスト ② 初回再生 TTFF が Phase 2 比で短縮 |
 | **Phase 4（Streamer & PEXChurn）** | `Streamer`（EWMA 消費速度→優先順畳み込み・Stall-Risk ヒステリシス）＋ **Patch 3（PEXChurn 3s プローブ）** | ① 模擬遅延・空ピアで 3s 切断＆30s クールダウンのテスト ② コールドスウォーム実機で 2〜4 秒再生開始 |
-| **Phase 5（承認後・サブ秒達成）** | （#2473 拡張の承認後）ファイルチェック時 RAM プリウォーム（2MiB+2MiB）＋ 必要時のみ `try_steal` ETA 化 | Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |
+| **Phase 5（Warmup Cache・サブ秒確定）** | 動画チェック時・選択中 1 ファイル限定 `WarmupCache`（L2 Head + L3 Tail ストレージ保存／別動画チェックで即削除・切替／キャンセル・終了時全消去）＋ 必要時 `try_steal` ETA 化 | ① 別動画切替時に旧 warmup ファイルが即削除される ② Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |
 
 ---
 
