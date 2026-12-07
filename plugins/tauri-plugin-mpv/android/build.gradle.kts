@@ -10,7 +10,7 @@ plugins {
 // pins 1.8 for both, so the library is pinned here in the same explicit way.
 android {
     namespace = "org.gorakudo.entei.mpv"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 26

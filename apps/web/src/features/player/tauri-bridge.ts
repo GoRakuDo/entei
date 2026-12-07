@@ -22,7 +22,7 @@
  * repeating that bookkeeping.
  * --------------------------------------------------------------------------- */
 
-import { tracedInvoke } from '@/features/trace/trace-logger';
+import { traceError, tracedInvoke } from '@/features/trace/trace-logger';
 import { listen } from '@tauri-apps/api/event';
 import type { ScreenshotResult } from '@/features/player/screenshot-capture';
 import {
@@ -1684,14 +1684,24 @@ export function resolvePhysicalPath(file: File): string | null {
   return matchPhysicalPath(file, lastDropPaths, Date.now(), lastDropAt);
 }
 
-/** Run one `plugin:mpv` command that returns a value, or null on any failure. */
+/** Run one `plugin:mpv` command that returns a value, or null on any failure.
+ *
+ * `mpv_get_time` / `mpv_get_duration` are polled every 200 ms while mpv is the
+ * native renderer, so journalling each call would push ten identical `invoke`
+ * rows a second into the trace ring and flush the entries worth reading (the
+ * `mpv_load`, `media_select` and error rows) out of it — the same reason the
+ * clipboard monitor bypasses the journal. Success therefore crosses the IPC
+ * bridge directly; only a FAILURE is journalled, through `traceError`, so a
+ * broken native clock still leaves a trace.
+ */
 async function mpvInvokeValue(cmd: string): Promise<unknown> {
   if (!isTauri()) return null;
   const invoke = window.__TAURI_INTERNALS__?.invoke;
   if (typeof invoke !== 'function') return null;
   try {
-    return await tracedInvoke(cmd);
-  } catch {
+    return await invoke(cmd);
+  } catch (error) {
+    traceError('ipc', 'invoke_error', error, { cmd });
     return null;
   }
 }

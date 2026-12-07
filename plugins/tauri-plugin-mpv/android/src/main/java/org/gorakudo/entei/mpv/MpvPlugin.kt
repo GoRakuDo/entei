@@ -6,6 +6,8 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -59,6 +61,9 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     /** The live engine, created lazily on [mpvThread]. Null until then. */
     private var mpv: MPVLib? = null
 
+    /** Guards the one-shot `media ready` diagnostic log per loaded file. */
+    private var mediaReadyLogged = false
+
     /** The native picture surface, inserted behind the WebView. */
     private var surfaceView: SurfaceView? = null
 
@@ -89,13 +94,16 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         mpv?.let { return it }
         val instance = MPVLib.create(context)
             ?: throw IllegalStateException("MPVLib.create returned null: libmpv could not start")
-        // Options before init. `vo = gpu` + `gpu-context = android` render
-        // through the GPU into the attached Surface; `hwdec = mediacodec,…
-        // -copy` hardware-decodes HEVC Main 10 and copies the frame out so any
-        // pixel format survives. `ao = audiotrack,opensles` is Android's native
-        // audio path. `pause = yes` holds the engine until Play, `sid = no`
-        // keeps mpv's subtitles off (Entei renders cues in HTML), and
-        // `osc = no` / `osd-level = 0` keep its UI off.
+        // Options before init. `vo = gpu` + `gpu-context = android` +
+        // `gpu-api = opengl` / `opengl-es = yes` render through the GPU into
+        // the attached Surface, and `fbo-format = rgba8` keeps 10-bit sources
+        // from flickering on Mali's 16-bit FBO. `hwdec = mediacodec-copy`
+        // hardware-decodes HEVC Main 10 and copies the frame out, dodging the
+        // Surface-init race that makes zero-copy report a NULL window.
+        // `ao = audiotrack,opensles` is Android's native audio path.
+        // `pause = yes` holds the engine until Play, `sid = no` keeps mpv's
+        // subtitles off (Entei renders cues in HTML), and `osc = no` /
+        // `osd-level = 0` keep its UI off.
         for ((name, value) in BASE_OPTIONS) {
             instance.setOptionString(name, value)
         }
@@ -153,6 +161,12 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         val view = SurfaceView(activity)
         view.setZOrderMediaOverlay(false)
         view.holder.addCallback(surfaceCallback)
+        // Added GONE and at MATCH_PARENT: the holder only creates a Surface
+        // once the view is both laid out and visible, so starting hidden keeps
+        // `surfaceCreated` from firing while [bounds] is still `[0,0,0,0]` —
+        // the 0x0 collapse that used to leave `currentSurface == null` when
+        // `mpv_load` ran. The first real bounds (or the load-time fallback
+        // below) makes it VISIBLE, which is what actually creates the Surface.
         root.addView(
             view,
             0,
@@ -161,8 +175,9 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        view.visibility = View.GONE
         surfaceView = view
-        applyBoundsOnUi()
+        Log.i(TAG, "surface view added (hidden, awaiting bounds)")
         return true
     }
 
@@ -172,13 +187,20 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
      * engine. Without this the first load could start decoding into a surface
      * that does not exist yet.
      */
-    override fun load(webView: android.webkit.WebView) {
+    override fun load(webView: WebView) {
         super.load(webView)
         activity.runOnUiThread { ensureSurfaceView() }
     }
 
     /**
      * Move and resize the surface to the page's rectangle, on the UI thread.
+     *
+     * A rectangle without area is a HIDE request, not a 0x0 resize: the page
+     * sends `0,0,0,0` whenever the media frame is gone (the home screen, a
+     * closed player), and honouring it literally used to leave a live
+     * [SurfaceView] behind the WebView, which flickered black-and-white over
+     * whatever was on screen. Hiding the view also destroys its Surface, whose
+     * `surfaceDestroyed` detaches it from the engine.
      *
      * `onDone` runs on the UI thread only after the reassigned `layoutParams`
      * have been through a real layout traversal (`view.post`), so a caller
@@ -194,6 +216,12 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         }
         val (x, y, w, h) = bounds
         activity.runOnUiThread {
+            if (w <= 0 || h <= 0) {
+                view.visibility = View.GONE
+                Log.i(TAG, "surface hidden (empty bounds)")
+                view.post { onDone() }
+                return@runOnUiThread
+            }
             val params = view.layoutParams
             if (params is ViewGroup.MarginLayoutParams) {
                 params.setMargins(x, y, 0, 0)
@@ -201,6 +229,8 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
             params.width = w
             params.height = h
             view.layoutParams = params
+            view.visibility = View.VISIBLE
+            Log.i(TAG, "surface bounds applied: ${w}x${h} @($x,$y)")
             view.post { onDone() }
         }
     }
@@ -208,12 +238,24 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
             currentSurface = holder.surface
+            Log.i(TAG, "surfaceCreated")
             // Attach on the mpv thread; if the engine does not exist yet,
             // ensureMpv attaches the stored surface when it is created.
             try {
                 mpvThread.execute {
                     val engine = mpv ?: return@execute
                     engine.attachSurface(holder.surface)
+                    // `surfaceCreated` can land after `surfaceChanged` (or
+                    // without one yet), so size the surface here too rather
+                    // than relying on ordering between the two callbacks.
+                    holder.surfaceFrame?.let { frame ->
+                        if (frame.width() > 0 && frame.height() > 0) {
+                            engine.setPropertyString(
+                                "android-surface-size",
+                                "${frame.width()}x${frame.height()}",
+                            )
+                        }
+                    }
                 }
             } catch (_: RejectedExecutionException) {
             }
@@ -221,6 +263,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             currentSurface = holder.surface
+            Log.i(TAG, "surfaceChanged: ${width}x${height}")
             try {
                 mpvThread.execute {
                     val engine = mpv ?: return@execute
@@ -232,6 +275,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             currentSurface = null
+            Log.i(TAG, "surfaceDestroyed")
             try {
                 mpvThread.execute { mpv?.detachSurface() }
             } catch (_: RejectedExecutionException) {
@@ -254,6 +298,24 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         // the first frames decode into nothing. Tauri runs @Command on the UI
         // thread, so this creates the view synchronously when needed.
         ensureSurfaceView()
+        // A page that has not sent `mpv_set_bounds` yet still has `bounds` at
+        // `[0,0,0,0]`, and the view was added GONE — so no Surface would ever
+        // be created and `mpv_load` would decode into a null window. Fall back
+        // to a full-content-view, VISIBLE surface for the first load; the
+        // page's first real `mpv_set_bounds` reshapes it right after.
+        if (bounds[2] <= 0 || bounds[3] <= 0) {
+            activity.runOnUiThread {
+                surfaceView?.let { view ->
+                    view.layoutParams = android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    )
+                    view.visibility = View.VISIBLE
+                }
+            }
+        }
+        Log.i(TAG, "mpv_load: ${describeUrl(url)}")
+        mediaReadyLogged = false
         onMpvThread(invoke) {
             val engine = ensureMpv()
             engine.command(arrayOf("loadfile", url, "replace"))
@@ -305,8 +367,23 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     fun mpv_get_duration(invoke: Invoke) {
         onMpvThread(invoke) {
             val value = mpv?.getPropertyDouble("duration")
+            maybeLogMediaReady(value)
             numberResult(value)
         }
+    }
+
+    /**
+     * Log HW-decode success exactly once per load, the first time the polled
+     * `duration` comes back as a real number — proof on a real device that the
+     * file actually opened and decoded (the web layer polls this every 200 ms).
+     */
+    private fun maybeLogMediaReady(duration: Double?) {
+        if (duration == null || !duration.isFinite() || mediaReadyLogged) return
+        mediaReadyLogged = true
+        val engine = mpv ?: return
+        val hwdec = runCatching { engine.getPropertyString("hwdec-current") }.getOrNull() ?: "?"
+        val vo = runCatching { engine.getPropertyString("vo") }.getOrNull() ?: "?"
+        Log.i(TAG, "media ready: duration=$duration hwdec=$hwdec vo=$vo")
     }
 
     /**
@@ -330,6 +407,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
             invoke.reject("content view unavailable")
             return
         }
+        Log.i(TAG, "mpv_set_bounds: ${w}x${h} @($x,$y)")
         // Resolve only once the moved surface has been through a real layout
         // traversal, so the web layer's next paint sees the moved surface.
         applyBoundsOnUi { invoke.resolve(JSObject()) }
@@ -409,7 +487,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         return result
     }
 
-    override fun onPause(activity: androidx.appcompat.app.AppCompatActivity) {
+    override fun onPause(activity: AppCompatActivity) {
         super.onPause(activity)
         // Backgrounding the app detaches the Surface; hold the engine so it
         // does not keep decoding (and sounding) behind whatever comes next.
@@ -419,7 +497,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         }
     }
 
-    override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {
+    override fun onDestroy(activity: AppCompatActivity) {
         try {
             mpvThread.execute {
                 mpv?.destroy()
@@ -433,23 +511,45 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
     companion object {
         private const val TAG = "EnteiMpv"
+
+        /**
+         * Mask a media URL for diagnostics: scheme + path length only, so no
+         * token, session id or upstream host reaches logcat.
+         */
+        private fun describeUrl(url: String): String {
+            val scheme = url.substringBefore(":", "").ifBlank { "?" }
+            return "$scheme:…(len=${url.length})"
+        }
+
         /**
          * mpv options applied once, between `create` and `init`. See
-         * [ensureMpv] for what each one guarantees.
+         * [ensureMpv] for what each one guarantees. Order mirrors the desktop
+         * `lib.rs` `BASE_OPTIONS`.
+         *
+         * Android GPU notes: `fbo-format = rgba8` keeps the 10-bit
+         * (`yuv420p10`) SW path from flickering black-and-white on Mali, whose
+         * OpenGL ES FBO is 16-bit and cannot hold the extra bits cleanly.
+         * `hwdec = mediacodec-copy` (not the zero-copy `mediacodec`) avoids the
+         * `android.view.Surface` initialisation race that reports
+         * `Both surface and native_window are NULL` and drops HW decode.
          */
         private val BASE_OPTIONS: List<Pair<String, String>> = listOf(
             "vo" to "gpu",
             "gpu-context" to "android",
-            "hwdec" to "mediacodec,mediacodec-copy",
+            "gpu-api" to "opengl",
+            "opengl-es" to "yes",
+            "fbo-format" to "rgba8",
+            "hwdec" to "mediacodec-copy",
+            "hwdec-codecs" to "all",
             "ao" to "audiotrack,opensles",
             "audio-channels" to "stereo",
             "osc" to "no",
             "osd-level" to "0",
             "pause" to "yes",
+            "alang" to "ja,jpn",
             "sid" to "no",
             "sub-visibility" to "no",
             "idle" to "yes",
-            "alang" to "ja,jpn",
         )
     }
 }
