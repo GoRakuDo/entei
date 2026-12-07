@@ -131,10 +131,20 @@ struct Session {
     void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
 }
 
+/// Default per-stream readahead for the player-driven relay stream before the
+/// first `select_torrent_files` call tunes it from the RAM budget. Matches
+/// librqbit's `PER_STREAM_BUF_DEFAULT`.
+const DEFAULT_PLAYER_READAHEAD_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) struct Relay {
     base_url: String,
     sessions: Mutex<HashMap<String, Session>>,
     counter: AtomicU64,
+    /// Readahead window handed to every relay-opened `FileStream`. Tuned from
+    /// the process RAM budget by `select_torrent_files`; the probe in
+    /// `wait_streamable` always uses `0` so a transient open registers no
+    /// scheduler window.
+    player_readahead_bytes: AtomicU64,
 }
 
 impl Relay {
@@ -150,6 +160,7 @@ impl Relay {
             base_url: format!("http://{addr}"),
             sessions: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
+            player_readahead_bytes: AtomicU64::new(DEFAULT_PLAYER_READAHEAD_BYTES),
         });
 
         let router = Router::new()
@@ -249,6 +260,17 @@ impl Relay {
     pub(crate) fn unregister_torrent(&self, torrent_id: &str) {
         let mut sessions = self.lock_sessions();
         sessions.retain(|_, session| session.torrent_id != torrent_id);
+    }
+
+    /// Tune the readahead window handed to every relay-opened `FileStream`,
+    /// derived from the process RAM budget by `select_torrent_files`.
+    pub(crate) fn set_player_readahead(&self, bytes: u64) {
+        self.player_readahead_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The readahead window this relay opens player streams with.
+    pub(crate) fn player_readahead_bytes(&self) -> u64 {
+        self.player_readahead_bytes.load(Ordering::Relaxed)
     }
 
     fn lookup(&self, id: &str) -> Option<(Arc<ManagedTorrent>, usize, String, watch::Receiver<Option<Option<VirtualVoidRange>>>)> {
@@ -454,8 +476,15 @@ fn unavailable_status() -> StatusCode {
 async fn wait_streamable(handle: &Arc<ManagedTorrent>, file_id: usize) -> Result<(), StreamWait> {
     // `stream()` only succeeds once the storage is open; the error text is
     // deliberately dropped because librqbit's message can carry cache paths and
-    // no torrent detail may reach the webview.
-    if handle.clone().stream(file_id).await.is_ok() {
+    // no torrent detail may reach the webview. `readahead = 0` keeps this
+    // transient probe from registering a scheduler window — the real stream is
+    // opened separately with the tuned readahead.
+    if handle
+        .clone()
+        .stream_with_options(file_id, librqbit::StreamOptions::new(0))
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
 
@@ -473,7 +502,12 @@ async fn wait_streamable(handle: &Arc<ManagedTorrent>, file_id: usize) -> Result
     // window where storage is still being opened; past that the file is not
     // servable and retrying cannot change it, so stop instead of spinning.
     for _ in 0..STREAM_INIT_MAX_RETRIES {
-        if handle.clone().stream(file_id).await.is_ok() {
+        if handle
+            .clone()
+            .stream_with_options(file_id, librqbit::StreamOptions::new(0))
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -482,7 +516,12 @@ async fn wait_streamable(handle: &Arc<ManagedTorrent>, file_id: usize) -> Result
         tokio::time::sleep(STREAM_INIT_RETRY).await;
     }
 
-    if handle.clone().stream(file_id).await.is_ok() {
+    if handle
+        .clone()
+        .stream_with_options(file_id, librqbit::StreamOptions::new(0))
+        .await
+        .is_ok()
+    {
         Ok(())
     } else {
         Err(StreamWait::Unavailable)
@@ -516,7 +555,14 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         };
     }
 
-    let stream = match handle.clone().stream(file_id).await {
+    let stream = match handle
+        .clone()
+        .stream_with_options(
+            file_id,
+            librqbit::StreamOptions::new(relay.player_readahead_bytes()),
+        )
+        .await
+    {
         Ok(stream) => stream,
         Err(_) => {
             // The torrent stopped being streamable between the wait and this

@@ -116,6 +116,15 @@ impl PieceTracker {
         &self.chunks
     }
 
+    /// Mutable access to the underlying ChunkTracker.
+    ///
+    /// Used only by the partial-eviction unit tests, which drive `mark_chunk_downloaded`
+    /// directly to build a stranded-partial state without spinning up a peer.
+    #[cfg(test)]
+    pub fn chunks_mut(&mut self) -> &mut ChunkTracker {
+        &mut self.chunks
+    }
+
     /// Consume the PieceTracker, requeuing any in-flight pieces.
     ///
     /// This is used when pausing a torrent - any pieces that were being downloaded
@@ -283,12 +292,23 @@ impl PieceTracker {
     }
 
     /// Whether a piece is currently being hash-checked (SHA-1 running).
-    #[allow(dead_code)]
     pub fn is_hashing(&self, piece: ValidPieceIndex) -> bool {
         self.hashing
             .lock()
             .map(|h| h.contains(&piece))
             .unwrap_or(false)
+    }
+
+    /// Whether a piece is busy and must not be evicted by the RAM store's
+    /// background sweeper.
+    ///
+    /// A piece is busy while it is in-flight (a peer is actively sending its chunks)
+    /// or being SHA-1 hash-checked (after `take_inflight`, before `mark_piece_hash_ok`
+    /// / `mark_piece_hash_failed`). Freeing the backing bytes in either window would
+    /// either stall the running download or silently lose a completed download on the
+    /// hash-ok path, so the StrandedPartials sweep must skip these.
+    pub fn is_busy(&self, piece: ValidPieceIndex) -> bool {
+        self.inflight.contains_key(&piece) || self.is_hashing(piece)
     }
 
     /// Evict a completed piece: drop it from `have`, clear chunk status, do NOT requeue,
@@ -300,16 +320,34 @@ impl PieceTracker {
     /// Per-file bookkeeping is handled by a separate pass in the caller, which needs
     /// access to `FileInfos` (not stored here).
     pub fn mark_piece_evicted(&mut self, piece: ValidPieceIndex) -> anyhow::Result<bool> {
-        if self.inflight.contains_key(&piece)
-            || self
-                .hashing
-                .lock()
-                .map(|h| h.contains(&piece))
-                .unwrap_or(false)
-        {
+        if self.is_busy(piece) {
             return Ok(false);
         }
         Ok(self.chunks.mark_piece_evicted(piece))
+    }
+
+    /// Evict an UNFINISHED piece's bytes from the RAM store without losing the
+    /// download.
+    ///
+    /// This is the counterpart to [`Self::mark_piece_evicted`] used by the
+    /// StrandedPartials sweep (design §3.1.3). A `Partial`/`Written` piece (received
+    /// chunks still awaiting SHA-1) whose bytes the store wants to reclaim must have
+    /// its stale `chunk_status` bits cleared, or a later re-download sees
+    /// `PreviouslyCompleted` and stores nothing, producing a 0-byte hole that fails
+    /// SHA-1.
+    ///
+    /// Guarded against in-flight and hash-checking pieces exactly like
+    /// [`Self::mark_piece_evicted`]: freeing bytes mid-download stalls the peer, and
+    /// freeing mid-check loses the download. `have` and `queue_pieces` are untouched —
+    /// the piece is not-have already and must stay re-acquirable via the stream window.
+    ///
+    /// Returns `Ok(true)` when the partial was cleared, `Ok(false)` when the piece was
+    /// busy, already complete (nothing partial to clear), or had no chunk bits set.
+    pub fn evict_partial_piece(&mut self, piece: ValidPieceIndex) -> anyhow::Result<bool> {
+        if self.is_busy(piece) {
+            return Ok(false);
+        }
+        Ok(self.chunks.clear_partial_chunk_status(piece))
     }
 
     // === PER-FILE EVICTION ===
@@ -461,6 +499,26 @@ mod tests {
 
     fn make_default_file_priorities(file_infos: &FileInfos) -> FilePriorities {
         (0..file_infos.len()).collect()
+    }
+
+    /// Reserve + complete piece 0 (mark_piece_hash_ok) and partially fill piece 1
+    /// (first chunk marked, still inflight-taken) so the partial-eviction tests have a
+    /// realistic "one have, one partial" state to work from.
+    fn reserve_piece(tracker: &mut PieceTracker, num_pieces: u32) -> ValidPieceIndex {
+        let file_infos = make_test_file_infos(num_pieces);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        match tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        }) {
+            AcquireResult::Reserved(p) => p,
+            other => panic!("expected Reserved, got {other:?}"),
+        }
     }
 
     #[test]
@@ -959,5 +1017,134 @@ mod tests {
             tracker.mark_piece_evicted(piece).unwrap(),
             "after hash_ok, evict should succeed"
         );
+    }
+
+    // === Phase 1B: is_piece_busy + evict_partial_piece ===
+
+    #[test]
+    fn test_is_busy_inflight_and_hashing() {
+        let chunks = make_test_chunk_tracker(5);
+        let mut tracker = PieceTracker::new(chunks);
+        let piece = reserve_piece(&mut tracker, 5);
+
+        // In-flight => busy.
+        assert!(tracker.is_busy(piece), "inflight piece must be busy");
+
+        // Taken for hash => still busy.
+        tracker.take_inflight(piece);
+        assert!(tracker.is_busy(piece), "hashing piece must be busy");
+
+        // Hash passed => no longer busy.
+        tracker.mark_piece_hash_ok(piece);
+        assert!(!tracker.is_busy(piece), "completed piece is not busy");
+    }
+
+    #[test]
+    fn test_is_busy_not_inflight_piece_is_false() {
+        let tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        let lengths = Lengths::new(16384u64 * 5, 16384).unwrap();
+        let p = lengths.validate_piece_index(2).unwrap();
+        assert!(!tracker.is_busy(p), "a queued-but-not-inflight piece is not busy");
+    }
+
+    /// A `Partial` piece (chunks marked, SHA-1 not run) whose bytes the RAM store
+    /// drops must have its chunk_status cleared so a re-download does not hit
+    /// `PreviouslyCompleted` and skip re-storing the chunks.
+    #[test]
+    fn test_evict_partial_piece_clears_chunk_status_keeps_have_and_queue() {
+        let chunks = make_test_chunk_tracker(5);
+        let mut tracker = PieceTracker::new(chunks);
+        let piece = reserve_piece(&mut tracker, 5);
+
+        // Simulate one chunk arriving: mark_chunk_downloaded with a real 16 KiB block.
+        let begin = 0u32;
+        let data = vec![0u8; 16384];
+        let chunk_piece = Piece::from_data(piece.get(), begin, &data);
+        let marking = tracker
+            .chunks_mut()
+            .mark_chunk_downloaded(&chunk_piece);
+        assert!(
+            matches!(marking, Some(ChunkMarkingResult::Completed)),
+            "16KiB piece = one full chunk; should complete, got {marking:?}"
+        );
+
+        // Drop inflight WITHOUT running the hash (the store dropped the bytes before
+        // SHA-1 could run) — this is the stranded-partial window. In the real path
+        // the `HashingGuard` set is what we drop directly; here we reach into the
+        // shared hashing set so the piece is left `!have` + `!inflight` + `!hashing`
+        // with its chunk_status bits still set — exactly a stranded partial.
+        tracker.take_inflight(piece);
+        let hashing = tracker.hashing_handle();
+        if let Ok(mut h) = hashing.lock() {
+            h.remove(&piece);
+        }
+
+        assert!(!tracker.is_busy(piece), "piece is stranded (not busy)");
+        assert!(!tracker.chunks().is_piece_have(piece), "partial is not have");
+        // The chunk bit survives the stranded window and must be cleared. Read the
+        // piece's chunk_status range through the bitfield slice.
+        {
+            let l = *tracker.chunks().get_lengths();
+            let range = l.chunk_range(piece);
+            let any_set = tracker.chunks().chunk_status_is_set_any(range.clone());
+            assert!(any_set, "chunk bit survives the stranded window");
+            assert!(
+                tracker.evict_partial_piece(piece).unwrap(),
+                "partial eviction should clear chunk bits"
+            );
+            assert!(
+                !tracker.chunks().chunk_status_is_set_any(range),
+                "chunk bit cleared after eviction"
+            );
+        }
+
+        // After eviction, re-downloading the same chunk must mark it again (not
+        // PreviouslyCompleted), which is the whole point.
+        let chunk_piece2 = Piece::from_data(piece.get(), begin, &data);
+        let marking2 = tracker
+            .chunks_mut()
+            .mark_chunk_downloaded(&chunk_piece2);
+        assert!(
+            matches!(marking2, Some(ChunkMarkingResult::Completed)),
+            "re-download after partial-evict must re-mark the chunk, got {marking2:?}"
+        );
+    }
+
+    #[test]
+    fn test_evict_partial_piece_noop_when_busy() {
+        let chunks = make_test_chunk_tracker(5);
+        let mut tracker = PieceTracker::new(chunks);
+        let piece = reserve_piece(&mut tracker, 5);
+
+        // Inflight => busy => partial evict must refuse.
+        assert!(
+            !tracker.evict_partial_piece(piece).unwrap(),
+            "must refuse to evict an inflight piece"
+        );
+
+        // Hashing => still busy.
+        tracker.take_inflight(piece);
+        assert!(
+            !tracker.evict_partial_piece(piece).unwrap(),
+            "must refuse to evict a hashing piece"
+        );
+    }
+
+    #[test]
+    fn test_evict_partial_piece_noop_on_have() {
+        let chunks = make_test_chunk_tracker(5);
+        let mut tracker = PieceTracker::new(chunks);
+        let piece = reserve_piece(&mut tracker, 5);
+        tracker.take_inflight(piece);
+        tracker.mark_piece_hash_ok(piece);
+        assert!(tracker.chunks().is_piece_have(piece));
+        // A completed piece is not a partial; must refuse so upload chunk-status is
+        // not destroyed.
+        assert!(
+            !tracker.evict_partial_piece(piece).unwrap(),
+            "must refuse to evict a completed (have) piece as partial"
+        );
+        // And it must still be have.
+        assert!(tracker.chunks().is_piece_have(piece));
     }
 }

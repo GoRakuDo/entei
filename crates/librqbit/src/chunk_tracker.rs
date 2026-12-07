@@ -272,6 +272,17 @@ impl ChunkTracker {
         self.chunk_status[absolute_chunk_id]
     }
 
+    /// Test/debug helper: whether any chunk-status bit in the given absolute chunk-id
+    /// range is set. Used by the partial-eviction tests to observe that a stranded
+    /// partial's bits survive until [`Self::clear_partial_chunk_status`] clears them.
+    #[cfg(test)]
+    pub(crate) fn chunk_status_is_set_any(&self, range: std::ops::Range<usize>) -> bool {
+        self.chunk_status
+            .get(range)
+            .map(|s| s.any())
+            .unwrap_or(false)
+    }
+
     #[allow(dead_code)]
     pub fn piece_length(&self, id: ValidPieceIndex) -> u64 {
         self.lengths.piece_length(id) as u64
@@ -335,6 +346,40 @@ impl ChunkTracker {
     ) {
         let diff_have = self.size_of_piece_in_file(piece_id, file_info);
         self.per_file_bytes[file_id] = self.per_file_bytes[file_id].saturating_sub(diff_have);
+    }
+
+    /// Clear the chunk-status bits of a NOT-HAVE piece without touching `queue_pieces`.
+    ///
+    /// This is the StrandedPartials primitive (see design §3.1.3): an unfinished piece
+    /// (`have == false`) whose bytes were dropped from the RAM store can leave stale
+    /// `chunk_status` bits behind (the chunks were received and marked downloaded, but
+    /// the SHA-1 never ran because the store dropped the bytes first). If we freed the
+    /// chunks and left those bits set, a later re-download would hit
+    /// `ChunkMarkingResult::PreviouslyCompleted` for every chunk and skip re-storing
+    /// them, producing a 0-byte hole that then fails SHA-1 as if the peer had sent
+    /// corrupt data.
+    ///
+    /// `have` and `queue_pieces` are left untouched on purpose: the piece is not-have
+    /// already, and forcing `queue_pieces = false` here would suppress the stream-window
+    /// re-acquisition that is supposed to pull it again. Returns `true` when a partial
+    /// was cleared, `false` when the piece was already complete (`have`) or had no
+    /// chunk-status bits to clear.
+    pub fn clear_partial_chunk_status(&mut self, index: ValidPieceIndex) -> bool {
+        let id = index.get() as usize;
+        if self.have.as_slice()[id] {
+            // Complete piece: chunk_status is an upload signal for a piece we hold and
+            // must NOT be cleared (that would break is_chunk_ready_to_upload()).
+            return false;
+        }
+        let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) else {
+            return false;
+        };
+        if s.any() {
+            s.fill(false);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {

@@ -841,6 +841,36 @@ impl TorrentStateLive {
         Ok(applied)
     }
 
+    /// Whether `piece_id` is busy (in-flight or being hash-checked) and must not be
+    /// dropped by the RAM store's background sweeper.
+    ///
+    /// This is the librqbit-side half of the two-stage StrandedPartials judgement
+    /// (design §3.1.3): the store first snapshots `write_count`, then asks here, then
+    /// only frees if the snapshot still matches. A piece being downloaded or checked
+    /// right now reports busy and is skipped.
+    pub fn is_piece_busy(&self, piece_id: u32) -> bool {
+        let Some(valid) = self.lengths.validate_piece_index(piece_id) else {
+            return false;
+        };
+        let g = self.lock_read("is_piece_busy");
+        let Ok(pieces) = g.get_pieces() else {
+            return false;
+        };
+        pieces.is_busy(valid)
+    }
+
+    /// Reclaim an unfinished piece's bytes (StrandedPartials). Returns `Ok(true)` when
+    /// the partial's chunk-status bits were cleared. See
+    /// [`crate::piece_tracker::PieceTracker::evict_partial_piece`].
+    pub fn evict_partial_piece(&self, piece_id: ValidPieceIndex) -> anyhow::Result<bool> {
+        let mut g = self.lock_write("evict_partial_piece");
+        let Ok(pieces) = g.get_pieces_mut() else {
+            // Paused already: no in-flight piece tracker left, nothing to clear.
+            return Ok(false);
+        };
+        pieces.evict_partial_piece(piece_id)
+    }
+
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
         self.cancellation_token.cancel();
 

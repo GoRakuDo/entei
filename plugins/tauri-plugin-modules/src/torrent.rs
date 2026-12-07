@@ -20,17 +20,19 @@
 
 pub mod mkv;
 mod relay;
+pub mod tentacle;
 
 pub use mkv::{MkvTrackInfo, MkvTrackReport};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use librqbit::api::TorrentIdOrHash;
+use librqbit::storage::StorageFactoryExt;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, Session, TorrentStatsState,
     ValidatedTorrentMetaV1Info,
@@ -39,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{watch, Mutex};
+use tokio_util::sync::CancellationToken;
+
+use tentacle::{RamPieceRegistry, SelectedFileRange};
 
 /// Upper bound on one magnet's metadata resolution (peer discovery + info
 /// dictionary fetch), enforced inside the background task.
@@ -110,9 +115,45 @@ const TAIL_PREFETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Read granularity while pulling the tail.
 const TAIL_PREFETCH_CHUNK: usize = 64 * 1024;
 
+/// Readahead window handed to every background prefetch stream (head bootstrap
+/// and tail prefetch).
+///
+/// These streams exist to pull specific regions (the Matroska header + first
+/// cluster at the head, the Cues / SeekHead at the tail), not to queue the whole
+/// file. The old 32 MiB (`PER_STREAM_BUF_DEFAULT`) window made each one register
+/// a huge priority range in `iter_next_pieces`, so two background streams plus
+/// the player's own stream could jointly queue hundreds of MB — exactly the
+/// bandwidth starvation the empty `only_files` set was meant to avoid. 8 MiB is
+/// enough to cover the head window (`HEAD_WINDOW_BYTES`) and the tail window
+/// (`TAIL_PREFETCH_BYTES`) in one pass while leaving the scheduler focused.
+const PREFETCH_STREAM_READAHEAD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How often the background sweeper runs an LRU / stranded-partial pass.
+///
+/// Between sweeps, reclamation happens lazily: a completed piece that pushes the
+/// process over budget wakes the sweeper through [`RamPieceRegistry::
+/// sweep_requested`], so an active playback never waits a full interval to get
+/// its memory back. The interval is a safety net for slow leaks the wake-based
+/// path cannot see (e.g. a piece whose last unit was written by a peer that then
+/// vanished without completing it).
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
 /// `librqbit` does not re-export its `ManagedTorrentHandle` alias, so the same
 /// `Arc<ManagedTorrent>` is spelled out here.
 type TorrentHandle = Arc<librqbit::ManagedTorrent>;
+
+/// Readahead window for the *player-driven* relay stream, derived from the
+/// process RAM budget.
+///
+/// The player's own `FileStream` is the one that must never stall on a seek, so
+/// it gets a generous window (budget / 4, clamped to 4-32 MiB). This is on top
+/// of the head + tail prefetch streams (each `PREFETCH_STREAM_READAHEAD_BYTES`),
+/// and together the three fit comfortably inside the budget: on Android
+/// (64 MiB) they sum to 8 + 8 + 16 = 32 MiB, half the budget; on desktop
+/// (256 MiB) the player alone gets the 32 MiB ceiling.
+fn player_stream_readahead_bytes(budget: usize) -> u64 {
+    ((budget / 4) as u64).clamp(4 * 1024 * 1024, 32 * 1024 * 1024)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TorrentError {
@@ -305,6 +346,18 @@ pub struct TorrentState {
     entries: StdMutex<HashMap<String, Entry>>,
     /// Monotonic plugin-level id source.
     next_id: AtomicU64,
+    /// Process-wide RAM budget owner. Every store the session opens registers
+    /// itself here (through the factory), and the background sweeper reclaims
+    /// bytes from evicted / stranded pieces across all torrents.
+    ram_registry: Arc<RamPieceRegistry>,
+    /// Cancels the background sweeper task on teardown.
+    sweeper_cancel: CancellationToken,
+    /// Guarantees the background sweeper is spawned at most once per process.
+    /// `session()` spawns the sweeper only after `Session::new_with_opts`
+    /// succeeds, and it is retried after a failure, so a second `session()`
+    /// call would otherwise spawn a duplicate sweeper; the `compare_exchange`
+    /// in `start_sweeper` makes every call after the first a no-op.
+    sweeper_started: AtomicBool,
 }
 
 impl TorrentState {
@@ -314,6 +367,9 @@ impl TorrentState {
             session: Mutex::new(None),
             entries: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
+            ram_registry: RamPieceRegistry::new(),
+            sweeper_cancel: CancellationToken::new(),
+            sweeper_started: AtomicBool::new(false),
         }
     }
 
@@ -379,11 +435,63 @@ impl TorrentState {
             }),
             ..Default::default()
         });
+        // DHT ルーティング表 `dht.json` のみキャッシュ保存（設計 §3.1）:
+        // Torrent データのディスク書き込みは 0 バイト。`dht.json` はピア発見を
+        // 高速化するための極小ルーティングキャッシュで、Torrent ペイロードは一切
+        // 書かない。RAM-only の原則はピースデータに対するもの。
+        // Depends on `plugins/tauri-plugin-modules/Cargo.toml` enabling
+        // librqbit's `disable-upload` feature (guarded in Cargo.toml; compile
+        // error if the feature is dropped).
+        opts.disable_upload = true;
+        opts.persistence = None;
+        opts.default_storage_factory = Some(self.ram_registry.factory().boxed());
         let session = Session::new_with_opts(self.download_dir.clone(), opts)
             .await
             .map_err(|err| TorrentError::Session(format!("{err:#}")))?;
         *guard = Some(session.clone());
+        // Spawn the sweeper only AFTER the session exists, so a failed
+        // `Session::new_with_opts` (retried later) cannot leave a sweeper running
+        // against a registry with no session. `compare_exchange` inside still
+        // guarantees at most one sweeper across every retry.
+        self.start_sweeper();
         Ok(session)
+    }
+
+    /// Start the background sweeper task once. Called from `session()` after the
+    /// session is created, under the session mutex, so at most one task is ever
+    /// spawned (a retried `session()` re-enters here and the `compare_exchange`
+    /// makes the second call a no-op); teardown cancels it through
+    /// [`Self::sweeper_cancel`].
+    fn start_sweeper(&self) {
+        if self.sweeper_cancel.is_cancelled() {
+            return;
+        }
+        // Guard against double-spawn across session() retries: only the first
+        // caller flips `sweeper_started` and spawns; later calls return early.
+        if self
+            .sweeper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let registry = self.ram_registry.clone();
+        let cancel = self.sweeper_cancel.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(SWEEP_INTERVAL) => registry.run_sweep(),
+                    _ = registry.sweep_requested() => {
+                        // Debounce: a burst of completed pieces fires the notify
+                        // many times; coalesce them into a single pass so we do
+                        // not spin the LRU scan hot under load.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        registry.run_sweep();
+                    }
+                }
+            }
+        });
     }
 
     fn entries_lock(
@@ -742,7 +850,10 @@ fn spawn_tail_prefetch(
         let opened = tokio::time::timeout(TAIL_PREFETCH_TIMEOUT, async {
             handle
                 .clone()
-                .stream(video_index)
+                .stream_with_options(
+                    video_index,
+                    librqbit::StreamOptions::new(PREFETCH_STREAM_READAHEAD_BYTES),
+                )
                 .await
                 .ok()
                 .filter(|stream| stream.len() > 0)
@@ -806,6 +917,7 @@ fn spawn_head_bootstrap(
     video_index: usize,
     torrent_id: String,
     file_len: u64,
+    ram_registry: Arc<RamPieceRegistry>,
 ) -> Option<HeadBootstrapGuard> {
     if file_len == 0 {
         return None;
@@ -825,7 +937,10 @@ fn spawn_head_bootstrap(
         let opened = tokio::time::timeout(HEAD_BOOTSTRAP_TIMEOUT, async {
             handle
                 .clone()
-                .stream(video_index)
+                .stream_with_options(
+                    video_index,
+                    librqbit::StreamOptions::new(PREFETCH_STREAM_READAHEAD_BYTES),
+                )
                 .await
                 .ok()
                 .filter(|stream| stream.len() > 0)
@@ -908,6 +1023,13 @@ fn spawn_head_bootstrap(
         // Single completion point: publish the verdict (detected range, or
         // "nothing to void") so any GET parked on the probe wakes up. This runs
         // BEFORE the park below so resolution is immediate.
+        //
+        // The registry's head edge zone is anchored at `void.end` here too, so
+        // once a huge `Attachments` block is skipped the sweeper stops protecting
+        // the embedded-font pieces and reclaims them for the player. Passing
+        // `video_index` scopes the update to the file this bootstrap was spawned
+        // for, so a stale bootstrap cannot clobber a newer selection's range.
+        ram_registry.set_void_end(handle.id(), video_index, detected.map(|range| range.end));
         if let Some(relay) = relay::existing() {
             let resolved =
                 relay.resolve_void_range_by_torrent(&torrent_id, video_index, detected);
@@ -958,7 +1080,14 @@ async fn read_mkv_track_report(
     if !is_matroska_path(path) {
         return None;
     }
-    let mut stream = handle.clone().stream(file_id).await.ok()?;
+    let mut stream = handle
+        .clone()
+        .stream_with_options(
+            file_id,
+            librqbit::StreamOptions::new(HEADER_READ_LIMIT as u64),
+        )
+        .await
+        .ok()?;
     if stream.len() == 0 {
         return None;
     }
@@ -1174,6 +1303,10 @@ pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -
         .delete(TorrentIdOrHash::Id(torrent_id), true)
         .await
         .map_err(|err| TorrentError::Operation(format!("{err:#}")).message())?;
+    // Drop the RAM registry's entry (and every still-resident chunk) now that
+    // the torrent is gone; doing it after `delete` keeps the store alive for the
+    // whole teardown and releases its bytes exactly once.
+    state.ram_registry.detach_torrent(torrent_id);
 
     Ok(())
 }
@@ -1311,6 +1444,32 @@ pub async fn select_torrent_files(
         let _ = session.unpause(&handle).await;
     }
 
+    // Hand the relay its player-stream readahead, derived from the current RAM
+    // budget, so the stream it opens for `mpv` gets a seek-friendly window that
+    // fits alongside the head + tail prefetch streams.
+    relay.set_player_readahead(player_stream_readahead_bytes(
+        state.ram_registry.global().budget(),
+    ));
+
+    // Register the live handle and the selected video's range with the RAM
+    // registry so the sweeper protects exactly the pieces the player is streaming
+    // (and, once the relay resolves the Matroska `void`, anchors the head edge
+    // zone past the embedded `Attachments` block). The store itself was already
+    // registered by the factory's `create()`; this only wires the handle + range.
+    let selected_range = handle.with_metadata(|m| {
+        m.file_infos
+            .get(video.index)
+            .map(|fi| SelectedFileRange {
+                file_id: video.index,
+                offset_in_torrent: fi.offset_in_torrent,
+                len: fi.len,
+                void_end: None,
+            })
+    })
+    .ok()
+    .flatten();
+    state.ram_registry.attach_handle_and_selected(handle.id(), &handle, selected_range);
+
     // Kick off BOTH prefetch streams right away so head and tail pieces are
     // requested from peers immediately, before the player has even received the
     // URL. With the normal download queue left empty (`only_files = Some(vec![])
@@ -1321,7 +1480,11 @@ pub async fn select_torrent_files(
     // the head stream (4 MiB) keeps the EBML header and the first playback
     // cluster warm so
     // playback can start the moment `mpv` sends its first GET.
-    let tail_prefetch = spawn_tail_prefetch(handle.clone(), video.index, video.length);
+    let tail_prefetch = spawn_tail_prefetch(
+        handle.clone(),
+        video.index,
+        video.length,
+    );
     state
         .set_tail_prefetch(&id, tail_prefetch)
         .map_err(|err| err.message())?;
@@ -1330,6 +1493,7 @@ pub async fn select_torrent_files(
         video.index,
         id.clone(),
         video.length,
+        state.ram_registry.clone(),
     );
     state
         .set_head_bootstrap(&id, head_bootstrap)
@@ -1459,6 +1623,10 @@ pub(crate) fn on_exit<R: Runtime>(app: &tauri::AppHandle<R>) {
                 TorrentState::abort_entry_tail_prefetch(entry);
             }
         }
+        // Stop the background sweeper before purging so it cannot race the
+        // teardown for bytes that are about to be freed anyway.
+        state.sweeper_cancel.cancel();
+        state.ram_registry.purge_all();
         let _ = purge_download_dir(&state.download_dir);
     }
 }
@@ -1620,6 +1788,20 @@ mod tests {
             selection_source(&entry),
             Err(TorrentError::Operation(_))
         ));
+    }
+
+    #[test]
+    fn player_stream_readahead_scales_with_budget() {
+        const MIB: usize = 1024 * 1024;
+        // Android (64 MiB budget) -> 16 MiB player window; with head + tail
+        // (8 MiB each) the three streams fit in half the budget.
+        assert_eq!(player_stream_readahead_bytes(64 * MIB), 16 * MIB as u64);
+        // Desktop (256 MiB budget) -> the 32 MiB ceiling.
+        assert_eq!(player_stream_readahead_bytes(256 * MIB), 32 * MIB as u64);
+        // Tiny / huge budgets clamp to the 4-32 MiB band.
+        assert_eq!(player_stream_readahead_bytes(4 * MIB), 4 * MIB as u64);
+        assert_eq!(player_stream_readahead_bytes(0), 4 * MIB as u64);
+        assert_eq!(player_stream_readahead_bytes(1024 * MIB), 32 * MIB as u64);
     }
 
     #[test]

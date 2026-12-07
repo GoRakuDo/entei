@@ -45,4 +45,13 @@ impl TorrentStatePaused {
         }
         Ok(applied)
     }
+
+    /// Reclaim an unfinished piece's bytes from a paused torrent (StrandedPartials).
+    ///
+    /// A paused torrent has no peers, so nothing is in-flight or hash-checking; the
+    /// only guard needed is the `have` check inside `clear_partial_chunk_status`. See
+    /// [`ChunkTracker::clear_partial_chunk_status`].
+    pub fn evict_partial_piece(&mut self, piece_id: ValidPieceIndex) -> anyhow::Result<bool> {
+        Ok(self.chunk_tracker.clear_partial_chunk_status(piece_id))
+    }
 }

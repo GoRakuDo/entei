@@ -54,6 +54,9 @@ tokio = { version = "1", features = [
     "io-util",
     "process",
 ] }
+# `sync` is NOT a tokio-util 0.7 feature (the `sync` module, which holds
+# `CancellationToken`, is always compiled); requesting it fails dependency
+# resolution. Only `io` (for `ReaderStream`) is needed.
 tokio-util = { version = "0.7", features = ["io"] }
 # `rust-tls` and not `default-tls`: librqbit's `default-tls` feature picks its
 # SHA-1 backend as `sha1w/sha1-crypto-hash`, which is the `crypto-hash` crate,
@@ -63,8 +66,13 @@ tokio-util = { version = "0.7", features = ["io"] }
 # (ring, pure Rust + NDK-friendly assembly) and asks reqwest for its `rustls`
 # feature; reqwest 0.13's `default-tls` is itself an alias for `rustls`, so the
 # HTTP behaviour is unchanged on every platform.
+#
+# `disable-upload` compiles librqbit's upload-disabled fast path: we stream INTO
+# RAM only and never seed, so rejecting inbound piece requests structurally (not
+# per-connection) keeps peers from draining our RAM budget by asking for pieces.
 librqbit = { path = "../../crates/librqbit", default-features = false, features = [
     "rust-tls",
+    "disable-upload",
 ] }
 thiserror = "2"
 # Integrity + format verification of the dynamically downloaded yt-dlp release
@@ -77,6 +85,16 @@ hex = "0.4"
 # emit progress. `futures-util` is already in the graph via reqwest; declaring
 # it directly just makes the `StreamExt` use explicit for this crate.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# `tentacle` (RAM piece store) error plumbing: the `TorrentStorage` trait methods
+# return `anyhow::Result`, and the store uses `bail!` / `.context()` for its
+# "not resident" / "not initialized" refusals.
+anyhow = "1"
+# `tentacle` guards the per-torrent piece map with a `parking_lot::Mutex` (faster,
+# no poisoning) so a panic while holding it cannot take down the player path.
+parking_lot = "0.12"
+# `tentacle` needs `Lengths` / `ValidPieceIndex` to decompose a file read into
+# piece + chunk steps. Same version librqbit itself pins, so Cargo unifies them.
+librqbit-core = { version = "9.1.0", default-features = false }
 
 # Pure-Rust YouTube/media extractor (embedded QuickJS for player challenges).
 # Replaces the external yt-dlp subprocess AND the Android Chaquopy Python
@@ -110,6 +128,9 @@ ndk-context = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }
+# `RamPieceStore` tests prove "zero disk writes" by measuring the byte size of a
+# real temp dir before/after a full write+verify cycle.
+tempfile = "3"
 
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }

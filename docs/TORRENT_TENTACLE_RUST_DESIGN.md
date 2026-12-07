@@ -58,7 +58,7 @@ flowchart TD
 ### 3.1 RAM-only `RamPieceStore`（`internal/piecestore` 移植）
 
 #### データ構造
-- **固定チャンクプール（`ChunkPool`）**: `CHUNK_SIZE = 256 KiB` の `Vec<u8>` フリーリスト。保持上限 `max_free = max(2, (budget / 4) / CHUNK_SIZE)`。ピース到達時に遅延確保。
+- **固定チャンクプール（`ChunkPool`）**: `CHUNK_SIZE = 256 KiB` の `Vec<u8>` フリーリスト。保持上限 `max_free = 8`（= 2 MiB 固定。旧 `max(2, (budget / 4) / CHUNK_SIZE)` 式では Android 64 MiB 予算で最大 16 MiB が pool に滞留し RSS 目標を圧迫するため、再生中の acquire/release 循環には 2 MiB で十分として固定上限へ変更）。ピース到達時に遅延確保。
 - **1 KiB 単位ビットマップ（`UnitSet`）**: `UNIT_SIZE = 1024`。任意オフセット書き込みの完全被覆 1 KiB unit のみを `1` とし、`run_from(unit_idx)` で連続書き込み済みバイト長を算出する。
 - **ピース状態（`PieceState`）**: `Empty → Partial → Written → Verified`。`write_count: u64` と `last_accessed: Instant` を保持。
 - **グローバルメモリ予算（Entei 補正）**:
@@ -68,7 +68,7 @@ flowchart TD
 
 #### 退避アルゴリズム（`SelectEvictions` + `StrandedPartials`）
 1. **通常 LRU 退避（Verified ピース限定）**:
-   - 条件: `filled >= budget * 90 / 100`、スロットル `1s`、定期スイープ `5s`。
+   - 条件: `filled >= budget * 90 / 100`、定期スイープ `5s`（通知時は `50ms` デバウンス）。
    - 候補: `allocated > 0 && state == Verified && !in_protected_windows(piece_idx)`（未完成ピースは通常 LRU 対象外）。
    - 順序: `last_accessed` 昇順 → `piece_idx` 昇順。`released > filled - budget` で停止。
    - **退避時の必須不変条件（`Patch 1` で原子実行）**:
@@ -77,9 +77,10 @@ flowchart TD
      3. 統計の整合更新: `hns.have_bytes -= piece_len`（`selected` なら `needed_bytes += piece_len`）、`stats.have_bytes -= piece_len`、`per_file_bytes[file] -= size_in_file`（完了側 `update_file_have_on_piece_completed` も先頭で `have` ビットを確認して冪等化し、再取得・競合時でも二重加算を防止）。※累積メトリクス `downloaded_and_checked_bytes` は減算しない。
      4. `RamPieceStore` が 256 KiB チャンクを `ChunkPool` へ返却し `state = Empty`。
 2. **保護ウィンドウ（`protected_windows`）と予算計算（Entei 補正を明記）**:
-   - 本家式 `protected = budget / max(n, 1) * 85 / 100` を採用。Android `64 MiB`・同時ストリーム `n = 3`（head + tail + player）時は 1 ストリームあたり保護上限 ≈ `18 MiB` となるため、**Patch 2 の可変 `readahead_bytes` を Phase 1 と同時に導入**して 32 MiB 固定窓による予算超過（退避候補 0 件）を防ぐ。
+   - 本家式 `protected = budget / max(n, 1) * 85 / 100` の動的保護上限は Phase 4（Streamer 統合）で導入予定。Phase 1B 時点の `compute_protected_windows` は、Edge 保護（先頭・末尾の `edge_zone`）＋各アクティブストリームの可変 `readahead_bytes`（player 主導リレー: `clamp(budget / 4, 4 MiB, 32 MiB)`＝Android `16 MiB`／Desktop `32 MiB`、背景 head/tail prefetch: `8 MiB`）で制御する。
    - **Edge 保護**: 先頭 `edge_zone`（MKV 巨大 Attachments 検出時は `void.end` 起点）＋末尾 `edge_zone`。単一定義として `edge_zone = min(max(piece_len, base_edge), budget / 4)`（Desktop `base_edge = 8 MiB`、Android `base_edge = 4 MiB`）。
-   - **Demand 保護**: 本家 `plan.go:91-96` 準拠で、ブロック中の Range 要求範囲（必要に応じ最大 `readahead` でクランプ）を保護。
+   - **Demand 保護**: 本家 `plan.go:91-96` 準拠で、ブロック中の Range 要求範囲（必要に応じ最大 `readahead` でクランプ）を保護（Phase 2 で本格導入）。
+   - **退避頻度**: 定期スイープ `5s` 周期 ＋ `on_piece_completed` 閾値超過時の `Notify::notify_one` 即時起床（`50ms` デバウンス）。
 3. **取り残し未完成ピース回収（`StrandedPartials`）**:
    - 本家 `torrent.go:16` / `evict.go:79-84` 準拠の **2 段判定**: 窓外かつ `last_accessed` が `STRANDED_IDLE = 20s` 超過の `Partial`/`Written` を候補抽出 → `write_count` スナップショット → `librqbit` 側で **`!inflight && !hashing`** を確認（ハッシュ検証中の解放による偽破損を完全防止）→ `write_count` 不変ならチャンク返却。
 
@@ -175,8 +176,9 @@ flowchart TD
 1. **Responsive モードの破損バイト送出リスク（受容事項）**: `FAST` モードでは SHA-1 完了前に mpv へバイトを返すため、初回破損チャンクが mpv のデコーダへ渡り一瞬のブロックノイズまたはフレームスキップが起き得る（2 回目で `STRICT` へ遷移し再発防止）。致命的な再生停止が発生した場合は `SeekSession` 側で自動シーク復帰する。
 2. **Android 64 MiB 予算と 16 MiB ピース**: `edge_zone = min(max(piece_len, 4 MiB), budget / 4)` でクランプし、巨大ピース Torrent でも再生ウィンドウを圧迫しない。
 3. **Android メモリ圧迫（`onTrimMemory`）**: バックグラウンド移行・再生停止時に `RamPieceStore` と `ChunkPool` を即時解放する。
-4. **Phase 0 レビューの既知の軽微指摘（LOW・非ブロッキング）**:
+4. **Phase 0 & Phase 1B レビューの既知の軽微指摘（LOW・非ブロッキング）**:
    - `mkv.rs:353-359`: 旧 `0xFF >> len` のコメント表現（`len == 8` は underflow ではなく 0 になる等価表現）。
    - `mkv.rs:319`: `start + VOID_HEADER_LEN <= end` は `end <= file_len` 検証後だが `saturating_sub` に統一可能。
    - `torrent.rs:94-98`: `HEADER_PROBE_TIMEOUT`（10s）の計測起点は `stream()` open 後（最悪 70s、GET 側は 15s で安全側タイムアウト）。
    - `torrent.rs:1278-1287`: 連続する同一趣旨のコメント段落の統合余地。
+   - `tentacle` 新規分の一部行（`piece_store.rs`, `unit_set.rs`, `torrent.rs`）に `cargo fmt` 相当の微整形余地、および `pwrite_all_vectored` の 32 KiB 固定スタック化余地・`pwrite_impl` 上書き時の `Verified` 維持判定・`disable-upload` 下での prefetch 終了〜初回 GET 間のピア獲得待機（実セッション E2E で検証予定）あり（いずれも非ブロッキング）。

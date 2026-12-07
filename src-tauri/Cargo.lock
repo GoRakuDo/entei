@@ -5569,6 +5569,7 @@ dependencies = [
 name = "tauri-plugin-modules"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arboard",
  "axum",
  "bytes",
@@ -5580,8 +5581,10 @@ dependencies = [
  "jni 0.21.1",
  "libc",
  "librqbit",
+ "librqbit-core",
  "log",
  "ndk-context",
+ "parking_lot",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

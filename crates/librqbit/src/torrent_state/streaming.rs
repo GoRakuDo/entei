@@ -167,6 +167,41 @@ impl TorrentStreams {
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.streams.iter().map(|s| s.value().file_id)
     }
+
+    /// Absolute piece ranges every active stream currently needs.
+    ///
+    /// Used by the RAM store's eviction sweeper to build its "protected windows": the
+    /// pieces an open stream is reading right now (plus one piece of backward slack for
+    /// an in-progress `poll_read`) must never be dropped, or the reader stalls while it
+    /// re-pulls them. Each stream contributes `start_piece.saturating_sub(1)..end_piece`
+    /// computed from its `position` and `readahead_bytes`, exactly matching the pieces
+    /// [`Self::iter_next_pieces`] queues — so "protected" and "being pulled" agree.
+    ///
+    /// Returns an empty vec when the torrent is not streaming anything yet (`Paused` /
+    /// `Initializing`), which is the caller's signal that nothing is window-protected.
+    pub(crate) fn active_piece_windows(&self, lengths: &Lengths) -> Vec<std::ops::Range<u32>> {
+        let dpl = lengths.default_piece_length() as u64;
+        if dpl == 0 {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        for s in self.streams.iter() {
+            let s = s.value();
+            let start = s.file_abs_offset + s.position;
+            let end = start
+                .saturating_add(s.readahead_bytes)
+                .min(s.file_abs_offset + s.file_len);
+            let start_piece = (start / dpl) as u32;
+            let end_piece = end.div_ceil(dpl) as u32;
+            if end_piece > start_piece {
+                // One piece of backward slack: `poll_read` may still be mid-read on the
+                // piece just before `start_piece`, so protect it from a concurrent evict.
+                let lo = start_piece.saturating_sub(1);
+                ranges.push(lo..end_piece);
+            }
+        }
+        ranges
+    }
 }
 
 pub struct FileStream {
@@ -432,6 +467,81 @@ impl ManagedTorrent {
 
         Ok(s)
     }
+
+    /// Piece ranges every active stream currently needs (see
+    /// [`TorrentStreams::active_piece_windows`]). Empty unless the torrent is
+    /// streaming (`Paused` / `Initializing` return `[]`).
+    ///
+    /// Called by the RAM store's sweeper through `handle.active_stream_piece_windows()`.
+    pub fn active_stream_piece_windows(&self) -> Vec<std::ops::Range<u32>> {
+        let Ok(streams) = self.streams() else {
+            return Vec::new();
+        };
+        let metadata = match self.metadata.load_full() {
+            Some(m) => m,
+            None => return Vec::new(),
+        };
+        let lengths = metadata.lengths();
+        streams.active_piece_windows(lengths)
+    }
+
+    /// Whether a piece is busy (in-flight or being SHA-1 hash-checked) and must not
+    /// have its backing bytes dropped by the RAM store's StrandedPartials sweep.
+    /// See [`TorrentStateLive::is_piece_busy`].
+    pub fn is_piece_busy(&self, piece_id: u32) -> bool {
+        // NB: this uses the raw `self.locked.read()`, not `TorrentStateLive::
+        // lock_read(label)` — the latter is only reachable *through* a live
+        // state, and here we may not even be Live (Paused / Initializing). The
+        // instrumented wrapper would also deadlock if called from inside a
+        // `lock_read` guard, which the caller of this free function must not.
+        let g = self.locked.read();
+        match &g.state {
+            crate::ManagedTorrentState::Live(l) => {
+                // Clone the Arc and drop our read guard first: the inner call takes the
+                // live state's own write lock (self-deadlock otherwise).
+                let live = l.clone();
+                drop(g);
+                live.is_piece_busy(piece_id)
+            }
+            // A paused torrent has no peers and nothing in flight, so nothing is busy.
+            crate::ManagedTorrentState::Paused(_) => false,
+            _ => false,
+        }
+    }
+
+    /// Reclaim an unfinished piece's bytes: clear its stale chunk-status bits without
+    /// losing the download (which stays re-acquirable via the stream window).
+    /// Returns `Ok(true)` when the partial was cleared. See
+    /// [`TorrentStateLive::evict_partial_piece`].
+    pub fn evict_partial_piece(&self, piece_id: u32) -> anyhow::Result<bool> {
+        let valid = self
+            .metadata
+            .load()
+            .as_ref()
+            .context("torrent is not resolved")?
+            .lengths()
+            .validate_piece_index(piece_id)
+            .context("piece_id out of range")?;
+        let g = self.locked.read();
+        match &g.state {
+            crate::ManagedTorrentState::Live(l) => {
+                let live = l.clone();
+                drop(g);
+                live.evict_partial_piece(valid)
+            }
+            crate::ManagedTorrentState::Paused(_) => {
+                // Paused mutates in place: drop the read guard, then re-check under a
+                // write lock (RwLock is not re-entrant).
+                drop(g);
+                let mut wg = self.locked.write();
+                match &mut wg.state {
+                    crate::ManagedTorrentState::Paused(p) => p.evict_partial_piece(valid),
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 impl FileStream {
@@ -589,5 +699,57 @@ mod tests {
         assert_eq!(s.queue(&l).count(), 3);
         s.set_readahead_bytes(piece_len as u64);
         assert_eq!(s.queue(&l).count(), 1);
+    }
+
+    // === Phase 1B: active_piece_windows (sweeper protection windows) ===
+
+    #[test]
+    fn active_piece_windows_includes_backward_slack() {
+        // 10 pieces of 16 KiB. A stream at the start of file 0 with a 2-piece
+        // readahead covers pieces 0..2; with the backward-slack rule the protected
+        // window widens to 0..2 (start_piece=0, saturating_sub(1) stays 0).
+        let l = make_lengths(10, 16384);
+        let streams = TorrentStreams::default();
+        streams.streams.insert(
+            0,
+            StreamState {
+                file_id: 0,
+                file_len: 16384 * 10,
+                file_abs_offset: 0,
+                position: 0,
+                waker: None,
+                readahead_bytes: 16384 * 2,
+            },
+        );
+        let windows = streams.active_piece_windows(&l);
+        assert_eq!(windows, vec![0..2], "start(0).sat_sub(1)=0 ..= end_piece 2");
+    }
+
+    #[test]
+    fn active_piece_windows_backward_slack_when_mid_file() {
+        // Position at the start of piece 3 (abs offset 3*16KiB), readahead 1 piece:
+        // start_piece = 3, end_piece = 4, so the window is 2..4 (backward slack of 1).
+        let l = make_lengths(10, 16384);
+        let streams = TorrentStreams::default();
+        streams.streams.insert(
+            0,
+            StreamState {
+                file_id: 0,
+                file_len: 16384 * 10,
+                file_abs_offset: 0,
+                position: 16384 * 3,
+                waker: None,
+                readahead_bytes: 16384,
+            },
+        );
+        let windows = streams.active_piece_windows(&l);
+        assert_eq!(windows, vec![2..4]);
+    }
+
+    #[test]
+    fn active_piece_windows_empty_when_no_streams() {
+        let l = make_lengths(10, 16384);
+        let streams = TorrentStreams::default();
+        assert!(streams.active_piece_windows(&l).is_empty());
     }
 }
