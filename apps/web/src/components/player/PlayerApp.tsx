@@ -2803,6 +2803,11 @@ export default function PlayerApp() {
   // first arm; later `waiting` bursts never postpone them.
   // Seek buffering deliberately keeps its own canplay-based clearing.
   useEffect(() => {
+    // Native torrent playback: libmpv owns the picture and the <video> shim
+    // carries no relay src, so the element never reports a first frame. The
+    // "Preparing video…" overlay would arm and sit for its full 3 s bound for
+    // nothing — skip the whole monitor while native rendering is active.
+    if (isMpvNative) return;
     // Source-scoped flags live in refs and reset only when the actual source
     // changes.
     // A new torrent relay URL resets the source-scoped latch.
@@ -3029,12 +3034,15 @@ export default function PlayerApp() {
       setIsStartBuffering(false);
     };
     // Torrent URL changes re-run this effect; cleanup cancels pending frame
-    // callbacks and timers before observing the next relay source.
+    // callbacks and timers before observing the next relay source. The
+    // `isMpvNative` guard at the top re-runs this when native mode flips so
+    // the monitor tears down (or never arms) for engine-rendered playback.
   }, [
     displayMediaType,
     torrentSession.active,
     torrentSession.mediaUrl,
     displayMediaUrl,
+    isMpvNative,
   ]);
 
   const handleVolumeChange = useCallback((val: number) => {
@@ -3554,16 +3562,29 @@ export default function PlayerApp() {
       if (overrideCue && media) {
         pauseTransport();
         if (mediaType === 'video' && videoRef.current) {
-          const seekController = new AbortController();
-          try {
-            await seekVideoSafely(
-              videoRef.current,
-              targetCue.start,
-              seekController.signal,
-            );
-          } catch {
-            // Seek failed or aborted — abort mining
-            return;
+          // Native mode: the <video> shim has no src (libmpv owns the relay),
+          // so waiting on its `seeked` event would hit the 5 s timeout. Seek
+          // the engine directly instead — its position is the real clock.
+          // Read the ref, not the `isMpvNative` state: this callback is
+          // memoised and would otherwise hold a stale closure.
+          if (mpvActiveRef.current) {
+            try {
+              await mpvSeek(targetCue.start);
+            } catch {
+              return;
+            }
+          } else {
+            const seekController = new AbortController();
+            try {
+              await seekVideoSafely(
+                videoRef.current,
+                targetCue.start,
+                seekController.signal,
+              );
+            } catch {
+              // Seek failed or aborted — abort mining
+              return;
+            }
           }
         } else {
           media.currentTime = targetCue.start;
@@ -3951,7 +3972,17 @@ export default function PlayerApp() {
         const video = videoRef.current!;
 
         try {
-          await seekVideoSafely(video, committedStart, abortController.signal);
+          // Native mode: the shim has no src, so `seeked` never fires and
+          // seekVideoSafely would block for its full 5 s timeout. Seek the
+          // engine directly; the frame capture below reads whatever the
+          // element can still provide. Read the ref, not the `isMpvNative`
+          // state: this callback is memoised and would otherwise hold a
+          // stale closure.
+          if (mpvActiveRef.current) {
+            await mpvSeek(committedStart);
+          } else {
+            await seekVideoSafely(video, committedStart, abortController.signal);
+          }
 
           if (!mountedRef.current || miningEpochRef.current !== epoch)
             return { ok: false, errorMsg: 'stale' };

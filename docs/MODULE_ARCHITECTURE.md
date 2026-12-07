@@ -348,7 +348,7 @@ APK には Windows 版のような「実行ファイルを同梱して spawn す
 
 | プラットフォーム | 再生エンジン | 主な設定 |
 | --- | --- | --- |
-| 全プラットフォーム共通（Windows / macOS / Linux / Android） | ネイティブ `libmpv`（Android は `io.github.midasvo:libmpv:1.4.0` AAR + Kotlin `MpvPlugin`） | `hwdec: auto` / `vo: gpu`（Android は `vo: gpu` + `gpu-context: android` + `gpu-api: opengl` + `opengl-es: yes` + `fbo-format: rgba8` + `hwdec: mediacodec-copy`） |
+| 全プラットフォーム共通（Windows / macOS / Linux / Android） | ネイティブ `libmpv`（Android は `io.github.midasvo:libmpv:1.4.0` AAR + Kotlin `MpvPlugin`） | `hwdec: auto` / `vo: gpu`（Android は `vo: mediacodec_embed` + `hwdec: mediacodec` + `PixelCopy` スクショ、WebView の Mali GL コンテキストと非衝突） |
 
 > **現行実装（`plugins/tauri-plugin-mpv`）:** mpv は **ネイティブメディアレンダラー（`wid` 埋め込み、GPU 映像描画、WASAPI 音声出力）** として稼働。WebView2 の背景透明化（`transparent: true`）と連携し、HEVC Rext (4:4:4 10-bit) や FLAC 音声を含む特殊コーデック動画を GPU/FFmpeg で直接デコード・描画する。HTML/CSS レイヤーは UI・字幕・シーク操作を担当し、`mpv_get_time` / `mpv_get_duration` と 200ms ポーリングで時刻・シーク位置を同期する。
 

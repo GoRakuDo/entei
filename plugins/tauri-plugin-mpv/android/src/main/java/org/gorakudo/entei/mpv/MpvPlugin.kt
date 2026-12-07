@@ -1,6 +1,11 @@
 package org.gorakudo.entei.mpv
 
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -14,10 +19,12 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import dev.jdtech.mpv.MPVLib
-import java.io.File
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 
 /**
  * The Android half of Entei's native mpv playback bridge, reached through
@@ -47,6 +54,17 @@ import java.util.concurrent.RejectedExecutionException
  * thread keeps create/init/destroy ordering trivially correct). Work that must
  * touch the view hierarchy — moving the [surfaceView] — hops to the UI thread
  * through [runOnUiThread]; everything else stays off it.
+ *
+ * Video output: `vo = mediacodec_embed` renders through Android's MediaCodec
+ * straight into the [SurfaceView] and never creates an OpenGL context. The
+ * previous `vo = gpu` path opened its own EGL/OpenGL ES context, which on
+ * MediaTek Mali GPUs faulted and reset the GPU — and because the Chromium
+ * WebView shares that GPU, every reset took the WebView's context down with it
+ * (`GL_UNKNOWN_CONTEXT_RESET_KHR`), flickering the whole screen black-and-white
+ * every frame. `mediacodec_embed` has no GL context to collide with, so the
+ * WebView's context is never reset. The cost is that mpv no longer owns the
+ * frame buffer: `screenshot-to-file` cannot read the picture back, so
+ * [mpv_screenshot] captures the [SurfaceView] with [PixelCopy] instead.
  */
 @TauriPlugin
 class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
@@ -58,10 +76,25 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         Thread(runnable, "entei-mpv").apply { isDaemon = false }
     }
 
+    /** UI-thread hop for view mutation. Never blocks the caller. */
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Background thread that receives [PixelCopy] results and does the JPEG
+     * encode there, so neither the UI thread nor [mpvThread] ever blocks on the
+     * capture. Created lazily on first screenshot, torn down in [onDestroy].
+     */
+    private var pixelCopyThread: HandlerThread? = null
+
     /** The live engine, created lazily on [mpvThread]. Null until then. */
     private var mpv: MPVLib? = null
 
-    /** Guards the one-shot `media ready` diagnostic log per loaded file. */
+    /**
+     * Guards the one-shot `media ready` diagnostic log per loaded file. Written
+     * and read on [mpvThread]; `@Volatile` keeps the reset in `mpv_load`
+     * visible to whichever thread runs the poll.
+     */
+    @Volatile
     private var mediaReadyLogged = false
 
     /** The native picture surface, inserted behind the WebView. */
@@ -69,6 +102,28 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
     /** The last Surface handed to us by the holder, kept for a deferred attach. */
     private var currentSurface: Surface? = null
+
+    /**
+     * Signals [mpv_load] that a usable Surface exists. `mediacodec_embed`
+     * cannot decode into a null window, so the load task waits (bounded) for
+     * this before `loadfile`. `@Volatile` because the latch is created on the
+     * command (UI) thread and awaited on [mpvThread]; the worker must observe
+     * the assignment. Counted down on the UI thread from [surfaceCreated].
+     */
+    @Volatile
+    private var surfaceLatch: CountDownLatch = CountDownLatch(0)
+
+    /**
+     * The video's real pixel size, read once the engine reports it. Used to
+     * letterbox the [SurfaceView] inside the page's rectangle so
+     * `mediacodec_embed`'s stretch-to-view fill keeps the aspect ratio. Reset
+     * per load; re-read on the position/duration poll until non-zero.
+     */
+    @Volatile
+    private var videoWidth: Int = 0
+
+    @Volatile
+    private var videoHeight: Int = 0
 
     /**
      * The rectangle the page last asked for, in physical pixels relative to the
@@ -94,16 +149,13 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         mpv?.let { return it }
         val instance = MPVLib.create(context)
             ?: throw IllegalStateException("MPVLib.create returned null: libmpv could not start")
-        // Options before init. `vo = gpu` + `gpu-context = android` +
-        // `gpu-api = opengl` / `opengl-es = yes` render through the GPU into
-        // the attached Surface, and `fbo-format = rgba8` keeps 10-bit sources
-        // from flickering on Mali's 16-bit FBO. `hwdec = mediacodec-copy`
-        // hardware-decodes HEVC Main 10 and copies the frame out, dodging the
-        // Surface-init race that makes zero-copy report a NULL window.
-        // `ao = audiotrack,opensles` is Android's native audio path.
-        // `pause = yes` holds the engine until Play, `sid = no` keeps mpv's
-        // subtitles off (Entei renders cues in HTML), and `osc = no` /
-        // `osd-level = 0` keep its UI off.
+        // Options before init. `vo = mediacodec_embed` + `hwdec = mediacodec`
+        // decode and render through Android's MediaCodec straight into the
+        // attached Surface with no OpenGL context (see the class doc for why
+        // the GL path had to go). `ao = audiotrack,opensles` is Android's
+        // native audio path. `pause = yes` holds the engine until Play,
+        // `sid = no` keeps mpv's subtitles off (Entei renders cues in HTML),
+        // and `osc = no` / `osd-level = 0` keep its UI off.
         for ((name, value) in BASE_OPTIONS) {
             instance.setOptionString(name, value)
         }
@@ -193,6 +245,50 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     }
 
     /**
+     * Post the [SurfaceView] visibility change that makes the holder create a
+     * Surface, counting [latch] down from [surfaceCreated] once it fires.
+     *
+     * Called on the command (UI) thread only when `currentSurface == null` —
+     * with a live surface there is nothing to wait for. When the page has sent
+     * real bounds they are applied verbatim; otherwise the view falls back to
+     * MATCH_PARENT so a first load still has a full-size surface to decode
+     * into. Runs on the UI thread via [runOnUiThread] and never blocks it.
+     */
+    private fun showSurfaceAndArm(latch: CountDownLatch) {
+        activity.runOnUiThread {
+            val view = surfaceView
+            if (view != null) {
+                val (x, y, w, h) = bounds
+                if (w > 0 && h > 0) {
+                    // Real bounds: shape the view to the page's rectangle.
+                    val params = view.layoutParams
+                    if (params is ViewGroup.MarginLayoutParams) {
+                        params.setMargins(x, y, 0, 0)
+                    }
+                    params.width = w
+                    params.height = h
+                    view.layoutParams = params
+                } else {
+                    // No bounds yet: fall back to a full-content-view surface
+                    // so the first load has something to decode into. The
+                    // page's first `mpv_set_bounds` reshapes it right after.
+                    view.layoutParams = android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    )
+                }
+                view.visibility = View.VISIBLE
+            }
+            // If a surface already came back between the null check and this
+            // post, release the wait immediately rather than letting it run to
+            // the timeout.
+            if (currentSurface != null) {
+                latch.countDown()
+            }
+        }
+    }
+
+    /**
      * Move and resize the surface to the page's rectangle, on the UI thread.
      *
      * A rectangle without area is a HIDE request, not a 0x0 resize: the page
@@ -201,6 +297,14 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
      * [SurfaceView] behind the WebView, which flickered black-and-white over
      * whatever was on screen. Hiding the view also destroys its Surface, whose
      * `surfaceDestroyed` detaches it from the engine.
+     *
+     * When the video's real size is known ([videoWidth]/[videoHeight]), the
+     * view is letterboxed INSIDE the requested rectangle at the video's aspect
+     * ratio. `mediacodec_embed` stretches its picture across the whole view, so
+     * without this a 16:9 video in a differently-shaped frame would be
+     * distorted; fitting the view to the picture keeps the proportions. With no
+     * size yet the rectangle is used as-is and [refreshVideoSize] re-applies it
+     * once the size arrives.
      *
      * `onDone` runs on the UI thread only after the reassigned `layoutParams`
      * have been through a real layout traversal (`view.post`), so a caller
@@ -222,40 +326,72 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
                 view.post { onDone() }
                 return@runOnUiThread
             }
+            val (frameX, frameY, frameW, frameH) = letterbox(x, y, w, h)
             val params = view.layoutParams
             if (params is ViewGroup.MarginLayoutParams) {
-                params.setMargins(x, y, 0, 0)
+                params.setMargins(frameX, frameY, 0, 0)
             }
-            params.width = w
-            params.height = h
+            params.width = frameW
+            params.height = frameH
             view.layoutParams = params
             view.visibility = View.VISIBLE
-            Log.i(TAG, "surface bounds applied: ${w}x${h} @($x,$y)")
+            if (frameW != w || frameH != h) {
+                Log.i(
+                    TAG,
+                    "surface bounds applied (letterboxed): ${frameW}x${frameH} " +
+                        "@($frameX,$frameY) inside ${w}x${h} @($x,$y)",
+                )
+            } else {
+                Log.i(TAG, "surface bounds applied: ${w}x${h} @($x,$y)")
+            }
             view.post { onDone() }
         }
     }
 
+    /**
+     * Fit the video's aspect ratio inside the `(x, y, w, h)` rectangle,
+     * centred. Falls back to the rectangle itself when the video size is
+     * unknown or degenerate. Runs on the UI thread; reads only volatile ints.
+     */
+    private fun letterbox(x: Int, y: Int, w: Int, h: Int): IntArray {
+        val vw = videoWidth
+        val vh = videoHeight
+        if (vw <= 0 || vh <= 0 || w <= 0 || h <= 0) return intArrayOf(x, y, w, h)
+        val videoAspect = vw.toDouble() / vh.toDouble()
+        val boxAspect = w.toDouble() / h.toDouble()
+        val fitW: Int
+        val fitH: Int
+        if (videoAspect > boxAspect) {
+            // Video is wider: fill the width, shrink the height.
+            fitW = w
+            fitH = Math.max(1, Math.round(w / videoAspect).toInt())
+        } else {
+            // Video is taller (or equal): fill the height, shrink the width.
+            fitH = h
+            fitW = Math.max(1, Math.round(h * videoAspect).toInt())
+        }
+        val fitX = x + (w - fitW) / 2
+        val fitY = y + (h - fitH) / 2
+        return intArrayOf(fitX, fitY, fitW, fitH)
+    }
+
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
-            currentSurface = holder.surface
+            // UI thread: capture the Surface reference here so the worker gets
+            // a stable value regardless of what the holder reports later.
+            val surface = holder.surface
+            currentSurface = surface
             Log.i(TAG, "surfaceCreated")
-            // Attach on the mpv thread; if the engine does not exist yet,
-            // ensureMpv attaches the stored surface when it is created.
+            // Release a waiting `mpv_load` (if any) before attaching, so the
+            // load task observes `currentSurface != null` when it proceeds.
+            surfaceLatch.countDown()
             try {
                 mpvThread.execute {
-                    val engine = mpv ?: return@execute
-                    engine.attachSurface(holder.surface)
-                    // `surfaceCreated` can land after `surfaceChanged` (or
-                    // without one yet), so size the surface here too rather
-                    // than relying on ordering between the two callbacks.
-                    holder.surfaceFrame?.let { frame ->
-                        if (frame.width() > 0 && frame.height() > 0) {
-                            engine.setPropertyString(
-                                "android-surface-size",
-                                "${frame.width()}x${frame.height()}",
-                            )
-                        }
-                    }
+                    // `mediacodec_embed` sizes its output from the SurfaceView's
+                    // layout, so only the attach is needed here — there is no
+                    // `android-surface-size` to push (that property drives the
+                    // GL vo's viewport, which this path does not use).
+                    mpv?.attachSurface(surface)
                 }
             } catch (_: RejectedExecutionException) {
             }
@@ -264,13 +400,8 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             currentSurface = holder.surface
             Log.i(TAG, "surfaceChanged: ${width}x${height}")
-            try {
-                mpvThread.execute {
-                    val engine = mpv ?: return@execute
-                    engine.setPropertyString("android-surface-size", "${width}x${height}")
-                }
-            } catch (_: RejectedExecutionException) {
-            }
+            // No engine call: `mediacodec_embed` follows the SurfaceView layout
+            // (see `surfaceCreated`), so a resize needs no property push.
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -298,26 +429,44 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         // the first frames decode into nothing. Tauri runs @Command on the UI
         // thread, so this creates the view synchronously when needed.
         ensureSurfaceView()
-        // A page that has not sent `mpv_set_bounds` yet still has `bounds` at
-        // `[0,0,0,0]`, and the view was added GONE — so no Surface would ever
-        // be created and `mpv_load` would decode into a null window. Fall back
-        // to a full-content-view, VISIBLE surface for the first load; the
-        // page's first real `mpv_set_bounds` reshapes it right after.
-        if (bounds[2] <= 0 || bounds[3] <= 0) {
-            activity.runOnUiThread {
-                surfaceView?.let { view ->
-                    view.layoutParams = android.widget.FrameLayout.LayoutParams(
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                    )
-                    view.visibility = View.VISIBLE
-                }
-            }
+        // Arm the wait ONLY when no surface is live yet: `mediacodec_embed`
+        // needs a Surface before `loadfile`, but with `currentSurface` already
+        // set the worker can proceed straight away. The latch is created and
+        // assigned on THIS (command/UI) thread and awaited on the worker, so
+        // the `@Volatile` field is what makes the assignment visible across
+        // the two threads; the worker awaits the same local instance.
+        val latch = if (currentSurface == null) {
+            val fresh = CountDownLatch(1)
+            surfaceLatch = fresh
+            showSurfaceAndArm(fresh)
+            fresh
+        } else {
+            null
         }
         Log.i(TAG, "mpv_load: ${describeUrl(url)}")
-        mediaReadyLogged = false
         onMpvThread(invoke) {
             val engine = ensureMpv()
+            // `mediacodec_embed` needs a live Surface. Wait (bounded) for
+            // `surfaceCreated` — the latch is counted down on the UI thread —
+            // so `loadfile` never decodes into a null window. This runs on the
+            // worker, so the UI thread is never blocked.
+            if (latch != null) {
+                val surfaced = latch.await(SURFACE_WAIT_SECONDS, TimeUnit.SECONDS)
+                // `vo = mediacodec_embed` requires a non-zero WinID: without a
+                // Surface it cannot open a MediaCodec output at all, so a
+                // timeout that still leaves no surface is a hard failure —
+                // reject rather than decode into a null window.
+                if (!surfaced || currentSurface == null) {
+                    throw IllegalStateException(
+                        "native video surface not ready after ${SURFACE_WAIT_SECONDS}s",
+                    )
+                }
+            }
+            // Reset the per-load guards on the worker that will set/read them,
+            // so neither flag is ever written from two threads.
+            mediaReadyLogged = false
+            videoWidth = 0
+            videoHeight = 0
             engine.command(arrayOf("loadfile", url, "replace"))
             // `loadfile` starts the engine's own clock, so the hold is
             // re-asserted here exactly like the desktop plugin does.
@@ -359,6 +508,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     fun mpv_get_time(invoke: Invoke) {
         onMpvThread(invoke) {
             val value = mpv?.getPropertyDouble("time-pos")
+            refreshVideoSize()
             numberResult(value)
         }
     }
@@ -368,6 +518,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         onMpvThread(invoke) {
             val value = mpv?.getPropertyDouble("duration")
             maybeLogMediaReady(value)
+            refreshVideoSize()
             numberResult(value)
         }
     }
@@ -384,6 +535,29 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         val hwdec = runCatching { engine.getPropertyString("hwdec-current") }.getOrNull() ?: "?"
         val vo = runCatching { engine.getPropertyString("vo") }.getOrNull() ?: "?"
         Log.i(TAG, "media ready: duration=$duration hwdec=$hwdec vo=$vo")
+    }
+
+    /**
+     * Read the video's real pixel size once it is available and re-fit the
+     * view. `dwidth`/`dheight` only become non-zero after the first frame is
+     * decoded, so this retries on every position/duration poll until it lands;
+     * once [videoWidth]/[videoHeight] are set it is a cheap no-op. On the poll
+     * that first succeeds it re-applies the current bounds so the
+     * [SurfaceView] letterboxes to the picture's aspect ratio.
+     */
+    private fun refreshVideoSize() {
+        if (videoWidth > 0 && videoHeight > 0) return
+        val engine = mpv ?: return
+        val width = runCatching { engine.getPropertyInt("dwidth") }.getOrNull() ?: 0
+        val height = runCatching { engine.getPropertyInt("dheight") }.getOrNull() ?: 0
+        if (width > 0 && height > 0) {
+            videoWidth = width
+            videoHeight = height
+            Log.i(TAG, "video size: ${width}x${height}")
+            // Now that the aspect ratio is known, re-fit the view. The page's
+            // rectangle is unchanged; only the letterbox inside it moves.
+            applyBoundsOnUi()
+        }
     }
 
     /**
@@ -443,10 +617,28 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     /**
      * Capture the current frame as a JPEG data URL.
      *
-     * mpv writes the frame to a cache file (`screenshot-to-file`), which is
-     * read back, encoded, and removed before the answer is sent — the same
-     * contract as the desktop plugin, so the web layer's mining flow needs no
+     * `mediacodec_embed` renders through MediaCodec straight into the
+     * [SurfaceView], so mpv's own `screenshot-to-file` has no frame buffer to
+     * read and fails. Instead the current [SurfaceView] frame is captured with
+     * [PixelCopy] (API 26+, our minSdk) into a bitmap pre-scaled to the
+     * [MAX_SCREENSHOT_EDGE] long edge — PixelCopy scales the surface into the
+     * destination, so no full-size bitmap or second scaled copy is needed —
+     * then encoded as a quality-[SCREENSHOT_QUALITY] JPEG on the
+     * [pixelCopyThread] and returned as the same `data:image/jpeg;base64,...`
+     * the desktop plugin produces, so the web layer's mining flow needs no
      * platform branch.
+     *
+     * Note: `mode` is accepted for wire compatibility with the desktop command
+     * but has no effect here — the captured frame is whatever the Surface is
+     * showing, and Entei renders subtitles in HTML above it, so a
+     * `subtitles` capture is identical to a `video` capture.
+     *
+     * Threading: the view read, the pre-scaled bitmap allocation and the
+     * request are all issued inside [activity.runOnUiThread] (PixelCopy needs
+     * a laid-out view whose surface is valid), with [ensurePixelCopyHandler]
+     * as the callback looper, so the encode + resolve happen on that
+     * background thread and neither the UI thread nor [mpvThread] ever blocks
+     * on the capture.
      */
     @Command
     fun mpv_screenshot(invoke: Invoke) {
@@ -455,25 +647,84 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
             invoke.reject("screenshot mode must be `video` or `subtitles`")
             return
         }
-        onMpvThread(invoke) {
-            val engine = ensureMpv()
-            val file = File(context.cacheDir, "entei-screenshot-${System.nanoTime()}.jpg")
+        // Everything that touches the view — its size, its surface and the
+        // PixelCopy request itself — runs on the UI thread so this command
+        // makes no assumption about the calling thread. The capture's
+        // callback answers on [pixelCopyThread].
+        activity.runOnUiThread {
+            val view = surfaceView
+            if (view == null || view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+                invoke.reject("native surface is not visible; nothing to capture")
+                return@runOnUiThread
+            }
+            val surface = view.holder.surface
+            if (surface == null || !surface.isValid) {
+                invoke.reject("native surface is not ready; nothing to capture")
+                return@runOnUiThread
+            }
+            val handler = ensurePixelCopyHandler()
+            // Pre-scale the destination to the long-edge cap so PixelCopy hands
+            // us a right-sized bitmap (it scales the surface into the
+            // destination) and we never allocate a full-resolution frame plus a
+            // scaled copy.
+            val srcW = view.width
+            val srcH = view.height
+            val scale = Math.min(
+                1.0,
+                MAX_SCREENSHOT_EDGE.toDouble() / Math.max(srcW, srcH).toDouble(),
+            )
+            val targetW = Math.max(1, Math.round(srcW * scale).toInt())
+            val targetH = Math.max(1, Math.round(srcH * scale).toInt())
+            val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            // `request` can throw synchronously (bad view/surface) before the
+            // callback ever runs; recycle then too so no path leaks the bitmap.
             try {
-                val rc = engine.commandWithResult(
-                    arrayOf("screenshot-to-file", file.absolutePath, mode),
-                )
-                if (rc < 0) {
-                    throw IllegalStateException("screenshot failed with mpv error $rc")
-                }
-                val bytes = file.readBytes()
-                val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                val result = JSObject()
-                result.put("result", "data:image/jpeg;base64,$encoded")
-                result
-            } finally {
-                file.delete()
+                PixelCopy.request(
+                view,
+                bitmap,
+                { copyResult ->
+                    // Background (pixelCopyThread): encode + answer here so the
+                    // UI thread is never touched by the capture.
+                    try {
+                        if (copyResult != PixelCopy.SUCCESS) {
+                            invoke.reject("PixelCopy failed with result $copyResult")
+                            return@request
+                        }
+                        val encoded = encodeJpegDataUrl(bitmap)
+                        val result = JSObject()
+                        result.put("result", encoded)
+                        invoke.resolve(result)
+                    } catch (error: Throwable) {
+                        Log.e(TAG, "screenshot encode failed", error)
+                        invoke.reject(error.message ?: "screenshot failed")
+                    } finally {
+                        bitmap.recycle()
+                    }
+                },
+                handler,
+            )
+            } catch (error: Throwable) {
+                bitmap.recycle()
+                Log.e(TAG, "screenshot request failed", error)
+                invoke.reject(error.message ?: "screenshot failed")
             }
         }
+    }
+
+    /** The handler for [pixelCopyThread], creating the thread on first use. */
+    private fun ensurePixelCopyHandler(): Handler {
+        pixelCopyThread?.let { return Handler(it.looper) }
+        val thread = HandlerThread("entei-mpv-pixelcopy").apply { start() }
+        pixelCopyThread = thread
+        return Handler(thread.looper)
+    }
+
+    /** Encode [bitmap] as a quality-[quality] JPEG `data:` URL. */
+    private fun encodeJpegDataUrl(bitmap: Bitmap, quality: Int = SCREENSHOT_QUALITY): String {
+        val output = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
+        val encoded = android.util.Base64.encodeToString(output.toByteArray(), android.util.Base64.NO_WRAP)
+        return "data:image/jpeg;base64,$encoded"
     }
 
     /** Wrap an optional mpv number in the `{ result: number | null }` envelope. */
@@ -506,11 +757,22 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         } catch (_: RejectedExecutionException) {
         }
         mpvThread.shutdown()
+        pixelCopyThread?.quitSafely()
+        pixelCopyThread = null
         super.onDestroy(activity)
     }
 
     companion object {
         private const val TAG = "EnteiMpv"
+
+        /** How long `mpv_load` waits for a Surface before loading anyway. */
+        private const val SURFACE_WAIT_SECONDS = 3L
+
+        /** Long-edge cap for a mining screenshot, matching the web layer. */
+        private const val MAX_SCREENSHOT_EDGE = 1920
+
+        /** JPEG quality for a mining screenshot. */
+        private const val SCREENSHOT_QUALITY = 90
 
         /**
          * Mask a media URL for diagnostics: scheme + path length only, so no
@@ -526,21 +788,20 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
          * [ensureMpv] for what each one guarantees. Order mirrors the desktop
          * `lib.rs` `BASE_OPTIONS`.
          *
-         * Android GPU notes: `fbo-format = rgba8` keeps the 10-bit
-         * (`yuv420p10`) SW path from flickering black-and-white on Mali, whose
-         * OpenGL ES FBO is 16-bit and cannot hold the extra bits cleanly.
-         * `hwdec = mediacodec-copy` (not the zero-copy `mediacodec`) avoids the
-         * `android.view.Surface` initialisation race that reports
-         * `Both surface and native_window are NULL` and drops HW decode.
+         * Android video notes: `vo = mediacodec_embed` renders through
+         * MediaCodec into the attached Surface and creates no OpenGL context,
+         * so it cannot collide with (and reset) the Chromium WebView's shared
+         * GPU context the way `vo = gpu` did on Mali. `hwdec = mediacodec` is
+         * the zero-copy decoder that feeds that output directly.
+         *
+         * `hwdec-codecs` is deliberately left at mpv's default list: the
+         * default tracks what the device's MediaCodec actually reports
+         * support for, whereas pinning a list (the old `all`) made mpv waste
+         * decode attempts on codecs the hardware cannot handle.
          */
         private val BASE_OPTIONS: List<Pair<String, String>> = listOf(
-            "vo" to "gpu",
-            "gpu-context" to "android",
-            "gpu-api" to "opengl",
-            "opengl-es" to "yes",
-            "fbo-format" to "rgba8",
-            "hwdec" to "mediacodec-copy",
-            "hwdec-codecs" to "all",
+            "vo" to "mediacodec_embed",
+            "hwdec" to "mediacodec",
             "ao" to "audiotrack,opensles",
             "audio-channels" to "stereo",
             "osc" to "no",

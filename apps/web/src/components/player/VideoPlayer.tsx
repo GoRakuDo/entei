@@ -8,7 +8,10 @@ import { forwardRef, useCallback } from 'react';
 import { classifyMediaError } from '@/features/player/media-url';
 
 interface VideoPlayerProps {
-  src: string;
+  /** Media source. Omitted (undefined) when nativeRender is showing a
+   *  loopback relay — libmpv owns that stream and the element must not open a
+   *  second Range request against it. */
+  src?: string;
   isLoading: boolean;
   error: string | null;
   errorLabel?: string;
@@ -26,6 +29,26 @@ interface VideoPlayerProps {
   onPause: () => void;
   onLoaded: () => void;
   onError: (error: string) => void;
+}
+
+/**
+ * Whether `url` points at a loopback relay (`http://127.0.0.1` / `http://localhost`).
+ * These are the native torrent / Android content / YouTube relays that libmpv
+ * also opens — mounting the same URL on the HTML element would make it issue a
+ * SECOND Range request and steal bandwidth + piece priority from the engine.
+ * Desktop local files use `asset://` (or a `blob:`), which the element must
+ * keep so it still reports `videoWidth`/`videoHeight` for non-16:9 layout.
+ */
+export function isLoopbackRelayUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    );
+  } catch {
+    return false;
+  }
 }
 
 export const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
@@ -130,11 +153,23 @@ export const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
        and clear the error. crossOrigin="anonymous" makes the
        element fetch its source with CORS instead of no-cors — without it
        the browser issues an opaque no-cors request that ORB (Opaque
-       Response Blocking) rejects for a cross-origin media response. */
+       Response Blocking) rejects for a cross-origin media response.
+
+       Native render mode drops the `src` ONLY for loopback relay URLs: libmpv owns
+       the picture and sound for those, so a mounted relay URL would make the
+       element open a SECOND Range request against the torrent / content relay
+       and steal bandwidth / piece priority from the engine. Desktop local
+       `asset://` files keep their `src` — the element is the only source of
+       `videoWidth`/`videoHeight` there, which non-16:9 layout needs. The
+       element stays mounted as the timing/transport shim either way. */
+    const mountSrc =
+      nativeRender && src !== undefined && isLoopbackRelayUrl(src)
+        ? undefined
+        : src;
     const videoElement = (
       <video
         ref={ref}
-        src={src}
+        src={mountSrc}
         muted={nativeRender}
         crossOrigin="anonymous"
         className="entei-player-video"

@@ -445,19 +445,29 @@ fn remaining(deadline: tokio::time::Instant) -> Duration {
 }
 
 /// Wait (bounded) until the file's first byte is on disk.
-async fn wait_first_byte(handle: &TorrentHandle, file_id: usize, deadline: tokio::time::Instant) {
+///
+/// Returns whether the one-byte probe actually read a byte before the
+/// deadline. A `false` return covers every way the wait can come up empty —
+/// the file stream could not be opened (`stream()` failed), the file reports
+/// zero length, the budget was already spent, or the read timed out / errored
+/// — and the caller logs the session stats alongside it to tell a "no peers"
+/// stall from a "peers but no data" one.
+async fn wait_first_byte(handle: &TorrentHandle, file_id: usize, deadline: tokio::time::Instant) -> bool {
     let Ok(mut stream) = handle.clone().stream(file_id).await else {
-        return;
+        return false;
     };
     if stream.len() == 0 {
-        return;
+        return false;
     }
     let budget = remaining(deadline);
     if budget.is_zero() {
-        return;
+        return false;
     }
     let mut probe = [0u8; 1];
-    let _ = tokio::time::timeout(budget, stream.read(&mut probe)).await;
+    match tokio::time::timeout(budget, stream.read(&mut probe)).await {
+        Ok(Ok(read)) => read > 0,
+        _ => false,
+    }
 }
 
 /// Is this path a Matroska-family container whose header we can inspect?
@@ -783,7 +793,30 @@ pub async fn select_torrent_files(
     }
 
     let scan_deadline = tokio::time::Instant::now() + TRACK_SCAN_TIMEOUT;
-    wait_first_byte(&handle, video.index, scan_deadline).await;
+    let first_byte_ready = wait_first_byte(&handle, video.index, scan_deadline).await;
+    // Diagnostic (numbers + bool only — no magnet, tracker, infohash or URL):
+    // tells a 20 s `wait_first_byte` timeout apart from a real slow start.
+    // `peers_live == 0` means peer discovery found nobody to pull from;
+    // `peers_live > 0 && !first_byte_ready` means peers exist but the first
+    // piece was never delivered (scheduling / choke / missing priority).
+    // `target` routes the line to the app's `EnteiTrace` logcat tag on
+    // Android (the `android_logger` subscriber filters on it), matching how
+    // the rest of the plugin's diagnostics reach the device log.
+    let stats = handle.stats();
+    let peers_live = stats
+        .live
+        .as_ref()
+        .map(|live| live.snapshot.peer_stats.live as usize)
+        .unwrap_or(0);
+    log::info!(
+        target: "EnteiTrace",
+        "torrent select: first-byte wait finished (peers_live={}, progress_bytes={}, total_bytes={}, first_byte_ready={}, finished={})",
+        peers_live,
+        stats.progress_bytes,
+        stats.total_bytes,
+        first_byte_ready,
+        stats.finished
+    );
     let track_report =
         read_mkv_track_report(&handle, video.index, &video.path, scan_deadline).await;
 

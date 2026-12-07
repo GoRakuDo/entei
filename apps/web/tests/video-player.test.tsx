@@ -370,6 +370,33 @@ describe('VideoPlayer', () => {
     expect(container.querySelector('video')?.muted).toBe(true);
   });
 
+  it('drops the src in native render mode for a loopback relay so the element never opens a second Range request', () => {
+    // libmpv owns the picture and sound for the torrent/content relay; a
+    // mounted relay URL would make the element fetch the same loopback relay
+    // alongside the engine and steal bandwidth + piece priority. The element
+    // stays mounted, just source-less.
+    const { container } = render(
+      <VideoPlayer {...makeProps({ nativeRender: true })} />,
+    );
+    const video = container.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute('src')).toBeNull();
+    expect(video?.hasAttribute('src')).toBe(false);
+  });
+
+  it('keeps the src in native render mode for a desktop asset:// file so videoWidth/videoHeight stay available', () => {
+    // Desktop local files are not relays: the element is the only source of
+    // videoWidth/videoHeight (non-16:9 layout), so its src must survive even
+    // though libmpv paints the picture.
+    const assetSrc = 'asset://localhost/Z:/media/movie.mkv';
+    const { container } = render(
+      <VideoPlayer {...makeProps({ src: assetSrc, nativeRender: true })} />,
+    );
+    const video = container.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute('src')).toBe(assetSrc);
+  });
+
   it('keeps the decode error out of the surface in native render mode (the engine paints the picture)', () => {
     const onError = vi.fn();
     const { container } = render(
