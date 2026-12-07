@@ -1,0 +1,181 @@
+# Entei Torrent Streaming Engine — Tiramisu (Tentacle) Rust 1:1 移植設計書 (v2)
+
+- **作成日**: 2026-12-07（v2: 独立設計レビューの BLOCKER 5 件・HIGH 7 件・KISS 整理を全反映）
+- **対象**: `plugins/tauri-plugin-modules/src/torrent/` および `crates/librqbit/`（最小ローカルフォーク）
+- **参照元**: `MrRobotoGit/tiramisu` (`HEAD 2949797`, `internal/piecestore`, `internal/streamer`, `internal/bridge`, `internal/app`, `internal/anacrolix-torrent`)
+- **ライセンス方針**: Tiramisu は GPLv3 のため Go コードの直接流用・`cgo` 同梱は行わず、**クリーンルームでアルゴリズム・定数・状態遷移のみを Rust へ移植**する。基盤の `librqbit 9.1.0` は Apache-2.0。
+
+---
+
+## 1. 目的と背景
+
+Entei の動画プレイヤー（Windows / Android 共通）で、Magnet URI 再生の **即時開始（目標：プリウォーム有効時 Android でも < 1.0s、コールド時 2〜4s）・任意シーク 1 秒未満・Torrent データのディスク書き込みゼロ（RAM-only）** を実現する。
+
+### 現行 `librqbit 9.1.0`（無改造）の限界（実ソース調査で確定）
+1. **RAM-only + LRU 退避が構造的に不可能**: `StorageFactory` / `TorrentStorage` は公開されているが、ピースを RAM から退避した際に `chunk_tracker` の `have` ビットを 0 へ戻す API が存在しない（`mark_piece_broken_if_not_have` は `have == true` で即 `return`）。退避済みピースへ再シークすると `FileStream::poll_read` が永久エラーになる。
+2. **先読み窓と優先度が固定**: `PER_STREAM_BUF_DEFAULT`（`streaming.rs:29`）が 32 MiB 固定であり、Android 64 MiB 予算下で 3 ストリーム（head + tail + player）を開くと保護窓が予算を超過し退避不能になる。
+3. **シーク時の旧 HTTP ストリーム残留**: mpv が新 `Range` を送っても旧レスポンスの `FileStream` がソケット閉鎖まで生き残り帯域を奪う。
+4. **未検証チャンク即返し（Responsive）と PEXChurn が欠落**: `FileStream` は SHA-1 完了（`on_piece_completed`）まで起きず、役立たずピアを 3 秒で切る積極的なスロット解放がない。
+
+### アーキテクチャ選択（トレードオフ）
+| 案 | 概要 | 判定 |
+|---|---|---|
+| (A) `librqbit` 無改造＋外部ラッパー | LRU 退避＝再シーク時の永久データロス（Android 64 MiB で成立不可） | ❌ 却下 |
+| (B) **`crates/librqbit` 最小ローカルフォーク（4 パッチ）＋ Rust `tentacle` モジュール** | BT プロトコル実装（DHT/PEX/uTP/choke/既存 steal）を再利用しつつ不足点のみパッチ。単一 Rust ビルド・Android/Windows 完全統一・ライセンス安全 | ✅ **採用** |
+| (C) BT プロトコルごとゼロから Rust 自作 | 保守負債が過大（KISS 違反） | ❌ 却下 |
+| (D) Go 製 Tentacle を共有ライブラリ（`cgo`）同梱 | GPLv3 感染・クロスビルド肥大化・APK 増加 | ❌ 却下 |
+
+#### `crates/librqbit` のフォーク管理方式
+- `librqbit 9.1.0` のコアソースのみ（`webui/`・`examples/`・`desktop/` は除外）を `crates/librqbit/` へ配置。
+- `plugins/tauri-plugin-modules/Cargo.toml` でバージョンレンジ指定（`"9.1"`）をやめ、**明示的 path 依存** `librqbit = { path = "../../crates/librqbit", default-features = false, features = ["rust-tls"] }` で固定する（9.2 公開時に静かに上流へ戻る事故を防止）。
+
+---
+
+## 2. 全体アーキテクチャ
+
+Tiramisu の FUSE 層（Linux/Plex 向け）は不要。**Entei 既存のローカルループバック HTTP Range（`relay.rs`）＋ MKV 仮想 Void スキップへ置き換え、内側の制御ロジックを Rust で移植**する。
+
+```mermaid
+flowchart TD
+    MPV["mpv (Windows / Android :mpv)<br/>Range: bytes=start-"] -->|"127.0.0.1 HTTP Range"| RELAY["relay.rs<br/>SeekSession + VoidAwareReader<br/>(MKV 巨大 Attachments 0ms スキップ)"]
+
+    RELAY -->|"Read / Seek / Cancel"| STREAMER["tentacle::streamer<br/>Kind (Stream/Demand/Prefetch)<br/>Priority 順序 / Stall-Risk / Pin"]
+
+    STREAMER -->|"Control (優先度順序 / Pressure)"| RQBIT["crates/librqbit (最小 4 パッチ)<br/>disable_upload = true<br/>Patch 1: mark_piece_evicted + hashing flag<br/>Patch 2: StreamOptions + readable_run + chunk wake<br/>Patch 3: PEXChurn (3s probe / 30s cooldown)<br/>Patch 4: セッション内 Peer Ban (累積 N 回)"]
+
+    STREAMER -->|"mode 判定 (FAST/STRICT)"| SHIELD["tentacle::AdaptiveShield<br/>FAST (既定) ↔ STRICT (2回目破損)<br/>30s→+30s→最大30m クリーン復帰"]
+    RQBIT -->|"on_corruption コールバック"| SHIELD
+
+    RQBIT <-->|"TorrentStorage + readable_run + mark_piece_evicted"| STORE["tentacle::RamPieceStore<br/>256 KiB ChunkPool (フリーリスト)<br/>1 KiB UnitSet ビットマップ<br/>Verified-only LRU 退避 (Global 64/256 MiB)"]
+```
+
+*(責務分離: `Responsive` の可否判定は `Streamer` が `AdaptiveShield` を参照して行い、`RamPieceStore` 自体は純粋なメモリ格納・`readable_run` 報告・退避に専念する。)*
+
+---
+
+## 3. コンポーネント詳細設計
+
+### 3.1 RAM-only `RamPieceStore`（`internal/piecestore` 移植）
+
+#### データ構造
+- **固定チャンクプール（`ChunkPool`）**: `CHUNK_SIZE = 256 KiB` の `Vec<u8>` フリーリスト。保持上限 `max_free = max(2, (budget / 4) / CHUNK_SIZE)`。ピース到達時に遅延確保。
+- **1 KiB 単位ビットマップ（`UnitSet`）**: `UNIT_SIZE = 1024`。任意オフセット書き込みの完全被覆 1 KiB unit のみを `1` とし、`run_from(unit_idx)` で連続書き込み済みバイト長を算出する。
+- **ピース状態（`PieceState`）**: `Empty → Partial → Written → Verified`。`write_count: u64` と `last_accessed: Instant` を保持。
+- **グローバルメモリ予算（Entei 補正）**:
+  - 本家は per-torrent `128 MiB` だが、Entei では OOM 防止のため **プロセス全体のグローバル予算** を強制する（Android: `64 MiB` / Desktop: `256 MiB`）。
+  - ストリーミングセッションは **`SessionOptions.disable_upload = true`** で運用する（退避済みピースに対する外部ピアからのアップロード要求で `on_download_request` が `bail!` してピアが落ちる事故を構造的に防止し、帯域・メモリも節約）。
+  - `Session::new_with_opts` のストレージファクトリに `RamPieceStoreFactory` を渡し、**Torrent データのディスク書き込みを 0 バイト**にする（※DHT ルーティング保存の `dht.json` は極小メタデータのため別扱いとし、必要なら `dht.persistence = None` で完全 0 バイト化可能）。
+
+#### 退避アルゴリズム（`SelectEvictions` + `StrandedPartials`）
+1. **通常 LRU 退避（Verified ピース限定）**:
+   - 条件: `filled >= budget * 90 / 100`、スロットル `1s`、定期スイープ `5s`。
+   - 候補: `allocated > 0 && state == Verified && !in_protected_windows(piece_idx)`（未完成ピースは通常 LRU 対象外）。
+   - 順序: `last_accessed` 昇順 → `piece_idx` 昇順。`released > filled - budget` で停止。
+   - **退避時の必須不変条件（`Patch 1` で原子実行）**:
+     1. `piece_tracker` 側で `inflight` および `hashing` でないことを確認。
+     2. `have[piece] = false`、`chunk_status` クリア、**`queue_pieces[piece] = false` を明示**（Entei は `only_files = Some(vec![])` 運用。ここで `queue_pieces` を立てると窓外ピースが即再取得され「退避→再DL→退避」の無限ループになるため絶対に立てない。再取得は stream 窓 `priority_pieces` 経由のみ）。
+     3. 統計の整合更新: `hns.have_bytes -= piece_len`（`selected` なら `needed_bytes += piece_len`）、`stats.have_bytes -= piece_len`、`per_file_bytes[file] -= size_in_file`（再取得時の二重加算防止）。※累積メトリクス `downloaded_and_checked_bytes` は減算しない。
+     4. `RamPieceStore` が 256 KiB チャンクを `ChunkPool` へ返却し `state = Empty`。
+2. **保護ウィンドウ（`protected_windows`）と予算計算（Entei 補正を明記）**:
+   - 本家式 `protected = budget / max(n, 1) * 85 / 100` を採用。Android `64 MiB`・同時ストリーム `n = 3`（head + tail + player）時は 1 ストリームあたり保護上限 ≈ `18 MiB` となるため、**Patch 2 の可変 `readahead_bytes` を Phase 1 と同時に導入**して 32 MiB 固定窓による予算超過（退避候補 0 件）を防ぐ。
+   - **Edge 保護**: 先頭 `edge_zone`（MKV 巨大 Attachments 検出時は `void.end` 起点）＋末尾 `edge_zone`。単一定義として `edge_zone = min(max(piece_len, base_edge), budget / 4)`（Desktop `base_edge = 8 MiB`、Android `base_edge = 4 MiB`）。
+   - **Demand 保護**: 本家 `plan.go:91-96` 準拠で、ブロック中の Range 要求範囲（必要に応じ最大 `readahead` でクランプ）を保護。
+3. **取り残し未完成ピース回収（`StrandedPartials`）**:
+   - 本家 `torrent.go:16` / `evict.go:79-84` 準拠の **2 段判定**: 窓外かつ `last_accessed` が `STRANDED_IDLE = 20s` 超過の `Partial`/`Written` を候補抽出 → `write_count` スナップショット → `librqbit` 側で **`!inflight && !hashing`** を確認（ハッシュ検証中の解放による偽破損を完全防止）→ `write_count` 不変ならチャンク返却。
+
+---
+
+### 3.2 Adaptive Shield & Peer Ban（`piecestore/shield.go` 移植）
+
+- **モード管理（`AdaptiveShield`）**:
+  - 既定 `FAST`（Responsive ON）。`SHIELD_STEP_SECS = 30`、`SHIELD_CAP_SECS = 1800`（30 分）。
+  - **2 回目破損遷移**: 1 回目のハッシュ不一致は監視（FAST 維持）、**2 回目（`count > 1`）で `STRICT` 遷移**（`Verified` のみ返却、idle タイムアウト `15s → 30s` へ 2 倍化）。
+  - 1 秒周期 watchdog がクリーン連続時間 `clamp(30 * cycle, 30, 1800)` 秒で `FAST` 復帰（`count = 0, cycle = 0`）。シーク時の `reset()` は `active = false, count = 0` としつつ **`cycle` は維持**。
+  - ピース単位で `responsive` 判定を固定（同一ピース途中で揺らさない）。
+- **Peer Ban（`Patch 4` — KISS 縮小）**:
+  - `librqbit` はハッシュ失敗時に既に当該ピアを切断・ピース再キューする（`live/mod.rs:1980-1992`）。単独犯判定の再発明や 30 日永続 BAN（プライバシー・掃除負債）は採らず、**セッション内メモリ限定で IP ごとの破損累積 `>= 3` 回で再接続拒否する軽量 BAN** に絞る。
+
+---
+
+### 3.3 Streamer & Piece Priority（`internal/streamer` 移植）
+
+- **`StreamKind`**:
+  - `Kind::Stream`: 本再生 HTTP Range。可変 `readahead_bytes`（本家式 `min(max(min_ra, total/n), total, protected)`、`total = max(min_ra, budget * 75 / 100)`。Android 64 MiB・`n=1` で最大 48 MiB、`n=3` で各 18 MiB に自動スケーリング）。
+  - `Kind::Demand`: ブロック中のシーク先・末尾 Cues 読み。最優先ピン。
+  - `Kind::Prefetch`: 先頭/末尾の事前ウォームアップ。ピンなし、Stall-Risk ON で即時一時停止。
+- **Deadline の扱い（`librqbit` 統合方針）**:
+  - `librqbit` には独立した deadline マップがないため、消費者 EWMA レート（`alpha = 0.3`、下限 `64 KiB/s`、2 秒更新・15 秒停止クリア）から算出した緊急度は **`priority_pieces` の優先順位ソートへ直接畳み込む**（`Demand pin > Stream Now/Next/Readahead > Prefetch`）。
+- **非活動タイムアウト（固定タイムアウトとの明確な区別）**:
+  - `IDLE_TIMEOUT_FAST = 15s` / `STRICT = 30s`（最終チャンク受信からの経過でストール判定）、`PARK_AFTER = 60s`。
+- **Stall-Risk ヒステリシス（`risk.rs`）**:
+  - 直近 30 秒の 1 秒リング（最小 5 サンプル）から goodput 分位点（buffer `10s..60s → q 0.10..0.50` 線形補間）を計算。`runway < 10s` で risk ON、`> 20s` で OFF。risk ON 中は背景 Prefetch を停止。
+
+---
+
+### 3.4 Seek-Master（HTTP Range 向け再構成）＋ MKV 仮想 Void 統合
+
+| 要素 | Entei HTTP Range (`SeekSession`) での実装 |
+|---|---|
+| **Eager offset update** | 新 `Range: bytes=start-` 到着時、ヘッダ/テールプローブを除き `session.playhead_off` を原子更新 |
+| **Atomic stream interrupt** | `|start - prev| > readahead`（ヘッダ/テール除く）検知時、旧 HTTP レスポンスの `CancellationToken` をキャンセル → 旧 `FileStream` が即 `Drop` され全ピアが新位置へ一瞬で切替 |
+| **Tail probe detection** | 本家準拠で `tail_zone = clamp(file_len / 20, 64 MiB, 2 GiB)`（小ファイルは `file_len / 4` 上限）内の小範囲 Range（または `void` 後の末尾 Cues 位置）をテールプローブと判定し、`Kind::Demand` で処理して **`playhead_off` を動かさず本再生ストリームを切らない** |
+| **MKV 71MB 巨大 Attachments 0ms スキップ** | Phase 0 で実装済みの `VoidAwareReader`（8 バイト VINT `0xEC 0x01 ...` 置換＋`watch` 待ち合わせ）を統合し、先頭 `edge_zone` と head bootstrap を自動的に `void.end` 起点へアンカー |
+
+---
+
+### 3.5 PEXChurn（`Patch 3` — KISS 方針）
+
+- `librqbit 9.1.0` は既に `10x steal → reserve → 3x steal`＋`cancel_inflight_requests_for_piece` を備えている（`piece_tracker.rs:123-165`）。また `write_to_disk`（`live/mod.rs:1857-1870`）は非所有者ピアからの複製チャンクを破棄するため、本家式の「raw hedge 複製＋勝敗カウント」はそのまま移植できない。
+- **KISS 判断**: Patch 3 は実益が明確な **PEXChurn（初回立ち上げ時の 3 秒プローブ → 必要 32 ピース窓を 1 つも持たない役立たずピアを切断＋ホスト単位 30 秒クールダウン・初回のみ 1 回 second-chance）** のみに絞る。TailHedge（`try_steal` の wall-clock ETA 化）は Phase 4 実測でストールが残る場合のみ追加検討（Phase 5）とする。
+
+---
+
+### 3.6 Android サブ秒（< 1.0s）再生開始へのロードマップ（承認要否の分離）
+
+実機（Infinix X693 / Android 11）で「Streaming Sekarang」押下から **1 秒未満** で 1 フレーム目を表示するための 3 施策：
+
+1. **`:mpv` サービスの `/player/` 事前ウォームアップ（承認不要・すぐ導入可）**:
+   - `/player/` マウント時に裏で `:mpv` サービスを `bindService` ＋ `MPVLib.create/init`（GPU `norm16` プローブ含む）まで完了させて待機し、再生ボタン押下時の起動遅延（約 180 ms）を **0 ms** に削減。`onPause` / `/player/` 離脱時は即解放しバッテリー・メモリ負荷ゼロ。
+2. **Responsive 即返し ＋ MKV 71MB 仮想 Void スキップ ＋ mpv 最小プローブ（Phase 0〜3 で導入）**:
+   - 71.5 MB フォント待ちと SHA-1 完了待ちを排除。
+3. **【要ユーザー承認・#2473 の仕様拡張】モーダルで動画ファイルにチェックを入れた瞬間の RAM プリウォーム**:
+   - 既存制約 #2473（「モーダル一覧表示では `list_only: true` でメタデータのみ解決し、ダウンロードを開始しない。再生開始時は選択した動画と字幕のみ取得」）の明示的拡張案。
+   - **提案内容**: `list_only` 一覧表示までは 0 バイト維持。ユーザーが動画 1 本に**チェックを入れた瞬間**（「Streaming Sekarang」押下前の 1〜4 秒の操作時間）にのみ、RAM 上の `RamPieceStore` へ短命 `FileStream`（`only_files = Some(vec![])` のまま、ファイル粒度 DL は絶対に行わない）で **先頭 128 KiB（MKV 判定）→ Attachments 後 2 MiB ＋ 末尾 Cues 2 MiB** を先行取得。キャンセル・別ファイル選択時は RAM を 0 ms で即破棄（ディスク書き込み 0 バイト）。
+   - **扱い**: モバイル回線で再生確定前に数 MB 通信が発生するため、**ユーザーの明示承認を得るまで実装スコープ外（Phase 5 オプション）** とする。
+
+---
+
+## 4. `crates/librqbit` 最小ローカルパッチ仕様（精査済み見積り）
+
+| Patch | 対象ファイル | 追加・変更内容 | 規模目安 |
+|---|---|---|---|
+| **Patch 1** | `src/chunk_tracker.rs`, `src/piece_tracker.rs`, `src/torrent_state/live/mod.rs` | `mark_piece_evicted(piece)`（`inflight`/`hashing` ガード、`have=false`、`queue_pieces=false`、`chunk_status` クリア、`hns`/`stats`/`per_file_bytes` 減算）＋ `check_piece` 前後の `hashing: bool` フラグ管理 | ~90–120 行 |
+| **Patch 2** | `src/storage/mod.rs`, `src/torrent_state/streaming.rs`, `src/torrent_state/live/mod.rs` | `TorrentStorage::readable_run(&self, file_id, offset) -> u64`（デフォルト実装付き）、`StreamOptions { readahead_bytes, kind, responsive }`、`write_to_disk` 直後の `wake_streams_for_piece_progress(piece_id)` 発火 | ~180–220 行 |
+| **Patch 3** | `src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs` | `set_warmup_active(bool)` フック ＋ **PEXChurn**（3s プローブ → 32 ピース窓未所持ピア切断 ＋ ホスト単位 30s クールダウン） | ~120–150 行 |
+| **Patch 4** | `src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs` | ハッシュ検証失敗時の `on_corruption` コールバック通知 ＋ セッション内メモリ限定 Peer Ban（累積 3 回で再接続拒否） | ~60–80 行 |
+
+---
+
+## 5. 段階的実装ロードマップと検証計画（依存順序を整合済み）
+
+| Phase | スコープ | 完了条件（検証基準） |
+|---|---|---|
+| **Phase 0（完了・実機確認へ）** | MKV 71MB 仮想 Void スキップ ＋ Android GPU `norm16` 動的判定 ＋ Desktop 透け防止 | ① 100 テスト通過・Clean APPROVE ② Infinix X693 実機で『けいおん！』10-bit HEVC が黒画面なし・71MB フォント 0ms スキップで再生 |
+| **Phase 1（RAM-only 基盤）** | `crates/librqbit` ローカル化 ＋ **Patch 1 (`mark_piece_evicted` / `hashing`)** ＋ **Patch 2 前半（可変 `readahead_bytes` のみ）** ＋ `disable_upload = true` ＋ `RamPieceStore`（Global 64/256 MiB Verified-only LRU） | ① Torrent データのディスク書込 0 バイト ② 退避済みピースへ再シークして 100% 再取得＋`per_file_bytes`/`hns` 整合ユニットテスト通過 ③ Android 実機 RSS が 64 MiB 予算内に収束 |
+| **Phase 2（Seek-Master）** | `SeekSession`（旧 HTTP Range 強制中断・Tail probe 非干渉）＋ **Patch 2 後半（`StreamKind` / `Demand` ピン）** ＋ `:mpv` `/player/` プレウォーム | ① ランダム 5 連続シークで旧ストリーム即 drop を `EnteiTrace` で実測 ② 末尾 Cues 読みで `playhead_off` が飛ばないテスト通過 ③ `:mpv` 起動遅延 0ms |
+| **Phase 3（Responsive & Shield）** | **Patch 2 残（`readable_run` ＋ `write_chunk` wake）** ＋ `AdaptiveShield`（2 回目破損 STRICT・30s→30m 復帰）＋ **Patch 4（セッション内 Peer Ban）** | ① 1 回目破損 FAST 維持・2 回目 STRICT・クリーン復帰のユニットテスト ② 初回再生 TTFF が Phase 2 比で短縮 |
+| **Phase 4（Streamer & PEXChurn）** | `Streamer`（EWMA 消費速度→優先順畳み込み・Stall-Risk ヒステリシス）＋ **Patch 3（PEXChurn 3s プローブ）** | ① 模擬遅延・空ピアで 3s 切断＆30s クールダウンのテスト ② コールドスウォーム実機で 2〜4 秒再生開始 |
+| **Phase 5（承認後・サブ秒達成）** | （#2473 拡張の承認後）ファイルチェック時 RAM プリウォーム（2MiB+2MiB）＋ 必要時のみ `try_steal` ETA 化 | Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |
+
+---
+
+## 6. 受容リスクと既知の留意事項
+
+1. **Responsive モードの破損バイト送出リスク（受容事項）**: `FAST` モードでは SHA-1 完了前に mpv へバイトを返すため、初回破損チャンクが mpv のデコーダへ渡り一瞬のブロックノイズまたはフレームスキップが起き得る（2 回目で `STRICT` へ遷移し再発防止）。致命的な再生停止が発生した場合は `SeekSession` 側で自動シーク復帰する。
+2. **Android 64 MiB 予算と 16 MiB ピース**: `edge_zone = min(max(piece_len, 4 MiB), budget / 4)` でクランプし、巨大ピース Torrent でも再生ウィンドウを圧迫しない。
+3. **Android メモリ圧迫（`onTrimMemory`）**: バックグラウンド移行・再生停止時に `RamPieceStore` と `ChunkPool` を即時解放する。
+4. **Phase 0 レビューの既知の軽微指摘（LOW・非ブロッキング）**:
+   - `mkv.rs:353-359`: 旧 `0xFF >> len` のコメント表現（`len == 8` は underflow ではなく 0 になる等価表現）。
+   - `mkv.rs:319`: `start + VOID_HEADER_LEN <= end` は `end <= file_len` 検証後だが `saturating_sub` に統一可能。
+   - `torrent.rs:94-98`: `HEADER_PROBE_TIMEOUT`（10s）の計測起点は `stream()` open 後（最悪 70s、GET 側は 15s で安全側タイムアウト）。
+   - `torrent.rs:1278-1287`: 連続する同一趣旨のコメント段落の統合余地。

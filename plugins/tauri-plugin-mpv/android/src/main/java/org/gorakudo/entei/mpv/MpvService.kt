@@ -12,6 +12,12 @@ import android.os.Messenger
 import android.os.Process
 import android.util.Log
 import android.view.Surface
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.GLES20
+import android.opengl.GLES30
 import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -271,7 +277,34 @@ class MpvService : Service() {
             val rc = instance.setOptionString(name, value)
             if (rc != 0) Log.w(TAG, "option rejected: $name=$value (rc=$rc)")
         }
+        // 10-bit (yuv420p10) source on a GPU lacking `GL_EXT_texture_norm16`
+        // cannot sample the 16-bit UNORM textures mpv's `gpu` VO uses both to
+        // upload the decoded planes and as its render target, so every frame
+        // comes out pure black. Probe once per process lifetime: supported
+        // GPUs keep native 10-bit rendering untouched, unsupported ones get an
+        // explicit down-conversion to 8-bit so the picture is actually visible.
+        // Trade-off: on those GPUs (measured Infinix X693 / Mali-G52 MC2) the
+        // `format=yuv420p` filter runs in libswscale on the CPU, adding a
+        // 10-bit -> 8-bit conversion cost, and `screenshot-to-file` is also
+        // captured from the 8-bit 4:2:0 chain. That beats a black frame.
+        val probe = probeGpuNorm16Support()
+        val hasNorm16 = probe is GpuProbe && probe.hasNorm16
+        val renderer = (probe as? GpuProbe)?.renderer ?: "unknown"
+        if (!hasNorm16) {
+            val vfRc = instance.setOptionString("vf", "format=yuv420p")
+            if (vfRc != 0) Log.w(TAG, "option rejected: vf=format=yuv420p (rc=$vfRc)")
+        }
+        Log.i(
+            TAG,
+            "gpu probe: renderer=$renderer norm16=$hasNorm16 " +
+                "vf=${if (hasNorm16) "none" else "format=yuv420p"}"
+        )
         instance.init()
+        // Read back what mpv actually settled on. If the down-conversion filter
+        // was rejected above, this logs `null` instead of us assuming it took —
+        // the only way to catch a silent fallback that would leave 10-bit black.
+        val effectiveVf = runCatching { instance.getPropertyString("vf") }.getOrNull()
+        Log.i(TAG, "gpu probe effective vf=$effectiveVf")
         instance.addObserver(eventObserver)
         for ((name, format) in OBSERVED_PROPERTIES) {
             instance.observeProperty(name, format)
@@ -374,6 +407,180 @@ class MpvService : Service() {
         val target = replyTo ?: clientMessenger ?: return
         val error = outcome.exceptionOrNull()?.message ?: outcome.exceptionOrNull()?.toString()
         runCatching { target.send(MpvIpc.resultMessage(reqId, ok, error, path)) }
+    }
+
+    // ------------------------------------------------------------------ //
+    // GPU capability probe                                                //
+    // ------------------------------------------------------------------ //
+
+    /**
+     * The GPU's `GL_EXT_texture_norm16` support and its renderer name.
+     */
+    private data class GpuProbe(val hasNorm16: Boolean, val renderer: String)
+
+    /**
+     * Cached result of [probeGpuNorm16Support]. INVARIANT: touched only from
+     * [handler]'s thread (the sole thread that runs [ensureMpv]), and only
+     * ever read/written before `instance.init()` — so it needs no locking and
+     * no `@Volatile`. A *definitive* probe result is cached here; a transient
+     * failure to probe (no EGL display, no config, context refused) is NOT —
+     * see [probeGpuNorm16Support], so a bad-moment EGL error cannot permanently
+     * downgrade a capable GPU to 8-bit.
+     */
+    private var cachedGpuProbe: GpuProbe? = null
+
+    /**
+     * Does this device's GLES renderer expose `GL_EXT_texture_norm16`?
+     *
+     * The extension is what lets a shader sample and target 16-bit UNORM
+     * textures — the format mpv's `gpu` VO uses to upload the decoded 10-bit
+     * planes and to render into. Without it (Mali-G52 / mid-range Mali and
+     * some older Adreno) the sample reads zero and the picture is solid black.
+     *
+     * To read the extension list we need a current GLES context, so this spins
+     * up a throwaway 1x1 pbuffer context on the default display. It tears
+     * everything down in a `finally` (release-current, destroy
+     * surface/context, terminate display, release the thread's EGL state) so
+     * mpv's own context creation right after sees a clean EGL state.
+     *
+     * A definitive result is cached; a transient probe failure is logged and
+     * returns `null` WITHOUT caching, so it is retried on the next [ensureMpv]
+     * call rather than pinning a capable GPU to 8-bit for the life of the
+     * process. Callers that only need a yes/no read [GpuProbe.hasNorm16] and
+     * treat `null` as false — the safe side, since a working down-conversion
+     * still beats a black frame.
+     */
+    private fun probeGpuNorm16Support(): GpuProbe? {
+        cachedGpuProbe?.let { return it }
+        val result = runCatching { probeGpuNorm16SupportUncached() }
+            .getOrElse { error ->
+                Log.w(TAG, "gpu probe failed; assuming no norm16", error)
+                null
+            }
+        if (result != null) cachedGpuProbe = result
+        return result
+    }
+
+    /**
+     * The live probe. Returns `null` when support could not be determined
+     * (transient EGL failure) — the caller decides whether to cache.
+     */
+    private fun probeGpuNorm16SupportUncached(): GpuProbe? {
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (display == EGL14.EGL_NO_DISPLAY) {
+            Log.w(TAG, "gpu probe: eglGetDisplay returned EGL_NO_DISPLAY")
+            return null
+        }
+        if (!EGL14.eglInitialize(display, IntArray(1), 0, IntArray(1), 0)) {
+            Log.w(TAG, "gpu probe: eglInitialize failed")
+            return null
+        }
+        try {
+            val configAttribs = intArrayOf(
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_NONE,
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            if (!EGL14.eglChooseConfig(
+                    display, configAttribs, 0, configs, 0, configs.size, numConfigs, 0
+                ) || numConfigs[0] < 1 || configs[0] == null
+            ) {
+                Log.w(TAG, "gpu probe: eglChooseConfig returned no config")
+                return null
+            }
+            val config = configs[0]!!
+            val pbufferAttribs = intArrayOf(
+                EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE
+            )
+            val surface = EGL14.eglCreatePbufferSurface(display, config, pbufferAttribs, 0)
+            if (surface == EGL14.EGL_NO_SURFACE) {
+                Log.w(TAG, "gpu probe: eglCreatePbufferSurface failed")
+                return null
+            }
+            try {
+                val context = createProbeContext(display, config)
+                if (context == null) {
+                    Log.w(TAG, "gpu probe: eglCreateContext failed for ES2 and ES3")
+                    return null
+                }
+                try {
+                    if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
+                        Log.w(TAG, "gpu probe: eglMakeCurrent failed")
+                        return null
+                    }
+                    try {
+                        val renderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: "unknown"
+                        val esVersion = GLES20.glGetString(GLES20.GL_VERSION) ?: ""
+                        val isEs3 = esVersion.contains("OpenGL ES 3")
+                        val hasNorm16 = queryNorm16(isEs3)
+                        return GpuProbe(hasNorm16, renderer)
+                    } finally {
+                        // Drop our context before mpv makes its own.
+                        EGL14.eglMakeCurrent(
+                            display,
+                            EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
+                        )
+                    }
+                } finally {
+                    EGL14.eglDestroyContext(display, context)
+                }
+            } finally {
+                EGL14.eglDestroySurface(display, surface)
+            }
+        } finally {
+            EGL14.eglTerminate(display)
+            // Hand this thread's EGL state back to the driver. mpv's VO is
+            // about to bind its own context on this same HandlerThread; a
+            // lingering per-thread binding is exactly the kind of invisible
+            // state that turns a second context creation into a GPU fault.
+            EGL14.eglReleaseThread()
+        }
+    }
+
+    /**
+     * Is `GL_EXT_texture_norm16` exposed by the current context? On an ES3
+     * context the modern `glGetStringi` enumeration is authoritative — the
+     * classic `glGetString(GL_EXTENSIONS)` blob can be empty or truncated on
+     * some drivers — so we read `GL_NUM_EXTENSIONS` and match each name
+     * exactly. If that path yields nothing (ES2 context, or a driver that
+     * reports no extensions) fall back to the whitespace-token match on the
+     * classic string. Either way the match is a whole token, never a
+     * substring, so a longer extension sharing the prefix cannot false-positive.
+     */
+    private fun queryNorm16(isEs3: Boolean): Boolean {
+        if (isEs3) {
+            val numBuf = IntArray(1)
+            GLES20.glGetIntegerv(GLES30.GL_NUM_EXTENSIONS, numBuf, 0)
+            val count = numBuf[0]
+            if (count > 0) {
+                for (i in 0 until count) {
+                    if (GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i) == "GL_EXT_texture_norm16") {
+                        return true
+                    }
+                }
+            }
+        }
+        // Fallback: classic extension string, whole-token match.
+        return (GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: "")
+            .split(' ')
+            .any { it == "GL_EXT_texture_norm16" }
+    }
+
+    /**
+     * Try a GLES 3 context first, fall back to GLES 2 — the extension list is
+     * readable from either, so the lower floor keeps the probe working on
+     * devices where ES3 context creation is somehow unavailable. `null` when
+     * neither version could be created.
+     */
+    private fun createProbeContext(display: EGLDisplay, config: EGLConfig): EGLContext? {
+        for (version in intArrayOf(3, 2)) {
+            val attribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, version, EGL14.EGL_NONE)
+            val ctx = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, attribs, 0)
+            if (ctx != EGL14.EGL_NO_CONTEXT) return ctx
+        }
+        return null
     }
 
     /** Destroy the engine on [handler]'s thread, then end the `:mpv` process. */

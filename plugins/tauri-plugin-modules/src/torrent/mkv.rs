@@ -102,6 +102,73 @@ impl MkvTrackReport {
     }
 }
 
+/// Matroska `Attachments` element (embedded fonts, cover art, …).
+const ID_ATTACHMENTS: u32 = 0x1941_A469;
+/// Matroska `Void` element: a padding placeholder parsers must skip.
+const ID_VOID: u32 = 0xEC;
+
+/// Minimum payload size for an `Attachments` element to be worth voiding out.
+///
+/// A typical anime MKV carries 60–90 ASS subtitle fonts here, totalling tens of
+/// MiB. Below 1 MiB the element is either absent or a couple of small cover
+/// images that cost less to stream than to special-case, so we leave it alone.
+const LARGE_ATTACHMENTS_MIN: u64 = 1024 * 1024;
+
+/// Upper bound on a voidable element's length: an 8-byte VINT addresses 56
+/// payload bits, and the all-ones value is reserved for "unknown", so the
+/// largest declared size is `2^56 - 2`.
+const MAX_VOIDABLE_LEN: u64 = (1u64 << 56) - 2;
+
+/// Length of the replacement `Void` header written over a voided element:
+/// the 1-byte `Void` ID (`0xEC`) plus an 8-byte VINT size.
+pub(crate) const VOID_HEADER_LEN: usize = 9;
+
+/// A file byte range `[start, end)` that must be served as a virtual Matroska
+/// `Void` instead of real torrent bytes.
+///
+/// `start` is the first byte of the voided element's EBML ID (not its payload);
+/// `end` is the element's end, which is also the start of whatever follows it
+/// (for a head-attached element, the first playback cluster). A range is only
+/// usable as a virtual `Void` when it is at least [`VOID_HEADER_LEN`] bytes
+/// long, so the 9-byte replacement header fits without moving any later byte.
+///
+/// `pub(crate)` because it is shared with the relay only; it never crosses the
+/// FFI/JS boundary, so it carries no serde impls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VirtualVoidRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl VirtualVoidRange {
+    /// Number of payload bytes the `Void` declares (total length minus header).
+    pub fn void_payload_len(&self) -> u64 {
+        // `saturating_sub` keeps this total even for a degenerate range; the
+        // constructor already guarantees `start + 9 <= end`.
+        (self.end - self.start).saturating_sub(VOID_HEADER_LEN as u64)
+    }
+
+    /// The 9-byte replacement header: the `Void` ID (`0xEC`) plus an 8-byte
+    /// EBML VINT size.
+    ///
+    /// The VINT is written the way EBML requires — a leading `0x01` marker byte
+    /// followed by the 7 payload-length bytes — so a conforming parser such as
+    /// FFmpeg's `ebml_read_num` reads it as a known length rather than failing
+    /// on a leading `0x00`. The declared size is `end - start - 9`, so the
+    /// header plus the zero fill emitted for the rest of the range reproduces
+    /// the original byte count exactly: every later element, and therefore
+    /// every absolute file offset (the first cluster, SeekHead, Cues), stays
+    /// where it was.
+    pub fn void_header(&self) -> [u8; VOID_HEADER_LEN] {
+        let be = self.void_payload_len().to_be_bytes();
+        let mut header = [0u8; VOID_HEADER_LEN];
+        header[0] = ID_VOID as u8;
+        header[1] = 0x01;
+        header[2..VOID_HEADER_LEN].copy_from_slice(&be[1..8]);
+        header
+    }
+}
+
 /// First Japanese track of `track_type`, if the header declares one.
 ///
 /// Mirrors mpv's `--alang`/`--slang` behaviour: the first entry of the
@@ -154,6 +221,107 @@ pub fn parse_tracks(data: &[u8]) -> Result<Vec<MkvTrackInfo>, MkvError> {
     Ok(tracks)
 }
 
+/// Scan a header prefix for a huge `Attachments` element worth voiding out.
+///
+/// Entei renders subtitles in the web layer and never hands an MKV's embedded
+/// fonts to the player (`sid=no`), so an `Attachments` block of ASS fonts is
+/// pure dead weight on a torrent: `mpv` cannot start decoding until it has
+/// streamed *past* the element to reach the first playback cluster, which on a
+/// 71 MiB font
+/// block stalls playback for up to a minute while those bytes download.
+///
+/// This walks `EBML` → `Segment` → top-level children purely by declared size
+/// (it never descends into payloads), so it needs only the leading header —
+/// a few tens of KiB. When it finds an `Attachments` element that is
+/// [`LARGE_ATTACHMENTS_MIN`] or larger and declares a known size, it returns
+/// the element's absolute file range. The caller then serves that range as a
+/// virtual `Void` (see [`VirtualVoidRange::void_header`]) so `mpv` skips it in
+/// a single hop without a single font byte ever being fetched.
+///
+/// `data` may be any prefix of the file: element positions are absolute file
+/// offsets because the walk starts at file byte 0. An `Attachments` payload
+/// that is not yet fully present is *not* an error — only its header (ID +
+/// size VINT) must be within `data`, since the whole point is to avoid reading
+/// the payload at all.
+pub(crate) fn detect_large_attachments(prefix: &[u8], file_len: u64) -> Option<VirtualVoidRange> {
+    let (id, ebml_size, ebml_payload) = element_at(prefix, 0)?;
+    if id != ID_EBML {
+        return None;
+    }
+    // The `Segment` sits immediately after the whole `EBML` element, so skip
+    // past the header's own payload (which is where `ebml_payload` points).
+    let ebml_end = ebml_payload
+        .checked_add(usize::try_from(ebml_size?).ok()?)?;
+    if ebml_end > prefix.len() {
+        return None;
+    }
+
+    // `Segment` is the root container; its size may be unknown (live streams)
+    // or cover the whole movie, so like [`walk`] we clamp it to the buffer.
+    let (seg_id, _seg_size, seg_payload) = element_at(prefix, ebml_end)?;
+    if seg_id != ID_SEGMENT {
+        return None;
+    }
+    let mut pos = seg_payload;
+    while pos < prefix.len() {
+        let (id, size, payload_start) = element_at(prefix, pos)?;
+        let stop = match size {
+            // A top-level element with unknown size cannot be a bounded
+            // `Attachments` block we could safely void; stop scanning rather
+            // than guessing where it ends.
+            None => return None,
+            Some(len) => {
+                let len = usize::try_from(len).ok()?;
+                payload_start.checked_add(len)?
+            }
+        };
+        if stop > prefix.len() {
+            // This element's declared extent runs past the prefix. If its
+            // *header* (ID + size VINT) is fully present, an `Attachments` can
+            // still be judged on its declared size — that is the whole point of
+            // detecting it from a small prefix without reading the fonts. Any
+            // other element (or a cut-off header) is unjudgeable.
+            if id == ID_ATTACHMENTS {
+                return attachments_range(pos, stop, file_len);
+            }
+            return None;
+        }
+        if id == ID_ATTACHMENTS {
+            if let Some(range) = attachments_range(pos, stop, file_len) {
+                return Some(range);
+            }
+        }
+        // A zero-length element still advances past its header.
+        let next = stop.max(payload_start);
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+    }
+    None
+}
+
+/// Build a [`VirtualVoidRange`] from an `Attachments` element's byte span, but
+/// only when it clears the size threshold, fits a replacement header, and lies
+/// within the file.
+fn attachments_range(start: usize, end: usize, file_len: u64) -> Option<VirtualVoidRange> {
+    let start = u64::try_from(start).ok()?;
+    let end = u64::try_from(end).ok()?;
+    if end > file_len {
+        return None;
+    }
+    // The replacement header's VINT is 8 bytes, which can only address a
+    // 56-bit payload length. Real files are nowhere near that bound, but the
+    // check keeps `void_header()` honest instead of silently overflowing.
+    if end.saturating_sub(start) >= MAX_VOIDABLE_LEN {
+        return None;
+    }
+    if end.saturating_sub(start) >= LARGE_ATTACHMENTS_MIN && start + VOID_HEADER_LEN as u64 <= end {
+        return Some(VirtualVoidRange { start, end });
+    }
+    None
+}
+
 /// Read an element ID (marker bits kept, as Matroska IDs are written that way).
 fn read_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
     let first = *data.get(pos)?;
@@ -182,17 +350,22 @@ fn read_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
     if len > 8 || pos + len > data.len() {
         return None;
     }
-    let mask = 0xFFu64 >> len;
+    // Read the size VINT the way EBML writes it: one marker bit per byte, so
+    // the first byte contributes only its low `(8 - len)` data bits and each
+    // following byte contributes a full 8. For an 8-byte VINT the marker is the
+    // single leading `0x01`, so the first byte contributes nothing and all eight
+    // data bytes follow — written with an explicit shift rather than the usual
+    // `0xFF >> len` idiom, which underflows at `len == 8`. This is a readability
+    // refactor of the same arithmetic, not a behaviour change.
+    let mask = (1u64 << (8 - len)) - 1;
     let mut value = (first as u64) & mask;
-    let mut all_ones = value == mask;
     for index in 1..len {
-        let byte = data[pos + index] as u64;
-        value = (value << 8) | byte;
-        if byte != 0xFF {
-            all_ones = false;
-        }
+        value = (value << 8) | data[pos + index] as u64;
     }
-    if all_ones {
+    // "Unknown" is every data bit set. A VINT of `len` bytes has `7 * len`
+    // data bits (one marker bit per byte), so e.g. an 8-byte `Segment` size of
+    // `0x01_FF_FF_FF_FF_FF_FF_FF` reads `2^56 - 1` and means "unknown".
+    if value == (1u64 << (7 * len)) - 1 {
         Some((None, pos + len))
     } else {
         Some((Some(value), pos + len))
@@ -644,4 +817,166 @@ mod tests {
 
         assert_eq!(parse_tracks(&file), Ok(Vec::new()));
     }
+
+    /// `EBML` header + `Segment` whose top-level child is an `Attachments`.
+    fn file_with_attachments(attachments_payload_len: usize) -> Vec<u8> {
+        let ebml = elem(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &str_elem(&[0x42, 0x82], "matroska"),
+        );
+        let attachments = elem(&[0x19, 0x41, 0xA4, 0x69], &vec![0u8; attachments_payload_len]);
+        // Segment declares exactly enough to contain the attachments element.
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &attachments);
+        let mut file = ebml;
+        file.extend_from_slice(&segment);
+        file
+    }
+
+    #[test]
+    fn ignores_small_attachments() {
+        let file = file_with_attachments(64 * 1024);
+        assert_eq!(detect_large_attachments(&file, file.len() as u64), None);
+    }
+
+    #[test]
+    fn detects_large_attachments_absolute_range() {
+        // Payload 2 MiB; the element header is the 4-byte ID + 8-byte size VINT.
+        let payload = 2 * 1024 * 1024;
+        let file = file_with_attachments(payload);
+        let range = detect_large_attachments(&file, file.len() as u64).expect("large attachments detected");
+
+        // start = EBML(8 hdr + 12 payload = 20) + Segment header 12 + attachment
+        // ID 4 + size VINT 8 = 44.
+        let ebml_len = 8 + (2 + "matroska".len());
+        let expected_start = ebml_len + 12 + 12;
+        assert_eq!(range.start as usize, expected_start);
+        assert_eq!(range.end as usize, expected_start + 12 + payload);
+        assert!(range.end - range.start >= 1024 * 1024);
+    }
+
+    #[test]
+    fn void_header_preserves_total_byte_count() {
+        let payload = 71 * 1024 * 1024 + 616;
+        let file = file_with_attachments(payload);
+        let range = detect_large_attachments(&file, file.len() as u64).expect("detected");
+
+        assert!(range.start + 9 <= range.end, "header must fit inside range");
+        let header = range.void_header();
+        assert_eq!(header[0], 0xEC, "Void ID");
+        assert_eq!(header[1], 0x01, "8-byte VINT marker byte");
+        // The size VINT must round-trip through the parser's own reader: an
+        // 8-byte VINT at `header[1]` declaring exactly the payload length. A
+        // malformed header here would make FFmpeg/mpv fail the whole demux.
+        assert_eq!(
+            read_size(&header[1..], 0),
+            Some((Some(range.void_payload_len()), 8))
+        );
+        // 9 header bytes + declared payload == the original element length.
+        assert_eq!(
+            9 + range.void_payload_len() as usize,
+            range.end as usize - range.start as usize
+        );
+    }
+
+    #[test]
+    fn returns_none_for_non_matroska() {
+        assert_eq!(detect_large_attachments(b"RIFFxxxx", 0), None);
+        assert_eq!(detect_large_attachments(&[], 0), None);
+    }
+
+    #[test]
+    fn tolerates_unknown_size_segment() {
+        // A live-streamed `Segment` has unknown size; detection walks what we
+        // hold and still finds a bounded `Attachments` sibling.
+        let ebml_len = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]).len();
+        let attachments = elem(&[0x19, 0x41, 0xA4, 0x69], &vec![0u8; 2 * 1024 * 1024]);
+        let mut segment = vec![0x18, 0x53, 0x80, 0x67];
+        segment.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        segment.extend_from_slice(&attachments);
+        let mut file = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        file.extend_from_slice(&segment);
+
+        let range = detect_large_attachments(&file, file.len() as u64).expect("detected inside unknown segment");
+        assert_eq!(range.start as usize, ebml_len + 12);
+    }
+
+    #[test]
+    fn tolerates_truncated_attachments_payload() {
+        // Only the element header (ID + size) needs to be in the prefix; the
+        // multi-MiB payload may not be downloaded yet.
+        let file = file_with_attachments(2 * 1024 * 1024);
+        let header_len = 8 + (2 + "matroska".len()) + 12 + 12;
+        let cut = header_len + 64;
+        let range = detect_large_attachments(&file[..cut], file.len() as u64).expect("header-only prefix suffices");
+        assert!(range.end - range.start >= 1024 * 1024);
+    }
+
+    #[test]
+    fn detects_the_real_k_on_attachments_layout() {
+        // Rebuild the byte layout measured off `[Anime Time] K-On! - 01.mkv`'s
+        // leading 64 KiB: EBML header (0..30), Segment header (30..42), then
+        // Void/Info/Tracks/Chapters padding the `Attachments` header out to
+        // exactly byte 15400, where a 74,998,452-byte element begins. Detection
+        // only ever sees the first 64 KiB (never the 71 MiB of fonts).
+        let ebml = elem(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &str_elem(&[0x42, 0x82], "matroska"),
+        );
+        assert_eq!(ebml.len(), 30);
+
+        // Everything between the Segment header and the Attachments is padding
+        // that lands the `Attachments` header on exactly byte 15400. One `Void`
+        // fills the gap, written with an 8-byte size VINT (9-byte header).
+        let attach_start: u64 = 15400;
+        let void_span = attach_start as usize - 42; // bytes 42..15400
+        let void = elem(&[0xEC], &vec![0u8; void_span - 9]);
+        assert_eq!(42 + void.len() as u64, attach_start);
+
+        let mut segment_payload = void;
+        let mut attachments = vec![0x19, 0x41, 0xA4, 0x69];
+        attachments.extend_from_slice(&size_vint_u64(74_998_452));
+        segment_payload.extend_from_slice(&attachments);
+        let segment = elem_unknown_size(&[0x18, 0x53, 0x80, 0x67], &segment_payload);
+
+        let mut prefix = ebml;
+        prefix.extend_from_slice(&segment);
+        assert!(prefix.len() < 64 * 1024);
+
+        // The whole movie must be at least as long as the voided element. This
+        // fixture's element uses an 8-byte size VINT, so it spans
+        // `15400 .. 15400 + 12 + 74_998_452` (the real file uses a 4-byte VINT
+        // and lands on 75013860; detection is VINT-length-agnostic either way).
+        let file_len = (15400 + 12 + 74_998_452) as u64;
+        let range =
+            detect_large_attachments(&prefix, file_len).expect("real layout detected");
+        assert_eq!(range.start, 15400);
+        assert_eq!(range.end, file_len);
+        assert_eq!(range.end - range.start, 74_998_464);
+
+        let header = range.void_header();
+        assert_eq!(header[0], 0xEC);
+        assert_eq!(header[1], 0x01);
+        assert_eq!(
+            read_size(&header[1..], 0),
+            Some((Some(range.void_payload_len()), 8))
+        );
+    }
+
+    #[test]
+    fn reads_eight_byte_known_sizes() {
+        // A huge `Segment` (the whole movie) and a huge `Attachments` block are
+        // both written as 8-byte VINTs; neither is "unknown size".
+        let mut bytes = vec![0x01u8];
+        bytes.extend_from_slice(&341_354_498_u64.to_be_bytes()[1..]);
+        assert_eq!(read_size(&bytes, 0), Some((Some(341_354_498), 8)));
+
+        let mut bytes = vec![0x01u8];
+        bytes.extend_from_slice(&74_998_452_u64.to_be_bytes()[1..]);
+        assert_eq!(read_size(&bytes, 0), Some((Some(74_998_452), 8)));
+
+        // All data bits set (0x01 FF..F) really is "unknown".
+        let unknown = [0x01u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(read_size(&unknown, 0), Some((None, 8)));
+    }
 }
+

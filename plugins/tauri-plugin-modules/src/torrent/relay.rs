@@ -37,10 +37,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use librqbit::ManagedTorrent;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
-use tokio::sync::OnceCell;
+use tokio::sync::{watch, OnceCell};
 use tokio_util::io::ReaderStream;
+
+use super::mkv::{VirtualVoidRange, VOID_HEADER_LEN};
 
 /// Upper bound on registered sessions. Each selected video/subtitle registers
 /// one; a user who opens many torrents would otherwise grow the map forever.
@@ -49,6 +50,17 @@ const MAX_SESSIONS: usize = 16;
 
 /// Read chunk size handed to the response body stream.
 const CHUNK_SIZE: usize = 64 * 1024;
+
+/// How long a `stream_file` GET may wait for the void-probe to resolve.
+///
+/// A video MKV's void range is undetermined until [`spawn_head_bootstrap`]'s
+/// leading-header probe finishes. `mpv`'s first `Range: bytes=0-` can arrive
+/// before that probe has pulled enough pieces to read the header, so without a
+/// wait the request would lock in `no void` and download the whole 71 MiB of
+/// embedded fonts. This bounds that wait so a slow probe degrades to the old
+/// (correct, just slower) behaviour instead of hanging the GET forever. The
+/// probe only needs a handful of pieces, so 15 s is generous.
+const VOID_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long a request may stay parked while the torrent finishes initializing.
 ///
@@ -102,6 +114,21 @@ struct Session {
     mime: String,
     /// Monotonic registration order, used for oldest-first eviction.
     seq: u64,
+    /// Resolution state of the session's virtual `Void` range.
+    ///
+    /// Three states on one channel:
+    ///
+    /// - `None` — undetermined. A video MKV starts here and the head-bootstrap
+    ///   probe resolves it (see [`VOID_PROBE_WAIT`]).
+    /// - `Some(None)` — no huge `Attachments` to void; serve everything from
+    ///   the torrent as normal.
+    /// - `Some(Some(range))` — a huge `Attachments` was detected; `[range]` is
+    ///   served as a virtual `Void` without touching the torrent.
+    ///
+    /// A `watch` channel (not a plain lock) because `stream_file` needs to
+    /// *wait* for resolution when `mpv`'s first GET races the probe, and a
+    /// `watch::Receiver` is the cheapest way to park until it flips.
+    void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
 }
 
 pub(crate) struct Relay {
@@ -139,12 +166,19 @@ impl Relay {
     }
 
     /// Register one torrent file and return the local URL that serves it.
+    ///
+    /// `probe_void` selects the session's initial void-probe state: `true` for a
+    /// video whose container may carry a huge `Attachments` block (the session
+    /// waits for the head-bootstrap probe), `false` for anything else (an
+    /// audio-only file, a subtitle, a non-Matroska container) which is resolved
+    /// to "no void" immediately so its GETs are never made to wait.
     pub(crate) fn register(
         &self,
         torrent_id: &str,
         handle: Arc<ManagedTorrent>,
         file_id: usize,
         mime: &str,
+        probe_void: bool,
     ) -> String {
         let (id, seq) = self.next_id();
         let mut sessions = self.lock_sessions();
@@ -159,6 +193,9 @@ impl Relay {
             }
         }
 
+        // `None` = "probe pending"; `Some(None)` = "resolved, nothing to void".
+        let initial = if probe_void { None } else { Some(None) };
+        let (void_probe, _) = watch::channel(initial);
         sessions.insert(
             id.clone(),
             Session {
@@ -167,11 +204,42 @@ impl Relay {
                 file_id,
                 mime: mime.to_string(),
                 seq,
+                void_probe,
             },
         );
         drop(sessions);
 
         format!("{}/stream/{}", self.base_url, id)
+    }
+
+    /// Resolve a session's void-probe state, addressed by torrent + file index
+    /// (the background bootstrap only knows the torrent id and which file it is
+    /// warming, not the opaque session id).
+    ///
+    /// `range` is `Some(detected)` when a huge `Attachments` was found and
+    /// `None` when there is nothing to void. This is the single completion
+    /// point every probe path funnels through — detection hit, detection miss,
+    /// non-Matroska, probe timeout or probe error — so a GET is never left
+    /// waiting on a probe that will never report back.
+    pub(crate) fn resolve_void_range_by_torrent(
+        &self,
+        torrent_id: &str,
+        file_id: usize,
+        range: Option<VirtualVoidRange>,
+    ) -> bool {
+        let mut sessions = self.lock_sessions();
+        // Resolve EVERY matching session, not just the first. A torrent can
+        // legitimately have more than one (e.g. two URLs mounted for the same
+        // file), and leaving one unresolved would leave a GET parked on it.
+        let mut resolved_any = false;
+        for session in sessions
+            .values_mut()
+            .filter(|s| s.torrent_id == torrent_id && s.file_id == file_id)
+        {
+            session.void_probe.send_replace(Some(range));
+            resolved_any = true;
+        }
+        resolved_any
     }
 
     /// Drop every relay session belonging to a torrent.
@@ -183,12 +251,13 @@ impl Relay {
         sessions.retain(|_, session| session.torrent_id != torrent_id);
     }
 
-    fn lookup(&self, id: &str) -> Option<(Arc<ManagedTorrent>, usize, String)> {
+    fn lookup(&self, id: &str) -> Option<(Arc<ManagedTorrent>, usize, String, watch::Receiver<Option<Option<VirtualVoidRange>>>)> {
         self.lock_sessions().get(id).map(|session| {
             (
                 session.handle.clone(),
                 session.file_id,
                 session.mime.clone(),
+                session.void_probe.subscribe(),
             )
         })
     }
@@ -423,8 +492,12 @@ async fn wait_streamable(handle: &Arc<ManagedTorrent>, file_id: usize) -> Result
 /// The response is `206 Partial Content` whenever the client sent a usable
 /// `Range`, with `Content-Range`/`Content-Length` describing exactly the bytes
 /// that follow, which is what lets the `<video>` element seek natively.
+///
+/// Any window that overlaps the session's virtual `Void` range is served from
+/// memory (a 9-byte `Void` header at the range start, then zeros) instead of
+/// the torrent, so the huge embedded `Attachments` block is never downloaded.
 async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Response {
-    let Some((handle, file_id, mime)) = relay.lookup(&id) else {
+    let Some((handle, file_id, mime, void_probe)) = relay.lookup(&id) else {
         return (StatusCode::NOT_FOUND, "unknown stream session").into_response();
     };
 
@@ -443,7 +516,7 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         };
     }
 
-    let mut stream = match handle.clone().stream(file_id).await {
+    let stream = match handle.clone().stream(file_id).await {
         Ok(stream) => stream,
         Err(_) => {
             // The torrent stopped being streamable between the wait and this
@@ -477,9 +550,23 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         }
     }
 
-    if start > 0 && stream.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "torrent seek failed").into_response();
-    }
+    // Resolve the virtual `Void` range before opening the torrent stream. A
+    // video MKV's range is published by the background head-bootstrap probe,
+    // which may still be pulling the leading header when this GET arrives, so
+    // wait a bounded interval for it. Without this wait the first request would
+    // lock in `no void` and stream the whole embedded `Attachments` block —
+    // exactly the stall this feature exists to prevent. Non-video / non-MKV
+    // sessions are pre-resolved at register time, so they never wait here.
+    let void = {
+        let mut rx = void_probe;
+        if rx.borrow().is_none() {
+            let _ = tokio::time::timeout(VOID_PROBE_WAIT, rx.wait_for(|v| v.is_some())).await;
+        }
+        let resolved = rx.borrow().clone();
+        resolved.flatten()
+    };
+
+    let end = start + length;
 
     // CORS headers are added by `with_cors` at the handler exit point so the
     // error paths carry exactly the same set as this success path.
@@ -499,10 +586,14 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         builder = builder.header(header::CONTENT_TYPE, value);
     }
 
-    // `take` bounds the body to the requested window: without it a closed
-    // range (`bytes=0-1023`) would keep streaming to the end of the file.
-    let limited = stream.take(length);
-    let body = Body::from_stream(ReaderStream::with_capacity(limited, CHUNK_SIZE));
+    // `take` is replaced by [`void_aware_stream`], which bounds the body to the
+    // requested window AND substitutes the virtual `Void` content for any
+    // overlap, so a window inside the embedded `Attachments` never touches the
+    // torrent.
+    let body = Body::from_stream(ReaderStream::with_capacity(
+        void_aware_stream(stream, start, end, void),
+        CHUNK_SIZE,
+    ));
 
     builder.body(body).unwrap_or_else(|_| {
         (
@@ -511,6 +602,185 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         )
             .into_response()
     })
+}
+
+/// Async reader over one served window `[start, end)` that substitutes the
+/// virtual `Void` content for any overlap with `void`, touching the torrent
+/// only for the real (non-void) portions.
+///
+/// The stream is owned outright and re-seeked between the (at most two) real
+/// segments, so no aliasing or double-use is possible.
+struct VoidAwareReader<S> {
+    stream: S,
+    /// Absolute file offset of the next byte the reader will produce.
+    cursor: u64,
+    end: u64,
+    void: Option<VirtualVoidRange>,
+    /// Whether `stream` has been seeked to the start of the real segment the
+    /// cursor currently sits in. Reset when the cursor crosses into a new
+    /// real segment so exactly one seek is issued per segment.
+    positioned: bool,
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> {
+    /// The real (non-void) run the cursor currently sits in, if any.
+    fn real_segment_at(&self, pos: u64) -> Option<(u64, u64)> {
+        let Some(v) = self.void else {
+            return Some((pos, self.end));
+        };
+        // Inside the void: no real bytes here.
+        if pos >= v.start && pos < v.end {
+            return None;
+        }
+        // Before the void: real run ends where the void starts (or window end).
+        if pos < v.start {
+            return Some((pos, v.start.min(self.end)));
+        }
+        // After the void: real run from here to the window end.
+        Some((pos, self.end))
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> tokio::io::AsyncRead
+    for VoidAwareReader<S>
+{
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.cursor >= self.end {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let pos = self.cursor;
+        match self.real_segment_at(pos) {
+            None => {
+                // Serve void bytes from memory: a 9-byte Void header at the
+                // void start, then zero padding. Never touches the torrent.
+                let Some(v) = self.void else {
+                    return std::task::Poll::Ready(Ok(()));
+                };
+                let void_end = v.end.min(self.end);
+                let cap = buf.remaining().min((void_end - pos) as usize);
+                let n = self.write_void_bytes(buf, pos, v, cap);
+                self.cursor += n as u64;
+                // Crossing out of the void into a later real run must seek.
+                self.positioned = false;
+                std::task::Poll::Ready(Ok(()))
+            }
+            Some((seg_start, seg_end)) => {
+                // Position the torrent stream at this real segment's start the
+                // first time we touch it and again after crossing the void; a
+                // real run served in several `poll_read` calls seeks only once.
+                if !self.positioned {
+                    std::pin::Pin::new(&mut self.stream)
+                        .start_seek(std::io::SeekFrom::Start(seg_start))?;
+                    std::task::ready!(S::poll_complete(
+                        std::pin::Pin::new(&mut self.stream),
+                        cx,
+                    ))?;
+                    self.positioned = true;
+                }
+                // Read only up to the segment's end so the stream can never run
+                // past the void (or window) edge. `cap` is that bound clamped to
+                // the caller's buffer, so handing over the unfilled prefix of
+                // exactly `cap` bytes is zero-copy (no scratch, no extra
+                // initialization) and, when the segment covers the whole buffer,
+                // it is simply the full buffer. Track the filled-length delta so
+                // `cursor` advances by exactly what the stream wrote.
+                let cap = buf.remaining().min((seg_end - pos) as usize);
+                let taken = {
+                    let unfilled = buf.initialize_unfilled();
+                    let mut bounded = tokio::io::ReadBuf::new(&mut unfilled[..cap]);
+                    match std::pin::Pin::new(&mut self.stream).poll_read(cx, &mut bounded) {
+                        std::task::Poll::Ready(Ok(())) => bounded.filled().len(),
+                        std::task::Poll::Ready(Err(err)) => {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                    }
+                };
+                buf.advance(taken);
+                self.cursor += taken as u64;
+                // Exhausting the segment means the next poll lands in the void or
+                // ends the window; re-seek before the next real run.
+                if pos + taken as u64 >= seg_end {
+                    self.positioned = false;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> {
+    /// Write up to `cap` virtual-Void bytes starting at file offset `pos` into
+    /// `buf`, returning how many were written.
+    ///
+    /// The first [`VOID_HEADER_LEN`] bytes of the void are the replacement
+    /// `Void` header; everything after is zero padding. A window may begin part
+    /// way through the header (e.g. a `bytes=1003-` GET that lands inside it),
+    /// so the header is indexed from `pos - void.start` rather than assumed to
+    /// start at the window boundary. No allocation: the zero tail is written
+    /// straight into the caller's unfilled buffer.
+    fn write_void_bytes(
+        &self,
+        buf: &mut tokio::io::ReadBuf<'_>,
+        pos: u64,
+        v: VirtualVoidRange,
+        cap: usize,
+    ) -> usize {
+        let n = self.write_void_header_prefix(buf, pos, v, cap);
+        if n < cap {
+            // Zero-fill the remainder of the void directly in the buffer.
+            let zeros = cap - n;
+            let unfilled = buf.initialize_unfilled();
+            unfilled[..zeros].fill(0);
+            buf.advance(zeros);
+        }
+        cap
+    }
+
+    /// Copy whatever part of the replacement `Void` header covers `pos`, if
+    /// any, returning the number of header bytes written (0 when `pos` is
+    /// already past the header).
+    fn write_void_header_prefix(
+        &self,
+        buf: &mut tokio::io::ReadBuf<'_>,
+        pos: u64,
+        v: VirtualVoidRange,
+        cap: usize,
+    ) -> usize {
+        if pos >= v.start + VOID_HEADER_LEN as u64 {
+            return 0;
+        }
+        let hdr_off = (pos - v.start) as usize;
+        let header = v.void_header();
+        let take = cap.min(VOID_HEADER_LEN - hdr_off);
+        buf.put_slice(&header[hdr_off..hdr_off + take]);
+        take
+    }
+}
+
+/// Build a byte stream over `[start, end)` of the file that substitutes the
+/// virtual `Void` content for any overlap with `void`, reading real bytes only
+/// from the non-void portions.
+fn void_aware_stream<S>(
+    stream: S,
+    start: u64,
+    end: u64,
+    void: Option<VirtualVoidRange>,
+) -> VoidAwareReader<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static,
+{
+    VoidAwareReader {
+        stream,
+        cursor: start,
+        end,
+        void,
+        positioned: false,
+    }
 }
 
 #[cfg(test)]
@@ -645,5 +915,162 @@ mod tests {
         assert_eq!(resolve_range(ByteRange::From(2048), 2048), None);
         assert_eq!(resolve_range(ByteRange::FromTo(4096, 8192), 2048), None);
         assert_eq!(resolve_range(ByteRange::From(0), 0), None);
+    }
+
+    /// A seekable in-memory file standing in for the torrent `FileStream`.
+    /// Filled with a marker byte per offset (`(offset % 251) as u8`) so a
+    /// wrong seek or a skipped byte shows up immediately.
+    struct FakeFile {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl FakeFile {
+        fn new(data: Vec<u8>) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl tokio::io::AsyncRead for FakeFile {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let n = buf.remaining().min(this.data.len().saturating_sub(this.pos));
+            buf.put_slice(&this.data[this.pos..this.pos + n]);
+            this.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncSeek for FakeFile {
+        fn start_seek(
+            self: std::pin::Pin<&mut Self>,
+            position: std::io::SeekFrom,
+        ) -> std::io::Result<()> {
+            let this = self.get_mut();
+            let target = match position {
+                std::io::SeekFrom::Start(n) => n as i64,
+                _ => 0,
+            };
+            if target < 0 || target as usize > this.data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek out of range",
+                ));
+            }
+            this.pos = target as usize;
+            Ok(())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<u64>> {
+            std::task::Poll::Ready(Ok(self.get_mut().pos as u64))
+        }
+    }
+
+    async fn read_all<S>(mut reader: S) -> Vec<u8>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut out = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut out)
+            .await
+            .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn void_reader_serves_zero_and_skips_torrent_inside_void() {
+        // File: 1000 real bytes (0..1000), a 2 KiB "attachments" block we void
+        // (1000..3048), then 1000 real bytes (3048..4048).
+        let file: Vec<u8> = (0u64..4048).map(|i| (i % 251) as u8).collect();
+        let void = VirtualVoidRange {
+            start: 1000,
+            end: 3048,
+        };
+
+        // A window that spans the whole void: the middle must be zeroed and
+        // start with the 9-byte Void header, while the surrounding bytes stay
+        // byte-exact.
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 0, 4048, Some(void));
+        let got = read_all(reader).await;
+        assert_eq!(got.len(), 4048, "total length preserved");
+        assert_eq!(&got[..1000], &file[..1000], "bytes before void untouched");
+        assert_eq!(got[1000], 0xEC, "void region opens with the Void ID");
+        assert_eq!(got[1001], 0x01, "8-byte VINT marker byte");
+        // The full 9-byte header must appear verbatim at the void start.
+        assert_eq!(&got[1000..1009], &void.void_header()[..]);
+        // Everything from void.start+9 to void.end must be zero.
+        assert!(got[1009..3048].iter().all(|b| *b == 0), "void fill is zeros");
+        assert_eq!(&got[3048..], &file[3048..], "bytes after void untouched");
+    }
+
+    #[tokio::test]
+    async fn void_reader_window_starting_mid_header_spans_into_real_tail() {
+        // A `bytes=1003-` style GET lands 3 bytes INTO the 9-byte Void header
+        // and runs well past `void.end`. The reader must still emit the header's
+        // remaining bytes (indexed from the window start, not the void start),
+        // then zeros to the void end, then the real bytes after it — never
+        // re-emitting the header from the beginning nor shifting the tail.
+        let file: Vec<u8> = (0u64..4048).map(|i| (i % 251) as u8).collect();
+        let void = VirtualVoidRange {
+            start: 1000,
+            end: 3048,
+        };
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 1003, 4048, Some(void));
+        let got = read_all(reader).await;
+
+        assert_eq!(got.len(), 4048 - 1003, "window length preserved");
+        // got[0..6] == header[3..9]; header is 0xEC 0x01 <7 payload bytes>.
+        let header = void.void_header();
+        assert_eq!(&got[..6], &header[3..9]);
+        // Then zeros up to void.end (window offset 3048-1003 = 2045).
+        assert!(got[6..2045].iter().all(|b| *b == 0), "void fill is zeros");
+        // Then the real tail is byte-exact.
+        assert_eq!(&got[2045..], &file[3048..4048]);
+    }
+
+    #[tokio::test]
+    async fn void_reader_window_fully_inside_void_never_touches_real_bytes() {
+        let file: Vec<u8> = (0u64..4048).map(|i| (i % 251) as u8).collect();
+        let void = VirtualVoidRange {
+            start: 1000,
+            end: 3048,
+        };
+
+        // A window entirely inside the void: 9-byte header (only if the window
+        // starts at void.start) then zeros — the torrent bytes must not leak.
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 1000, 2000, Some(void));
+        let got = read_all(reader).await;
+        assert_eq!(got.len(), 1000);
+        assert_eq!(got[0], 0xEC);
+        assert!(got[9..].iter().all(|b| *b == 0));
+    }
+
+    #[tokio::test]
+    async fn void_reader_without_void_passes_bytes_through() {
+        let file: Vec<u8> = (0u64..4096).map(|i| (i % 251) as u8).collect();
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 512, 2048, None);
+        let got = read_all(reader).await;
+        assert_eq!(got, &file[512..2048]);
+    }
+
+    #[tokio::test]
+    async fn void_reader_window_starting_after_void_is_real() {
+        let file: Vec<u8> = (0u64..4048).map(|i| (i % 251) as u8).collect();
+        let void = VirtualVoidRange {
+            start: 1000,
+            end: 3048,
+        };
+        // Window starts at the byte right after the void (the next real
+        // element): pure real bytes.
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 3048, 4048, Some(void));
+        let got = read_all(reader).await;
+        assert_eq!(got, &file[3048..4048]);
     }
 }

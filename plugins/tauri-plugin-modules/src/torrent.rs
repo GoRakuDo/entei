@@ -37,7 +37,7 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, Runtime};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{watch, Mutex};
 
 /// Upper bound on one magnet's metadata resolution (peer discovery + info
@@ -76,11 +76,26 @@ const TAIL_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
 /// and librqbit priority-queues whatever that stream reads. But the player only
 /// issues that GET once `wait_streamable` sees data flowing, and on a cold,
 /// peer-starved swarm there may be no head stream at all in the first seconds —
-/// leaving nothing to pull the Matroska EBML header and Cluster 0. This stream
+/// leaving nothing to pull the Matroska EBML header and the first playback
+/// cluster. This stream
 /// starts at byte 0 and stays alive for the whole playback, so the head is
 /// always being requested from peers alongside the tail and any player-driven
 /// reads, regardless of what `mpv` does.
 const HEAD_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Leading bytes the head bootstrap reads before deciding whether the file
+/// carries a huge embedded `Attachments` block. A Matroska header + a couple of
+/// top-level element headers fits well inside 128 KiB (see
+/// [`mkv::detect_large_attachments`]), and the probe is bounded to ~2 reads.
+const HEADER_PROBE_BYTES: usize = 128 * 1024;
+
+/// Wall-clock budget for the head bootstrap's leading-header probe.
+///
+/// This is the bound behind the relay's [`relay::VOID_PROBE_WAIT`]: a GET that
+/// arrives before the probe finishes waits up to that long for a verdict, so
+/// this must comfortably fit inside it. The probe only needs a handful of
+/// pieces to read a header, so 10 s is generous and still leaves slack.
+const HEADER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wall-clock budget for one head bootstrap.
 const HEAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -767,9 +782,16 @@ fn spawn_tail_prefetch(
     Some(TailPrefetchGuard(Arc::new(PrefetchTask(task))))
 }
 
-/// Hold a background `FileStream` open on the file's head (byte 0 ..
-/// [`HEAD_WINDOW_BYTES`]) so the Matroska header and Cluster 0 are pulled and
-/// kept requested for the whole playback.
+/// Hold a background `FileStream` open on the file's head so the Matroska
+/// header and the first playback cluster are pulled and kept requested for the
+/// whole playback.
+///
+/// Returns the guard for the background task plus any huge `Attachments`
+/// element detected in the leading header (see [`mkv::detect_large_attachments`]).
+/// The caller registers that range with the relay so the block is served as a
+/// virtual `Void`, and the bootstrap itself seeks straight to the first byte
+/// after that element (the next top-level element: Chapters, Cluster, …) so no
+/// font byte is ever requested from peers.
 ///
 /// While the stream's read position is inside that window, librqbit treats those
 /// pieces as priority pieces (`iter_next_pieces`), interleaving them with the
@@ -782,14 +804,20 @@ fn spawn_tail_prefetch(
 fn spawn_head_bootstrap(
     handle: TorrentHandle,
     video_index: usize,
+    torrent_id: String,
     file_len: u64,
 ) -> Option<HeadBootstrapGuard> {
     if file_len == 0 {
         return None;
     }
     let task = tauri::async_runtime::spawn(async move {
+        // Every exit path below (probe hit, probe miss, stream-open timeout,
+        // error) funnels through ONE `resolve_void_range_by_torrent` call at the
+        // bottom, so the relay's first GET always gets a bounded, correct
+        // verdict instead of waiting on a probe that never reports.
+        //
         // Bound only the *setup* (the `stream()` initialization await, which may
-        // never return on a no-peer torrent) with a timeout. The read pass is
+        // never return on a no-peer torrent) with a timeout. The read passes are
         // bounded separately by `read_forward`'s own budget, and the hold phase
         // that follows is intentionally unbounded: this stream stays alive for
         // the whole playback, keeping its priority window until the guard's
@@ -805,35 +833,108 @@ fn spawn_head_bootstrap(
         .await
         .ok()
         .flatten();
-        let Some(mut stream) = opened else {
+
+        // Probe the leading header (small, cheap read) to see whether a huge
+        // `Attachments` element sits between the header and the first playback
+        // cluster. The probe is budgeted so a cold swarm cannot stall it forever.
+        //
+        // The block yields both the verdict and the still-open stream to park;
+        // the park happens only AFTER the resolve below so a probe resolution is
+        // never delayed by (or blocked behind) the hold.
+        let (detected, hold_stream) = if let Some(mut stream) = opened {
+            let mut probe = vec![0u8; HEADER_PROBE_BYTES];
+            let mut probe_len = 0usize;
+            {
+                let deadline = tokio::time::Instant::now() + HEADER_PROBE_TIMEOUT;
+                while probe_len < probe.len() {
+                    let left = remaining(deadline);
+                    if left.is_zero() {
+                        break;
+                    }
+                    let read =
+                        match tokio::time::timeout(left, stream.read(&mut probe[probe_len..])).await
+                        {
+                            Ok(Ok(0)) => break,
+                            Ok(Ok(n)) => n,
+                            _ => break,
+                        };
+                    probe_len += read;
+                }
+            }
+            probe.truncate(probe_len);
+
+            // If a huge `Attachments` block was found, jump the head stream
+            // straight to the byte after it so the priority window covers
+            // playback-critical bytes instead of embedded fonts the player will
+            // never read (Entei renders subtitles in the web layer). If the seek
+            // fails we report "nothing to void" rather than guessing.
+            let mut found = None;
+            if let Some(range) = mkv::detect_large_attachments(&probe, file_len) {
+                if stream.seek(std::io::SeekFrom::Start(range.end)).await.is_ok() {
+                    found = Some(range);
+                }
+            }
+
+            // Read forward through the head window (clamped to file length) to
+            // pull the Matroska header and early clusters onto disk. When we
+            // skipped the attachments we are already parked at the first
+            // post-Attachments element (Chapters, Cluster, …), so this pass warms
+            // the first playback bytes. Bounded by HEAD_BOOTSTRAP_TIMEOUT via
+            // `read_forward`'s per-read deadline.
+            let target = HEAD_WINDOW_BYTES.min(stream.len());
+            let pulled = read_forward(&mut stream, target, HEAD_BOOTSTRAP_TIMEOUT).await;
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_head_bootstrap file_len={} window={} pulled={} skipped={} parked=true",
+                file_len,
+                HEAD_WINDOW_BYTES,
+                pulled,
+                found.map(|v| v.end - v.start).unwrap_or(0)
+            );
+            (found, Some(stream))
+        } else {
             // Either `stream()` never returned inside the budget or the file is
-            // empty; report and exit so the task frees its peer slot.
+            // empty; there is no stream to park, so just report and fall through
+            // to the resolve below so the relay is never left waiting.
             log::info!(
                 target: "EnteiTrace",
                 "torrent_head_bootstrap file_len={} window={} pulled=0 parked=false",
                 file_len,
                 HEAD_WINDOW_BYTES
             );
-            return;
+            (None, None)
         };
-        // Read forward through the head window (clamped to file length) to pull
-        // the Matroska header and early clusters onto disk. This pass is bounded
-        // by HEAD_BOOTSTRAP_TIMEOUT via `read_forward`'s per-read deadline.
-        let target = HEAD_WINDOW_BYTES.min(stream.len());
-        let pulled = read_forward(&mut stream, target, HEAD_BOOTSTRAP_TIMEOUT).await;
-        log::info!(
-            target: "EnteiTrace",
-            "torrent_head_bootstrap file_len={} window={} pulled={} parked=true",
-            file_len,
-            HEAD_WINDOW_BYTES,
-            pulled
-        );
-        // Park while holding the stream so its priority window stays alive for
-        // the rest of the playback. Aborting the guard cancels this future,
-        // dropping `stream` and freeing the peer slot. This hold is NOT
-        // bounded by any timeout — the only way out is `abort()`.
-        let _hold = stream;
-        std::future::pending::<()>().await;
+
+        // Single completion point: publish the verdict (detected range, or
+        // "nothing to void") so any GET parked on the probe wakes up. This runs
+        // BEFORE the park below so resolution is immediate.
+        if let Some(relay) = relay::existing() {
+            let resolved =
+                relay.resolve_void_range_by_torrent(&torrent_id, video_index, detected);
+            match detected {
+                Some(range) => log::info!(
+                    target: "EnteiTrace",
+                    "torrent_skip_attachments start={} end={} skipped_bytes={} relay_resolved={}",
+                    range.start,
+                    range.end,
+                    range.end - range.start,
+                    resolved
+                ),
+                None => log::info!(
+                    target: "EnteiTrace",
+                    "torrent_skip_attachments none relay_resolved={}",
+                    resolved
+                ),
+            }
+        }
+
+        // Now park, holding the stream so its priority window stays alive for the
+        // rest of the playback. Aborting the guard cancels this future, dropping
+        // `hold_stream` and freeing the peer slot. This hold is NOT bounded by
+        // any timeout — the only way out is `abort()`.
+        if let Some(_hold) = hold_stream {
+            std::future::pending::<()>().await;
+        }
     });
     Some(HeadBootstrapGuard(Arc::new(PrefetchTask(task))))
 }
@@ -1174,10 +1275,33 @@ pub async fn select_torrent_files(
 
     let relay = relay::ensure().await?;
     relay.unregister_torrent(&id);
-    let video_url = relay.register(&id, handle.clone(), video.index, mime_for_path(&video.path));
-    let subtitle_url = subtitle
-        .as_ref()
-        .map(|file| relay.register(&id, handle.clone(), file.index, mime_for_path(&file.path)));
+    // Only the video, and only if it is a Matroska-family container, can carry
+    // the huge embedded `Attachments` block worth voiding; every other session
+    // (non-MKV video, or the subtitle) is pre-resolved to "no void" so its
+    // first GET never waits on a probe that will never run for it.
+    // Only a non-empty Matroska video can carry the huge embedded `Attachments`
+    // block worth probing for; a zero-length file can never be voided, and this
+    // keeps `spawn_head_bootstrap`'s `file_len == 0` early-return from leaving the
+    // probe unresolved (which would stall the relay's first GET for a full
+    // VOID_PROBE_WAIT). Everything else (subtitle, non-MKV) is pre-resolved to
+    // "no void" at register time and never waits.
+    let video_may_have_attachments = video.length > 0 && is_matroska_path(&video.path);
+    let video_url = relay.register(
+        &id,
+        handle.clone(),
+        video.index,
+        mime_for_path(&video.path),
+        video_may_have_attachments,
+    );
+    let subtitle_url = subtitle.as_ref().map(|file| {
+        relay.register(
+            &id,
+            handle.clone(),
+            file.index,
+            mime_for_path(&file.path),
+            false,
+        )
+    });
 
     // The `Initializing` handle (from the `Metadata` branch above) already has
     // `only_files` set from `add_torrent`, so no `update_only_files` call is
@@ -1194,13 +1318,19 @@ pub async fn select_torrent_files(
     // stream's read window becomes a priority piece in `acquire_piece`, which is
     // tried before the (now-empty) queue. The tail stream (8 MiB) fetches the
     // Matroska Cues / SeekHead so `mpv`'s tail Range GET is served instantly;
-    // the head stream (4 MiB) keeps the EBML header and Cluster 0 warm so
+    // the head stream (4 MiB) keeps the EBML header and the first playback
+    // cluster warm so
     // playback can start the moment `mpv` sends its first GET.
     let tail_prefetch = spawn_tail_prefetch(handle.clone(), video.index, video.length);
     state
         .set_tail_prefetch(&id, tail_prefetch)
         .map_err(|err| err.message())?;
-    let head_bootstrap = spawn_head_bootstrap(handle.clone(), video.index, video.length);
+    let head_bootstrap = spawn_head_bootstrap(
+        handle.clone(),
+        video.index,
+        id.clone(),
+        video.length,
+    );
     state
         .set_head_bootstrap(&id, head_bootstrap)
         .map_err(|err| err.message())?;

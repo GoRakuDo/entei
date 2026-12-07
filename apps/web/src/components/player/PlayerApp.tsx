@@ -1022,12 +1022,13 @@ export default function PlayerApp() {
       setMpvNativeActive(true);
       setIsMpvNative(true);
       setIsLoading(false);
-      // The engine now owns the picture (load resolved, paused at the first
-      // frame). Mark the native picture ready and re-measure the wallpaper
-      // hole against the current layout so the frame shows through instead
-      // of a black rectangle while the poll loop is still catching up.
-      setNativePictureReady(true);
-      nativeSurfaceSyncRef.current?.();
+      // NOTE: the wallpaper hole is NOT opened here. `mpv_load` only enqueues
+      // an async `loadfile`; the engine has not drawn a single frame yet and
+      // the (desktop) mpv child window may still be absent/transparent, so
+      // opening the hole now would show the desktop behind the window through
+      // the wallpaper. `nativePictureReady` stays false and is raised by the
+      // poll `tick` below once there is real evidence the file opened (a
+      // reported `time-pos` or a non-zero video size).
       // A Play press that landed while the load was in flight parked its
       // intent in `pendingMpvPlayRef` (instead of driving the HTML element).
       // mpv now owns the picture, so replay it here.
@@ -2693,14 +2694,21 @@ export default function PlayerApp() {
         mpvGetDuration(),
       ]);
       if (cancelled) return;
-      if (duration !== null) {
+      // Raise the "picture ready" gate (which opens the wallpaper hole) only
+      // on real evidence the NEW file has opened:
+      // - `time !== null`: a frame advanced, the file is definitively open.
+      // - a non-zero video size: demuxing reached the video track and mpv has
+      //   dimensions to render at — the frame is prepared.
+      // `duration !== null` alone is NOT trusted on Desktop: a stale duration
+      // from the previous file can survive a `loadfile` replace and would open
+      // the hole while the new source is still demuxing (desktop peek-through
+      // regression). Android's `media ready` only finalizes duration for the
+      // new file, so it is safe to gate on there.
+      if (duration !== null && isAndroid()) {
         setMpvDuration(duration);
-        // A paused-at-open source reports its duration as soon as the header
-        // is parsed, before any frame advances `time-pos`. The file is open
-        // and rendering at that point, so the native picture is on screen;
-        // waiting for a non-null `time` would delay opening the wallpaper
-        // hole and can leave the frame black until the first seek.
         setNativePictureReady(true);
+      } else if (duration !== null) {
+        setMpvDuration(duration);
       }
       if (time !== null) {
         mpvTimeRef.current = time;
@@ -2711,12 +2719,14 @@ export default function PlayerApp() {
       // The real video size drives the wallpaper hole's aspect ratio. The
       // one-shot `mpv-video-size` event can miss (its listener may mount a
       // tick late); polling here while the cached size is still zero makes
-      // landing the real dimensions 100% reliable.
+      // landing the real dimensions 100% reliable. A non-zero size is also
+      // proof the file opened, so it raises the picture-ready gate too.
       if (isTauri() && nativeVideoSizeRef.current.width === 0) {
         const size = await mpvGetVideoSize();
         if (cancelled) return;
         if (size && size.width > 0 && size.height > 0) {
           nativeVideoSizeRef.current = { width: size.width, height: size.height };
+          setNativePictureReady(true);
           nativeSurfaceSyncRef.current?.();
         }
       }
