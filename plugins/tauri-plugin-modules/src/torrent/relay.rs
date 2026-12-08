@@ -45,6 +45,7 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::mkv::{VirtualVoidRange, VOID_HEADER_LEN};
+use super::tentacle::AdaptiveShield;
 
 /// Upper bound on registered sessions. Each selected video/subtitle registers
 /// one; a user who opens many torrents would otherwise grow the map forever.
@@ -121,6 +122,16 @@ const HEADER_PROBE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// keeps a probe from registering a multi-MiB `Demand` window that competes
 /// with the real playback stream for peer slots on a slow swarm.
 const PROBE_DEMAND_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Offset threshold below which a seek-interrupted install is treated as a
+/// header re-probe and must NOT clear the shield's STRICT hold.
+///
+/// `mpv` re-reads the EBML header with a fresh `bytes=0-` GET several times per
+/// session; each such open looks like `seek_interrupted` (the live cursor has
+/// advanced well past 0) but is a header read, not a content seek. Forgiving the
+/// corruption ladder for it would let a hostile swarm reset the shield for free
+/// every time the player re-probed. See [`should_reset_shield_on_install`].
+const SHIELD_RESET_MIN_SEEK_OFFSET: u64 = HEADER_PROBE_MAX_BYTES;
 
 /// Process-wide source of monotonic stream-slot generations.
 ///
@@ -221,6 +232,31 @@ pub(crate) async fn ensure() -> Result<Arc<Relay>, String> {
     RELAY.get_or_try_init(Relay::start).await.map(Arc::clone)
 }
 
+/// The register-time flags a session is seeded with, as a pure function of the
+/// caller's `probe_void` / `responsive` arguments.
+///
+/// `Relay::register` builds a [`Session`] straight from these, so pinning the
+/// pair here fixes the exact flag path the relay serves a GET through. The
+/// void-probe start value is `None` ("probe pending") for a session that will
+/// have its `Void` range resolved by the head-bootstrap probe, and `Some(None)`
+/// ("resolved, nothing to void") otherwise; `responsive` is passed through
+/// unchanged (see [`Session::responsive`]). A pure function (rather than inline
+/// logic in `register`) lets the tests cover both the subtitle and video paths
+/// without constructing a live [`ManagedTorrent`], which has no public test
+/// constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegisterFlags {
+    initial_void: Option<Option<VirtualVoidRange>>,
+    responsive: bool,
+}
+
+fn register_flags(probe_void: bool, responsive: bool) -> RegisterFlags {
+    RegisterFlags {
+        initial_void: if probe_void { None } else { Some(None) },
+        responsive,
+    }
+}
+
 /// Get the relay only if it was already started.
 ///
 /// Cancel paths must not spin up the listener as a side effect of cleanup.
@@ -229,11 +265,23 @@ pub(crate) fn existing() -> Option<Arc<Relay>> {
 }
 
 struct Session {
+    /// Live torrent handle backing this session.
     handle: Arc<ManagedTorrent>,
     /// Plugin-level torrent id (`add_torrent`'s `id`). Kept so a cancelled
     /// torrent can unregister every relay URL it produced instead of leaving
     /// dead sessions in the map until eviction.
     torrent_id: String,
+    /// The FAST↔STRICT gate for this session's responsive streaming. Shared
+    /// with the torrent's `on_corruption` callback, so a hash failure recorded
+    /// by librqbit instantly narrows the relay's `pread_available` fast path.
+    shield: Arc<AdaptiveShield>,
+    /// Whether streams opened for THIS session may use the responsive
+    /// (unverified-byte) fast path at all. `true` for a video (FAST streaming is
+    /// the whole point and the shield gates corruption), `false` for a subtitle:
+    /// a subtitle is persisted/decoded verbatim, so one corrupt byte would be
+    /// baked into the rendered text forever — it must only ever receive
+    /// SHA-1-`Verified` bytes, regardless of the shield's mode.
+    responsive: bool,
     file_id: usize,
     mime: String,
     /// Monotonic registration order, used for oldest-first eviction.
@@ -355,13 +403,27 @@ impl Relay {
     /// waits for the head-bootstrap probe), `false` for anything else (an
     /// audio-only file, a subtitle, a non-Matroska container) which is resolved
     /// to "no void" immediately so its GETs are never made to wait.
+    ///
+    /// `responsive` selects whether this session's streams may use the
+    /// responsive (unverified-byte) fast path: `true` for a video, `false` for a
+    /// subtitle (see [`Session::responsive`]). It is passed straight through to
+    /// [`librqbit::StreamOptions::with_options`], so a subtitle stream always
+    /// waits for `Verified` pieces even while the shield is FAST.
+    //
+    // 8 args (one over clippy's default of 7): the register-time flags a session
+    // is seeded with. `RegisterFlags` already bundles the two that pair up
+    // (`probe_void` + `responsive`); the rest are independent, so a struct would
+    // just move the lint around. Acknowledged here.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         &self,
         torrent_id: &str,
         handle: Arc<ManagedTorrent>,
+        shield: Arc<AdaptiveShield>,
         file_id: usize,
         mime: &str,
         probe_void: bool,
+        responsive: bool,
     ) -> String {
         let (id, seq) = self.next_id();
         let mut sessions = self.lock_sessions();
@@ -388,13 +450,15 @@ impl Relay {
         }
 
         // `None` = "probe pending"; `Some(None)` = "resolved, nothing to void".
-        let initial = if probe_void { None } else { Some(None) };
-        let (void_probe, _) = watch::channel(initial);
+        let flags = register_flags(probe_void, responsive);
+        let (void_probe, _) = watch::channel(flags.initial_void);
         sessions.insert(
             id.clone(),
             Session {
                 torrent_id: torrent_id.to_string(),
                 handle,
+                shield,
+                responsive: flags.responsive,
                 file_id,
                 mime: mime.to_string(),
                 seq,
@@ -472,13 +536,7 @@ impl Relay {
     }
 
     fn lookup(&self, id: &str) -> Option<SessionParts> {
-        self.lock_sessions().get(id).map(|session| SessionParts {
-            handle: session.handle.clone(),
-            file_id: session.file_id,
-            mime: session.mime.clone(),
-            void_probe: session.void_probe.subscribe(),
-            seek: Arc::clone(&session.seek),
-        })
+        self.lock_sessions().get(id).map(session_parts_of)
     }
 }
 
@@ -780,6 +838,26 @@ fn head_response(
         })
 }
 
+/// Whether installing a main-playback slot should clear the shield's STRICT
+/// hold.
+///
+/// Only a *real* seek does: a jump further than one readahead window away from
+/// the live cursor (`outcome.seek_interrupted`) AND into a genuinely new
+/// position (`start > HEADER_PROBE_MAX_BYTES`).
+///
+/// The `start > HEADER_PROBE_MAX_BYTES` guard stops a header re-probe from
+/// clearing the hold: `mpv` re-reads the EBML header with a fresh `bytes=0-`
+/// GET several times during a session, and each such open installs a new slot
+/// whose start (0) is more than a readahead window behind a cursor that has
+/// advanced into the file. That looks like `seek_interrupted`, but it is NOT a
+/// content seek — it is the player re-reading the container header — so it
+/// must not forgive the accumulated corruption ladder (which would let a
+/// hostile swarm reset the shield for free every time `mpv` re-probed). Only a
+/// seek past the header region is a real content seek worth forgiving.
+fn should_reset_shield_on_install(outcome: &InstallOutcome, start: u64) -> bool {
+    outcome.seek_interrupted && start > SHIELD_RESET_MIN_SEEK_OFFSET
+}
+
 /// Why a stream could not be opened for a registered session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamWait {
@@ -928,6 +1006,8 @@ async fn stream_file(
     };
     let SessionParts {
         handle,
+        shield,
+        responsive: session_responsive,
         file_id,
         mime,
         void_probe,
@@ -1024,12 +1104,21 @@ async fn stream_file(
         ActivePlayerStream::new(start, window)
     } else {
         let outcome = relay.install_player_stream(&seek, start, readahead);
-        if outcome.seek_interrupted {
+        // `install_player_stream` has already completed and released the `seek`
+        // lock by the time it returns, so calling `shield.reset()` here cannot
+        // deadlock against it.
+        if should_reset_shield_on_install(&outcome, start) {
+            // A real seek (design §3.2 / `read.go:282`): clear the STRICT hold
+            // so the new position starts from FAST again. `cycle` and the
+            // watchdog are preserved — a seek does not forgive repeated
+            // corruption, only a clean streak does.
+            shield.reset();
             log::debug!(
                 target: "EnteiTrace",
-                "torrent_seek_slot_replaced file_id={} start={}",
+                "torrent_seek_slot_replaced file_id={} start={} shield_reset=true cycle={}",
                 file_id,
-                start
+                start,
+                shield.snapshot().cycle
             );
         }
         outcome.stream
@@ -1070,7 +1159,15 @@ async fn stream_file(
         _ = cancel.cancelled() => None,
         result = handle.clone().stream_with_options(
             file_id,
-            librqbit::StreamOptions::with_kind(window, kind),
+            // `session_responsive` is decided at register time: a video stream
+            // consults `ManagedTorrent::is_responsive_allowed` (driven by this
+            // session's `shield`) per piece, so under FAST the
+            // `pread_available` fast path can hand back still-unverified bytes
+            // the moment they land; under STRICT it waits for `Verified`
+            // pieces. A subtitle session registers with `responsive = false`,
+            // so it ALWAYS waits for `Verified` pieces — one corrupt byte would
+            // otherwise be baked into the rendered subtitle forever.
+            librqbit::StreamOptions::with_options(window, kind, session_responsive),
         ) => result.ok(),
     };
     let Some(stream) = opened else {
@@ -1129,10 +1226,34 @@ async fn stream_file(
     })
 }
 
+/// Split a registered [`Session`] into the parts a GET needs, without holding
+/// the sessions lock. Hoisted as a helper to keep [`Relay::lookup`] clean and
+/// decouple sessions lock lifetime from body setup. Testing of the flag mapping
+/// (video responsive vs subtitle non-responsive) is performed directly via
+/// [`register_flags`].
+fn session_parts_of(session: &Session) -> SessionParts {
+    SessionParts {
+        handle: session.handle.clone(),
+        shield: Arc::clone(&session.shield),
+        responsive: session.responsive,
+        file_id: session.file_id,
+        mime: session.mime.clone(),
+        void_probe: session.void_probe.subscribe(),
+        seek: Arc::clone(&session.seek),
+    }
+}
+
 /// Handle from `relay.lookup` splitting a session into the parts a GET needs
 /// without holding the sessions lock.
 struct SessionParts {
+    /// Live torrent handle backing the session.
     handle: Arc<ManagedTorrent>,
+    /// This session's FAST↔STRICT gate, shared with the torrent's
+    /// `on_corruption` callback and the `ManagedTorrent` responsive latch.
+    shield: Arc<AdaptiveShield>,
+    /// Whether this session's streams may use the responsive (unverified-byte)
+    /// fast path (video) or must wait for `Verified` pieces (subtitle).
+    responsive: bool,
     file_id: usize,
     mime: String,
     void_probe: watch::Receiver<Option<Option<VirtualVoidRange>>>,
@@ -1918,6 +2039,102 @@ mod tests {
         // Cancellation is the observable effect of unregister / eviction / teardown.
         slot.cancel.cancel();
         assert!(slot.cancel.is_cancelled(), "teardown must cancel the live slot");
+    }
+
+    #[test]
+    fn subtitle_session_registers_non_responsive_and_video_responsive() {
+        // LOW-6: the `responsive` flag a session is registered with must survive
+        // `Relay::register` → `Session` → `session_parts_of` (the mapping
+        // `Relay::lookup` serves a GET from). A video session opens responsive
+        // (unverified-byte fast path, shield-gated); a subtitle session must open
+        // NON-responsive so one corrupt byte can never be baked into the rendered
+        // subtitle.
+        //
+        // The register-time flags come from the pure `register_flags`
+        // (`Relay::register` builds the `Session` straight from them), so pinning
+        // that function fixes the same path the relay serves a GET through — and
+        // it needs no `ManagedTorrent`, which has no public test constructor. The
+        // `session_parts_of` mapping itself is a trivial field copy exercised by
+        // every live-`register`-driven test.
+        // Subtitle: no void-probe (`probe_void = false`) and non-responsive.
+        let subtitle = register_flags(false, false);
+        assert_eq!(
+            subtitle,
+            RegisterFlags {
+                initial_void: Some(None),
+                responsive: false
+            }
+        );
+        // Video: void-probe pending (`probe_void = true`) and responsive.
+        let video = register_flags(true, true);
+        assert_eq!(
+            video,
+            RegisterFlags {
+                initial_void: None,
+                responsive: true
+            }
+        );
+    }
+
+    #[test]
+    fn real_seek_resets_the_shield_but_a_header_reprobe_does_not() {
+        // BLOCKER regression (relay `shield.reset()` firing condition): only a
+        // real content seek clears the STRICT hold. A header re-probe (a fresh
+        // `bytes=0-` GET whose start is 0, more than a readahead behind a cursor
+        // that has advanced) is `seek_interrupted` but must NOT reset the shield —
+        // otherwise every `mpv` header re-read would forgive the corruption ladder
+        // for free.
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+
+        // Advance the live cursor deep into the file, as if playback had settled.
+        let first = relay.install_player_stream(&seek, 0, readahead).stream;
+        first.live_cursor.store(500 * 1024 * 1024, Ordering::Relaxed);
+
+        // A header re-probe: start == 0, far behind the cursor => seek_interrupted
+        // is recorded, but `should_reset_shield_on_install` must reject it.
+        let header_reprobe = relay.install_player_stream(&seek, 0, readahead);
+        assert!(header_reprobe.seek_interrupted, "a distant start is a seek interrupt");
+        assert!(header_reprobe.stream.live_cursor.load(Ordering::Relaxed) == 0);
+        assert!(
+            !should_reset_shield_on_install(&header_reprobe, 0),
+            "a `bytes=0-` header re-probe must NOT reset the shield"
+        );
+
+        // Move the cursor deep again, then do a real content seek past the header
+        // region: this one must reset.
+        header_reprobe.stream.live_cursor.store(500 * 1024 * 1024, Ordering::Relaxed);
+        let real_seek = relay.install_player_stream(&seek, 100 * 1024 * 1024, readahead);
+        assert!(real_seek.seek_interrupted);
+        assert!(
+            should_reset_shield_on_install(&real_seek, 100 * 1024 * 1024),
+            "a real content seek past the header must reset the shield"
+        );
+
+        // A seek whose start is still inside the header region (<= 2 MiB) is a
+        // header probe, not a content seek, even though it interrupted.
+        let header_seek = relay.install_player_stream(&seek, HEADER_PROBE_MAX_BYTES, readahead);
+        assert!(!should_reset_shield_on_install(&header_seek, HEADER_PROBE_MAX_BYTES),
+            "a seek at the header boundary must not reset");
+        // One byte past the boundary is a content seek.
+        assert!(should_reset_shield_on_install(&header_seek, HEADER_PROBE_MAX_BYTES + 1),
+            "a seek just past the header boundary must reset");
+    }
+
+    #[test]
+    fn continued_read_does_not_reset_the_shield() {
+        // A continuation (start inside the live window) is not a seek at all, so
+        // the shield must never be reset for one.
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let first = relay.install_player_stream(&seek, 0, readahead).stream;
+        first.live_cursor.store(1024, Ordering::Relaxed);
+        let continuation = relay.install_player_stream(&seek, 1024, readahead);
+        assert!(!continuation.seek_interrupted);
+        assert!(
+            !should_reset_shield_on_install(&continuation, 1024),
+            "a continued read must not reset the shield"
+        );
     }
 
     // --- VoidAwareReader forced interrupt ----------------------------------

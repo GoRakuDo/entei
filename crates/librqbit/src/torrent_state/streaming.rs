@@ -75,10 +75,18 @@ impl StreamKind {
 /// concurrent streams fit inside a shared RAM budget.
 ///
 /// `kind` selects the scheduling priority tier and pin behaviour — see [`StreamKind`].
+///
+/// `responsive` turns on the fast path from design §3.2: instead of waiting for the
+/// full SHA-1 pass to complete, `poll_read` may serve whatever contiguous prefix of
+/// the current piece has already arrived via
+/// [`TorrentStorage::pread_available`]. See [`FileStream`] for the per-piece latch
+/// that sits on top of this flag (it can only ever be lowered mid-piece, never
+/// raised).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamOptions {
     pub readahead_bytes: u64,
     pub kind: StreamKind,
+    pub responsive: bool,
 }
 
 impl Default for StreamOptions {
@@ -86,6 +94,7 @@ impl Default for StreamOptions {
         Self {
             readahead_bytes: PER_STREAM_BUF_DEFAULT,
             kind: StreamKind::Stream,
+            responsive: false,
         }
     }
 }
@@ -94,18 +103,42 @@ impl StreamOptions {
     /// Explicit constructor, so future options can be added without breaking callers
     /// that use `..Default::default()` today.
     ///
-    /// Backward compatible: always a [`StreamKind::Stream`]. Use [`Self::with_kind`]
-    /// to open a [`StreamKind::Demand`] or [`StreamKind::Prefetch`] stream.
+    /// Backward compatible: always a [`StreamKind::Stream`] and NOT responsive. Use
+    /// [`Self::with_kind`] to open a [`StreamKind::Demand`] or [`StreamKind::Prefetch`]
+    /// stream, and [`Self::with_options`] to enable `responsive`.
     pub const fn new(readahead_bytes: u64) -> Self {
         Self {
             readahead_bytes,
             kind: StreamKind::Stream,
+            responsive: false,
         }
     }
 
     /// Like [`Self::new`], but also selects the stream's [`StreamKind`].
+    ///
+    /// Backward compatible: `responsive` stays `false`, matching every caller that
+    /// pre-dates the responsive fast path.
     pub const fn with_kind(readahead_bytes: u64, kind: StreamKind) -> Self {
-        Self { readahead_bytes, kind }
+        Self {
+            readahead_bytes,
+            kind,
+            responsive: false,
+        }
+    }
+
+    /// Full constructor. Use this to turn on `responsive` (design §3.2), which lets
+    /// [`FileStream::poll_read`] serve contiguous not-yet-verified bytes from a RAM
+    /// store. See [`FileStream`] for the per-piece latch semantics.
+    pub const fn with_options(
+        readahead_bytes: u64,
+        kind: StreamKind,
+        responsive: bool,
+    ) -> Self {
+        Self {
+            readahead_bytes,
+            kind,
+            responsive,
+        }
     }
 }
 
@@ -117,6 +150,12 @@ struct StreamState {
     waker: Option<Waker>,
     readahead_bytes: u64,
     kind: StreamKind,
+    /// Whether this stream was opened with
+    /// [`StreamOptions::responsive == true`]. Purely a scheduling hint: it lets
+    /// [`TorrentStreams::wake_streams_for_piece_progress`] skip streams that
+    /// can never take the fast path, so a strict reader is not woken on every
+    /// chunk only to re-park. Mirrors [`FileStream::opts_responsive`].
+    responsive: bool,
 }
 
 impl StreamState {
@@ -194,6 +233,7 @@ impl StreamState {
             waker: None,
             readahead_bytes: opts.readahead_bytes,
             kind: opts.kind,
+            responsive: opts.responsive,
         }
     }
 }
@@ -277,6 +317,13 @@ impl TorrentStreams {
         piece_id: ValidPieceIndex,
         lengths: &Lengths,
     ) {
+        // Collect the wakers to fire while holding the DashMap shard guards,
+        // then drop the guards and wake outside the loop. `Waker::wake` can
+        // run arbitrary scheduler code that may itself touch the same
+        // `TorrentStreams` (e.g. re-poll the stream it just woke); calling it
+        // with a shard write guard still held risks a deadlock on a contended
+        // shard.
+        let mut to_wake: Vec<Waker> = Vec::new();
         for mut w in self.streams.iter_mut() {
             if w.value().current_piece(lengths).map(|p| p.id) == Some(piece_id)
                 && let Some(waker) = w.value_mut().waker.take()
@@ -286,8 +333,58 @@ impl TorrentStreams {
                     piece_id = piece_id.get(),
                     "waking stream"
                 );
-                waker.wake();
+                to_wake.push(waker);
             }
+        }
+        for waker in to_wake {
+            waker.wake();
+        }
+    }
+
+    /// Same shape as [`Self::wake_streams_on_piece_completed`], but fired after
+    /// *any* chunk lands on the piece (not just the last one). This is what
+    /// unblocks the `responsive` fast path (design §3.2): a stream parked in
+    /// `poll_read` on a not-yet-verified piece re-checks
+    /// [`TorrentStorage::pread_available`] and serves whatever contiguous
+    /// prefix has arrived, so it must be woken per-chunk rather than waiting
+    /// for the SHA-1 pass to complete.
+    ///
+    /// Strict (non-responsive) readers also wake up here, but re-park
+    /// immediately because `have` is still `false` — their real wake is still
+    /// the post-verification `wake_streams_on_piece_completed`, so this call
+    /// only costs them one extra poll per chunk.
+    pub(crate) fn wake_streams_for_piece_progress(
+        &self,
+        piece_id: ValidPieceIndex,
+        lengths: &Lengths,
+    ) {
+        // Same shape as [`Self::wake_streams_on_piece_completed`]: take the
+        // wakers out under the shard guards, then fire them after the guards
+        // are dropped (see the comment there for why).
+        let mut to_wake: Vec<Waker> = Vec::new();
+        for mut w in self.streams.iter_mut() {
+            let s = w.value();
+            // A stream opened without `responsive` can never take the fast
+            // path, so a mid-piece chunk is irrelevant to it — its real wake
+            // is still the post-verification
+            // [`Self::wake_streams_on_piece_completed`]. Skip it here to
+            // avoid a pointless poll + immediate re-park per chunk.
+            if !s.responsive {
+                continue;
+            }
+            if s.current_piece(lengths).map(|p| p.id) == Some(piece_id)
+                && let Some(waker) = w.value_mut().waker.take()
+            {
+                trace!(
+                    stream_id = *w.key(),
+                    piece_id = piece_id.get(),
+                    "waking stream for piece progress"
+                );
+                to_wake.push(waker);
+            }
+        }
+        for waker in to_wake {
+            waker.wake();
         }
     }
 
@@ -355,6 +452,41 @@ pub struct FileStream {
     file_torrent_abs_offset: u64,
 
     _blocking_permit: OwnedSemaphorePermit,
+
+    /// Whether the caller opened this stream with
+    /// [`StreamOptions::responsive == true`] (design §3.2). Without this the
+    /// per-piece latch below never lets `poll_read` take the fast path, no
+    /// matter what [`ManagedTorrent::is_responsive_allowed`] says.
+    opts_responsive: bool,
+    /// The piece id the current latch applies to (`None` until the first
+    /// `poll_read` after open or after a `start_seek`). Reset on seek so the
+    /// fresh [`Shield`][crate::torrent_state::ManagedTorrent] state is picked
+    /// up immediately instead of inheriting the previous position's latch.
+    mode_piece: Option<u32>,
+    /// The latched answer for [`Self::mode_piece`]. Set once on entry into the
+    /// piece (from `opts_responsive && torrent.is_responsive_allowed()`), then
+    /// only ever lowered mid-piece: a fast-path recovery has to wait for the
+    /// next piece boundary (or a seek) so a single piece never flip-flops
+    /// between STRICT and FAST.
+    piece_responsive: bool,
+    /// Bookkeeping for the *chimera* hazard (design §3.2 / BLOCKER): when the
+    /// responsive fast path hands out `Some(n > 0)` bytes from a not-yet
+    /// verified piece, we record `(piece_id, corruption_seq_before)` here,
+    /// where `corruption_seq_before` is `current_corruption_seq() + 1` — i.e.
+    /// the seq the *next* `record_broken_piece` call will assign. On every
+    /// subsequent `poll_read` inside the same piece we re-check whether that
+    /// piece has since been found corrupt (or demoted mid-piece to STRICT).
+    /// If so, we return [`std::io::ErrorKind::InvalidData`] instead of
+    /// concatenating the re-pulled tail onto a head we now know is bad — the
+    /// HTTP layer surfaces the error and the player re-requests the range from
+    /// a clean state.
+    ///
+    /// Reset to `None` on a piece boundary (`current.id != pid`) or on a
+    /// `start_seek`: an unverified read only taints the piece it came from.
+    ///
+    /// `None` also means “we have not returned any unverified byte yet”, in
+    /// which case a corruption is harmless — the stream has nothing to undo.
+    unverified_read: Option<(u32, u64)>,
 }
 
 macro_rules! map_io_err {
@@ -374,6 +506,36 @@ macro_rules! poll_try_io {
             }
         }
     }};
+}
+
+/// Update the per-piece `responsive` latch (design §3.2 / §3.3).
+///
+/// Called once per `poll_read` with the current piece id (`pid`) and the
+/// answer `shield_ok` the torrent-level flag gives us *right now*. Split out
+/// as a free function so it can be unit-tested without spinning up a real
+/// torrent.
+///
+/// - Entering a NEW piece (including the first poll after open or after a
+///   seek): latch `shield_ok`.
+/// - Staying in the same piece and the shield has since demoted us
+///   (`shield_ok == false`): lower the latch immediately (STRICT wins on
+///   the affected piece).
+/// - Staying in the same piece and the shield has since re-promoted us
+///   (`shield_ok == true` but we already latched `false`): keep the latch
+///   as-is. Promotion only takes effect at the next piece boundary (or on a
+///   seek), so a single piece never flip-flops between FAST and STRICT.
+fn update_responsive_latch(
+    mode_piece: &mut Option<u32>,
+    piece_responsive: &mut bool,
+    shield_ok: bool,
+    pid: u32,
+) {
+    if *mode_piece != Some(pid) {
+        *mode_piece = Some(pid);
+        *piece_responsive = shield_ok;
+    } else if !shield_ok {
+        *piece_responsive = false;
+    }
 }
 
 impl AsyncRead for FileStream {
@@ -399,59 +561,282 @@ impl AsyncRead for FileStream {
                 .context("invalid position")
         );
 
+        let pid = current.id.get();
+        let this = self.as_mut().get_mut();
+
+        // Crossed into a new piece since the last poll (or a seek landed us
+        // somewhere else): drop the unverified-read taint. It only applies to
+        // the piece the bytes came from.
+        if this.unverified_read.is_some_and(|(p, _)| p != pid) {
+            this.unverified_read = None;
+        }
+
+        // Latch the `responsive` decision for this piece. Tiramisu's
+        // `AdaptiveShield` (design §3.2) flips the torrent-wide flag when a
+        // piece fails SHA-1; we pin the answer per-piece so a single piece
+        // never flip-flops between FAST and STRICT mid-read.
+        //
+        // - Entering a NEW piece (including the first poll after open or
+        //   after a seek): latch whatever the shield says *right now*.
+        // - Staying in the same piece and the shield has since demoted us:
+        //   lower the latch immediately (STRICT wins on the affected piece).
+        // - Staying in the same piece and the shield has since re-promoted
+        //   us: keep the latch as-is. Promotion only takes effect at the
+        //   next piece boundary (or a seek), so one bad piece always finishes
+        //   STRICT even if the shield recovers mid-piece.
+        let shield_ok = this.opts_responsive && this.torrent.is_responsive_allowed();
+        update_responsive_latch(&mut this.mode_piece, &mut this.piece_responsive, shield_ok, pid);
+
         // if the piece is not there, register to wake when it is
         // check if we have the piece for real
-        let have = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
-            let have = ct.get_have_pieces().as_slice()[current.id.get() as usize];
+        //
+        // NB: the waker MUST be registered before we consult the responsive
+        // fast path below, otherwise a chunk landing between our `have`
+        // check and our `pread_available` call would find no waker and the
+        // stream would sleep forever (classic lost wakeup).
+        let have = poll_try_io!(this.torrent.with_chunk_tracker(|ct| {
+            let have = ct.get_have_pieces().as_slice()[pid as usize];
             if !have {
-                self.streams
-                    .register_waker(self.stream_id, cx.waker().clone());
+                this.streams
+                    .register_waker(this.stream_id, cx.waker().clone());
             }
             have
         }));
-        if !have {
-            debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
+
+        // Chimera guard (BLOCKER / MED-1): if we already handed out bytes
+        // from this piece via the fast path and it has *since* gone bad, we
+        // must not stitch more bytes onto the ones we served. Surface
+        // `InvalidData` so the HTTP layer drops the connection and the player
+        // re-requests the range from a clean state.
+        //
+        // Two independent triggers:
+        //   1. The piece failed SHA-1 after we started reading it (`broken == true`,
+        //      `record_broken_piece` bumped the seq past our snapshot). This
+        //      aborts even if `have == true` (a re-pull has finished), because the
+        //      head bytes we already served came from the old corrupt copy and
+        //      must not be stitched to a fresh tail.
+        //   2. The shield demoted to STRICT mid-read (`!this.piece_responsive`),
+        //      BUT only if `!have`. If the piece has already passed SHA-1
+        //      (`have == true`), the bytes we served were identical to the
+        //      verified copy — no chimera can occur, so demotion caused by a
+        //      different piece's failure must not abort a piece that is already
+        //      verified.
+        //
+        // Only fires when `unverified_read` is `Some`: if we have not served
+        // any unverified byte yet, the corruption costs us nothing and the
+        // re-pull is handled silently below.
+        if let Some((up, since_seq)) = this.unverified_read {
+            debug_assert_eq!(up, pid, "unverified_read must be reset on piece boundary");
+            let broken = this
+                .torrent
+                .shared
+                .was_piece_broken_since(pid, since_seq);
+            if broken || (!this.piece_responsive && !have) {
+                debug!(
+                    stream_id = this.stream_id,
+                    file_id = this.file_id,
+                    piece_id = pid,
+                    broken,
+                    have,
+                    piece_responsive = this.piece_responsive,
+                    "piece corrupted mid-stream after unverified read, aborting"
+                );
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("piece {pid} corrupted mid-stream"),
+                )));
+            }
+        }
+
+        // Both branches below copy `bytes_to_read` bytes into `tbuf`; a zero
+        // length copy is a legal EOF-ish no-op but must not be turned into a
+        // `Pending` (tokio's `ReadBuf` contract: returning `Pending` with an
+        // empty buffer risks a spin). Compute the count and bail out on zero
+        // *before* the `!have && !piece_responsive` park below so a zero-byte
+        // read never has to wait on a chunk that could not help it anyway.
+        let bytes_to_read: usize = poll_try_io!(
+            (tbuf.initialize_unfilled().len() as u64)
+                .min(current.piece_remaining as u64)
+                .min(this.file_len - this.position)
+                .try_into()
+        );
+        if bytes_to_read == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        if !have && !this.piece_responsive {
+            debug!(stream_id = this.stream_id, file_id = this.file_id, piece_id = %current.id, "poll pending, not have");
             return Poll::Pending;
         }
 
-        // actually stream the piece
-        let buf = tbuf.initialize_unfilled();
-        let file_remaining = self.file_len - self.position;
-        let bytes_to_read: usize = poll_try_io!(
-            (buf.len() as u64)
-                .min(current.piece_remaining as u64)
-                .min(file_remaining)
-                .try_into()
-        );
+        if have {
+            // actually stream the piece
+            let buf = tbuf.initialize_unfilled();
+            let buf = &mut buf[..bytes_to_read];
 
-        let buf = &mut buf[..bytes_to_read];
-
-        let start = Instant::now();
-        poll_try_io!(poll_try_io!(self.torrent.shared.spawner.block_in_place(
-            || {
-                self.torrent.with_storage_and_file(
-                    self.file_id,
+            let start = Instant::now();
+            // NB: deliberately NOT using `poll_try_io!` here — we need to
+            // inspect the error to distinguish a real storage failure from a
+            // lost race against an eviction (see below). The double `Result`
+            // shape matches the original `poll_try_io!(poll_try_io!(...))`:
+            // outer = `with_storage_and_file` state lookup, inner = the read.
+            let read_result = this.torrent.shared.spawner.block_in_place(|| {
+                this.torrent.with_storage_and_file(
+                    this.file_id,
                     |files, _fi| {
-                        files.pread_exact(self.file_id, self.position, buf)?;
+                        files.pread_exact(this.file_id, this.position, buf)?;
                         Ok::<_, anyhow::Error>(())
                     },
-                    &self.metadata,
+                    &this.metadata,
+                )
+            });
+            // Flatten the double `Result`: the outer comes from
+            // `with_storage_and_file`'s own state lookup, the inner from the
+            // read. If the outer state lookup failed (e.g. invalid state), we
+            // must error immediately rather than masquerading as an eviction.
+            let (read_result, is_state_err) = match read_result {
+                Ok(Ok(())) => (Ok(()), false),
+                Ok(Err(e)) => (Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("{e:#}"),
+                )), false),
+                Err(e) => (Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("{e:#}"),
+                )), true),
+            };
+
+            // TOCTOU vs eviction (MED): `pread_exact` may have failed because
+            // a concurrent [`ManagedTorrent::mark_piece_evicted`] (or a RAM
+            // store's StrandedPartials sweep) dropped the piece's bytes
+            // between our `have` check and the read. Re-check `have` before
+            // giving up: if the piece is no longer marked had, we just lost a
+            // race, not the data — park and wait for the re-pull instead of
+            // killing the stream (a `Prefetch` stream in particular must not
+            // die just because its bytes were reclaimed). State errors fail immediately.
+            if let Err(err) = read_result {
+                if is_state_err {
+                    debug!("storage state error {err:#}");
+                    return Poll::Ready(Err(err));
+                }
+                let still_have = this
+                    .torrent
+                    .with_chunk_tracker(|ct| {
+                        ct.get_have_pieces().as_slice()[pid as usize]
+                    })
+                    .unwrap_or(false);
+                if !still_have {
+                    debug!(
+                        stream_id = this.stream_id,
+                        file_id = this.file_id,
+                        piece_id = pid,
+                        error = ?err,
+                        "pread_exact raced an eviction, re-parking"
+                    );
+                    this.streams
+                        .register_waker(this.stream_id, cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let io_err =
+                    std::io::Error::new(std::io::ErrorKind::Other, format!("{err:#}"));
+                debug!("stream error {io_err:#}");
+                return Poll::Ready(Err(io_err));
+            }
+
+            trace!(
+                buflen = bytes_to_read,
+                stream_id = this.stream_id,
+                file_id = this.file_id,
+                read_time = ?start.elapsed(),
+                "will write bytes"
+            );
+
+            this.advance(bytes_to_read as u64);
+            tbuf.advance(bytes_to_read);
+
+            return Poll::Ready(Ok(()));
+        }
+
+        // Not have, but `piece_responsive` is on: the RAM store has not
+        // finished SHA-1 on this piece yet, but it may already be holding
+        // contiguous bytes we can serve. Ask it how many bytes are
+        // available at the current position and copy them out in one
+        // storage-locked pass, so the eviction / hash-failure races that a
+        // two-step `readable_run` + `pread_exact` would be open to cannot
+        // bite us here.
+        let buf = tbuf.initialize_unfilled();
+        let buf = &mut buf[..bytes_to_read];
+
+        // Snapshot the corruption seq BEFORE the read: if a hash failure
+        // lands after this point, `was_piece_broken_since` will catch it on
+        // the next poll.
+        //
+        // We snapshot `current_corruption_seq() + 1` (not the raw value) so
+        // the chimera guard only fires on corruptions that happen STRICTLY
+        // AFTER this read. `was_piece_broken_since` is inclusive
+        // (`seq >= since_seq`), so passing the raw value would also match a
+        // break that had already been recorded before this read started —
+        // which would systematically abort the first post-corruption FAST
+        // re-read of the same piece (the piece the shield has *not* yet
+        // demoted) even though its bytes came from a fresh, valid pull.
+        let seq_before = this
+            .torrent
+            .shared
+            .current_corruption_seq()
+            .saturating_add(1);
+        let read = poll_try_io!(poll_try_io!(this.torrent.shared.spawner.block_in_place(
+            || {
+                this.torrent.with_storage_and_file(
+                    this.file_id,
+                    |files, _fi| {
+                        files.pread_available(
+                            this.file_id,
+                            this.position,
+                            buf,
+                        )
+                    },
+                    &this.metadata,
                 )
             }
         )));
 
-        trace!(
-            buflen = buf.len(),
-            stream_id = self.stream_id,
-            file_id = self.file_id,
-            read_time = ?start.elapsed(),
-            "will write bytes"
-        );
-
-        self.as_mut().advance(bytes_to_read as u64);
-        tbuf.advance(bytes_to_read);
-
-        Poll::Ready(Ok(()))
+        match read {
+            Some(n) if n > 0 => {
+                // We just handed out unverified bytes. Remember the piece and
+                // the corruption seq that was current before the read, so a
+                // later `record_broken_piece` on this piece is caught (see the
+                // chimera guard above). Only set on the first unverified byte
+                // of the piece; subsequent reads refresh nothing (the guard
+                // stays anchored to the first served byte's snapshot).
+                if this.unverified_read.is_none() {
+                    this.unverified_read = Some((pid, seq_before));
+                }
+                trace!(
+                    bytes = n,
+                    stream_id = this.stream_id,
+                    file_id = this.file_id,
+                    piece_id = %current.id,
+                    "responsive fast path served bytes before SHA-1 completion"
+                );
+                this.advance(n as u64);
+                tbuf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            // `Some(0)` = the piece is resident but no bytes at this offset
+            // have arrived yet; `None` = this storage backend cannot answer
+            // the question (e.g. a plain filesystem). In both cases the waker
+            // was already registered above, so the next chunk landing on this
+            // piece (see `wake_streams_for_piece_progress`) will re-poll us.
+            Some(_) | None => {
+                trace!(
+                    stream_id = this.stream_id,
+                    file_id = this.file_id,
+                    piece_id = %current.id,
+                    "responsive fast path has nothing to serve yet, re-parking"
+                );
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -475,6 +860,17 @@ impl AsyncSeek for FileStream {
         }
 
         self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
+        // Reset the per-piece responsive latch on seek: the new position may be
+        // in a different piece whose shield state has changed since the old one
+        // was latched. Without this a seek into a piece we have never polled
+        // would inherit the previous position's decision, and a seek backwards
+        // into the same piece would keep the demotion we already served past.
+        self.mode_piece = None;
+        self.piece_responsive = false;
+        // Same reasoning for the chimera guard: the unverified bytes we may
+        // have handed out belonged to the old position's piece, not to
+        // wherever we just seeked to.
+        self.unverified_read = None;
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
     }
@@ -554,9 +950,11 @@ impl ManagedTorrent {
     /// Like [`Self::stream`], but with caller-chosen options.
     ///
     /// `opts.readahead_bytes` bounds how far ahead of the current read position this
-    /// stream will queue pieces. `0` is legal: the window then still enumerates the
-    /// single piece the current read is in (so an in-progress read can always finish),
-    /// but queues nothing further ahead.
+    /// stream will queue pieces. `0` is legal: on a piece-aligned position the window
+    /// is empty (nothing extra is queued), but on a non-aligned position it still
+    /// enumerates the single piece the current read is in — see
+    /// [`StreamState::piece_window`] for the exact `ceil` rule. Either way an
+    /// in-progress read can always finish.
     pub async fn stream_with_options(
         self: Arc<Self>,
         file_id: usize,
@@ -587,6 +985,10 @@ impl ManagedTorrent {
             _blocking_permit: blocking_permit,
             torrent: self,
             metadata,
+            opts_responsive: opts.responsive,
+            mode_piece: None,
+            piece_responsive: false,
+            unverified_read: None,
         };
         s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         streams.streams.insert(
@@ -734,6 +1136,205 @@ mod tests {
 
     fn make_lengths(num_pieces: u32, piece_len: u32) -> Lengths {
         Lengths::new(piece_len as u64 * num_pieces as u64, piece_len).unwrap()
+    }
+
+    // === Phase 3A: per-piece responsive latch (design §3.2 / §3.3) ===
+    //
+    // `update_responsive_latch` is the whole policy, so it gets exhaustive
+    // coverage here instead of behind a live torrent that would make every
+    // branch take a separate integration test to reach.
+
+    fn latch_current(mode_piece: Option<u32>, piece_responsive: bool) -> (Option<u32>, bool) {
+        (mode_piece, piece_responsive)
+    }
+
+    #[test]
+    fn responsive_latch_first_poll_latches_current_shield_state() {
+        // First ever poll: `mode_piece` is `None`, so the latch takes whatever
+        // the shield says right now. FAST stays FAST, STRICT stays STRICT.
+        let (mp, pr) = latch_current(None, false);
+        let (mp, pr) = {
+            let mut mp = mp;
+            let mut pr = pr;
+            update_responsive_latch(&mut mp, &mut pr, true, 0);
+            (mp, pr)
+        };
+        assert_eq!(mp, Some(0));
+        assert!(pr, "first poll with shield=FAST must latch FAST");
+
+        let (mp, pr) = latch_current(None, false);
+        let (mp, pr) = {
+            let mut mp = mp;
+            let mut pr = pr;
+            update_responsive_latch(&mut mp, &mut pr, false, 0);
+            (mp, pr)
+        };
+        assert_eq!(mp, Some(0));
+        assert!(!pr, "first poll with shield=STRICT must latch STRICT");
+    }
+
+    #[test]
+    fn responsive_latch_demotes_immediately_mid_piece() {
+        // Same piece, shield flipped to STRICT after we entered it: the
+        // affected piece must switch to STRICT without waiting for the next
+        // piece boundary, otherwise we keep handing out bytes from a piece we
+        // now know is bad.
+        let mut mp = Some(2);
+        let mut pr = true;
+        update_responsive_latch(&mut mp, &mut pr, false, 2);
+        assert_eq!(mp, Some(2));
+        assert!(!pr, "mid-piece demotion to STRICT must apply immediately");
+    }
+
+    #[test]
+    fn responsive_latch_does_not_promote_mid_piece() {
+        // Same piece, shield recovered to FAST after we entered under STRICT:
+        // stay STRICT until the next piece boundary or a seek. This is the
+        // "ピース単位で responsive 判定を固定" rule from design §3.2 — a single
+        // piece must never flip-flop between FAST and STRICT.
+        let mut mp = Some(2);
+        let mut pr = false;
+        update_responsive_latch(&mut mp, &mut pr, true, 2);
+        assert_eq!(mp, Some(2));
+        assert!(!pr, "mid-piece promotion to FAST must NOT take effect");
+    }
+
+    #[test]
+    fn responsive_latch_re_latches_on_piece_boundary() {
+        // Cross into the next piece: re-latch to the current shield state,
+        // which is how a STRICT piece hands over to a FAST one.
+        let mut mp = Some(2);
+        let mut pr = false;
+        update_responsive_latch(&mut mp, &mut pr, true, 3);
+        assert_eq!(mp, Some(3));
+        assert!(pr, "entering a new piece re-latches FAST when shield allows");
+
+        // And back the other way: FAST piece -> STRICT piece.
+        let mut mp = Some(2);
+        let mut pr = true;
+        update_responsive_latch(&mut mp, &mut pr, false, 3);
+        assert_eq!(mp, Some(3));
+        assert!(!pr);
+    }
+
+    // === Phase 3A: StreamOptions::with_options ===
+
+    #[test]
+    fn stream_options_with_options_sets_responsive() {
+        let o = StreamOptions::with_options(1234, StreamKind::Demand, true);
+        assert_eq!(o.readahead_bytes, 1234);
+        assert_eq!(o.kind, StreamKind::Demand);
+        assert!(o.responsive);
+
+        let o = StreamOptions::with_options(1234, StreamKind::Stream, false);
+        assert!(!o.responsive);
+    }
+
+    #[test]
+    fn stream_options_new_and_with_kind_stay_unresponsive() {
+        // Backward compat: every caller that pre-dates the responsive fast
+        // path keeps the old behaviour (no fast path).
+        assert!(!StreamOptions::default().responsive);
+        assert!(!StreamOptions::new(0).responsive);
+        assert!(!StreamOptions::with_kind(0, StreamKind::Prefetch).responsive);
+
+        // `with_options` is const-evaluable (needed for a `static`).
+        const O: StreamOptions = StreamOptions::with_options(0, StreamKind::Stream, true);
+        assert!(O.responsive);
+    }
+
+    // === Phase 3A: wake_streams_for_piece_progress ===
+    //
+    // This is the trigger that unblocks the responsive fast path when a chunk
+    // lands on the piece the stream is parked on. Without it a stream in the
+    // `Some(0) -> Pending` branch would sleep forever.
+
+    #[test]
+    fn wake_for_piece_progress_wakes_only_streams_on_that_piece() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::task::Wake;
+
+        // Two streams, each parked on a different piece. Waking piece 0 must
+        // fire stream A's waker and leave stream B's untouched.
+        let l = make_lengths(4, 16384);
+        let streams = TorrentStreams::default();
+
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let wakes_a = Arc::new(AtomicUsize::new(0));
+        let wakes_b = Arc::new(AtomicUsize::new(0));
+
+        // Both streams are opened with `responsive: true`: the per-chunk wake
+        // only targets responsive readers (strict readers re-park immediately
+        // and get their real wake from `wake_streams_on_piece_completed`).
+        let id_a = insert_stream_with_responsive(&streams, 0, 16384, true); // wants piece 0
+        let id_b = insert_stream_with_responsive(&streams, 16384, 16384, true); // wants piece 1
+
+        streams.register_waker(id_a, Waker::from(Arc::new(CountingWaker(wakes_a.clone()))));
+        streams.register_waker(id_b, Waker::from(Arc::new(CountingWaker(wakes_b.clone()))));
+
+        // A chunk lands on piece 0.
+        let piece0 = l.validate_piece_index(0).unwrap();
+        streams.wake_streams_for_piece_progress(piece0, &l);
+
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 1, "stream parked on piece 0 must wake");
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 0, "stream parked on piece 1 must NOT wake");
+
+        // The waker is taken (consumed) after firing, so a second wake for
+        // the same piece is a no-op until the stream re-registers.
+        streams.wake_streams_for_piece_progress(piece0, &l);
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 1, "waker must be consumed on first fire");
+
+        // A chunk lands on piece 1: now B fires, A stays at 1.
+        let piece1 = l.validate_piece_index(1).unwrap();
+        streams.wake_streams_for_piece_progress(piece1, &l);
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wake_for_piece_progress_matches_wake_on_completed_semantics() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::task::Wake;
+
+        // Same stream, same piece: both the per-chunk and the per-completed
+        // wake must hit it. The per-chunk one is what unblocks responsive
+        // readers mid-piece; the per-completed one is what unblocks strict
+        // readers after SHA-1. A responsive stream should be wakeable by either.
+        let l = make_lengths(4, 16384);
+        let streams = TorrentStreams::default();
+
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let id = insert_stream_with_responsive(&streams, 0, 16384, true);
+        streams.register_waker(id, Waker::from(Arc::new(CountingWaker(wakes.clone()))));
+
+        let piece0 = l.validate_piece_index(0).unwrap();
+        streams.wake_streams_for_piece_progress(piece0, &l);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "per-chunk wake must fire");
+
+        // Re-register (the stream re-polls and parks again) then fire the
+        // post-verification wake. Both must reach the same stream.
+        streams.register_waker(id, Waker::from(Arc::new(CountingWaker(wakes.clone()))));
+        streams.wake_streams_on_piece_completed(piece0, &l);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2, "post-verification wake must also fire");
     }
 
     /// A stream spanning the whole torrent (file_abs_offset 0, file_len = total).
@@ -1015,6 +1616,95 @@ mod tests {
             0,
             "no active streams: nothing queued"
         );
+    }
+
+    // === Phase 3A: ManagedTorrentShared corruption tracking ===
+    //
+    // The BLOCKER fix's bookkeeping lives on `ManagedTorrentShared` and is a
+    // pure function of the calls made against it, so it gets direct coverage
+    // in `torrent_state/mod.rs`'s own test module (building a bare
+    // `ManagedTorrentShared` there is easier — the `StreamConnector` field is
+    // private to that module). The full chimera flow (record -> next
+    // `poll_read` -> `InvalidData`, and the snapshot+1 regression) runs
+    // against a real `FileStream` in `tests/responsive.rs`
+    // (`test_chimera_guard_*`).
+
+    #[test]
+    fn wake_for_piece_progress_skips_non_responsive_streams() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::Wake;
+
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let l = make_lengths(4, 16384);
+        let streams = TorrentStreams::default();
+
+        let wakes_responsive = Arc::new(AtomicUsize::new(0));
+        let wakes_strict = Arc::new(AtomicUsize::new(0));
+
+        // Two streams both parked on piece 0: one responsive, one strict.
+        // Both are `StreamKind::Stream` so only the `responsive` flag differs.
+        let id_resp = insert_stream_with_responsive(&streams, 0, 16384, true);
+        let id_strict = insert_stream_with_responsive(&streams, 0, 16384, false);
+
+        streams.register_waker(id_resp, Waker::from(Arc::new(CountingWaker(wakes_responsive.clone()))));
+        streams.register_waker(id_strict, Waker::from(Arc::new(CountingWaker(wakes_strict.clone()))));
+
+        let piece0 = l.validate_piece_index(0).unwrap();
+        streams.wake_streams_for_piece_progress(piece0, &l);
+
+        assert_eq!(
+            wakes_responsive.load(Ordering::SeqCst),
+            1,
+            "responsive stream must be woken on chunk progress"
+        );
+        assert_eq!(
+            wakes_strict.load(Ordering::SeqCst),
+            0,
+            "strict stream must NOT be woken on chunk progress (it can never take the fast path)"
+        );
+
+        // The strict stream still gets the post-verification wake.
+        streams.register_waker(id_strict, Waker::from(Arc::new(CountingWaker(wakes_strict.clone()))));
+        streams.wake_streams_on_piece_completed(piece0, &l);
+        assert_eq!(
+            wakes_strict.load(Ordering::SeqCst),
+            1,
+            "strict stream must be woken on piece completed"
+        );
+    }
+
+    /// Like [`insert_stream`], but lets the caller pick `responsive` too — the
+    /// tests that care about the fast path need to distinguish the two.
+    fn insert_stream_with_responsive(
+        streams: &TorrentStreams,
+        position: u64,
+        readahead: u64,
+        responsive: bool,
+    ) -> usize {
+        let id = streams.next_id();
+        streams.streams.insert(
+            id,
+            StreamState::from_options(
+                0,
+                FILE_LEN,
+                0,
+                StreamOptions::with_options(readahead, StreamKind::Stream, responsive),
+            )
+            .with_position(position),
+        );
+        id
     }
 
     // === Phase 1B: active_piece_windows (sweeper protection windows) ===

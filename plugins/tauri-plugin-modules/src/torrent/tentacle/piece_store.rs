@@ -582,6 +582,32 @@ fn free_piece(p: &mut PieceData, pool: &Arc<ChunkPool>) -> usize {
     freed
 }
 
+/// Contiguous bytes readable starting at `in_piece_off` within one piece.
+///
+/// - `Empty` pieces have nothing (the caller handles the missing-entry case).
+/// - `Verified` pieces are fully covered, so the answer is the piece tail.
+/// - `Partial` / `Written` pieces follow the 1 KiB unit bitmap: the run stops at
+///   the first uncovered unit (never hands back zero-fill as real data).
+fn contiguous_available(p: &PieceData, in_piece_off: usize) -> u64 {
+    if in_piece_off >= p.piece_len {
+        return 0;
+    }
+    match p.state {
+        PieceState::Empty => 0,
+        PieceState::Verified => (p.piece_len - in_piece_off) as u64,
+        PieceState::Partial | PieceState::Written => {
+            let ui = in_piece_off / UNIT_SIZE;
+            let run = p.units.run_from(ui);
+            if run == 0 {
+                0
+            } else {
+                ((((ui + run) * UNIT_SIZE).min(p.piece_len)) as u64)
+                    .saturating_sub(in_piece_off as u64)
+            }
+        }
+    }
+}
+
 /// Shared inner state of one torrent's RAM store. `Arc`-shared between the
 /// `Initializing` and `Paused` storage handles produced by `take()`.
 pub struct RamPieceStoreInner {
@@ -814,9 +840,15 @@ impl TorrentStorage for RamPieceStore {
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         let mut pieces = self.inner.pieces.lock();
         if let Some(p) = pieces.get_mut(&piece_index.get()) {
-            // Promote to Verified so ordinary LRU eviction can reclaim it.
-            p.state = PieceState::Verified;
-            p.last_accessed = Instant::now();
+            // A `Verified` promotion is only sound when the piece actually has
+            // every byte resident. `on_piece_completed` fires after SHA-1 passes
+            // (so the piece must be complete), but guard the invariant anyway:
+            // promoting an incomplete `Partial` (a stray late callback) would
+            // let `pread_exact` / LRU treat zero-fill holes as real data.
+            if p.state == PieceState::Written || p.units.all_set() {
+                p.state = PieceState::Verified;
+                p.last_accessed = Instant::now();
+            }
         }
         let over = self.inner.global.over_threshold();
         drop(pieces);
@@ -826,6 +858,144 @@ impl TorrentStorage for RamPieceStore {
             self.registry.sweep_notify.notify_one();
         }
         Ok(())
+    }
+
+    fn on_piece_hash_failed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
+        // Drop the broken piece's resident chunks at once (design §3.2): a
+        // re-pull must not have to wait for the LRU sweeper, and the stale
+        // bytes must never be handed to the player again. `on_piece_hash_failed`
+        // is only ever invoked for a piece that just failed SHA-1, so it cannot
+        // be `Verified`; guard anyway so a Verified piece is never wiped by a
+        // stray late callback.
+        let mut pieces = self.inner.pieces.lock();
+        let mut freed = 0usize;
+        if let Some(p) = pieces.get_mut(&piece_index.get()) {
+            if p.state != PieceState::Verified && p.allocated_bytes() > 0 {
+                freed = free_piece(p, &self.inner.pool);
+            }
+        }
+        // A hash-failed piece left fully Empty must not keep its map entry: the
+        // entry carries no bytes (so `GlobalRamBudget` is unaffected) but would
+        // accumulate in the map until `purge`/`Drop`. Drop it so a long-lived
+        // session's `pieces` map tracks only resident pieces. `contiguous_
+        // available` / `pread_available` already treat a missing entry as
+        // `Some(0)`, so removing it is observationally identical to Empty.
+        if freed > 0 {
+            let remove = pieces
+                .get(&piece_index.get())
+                .is_some_and(|p| p.state == PieceState::Empty && p.chunks.iter().all(Option::is_none));
+            if remove {
+                pieces.remove(&piece_index.get());
+            }
+        }
+        drop(pieces);
+        if freed > 0 {
+            self.inner.global.sub(freed);
+        }
+        Ok(())
+    }
+
+    fn readable_run(&self, file_id: usize, offset: u64) -> Option<u64> {
+        // `None` means "this backend cannot answer cheaply"; the RAM store can
+        // always answer, so every path below returns `Some(..)`. An
+        // uninitialized store (no metadata yet) reads no bytes: `Some(0)`.
+        let Some(lengths) = self.inner.lengths() else {
+            return Some(0);
+        };
+        let pl = lengths.default_piece_length() as u64;
+        if pl == 0 {
+            return Some(0);
+        }
+        // An offset past the end of the file's torrent extent maps to a piece
+        // index that is out of range: readable bytes there are `Some(0)`. An
+        // uninitialized `file_infos` (no metadata) likewise reads no bytes.
+        // `readable_run` ALWAYS answers `Some(..)`: `None` is reserved for
+        // "this backend cannot answer cheaply", which the RAM store never is.
+        let Ok(abs) = self.inner.abs_offset(file_id, offset) else {
+            return Some(0);
+        };
+        let piece_id = (abs / pl) as u32;
+        let in_piece_off = (abs % pl) as usize;
+        let Some(valid) = lengths.validate_piece_index(piece_id) else {
+            return Some(0);
+        };
+        let piece_len = lengths.piece_length(valid) as usize;
+        if in_piece_off >= piece_len {
+            return Some(0);
+        }
+        let pieces = self.inner.pieces.lock();
+        let Some(p) = pieces.get(&piece_id) else {
+            return Some(0);
+        };
+        Some(contiguous_available(p, in_piece_off))
+    }
+
+    fn pread_available(
+        &self,
+        file_id: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> anyhow::Result<Option<usize>> {
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+        let lengths = self.inner.lengths().context("store not initialized")?;
+        let pl = lengths.default_piece_length() as u64;
+        if pl == 0 {
+            return Ok(Some(0));
+        }
+        let abs = self.inner.abs_offset(file_id, offset)?;
+        let piece_id = (abs / pl) as u32;
+        let in_piece_off = (abs % pl) as usize;
+        // A range past the end of the torrent has nothing to serve.
+        let Some(valid) = lengths.validate_piece_index(piece_id) else {
+            return Ok(Some(0));
+        };
+        let piece_len = lengths.piece_length(valid) as usize;
+        if in_piece_off >= piece_len {
+            return Ok(Some(0));
+        }
+
+        // One critical section for BOTH the availability check and the copy, so
+        // an eviction / hash-failure racing in between cannot make us hand back
+        // bytes that were freed after we decided they were readable.
+        let mut pieces = self.inner.pieces.lock();
+        let Some(p) = pieces.get_mut(&piece_id) else {
+            return Ok(Some(0));
+        };
+        if p.state == PieceState::Empty {
+            return Ok(Some(0));
+        }
+        // Never run past this piece's end: the caller bounds by
+        // `piece_remaining`, but honour the piece length here too so a caller
+        // that asks for more can never pull the next (possibly absent) piece.
+        let avail = contiguous_available(p, in_piece_off) as usize;
+        let take = buf.len().min(avail);
+        if take == 0 {
+            return Ok(Some(0));
+        }
+        // Copy `take` bytes across (possibly several) `CHUNK_SIZE` boundaries.
+        // A missing chunk inside the run would mean the unit bitmap lied, so
+        // stop at the first gap and return only the prefix we could serve.
+        let mut copied = 0usize;
+        let mut pos = in_piece_off;
+        while copied < take {
+            let chunk_index = pos / CHUNK_SIZE;
+            let chunk_off = pos % CHUNK_SIZE;
+            let Some(chunk) = p.chunks.get(chunk_index).and_then(|c| c.as_ref()) else {
+                break;
+            };
+            let chunk_end = ((chunk_index + 1) * CHUNK_SIZE).min(p.piece_len);
+            let n = (take - copied).min(chunk_end - pos);
+            if n == 0 {
+                break;
+            }
+            buf[copied..copied + n].copy_from_slice(&chunk[chunk_off..chunk_off + n]);
+            copied += n;
+            pos += n;
+        }
+        p.last_accessed = Instant::now();
+        Ok(Some(copied))
     }
 }
 

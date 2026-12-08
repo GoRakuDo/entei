@@ -21,6 +21,23 @@
 //! We use positioned vectored writes (pwritev). Tokio doesn't support that.
 //! Positioned so that writing can be done to files in parallel without locks.
 //! Vectored so that we issue 1 write call for a potentially non-contiguous chunk.
+//!
+//! ## Diagnostic vs atomic read APIs
+//!
+//! Two trait methods look similar but serve different masters:
+//!
+//! - [`TorrentStorage::readable_run`] is a *diagnostic / query* API. It answers
+//!   "how many contiguous bytes could theoretically be served at this offset
+//!   right now?" without copying anything. Callers use it for stats, scheduling
+//!   decisions, and tests — never as the basis for an actual read, because the
+//!   answer can go stale the instant an eviction or hash failure lands.
+//! - [`TorrentStorage::pread_available`] is the *TOCTOU-safe atomic* read API.
+//!   It copies up to `buf.len()` contiguous bytes under the same storage lock
+//!   it used to decide availability, so the "is it there?" decision and the
+//!   copy cannot race an eviction or SHA-1 failure in between. This is what
+//!   the `responsive` streaming fast path uses; see
+//!   [`FileStream`](crate::torrent_state::FileStream) for the latch that sits
+//!   on top of it.
 
 pub mod filesystem;
 
@@ -180,6 +197,59 @@ pub trait TorrentStorage: Send + Sync {
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Callback called every time a piece failed SHA-1 validation. Default
+    /// implementation does nothing.
+    ///
+    /// Lets the storage backend (e.g. the RAM `RamPieceStore`) drop the broken
+    /// piece's bytes immediately instead of waiting for the LRU sweeper, so a
+    /// re-pull does not have to wait for eviction. The re-queue itself is done
+    /// by the caller (`mark_piece_hash_failed`); this is purely a storage-side
+    /// cleanup hook.
+    fn on_piece_hash_failed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Number of contiguous bytes starting at `(file_id, offset)` the storage can
+    /// hand out right now, up to the caller's own limit (not reported here).
+    ///
+    /// `None` (the default) means "this backend cannot answer cheaply": the
+    /// caller must fall back to `pread_exact`, which only succeeds once a full
+    /// piece has been validated. Non-RAM backends (e.g. the filesystem) should
+    /// keep the default, since the answer would be "the whole remaining file",
+    /// which `pread_exact` already covers.
+    ///
+    /// `Some(0)` means the piece is still resident but no bytes at the requested
+    /// offset have arrived yet (a partially-written piece). `Some(n > 0)` means
+    /// `n` bytes may be read into the caller's buffer right now, in a single
+    /// storage lock — the copy is done by the storage itself (see
+    /// `pread_available`), so the caller's `have` check and the read cannot race
+    /// an eviction or hash failure in between.
+    fn readable_run(&self, _file_id: usize, _offset: u64) -> Option<u64> {
+        None
+    }
+
+    /// Read up to `buf.len()` bytes into `buf` at `(file_id, offset)`, returning
+    /// how many bytes were actually copied, or `Ok(None)` if this backend cannot
+    /// answer (see [`Self::readable_run`]).
+    ///
+    /// This is the paired read for [`Self::readable_run`]: the RAM store copies
+    /// the currently-available contiguous bytes under the same lock it used to
+    /// compute `readable_run`, closing the TOCTOU window between "check whether
+    /// the piece is still there" and "read it" (the piece could be evicted or
+    /// hash-failed in between, making a plain `pread_exact` error out).
+    ///
+    /// Returns `Ok(Some(0))` when the piece is resident but no bytes at this
+    /// offset have arrived yet. The caller then waits for a waker instead of
+    /// spinning.
+    fn pread_available(
+        &self,
+        _file_id: usize,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> anyhow::Result<Option<usize>> {
+        Ok(None)
+    }
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
@@ -226,6 +296,23 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_completed(piece_id)
+    }
+
+    fn on_piece_hash_failed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
+        (**self).on_piece_hash_failed(piece_id)
+    }
+
+    fn readable_run(&self, file_id: usize, offset: u64) -> Option<u64> {
+        (**self).readable_run(file_id, offset)
+    }
+
+    fn pread_available(
+        &self,
+        file_id: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> anyhow::Result<Option<usize>> {
+        (**self).pread_available(file_id, offset, buf)
     }
 }
 

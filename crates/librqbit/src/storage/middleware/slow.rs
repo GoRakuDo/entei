@@ -133,6 +133,23 @@ impl<U: TorrentStorage> TorrentStorage for SlowStorage<U> {
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         self.underlying.on_piece_completed(piece_index)
     }
+
+    fn on_piece_hash_failed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
+        self.underlying.on_piece_hash_failed(piece_index)
+    }
+
+    fn readable_run(&self, file_id: usize, offset: u64) -> Option<u64> {
+        self.underlying.readable_run(file_id, offset)
+    }
+
+    fn pread_available(
+        &self,
+        file_id: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> anyhow::Result<Option<usize>> {
+        self.underlying.pread_available(file_id, offset, buf)
+    }
 }
 
 #[cfg(test)]

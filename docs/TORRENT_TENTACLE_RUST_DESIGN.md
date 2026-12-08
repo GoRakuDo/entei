@@ -94,7 +94,7 @@ flowchart TD
   - 1 秒周期 watchdog がクリーン連続時間 `clamp(30 * cycle, 30, 1800)` 秒で `FAST` 復帰（`count = 0, cycle = 0`）。シーク時の `reset()` は `active = false, count = 0` としつつ **`cycle` は維持**。
   - ピース単位で `responsive` 判定を固定（同一ピース途中で揺らさない）。
 - **Peer Ban（`Patch 4` — KISS 縮小）**:
-  - `librqbit` はハッシュ失敗時に既に当該ピアを切断・ピース再キューする（`live/mod.rs:1980-1992`）。単独犯判定の再発明や 30 日永続 BAN（プライバシー・掃除負債）は採らず、**セッション内メモリ限定で IP ごとの破損累積 `>= 3` 回で再接続拒否する軽量 BAN** に絞る。
+  - `librqbit` はハッシュ失敗時に既に当該ピアを切断・ピース再キューする（`live/mod.rs:2140-2185`）。単独犯判定の再発明や 30 日永続 BAN（プライバシー・掃除負債）は採らず、**セッション内メモリ限定で IP ごとの破損累積 `>= 3` 回で再接続拒否する軽量 BAN**（30 分 TTL 減衰＆上限 4096 IP、`to_canonical()` 正規化）に絞る。
 
 ---
 
@@ -126,7 +126,7 @@ flowchart TD
 
 ### 3.5 PEXChurn（`Patch 3` — KISS 方針）
 
-- `librqbit 9.1.0` は既に `10x steal → reserve → 3x steal`＋`cancel_inflight_requests_for_piece` を備えている（`piece_tracker.rs:123-165`）。また `write_to_disk`（`live/mod.rs:1857-1870`）は非所有者ピアからの複製チャンクを破棄するため、本家式の「raw hedge 複製＋勝敗カウント」はそのまま移植できない。
+- `librqbit 9.1.0` は既に `10x steal → reserve → 3x steal`＋`cancel_inflight_requests_for_piece` を備えている（`piece_tracker.rs:123-165`）。また `write_to_disk`（`live/mod.rs:1985-1993`）は非所有者ピアからの複製チャンクを破棄するため、本家式の「raw hedge 複製＋勝敗カウント」はそのまま移植できない。
 - **KISS 判断**: Patch 3 は実益が明確な **PEXChurn（初回立ち上げ時の 3 秒プローブ → 必要 32 ピース窓を 1 つも持たない役立たずピアを切断＋ホスト単位 30 秒クールダウン・初回のみ 1 回 second-chance）** のみに絞る。TailHedge（`try_steal` の wall-clock ETA 化）は Phase 4 実測でストールが残る場合のみ追加検討（Phase 5）とする。
 
 ---
@@ -152,9 +152,9 @@ flowchart TD
 | Patch | 対象ファイル | 追加・変更内容 | 規模目安 |
 |---|---|---|---|
 | **Patch 1** | `src/chunk_tracker.rs`, `src/piece_tracker.rs`, `src/torrent_state/live/mod.rs` | `mark_piece_evicted(piece)`（`inflight`/`hashing` ガード、`have=false`、`queue_pieces=false`、`chunk_status` クリア、`hns`/`stats`/`per_file_bytes` 減算）＋ `check_piece` 前後の `hashing: bool` フラグ管理 | ~90–120 行 |
-| **Patch 2** | `src/storage/mod.rs`, `src/torrent_state/streaming.rs`, `src/torrent_state/live/mod.rs` | `TorrentStorage::readable_run(&self, file_id, offset) -> u64`（デフォルト実装付き）、`StreamOptions { readahead_bytes, kind, responsive }`、`write_to_disk` 直後の `wake_streams_for_piece_progress(piece_id)` 発火 | ~180–220 行 |
+| **Patch 2** | `src/storage/mod.rs`, `src/torrent_state/streaming.rs`, `src/torrent_state/live/mod.rs` | `TorrentStorage::readable_run(&self, file_id, offset) -> Option<u64>`（診断・クエリ API）、`TorrentStorage::pread_available(&self, file_id, offset, buf) -> anyhow::Result<Option<usize>>`（TOCTOU 安全な単一ロック原子読み出し）、`TorrentStorage::on_piece_hash_failed(piece)`（+ `Box<U>`/ミドルウェア転送）、`StreamOptions { readahead_bytes, kind, responsive }`（ピース単位ラッチ＋途中破損 `InvalidData` 防御）、`write_to_disk` 直後の `wake_streams_for_piece_progress` 発火 | ~250–320 行 |
 | **Patch 3** | `src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs` | `set_warmup_active(bool)` フック ＋ **PEXChurn**（3s プローブ → 32 ピース窓未所持ピア切断 ＋ ホスト単位 30s クールダウン） | ~120–150 行 |
-| **Patch 4** | `src/torrent_state/live/mod.rs`, `src/torrent_state/live/peers/mod.rs` | ハッシュ検証失敗時の `on_corruption` コールバック通知 ＋ セッション内メモリ限定 Peer Ban（累積 3 回で再接続拒否） | ~60–80 行 |
+| **Patch 4** | `src/session.rs`, `src/torrent_state/mod.rs`, `src/torrent_state/live/mod.rs` | ハッシュ検証失敗時の `on_corruption` コールバック通知 ＋ `PeerBanTracker`（セッション内メモリ限定・IP 正規化 `to_canonical()`・累積 3 回で inbound/outbound 再接続拒否・30 分 TTL 減衰＆上限 4096 IP） | ~140–180 行 |
 
 ---
 
@@ -165,7 +165,7 @@ flowchart TD
 | **Phase 0（完了・実機確認へ）** | MKV 71MB 仮想 Void スキップ ＋ Android GPU `norm16` 動的判定 ＋ Desktop 透け防止 | ① 100 テスト通過・Clean APPROVE ② Infinix X693 実機で『けいおん！』10-bit HEVC が黒画面なし・71MB フォント 0ms スキップで再生 |
 | **Phase 1（RAM-only 基盤）** | `crates/librqbit` ローカル化 ＋ **Patch 1 (`mark_piece_evicted` / `hashing`)** ＋ **Patch 2 前半（可変 `readahead_bytes` のみ）** ＋ `disable_upload = true` ＋ `RamPieceStore`（Global 64/256 MiB Verified-only LRU） | ① Torrent データのディスク書込 0 バイト ② 退避済みピースへ再シークして 100% 再取得＋`per_file_bytes`/`hns` 整合ユニットテスト通過 ③ Android 実機 RSS が 64 MiB 予算内に収束 |
 | **Phase 2（Seek-Master・実装＋レビュー完了）** | `SeekSession`（旧 HTTP Range 強制中断・Tail/Header probe 非干渉・`HEAD` 非接触）＋ **Patch 2 後半（`StreamKind::Demand`/`Stream`/`Prefetch`）** ＋ `:mpv` `/player/` プレウォーム・離脱時 `mpv_release` | ① `relay.rs` 強制中断 & waker 発火・`Demand` ピン等テスト全 pass ② `librqbit` ティア順 21 テスト pass ③ `:mpv` warmup/release 37 テスト pass（実機ランダムシーク実測は次工程で併せて確認） |
-| **Phase 3（Responsive & Shield）** | **Patch 2 残（`readable_run` ＋ `write_chunk` wake）** ＋ `AdaptiveShield`（2 回目破損 STRICT・30s→30m 復帰）＋ **Patch 4（セッション内 Peer Ban）** | ① 1 回目破損 FAST 維持・2 回目 STRICT・クリーン復帰のユニットテスト ② 初回再生 TTFF が Phase 2 比で短縮 |
+| **Phase 3（Responsive & Shield・実装完了）** | **Patch 2 残（`readable_run` / `pread_available` / `write_chunk` wake / `on_piece_hash_failed`）** ＋ `AdaptiveShield`（1回目破損 watchdog 起動・2回目 STRICT・継続破損時タイマー延長・シーク `reset()`・`notify` 直列化）＋ **Patch 4（`on_corruption` / セッション内 Peer Ban）** | ① `shield.rs`（30s 境界 / 継続攻撃 / reset 後回復 / race 検証）＆ `piece_store`（チャンク跨ぎ `pread_available` / 短ピース / 破損破棄）pass ② `librqbit` 実ピア RAM fast-path 決定論的検証（`test_responsive_fast_path_serves_every_byte_when_have_stays_false`）＋ 途中破損 `InvalidData` アボート ＋ 再取得 `seq + 1` 誤アボート防止テスト pass（Android 実機 TTFF 計測は APK ビルド時） |
 | **Phase 4（Streamer & PEXChurn）** | `Streamer`（EWMA 消費速度→優先順畳み込み・Stall-Risk ヒステリシス）＋ **Patch 3（PEXChurn 3s プローブ）** | ① 模擬遅延・空ピアで 3s 切断＆30s クールダウンのテスト ② コールドスウォーム実機で 2〜4 秒再生開始 |
 | **Phase 5（Warmup Cache・サブ秒確定）** | 動画チェック時・選択中 1 ファイル限定 `WarmupCache`（L2 Head + L3 Tail ストレージ保存／別動画チェックで即削除・切替／キャンセル・終了時全消去）＋ 必要時 `try_steal` ETA 化 | ① 別動画切替時に旧 warmup ファイルが即削除される ② Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |
 

@@ -43,7 +43,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use tentacle::{RamPieceRegistry, SelectedFileRange};
+use tentacle::{AdaptiveShield, RamPieceRegistry, SelectedFileRange};
+#[cfg(test)]
+use tentacle::RamPieceStore;
 
 /// Upper bound on one magnet's metadata resolution (peer discovery + info
 /// dictionary fetch), enforced inside the background task.
@@ -326,6 +328,10 @@ enum Entry {
     Active {
         torrent_id: usize,
         handle: TorrentHandle,
+        /// The FAST↔STRICT gate for this torrent's responsive streaming. Shared
+        /// with the relay session(s) and the `on_corruption` callback, so one
+        /// shield instance drives the whole torrent.
+        shield: Arc<AdaptiveShield>,
         /// Background tail-prefetch stream spawned for the selected video.
         /// Aborted (via [`TailPrefetchGuard`]'s drop) on re-selection,
         /// `cancel_torrent` and session teardown so no stale `FileStream`
@@ -538,6 +544,7 @@ impl TorrentState {
         id: &str,
         torrent_id: usize,
         handle: TorrentHandle,
+        shield: Arc<AdaptiveShield>,
     ) -> Result<(), TorrentError> {
         let mut entries = self.entries_lock()?;
         entries.retain(|other_id, entry| {
@@ -562,6 +569,7 @@ impl TorrentState {
             Entry::Active {
                 torrent_id,
                 handle,
+                shield,
                 tail_prefetch: None,
                 head_bootstrap: None,
             },
@@ -852,7 +860,14 @@ fn spawn_tail_prefetch(
                 .clone()
                 .stream_with_options(
                     video_index,
-                    librqbit::StreamOptions::with_kind(PREFETCH_STREAM_READAHEAD_BYTES, librqbit::StreamKind::Prefetch),
+                    // Deliberately NOT responsive: the tail prefetch must pull
+                    // the very last piece all the way through SHA-1 (the Cues /
+                    // SeekHead the player seeks to). Serving it early from
+                    // unverified bytes would defeat the point of the prefetch.
+                    librqbit::StreamOptions::with_kind(
+                        PREFETCH_STREAM_READAHEAD_BYTES,
+                        librqbit::StreamKind::Prefetch,
+                    ),
                 )
                 .await
                 .ok()
@@ -939,7 +954,17 @@ fn spawn_head_bootstrap(
                 .clone()
                 .stream_with_options(
                     video_index,
-                    librqbit::StreamOptions::with_kind(PREFETCH_STREAM_READAHEAD_BYTES, librqbit::StreamKind::Prefetch),
+                    // `responsive = false` (the `with_kind` default): the first
+                    // 128 KiB this bootstrap reads decides whether the whole
+                    // 71 MB `Attachments` block is permanently zero-voided, so
+                    // it must only ever trust SHA-1-`Verified` bytes. A single
+                    // corrupt header byte could otherwise zero-void a perfectly
+                    // good video. The real playback `Stream` and `Demand` seeks
+                    // opened by the relay keep `responsive = true`.
+                    librqbit::StreamOptions::with_kind(
+                        PREFETCH_STREAM_READAHEAD_BYTES,
+                        librqbit::StreamKind::Prefetch,
+                    ),
                 )
                 .await
                 .ok()
@@ -1312,10 +1337,13 @@ pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -
 }
 
 /// What one entry can offer for a file selection: resolved metadata (nothing on
-/// disk yet) or a live handle.
+/// disk yet) or a live handle. The `Active` variant carries the entry's shield
+/// alongside the handle so a re-selection reuses the EXISTING corruption history
+/// instead of falling back to a fresh shield (which would forgive a hostile
+/// swarm), removing the unreachable `unwrap_or_else` fallback.
 enum SelectionSource {
     Metadata(PendingTorrent),
-    Active(TorrentHandle),
+    Active(TorrentHandle, Arc<AdaptiveShield>),
 }
 
 /// Read the entry as a selection source.
@@ -1328,7 +1356,9 @@ fn selection_source(entry: &Entry) -> Result<SelectionSource, TorrentError> {
             )),
             Metadata::Failed(error) => Err(TorrentError::Operation(error)),
         },
-        Entry::Active { handle, .. } => Ok(SelectionSource::Active(handle.clone())),
+        Entry::Active { handle, shield, .. } => {
+            Ok(SelectionSource::Active(handle.clone(), Arc::clone(shield)))
+        }
     }
 }
 
@@ -1345,7 +1375,7 @@ pub async fn select_torrent_files(
     let source = selection_source(&entry).map_err(|err| err.message())?;
     let files = match &source {
         SelectionSource::Metadata(pending) => pending.files.clone(),
-        SelectionSource::Active(handle) => collect_files(handle),
+        SelectionSource::Active(handle, _) => collect_files(handle),
     };
 
     let video = find_file(&files, video_index).map_err(|err| err.message())?;
@@ -1369,8 +1399,18 @@ pub async fn select_torrent_files(
     let only_files: Vec<usize> = Vec::new();
 
     let session = state.session().await.map_err(|err| err.message())?;
-    let handle = match &source {
+    // The FAST↔STRICT gate lives for the whole torrent. It is created here (not
+    // inside `set_active`) because it must be wired into `on_corruption` and
+    // `set_on_mode_change` (which need the handle) *before* the entry is
+    // installed, and it is then shared with every relay session below. A fresh
+    // torrent (`Metadata`) gets a new shield; re-selecting a file in an already-
+    // live torrent (`Active`) reuses the EXISTING shield carried in
+    // `SelectionSource`, so the corruption history and STRICT escalation survive
+    // a re-selection (a new file does not forgive a hostile swarm), exactly like
+    // a seek keeps the ladder.
+    let (handle, shield) = match &source {
         SelectionSource::Metadata(pending) => {
+            let shield = AdaptiveShield::new(true);
             let response = session
                 .add_torrent(
                     AddTorrent::TorrentFileBytes(pending.torrent_bytes.clone()),
@@ -1380,6 +1420,14 @@ pub async fn select_torrent_files(
                         // Carry over the peers discovered during `list_only` so
                         // the real add skips the (slow) peer re-discovery.
                         initial_peers: Some(pending.seen_peers.clone()),
+                        // Feed every SHA-1 failure into the shield so repeated
+                        // corruption flips the relay into STRICT (design §3.2).
+                        on_corruption: {
+                            let s = Arc::clone(&shield);
+                            Some(Arc::new(move |piece_index: u32| {
+                                s.on_corruption(piece_index);
+                            }))
+                        },
                         ..Default::default()
                     }),
                 )
@@ -1388,13 +1436,25 @@ pub async fn select_torrent_files(
             let handle = response.into_handle().ok_or_else(|| {
                 TorrentError::Operation("torrent was only listed, not started".into()).message()
             })?;
+            // Keep the `ManagedTorrent`'s responsive latch in lock-step with the
+            // shield: the relay opens the VIDEO session's streams with
+            // `responsive = true` (the SUBTITLE session is registered with
+            // `responsive = false` and always waits for `Verified` pieces), and
+            // the video stream consults this latch per piece. A shield flip to
+            // STRICT must therefore reach the latch immediately.
+            // `TorrentHandle` is `Arc<ManagedTorrent>`, so it downgrades directly.
+            let weak_handle = Arc::downgrade(&handle);
+            shield.set_on_mode_change(move |allowed| {
+                if let Some(h) = weak_handle.upgrade() {
+                    h.set_responsive_allowed(allowed);
+                }
+            });
             state
-                .set_active(&id, handle.id(), handle.clone())
+                .set_active(&id, handle.id(), handle.clone(), Arc::clone(&shield))
                 .map_err(|err| err.message())?;
-            handle
+            (handle, shield)
         }
-        SelectionSource::Active(handle) => {
-            let handle = handle.clone();
+        SelectionSource::Active(handle, shield) => {
             // Re-selecting a file in an already-live torrent: deliberately do
             // NOT call `update_only_files` here. Pushing the newly chosen
             // indices would re-fill the normal download queue with the whole
@@ -1402,36 +1462,48 @@ pub async fn select_torrent_files(
             // removes; the FileStream-driven priority pieces (head + tail
             // streams spawned below) already cover on-demand fetching for any
             // file the player reads.
-            handle
+            //
+            // The `shield` carried in the source (recovered from the live
+            // entry) keeps the corruption history and STRICT escalation alive
+            // across a re-selection; the `on_corruption` callback wired at
+            // first selection is still live. No fresh-shield fallback exists:
+            // an `Active` entry always has a shield by construction.
+            (handle.clone(), Arc::clone(shield))
         }
     };
 
     let relay = relay::ensure().await?;
     relay.unregister_torrent(&id);
-    // Only the video, and only if it is a Matroska-family container, can carry
-    // the huge embedded `Attachments` block worth voiding; every other session
-    // (non-MKV video, or the subtitle) is pre-resolved to "no void" so its
-    // first GET never waits on a probe that will never run for it.
     // Only a non-empty Matroska video can carry the huge embedded `Attachments`
     // block worth probing for; a zero-length file can never be voided, and this
-    // keeps `spawn_head_bootstrap`'s `file_len == 0` early-return from leaving the
-    // probe unresolved (which would stall the relay's first GET for a full
+    // keeps `spawn_head_bootstrap`'s `file_len == 0` early-return from leaving
+    // the probe unresolved (which would stall the relay's first GET for a full
     // VOID_PROBE_WAIT). Everything else (subtitle, non-MKV) is pre-resolved to
     // "no void" at register time and never waits.
     let video_may_have_attachments = video.length > 0 && is_matroska_path(&video.path);
     let video_url = relay.register(
         &id,
         handle.clone(),
+        Arc::clone(&shield),
         video.index,
         mime_for_path(&video.path),
         video_may_have_attachments,
+        // Video uses the responsive (unverified-byte) fast path, gated per piece
+        // by the shield: under FAST the player gets bytes the moment they land.
+        true,
     );
     let subtitle_url = subtitle.as_ref().map(|file| {
         relay.register(
             &id,
             handle.clone(),
+            Arc::clone(&shield),
             file.index,
             mime_for_path(&file.path),
+            false,
+            // A subtitle is decoded/persisted verbatim, so one corrupt byte
+            // would be baked into the rendered text forever. It must only ever
+            // receive SHA-1-`Verified` bytes, so `responsive = false` even while
+            // the shield is FAST (Risks #2).
             false,
         )
     });
@@ -1634,6 +1706,8 @@ pub(crate) fn on_exit<R: Runtime>(app: &tauri::AppHandle<R>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::torrent::tentacle::{IDLE_TIMEOUT_FAST, IDLE_TIMEOUT_STRICT};
+    use librqbit::storage::TorrentStorage;
     use librqbit::TorrentMetaV1Info;
 
     #[test]
@@ -1891,5 +1965,125 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         assert!(purge_download_dir(&root).is_ok());
+    }
+    // === AdaptiveShield + RamPieceStore end-to-end (design §3.2 / §3.3) ======
+    //
+    // The full `select_torrent_files` wiring needs a live `ManagedTorrent` (it
+    // only exists inside a running librqbit session), so this exercises the
+    // exact tentacle data path the relay opens instead: one shield instance is
+    // wired to BOTH the `on_corruption` and the mode-change latch, and the RAM
+    // store's `pread_available` / `on_piece_hash_failed` respond to it.
+
+    /// Build a real single-file `TorrentMetadata` (same reactor requirement as
+    /// the piece_store tests: `create_torrent` parks blocking threads through a
+    /// `BlockingSpawner`, so a runtime must be entered for the whole call).
+    fn integration_metadata(len: u64, piece_len: u32) -> (Arc<librqbit::TorrentMetadata>, Vec<u8>, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_path = dir.path().join("video.bin");
+        let content: Vec<u8> = (0..len as usize).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        std::fs::write(&file_path, &content).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+        let result = rt.block_on(async {
+            librqbit::create_torrent(
+                dir.path(),
+                librqbit::CreateTorrentOptions {
+                    name: Some("video"),
+                    piece_length: Some(piece_len),
+                    ..Default::default()
+                },
+                &spawner,
+            )
+            .await
+        })
+        .unwrap();
+        let torrent_bytes = result.as_bytes().unwrap().to_vec();
+        let info: librqbit::TorrentMetaV1Info<_> = result.as_info().info.data.clone();
+        let info = info.validate().unwrap();
+        let file_infos: Vec<librqbit::file_info::FileInfo> = info
+            .iter_file_details_ext()
+            .map(|fd| librqbit::file_info::FileInfo {
+                relative_filename: fd.details.filename.to_pathbuf(),
+                offset_in_torrent: fd.offset,
+                piece_range: fd.pieces,
+                len: fd.details.len,
+                attrs: fd.details.attrs(),
+            })
+            .collect();
+        let meta = Arc::new(librqbit::TorrentMetadata {
+            info,
+            torrent_bytes: torrent_bytes.clone().into(),
+            info_bytes: torrent_bytes.into(),
+            file_infos,
+        });
+        (meta, content, dir)
+    }
+
+    /// The `on_corruption` hook the `select_torrent_files` Metadata branch wires
+    /// into `AddTorrentOptions`, extracted so the test drives the same closure.
+    fn on_corruption_hook(shield: &Arc<AdaptiveShield>) -> Arc<dyn Fn(u32) + Send + Sync> {
+        let s = Arc::clone(shield);
+        Arc::new(move |piece_index: u32| {
+            s.on_corruption(piece_index);
+        })
+    }
+
+    #[test]
+    fn shield_store_and_hooks_end_to_end() {
+        let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+        let (meta, content, _dir) = integration_metadata(2 * 1024 * 1024, 256 * 1024);
+        let shield = AdaptiveShield::new(true);
+
+        // 1) FAST after the first corruption; the store still serves what it has.
+        let hook = on_corruption_hook(&shield);
+        hook(0);
+        assert!(shield.is_responsive(), "1st corruption keeps FAST");
+        assert_eq!(shield.current_idle_timeout(), IDLE_TIMEOUT_FAST);
+
+        // Write piece 0 and let a `pread_available` (the relay's responsive read)
+        // copy it back while it is still unverified.
+        let mut store = RamPieceStore::new_test(registry.clone(), 0);
+        store.init_for_test(&meta).unwrap();
+        let lengths = *meta.lengths();
+        let piece_len = lengths.piece_length(lengths.validate_piece_index(0).unwrap()) as usize;
+        store.pwrite_all(0, 0, &content[..piece_len]).unwrap();
+        let mut scratch = vec![0u8; piece_len];
+        let got = store.pread_available(0, 0, &mut scratch).unwrap().unwrap();
+        assert_eq!(got, piece_len, "unverified bytes are served while FAST");
+        assert_eq!(&scratch[..got], &content[..piece_len]);
+
+        // 2) A second corruption flips STRICT and the mode-change latch follows.
+        let latch = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let l = Arc::clone(&latch);
+            shield.set_on_mode_change(move |allowed| l.store(allowed, std::sync::atomic::Ordering::SeqCst));
+        }
+        hook(0);
+        assert!(!shield.is_responsive(), "2nd corruption enters STRICT");
+        assert!(!latch.load(std::sync::atomic::Ordering::SeqCst), "set_responsive_allowed(false) fired");
+        assert_eq!(shield.current_idle_timeout(), IDLE_TIMEOUT_STRICT);
+        // `on_piece_hash_failed` drops the unverified bytes the moment the piece
+        // fails SHA-1, freeing the RAM budget exactly.
+        let filled_before = registry.global().filled();
+        store.on_piece_hash_failed(lengths.validate_piece_index(0).unwrap()).unwrap();
+        assert!(registry.global().filled() < filled_before, "hash-failed piece freed RAM");
+        assert_eq!(store.readable_run(0, 0), Some(0), "failed piece reads nothing");
+        assert_eq!(
+            store.pread_available(0, 0, &mut [0u8; 16]).unwrap(),
+            Some(0),
+            "failed piece serves nothing"
+        );
+
+        // 3) A seek `reset()` returns FAST while preserving the cycle.
+        assert_eq!(shield.snapshot().cycle, 1);
+        shield.reset();
+        assert!(shield.is_responsive(), "seek reset returns FAST");
+        assert!(latch.load(std::sync::atomic::Ordering::SeqCst), "set_responsive_allowed(true) fired");
+        assert_eq!(shield.snapshot().cycle, 1, "reset preserves the ladder");
+        assert_eq!(shield.current_idle_timeout(), IDLE_TIMEOUT_FAST);
     }
 }

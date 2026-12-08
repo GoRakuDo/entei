@@ -7,9 +7,14 @@
 
 pub mod chunk_pool;
 pub mod piece_store;
+pub mod shield;
 pub mod unit_set;
 
 pub use piece_store::{
     GlobalRamBudget, PieceState, RamPieceRegistry, RamPieceStore, RamPieceStoreFactory,
     SelectedFileRange,
+};
+pub use shield::{
+    AdaptiveShield, ShieldSnapshot, ShieldTransition, IDLE_TIMEOUT_FAST, IDLE_TIMEOUT_STRICT,
+    SHIELD_CAP_SECS, SHIELD_STEP_SECS,
 };

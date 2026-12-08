@@ -660,6 +660,20 @@ impl TorrentStateLive {
                 continue;
             }
 
+            // Refuse to even try an outbound connection to a peer we banned for
+            // repeated corruption (Patch 4 / design §3.2). We increment the same
+            // `blocked_outgoing` stat the blocklist/allowlist rejections use so
+            // the ban shows up in the operator's existing metric.
+            if session.is_peer_banned(addr.ip()) {
+                session
+                    .stats
+                    .counters
+                    .blocked_outgoing
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(?addr, "skipping peer banned for corruption");
+                continue;
+            }
+
             if session.blocklist.has(addr.ip()) {
                 session
                     .stats
@@ -966,29 +980,42 @@ impl TorrentStateLive {
             let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
         }
 
-        self.streams
-            .wake_streams_on_piece_completed(id, self.metadata.lengths());
-
         locked.unflushed_bitv_bytes += self.metadata.lengths().piece_length(id) as u64;
         if locked.unflushed_bitv_bytes >= FLUSH_BITV_EVERY_BYTES {
             locked.try_flush_bitv(&self.shared, true)
         }
 
-        let chunks = locked.get_chunks()?;
-        if chunks.is_finished() {
-            if chunks.get_selected_pieces()[id.get_usize()] {
-                locked.try_flush_bitv(&self.shared, false);
-                info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
-            }
-            self.finished_notify.notify_waiters();
+        // Whether the torrent just finished. Decided under the lock but acted
+        // on after it is dropped, so the woken readers / the disconnect sweep
+        // can actually re-take the locks they need (waking under `g` is
+        // pointless and risks a wasted wait — same shape as the `drop(g)`
+        // before `disconnect_all_peers_that_have_full_torrent` in the original
+        // code, now applied to the stream wake too).
+        let chunks_finished = {
+            let chunks = locked.get_chunks()?;
+            if chunks.is_finished() {
+                if chunks.get_selected_pieces()[id.get_usize()] {
+                    locked.try_flush_bitv(&self.shared, false);
+                    info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
+                }
+                self.finished_notify.notify_waiters();
 
-            if !self.has_active_streams_unfinished_files(locked) {
-                // prevent deadlocks.
-                drop(g);
-                // There is not point being connected to peers that have all the torrent, when
-                // we don't need anything from them, and they don't need anything from us.
-                self.disconnect_all_peers_that_have_full_torrent();
+                !self.has_active_streams_unfinished_files(locked)
+            } else {
+                false
             }
+        };
+        drop(g);
+
+        // Safe now: `g` is gone, so a woken reader can re-take its read lock
+        // immediately instead of spinning until we release it.
+        self.streams
+            .wake_streams_on_piece_completed(id, self.metadata.lengths());
+
+        if chunks_finished {
+            // There is not point being connected to peers that have all the torrent, when
+            // we don't need anything from them, and they don't need anything from us.
+            self.disconnect_all_peers_that_have_full_torrent();
         }
         Ok(())
     }
@@ -1994,12 +2021,22 @@ impl PeerHandler {
                 };
             }
 
-            let full_piece_download_time = {
+            let (full_piece_download_time, woke_progress) = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
-                match chunk_marking_result {
+                // Decide now (while we hold the write lock) whether a chunk
+                // landed on this piece, so the wake-up below can happen *after*
+                // the guard is gone. Waking under the lock is pointless: the
+                // woken reader has to re-take a read lock we still hold.
+                let woke_progress = matches!(
+                    chunk_marking_result,
+                    Some(ChunkMarkingResult::NotCompleted)
+                        | Some(ChunkMarkingResult::Completed)
+                );
+
+                let t = match chunk_marking_result {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
@@ -2026,8 +2063,22 @@ impl PeerHandler {
                             piece
                         );
                     }
-                }
+                };
+                (t, woke_progress)
             };
+
+            // A chunk was written (NotCompleted or Completed): wake any stream
+            // parked on this piece so the `responsive` fast path can hand out
+            // the newly-arrived bytes without waiting for the whole piece to
+            // validate. Called outside the write guard so the woken reader can
+            // actually take a read lock. The `Completed` case fires again via
+            // `wake_streams_on_piece_completed` after the SHA-1 pass; that one
+            // is what unblocks strict (non-responsive) readers.
+            if woke_progress {
+                state
+                    .streams
+                    .wake_streams_for_piece_progress(chunk_info.piece_index, &state.lengths);
+            }
 
             // We don't care about per piece lock anymore, as it's removed from inflight pieces.
             // It shouldn't impact perf anyway, but dropping just in case.
@@ -2091,6 +2142,55 @@ impl PeerHandler {
                         ?addr,
                         "checksum for piece={} did not validate. disconnecting peer.", index
                     );
+                    // Tell the streaming layer this piece went bad. A
+                    // [`FileStream`](crate::torrent_state::FileStream) that
+                    // already handed out the first bytes of this piece via the
+                    // `responsive` fast path uses this to refuse to concatenate
+                    // the re-pulled tail onto the now-known-bad head (chimera
+                    // prevention). Cheap: one atomic increment and a bounded
+                    // ring insert.
+                    state
+                        .shared
+                        .record_broken_piece(chunk_info.piece_index.get());
+
+                    // Storage-side cleanup: let the backend drop the broken
+                    // piece's bytes right away instead of waiting for the LRU
+                    // sweeper, so a re-pull does not stall on a dead copy.
+                    if let Err(e) = state.files.on_piece_hash_failed(chunk_info.piece_index) {
+                        debug!(?index, "storage errored in on_piece_hash_failed(): {e:#}");
+                    }
+
+                    // Session-side ban accounting: after CORRUPTION_BAN_THRESHOLD
+                    // events for this IP we refuse to reconnect to it (Patch 4 /
+                    // design §3.2). The disconnect itself is unconditional (the
+                    // `bail!` below); this only escalates repeat offenders.
+                    if let Some(session) = state.shared.session.upgrade() {
+                        let (count, newly_banned) =
+                            session.record_peer_corruption(addr.ip());
+                        if newly_banned {
+                            warn!(
+                                id = state.shared.id,
+                                info_hash = ?state.shared.info_hash,
+                                peer = ?addr.ip(),
+                                count,
+                                "peer banned for the rest of this session (repeated piece corruption)"
+                            );
+                        } else {
+                            debug!(
+                                id = state.shared.id,
+                                peer = ?addr.ip(),
+                                count,
+                                "recorded piece corruption against peer"
+                            );
+                        }
+                    }
+
+                    // AdaptiveShield hook: let the consumer drop its `responsive`
+                    // fast path so the re-pull is served strictly.
+                    if let Some(cb) = state.shared.options.on_corruption.as_ref() {
+                        cb(chunk_info.piece_index.get());
+                    }
+
                     state
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?

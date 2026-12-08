@@ -138,6 +138,25 @@ pub(crate) struct StreamConnector {
 }
 
 impl StreamConnector {
+    /// A bare connector for unit tests that need to build a
+    /// [`ManagedTorrentShared`] without spinning up the async connector.
+    /// Every field is a placeholder; the tests that use this never touch
+    /// `connector`. Lives in the same module so it can reach the private
+    /// fields. `#[cfg(test)]` keeps it out of release builds (no
+    /// `#[allow(dead_code)]` needed: test-only code is compiled only when
+    /// testing).
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self {
+            proxy_config: None,
+            enable_tcp: false,
+            bind_device: None,
+            utp_socket: None,
+            stats: ConnectStatsAtomic::default(),
+            ipv4_only: false,
+        }
+    }
+
     pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
         #[allow(clippy::single_match)]
         match (

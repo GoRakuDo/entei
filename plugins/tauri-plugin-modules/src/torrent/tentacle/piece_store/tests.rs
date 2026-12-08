@@ -623,3 +623,244 @@ fn on_piece_completed_wakes_sweeper_when_over_threshold() {
     store.on_piece_completed(piece(&lengths, 0)).unwrap();
     assert_eq!(store.inner().pieces.lock().get(&0).unwrap().state, PieceState::Verified);
 }
+
+#[test]
+fn last_short_piece_roundtrips_when_not_chunk_aligned() {
+    // A final piece that is NOT a 256 KiB multiple (256 KiB + 700 bytes) must
+    // still round-trip byte-exact across the whole file: the tail chunk is
+    // allocated and accounted by whole chunk, but the logical byte range stops
+    // at the true file end.
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let len = 256 * 1024 + 700;
+    let (meta, _dir, content) = single_file_metadata(len as u64, 256 * 1024);
+    let store = make_store(&registry, &meta);
+
+    store.pwrite_all(0, 0, &content).unwrap();
+    let mut out = vec![0u8; content.len()];
+    store.pread_exact(0, 0, &mut out).unwrap();
+    assert_eq!(out, content, "non-chunk-aligned tail must roundtrip via pread_exact");
+
+    // The very last 700 bytes (the short tail chunk) must be exact too.
+    let tail_start = 256 * 1024;
+    let mut tail = vec![0u8; content.len() - tail_start];
+    store.pread_exact(0, tail_start as u64, &mut tail).unwrap();
+    assert_eq!(tail, &content[tail_start..]);
+
+    // The relay's responsive read (`pread_available`) must serve the SAME short
+    // tail byte-exact, including the 700-byte non-chunk-aligned final piece.
+    let mut avail = vec![0u8; content.len() - tail_start];
+    let n = store
+        .pread_available(0, tail_start as u64, &mut avail)
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, avail.len(), "pread_available must cover the short tail");
+    assert_eq!(&avail[..n], &content[tail_start..]);
+}
+
+#[test]
+fn verified_piece_overwritten_then_reread_returns_new_bytes() {
+    // A `Verified` piece that is overwritten (receiving fresh bytes from a
+    // re-download) must drop out of `Verified` and, once fully re-written, read
+    // back the NEW byte pattern — never a stale mix of old and new bytes.
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, content) = single_file_metadata(1 * 1024 * 1024, 256 * 1024);
+    let store = make_store(&registry, &meta);
+
+    // Write, complete SHA-1, promote to Verified.
+    store.pwrite_all(0, 0, &content).unwrap();
+    let lengths = *meta.lengths();
+    store.on_piece_completed(piece(&lengths, 0)).unwrap();
+    assert_eq!(store.inner().pieces.lock().get(&0).unwrap().state, PieceState::Verified);
+
+    // A different byte pattern over the same piece (simulating a re-download).
+    let mut mutated = content.clone();
+    for b in mutated.iter_mut() {
+        *b = b.wrapping_add(17) ^ 0xA5;
+    }
+    assert_ne!(mutated, content);
+    store.pwrite_all(0, 0, &mutated).unwrap();
+
+    // The overwrite must have demoted it out of Verified (a re-download's
+    // unverified bytes must not be trusted as Verified).
+    assert_ne!(
+        store.inner().pieces.lock().get(&0).unwrap().state,
+        PieceState::Verified,
+        "overwrite must demote a Verified piece"
+    );
+
+    // Full re-write + SHA-1 pass promotes again, and the new bytes must be
+    // served byte-exact.
+    store.pwrite_all(0, 0, &mutated).unwrap();
+    store.on_piece_completed(piece(&lengths, 0)).unwrap();
+    assert_eq!(store.inner().pieces.lock().get(&0).unwrap().state, PieceState::Verified);
+    let mut out = vec![0u8; mutated.len()];
+    store.pread_exact(0, 0, &mut out).unwrap();
+    assert_eq!(out, mutated, "reread must return the NEW bytes, not the old");
+}
+
+// === readable_run / pread_available / on_piece_hash_failed (design §3.2) ===
+
+#[test]
+fn readable_run_on_partial_piece_follows_the_unit_bitmap() {
+    // 1 MiB file, 256 KiB pieces => each piece is a single 256 KiB chunk, so a
+    // piece-relative offset maps 1:1 onto the (single) chunk. Write exactly
+    // 0..2048 (units 0 and 1 fully covered, unit 2 untouched). Unit granularity
+    // is 1 KiB, so the readable run ends at 2048.
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, _content) = single_file_metadata(1024 * 1024, 256 * 1024);
+    let store = make_store(&registry, &meta);
+    let mut buf = vec![0u8; 2048];
+    // Distinct marker bytes so a wrong copy shows up.
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    store.pwrite_all(0, 0, &buf).unwrap();
+
+    assert_eq!(store.readable_run(0, 0), Some(2048));
+    // 500 bytes into the run: 2048 - 500 = 1548 remain contiguous.
+    assert_eq!(store.readable_run(0, 500), Some(1548));
+    // Offset 2000 is still inside the fully-covered unit 1 (1024..2048), so
+    // only the 48 bytes up to the end of that unit are readable.
+    assert_eq!(store.readable_run(0, 2000), Some(48));
+    // Offset 2048 falls in the untouched unit 2 => nothing readable.
+    assert_eq!(store.readable_run(0, 2048), Some(0));
+    // A mid-unit offset still reports the rest of that unit (2048 - 1500).
+    assert_eq!(store.readable_run(0, 1500), Some(548));
+    // An unvalidated (past-the-end) offset is `Some(0)`, never `None`.
+    let file_len = meta.file_infos[0].len;
+    assert_eq!(store.readable_run(0, file_len), Some(0));
+    assert_eq!(store.readable_run(0, file_len + 4096), Some(0));
+}
+
+#[test]
+fn readable_run_uninitialized_store_and_missing_piece() {
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, _content) = single_file_metadata(1024 * 1024, 256 * 1024);
+    // Not initialized: `lengths` is unset, so the store reports Some(0).
+    let store = RamPieceStore::new_test(registry.clone(), 0);
+    assert_eq!(store.readable_run(0, 0), Some(0));
+
+    // Initialized but nothing written: the piece is absent => Some(0).
+    let mut store = store;
+    store.init_for_test(&meta).unwrap();
+    assert_eq!(store.readable_run(0, 0), Some(0));
+    assert_eq!(store.pread_available(0, 0, &mut [0u8; 16]).unwrap(), Some(0));
+}
+
+#[test]
+fn pread_available_copies_across_chunk_boundaries_before_hash() {
+    // 4 MiB file, 1 MiB pieces => each piece spans FOUR 256 KiB chunks. Write
+    // the first two full chunks plus 100 KiB of the third (unverified) and make
+    // sure a single `pread_available` copies cleanly across the boundaries.
+    const MIB: usize = 1024 * 1024;
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, content) = single_file_metadata(4 * MIB as u64, MIB as u32);
+    let store = make_store(&registry, &meta);
+    let written = 2 * 256 * 1024 + 100 * 1024;
+    store.pwrite_all(0, 0, &content[..written]).unwrap();
+
+    // Read the whole written range in one call (crosses two chunk boundaries).
+    let mut out = vec![0u8; written];
+    let n = store.pread_available(0, 0, &mut out).unwrap().unwrap();
+    assert_eq!(n, written, "must copy the full contiguous unverified run");
+    assert_eq!(&out[..], &content[..written], "bytes must be byte-exact");
+
+    // A read starting mid-run returns only the remaining contiguous bytes of
+    // THIS piece (500 KiB .. 612 KiB written = 112 KiB left).
+    let mut tail = vec![0u8; 200 * 1024];
+    let n = store
+        .pread_available(0, 500 * 1024, &mut tail)
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 112 * 1024, "clamped to the piece's written run");
+    assert_eq!(&tail[..n], &content[500 * 1024..612 * 1024]);
+
+    // Requesting more than is available returns only what exists.
+    let mut big = vec![0u8; 4 * MIB];
+    let n = store.pread_available(0, 0, &mut big).unwrap().unwrap();
+    assert_eq!(n, written);
+
+    // `last_accessed` was refreshed by the read (the piece is no longer idle).
+    let before = store.inner().pieces.lock().get(&0).unwrap().last_accessed;
+    std::thread::sleep(Duration::from_millis(2));
+    let mut scratch = [0u8; 16];
+    store.pread_available(0, 0, &mut scratch).unwrap().unwrap();
+    let after = store.inner().pieces.lock().get(&0).unwrap().last_accessed;
+    assert!(after > before, "pread_available must touch last_accessed");
+
+    // An empty buffer is a cheap `Some(0)`, never an error.
+    assert_eq!(store.pread_available(0, 0, &mut []).unwrap(), Some(0));
+}
+
+#[test]
+fn on_piece_hash_failed_frees_chunks_and_budget() {
+    // 2 MiB file, 1 MiB pieces => piece 0 holds two 256 KiB chunks. Failing its
+    // hash must release both, decrement the budget exactly, and leave
+    // readable_run / pread_available reporting nothing.
+    const MIB: usize = 1024 * 1024;
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, content) = single_file_metadata(2 * MIB as u64, MIB as u32);
+    let store = make_store(&registry, &meta);
+    // Write the first two pieces, then let piece 0 finish SHA-1 (Verified).
+    store.pwrite_all(0, 0, &content).unwrap();
+    let lengths = *meta.lengths();
+    store.on_piece_completed(piece(&lengths, 0)).unwrap();
+    let filled_before = registry.global().filled();
+    assert!(filled_before > 0);
+
+    // Now piece 1 fails its hash.
+    store.on_piece_hash_failed(piece(&lengths, 1)).unwrap();
+
+    // Piece 1's chunks are gone AND its now-empty map entry is removed (LOW-3:
+    // a fully-Empty piece must not accumulate in the map until purge/Drop); the
+    // store treats a missing entry identically to `Empty` (`Some(0)` readable).
+    // Piece 0 (Verified) is untouched.
+    {
+        let pieces = store.inner().pieces.lock();
+        assert!(!pieces.contains_key(&1), "empty failed piece entry must be dropped");
+        let kept = pieces.get(&0).unwrap();
+        assert_eq!(kept.state, PieceState::Verified, "verified piece untouched");
+        assert!(kept.chunks.iter().any(|c| c.is_some()));
+    }
+    // The budget dropped by exactly piece 1's two whole 256 KiB chunks.
+    let piece0_bytes = store.inner().pieces.lock().get(&0).unwrap().allocated_bytes();
+    assert_eq!(
+        registry.global().filled(),
+        piece0_bytes,
+        "budget must drop by exactly the failed piece's resident chunks"
+    );
+
+    // The failed piece now reports nothing readable.
+    let piece0_len = lengths.piece_length(piece(&lengths, 0)) as u64;
+    assert_eq!(store.readable_run(0, piece0_len), Some(0));
+    let mut scratch = vec![0u8; 64];
+    assert_eq!(
+        store.pread_available(0, piece0_len, &mut scratch).unwrap(),
+        Some(0)
+    );
+
+    // Re-writing the failed piece works again (clean slate).
+    store.pwrite_all(0, piece0_len, &content[piece0_len as usize..]).unwrap();
+    assert!(store.readable_run(0, piece0_len).unwrap() > 0);
+}
+
+#[test]
+fn on_piece_hash_failed_never_touches_a_verified_piece() {
+    // A stray late hash-failed callback for an already-Verified piece must be a
+    // no-op: the verified bytes stay resident and the budget is unchanged.
+    const MIB: usize = 1024 * 1024;
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, content) = single_file_metadata(2 * MIB as u64, MIB as u32);
+    let store = make_store(&registry, &meta);
+    store.pwrite_all(0, 0, &content).unwrap();
+    let lengths = *meta.lengths();
+    store.on_piece_completed(piece(&lengths, 0)).unwrap();
+    let filled_before = registry.global().filled();
+
+    store.on_piece_hash_failed(piece(&lengths, 0)).unwrap();
+
+    assert_eq!(registry.global().filled(), filled_before);
+    let state = store.inner().pieces.lock().get(&0).unwrap().state;
+    assert_eq!(state, PieceState::Verified);
+    assert!(store.readable_run(0, 0).unwrap() > 0);
+}

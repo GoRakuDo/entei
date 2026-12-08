@@ -2,13 +2,13 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -151,6 +151,175 @@ pub struct Session {
     pub ipv4_only: bool,
     pub peer_limit: Option<usize>,
     client_name_and_version: String,
+
+    /// Session-lifetime peer-ban tracker for repeated piece corruption (Patch
+    /// 4 / design §3.2). Purely in-memory: entries disappear when the process
+    /// exits and are never persisted. Keyed by canonical IP (so an IPv4 peer
+    /// connecting over `::ffff:IPv4` is the same key as over plain IPv4).
+    pub(crate) peer_bans: PeerBanTracker,
+}
+
+/// How many corruption events a single IP may accumulate before we refuse to
+/// talk to it again for the rest of this process. See [`PeerBanTracker`] and
+/// design §3.2 ("Peer Ban — KISS 縮小").
+const CORRUPTION_BAN_THRESHOLD: u32 = 3;
+
+/// How long a non-banned corruption counter stays warm before it decays back
+/// to zero. A peer that misbehaves a handful of times and then goes quiet for
+/// half an hour should not carry that grudge forever — only a *sustained*
+/// offender (or an already-BANned one) does.
+const CORRUPTION_COUNT_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Hard cap on tracked IPs. Without it a long-lived session reachable from the
+/// public internet could grow the map without bound (every hostile IP that
+/// ever sent one bad chunk would leave a permanent entry). When the cap is
+/// hit we drop the *oldest* (least-recently-updated) entries first.
+const MAX_TRACKED_IPS: usize = 4096;
+
+/// A small in-memory counter of piece-corruption events per peer IP.
+///
+/// `librqbit` already disconnects a peer the moment one of its pieces fails
+/// SHA-1, so this is not a "detect the single bad actor" mechanism (the
+/// disconnect already does that). It only stops a peer that repeatedly comes
+/// back and keeps sending bad data from reconnecting at all. Kept in memory
+/// only: the process restart wipes it, no disk file, no privacy-sensitive
+/// state to clean up. IP keys are stored canonicalized so an IPv4 peer
+/// arriving via IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is counted the same as
+/// one arriving via plain IPv4.
+///
+/// Two memory/decay guarantees (design §3.2 "Peer Ban — KISS 縮小"):
+///
+/// - **Time decay.** A non-BANned entry older than
+///   [`CORRUPTION_COUNT_TTL`] is treated as cold and removed lazily on the
+///   next touch. BANned entries (`count >= [`CORRUPTION_BAN_THRESHOLD`]`)
+///   are NOT decayed — a ban is for the rest of the process, not 30 minutes.
+/// - **Bounded size.** The map never exceeds `max_tracked` entries (default
+///   [`MAX_TRACKED_IPS`]). Inserting past the cap evicts the oldest entries
+///   first, so a flood of distinct hostile IPs cannot grow the map without
+///   bound. **NB:** if the cap is reached, the memory bound wins over the
+///   ban guarantee — the eviction below runs on every insert once the map
+///   is full and drops *banned* entries too once every non-banned one is
+///   gone (oldest first). This is a deliberate trade-off: an unbounded map
+///   is a DoS vector, and a hostile peer that floods distinct IPs would
+///   otherwise pin the whole tracker. In practice the cap
+///   ([`MAX_TRACKED_IPS`]) is far above the number of concurrent peers, so
+///   a real ban is only lost under an active flood that is itself the
+///   bigger problem.
+pub(crate) struct PeerBanTracker {
+    /// `ip -> (corruption count, last-touched instant)`. The instant is used
+    /// both for TTL decay and for oldest-first eviction under the cap.
+    counts: parking_lot::Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Hard cap on tracked IPs. Defaults to [`MAX_TRACKED_IPS`]; overridden by
+    /// [`Self::with_cap`] in tests so the eviction path can be exercised
+    /// without inserting thousands of entries.
+    max_tracked: usize,
+}
+
+impl Default for PeerBanTracker {
+    fn default() -> Self {
+        Self {
+            counts: parking_lot::Mutex::new(HashMap::new()),
+            max_tracked: MAX_TRACKED_IPS,
+        }
+    }
+}
+
+impl PeerBanTracker {
+    fn canonical(ip: IpAddr) -> IpAddr {
+        ip.to_canonical()
+    }
+
+    /// Build a tracker with a custom cap. Test-only: production always uses
+    /// [`MAX_TRACKED_IPS`] via [`Default`], but a test that wants to exercise
+    /// the cap without inserting thousands of entries needs a smaller limit.
+    #[cfg(test)]
+    fn with_cap(max_tracked: usize) -> Self {
+        Self {
+            counts: parking_lot::Mutex::new(HashMap::new()),
+            max_tracked,
+        }
+    }
+
+    /// Record one corruption against `ip`. Returns
+    /// `(count_after_this_event, newly_banned)` where `newly_banned` is true
+    /// only on the exact call that crosses [`CORRUPTION_BAN_THRESHOLD`] (so
+    /// callers can log it once instead of on every subsequent chunk).
+    ///
+    /// A non-banned entry whose last touch is older than
+    /// [`CORRUPTION_COUNT_TTL`] is reset to 0 *before* the increment, so the
+    /// TTL is honoured on the write path too — without this, a peer that
+    /// misbehaved twice, went quiet past the TTL, and then misbehaved a
+    /// third time would be banned off the back of stale counts even though
+    /// [`Self::is_peer_banned`] would have called it cold (the two paths
+    /// must agree; see the `peer_ban_ttl_...` tests).
+    pub(crate) fn record_corruption(&self, ip: IpAddr) -> (u32, bool) {
+        let mut g = self.counts.lock();
+        let key = Self::canonical(ip);
+        let now = Instant::now();
+        let entry = g.entry(key).or_insert((0, now));
+        // TTL reset on the write path: a cold (non-banned, past-TTL) entry
+        // starts over, matching what `is_peer_banned` would report.
+        if entry.0 < CORRUPTION_BAN_THRESHOLD && now.duration_since(entry.1) >= CORRUPTION_COUNT_TTL
+        {
+            entry.0 = 0;
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+        let count = entry.0;
+        let newly_banned = count == CORRUPTION_BAN_THRESHOLD;
+        if g.len() > self.max_tracked {
+            Self::evict_locked(&mut g, self.max_tracked);
+        }
+        (count, newly_banned)
+    }
+
+    /// Whether `ip` has reached [`CORRUPTION_BAN_THRESHOLD`] and must not be
+    /// reconnected to. Non-banned entries past [`CORRUPTION_COUNT_TTL`] are
+    /// dropped on the way out (lazy TTL decay).
+    pub(crate) fn is_peer_banned(&self, ip: IpAddr) -> bool {
+        let mut g = self.counts.lock();
+        let key = Self::canonical(ip);
+        match g.get(&key) {
+            Some(&(c, _)) if c >= CORRUPTION_BAN_THRESHOLD => true,
+            Some(&(_, seen)) if seen.elapsed() >= CORRUPTION_COUNT_TTL => {
+                // Cold non-banned entry: drop it so the map does not hold a
+                // stale grudge (and so the slot can be reused).
+                g.remove(&key);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Number of currently tracked IPs (exposed for tests).
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize {
+        self.counts.lock().len()
+    }
+
+    /// Drop non-banned entries past [`CORRUPTION_COUNT_TTL`]; if still over
+    /// `max_tracked`, evict the oldest entries until under the cap.
+    /// Caller must hold the `counts` lock.
+    fn evict_locked(
+        g: &mut HashMap<IpAddr, (u32, Instant)>,
+        max_tracked: usize,
+    ) {
+        g.retain(|_, v| {
+            let (c, seen) = *v;
+            c >= CORRUPTION_BAN_THRESHOLD || seen.elapsed() < CORRUPTION_COUNT_TTL
+        });
+        if g.len() <= max_tracked {
+            return;
+        }
+        // Oldest-first eviction. Only runs when we exceed the cap, so the
+        // sort cost is bounded by the overflow size, not the steady-state map.
+        let mut items: Vec<(IpAddr, (u32, Instant))> = g.drain().collect();
+        items.sort_unstable_by_key(|(_, (_, seen))| *seen);
+        let keep_from = items.len() - max_tracked;
+        for (ip, state) in items.into_iter().skip(keep_from) {
+            g.insert(ip, state);
+        }
+    }
 }
 
 /// A 40 character hex string is a v1 info hash. Checking the length alone
@@ -295,6 +464,18 @@ pub struct AddTorrentOptions {
 
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
+
+    /// Called when a downloaded piece fails SHA-1 validation (Patch 4 / design
+    /// §3.2). The argument is the raw piece index. Used by the tentacle module
+    /// to notify the `AdaptiveShield` so it can drop its `responsive` fast
+    /// path for the affected window.
+    ///
+    /// `serde(skip)`: this is a runtime callback, it cannot be round-tripped
+    /// through JSON, and the `Default` / `Serialize` / `Deserialize` derives
+    /// on [`AddTorrentOptions`] (used by Tauri) must keep compiling.
+    #[serde(skip)]
+    #[allow(clippy::type_complexity)]
+    pub on_corruption: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
@@ -566,6 +747,24 @@ impl Session {
         &self.cancellation_token
     }
 
+    /// Record one piece-corruption event against `ip`. Returns
+    /// `(count_after_this_event, newly_banned)`; see [`PeerBanTracker::record_corruption`]
+    /// for the exact threshold semantics. Purely in-memory: entries disappear
+    /// when the process exits.
+    pub(crate) fn record_peer_corruption(&self, ip: IpAddr) -> (u32, bool) {
+        self.peer_bans.record_corruption(ip)
+    }
+
+    /// Whether this session refuses to talk to `ip` because it has accumulated
+    /// [`CORRUPTION_BAN_THRESHOLD`] or more piece-corruption events. Checked on
+    /// both inbound handshakes and outbound peer-add attempts. Same crate only:
+    /// nothing outside `librqbit` needs to ask, and keeping it internal stops
+    /// the semi-public API surface from growing a method that would otherwise
+    /// be mistaken for a stable knob.
+    pub(crate) fn is_peer_banned(&self, ip: IpAddr) -> bool {
+        self.peer_bans.is_peer_banned(ip)
+    }
+
     pub fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
@@ -819,6 +1018,7 @@ impl Session {
                 blocklist,
                 allowlist,
                 lsd,
+                peer_bans: PeerBanTracker::default(),
             });
 
             if let Some(mut listen) = listen_result {
@@ -921,6 +1121,17 @@ impl Session {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let incoming_ip = addr.ip();
+        // Check the corruption ban list before the blocklist: a peer that
+        // repeatedly sent us bad pieces is refused outright (Patch 4 / design
+        // §3.2). We deliberately still increment `blocked_incoming` so the
+        // ban shows up in the same stat channel the operator already watches.
+        if self.is_peer_banned(incoming_ip) {
+            self.stats
+                .counters
+                .blocked_incoming
+                .fetch_add(1, Ordering::Relaxed);
+            bail!("Incoming ip {incoming_ip} is banned for piece corruption");
+        }
         if self.blocklist.has(incoming_ip) {
             self.stats
                 .counters
@@ -1369,6 +1580,7 @@ impl Session {
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
+                    on_corruption: opts.on_corruption.take(),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
@@ -1376,6 +1588,8 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
+                corruption_seq: std::sync::atomic::AtomicU64::new(0),
+                broken_pieces: parking_lot::Mutex::new(std::collections::HashMap::new()),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1387,6 +1601,7 @@ impl Session {
                 false,
             ));
             let handle = Arc::new(ManagedTorrent {
+                responsive_allowed: AtomicBool::new(true),
                 locked: RwLock::new(ManagedTorrentLocked {
                     paused: opts.paused,
                     state: ManagedTorrentState::Initializing(initializing),
@@ -1863,5 +2078,208 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+
+    // === Phase 3A: session-lifetime peer ban (Patch 4 / design §3.2) ===
+
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::{CORRUPTION_BAN_THRESHOLD, PeerBanTracker};
+
+    #[test]
+    fn peer_ban_records_and_bans_after_threshold() {
+        let bans = PeerBanTracker::default();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+        assert!(!bans.is_peer_banned(ip), "fresh tracker does not ban anyone");
+
+        // 1st and 2nd events: counted, not yet banned.
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, 1);
+        assert!(!newly_banned, "1st corruption event must not ban");
+        assert!(!bans.is_peer_banned(ip));
+
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, 2);
+        assert!(!newly_banned, "2nd corruption event must not ban");
+        assert!(!bans.is_peer_banned(ip));
+
+        // 3rd event crosses the threshold: banned exactly once.
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, CORRUPTION_BAN_THRESHOLD);
+        assert!(newly_banned, "3rd corruption event must ban");
+        assert!(bans.is_peer_banned(ip));
+
+        // Events past the threshold keep counting but never re-report the
+        // transition, so the "peer banned" warn fires once, not on every
+        // subsequent chunk from the same peer.
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, 4);
+        assert!(!newly_banned, "post-threshold events must not re-report ban");
+        assert!(bans.is_peer_banned(ip));
+    }
+
+    #[test]
+    fn peer_ban_canonicalizes_ipv4_mapped_ipv6() {
+        // An IPv4 peer arriving over an IPv6 socket shows up as
+        // `::ffff:a.b.c.d`; that must be the SAME ban slot as plain IPv4,
+        // otherwise a peer could reset its counter by reconnecting over the
+        // other family.
+        let bans = PeerBanTracker::default();
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v4_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xcb00, 0x7107));
+        assert_eq!(v4.to_canonical(), v4_mapped.to_canonical());
+
+        for _ in 0..CORRUPTION_BAN_THRESHOLD - 1 {
+            bans.record_corruption(v4);
+        }
+        assert!(!bans.is_peer_banned(v4));
+        assert!(!bans.is_peer_banned(v4_mapped));
+
+        // The final event can arrive over the other family and still trip the
+        // ban, proving they share one counter.
+        let (count, newly_banned) = bans.record_corruption(v4_mapped);
+        assert_eq!(count, CORRUPTION_BAN_THRESHOLD);
+        assert!(newly_banned);
+        assert!(bans.is_peer_banned(v4));
+        assert!(bans.is_peer_banned(v4_mapped));
+    }
+
+    #[test]
+    fn peer_ban_threshold_is_per_ip() {
+        // Two different IPs never share a counter: one bad peer must not drag
+        // a bystander down with it.
+        let bans = PeerBanTracker::default();
+        let a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+
+        for _ in 0..CORRUPTION_BAN_THRESHOLD {
+            bans.record_corruption(a);
+        }
+        assert!(bans.is_peer_banned(a));
+        assert!(!bans.is_peer_banned(b));
+    }
+
+    // A real IPv6 address must not be canonicalized into an IPv4 slot.
+    #[test]
+    fn peer_ban_keeps_genuine_ipv6_distinct_from_ipv4() {
+        let bans = PeerBanTracker::default();
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v4 = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
+        assert_ne!(v6.to_canonical(), v4.to_canonical());
+
+        for _ in 0..CORRUPTION_BAN_THRESHOLD {
+            bans.record_corruption(v6);
+        }
+        assert!(bans.is_peer_banned(v6));
+        assert!(!bans.is_peer_banned(v4));
+    }
+
+    // A non-banned counter past the TTL is treated as cold and dropped, so a
+    // peer that misbehaved once and then went quiet for half an hour is not
+    // held to the old count forever.
+    #[test]
+    fn peer_ban_ttl_decays_non_banned_counts() {
+        use std::time::{Duration, Instant};
+        let bans = PeerBanTracker::default();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50));
+
+        // Two events: below the ban threshold.
+        bans.record_corruption(ip);
+        bans.record_corruption(ip);
+        assert!(!bans.is_peer_banned(ip));
+
+        // Backdate the entry past CORRUPTION_COUNT_TTL to simulate the passage
+        // of time without actually sleeping in the test.
+        *bans.counts.lock().get_mut(&ip).unwrap() =
+            (2, Instant::now() - Duration::from_secs(31 * 60));
+
+        // The next touch must drop the stale entry and report not-banned.
+        assert!(!bans.is_peer_banned(ip));
+        assert_eq!(bans.tracked_len(), 0, "stale non-banned entry must be dropped");
+
+        // ... and the peer starts from a clean slate.
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, 1, "post-TTL event must start a fresh counter");
+        assert!(!newly_banned);
+    }
+
+    // The TTL is honoured on the WRITE path too: a peer that misbehaved
+    // twice, went quiet past CORRUPTION_COUNT_TTL, and then misbehaved a
+    // third time must NOT be banned off the back of stale counts — the third
+    // event starts a fresh counter (1, not 3), so `is_peer_banned` and
+    // `record_corruption` agree that the peer is cold.
+    #[test]
+    fn peer_ban_record_corruption_resets_past_ttl_count() {
+        use std::time::{Duration, Instant};
+        let bans = PeerBanTracker::default();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 52));
+
+        // Two events below the ban threshold.
+        bans.record_corruption(ip);
+        bans.record_corruption(ip);
+
+        // Let the entry go cold past the TTL.
+        *bans.counts.lock().get_mut(&ip).unwrap() =
+            (2, Instant::now() - Duration::from_secs(31 * 60));
+
+        // The third event lands after the TTL, so it must be treated as the
+        // FIRST event of a fresh window: count 1, not banned.
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, 1, "post-TTL event must reset the stale count to 0 before incrementing");
+        assert!(!newly_banned, "a post-TTL event must not ban off stale counts");
+        assert!(!bans.is_peer_banned(ip));
+
+        // And it genuinely starts over: two more events (total 3 in the fresh
+        // window) are what it takes to ban now, not one.
+        bans.record_corruption(ip);
+        assert!(!bans.is_peer_banned(ip));
+        let (count, newly_banned) = bans.record_corruption(ip);
+        assert_eq!(count, CORRUPTION_BAN_THRESHOLD);
+        assert!(newly_banned);
+        assert!(bans.is_peer_banned(ip));
+    }
+
+    // A BANned entry is NOT decayed: a ban is for the rest of the process,
+    // regardless of how long ago the last corruption was.
+    #[test]
+    fn peer_ban_ttl_does_not_decay_banned_entries() {
+        use std::time::{Duration, Instant};
+        let bans = PeerBanTracker::default();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 51));
+
+        for _ in 0..CORRUPTION_BAN_THRESHOLD {
+            bans.record_corruption(ip);
+        }
+        assert!(bans.is_peer_banned(ip));
+
+        // Backdate well past the TTL. A banned entry must survive it.
+        *bans.counts.lock().get_mut(&ip).unwrap() =
+            (CORRUPTION_BAN_THRESHOLD, Instant::now() - Duration::from_secs(24 * 60 * 60));
+
+        assert!(bans.is_peer_banned(ip), "ban must outlive the TTL");
+        assert_eq!(bans.tracked_len(), 1, "banned entry must NOT be dropped by TTL");
+    }
+
+    // The tracker never grows past its cap: a flood of distinct
+    // hostile IPs must not grow the map without bound. Uses `with_cap` so the
+    // eviction path is exercised with a small limit instead of inserting
+    // thousands of entries.
+    #[test]
+    fn peer_ban_caps_tracked_ips() {
+        let cap = 16;
+        let bans = PeerBanTracker::with_cap(cap);
+
+        for i in 0..(cap as u32 + 32) {
+            let oct = (i % 254 + 1) as u8;
+            let quad = (i / 254 % 254 + 1) as u8;
+            let ip = IpAddr::V4(Ipv4Addr::new(198, quad, oct, 7));
+            bans.record_corruption(ip);
+        }
+        assert!(
+            bans.tracked_len() <= cap,
+            "tracker must stay bounded at cap {cap}, got {}",
+            bans.tracked_len()
+        );
     }
 }

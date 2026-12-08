@@ -5,12 +5,13 @@ pub mod stats;
 mod streaming;
 pub mod utils;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -26,7 +27,7 @@ use librqbit_core::lengths::Lengths;
 use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
 pub use live::*;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -118,6 +119,13 @@ pub(crate) struct ManagedTorrentOptions {
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
+    /// Called when a downloaded piece fails SHA-1 validation. The argument is
+    /// the raw piece index. Fired before the piece is re-queued, so a consumer
+    /// (e.g. the AdaptiveShield in the tentacle module) can drop its
+    /// `responsive` fast path for the affected window. Not serialized and not
+    /// cloned; only reachable through `AddTorrentOptions`.
+    #[allow(clippy::type_complexity)]
+    pub on_corruption: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -195,11 +203,95 @@ pub struct ManagedTorrentShared {
     pub(crate) magnet_name: Option<String>,
 
     pub(crate) client_name_and_version: String,
+
+    /// Monotonic counter bumped every time a piece is found corrupt. See
+    /// [`Self::record_broken_piece`]. Relaxed ordering is enough: this only
+    /// feeds a best-effort “has this piece gone bad since I started reading”
+    /// check, and the authoritative state (the piece is re-queued) is carried
+    /// by the chunk tracker.
+    pub(crate) corruption_seq: AtomicU64,
+    /// Recently-broken pieces as `piece_id -> latest_seq`, bounded at
+    /// [`BROKEN_PIECES_CAP`] *distinct* pieces (least-recently-broken dropped
+    /// when a new piece id would push the map past the cap; re-breaking an
+    /// already-tracked piece only refreshes its seq and never evicts). This is
+    /// keyed by piece id rather than a flat `(seq, piece_id)` ring so one
+    /// piece's repeated corruption cannot push another tracked piece out of
+    /// the map before [`FileStream`] gets to consult it. See
+    /// [`Self::was_piece_broken_since`].
+    pub(crate) broken_pieces: Mutex<HashMap<u32, u64>>,
 }
+
+/// Maximum number of recently-broken *distinct* pieces
+/// [`ManagedTorrentShared`] remembers as `piece_id -> latest_seq`, shared
+/// across every [`FileStream`] on the torrent. A small map is enough:
+/// [`FileStream`] only consults it for the piece it is *currently* reading,
+/// and a stream cannot have more than one unverified-read in flight at a
+/// time. Keying by piece id (instead of keeping a flat ring of
+/// `(seq, piece_id)`) means a single piece that keeps failing SHA-1 only ever
+/// occupies one slot, so it cannot evict another piece a concurrent stream is
+/// still mid-read on.
+const BROKEN_PIECES_CAP: usize = 32;
 
 impl ManagedTorrentShared {
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
+    }
+
+    /// Record that `piece_id` just failed SHA-1 (or was otherwise found
+    /// corrupt). Bumps and returns the global corruption sequence number, so
+    /// the caller can later ask [`Self::was_piece_broken_since`] whether this
+    /// piece went bad *after* some earlier point in time.
+    ///
+    /// This is the lightweight bookkeeping that lets [`FileStream`] detect the
+    /// “chimera” hazard: a stream that already handed out the first `0..N`
+    /// bytes of a piece via the responsive fast path must not silently
+    /// concatenate the re-pulled `N..end` from a *different* copy once the
+    /// first one turns out to be corrupt. `responsive_allowed` alone is not
+    /// enough — it only gates *future* pieces, not one we are already inside.
+    pub(crate) fn record_broken_piece(&self, piece_id: u32) -> u64 {
+        let seq = self.corruption_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = self.broken_pieces.lock();
+        if let Some(slot) = g.get_mut(&piece_id) {
+            // Re-breaking an already-tracked piece just refreshes its seq: it
+            // keeps its slot and cannot push any other piece out.
+            *slot = seq;
+        } else {
+            // Only a brand-new piece id can grow the map, so only here do we
+            // enforce the cap — evicting the *least recently broken* piece
+            // (smallest seq) to make room.
+            if g.len() >= BROKEN_PIECES_CAP {
+                let oldest = g
+                    .iter()
+                    .min_by_key(|(_, seq)| **seq)
+                    .map(|(id, _)| *id);
+                if let Some(oldest) = oldest {
+                    g.remove(&oldest);
+                }
+            }
+            g.insert(piece_id, seq);
+        }
+        seq
+    }
+
+    /// Whether `piece_id` has been recorded broken at or after `since_seq`.
+    /// `since_seq` is a value previously returned by
+    /// [`Self::record_broken_piece`] / [`Self::current_corruption_seq`], so a
+    /// reader can snapshot “the world as of before I served any bytes” and
+    /// later ask whether the piece it served from has gone bad since.
+    pub(crate) fn was_piece_broken_since(&self, piece_id: u32, since_seq: u64) -> bool {
+        let g = self.broken_pieces.lock();
+        g.get(&piece_id).is_some_and(|&seq| seq >= since_seq)
+    }
+
+    /// The last sequence number assigned by [`Self::record_broken_piece`]
+    /// (or `0` before any corruption). Pass
+    /// `current_corruption_seq().saturating_add(1)` to
+    /// [`Self::was_piece_broken_since`] to detect corruptions strictly after
+    /// the snapshot — the check is INCLUSIVE (`seq >= since_seq`), so passing
+    /// the raw value would also match a break that had *already* happened
+    /// before the snapshot.
+    pub(crate) fn current_corruption_seq(&self) -> u64 {
+        self.corruption_seq.load(Ordering::Relaxed)
     }
 }
 
@@ -210,11 +302,42 @@ pub struct ManagedTorrent {
     pub metadata: ArcSwapOption<TorrentMetadata>,
     pub(crate) state_change_notify: Notify,
     pub(crate) locked: RwLock<ManagedTorrentLocked>,
+
+    /// Whether [`FileStream`]s opened against this torrent may serve
+    /// not-yet-verified bytes via the `responsive` fast path (design §3.2,
+    /// §3.3). Toggled at runtime by the `AdaptiveShield` when a corruption is
+    /// detected: flipping it to `false` demotes every future piece to `STRICT`
+    /// (verify-before-serve), but only drops the fast path for the *current*
+    /// piece — mid-piece demotion is handled in [`FileStream::poll_read`]
+    /// (streaming.rs) so a stream already parked inside a broken piece reacts
+    /// immediately while a stream that has not entered it yet waits for the
+    /// next piece boundary (or a seek) to re-latch.
+    pub(crate) responsive_allowed: AtomicBool,
 }
 
 impl ManagedTorrent {
     pub fn id(&self) -> TorrentId {
         self.shared.id
+    }
+
+    /// Allow/deny the `responsive` fast path for every [`FileStream`] opened
+    /// against this torrent (design §3.2 / §3.3). See [`Self::is_responsive_allowed`]
+    /// for the exact latch semantics.
+    pub fn set_responsive_allowed(&self, allowed: bool) {
+        self.responsive_allowed
+            .store(allowed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether new pieces are allowed to enter the `responsive` fast path.
+    ///
+    /// A stream that is already inside a piece latches the answer for that
+    /// piece the first time it polls and only ever *lowers* it mid-piece: a
+    /// flip to `false` takes effect immediately (STRICT), a flip back to
+    /// `true` only takes effect at the next piece boundary (or on a seek).
+    /// That keeps `responsive` per-piece stable, matching the Tiramisu
+    /// `AdaptiveShield` (design §3.2: "ピース単位で `responsive` 判定を固定").
+    pub fn is_responsive_allowed(&self) -> bool {
+        self.responsive_allowed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn name(&self) -> Option<String> {
@@ -759,4 +882,133 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::ManagedTorrentShared;
+    use crate::spawn_utils::BlockingSpawner;
+    use crate::storage::StorageFactoryExt;
+    use librqbit_core::hash_id::Id20;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Weak};
+
+    /// Build a bare [`ManagedTorrentShared`] for the corruption-tracking
+    /// tests. Every field except `corruption_seq` / `broken_pieces` is a
+    /// placeholder; those tests only exercise the two new fields.
+    fn test_shared() -> ManagedTorrentShared {
+        ManagedTorrentShared {
+            id: 0,
+            info_hash: Id20::new([0u8; 20]),
+            spawner: BlockingSpawner::new(1),
+            trackers: HashSet::new(),
+            peer_id: Id20::new([0u8; 20]),
+            span: tracing::Span::none(),
+            options: Default::default(),
+            connector: Arc::new(crate::stream_connect::StreamConnector::for_tests()),
+            storage_factory: crate::storage::filesystem::FilesystemStorageFactory::default()
+                .boxed(),
+            session: Weak::new(),
+            magnet_name: None,
+            client_name_and_version: String::new(),
+            corruption_seq: std::sync::atomic::AtomicU64::new(0),
+            broken_pieces: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn corruption_seq_starts_at_zero_and_increments_monotonically() {
+        let shared = test_shared();
+        assert_eq!(shared.current_corruption_seq(), 0);
+
+        let s1 = shared.record_broken_piece(0);
+        let s2 = shared.record_broken_piece(1);
+        assert_eq!(s1, 1);
+        assert_eq!(s2, 2, "seq must increase by exactly 1 per record");
+        assert_eq!(shared.current_corruption_seq(), 2);
+    }
+
+    // Re-breaking the same piece refreshes its seq in place and must not
+    // evict any other tracked piece: one piece's repeated corruption cannot
+    // push another piece (that a concurrent stream may still be reading) out
+    // of the map.
+    #[tokio::test]
+    async fn broken_pieces_map_refreshes_same_piece_in_place() {
+        let shared = test_shared();
+
+        // Track two distinct pieces, then re-break the first one several times.
+        shared.record_broken_piece(7);
+        shared.record_broken_piece(9);
+        let first_seq = shared.was_piece_broken_since(7, 0);
+        assert!(first_seq);
+
+        // The map tracks both.
+        assert_eq!(shared.broken_pieces.lock().len(), 2);
+
+        // Re-break piece 7 past the cap several times: piece 9 must survive,
+        // and piece 7's seq must move forward.
+        for _ in 0..(super::BROKEN_PIECES_CAP as u64 + 5) {
+            shared.record_broken_piece(7);
+        }
+
+        let (map_len, seq7, seq9) = {
+            let g = shared.broken_pieces.lock();
+            (g.len(), g.get(&7).copied().unwrap(), g.get(&9).copied().unwrap())
+        };
+        assert_eq!(map_len, 2, "re-breaking the same piece must not grow the map");
+        assert!(
+            seq7 > seq9,
+            "piece 7's seq must have been refreshed forward past piece 9's ({seq7} vs {seq9})"
+        );
+        // Piece 9 was not evicted by piece 7's repeated breaks.
+        assert!(shared.was_piece_broken_since(9, 0), "re-breaking one piece must not evict another");
+    }
+
+    #[tokio::test]
+    async fn was_piece_broken_since_distinguishes_before_and_after() {
+        let shared = test_shared();
+
+        // Record a break of piece 5 at seq 1.
+        let before = shared.current_corruption_seq();
+        assert_eq!(before, 0);
+        shared.record_broken_piece(5);
+
+        // Asked "was 5 broken since before?" — yes (record at seq 1 >= 0).
+        assert!(shared.was_piece_broken_since(5, before));
+        // The semantics are INCLUSIVE (`seq >= since_seq`), so asking with
+        // the record's own seq still finds it. A reader that wants "anything
+        // NEWER than this record" must pass `recorded_seq + 1`.
+        assert!(shared.was_piece_broken_since(5, 1));
+        assert!(!shared.was_piece_broken_since(5, 2));
+        // A different piece never broke.
+        assert!(!shared.was_piece_broken_since(6, before));
+    }
+
+    #[tokio::test]
+    async fn broken_pieces_map_evicts_oldest_seq_at_cap() {
+        let shared = test_shared();
+
+        // Overflow the ring: more than BROKEN_PIECES_CAP distinct pieces.
+        let cap = super::BROKEN_PIECES_CAP;
+        for i in 0..(cap as u32 + 8) {
+            shared.record_broken_piece(i);
+        }
+
+        // The oldest entries must have been dropped: piece 0 (seq 1) is gone.
+        assert!(
+            !shared.was_piece_broken_since(0, 0),
+            "oldest entries must be dropped once the ring is full"
+        );
+        // The newest ones are still there.
+        let last = cap as u32 + 7;
+        assert!(
+            shared.was_piece_broken_since(last, 0),
+            "most recent entries must survive the ring's eviction"
+        );
+        // And the seq counter kept counting monotonically regardless.
+        assert_eq!(
+            shared.current_corruption_seq(),
+            cap as u64 + 8,
+        );
+    }
 }

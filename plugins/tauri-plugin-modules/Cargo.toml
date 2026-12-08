@@ -127,7 +127,9 @@ jni = { version = "0.21", default-features = false }
 ndk-context = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }
+# `test-util` gates `tokio::time::pause` / `advance`, used by the shield's async
+# watchdog tests to prove task lifecycle without sleeping in real time.
+tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "time", "test-util"] }
 # `RamPieceStore` tests prove "zero disk writes" by measuring the byte size of a
 # real temp dir before/after a full write+verify cycle.
 tempfile = "3"
