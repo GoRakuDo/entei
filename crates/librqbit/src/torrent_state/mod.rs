@@ -210,6 +210,23 @@ pub struct ManagedTorrentShared {
     /// check, and the authoritative state (the piece is re-queued) is carried
     /// by the chunk tracker.
     pub(crate) corruption_seq: AtomicU64,
+    /// Whether the torrent is in the warm-up phase (design §3.6): a checked,
+    /// not-yet-streaming file pulling its Head/Tail warm-up cache. While this
+    /// is `true` the PEXChurn 3s probe (design §3.5) is armed so useless
+    /// peers are churned during cold-start. Lives on the shared struct so the
+    /// live peer tasks (`TorrentStateLive`) and the `ManagedTorrent` handle
+    /// agree on a single source of truth.
+    ///
+    /// The phase is *bounded*: arming it also stamps [`Self::warmup_deadline_ms`]
+    /// with a deadline ([`WARMUP_MAX_DURATION`] out) and
+    /// [`ManagedTorrent::is_warmup_active`] reports `false` once that deadline
+    /// passes even if the stream never explicitly disarmed it.
+    pub(crate) warmup_active: AtomicBool,
+    /// Absolute deadline (ms since the Unix epoch, [`WARMUP_MAX_DURATION`] past
+    /// the last arm) past which the warm-up phase is over regardless of
+    /// `warmup_active`. `0` means no deadline (never armed). A plain `AtomicU64`
+    /// so the hot [`is_warmup_active`] path needs no lock.
+    pub(crate) warmup_deadline_ms: AtomicU64,
     /// Recently-broken pieces as `piece_id -> latest_seq`, bounded at
     /// [`BROKEN_PIECES_CAP`] *distinct* pieces (least-recently-broken dropped
     /// when a new piece id would push the map past the cap; re-breaking an
@@ -232,7 +249,89 @@ pub struct ManagedTorrentShared {
 /// still mid-read on.
 const BROKEN_PIECES_CAP: usize = 32;
 
+/// How long the warm-up phase (design §3.5) stays armed after a stream arms it.
+/// The PEXChurn 3s probe is a *cold-start* measure: it only makes sense while
+/// the first connections of a fresh stream are being established. Bounding it
+/// stops a long-lived stream from churning peers for its whole playback — once
+/// the stream is up and pulling data, every peer is useful enough to keep.
+/// Generous enough to cover the full probe sequence (probe window + second
+/// chance + re-probe) on every connection the cold-start opens.
+pub(crate) const WARMUP_MAX_DURATION: Duration = Duration::from_secs(30);
+
+/// Current time in milliseconds since the Unix epoch, used for the bounded
+/// warm-up deadline. `pub(crate)` so the live peer tasks' `is_warmup_active`
+/// re-uses the same clock as the arming path.
+pub(crate) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 impl ManagedTorrentShared {
+    /// Arm (`active = true`) or disarm (`false`) the warm-up phase. Shared is
+    /// the single source of truth for the phase (and its bounded deadline), so
+    /// both the [`ManagedTorrent`] handle and the live peer tasks delegate here.
+    ///
+    /// Arming stamps a bounded deadline ([`WARMUP_MAX_DURATION`] out) so the
+    /// phase cannot stay on for the lifetime of a long stream — a stream that
+    /// never disarms (or is dropped unexpectedly) still times out. Disarming
+    /// clears the deadline so a later arm starts a fresh window.
+    pub fn set_warmup_active(&self, active: bool) {
+        if active {
+            let warmup_ms = u64::try_from(WARMUP_MAX_DURATION.as_millis()).unwrap_or(u64::MAX);
+            let deadline = now_unix_ms().saturating_add(warmup_ms);
+            self.warmup_deadline_ms.store(deadline, Ordering::Relaxed);
+            self.warmup_active.store(true, Ordering::Relaxed);
+        } else {
+            self.warmup_active.store(false, Ordering::Relaxed);
+            self.warmup_deadline_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the torrent is currently in the warm-up phase. Returns `false`
+    /// once the phase's bounded deadline has passed, even if the arming stream
+    /// is still alive — this keeps PEXChurn from running for the whole playback
+    /// of a long stream. Past the deadline it lazily clears the stale flag so
+    /// the next arm starts clean.
+    pub fn is_warmup_active(&self) -> bool {
+        if !self.warmup_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let deadline = self.warmup_deadline_ms.load(Ordering::Relaxed);
+        if deadline == 0 || now_unix_ms() < deadline {
+            return true;
+        }
+        // Expired: lazily disarm so the stale flag cannot mask a later arm.
+        self.disarm_expired_warmup();
+        false
+    }
+
+    /// Clear an expired warm-up phase. No-op unless `warmup_active` still
+    /// carries a deadline that has already passed.
+    fn disarm_expired_warmup(&self) {
+        let deadline = self.warmup_deadline_ms.load(Ordering::Relaxed);
+        if deadline == 0 || now_unix_ms() < deadline {
+            return;
+        }
+        if self
+            .warmup_deadline_ms
+            .compare_exchange(deadline, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.warmup_active.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// For tests: force the warm-up phase to look expired without waiting for
+    /// [`WARMUP_MAX_DURATION`].
+    #[cfg(test)]
+    pub fn debug_expire_warmup_for_test(&self) {
+        self.warmup_deadline_ms
+            .store(now_unix_ms().saturating_sub(1), Ordering::Relaxed);
+    }
+
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
@@ -316,6 +415,24 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    /// Whether the torrent is in the warm-up phase (design §3.6). Kept on
+    /// [`ManagedTorrentShared`] so the live peer tasks and this handle agree
+    /// on a single source of truth. While this is `true` the PEXChurn 3s probe
+    /// (design §3.5) is armed so useless peers are churned during cold-start.
+    ///
+    /// Arm / disarm the warm-up phase. Delegates to the shared state
+    /// ([`ManagedTorrentShared::set_warmup_active`]), which also stamps the
+    /// bounded deadline so the phase always ends.
+    pub fn set_warmup_active(&self, active: bool) {
+        self.shared.set_warmup_active(active);
+    }
+
+    /// Whether the torrent is currently in the warm-up phase. Delegates to the
+    /// shared state, which enforces the bounded deadline.
+    pub fn is_warmup_active(&self) -> bool {
+        self.shared.is_warmup_active()
+    }
+
     pub fn id(&self) -> TorrentId {
         self.shared.id
     }
@@ -891,7 +1008,7 @@ mod shared_tests {
     use crate::storage::StorageFactoryExt;
     use librqbit_core::hash_id::Id20;
     use std::collections::HashSet;
-    use std::sync::{Arc, Weak};
+    use std::sync::{Arc, Weak, atomic::Ordering};
 
     /// Build a bare [`ManagedTorrentShared`] for the corruption-tracking
     /// tests. Every field except `corruption_seq` / `broken_pieces` is a
@@ -912,6 +1029,8 @@ mod shared_tests {
             magnet_name: None,
             client_name_and_version: String::new(),
             corruption_seq: std::sync::atomic::AtomicU64::new(0),
+            warmup_active: std::sync::atomic::AtomicBool::new(false),
+            warmup_deadline_ms: std::sync::atomic::AtomicU64::new(0),
             broken_pieces: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -982,6 +1101,34 @@ mod shared_tests {
         assert!(!shared.was_piece_broken_since(5, 2));
         // A different piece never broke.
         assert!(!shared.was_piece_broken_since(6, before));
+    }
+
+    #[tokio::test]
+    async fn warmup_phase_is_bounded_and_self_disarms() {
+        let shared = test_shared();
+
+        // Initially disarmed.
+        assert!(!shared.is_warmup_active());
+
+        // Arming turns it on and stamps a deadline.
+        shared.set_warmup_active(true);
+        assert!(shared.is_warmup_active(), "arming must turn warm-up on");
+        assert!(shared.warmup_deadline_ms.load(Ordering::Relaxed) > 0);
+
+        // Force the deadline into the past: `is_warmup_active` must report
+        // `false` (bounded phase, HIGH fix) and lazily clear the stale flag.
+        shared.debug_expire_warmup_for_test();
+        assert!(!shared.is_warmup_active(), "expired warm-up must disarm");
+        assert!(!shared.warmup_active.load(Ordering::Relaxed));
+
+        // Re-arming after expiry starts a fresh window.
+        shared.set_warmup_active(true);
+        assert!(shared.is_warmup_active());
+
+        // Explicit disarm clears the deadline too.
+        shared.set_warmup_active(false);
+        assert!(!shared.is_warmup_active());
+        assert_eq!(shared.warmup_deadline_ms.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

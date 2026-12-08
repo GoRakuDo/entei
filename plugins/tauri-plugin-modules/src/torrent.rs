@@ -114,6 +114,12 @@ const TAIL_PREFETCH_MIN_FILE_LEN: u64 = 64 * 1024;
 /// Wall-clock budget for one tail prefetch.
 const TAIL_PREFETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How often the parked head-bootstrap hold re-checks the streamer's stall-risk
+/// mirror (design §3.3). Once the risk is raised the hold is dropped and the
+/// task exits; the monitor's own 1 s tick keeps the mirror current, so this
+/// poll only needs to be at least as fast as the monitor's cadence.
+const STALL_RISK_POLL: Duration = Duration::from_secs(1);
+
 /// Read granularity while pulling the tail.
 const TAIL_PREFETCH_CHUNK: usize = 64 * 1024;
 
@@ -1076,11 +1082,29 @@ fn spawn_head_bootstrap(
         }
 
         // Now park, holding the stream so its priority window stays alive for the
-        // rest of the playback. Aborting the guard cancels this future, dropping
-        // `hold_stream` and freeing the peer slot. This hold is NOT bounded by
-        // any timeout — the only way out is `abort()`.
-        if let Some(_hold) = hold_stream {
-            std::future::pending::<()>().await;
+        // rest of the playback — UNLESS the streamer has raised the stall risk
+        // (design §3.3): then the hold is dropped immediately so the whole
+        // swarm's bandwidth is handed to the main playback stream. The risk is
+        // re-checked every [`STALL_RISK_POLL`] while parked; the monitor's own
+        // 1 s tick keeps the mirror current. Aborting the guard still cancels
+        // this future outright.
+        if let Some(hold) = hold_stream {
+            loop {
+                tokio::time::sleep(STALL_RISK_POLL).await;
+                let paused = relay::existing()
+                    .and_then(|r| r.streamer_for(&torrent_id, video_index))
+                    .is_some_and(|s| s.prefetch_paused());
+                if paused {
+                    log::info!(
+                        target: "EnteiTrace",
+                        "torrent_head_bootstrap stall_risk=on hold_dropped=true"
+                    );
+                    // Dropping the held stream frees the peer slot; returning
+                    // ends the task.
+                    drop(hold);
+                    return;
+                }
+            }
         }
     });
     Some(HeadBootstrapGuard(Arc::new(PrefetchTask(task))))
@@ -1491,6 +1515,7 @@ pub async fn select_torrent_files(
         // Video uses the responsive (unverified-byte) fast path, gated per piece
         // by the shield: under FAST the player gets bytes the moment they land.
         true,
+        state.ram_registry.clone(),
     );
     let subtitle_url = subtitle.as_ref().map(|file| {
         relay.register(
@@ -1505,6 +1530,7 @@ pub async fn select_torrent_files(
             // receive SHA-1-`Verified` bytes, so `responsive = false` even while
             // the shield is FAST (Risks #2).
             false,
+            state.ram_registry.clone(),
         )
     });
 

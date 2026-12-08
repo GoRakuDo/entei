@@ -1589,6 +1589,8 @@ impl Session {
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
                 corruption_seq: std::sync::atomic::AtomicU64::new(0),
+                warmup_active: std::sync::atomic::AtomicBool::new(false),
+                warmup_deadline_ms: std::sync::atomic::AtomicU64::new(0),
                 broken_pieces: parking_lot::Mutex::new(std::collections::HashMap::new()),
             });
 

@@ -108,8 +108,9 @@ flowchart TD
   - `librqbit` には独立した deadline マップがないため、消費者 EWMA レート（`alpha = 0.3`、下限 `64 KiB/s`、2 秒更新・15 秒停止クリア）から算出した緊急度は **`priority_pieces` の優先順位ソートへ直接畳み込む**（`Demand pin > Stream Now/Next/Readahead > Prefetch`）。
 - **非活動タイムアウト（固定タイムアウトとの明確な区別）**:
   - `IDLE_TIMEOUT_FAST = 15s` / `STRICT = 30s`（最終チャンク受信からの経過でストール判定）、`PARK_AFTER = 60s`。
-- **Stall-Risk ヒステリシス（`risk.rs`）**:
-  - 直近 30 秒の 1 秒リング（最小 5 サンプル）から goodput 分位点（buffer `10s..60s → q 0.10..0.50` 線形補間）を計算。`runway < 10s` で risk ON、`> 20s` で OFF。risk ON 中は背景 Prefetch を停止。
+- **Stall-Risk ヒステリシス（`streamer.rs` — `StallRisk` 構造体）**:
+  - 直近 30 秒のリング（最小 5 サンプル）から goodput 分位点（buffer `10s..60s → q 0.10..0.50` 線形補間）を計算。`runway < 10s` で risk ON、`> 20s` で OFF。risk ON 中は背景 Prefetch を停止。
+  - リングが空（15 秒非ゼロ goodput 無し）でもプレイヤーが消費中（`consume_idle == false`）なら、runway を 0 に強制して risk を ON に維持。goodput サンプル間隔は 900 ms（1 秒 tick のジッタによるサンプル欠落を防止）。
 
 ---
 
@@ -166,7 +167,7 @@ flowchart TD
 | **Phase 1（RAM-only 基盤）** | `crates/librqbit` ローカル化 ＋ **Patch 1 (`mark_piece_evicted` / `hashing`)** ＋ **Patch 2 前半（可変 `readahead_bytes` のみ）** ＋ `disable_upload = true` ＋ `RamPieceStore`（Global 64/256 MiB Verified-only LRU） | ① Torrent データのディスク書込 0 バイト ② 退避済みピースへ再シークして 100% 再取得＋`per_file_bytes`/`hns` 整合ユニットテスト通過 ③ Android 実機 RSS が 64 MiB 予算内に収束 |
 | **Phase 2（Seek-Master・実装＋レビュー完了）** | `SeekSession`（旧 HTTP Range 強制中断・Tail/Header probe 非干渉・`HEAD` 非接触）＋ **Patch 2 後半（`StreamKind::Demand`/`Stream`/`Prefetch`）** ＋ `:mpv` `/player/` プレウォーム・離脱時 `mpv_release` | ① `relay.rs` 強制中断 & waker 発火・`Demand` ピン等テスト全 pass ② `librqbit` ティア順 21 テスト pass ③ `:mpv` warmup/release 37 テスト pass（実機ランダムシーク実測は次工程で併せて確認） |
 | **Phase 3（Responsive & Shield・実装完了）** | **Patch 2 残（`readable_run` / `pread_available` / `write_chunk` wake / `on_piece_hash_failed`）** ＋ `AdaptiveShield`（1回目破損 watchdog 起動・2回目 STRICT・継続破損時タイマー延長・シーク `reset()`・`notify` 直列化）＋ **Patch 4（`on_corruption` / セッション内 Peer Ban）** | ① `shield.rs`（30s 境界 / 継続攻撃 / reset 後回復 / race 検証）＆ `piece_store`（チャンク跨ぎ `pread_available` / 短ピース / 破損破棄）pass ② `librqbit` 実ピア RAM fast-path 決定論的検証（`test_responsive_fast_path_serves_every_byte_when_have_stays_false`）＋ 途中破損 `InvalidData` アボート ＋ 再取得 `seq + 1` 誤アボート防止テスト pass（Android 実機 TTFF 計測は APK ビルド時） |
-| **Phase 4（Streamer & PEXChurn）** | `Streamer`（EWMA 消費速度→優先順畳み込み・Stall-Risk ヒステリシス）＋ **Patch 3（PEXChurn 3s プローブ）** | ① 模擬遅延・空ピアで 3s 切断＆30s クールダウンのテスト ② コールドスウォーム実機で 2〜4 秒再生開始 |
+| **Phase 4（Streamer & PEXChurn・実装完了）** | `Streamer`（EWMA 消費速度・Stall-Risk ヒステリシス・Prefetch 抑制）＋ **Patch 3（PEXChurn 3s プローブ・30s クールダウン・second-chance・`set_warmup_active`）** | ① PEXChurn ユニットテスト 8 件 pass（3s プローブ、second-chance、30s クールダウン、ホスト単位性）② Streamer / EWMA / Stall-Risk ユニットテスト 17 件 pass（ヒステリシス、goodput=0 即 ON、クロスピース `readable_run`、`consume_idle` ガード）③ `tauri-plugin-modules` 206 テスト ＋ `librqbit` 110 テスト全緑通過 |
 | **Phase 5（Warmup Cache・サブ秒確定）** | 動画チェック時・選択中 1 ファイル限定 `WarmupCache`（L2 Head + L3 Tail ストレージ保存／別動画チェックで即削除・切替／キャンセル・終了時全消去）＋ 必要時 `try_steal` ETA 化 | ① 別動画切替時に旧 warmup ファイルが即削除される ② Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |
 
 ---

@@ -393,6 +393,13 @@ impl TorrentStreams {
         self.streams.remove(&stream_id).map(|s| s.1)
     }
 
+    /// Whether no streams are currently open. Used to disarm the warm-up phase
+    /// (design §3.5) when the last [`FileStream`] against this torrent closes,
+    /// so the PEXChurn probe only runs while something is actively streaming.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.streams.iter().map(|s| s.value().file_id)
     }
@@ -886,6 +893,12 @@ impl AsyncSeek for FileStream {
 impl Drop for FileStream {
     fn drop(&mut self) {
         self.streams.drop_stream(self.stream_id);
+        // BLOCKER 3: disarm the warm-up phase once the last stream is gone so
+        // the PEXChurn probe does not churn peers while nothing is streaming
+        // (outside warm-up every peer is useful enough to keep).
+        if self.streams.is_empty() {
+            self.torrent.set_warmup_active(false);
+        }
     }
 }
 
@@ -995,6 +1008,11 @@ impl ManagedTorrent {
             s.stream_id,
             StreamState::from_options(file_id, fd_len, fd_offset, opts),
         );
+
+        // BLOCKER 3: arm the warm-up phase (design §3.5) for the duration of
+        // this stream so the PEXChurn 3s probe runs during cold-start. Disarmed
+        // in [`FileStream::Drop`] when the last stream closes.
+        s.torrent.set_warmup_active(true);
 
         debug!(stream_id = s.stream_id, file_id, "started stream");
 
@@ -1750,5 +1768,52 @@ mod tests {
         insert_stream_at(&streams, StreamKind::Stream, 16384 * 3, 0, u64::MAX);
         let w = streams.streams.get(&0).unwrap().value().piece_window(&l).expect("non-empty window");
         assert_eq!(w, 3..4, "clamped to total_pieces, not past the torrent end");
+    }
+
+    // === Phase 4A / Patch 3: PEXChurn wanted set (design §3.5) ===
+
+    use crate::torrent_state::live::pex_churn_wanted_set;
+
+    #[test]
+    fn pex_churn_wanted_set_unions_priority_pieces_and_active_windows() {
+        // 10 pieces of 16 KiB. A Demand stream pinned on pieces 0..2 and a
+        // Stream window on 2..4. The wanted set must be the union of the
+        // priority queue (≤32 pieces) and every Demand/Stream pinned window.
+        let l = make_lengths(10, 16384);
+        let streams = TorrentStreams::default();
+        insert_stream(&streams, StreamKind::Demand, 0, 16384 * 2); // pieces 0,1
+        insert_stream(&streams, StreamKind::Stream, 16384 * 2, 16384 * 2); // pieces 2,3
+
+        let wanted = pex_churn_wanted_set(&streams, &l);
+        for p in 0..4u32 {
+            assert!(wanted.contains(&p), "wanted set must contain piece {p}: {wanted:?}");
+        }
+    }
+
+    #[test]
+    fn pex_churn_wanted_set_excludes_prefetch_only_and_empty_without_streams() {
+        // Prefetch-only: no pinned windows, so the wanted set is only the
+        // priority queue (Prefetch pieces). With NO streams at all, the set is
+        // empty (a lull — we must not churn every peer when we want nothing).
+        let l = make_lengths(10, 16384);
+        let none = TorrentStreams::default();
+        assert!(pex_churn_wanted_set(&none, &l).is_empty(), "no streams => empty wanted set");
+
+        let prefetch = TorrentStreams::default();
+        insert_stream(&prefetch, StreamKind::Prefetch, 16384 * 6, 16384 * 2); // pieces 6,7
+        let wanted = pex_churn_wanted_set(&prefetch, &l);
+        assert!(wanted.contains(&6) && wanted.contains(&7), "prefetch still queues priority pieces");
+        assert!(wanted.len() <= 32, "wanted set is capped at the 32-piece window");
+    }
+
+    #[test]
+    fn pex_churn_wanted_set_clamps_to_total_pieces() {
+        // A stream whose window would run past the torrent end must not
+        // enumerate phantom pieces past the real final piece.
+        let l = make_lengths(4, 16384); // total pieces = 4
+        let streams = TorrentStreams::default();
+        insert_stream_at(&streams, StreamKind::Stream, 16384 * 3, 0, u64::MAX);
+        let wanted = pex_churn_wanted_set(&streams, &l);
+        assert!(wanted.iter().all(|&p| p < 4), "no phantom pieces past the torrent end: {wanted:?}");
     }
 }

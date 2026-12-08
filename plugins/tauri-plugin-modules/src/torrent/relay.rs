@@ -45,7 +45,7 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::mkv::{VirtualVoidRange, VOID_HEADER_LEN};
-use super::tentacle::AdaptiveShield;
+use super::tentacle::{AdaptiveShield, RamPieceRegistry, Streamer};
 
 /// Upper bound on registered sessions. Each selected video/subtitle registers
 /// one; a user who opens many torrents would otherwise grow the map forever.
@@ -303,6 +303,11 @@ struct Session {
     void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
     /// The live *main playback* stream tracking state ([`SeekSession`]).
     seek: Arc<Mutex<SeekSession>>,
+    /// This session's streamer (design §3.3): consumption EWMA + stall-risk
+    /// gate, driven by its own background monitor. Cloned into every GET
+    /// (served-byte / playhead bumping) and read by the plugin's prefetch
+    /// tasks through the shared `prefetch_paused` mirror.
+    streamer: Arc<Streamer>,
 }
 
 /// Live main-playback tracking state for one relay session (design §3.4
@@ -424,6 +429,7 @@ impl Relay {
         mime: &str,
         probe_void: bool,
         responsive: bool,
+        ram_registry: Arc<RamPieceRegistry>,
     ) -> String {
         let (id, seq) = self.next_id();
         let mut sessions = self.lock_sessions();
@@ -452,6 +458,35 @@ impl Relay {
         // `None` = "probe pending"; `Some(None)` = "resolved, nothing to void".
         let flags = register_flags(probe_void, responsive);
         let (void_probe, _) = watch::channel(flags.initial_void);
+        // The selected file's length, read once from metadata so the monitor can
+        // bound its buffer-ahead read at the file end.
+        let file_len = handle
+            .with_metadata(|m| {
+                m.file_infos
+                    .get(file_id)
+                    .map(|fi| fi.len)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let streamer = Arc::new(Streamer::new());
+        // The self-driving monitor samples the RAM registry's contiguous-read
+        // metric ahead of the playhead every 1 s. It exits on its own once the
+        // last `Streamer` handle drops (session evicted / torrent cancelled).
+        let monitor_registry = Arc::clone(&ram_registry);
+        let monitor_torrent = handle.id();
+        let monitor_file = file_id;
+        let monitor_len = file_len;
+        streamer.spawn_monitor(move |playhead| {
+            // A `monitor_len == 0` (metadata not yet resolved / file length
+            // unknown) means the file end is UNKNOWN, so the `playhead >=
+            // monitor_len` clamp would fire on every tick and report a
+            // permanent zero buffer-ahead (→ permanent risk ON). Skip the
+            // clamp entirely and let `readable_run` decide.
+            if monitor_len > 0 && playhead >= monitor_len {
+                return Some(0);
+            }
+            monitor_registry.readable_run(monitor_torrent, monitor_file, playhead)
+        });
         sessions.insert(
             id.clone(),
             Session {
@@ -464,6 +499,7 @@ impl Relay {
                 seq,
                 void_probe,
                 seek: Arc::new(Mutex::new(SeekSession::default())),
+                streamer,
             },
         );
         drop(sessions);
@@ -533,6 +569,25 @@ impl Relay {
     /// The readahead window this relay opens player streams with.
     pub(crate) fn player_readahead_bytes(&self) -> u64 {
         self.player_readahead_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The streamer of the relay session for `(torrent_id, file_id)`, if any.
+    ///
+    /// The plugin's prefetch tasks read the returned streamer's shared
+    /// `prefetch_paused` mirror (design §3.3): while the stall risk is raised
+    /// the head bootstrap drops its held stream (freeing the swarm's bandwidth
+    /// for the main playback) and no new prefetch spawns. `None` when the
+    /// session has already been evicted / unregistered.
+    pub(crate) fn streamer_for(
+        &self,
+        torrent_id: &str,
+        file_id: usize,
+    ) -> Option<Arc<Streamer>> {
+        let sessions = self.lock_sessions();
+        sessions
+            .values()
+            .find(|s| s.torrent_id == torrent_id && s.file_id == file_id)
+            .map(|s| Arc::clone(&s.streamer))
     }
 
     fn lookup(&self, id: &str) -> Option<SessionParts> {
@@ -1012,6 +1067,7 @@ async fn stream_file(
         mime,
         void_probe,
         seek,
+        streamer,
     } = parts;
 
     // Read the file length from metadata (no stream allocation, no peer slot)
@@ -1113,9 +1169,14 @@ async fn stream_file(
             // watchdog are preserved — a seek does not forgive repeated
             // corruption, only a clean streak does.
             shield.reset();
+            // The seek also invalidates the streamer's goodput ring (the old
+            // position's samples say nothing about the new one). The
+            // hysteresis verdict is preserved, so a seek does not force the
+            // risk ON nor instantly re-enable a suppressed prefetch.
+            streamer.reset().await;
             log::debug!(
                 target: "EnteiTrace",
-                "torrent_seek_slot_replaced file_id={} start={} shield_reset=true cycle={}",
+                "torrent_seek_slot_replaced file_id={} start={} shield_reset=true cycle={} streamer_reset=true",
                 file_id,
                 start,
                 shield.snapshot().cycle
@@ -1209,11 +1270,19 @@ async fn stream_file(
         cursor: Arc::clone(&slot.live_cursor),
     });
 
-    // [`void_aware_stream`] bounds the body to the requested window, substitutes
-    // the virtual `Void` content for any overlap, tracks the live cursor and
-    // enforces the forced-interrupt contract on a cancelled slot.
+    // The streamer (design §3.3) samples the live cursor as the playhead and
+    // the reader's served-byte counter as its goodput, so every served byte
+    // feeds through a counting reader. On a probe (a metadata read, not
+    // playback) the mirror and the counter are simply not wired: the playhead
+    // does not move and the bytes do not count as goodput.
     let body = Body::from_stream(ReaderStream::with_capacity(
-        void_aware_stream(stream, start, end, void, tracking),
+        CountingReader {
+            inner: void_aware_stream(stream, start, end, void, tracking),
+            served: streamer.served_handle(),
+            playhead: streamer.playhead_handle(),
+            mirror_playhead: !is_probe,
+            slot_cursor: Arc::clone(&slot.live_cursor),
+        },
         CHUNK_SIZE,
     ));
 
@@ -1240,6 +1309,7 @@ fn session_parts_of(session: &Session) -> SessionParts {
         mime: session.mime.clone(),
         void_probe: session.void_probe.subscribe(),
         seek: Arc::clone(&session.seek),
+        streamer: Arc::clone(&session.streamer),
     }
 }
 
@@ -1261,6 +1331,9 @@ struct SessionParts {
     /// `Arc` so the served body's reader can clear its slot after the handler
     /// future has returned (the body outlives `stream_file`).
     seek: Arc<Mutex<SeekSession>>,
+    /// This session's streamer, for served-byte / playhead bumping and the
+    /// `prefetch_paused` mirror.
+    streamer: Arc<Streamer>,
 }
 
 /// Shared cursor-tracking bookkeeping handed to a main playback body's reader.
@@ -1489,6 +1562,64 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> 
 /// Build a byte stream over `[start, end)` of the file that substitutes the
 /// virtual `Void` content for any overlap with `void`, reading real bytes only
 /// from the non-void portions.
+/// Thin [`AsyncRead`] + [`AsyncSeek`] wrapper that counts every byte it hands
+/// to the player (the streamer's goodput) and mirrors the live cursor into the
+/// streamer's playhead on a main playback stream.
+///
+/// A probe (`mirror_playhead == false`) still counts its bytes — they are
+/// served from the torrent — but does not move the playhead mirror, so the
+/// monitor keeps tracking the real main playback position. On a probe the
+/// served count is harmless: the goodput ring reads it as a one-off burst and
+/// the risk gate is unchanged.
+struct CountingReader<R> {
+    inner: R,
+    /// Streamer goodput counter (served bytes since the last monitor tick).
+    served: Arc<AtomicU64>,
+    /// Streamer playhead mirror.
+    playhead: Arc<AtomicU64>,
+    /// Whether this reader drives the playhead mirror (main playback only).
+    mirror_playhead: bool,
+    /// The live slot's cursor, the authoritative playhead source.
+    slot_cursor: Arc<AtomicU64>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &polled {
+            let n = (buf.filled().len() - before) as u64;
+            if n > 0 {
+                self.served.fetch_add(n, Ordering::Relaxed);
+            }
+            if self.mirror_playhead {
+                self.playhead.store(
+                    self.slot_cursor.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        polled
+    }
+}
+
+impl<R: tokio::io::AsyncSeek + Unpin> tokio::io::AsyncSeek for CountingReader<R> {
+    fn start_seek(self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
+        Pin::new(&mut self.get_mut().inner).start_seek(position)
+    }
+
+    fn poll_complete(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<u64>> {
+        Pin::new(&mut self.get_mut().inner).poll_complete(cx)
+    }
+}
+
 fn void_aware_stream<S>(
     stream: S,
     start: u64,

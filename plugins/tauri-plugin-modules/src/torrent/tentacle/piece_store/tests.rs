@@ -658,6 +658,69 @@ fn last_short_piece_roundtrips_when_not_chunk_aligned() {
 }
 
 #[test]
+fn readable_run_crosses_piece_boundaries_over_verified_pieces() {
+    // 1 MiB file, 256 KiB pieces => 4 pieces. The streamer's buffer-ahead
+    // metric must measure the TRUE contiguous window: once the starting piece
+    // is fully readable from its own start, every following fully-readable
+    // piece extends the run across the piece boundary.
+    const PIECE: usize = 256 * 1024;
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, content) = single_file_metadata(1024 * 1024, PIECE as u32);
+    let store = make_store(&registry, &meta);
+
+    // Write + verify the first THREE pieces (0, 1, 2); piece 3 is untouched.
+    let three_pieces = 3 * PIECE;
+    store.pwrite_all(0, 0, &content[..three_pieces]).unwrap();
+    let lengths = *meta.lengths();
+    for id in 0..3u32 {
+        store.on_piece_completed(piece(&lengths, id)).unwrap();
+    }
+
+    // From piece 0's start: the run spans pieces 0..2 (3 * 256 KiB) and stops
+    // at the missing piece 3.
+    assert_eq!(
+        store.readable_run(0, 0),
+        Some(3 * PIECE as u64),
+        "run must cross the piece boundary over verified pieces"
+    );
+    // From a mid-piece-1 offset: the tail of piece 1 plus all of piece 2.
+    let mid1 = PIECE as u64 + 1000;
+    assert_eq!(store.readable_run(0, mid1), Some(2 * PIECE as u64 - 1000));
+    // From piece 2's start: only its own tail (piece 3 is missing).
+    assert_eq!(store.readable_run(0, 2 * PIECE as u64), Some(PIECE as u64));
+    // From inside the missing piece 3: nothing.
+    assert_eq!(store.readable_run(0, 3 * PIECE as u64), Some(0));
+}
+
+#[test]
+fn readable_run_stops_at_the_first_partially_covered_piece() {
+    // Pieces 0 and 1 verified, piece 2 only PARTIALLY covered from its start:
+    // the run from 0 must stop at the end of piece 1 (it must NOT add piece
+    // 2's partial prefix, which is not contiguous with a fresh read at 0).
+    const PIECE: usize = 256 * 1024;
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let (meta, _dir, content) = single_file_metadata(1024 * 1024, PIECE as u32);
+    let store = make_store(&registry, &meta);
+
+    let lengths = *meta.lengths();
+    // Piece 0 verified.
+    store.pwrite_all(0, 0, &content[..PIECE]).unwrap();
+    store.on_piece_completed(piece(&lengths, 0)).unwrap();
+    // Piece 1 only partially covered from its start (2048 of 256 KiB).
+    store
+        .pwrite_all(0, PIECE as u64, &content[PIECE..PIECE + 2048])
+        .unwrap();
+
+    assert_eq!(
+        store.readable_run(0, 0),
+        Some(PIECE as u64),
+        "a partial next piece must end the run at the previous piece boundary"
+    );
+    // The run inside piece 1 still reports its own partial prefix (2048).
+    assert_eq!(store.readable_run(0, PIECE as u64), Some(2048));
+}
+
+#[test]
 fn verified_piece_overwritten_then_reread_returns_new_bytes() {
     // A `Verified` piece that is overwritten (receiving fresh bytes from a
     // re-download) must drop out of `Verified` and, once fully re-written, read
@@ -745,6 +808,75 @@ fn readable_run_uninitialized_store_and_missing_piece() {
     store.init_for_test(&meta).unwrap();
     assert_eq!(store.readable_run(0, 0), Some(0));
     assert_eq!(store.pread_available(0, 0, &mut [0u8; 16]).unwrap(), Some(0));
+}
+
+#[test]
+fn readable_run_is_clamped_to_the_target_file_length_in_multi_file_torrents() {
+    // In a multi-file torrent the piece AFTER this file's last one may also be
+    // fully readable (it holds the NEXT file's bytes). The run from this file
+    // must NOT count those bytes: it is clamped to `file_len - offset`.
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    // File A is exactly 2 pieces (2 * 16 KiB = 32 KiB); file B follows. With
+    // 16 KiB pieces the boundary lands on a piece edge, so file B starts at a
+    // FRESH piece — fully resident, it would otherwise inflate file A's run.
+    const PIECE: usize = 16 * 1024;
+    let len_a: usize = 2 * PIECE;
+    let len_b: usize = 4 * PIECE;
+    let content_a: Vec<u8> = (0..len_a).map(|i| (i % 253) as u8).collect();
+    let content_b: Vec<u8> = (0..len_b).map(|i| (i % 241) as u8).collect();
+    std::fs::write(dir.path().join("sub/a.bin"), &content_a).unwrap();
+    std::fs::write(dir.path().join("sub/b.bin"), &content_b).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+    let result = rt.block_on(async {
+        librqbit::create_torrent(
+            dir.path(),
+            librqbit::CreateTorrentOptions {
+                name: Some("clamp"),
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &spawner,
+        )
+        .await
+    })
+    .unwrap();
+    let meta = Arc::new(metadata_from_result(&result).unwrap());
+    // Sanity: file A spans exactly 2 pieces and file B starts at the NEXT one.
+    assert_eq!(meta.file_infos[0].len, len_a as u64);
+    assert_eq!(meta.file_infos[0].piece_range.start, 0);
+    assert_eq!(meta.file_infos[0].piece_range.end, 2);
+    assert_eq!(meta.file_infos[1].piece_range.start, 2);
+
+    let registry = RamPieceRegistry::with_budget(64 * 1024 * 1024);
+    let store = make_store(&registry, &meta);
+    // Write + verify pieces 0..3 (file A entirely + the first 2 pieces of B).
+    let lengths = *meta.lengths();
+    store.pwrite_all(0, 0, &content_a).unwrap();
+    store.pwrite_all(1, 0, &content_b[..2 * PIECE]).unwrap();
+    for id in 0..4u32 {
+        store.on_piece_completed(piece(&lengths, id)).unwrap();
+    }
+
+    // From file A's start the run is clamped to file A's length (2 pieces);
+    // file B's fully-resident pieces 2 and 3 must NOT be counted in.
+    assert_eq!(
+        store.readable_run(0, 0),
+        Some(len_a as u64),
+        "run must be clamped to the target file's remaining length"
+    );
+    // A mid-file offset is clamped to what REMAINS of file A.
+    assert_eq!(store.readable_run(0, PIECE as u64), Some(PIECE as u64));
+    // File B still reports its own full run (its bytes are not clamped away).
+    assert_eq!(store.readable_run(1, 0), Some(2 * PIECE as u64));
+    // An offset AT file A's end reads nothing (nothing of THIS file remains).
+    assert_eq!(store.readable_run(0, len_a as u64), Some(0));
 }
 
 #[test]

@@ -8,6 +8,7 @@
 pub mod chunk_pool;
 pub mod piece_store;
 pub mod shield;
+pub mod streamer;
 pub mod unit_set;
 
 pub use piece_store::{
@@ -18,3 +19,4 @@ pub use shield::{
     AdaptiveShield, ShieldSnapshot, ShieldTransition, IDLE_TIMEOUT_FAST, IDLE_TIMEOUT_STRICT,
     SHIELD_CAP_SECS, SHIELD_STEP_SECS,
 };
+pub use streamer::{ConsumerEwma, StallRisk, Streamer, StreamerSnapshot};

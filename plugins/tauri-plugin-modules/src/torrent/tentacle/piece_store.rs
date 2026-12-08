@@ -257,6 +257,17 @@ impl RamPieceRegistry {
         piece_len.max(BASE_EDGE_BYTES).min(self.global.budget() / 4)
     }
 
+    /// Contiguous bytes readable from `(file_id, offset)` in the torrent's RAM
+    /// store, for the streamer's buffer-ahead metric (design §3.3).
+    ///
+    /// Thin wrapper over [`RamPieceStoreInner::readable_run`] on the registered
+    /// store; `None` when no store is registered under `torrent_id` (or it has
+    /// been dropped). Cheap: one registry-map lookup + one pieces-lock read.
+    pub fn readable_run(&self, torrent_id: usize, file_id: usize, offset: u64) -> Option<u64> {
+        let store = self.torrents.lock().get(&torrent_id)?.store.upgrade()?;
+        store.readable_run(file_id, offset)
+    }
+
     /// Register a live store under `torrent_id` (handle-less). The factory calls
     /// this in `create()` so a torrent is budget-tracked and purgeable from the
     /// moment it exists, even before the plugin has a `ManagedTorrent` handle.
@@ -635,6 +646,95 @@ impl RamPieceStoreInner {
         self.file_infos.lock().clone()
     }
 
+    /// Contiguous bytes readable from `(file_id, offset)` in this store, without
+    /// the [`TorrentStorage`] trait wrapper (the [`RamPieceRegistry`] holds a
+    /// `Weak<RamPieceStoreInner>`, so it calls this directly).
+    ///
+    /// The run crosses PIECE boundaries: once the starting piece is fully
+    /// readable from its own start, every following piece that is *also* fully
+    /// readable from its start extends the run, so the streamer's buffer-ahead
+    /// metric measures the true contiguous window (not just the piece tail).
+    /// The scan stops at the first piece that is missing, empty, or only
+    /// partially covered — exactly the pieces [`pread_available`](Self::pread_available)
+    /// could not serve contiguously.
+    ///
+    /// The run never counts past the END of the target file: in a multi-file
+    /// torrent the piece AFTER the last one of `file_id` may also be fully
+    /// readable (it holds the NEXT file's bytes), but those bytes are not part
+    /// of this file, so they are clamped off by `file_len - offset`.
+    pub fn readable_run(&self, file_id: usize, offset: u64) -> Option<u64> {
+        // `None` means "this backend cannot answer cheaply"; the RAM store can
+        // always answer, so every path below returns `Some(..)`. An
+        // uninitialized store (no metadata yet) reads no bytes: `Some(0)`.
+        let Some(lengths) = self.lengths() else {
+            return Some(0);
+        };
+        let pl = lengths.default_piece_length() as u64;
+        if pl == 0 {
+            return Some(0);
+        }
+        // An offset past the end of the file's torrent extent maps to a piece
+        // index that is out of range: readable bytes there are `Some(0)`. An
+        // uninitialized `file_infos` (no metadata) likewise reads no bytes.
+        // `readable_run` ALWAYS answers `Some(..)`: `None` is reserved for
+        // "this backend cannot answer cheaply", which the RAM store never is.
+        // Clamp to the target file's remaining length BEFORE the absolute
+        // offset is computed: an offset at or past `file_len` reads no bytes of
+        // this file, and short-circuiting here avoids the (overflow-prone)
+        // `offset_in_torrent + offset` addition entirely for that case. An
+        // uninitialized `file_infos` (no metadata) likewise reads no bytes.
+        let file_infos = self.file_infos();
+        let file_remaining = match file_infos.as_ref().and_then(|v| v.get(file_id)) {
+            Some(fi) if offset < fi.len => fi.len - offset,
+            _ => 0,
+        };
+        if file_remaining == 0 {
+            return Some(0);
+        }
+        let Ok(abs) = self.abs_offset(file_id, offset) else {
+            return Some(0);
+        };
+        let piece_id = (abs / pl) as u32;
+        let in_piece_off = (abs % pl) as usize;
+        let Some(valid) = lengths.validate_piece_index(piece_id) else {
+            return Some(0);
+        };
+        let piece_len = lengths.piece_length(valid) as usize;
+        if in_piece_off >= piece_len {
+            return Some(0);
+        }
+        let pieces = self.pieces.lock();
+        let Some(start) = pieces.get(&piece_id) else {
+            return Some(0);
+        };
+        let mut total = contiguous_available(start, in_piece_off).min(file_remaining);
+        // The run can only cross into the next piece when the STARTING piece is
+        // covered from its own beginning; otherwise the run ends inside it.
+        if contiguous_available(start, 0) < start.piece_len as u64 {
+            return Some(total);
+        }
+        // Scan forward over full pieces. A missing / empty / partially covered
+        // piece ends the run. `validate_piece_index` bounds the loop at the
+        // torrent's last piece (once it returns `None` the id is past the end).
+        // The running total is clamped to the target file's remaining length so
+        // the NEXT file's fully-resident pieces past this file's end are never
+        // counted into this file's buffer-ahead.
+        let mut next_id = piece_id + 1;
+        while lengths.validate_piece_index(next_id).is_some() {
+            match pieces.get(&next_id) {
+                Some(next) if contiguous_available(next, 0) == next.piece_len as u64 => {
+                    total += next.piece_len as u64;
+                    if total >= file_remaining {
+                        return Some(file_remaining);
+                    }
+                }
+                _ => break,
+            }
+            next_id += 1;
+        }
+        Some(total)
+    }
+
     /// Drop every resident chunk and return it to the pool; subtract from the
     /// global counter.
     pub fn purge(&self) {
@@ -896,38 +996,7 @@ impl TorrentStorage for RamPieceStore {
     }
 
     fn readable_run(&self, file_id: usize, offset: u64) -> Option<u64> {
-        // `None` means "this backend cannot answer cheaply"; the RAM store can
-        // always answer, so every path below returns `Some(..)`. An
-        // uninitialized store (no metadata yet) reads no bytes: `Some(0)`.
-        let Some(lengths) = self.inner.lengths() else {
-            return Some(0);
-        };
-        let pl = lengths.default_piece_length() as u64;
-        if pl == 0 {
-            return Some(0);
-        }
-        // An offset past the end of the file's torrent extent maps to a piece
-        // index that is out of range: readable bytes there are `Some(0)`. An
-        // uninitialized `file_infos` (no metadata) likewise reads no bytes.
-        // `readable_run` ALWAYS answers `Some(..)`: `None` is reserved for
-        // "this backend cannot answer cheaply", which the RAM store never is.
-        let Ok(abs) = self.inner.abs_offset(file_id, offset) else {
-            return Some(0);
-        };
-        let piece_id = (abs / pl) as u32;
-        let in_piece_off = (abs % pl) as usize;
-        let Some(valid) = lengths.validate_piece_index(piece_id) else {
-            return Some(0);
-        };
-        let piece_len = lengths.piece_length(valid) as usize;
-        if in_piece_off >= piece_len {
-            return Some(0);
-        }
-        let pieces = self.inner.pieces.lock();
-        let Some(p) = pieces.get(&piece_id) else {
-            return Some(0);
-        };
-        Some(contiguous_available(p, in_piece_off))
+        self.inner.readable_run(file_id, offset)
     }
 
     fn pread_available(

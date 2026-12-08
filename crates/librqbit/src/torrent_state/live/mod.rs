@@ -107,7 +107,10 @@ use self::{
             snapshot::{PeerStatsFilter, PeerStatsSnapshot},
         },
     },
-    peers::PeerStates,
+    peers::{
+        PexChurnProbe, PeerStates, PEX_MIN_SWARM_FLOOR, PEX_PROBE_WINDOW,
+        PEX_SECOND_CHANCE_SECS,
+    },
     stats::{atomic::AtomicStats, snapshot::StatsSnapshot},
 };
 
@@ -299,6 +302,7 @@ impl TorrentStateLive {
                 stats: Default::default(),
                 states: Default::default(),
                 live_outgoing_peers: Default::default(),
+                pex_churn: Default::default(),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
@@ -399,6 +403,18 @@ impl TorrentStateLive {
     ) -> anyhow::Result<AddIncomingPeerResult> {
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
+
+        // Bug 2: a host still serving its PEXChurn cool-down is refused on the
+        // inbound path too — otherwise a churned peer can simply reconnect to
+        // us and land right back in the swarm, defeating the 30s cool-down.
+        if self.peers.pex_churn.is_in_cooldown(checked_peer.addr.ip()) {
+            debug!(
+                addr = ?checked_peer.addr,
+                "pex_churn: refusing incoming peer inside cool-down"
+            );
+            return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
+        }
+
         let permit = match self.peer_semaphore.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -514,6 +530,7 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
+            pex_probed: AtomicBool::new(false),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
@@ -578,6 +595,7 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
+            pex_probed: AtomicBool::new(false),
             cancel_token: state.cancellation_token.child_token(),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
@@ -671,6 +689,23 @@ impl TorrentStateLive {
                     .blocked_outgoing
                     .fetch_add(1, Ordering::Relaxed);
                 debug!(?addr, "skipping peer banned for corruption");
+                continue;
+            }
+
+            // PEXChurn host cool-down (design §3.5): a host we just churned for
+            // being useless stays barred for 30s so we don't reconnect to it
+            // and re-run the same 3s probe straight away.
+            //
+            // BLOCKER 1: this peer arrived here in `Queued` and nobody else will
+            // re-queue it — leaving it in `Queued` would strand it forever (a
+            // permanent silent BAN that outlives the 30s cool-down). Move it to
+            // `NotNeeded` instead so it becomes eligible for
+            // `reconnect_all_not_needed_peers` (run on stream open / peer death),
+            // which re-queues it; by then the cool-down may have lifted and the
+            // check below passes through to a real connection attempt.
+            if state.peers.pex_churn.is_in_cooldown(addr.ip()) {
+                debug!(?addr, "skipping peer inside pex_churn cool-down (parking as not-needed)");
+                state.peers.mark_peer_not_needed(addr);
                 continue;
             }
 
@@ -810,6 +845,25 @@ impl TorrentStateLive {
             return;
         }
         self.finished_notify.notified().await;
+    }
+
+    /// Whether the torrent is in the warm-up phase (design §3.6). While warm-up
+    /// is active the PEXChurn 3s probe (design §3.5) is armed. Delegates to the
+    /// shared state, which enforces the bounded deadline ([`WARMUP_MAX_DURATION`])
+    /// so a stream that never disarmed still times out: a live peer task must
+    /// not churn peers for the whole playback of a long stream just because the
+    /// arming stream is still alive.
+    pub fn is_warmup_active(&self) -> bool {
+        self.shared.is_warmup_active()
+    }
+
+    /// Arm / disarm the warm-up phase for this torrent. Delegates to the shared
+    /// state so the phase (and its bounded deadline) is visible both to the
+    /// streamer (through the `ManagedTorrent` handle) and to the live peer
+    /// tasks. Arming stamps a deadline so the phase always ends even if the
+    /// arming stream never disarms.
+    pub fn set_warmup_active(&self, active: bool) {
+        self.shared.set_warmup_active(active);
     }
 
     /// Evict a single completed piece from RAM.
@@ -1132,6 +1186,29 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
+/// Build the PEXChurn "wanted" set (design §3.5): the union of the priority
+/// queue (the next 32 pieces the request window would hand out) and every
+/// active stream's pinned piece window. A peer holding none of these during
+/// the 3s warm-up probe is "useless" and gets churned.
+pub(crate) fn pex_churn_wanted_set(
+    streams: &TorrentStreams,
+    lengths: &Lengths,
+) -> HashSet<u32> {
+    let total = lengths.total_pieces();
+    let mut wanted: HashSet<u32> = streams
+        .iter_next_pieces(lengths)
+        .take(32)
+        .map(|p| p.get())
+        .collect();
+    for w in streams.active_piece_windows(lengths) {
+        let hi = w.end.min(total);
+        for p in w.start.min(total)..hi {
+            wanted.insert(p);
+        }
+    }
+    wanted
+}
+
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
@@ -1167,6 +1244,15 @@ struct PeerHandler {
     tx: PeerTx,
 
     first_message_received: AtomicBool,
+
+    /// Whether the PEXChurn warm-up probe (design §3.5) has already run for
+    /// this connection. BLOCKER 1: the probe is normally run once, right after
+    /// the bitfield arrives; but if the torrent was not yet in its warm-up
+    /// phase at connect time (or the warm-up began later), we must still probe
+    /// once the warm-up turns on. The requester loop re-arms the probe while
+    /// this flag is `false`, so a peer that connected during a lull is not
+    /// silently exempt from churning.
+    pex_probed: AtomicBool,
 
     cancel_token: CancellationToken,
 
@@ -1386,6 +1472,18 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
+}
+
+/// Outcome of a warm-up usefulness judgement. Distinguishes the two
+/// `None` cases that used to be conflated: an empty wanted set must never
+/// churn (we want nothing right now), while a missing bitfield past the
+/// probe window *is* the useless signal (the peer stayed silent).
+enum Usefulness {
+    Useful,
+    Useless,
+    /// Wanted set is empty (no stream / Prefetch-only / lull): the peer
+    /// cannot meaningfully be judged, so never churn on this probe.
+    Indeterminate,
 }
 
 impl PeerHandler {
@@ -1752,7 +1850,37 @@ impl PeerHandler {
     // The moment this ends, the peer is disconnected.
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
-        self.wait_for_bitfield().await;
+
+        // Bug 1 (restored): always wait for the peer to declare its bitfield
+        // before entering the request loop. Without this, a peer outside the
+        // warm-up phase (where `maybe_probe_and_churn` is a no-op) would fall
+        // straight into the 5s poll below with an empty bitfield and never
+        // request anything until the poll happens to re-check.
+        //
+        // Bug 3: during warm-up the wait is *bounded* by [`PEX_PROBE_WINDOW`]
+        // so a silent peer reaches the probe and is judged / churned; outside
+        // warm-up it stays unbounded (the 5s poll re-checks and no churn
+        // decision depends on reaching the probe).
+        if self.state.is_warmup_active() {
+            let _ = tokio::time::timeout(PEX_PROBE_WINDOW, self.wait_for_bitfield()).await;
+        } else {
+            self.wait_for_bitfield().await;
+        }
+
+        // PEXChurn (design §3.5): the first 3 seconds of a connection are a
+        // warm-up probe. A peer that, once its bitfield is known, does not hold
+        // a single piece in our current 32-piece request window is a "useless"
+        // peer: it is occupying a peer slot and stealing choke bandwidth without
+        // helping cold-start. Churn it (subject to one second-chance and the
+        // host cool-down).
+        //
+        // The probe bounds the bitfield wait to PEX_PROBE_WINDOW so a silent
+        // peer is churnable (Bug 3). BLOCKER 1: the loop below re-arms the
+        // probe for any connection that has not yet been probed once the
+        // warm-up turns on.
+        if self.maybe_probe_and_churn().await? {
+            return Ok(());
+        }
 
         let mut update_interest = {
             let mut current = false;
@@ -1772,6 +1900,15 @@ impl PeerHandler {
         };
 
         loop {
+            // BLOCKER 1: a peer that connected *before* the torrent entered its
+            // warm-up phase is not exempt from churning. Once the warm-up turns
+            // on, re-arm the probe for any connection that has not yet been
+            // probed; `maybe_probe_and_churn` is a no-op (cheap flag check)
+            // once probed or while outside warm-up.
+            if self.maybe_probe_and_churn().await? {
+                return Ok(());
+            }
+
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
@@ -2265,6 +2402,175 @@ impl PeerHandler {
 
     fn is_choked(&self) -> bool {
         self.lock_flow_control("is_choked").i_am_choked
+    }
+
+    /// Judge whether this peer holds at least one piece we want (design §3.5),
+    /// folding in the two "no answer" cases:
+    ///
+    /// * empty wanted set => [`Usefulness::Indeterminate`] (BLOCKER 2: churning
+    ///   here would cut *every* peer during a lull or before the first stream
+    ///   / Prefetch opens),
+    /// * no bitfield yet => [`Usefulness::Useless`] only after the caller has
+    ///   already waited out the probe window (Bug 3/4 semantics preserved: a
+    ///   silent peer is churnable; a peer that merely has not announced yet
+    ///   before the window elapses never reaches this call).
+    fn judge_wanted_usefulness(&self) -> Usefulness {
+        let wanted = pex_churn_wanted_set(&self.state.streams, &self.state.lengths);
+        if wanted.is_empty() {
+            return Usefulness::Indeterminate;
+        }
+        let has = self.state.peers.with_live(self.addr, |live| {
+            if live.bitfield.is_empty() {
+                return None;
+            }
+            Some(
+                wanted
+                    .iter()
+                    .any(|&p| live.bitfield.get(p as usize).is_some_and(|v| *v)),
+            )
+        });
+        match has {
+            // Peer gone (dropped concurrently) or still bitfield-less after
+            // the caller waited out the probe window: silence *is* the useless
+            // signal, so the churn path tears down the connection now.
+            None | Some(None) => Usefulness::Useless,
+            Some(Some(true)) => Usefulness::Useful,
+            Some(Some(false)) => Usefulness::Useless,
+        }
+    }
+
+    /// Run the once-per-connection warm-up probe (design §3.5). Returns
+    /// `true` only when the caller must disconnect the peer now.
+    ///
+    /// The probe is armed only while the torrent is in the warm-up phase
+    /// ([`ManagedTorrent::is_warmup_active`]); outside warm-up every peer is
+    /// useful enough to keep. It waits up to [`PEX_PROBE_WINDOW`] for the peer
+    /// to declare its bitfield, then looks at whether it holds any piece in our
+    /// current 32-piece wanted window. A peer that holds none (or stays silent
+    /// past the window) is a "useless" peer: the first such probe on a host
+    /// grants one second chance (and re-checks after
+    /// [`PEX_SECOND_CHANCE_SECS`] inside the same connection so the churn is
+    /// deterministic and does not need a reconnect); only a second useless
+    /// probe — or a host still inside its 30s cool-down — disconnects.
+    ///
+    /// A minimum-swarm floor guards against churning when the swarm is too
+    /// small to spare a peer: with few live peers every connection is too
+    /// precious to gamble on the probe.
+    async fn probe_warmup(&self) -> bool {
+        if !self.state.is_warmup_active() {
+            return false;
+        }
+        // Bug 5: minimum-swarm floor. When the swarm is tiny, do not churn —
+        // a "useless-looking" peer is still better than no peer at all.
+        if self.state.peers.live_peer_count() <= PEX_MIN_SWARM_FLOOR {
+            debug!(
+                id = self.state.shared.id,
+                addr = ?self.addr,
+                "pex_churn: swarm too small, skipping probe"
+            );
+            return false;
+        }
+
+        let ip = self.addr.ip();
+        // Give the peer up to the window to send its bitfield / haves. Most
+        // peers send the bitfield immediately after the handshake, so this
+        // usually returns early. Bug 3: the timeout is what makes a silent
+        // peer churnable — past the window with no bitfield, we judge it now.
+        let _ = tokio::time::timeout(PEX_PROBE_WINDOW, self.wait_for_bitfield()).await;
+
+        // judge_wanted_usefulness folds the two "no answer" cases: an empty
+        // wanted set stays Indeterminate (BLOCKER 2 — never churn every peer
+        // during a lull) and maps to useful=true so the probe does not churn;
+        // a silent bitfield past the window is already Useless (Bug 3).
+        let useful = matches!(
+            self.judge_wanted_usefulness(),
+            Usefulness::Useful | Usefulness::Indeterminate
+        );
+
+        match self.state.peers.pex_churn.record_probe(ip, useful) {
+            PexChurnProbe::Useful => return false,
+            // Host still inside its 30s cool-down from an earlier churn (or a
+            // second-chance expiry): no further chances, disconnect now (Bug 1).
+            PexChurnProbe::Disconnect => return true,
+            PexChurnProbe::UselessFirstChance => {
+                debug!(
+                    id = self.state.shared.id,
+                    addr = ?self.addr,
+                    "pex_churn: useless peer given one second chance"
+                );
+            }
+        }
+
+        // Second chance: re-arm the bitfield wait and re-check once more
+        // within the same connection. If the peer still holds nothing we want,
+        // it is confirmed useless and churned now (no reconnect needed).
+        tokio::time::sleep(PEX_SECOND_CHANCE_SECS).await;
+        let _ = tokio::time::timeout(PEX_PROBE_WINDOW, self.wait_for_bitfield()).await;
+        // Same fold as the first probe: an empty wanted set must not confirm
+        // the churn (BLOCKER 2), so it counts as useful here too.
+        let useful = matches!(
+            self.judge_wanted_usefulness(),
+            Usefulness::Useful | Usefulness::Indeterminate
+        );
+        matches!(
+            self.state.peers.pex_churn.record_probe(ip, useful),
+            PexChurnProbe::Disconnect
+        )
+    }
+
+    /// BLOCKER 1: run the warm-up probe at most once per connection, and
+    /// disconnect the peer if it is churned. Returns `true` when the caller
+    /// must tear the connection down.
+    ///
+    /// The cheap flag check makes this safe to call from the requester loop
+    /// every iteration. BLOCKER 1 semantics: `pex_probed` is latched *only*
+    /// once a probe genuinely runs and reaches a verdict. A peer that connected
+    /// before the warm-up turned on, or one skipped by the minimum-swarm floor,
+    /// is left un-latched so the next loop iteration re-arms the probe the
+    /// moment the warm-up begins (or the swarm grows past the floor). Outside
+    /// warm-up this returns immediately without latching anything.
+    async fn maybe_probe_and_churn(&self) -> crate::Result<bool> {
+        // Gate on warm-up BEFORE latching the flag: latching here would exempt
+        // a peer that connected during a lull from ever being probed.
+        if !self.state.is_warmup_active() {
+            return Ok(false);
+        }
+        // Bug 6: cheap flag check BEFORE the O(N) `live_peer_count()` DashMap
+        // scan. A peer already probed on a previous iteration has nothing to
+        // do here, and the requester loop calls this every iteration — so the
+        // unprobed fast path below must not pay a full peer-map walk on every
+        // loop tick for a peer that is already done.
+        if self.pex_probed.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // Same for the minimum-swarm floor (Bug 5): a peer we skipped because
+        // the swarm is tiny must stay eligible once the swarm grows.
+        if self.state.peers.live_peer_count() <= PEX_MIN_SWARM_FLOOR {
+            return Ok(false);
+        }
+        // Latch *after* the floor check: latching before it would exempt a peer
+        // skipped by the floor from ever being probed once the swarm grows.
+        if self.pex_probed.swap(true, Ordering::Relaxed) {
+            // Already probed on a previous iteration (lost a race with a
+            // concurrent caller): nothing to do.
+            return Ok(false);
+        }
+        if self.probe_warmup().await {
+            debug!(
+                id = self.state.shared.id,
+                addr = ?self.addr,
+                "pex_churn: disconnecting useless peer after 3s warm-up probe"
+            );
+            self.tx
+                .send(WriterRequest::Disconnect(Ok(())))
+                .ok()
+                .ok_or(Error::PeerTaskDead)?;
+            // Let the disconnect flush before the task ends so `on_peer_died`
+            // observes a clean (no-error) teardown.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn requested_inflight_count(&self) -> Option<usize> {
