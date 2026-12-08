@@ -25,10 +25,13 @@ import {
   mpvLoad,
   mpvPause,
   mpvPlay,
+  mpvRelease,
   mpvSeek,
   mpvScreenshot,
   mpvSetBounds,
   mpvSetSubDelay,
+  mpvWarmup,
+  leavePlayerMpv,
   setMpvNativeActive,
   setMpvNativeLoading,
   mpvSetTracks,
@@ -102,6 +105,8 @@ describe('tauri-bridge mpv wrappers — outside Tauri', () => {
     await expect(mpvSetSubDelay(-0.25)).resolves.toBeUndefined();
     await expect(mpvSetTracks('2', '1')).resolves.toBeUndefined();
     await expect(mpvSetBounds(0, 0, 320, 180)).resolves.toBeUndefined();
+    await expect(mpvWarmup()).resolves.toBeUndefined();
+    await expect(mpvRelease()).resolves.toBeUndefined();
 
     expect(internals().__TAURI_INTERNALS__).toBeUndefined();
   });
@@ -112,6 +117,11 @@ describe('tauri-bridge mpv wrappers — outside Tauri', () => {
       {} as InternalsWindow['__TAURI_INTERNALS__'];
     await expect(mpvPlay()).resolves.toBeUndefined();
     await expect(mpvScreenshot()).rejects.toThrow('tauri runtime unavailable');
+  });
+
+  it('leavePlayerMpv is a no-op outside Tauri', async () => {
+    await expect(leavePlayerMpv()).resolves.toBeUndefined();
+    expect(internals().__TAURI_INTERNALS__).toBeUndefined();
   });
 });
 
@@ -359,6 +369,36 @@ describe('tauri-bridge mpv wrappers — inside Tauri', () => {
     // Both commands take no payload; the wrapper must not invent one.
     expect(calls[0]?.args).toBeUndefined();
     expect(calls[1]?.args).toBeUndefined();
+  });
+
+  it('warms the engine up with no arguments', async () => {
+    const calls = installTauri();
+
+    await mpvWarmup();
+
+    expect(calls).toEqual([{ cmd: 'plugin:mpv|mpv_warmup', args: undefined }]);
+  });
+
+  it('releases the engine on route exit with no arguments', async () => {
+    const calls = installTauri();
+
+    await mpvRelease();
+
+    expect(calls).toEqual([{ cmd: 'plugin:mpv|mpv_release', args: undefined }]);
+  });
+
+  it('leavePlayerMpv sends ONLY mpv_release and never mpv_pause', async () => {
+    // The route-exit sequence must be a single release. A pause queued behind
+    // the release lands in a microtask, finds no live engine, and re-arms a
+    // binding purely to pause a process that is already being torn down —
+    // restarting `:mpv` on every route exit. This test pins the contract that
+    // the exit path cannot re-introduce that re-bind.
+    const calls = installTauri();
+
+    await leavePlayerMpv();
+
+    expect(calls).toEqual([{ cmd: 'plugin:mpv|mpv_release', args: undefined }]);
+    expect(calls.some((call) => call.cmd === 'plugin:mpv|mpv_pause')).toBe(false);
   });
 
   it('seeks to an absolute position with { seconds }', async () => {

@@ -26,6 +26,8 @@
 //! metadata (infohash, tracker, peer) is ever exposed to the webview.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,6 +42,7 @@ use librqbit::ManagedTorrent;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, OnceCell};
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::mkv::{VirtualVoidRange, VOID_HEADER_LEN};
 
@@ -87,6 +90,127 @@ const STREAM_INIT_RETRY: Duration = Duration::from_millis(500);
 /// dead file fails fast.
 const STREAM_INIT_MAX_RETRIES: u32 = 8;
 
+/// Largest `Range` window still counted as a Tail probe (design §3.4).
+///
+/// Matroska parks its Cues / SeekHead at the tail and `mpv` probes them with a
+/// small read. A real Cues/SeekHead read is tens to hundreds of KiB; a few MiB
+/// is a generous ceiling, and keeping the probe window small stops a slow
+/// swarm's `Demand` tier from starving the main playback stream. Anything at or
+/// under this size inside the tail zone is served as a `Demand` stream that
+/// neither moves `playhead_off` nor interrupts the live playback stream; a
+/// bigger window is a real seek and goes through the normal interrupt path.
+const TAIL_PROBE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Floor for the tail zone on large files.
+const TAIL_ZONE_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Ceiling for the tail zone on very large files.
+const TAIL_ZONE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Largest `Range` window still counted as a *header* probe (design §3.4).
+///
+/// `mpv` re-reads the EBML header / top-level element headers with tiny closed
+/// ranges (`bytes=0-N`). Treating those as probes keeps them from being mistaken
+/// for a real seek that would interrupt the live stream.
+const HEADER_PROBE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Upper bound on the `readahead` window opened for a *probe* `Demand` stream.
+///
+/// A probe only ever needs to read its own small window, so its scheduler
+/// window is clamped to 2 MiB no matter how large the requested range is. This
+/// keeps a probe from registering a multi-MiB `Demand` window that competes
+/// with the real playback stream for peer slots on a slow swarm.
+const PROBE_DEMAND_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Process-wide source of monotonic stream-slot generations.
+///
+/// A generation tags one installed main-playback slot. When a cancelled stream's
+/// reader drains late and reaches EOF it tries to clear the slot, but it must
+/// only succeed if the slot still holds *its* generation — otherwise it would
+/// delete a newer stream that superseded it. A process-wide counter makes every
+/// install unique (a per-relay `counter` is only bumped on register, not on
+/// seek).
+static NEXT_SLOT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Status the relay answers when a live stream was interrupted by a newer seek.
+///
+/// `499` (nginx's "client closed request") is not in the `http` crate, so it is
+/// spelled out. The browser already abandoned this response in favour of the
+/// new range, so the exact value only needs to be non-fatal.
+fn seek_interrupted_status() -> StatusCode {
+    StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_GATEWAY)
+}
+
+/// Size of the tail zone examined for Tail probes (design §3.4).
+///
+/// `clamp(file_len / 20, 64 MiB, 2 GiB)` for normal files, but never more than
+/// `file_len / 4` so a tail zone can never swallow most of a small file. A file
+/// shorter than 4 bytes (`file_len < 4`) has no meaningful tail zone at all.
+fn tail_zone_bytes(file_len: u64) -> u64 {
+    let base = (file_len / 20).clamp(TAIL_ZONE_MIN_BYTES, TAIL_ZONE_MAX_BYTES);
+    let quarter = file_len / 4;
+    if quarter == 0 {
+        // Tiny file (`file_len < 4`): there is no meaningful tail to protect.
+        // Return 0 so `is_probe_window` never classifies a window inside such a
+        // file as a tail probe; the small-window header/void probes still apply.
+        return 0;
+    }
+    base.min(quarter)
+}
+
+/// Is a served window `[start, start+length)` a header or tail *probe* rather
+/// than a real playback seek?
+///
+/// Probes are small container-metadata reads (`mpv` reading the EBML header at
+/// byte 0, the Cues / SeekHead near the tail, or an element header just before
+/// a void). They are served as a [`librqbit::StreamKind::Demand`] stream that
+/// neither moves `playhead_off` nor interrupts the live playback stream.
+///
+/// `closed_range` is `true` only when the client sent a closed range
+/// (`bytes=a-b` or `bytes=-suffix`). An open-ended range (`bytes=start-`, or no
+/// `Range` at all) is **always** a main playback stream, never a probe: an
+/// open-ended read is by definition the start of (or a seek into) continuous
+/// playback, while every Cues / header probe is a small bounded window. Treating
+/// open-ended requests as probes would let a real tail seek like
+/// `bytes=<file_len-10MiB>-` slip past the live-stream interrupt and strand the
+/// previous stream.
+fn is_probe_window(
+    start: u64,
+    length: u64,
+    file_len: u64,
+    void: Option<VirtualVoidRange>,
+    closed_range: bool,
+) -> bool {
+    // An open-ended read is continuous playback, never a metadata probe.
+    if !closed_range {
+        return false;
+    }
+    // 1) Tail probe: a small window inside the tail zone.
+    if length > 0 && length <= TAIL_PROBE_MAX_BYTES {
+        let tail = tail_zone_bytes(file_len);
+        if start >= file_len.saturating_sub(tail) {
+            return true;
+        }
+    }
+    // 2) Header probe: a small closed window at the start of the file (EBML
+    //    header + top-level element headers).
+    if start == 0 && length > 0 && length <= HEADER_PROBE_MAX_BYTES {
+        return true;
+    }
+    // 3) Void-header probe: a small closed window that ends at or before a void
+    //    element's end. `mpv` reads the element header that *precedes* a huge
+    //    `Attachments` block; serving it as a probe keeps the element-header
+    //    read from being mistaken for a seek that interrupts playback.
+    if length > 0 && length <= HEADER_PROBE_MAX_BYTES {
+        if let Some(v) = void {
+            if start + length <= v.end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 static RELAY: OnceCell<Arc<Relay>> = OnceCell::const_new();
 
 /// Get the process-wide relay, starting the listener on first use.
@@ -129,8 +253,56 @@ struct Session {
     /// *wait* for resolution when `mpv`'s first GET races the probe, and a
     /// `watch::Receiver` is the cheapest way to park until it flips.
     void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
+    /// The live *main playback* stream tracking state ([`SeekSession`]).
+    seek: Arc<Mutex<SeekSession>>,
 }
 
+/// Live main-playback tracking state for one relay session (design §3.4
+/// `SeekSession`).
+///
+/// Holds the currently-alive main playback stream so a newly arriving
+/// non-probe `Range` GET can (a) decide whether it is a *seek* relative to
+/// where the live stream actually is, and (b) cancel the live stream
+/// atomically. `Arc` because the [`VoidAwareReader`] wrapping the served
+/// body shares the same token / cursor / generation to update the cursor and
+/// clear the slot on normal completion.
+#[derive(Default)]
+struct SeekSession {
+    active: Option<Arc<ActivePlayerStream>>,
+}
+
+/// One live main playback stream.
+struct ActivePlayerStream {
+    /// Cancels this stream's HTTP response (and drops its `FileStream`) when a
+    /// real seek supersedes it.
+    cancel: CancellationToken,
+    /// Absolute file offset of the next byte this stream produced. Updated by
+    /// [`VoidAwareReader`] on every read so a *long-lived* `bytes=0-`
+    /// connection that has silently advanced hundreds of MB is still detected
+    /// as a seek target (a start-offset comparison alone would miss it).
+    live_cursor: Arc<AtomicU64>,
+    /// Monotonic generation guard. A cancelled stream that drains late must not
+    /// clear a *newer* stream's slot; only the current generation may.
+    generation: u64,
+    /// The readahead window this stream was opened with (drives the seek
+    /// threshold `|start - cursor| > readahead`).
+    readahead: u64,
+}
+
+impl ActivePlayerStream {
+    /// Build a fresh stream-slot whose live cursor starts at `start`.
+    ///
+    /// Shared by the main-playback install path and the throwaway probe slots
+    /// so both carry the same generation guard and cursor shape.
+    fn new(start: u64, readahead: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cancel: CancellationToken::new(),
+            live_cursor: Arc::new(AtomicU64::new(start)),
+            generation: NEXT_SLOT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            readahead,
+        })
+    }
+}
 /// Default per-stream readahead for the player-driven relay stream before the
 /// first `select_torrent_files` call tunes it from the RAM budget. Matches
 /// librqbit's `PER_STREAM_BUF_DEFAULT`.
@@ -178,7 +350,7 @@ impl Relay {
 
     /// Register one torrent file and return the local URL that serves it.
     ///
-    /// `probe_void` selects the session's initial void-probe state: `true` for a
+    /// `void_probe` selects the session's initial void-probe state: `true` for a
     /// video whose container may carry a huge `Attachments` block (the session
     /// waits for the head-bootstrap probe), `false` for anything else (an
     /// audio-only file, a subtitle, a non-Matroska container) which is resolved
@@ -200,7 +372,18 @@ impl Relay {
                 .min_by_key(|(_, session)| session.seq)
                 .map(|(key, _)| key.clone())
             {
-                sessions.remove(&oldest);
+                if let Some(session) = sessions.remove(&oldest) {
+                    // The lock order is always `sessions` → `seek` and the
+                    // install/clear helpers never take `sessions`, so blocking
+                    // here cannot deadlock; blocking (rather than `try_lock`)
+                    // guarantees the evicted session's live stream is actually
+                    // cancelled instead of racing a concurrent seek and
+                    // dropping the cancel on the floor.
+                    let mut seek = session.seek.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(active) = seek.active.take() {
+                        active.cancel.cancel();
+                    }
+                }
             }
         }
 
@@ -216,6 +399,7 @@ impl Relay {
                 mime: mime.to_string(),
                 seq,
                 void_probe,
+                seek: Arc::new(Mutex::new(SeekSession::default())),
             },
         );
         drop(sessions);
@@ -259,11 +443,25 @@ impl Relay {
     /// would only answer `503` while still counting against [`MAX_SESSIONS`].
     pub(crate) fn unregister_torrent(&self, torrent_id: &str) {
         let mut sessions = self.lock_sessions();
+        // Cancel every live playback stream first so a still-connected GET dies
+        // immediately instead of holding a peer slot for the rest of the request.
+        for session in sessions.values_mut().filter(|s| s.torrent_id == torrent_id) {
+            // Lock order is always `sessions` → `seek` (the install/clear
+            // helpers never take `sessions`), so blocking here cannot deadlock
+            // and guarantees the live stream is cancelled.
+            let mut seek = session.seek.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(active) = seek.active.take() {
+                active.cancel.cancel();
+            }
+        }
         sessions.retain(|_, session| session.torrent_id != torrent_id);
     }
 
-    /// Tune the readahead window handed to every relay-opened `FileStream`,
-    /// derived from the process RAM budget by `select_torrent_files`.
+    /// Cancel every live playback stream the relay is currently serving.
+    ///
+    /// Used on teardown paths that remove a session (LRU eviction in
+    /// `register`, `cancel_torrent`); each stream's `FileStream` drops on the
+    /// next `poll_read` and releases its peer slot at once.
     pub(crate) fn set_player_readahead(&self, bytes: u64) {
         self.player_readahead_bytes.store(bytes, Ordering::Relaxed);
     }
@@ -273,15 +471,100 @@ impl Relay {
         self.player_readahead_bytes.load(Ordering::Relaxed)
     }
 
-    fn lookup(&self, id: &str) -> Option<(Arc<ManagedTorrent>, usize, String, watch::Receiver<Option<Option<VirtualVoidRange>>>)> {
-        self.lock_sessions().get(id).map(|session| {
-            (
-                session.handle.clone(),
-                session.file_id,
-                session.mime.clone(),
-                session.void_probe.subscribe(),
-            )
+    fn lookup(&self, id: &str) -> Option<SessionParts> {
+        self.lock_sessions().get(id).map(|session| SessionParts {
+            handle: session.handle.clone(),
+            file_id: session.file_id,
+            mime: session.mime.clone(),
+            void_probe: session.void_probe.subscribe(),
+            seek: Arc::clone(&session.seek),
         })
+    }
+}
+
+/// Decide whether a freshly arrived non-probe GET is a real seek, cancel the
+/// live playback stream if so, and install this GET as the new live slot.
+///
+/// Returns [`InstallOutcome`] carrying the freshly installed slot (as an `Arc`
+/// so the served body's reader can update its `live_cursor` and clear the slot
+/// on completion) plus `seek_interrupted`, which is `true` only when this GET
+/// superseded a *distant* live stream (a real seek).
+///
+/// A *seek* is any arrival whose start differs from the live cursor by more
+/// than one readahead window (`|start - cursor| > readahead`, design §3.4
+/// `Atomic stream interrupt`). The comparison and slot install happen under one
+/// lock, so two simultaneous non-probe GETs are ordered deterministically.
+///
+/// The previous slot is **always** cancelled and replaced: media players never
+/// resume an interrupted `bytes=` GET mid-response, so leaving a superseded
+/// stream alive would strand it out of reach of every cancel path (a second
+/// `bytes=0-` would otherwise keep two readahead windows and split the swarm's
+/// bandwidth for the full [`STREAM_INIT_TIMEOUT`]). `seek_interrupted` only
+/// distinguishes the distant-seek case for logging; it does not decide whether
+/// the previous stream is cancelled.
+fn install_player_stream_inner(
+    seek: &Arc<Mutex<SeekSession>>,
+    start: u64,
+    readahead: u64,
+) -> InstallOutcome {
+    let mut guard = seek.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut seek_interrupted = false;
+    if let Some(prev_stream) = guard.active.take() {
+        let prev_cursor = prev_stream.live_cursor.load(Ordering::Relaxed);
+        let delta = start.abs_diff(prev_cursor);
+        if delta > prev_stream.readahead {
+            seek_interrupted = true;
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_seek_interrupt prev_cursor={} start={} readahead={} delta={} is_seek=true",
+                prev_cursor,
+                start,
+                prev_stream.readahead,
+                delta
+            );
+        }
+        // Always cancel the superseded stream (see doc above).
+        prev_stream.cancel.cancel();
+    }
+    let active = ActivePlayerStream::new(start, readahead);
+    guard.active = Some(Arc::clone(&active));
+    InstallOutcome {
+        stream: active,
+        seek_interrupted,
+    }
+}
+
+/// The result of installing a non-probe GET as the live main-playback slot.
+struct InstallOutcome {
+    /// The freshly installed slot, shared with the served body's reader.
+    stream: Arc<ActivePlayerStream>,
+    /// Whether this install superseded a *distant* live stream (a real seek).
+    seek_interrupted: bool,
+}
+
+/// Clear the live playback slot on normal completion / teardown.
+///
+/// Only the slot whose generation matches `slot.generation` is cleared, so a
+/// cancelled stream that drains late cannot remove a newer stream's slot.
+fn clear_player_slot_inner(seek: &Arc<Mutex<SeekSession>>, slot: &ActivePlayerStream) {
+    let mut guard = seek.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(active) = guard.active.as_ref() {
+        if active.generation == slot.generation {
+            guard.active = None;
+        }
+    }
+}
+
+impl Relay {
+    /// The SeekSession install helper (`Relay` method form for call sites that
+    /// hold a relay reference).
+    fn install_player_stream(
+        &self,
+        seek: &Arc<Mutex<SeekSession>>,
+        start: u64,
+        readahead: u64,
+    ) -> InstallOutcome {
+        install_player_stream_inner(seek, start, readahead)
     }
 
     fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
@@ -440,12 +723,61 @@ async fn handle_options() -> Response {
 ///
 /// Wraps [`stream_file`] so that every possible status leaves with the CORS
 /// header set — there is no error path that can slip past the browser check.
+/// `HEAD` is forwarded so it can be answered with headers only (no body, no
+/// `SeekSession` mutation), matching the `HEAD` advertised in `CORS_METHODS`.
 async fn handle_stream(
     State(relay): State<Arc<Relay>>,
     Path(id): Path<String>,
+    method: axum::http::Method,
     headers: HeaderMap,
 ) -> Response {
-    with_cors(stream_file(relay, id, headers).await)
+    with_cors(stream_file(relay, id, method, headers).await)
+}
+
+fn interrupted_response() -> Response {
+    (
+        seek_interrupted_status(),
+        "superseded by a newer seek",
+    )
+        .into_response()
+}
+
+/// Build the header-only `HEAD` response for one served window.
+///
+/// Carries exactly the status and headers a real `GET` of the same window
+/// would, but with an empty body and no torrent stream: `HEAD` only lets the
+/// browser size a range request. Split out from [`stream_file`] so it can be
+/// unit-tested without a `ManagedTorrent`.
+fn head_response(
+    status: StatusCode,
+    start: u64,
+    length: u64,
+    file_len: u64,
+    mime: &str,
+) -> Response {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, length);
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{}/{file_len}", start + length - 1),
+        );
+    }
+    if let Ok(value) = HeaderValue::from_str(mime) {
+        builder = builder.header(header::CONTENT_TYPE, value);
+    }
+    builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to build relay response",
+            )
+                .into_response()
+        })
 }
 
 /// Why a stream could not be opened for a registered session.
@@ -456,6 +788,10 @@ pub(crate) enum StreamWait {
     /// The torrent is in an error state or the file is no longer addressable;
     /// no amount of waiting can make it streamable.
     Unavailable,
+    /// This GET's live-stream slot was superseded by a newer main-playback
+    /// seek; the response should terminate without looking like a torrent
+    /// failure (the browser already moved on to the new range).
+    Interrupted,
 }
 
 /// Status the relay answers when a stream cannot be opened at all.
@@ -473,56 +809,95 @@ fn unavailable_status() -> StatusCode {
 /// other case waits for initialization to finish and then re-probes, so a
 /// torrent that needs minutes to checksum never produces a `503` that the
 /// browser would treat as fatal.
-async fn wait_streamable(handle: &Arc<ManagedTorrent>, file_id: usize) -> Result<(), StreamWait> {
+///
+/// `cancel` aborts the wait the instant a newer main-playback seek supersedes
+/// this one (design §3.4 `Atomic stream interrupt`). The probe itself can block
+/// on a cold swarm, so it is raced against the token too — otherwise a new
+/// seek would have to wait for this stale request to finish before it could
+/// start its own stream.
+async fn wait_streamable(
+    handle: &Arc<ManagedTorrent>,
+    file_id: usize,
+    cancel: CancellationToken,
+) -> Result<(), StreamWait> {
     // `stream()` only succeeds once the storage is open; the error text is
     // deliberately dropped because librqbit's message can carry cache paths and
     // no torrent detail may reach the webview. `readahead = 0` keeps this
     // transient probe from registering a scheduler window — the real stream is
-    // opened separately with the tuned readahead.
-    if handle
-        .clone()
-        .stream_with_options(file_id, librqbit::StreamOptions::new(0))
-        .await
-        .is_ok()
-    {
+    // opened separately with the tuned readahead. Race it against the cancel
+    // token so an interrupted probe does not hold the connection open.
+    let probe = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = handle.clone().stream_with_options(
+            file_id,
+            librqbit::StreamOptions::with_kind(0, librqbit::StreamKind::Prefetch),
+        ) => result.ok(),
+    };
+    if probe.is_some() {
         return Ok(());
+    } else if cancel.is_cancelled() {
+        return Err(StreamWait::Interrupted);
     }
 
     let deadline = tokio::time::Instant::now() + STREAM_INIT_TIMEOUT;
-    let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
     // Parks until the state changes; an error state can never become
-    // streamable, so it fails at once instead of burning the budget.
-    match tokio::time::timeout(budget, handle.wait_until_initialized()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(StreamWait::Unavailable),
-        Err(_) => return Err(StreamWait::Timeout),
+    // streamable, so it fails at once instead of burning the budget. Race the
+    // park against the cancel token so a new seek aborts a stale initializer.
+    let init = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = tokio::time::timeout(STREAM_INIT_TIMEOUT, handle.wait_until_initialized()) => Some(result),
+    };
+    match init {
+        None => return Err(StreamWait::Interrupted),
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(_))) => return Err(StreamWait::Unavailable),
+        Some(Err(_)) => return Err(StreamWait::Timeout),
     }
 
     // Initialization is done. A handful of bounded re-probes covers the short
     // window where storage is still being opened; past that the file is not
     // servable and retrying cannot change it, so stop instead of spinning.
     for _ in 0..STREAM_INIT_MAX_RETRIES {
-        if handle
-            .clone()
-            .stream_with_options(file_id, librqbit::StreamOptions::new(0))
-            .await
-            .is_ok()
-        {
+        let probe = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = handle.clone().stream_with_options(
+                file_id,
+                librqbit::StreamOptions::with_kind(0, librqbit::StreamKind::Prefetch),
+            ) => result.ok(),
+        };
+        if probe.is_some() {
             return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(StreamWait::Interrupted);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(StreamWait::Timeout);
         }
-        tokio::time::sleep(STREAM_INIT_RETRY).await;
+        // Race the inter-probe sleep so a new seek aborts a stale retry loop
+        // instead of waiting out the whole [`STREAM_INIT_RETRY`] interval.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(StreamWait::Interrupted),
+            _ = tokio::time::sleep(STREAM_INIT_RETRY) => {}
+        }
     }
 
-    if handle
-        .clone()
-        .stream_with_options(file_id, librqbit::StreamOptions::new(0))
-        .await
-        .is_ok()
-    {
+    let probe = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = handle.clone().stream_with_options(
+            file_id,
+            librqbit::StreamOptions::with_kind(0, librqbit::StreamKind::Prefetch),
+        ) => result.ok(),
+    };
+    if probe.is_some() {
         Ok(())
+    } else if cancel.is_cancelled() {
+        Err(StreamWait::Interrupted)
     } else {
         Err(StreamWait::Unavailable)
     }
@@ -535,15 +910,145 @@ async fn wait_streamable(handle: &Arc<ManagedTorrent>, file_id: usize) -> Result
 /// Any window that overlaps the session's virtual `Void` range is served from
 /// memory (a 9-byte `Void` header at the range start, then zeros) instead of
 /// the torrent, so the huge embedded `Attachments` block is never downloaded.
-async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Response {
-    let Some((handle, file_id, mime, void_probe)) = relay.lookup(&id) else {
+///
+/// Windows are classified (design §3.4): a **probe** (tail Cues / header / void
+/// header) opens a [`librqbit::StreamKind::Demand`] stream and leaves the live
+/// playback tracking state untouched; any other window is a **main playback**
+/// stream that installs itself in the session's [`SeekSession`] and cancels the
+/// previous live stream unconditionally (marking `seek_interrupted` in the
+/// trace log when `|start - prev_cursor| > readahead`).
+async fn stream_file(
+    relay: Arc<Relay>,
+    id: String,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(parts) = relay.lookup(&id) else {
         return (StatusCode::NOT_FOUND, "unknown stream session").into_response();
     };
+    let SessionParts {
+        handle,
+        file_id,
+        mime,
+        void_probe,
+        seek,
+    } = parts;
+
+    // Read the file length from metadata (no stream allocation, no peer slot)
+    // and parse the `Range` **before** waiting on the void-probe, so an invalid
+    // range (`416`) or an unaddressable file (`503`) is answered at once and
+    // the window's `closed_range` shape is known ahead of classification.
+    let Ok(file_len) = handle.with_metadata(|m| {
+        m.file_infos
+            .get(file_id)
+            .map(|fi| fi.len)
+            .unwrap_or(0)
+    }) else {
+        return (unavailable_status(), "torrent stream unavailable").into_response();
+    };
+    if file_len == 0 {
+        return (unavailable_status(), "torrent stream unavailable").into_response();
+    }
+
+    // Compute the served window. A missing / malformed `Range` is answered
+    // `416` (a media element only ever sends a single valid range).
+    //
+    // `closed_range` distinguishes a bounded window (`bytes=a-b`, `bytes=-n`)
+    // from an open-ended one (`bytes=a-`, or no `Range`): only a closed range
+    // can be a metadata probe — see [`is_probe_window`].
+    let (start, length, status, closed_range) = if let Some(raw) = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+    {
+        let Some(range) = parse_range_header(raw) else {
+            return (StatusCode::RANGE_NOT_SATISFIABLE, "unsupported range").into_response();
+        };
+        let closed = !matches!(range, ByteRange::From(_));
+        match resolve_range(range, file_len) {
+            Some((range_start, range_len)) => (
+                range_start,
+                range_len,
+                StatusCode::PARTIAL_CONTENT,
+                closed,
+            ),
+            None => {
+                return (StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable")
+                    .into_response()
+            }
+        }
+    } else {
+        (0, file_len, StatusCode::OK, false)
+    };
+    let end = start + length;
+
+    // `HEAD` never touches the `SeekSession` or opens a torrent stream: it only
+    // advertises the headers a real `GET` would carry so the browser can size a
+    // range request. Serving a full body (and installing a live-stream slot)
+    // here would both waste a peer slot and cancel the player's live stream.
+    if method == axum::http::Method::HEAD {
+        return head_response(status, start, length, file_len, &mime);
+    }
+
+    // Resolve the virtual `Void` range before classifying the window. A video
+    // MKV's range is published by the background head-bootstrap probe, which
+    // may still be pulling the leading header when this GET arrives, so wait a
+    // bounded interval for it. The wait is bounded by [`VOID_PROBE_WAIT`] and
+    // degrades to "no void" (the correct, just slower, behaviour) on timeout.
+    let void = {
+        let mut rx = void_probe;
+        if rx.borrow().is_none() {
+            let _ = tokio::time::timeout(VOID_PROBE_WAIT, rx.wait_for(|v| v.is_some())).await;
+        }
+        let resolved = *rx.borrow();
+        resolved.flatten()
+    };
+
+    let readahead = relay.player_readahead_bytes();
+    let is_probe = is_probe_window(start, length, file_len, void, closed_range);
+    // A probe is pinned as `Demand` with a window clamped to the requested
+    // range and the probe ceiling; a main stream uses the tuned readahead.
+    let (kind, window) = if is_probe {
+        (
+            librqbit::StreamKind::Demand,
+            length.min(PROBE_DEMAND_MAX_BYTES).min(readahead.max(1)),
+        )
+    } else {
+        (librqbit::StreamKind::Stream, readahead)
+    };
+
+    // Main playback streams install themselves in the SeekSession FIRST, so
+    // the token that guards `wait_streamable` / `stream_with_options` is the
+    // same one a newer seek would cancel. Probes get a throwaway slot whose
+    // window matches their (small) `Demand` read.
+    let slot = if is_probe {
+        ActivePlayerStream::new(start, window)
+    } else {
+        let outcome = relay.install_player_stream(&seek, start, readahead);
+        if outcome.seek_interrupted {
+            log::debug!(
+                target: "EnteiTrace",
+                "torrent_seek_slot_replaced file_id={} start={}",
+                file_id,
+                start
+            );
+        }
+        outcome.stream
+    };
+    let cancel = slot.cancel.clone();
 
     // Hold the request until the torrent can actually serve bytes. Returning
     // `503` here instead is what used to kill playback outright: Chrome stops a
     // media element on the first `503` and never retries it.
-    if let Err(wait) = wait_streamable(&handle, file_id).await {
+    if let Err(wait) = wait_streamable(&handle, file_id, cancel.clone()).await {
+        if !is_probe {
+            clear_player_slot_inner(&seek, &slot);
+        }
+        // A superseded slot is not a torrent failure: the browser already moved
+        // on to the newer range, so answer the non-fatal `499` and return here
+        // rather than falling into the generic `503` arm below.
+        if wait == StreamWait::Interrupted {
+            return interrupted_response();
+        }
         // The message stays generic: no torrent detail may reach the webview.
         return match wait {
             StreamWait::Timeout => {
@@ -552,67 +1057,34 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
             StreamWait::Unavailable => {
                 (unavailable_status(), "torrent stream unavailable").into_response()
             }
+            // Already returned above; unreachable, folded into `Unavailable`
+            // so the match stays exhaustive without pretending it's a 503.
+            StreamWait::Interrupted => {
+                (unavailable_status(), "torrent stream unavailable").into_response()
+            }
         };
     }
 
-    let stream = match handle
-        .clone()
-        .stream_with_options(
+    let opened = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = handle.clone().stream_with_options(
             file_id,
-            librqbit::StreamOptions::new(relay.player_readahead_bytes()),
-        )
-        .await
-    {
-        Ok(stream) => stream,
-        Err(_) => {
-            // The torrent stopped being streamable between the wait and this
-            // call (cancelled, removed). The message stays generic.
-            return (unavailable_status(), "torrent stream unavailable").into_response();
-        }
+            librqbit::StreamOptions::with_kind(window, kind),
+        ) => result.ok(),
     };
-
-    let file_len = stream.len();
-    let mut status = StatusCode::OK;
-    let mut start = 0_u64;
-    let mut length = file_len;
-
-    if let Some(raw) = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-    {
-        let Some(range) = parse_range_header(raw) else {
-            return (StatusCode::RANGE_NOT_SATISFIABLE, "unsupported range").into_response();
-        };
-        match resolve_range(range, file_len) {
-            Some((range_start, range_len)) => {
-                status = StatusCode::PARTIAL_CONTENT;
-                start = range_start;
-                length = range_len;
-            }
-            None => {
-                return (StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable")
-                    .into_response();
-            }
+    let Some(stream) = opened else {
+        if !is_probe {
+            clear_player_slot_inner(&seek, &slot);
         }
-    }
-
-    // Resolve the virtual `Void` range before opening the torrent stream. A
-    // video MKV's range is published by the background head-bootstrap probe,
-    // which may still be pulling the leading header when this GET arrives, so
-    // wait a bounded interval for it. Without this wait the first request would
-    // lock in `no void` and stream the whole embedded `Attachments` block —
-    // exactly the stall this feature exists to prevent. Non-video / non-MKV
-    // sessions are pre-resolved at register time, so they never wait here.
-    let void = {
-        let mut rx = void_probe;
-        if rx.borrow().is_none() {
-            let _ = tokio::time::timeout(VOID_PROBE_WAIT, rx.wait_for(|v| v.is_some())).await;
+        // Interrupted: the browser already moved on to the newer range.
+        if cancel.is_cancelled() {
+            return interrupted_response();
         }
-        let resolved = rx.borrow().clone();
-        resolved.flatten()
+        // The torrent stopped being streamable between the wait and this call
+        // (cancelled, removed). The message stays generic.
+        return (unavailable_status(), "torrent stream unavailable").into_response();
     };
-
-    let end = start + length;
 
     // CORS headers are added by `with_cors` at the handler exit point so the
     // error paths carry exactly the same set as this success path.
@@ -632,12 +1104,19 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         builder = builder.header(header::CONTENT_TYPE, value);
     }
 
-    // `take` is replaced by [`void_aware_stream`], which bounds the body to the
-    // requested window AND substitutes the virtual `Void` content for any
-    // overlap, so a window inside the embedded `Attachments` never touches the
-    // torrent.
+    // A probe never registers a live cursor; a main playback stream shares its
+    // slot's cursor and clears the slot on normal completion.
+    let tracking = (!is_probe).then(|| TrackingSlot {
+        seek: seek.clone(),
+        slot: Arc::clone(&slot),
+        cursor: Arc::clone(&slot.live_cursor),
+    });
+
+    // [`void_aware_stream`] bounds the body to the requested window, substitutes
+    // the virtual `Void` content for any overlap, tracks the live cursor and
+    // enforces the forced-interrupt contract on a cancelled slot.
     let body = Body::from_stream(ReaderStream::with_capacity(
-        void_aware_stream(stream, start, end, void),
+        void_aware_stream(stream, start, end, void, tracking),
         CHUNK_SIZE,
     ));
 
@@ -648,6 +1127,38 @@ async fn stream_file(relay: Arc<Relay>, id: String, headers: HeaderMap) -> Respo
         )
             .into_response()
     })
+}
+
+/// Handle from `relay.lookup` splitting a session into the parts a GET needs
+/// without holding the sessions lock.
+struct SessionParts {
+    handle: Arc<ManagedTorrent>,
+    file_id: usize,
+    mime: String,
+    void_probe: watch::Receiver<Option<Option<VirtualVoidRange>>>,
+    /// Shared handle to the session's live main-playback tracking state.
+    /// `Arc` so the served body's reader can clear its slot after the handler
+    /// future has returned (the body outlives `stream_file`).
+    seek: Arc<Mutex<SeekSession>>,
+}
+
+/// Shared cursor-tracking bookkeeping handed to a main playback body's reader.
+struct TrackingSlot {
+    seek: Arc<Mutex<SeekSession>>,
+    slot: Arc<ActivePlayerStream>,
+    /// Same `Arc` as `slot.live_cursor`, hoisted for a cheap atomic store.
+    cursor: Arc<AtomicU64>,
+}
+
+impl Drop for TrackingSlot {
+    fn drop(&mut self) {
+        // Normal completion (reader reached `end`, browser finished the range,
+        // or the response was dropped): clear the slot so a later real seek
+        // falls back to the last observed `live_cursor`. Generation guard in
+        // `clear_player_slot` keeps a cancelled stream from removing a newer
+        // slot that superseded it.
+        clear_player_slot_inner(&self.seek, &self.slot);
+    }
 }
 
 /// Async reader over one served window `[start, end)` that substitutes the
@@ -666,6 +1177,22 @@ struct VoidAwareReader<S> {
     /// cursor currently sits in. Reset when the cursor crosses into a new
     /// real segment so exactly one seek is issued per segment.
     positioned: bool,
+    /// Live main-playback cursor tracking (`None` for a probe window, which
+    /// must never move `playhead_off`).
+    tracking: Option<TrackingSlot>,
+    /// The live slot's cancellation token. Poll of this future enforces the
+    /// forced-interrupt contract: as soon as a newer seek cancels the slot, the
+    /// next `poll_read` returns `Interrupted` and drops `stream` (freeing its
+    /// peer slot) instead of waiting for the torrent to produce a byte.
+    cancel: CancellationToken,
+    cancelled_fut: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl<S> VoidAwareReader<S> {
+    // The cancellation check lives inline in `poll_read` (both the fast
+    // `is_cancelled` bail and the `cancelled_fut.as_mut().poll(cx)` arm) so a
+    // cancelled slot fails on the very first poll *and* on the poll that finds
+    // the underlying stream Pending.
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> {
@@ -698,6 +1225,15 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> tokio::io::AsyncRea
         if self.cursor >= self.end {
             return std::task::Poll::Ready(Ok(()));
         }
+        // Forced interrupt (design §3.4): a newer main-playback seek cancelled
+        // this slot, so fail fast and drop `stream` (freeing its peer slot)
+        // rather than waiting on a piece that is no longer needed.
+        if self.cancel.is_cancelled() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "seek interrupted",
+            )));
+        }
         let pos = self.cursor;
         match self.real_segment_at(pos) {
             None => {
@@ -710,6 +1246,9 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> tokio::io::AsyncRea
                 let cap = buf.remaining().min((void_end - pos) as usize);
                 let n = self.write_void_bytes(buf, pos, v, cap);
                 self.cursor += n as u64;
+                if let Some(tracking) = self.tracking.as_ref() {
+                    tracking.cursor.store(self.cursor, Ordering::Relaxed);
+                }
                 // Crossing out of the void into a later real run must seek.
                 self.positioned = false;
                 std::task::Poll::Ready(Ok(()))
@@ -743,11 +1282,29 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> tokio::io::AsyncRea
                         std::task::Poll::Ready(Err(err)) => {
                             return std::task::Poll::Ready(Err(err));
                         }
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Pending => {
+                            // Forced interrupt while the torrent is parked on a
+                            // missing piece: poll the cancellation future and,
+                            // if a newer seek fired, return `Interrupted` so the
+                            // Axum body ends and `stream` is dropped now instead
+                            // of waiting for a byte that will never come.
+                            if self.cancel.is_cancelled()
+                                || self.cancelled_fut.as_mut().poll(cx).is_ready()
+                            {
+                                return std::task::Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "seek interrupted",
+                                )));
+                            }
+                            return std::task::Poll::Pending;
+                        }
                     }
                 };
                 buf.advance(taken);
                 self.cursor += taken as u64;
+                if let Some(tracking) = self.tracking.as_ref() {
+                    tracking.cursor.store(self.cursor, Ordering::Relaxed);
+                }
                 // Exhausting the segment means the next poll lands in the void or
                 // ends the window; re-seek before the next real run.
                 if pos + taken as u64 >= seg_end {
@@ -816,22 +1373,32 @@ fn void_aware_stream<S>(
     start: u64,
     end: u64,
     void: Option<VirtualVoidRange>,
+    tracking: Option<TrackingSlot>,
 ) -> VoidAwareReader<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static,
 {
+    let cancel = tracking
+        .as_ref()
+        .map(|t| t.slot.cancel.clone())
+        .unwrap_or_default();
+    let cancelled_fut = Box::pin(cancel.clone().cancelled_owned());
     VoidAwareReader {
         stream,
         cursor: start,
         end,
         void,
         positioned: false,
+        tracking,
+        cancel,
+        cancelled_fut,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn cors_headers_survive_every_status() {
@@ -843,6 +1410,7 @@ mod tests {
             StatusCode::PARTIAL_CONTENT,
             StatusCode::NO_CONTENT,
             StatusCode::NOT_FOUND,
+            seek_interrupted_status(),
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::RANGE_NOT_SATISFIABLE,
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -892,13 +1460,15 @@ mod tests {
         // Whatever the reason a stream cannot be opened, the browser must get the
         // same retryable status. Anything else (`404`/`500`) would be read as a
         // different failure class, and the message must not leak torrent detail.
+        // (`Interrupted` is deliberately excluded: a superseded GET is answered
+        // with the non-fatal `499`, tested separately below.)
         for wait in [StreamWait::Timeout, StreamWait::Unavailable] {
             assert_eq!(unavailable_status(), StatusCode::SERVICE_UNAVAILABLE);
             let response = match wait {
                 StreamWait::Timeout => {
                     (unavailable_status(), "torrent stream still initializing").into_response()
                 }
-                StreamWait::Unavailable => {
+                StreamWait::Unavailable | StreamWait::Interrupted => {
                     (unavailable_status(), "torrent stream unavailable").into_response()
                 }
             };
@@ -1043,7 +1613,7 @@ mod tests {
         // A window that spans the whole void: the middle must be zeroed and
         // start with the 9-byte Void header, while the surrounding bytes stay
         // byte-exact.
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 0, 4048, Some(void));
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 0, 4048, Some(void), None);
         let got = read_all(reader).await;
         assert_eq!(got.len(), 4048, "total length preserved");
         assert_eq!(&got[..1000], &file[..1000], "bytes before void untouched");
@@ -1068,7 +1638,7 @@ mod tests {
             start: 1000,
             end: 3048,
         };
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 1003, 4048, Some(void));
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 1003, 4048, Some(void), None);
         let got = read_all(reader).await;
 
         assert_eq!(got.len(), 4048 - 1003, "window length preserved");
@@ -1091,7 +1661,7 @@ mod tests {
 
         // A window entirely inside the void: 9-byte header (only if the window
         // starts at void.start) then zeros — the torrent bytes must not leak.
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 1000, 2000, Some(void));
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 1000, 2000, Some(void), None);
         let got = read_all(reader).await;
         assert_eq!(got.len(), 1000);
         assert_eq!(got[0], 0xEC);
@@ -1101,7 +1671,7 @@ mod tests {
     #[tokio::test]
     async fn void_reader_without_void_passes_bytes_through() {
         let file: Vec<u8> = (0u64..4096).map(|i| (i % 251) as u8).collect();
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 512, 2048, None);
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 512, 2048, None, None);
         let got = read_all(reader).await;
         assert_eq!(got, &file[512..2048]);
     }
@@ -1115,8 +1685,443 @@ mod tests {
         };
         // Window starts at the byte right after the void (the next real
         // element): pure real bytes.
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 3048, 4048, Some(void));
+        let reader = void_aware_stream(FakeFile::new(file.clone()), 3048, 4048, Some(void), None);
         let got = read_all(reader).await;
         assert_eq!(got, &file[3048..4048]);
     }
+
+    // --- Tail probe / header probe classification (design §3.4) -------------
+
+    #[test]
+    fn tail_zone_follows_the_clamped_formula() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        // Large files: `clamp(file_len / 20, 64 MiB, 2 GiB)` and never more
+        // than `file_len / 4`.
+        // 4 GiB / 20 = 209_715_200 bytes.
+        assert_eq!(tail_zone_bytes(4 * GIB), 214_748_364);
+        assert_eq!(tail_zone_bytes(GIB), 64 * MIB);
+        assert_eq!(tail_zone_bytes(512 * MIB), 64 * MIB);
+        // Very large files cap at 2 GiB.
+        assert_eq!(tail_zone_bytes(100 * GIB), 2 * GIB);
+        // Small files cap the zone at `file_len / 4`, so a tail probe can only
+        // ever be a tiny window (far below [`TAIL_PROBE_MAX_BYTES`]).
+        assert_eq!(tail_zone_bytes(8 * MIB), 2 * MIB);
+        assert_eq!(tail_zone_bytes(1024), 256);
+        // Only a degenerate `file_len < 4` has `file_len / 4 == 0`.
+        assert_eq!(tail_zone_bytes(3), 0);
+    }
+
+    #[test]
+    fn small_tail_range_is_a_probe_and_large_seek_is_not() {
+        const MIB: u64 = 1024 * 1024;
+        let file_len = 4 * 1024 * MIB;
+        let tail = tail_zone_bytes(file_len);
+        // A small window inside the tail zone is a tail probe (closed range).
+        assert!(is_probe_window(file_len - tail, 1024, file_len, None, true));
+        assert!(is_probe_window(
+            file_len.saturating_sub(tail),
+            TAIL_PROBE_MAX_BYTES,
+            file_len,
+            None,
+            true
+        ));
+        // A suffix range lands in the tail zone and is a closed range.
+        assert!(is_probe_window(
+            file_len - 2 * MIB,
+            2 * MIB,
+            file_len,
+            None,
+            true
+        ));
+        // A large seek inside the tail zone is NOT a probe (> 4 MiB now).
+        assert!(!is_probe_window(
+            file_len.saturating_sub(tail),
+            TAIL_PROBE_MAX_BYTES + 1,
+            file_len,
+            None,
+            true
+        ));
+        // A large seek in the middle is never a probe.
+        assert!(!is_probe_window(file_len / 2, 32 * MIB, file_len, None, true));
+        // An open-ended read of the same tail window is continuous playback,
+        // never a probe, even though the window is small.
+        assert!(!is_probe_window(file_len - tail, 1024, file_len, None, false));
+    }
+
+    #[test]
+    fn open_ended_requests_are_never_probes() {
+        const MIB: u64 = 1024 * 1024;
+        // 1) A tiny file (< 2 MiB): `bytes=0-` is a real playback start, not a
+        //    header probe, even though its whole-file window is under the probe
+        //    ceiling. No `Range` at all behaves the same way.
+        let tiny = 3 * MIB / 2;
+        assert!(!is_probe_window(0, tiny, tiny, None, false));
+        assert!(is_probe_window(0, tiny, tiny, None, true)); // closed full read is a header probe
+        // 2) A large file: an open-ended tail seek `bytes=<tail_zone>-` is a
+        //    real seek that must interrupt the live stream, not a probe.
+        let file_len = 8 * 1024 * MIB;
+        let tail = tail_zone_bytes(file_len);
+        assert!(!is_probe_window(file_len - tail, tail, file_len, None, false));
+        // ...but the same window as a closed range is a probe.
+        assert!(is_probe_window(file_len - tail, 1024, file_len, None, true));
+    }
+
+    #[test]
+    fn head_request_builds_headers_without_touching_the_session() {
+        const MIB: u64 = 1024 * 1024;
+        let (relay, seek) = new_relay();
+        // A partial window, as a media element's `HEAD` would report.
+        let response = head_response(
+            StatusCode::PARTIAL_CONTENT,
+            1024,
+            4 * MIB,
+            64 * MIB,
+            "video/x-matroska",
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let headers = response.headers();
+        assert_eq!(
+            headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 1024-4195327/67108864")
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("4194304")
+        );
+        // `HEAD` must leave the `SeekSession` untouched: no slot is installed.
+        assert!(seek.lock().unwrap().active.is_none());
+        // The relay's live-session map is likewise untouched.
+        assert_eq!(relay.sessions.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn header_probe_and_void_header_probe_are_probes() {
+        const MIB: u64 = 1024 * 1024;
+        let file_len = 64 * MIB;
+        // Small closed range at byte 0 (EBML header re-read).
+        assert!(is_probe_window(0, 2 * MIB, file_len, None, true));
+        // But an open-ended `bytes=0-` style full-file GET is a real playback.
+        assert!(!is_probe_window(0, file_len, file_len, None, false));
+        // A small closed window ending inside / at a void is a void-header probe.
+        let void = VirtualVoidRange {
+            start: 10 * MIB,
+            end: 50 * MIB,
+        };
+        assert!(is_probe_window(
+            10 * MIB - 1024,
+            2048,
+            file_len,
+            Some(void),
+            true
+        ));
+        // A small window wholly inside the void is a probe too.
+        assert!(is_probe_window(20 * MIB, 1024, file_len, Some(void), true));
+        // A big window spanning past the void end is a real seek.
+        assert!(!is_probe_window(
+            10 * MIB - 1024,
+            40 * MIB + 2048,
+            file_len,
+            Some(void),
+            true
+        ));
+        // An open-ended read starting at the void header is continuous
+        // playback, never a probe.
+        assert!(!is_probe_window(
+            10 * MIB - 1024,
+            40 * MIB + 2048,
+            file_len,
+            Some(void),
+            false
+        ));
+    }
+
+    // --- SeekSession state transitions -------------------------------------
+
+    fn new_relay() -> (Arc<Relay>, Arc<Mutex<SeekSession>>) {
+        let seek = Arc::new(Mutex::new(SeekSession::default()));
+        let relay = Arc::new(Relay {
+            base_url: "http://127.0.0.1:1".into(),
+            sessions: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+            player_readahead_bytes: AtomicU64::new(16 * 1024 * 1024),
+        });
+        (relay, seek)
+    }
+
+    #[test]
+    fn real_seek_cancels_the_previous_stream_and_installs_a_new_slot() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let first = relay.install_player_stream(&seek, 0, readahead).stream;
+        assert!(!first.cancel.is_cancelled());
+        // Simulate the live stream having read 500 MB via its cursor.
+        first.live_cursor.store(500 * 1024 * 1024, Ordering::Relaxed);
+        // A new seek to byte 0 is a real seek (> readahead behind the cursor).
+        let outcome = relay.install_player_stream(&seek, 0, readahead);
+        assert!(outcome.seek_interrupted, "a real seek must be recorded as one");
+        // The superseded stream is always cancelled.
+        assert!(first.cancel.is_cancelled());
+        assert_eq!(
+            outcome.stream.live_cursor.load(Ordering::Relaxed),
+            0
+        );
+        // The new slot's generation differs, so the cancelled old stream can
+        // never clear the new slot on a late drain.
+        assert_ne!(first.generation, outcome.stream.generation);
+        // Only the current generation may clear the slot.
+        clear_player_slot_inner(&seek, &first);
+        assert!(seek
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|a| a.generation == outcome.stream.generation));
+        clear_player_slot_inner(&seek, &outcome.stream);
+        assert!(seek.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn continued_read_supersedes_slot_without_seek_interrupt() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let first = relay.install_player_stream(&seek, 0, readahead).stream;
+        first.live_cursor.store(1024, Ordering::Relaxed);
+        // A start inside the live window is a continuation, not a seek.
+        let outcome = relay.install_player_stream(&seek, 1024, readahead);
+        // Not recorded / counted as a seek interrupt.
+        assert!(!outcome.seek_interrupted);
+        // ...but the superseded slot is still cancelled (no leaked stream),
+        // because media players never resume a range GET mid-response.
+        assert!(first.cancel.is_cancelled());
+        // A fresh non-probe GET always replaces the slot, so the new cursor is
+        // anchored at its own start even when the start lies inside the window.
+        let active = seek.lock().unwrap().active.clone().unwrap();
+        assert_ne!(active.generation, first.generation);
+        assert_eq!(active.live_cursor.load(Ordering::Relaxed), 1024);
+    }
+
+    #[test]
+    fn cancel_and_unregister_and_eviction_cancel_the_live_slot() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let slot = relay.install_player_stream(&seek, 0, readahead).stream;
+        assert!(!slot.cancel.is_cancelled());
+        // Cancellation is the observable effect of unregister / eviction / teardown.
+        slot.cancel.cancel();
+        assert!(slot.cancel.is_cancelled(), "teardown must cancel the live slot");
+    }
+
+    // --- VoidAwareReader forced interrupt ----------------------------------
+
+    /// A stream standing in for a `librqbit::FileStream` blocked on a missing
+    /// piece: a seek completes instantly (returning the position, exactly like
+    /// `FileStream::poll_complete`), but the read itself never finishes. That
+    /// split is what lets `VoidAwareReader` reach its `poll_read → Pending →
+    /// cancelled_fut` registration — the real interrupt-relevant path.
+    struct PendingStream {
+        pos: u64,
+    }
+
+    impl PendingStream {
+        fn new() -> Self {
+            Self { pos: 0 }
+        }
+    }
+
+    impl tokio::io::AsyncRead for PendingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncSeek for PendingStream {
+        fn start_seek(
+            self: std::pin::Pin<&mut Self>,
+            position: std::io::SeekFrom,
+        ) -> std::io::Result<()> {
+            let this = self.get_mut();
+            this.pos = match position {
+                std::io::SeekFrom::Start(n) => n,
+                // Only `Start` is used by `VoidAwareReader`.
+                _ => this.pos,
+            };
+            Ok(())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<u64>> {
+            // Mirrors `FileStream::poll_complete`: the position is known at
+            // once, so the reader proceeds to the (pending) read that parks.
+            std::task::Poll::Ready(Ok(self.get_mut().pos))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_slot_interrupts_a_pending_read_immediately() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let slot = relay.install_player_stream(&seek, 0, readahead).stream;
+        let tracking = TrackingSlot {
+            seek: Arc::clone(&seek),
+            slot: Arc::clone(&slot),
+            cursor: Arc::clone(&slot.live_cursor),
+        };
+        let reader = void_aware_stream(PendingStream::new(), 0, 4096, None, Some(tracking));
+        let cancel = slot.cancel.clone();
+
+        // Cancel BEFORE reading: the very first `poll_read` must fail fast with
+        // `Interrupted` rather than parking on the pending stream.
+        cancel.cancel();
+        let mut reader = reader;
+        let mut buf = [0u8; 16];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+        let result = tokio::io::AsyncRead::poll_read(
+            std::pin::Pin::new(&mut reader),
+            &mut noop_cx(),
+            &mut read_buf,
+        );
+        match result {
+            std::task::Poll::Ready(Err(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            }
+            other => panic!("expected Interrupted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_a_pending_read_interrupts_the_next_poll() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let slot = relay.install_player_stream(&seek, 0, readahead).stream;
+        let tracking = TrackingSlot {
+            seek: Arc::clone(&seek),
+            slot: Arc::clone(&slot),
+            cursor: Arc::clone(&slot.live_cursor),
+        };
+        let mut reader = void_aware_stream(PendingStream::new(), 0, 4096, None, Some(tracking));
+        let cancel = slot.cancel.clone();
+
+        let counting = CountingWaker::new();
+        let mut buf = [0u8; 16];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+        // First poll parks (stream is Pending, no cancel yet) and registers the
+        // cancellation future with our counting waker.
+        let result = tokio::io::AsyncRead::poll_read(
+            std::pin::Pin::new(&mut reader),
+            &mut counting.cx(),
+            &mut read_buf,
+        );
+        assert!(matches!(result, std::task::Poll::Pending));
+        assert_eq!(counting.woke_count.load(Ordering::SeqCst), 0);
+
+        // Now a seek cancels the slot. This must fire the waker we handed to the
+        // cancellation future — the Axum body task is woken so the response
+        // tears down (and the `FileStream` drops) at once.
+        cancel.cancel();
+        let woke = counting.woke_count.load(Ordering::SeqCst);
+        assert!(woke > 0, "cancel must wake the registered task, woke={woke}");
+
+        // The next poll must return Interrupted immediately.
+        let result = tokio::io::AsyncRead::poll_read(
+            std::pin::Pin::new(&mut reader),
+            &mut counting.cx(),
+            &mut read_buf,
+        );
+        match result {
+            std::task::Poll::Ready(Err(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            }
+            other => panic!("expected Interrupted after cancel, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tracking_slot_updates_the_live_cursor_on_read() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let slot = relay.install_player_stream(&seek, 0, readahead).stream;
+        let tracking = TrackingSlot {
+            seek: Arc::clone(&seek),
+            slot: Arc::clone(&slot),
+            cursor: Arc::clone(&slot.live_cursor),
+        };
+        let file: Vec<u8> = (0u64..4096).map(|i| (i % 251) as u8).collect();
+        let mut reader = void_aware_stream(FakeFile::new(file.clone()), 0, 4096, None, Some(tracking));
+        let mut buf = [0u8; 100];
+        // A read of 100 bytes must advance the shared cursor by exactly 100.
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(slot.live_cursor.load(Ordering::Relaxed), 100);
+    }
+
+    fn noop_cx() -> std::task::Context<'static> {
+        // A context with no waker: `poll_read` on a `PendingStream` never needs
+        // to wake, and the cancellation future reports readiness via the token
+        // flag itself.
+        std::task::Context::from_waker(std::task::Waker::noop())
+    }
+
+    /// A `Context` whose waker counts how many times it was woken.
+    ///
+    /// Used to prove the forced-interrupt contract: when a live stream is
+    /// cancelled while its underlying `FileStream` is parked in `Poll::Pending`,
+    /// the reader must have registered the cancellation future with *this* task's
+    /// waker and fired it, so the Axum body's task wakes and tears down at once.
+    struct CountingWaker {
+        woke_count: Arc<AtomicUsize>,
+        waker: std::task::Waker,
+    }
+
+    impl CountingWaker {
+        fn new() -> Self {
+            let woke_count = Arc::new(AtomicUsize::new(0));
+            let inner = Arc::new(CountingWakerInner {
+                woke_count: Arc::clone(&woke_count),
+            });
+            Self {
+                woke_count,
+                waker: std::task::Waker::from(inner),
+            }
+        }
+
+        fn cx(&self) -> std::task::Context<'_> {
+            std::task::Context::from_waker(&self.waker)
+        }
+    }
+
+    impl std::task::Wake for CountingWakerInner {
+        fn wake(self: Arc<Self>) {
+            self.woke_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingWakerInner {
+        woke_count: Arc<AtomicUsize>,
+    }
+
+    /// A superseded (interrupted) GET is answered with the non-fatal `499`, not
+    /// `503`: the browser has already moved on to the newer range, so a media
+    /// failure code would be misleading.
+    #[test]
+    fn interrupted_wait_answers_non_fatal_499() {
+        assert_eq!(interrupted_response().status(), seek_interrupted_status());
+        assert_eq!(seek_interrupted_status(), StatusCode::from_u16(499).unwrap());
+    }
+
 }

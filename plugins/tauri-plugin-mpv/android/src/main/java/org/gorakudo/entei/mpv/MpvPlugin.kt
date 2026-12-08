@@ -347,8 +347,14 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         pendingTimeouts.remove(reqId)?.let { ipcHandler?.removeCallbacks(it) }
     }
 
+    /**
+     * Hard reply timeout for one command. Load / screenshot / warmup get the
+     * long budget: they all do real work on `:mpv`'s single mpv thread (decode
+     * or encode a frame, or libmpv create + init with its GPU probe), so the
+     * ordinary command timeout would cut off a legitimate slow start.
+     */
     private fun timeoutFor(what: Int): Long =
-        if (what == MpvIpc.MSG_LOAD || what == MpvIpc.MSG_SCREENSHOT) {
+        if (what == MpvIpc.MSG_LOAD || what == MpvIpc.MSG_SCREENSHOT || what == MpvIpc.MSG_WARMUP) {
             LONG_COMMAND_TIMEOUT_MS
         } else {
             COMMAND_TIMEOUT_MS
@@ -363,6 +369,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         MpvIpc.MSG_SET_SUB_DELAY -> "set-sub-delay"
         MpvIpc.MSG_LOAD -> "load"
         MpvIpc.MSG_SCREENSHOT -> "screenshot"
+        MpvIpc.MSG_WARMUP -> "warmup"
         else -> "msg#$what"
     }
 
@@ -590,6 +597,105 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     // Commands — names and argument names match the desktop Rust commands //
     // ------------------------------------------------------------------ //
 
+    /**
+     * Pre-warm the `:mpv` engine while `/player/` mounts, ahead of any load.
+     *
+     * Binding here is enough: `:mpv`'s `ensureMpv()` (the expensive libmpv
+     * create + init) runs on its own mpv thread, and the engine comes up with
+     * `vo = null` / `force-window = no` — so NO video output is opened before a
+     * Surface exists, which is what would render black. The web layer calls
+     * this once on mount and otherwise plays exactly as before: the first real
+     * `mpv_load` simply finds a warm engine waiting.
+     *
+     * Safe to call repeatedly — `ensureBound` and `ensureMpv` are both idempotent.
+     */
+    @Command
+    fun mpv_warmup(invoke: Invoke) {
+        if (destroyed) {
+            invoke.reject("mpv plugin destroyed")
+            return
+        }
+        ensureBound()
+        // The cold start touches GPU/option init on `:mpv`, which can take
+        // longer than an ordinary command on a slow device — use the long
+        // timeout so a legitimate warm-up is not cut off mid-init.
+        sendCommand(MpvIpc.MSG_WARMUP, invoke) { }
+    }
+
+    /**
+     * Tear the native engine down because the player route is being left.
+     *
+     * This is the ROUTE-EXIT release (unmount / pagehide), deliberately separate
+     * from `mpv_pause`: switching between a local file and a torrent must keep
+     * the warm `:mpv` process alive (a release here would re-pay the cold start
+     * on the very next load), while leaving `/player/` entirely should cost
+     * zero battery and memory.
+     *
+     * Order: detach the surface (fire-and-forget) → unbind FIRST so any
+     * `surfaceDestroyed` the `GONE` below triggers sees a null messenger and
+     * returns without the 250 ms detach-ack wait → hide the surface.
+     * `MpvService.onDestroy` does the rest of the teardown on its mpv thread.
+     */
+    @Command
+    fun mpv_release(invoke: Invoke) {
+        if (destroyed) {
+            invoke.resolve(JSObject())
+            return
+        }
+        // Drop every cached property so a get_time/get_duration answered after
+        // the release reports "no media", never the previous file's clock.
+        cachedTime = null
+        cachedDuration = null
+        cachedVideoWidth = 0
+        cachedVideoHeight = 0
+        cachedPaused = null
+        // Fail everything in flight: the engine is going away, so a reply can
+        // never come. Callers see a clean error instead of timing out.
+        for ((_, parked) in pending) {
+            runCatching { parked.reject("mpv engine released") }
+        }
+        pending.clear()
+        for ((_, timeout) in pendingTimeouts) {
+            ipcHandler?.removeCallbacks(timeout)
+        }
+        pendingTimeouts.clear()
+        rejectPendingOutbound("mpv engine released")
+        // Cancel the queued outbound timers BEFORE clearing: without this, the
+        // Runnable handles are dropped but never removed from [ipcHandler],
+        // leaking timers that still fire and re-reject Invokes the release
+        // already resolved. `cancelOutboundTimeout` calls `removeCallbacks` and
+        // then clears the map entry, so the second pass below is a no-op.
+        for (reqId in pendingOutboundTimeouts.keys.toList()) {
+            cancelOutboundTimeout(reqId)
+        }
+        pendingOutboundTimeouts.clear()
+        // Ask `:mpv` to release the current surface BEFORE unbinding, so its
+        // teardown drops the VO (`vo = null` / `detachSurface()`) cleanly. This
+        // is fire-and-forget — `replyTo` is null so `MpvService` does not try to
+        // send an ack we will never wait for, and the release itself does not
+        // block on it.
+        if (serviceMessenger != null && currentSurface != null) {
+            sendToService(MpvIpc.msg(MpvIpc.MSG_DETACH_SURFACE, 0L))
+        }
+        // One main-thread pass: unbind first (so `serviceMessenger = null` makes
+        // the subsequent `surfaceDestroyed` from the `GONE` below return
+        // immediately rather than waiting on a 250 ms detach-ack), then reset
+        // state and hide the surface. `MpvService.onDestroy` does its own
+        // teardown on the mpv thread; no `killProcess` is needed there.
+        activity.runOnUiThread {
+            try {
+                if (bound) context.unbindService(connection)
+            } catch (error: Throwable) {
+                Log.w(TAG, "unbind during release failed", error)
+            }
+            bound = false
+            serviceMessenger = null
+            synchronized(this) { bounds = intArrayOf(0, 0, 0, 0) }
+            surfaceView?.visibility = View.GONE
+        }
+        invoke.resolve(JSObject())
+    }
+
     @Command
     fun mpv_load(invoke: Invoke) {
         val url = invoke.getArgs().optString("url", "")
@@ -656,6 +762,15 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
     @Command
     fun mpv_pause(invoke: Invoke) {
+        // If the engine is gone (never bound, or already released on route
+        // exit) there is nothing to pause — resolve instead of re-binding.
+        // Binding here would start `:mpv` purely to tell it to pause, which
+        // re-pays the cold start the route-exit release just avoided and is the
+        // exact re-arm the web layer's exit path relies on never happening.
+        if (serviceMessenger == null && !bound) {
+            invoke.resolve(JSObject())
+            return
+        }
         sendCommand(MpvIpc.MSG_PAUSE, invoke) { }
     }
 
@@ -875,6 +990,13 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         pending.clear()
         pendingTimeouts.clear()
         rejectPendingOutbound("mpv engine destroyed")
+        // Cancel the queued outbound timers BEFORE clearing (and before the
+        // ipc thread is torn down below): dropping the Runnable handles without
+        // `removeCallbacks` would leave timers pending on a thread that is about
+        // to quit, and on a re-bind they could fire against the wrong state.
+        for (reqId in pendingOutboundTimeouts.keys.toList()) {
+            cancelOutboundTimeout(reqId)
+        }
         pendingOutboundTimeouts.clear()
         ipcThread?.quitSafely()
         ipcThread = null

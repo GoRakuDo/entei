@@ -55,6 +55,15 @@ object MpvIpc {
     /** Write the current frame to a cache file. Bundle: [KEY_REQ_ID]/[KEY_MODE]. */
     const val MSG_SCREENSHOT = 11
 
+    /**
+     * Pre-warm the engine ahead of the first [MSG_LOAD]: create + init libmpv
+     * now so pressing Play does not pay the cold-start cost later. No bundle
+     * beyond [KEY_REQ_ID]. The engine is created with `vo = null` /
+     * `force-window = no` exactly as in [MSG_LOAD], so no video output is
+     * opened until a Surface arrives in [MSG_ATTACH_SURFACE].
+     */
+    const val MSG_WARMUP = 12
+
     // Shutdown is intentionally NOT a message: tearing the engine down goes
     // through `unbindService` -> `MpvService.onDestroy`, so libmpv is destroyed
     // on the service's single mpv thread and the `:mpv` process exits without a

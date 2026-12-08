@@ -319,6 +319,17 @@ class MpvService : Service() {
                 sendResult(replyTo, reqId, ok, path = if (ok.isSuccess) file.absolutePath else null)
             }
 
+            MpvIpc.MSG_WARMUP -> {
+                // Pre-warm the engine so the first real load skips the
+                // create/init cost. `ensureMpv` keeps `vo = null` and
+                // `force-window = no`, so NO video output is opened here —
+                // opening one before a Surface exists renders pure black (see
+                // the class doc). Sending a reply keeps the main process's
+                // parked invoke from timing out.
+                val reqId = bundle.getLong(MpvIpc.KEY_REQ_ID)
+                sendResult(replyTo, reqId, runCatching { ensureMpv() })
+            }
+
             else -> Log.w(TAG, "unknown msg ${msg.what}")
         }
     }
@@ -494,20 +505,29 @@ class MpvService : Service() {
         // `MPVLib.destroy()` must be called from the same single thread that
         // created and used the engine, so post it onto [handler] and wait
         // (bounded) for it to finish rather than calling it here on the system's
-        // binder thread. Ending the process LAST — after the thread is gone —
-        // guarantees no libmpv/EGL state outlives the binding, and doing it
-        // here (rather than in a message from the main process) means an
-        // `unbindService` cannot race a self-kill into a fresh
-        // `BIND_AUTO_CREATE` service.
+        // binder thread. After that, `handlerThread.quitSafely()` tears the
+        // thread down — all native resources (EGL context, codec, event thread)
+        // are released by `shutdownOnMpvThread()` before it.
+        //
+        // We deliberately do NOT call `Process.killProcess(Process.myPid())`
+        // here. On StrictMode's double-invoke, or a fast re-entry after
+        // `unbindService`, Android may start a fresh bind before this teardown
+        // has finished. A pending `killProcess` from the OLD service instance
+        // would then kill the `:mpv` process that the NEW binding is about to
+        // talk to — a silent re-bind race that restarts the engine pointlessly.
+        // Android's empty-service reaper handles the process exit naturally once
+        // the service is unbound and the engine thread has quit.
         val latch = CountDownLatch(1)
         handler.post {
             shutdownOnMpvThread()
             latch.countDown()
         }
-        latch.await(SHUTDOWN_LATCH_WAIT_MS, TimeUnit.MILLISECONDS)
+        val timedOut = !latch.await(SHUTDOWN_LATCH_WAIT_MS, TimeUnit.MILLISECONDS)
+        if (timedOut) {
+            Log.e(TAG, "mpv teardown timed out; engine may be half-destroyed")
+        }
         handlerThread.quitSafely()
         super.onDestroy()
-        Process.killProcess(Process.myPid())
     }
 
     companion object {

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mpv-release"
+description = "Enables the mpv_release command without any pre-configured scope."
+commands.allow = ["mpv_release"]
+
+[[permission]]
+identifier = "deny-mpv-release"
+description = "Denies the mpv_release command without any pre-configured scope."
+commands.deny = ["mpv_release"]

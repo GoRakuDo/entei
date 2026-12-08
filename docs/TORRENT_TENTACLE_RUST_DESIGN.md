@@ -136,7 +136,7 @@ flowchart TD
 実機（Infinix X693 / Android 11）で「Streaming Sekarang」押下から **1 秒未満** で 1 フレーム目を表示するための 3 施策（すべて実装承認済み）：
 
 1. **`:mpv` サービスの `/player/` 事前ウォームアップ**:
-   - `/player/` マウント時に裏で `:mpv` サービスを `bindService` ＋ `MPVLib.create/init`（GPU `norm16` プローブ含む）まで完了させて待機し、再生ボタン押下時の起動遅延（約 180 ms）を **0 ms** に削減。`onPause` / `/player/` 離脱時は即解放しバッテリー・メモリ負荷ゼロ。
+   - `/player/` マウント時に裏で `:mpv` サービスを `bindService` ＋ `MPVLib.create/init`（GPU `norm16` プローブ含む）まで完了させて待機し、再生ボタン押下時の起動遅延（約 180 ms）を **0 ms** に削減。`onPause` で再生停止して負荷を抑え、`/player/` 離脱時は即 `mpv_release` で libmpv/VO/EGL エンジン資源を即時破棄してバッテリー・メモリ負荷ゼロにする（`:mpv` サービスプロセス自体は Android OS の empty-service 回収に委ね、直後の再入場で kill 競合が起きない設計）。
 2. **Responsive 即返し ＋ MKV 71MB 仮想 Void スキップ ＋ mpv 最小プローブ（Phase 0〜3）**:
    - 71.5 MB フォント待ちと SHA-1 完了待ちを排除。
 3. **選択中 1 ファイル限定 Warmup Cache（L2 Head + L3 Tail・チェック時作成・切替時即置換）**:
@@ -164,7 +164,7 @@ flowchart TD
 |---|---|---|
 | **Phase 0（完了・実機確認へ）** | MKV 71MB 仮想 Void スキップ ＋ Android GPU `norm16` 動的判定 ＋ Desktop 透け防止 | ① 100 テスト通過・Clean APPROVE ② Infinix X693 実機で『けいおん！』10-bit HEVC が黒画面なし・71MB フォント 0ms スキップで再生 |
 | **Phase 1（RAM-only 基盤）** | `crates/librqbit` ローカル化 ＋ **Patch 1 (`mark_piece_evicted` / `hashing`)** ＋ **Patch 2 前半（可変 `readahead_bytes` のみ）** ＋ `disable_upload = true` ＋ `RamPieceStore`（Global 64/256 MiB Verified-only LRU） | ① Torrent データのディスク書込 0 バイト ② 退避済みピースへ再シークして 100% 再取得＋`per_file_bytes`/`hns` 整合ユニットテスト通過 ③ Android 実機 RSS が 64 MiB 予算内に収束 |
-| **Phase 2（Seek-Master）** | `SeekSession`（旧 HTTP Range 強制中断・Tail probe 非干渉）＋ **Patch 2 後半（`StreamKind` / `Demand` ピン）** ＋ `:mpv` `/player/` プレウォーム | ① ランダム 5 連続シークで旧ストリーム即 drop を `EnteiTrace` で実測 ② 末尾 Cues 読みで `playhead_off` が飛ばないテスト通過 ③ `:mpv` 起動遅延 0ms |
+| **Phase 2（Seek-Master・実装＋レビュー完了）** | `SeekSession`（旧 HTTP Range 強制中断・Tail/Header probe 非干渉・`HEAD` 非接触）＋ **Patch 2 後半（`StreamKind::Demand`/`Stream`/`Prefetch`）** ＋ `:mpv` `/player/` プレウォーム・離脱時 `mpv_release` | ① `relay.rs` 強制中断 & waker 発火・`Demand` ピン等テスト全 pass ② `librqbit` ティア順 21 テスト pass ③ `:mpv` warmup/release 37 テスト pass（実機ランダムシーク実測は次工程で併せて確認） |
 | **Phase 3（Responsive & Shield）** | **Patch 2 残（`readable_run` ＋ `write_chunk` wake）** ＋ `AdaptiveShield`（2 回目破損 STRICT・30s→30m 復帰）＋ **Patch 4（セッション内 Peer Ban）** | ① 1 回目破損 FAST 維持・2 回目 STRICT・クリーン復帰のユニットテスト ② 初回再生 TTFF が Phase 2 比で短縮 |
 | **Phase 4（Streamer & PEXChurn）** | `Streamer`（EWMA 消費速度→優先順畳み込み・Stall-Risk ヒステリシス）＋ **Patch 3（PEXChurn 3s プローブ）** | ① 模擬遅延・空ピアで 3s 切断＆30s クールダウンのテスト ② コールドスウォーム実機で 2〜4 秒再生開始 |
 | **Phase 5（Warmup Cache・サブ秒確定）** | 動画チェック時・選択中 1 ファイル限定 `WarmupCache`（L2 Head + L3 Tail ストレージ保存／別動画チェックで即削除・切替／キャンセル・終了時全消去）＋ 必要時 `try_steal` ETA 化 | ① 別動画切替時に旧 warmup ファイルが即削除される ② Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |

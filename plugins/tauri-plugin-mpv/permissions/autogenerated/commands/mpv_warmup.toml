@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mpv-warmup"
+description = "Enables the mpv_warmup command without any pre-configured scope."
+commands.allow = ["mpv_warmup"]
+
+[[permission]]
+identifier = "deny-mpv-warmup"
+description = "Denies the mpv_warmup command without any pre-configured scope."
+commands.deny = ["mpv_warmup"]

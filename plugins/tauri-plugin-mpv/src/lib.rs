@@ -15,17 +15,24 @@
 //! exists on the device. This is what makes HEVC Main 10 / Dolby TrueHD /
 //! DTS playable on a phone, which the system WebView cannot decode.
 //!
-//! Ten commands are exposed:
+//! The commands exposed:
 //!
 //! - `mpv_load(url)`          -> `loadfile <url> replace`
 //! - `mpv_play()`             -> sets `pause = no`
 //! - `mpv_pause()`            -> sets `pause = yes`
 //! - `mpv_seek(seconds)`      -> `seek <seconds> absolute`
+//! - `mpv_get_time()`         -> `time-pos`
+//! - `mpv_get_duration()`     -> `duration`
+//! - `mpv_get_video_size()`   -> `dwidth` / `dheight`
 //! - `mpv_set_sub_delay(sec)` -> sets `sub-delay = <seconds>`
 //! - `mpv_set_tracks(aid, sid)` -> sets `aid` / `sid` when provided
 //! - `mpv_set_bounds(x, y, w, h)` -> moves the native picture to the HTML
 //!   media frame (physical pixels, relative to the window's client area)
 //! - `mpv_screenshot(mode)` -> captures a native JPEG frame into a Data URL
+//! - `mpv_warmup()`          -> pre-warms the engine (Android: bind + create/init
+//!   libmpv with no video output, ahead of the first load; desktop: no-op)
+//! - `mpv_release()`         -> releases the engine on route exit (Android:
+//!   unbind + tear down `:mpv`; desktop: pause an existing instance only)
 //!
 //! Resolution order for the shared library is `EIZOUDEN_MPV_PATH`, then the
 //! Tauri resource directory (`resources/windows/libmpv-2.dll`, then
@@ -1558,6 +1565,74 @@ async fn mpv_set_tracks(aid: Option<String>, sid: Option<String>) -> Result<(), 
     Ok(())
 }
 
+/// Warm up the native engine ahead of the first `mpv_load`.
+///
+/// On Android this binds the `:mpv` service and runs `MPVLib.create` / `init`
+/// (the expensive GPU `norm16` probe + option application) while `/player/` is
+/// still mounting, so pressing Play does not pay that ~180 ms cold start. The
+/// engine is deliberately created with `vo = null` / `force-window = no` (see
+/// `MpvService.ensureMpv`), so opening it early with no Surface is safe — it
+/// draws nothing until a Surface arrives in `MSG_ATTACH_SURFACE`.
+///
+/// On desktop this is a cheap no-op: the existing lazy instance contract
+/// (`instance()`, created on the first command, kept for the process lifetime)
+/// already means a warm engine survives between files, and pre-creating it here
+/// would only risk spinning up libmpv before the window (and its `wid` HWND)
+/// exists.
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn mpv_warmup<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    mpv_mobile(&app, "mpv_warmup", serde_json::json!({}))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_warmup() -> Result<(), String> {
+    // Deliberately no-op: the desktop engine is created lazily on first use and
+    // lives for the process, so there is no cold start to hide.
+    Ok(())
+}
+
+/// Release the native engine when the player route is left for good.
+///
+/// On Android this unbinds `:mpv` and lets the service tear libmpv down on its
+/// own mpv thread and exit the process, so a backgrounded player costs zero
+/// battery / memory. Cached state and any parked invokes are cleared by the
+/// Kotlin half.
+///
+/// On desktop it only pauses an ALREADY-RUNNING engine and never creates one:
+/// the process-wide instance is reused on the next `/player/` visit, so
+/// releasing here means "stop making noise", not "drop the handle". A missing
+/// instance is not an error — there is simply nothing to pause.
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn mpv_release<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    mpv_mobile(&app, "mpv_release", serde_json::json!({}))
+        .await
+        .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_release() -> Result<(), String> {
+    // Never create an instance just to pause it: a cold `/player/` visit that
+    // releases without ever loading must not spin up libmpv at all.
+    let slot = match INSTANCE.get() {
+        Some(slot) => slot,
+        None => return Ok(()),
+    };
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(_) => return Ok(()),
+    };
+    if let Some(instance) = guard.as_ref() {
+        let _ = instance.set_property("pause", "yes");
+    }
+    Ok(())
+}
+
 /// Validate a surface rectangle coming from the page.
 fn validate_bounds(width: i32, height: i32) -> Result<(), MpvError> {
     if width < 0 || height < 0 {
@@ -1691,7 +1766,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             mpv_screenshot,
             mpv_set_sub_delay,
             mpv_set_tracks,
-            mpv_set_bounds
+            mpv_set_bounds,
+            mpv_warmup,
+            mpv_release
         ])
         .build()
 }

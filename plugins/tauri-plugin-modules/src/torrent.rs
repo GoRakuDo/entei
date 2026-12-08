@@ -852,7 +852,7 @@ fn spawn_tail_prefetch(
                 .clone()
                 .stream_with_options(
                     video_index,
-                    librqbit::StreamOptions::new(PREFETCH_STREAM_READAHEAD_BYTES),
+                    librqbit::StreamOptions::with_kind(PREFETCH_STREAM_READAHEAD_BYTES, librqbit::StreamKind::Prefetch),
                 )
                 .await
                 .ok()
@@ -939,7 +939,7 @@ fn spawn_head_bootstrap(
                 .clone()
                 .stream_with_options(
                     video_index,
-                    librqbit::StreamOptions::new(PREFETCH_STREAM_READAHEAD_BYTES),
+                    librqbit::StreamOptions::with_kind(PREFETCH_STREAM_READAHEAD_BYTES, librqbit::StreamKind::Prefetch),
                 )
                 .await
                 .ok()

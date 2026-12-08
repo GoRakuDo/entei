@@ -149,9 +149,11 @@ import {
   mpvLoad,
   mpvPause,
   mpvPlay,
+  leavePlayerMpv,
   mpvSeek,
   mpvSetBounds,
   mpvSetSubDelay,
+  mpvWarmup,
   resolvePhysicalPath,
   parseSubtitleDirect,
   parseMediaFilenameDirect,
@@ -1068,8 +1070,15 @@ export default function PlayerApp() {
    * relay stream, or a local `blob:` pick. Pausing the engine matters — a
    * still-playing mpv would keep sounding behind the webview after the element
    * took over (double audio), and a stale picture would stay loaded.
+   *
+   * `pauseEngine` (default `true`) is what keeps the warm `:mpv` process alive
+   * across a local<->torrent switch: the source switch path calls with the
+   * default so the engine is only paused and the next load reuses it. The ROUTE
+   * EXIT path calls with `false` — see the single leave effect below, which
+   * releases the engine outright and must not also send a pause, or the pause
+   * would re-arm a binding to a process that is already being torn down.
    */
-  const releaseMpv = useCallback(() => {
+  const releaseMpv = useCallback((pauseEngine = true) => {
     const wasActiveOrLoading =
       mpvActiveRef.current || mpvNativeLoadPendingRef.current;
     mpvLoadEpochRef.current += 1;
@@ -1079,7 +1088,7 @@ export default function PlayerApp() {
     // The engine no longer owns playback: dropping a stale "playing" state
     // keeps the background→foreground sync from resuming a released engine.
     setIsPlaying(false);
-    if (wasActiveOrLoading) {
+    if (pauseEngine && wasActiveOrLoading) {
       const pause = mpvLoadQueueRef.current.then(() => mpvPause());
       mpvLoadQueueRef.current = pause.catch(() => {});
     }
@@ -1093,20 +1102,52 @@ export default function PlayerApp() {
     setNativePictureReady(false);
   }, []);
 
-  // Stop native playback and release mpv whenever PlayerApp unmounts
-  // (e.g. navigating back to Home/Timeline or switching routes).
+  // The ONE route-exit effect. Leaving `/player/` must RELEASE the engine
+  // (destroy libmpv and let `:mpv` exit) rather than merely pause it, so a
+  // backgrounded player costs zero battery and memory.
+  //
+  // This used to be two effects: one called `releaseMpv()` (which sends
+  // `mpv_pause` in a microtask) and one called `mpvRelease()` synchronously. The
+  // pause landed AFTER the release, found no live engine, and re-armed a binding
+  // purely to pause a process that was already being torn down — restarting
+  // `:mpv` on every route exit. Routing the exit through `leavePlayerMpv()`
+  // (release only, never pause) and `releaseMpv(false)` (local reset only, no
+  // pause) removes the re-arm entirely.
+  //
+  // `releasedRef` collapses the three firings a single exit can produce
+  // (`pagehide` / `beforeunload` both firing before the React unmount cleanup)
+  // into exactly one release. It is reset when the route is entered again, so
+  // re-entering `/player/` releases normally on its next exit.
+  const releasedRef = useRef(false);
   useEffect(() => {
-    const handleLeave = () => {
-      releaseMpv();
+    releasedRef.current = false;
+    const leaveOnce = () => {
+      if (releasedRef.current) return;
+      releasedRef.current = true;
+      // Local state reset with NO engine pause (the engine is about to be
+      // destroyed — pausing it would only re-arm a binding).
+      releaseMpv(false);
+      // Then release the engine itself. Fire-and-forget: a failed release just
+      // leaves the engine warm, which is what a paused player did anyway.
+      void leavePlayerMpv();
     };
-    window.addEventListener('pagehide', handleLeave);
-    window.addEventListener('beforeunload', handleLeave);
+    window.addEventListener('pagehide', leaveOnce);
+    window.addEventListener('beforeunload', leaveOnce);
     return () => {
-      window.removeEventListener('pagehide', handleLeave);
-      window.removeEventListener('beforeunload', handleLeave);
-      releaseMpv();
+      window.removeEventListener('pagehide', leaveOnce);
+      window.removeEventListener('beforeunload', leaveOnce);
+      leaveOnce();
     };
   }, [releaseMpv]);
+
+  // Pre-warm the native engine as soon as the player route mounts, so pressing
+  // Play does not pay libmpv's ~180 ms cold start (GPU probe + option init).
+  // The engine comes up with no video output, so warming it early is invisible
+  // until the first real load. Fire-and-forget: a failed warm-up just means the
+  // first load behaves exactly as it did before this existed.
+  useEffect(() => {
+    void mpvWarmup();
+  }, []);
 
   // Shared subtitle-text pipeline: parse + replace cues (used by the P3
   // auto-load hook AND the P4 search modal).
@@ -1647,14 +1688,15 @@ export default function PlayerApp() {
       activeUrlRef.current = null;
       // Nothing is loaded into the engine any more: stop mirroring transport.
       // State is intentionally not touched here — this is an unmount cleanup.
-      const wasMpvActiveOrLoading =
-        mpvActiveRef.current || mpvNativeLoadPendingRef.current;
       mpvLoadEpochRef.current += 1;
       mpvNativeLoadPendingRef.current = false;
-      if (wasMpvActiveOrLoading) {
-        const pause = mpvLoadQueueRef.current.then(() => mpvPause());
-        mpvLoadQueueRef.current = pause.catch(() => {});
-      }
+      // Deliberately NO `mpv_pause()` here. Route exit is already released by
+      // the single leave effect above, which calls `leavePlayerMpv()`
+      // (`mpv_release`). Sending a pause from this unmount cleanup would land in
+      // a microtask AFTER that release, find no live engine, and re-arm a
+      // binding purely to pause a process that is already being torn down —
+      // the exact `:mpv` re-bind bug the leave effect exists to prevent. Local
+      // flags are still reset so a re-entry starts clean.
       mpvActiveRef.current = false;
       setMpvNativeCaptureLoading(false);
       setMpvNativeActive(false);

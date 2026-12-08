@@ -53,7 +53,7 @@ use initializing::TorrentStateInitializing;
 
 use self::paused::TorrentStatePaused;
 pub use self::stats::{TorrentStats, TorrentStatsState};
-pub use self::streaming::{FileStream, StreamOptions};
+pub use self::streaming::{FileStream, StreamKind, StreamOptions};
 
 // State machine transitions.
 //

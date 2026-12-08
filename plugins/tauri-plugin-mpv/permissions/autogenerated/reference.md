@@ -1,6 +1,6 @@
 ## Default Permission
 
-Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection and the native surface rectangle.
+Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle and the route warmup / release lifecycle.
 
 #### This default permission set includes the following:
 
@@ -10,10 +10,13 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 - `allow-mpv-seek`
 - `allow-mpv-get-time`
 - `allow-mpv-get-duration`
+- `allow-mpv-get-video-size`
 - `allow-mpv-screenshot`
 - `allow-mpv-set-sub-delay`
 - `allow-mpv-set-tracks`
 - `allow-mpv-set-bounds`
+- `allow-mpv-warmup`
+- `allow-mpv-release`
 
 ## Permission Table
 
@@ -183,6 +186,32 @@ Denies the mpv_play command without any pre-configured scope.
 <tr>
 <td>
 
+`mpv:allow-mpv-release`
+
+</td>
+<td>
+
+Enables the mpv_release command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-release`
+
+</td>
+<td>
+
+Denies the mpv_release command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `mpv:allow-mpv-screenshot`
 
 </td>
@@ -306,6 +335,32 @@ Enables the mpv_set_tracks command without any pre-configured scope.
 <td>
 
 Denies the mpv_set_tracks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:allow-mpv-warmup`
+
+</td>
+<td>
+
+Enables the mpv_warmup command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-warmup`
+
+</td>
+<td>
+
+Denies the mpv_warmup command without any pre-configured scope.
 
 </td>
 </tr>

@@ -5,10 +5,13 @@ const COMMANDS: &[&str] = &[
     "mpv_seek",
     "mpv_get_time",
     "mpv_get_duration",
+    "mpv_get_video_size",
     "mpv_screenshot",
     "mpv_set_sub_delay",
     "mpv_set_tracks",
     "mpv_set_bounds",
+    "mpv_warmup",
+    "mpv_release",
 ];
 
 fn main() {

@@ -1926,6 +1926,54 @@ export async function mpvPause(): Promise<void> {
   await mpvInvoke('plugin:mpv|mpv_pause');
 }
 
+/**
+ * Pre-warm the native engine while `/player/` mounts, ahead of any load.
+ *
+ * On Android this binds the `:mpv` service and runs libmpv's create/init (the
+ * ~180 ms GPU probe) behind the mount so pressing Play starts instantly. The
+ * engine comes up with no video output, so warming it early opens no window
+ * and draws nothing. On desktop it is a cheap no-op — the engine is created
+ * lazily on first use and kept for the process lifetime, so there is no cold
+ * start to hide.
+ *
+ * Best-effort: a missing or refused native half just means the first load pays
+ * the cold start as before, which is never worth surfacing to the user.
+ */
+export async function mpvWarmup(): Promise<void> {
+  await mpvInvoke('plugin:mpv|mpv_warmup');
+}
+
+/**
+ * Tear the native engine down because the player route is being LEFT.
+ *
+ * Deliberately separate from [`mpvPause`]: pausing keeps the warm `:mpv`
+ * process alive so a local↔torrent switch does not re-pay its cold start, while
+ * releasing on unmount / pagehide lets `:mpv` destroy libmpv and exit, costing
+ * zero battery and memory once the player is gone.
+ *
+ * Best-effort: outside Tauri, or when the native half is already gone, there is
+ * nothing to release and the call resolves without touching anything.
+ */
+export async function mpvRelease(): Promise<void> {
+  await mpvInvoke('plugin:mpv|mpv_release');
+}
+
+/**
+ * The ONE route-exit sequence, pinned here so it is unit-testable.
+ *
+ * Leaving `/player/` must call [`mpvRelease`] and NOTHING else. In particular it
+ * must never also send `plugin:mpv|mpv_pause`: `mpvRelease` runs synchronously
+ * through the bridge while a pause queued behind it lands in a microtask, so the
+ * engine would be unbound-and-gone by then and the pause would re-arm a binding
+ * (re-starting `:mpv`) purely to pause a process that is already being torn
+ * down. That is the exact re-bind bug this helper exists to prevent, so the
+ * release path is kept to a single command and callers cannot accidentally add a
+ * pause back in.
+ */
+export async function leavePlayerMpv(): Promise<void> {
+  await mpvRelease();
+}
+
 /** Absolute seek in seconds; non-finite targets are dropped before the IPC. */
 export async function mpvSeek(seconds: number): Promise<void> {
   if (!Number.isFinite(seconds)) return;
