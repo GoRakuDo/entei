@@ -284,9 +284,11 @@ impl RamPieceRegistry {
     }
 
     /// Update the selected range in place when a torrent is already registered.
-    /// (Called from unit tests; production uses `attach_handle_and_selected` /
-    /// `set_void_end`.)
-    #[cfg(test)]
+    /// Used when the user checks a DIFFERENT file in an already-warming torrent:
+    /// the store + handle are already wired (via `attach_handle_and_selected`),
+    /// so only the protected window needs to move to the newly-checked file.
+    /// A no-op when `selected` is `None` (never clears an established window) or
+    /// no store is registered under `torrent_id`.
     pub fn update_selected(&self, torrent_id: usize, selected: Option<SelectedFileRange>) {
         if let Some(t) = self.torrents.lock().get_mut(&torrent_id) {
             if let Some(selected) = selected {

@@ -140,11 +140,13 @@ flowchart TD
    - `/player/` マウント時に裏で `:mpv` サービスを `bindService` ＋ `MPVLib.create/init`（GPU `norm16` プローブ含む）まで完了させて待機し、再生ボタン押下時の起動遅延（約 180 ms）を **0 ms** に削減。`onPause` で再生停止して負荷を抑え、`/player/` 離脱時は即 `mpv_release` で libmpv/VO/EGL エンジン資源を即時破棄してバッテリー・メモリ負荷ゼロにする（`:mpv` サービスプロセス自体は Android OS の empty-service 回収に委ね、直後の再入場で kill 競合が起きない設計）。
 2. **Responsive 即返し ＋ MKV 71MB 仮想 Void スキップ ＋ mpv 最小プローブ（Phase 0〜3）**:
    - 71.5 MB フォント待ちと SHA-1 完了待ちを排除。
-3. **選択中 1 ファイル限定 Warmup Cache（L2 Head + L3 Tail・チェック時作成・切替時即置換）**:
-   - **モーダル一覧表示（`list_only` / 未チェック状態）**: **ダウンロード 0 バイト**を維持。
-   - **動画 1 本にチェックを入れた瞬間**: その 1 ファイル分のみに限定し、`only_files = Some(vec![])`（全ファイル DL 禁止）のまま短命 `FileStream` で **先頭 128 KiB（MKV 判定）→ Attachments 後の先頭 Head ゾーン（4〜8 MiB）＋ 末尾 Tail ゾーン（MKV Cues 用 4〜8 MiB）** を先行取得し、RAM（`RamPieceStore`）およびアプリキャッシュ配下の `warmup/`（本家 `internal/warmup` 相当）へ保存する。
-   - **別の動画ファイルへチェックを切り替えた瞬間**: 前のファイルの Warmup Cache（RAM チャンクおよび一時 warmup ファイル）を **0 ms で即座に破棄・削除** し、新しくチェックした 1 ファイルの Warmup Cache へ即座に切り替える（常に最大 1 ファイル分のみ保持）。
-   - **モーダルキャンセル・再生停止・アプリ終了・次回起動時**: 既存の自動クリーンアップ方針に従い、残存する Warmup Cache をすべて削除する。
+3. **選択中 1 ファイル限定 Warmup Cache（L2 Head + L3 Tail・チェック時作成・切替時即置換）**（実装実態に同期）:
+   - **モーダル一覧表示（`list_only` / 未チェック状態）**: **ダウンロード 0 バイト**を維持。`warmup_torrent_file` は空 `only_files = Some(vec![])` で session に追加するため、ピースは 1 つも通常 DL キューに入らない。
+   - **動画 1 本にチェックを入れた瞬間**: その 1 ファイル分のみに限定し、空 `only_files` のまま短命 `FileStream`（`StreamKind::Prefetch`・`PREFETCH_STREAM_READAHEAD_BYTES`）で **先頭 Head ゾーン（`WARMUP_HEAD_BYTES` = 4 MiB）＋ 末尾 Tail ゾーン（`WARMUP_TAIL_BYTES` = 4 MiB）** を先行取得（45 s タイムアウト `WARMUP_PULL_TIMEOUT`）し、RAM（共有 `RamPieceStore`）およびアプリキャッシュ配下の `warmup/<info_hash>/<video_index>/`（`head.bin` / `tail.bin` ミラー）へ保存する。
+   - **保護窓**: チェック時 `promote_warmup_pending` は warmed ファイルの `SelectedFileRange`（`offset_in_torrent` / `len`）を RAM registry に渡し、Head/Tail ピースが LRU 退避で消えないよう固定する。
+   - **別の動画ファイルへチェックを切り替えた瞬間**: 前のファイルの `WarmupGuard` を drop し、pull を abort ＋ `warmup/` ディレクトリを **同 1 call で削除** して新ファイルへ切替（常に最大 1 ファイル分のみ保持）。pull は `CancellationToken` を持ち、teardown 競合時は `write_warmup_mirror` を呼ばずに即 return するため、削除後にキャッシュが復活しない。
+   - **チェック解除（`cancel_torrent_warmup`）**: pull を abort ＋ cache dir を削除するが、entry 自体は保持する（`set_warmup(None)` のみ）。チェック ON → OFF → 再 ON や ON → OFF → そのまま再生（`select_torrent_files`）が同じハンドルを再利用でき、`UnknownTorrent` で行き止まりにならない。空 `only_files` で pull していたため、ディスク占有は cache dir 削除で 0 に戻る（0 バイト契約維持）。
+   - **モーダルキャンセル・再生停止・アプリ終了・次回起動時**: 既存の自動クリーンアップ方針に従い、残存する Warmup Cache をすべて削除する（`on_exit` の `warmup::purge_root` ＋起動時 sweep）。
 
 ---
 
@@ -168,7 +170,7 @@ flowchart TD
 | **Phase 2（Seek-Master・実装＋レビュー完了）** | `SeekSession`（旧 HTTP Range 強制中断・Tail/Header probe 非干渉・`HEAD` 非接触）＋ **Patch 2 後半（`StreamKind::Demand`/`Stream`/`Prefetch`）** ＋ `:mpv` `/player/` プレウォーム・離脱時 `mpv_release` | ① `relay.rs` 強制中断 & waker 発火・`Demand` ピン等テスト全 pass ② `librqbit` ティア順 21 テスト pass ③ `:mpv` warmup/release 37 テスト pass（実機ランダムシーク実測は次工程で併せて確認） |
 | **Phase 3（Responsive & Shield・実装完了）** | **Patch 2 残（`readable_run` / `pread_available` / `write_chunk` wake / `on_piece_hash_failed`）** ＋ `AdaptiveShield`（1回目破損 watchdog 起動・2回目 STRICT・継続破損時タイマー延長・シーク `reset()`・`notify` 直列化）＋ **Patch 4（`on_corruption` / セッション内 Peer Ban）** | ① `shield.rs`（30s 境界 / 継続攻撃 / reset 後回復 / race 検証）＆ `piece_store`（チャンク跨ぎ `pread_available` / 短ピース / 破損破棄）pass ② `librqbit` 実ピア RAM fast-path 決定論的検証（`test_responsive_fast_path_serves_every_byte_when_have_stays_false`）＋ 途中破損 `InvalidData` アボート ＋ 再取得 `seq + 1` 誤アボート防止テスト pass（Android 実機 TTFF 計測は APK ビルド時） |
 | **Phase 4（Streamer & PEXChurn・実装完了）** | `Streamer`（EWMA 消費速度・Stall-Risk ヒステリシス・Prefetch 抑制）＋ **Patch 3（PEXChurn 3s プローブ・30s クールダウン・second-chance・`set_warmup_active`）** | ① PEXChurn ユニットテスト 8 件 pass（3s プローブ、second-chance、30s クールダウン、ホスト単位性）② Streamer / EWMA / Stall-Risk ユニットテスト 17 件 pass（ヒステリシス、goodput=0 即 ON、クロスピース `readable_run`、`consume_idle` ガード）③ `tauri-plugin-modules` 206 テスト ＋ `librqbit` 110 テスト全緑通過 |
-| **Phase 5（Warmup Cache・サブ秒確定）** | 動画チェック時・選択中 1 ファイル限定 `WarmupCache`（L2 Head + L3 Tail ストレージ保存／別動画チェックで即削除・切替／キャンセル・終了時全消去）＋ 必要時 `try_steal` ETA 化 | ① 別動画切替時に旧 warmup ファイルが即削除される ② Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成 |
+| **Phase 5（Warmup Cache・サブ秒確定）** | 動画チェック時・選択中 1 ファイル限定 `WarmupCache`（L2 Head + L3 Tail ストレージ保存／別動画チェックで即削除・切替／キャンセル時 entry 保持・終了時全消去）＋ 必要時 `try_steal` ETA 化 | ① コード実装済み・単体テスト pass（別動画切替時に旧 warmup ファイルが即削除されること・チェック解除後に再チェック／再生が `UnknownTorrent` にならないこと）② Infinix X693 実機で「Streaming Sekarang」→ 初回フレーム **< 1.0s** を 5 回中央値で実測達成（**コード実装済み／Infinix 実機未測定** — ルール #1742 準拠） |
 
 ---
 

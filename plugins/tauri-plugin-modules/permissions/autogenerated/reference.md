@@ -34,6 +34,8 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-select-torrent-files`
 - `allow-inspect-torrent-tracks`
 - `allow-cancel-torrent`
+- `allow-warmup-torrent-file`
+- `allow-cancel-torrent-warmup`
 - `allow-get-video-info`
 - `allow-stream-youtube`
 - `allow-modules-ytdlp-status`
@@ -107,6 +109,32 @@ Enables the cancel_torrent command without any pre-configured scope.
 <td>
 
 Denies the cancel_torrent command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-cancel-torrent-warmup`
+
+</td>
+<td>
+
+Enables the cancel_torrent_warmup command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-cancel-torrent-warmup`
+
+</td>
+<td>
+
+Denies the cancel_torrent_warmup command without any pre-configured scope.
 
 </td>
 </tr>
@@ -887,6 +915,32 @@ Enables the stream_youtube command without any pre-configured scope.
 <td>
 
 Denies the stream_youtube command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-warmup-torrent-file`
+
+</td>
+<td>
+
+Enables the warmup_torrent_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-warmup-torrent-file`
+
+</td>
+<td>
+
+Denies the warmup_torrent_file command without any pre-configured scope.
 
 </td>
 </tr>

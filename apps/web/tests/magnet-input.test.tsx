@@ -136,6 +136,32 @@ describe('MagnetInput — direct Tauri torrent flow', () => {
       .toEqual({ id: 'torrent-2', videoIndex: 0, subtitleIndex: 1 });
   });
 
+  it('warms up a checked video and cancels the warmup when it is unticked', async () => {
+    const { calls } = installTauri({
+      'plugin:modules|add_torrent': () => ({ id: 'torrent-5', name: 'Movie', files: FILES }),
+      'plugin:modules|warmup_torrent_file': () => null,
+      'plugin:modules|cancel_torrent_warmup': () => null,
+    });
+    render(<MagnetInput {...defaultProps} />);
+    await createTorrent();
+
+    // Checking a video fires the warmup IPC with that file's index.
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('video: movie.mkv'));
+      await Promise.resolve();
+    });
+    expect(calls.find((call) => call.command === 'plugin:modules|warmup_torrent_file')?.args)
+      .toEqual({ id: 'torrent-5', videoIndex: 0 });
+
+    // Unticking the same video stops the pull through the cancel IPC.
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('video: movie.mkv'));
+      await Promise.resolve();
+    });
+    expect(calls.find((call) => call.command === 'plugin:modules|cancel_torrent_warmup')?.args)
+      .toEqual({ id: 'torrent-5' });
+  });
+
   it('cancels an unselected torrent when the dialog is dismissed', async () => {
     const { calls } = installTauri({
       'plugin:modules|add_torrent': () => ({ id: 'torrent-3', name: 'Movie', files: FILES }),

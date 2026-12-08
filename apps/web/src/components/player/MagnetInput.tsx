@@ -21,8 +21,10 @@ import { trace, traceError } from '@/features/trace/trace-logger';
 import {
   addTorrentDirect,
   cancelTorrentDirect,
+  cancelTorrentWarmupDirect,
   getTorrentStatusDirect,
   selectTorrentFilesDirect,
+  warmupTorrentFileDirect,
   type DirectTorrentFile,
 } from '@/features/player/tauri-bridge';
 
@@ -283,6 +285,8 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
   const jobIdRef = useRef<string | null>(null);
   const epochRef = useRef(0);
   const settleRef = useRef<Promise<void> | null>(null);
+  /** File index currently pre-warmed for `jobIdRef.current`, or null. */
+  const warmIndexRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -290,6 +294,7 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
       mountedRef.current = false;
       const abandonedId = jobIdRef.current;
       jobIdRef.current = null;
+      warmIndexRef.current = null;
       if (abandonedId) void cancelTorrentDirect(abandonedId).catch(() => undefined);
     };
   }, []);
@@ -328,6 +333,14 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
     epochRef.current += 1;
     const attempt = epochRef.current;
     jobIdRef.current = null;
+    // Abort any in-flight warmup first (early abort), then drop the whole
+    // torrent session — `cancelTorrentDirect` also deletes the streaming cache
+    // the warmup wrote, so this is belt-and-braces against a not-yet-live
+    // torrent where the warmup abort alone would be the only cleanup.
+    if (warmIndexRef.current !== null) {
+      void cancelTorrentWarmupDirect(id).catch(() => undefined);
+      warmIndexRef.current = null;
+    }
     setJobId('');
     setEntries([]);
     setVideoId('');
@@ -378,6 +391,7 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
     if (existingJobId) {
       void cancelTorrentDirect(existingJobId).catch(() => undefined);
       jobIdRef.current = null;
+      warmIndexRef.current = null;
       setJobId('');
       setEntries([]);
       setVideoId('');
@@ -514,6 +528,9 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
       if (attempt !== epochRef.current || !mountedRef.current || !openRef.current) return;
       const selected = entries.find((file) => file.id === videoId);
       jobIdRef.current = null;
+      // The selected video's warmup has served its purpose (it became the live
+      // selection); clear the tracker so no later cancel re-aborts a stale index.
+      warmIndexRef.current = null;
       directFilesRef.current = [];
       setPhase('input');
       setMagnet('');
@@ -532,8 +549,27 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
   }, [dict.firefoxUnsupported, entries, jobId, onJobAccepted, subtitleId, videoId]);
 
   const handleCheckboxChange = useCallback((entry: FileEntry, checked: boolean) => {
-    if (entry.kind === 'video') setVideoId(checked && entry.id ? entry.id : '');
-    else if (entry.kind === 'subtitle') setSubtitleId(checked && entry.id ? entry.id : '');
+    if (entry.kind === 'video') {
+      setVideoId(checked && entry.id ? entry.id : '');
+      const id = jobIdRef.current;
+      const videoIndex = checked && entry.id ? directIndexFromId(entry.id) : null;
+      if (id && videoIndex !== null) {
+        // Tick ON: start pre-warming this video right away so the first pieces
+        // are local by the time the user presses play. Fire-and-forget — a
+        // failed warmup is invisible (the real download happens on select).
+        warmIndexRef.current = videoIndex;
+        void warmupTorrentFileDirect(id, videoIndex).catch(() => undefined);
+      } else if (id && !checked) {
+        // Tick OFF: stop pulling pieces for the video the user no longer wants.
+        warmIndexRef.current = null;
+        void cancelTorrentWarmupDirect(id).catch(() => undefined);
+      }
+      // Switching from one video to another lands in the tick-ON branch: the
+      // plugin aborts the previous warmup and drops its cache before pulling
+      // the new index, so no explicit untick of the old file is needed.
+    } else if (entry.kind === 'subtitle') {
+      setSubtitleId(checked && entry.id ? entry.id : '');
+    }
   }, []);
 
   const busy = phase === 'creating' || phase === 'submitting' || phase === 'settling';

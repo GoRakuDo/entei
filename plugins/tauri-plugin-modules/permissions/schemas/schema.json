@@ -319,6 +319,18 @@
           "markdownDescription": "Denies the cancel_torrent command without any pre-configured scope."
         },
         {
+          "description": "Enables the cancel_torrent_warmup command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-torrent-warmup",
+          "markdownDescription": "Enables the cancel_torrent_warmup command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_torrent_warmup command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-torrent-warmup",
+          "markdownDescription": "Denies the cancel_torrent_warmup command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_torrent_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-torrent-status",
@@ -679,6 +691,18 @@
           "markdownDescription": "Denies the stream_youtube command without any pre-configured scope."
         },
         {
+          "description": "Enables the warmup_torrent_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-warmup-torrent-file",
+          "markdownDescription": "Enables the warmup_torrent_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the warmup_torrent_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-warmup-torrent-file",
+          "markdownDescription": "Denies the warmup_torrent_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the yomitan_delete_dictionary command without any pre-configured scope.",
           "type": "string",
           "const": "allow-yomitan-delete-dictionary",
@@ -835,10 +859,10 @@
           "markdownDescription": "Denies the yomitan_toggle_dictionary command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshiko, Yomitan, and the Android AnkiDroid transport.\n#### This default permission set includes:\n\n- `allow-modules-jimaku-search-entries`\n- `allow-modules-jimaku-search-entries-combined`\n- `allow-modules-jimaku-entry-files`\n- `allow-modules-jimaku-download-subtitle`\n- `allow-modules-nadeshiko-search`\n- `allow-modules-nadeshiko-segment-context`\n- `allow-modules-nadeshiko-user-me`\n- `allow-modules-clipboard-read-text`\n- `allow-modules-fetch-text`\n- `allow-modules-write-text-file`\n- `allow-modules-download-apkg`\n- `allow-modules-open-apkg`\n- `allow-yomitan-import-dictionary`\n- `allow-yomitan-import-dictionary-dexie`\n- `allow-yomitan-export-dictionary-dexie`\n- `allow-yomitan-list-dictionaries`\n- `allow-yomitan-toggle-dictionary`\n- `allow-yomitan-delete-dictionary`\n- `allow-yomitan-find-terms`\n- `allow-yomitan-find-terms-bulk`\n- `allow-yomitan-find-term-meta-bulk`\n- `allow-yomitan-find-kanji-bulk`\n- `allow-yomitan-find-tags-bulk`\n- `allow-yomitan-find-kanji`\n- `allow-yomitan-get-storage-usage`\n- `allow-add-torrent`\n- `allow-get-torrent-status`\n- `allow-select-torrent-files`\n- `allow-inspect-torrent-tracks`\n- `allow-cancel-torrent`\n- `allow-get-video-info`\n- `allow-stream-youtube`\n- `allow-modules-ytdlp-status`\n- `allow-modules-ytdlp-install`\n- `allow-modules-ytdlp-remove`\n- `allow-modules-ankidroid-request`\n- `allow-modules-ankidroid-check-connection`\n- `allow-modules-android-stage-content-uri`\n- `allow-modules-android-clear-staged-file`\n- `allow-modules-android-export-dictionaries-to-uri`\n- `allow-modules-android-write-text-to-uri`\n- `allow-modules-android-read-text-from-uri`\n- `allow-modules-android-set-status-bar-visible`\n- `allow-modules-android-resolve-content-uri-name`\n- `allow-modules-android-serve-content-uri`",
+          "description": "Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshiko, Yomitan, and the Android AnkiDroid transport.\n#### This default permission set includes:\n\n- `allow-modules-jimaku-search-entries`\n- `allow-modules-jimaku-search-entries-combined`\n- `allow-modules-jimaku-entry-files`\n- `allow-modules-jimaku-download-subtitle`\n- `allow-modules-nadeshiko-search`\n- `allow-modules-nadeshiko-segment-context`\n- `allow-modules-nadeshiko-user-me`\n- `allow-modules-clipboard-read-text`\n- `allow-modules-fetch-text`\n- `allow-modules-write-text-file`\n- `allow-modules-download-apkg`\n- `allow-modules-open-apkg`\n- `allow-yomitan-import-dictionary`\n- `allow-yomitan-import-dictionary-dexie`\n- `allow-yomitan-export-dictionary-dexie`\n- `allow-yomitan-list-dictionaries`\n- `allow-yomitan-toggle-dictionary`\n- `allow-yomitan-delete-dictionary`\n- `allow-yomitan-find-terms`\n- `allow-yomitan-find-terms-bulk`\n- `allow-yomitan-find-term-meta-bulk`\n- `allow-yomitan-find-kanji-bulk`\n- `allow-yomitan-find-tags-bulk`\n- `allow-yomitan-find-kanji`\n- `allow-yomitan-get-storage-usage`\n- `allow-add-torrent`\n- `allow-get-torrent-status`\n- `allow-select-torrent-files`\n- `allow-inspect-torrent-tracks`\n- `allow-cancel-torrent`\n- `allow-warmup-torrent-file`\n- `allow-cancel-torrent-warmup`\n- `allow-get-video-info`\n- `allow-stream-youtube`\n- `allow-modules-ytdlp-status`\n- `allow-modules-ytdlp-install`\n- `allow-modules-ytdlp-remove`\n- `allow-modules-ankidroid-request`\n- `allow-modules-ankidroid-check-connection`\n- `allow-modules-android-stage-content-uri`\n- `allow-modules-android-clear-staged-file`\n- `allow-modules-android-export-dictionaries-to-uri`\n- `allow-modules-android-write-text-to-uri`\n- `allow-modules-android-read-text-from-uri`\n- `allow-modules-android-set-status-bar-visible`\n- `allow-modules-android-resolve-content-uri-name`\n- `allow-modules-android-serve-content-uri`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshiko, Yomitan, and the Android AnkiDroid transport.\n#### This default permission set includes:\n\n- `allow-modules-jimaku-search-entries`\n- `allow-modules-jimaku-search-entries-combined`\n- `allow-modules-jimaku-entry-files`\n- `allow-modules-jimaku-download-subtitle`\n- `allow-modules-nadeshiko-search`\n- `allow-modules-nadeshiko-segment-context`\n- `allow-modules-nadeshiko-user-me`\n- `allow-modules-clipboard-read-text`\n- `allow-modules-fetch-text`\n- `allow-modules-write-text-file`\n- `allow-modules-download-apkg`\n- `allow-modules-open-apkg`\n- `allow-yomitan-import-dictionary`\n- `allow-yomitan-import-dictionary-dexie`\n- `allow-yomitan-export-dictionary-dexie`\n- `allow-yomitan-list-dictionaries`\n- `allow-yomitan-toggle-dictionary`\n- `allow-yomitan-delete-dictionary`\n- `allow-yomitan-find-terms`\n- `allow-yomitan-find-terms-bulk`\n- `allow-yomitan-find-term-meta-bulk`\n- `allow-yomitan-find-kanji-bulk`\n- `allow-yomitan-find-tags-bulk`\n- `allow-yomitan-find-kanji`\n- `allow-yomitan-get-storage-usage`\n- `allow-add-torrent`\n- `allow-get-torrent-status`\n- `allow-select-torrent-files`\n- `allow-inspect-torrent-tracks`\n- `allow-cancel-torrent`\n- `allow-get-video-info`\n- `allow-stream-youtube`\n- `allow-modules-ytdlp-status`\n- `allow-modules-ytdlp-install`\n- `allow-modules-ytdlp-remove`\n- `allow-modules-ankidroid-request`\n- `allow-modules-ankidroid-check-connection`\n- `allow-modules-android-stage-content-uri`\n- `allow-modules-android-clear-staged-file`\n- `allow-modules-android-export-dictionaries-to-uri`\n- `allow-modules-android-write-text-to-uri`\n- `allow-modules-android-read-text-from-uri`\n- `allow-modules-android-set-status-bar-visible`\n- `allow-modules-android-resolve-content-uri-name`\n- `allow-modules-android-serve-content-uri`"
+          "markdownDescription": "Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshiko, Yomitan, and the Android AnkiDroid transport.\n#### This default permission set includes:\n\n- `allow-modules-jimaku-search-entries`\n- `allow-modules-jimaku-search-entries-combined`\n- `allow-modules-jimaku-entry-files`\n- `allow-modules-jimaku-download-subtitle`\n- `allow-modules-nadeshiko-search`\n- `allow-modules-nadeshiko-segment-context`\n- `allow-modules-nadeshiko-user-me`\n- `allow-modules-clipboard-read-text`\n- `allow-modules-fetch-text`\n- `allow-modules-write-text-file`\n- `allow-modules-download-apkg`\n- `allow-modules-open-apkg`\n- `allow-yomitan-import-dictionary`\n- `allow-yomitan-import-dictionary-dexie`\n- `allow-yomitan-export-dictionary-dexie`\n- `allow-yomitan-list-dictionaries`\n- `allow-yomitan-toggle-dictionary`\n- `allow-yomitan-delete-dictionary`\n- `allow-yomitan-find-terms`\n- `allow-yomitan-find-terms-bulk`\n- `allow-yomitan-find-term-meta-bulk`\n- `allow-yomitan-find-kanji-bulk`\n- `allow-yomitan-find-tags-bulk`\n- `allow-yomitan-find-kanji`\n- `allow-yomitan-get-storage-usage`\n- `allow-add-torrent`\n- `allow-get-torrent-status`\n- `allow-select-torrent-files`\n- `allow-inspect-torrent-tracks`\n- `allow-cancel-torrent`\n- `allow-warmup-torrent-file`\n- `allow-cancel-torrent-warmup`\n- `allow-get-video-info`\n- `allow-stream-youtube`\n- `allow-modules-ytdlp-status`\n- `allow-modules-ytdlp-install`\n- `allow-modules-ytdlp-remove`\n- `allow-modules-ankidroid-request`\n- `allow-modules-ankidroid-check-connection`\n- `allow-modules-android-stage-content-uri`\n- `allow-modules-android-clear-staged-file`\n- `allow-modules-android-export-dictionaries-to-uri`\n- `allow-modules-android-write-text-to-uri`\n- `allow-modules-android-read-text-from-uri`\n- `allow-modules-android-set-status-bar-visible`\n- `allow-modules-android-resolve-content-uri-name`\n- `allow-modules-android-serve-content-uri`"
         }
       ]
     }

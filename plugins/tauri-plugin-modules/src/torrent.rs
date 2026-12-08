@@ -21,11 +21,12 @@
 pub mod mkv;
 mod relay;
 pub mod tentacle;
+pub mod warmup;
 
 pub use mkv::{MkvTrackInfo, MkvTrackReport};
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -44,6 +45,7 @@ use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use tentacle::{AdaptiveShield, RamPieceRegistry, SelectedFileRange};
+use warmup::WarmupGuard;
 #[cfg(test)]
 use tentacle::RamPieceStore;
 
@@ -122,6 +124,22 @@ const STALL_RISK_POLL: Duration = Duration::from_secs(1);
 
 /// Read granularity while pulling the tail.
 const TAIL_PREFETCH_CHUNK: usize = 64 * 1024;
+
+/// Warmup head window (design §3.6): the leading Matroska header + first
+/// playback cluster (4 MiB). Pulled through a Verified-only `FileStream` the
+/// moment a file is checked, so the playback's first GET is served from RAM.
+const WARMUP_HEAD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Warmup tail window (design §3.6): the last 4 MiB carrying the Matroska Cues /
+/// SeekHead so the player's early tail probe is answered instantly.
+const WARMUP_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read granularity of one warmup pull pass.
+const WARMUP_CHUNK: usize = 64 * 1024;
+
+/// Wall-clock budget for one warmup pull (head + tail). Bounded so a cold swarm
+/// cannot hold the task forever; the shared RAM store keeps whatever landed.
+const WARMUP_PULL_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Readahead window handed to every background prefetch stream (head bootstrap
 /// and tail prefetch).
@@ -349,11 +367,40 @@ enum Entry {
         /// Range GET. Aborted through [`HeadBootstrapGuard`]'s drop like the
         /// tail stream.
         head_bootstrap: Option<HeadBootstrapGuard>,
+        /// Selecting-one-file warmup pull (design §3.6) started while the user
+        /// had this file checked in the modal. Aborted (via
+        /// [`WarmupGuard`]'s drop) when a different file is checked, playback
+        /// begins, `cancel_torrent_warmup` fires, or the torrent is torn down,
+        /// so at most one warmed file is ever kept. The warmed pieces live in
+        /// the shared `RamPieceStore`, which playback reuses for a
+        /// no-network-wait first GET.
+        warmup: Option<WarmupGuard>,
+    },
+    /// A warmup was requested before the torrent was ever added to the session
+    /// (`list_only` state): the pull first promotes the torrent to a live
+    /// handle (session-add ONLY, `only_files` empty so nothing is queued), then
+    /// warms from that handle. No relay URL is registered, so this state keeps
+    /// downloading at 0 bytes while still priming the shared RAM store for the
+    /// later `select_torrent_files`. Only the live handle / shield / infohash
+    /// are carried (the video length is re-read per call in
+    /// `warmup_torrent_file`, so switching which file is checked needs no state).
+    WarmupPending {
+        torrent_id: usize,
+        handle: TorrentHandle,
+        shield: Arc<AdaptiveShield>,
+        info_hash: String,
+        warmup: Option<WarmupGuard>,
     },
 }
 
 pub struct TorrentState {
     download_dir: PathBuf,
+    /// Root of the selecting-one-file Warmup Cache (`<app_cache>/warmup`,
+    /// design §3.6). Outside `download_dir` on purpose: `purge_download_dir`
+    /// clears the torrent folder, and the warm cache lives a directory above
+    /// it so a startup / teardown sweep ([`warmup::purge_root`]) can drop every
+    /// warmed file without touching anything else.
+    warmup_root: PathBuf,
     session: Mutex<Option<Arc<Session>>>,
     entries: StdMutex<HashMap<String, Entry>>,
     /// Monotonic plugin-level id source.
@@ -374,8 +421,13 @@ pub struct TorrentState {
 
 impl TorrentState {
     fn new(download_dir: PathBuf) -> Self {
+        let warmup_root = download_dir
+            .parent()
+            .unwrap_or(&download_dir)
+            .join("warmup");
         Self {
             download_dir,
+            warmup_root,
             session: Mutex::new(None),
             entries: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
@@ -387,6 +439,11 @@ impl TorrentState {
 
     fn next_id(&self) -> String {
         format!("torrent-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The selecting-one-file Warmup Cache root (`<app_cache>/warmup`).
+    pub(crate) fn warmup_root(&self) -> &PathBuf {
+        &self.warmup_root
     }
 
     /// Current session handle, if the session was already started.
@@ -467,6 +524,70 @@ impl TorrentState {
         // guarantees at most one sweeper across every retry.
         self.start_sweeper();
         Ok(session)
+    }
+
+    /// Promote a `Metadata`-only entry to [`Entry::WarmupPending`] after a
+    /// warmup call added the torrent to the session. The new entry REPLACES the
+    /// metadata one and carries the pull's guard, so a later
+    /// [`Self::select_torrent_files`] reuses the same handle (warmed RAM) via
+    /// [`SelectionSource::WarmupPending`]. `video_index` is the file being warmed;
+    /// its [`SelectedFileRange`] is handed to the RAM registry so the warmed
+    /// head/tail pieces stay pinned and cannot be evicted by the LRU before
+    /// playback begins.
+    fn promote_warmup_pending(
+        &self,
+        id: &str,
+        new_torrent_id: usize,
+        handle: TorrentHandle,
+        shield: Arc<AdaptiveShield>,
+        pending: &PendingTorrent,
+        video_index: usize,
+    ) -> Result<(), TorrentError> {
+        {
+            let mut entries = self.entries_lock()?;
+            // Abort the prefetch of any sibling entry of the same torrent so
+            // only one live handle survives the promotion.
+            entries.retain(|_, entry| {
+                let same_torrent = match entry {
+                    Entry::Active { torrent_id, .. } | Entry::WarmupPending { torrent_id, .. } => {
+                        *torrent_id == new_torrent_id
+                    }
+                    Entry::Metadata { .. } => false,
+                };
+                if same_torrent {
+                    TorrentState::abort_entry_tail_prefetch(entry);
+                    false
+                } else {
+                    true
+                }
+            });
+            entries.insert(
+                id.to_string(),
+                Entry::WarmupPending {
+                    torrent_id: new_torrent_id,
+                    handle: handle.clone(),
+                    shield,
+                    info_hash: pending.info_hash.clone(),
+                    warmup: None,
+                },
+            );
+        }
+        // Hand the RAM registry the live handle plus the warmed file's range so
+        // the sweeper protects exactly the pieces the warmup pull lands (head +
+        // tail) and they survive LRU eviction until playback starts. The store
+        // itself was already registered by the factory's `create()`.
+        let selected = handle.with_metadata(|m| {
+            m.file_infos.get(video_index).map(|fi| SelectedFileRange {
+                file_id: video_index,
+                offset_in_torrent: fi.offset_in_torrent,
+                len: fi.len,
+                void_end: None,
+            })
+        })
+        .ok()
+        .flatten();
+        self.ram_registry.attach_handle_and_selected(new_torrent_id, &handle, selected);
+        Ok(())
     }
 
     /// Start the background sweeper task once. Called from `session()` after the
@@ -557,18 +678,29 @@ impl TorrentState {
             if other_id == id {
                 return true;
             }
-            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, .. } = entry {
+            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, warmup, .. } = entry {
                 if *other == torrent_id {
                     abort_tail_prefetch(tail_prefetch);
                     abort_head_bootstrap(head_bootstrap);
+                    abort_warmup(warmup);
                     return false;
                 }
             }
             true
         });
-        if let Some(Entry::Active { tail_prefetch, head_bootstrap, .. }) = entries.get_mut(id) {
-            abort_tail_prefetch(tail_prefetch);
-            abort_head_bootstrap(head_bootstrap);
+        if let Some(entry) = entries.get_mut(id) {
+            match entry {
+                Entry::Active { tail_prefetch, head_bootstrap, warmup, .. } => {
+                    abort_tail_prefetch(tail_prefetch);
+                    abort_head_bootstrap(head_bootstrap);
+                    abort_warmup(warmup);
+                }
+                // Promoting a `WarmupPending` to `Active` also aborts its
+                // selecting-one-file pull and deletes its warmed cache dir;
+                // the already-landed RAM pieces survive in the shared store.
+                Entry::WarmupPending { warmup, .. } => abort_warmup(warmup),
+                Entry::Metadata { .. } => {}
+            }
         }
         entries.insert(
             id.to_string(),
@@ -578,6 +710,7 @@ impl TorrentState {
                 shield,
                 tail_prefetch: None,
                 head_bootstrap: None,
+                warmup: None,
             },
         );
         Ok(())
@@ -621,6 +754,36 @@ impl TorrentState {
         Ok(())
     }
 
+    /// Install (replacing and aborting any previous) the selecting-one-file
+    /// warmup pull of an entry.
+    ///
+    /// Replacing a guard for a *different* `video_index` aborts the old pull
+    /// and deletes the old warmed-file directory in the same call, keeping at
+    /// most one warmed file on disk (design §3.6).
+    fn set_warmup(&self, id: &str, warmup: Option<WarmupGuard>) -> Result<(), TorrentError> {
+        let mut entries = self.entries_lock()?;
+        let Some(entry) = entries.get_mut(id) else {
+            drop(warmup);
+            return Ok(());
+        };
+        match entry {
+            Entry::Active { warmup: slot, .. } | Entry::WarmupPending { warmup: slot, .. } => {
+                abort_warmup(slot);
+                *slot = warmup;
+                Ok(())
+            }
+            // Metadata: the torrent was never added, so there is nothing to
+            // hang a warmup on; abort the fresh pull and report the caller
+            // should promote first.
+            Entry::Metadata { .. } => {
+                drop(warmup);
+                Err(TorrentError::Operation(
+                    "cannot warm up before the torrent is added".into(),
+                ))
+            }
+        }
+    }
+
     /// Abort every background prefetch (tail + head) of an entry that is being
     /// torn down.
     ///
@@ -628,14 +791,19 @@ impl TorrentState {
     /// this is only an explicit belt-and-braces call on the paths that replace
     /// or discard an active entry.
     fn abort_entry_tail_prefetch(entry: &mut Entry) {
-        if let Entry::Active {
-            tail_prefetch,
-            head_bootstrap,
-            ..
-        } = entry
-        {
-            abort_tail_prefetch(tail_prefetch);
-            abort_head_bootstrap(head_bootstrap);
+        match entry {
+            Entry::Active {
+                tail_prefetch,
+                head_bootstrap,
+                warmup,
+                ..
+            } => {
+                abort_tail_prefetch(tail_prefetch);
+                abort_head_bootstrap(head_bootstrap);
+                abort_warmup(warmup);
+            }
+            Entry::WarmupPending { warmup, .. } => abort_warmup(warmup),
+            Entry::Metadata { .. } => {}
         }
     }
 }
@@ -839,6 +1007,13 @@ fn abort_tail_prefetch(handle: &mut Option<TailPrefetchGuard>) {
 
 /// Abort a still-running head bootstrap, if any.
 fn abort_head_bootstrap(handle: &mut Option<HeadBootstrapGuard>) {
+    if let Some(guard) = handle.take() {
+        guard.abort();
+    }
+}
+
+/// Abort a still-running warmup pull and delete its warmed-file cache (if any).
+fn abort_warmup(handle: &mut Option<WarmupGuard>) {
     if let Some(guard) = handle.take() {
         guard.abort();
     }
@@ -1318,7 +1493,7 @@ pub async fn get_torrent_status(
             info_hash,
             state: metadata,
         } => metadata_status(&id, info_hash, &metadata.borrow()),
-        Entry::Active { handle, .. } => status_of(&id, handle),
+        Entry::Active { handle, .. } | Entry::WarmupPending { handle, .. } => status_of(&id, handle),
     })
 }
 
@@ -1332,14 +1507,17 @@ pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -
         relay.unregister_torrent(&id);
     }
 
-    let Entry::Active {
-        torrent_id,
-        handle,
-        ..
-    } = entry
-    else {
-        // Metadata-only entry: nothing was ever written to disk.
-        return Ok(());
+    // Decompose whichever live variant we hold (`Active` or a `WarmupPending`
+    // that promoted the torrent before playback) so BOTH tear down the same way:
+    // pause -> `session.delete` -> `detach_torrent`. Skipping the live
+    // `WarmupPending` here used to early-return and leak the session entry (the
+    // torrent kept seeding/reading 0-byte-listed files) and its RAM registry
+    // bytes. A `Metadata`-only entry never wrote a byte, so it is a true no-op.
+    let (torrent_id, handle) = match entry {
+        Entry::Active { torrent_id, handle, .. } | Entry::WarmupPending { torrent_id, handle, .. } => {
+            (torrent_id, handle)
+        }
+        Entry::Metadata { .. } => return Ok(()),
     };
 
     let Some(session) = state.session_opt().await else {
@@ -1360,6 +1538,349 @@ pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -
     Ok(())
 }
 
+/// Warm up ONE video's head + tail windows before playback starts (design §3.6).
+///
+/// Called the moment the user checks a video in the modal's file list. Exactly
+/// one file is warmed at a time: checking a different file aborts the previous
+/// pull and deletes its warmed cache in the same call, so at most one warmed
+/// file is ever kept. While the modal is only listing (`list_only`), this is the
+/// only thing that has primed any bytes; the download stays at 0 bytes until a
+/// file is checked.
+///
+/// The pulled pieces land in the process-wide [`RamPieceRegistry`] (the SAME
+/// store the playback stream reads), so when `select_torrent_files` later mounts
+/// this very file its first GET is served from RAM with no network wait. A small
+/// `head.bin` / `tail.bin` mirror is written under `warmup/<info_hash>/<index>/`
+/// as the deletable artifact the switching / cancel paths can drop in one call.
+#[tauri::command]
+pub async fn warmup_torrent_file(
+    state: tauri::State<'_, TorrentState>,
+    id: String,
+    video_index: usize,
+) -> Result<(), String> {
+    let entry = state.entry(&id).map_err(|err| err.message())?;
+    // Resolve the warm target from whichever state the torrent is in. A warmup
+    // before the torrent was ever added promotes it to a live handle here (an
+    // empty `only_files`, so nothing is queued and the 0-byte-listing contract
+    // holds); a re-warmup of an already-live torrent reuses its handle and
+    // simply replaces the pull.
+    let (handle, _shield, _info_hash, video_len, cache_dir) = match entry {
+        Entry::Metadata { info_hash: _, state: metadata } => {
+            let pending = match metadata.borrow().clone() {
+                Metadata::Ready(pending) => pending,
+                Metadata::Resolving => {
+                    return Err(TorrentError::Operation(
+                        "metadata is still resolving".into(),
+                    )
+                    .message())
+                }
+                Metadata::Failed(error) => return Err(TorrentError::Operation(error).message()),
+            };
+            let video = find_file(&pending.files, video_index).map_err(|err| err.message())?;
+            let session = state.session().await.map_err(|err| err.message())?;
+            let shield = AdaptiveShield::new(true);
+            let response = session
+                .add_torrent(
+                    AddTorrent::TorrentFileBytes(pending.torrent_bytes.clone()),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        // Warmup pulls ONLY through a FileStream; the normal
+                        // download queue must stay empty so the torrent keeps
+                        // downloading 0 bytes until playback begins.
+                        only_files: Some(Vec::new()),
+                        initial_peers: Some(pending.seen_peers.clone()),
+                        on_corruption: {
+                            let s = Arc::clone(&shield);
+                            Some(Arc::new(move |piece_index: u32| {
+                                s.on_corruption(piece_index);
+                            }))
+                        },
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|err| TorrentError::Operation(format!("{err:#}")).message())?;
+            let handle = response.into_handle().ok_or_else(|| {
+                TorrentError::Operation("torrent was only listed, not started".into()).message()
+            })?;
+            // Keep the responsive latch in step with the shield exactly like
+            // `select_torrent_files` does, so a shield flip during warmup is
+            // already reflected when playback starts.
+            let weak_handle = Arc::downgrade(&handle);
+            shield.set_on_mode_change(move |allowed| {
+                if let Some(h) = weak_handle.upgrade() {
+                    h.set_responsive_allowed(allowed);
+                }
+            });
+            let dir = warmup::cache_dir(state.warmup_root(), &pending.info_hash, video_index);
+            state
+                .promote_warmup_pending(
+                    &id,
+                    handle.id(),
+                    handle.clone(),
+                    Arc::clone(&shield),
+                    &pending,
+                    video_index,
+                )
+                .map_err(|err| err.message())?;
+            (handle, shield, pending.info_hash, video.length, dir)
+        }
+        Entry::WarmupPending { handle, shield, info_hash, .. } => {
+            // Re-checking a file (same or different) in an already-warming
+            // torrent: reuse the live handle and just replace the pull. The
+            // old pull + cache dir are dropped in `set_warmup`, so switching
+            // videos keeps at most one warmed file on disk. The length is read
+            // fresh because the newly-checked file may differ from the one the
+            // pull was originally started for.
+            let video_len = handle
+                .with_metadata(|m| {
+                    m.file_infos
+                        .get(video_index)
+                        .map(|fi| fi.len)
+                })
+                .unwrap_or(None)
+                .unwrap_or(0);
+            let dir = warmup::cache_dir(state.warmup_root(), &info_hash, video_index);
+            // A re-warmup of an already-live torrent may target a DIFFERENT
+            // file than the pull originally started for. Re-point the RAM
+            // registry's protected window at the newly-checked file so its
+            // head/tail pieces stay pinned (the store + handle are already
+            // wired; only the selected range needs to move).
+            let selected = handle.with_metadata(|m| {
+                m.file_infos.get(video_index).map(|fi| SelectedFileRange {
+                    file_id: video_index,
+                    offset_in_torrent: fi.offset_in_torrent,
+                    len: fi.len,
+                    void_end: None,
+                })
+            })
+            .ok()
+            .flatten();
+            state
+                .ram_registry
+                .update_selected(handle.id(), selected);
+            (handle, shield, info_hash, video_len, dir)
+        }
+        // Playback has already begun, so the modal is gone and there is
+        // nothing to warm for: refuse instead of churning a pull nobody will
+        // consume.
+        Entry::Active { .. } => {
+            return Err(TorrentError::Operation(
+                "torrent is already playing; nothing to warm up".into(),
+            )
+            .message())
+        }
+    };
+
+    if video_len == 0 {
+        return Err(TorrentError::Operation("cannot warm up an empty file".into()).message());
+    }
+
+    // Install the new pull BEFORE spawning so a concurrent caller cannot race
+    // a stale guard in; `set_warmup` aborts + deletes whatever it replaces.
+    // The directory is created lazily by the pull's first write, so a pull that
+    // never lands a byte leaves no directory behind. The token lets the pull
+    // bail out before writing the mirror if it is torn down mid-flight, so the
+    // deleted cache dir cannot be re-created by a late write.
+    let cancel = CancellationToken::new();
+    let guard_slot = WarmupGuard::new(
+        spawn_warmup_pull(
+            handle,
+            video_index,
+            video_len,
+            cache_dir.clone(),
+            state.ram_registry.clone(),
+            cancel.clone(),
+        ),
+        cancel,
+        cache_dir,
+    );
+    state.set_warmup(&id, Some(guard_slot)).map_err(|err| err.message())?;
+
+    Ok(())
+}
+
+/// Pull ONE video's head + tail windows through a Verified-only `FileStream`.
+///
+/// `responsive = false` (the `with_kind` default): the warm cache must only ever
+/// hold SHA-1-`Verified` bytes, since the point of the warmup is to serve the
+/// real playback's first GET from trustworthy data. Every read lands in the
+/// shared [`RamPieceRegistry`] (the store playback reuses), so the disk mirror
+/// is a convenience copy, not the primary store.
+fn spawn_warmup_pull(
+    handle: TorrentHandle,
+    video_index: usize,
+    video_len: u64,
+    cache_dir: PathBuf,
+    ram_registry: Arc<RamPieceRegistry>,
+    cancel: CancellationToken,
+) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        let opened = tokio::time::timeout(WARMUP_PULL_TIMEOUT, async {
+            handle
+                .clone()
+                .stream_with_options(
+                    video_index,
+                    librqbit::StreamOptions::with_kind(
+                        PREFETCH_STREAM_READAHEAD_BYTES,
+                        librqbit::StreamKind::Prefetch,
+                    ),
+                )
+                .await
+                .ok()
+                .filter(|stream| stream.len() > 0)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(mut stream) = opened else {
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_warmup video_index={video_index} file_len={video_len} opened=false"
+            );
+            return;
+        };
+
+        let head_target = WARMUP_HEAD_BYTES.min(stream.len());
+        let tail_offset = stream.len().saturating_sub(WARMUP_TAIL_BYTES);
+        let mut head_bytes: Vec<u8> = Vec::with_capacity(head_target as usize);
+        let mut tail_bytes: Vec<u8> = Vec::new();
+
+        use tokio::io::AsyncSeekExt;
+        // Head pass: byte 0 ..= head_target.
+        if stream.seek(std::io::SeekFrom::Start(0)).await.is_ok() {
+            let mut scratch = vec![0u8; WARMUP_CHUNK];
+            let mut got = 0u64;
+            let deadline = tokio::time::Instant::now() + WARMUP_PULL_TIMEOUT;
+            while got < head_target {
+                let left = remaining(deadline);
+                if left.is_zero() {
+                    break;
+                }
+                let want = (head_target - got).min(scratch.len() as u64) as usize;
+                let read = match tokio::time::timeout(left, stream.read(&mut scratch[..want])).await {
+                    Ok(Ok(read)) => read,
+                    _ => break,
+                };
+                if read == 0 {
+                    break;
+                }
+                head_bytes.extend_from_slice(&scratch[..read]);
+                got += read as u64;
+            }
+        }
+
+        // Tail pass: the last `WARMUP_TAIL_BYTES` (Matroska Cues / SeekHead).
+        // Start the pass at whichever is farther from 0 — the tail window's own
+        // offset or where the head pass stopped — so a file in the 4..8 MiB band
+        // (or exactly 8 MiB, where `tail_offset == head_target`) still warms its
+        // uncovered tail instead of being skipped by a strict `>` comparison.
+        // For a file smaller than `head_target` the head pass already covered
+        // everything and `tail_start == stream.len()` makes this a no-op.
+        let tail_start = tail_offset.max(head_target);
+        if tail_start < stream.len()
+            && stream.seek(std::io::SeekFrom::Start(tail_start)).await.is_ok()
+        {
+            let target = stream.len() - tail_start;
+            let mut scratch = vec![0u8; WARMUP_CHUNK];
+            let mut got = 0u64;
+            let deadline = tokio::time::Instant::now() + WARMUP_PULL_TIMEOUT;
+            while got < target {
+                let left = remaining(deadline);
+                if left.is_zero() {
+                    break;
+                }
+                let want = (target - got).min(scratch.len() as u64) as usize;
+                let read = match tokio::time::timeout(left, stream.read(&mut scratch[..want])).await {
+                    Ok(Ok(read)) => read,
+                    _ => break,
+                };
+                if read == 0 {
+                    break;
+                }
+                tail_bytes.extend_from_slice(&scratch[..read]);
+                got += read as u64;
+            }
+        }
+
+        // Persist the mirror. Only the deletable artifact lives here; the RAM
+        // pieces are already in the shared store. Bail out if the guard was
+        // dropped (replaced / cancelled / torn down) while the pulls ran: the
+        // teardown already deleted the cache dir, and a late write here would
+        // re-create it, breaking "at most one warmed file on disk".
+        if cancel.is_cancelled() {
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_warmup video_index={video_index} cancelled_before_mirror"
+            );
+            return;
+        }
+        let wrote = write_warmup_mirror(&cache_dir, &head_bytes, &tail_bytes);
+        let landed = ram_registry.readable_run(handle.id(), video_index, 0).unwrap_or(0);
+        log::info!(
+            target: "EnteiTrace",
+            "torrent_warmup video_index={video_index} file_len={video_len} head={} tail={} readable_run={landed} mirror={wrote}",
+            head_bytes.len(),
+            tail_bytes.len()
+        );
+    })
+}
+
+/// Write the warmed head + tail windows to `cache_dir` as a deletable mirror.
+fn write_warmup_mirror(cache_dir: &Path, head: &[u8], tail: &[u8]) -> bool {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return false;
+    }
+    let ok_head = std::fs::write(cache_dir.join("head.bin"), head).is_ok();
+    let ok_tail = std::fs::write(cache_dir.join("tail.bin"), tail).is_ok();
+    ok_head && ok_tail
+}
+
+/// Cancel one torrent's selecting-one-file warmup (design §3.6): abort the pull
+/// and delete the warmed cache directory immediately. A warmup requested before
+/// the torrent was ever played (`WarmupPending`) also aborts its pull and drops
+/// its cache dir, but KEEPS the live entry so the torrent can be re-checked or
+/// played right after without hitting `UnknownTorrent`. A no-op when the torrent
+/// never started a warmup.
+#[tauri::command]
+pub async fn cancel_torrent_warmup(
+    state: tauri::State<'_, TorrentState>,
+    id: String,
+) -> Result<(), String> {
+    cancel_warmup_inner(&state, &id).map_err(|err| err.message())
+}
+
+/// Shared body of [`cancel_torrent_warmup`], taking a plain [`TorrentState`] so
+/// it is callable from the unit tests (which have no Tauri app/state wrapper).
+fn cancel_warmup_inner(state: &TorrentState, id: &str) -> Result<(), TorrentError> {
+    let entry = {
+        let Ok(entries) = state.entries_lock() else {
+            return Err(TorrentError::Operation("torrent registry poisoned".into()));
+        };
+        entries.get(id).cloned()
+    };
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    match entry {
+        // A warmup pull on a torrent the user is about to play: abort the pull
+        // and drop its cache dir, keeping the live handle for the imminent
+        // `select_torrent_files` (which reuses the warmed RAM).
+        Entry::Active { .. } => state.set_warmup(id, None)?,
+        // A warmup that promoted the torrent to a live handle before playback:
+        // abort + delete the cache ONLY. The entry itself must stay so a
+        // re-check or an immediate `select_torrent_files` can reuse the same
+        // handle — removing it (the old `take_entry`) left the torrent in a
+        // dead-end where any later use failed with `UnknownTorrent`. The pull
+        // ran against an empty `only_files`, so nothing but the aborted pull
+        // and the deleted cache dir ever occupied disk (0-byte contract holds).
+        Entry::WarmupPending { .. } => state.set_warmup(id, None)?,
+        Entry::Metadata { .. } => {}
+    }
+    Ok(())
+}
+
 /// What one entry can offer for a file selection: resolved metadata (nothing on
 /// disk yet) or a live handle. The `Active` variant carries the entry's shield
 /// alongside the handle so a re-selection reuses the EXISTING corruption history
@@ -1368,6 +1889,11 @@ pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -
 enum SelectionSource {
     Metadata(PendingTorrent),
     Active(TorrentHandle, Arc<AdaptiveShield>),
+    /// A warmup pull already promoted this torrent to a live handle (session
+    /// add with an empty `only_files`), so `select_torrent_files` reuses that
+    /// handle instead of adding a second copy. That is what hands the warmed
+    /// RAM pieces straight to playback (design §3.6).
+    WarmupPending(TorrentHandle, Arc<AdaptiveShield>),
 }
 
 /// Read the entry as a selection source.
@@ -1383,6 +1909,10 @@ fn selection_source(entry: &Entry) -> Result<SelectionSource, TorrentError> {
         Entry::Active { handle, shield, .. } => {
             Ok(SelectionSource::Active(handle.clone(), Arc::clone(shield)))
         }
+        Entry::WarmupPending { handle, shield, .. } => Ok(SelectionSource::WarmupPending(
+            handle.clone(),
+            Arc::clone(shield),
+        )),
     }
 }
 
@@ -1399,7 +1929,9 @@ pub async fn select_torrent_files(
     let source = selection_source(&entry).map_err(|err| err.message())?;
     let files = match &source {
         SelectionSource::Metadata(pending) => pending.files.clone(),
-        SelectionSource::Active(handle, _) => collect_files(handle),
+        SelectionSource::Active(handle, _) | SelectionSource::WarmupPending(handle, _) => {
+            collect_files(handle)
+        }
     };
 
     let video = find_file(&files, video_index).map_err(|err| err.message())?;
@@ -1478,7 +2010,7 @@ pub async fn select_torrent_files(
                 .map_err(|err| err.message())?;
             (handle, shield)
         }
-        SelectionSource::Active(handle, shield) => {
+        SelectionSource::Active(handle, shield) | SelectionSource::WarmupPending(handle, shield) => {
             // Re-selecting a file in an already-live torrent: deliberately do
             // NOT call `update_only_files` here. Pushing the newly chosen
             // indices would re-fill the normal download queue with the whole
@@ -1495,6 +2027,18 @@ pub async fn select_torrent_files(
             (handle.clone(), Arc::clone(shield))
         }
     };
+
+    // A warmup pull promoted this torrent to a live handle; install the
+    // entry as `Active` now that playback really begins. Dropping the
+    // `WarmupPending` variant aborts the warmup pull and deletes its warmed
+    // cache directory, while the pieces it already landed stay in the SHARED
+    // `RamPieceStore`, so the relay's first GET is served from RAM with no
+    // network wait (design §3.6 sub-second start).
+    if matches!(source, SelectionSource::WarmupPending(_, _)) {
+        state
+            .set_active(&id, handle.id(), handle.clone(), Arc::clone(&shield))
+            .map_err(|err| err.message())?;
+    }
 
     let relay = relay::ensure().await?;
     relay.unregister_torrent(&id);
@@ -1630,7 +2174,9 @@ pub async fn inspect_torrent_tracks(
             Metadata::Ready(pending) => (pending.files.clone(), None),
             Metadata::Resolving | Metadata::Failed(_) => return Ok(MkvTrackReport::default()),
         },
-        Entry::Active { handle, .. } => (collect_files(handle), Some(handle.clone())),
+        Entry::Active { handle, .. } | Entry::WarmupPending { handle, .. } => {
+            (collect_files(handle), Some(handle.clone()))
+        }
     };
     let file = find_file(&files, file_index).map_err(|err| err.message())?;
 
@@ -1710,6 +2256,15 @@ pub(crate) fn setup<R: Runtime>(
             let _ = purge_download_dir(&legacy_dir);
         }
     }
+    // The warmup root lives one directory ABOVE `download_dir` (`<app_cache>/
+    // warmup`), so the `purge_download_dir` sweep above cannot reach it; drop
+    // every leftover warmed file here so no restart inherits a stale cache
+    // (design §3.6: cleanup on exit / next launch).
+    let warmup_root = download_dir
+        .parent()
+        .unwrap_or(&download_dir)
+        .join("warmup");
+    let _ = warmup::purge_root(&warmup_root);
     app.manage(TorrentState::new(download_dir));
     Ok(())
 }
@@ -1726,6 +2281,10 @@ pub(crate) fn on_exit<R: Runtime>(app: &tauri::AppHandle<R>) {
         state.sweeper_cancel.cancel();
         state.ram_registry.purge_all();
         let _ = purge_download_dir(&state.download_dir);
+        // Drop every warmed file (the guard drops above already aborted the
+        // pulls and removed their per-file dirs; this catches anything that
+        // survived an abort race).
+        let _ = warmup::purge_root(&state.warmup_root);
     }
 }
 
@@ -2111,5 +2670,94 @@ mod tests {
         assert!(latch.load(std::sync::atomic::Ordering::SeqCst), "set_responsive_allowed(true) fired");
         assert_eq!(shield.snapshot().cycle, 1, "reset preserves the ladder");
         assert_eq!(shield.current_idle_timeout(), IDLE_TIMEOUT_FAST);
+    }
+
+    /// Build a real librqbit session + a live handle over a single-file torrent
+    /// and install it as a `WarmupPending` entry, so the check-ON -> OFF ->
+    /// (re-ON | play) sequence can be driven through `cancel_warmup_inner`.
+    async fn warmup_pending_fixture() -> (TorrentState, String, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let content = vec![0u8; 2 * 1024 * 1024];
+        std::fs::write(dir.path().join("video.bin"), &content).unwrap();
+        let download_dir = dir.path().join("download");
+        std::fs::create_dir_all(&download_dir).expect("download dir");
+
+        let state = TorrentState::new(download_dir);
+        let session = state.session().await.expect("session");
+
+        let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+        let result = librqbit::create_torrent(
+            dir.path(),
+            librqbit::CreateTorrentOptions {
+                name: Some("video"),
+                piece_length: Some(256 * 1024),
+                ..Default::default()
+            },
+            &spawner,
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = result.as_bytes().unwrap().to_vec();
+        let response = session
+            .add_torrent(
+                AddTorrent::TorrentFileBytes(torrent_bytes.into()),
+                Some(AddTorrentOptions {
+                    only_files: Some(Vec::new()),
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let handle = response.into_handle().expect("live handle");
+
+        let id = state.next_id();
+        {
+            let mut entries = state.entries_lock().unwrap();
+            entries.insert(
+                id.clone(),
+                Entry::WarmupPending {
+                    torrent_id: handle.id(),
+                    handle,
+                    shield: AdaptiveShield::new(true),
+                    info_hash: "abcdef0123456789abcd".to_string(),
+                    warmup: None,
+                },
+            );
+        }
+        (state, id, dir)
+    }
+
+    #[tokio::test]
+    async fn cancel_warmup_keeps_the_entry_for_recheck_and_playback() {
+        let (state, id, _dir) = warmup_pending_fixture().await;
+
+        // Check ON -> OFF: the cancel must NOT remove the entry.
+        cancel_warmup_inner(&state, &id).expect("cancel succeeds");
+        let entry_after_cancel = state.entry(&id).expect("entry survives cancel");
+        assert!(
+            matches!(entry_after_cancel, Entry::WarmupPending { .. }),
+            "cancel keeps the WarmupPending entry (re-check / play stays reachable)"
+        );
+
+        // Check ON -> OFF -> re-ON: a second warmup still reads a live length
+        // through the SAME handle (proving it was not torn down).
+        let entry = state.entry(&id).unwrap();
+        if let Entry::WarmupPending { handle, .. } = entry {
+            let video_len = handle
+                .with_metadata(|m| m.file_infos.first().map(|fi| fi.len))
+                .unwrap_or(None)
+                .unwrap_or(0);
+            assert!(video_len > 0, "the handle is still usable after cancel");
+        }
+
+        // Check ON -> OFF -> play: `select_torrent_files`'s source resolution
+        // succeeds (no `UnknownTorrent` dead-end) because the entry is live.
+        let entry = state.entry(&id).unwrap();
+        let source = selection_source(&entry).expect("source resolves");
+        assert!(
+            matches!(source, SelectionSource::WarmupPending(_, _)),
+            "the entry still offers a WarmupPending selection source"
+        );
     }
 }

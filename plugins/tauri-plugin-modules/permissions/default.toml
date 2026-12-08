@@ -33,6 +33,8 @@ permissions = [
   "allow-select-torrent-files",
   "allow-inspect-torrent-tracks",
   "allow-cancel-torrent",
+  "allow-warmup-torrent-file",
+  "allow-cancel-torrent-warmup",
   "allow-get-video-info",
   "allow-stream-youtube",
   "allow-modules-ytdlp-status",

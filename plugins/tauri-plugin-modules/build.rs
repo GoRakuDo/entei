@@ -29,6 +29,8 @@ const COMMANDS: &[&str] = &[
     "select_torrent_files",
     "inspect_torrent_tracks",
     "cancel_torrent",
+    "warmup_torrent_file",
+    "cancel_torrent_warmup",
     "get_video_info",
     "stream_youtube",
     "modules_ytdlp_status",

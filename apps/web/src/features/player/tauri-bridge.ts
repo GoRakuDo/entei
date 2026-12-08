@@ -1553,6 +1553,44 @@ export async function cancelTorrentDirect(id: string): Promise<void> {
   await invokePluginCommand<void>('plugin:modules|cancel_torrent', { id });
 }
 
+/**
+ * Pre-warm (prefetch) ONE video file of a torrent ahead of playback.
+ *
+ * Fired as soon as the user ticks a video in the magnet file list, so by the
+ * time they press play the first pieces are already local. The plugin aborts
+ * any previous warmup for the same torrent and drops its cache, so switching
+ * the tick to another video self-corrects with no client bookkeeping.
+ *
+ * Fire-and-forget by contract: callers swallow rejections (a missing plugin or
+ * a torrent that is not ready yet must never surface as a UI error — warmup is
+ * a pure optimisation, the real download still happens in
+ * [`selectTorrentFilesDirect`]). Safe no-op outside Tauri.
+ */
+export async function warmupTorrentFileDirect(
+  id: string,
+  videoIndex: number,
+): Promise<void> {
+  if (!isTauri()) return;
+  await invokePluginCommand<void>('plugin:modules|warmup_torrent_file', {
+    id,
+    videoIndex,
+  });
+}
+
+/**
+ * Abort a [`warmupTorrentFileDirect`] prefetch and delete what it cached.
+ *
+ * Fired when the user unticks a video (or leaves the dialog) so a warmup that
+ * is no longer wanted stops pulling pieces. Best-effort by contract — callers
+ * swallow rejections, and it is a safe no-op outside Tauri.
+ */
+export async function cancelTorrentWarmupDirect(id: string): Promise<void> {
+  if (!isTauri()) return;
+  await invokePluginCommand<void>('plugin:modules|cancel_torrent_warmup', {
+    id,
+  });
+}
+
 /* ---------------------------------------------------------------------------
  * mpv native engine (`plugin:mpv`)
  * ---------------------------------------------------------------------------
