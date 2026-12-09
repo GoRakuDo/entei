@@ -574,6 +574,16 @@ class MpvService : Service() {
             "gpu-context" to "android",
             "opengl-es" to "yes",
             "profile" to "fast",
+            // Safety net against the black-screen fault on Mali GPUs (GLES 3.2):
+            // libplacebo's advanced scalers dispatch a shader that requires
+            // linear sampling on an `r16u` texture, which Mali's GLES backend
+            // does not advertise `PL_FMT_CAP_LINEAR` for. The dispatch fails
+            // (`"Failed dispatching scaler.. disabling"`), the frame never
+            // draws, and the Surface stays pure black. `gpu-dumb-mode = yes`
+            // drops the advanced/custom-shader path in favour of plain
+            // sampling, so the picture renders on Mali and every other GPU
+            // that lacks linear-sampling on `r16u`.
+            "gpu-dumb-mode" to "yes",
             "vd-lavc-film-grain" to "cpu",
             "hwdec" to BASE_OPTIONS_VALUE_HWDEC,
             "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",

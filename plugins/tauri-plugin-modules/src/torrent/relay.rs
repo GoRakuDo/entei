@@ -52,6 +52,18 @@ use super::tentacle::{AdaptiveShield, RamPieceRegistry, Streamer};
 /// The oldest session is evicted first.
 const MAX_SESSIONS: usize = 16;
 
+/// Upper bound on live main-playback slots a single session keeps at once.
+///
+/// A modern player opens a video's video and audio tracks (and sometimes a
+/// subtitle / extra element) as **independent** concurrent `Range` GETs on the
+/// same URL. The old single-slot design treated every new GET as a replacement
+/// and cancelled the previous stream unconditionally, so video and audio kept
+/// killing each other dozens of times per second and the player sat at
+/// `00:00/00:00` for minutes retrying. We keep up to this many live slots
+/// concurrently so the parallel track GETs coexist; only genuine re-fetches of
+/// the same position, or overflow past the cap, evict a slot.
+const MAX_ACTIVE_PLAYER_STREAMS: usize = 4;
+
 /// Read chunk size handed to the response body stream.
 const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -315,15 +327,40 @@ struct Session {
 /// Live main-playback tracking state for one relay session (design §3.4
 /// `SeekSession`).
 ///
-/// Holds the currently-alive main playback stream so a newly arriving
+/// Holds the currently-alive main playback streams so a newly arriving
 /// non-probe `Range` GET can (a) decide whether it is a *seek* relative to
-/// where the live stream actually is, and (b) cancel the live stream
-/// atomically. `Arc` because the [`VoidAwareReader`] wrapping the served
-/// body shares the same token / cursor / generation to update the cursor and
-/// clear the slot on normal completion.
+/// where the live streams actually are, and (b) cancel the stream(s) it
+/// genuinely supersedes. `Arc` because the [`VoidAwareReader`] wrapping each
+/// served body shares the same token / cursor / generation to update the
+/// cursor and clear its slot on normal completion.
+///
+/// Multiple slots are kept at once because a player opens its video and audio
+/// (and subtitle) tracks as parallel `Range` GETs (see
+/// [`MAX_ACTIVE_PLAYER_STREAMS`]). Slots are removed only when they complete,
+/// are genuinely superseded by a same-position re-fetch, or overflow the cap.
 #[derive(Default)]
 struct SeekSession {
-    active: Option<Arc<ActivePlayerStream>>,
+    active: Vec<Arc<ActivePlayerStream>>,
+}
+
+impl SeekSession {
+    /// Cancel every live slot and drop them. Used when the whole session is
+    /// torn down (LRU eviction, `unregister_torrent`): every still-connected
+    /// GET must die at once.
+    fn cancel_all(&mut self) {
+        for slot in self.active.drain(..) {
+            slot.cancel.cancel();
+        }
+    }
+
+    /// Drop the slot with the given generation, returning it if present.
+    fn remove_generation(&mut self, generation: u64) -> Option<Arc<ActivePlayerStream>> {
+        let index = self
+            .active
+            .iter()
+            .position(|s| s.generation == generation)?;
+        Some(self.active.remove(index))
+    }
 }
 
 /// One live main playback stream.
@@ -339,9 +376,13 @@ struct ActivePlayerStream {
     /// Monotonic generation guard. A cancelled stream that drains late must not
     /// clear a *newer* stream's slot; only the current generation may.
     generation: u64,
-    /// The readahead window this stream was opened with (drives the seek
-    /// threshold `|start - cursor| > readahead`).
-    readahead: u64,
+    /// The absolute offset this stream was opened at. Together with
+    /// [`Self::live_cursor`] it bounds the served coverage
+    /// `[cursor - readahead, cursor + readahead]` (a window centred on the
+    /// live cursor) used by the supersede test in
+    /// [`install_player_stream_inner`], and marks an un-started slot
+    /// (`cursor == start`) as the preferred overflow-eviction victim.
+    start: u64,
 }
 
 impl ActivePlayerStream {
@@ -349,12 +390,12 @@ impl ActivePlayerStream {
     ///
     /// Shared by the main-playback install path and the throwaway probe slots
     /// so both carry the same generation guard and cursor shape.
-    fn new(start: u64, readahead: u64) -> Arc<Self> {
+    fn new(start: u64, _readahead: u64) -> Arc<Self> {
         Arc::new(Self {
             cancel: CancellationToken::new(),
             live_cursor: Arc::new(AtomicU64::new(start)),
             generation: NEXT_SLOT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            readahead,
+            start,
         })
     }
 }
@@ -450,9 +491,7 @@ impl Relay {
                     // cancelled instead of racing a concurrent seek and
                     // dropping the cancel on the floor.
                     let mut seek = session.seek.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(active) = seek.active.take() {
-                        active.cancel.cancel();
-                    }
+                    seek.cancel_all();
                 }
             }
         }
@@ -552,9 +591,7 @@ impl Relay {
             // helpers never take `sessions`), so blocking here cannot deadlock
             // and guarantees the live stream is cancelled.
             let mut seek = session.seek.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(active) = seek.active.take() {
-                active.cancel.cancel();
-            }
+            seek.cancel_all();
         }
         sessions.retain(|_, session| session.torrent_id != torrent_id);
     }
@@ -597,77 +634,161 @@ impl Relay {
     }
 }
 
-/// Decide whether a freshly arrived non-probe GET is a real seek, cancel the
-/// live playback stream if so, and install this GET as the new live slot.
+/// Decide which live slots a freshly arrived non-probe GET supersedes, cancel
+/// exactly those, and install this GET as a new live slot.
 ///
 /// Returns [`InstallOutcome`] carrying the freshly installed slot (as an `Arc`
 /// so the served body's reader can update its `live_cursor` and clear the slot
 /// on completion) plus `seek_interrupted`, which is `true` only when this GET
-/// superseded a *distant* live stream (a real seek).
+/// landed at a genuinely new position far from every live slot (a real content
+/// seek).
 ///
-/// A *seek* is any arrival whose start differs from the live cursor by more
-/// than one readahead window (`|start - cursor| > readahead`, design §3.4
-/// `Atomic stream interrupt`). The comparison and slot install happen under one
-/// lock, so two simultaneous non-probe GETs are ordered deterministically.
+/// A player opens its video and audio tracks (and sometimes a subtitle) as
+/// **parallel** `Range` GETs on the same URL. Cancelling every live slot on
+/// each new GET (the old single-slot behaviour) makes those tracks kill each
+/// other dozens of times per second and the player sits at `00:00/00:00`
+/// retrying for minutes. Instead:
 ///
-/// The previous slot is **always** cancelled and replaced: media players never
-/// resume an interrupted `bytes=` GET mid-response, so leaving a superseded
-/// stream alive would strand it out of reach of every cancel path (a second
-/// `bytes=0-` would otherwise keep two readahead windows and split the swarm's
-/// bandwidth for the full [`STREAM_INIT_TIMEOUT`]). `seek_interrupted` only
-/// distinguishes the distant-seek case for logging; it does not decide whether
-/// the previous stream is cancelled.
+/// - A new GET whose start is within one readahead window of a live slot's
+///   cursor is a **same-position re-fetch** (the player re-opening that track's
+///   range): that slot is cancelled and removed, so its bandwidth is not split.
+/// - A new GET far from every live slot is a **concurrent new track** (audio
+///   arriving while video plays): every live slot is left untouched, so the
+///   tracks coexist.
+/// - `seek_interrupted` is recorded when the new start is far from every live
+///   slot's cursor (a real content seek). It is a **flag only** — it feeds
+///   [`should_reset_shield_on_install`] (which separately checks the start
+///   offset to reject a `bytes=0-` header re-probe) and the trace log. It
+///   NEVER decides cancellation: a far jump over a coexisting low-offset track
+///   reads as an interrupt, but killing that track would resurrect the
+///   ping-pong this design exists to prevent.
+/// - Cancellation is decided purely by byte-overlap: a slot whose served
+///   window (centred on its live cursor, or anchored at its open offset for a
+///   same-range re-open) competes for the SAME bytes as the incoming read is
+///   cancelled; every other track is left untouched so parallel GETs coexist.
+/// - Overflow past [`MAX_ACTIVE_PLAYER_STREAMS`] evicts an un-started slot
+///   first (a track the player opened but has not read from yet), else the
+///   oldest slot.
 fn install_player_stream_inner(
     seek: &Arc<Mutex<SeekSession>>,
     start: u64,
     readahead: u64,
 ) -> InstallOutcome {
     let mut guard = seek.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut seek_interrupted = false;
-    if let Some(prev_stream) = guard.active.take() {
-        let prev_cursor = prev_stream.live_cursor.load(Ordering::Relaxed);
-        let delta = start.abs_diff(prev_cursor);
-        if delta > prev_stream.readahead {
-            seek_interrupted = true;
-            log::info!(
-                target: "EnteiTrace",
-                "torrent_seek_interrupt prev_cursor={} start={} readahead={} delta={} is_seek=true",
-                prev_cursor,
-                start,
-                prev_stream.readahead,
-                delta
-            );
-        }
-        // Always cancel the superseded stream (see doc above).
-        prev_stream.cancel.cancel();
+
+    // `seek_interrupted`: the new start is far from EVERY live cursor, i.e. a
+    // genuinely new playback position. This is a FLAG ONLY (shield-reset
+    // eligibility + tracing); it does NOT drive cancellation. No offset floor
+    // is applied on purpose: a low-offset coexisting track (a 5 MB audio slot)
+    // must not stop a far jump from reading as an interrupt, and
+    // `should_reset_shield_on_install` separately rejects a `bytes=0-` header
+    // re-probe by start offset. Computed over ALL pre-existing slots,
+    // superseded or not. A first GET on an empty session is never an interrupt
+    // (nothing to interrupt).
+    let seek_interrupted = !guard.active.is_empty()
+        && guard.active.iter().all(|slot| {
+            let cursor = slot.live_cursor.load(Ordering::Relaxed);
+            start.abs_diff(cursor) > readahead
+        });
+    if seek_interrupted {
+        let sample_cursor = guard.active[0].live_cursor.load(Ordering::Relaxed);
+        log::info!(
+            target: "EnteiTrace",
+            "torrent_seek_interrupt prev_cursor={} start={} readahead={} delta={} is_seek=true",
+            sample_cursor,
+            start,
+            readahead,
+            start.abs_diff(sample_cursor)
+        );
     }
+
+    // Cancel and remove the slots this GET genuinely competes with for the
+    // SAME bytes. Two overlap cases, checked against the incoming read
+    // `[start, start + readahead]`:
+    //
+    // 1. Same-range re-open: the incoming start sits at the slot's open
+    //    offset. The player re-opened THAT track's range, so the old stream is
+    //    superseded and must be reclaimed even though its cursor has since
+    //    advanced far away.
+    // 2. Same-position re-fetch: the slot's served window — centred on its
+    //    LIVE CURSOR `[cursor - readahead, cursor + readahead]` — overlaps the
+    //    incoming read. Centring on the cursor (not the open offset) is what
+    //    keeps parallel tracks from killing each other: a `bytes=0-` video that
+    //    has advanced to 100 MB and a 5 MB audio track then occupy disjoint
+    //    windows (`[84,116) vs [0,21)`) and coexist, instead of the video
+    //    treating the audio as a same-bytes competitor and dying.
+    //
+    // Crucially, `seek_interrupted` does NOT cancel here. A far jump over a
+    // coexisting low-offset track is an interrupt (flag) but not a same-bytes
+    // conflict, so both tracks survive — that is the whole point of the
+    // multi-slot design. A first GET on an empty session has nothing to cancel.
+    guard.active.retain(|slot| {
+        let cursor = slot.live_cursor.load(Ordering::Relaxed);
+        let read_end = start.saturating_add(readahead);
+        // 1. Same-range re-open: the incoming start is at (or inside the first
+        //    window of) the slot's own open offset.
+        let same_range_reopen = start == slot.start;
+        // 2. Same-position re-fetch: overlap with the cursor-centred window.
+        let coverage_start = cursor.saturating_sub(readahead);
+        let coverage_end = cursor.saturating_add(readahead);
+        let same_position_refetch = start < coverage_end && read_end > coverage_start;
+        if same_range_reopen || same_position_refetch {
+            slot.cancel.cancel();
+            false
+        } else {
+            true
+        }
+    });
+
+    // Overflow: evict beyond the cap. The freshly installed slot is not yet in
+    // the list, so make room down to `cap - 1` first. Prefer evicting an
+    // UN-STARTED slot (`cursor == start`, a track the player opened but has not
+    // read from yet — cheapest to drop, least likely to cause a re-open); if
+    // every slot has advanced, fall back to the oldest.
+    while guard.active.len() >= MAX_ACTIVE_PLAYER_STREAMS {
+        let victim = guard
+            .active
+            .iter()
+            .filter(|slot| slot.live_cursor.load(Ordering::Relaxed) == slot.start)
+            .min_by_key(|slot| slot.generation)
+            .or_else(|| guard.active.iter().min_by_key(|slot| slot.generation))
+            .map(|slot| slot.generation);
+        let Some(generation) = victim else {
+            break;
+        };
+        if let Some(evicted) = guard.remove_generation(generation) {
+            evicted.cancel.cancel();
+        }
+    }
+
     let active = ActivePlayerStream::new(start, readahead);
-    guard.active = Some(Arc::clone(&active));
+    guard.active.push(Arc::clone(&active));
+    drop(guard);
     InstallOutcome {
         stream: active,
         seek_interrupted,
     }
 }
 
-/// The result of installing a non-probe GET as the live main-playback slot.
+/// The result of installing a non-probe GET as a live main-playback slot.
 struct InstallOutcome {
     /// The freshly installed slot, shared with the served body's reader.
     stream: Arc<ActivePlayerStream>,
-    /// Whether this install superseded a *distant* live stream (a real seek).
+    /// Whether this install landed at a genuinely new position far from every
+    /// live slot (a real content seek).
     seek_interrupted: bool,
 }
 
 /// Clear the live playback slot on normal completion / teardown.
 ///
-/// Only the slot whose generation matches `slot.generation` is cleared, so a
+/// Only the slot whose generation matches `slot.generation` is removed, so a
 /// cancelled stream that drains late cannot remove a newer stream's slot.
+/// A slot already removed by a superseding install or overflow eviction is
+/// simply absent (the removal is a no-op); its `FileStream` was dropped when it
+/// was cancelled, so nothing leaks.
 fn clear_player_slot_inner(seek: &Arc<Mutex<SeekSession>>, slot: &ActivePlayerStream) {
     let mut guard = seek.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(active) = guard.active.as_ref() {
-        if active.generation == slot.generation {
-            guard.active = None;
-        }
-    }
+    guard.remove_generation(slot.generation);
 }
 
 impl Relay {
@@ -1049,9 +1170,10 @@ async fn wait_streamable(
 /// Windows are classified (design §3.4): a **probe** (tail Cues / header / void
 /// header) opens a [`librqbit::StreamKind::Demand`] stream and leaves the live
 /// playback tracking state untouched; any other window is a **main playback**
-/// stream that installs itself in the session's [`SeekSession`] and cancels the
-/// previous live stream unconditionally (marking `seek_interrupted` in the
-/// trace log when `|start - prev_cursor| > readahead`).
+/// stream that installs itself in the session's [`SeekSession`] (allowing the
+/// player's parallel video/audio track GETs to coexist) and cancels only the
+/// live slot(s) it genuinely supersedes, marking `seek_interrupted` in the
+/// trace log when it landed far from every live cursor.
 async fn stream_file(
     relay: Arc<Relay>,
     id: String,
@@ -2052,7 +2174,7 @@ mod tests {
             Some("4194304")
         );
         // `HEAD` must leave the `SeekSession` untouched: no slot is installed.
-        assert!(seek.lock().unwrap().active.is_none());
+        assert!(seek.lock().unwrap().active.is_empty());
         // The relay's live-session map is likewise untouched.
         assert_eq!(relay.sessions.lock().unwrap().len(), 0);
     }
@@ -2112,35 +2234,223 @@ mod tests {
     }
 
     #[test]
-    fn real_seek_cancels_the_previous_stream_and_installs_a_new_slot() {
+    fn real_seek_supersedes_a_same_position_slot_and_installs_a_new_one() {
         let (relay, seek) = new_relay();
         let readahead = relay.player_readahead_bytes();
-        let first = relay.install_player_stream(&seek, 0, readahead).stream;
+        // A video-track slot opened deep in the file (past the header region).
+        let first = relay
+            .install_player_stream(&seek, 83 * 1024 * 1024, readahead)
+            .stream;
         assert!(!first.cancel.is_cancelled());
-        // Simulate the live stream having read 500 MB via its cursor.
+        // The live stream advances well past its start via its cursor.
         first.live_cursor.store(500 * 1024 * 1024, Ordering::Relaxed);
-        // A new seek to byte 0 is a real seek (> readahead behind the cursor).
-        let outcome = relay.install_player_stream(&seek, 0, readahead);
-        assert!(outcome.seek_interrupted, "a real seek must be recorded as one");
-        // The superseded stream is always cancelled.
+        // A fresh GET back at 83 MB is a same-position re-fetch: the start is
+        // more than one readahead behind the advanced cursor (→ seek
+        // interrupt) and past the header region, but within one window of a
+        // slot parked there, so that slot is superseded and replaced.
+        let outcome = relay
+            .install_player_stream(&seek, 83 * 1024 * 1024, readahead);
+        assert!(outcome.seek_interrupted, "a distant start must be recorded as a seek");
+        // The superseded slot is cancelled.
         assert!(first.cancel.is_cancelled());
         assert_eq!(
             outcome.stream.live_cursor.load(Ordering::Relaxed),
-            0
+            83 * 1024 * 1024
         );
         // The new slot's generation differs, so the cancelled old stream can
         // never clear the new slot on a late drain.
         assert_ne!(first.generation, outcome.stream.generation);
         // Only the current generation may clear the slot.
         clear_player_slot_inner(&seek, &first);
+        assert_eq!(seek.lock().unwrap().active.len(), 1);
         assert!(seek
             .lock()
             .unwrap()
             .active
-            .as_ref()
+            .first()
             .is_some_and(|a| a.generation == outcome.stream.generation));
         clear_player_slot_inner(&seek, &outcome.stream);
-        assert!(seek.lock().unwrap().active.is_none());
+        assert!(seek.lock().unwrap().active.is_empty());
+    }
+
+    #[test]
+    fn concurrent_track_gets_coexist_without_cancelling_each_other() {
+        // THE regression this multi-slot design fixes: mpv opens its video and
+        // audio tracks as parallel `Range` GETs at distant offsets. Each new
+        // track installs its own slot WITHOUT cancelling the other, so the
+        // tracks stop killing each other dozens of times a second.
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        // Video track opens at 83 MB.
+        let video = relay
+            .install_player_stream(&seek, 83 * 1024 * 1024, readahead)
+            .stream;
+        // Audio track at 5 MB: far beyond one readahead window from the video
+        // cursor, so a concurrent track, not a re-fetch. It must NOT cancel the
+        // video slot.
+        let audio = relay
+            .install_player_stream(&seek, 5 * 1024 * 1024, readahead)
+            .stream;
+        assert!(
+            !video.cancel.is_cancelled(),
+            "audio arrival must not kill the video slot"
+        );
+        assert!(!audio.cancel.is_cancelled());
+        {
+            let guard = seek.lock().unwrap();
+            let active = &guard.active;
+            assert_eq!(active.len(), 2, "both tracks must be live concurrently");
+            assert!(active.iter().any(|s| s.generation == video.generation));
+            assert!(active.iter().any(|s| s.generation == audio.generation));
+        }
+        // A third track (a subtitle) far outside the video's read coverage
+        // `[83MB - ra, 83MB + 2*ra]` coexists too.
+        let subtitle = relay
+            .install_player_stream(&seek, 900 * 1024 * 1024, readahead)
+            .stream;
+        assert!(!video.cancel.is_cancelled());
+        assert!(!audio.cancel.is_cancelled());
+        assert!(!subtitle.cancel.is_cancelled());
+        assert_eq!(seek.lock().unwrap().active.len(), 3);
+    }
+
+    #[test]
+    fn overflow_past_the_cap_evicts_the_oldest_slot() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let mut slots = Vec::new();
+        for i in 0..MAX_ACTIVE_PLAYER_STREAMS {
+            // Distant offsets so none supersedes another.
+            let offset = i as u64 * 300 * 1024 * 1024;
+            slots.push(
+                relay.install_player_stream(&seek, offset, readahead)
+                    .stream,
+            );
+        }
+        assert_eq!(
+            seek.lock().unwrap().active.len(),
+            MAX_ACTIVE_PLAYER_STREAMS
+        );
+        // One more distant track pushes past the cap: the OLDEST (lowest
+        // generation) is evicted and cancelled, the rest survive.
+        let oldest = slots[0].clone();
+        let fresh = relay
+            .install_player_stream(&seek, 999 * 1024 * 1024 * 1024, readahead)
+            .stream;
+        assert!(
+            oldest.cancel.is_cancelled(),
+            "overflow must evict the oldest slot"
+        );
+        assert!(!fresh.cancel.is_cancelled());
+        for slot in &slots[1..] {
+            assert!(
+                !slot.cancel.is_cancelled(),
+                "non-oldest slots must survive overflow"
+            );
+        }
+        let guard = seek.lock().unwrap();
+        let active = &guard.active;
+        assert_eq!(active.len(), MAX_ACTIVE_PLAYER_STREAMS);
+        assert!(!active
+            .iter()
+            .any(|s| s.generation == oldest.generation));
+        assert!(active.iter().any(|s| s.generation == fresh.generation));
+    }
+
+    #[test]
+    fn far_seek_over_low_offset_costream_is_flagged_but_tracks_coexist() {
+        // BLOCKER + HIGH regression (plan B): a far jump over a low-offset
+        // coexisting track (5 MB audio) must still read as a seek INTERRUPT
+        // (so the shield eligibility flag stays honest), but the interruption
+        // must NOT cancel the streams it flies over — video and audio occupy
+        // disjoint cursor-centred windows, so they coexist. Cancelling them
+        // here would resurrect the exact ping-pong this design removes.
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        // `bytes=0-` video that has silently advanced deep into the file...
+        let video = relay.install_player_stream(&seek, 0, readahead).stream;
+        video.live_cursor.store(200 * 1024 * 1024, Ordering::Relaxed);
+        // ...plus a low-offset audio track still parked near the file start.
+        let audio = relay
+            .install_player_stream(&seek, 5 * 1024 * 1024, readahead)
+            .stream;
+        assert!(!video.cancel.is_cancelled() && !audio.cancel.is_cancelled());
+        // A far jump lands far from EVERY cursor => recorded as a real seek...
+        let outcome = relay.install_player_stream(&seek, 900 * 1024 * 1024, readahead);
+        assert!(outcome.seek_interrupted, "a jump past a 5 MB co-stream is still a seek");
+        // ...but neither stale track is a same-bytes competitor, so BOTH
+        // survive the interrupt and the three tracks coexist.
+        assert!(!video.cancel.is_cancelled(), "a seek flag must not kill a coexisting video slot");
+        assert!(!audio.cancel.is_cancelled(), "a seek flag must not kill a coexisting audio slot");
+        {
+            let guard = seek.lock().unwrap();
+            assert_eq!(guard.active.len(), 3);
+        }
+        clear_player_slot_inner(&seek, &outcome.stream);
+    }
+
+    #[test]
+    fn same_range_reopen_supersedes_an_advanced_slot_even_when_far_from_its_cursor() {
+        // A player re-opening a track's OWN range (same start) supersedes that
+        // slot even though its cursor has advanced far away (so the
+        // cursor-centred window no longer overlaps): the old stream is
+        // competing for the same bytes and must be reclaimed.
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let video = relay.install_player_stream(&seek, 0, readahead).stream;
+        video.live_cursor.store(500 * 1024 * 1024, Ordering::Relaxed);
+        let reopened = relay.install_player_stream(&seek, 0, readahead);
+        assert!(video.cancel.is_cancelled(), "a same-range re-open must cancel the old stream");
+        assert_eq!(seek.lock().unwrap().active.len(), 1);
+        clear_player_slot_inner(&seek, &reopened.stream);
+    }
+
+    #[test]
+    fn overflow_prefers_evicting_an_unstarted_slot_over_the_oldest_advanced_one() {
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        // Oldest slot is the only one that has already advanced its cursor; the
+        // rest are un-started (`cursor == start`).
+        let advanced = relay.install_player_stream(&seek, 0, readahead).stream;
+        advanced.live_cursor.store(400 * 1024 * 1024, Ordering::Relaxed);
+        let mut unstarted = Vec::new();
+        for i in 1..MAX_ACTIVE_PLAYER_STREAMS {
+            unstarted.push(
+                relay.install_player_stream(&seek, i as u64 * 300 * 1024 * 1024, readahead)
+                    .stream,
+            );
+        }
+        assert_eq!(seek.lock().unwrap().active.len(), MAX_ACTIVE_PLAYER_STREAMS);
+        // Overflow: the advanced-but-oldest slot must SURVIVE, an un-started one
+        // goes instead (cheapest to drop, least likely to force a re-open).
+        let fresh = relay
+            .install_player_stream(&seek, 999 * 1024 * 1024 * 1024, readahead)
+            .stream;
+        assert!(!advanced.cancel.is_cancelled(), "an advanced slot must not be the victim while an un-started one exists");
+        assert!(!fresh.cancel.is_cancelled());
+        let evicted = unstarted.iter().filter(|s| s.cancel.is_cancelled()).count();
+        assert_eq!(evicted, 1, "exactly one un-started slot is evicted");
+        assert_eq!(seek.lock().unwrap().active.len(), MAX_ACTIVE_PLAYER_STREAMS);
+        assert!(seek.lock().unwrap().active.iter().any(|s| s.generation == advanced.generation));
+    }
+
+    #[test]
+    fn session_teardown_cancels_every_concurrent_slot() {
+        // Session teardown (eviction / unregister) must cancel ALL live slots
+        // at once, not just one.
+        let (relay, seek) = new_relay();
+        let readahead = relay.player_readahead_bytes();
+        let video = relay
+            .install_player_stream(&seek, 83 * 1024 * 1024, readahead)
+            .stream;
+        let audio = relay
+            .install_player_stream(&seek, 5 * 1024 * 1024, readahead)
+            .stream;
+        assert!(!video.cancel.is_cancelled() && !audio.cancel.is_cancelled());
+        seek.lock().unwrap().cancel_all();
+        assert!(video.cancel.is_cancelled());
+        assert!(audio.cancel.is_cancelled());
+        assert!(seek.lock().unwrap().active.is_empty());
     }
 
     #[test]
@@ -2156,9 +2466,15 @@ mod tests {
         // ...but the superseded slot is still cancelled (no leaked stream),
         // because media players never resume a range GET mid-response.
         assert!(first.cancel.is_cancelled());
-        // A fresh non-probe GET always replaces the slot, so the new cursor is
+        // A fresh same-position GET replaces the slot, so the new cursor is
         // anchored at its own start even when the start lies inside the window.
-        let active = seek.lock().unwrap().active.clone().unwrap();
+        let active = seek
+            .lock()
+            .unwrap()
+            .active
+            .first()
+            .cloned()
+            .unwrap();
         assert_ne!(active.generation, first.generation);
         assert_eq!(active.live_cursor.load(Ordering::Relaxed), 1024);
     }
