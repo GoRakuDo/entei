@@ -120,8 +120,10 @@ const HEADER_PROBE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// A probe only ever needs to read its own small window, so its scheduler
 /// window is clamped to 2 MiB no matter how large the requested range is. This
 /// keeps a probe from registering a multi-MiB `Demand` window that competes
-/// with the real playback stream for peer slots on a slow swarm.
-const PROBE_DEMAND_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// with the real playback stream for peer slots on a slow swarm. Also reused by
+/// the tail prefetch (its `Demand` window is clamped to the same bound, since it
+/// only ever needs the Cues / SeekHead).
+pub(crate) const PROBE_DEMAND_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Offset threshold below which a seek-interrupted install is treated as a
 /// header re-probe and must NOT clear the shield's STRICT hold.

@@ -46,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use tentacle::{AdaptiveShield, RamPieceRegistry, SelectedFileRange};
 use warmup::WarmupGuard;
+use relay::PROBE_DEMAND_MAX_BYTES;
 #[cfg(test)]
 use tentacle::RamPieceStore;
 
@@ -69,15 +70,26 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bytes of the tail a background prefetch stream pulls before it exits.
 ///
-/// Matroska stores its total duration and seek table (Cues / SeekHead) at the
-/// *end* of the file. `mpv` reads the leading header, then immediately issues a
-/// Range GET for that tail. librqbit's `FileStream` only priority-queues the
-/// 32 MiB (`PER_STREAM_BUF_DEFAULT`) ahead of its current position, so while the
-/// head is downloading sequentially the tail pieces sit at the very back of the
-/// queue and block the player for minutes. A second stream parked at the tail
 /// interleaves with the head stream (`iter_next_pieces` round-robins every open
-/// stream), so the Cues land on disk within seconds.
+/// stream), so the Cues land on disk within seconds. The read itself only needs
+/// the tail `PROBE_DEMAND_MAX_BYTES` (2 MiB, the Cues / SeekHead window), well
+/// under this 8 MiB cap, so the `Demand` window the stream opens is clamped to
+/// that bound (see `TAIL_DEMAND_READAHEAD_BYTES` below).
+///
+/// Kept for tests only: since the `Demand` window is now clamped straight to
+/// `TAIL_DEMAND_READAHEAD_BYTES`, this cap no longer enters any production
+/// arithmetic — it survives as the documented upper bound the clamp is checked
+/// against.
+#[cfg(test)]
 const TAIL_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Readahead handed to the tail-prefetch stream's `Demand` window.
+///
+/// The tail stream only opens at `Demand` long enough to pull the Matroska Cues /
+/// SeekHead (which live in the last `PROBE_DEMAND_MAX_BYTES`); anything beyond
+/// that would compete with the player's live `Stream`-tier playback for
+/// bandwidth without ever being consumed, so it is clamped to that probe window.
+const TAIL_DEMAND_READAHEAD_BYTES: u64 = PROBE_DEMAND_MAX_BYTES;
 
 /// Bytes of the head a background bootstrap stream pulls before it exits.
 ///
@@ -992,7 +1004,7 @@ fn tail_prefetch_offset(file_len: u64) -> Option<u64> {
     if file_len <= TAIL_PREFETCH_MIN_FILE_LEN {
         return None;
     }
-    Some(file_len.saturating_sub(TAIL_PREFETCH_BYTES))
+    Some(file_len.saturating_sub(TAIL_DEMAND_READAHEAD_BYTES))
 }
 
 /// Abort a still-running tail prefetch, if any.
@@ -1028,6 +1040,7 @@ fn abort_warmup(handle: &mut Option<WarmupGuard>) {
 fn spawn_tail_prefetch(
     handle: TorrentHandle,
     video_index: usize,
+    torrent_id: String,
     file_len: u64,
 ) -> Option<TailPrefetchGuard> {
     let tail_offset = tail_prefetch_offset(file_len)?;
@@ -1045,9 +1058,13 @@ fn spawn_tail_prefetch(
                     // the very last piece all the way through SHA-1 (the Cues /
                     // SeekHead the player seeks to). Serving it early from
                     // unverified bytes would defeat the point of the prefetch.
+                    // `Demand` outranks the player's live `Stream`-tier playback
+                    // stream only long enough to pull the Cues / SeekHead; the
+                    // window itself is clamped to `TAIL_DEMAND_READAHEAD_BYTES`
+                    // (2 MiB) so it never queues bandwidth the player needs.
                     librqbit::StreamOptions::with_kind(
-                        PREFETCH_STREAM_READAHEAD_BYTES,
-                        librqbit::StreamKind::Prefetch,
+                        TAIL_DEMAND_READAHEAD_BYTES,
+                        librqbit::StreamKind::Demand,
                     ),
                 )
                 .await
@@ -1070,8 +1087,106 @@ fn spawn_tail_prefetch(
         let ok = if stream.seek(std::io::SeekFrom::Start(tail_offset)).await.is_err() {
             false
         } else {
-            let target = TAIL_PREFETCH_BYTES.min(stream.len().saturating_sub(tail_offset));
-            let pulled = read_forward(&mut stream, target, TAIL_PREFETCH_TIMEOUT).await;
+            // The tail stream only exists to land the Cues / SeekHead (the last
+            // `PROBE_DEMAND_MAX_BYTES` of the file). Clamp the pass to that
+            // window instead of the full `TAIL_PREFETCH_BYTES` cap: pulling
+            // further back would queue readahead nobody consumes and steal
+            // bandwidth from the player's live `Stream`-tier playback.
+            let target = TAIL_DEMAND_READAHEAD_BYTES
+                .min(stream.len().saturating_sub(tail_offset));
+            debug_assert_eq!(tail_offset + target, stream.len());
+            // Read forward with the same per-read deadline `read_forward` uses,
+            // but poll the streamer's shared stall-risk mirror (design §3.3)
+            // between reads: while the risk is raised the whole swarm's
+            // bandwidth belongs to the player's live stream, so this task
+            // demotes itself to `Prefetch` (dropping to the lowest tier and
+            // losing its pin) and stops requesting. The mirror is refreshed by
+            // the monitor's own 1 s tick, so polling it once per read keeps the
+            // reaction time well inside the read budget.
+            let mut pulled = 0u64;
+            // Latch: once real playback is observed (`playhead > 0`) it stays
+            // true for the rest of the task. A plain `playhead > 0` check flips
+            // back to `false` the instant the user seeks to the very start,
+            // which would hide a real stall risk during a head re-seek.
+            let mut seen_playback = false;
+            {
+                let deadline = tokio::time::Instant::now() + TAIL_PREFETCH_TIMEOUT;
+                let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
+                let streamer = || {
+                    relay::existing()
+                        .and_then(|r| r.streamer_for(&torrent_id, video_index))
+                };
+                let playhead = || {
+                    streamer().map(|s| {
+                        s.playhead_handle()
+                            .load(Ordering::Relaxed)
+                    })
+                };
+                loop {
+                    let left = remaining(deadline);
+                    if left.is_zero() || pulled >= target {
+                        break;
+                    }
+                    let paused = streamer().is_some_and(|s| s.prefetch_paused());
+                    if playhead().is_some_and(|p| p > 0) {
+                        seen_playback = true;
+                    }
+                    if paused && seen_playback {
+                        // Real stall risk mid-playback: the whole swarm's
+                        // bandwidth belongs to the player's live stream, so
+                        // demote to `Prefetch` and give the risk time to clear
+                        // (the monitor's 1 s tick refreshes the mirror) before
+                        // giving up. Resuming lets a short hiccup cost seconds
+                        // instead of the Cues.
+                        stream.set_kind(librqbit::StreamKind::Prefetch);
+                        loop {
+                            let left = remaining(deadline);
+                            if left.is_zero() {
+                                break;
+                            }
+                            let wait = left.min(STALL_RISK_POLL);
+                            tokio::time::sleep(wait).await;
+                            match streamer() {
+                                Some(s) => {
+                                    if !s.prefetch_paused() {
+                                        // Risk cleared: reclaim the `Demand`
+                                        // window and keep pulling.
+                                        stream.set_kind(
+                                            librqbit::StreamKind::Demand,
+                                        );
+                                        break;
+                                    }
+                                    if playhead().is_none_or(|p| p == 0) {
+                                        // Playback ended / session reset: stop
+                                        // contending for bandwidth.
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        let still_paused = streamer()
+                            .is_some_and(|s| s.prefetch_paused())
+                            || !seen_playback;
+                        if still_paused {
+                            log::info!(
+                                target: "EnteiTrace",
+                                "torrent_tail_prefetch stall_risk=on pulled={pulled} target={target}"
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+                    let read = match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+                        Ok(Ok(read)) => read,
+                        _ => break,
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    pulled += read as u64;
+                }
+            }
             // The tail stream is dropped here on purpose: once the Cues /
             // SeekHead have landed it has no further job, so release the peer
             // slot instead of holding it for the rest of the playback.
@@ -1142,9 +1257,16 @@ fn spawn_head_bootstrap(
                     // corrupt header byte could otherwise zero-void a perfectly
                     // good video. The real playback `Stream` and `Demand` seeks
                     // opened by the relay keep `responsive = true`.
+                    // `Demand` guarantees the head (EBML header / Tracks) is
+                    // requested from peers immediately on selection, before the
+                    // player's first Range GET. Once the read pass below lands
+                    // the header on disk the stream is demoted back to
+                    // `Prefetch` (see the `set_kind` call before the hold loop)
+                    // so the 4 MiB window never stays pinned ahead of the live
+                    // playback on Android's 64 MiB RAM budget.
                     librqbit::StreamOptions::with_kind(
                         PREFETCH_STREAM_READAHEAD_BYTES,
-                        librqbit::StreamKind::Prefetch,
+                        librqbit::StreamKind::Demand,
                     ),
                 )
                 .await
@@ -1263,13 +1385,32 @@ fn spawn_head_bootstrap(
         // re-checked every [`STALL_RISK_POLL`] while parked; the monitor's own
         // 1 s tick keeps the mirror current. Aborting the guard still cancels
         // this future outright.
+        //
+        // Before parking, demote the stream from `Demand` back to `Prefetch`:
+        // the header + first cluster are already on disk, so a permanently
+        // `Demand`-tier 4 MiB window would sit pin-protected in the RAM store
+        // ahead of the live playback for the whole playback (a real cost on
+        // Android's 64 MiB budget). `Prefetch` keeps the priority pieces alive
+        // at the lowest tier, unpinned, so the swarm keeps being asked for the
+        // head without holding RAM the player may need.
         if let Some(hold) = hold_stream {
+            hold.set_kind(librqbit::StreamKind::Prefetch);
+            // Latch: only drop the hold once real playback has been observed
+            // (`playhead > 0`). Without it a transient `runway = 0` right after
+            // startup — before the player's first seek — would read as a stall
+            // and tear the head window down before the header even lands.
+            let mut seen_playback = false;
             loop {
                 tokio::time::sleep(STALL_RISK_POLL).await;
-                let paused = relay::existing()
-                    .and_then(|r| r.streamer_for(&torrent_id, video_index))
-                    .is_some_and(|s| s.prefetch_paused());
-                if paused {
+                let streamer = relay::existing()
+                    .and_then(|r| r.streamer_for(&torrent_id, video_index));
+                if streamer.as_ref().is_some_and(|s| {
+                    s.playhead_handle().load(Ordering::Relaxed) > 0
+                }) {
+                    seen_playback = true;
+                }
+                let paused = streamer.is_some_and(|s| s.prefetch_paused());
+                if paused && seen_playback {
                     log::info!(
                         target: "EnteiTrace",
                         "torrent_head_bootstrap stall_risk=on hold_dropped=true"
@@ -1721,6 +1862,13 @@ fn spawn_warmup_pull(
                 .clone()
                 .stream_with_options(
                     video_index,
+                    // `Prefetch` (not `Demand`): the warmup runs from the modal,
+                    // so the live playback has not started and there is no
+                    // competing stream to outrank — but a `Demand` window would
+                    // stay pin-protected in the RAM store for nothing. Keeping
+                    // the pull in the lowest, unpinned tier avoids permanently
+                    // pinning 8 MiB the player's own GET can just re-read from
+                    // the already-warmed disk / RAM cache.
                     librqbit::StreamOptions::with_kind(
                         PREFETCH_STREAM_READAHEAD_BYTES,
                         librqbit::StreamKind::Prefetch,
@@ -2125,6 +2273,7 @@ pub async fn select_torrent_files(
     let tail_prefetch = spawn_tail_prefetch(
         handle.clone(),
         video.index,
+        id.clone(),
         video.length,
     );
     state
@@ -2473,7 +2622,7 @@ mod tests {
         assert_eq!(tail_prefetch_offset(1024 * 1024), Some(0));
         assert_eq!(
             tail_prefetch_offset(350 * 1024 * 1024),
-            Some(350 * 1024 * 1024 - TAIL_PREFETCH_BYTES)
+            Some(350 * 1024 * 1024 - TAIL_DEMAND_READAHEAD_BYTES)
         );
     }
 
@@ -2481,8 +2630,45 @@ mod tests {
     fn tail_prefetch_covers_the_configured_window() {
         let file_len = 350 * 1024 * 1024;
         let offset = tail_prefetch_offset(file_len).expect("large file prefetches");
-        assert_eq!(offset, file_len - TAIL_PREFETCH_BYTES);
-        assert!(TAIL_PREFETCH_BYTES >= 2 * 1024 * 1024);
+        assert_eq!(offset, file_len - TAIL_DEMAND_READAHEAD_BYTES);
+        // The offset + the clamped read pass must reach EOF, otherwise the Cues
+        // at the very end of the file are never requested.
+        let target = TAIL_DEMAND_READAHEAD_BYTES.min(file_len - offset);
+        assert!(offset + target >= file_len);
+    }
+
+    /// The `Demand` window the tail stream opens is clamped to
+    /// `PROBE_DEMAND_MAX_BYTES` (2 MiB), never the full 8 MiB
+    /// `TAIL_PREFETCH_BYTES` cap: the stream only needs the Cues / SeekHead, and
+    /// anything wider would queue bandwidth the live playback needs. The stream
+    /// itself seeks to the *start* of that window
+    /// (`file_len - TAIL_DEMAND_READAHEAD_BYTES`), so `offset + target` always
+    /// lands on EOF — the Cues at the very end of the file are covered.
+    #[test]
+    fn tail_demand_readahead_is_clamped_to_probe_window() {
+        const _: () = assert!(TAIL_DEMAND_READAHEAD_BYTES < TAIL_PREFETCH_BYTES);
+        assert_eq!(TAIL_DEMAND_READAHEAD_BYTES, PROBE_DEMAND_MAX_BYTES);
+        for file_len in [
+            TAIL_PREFETCH_MIN_FILE_LEN + 1,
+            1024 * 1024,
+            350 * 1024 * 1024,
+        ] {
+            let Some(offset) = tail_prefetch_offset(file_len) else {
+                continue;
+            };
+            let target = TAIL_DEMAND_READAHEAD_BYTES
+                .min(TAIL_PREFETCH_BYTES)
+                .min(file_len - offset);
+            assert_eq!(offset + target, file_len);
+        }
+        let file_len = 350 * 1024 * 1024;
+        let offset = tail_prefetch_offset(file_len).expect("large file prefetches");
+        assert_eq!(offset, file_len - TAIL_DEMAND_READAHEAD_BYTES);
+        let target = TAIL_DEMAND_READAHEAD_BYTES
+            .min(TAIL_PREFETCH_BYTES)
+            .min(file_len - offset);
+        assert_eq!(target, PROBE_DEMAND_MAX_BYTES);
+        assert_eq!(offset + target, file_len);
     }
 
     /// Dropping a clone of a `TailPrefetchGuard` must NOT abort the underlying

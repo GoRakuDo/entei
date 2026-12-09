@@ -133,6 +133,19 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     @Volatile
     private var currentSurface: Surface? = null
 
+    /**
+     * A `mpv_load` parked until a real Surface exists. See [mpv_load]: feeding
+     * `loadfile` to `:mpv` while `currentSurface == null` starts the decoder
+     * with no window, MediaCodec faults (`Both surface and native_window are
+     * NULL`) and playback silently falls back to software decode. Guarded by
+     * [pendingLoadLock] because it is written on the UI thread ([mpv_load],
+     * [surfaceCreated]) and on the ipc thread (the [parkPendingLoad] timeout).
+     */
+    private val pendingLoadLock = Any()
+    private var pendingLoadUrl: String? = null
+    private var pendingLoadInvoke: Invoke? = null
+    private var pendingLoadTimeout: Runnable? = null
+
     private var currentFrameWidth: Int = 0
     private var currentFrameHeight: Int = 0
 
@@ -505,6 +518,12 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
             Log.i(TAG, "surfaceCreated")
             ensureBound()
             attachSurface(surface, currentFrameWidth, currentFrameHeight)
+            // The Surface is now bound inside `:mpv` (the attach message above
+            // is queued on its single handler looper ahead of anything sent
+            // after it). Any load parked on a missing surface can finally be
+            // handed over — this is the ONLY place a parked load is released,
+            // so `loadfile` can never run against a NULL window.
+            flushPendingLoad()
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -659,6 +678,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
             ipcHandler?.removeCallbacks(timeout)
         }
         pendingTimeouts.clear()
+        cancelPendingLoad("mpv engine released")
         rejectPendingOutbound("mpv engine released")
         // Cancel the queued outbound timers BEFORE clearing: without this, the
         // Runnable handles are dropped but never removed from [ipcHandler],
@@ -698,6 +718,10 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
     @Command
     fun mpv_load(invoke: Invoke) {
+        if (destroyed) {
+            invoke.reject("mpv plugin destroyed")
+            return
+        }
         val url = invoke.getArgs().optString("url", "")
         if (url.isBlank()) {
             invoke.reject("empty url")
@@ -711,21 +735,120 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         cachedDuration = null
         cachedVideoWidth = 0
         cachedVideoHeight = 0
-        // A cold start has no surface yet: apply the current bounds (or fall
-        // back to full-content-view) so the holder creates one, which is what
-        // triggers `surfaceCreated` -> `attachSurface`. Binding happens in the
-        // same pass, so by the time the web layer retries the load the surface
-        // and the connection are both live.
-        ensureBound()
+        // The load MUST be parked BEFORE `ensureBound()`: bringing the binding
+        // up can synchronously run `onServiceConnected` -> `flushPendingOutbound`
+        // on the binder thread, so parking first is what guarantees the load is
+        // already held back and can only be released from `surfaceCreated`,
+        // after its Surface is bound inside `:mpv`.
         if (currentSurface == null) {
             showSurfaceAndArm()
-            Log.i(TAG, "mpv_load: surface armed, ${describeUrl(url)}")
-        } else {
-            Log.i(TAG, "mpv_load: ${describeUrl(url)}")
+            Log.i(TAG, "mpv_load: surface armed, waiting for it before loading ${describeUrl(url)}")
+            parkPendingLoad(url, invoke)
+            // Thread race: a Surface may have arrived between the
+            // `currentSurface == null` check above and the park, with its
+            // `surfaceCreated` -> `flushPendingLoad` already having run (and
+            // found nothing parked). Re-check here so that load is handed over
+            // now instead of sitting parked until its timeout.
+            if (currentSurface != null) {
+                flushPendingLoad()
+            }
+            ensureBound()
+            return
         }
+        ensureBound()
+        Log.i(TAG, "mpv_load: ${describeUrl(url)}")
         sendCommand(MpvIpc.MSG_LOAD, invoke) { bundle ->
             bundle.putString(MpvIpc.KEY_URL, url)
         }
+    }
+
+    /**
+     * Hold a `mpv_load` until a Surface is bound. Armed with the same long
+     * budget a direct load would get, so a Surface that never arrives still
+     * fails the web layer's `await` instead of wedging it.
+     */
+    private fun parkPendingLoad(url: String, invoke: Invoke) {
+        // The parked timeout is posted onto [ipcHandler]; if the reply thread
+        // were not up yet the `postDelayed` would silently no-op and a Surface
+        // that never arrives would wedge the web layer's `await` forever. Arm
+        // the thread first so the timeout below is guaranteed to fire.
+        ensureIpcThread()
+        // A previous parked load (web layer retried before the first Surface
+        // came up) must not linger: reject it so its `await` settles and its
+        // timeout handle is disarmed.
+        // Reject outside the lock: `takePendingLoadLocked` only clears the
+        // parked state here and hands back the parked invoke, so the reject
+        // below cannot re-enter plugin code while [pendingLoadLock] is held
+        // (same discipline as the timeout path).
+        val superseded = synchronized(pendingLoadLock) {
+            val stale = takePendingLoadLocked()
+            pendingLoadUrl = url
+            pendingLoadInvoke = invoke
+            stale
+        }
+        superseded?.let { runCatching { it.second.reject("superseded by a newer mpv_load") } }
+        synchronized(pendingLoadLock) {
+            val timeout = object : Runnable {
+                override fun run() {
+                    // Identity check first: if a newer load re-parked and
+                    // replaced [pendingLoadTimeout], this stale timer must
+                    // not fire. Snapshot under the lock, then reject OUTSIDE
+                    // it: `reject` resolves the web layer's promise and can
+                    // re-enter plugin code, which must never happen while
+                    // [pendingLoadLock] is held.
+                    val expired = synchronized(pendingLoadLock) {
+                        if (pendingLoadTimeout !== this) return@synchronized null
+                        pendingLoadTimeout = null
+                        val parkedInvoke = pendingLoadInvoke
+                        pendingLoadUrl = null
+                        pendingLoadInvoke = null
+                        parkedInvoke
+                    }
+                    expired?.let { runCatching { it.reject("mpv load timeout (no surface)") } }
+                }
+            }
+            pendingLoadTimeout = timeout
+            ipcHandler?.postDelayed(timeout, LONG_COMMAND_TIMEOUT_MS)
+        }
+    }
+
+    /**
+     * Release a parked load, if any. Called from [surfaceCreated] (the Surface
+     * is bound inside `:mpv` at this point) and from [onServiceConnected] when
+     * a reconnect re-attaches an existing Surface. Runs on the UI thread.
+     */
+    private fun flushPendingLoad() {
+        val url: String
+        val invoke: Invoke
+        synchronized(pendingLoadLock) {
+            url = pendingLoadUrl ?: return
+            invoke = pendingLoadInvoke ?: return
+            pendingLoadTimeout?.let { ipcHandler?.removeCallbacks(it) }
+            pendingLoadTimeout = null
+            pendingLoadUrl = null
+            pendingLoadInvoke = null
+        }
+        Log.i(TAG, "mpv_load: surface ready, loading ${describeUrl(url)}")
+        sendCommand(MpvIpc.MSG_LOAD, invoke) { bundle ->
+            bundle.putString(MpvIpc.KEY_URL, url)
+        }
+    }
+
+    /** Fail a parked load outright (release / destroy / superseded). */
+    private fun cancelPendingLoad(reason: String) {
+        val parked = synchronized(pendingLoadLock) { takePendingLoadLocked() }
+        parked?.let { runCatching { it.second.reject(reason) } }
+    }
+
+    /** Caller must hold [pendingLoadLock]. Clears the parked load and returns it for a reject outside the lock. */
+    private fun takePendingLoadLocked(): Pair<String, Invoke>? {
+        pendingLoadTimeout?.let { ipcHandler?.removeCallbacks(it) }
+        pendingLoadTimeout = null
+        val url = pendingLoadUrl
+        val invoke = pendingLoadInvoke
+        pendingLoadUrl = null
+        pendingLoadInvoke = null
+        return if (url != null && invoke != null) url to invoke else null
     }
 
     /**
@@ -820,6 +943,10 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
     @Command
     fun mpv_set_bounds(invoke: Invoke) {
+        if (destroyed) {
+            invoke.reject("mpv plugin destroyed")
+            return
+        }
         val args = invoke.getArgs()
         val x = args.optInt("x", 0)
         val y = args.optInt("y", 0)
@@ -974,6 +1101,10 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
+        // Mark destroyed first so any `mpv_*` command arriving after teardown
+        // begins is rejected up front instead of re-arming timers or re-binding
+        // the service we are about to drop.
+        destroyed = true
         // Drop the binding first: `MpvService.onDestroy` does its own teardown
         // on the mpv thread and ends the `:mpv` process, so no shutdown message
         // is needed (and sending one would race the rebind `BIND_AUTO_CREATE`
@@ -989,6 +1120,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         }
         pending.clear()
         pendingTimeouts.clear()
+        cancelPendingLoad("mpv engine destroyed")
         rejectPendingOutbound("mpv engine destroyed")
         // Cancel the queued outbound timers BEFORE clearing (and before the
         // ipc thread is torn down below): dropping the Runnable handles without
