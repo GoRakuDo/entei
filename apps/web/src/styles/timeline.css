@@ -809,7 +809,12 @@
     align-self: start;
     display: flex;
     flex-direction: column;
+    /* Vertically centered rail (SNS parity): the nav floats in the middle of
+       the viewport instead of hugging the top edge. A definite height is
+       required for `justify-content: center` to have room to center within. */
+    justify-content: center;
     width: var(--entei-sidebar-width);
+    height: calc(100dvh - var(--entei-titlebar-offset));
     max-height: calc(100dvh - var(--entei-titlebar-offset));
     padding-block: var(--entei-space-24);
     overflow-y: auto;
