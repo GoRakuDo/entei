@@ -313,15 +313,15 @@ html.entei-native-video .entei-player-video {
    background is intentionally left untouched (no background-color here)
    so hover/focus reads as a color accent, not a surface change.
    Hovered/active source pickers (local media, Magnet, YouTube) turn the same
-   accent as the audio player entry buttons so the empty-state entry points
-   read as one interactive group. */
+   gold system-highlight as every other interactive control in the app
+   (`--entei-status-locked`), not the purple `--entei-accent-hover` accent. */
 .entei-player-pickers .entei-picker-btn:hover,
 .entei-player-pickers .entei-player-magnet-icon-btn:hover,
 .entei-player-pickers .entei-player-youtube-icon-btn:hover,
 .entei-player-pickers .entei-picker-btn:focus-visible,
 .entei-player-pickers .entei-player-magnet-icon-btn:focus-visible,
 .entei-player-pickers .entei-player-youtube-icon-btn:focus-visible {
-  color: var(--entei-accent-hover);
+  color: var(--entei-status-locked);
 }
 
 .entei-picker-label {
