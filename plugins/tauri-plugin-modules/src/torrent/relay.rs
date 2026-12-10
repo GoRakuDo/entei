@@ -331,11 +331,16 @@ struct Session {
     void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
     /// The live *main playback* stream tracking state ([`SeekSession`]).
     seek: Arc<Mutex<SeekSession>>,
-    /// This session's streamer (design §3.3): consumption EWMA + stall-risk
+    /// The streamer of the relay session (design §3.3): consumption EWMA + stall-risk
     /// gate, driven by its own background monitor. Cloned into every GET
     /// (served-byte / playhead bumping) and read by the plugin's prefetch
     /// tasks through the shared `prefetch_paused` mirror.
     streamer: Arc<Streamer>,
+    /// Fired (at most once, by the FIRST decisive verdict) when a session's
+    /// inline void judgment resolves to `Found`. `None` for sessions that can
+    /// never carry a voidable block (audio, subtitles, non-Matroska). See
+    /// [`VoidFoundCallback`].
+    void_found: Option<VoidFoundCallback>,
 }
 
 /// Live main-playback tracking state for one relay session (design §3.4
@@ -487,6 +492,7 @@ impl Relay {
         probe_void: bool,
         responsive: bool,
         ram_registry: Arc<RamPieceRegistry>,
+        void_found: Option<VoidFoundCallback>,
     ) -> String {
         let (id, seq) = self.next_id();
         let mut sessions = self.lock_sessions();
@@ -555,6 +561,7 @@ impl Relay {
                 void_probe,
                 seek: Arc::new(Mutex::new(SeekSession::default())),
                 streamer,
+                void_found,
             },
         );
         drop(sessions);
@@ -1207,6 +1214,7 @@ async fn stream_file(
         void_probe,
         seek,
         streamer,
+        void_found,
     } = parts;
 
     // Read the file length from metadata (no stream allocation, no peer slot)
@@ -1425,6 +1433,7 @@ async fn stream_file(
             safe_upto: 0,
             eof: false,
             sender: void_probe_sender.clone(),
+            void_found,
         }))
     } else {
         None
@@ -1482,6 +1491,7 @@ fn session_parts_of(session: &Session) -> SessionParts {
         void_probe: session.void_probe.subscribe(),
         seek: Arc::clone(&session.seek),
         streamer: Arc::clone(&session.streamer),
+        void_found: session.void_found.clone(),
     }
 }
 
@@ -1511,6 +1521,10 @@ struct SessionParts {
     /// This session's streamer, for served-byte / playhead bumping and the
     /// `prefetch_paused` mirror.
     streamer: Arc<Streamer>,
+    /// Fired (at most once) when this session's inline void judgment resolves
+    /// to `Found`, so the RELAY can fire the first-`Cluster` prefetch too. See
+    /// [`VoidFoundCallback`].
+    void_found: Option<VoidFoundCallback>,
 }
 
 /// Shared cursor-tracking bookkeeping handed to a main playback body's reader.
@@ -1566,6 +1580,19 @@ struct VoidAwareReader<S> {
     cancel: CancellationToken,
     cancelled_fut: Pin<Box<WaitForCancellationFutureOwned>>,
 }
+
+/// Callback fired when a session's void verdict resolves to `Found` (a huge
+/// `Attachments` block was detected and skipped).
+///
+/// Wired from `torrent.rs` at `register` time so the RELAY's inline probe can
+/// fire the first-`Cluster` prefetch too (not just the background head
+/// bootstrap): the inline probe is the primary path — it judges from the bytes
+/// the player's own first GET is already pulling, so it usually wins the race
+/// against the bootstrap. Without it the prefetch would only ever start on the
+/// slower bootstrap path. A `None` (every non-video session, and any session
+/// whose container cannot carry a voidable block) is a no-op, so the existing
+/// [`VoidSource::publish`] behaviour is untouched.
+pub(crate) type VoidFoundCallback = Arc<dyn Fn(VirtualVoidRange) + Send + Sync>;
 
 /// Where a body reader obtains its virtual-`Void` range.
 ///
@@ -1643,6 +1670,9 @@ struct PendingVoidProbe {
     /// reading, drain what is left, then retire the probe.
     eof: bool,
     sender: watch::Sender<Option<Option<VirtualVoidRange>>>,
+    /// Fired once when the inline judgment resolves to `Found` (see
+    /// [`VoidFoundCallback`]). Consumed on fire so it can never fire twice.
+    void_found: Option<VoidFoundCallback>,
 }
 
 impl<S> VoidAwareReader<S> {
@@ -1845,6 +1875,15 @@ impl PendingVoidProbe {
             mkv::AttachmentsVerdict::Found(range) => {
                 self.sender.send_replace(Some(Some(range)));
                 reader.void.publish(Some(range));
+                // The RELAY's inline probe won the void race: fire the
+                // first-`Cluster` prefetch too (not just the background head
+                // bootstrap). `take()` guarantees at-most-once — a later poll
+                // (the recursion below re-enters `poll`) finds `None` and is a
+                // no-op. Spawned inline (it self-spawns its own task), so the
+                // prefetch races ahead of the player with zero added latency.
+                if let Some(void_found) = self.void_found.take() {
+                    void_found(range);
+                }
                 log::info!(
                     target: "EnteiTrace",
                     "relay_inline_void verdict=found start={} end={} judged_bytes={}",
@@ -2569,6 +2608,7 @@ mod tests {
                 safe_upto: 0,
                 eof: false,
                 sender: sender.clone(),
+                void_found: None,
             })),
             VoidSource::Shared {
                 sender: sender.clone(),
@@ -2599,6 +2639,61 @@ mod tests {
                 .iter()
                 .all(|b| *b == 0),
             "the font payload must be zeroed, never streamed"
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_void_probe_fires_found_callback_once() {
+        // The relay's inline void probe is the PRIMARY path that lands a
+        // `Found` verdict, so it must fire the first-`Cluster` prefetch callback
+        // exactly once. A missing / double fire would either never warm the
+        // first cluster (a second playback stall) or spawn duplicate prefetch
+        // streams contending for the swarm's bandwidth.
+        const KIB: usize = 1024;
+        const ATTACH_PAYLOAD: usize = 1024 * KIB; // 1 MiB, >= LARGE_ATTACHMENTS_MIN
+        let file = mkv_with_attachments(ATTACH_PAYLOAD);
+        let file_len = file.len() as u64;
+        let expected = match mkv::detect_large_attachments(&file, file_len) {
+            mkv::AttachmentsVerdict::Found(range) => range,
+            other => panic!("fixture should be a Found file, got {other:?}"),
+        };
+        // Sanity: the fixture is a real voidable file (block after the header).
+        assert!(expected.start > 0 && expected.start < expected.end);
+
+        let (sender, receiver) = watch::channel(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let reader = void_aware_stream(
+            PartialReadFile::new(file.clone(), KIB),
+            0,
+            file_len,
+            None,
+            None,
+            Some(InlineVoidProbe::Pending(PendingVoidProbe {
+                file_len,
+                buffer: Vec::with_capacity(VOID_INLINE_PROBE_BYTES),
+                drain: 0,
+                safe_upto: 0,
+                eof: false,
+                sender: sender.clone(),
+                void_found: Some(Arc::new(move |_range| {
+                    callback_calls.fetch_add(1, Ordering::SeqCst);
+                })),
+            })),
+            VoidSource::Shared {
+                sender: sender.clone(),
+                receiver,
+            },
+        );
+
+        let _ = read_all(reader).await;
+
+        // The callback fired EXACTLY once — the `take()` on the probe's slot
+        // means the recursive re-entry after the verdict cannot fire it again.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the Found callback must fire exactly once"
         );
     }
 

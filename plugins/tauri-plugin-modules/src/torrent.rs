@@ -104,6 +104,22 @@ const TAIL_DEMAND_READAHEAD_BYTES: u64 = PROBE_DEMAND_MAX_BYTES;
 /// reads, regardless of what `mpv` does.
 const HEAD_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Bytes past the void's end (the first playback `Cluster`) that a dedicated
+/// `Demand` task pulls the moment the void verdict lands.
+///
+/// After the header probe skips the embedded-font `Attachments` block, `mpv`'s
+/// very next read is at `void.end` — the first `Cluster`. Nothing used to warm
+/// that region ahead of time, so the player stalled again until those pieces
+/// arrived from the swarm. This small `Demand` window (the read pass itself is
+/// clamped to [`FIRST_CLUSTER_PREFETCH_BYTES`]) races ahead of the player so the
+/// first playback bytes are already in RAM the instant the header is consumed.
+const FIRST_CLUSTER_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Wall-clock budget for the first-`Cluster` prefetch task spawned after the
+/// void verdict. This bounds both the stream open and the read pass; the read
+/// pass is additionally bounded by `read_forward`'s own per-read deadline.
+const FIRST_CLUSTER_PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Leading bytes the head bootstrap reads before deciding whether the file
 /// carries a huge embedded `Attachments` block. A Matroska header + a couple of
 /// top-level element headers fits well inside 128 KiB (see
@@ -202,7 +218,7 @@ type TorrentHandle = Arc<librqbit::ManagedTorrent>;
 /// it gets a generous window (budget / 4, clamped to 4-32 MiB). This is on top
 /// of the head + tail prefetch streams (each `PREFETCH_STREAM_READAHEAD_BYTES`),
 /// and together the three fit comfortably inside the budget: on Android
-/// (64 MiB) they sum to 8 + 8 + 16 = 32 MiB, half the budget; on desktop
+/// (64 MiB) they sum to 4 + 8 + 16 = 28 MiB, under half the budget; on desktop
 /// (256 MiB) the player alone gets the 32 MiB ceiling.
 fn player_stream_readahead_bytes(budget: usize) -> u64 {
     ((budget / 4) as u64).clamp(4 * 1024 * 1024, 32 * 1024 * 1024)
@@ -367,6 +383,56 @@ impl HeadBootstrapGuard {
     }
 }
 
+/// An owned handle to the background first-`Cluster` prefetch task.
+///
+/// Same self-cleaning contract as [`TailPrefetchGuard`] / [`HeadBootstrapGuard`]:
+/// the join handle lives behind an `Arc` ([`PrefetchTask`]) and is aborted when
+/// the last reference drops, so re-selecting a file, switching torrents,
+/// `cancel_torrent` and app teardown all stop the stale stream without an
+/// explicit `abort()`. The struct is a distinct type so the three guards cannot
+/// be mixed up when an `Entry` holds several.
+#[derive(Clone)]
+struct FirstClusterPrefetchGuard(Arc<PrefetchTask>);
+
+impl FirstClusterPrefetchGuard {
+    /// Abort the background task now, regardless of how many guards remain.
+    fn abort(&self) {
+        self.0.0.abort();
+    }
+}
+
+/// A cloneable handle onto the torrent registry that can install (and abort any
+/// previous) first-`Cluster` prefetch guard.
+///
+/// The head bootstrap's task is `'static`, so it cannot borrow the whole
+/// [`TorrentState`]; it holds one of these instead and installs the guard the
+/// moment its void verdict lands, putting the first-`Cluster` prefetch on the
+/// same abort paths as the head / tail streams.
+#[derive(Clone)]
+struct FirstClusterRegistry(Arc<StdMutex<HashMap<String, Entry>>>);
+
+impl FirstClusterRegistry {
+    /// Install (replacing and aborting any previous) the first-`Cluster`
+    /// prefetch of the entry `id`. A `None` aborts any running one.
+    fn install(&self, id: &str, prefetch: Option<FirstClusterPrefetchGuard>) {
+        let Ok(mut entries) = self.0.lock() else {
+            // Poisoned registry: drop the fresh guard so its task is aborted
+            // instead of leaking.
+            drop(prefetch);
+            return;
+        };
+        let Some(Entry::Active { first_cluster_prefetch, .. }) = entries.get_mut(id) else {
+            // The entry is gone or no longer active (re-selection, cancel,
+            // teardown raced this verdict): drop the fresh guard so its task is
+            // aborted instead of leaking a stale stream.
+            drop(prefetch);
+            return;
+        };
+        abort_first_cluster_prefetch(first_cluster_prefetch);
+        *first_cluster_prefetch = prefetch;
+    }
+}
+
 /// What the plugin knows about one `add_torrent` call.
 #[derive(Clone)]
 enum Entry {
@@ -394,6 +460,10 @@ enum Entry {
         /// Range GET. Aborted through [`HeadBootstrapGuard`]'s drop like the
         /// tail stream.
         head_bootstrap: Option<HeadBootstrapGuard>,
+        /// Background first-`Cluster` prefetch spawned once the void verdict
+        /// lands (from the head bootstrap OR the relay's inline probe). Aborted
+        /// through [`FirstClusterPrefetchGuard`]'s drop like the tail stream.
+        first_cluster_prefetch: Option<FirstClusterPrefetchGuard>,
         /// Selecting-one-file warmup pull (design §3.6) started while the user
         /// had this file checked in the modal. Aborted (via
         /// [`WarmupGuard`]'s drop) when a different file is checked, playback
@@ -429,7 +499,11 @@ pub struct TorrentState {
     /// warmed file without touching anything else.
     warmup_root: PathBuf,
     session: Mutex<Option<Arc<Session>>>,
-    entries: StdMutex<HashMap<String, Entry>>,
+    /// The torrent registry, behind an `Arc` so background tasks that are
+    /// `'static` (the head bootstrap) can hold a clone and install a spawned
+    /// first-`Cluster` prefetch guard onto the right `Entry` the moment its void
+    /// verdict lands, instead of handing the guard back to the caller.
+    entries: Arc<StdMutex<HashMap<String, Entry>>>,
     /// Monotonic plugin-level id source.
     next_id: AtomicU64,
     /// Process-wide RAM budget owner. Every store the session opens registers
@@ -456,7 +530,7 @@ impl TorrentState {
             download_dir,
             warmup_root,
             session: Mutex::new(None),
-            entries: StdMutex::new(HashMap::new()),
+            entries: Arc::new(StdMutex::new(HashMap::new())),
             next_id: AtomicU64::new(0),
             ram_registry: RamPieceRegistry::new(),
             sweeper_cancel: CancellationToken::new(),
@@ -662,6 +736,13 @@ impl TorrentState {
             .map_err(|_| TorrentError::Operation("torrent registry poisoned".into()))
     }
 
+    /// A cloneable handle onto the torrent registry, so a `'static` background
+    /// task (the head bootstrap) can install a first-`Cluster` prefetch guard
+    /// onto the right `Entry` without borrowing the whole [`TorrentState`].
+    fn first_cluster_registry(&self) -> FirstClusterRegistry {
+        FirstClusterRegistry(Arc::clone(&self.entries))
+    }
+
     /// Snapshot of one entry (both variants are cheap to clone).
     fn entry(&self, id: &str) -> Result<Entry, TorrentError> {
         self.entries_lock()?
@@ -705,10 +786,11 @@ impl TorrentState {
             if other_id == id {
                 return true;
             }
-            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, warmup, .. } = entry {
+            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, .. } = entry {
                 if *other == torrent_id {
                     abort_tail_prefetch(tail_prefetch);
                     abort_head_bootstrap(head_bootstrap);
+                    abort_first_cluster_prefetch(first_cluster_prefetch);
                     abort_warmup(warmup);
                     return false;
                 }
@@ -717,9 +799,10 @@ impl TorrentState {
         });
         if let Some(entry) = entries.get_mut(id) {
             match entry {
-                Entry::Active { tail_prefetch, head_bootstrap, warmup, .. } => {
+                Entry::Active { tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, .. } => {
                     abort_tail_prefetch(tail_prefetch);
                     abort_head_bootstrap(head_bootstrap);
+                    abort_first_cluster_prefetch(first_cluster_prefetch);
                     abort_warmup(warmup);
                 }
                 // Promoting a `WarmupPending` to `Active` also aborts its
@@ -737,6 +820,7 @@ impl TorrentState {
                 shield,
                 tail_prefetch: None,
                 head_bootstrap: None,
+                first_cluster_prefetch: None,
                 warmup: None,
             },
         );
@@ -811,10 +895,10 @@ impl TorrentState {
         }
     }
 
-    /// Abort every background prefetch (tail + head) of an entry that is being
-    /// torn down.
+    /// Abort every background prefetch (tail + head + first-cluster) of an entry
+    /// that is being torn down.
     ///
-    /// Dropping the `Entry` alone already aborts both through their guards, so
+    /// Dropping the `Entry` alone already aborts them all through their guards, so
     /// this is only an explicit belt-and-braces call on the paths that replace
     /// or discard an active entry.
     fn abort_entry_tail_prefetch(entry: &mut Entry) {
@@ -822,11 +906,13 @@ impl TorrentState {
             Entry::Active {
                 tail_prefetch,
                 head_bootstrap,
+                first_cluster_prefetch,
                 warmup,
                 ..
             } => {
                 abort_tail_prefetch(tail_prefetch);
                 abort_head_bootstrap(head_bootstrap);
+                abort_first_cluster_prefetch(first_cluster_prefetch);
                 abort_warmup(warmup);
             }
             Entry::WarmupPending { warmup, .. } => abort_warmup(warmup),
@@ -1039,6 +1125,13 @@ fn abort_head_bootstrap(handle: &mut Option<HeadBootstrapGuard>) {
     }
 }
 
+/// Abort a still-running first-`Cluster` prefetch, if any.
+fn abort_first_cluster_prefetch(handle: &mut Option<FirstClusterPrefetchGuard>) {
+    if let Some(guard) = handle.take() {
+        guard.abort();
+    }
+}
+
 /// Abort a still-running warmup pull and delete its warmed-file cache (if any).
 fn abort_warmup(handle: &mut Option<WarmupGuard>) {
     if let Some(guard) = handle.take() {
@@ -1219,6 +1312,170 @@ fn spawn_tail_prefetch(
     Some(TailPrefetchGuard(Arc::new(PrefetchTask(task))))
 }
 
+/// Warms the first playback `Cluster` (the bytes starting at `void.end`) into
+/// RAM the moment the void verdict lands.
+///
+/// After the header probe skips the embedded-font `Attachments` block, `mpv`'s
+/// very next read is at `void.end` — but nothing used to request that region
+/// until the player actually got there, so playback stalled a second time while
+/// those pieces arrived from the swarm. This small `Demand` window races ahead
+/// of the player so the first playback bytes are already resident.
+///
+/// Modeled on [`spawn_tail_prefetch`]: a short, bounded read pass that releases
+/// its peer slot as soon as the window lands (or the budget expires). Returns a
+/// [`FirstClusterPrefetchGuard`] so the caller hangs it on the `Entry`: the task
+/// self-terminates after the one read pass, but re-selection, `cancel_torrent`
+/// and teardown must still be able to abort it mid-flight (the guard's `Drop`
+/// does exactly that), so it is never detached.
+fn spawn_first_cluster_prefetch(
+    handle: TorrentHandle,
+    video_index: usize,
+    torrent_id: String,
+    cluster_start: u64,
+) -> Option<FirstClusterPrefetchGuard> {
+    let task = tauri::async_runtime::spawn(async move {
+        // Bound only the *setup* (`stream()` initialization await) with a
+        // timeout so the task can never park forever on a no-peer torrent. The
+        // read pass is bounded separately below (and by `read_forward`'s own
+        // per-read deadline).
+        let opened = tokio::time::timeout(
+            FIRST_CLUSTER_PREFETCH_TIMEOUT,
+            async {
+                handle
+                    .clone()
+                    .stream_with_options(
+                        video_index,
+                        // `Demand` outranks the live `Stream`-tier playback long
+                        // enough to land the first cluster; the window is clamped
+                        // to [`FIRST_CLUSTER_PREFETCH_BYTES`] so it never queues
+                        // bandwidth the player needs elsewhere.
+                        librqbit::StreamOptions::with_kind(
+                            FIRST_CLUSTER_PREFETCH_BYTES,
+                            librqbit::StreamKind::Demand,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .filter(|stream| stream.len() > 0)
+            },
+        )
+        .await
+        .ok()
+        .flatten();
+        let Some(mut stream) = opened else {
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_first_cluster_prefetch cluster_start={} done=false",
+                cluster_start
+            );
+            return;
+        };
+        use tokio::io::AsyncSeekExt;
+        let ok = if stream.seek(std::io::SeekFrom::Start(cluster_start)).await.is_err() {
+            false
+        } else {
+            let target = FIRST_CLUSTER_PREFETCH_BYTES
+                .min(stream.len().saturating_sub(cluster_start));
+            // Read forward with the same per-read deadline `read_forward` uses,
+            // but poll the streamer's shared stall-risk mirror (design §3.3)
+            // between reads — exactly like the tail prefetch. The scheduler
+            // drains every `Demand` queue before a single live `Stream` piece,
+            // so a user seeking elsewhere right after the verdict would
+            // otherwise see this stale window win bandwidth over the player.
+            // While the risk is raised this task demotes itself to `Prefetch`
+            // (lowest tier, no pin) and stops requesting; the mirror is
+            // refreshed by the monitor's own 1 s tick, so polling it once per
+            // read keeps the reaction time well inside the read budget.
+            let mut pulled = 0u64;
+            // Latch: once real playback is observed (`playhead > 0`) it stays
+            // true, so a seek back to the very start cannot hide a real stall.
+            let mut seen_playback = false;
+            let deadline = tokio::time::Instant::now() + FIRST_CLUSTER_PREFETCH_TIMEOUT;
+            let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
+            let streamer = || {
+                relay::existing()
+                    .and_then(|r| r.streamer_for(&torrent_id, video_index))
+            };
+            let playhead = || {
+                streamer().map(|s| s.playhead_handle().load(Ordering::Relaxed))
+            };
+            loop {
+                let left = remaining(deadline);
+                if left.is_zero() || pulled >= target {
+                    break;
+                }
+                let paused = streamer().is_some_and(|s| s.prefetch_paused());
+                if playhead().is_some_and(|p| p > 0) {
+                    seen_playback = true;
+                }
+                if paused && seen_playback {
+                    // Real stall risk mid-playback: the whole swarm's bandwidth
+                    // belongs to the player's live stream. Demote to `Prefetch`
+                    // and give the risk time to clear before giving up —
+                    // resuming lets a short hiccup cost seconds instead of the
+                    // first cluster.
+                    stream.set_kind(librqbit::StreamKind::Prefetch);
+                    loop {
+                        let left = remaining(deadline);
+                        if left.is_zero() {
+                            break;
+                        }
+                        let wait = left.min(STALL_RISK_POLL);
+                        tokio::time::sleep(wait).await;
+                        match streamer() {
+                            Some(s) => {
+                                if !s.prefetch_paused() {
+                                    // Risk cleared: reclaim the `Demand` window
+                                    // and keep pulling.
+                                    stream.set_kind(librqbit::StreamKind::Demand);
+                                    break;
+                                }
+                                if playhead().is_none_or(|p| p == 0) {
+                                    // Playback ended / session reset: stop
+                                    // contending for bandwidth.
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    let still_paused = streamer()
+                        .is_some_and(|s| s.prefetch_paused())
+                        || !seen_playback;
+                    if still_paused {
+                        log::info!(
+                            target: "EnteiTrace",
+                            "torrent_first_cluster_prefetch stall_risk=on pulled={pulled} target={target}"
+                        );
+                        break;
+                    }
+                    continue;
+                }
+                let read = match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+                    Ok(Ok(read)) => read,
+                    _ => break,
+                };
+                if read == 0 {
+                    break;
+                }
+                pulled += read as u64;
+            }
+            // Drop the stream on purpose: once the first cluster has landed it
+            // has no further job, so release the peer slot instead of holding it
+            // for the rest of the playback.
+            drop(stream);
+            pulled >= target
+        };
+        log::info!(
+            target: "EnteiTrace",
+            "torrent_first_cluster_prefetch cluster_start={} done={}",
+            cluster_start,
+            ok
+        );
+    });
+    Some(FirstClusterPrefetchGuard(Arc::new(PrefetchTask(task))))
+}
+
 /// Hold a background `FileStream` open on the file's head so the Matroska
 /// header and the first playback cluster are pulled and kept requested for the
 /// whole playback.
@@ -1242,8 +1499,10 @@ fn spawn_head_bootstrap(
     handle: TorrentHandle,
     video_index: usize,
     torrent_id: String,
+    entry_id: String,
     file_len: u64,
     ram_registry: Arc<RamPieceRegistry>,
+    first_cluster_registry: FirstClusterRegistry,
 ) -> Option<HeadBootstrapGuard> {
     if file_len == 0 {
         return None;
@@ -1323,7 +1582,13 @@ fn spawn_head_bootstrap(
                     // never stays pinned ahead of the live playback on
                     // Android's 64 MiB RAM budget.
                     librqbit::StreamOptions::with_options(
-                        PREFETCH_STREAM_READAHEAD_BYTES,
+                        // The head stream's priority window is clamped to the
+                        // head window (4 MiB) rather than the wide 8 MiB
+                        // `PREFETCH_STREAM_READAHEAD_BYTES`: a tighter window
+                        // keeps `iter_next_pieces` concentrated on the bytes the
+                        // player needs first instead of spreading the priority
+                        // across a wider span on a cold swarm.
+                        HEAD_WINDOW_BYTES,
                         librqbit::StreamKind::Demand,
                         true,
                     ),
@@ -1459,22 +1724,49 @@ fn spawn_head_bootstrap(
                 publish_void_verdict(found);
             }
 
+            // Stage 2 (background warm-up) begins: demote from `Demand` to
+            // `Prefetch` BEFORE the 4 MiB warm-up read pass. The header verdict is
+            // already published above, so the stream no longer needs top priority:
+            // keeping it on `Demand` through the full 4 MiB pass used to pin a
+            // 2-4 piece window ahead of the live playback on Android's 64 MiB RAM
+            // budget. This runs regardless of whether the void verdict was
+            // decisive — a `NeedMore` bootstrap must also give up its priority
+            // window once it has pulled what it could.
+            stream.set_kind(librqbit::StreamKind::Prefetch);
+
+            // First-`Cluster` prefetch: once the void is known, `mpv`'s very next
+            // read lands at `void.end`. Warm that region ahead of the player with
+            // a small dedicated `Demand` task so the first playback bytes are
+            // already in RAM when the header is consumed (see
+            // [`FIRST_CLUSTER_PREFETCH_BYTES`]). Only spawned on a decisive
+            // `Found` — the `DefinitelyNone` case already has the first cluster
+            // inside the head window that the warm-up pass below covers.
+            if let Some(range) = found {
+                // Install the guard straight onto the `Entry` through the
+                // shared registry (an `Arc`, so the `'static` task can hold it).
+                // This puts the first-`Cluster` prefetch on the same abort
+                // paths as the head / tail streams (re-selection,
+                // `cancel_torrent`, teardown).
+                if let Some(prefetch) = spawn_first_cluster_prefetch(
+                    handle.clone(),
+                    video_index,
+                    torrent_id.clone(),
+                    range.end,
+                ) {
+                    first_cluster_registry.install(&entry_id, Some(prefetch));
+                }
+            }
+
             // Read forward through the head window (clamped to file length) to
             // pull the Matroska header and early clusters onto disk. When we
             // skipped the attachments we are already parked at the first
             // post-Attachments element (Chapters, Cluster, …), so this pass warms
             // the first playback bytes. Bounded by HEAD_BOOTSTRAP_TIMEOUT via
-            // `read_forward`'s per-read deadline. The stream is still on its
-            // initial `Demand` tier here so the warm-up runs at top priority.
+            // `read_forward`'s per-read deadline. The stream was demoted to
+            // `Prefetch` above, so this runs in the background without competing
+            // with the live playback for bandwidth.
             let target = HEAD_WINDOW_BYTES.min(stream.len());
             let pulled = read_forward(&mut stream, target, HEAD_BOOTSTRAP_TIMEOUT).await;
-            // Warm-up is done: unconditionally demote from `Demand` to
-            // `Prefetch` so the bootstrap never stays pinned ahead of the live
-            // playback on Android's 64 MiB RAM budget and stops competing for
-            // the player's bandwidth. This runs regardless of whether the void
-            // verdict was decisive — a `NeedMore` bootstrap must also give up
-            // its priority window once it has pulled what it could.
-            stream.set_kind(librqbit::StreamKind::Prefetch);
             log::info!(
                 target: "EnteiTrace",
                 "torrent_head_bootstrap file_len={} window={} pulled={} skipped={} parked=true",
@@ -2323,6 +2615,31 @@ pub async fn select_torrent_files(
     // VOID_PROBE_WAIT). Everything else (subtitle, non-MKV) is pre-resolved to
     // "no void" at register time and never waits.
     let video_may_have_attachments = video.length > 0 && is_matroska_path(&video.path);
+    // When the RELAY's inline void probe wins the race and lands a `Found`
+    // verdict, fire the first-`Cluster` prefetch from here too. The inline probe
+    // is the primary path — it judges from the bytes the player's own first GET
+    // is already pulling — so without this the prefetch would only ever start on
+    // the slower background-bootstrap path. The callback carries a clone of the
+    // shared registry so it can install the guard onto the `Entry` from a
+    // `'static` context (see [`FirstClusterRegistry`]). Subtitle sessions pass
+    // no callback: they are pre-resolved to "no void" and never judge.
+    let void_found: relay::VoidFoundCallback = {
+        let handle = handle.clone();
+        let video_index = video.index;
+        let torrent_id = id.clone();
+        let entry_id = id.clone();
+        let registry = state.first_cluster_registry();
+        Arc::new(move |range| {
+            if let Some(prefetch) = spawn_first_cluster_prefetch(
+                handle.clone(),
+                video_index,
+                torrent_id.clone(),
+                range.end,
+            ) {
+                registry.install(&entry_id, Some(prefetch));
+            }
+        })
+    };
     let video_url = relay.register(
         &id,
         handle.clone(),
@@ -2334,6 +2651,7 @@ pub async fn select_torrent_files(
         // by the shield: under FAST the player gets bytes the moment they land.
         true,
         state.ram_registry.clone(),
+        Some(void_found),
     );
     let subtitle_url = subtitle.as_ref().map(|file| {
         relay.register(
@@ -2349,6 +2667,7 @@ pub async fn select_torrent_files(
             // the shield is FAST (Risks #2).
             false,
             state.ram_registry.clone(),
+            None,
         )
     });
 
@@ -2409,8 +2728,10 @@ pub async fn select_torrent_files(
         handle.clone(),
         video.index,
         id.clone(),
+        id.clone(),
         video.length,
         state.ram_registry.clone(),
+        state.first_cluster_registry(),
     );
     state
         .set_head_bootstrap(&id, head_bootstrap)
