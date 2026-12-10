@@ -241,6 +241,7 @@ export const id: Dictionary = {
     magnetBreadcrumbLabel: 'Folder saat ini',
     magnetBreadcrumbRoot: 'Torrent',
     torrentPreparingVideo: 'Menyiapkan video…',
+    nativePreparingVideo: 'Memuat…',
     youtubeInputLabel: 'URL YouTube',
     youtubeInputTitle: 'Streaming YouTube',
     youtubeInputFieldLabel: 'Link Video YouTube untuk Streaming:',

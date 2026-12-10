@@ -68,6 +68,14 @@ impl WarmupGuard {
         self.0.task.0.abort();
         let _ = remove_cache_dir(&self.0.cache_dir);
     }
+
+    /// The pull's cancellation token state, for diagnostics / tests that need
+    /// to tell a still-running pull from an aborted one without dropping the
+    /// guard. `set_active`'s adoption trace reads this to log whether the pull
+    /// it just carried over was already torn down mid-flight.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.cancel.is_cancelled()
+    }
 }
 
 /// Directory storing ONE warmed file's head + tail windows.

@@ -36,6 +36,7 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-cancel-torrent`
 - `allow-warmup-torrent-file`
 - `allow-cancel-torrent-warmup`
+- `allow-notify-torrent-first-frame`
 - `allow-get-video-info`
 - `allow-stream-youtube`
 - `allow-modules-ytdlp-status`
@@ -863,6 +864,32 @@ Enables the modules_ytdlp_status command without any pre-configured scope.
 <td>
 
 Denies the modules_ytdlp_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-notify-torrent-first-frame`
+
+</td>
+<td>
+
+Enables the notify_torrent_first_frame command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-notify-torrent-first-frame`
+
+</td>
+<td>
+
+Denies the notify_torrent_first_frame command without any pre-configured scope.
 
 </td>
 </tr>

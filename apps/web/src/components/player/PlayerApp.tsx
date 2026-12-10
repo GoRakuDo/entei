@@ -1059,6 +1059,11 @@ export default function PlayerApp() {
   /** The same clock as a ref, for callbacks that must not re-create on every
    *  poll tick (mining snapshot, native seek targets). */
   const mpvTimeRef = useRef<number | null>(null);
+  /** `"<torrentId>:<videoIndex>"` of the relay session whose first-frame latch
+   *  was already sent. `mpvTime` ticks every poll (≈200 ms), so without this
+   *  latch the notify IPC would fire hundreds of times for one playback and
+   *  burn main-thread time that the startup reads need. */
+  const notifiedFirstFrameRef = useRef<string | null>(null);
   /** True once the engine reported a position, i.e. the native picture is on
    *  screen. The transparent surface is only enabled from that moment on. */
   const [nativePictureReady, setNativePictureReady] = useState(false);
@@ -2802,6 +2807,9 @@ export default function PlayerApp() {
     const torrentId = torrentSession.id;
     const videoIndex = torrentSession.videoIndex;
     if (torrentId === null || videoIndex === null) return;
+    const latch = `${torrentId}:${videoIndex}`;
+    if (notifiedFirstFrameRef.current === latch) return;
+    notifiedFirstFrameRef.current = latch;
     void notifyTorrentFirstFrame(torrentId, videoIndex).catch(() => undefined);
   }, [isMpvNative, mpvTime, torrentSession.id, torrentSession.videoIndex]);
 
@@ -5693,6 +5701,32 @@ export default function PlayerApp() {
         onTouchTap={handleOverlayTouchTap}
         appearance={subtitleSettings}
       />
+      {/* Native engine warm-up overlay: libmpv owns the picture but has not
+          painted the first frame yet (the Stream Now / relay start-up wait).
+          Without this the user stares at a black media area plus a misleading
+          `00:00 / 00:00`. Reuses the shared buffering overlay + typewriter so
+          it clears the instant `nativePictureReady` latches. Exclusive with
+          the seek/start overlays so the surface never stacks two loaders. */}
+      {isMpvNative &&
+        !nativePictureReady &&
+        !isSeekBuffering &&
+        !isStartBuffering &&
+        !isLoading &&
+        !loadError && (
+          <div
+            className="entei-player-buffering-overlay entei-native-preparing"
+            role="status"
+            aria-label={dict.nativePreparingVideo}
+          >
+            <TypewriterLoading
+              aria-hidden="true"
+              className="entei-typewriter--start"
+            />
+            <p className="entei-player-buffering-text entei-native-preparing-text">
+              {dict.nativePreparingVideo}
+            </p>
+          </div>
+        )}
       {/* Seek buffering overlay: shows a spinner after a seek when the
           video element's readyState is below HAVE_FUTURE_DATA. Clears
           when canplay fires (data arrived) or on error/timeout.

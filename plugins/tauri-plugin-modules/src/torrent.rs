@@ -963,7 +963,10 @@ impl TorrentState {
     /// Promote a metadata-only entry to a live one after the download started.
     ///
     /// Aborts any tail prefetch a previous selection of the same torrent left
-    /// running before installing the fresh handle.
+    /// running before installing the fresh handle. A `WarmupPending` entry's
+    /// selecting-one-file pull is NOT aborted: it is carried over into the new
+    /// `Active` entry so the warmed head/tail windows keep landing while the
+    /// user plays instead of being thrown away and re-fetched from zero.
     fn set_active(
         &self,
         id: &str,
@@ -989,6 +992,11 @@ impl TorrentState {
             }
             true
         });
+        // The warmup pull to carry over into the fresh `Active` entry, if any.
+        // Only a `WarmupPending` -> `Active` promotion keeps it alive; a live
+        // `Active` re-selection aborts its own pull below, because the user is
+        // starting a NEW selection and the old warmed file is stale.
+        let mut adopted_warmup: Option<WarmupGuard> = None;
         if let Some(entry) = entries.get_mut(id) {
             match entry {
                 Entry::Active { tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, upload_stop, peer_metrics, .. } => {
@@ -999,12 +1007,25 @@ impl TorrentState {
                     abort_upload_stop(upload_stop);
                     abort_peer_metrics(peer_metrics);
                 }
-                // Promoting a `WarmupPending` to `Active` also aborts its
-                // selecting-one-file pull and deletes its warmed cache dir;
-                // the already-landed RAM pieces survive in the shared store.
-                Entry::WarmupPending { warmup, .. } => abort_warmup(warmup),
+                Entry::WarmupPending { warmup, .. } => {
+                    // Keep the pull running: `take` it out of the doomed
+                    // `WarmupPending` entry and move it into the new `Active`
+                    // one below, so the guard is not dropped (which would
+                    // cancel the pull and delete the warmed cache dir) and the
+                    // already-landed progress is not thrown away. `cancel_
+                    // torrent_warmup` / teardown still reach it through
+                    // `Entry::Active`'s `abort_warmup` path.
+                    adopted_warmup = warmup.take();
+                }
                 Entry::Metadata { .. } => {}
             }
+        }
+        if let Some(guard) = adopted_warmup.as_ref() {
+            log::trace!(
+                target: "EnteiTrace",
+                "torrent_warmup_adopted_into_active cancelled={} guard_alive=true",
+                guard.is_cancelled()
+            );
         }
         entries.insert(
             id.to_string(),
@@ -1016,7 +1037,7 @@ impl TorrentState {
                 head_bootstrap: None,
                 first_cluster_prefetch: None,
                 upload_stop: None,
-                warmup: None,
+                warmup: adopted_warmup,
                 peer_metrics: None,
             },
         );
@@ -2546,21 +2567,30 @@ fn spawn_warmup_pull(
     cancel: CancellationToken,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
+        log::info!(
+            target: "EnteiTrace",
+            "torrent_warmup kind=demand video_index={video_index} file_len={video_len}"
+        );
         let opened = tokio::time::timeout(WARMUP_PULL_TIMEOUT, async {
             handle
                 .clone()
                 .stream_with_options(
                     video_index,
-                    // `Prefetch` (not `Demand`): the warmup runs from the modal,
-                    // so the live playback has not started and there is no
-                    // competing stream to outrank — but a `Demand` window would
-                    // stay pin-protected in the RAM store for nothing. Keeping
-                    // the pull in the lowest, unpinned tier avoids permanently
-                    // pinning 8 MiB the player's own GET can just re-read from
-                    // the already-warmed disk / RAM cache.
+                    // `Demand` (not `Prefetch`): the user explicitly checked
+                    // this file, which is the strongest intent in the whole
+                    // modal, so its head/tail windows must outrank every
+                    // competing stream for peer bandwidth. `Prefetch` is the
+                    // LOWEST tier (`Demand` > `Stream` > `Prefetch`), so a
+                    // warmup running there can be starved to ~zero by any
+                    // concurrent stream and lands almost nothing before the
+                    // user hits play. The cost of `Demand` is that its 8 MiB
+                    // readahead stays pin-protected in the RAM store until the
+                    // guard is dropped, which is bounded and acceptable: the
+                    // guard lives for exactly one warmed file and is torn down
+                    // on re-check / play / cancel / teardown.
                     librqbit::StreamOptions::with_kind(
                         PREFETCH_STREAM_READAHEAD_BYTES,
-                        librqbit::StreamKind::Prefetch,
+                        librqbit::StreamKind::Demand,
                     ),
                 )
                 .await
@@ -3719,6 +3749,85 @@ mod tests {
             );
         }
         (state, id, dir)
+    }
+
+    #[tokio::test]
+    async fn set_active_adopts_the_warmup_guard_instead_of_aborting_it() {
+        // Reproduce the Stream Now discard: the user checks a file (warmup pull
+        // starts), then hits play, and `select_torrent_files` promotes the
+        // `WarmupPending` entry to `Active`. The promotion used to `abort_
+        // warmup` the pull and delete its cache dir, so the 0.7 s of warmed
+        // head/tail was thrown away and `head_bootstrap` / `tail_prefetch` had
+        // to re-fetch the same bytes from zero.
+        let (state, id, dir) = warmup_pending_fixture().await;
+
+        // Give the entry a REAL guard whose pull is already running, plus a
+        // warmed cache dir on disk, exactly like a user's check-ON leaves the
+        // world (the fixture installs `warmup: None`).
+        let (handle, info_hash) = match state.entry(&id).unwrap() {
+            Entry::WarmupPending { handle, info_hash, .. } => (handle, info_hash),
+            _other => panic!("expected WarmupPending, got a different Entry variant"),
+        };
+        let video_len = handle
+            .with_metadata(|m| m.file_infos.first().map(|fi| fi.len))
+            .unwrap_or(None)
+            .unwrap_or(0);
+        assert!(video_len > 0, "fixture handle is live");
+        let video_index = 0;
+        let cache_dir = warmup::cache_dir(state.warmup_root(), &info_hash, video_index);
+        std::fs::create_dir_all(&cache_dir).expect("create warmed cache dir");
+        std::fs::write(cache_dir.join("head.bin"), b"head").expect("write head");
+        let cancel = CancellationToken::new();
+        let guard = WarmupGuard::new(
+            spawn_warmup_pull(
+                handle.clone(),
+                video_index,
+                video_len,
+                cache_dir.clone(),
+                state.ram_registry.clone(),
+                cancel.clone(),
+            ),
+            cancel.clone(),
+            cache_dir.clone(),
+        );
+        if let Entry::WarmupPending { warmup, .. } = state.entries_lock().unwrap().get_mut(&id).unwrap() {
+            *warmup = Some(guard);
+        }
+
+        // Stream Now: promote the entry to `Active`.
+        state
+            .set_active(&id, handle.id(), handle.clone(), AdaptiveShield::new(true))
+            .expect("set_active succeeds");
+
+        // The pull must still be alive (its token NOT cancelled) and the warmed
+        // cache dir must still be on disk: nothing was thrown away.
+        let entry = state.entry(&id).expect("entry survives");
+        let Entry::Active { warmup, .. } = &entry else {
+            panic!("entry is Active after set_active");
+        };
+        let adopted = warmup.as_ref().expect("the warmup guard was carried over");
+        assert!(
+            !adopted.is_cancelled(),
+            "the adopted warmup pull is still running (token not cancelled)"
+        );
+        assert!(
+            cache_dir.join("head.bin").exists(),
+            "the warmed cache dir survived the promotion"
+        );
+
+        // Teardown still reaches the adopted guard through `Entry::Active`'s
+        // `abort_warmup` path: cancelling now aborts the pull (its token is
+        // cancelled by the guard's teardown) and deletes the warmed dir, so no
+        // warmed file outlives the torrent. The entry keeps living as `Active`
+        // with the guard slot cleared.
+        cancel_warmup_inner(&state, &id).expect("cancel succeeds");
+        assert!(!cache_dir.exists(), "cancel deleted the warmed cache dir");
+        let entry = state.entry(&id).expect("entry survives cancel");
+        assert!(
+            matches!(entry, Entry::Active { .. }),
+            "cancel keeps the Active entry"
+        );
+        drop(dir);
     }
 
     #[tokio::test]

@@ -342,6 +342,9 @@ export interface Dictionary {
     magnetBreadcrumbRoot: string;
     /** Localized copy shown while the torrent relay waits for its first frame. */
     torrentPreparingVideo: string;
+    /** Localized copy shown while the native (mpv) engine warms up and the
+     *  first frame has not been painted yet (Stream Now black-screen wait). */
+    nativePreparingVideo: string;
     // Native YouTube URL source dialog.
     /** Firefox-unsupported toast (player blocks Firefox for video playback). */
     firefoxUnsupported: string;

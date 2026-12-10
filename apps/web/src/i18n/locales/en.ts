@@ -241,6 +241,7 @@ export const en: Dictionary = {
     magnetBreadcrumbLabel: 'Current folder',
     magnetBreadcrumbRoot: 'Torrent',
     torrentPreparingVideo: 'Preparing video…',
+    nativePreparingVideo: 'Loading…',
     firefoxUnsupported:
       'Firefox is not yet supported. Please use Google Chrome or a Chromium-based browser.',
     // Native yt-dlp YouTube URL entry.

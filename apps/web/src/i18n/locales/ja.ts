@@ -242,6 +242,7 @@ export const ja: Dictionary = {
     magnetBreadcrumbLabel: '現在のフォルダー',
     magnetBreadcrumbRoot: 'トレント',
     torrentPreparingVideo: 'ビデオを準備中…',
+    nativePreparingVideo: '読み込み中…',
     youtubeInputLabel: 'YouTube URL',
     youtubeInputTitle: 'YouTubeストリーミング',
     youtubeInputFieldLabel: 'ストリーミングするYouTubeリンク:',

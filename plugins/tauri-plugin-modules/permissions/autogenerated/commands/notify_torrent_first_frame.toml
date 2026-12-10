@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-notify-torrent-first-frame"
+description = "Enables the notify_torrent_first_frame command without any pre-configured scope."
+commands.allow = ["notify_torrent_first_frame"]
+
+[[permission]]
+identifier = "deny-notify-torrent-first-frame"
+description = "Denies the notify_torrent_first_frame command without any pre-configured scope."
+commands.deny = ["notify_torrent_first_frame"]

@@ -736,11 +736,19 @@ export const PlayerControls = forwardRef<
   }, []);
 
   // --- Current formatted time ---
+  // Until the clock is established (duration is still 0 / unknown), the
+  // timestamps render as `--:--` instead of a misleading `00:00 / 00:00`:
+  // the native engine has not reported a position yet, so "00:00" would read
+  // as a broken/empty player rather than "still loading".
+  const clockReady = duration > 0;
   const formattedCurrent = useMemo(
-    () => formatTime(currentTime),
-    [currentTime],
+    () => (clockReady ? formatTime(currentTime) : '--:--'),
+    [clockReady, currentTime],
   );
-  const formattedDuration = useMemo(() => formatTime(duration), [duration]);
+  const formattedDuration = useMemo(
+    () => (clockReady ? formatTime(duration) : '--:--'),
+    [clockReady, duration],
+  );
 
   // P1: Buffered percentage for the seek bar (0 when nothing is buffered).
   const bufferedPercent = useMemo(
