@@ -118,7 +118,14 @@ const FIRST_CLUSTER_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
 /// Wall-clock budget for the first-`Cluster` prefetch task spawned after the
 /// void verdict. This bounds both the stream open and the read pass; the read
 /// pass is additionally bounded by `read_forward`'s own per-read deadline.
-const FIRST_CLUSTER_PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
+///
+/// Deliberately generous (2 min, not 30 s): this task supplies the FIRST
+/// `Cluster` mpv needs to begin playback, so it is playback-start-critical and
+/// must run to completion even on a slow swarm. The old 30 s budget let a
+/// low-bandwidth torrent hit `stall_risk` and give up at a few KiB, stalling
+/// startup a second time. The task still releases its peer slot the instant
+/// the window lands, so the longer budget costs nothing once playback starts.
+const FIRST_CLUSTER_PREFETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Leading bytes the head bootstrap reads before deciding whether the file
 /// carries a huge embedded `Attachments` block. A Matroska header + a couple of
@@ -1378,107 +1385,80 @@ fn spawn_first_cluster_prefetch(
             return;
         };
         use tokio::io::AsyncSeekExt;
-        let ok = if stream.seek(std::io::SeekFrom::Start(cluster_start)).await.is_err() {
-            false
-        } else {
-            let target = FIRST_CLUSTER_PREFETCH_BYTES
-                .min(stream.len().saturating_sub(cluster_start));
-            // Read forward with the same per-read deadline `read_forward` uses,
-            // but poll the streamer's shared stall-risk mirror (design §3.3)
-            // between reads — exactly like the tail prefetch. The scheduler
-            // drains every `Demand` queue before a single live `Stream` piece,
-            // so a user seeking elsewhere right after the verdict would
-            // otherwise see this stale window win bandwidth over the player.
-            // While the risk is raised this task demotes itself to `Prefetch`
-            // (lowest tier, no pin) and stops requesting; the mirror is
-            // refreshed by the monitor's own 1 s tick, so polling it once per
-            // read keeps the reaction time well inside the read budget.
-            let mut pulled = 0u64;
-            // Latch: once real playback is observed (`playhead > 0`) it stays
-            // true, so a seek back to the very start cannot hide a real stall.
-            let mut seen_playback = false;
-            let deadline = tokio::time::Instant::now() + FIRST_CLUSTER_PREFETCH_TIMEOUT;
-            let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
-            let streamer = || {
-                relay::existing()
-                    .and_then(|r| r.streamer_for(&torrent_id, video_index))
-            };
-            let playhead = || {
-                streamer().map(|s| s.playhead_handle().load(Ordering::Relaxed))
-            };
-            loop {
-                let left = remaining(deadline);
-                if left.is_zero() || pulled >= target {
-                    break;
-                }
-                // Playback-start-critical gate: the stall risk only pauses the
-                // first-cluster pull once the player is actually consuming
-                // (`playhead > 0`). mpv requests the first `Cluster` right after
-                // reading the header, so pausing before that would leave it
-                // waiting forever (the startup deadlock).
-                let paused = streamer()
-                    .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0);
-                if playhead().is_some_and(|p| p > 0) {
-                    seen_playback = true;
-                }
-                if paused && seen_playback {
-                    // Real stall risk mid-playback: the whole swarm's bandwidth
-                    // belongs to the player's live stream. Demote to `Prefetch`
-                    // and give the risk time to clear before giving up —
-                    // resuming lets a short hiccup cost seconds instead of the
-                    // first cluster.
-                    stream.set_kind(librqbit::StreamKind::Prefetch);
-                    loop {
-                        let left = remaining(deadline);
-                        if left.is_zero() {
-                            break;
-                        }
-                        let wait = left.min(STALL_RISK_POLL);
-                        tokio::time::sleep(wait).await;
-                        match streamer() {
-                            Some(s) => {
-                                if !s.prefetch_paused() {
-                                    // Risk cleared: reclaim the `Demand` window
-                                    // and keep pulling.
-                                    stream.set_kind(librqbit::StreamKind::Demand);
-                                    break;
-                                }
-                                if playhead().is_none_or(|p| p == 0) {
-                                    // Playback ended / session reset: stop
-                                    // contending for bandwidth.
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    let still_paused = streamer()
-                        .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0)
-                        || !seen_playback;
-                    if still_paused {
-                        log::info!(
-                            target: "EnteiTrace",
-                            "torrent_first_cluster_prefetch stall_risk=on pulled={pulled} target={target}"
-                        );
-                        break;
-                    }
-                    continue;
-                }
-                let read = match tokio::time::timeout(left, stream.read(&mut chunk)).await {
-                    Ok(Ok(read)) => read,
-                    _ => break,
-                };
-                if read == 0 {
-                    break;
-                }
-                pulled += read as u64;
-            }
-            // Drop the stream on purpose: once the first cluster has landed it
-            // has no further job, so release the peer slot instead of holding it
-            // for the rest of the playback.
-            drop(stream);
-            pulled >= target
+        let target = FIRST_CLUSTER_PREFETCH_BYTES
+            .min(stream.len().saturating_sub(cluster_start));
+        // One overall budget shared by every retry attempt. The read pass is
+        // additionally bounded by `read_forward`'s own per-read deadline.
+        let deadline = tokio::time::Instant::now() + FIRST_CLUSTER_PREFETCH_TIMEOUT;
+        let streamer = || {
+            relay::existing()
+                .and_then(|r| r.streamer_for(&torrent_id, video_index))
         };
+        let playhead = || {
+            streamer().map(|s| s.playhead_handle().load(Ordering::Relaxed))
+        };
+        let mut pulled = 0u64;
+        // Latch: once real playback is observed (`playhead > 0`) it stays
+        // true, so a seek back to the very start cannot hide a real stall.
+        let mut seen_playback = false;
+        let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
+        if stream.seek(std::io::SeekFrom::Start(cluster_start)).await.is_err() {
+            drop(stream);
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_first_cluster_prefetch seek_failed cluster_start={cluster_start}"
+            );
+            return;
+        }
+        // Read forward, but do NOT demote or abandon when the shared stall-risk
+        // mirror is raised. This window feeds the FIRST `Cluster` mpv needs to
+        // start decoding, so it is playback-start-critical: on a slow swarm the
+        // old "demote to Prefetch + stop requesting" behaviour let the pull
+        // stall at a few KiB forever (the second startup stall). Instead:
+        //
+        // * While the player is mid-stall on LIVE playback we simply YIELD a
+        //   short sleep and resume — it keeps the swarm, we come back.
+        // * Before playback starts (`playhead == 0`) we never yield — mpv is
+        //   about to request the first `Cluster`, pausing would deadlock it.
+        // * A read that times out (or errors) before `target` is RETRIED from
+        //   the current offset rather than giving up; only the overall budget
+        //   (or reaching `target`) ends the pull.
+        loop {
+            let left = remaining(deadline);
+            if left.is_zero() || pulled >= target {
+                break;
+            }
+            if playhead().is_some_and(|p| p > 0) {
+                seen_playback = true;
+            }
+            let risk_on = streamer()
+                .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0)
+                && seen_playback;
+            if risk_on {
+                tokio::time::sleep(left.min(STALL_RISK_POLL)).await;
+                continue;
+            }
+            match tokio::time::timeout(left, stream.read(&mut chunk)).await {
+                Ok(Ok(read)) if read > 0 => {
+                    pulled += read as u64;
+                }
+                // EOF (`read == 0`) is terminal; a timeout or transport error
+                // is retried on the next turn while budget remains.
+                Ok(Ok(_)) => break,
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+        // Drop the stream on purpose: once the first cluster has landed it
+        // has no further job, so release the peer slot instead of holding it
+        // for the rest of the playback.
+        drop(stream);
+        let ok = pulled >= target;
+        if !ok {
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_first_cluster_prefetch incomplete cluster_start={cluster_start} pulled={pulled} target={target}"
+            );
+        }
         log::info!(
             target: "EnteiTrace",
             "torrent_first_cluster_prefetch cluster_start={} done={}",
@@ -2634,7 +2614,24 @@ pub async fn select_torrent_files(
         let torrent_id = id.clone();
         let entry_id = id.clone();
         let registry = state.first_cluster_registry();
+        let ram_registry = Arc::clone(&state.ram_registry);
         Arc::new(move |range| {
+            // Anchor the RAM registry's head edge zone at `void.end` here too.
+            // The background head bootstrap does this via its own
+            // `publish_void_verdict`, but when THIS relay's inline probe wins
+            // the void race (the primary path) that bootstrap's verdict either
+            // lands late or not at all — leaving `SelectedFileRange.void_end`
+            // as `None`, which drops `compute_protected_windows`' head anchor
+            // back to `offset_in_torrent` (= 0) so the first-`Cluster` pieces
+            // at `void.end` fall OUTSIDE the protected window and get swept by
+            // `sweep_stranded_partials` mid-pull. Mirror the bootstrap's
+            // `set_void_end` so the inline path anchors identically.
+            ram_registry.set_void_end(handle.id(), video_index, Some(range.end));
+            log::info!(
+                target: "EnteiTrace",
+                "torrent_void_end_anchored void_end={} source=relay_inline",
+                range.end
+            );
             if let Some(prefetch) = spawn_first_cluster_prefetch(
                 handle.clone(),
                 video_index,
