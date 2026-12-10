@@ -1165,20 +1165,25 @@ describe('Home left sidebar (HomeSidebar.astro, Home page only)', () => {
     expect(src).not.toContain('data-entei-desktop-sidebar');
   });
 
-  it('sidebar CSS is sticky under the title bar and hidden on mobile', async () => {
+  it('sidebar CSS is fixed out of flow on wide desktops, sticky on narrow, hidden on mobile', async () => {
     const css = await readSource('../src/styles/timeline.css');
     // Mobile: no rail.
     expect(css).toMatch(
       /@media \(max-width: 767px\) \{\s*\.entei-desktop-sidebar \{\s*display: none;/,
     );
-    // Desktop: sticky in the grid's first track, pinned under the title bar.
-    expect(css).toContain('grid-template-columns:');
-    expect(css).toContain('var(--entei-sidebar-width)');
+    // Wide desktop (>=1200px): the rail leaves the flow so the feed can centre
+    // on the VIEWPORT centre line (the offset rail track made it look
+    // unbalanced). It is pinned under the title bar and vertically centred.
     expect(css).toMatch(
-      /\.entei-desktop-sidebar \{\s*position: sticky;\s*top: var\(--entei-titlebar-offset\);/,
+      /@media \(min-width: 768px\) \{\s*\/\*[\s\S]*?\.entei-desktop-sidebar \{\s*\/\*[\s\S]*?position: fixed;\s*left: 0;\s*top: var\(--entei-titlebar-offset\);/,
     );
-    // The old fixed-rail geometry must not return.
-    expect(css).not.toMatch(/\.entei-desktop-sidebar \{[^}]*position: fixed/);
+    expect(css).toMatch(/justify-content: center;/);
+    expect(css).toMatch(/height: calc\(100dvh - var\(--entei-titlebar-offset\)\);/);
+    // Narrow desktops keep the rail in the grid's first track so it can never
+    // overlap the 42rem feed column.
+    expect(css).toMatch(
+      /@media \(min-width: 768px\) and \(max-width: 1199px\) \{[\s\S]*?grid-template-columns:[\s\S]*?var\(--entei-sidebar-width\)[\s\S]*?\.entei-desktop-sidebar \{\s*position: sticky;/,
+    );
   });
 });
 

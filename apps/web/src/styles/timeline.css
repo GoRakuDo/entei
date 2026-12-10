@@ -783,43 +783,63 @@
 }
 
 @media (min-width: 768px) {
-  /* Two-column page shell: pinned rail | centered timeline column. The shell
-     spans the full-width content shell (`contentMaxWidth="full"`); the timeline
-     track centers itself with `margin-inline: auto`. */
+  /* Page shell. On wide desktops the rail is taken OUT of the flow (fixed to
+     the left edge) so the timeline column can centre on the VIEWPORT centre
+     line instead of on the leftover track right of the rail — that offset was
+     what made the feed look unbalanced. Below 1200px the viewport-centred
+     column would collide with the rail, so the grid (rail | content) is kept
+     as the fallback. */
   .entei-home-shell {
-    display: grid;
-    grid-template-columns:
-      var(--entei-sidebar-width)
-      minmax(0, 1fr);
-    align-items: start;
+    display: block;
     width: 100%;
   }
 
   .entei-home-timeline {
     min-width: 0;
-    /* Center the existing 42rem reading column in the remaining track. */
+    /* Centre the 42rem reading column in the available space. */
     margin-inline: auto;
     width: 100%;
     max-width: 42rem;
   }
 
   .entei-desktop-sidebar {
-    position: sticky;
+    /* Out of flow: the rail owns the left edge, the feed owns the viewport
+       centre. The leftover left area stays empty (widgets land there later). */
+    position: fixed;
+    left: 0;
     top: var(--entei-titlebar-offset);
-    align-self: start;
     display: flex;
     flex-direction: column;
-    /* Vertically centered rail (SNS parity): the nav floats in the middle of
-       the viewport instead of hugging the top edge. A definite height is
-       required for `justify-content: center` to have room to center within. */
+    /* Vertically centred rail (SNS parity). A definite height is required for
+       `justify-content: center` to have room to centre within. */
     justify-content: center;
     width: var(--entei-sidebar-width);
     height: calc(100dvh - var(--entei-titlebar-offset));
-    max-height: calc(100dvh - var(--entei-titlebar-offset));
     padding-block: var(--entei-space-24);
     overflow-y: auto;
+    z-index: var(--entei-z-topbar);
+  }
+}
+
+/* Narrower desktops: keep the rail in flow so it can never overlap the feed. */
+@media (min-width: 768px) and (max-width: 1199px) {
+  .entei-home-shell {
+    display: grid;
+    grid-template-columns:
+      var(--entei-sidebar-width)
+      minmax(0, 1fr);
+    align-items: start;
   }
 
+  .entei-desktop-sidebar {
+    position: sticky;
+    left: auto;
+    align-self: start;
+    z-index: auto;
+  }
+}
+
+@media (min-width: 768px) {
   .entei-desktop-sidebar-nav {
     display: flex;
     flex-direction: column;
