@@ -197,10 +197,13 @@ html.entei-native-video .entei-player-video {
 }
 
 /* --- Container --- */
+/* min-height fills the viewport BELOW the title bar (`--entei-titlebar-offset`
+   is 0px in the browser, 36px in Tauri), so the empty state never overflows by
+   the chrome height. */
 .entei-player-container {
   position: relative;
   width: 100%;
-  min-height: calc(100dvh - var(--entei-topbar-height));
+  min-height: calc(100dvh - var(--entei-titlebar-offset));
 }
 
 /* --- Empty State --- */
@@ -1328,7 +1331,9 @@ html.entei-native-video .entei-player-video {
     padding: 0 !important;
     overflow: hidden;
     width: 100%;
-    min-height: 100dvh;
+    /* Fill the viewport below the title bar (0px in the browser, 36px in
+       Tauri) so the immersive media never overflows by the chrome height. */
+    min-height: calc(100dvh - var(--entei-titlebar-offset));
   }
 
   /* Layout grid no longer needed — single column, no gap. */
@@ -1353,7 +1358,7 @@ html.entei-native-video .entei-player-video {
   }
 
   .entei-player-video {
-    max-height: 100dvh;
+    max-height: calc(100dvh - var(--entei-titlebar-offset));
     width: 100%;
     border-radius: 0;
   }
@@ -1361,7 +1366,7 @@ html.entei-native-video .entei-player-video {
   /* Audio area: same treatment. */
   .entei-player-audio-area {
     width: 100%;
-    min-height: 100dvh;
+    min-height: calc(100dvh - var(--entei-titlebar-offset));
     justify-content: center;
     border-radius: 0;
   }
@@ -2798,7 +2803,9 @@ html.entei-native-video .entei-player-video {
 @media (orientation: landscape) and (max-height: 500px) {
   .entei-player-surface {
     width: 100%;
-    height: 100dvh;
+    /* Fill the viewport below the title bar (0px in the browser, 36px in
+       Tauri) so the landscape-immersive surface never overflows. */
+    height: calc(100dvh - var(--entei-titlebar-offset));
     border-radius: 0;
   }
 
@@ -3204,7 +3211,7 @@ html.entei-native-video .entei-player-video {
 /* Applied to <html> via JS when media is loaded on desktop (≥1024px).
    Hides TopBar/SiteFooter, removes main padding, fills viewport. */
 html.entei-player-immersive body {
-  height: 100dvh;
+  height: calc(100dvh - var(--entei-titlebar-offset));
   overflow: hidden;
 }
 
@@ -3238,20 +3245,20 @@ body.entei-fullscreen-active .entei-mobile-dock {
 /* Remove main padding in immersive mode */
 html.entei-player-immersive body > .entei-player-main {
   padding: 0;
-  height: 100dvh;
+  height: calc(100dvh - var(--entei-titlebar-offset));
   overflow: hidden;
 }
 
 /* SubtitlePanel fills viewport height in immersive mode */
 html.entei-player-immersive .entei-subtitle-panel {
-  max-height: 100dvh;
+  max-height: calc(100dvh - var(--entei-titlebar-offset));
   overflow-y: auto;
 }
 
 /* No gap between video and panel in immersive mode */
 html.entei-player-immersive .entei-player-layout {
   gap: 0;
-  height: 100dvh;
+  height: calc(100dvh - var(--entei-titlebar-offset));
   overflow: hidden;
 }
 
@@ -5628,10 +5635,10 @@ html.entei-player-immersive .entei-player-audio-area {
   min-width: 0;
 }
 
-/* --- Tracker page root: fill viewport below TopBar, above footer --- */
+/* --- Tracker page root: fill viewport below the title bar, above footer --- */
 .entei-tracker-root {
   grid-column: 1 / -1;
-  min-height: calc(100dvh - var(--entei-topbar-height) - 200px);
+  min-height: calc(100dvh - var(--entei-titlebar-offset) - 200px);
   display: flex;
   flex-direction: column;
 }

@@ -30,45 +30,6 @@
    That lets the sidebar dock to the left edge and the content pane fill the
    rest of the page, instead of both being boxed into a centered column. */
 
-/* Floating TopBar pill (desktop only). Anchored `position: fixed` so it is a
-   floating overlay that reserves no vertical space — the shell starts at the
-   very top edge beneath it, which is what lets the sidebar and content panes
-   drop their own top spacing entirely. Pointer events stay scoped to the pill
-   itself so the transparent zone never blocks clicks on the sidebar / cards
-   beneath.
-
-   The pill's own 16px inset lives in the zone's PADDING, not in `top:` —
-   `search.css` documents why: TopBar's trigger child is absolutely positioned
-   at `top: 0` OF THE ZONE, so insetting the zone left the strip between y=0 and
-   y=16px belonging to nothing, and a pointer entering at the very top edge of
-   the window never revealed the pill. The pill itself still paints at exactly
-   y=16px, which is what the sidebar / content spacing below is aligned to.
-
-   The pill's STATES (closed while scrolling DOWN, 750ms top-edge dwell reveal,
-   `:focus-within`, reduced-motion) are not restated here either: `TopBar.astro`
-   owns them app-wide through `.entei-desktop-pill-zone--autohide`. */
-@media (min-width: 768px) {
-  body[data-page='settings'] .entei-desktop-pill-zone {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    z-index: var(--entei-z-topbar);
-    justify-content: center;
-    padding: var(--entei-space-16) 0 var(--entei-space-4);
-    pointer-events: none;
-  }
-
-  /* Tauri desktop: the fixed pill zone would sit under the 36px Entei title
-     bar and lose its top strip to the native caption controls. Re-anchor to
-     the title bar's bottom edge (`html[data-tauri='true']` raises specificity
-     above the `body[data-page='settings']` rule above; browser builds keep
-     `top: 0`). See global.css TAURI DESKTOP TITLE BAR OFFSET. */
-  html[data-tauri='true'] body[data-page='settings'] .entei-desktop-pill-zone {
-    top: var(--entei-titlebar-height);
-  }
-}
-
 .entei-settings-shell {
   display: flex;
   flex-direction: column;
@@ -2203,12 +2164,11 @@
     align-self: flex-start;
     height: calc(100dvh - var(--entei-titlebar-offset));
     overflow-y: auto;
-    /* Top padding lifts the toggle button up to Y=16px, aligning flush
-       with the floating TopBar pill top edge (which sits at top: 16px).
-       Inline padding is symmetric on both sides (the content/page gutter) so
-       the nav rows and the content pane share one left/right rhythm. */
-    padding: var(--entei-space-16) var(--entei-gutter) var(--entei-space-32)
-      var(--entei-gutter);
+    /* Top padding lifts the toggle button up to a comfortable height below
+       the title bar. Inline padding is symmetric on both sides (the
+       content/page gutter) so the nav rows and the content pane share one
+       left/right rhythm. */
+    padding: var(--entei-space-24) var(--entei-gutter);
     /* Thin right boundary (Shadcn-Sidebar parity) — docks the content pane
        flush against the sidebar with no dead gap between them. */
     border-right: 1px solid oklch(100% 0 0deg / 0.08);
@@ -2221,10 +2181,10 @@
     /* Full-width pane (flexes to fill the space right of the docked
        sidebar). The header + card column center themselves inside it via
        their own `margin-inline: auto`, so wide viewports keep a balanced
-       layout with no one-sided void. The top padding clears the floating
-       TopBar pill (`position: fixed`, reserves no vertical space) so the
-       H1 title surfaces cleanly just below it instead of hiding behind it. */
-    padding: calc(var(--entei-topbar-height) + var(--entei-space-24))
+       layout with no one-sided void. The top padding clears the title bar
+       (0px in the browser, 36px in Tauri) so the H1 title surfaces cleanly
+       just below it instead of hiding behind it. */
+    padding: calc(var(--entei-titlebar-offset) + var(--entei-space-24))
       var(--entei-gutter) var(--entei-space-64);
   }
 

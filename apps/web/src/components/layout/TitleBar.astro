@@ -12,6 +12,13 @@
  * - Hidden in the browser (not Tauri) via the `data-tauri` attribute on <html>
  *   + CSS display:none.
  * - Hidden on mobile (<768px) via CSS.
+ * - NAV INTEGRATION (2026-11): the desktop floating pill nav / Home left
+ *   sidebar (formerly `TopBar.astro`) is removed and its destinations moved
+ *   here: [logo Entei] [←] [→] │ [Home] [Profile] [Immersion Tools]
+ *   [Pengaturan] ……… [− □ ×]. `showNav` is false on Home (`/`). Immersion
+ *   Tools is the same `ImmersionToolsDialog` island the former pill used
+ *   (MODULE_ARCHITECTURE.md §4), now with a `titlebar` variant; it still
+ *   opens the tools shelf drawer rather than navigating.
  * - Drag region is a `flex: 1` spacer div (NOT the whole bar) so button clicks
  *   are not swallowed by `data-tauri-drag-region`.
  * - Height: `--entei-titlebar-height` (36px) — matches `window_controls_height(36)`
@@ -20,7 +27,15 @@
  *   (3 buttons × 46 logical px = 138px; padding 140px is the safe margin).
  */
 import HubEmblem from '@components/icons/HubEmblem.astro';
-import { ArrowLeft, ArrowRight, PanelLeft } from '@lucide/astro';
+import { ImmersionToolsDialog } from '@components/home/ImmersionToolsDialog';
+import {
+  ArrowLeft,
+  ArrowRight,
+  House,
+  PanelLeft,
+  Settings,
+  User,
+} from '@lucide/astro';
 import type { Dictionary } from '@i18n/types';
 
 interface Props {
@@ -29,9 +44,30 @@ interface Props {
    *  true only on /settings/, where the toggle mirrors the sidebar's own
    *  collapse control (`SettingsApp` `entei-settings-sidebar-toggle`). */
   showSettingsToggle?: boolean;
+  /** Show the four nav entries right of the history buttons. False on Home
+   *  (`/`), which keeps only the logo + history buttons. */
+  showNav?: boolean;
+  /** Current route, used to mark the active nav entry with aria-current. */
+  currentPath?: string;
 }
 
-const { dictionary, showSettingsToggle = false } = Astro.props;
+const {
+  dictionary,
+  showSettingsToggle = false,
+  showNav = true,
+  currentPath = '/',
+} = Astro.props;
+
+/** Strip trailing slash except for root '/' so '/profile/' matches '/profile'. */
+function normaliseNavPath(p: string): string {
+  if (p === '/') return '/';
+  return p.endsWith('/') ? p.slice(0, -1) : p;
+}
+const activeNavPath = normaliseNavPath(currentPath);
+const isProfileActive =
+  activeNavPath === '/profile' || activeNavPath.startsWith('/profile/');
+const isSettingsActive =
+  activeNavPath === '/settings' || activeNavPath.startsWith('/settings/');
 ---
 
 <!--
@@ -93,6 +129,68 @@ const { dictionary, showSettingsToggle = false } = Astro.props;
       >
         <PanelLeft class="entei-titlebar-icon" aria-hidden="true" />
       </button>
+    )
+  }
+  <!-- Vertical divider left of the nav group. Without nav (Home) it would
+       dangle before the drag spacer, so it only renders with the nav group. -->
+  {
+    showNav && <div class="entei-titlebar-divider" aria-hidden="true"></div>
+  }
+  {
+    showNav && (
+      <nav
+        class="entei-titlebar-nav"
+        aria-label={dictionary.nav.desktopNavLabel}
+        data-i18n-aria-label="nav.desktopNavLabel"
+        data-entei-titlebar-nav
+      >
+        <a
+          class:list={[
+            'entei-titlebar-btn entei-titlebar-nav-btn',
+            { 'entei-titlebar-nav-btn--current': activeNavPath === '/' },
+          ]}
+          href="/"
+          aria-label={dictionary.nav.destinationHome}
+          data-i18n-aria-label="nav.destinationHome"
+          aria-current={activeNavPath === '/' ? 'page' : undefined}
+          data-entei-nav-destination="/"
+        >
+          <House class="entei-titlebar-nav-icon" aria-hidden="true" />
+        </a>
+        <a
+          class:list={[
+            'entei-titlebar-btn entei-titlebar-nav-btn',
+            { 'entei-titlebar-nav-btn--current': isProfileActive },
+          ]}
+          href="/profile/"
+          aria-label={dictionary.nav.destinationProfile}
+          data-i18n-aria-label="nav.destinationProfile"
+          aria-current={isProfileActive ? 'page' : undefined}
+          data-entei-nav-destination="/profile/"
+        >
+          <User class="entei-titlebar-nav-icon" aria-hidden="true" />
+        </a>
+        <ImmersionToolsDialog
+          client:load
+          label={dictionary.nav.destinationTools}
+          variant="titlebar"
+          dict={dictionary.toolsDrawer}
+          currentPath={activeNavPath}
+        />
+        <a
+          class:list={[
+            'entei-titlebar-btn entei-titlebar-nav-btn',
+            { 'entei-titlebar-nav-btn--current': isSettingsActive },
+          ]}
+          href="/settings/"
+          aria-label={dictionary.nav.destinationSettings}
+          data-i18n-aria-label="nav.destinationSettings"
+          aria-current={isSettingsActive ? 'page' : undefined}
+          data-entei-nav-destination="/settings/"
+        >
+          <Settings class="entei-titlebar-nav-icon" aria-hidden="true" />
+        </a>
+      </nav>
     )
   }
   <!-- Drag region: a separate flex:1 spacer so button clicks are not intercepted. -->
@@ -270,6 +368,65 @@ const { dictionary, showSettingsToggle = false } = Astro.props;
       align-self: stretch;
       /* data-tauri-drag-region needs the element to be a hit target. */
       pointer-events: auto;
+    }
+
+    /* Vertical divider left of the nav group (the bar's 8px gap separates it
+       from the history buttons; the nav group inside uses its own 4px gap). */
+    .entei-titlebar-divider {
+      flex-shrink: 0;
+      width: 1px;
+      height: 16px;
+      background-color: oklch(100% 0 0deg / 0.08);
+    }
+
+    /* Nav group — 4px between the icon entries, tighter than the 8px bar gap
+       that separates the group from the history buttons. */
+    .entei-titlebar-nav {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    /* Nav icon buttons — 32x28, gold when the entry owns the current page.
+       Reuses .entei-titlebar-btn for the shared chrome (transparent bg, gold
+       hover, focus ring), so only the nav-specific box + active state live here. */
+    .entei-titlebar-nav-btn {
+      width: 32px;
+      color: var(--entei-text-secondary);
+    }
+
+    .entei-titlebar-nav-btn--current {
+      color: var(--entei-status-locked);
+    }
+
+    /* The nav glyphs are child components (Lucide + the Immersion Tools island),
+       so Astro's scoped selector cannot reach them — `:global` is required or
+       they keep their intrinsic size. */
+    :global(.entei-titlebar-nav-icon),
+    :global(.entei-titlebar-nav .entei-nav-tools-icon) {
+      width: 16px;
+      height: 16px;
+      stroke-width: 2;
+      color: inherit;
+    }
+
+    /* The Immersion Tools trigger is a client-rendered island, so Astro's
+       scoped rules cannot reach it — `:global` restates the nav button box
+       (icon-only, label hidden like the mobile dock) for the React node. */
+    :global(.entei-titlebar-nav .entei-nav-tools-trigger) {
+      width: 32px;
+      gap: 0;
+      padding: 0;
+      color: var(--entei-text-secondary);
+    }
+
+    :global(.entei-titlebar-nav .entei-nav-tools-trigger[data-active='true']) {
+      color: var(--entei-status-locked);
+    }
+
+    :global(.entei-titlebar-nav .entei-nav-tools-trigger > span) {
+      display: none;
     }
   }
 </style>

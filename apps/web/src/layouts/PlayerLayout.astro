@@ -113,6 +113,7 @@ const dictionary: Dictionary = getDictionary(locale);
     <TitleBar
       dictionary={dictionary}
       showSettingsToggle={Astro.url.pathname.startsWith('/settings')}
+      currentPath={Astro.url.pathname}
     />
     <InteractiveBackground />
     <div class="entei-status-bar-scrim" aria-hidden="true"></div>

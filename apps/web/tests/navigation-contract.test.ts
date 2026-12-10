@@ -112,18 +112,16 @@ function isToolsRoute(path: string): boolean {
   );
 }
 
-const DESTINATIONS = [
-  { route: '/profile/', labelKey: 'destinationProfile' },
-] as const;
-
 /**
- * Desktop Home sidebar destinations — mirrors SIDEBAR_DESTINATIONS in
- * TopBar.astro: Home + Profile. The Immersion Tools drawer and Settings
- * follow as React islands (not `<a data-entei-nav-destination>` links).
+ * Title-bar nav destinations — mirrors the icon buttons TitleBar.astro renders
+ * right of the history buttons: Home, Profile, and Settings. The Immersion
+ * Tools entry is the ImmersionToolsDialog island (not an `<a>` link), so it is
+ * asserted separately. Home (`/`) renders NO nav group.
  */
-const SIDEBAR_DESTINATIONS = [
+const TITLEBAR_DESTINATIONS = [
   { route: '/', labelKey: 'destinationHome' },
   { route: '/profile/', labelKey: 'destinationProfile' },
+  { route: '/settings/', labelKey: 'destinationSettings' },
 ] as const;
 
 /**
@@ -136,17 +134,17 @@ const MOBILE_DESTINATIONS = [
 ] as const;
 
 /**
- * Simulate the TopBar HTML output per the current structure.
+ * Simulate the app chrome HTML per the current structure.
  *
- * Home: desktop left sidebar (Home → Profile → Tools → Settings),
- *       no desktop pill zone, no mobile sticky header.
- * Every other route: desktop pill zone. Players get the `--player` modifier
- * (fixed, hover-revealed); all the rest get `--autohide` + the scroll marker.
- * No desktop language combobox anywhere (language lives in Settings).
- * Mobile header: back control + route title (via `data-i18n`) on every
- * non-Home, non-Settings route (no wordmark, no language selector).
- * Mobile dock: always rendered. Scroll-only (no idle auto-hide) on all
- * non-media-player routes.
+ * DESKTOP (≥768px) — nav lives in the TITLE BAR now (`TitleBar.astro`):
+ *   [logo Entei] [←] [→] │ [Home] [Profile] [Immersion Tools] [Pengaturan]
+ *   Home (`/`) renders no nav group; the former floating pill zone and the
+ *   pinned left sidebar are both gone.
+ * MOBILE (<768px) — unchanged:
+ *   header: back control + route title (via `data-i18n`) on every non-Home,
+ *   non-Settings route (no wordmark, no language selector).
+ *   dock: always rendered. Scroll-only (no idle auto-hide) on all
+ *   non-media-player routes.
  */
 function renderTopBarHtml(opts: {
   currentPath: string;
@@ -160,15 +158,25 @@ function renderTopBarHtml(opts: {
   const isHome = activePath === '/';
   const isSettings =
     activePath === '/settings' || activePath.startsWith('/settings/');
-  /** App-wide auto-hide pill: every route but Home (sidebar) and the players. */
-  const isAutoHidePill = !isHome && !isPlayer;
-  const autoHidePill = !isHome;
   const isModules =
     activePath === '/modules' || activePath.startsWith('/modules/');
 
+  let html = '';
+
+  // Desktop title-bar nav group (Home renders none).
+  if (!isHome) {
+    html += `<nav class="entei-titlebar-nav" aria-label="${dict.nav.desktopNavLabel}" data-i18n-aria-label="nav.desktopNavLabel" data-entei-titlebar-nav>`;
+    for (const { route, labelKey } of TITLEBAR_DESTINATIONS) {
+      const isActive = normalisePath(route) === activePath;
+      html += `<a class="entei-titlebar-btn entei-titlebar-nav-btn" href="${route}" aria-label="${dict.nav[labelKey]}" data-i18n-aria-label="nav.${labelKey}"${isActive ? ' aria-current="page"' : ''} data-entei-nav-destination="${route}"><span data-i18n="nav.${labelKey}">${dict.nav[labelKey]}</span></a>`;
+    }
+    // Immersion Tools drawer entry — React island, not a navigation link.
+    html += `<button type="button" class="entei-titlebar-btn entei-titlebar-nav-btn entei-nav-tools-trigger" aria-label="${dict.nav.destinationTools}" data-entei-nav-tools data-entei-nav-tools-variant="titlebar"${isToolsRoute(activePath) ? ' data-active="true"' : ''}></button>`;
+    html += `</nav>`;
+  }
+
   // Mobile sticky header — not rendered on Home or Settings.
   // ALL non-Home, non-Settings routes render back control + title.
-  let html = '';
   if (!isHome && !isSettings) {
     let title: string;
     let titleKey: string | undefined;
@@ -201,50 +209,6 @@ function renderTopBarHtml(opts: {
     html += `<span class="entei-topbar-mobile-title"${titleAttr}>${title}</span>`;
     html += `</div>`;
     html += `</div></header>`;
-  }
-
-  if (isHome) {
-    // Desktop Home left sidebar
-    html += `<aside class="entei-desktop-sidebar" data-entei-desktop-sidebar>`;
-    html += `<nav class="entei-desktop-sidebar-nav" aria-label="Page navigation" data-entei-desktop-nav data-i18n-aria-label="nav.desktopNavLabel">`;
-    // Brand row removed (mirrors TopBar.astro): the title bar owns the emblem.
-    html += `<ul class="entei-desktop-sidebar-list">`;
-    for (const { route, labelKey } of SIDEBAR_DESTINATIONS) {
-      const isActive = normalisePath(route) === activePath;
-      html += `<li class="entei-desktop-sidebar-item"><a class="entei-desktop-sidebar-link" href="${route}"${isActive ? ' aria-current="page"' : ''} data-entei-nav-destination="${route}"><span data-i18n="nav.${labelKey}">${labelKey}</span></a></li>`;
-    }
-    // Immersion Tools drawer entry — React island, not a navigation link.
-    html += `<li class="entei-desktop-sidebar-item"><button type="button" class="entei-nav-tools-trigger" data-entei-nav-tools data-entei-nav-tools-variant="sidebar"${isToolsRoute(activePath) ? ' data-active="true"' : ''}></button></li>`;
-    // Settings dialog entry — React island, not a navigation link.
-    html += `<li class="entei-desktop-sidebar-item"><div data-entei-desktop-sidebar-settings></div></li>`;
-    html += `</ul></nav></aside>`;
-  } else {
-    // Desktop pill zone
-    const zoneClass =
-      'entei-desktop-pill-zone' +
-      (isPlayer ? ' entei-desktop-pill-zone--player' : '') +
-      (isAutoHidePill ? ' entei-desktop-pill-zone--autohide' : '');
-    html += `<div class="${zoneClass}" data-entei-desktop-nav-zone${isAutoHidePill ? ' data-entei-desktop-pill-auto-hide="scroll"' : ''}>`;
-
-    if (autoHidePill) {
-      html += `<div class="entei-desktop-pill-trigger-zone" data-entei-trigger-zone></div>`;
-    }
-
-    html += `<nav class="entei-desktop-pill" aria-label="Page navigation" data-entei-desktop-nav data-i18n-aria-label="nav.desktopNavLabel">`;
-
-    // Home = first pill entry (formerly the emblem+wordmark brand link).
-    const homeActive = activePath === '/';
-    html += `<a class="entei-desktop-pill-link" href="/" aria-label="Home"${homeActive ? ' aria-current="page"' : ''} data-entei-nav-destination="/"><span data-i18n="nav.destinationHome">Home</span></a>`;
-
-    // Profile and Tools entries
-    for (const { route, labelKey } of DESTINATIONS) {
-      const isActive = normalisePath(route) === activePath;
-      html += `<a class="entei-desktop-pill-link" href="${route}"${isActive ? ' aria-current="page"' : ''} data-entei-nav-destination="${route}"><span data-i18n="nav.${labelKey}">${labelKey}</span></a>`;
-    }
-    // Immersion Tools drawer entry — React island, not a navigation link.
-    html += `<button type="button" class="entei-nav-tools-trigger" data-entei-nav-tools data-entei-nav-tools-variant="pill"${isToolsRoute(activePath) ? ' data-active="true"' : ''}></button>`;
-    html += `</nav>`;
-    html += `</div>`;
   }
 
   // Mobile dock: MOBILE_DESTINATIONS (Home) + Immersion Tools + Settings entries.
@@ -280,25 +244,29 @@ describe('aria-current="page" — one per nav surface per route', () => {
   const routes = ['/', '/profile/', '/player/'] as const;
 
   for (const route of routes) {
-    it(`${route}: desktop nav has one aria-current; mobile dock marks active route only when present`, () => {
+    it(`${route}: title-bar nav has one aria-current; mobile dock marks active route only when present`, () => {
       const html = renderTopBarHtml({ currentPath: route });
       const root = parseHtml(html);
 
-      // Desktop nav — always present. The tool routes (/player/, /audio-player/,
-      // /modules/) are owned by the Immersion Tools drawer trigger, so no
-      // link carries aria-current there; the trigger carries data-active.
-      const desktopNav = root.querySelector('[data-entei-desktop-nav]');
-      expect(desktopNav).not.toBeNull();
-      const desktopCurrent = desktopNav!.querySelectorAll(
-        '[aria-current="page"]',
-      );
-      const expectedDesktopCount =
-        route === '/' || route === '/profile/' ? 1 : 0;
+      // Title-bar nav — present on every non-Home route. The tool routes
+      // (/player/, /audio-player/, /modules/) are owned by the Immersion Tools
+      // drawer trigger, so no link carries aria-current there; the trigger
+      // carries data-active.
+      const titlebarNav = root.querySelector('[data-entei-titlebar-nav]');
+      if (route === '/') {
+        expect(titlebarNav).toBeNull();
+      } else {
+        expect(titlebarNav).not.toBeNull();
+      }
+      const desktopCurrent = titlebarNav
+        ? titlebarNav.querySelectorAll('[aria-current="page"]')
+        : [];
+      const expectedDesktopCount = route === '/profile/' ? 1 : 0;
       expect(desktopCurrent.length).toBe(expectedDesktopCount);
       if (expectedDesktopCount === 1) {
         expect(desktopCurrent[0]!.getAttribute('href')).toBe(route);
-      } else {
-        const toolsTrigger = desktopNav!.querySelector('[data-entei-nav-tools]');
+      } else if (titlebarNav) {
+        const toolsTrigger = titlebarNav.querySelector('[data-entei-nav-tools]');
         expect(toolsTrigger).not.toBeNull();
         expect(toolsTrigger!.getAttribute('data-active')).toBe('true');
       }
@@ -319,72 +287,41 @@ describe('aria-current="page" — one per nav surface per route', () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/*  5. Home = desktop left sidebar; Profile/Player = pill zone                */
+/*  5. Desktop nav surface by route (title bar owns it)                        */
 /* -------------------------------------------------------------------------- */
 describe('Desktop nav surface by route', () => {
-  it('Home (/): left sidebar present, no pill zone', () => {
+  it('Home (/): no title-bar nav group (logo + history only)', () => {
     const html = renderTopBarHtml({ currentPath: '/' });
     const root = parseHtml(html);
-    expect(root.querySelector('[data-entei-desktop-nav]')).not.toBeNull();
-    expect(root.querySelector('[data-entei-desktop-sidebar]')).not.toBeNull();
-    expect(root.querySelector('[data-entei-desktop-nav-zone]')).toBeNull();
+    expect(root.querySelector('[data-entei-titlebar-nav]')).toBeNull();
+    // The former desktop surfaces are gone from the DOM entirely.
+    expect(html).not.toContain('entei-desktop-sidebar');
+    expect(html).not.toContain('entei-desktop-pill');
+    expect(html).not.toContain('data-entei-desktop-nav-zone');
   });
 
-  it('Home (/): sidebar order is Home → Profile → Tools → Settings (brand row removed)', () => {
-    const html = renderTopBarHtml({ currentPath: '/' });
-    const root = parseHtml(html);
-    const sidebar = root.querySelector('[data-entei-desktop-sidebar]');
-    expect(sidebar).not.toBeNull();
-
-    // The brand row (emblem + wordmark) was removed from the sidebar — the
-    // title bar already carries the same emblem + wordmark.
-    expect(root.querySelector('.entei-desktop-sidebar-brand')).toBeNull();
-
-    const hrefs = Array.from(
-      sidebar!.querySelectorAll('a[data-entei-nav-destination]'),
-    ).map((link) => link.getAttribute('href'));
-    expect(hrefs).toEqual(['/', '/profile/']);
-
-    // Tools drawer + Settings entries are the last two list items and are
-    // not navigation links.
-    const items = sidebar!.querySelectorAll('.entei-desktop-sidebar-item');
-    expect(items.length).toBe(4);
-    expect(items[2]!.querySelector('[data-entei-nav-tools]')).not.toBeNull();
-    expect(
-      items[3]!.querySelector('[data-entei-desktop-sidebar-settings]'),
-    ).not.toBeNull();
-  });
-
-  it('Home (/): sidebar carries no brand link; the Home row owns aria-current', () => {
-    const html = renderTopBarHtml({ currentPath: '/' });
-    const root = parseHtml(html);
-    expect(root.querySelector('.entei-desktop-sidebar-brand')).toBeNull();
-    const homeRow = root.querySelector(
-      '.entei-desktop-sidebar-link[aria-current="page"]',
-    );
-    expect(homeRow!.getAttribute('href')).toBe('/');
-  });
-
-  it('Profile (/profile/): desktop pill <nav> is present, no --player modifier', () => {
+  it('Profile (/profile/): title-bar nav present with Home → Profile → Settings order', () => {
     const html = renderTopBarHtml({ currentPath: '/profile/' });
     const root = parseHtml(html);
-    expect(root.querySelector('[data-entei-desktop-nav]')).not.toBeNull();
-    expect(root.querySelector('[data-entei-desktop-sidebar]')).toBeNull();
-    const zone = root.querySelector('[data-entei-desktop-nav-zone]');
-    expect(zone).not.toBeNull();
-    expect(zone!.classList.contains('entei-desktop-pill-zone--player')).toBe(false);
-    expect(zone!.classList.contains('entei-desktop-pill-zone--autohide')).toBe(
-      true,
-    );
+    const nav = root.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
+
+    const hrefs = Array.from(
+      nav!.querySelectorAll('a[data-entei-nav-destination]'),
+    ).map((link) => link.getAttribute('href'));
+    expect(hrefs).toEqual(['/', '/profile/', '/settings/']);
+
+    // The Immersion Tools entry is the drawer island trigger, not a link.
+    expect(nav!.querySelector('[data-entei-nav-tools]')).not.toBeNull();
   });
 
-  it('Player (/player/): desktop pill <nav> IS present with --player modifier', () => {
+  it('Player (/player/): title-bar nav present; no link carries aria-current', () => {
     const html = renderTopBarHtml({ currentPath: '/player/' });
     const root = parseHtml(html);
-    expect(root.querySelector('[data-entei-desktop-nav]')).not.toBeNull();
-    const zone = root.querySelector('[data-entei-desktop-nav-zone]');
-    expect(zone).not.toBeNull();
-    expect(zone!.classList.contains('entei-desktop-pill-zone--player')).toBe(true);
+    const nav = root.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
+    expect(nav!.querySelectorAll('[aria-current="page"]').length).toBe(0);
+    expect(nav!.querySelector('[data-entei-nav-tools]')).not.toBeNull();
   });
 });
 
@@ -528,11 +465,12 @@ describe('Mobile dock always present with 1 destination link', () => {
 /* -------------------------------------------------------------------------- */
 describe('Nav link href validation', () => {
   it('all links use path hrefs only', () => {
-    const html = renderTopBarHtml({ currentPath: '/' });
+    const html = renderTopBarHtml({ currentPath: '/profile/' });
     const root = parseHtml(html);
     const allLinks = root.querySelectorAll('a[data-entei-nav-destination]');
-    // 2 sidebar (Home + Profile) + 1 mobile (Home)
-    expect(allLinks.length).toBe(3);
+    // 3 title-bar nav (Home + Profile + Settings) + 1 mobile (Home). Home
+    // renders no title-bar nav, so a non-Home route is asserted here.
+    expect(allLinks.length).toBe(4);
 
     for (const link of Array.from(allLinks)) {
       const href = link.getAttribute('href') || '';
@@ -547,25 +485,25 @@ describe('Nav link href validation', () => {
 /*  9. TopBar prop contract                                                  */
 /* -------------------------------------------------------------------------- */
 describe('TopBar prop contract', () => {
-  it('Home: aria-current count = 2 (desktop + mobile)', () => {
+  it('Home: aria-current count = 1 (mobile dock only — no title-bar nav)', () => {
     const html = renderTopBarHtml({ currentPath: '/' });
-    expect(html).toContain('data-entei-desktop-nav');
+    expect(html).not.toContain('data-entei-titlebar-nav');
     expect(html).toContain('data-entei-mobile-dock');
-    expect(countAriaCurrentPage(html)).toBe(2);
+    expect(countAriaCurrentPage(html)).toBe(1);
   });
 
   it('Player: aria-current count = 0 (tool routes live behind the Immersion Tools drawer)', () => {
     const html = renderTopBarHtml({ currentPath: '/player/' });
-    expect(html).toContain('data-entei-desktop-nav');
+    expect(html).toContain('data-entei-titlebar-nav');
     expect(html).toContain('data-entei-mobile-dock');
     expect(countAriaCurrentPage(html)).toBe(0);
     // The drawer trigger owns the active state on tool routes.
     expect(html).toContain('data-active="true"');
   });
 
-  it('Profile: aria-current count = 1 (desktop only — Profile is not in mobile dock)', () => {
+  it('Profile: aria-current count = 1 (title bar only — Profile is not in mobile dock)', () => {
     const html = renderTopBarHtml({ currentPath: '/profile/' });
-    expect(html).toContain('data-entei-desktop-nav');
+    expect(html).toContain('data-entei-titlebar-nav');
     expect(html).toContain('data-entei-mobile-dock');
     expect(countAriaCurrentPage(html)).toBe(1);
   });
@@ -745,45 +683,36 @@ describe('Skip link landmark order', () => {
 /*  12. data-i18n on nav link labels                                        */
 /* -------------------------------------------------------------------------- */
 describe('Nav link data-i18n attributes', () => {
-  it('desktop pill spans have data-i18n with nav.destination* keys', () => {
+  it('title-bar nav spans have data-i18n with nav.destination* keys', () => {
     const html = renderTopBarHtml({ currentPath: '/profile/' });
     const root = parseHtml(html);
-    const desktopNav = root.querySelector('[data-entei-desktop-nav]');
-    expect(desktopNav).not.toBeNull();
+    const nav = root.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
 
-    const spans = desktopNav!.querySelectorAll('span[data-i18n]');
-    // Home + Profile pill links (the Home entry now carries data-i18n like
-    // the others). The Immersion Tools trigger is a React island, so its
+    const spans = nav!.querySelectorAll('span[data-i18n]');
+    // Home + Profile + Settings icon links (icon buttons still carry a span for
+    // locale switching). The Immersion Tools trigger is a React island, so its
     // label is not in this markup.
-    expect(spans.length).toBe(2);
-    const i18nKeys = Array.from(spans).map((s) => s.getAttribute('data-i18n'));
-    expect(i18nKeys).toEqual(['nav.destinationHome', 'nav.destinationProfile']);
-  });
-
-  it('desktop sidebar spans have data-i18n for Home and Profile', () => {
-    const html = renderTopBarHtml({ currentPath: '/' });
-    const root = parseHtml(html);
-    const sidebar = root.querySelector('[data-entei-desktop-sidebar]');
-    const spans = sidebar!.querySelectorAll('span[data-i18n]');
-    expect(spans.length).toBe(2);
+    expect(spans.length).toBe(3);
     const i18nKeys = Array.from(spans).map((s) => s.getAttribute('data-i18n'));
     expect(i18nKeys).toEqual([
       'nav.destinationHome',
       'nav.destinationProfile',
+      'nav.destinationSettings',
     ]);
   });
 
-  it('desktop pill order is Profile then the Immersion Tools drawer, and excludes Player/Tracker', () => {
+  it('title-bar nav order is Home then Profile then the Immersion Tools drawer, and excludes Player/Tracker', () => {
     const html = renderTopBarHtml({ currentPath: '/profile/' });
     const root = parseHtml(html);
-    const desktopNav = root.querySelector('[data-entei-desktop-nav]');
+    const nav = root.querySelector('[data-entei-titlebar-nav]');
     const hrefs = Array.from(
-      desktopNav!.querySelectorAll('a[data-entei-nav-destination]'),
+      nav!.querySelectorAll('a[data-entei-nav-destination]'),
     ).map((link) => link.getAttribute('href'));
-    expect(hrefs).toEqual(['/', '/profile/']);
+    expect(hrefs).toEqual(['/', '/profile/', '/settings/']);
     expect(html).not.toContain('/tracker/');
     // The direct Player link is replaced by the drawer trigger.
-    expect(desktopNav!.querySelector('[data-entei-nav-tools]')).not.toBeNull();
+    expect(nav!.querySelector('[data-entei-nav-tools]')).not.toBeNull();
   });
 
   it('mobile dock spans have data-i18n with nav.destination* keys', () => {
@@ -804,10 +733,10 @@ describe('Nav link data-i18n attributes', () => {
 /*  13. data-i18n-aria-label on nav landmarks                               */
 /* -------------------------------------------------------------------------- */
 describe('Nav landmark data-i18n-aria-label', () => {
-  it('desktop nav has data-i18n-aria-label="nav.desktopNavLabel"', () => {
-    const html = renderTopBarHtml({ currentPath: '/' });
+  it('title-bar nav has data-i18n-aria-label="nav.desktopNavLabel"', () => {
+    const html = renderTopBarHtml({ currentPath: '/profile/' });
     const root = parseHtml(html);
-    const nav = root.querySelector('[data-entei-desktop-nav]');
+    const nav = root.querySelector('[data-entei-titlebar-nav]');
     expect(nav).not.toBeNull();
     expect(nav!.getAttribute('data-i18n-aria-label')).toBe(
       'nav.desktopNavLabel',
@@ -849,10 +778,11 @@ function setupNavDom(): void {
   document.head.innerHTML =
     '<meta name="description" content="test">';
   document.body.innerHTML = `
-    <nav class="entei-desktop-pill" aria-label="Navigasi halaman" data-entei-desktop-nav data-i18n-aria-label="nav.desktopNavLabel">
-      <a href="/" class="entei-desktop-pill-link" aria-label="Home" data-entei-nav-destination="/"><span data-i18n="nav.destinationHome">Home</span></a>
-      <a href="/profile/" data-entei-nav-destination="/profile/"><span data-i18n="nav.destinationProfile">Profil</span></a>
-      <button type="button" data-entei-nav-tools><span data-i18n="nav.destinationTools">Perkakas Imersi</span></button>
+    <nav class="entei-titlebar-nav" aria-label="Navigasi halaman" data-entei-titlebar-nav data-i18n-aria-label="nav.desktopNavLabel">
+      <a href="/" class="entei-titlebar-nav-btn" aria-label="Home" data-i18n-aria-label="nav.destinationHome" data-entei-nav-destination="/"><span data-i18n="nav.destinationHome">Home</span></a>
+      <a href="/profile/" class="entei-titlebar-nav-btn" aria-label="Profil" data-i18n-aria-label="nav.destinationProfile" data-entei-nav-destination="/profile/"><span data-i18n="nav.destinationProfile">Profil</span></a>
+      <button type="button" class="entei-titlebar-nav-btn entei-nav-tools-trigger" aria-label="Perkakas Imersi" data-entei-nav-tools><span data-i18n="nav.destinationTools">Perkakas Imersi</span></button>
+      <a href="/settings/" class="entei-titlebar-nav-btn" aria-label="Pengaturan" data-i18n-aria-label="nav.destinationSettings" data-entei-nav-destination="/settings/"><span data-i18n="nav.destinationSettings">Pengaturan</span></a>
     </nav>
     <nav class="entei-mobile-dock" aria-label="Navigasi halaman" data-entei-mobile-dock data-i18n-aria-label="nav.mobileDockLabel">
       <a href="/" data-entei-nav-destination="/"><span data-i18n="nav.destinationHome">Home</span></a>
@@ -877,12 +807,12 @@ describe('Locale switch updates nav label text', () => {
     localStorage.clear();
   });
 
-  it('switching to ja updates desktop nav link labels', () => {
+  it('switching to ja updates title-bar nav link labels', () => {
     applyLocale('ja');
-    const desktopNav = document.querySelector('[data-entei-desktop-nav]');
-    expect(desktopNav).not.toBeNull();
+    const nav = document.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
 
-    const spans = desktopNav!.querySelectorAll('span[data-i18n]');
+    const spans = nav!.querySelectorAll('span[data-i18n]');
     const texts = Array.from(spans).map((s) => s.textContent);
     expect(texts).toContain('イマージョンツール');
     expect(texts).toContain('プロフィール');
@@ -925,26 +855,26 @@ describe('Locale switch updates nav landmark aria-label', () => {
     localStorage.clear();
   });
 
-  it('switching to ja updates desktop nav aria-label', () => {
+  it('switching to ja updates title-bar nav aria-label', () => {
     applyLocale('ja');
-    const desktopNav = document.querySelector('[data-entei-desktop-nav]');
-    expect(desktopNav).not.toBeNull();
-    expect(desktopNav!.getAttribute('aria-label')).toBe('ページナビゲーション');
+    const nav = document.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
+    expect(nav!.getAttribute('aria-label')).toBe('ページナビゲーション');
   });
 
-  it('switching to en updates desktop nav aria-label', () => {
+  it('switching to en updates title-bar nav aria-label', () => {
     applyLocale('en');
-    const desktopNav = document.querySelector('[data-entei-desktop-nav]');
-    expect(desktopNav).not.toBeNull();
-    expect(desktopNav!.getAttribute('aria-label')).toBe('Page navigation');
+    const nav = document.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
+    expect(nav!.getAttribute('aria-label')).toBe('Page navigation');
   });
 
-  it('switching to id restores desktop nav aria-label to Indonesian', () => {
+  it('switching to id restores title-bar nav aria-label to Indonesian', () => {
     applyLocale('en');
     applyLocale('id');
-    const desktopNav = document.querySelector('[data-entei-desktop-nav]');
-    expect(desktopNav).not.toBeNull();
-    expect(desktopNav!.getAttribute('aria-label')).toBe('Navigasi halaman');
+    const nav = document.querySelector('[data-entei-titlebar-nav]');
+    expect(nav).not.toBeNull();
+    expect(nav!.getAttribute('aria-label')).toBe('Navigasi halaman');
   });
 
   it('switching to ja updates mobile dock aria-label', () => {
@@ -982,133 +912,6 @@ describe('Locale switch updates nav landmark aria-label', () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/*  15. Player trigger zone structure                                          */
-/* -------------------------------------------------------------------------- */
-describe('Player trigger zone for hover reveal', () => {
-  it('Player: trigger zone div present with data-entei-trigger-zone', () => {
-    const html = renderTopBarHtml({ currentPath: '/player/' });
-    const root = parseHtml(html);
-    const trigger = root.querySelector('[data-entei-trigger-zone]');
-    expect(trigger).not.toBeNull();
-    expect(trigger!.classList.contains('entei-desktop-pill-trigger-zone')).toBe(true);
-  });
-
-  it('Home: trigger zone NOT present', () => {
-    const html = renderTopBarHtml({ currentPath: '/' });
-    const root = parseHtml(html);
-    expect(root.querySelector('[data-entei-trigger-zone]')).toBeNull();
-  });
-
-  it('Profile: trigger zone present (its pill auto-hides too)', () => {
-    const html = renderTopBarHtml({ currentPath: '/profile/' });
-    const root = parseHtml(html);
-    expect(
-      root
-        .querySelector('[data-entei-trigger-zone]')
-        ?.classList.contains('entei-desktop-pill-trigger-zone'),
-    ).toBe(true);
-  });
-
-  /* The auto-hide pill is app-wide chrome, not a /search/ feature: every route
-     that renders the pill (everything but Home, which has the left sidebar, and
-     the players, which have no document scroll) hides it on scroll DOWN and
-     offers the same top-edge reveal region as the player. */
-  it.each(['/profile/', '/settings/', '/search/', '/modules/', '/tracker/'])(
-    '%s: trigger zone present, --autohide modifier and the scroll marker',
-    (route) => {
-      const root = parseHtml(renderTopBarHtml({ currentPath: route }));
-      expect(
-        root
-          .querySelector('[data-entei-trigger-zone]')
-          ?.classList.contains('entei-desktop-pill-trigger-zone'),
-      ).toBe(true);
-
-      const zone = root.querySelector('[data-entei-desktop-nav-zone]');
-      expect(zone!.classList.contains('entei-desktop-pill-zone--autohide')).toBe(
-        true,
-      );
-      expect(zone!.getAttribute('data-entei-desktop-pill-auto-hide')).toBe(
-        'scroll',
-      );
-    },
-  );
-
-  /* `/search/` keeps its own case: no longer the only marked route, but still
-     the one whose page sheet re-anchors the zone `position: fixed`. */
-  it('Search: trigger zone present and the zone asks for scroll auto-hide', () => {
-    const html = renderTopBarHtml({ currentPath: '/search/' });
-    const root = parseHtml(html);
-    const trigger = root.querySelector('[data-entei-trigger-zone]');
-    expect(trigger?.classList.contains('entei-desktop-pill-trigger-zone')).toBe(
-      true,
-    );
-
-    const zone = root.querySelector('[data-entei-desktop-nav-zone]');
-    expect(
-      zone!.getAttribute('data-entei-desktop-pill-auto-hide'),
-    ).toBe('scroll');
-  });
-
-  it('Player: zone asks for no scroll auto-hide (it has no document scroll)', () => {
-    const html = renderTopBarHtml({ currentPath: '/player/' });
-    const root = parseHtml(html);
-    const zone = root.querySelector('[data-entei-desktop-nav-zone]');
-    expect(
-      zone!.hasAttribute('data-entei-desktop-pill-auto-hide'),
-    ).toBe(false);
-  });
-
-  it('Player: trigger zone is the only sibling of the pill inside the zone', () => {
-    const html = renderTopBarHtml({ currentPath: '/player/' });
-    const root = parseHtml(html);
-    const zone = root.querySelector('[data-entei-desktop-nav-zone]');
-    expect(zone).not.toBeNull();
-
-    const trigger = zone!.querySelector('[data-entei-trigger-zone]');
-    const pill = zone!.querySelector('[data-entei-desktop-nav]');
-    expect(trigger).not.toBeNull();
-    expect(pill).not.toBeNull();
-    expect(zone!.children.length).toBe(2);
-
-    // All direct children of the zone
-    expect(trigger!.parentElement).toBe(zone);
-    expect(pill!.parentElement).toBe(zone);
-  });
-});
-
-/* -------------------------------------------------------------------------- */
-/*  15b. Player dwell-delay contract: 750ms hover, immediate keyboard         */
-/* -------------------------------------------------------------------------- */
-describe('Player dwell-delay CSS contract', () => {
-  it('hover reveal has 750ms transition-delay (pointer must dwell)', async () => {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const css = fs.readFileSync(
-      path.resolve(__dirname, '../src/components/home/TopBar.astro'),
-      'utf-8',
-    );
-    // Hover reveal transition must include 750ms delay
-    expect(css).toMatch(/entei-desktop-pill-zone--player:hover[\s\S]*750ms/);
-  });
-
-  it('keyboard focus-within reveal has no 750ms delay (immediate)', async () => {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const css = fs.readFileSync(
-      path.resolve(__dirname, '../src/components/home/TopBar.astro'),
-      'utf-8',
-    );
-    // Extract the focus-within block
-    const focusBlock = css.match(
-      /\.entei-desktop-pill-zone--player:focus-within[\s\S]*?\{([\s\S]*?)\}/,
-    );
-    expect(focusBlock).not.toBeNull();
-    // Must NOT contain 750ms
-    expect(focusBlock![1]).not.toMatch(/750ms/);
-  });
-});
-
-/* -------------------------------------------------------------------------- */
 /*  15c. App-wide auto-hide pill CSS contract                                 */
 /* -------------------------------------------------------------------------- */
 /* The auto-hide pill used to be a `/search/` feature with its states restated in
@@ -1116,7 +919,7 @@ describe('Player dwell-delay CSS contract', () => {
    every route it renders on (`.entei-desktop-pill-zone--autohide`), and the page
    sheets only keep their ANCHORING. These are contract guards, not a substitute
    for looking at the rendered page. */
-describe('Auto-hide pill CSS contract (TopBar owns the states)', () => {
+describe('Search / Settings chrome CSS contract', () => {
   async function readRepoFile(relative: string): Promise<string> {
     const fs = await import('node:fs');
     const path = await import('node:path');
@@ -1126,95 +929,10 @@ describe('Auto-hide pill CSS contract (TopBar owns the states)', () => {
     );
   }
 
-  it('the auto-hide zone sticks to the viewport top (flow-neutral anchoring)', async () => {
-    const css = await readRepoFile('src/components/home/TopBar.astro');
-    expect(css).toMatch(
-      /\.entei-desktop-pill-zone--autohide\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;/,
-    );
-  });
-
-  it('the closed state is declared once, shared with the player pill', async () => {
-    const css = await readRepoFile('src/components/home/TopBar.astro');
-    const closed = css.match(
-      /\.entei-desktop-pill-zone--player \.entei-desktop-pill,\s*\.entei-desktop-pill-zone--autohide\[data-pill-state='closed'\]\s*\.entei-desktop-pill \{[^}]*\}/,
-    );
-    expect(closed).not.toBeNull();
-    expect(closed![0]).toContain('opacity: 0');
-    expect(closed![0]).toContain('pointer-events: none');
-  });
-
-  /* The contract this replaced used to be "the attribute string must not appear in
-     a page sheet at all". /search/ now READS the closed state to reclaim the
-     clearance it spends on the pill (its own padding, while the block is pinned),
-     which is not a restatement of the state — so the guard is now about what the
-     sheets may DECLARE, not about which attribute they may look at. */
   function stripCssComments(css: string): string {
     return css.replace(/\/\*[\s\S]*?\*\//g, '');
   }
 
-  it('no page sheet restates the pill states any more', async () => {
-    for (const sheet of [
-      'src/modules/yomitan/search/search.css',
-      'src/styles/settings.css',
-    ]) {
-      const css = stripCssComments(await readRepoFile(sheet));
-      // The pill's OWN states — opacity / transform / pointer-events — are
-      // TopBar's for every route. A page sheet must not declare any of them on
-      // `.entei-desktop-pill` (`-zone` / `-trigger-zone` are different elements).
-      expect(css).not.toMatch(
-        /\.entei-desktop-pill(?![-\w])[^{}]*\{[^}]*(?:opacity|transform|pointer-events)\s*:/,
-      );
-    }
-  });
-
-  it('the closed state is only READ by /search/, to shrink its own clearance', async () => {
-    const css = stripCssComments(
-      await readRepoFile('src/modules/yomitan/search/search.css'),
-    );
-
-    // The rest state is still 64px + 0.5rem of chrome clearance, so the rule
-    // below is a shrink and not the new base value.
-    expect(css).toMatch(
-      /\.entei-yomitan-search \.entei-yomitan-search-header \{[^}]*padding-block-start:\s*calc\(var\(--entei-topbar-height\) \+ var\(--entei-space-8\)\);/,
-    );
-    // It travels there instead of stepping (transition on the rest state, both
-    // directions), and stops when reduced motion is asked for.
-    expect(css).toMatch(
-      /transition:\s*padding-block-start\s+var\(--entei-duration-normal\)\s+var\(--entei-ease-productive\);/,
-    );
-    expect(css).toMatch(
-      /@media \(min-width: 768px\) and \(prefers-reduced-motion: reduce\) \{[^}]*transition:\s*none;/,
-    );
-
-    // The read itself: the attribute stays a CONDITION inside `:has()`, the
-    // selector's subject is this page's own header, and what it moves is that
-    // header's top padding — desktop only, sticky only (with the option off the
-    // block scrolls away, so there is no clearance under the pill to reclaim).
-    const shrink = css.match(
-      /@media \(min-width: 768px\) \{[^@]*?:root:has\([\s\S]*?data-pill-state='closed'[\s\S]*?\)\s*\.entei-yomitan-search\s*\.entei-yomitan-search-header\[data-sticky-search-header='true'\] \{([^}]*)\}/,
-    );
-    expect(shrink).not.toBeNull();
-    // Whitespace around `(`, `)` and `,` is not part of the contract: the sheet
-    // legitimately wraps this selector across lines (printWidth 80), so the
-    // selector is compared with that spacing removed.
-    const shrinkSelector = shrink![0].replace(/\s*([(),])\s*/g, '$1');
-    // Reveal / focus give the clearance back, or the pill would float over the
-    // heading it is supposed to clear.
-    expect(shrinkSelector).toContain(':not(:hover)');
-    expect(shrinkSelector).toContain(':not(:focus-within)');
-    expect(shrink![1]).toContain('padding-block-start: var(--entei-space-24);');
-    expect(shrink![1]).not.toMatch(/opacity|transform|pointer-events/);
-  });
-
-  it('/settings/ keeps its floating anchor without the top-edge dead strip', async () => {
-    const css = await readRepoFile('src/styles/settings.css');
-    expect(css).toMatch(
-      /body\[data-page='settings'\] \.entei-desktop-pill-zone \{[^}]*position:\s*fixed;[^}]*top:\s*0;[^}]*padding:\s*var\(--entei-space-16\)/,
-    );
-  });
-
-  /* /search/ mobile sticky search header: pins below the mobile TopBar, not
-     at the viewport top (which would slide it under the TopBar, z-index 100). */
   it('/search/ mobile: sticky search header pins below the TopBar', async () => {
     const css = stripCssComments(
       await readRepoFile('src/modules/yomitan/search/search.css'),
@@ -1281,7 +999,7 @@ describe('LOCALE_REQUEST_EVENT dispatch flow', () => {
     expect(changeReceived).toBe(true);
     expect(receivedLocale).toBe('ja');
 
-    const desktopNav = document.querySelector('[data-entei-desktop-nav]');
+    const desktopNav = document.querySelector('[data-entei-titlebar-nav]');
     expect(desktopNav!.getAttribute('aria-label')).toBe('ページナビゲーション');
   });
 });
@@ -1366,7 +1084,7 @@ describe('LOCALE_REQUEST_EVENT dispatch flow', () => {
     expect(changeReceived).toBe(true);
     expect(receivedLocale).toBe('ja');
 
-    const desktopNav = document.querySelector('[data-entei-desktop-nav]');
+    const desktopNav = document.querySelector('[data-entei-titlebar-nav]');
     expect(desktopNav!.getAttribute('aria-label')).toBe('ページナビゲーション');
   });
 });
@@ -1382,17 +1100,21 @@ describe('Immersion Tools drawer contract', () => {
     return fs.readFileSync(path.resolve(__dirname, relative), 'utf-8');
   };
 
-  it('TopBar renders the ImmersionToolsDialog island on all three surfaces', async () => {
+  it('TopBar renders the ImmersionToolsDialog island on the mobile dock and TitleBar on the title bar', async () => {
     const src = await readSource('../src/components/home/TopBar.astro');
     expect(src).toContain(
       "import { ImmersionToolsDialog } from '@components/home/ImmersionToolsDialog'",
     );
-    expect(src).toContain('variant="sidebar"');
-    expect(src).toContain('variant="pill"');
     expect(src).toContain('variant="dock"');
+    // The desktop sidebar / pill variants moved into the title bar.
+    expect(src).not.toContain('variant="sidebar"');
+    expect(src).not.toContain('variant="pill"');
     // The direct Player nav destination is gone from the nav arrays.
     expect(src).not.toContain("route: '/player/'");
     expect(src).not.toContain('destinationPlayer');
+
+    const titleBar = await readSource('../src/components/layout/TitleBar.astro');
+    expect(titleBar).toContain('variant="titlebar"');
   });
 
   it('drawer island lists video, audio and modules destinations', async () => {

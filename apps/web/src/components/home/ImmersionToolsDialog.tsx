@@ -78,8 +78,10 @@ import './ImmersionToolsDialog.css';
 export interface ImmersionToolsDialogProps {
   /** Trigger label, localized (nav.destinationTools). */
   label: string;
-  /** Nav surface the trigger lives on. */
-  variant: 'pill' | 'dock' | 'sidebar';
+  /** Nav surface the trigger lives on. `titlebar` is the Tauri title bar's
+   *  nav group (the former desktop pill moved into the title bar); it reuses
+   *  the title bar button chrome instead of a pill/sidebar/dock link. */
+  variant: 'pill' | 'dock' | 'sidebar' | 'titlebar';
   /** Drawer copy (all strings — serializable across the island boundary). */
   dict: Dictionary['toolsDrawer'];
   /** Current route, used to mark the trigger active for tool pages. */
@@ -233,7 +235,9 @@ export function ImmersionToolsDialog({
       ? 'entei-desktop-pill-link entei-nav-tools-trigger'
       : variant === 'sidebar'
         ? 'entei-desktop-sidebar-link entei-nav-tools-trigger'
-        : 'entei-mobile-dock-link entei-nav-tools-trigger';
+        : variant === 'titlebar'
+          ? 'entei-titlebar-btn entei-titlebar-nav-btn entei-nav-tools-trigger'
+          : 'entei-mobile-dock-link entei-nav-tools-trigger';
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
