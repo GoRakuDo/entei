@@ -149,6 +149,12 @@ const { dictionary, showSettingsToggle = false } = Astro.props;
 </script>
 
 <style>
+  /* The bar only consumes layout space in Tauri; publish that offset so sticky
+     sidebars can pin below it instead of sliding underneath. */
+  :global(html[data-tauri='true']) {
+    --entei-titlebar-offset: var(--entei-titlebar-height);
+  }
+
   /* Hidden by default: only shown when <html data-tauri="true"> is set. */
   .entei-titlebar {
     display: none;
@@ -170,6 +176,10 @@ const { dictionary, showSettingsToggle = false } = Astro.props;
       background-color: transparent;
       /* Reserve space for the native − □ × (3 × 46 = 138 logical px) */
       padding-inline-end: 140px;
+      /* Pinned: the bar is chrome, not content. Without sticky it scrolled
+         away with the page and the wordmark/history buttons vanished. */
+      position: sticky;
+      top: 0;
       /* Above page content; below the native Win32 caption child windows */
       z-index: var(--entei-z-topbar);
       flex-shrink: 0;

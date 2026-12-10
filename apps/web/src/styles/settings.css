@@ -87,13 +87,8 @@
   padding: var(--entei-space-24) var(--entei-gutter);
 }
 
-/* Sidebar header row holding the collapse toggle (desktop only). Sits at the
-   very top of the sidebar; the toggle docks to the right edge when expanded
-   and centers into the icon rail when collapsed (rule below). Hidden on
-   mobile, where the drill-down owns the nav and there is no collapse. */
-.entei-settings-nav-header {
-  display: none;
-}
+/* Sidebar header row was removed — the collapse toggle now lives in the
+   window title bar (desktop Tauri only). */
 
 .entei-settings-nav-group {
   display: flex;
@@ -261,43 +256,8 @@
   padding: var(--entei-space-24) var(--entei-gutter) var(--entei-space-64);
 }
 
-/* Sidebar open/close toggle (Shadcn-Sidebar parity). Desktop only — hidden on
-   mobile, where the drill-down owns the left nav and there is no sidebar to
-   collapse. Sits at the top of the sidebar. */
-.entei-settings-sidebar-toggle {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  width: var(--entei-touch-min);
-  height: var(--entei-touch-min);
-  padding: 0;
-  background: none;
-  background-color: transparent;
-  border: none;
-  border-radius: var(--entei-radius-md);
-  color: var(--entei-text-secondary);
-  cursor: pointer;
-  transition:
-    color var(--entei-duration-fast) var(--entei-ease-productive),
-    background-color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-.entei-settings-sidebar-toggle:hover {
-  /* Keep text/icon color at resting secondary — no white brightening on hover */
-  color: var(--entei-text-secondary);
-}
-
-.entei-settings-sidebar-toggle:focus-visible {
-  outline: 3px solid var(--entei-focus-ring);
-  outline-offset: 2px;
-  color: var(--entei-text);
-}
-
-.entei-settings-sidebar-toggle-icon {
-  width: 20px;
-  height: 20px;
-  stroke-width: 2;
-}
+/* The sidebar's own collapse toggle was removed — it now lives in the window
+   title bar, so this file no longer styles it. */
 
 /* Sections stack inside a group page with the shared 24px rhythm, centered
    inside the content pane so wide viewports never leave a one-sided void. */
@@ -2230,30 +2190,18 @@
     display: none;
   }
 
-  /* Sidebar header (toggle) docks to the top-right of the sidebar.
-     Margin bottom bridges the distance to keep the first nav item ("Umum")
-     flush with the content card at Y=88px while lifting the toggle up to Y=16px
-     (aligned with the TopBar floating pill):
-     padding-top (16px) + touch-min (44px) + margin-bottom (20px) + gap (8px) = 88px. */
-  .entei-settings-nav-header {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    margin-block-end: var(--entei-space-20);
-  }
-
-  /* Desktop-only sidebar toggle lives at the top of the sidebar. */
-  .entei-settings-sidebar-toggle {
-    display: inline-flex;
-  }
+  /* The sidebar header (collapse toggle) was removed: the control now lives in
+     the window title bar. The nav's own top padding is the only offset. */
 
   .entei-settings-nav {
     flex: 0 0 auto;
     width: 18rem;
     position: sticky;
-    top: 0;
+    /* Pin below the Tauri title bar (0px in the browser) instead of the
+       viewport top, so the nav never slides underneath the bar. */
+    top: var(--entei-titlebar-offset);
     align-self: flex-start;
-    height: 100dvh;
+    height: calc(100dvh - var(--entei-titlebar-offset));
     overflow-y: auto;
     /* Top padding lifts the toggle button up to Y=16px, aligning flush
        with the floating TopBar pill top edge (which sits at top: 16px).
@@ -2344,11 +2292,6 @@
      above (respects prefers-reduced-motion below). */
   .entei-settings-shell[data-collapsed='true'] {
     gap: 0;
-  }
-
-  /* Collapsed: the toggle centers into the top of the icon rail. */
-  .entei-settings-shell[data-collapsed='true'] .entei-settings-nav-header {
-    justify-content: center;
   }
 
   .entei-settings-shell[data-collapsed='true'] .entei-settings-nav {
@@ -2479,8 +2422,7 @@
 @media (prefers-reduced-motion: reduce) {
   .entei-settings-nav,
   .entei-settings-nav-item,
-  .entei-settings-nav-chevron-toggle,
-  .entei-settings-sidebar-toggle {
+  .entei-settings-nav-chevron-toggle {
     transition: none;
   }
 }

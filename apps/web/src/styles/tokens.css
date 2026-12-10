@@ -141,6 +141,12 @@
      (see `window_controls_height(36)` in src-tauri/src/lib.rs), and the Entei
      title bar matches it so content starts flush below the native controls. */
   --entei-titlebar-height: 36px;
+  /* Layout offset actually consumed by the title bar. 0 in the browser (the
+     bar is display:none there); the TitleBar component raises it to
+     `--entei-titlebar-height` only under `html[data-tauri='true']`. Sticky
+     sidebars/pills use this so they never slide underneath the bar in Tauri
+     nor leave a phantom gap in the browser. */
+  --entei-titlebar-offset: 0px;
   /* Desktop Home left sidebar (SNS-style nav) width. The rail is fixed and
      vertically centered; it reserves no space inside the main content, so the
      timeline stays centered in the viewport. */
