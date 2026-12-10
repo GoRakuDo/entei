@@ -19,6 +19,9 @@
  * 14. All non-Home, non-Settings routes render the unified back control header
  *     (no wordmark, no language selector in the mobile header)
  * 15. data-entei-mobile-dock-scroll-only applies to all non-media-player routes
+ * 16. The Home left sidebar lives in `HomeSidebar.astro`, rendered by the Home
+ *     PAGE (`/pages/index.astro`) — not the Top Bar. The title-bar nav keeps
+ *     every route except Home; the sidebar is Home-only desktop chrome.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { applyLocale } from '../src/scripts/locale-switcher';
@@ -1086,6 +1089,96 @@ describe('LOCALE_REQUEST_EVENT dispatch flow', () => {
 
     const desktopNav = document.querySelector('[data-entei-titlebar-nav]');
     expect(desktopNav!.getAttribute('aria-label')).toBe('ページナビゲーション');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*  20. Home left sidebar is owned by the Home PAGE (HomeSidebar.astro)       */
+/* -------------------------------------------------------------------------- */
+/* `3905106` moved the desktop nav into the title bar and dropped the Home left
+   rail with the old TopBar. The rail is restored as a Home-page-only component
+   rendered inside `.entei-home-shell` (a 2-column grid in `timeline.css`). The
+   title-bar nav stays on every route EXCEPT Home, so the two surfaces never
+   duplicate. These are source/DOM contract guards for that split. */
+describe('Home left sidebar (HomeSidebar.astro, Home page only)', () => {
+  const readSource = async (relative: string): Promise<string> => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    return fs.readFileSync(path.resolve(__dirname, relative), 'utf-8');
+  };
+
+  it('HomeSidebar carries the full historical sidebar DOM contract', async () => {
+    const src = await readSource('../src/components/home/HomeSidebar.astro');
+    // Structure: aside > nav > ul > li > a (+ island buttons).
+    for (const cls of [
+      'entei-desktop-sidebar',
+      'entei-desktop-sidebar-nav',
+      'entei-desktop-sidebar-list',
+      'entei-desktop-sidebar-item',
+      'entei-desktop-sidebar-link',
+      'entei-desktop-sidebar-icon',
+    ]) {
+      expect(src).toContain(`class="${cls}`);
+    }
+    // Every hook the locale switcher / nav scripts query.
+    expect(src).toContain('data-entei-desktop-sidebar');
+    expect(src).toContain('data-entei-desktop-nav');
+    expect(src).toContain('data-entei-nav-destination');
+    expect(src).toContain('data-entei-nav-settings');
+    expect(src).toContain('data-i18n-aria-label="nav.desktopNavLabel"');
+    // Destination labels are i18n'd through a template key (`nav.${labelKey}`),
+    // so assert the dynamic hook and the two resolved key names instead of a
+    // literal that would never appear in source.
+    expect(src).toContain('data-i18n={`nav.${labelKey}`}');
+    expect(src).toContain("labelKey: 'destinationHome' as const");
+    expect(src).toContain("labelKey: 'destinationProfile'");
+    expect(src).toContain('data-i18n="nav.destinationSettings"');
+    expect(src).toContain('data-i18n-aria-label="playerUI.settingsLabel"');
+    // Destinations: Home + Profile, plus the Tools drawer as a sidebar island.
+    expect(src).toContain("route: '/'");
+    expect(src).toContain("route: '/profile/'");
+    expect(src).toContain('variant="sidebar"');
+    // No brand row: the title bar owns the emblem + wordmark.
+    expect(src).not.toContain('entei-wordmark');
+    expect(src).not.toContain('entei-brand');
+  });
+
+  it('HomeSidebar takes dictionary + currentPath props', async () => {
+    const src = await readSource('../src/components/home/HomeSidebar.astro');
+    expect(src).toContain('dictionary: Dictionary');
+    expect(src).toContain('currentPath: string');
+    expect(src).toContain('dictionary.nav.desktopNavLabel');
+  });
+
+  it('Home PAGE renders the sidebar inside the home shell grid', async () => {
+    const src = await readSource('../src/pages/index.astro');
+    expect(src).toContain("import HomeSidebar from '@components/home/HomeSidebar.astro'");
+    expect(src).toContain('<div class="entei-home-shell">');
+    expect(src).toContain('<HomeSidebar dictionary={dictionary} currentPath="/" />');
+    // The timeline keeps its own centered column next to the sidebar.
+    expect(src).toContain('class="entei-home-timeline"');
+  });
+
+  it('TopBar no longer renders a sidebar (the page owns it now)', async () => {
+    const src = await readSource('../src/components/home/TopBar.astro');
+    expect(src).not.toContain('entei-desktop-sidebar');
+    expect(src).not.toContain('data-entei-desktop-sidebar');
+  });
+
+  it('sidebar CSS is sticky under the title bar and hidden on mobile', async () => {
+    const css = await readSource('../src/styles/timeline.css');
+    // Mobile: no rail.
+    expect(css).toMatch(
+      /@media \(max-width: 767px\) \{\s*\.entei-desktop-sidebar \{\s*display: none;/,
+    );
+    // Desktop: sticky in the grid's first track, pinned under the title bar.
+    expect(css).toContain('grid-template-columns:');
+    expect(css).toContain('var(--entei-sidebar-width)');
+    expect(css).toMatch(
+      /\.entei-desktop-sidebar \{\s*position: sticky;\s*top: var\(--entei-titlebar-offset\);/,
+    );
+    // The old fixed-rail geometry must not return.
+    expect(css).not.toMatch(/\.entei-desktop-sidebar \{[^}]*position: fixed/);
   });
 });
 

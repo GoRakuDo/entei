@@ -8,33 +8,53 @@
  *
  * Content order (docs/FREENET_SOCIAL_TIMELINE.md phase 1):
  * 1. Skip link (in BaseLayout)
- * 2. Top Bar (in BaseLayout)
- * 3. Immersion timeline (FeedComposer + TimelineFeed island) — the only
- *    Home content. The former hero (HubIdentity + DestinationDock),
- *    Roadmap, ThanksTo and LocalFirstNote sections were removed.
+ * 2. Title bar nav + (mobile only) Top Bar (in BaseLayout)
+ * 3. Home left sidebar (`HomeSidebar`, DESKTOP only — SNS-style pinned rail,
+ *    restored 2026-11 after `3905106` dropped it with the old TopBar)
+ * 4. Immersion timeline (TimelineFeed island) — the only Home content. The
+ *    former hero (HubIdentity + DestinationDock), Roadmap, ThanksTo and
+ *    LocalFirstNote sections were removed.
+ *
+ * Layout: `.entei-home-shell` is a 2-column CSS grid on desktop — the sticky
+ * sidebar in the first track and the timeline centered in the remaining space.
+ * The 42rem reading column is unchanged; the sidebar just takes the left edge.
+ * Mobile (<768px) collapses to one column and hides the sidebar (the dock owns
+ * mobile chrome), so the timeline runs full width as before.
  *
  * No Footer: the timeline is a scrolling feed, so a footer would only add
  * a dead block after the last post.
  */
 import BaseLayout from '@layouts/BaseLayout.astro';
+import HomeSidebar from '@components/home/HomeSidebar.astro';
 import TimelineFeed from '@components/home/TimelineFeed';
+import { getDictionary } from '@i18n/index';
 import '@styles/timeline.css';
+
+const dictionary = getDictionary('id');
 ---
 
 <BaseLayout
   locale="id"
   path="/"
   contentPadding="none"
-  contentMaxWidth="narrow"
+  contentMaxWidth="full"
+  mainDisplay="block"
 >
-  <TimelineFeed client:load />
+  <div class="entei-home-shell">
+    <HomeSidebar dictionary={dictionary} currentPath="/" />
+    <div class="entei-home-timeline">
+      <TimelineFeed client:load />
+    </div>
+  </div>
 </BaseLayout>
 
 <style>
   /*
    * The content shell's desktop geometry is declared on the layout itself
-   * (`contentPadding="none" contentMaxWidth="narrow"`): zero block padding so
-   * the timeline starts right under the Top Bar, and a 42rem reading column.
+   * (`contentPadding="none" contentMaxWidth="full" mainDisplay="block"`): the
+   * shell spans the page width with zero padding, and `.entei-home-shell` grids
+   * the sticky sidebar (first track) next to the centered timeline column.
+   * The 42rem reading column lives on `.entei-timeline-root`.
    *
    * The ONE remaining page-scoped rule is mobile-only Dock clearance — Home is
    * the only route with a fixed bottom Dock, and a generic layout variant would

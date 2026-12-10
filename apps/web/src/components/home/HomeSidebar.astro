@@ -1,0 +1,107 @@
+---
+/**
+ * Home desktop left sidebar — SNS-style navigation rail (2026-11).
+ *
+ * Restored from the pre-`3905106` TopBar.astro `<aside class="entei-desktop-sidebar">`
+ * block, but now owned by the Home PAGE (`/pages/index.astro`) instead of the Top
+ * Bar: the desktop navigation itself moved into the title bar (`TitleBar.astro`),
+ * while this pinned rail stays Home-only.
+ *
+ * Rendered as the FIRST COLUMN of the Home page grid (see `timeline.css`
+ * `.entei-home-shell`). It is `position: sticky` and pinned under the title bar,
+ * and hidden on mobile (<768px) where the bottom dock is the only chrome.
+ *
+ * No brand row: the title bar already shows the emblem + wordmark, so repeating
+ * it here duplicated the brand (dropped in `3905106`'s ancestor too).
+ *
+ * Structure and `data-*` hooks are identical to the historical TopBar block so
+ * `navigation-contract.test.ts` and `locale-switcher` keep working unchanged.
+ */
+import { ImmersionToolsDialog } from '@components/home/ImmersionToolsDialog';
+import { House, Settings, User } from '@lucide/astro';
+import type { Dictionary } from '@i18n/types';
+
+interface Props {
+  dictionary: Dictionary;
+  currentPath: string;
+}
+
+/**
+ * Home sidebar destinations (SNS-style left rail).
+ * DOM order Home → Profile; the Immersion Tools drawer and Settings follow as
+ * islands. The Home row owns the active state on `/`.
+ */
+const SIDEBAR_DESTINATIONS = [
+  { route: '/', labelKey: 'destinationHome' as const, Icon: House },
+  {
+    route: '/profile/',
+    labelKey: 'destinationProfile' as const,
+    Icon: User,
+  },
+] as const;
+
+const { dictionary, currentPath = '/' } = Astro.props;
+
+/** Normalise currentPath: strip trailing slash except for root '/'. */
+function normalisePath(p: string): string {
+  if (p === '/') return '/';
+  return p.endsWith('/') ? p.slice(0, -1) : p;
+}
+const activePath = normalisePath(currentPath);
+---
+
+<aside class="entei-desktop-sidebar" data-entei-desktop-sidebar>
+  <nav
+    class="entei-desktop-sidebar-nav"
+    aria-label={dictionary.nav.desktopNavLabel}
+    data-entei-desktop-nav
+    data-i18n-aria-label="nav.desktopNavLabel"
+  >
+    <ul class="entei-desktop-sidebar-list">
+      {SIDEBAR_DESTINATIONS.map(({ route, labelKey, Icon }) => {
+        const isActive = normalisePath(route) === activePath;
+        return (
+          <li class="entei-desktop-sidebar-item">
+            <a
+              class="entei-desktop-sidebar-link"
+              href={route}
+              aria-current={isActive ? 'page' : undefined}
+              data-entei-nav-destination={route}
+            >
+              <Icon class="entei-desktop-sidebar-icon" aria-hidden="true" />
+              <span data-i18n={`nav.${labelKey}`}>
+                {dictionary.nav[labelKey]}
+              </span>
+            </a>
+          </li>
+        );
+      })}
+      <li class="entei-desktop-sidebar-item">
+        <ImmersionToolsDialog
+          client:load
+          label={dictionary.nav.destinationTools}
+          variant="sidebar"
+          dict={dictionary.toolsDrawer}
+          currentPath={activePath}
+        />
+      </li>
+      <li class="entei-desktop-sidebar-item">
+        <a
+          class="entei-desktop-sidebar-link entei-nav-settings-trigger"
+          href="/settings/"
+          data-entei-nav-settings
+          aria-label={dictionary.playerUI.settingsLabel}
+          data-i18n-aria-label="playerUI.settingsLabel"
+        >
+          <Settings
+            class="entei-nav-settings-icon"
+            aria-hidden="true"
+          />
+          <span data-i18n="nav.destinationSettings">
+            {dictionary.nav.destinationSettings}
+          </span>
+        </a>
+      </li>
+    </ul>
+  </nav>
+</aside>
