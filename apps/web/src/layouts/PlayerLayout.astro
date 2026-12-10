@@ -49,6 +49,8 @@ const dictionary: Dictionary = getDictionary(locale);
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <!-- BaseLayout.astro と同一の初回描画用クリティカル CSS。片方だけ変えると /player/ だけ透ける -->
+    <style is:inline>/* = tokens.css --entei-bg */html{background-color:oklch(5% 0.005 270deg);color-scheme:dark;}</style>
     <SeoHead locale={locale} path={path} noindex={noindex} />
 
     <script is:inline>

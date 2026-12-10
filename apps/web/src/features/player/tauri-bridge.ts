@@ -2582,6 +2582,20 @@ export function dbMigrateV1(payload: DbMigrationPayloadV1): Promise<void> {
 }
 
 /**
+ * Dynamically toggle the webview background between opaque (default) and fully
+ * transparent. Windows WebView2 only honours alpha 0 as transparent; every other
+ * alpha is forced opaque by wry. Paired with the Tauri window's `transparent:
+ * false` default so only the native-video surface lets libmpv's child HWND show
+ * through — the rest of the app keeps an opaque shell.
+ *
+ * Rejects outside Tauri, like `openExternalUrlDirect`'s native branch: the
+ * caller (PlayerApp) treats any failure as a cosmetic no-op.
+ */
+export async function setWebviewTransparent(transparent: boolean): Promise<void> {
+  await tracedInvoke('set_webview_transparent', { transparent });
+}
+
+/**
  * Open an external URL in the user's default system browser.
  * Outside Tauri, falls back to `window.open(url, '_blank', 'noopener,noreferrer')`.
  */

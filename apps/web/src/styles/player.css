@@ -375,10 +375,11 @@ html.entei-native-video .entei-player-video {
   height: 100%;
   max-height: 70vh;
   object-fit: contain;
-  /* Surface tone, not pure black: before the first frame decodes the media
-     box should read as "the app, still loading" rather than a dead black
-     rectangle. Once a frame paints it fully covers this background. */
-  background-color: var(--entei-surface);
+  /* NO background here, in any state. The page wallpaper (`html::before`)
+     is the only thing that paints behind the media box, so the frame reads as
+     part of the page instead of a lighter/darker rectangle. The "still
+     loading" signal comes from the overlay, never from a fill. */
+  background-color: transparent;
 }
 
 /* --- Audio Area --- */

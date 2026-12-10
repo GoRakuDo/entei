@@ -162,6 +162,7 @@ import {
   resolveContentUriNameDirect,
   serveContentUriDirect,
   setAndroidStatusBarVisibleDirect,
+  setWebviewTransparent,
   isAndroid,
   isTauri,
   isMpvResolvableSource,
@@ -1344,8 +1345,9 @@ export default function PlayerApp() {
   //
   // The class is applied only once the native picture is actually on screen
   // (the engine reports a position). The Tauri window is created with
-  // `transparent: true`, so a transparent page before libmpv has painted
-  // would show the desktop through the app for the whole engine start-up.
+  // `transparent: false`, and the webview background is switched to fully
+  // transparent (alpha 0) exactly while `isMpvNative` is true, so a transparent
+  // page before libmpv has painted never happens.
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle(
@@ -1354,6 +1356,26 @@ export default function PlayerApp() {
     );
     return () => root.classList.remove('entei-native-video');
   }, [isMpvNative, nativePictureReady]);
+
+  // Drive the native webview-background toggle in lock-step with `isMpvNative`.
+  // The window itself is created opaque (`transparent: false` in tauri.conf.json)
+  // so DOM-less boots and every non-player route keep an opaque shell; only while
+  // a libmpv child HWND owns the frame do we hand transparency back to the
+  // WebView2. The unmount cleanup always returns the webview to opaque so no
+  // other page can inherit a transparent window by accident.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    // `setWebviewTransparent` goes through `tracedInvoke`, which records each
+    // call in the trace journal: failures still leave a line there. The UI
+    // never treats this as an error — a failed background toggle is cosmetic.
+    void setWebviewTransparent(isMpvNative).catch(() => undefined);
+    return () => {
+      if (cancelled) return;
+      cancelled = true;
+      void setWebviewTransparent(false).catch(() => undefined);
+    };
+  }, [isMpvNative]);
 
   // --- Native surface: the rectangle the plugin and the wallpaper share ---
   //

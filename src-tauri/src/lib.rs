@@ -1,5 +1,21 @@
 mod trace;
 
+/// Dynamically toggle the webview background between opaque (default) and
+/// fully transparent (only while libmpv's child HWND paints native video).
+/// Windows WebView2 honours alpha 0; anything else is forced opaque by wry.
+#[tauri::command]
+fn set_webview_transparent(
+    window: tauri::WebviewWindow,
+    transparent: bool,
+) -> Result<(), String> {
+    let color = if transparent {
+        Some(tauri::utils::config::Color(0, 0, 0, 0))
+    } else {
+        Some(tauri::utils::config::Color(0, 0, 1, 255))
+    };
+    window.set_background_color(color).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -105,7 +121,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             trace::trace_log,
             trace::trace_dir_path,
-            open_external_url
+            open_external_url,
+            set_webview_transparent
         ])
         // Retention runs at startup too, so a stale day file is removed even
         // if the session never writes a trace entry.
