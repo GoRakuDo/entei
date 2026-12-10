@@ -1582,7 +1582,7 @@ impl Session {
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     on_corruption: opts.on_corruption.take(),
                     #[cfg(feature = "disable-upload")]
-                    _disable_upload: self._disable_upload,
+                    _disable_upload: std::sync::atomic::AtomicBool::new(self._disable_upload),
                 },
                 connector: self.connector.clone(),
                 session: Arc::downgrade(self),

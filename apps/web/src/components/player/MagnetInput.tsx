@@ -112,6 +112,10 @@ interface MagnetInputProps {
 
 export interface DirectTorrentHandoff {
   videoUrl: string;
+  /** Metadata file index of the selected video — the torrent plugin's
+   *  `notify_torrent_first_frame` needs it to scope the first-frame latch to
+   *  the right streamer session. */
+  videoIndex: number;
   subtitleUrl: string | null;
   selectedAudioTrack?: number | null;
   selectedSubtitleTrack?: number | null;
@@ -537,6 +541,7 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
       setFolderPath('');
       onJobAccepted(jobId, selection.video_name || selected?.basename || '', '', {
         videoUrl: selection.video_url,
+        videoIndex,
         subtitleUrl: selection.subtitle_url,
         ...(selection.selected_audio_track !== null ? { selectedAudioTrack: selection.selected_audio_track } : {}),
         ...(selection.selected_subtitle_track !== null ? { selectedSubtitleTrack: selection.selected_subtitle_track } : {}),

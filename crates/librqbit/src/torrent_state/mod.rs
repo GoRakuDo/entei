@@ -127,13 +127,13 @@ pub(crate) struct ManagedTorrentOptions {
     #[allow(clippy::type_complexity)]
     pub on_corruption: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
     #[cfg(feature = "disable-upload")]
-    pub _disable_upload: bool,
+    pub _disable_upload: std::sync::atomic::AtomicBool,
 }
 
 impl ManagedTorrentOptions {
     #[cfg(feature = "disable-upload")]
     pub fn disable_upload(&self) -> bool {
-        self._disable_upload
+        self._disable_upload.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(not(feature = "disable-upload"))]
@@ -455,6 +455,28 @@ impl ManagedTorrent {
     /// `AdaptiveShield` (design §3.2: "ピース単位で `responsive` 判定を固定").
     pub fn is_responsive_allowed(&self) -> bool {
         self.responsive_allowed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Enable or disable uploading for this torrent **at runtime**.
+    ///
+    /// `disable_upload` is a plain bool on the shared options that every
+    /// peer-protocol decision point re-reads live: [`PeerHandler::
+    /// on_download_request`](crate::torrent_state::live) rejects inbound piece
+    /// requests, `should_send_bitfield` / `should_transmit_have` stop
+    /// advertising what we have, and `task_peer_adder` stops dialling new peers
+    /// once the torrent is finished. Flipping it therefore takes effect on the
+    /// very next inbound request — no reconnect or session restart needed.
+    ///
+    /// The Entei plugin enables a *low-rate* upload while downloading (to earn
+    /// tit-for-tat priority from other leechers) and then disables it entirely
+    /// the moment playback ends / every selected piece has landed, so it never
+    /// seeds. See the plugin's `torrent_upload_stopped` trace.
+    ///
+    /// No-op (and invisible) when the librqbit `disable-upload` feature is not
+    /// compiled in.
+    #[cfg(feature = "disable-upload")]
+    pub fn set_disable_upload(&self, disabled: bool) {
+        self.shared.options._disable_upload.store(disabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn name(&self) -> Option<String> {

@@ -1554,6 +1554,30 @@ export async function cancelTorrentDirect(id: string): Promise<void> {
 }
 
 /**
+ * Latch "mpv has drawn its first frame" on the torrent relay's streamer.
+ *
+ * The playback-critical prefetch gate (head bootstrap / first cluster / tail
+ * Cues) keys on this latch, NOT on the relay's playhead mirror — the mirror is
+ * the served-byte cursor and flips `> 0` the moment mpv reads the 15 KiB EBML
+ * header, long before a frame decodes. Feeding the latch from the native mpv
+ * clock tick (the same `time !== null` evidence that raises
+ * `nativePictureReady`) is what un-starves the startup reads.
+ *
+ * Fire-and-forget by contract: callers swallow rejections (a missing plugin or
+ * a torrent that is not selected yet must never surface as a UI error). Safe
+ * no-op outside Tauri.
+ */
+export async function notifyTorrentFirstFrame(
+  id: string,
+  videoIndex: number,
+): Promise<void> {
+  await invokePluginCommand<void>('plugin:modules|notify_torrent_first_frame', {
+    id,
+    videoIndex,
+  });
+}
+
+/**
  * Pre-warm (prefetch) ONE video file of a torrent ahead of playback.
  *
  * Fired as soon as the user ticks a video in the magnet file list, so by the

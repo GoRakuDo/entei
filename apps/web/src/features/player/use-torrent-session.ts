@@ -7,6 +7,9 @@ import { cancelTorrentDirect } from '@/features/player/tauri-bridge';
 export interface TorrentSessionSource {
   torrentId: string;
   videoUrl: string;
+  /** Metadata file index of the selected video — scopes the
+   *  `notify_torrent_first_frame` latch to the right streamer session. */
+  videoIndex: number;
   subtitleUrl?: string | null;
 }
 
@@ -178,6 +181,7 @@ export function useTorrentSession() {
     active: source !== null,
     id: source?.torrentId ?? null,
     mediaUrl: source?.videoUrl ?? null,
+    videoIndex: source?.videoIndex ?? null,
     subtitleUrl: source?.subtitleUrl ?? null,
     beginSession,
     cancelActiveSession,

@@ -387,6 +387,8 @@ pub struct StreamerSnapshot {
     pub goodput_samples: usize,
     /// Playhead file offset the monitor last sampled.
     pub playhead_offset: u64,
+    /// Whether mpv has drawn its first frame (the player is truly consuming).
+    pub first_frame_drawn: bool,
     /// Bytes contiguously servable ahead of the playhead at that sample.
     pub buffered_ahead_bytes: u64,
 }
@@ -400,15 +402,19 @@ impl StreamerSnapshot {
     /// Whether a *playback-critical* prefetch (head bootstrap, first cluster,
     /// tail Cues) must currently be paused.
     ///
-    /// Playback-start-critical reads are only ever gated once the player has
-    /// actually started consuming (`playhead > 0`). Before that the risk gate
-    /// is ignored: with an empty buffer a raised risk would otherwise pause the
-    /// very reads that fill it, and the buffer would never advance — the
-    /// startup deadlock (the 75 MiB `Attachments` void consuming 24.6 s before
-    /// `media ready`, with the first-cluster prefetch parked at 64 KiB).
+    /// Playback-start-critical reads are gated ONLY once mpv has actually drawn
+    /// its first frame (`first_frame_drawn`). The playhead mirror is the RELAY's
+    /// served-byte cursor, not mpv's playback position: it flips `> 0` the
+    /// moment mpv reads the 15 KiB EBML header (or seeks to an arbitrary
+    /// offset), long before the first `Cluster` decodes. Gating on
+    /// `playhead > 0` therefore latched the risk gate ON during startup, which
+    /// paused the very reads that fill the buffer (first cluster / tail Cues /
+    /// head bootstrap) — the buffer never advanced and the swarm starved the
+    /// first 96 s of the pull. `first_frame_drawn` is raised by the web layer
+    /// once mpv reports a real `time-pos`, which is proof a frame decoded.
     /// Pure so the gate is unit-testable without a live monitor.
     pub fn playback_critical_paused(&self) -> bool {
-        self.prefetch_paused() && self.playhead_offset > 0
+        self.prefetch_paused() && self.first_frame_drawn
     }
 }
 
@@ -422,6 +428,11 @@ struct StreamerShared {
     prefetch_paused: Arc<AtomicBool>,
     /// Shared playhead mirror the relay's reader updates.
     playhead_offset: Arc<AtomicU64>,
+    /// Shared first-frame-drawn latch the web layer raises once mpv reports a
+    /// real `time-pos` (proof a frame decoded). The playback-critical prefetch
+    /// gate reads this instead of the playhead mirror, which only tracks the
+    /// relay's served-byte cursor (a header read flips it `> 0`).
+    first_frame_drawn: Arc<AtomicBool>,
 }
 
 /// One playback session's streamer: consumption estimator + stall-risk gate,
@@ -459,6 +470,7 @@ impl Streamer {
                 served: Arc::new(AtomicU64::new(0)),
                 prefetch_paused: Arc::new(AtomicBool::new(false)),
                 playhead_offset: Arc::new(AtomicU64::new(0)),
+                first_frame_drawn: Arc::new(AtomicBool::new(false)),
             },
             inner: Arc::new(tokio::sync::Mutex::new(StreamerInner {
                 consume: ConsumerEwma::new(),
@@ -483,6 +495,21 @@ impl Streamer {
     /// into a spawn).
     pub fn prefetch_paused_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shared.prefetch_paused)
+    }
+
+    /// Latch the first-frame-drawn flag ON. The web layer calls this the
+    /// moment mpv reports a real `time-pos` for the loaded relay stream —
+    /// proof a frame decoded and the player is truly consuming. Idempotent:
+    /// every subsequent notification is a no-op.
+    pub fn set_first_frame_drawn(&self) {
+        self.shared.first_frame_drawn.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether mpv has drawn its first frame. `false` until the web layer
+    /// raises it via [`Self::set_first_frame_drawn`]; the playback-critical
+    /// prefetch gate stays open (never pauses) while this is `false`.
+    pub fn first_frame_drawn(&self) -> bool {
+        self.shared.first_frame_drawn.load(Ordering::Relaxed)
     }
 
     /// Whether background prefetch should currently be paused.
@@ -548,6 +575,7 @@ impl Streamer {
             risk_on,
             goodput_samples,
             playhead_offset: playhead,
+            first_frame_drawn: self.first_frame_drawn(),
             buffered_ahead_bytes,
         }
     }

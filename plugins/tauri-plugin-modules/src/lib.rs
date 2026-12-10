@@ -1056,6 +1056,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             torrent::select_torrent_files,
             torrent::inspect_torrent_tracks,
             torrent::cancel_torrent,
+            torrent::notify_torrent_first_frame,
             torrent::warmup_torrent_file,
             torrent::cancel_torrent_warmup,
             ytdlp::get_video_info,

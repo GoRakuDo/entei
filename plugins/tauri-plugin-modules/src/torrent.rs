@@ -34,11 +34,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::storage::StorageFactoryExt;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, Session, TorrentStatsState,
     ValidatedTorrentMetaV1Info,
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 use tauri::{Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{watch, Mutex};
@@ -46,13 +48,45 @@ use tokio_util::sync::CancellationToken;
 
 use tentacle::{AdaptiveShield, RamPieceRegistry, SelectedFileRange};
 use warmup::WarmupGuard;
-use relay::PROBE_DEMAND_MAX_BYTES;
 #[cfg(test)]
 use tentacle::RamPieceStore;
+
+/// Bytes at the tail the tail-prefetch stream actually pulls (the Matroska
+/// Cues / SeekHead / Tags window). This is a FRACTION of the old 2 MiB
+/// `TAIL_DEMAND_READAHEAD_BYTES`: a Cues element is a flat array of
+/// `(time, cluster-offset)` pairs and Tags is small, so even a 30 GB file's
+/// Cues fits well inside 128 KiB. The old 2 MiB window queued readahead nobody
+/// consumed on a slow swarm and stole bandwidth from the first-`Cluster` pull
+/// that decides first-frame latency.
+const TAIL_CUES_TARGET_BYTES: u64 = 128 * 1024;
+
+/// The tail stream's `Demand` priority window, clamped to the Cues target so it
+/// never queues more bandwidth than the player needs for seeking.
+const TAIL_DEMAND_READAHEAD_BYTES: u64 = TAIL_CUES_TARGET_BYTES;
 
 /// Upper bound on one magnet's metadata resolution (peer discovery + info
 /// dictionary fetch), enforced inside the background task.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Upload rate ceiling (bytes/sec) while a torrent is downloading.
+///
+/// Deliberately tiny (32 KiB/s): enough to clear the swarm's tit-for-tat
+/// "this peer reciprocates" bar so other leechers keep sending to us at a
+/// normal priority (a hard `disable_upload` got us ranked as a dead leech and
+/// fed last, one cause of the ~130 KB/s ceiling), while capping our upstream
+/// spend on metered mobile links. Enforced by librqbit's governor-based
+/// `session.ratelimits` limiter, checked per uploaded chunk in the live
+/// state's upload scheduler.
+const UPLOAD_RATE_LIMIT_BYTES_PER_SEC: u32 = 32 * 1024;
+
+/// Per-peer request window in 16 KiB chunks (= in-flight bytes / 16 KiB).
+///
+/// 64 chunks = 1 MiB in flight per peer, four-fold over the old 16-chunk
+/// (256 KiB) cap. A peer's throughput ceiling is roughly in-flight / RTT, so
+/// the old cap alone pinned a single peer to ~130 KB/s on a high-RTT path;
+/// 1 MiB in flight lifts that ceiling 4x while still bounding how far a seek
+/// can run ahead (the `FileStream` readahead windows are clamped separately).
+const UPLOAD_REQUEST_WINDOW_CHUNKS: usize = 64;
 
 /// How long `add_torrent` itself waits for the info dictionary before replying.
 const METADATA_INITIAL_WAIT: Duration = Duration::from_secs(20);
@@ -82,14 +116,6 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// against.
 #[cfg(test)]
 const TAIL_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Readahead handed to the tail-prefetch stream's `Demand` window.
-///
-/// The tail stream only opens at `Demand` long enough to pull the Matroska Cues /
-/// SeekHead (which live in the last `PROBE_DEMAND_MAX_BYTES`); anything beyond
-/// that would compete with the player's live `Stream`-tier playback for
-/// bandwidth without ever being consumed, so it is clamped to that probe window.
-const TAIL_DEMAND_READAHEAD_BYTES: u64 = PROBE_DEMAND_MAX_BYTES;
 
 /// Bytes of the head a background bootstrap stream pulls before it exits.
 ///
@@ -171,6 +197,18 @@ const TAIL_PREFETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// task exits; the monitor's own 1 s tick keeps the mirror current, so this
 /// poll only needs to be at least as fast as the monitor's cadence.
 const STALL_RISK_POLL: Duration = Duration::from_secs(1);
+
+/// Wall-clock budget the head bootstrap waits for mpv's first frame before it
+/// starts the 4 MiB warm-up read pass. On a slow swarm the first frame can take
+/// a while (96 s at 21 KiB/s); waiting keeps the swarm's bandwidth focused on
+/// the first-`Cluster` pull (playback-start-critical) instead of splitting it
+/// with a readahead nobody can decode yet. Once the budget elapses the warm-up
+/// runs anyway so the priority window is not pinned forever.
+const WARMUP_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often the head bootstrap polls the first-frame latch while waiting to
+/// start its warm-up pass. Well inside the 1 s monitor cadence.
+const WARMUP_FIRST_FRAME_POLL: Duration = Duration::from_millis(500);
 
 /// Read granularity while pulling the tail.
 const TAIL_PREFETCH_CHUNK: usize = 64 * 1024;
@@ -418,6 +456,118 @@ impl FirstClusterPrefetchGuard {
 #[derive(Clone)]
 struct FirstClusterRegistry(Arc<StdMutex<HashMap<String, Entry>>>);
 
+/// Background 1 s poll that flips a torrent's librqbit `disable_upload` to
+/// `true` the moment every selected piece has landed (`stats.finished`).
+///
+/// The low-rate upload is only wanted WHILE we are still downloading — it earns
+/// tit-for-tat priority from other leechers. Once the selected files are fully
+/// in hand we are no longer a leech, so continuing to send (even at 32 KiB/s)
+/// is pure upstream waste on a metered mobile link; this monitor shuts the
+/// upload off for good on that torrent.
+///
+/// It polls `handle.stats()` rather than watching a completion Notify because
+/// the torrent is added with `only_files: Some(vec![])` — the normal download
+/// queue is empty, so librqbit's "finished" Notify never fires on its own; the
+/// player-driven `FileStream` reads fill pieces opportunistically and `finished`
+/// only turns true once all SELECTED pieces are present. A 1 s poll is plenty
+/// (the upload being stopped a second late costs at most 32 KiB).
+///
+/// Aborted on drop like [`TailPrefetchGuard`] / [`HeadBootstrapGuard`] /
+/// [`FirstClusterPrefetchGuard`]: `cancel_torrent`, re-selection, teardown all
+/// drop the owning `Entry`, so the monitor never outlives its torrent.
+#[derive(Clone)]
+struct UploadStopGuard(Arc<PrefetchTask>);
+
+impl UploadStopGuard {
+    /// Abort the monitor now, regardless of how many guards remain.
+    fn abort(&self) {
+        self.0.0.abort();
+    }
+}
+
+/// An owned handle to the 1 s peer-metrics trace-logger task.
+///
+/// Same self-cleaning contract as [`UploadStopGuard`]: the join handle lives
+/// behind an `Arc` ([`PrefetchTask`]) and is aborted when the last reference
+/// drops, so `cancel_torrent`, re-selection and app teardown stop the logger
+/// instead of leaving it polling a deleted handle forever.
+#[derive(Clone)]
+struct PeerMetricsGuard(Arc<PrefetchTask>);
+
+impl PeerMetricsGuard {
+    /// Abort the logger now, regardless of how many guards remain.
+    fn abort(&self) {
+        self.0.0.abort();
+    }
+}
+
+/// Flip a torrent's upload off permanently and log the reason.
+///
+/// Idempotent: `disable_upload` is a plain bool, so an already-disabled torrent
+/// is a no-op write. Safe to call from the monitor AND from `cancel_torrent` —
+/// whichever runs first wins, the other is free.
+fn stop_torrent_upload(handle: &TorrentHandle, reason: &str) {
+    handle.set_disable_upload(true);
+    log::trace!(
+        target: "EnteiTrace",
+        "torrent_upload_stopped reason={reason}"
+    );
+}
+
+/// Spawn the upload-stop monitor for a live torrent (see [`UploadStopGuard`]).
+fn spawn_upload_stop_monitor(handle: TorrentHandle) -> UploadStopGuard {
+    let task = tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if handle.stats().finished {
+                stop_torrent_upload(&handle, "all_pieces_complete");
+                return;
+            }
+        }
+    });
+    UploadStopGuard(Arc::new(PrefetchTask(task)))
+}
+
+/// Emit the 1 s peer-metrics line to `EnteiTrace`.
+///
+/// This is the evidence line that turns the "why is throughput only 130 KB/s"
+/// question from a guess into a fact: it prints the LIVE peer count, the raw
+/// receive rate, and the session-wide peer total every second. `unchoked_us`
+/// and `churn_killed` are emitted as `0` because librqbit does not expose
+/// per-peer choke state or a churn counter through its public `stats()` API —
+/// the `0` is the documented "not available", not a measurement.
+fn log_peer_metrics_line(handle: &TorrentHandle) {
+    let stats = handle.stats();
+    let Some(live) = stats.live else {
+        // Not live (still initializing, paused, or error): nothing to measure.
+        return;
+    };
+    let peer_stats = live.snapshot.peer_stats;
+    // `LiveStats.download_speed` is already in MiB/s; convert back to raw
+    // bytes/s for the trace line (0 when the estimator has no samples yet).
+    let down_bytes_per_s = (live.download_speed.mbps * 1024.0 * 1024.0).round() as u64;
+    log::trace!(
+        target: "EnteiTrace",
+        "torrent_peer_metrics live={} unchoked_us={} down_bytes_per_s={} churn_killed={} peers_total={}",
+        peer_stats.live,
+        0u32,
+        down_bytes_per_s,
+        0u32,
+        peer_stats.seen,
+    );
+}
+
+/// Spawn the 1 s peer-metrics trace logger (design §2).
+fn spawn_peer_metrics_logger(handle: TorrentHandle) -> PeerMetricsGuard {
+    let task = tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            log_peer_metrics_line(&handle);
+        }
+    });
+    PeerMetricsGuard(Arc::new(PrefetchTask(task)))
+}
+
 impl FirstClusterRegistry {
     /// Install (replacing and aborting any previous) the first-`Cluster`
     /// prefetch of the entry `id`. A `None` aborts any running one.
@@ -471,6 +621,12 @@ enum Entry {
         /// lands (from the head bootstrap OR the relay's inline probe). Aborted
         /// through [`FirstClusterPrefetchGuard`]'s drop like the tail stream.
         first_cluster_prefetch: Option<FirstClusterPrefetchGuard>,
+        /// Background 1 s poll that flips librqbit's `disable_upload` to `true`
+        /// once every selected piece has landed. Aborted (via
+        /// [`UploadStopGuard`]'s drop) on re-selection, `cancel_torrent` and
+        /// teardown — but the flip it already made is NOT undone by an abort:
+        /// once a torrent stops uploading it stays stopped for the process.
+        upload_stop: Option<UploadStopGuard>,
         /// Selecting-one-file warmup pull (design §3.6) started while the user
         /// had this file checked in the modal. Aborted (via
         /// [`WarmupGuard`]'s drop) when a different file is checked, playback
@@ -479,6 +635,10 @@ enum Entry {
         /// the shared `RamPieceStore`, which playback reuses for a
         /// no-network-wait first GET.
         warmup: Option<WarmupGuard>,
+        /// Background 1 s peer-metrics trace logger. Aborted (via
+        /// [`PeerMetricsGuard`]'s drop) on re-selection, `cancel_torrent` and
+        /// teardown like the other guards.
+        peer_metrics: Option<PeerMetricsGuard>,
     },
     /// A warmup was requested before the torrent was ever added to the session
     /// (`list_only` state): the pull first promotes the torrent to a live
@@ -599,19 +759,37 @@ impl TorrentState {
         // Tighter per-peer connection knobs. The default request window is 128
         // outstanding chunks (128 * 16 KiB = 2 MiB); a piece needed at a
         // stream's read position after a seek is only requested once that
-        // window drains, so seeks stall for seconds. Capping it at 16 chunks
-        // (16 * 16 KiB = 256 KiB) makes a newly needed piece fire almost
-        // immediately. The shorter connect / read timeouts drop dead peers
-        // faster instead of holding their slot.
+        // window drains, so seeks stall for seconds. Capping it at 64 chunks
+        // (64 * 16 KiB = 1 MiB in flight) keeps a newly needed piece firing
+        // fast while lifting the per-peer throughput ceiling four-fold over the
+        // old 16-chunk cap (256 KiB / RTT -> 1 MiB / RTT): on a high-RTT path
+        // the old cap alone pinned a peer to ~130 KB/s. The shorter connect /
+        // read timeouts drop dead peers faster instead of holding their slot.
         opts.connect = Some(librqbit::ConnectionOptions {
             peer_opts: Some(librqbit::PeerConnectionOptions {
-                max_request_window: Some(16),
+                max_request_window: Some(UPLOAD_REQUEST_WINDOW_CHUNKS),
                 connect_timeout: Some(Duration::from_secs(5)),
                 read_write_timeout: Some(Duration::from_secs(15)),
                 ..Default::default()
             }),
             ..Default::default()
         });
+        // Upload ENABLED at a deliberately tiny rate (design: "超低速度で返す").
+        // A client that never uploads is ranked as a dead leech by the swarm's
+        // tit-for-tat and gets fed at the lowest priority — one cause of the
+        // ~130 KB/s ceiling. Letting a trickle out (32 KiB/s) earns back real
+        // download priority while still capping our upstream spend on mobile.
+        // The limiter lives in `session.ratelimits` (governor-based, per-chunk
+        // `prepare_for_upload` in the live state's upload scheduler); it can be
+        // re-tightened / released at runtime through `set_upload_bps`. Full
+        // upload SHUTOFF on playback end / completion is a separate, coarser
+        // gate (`disable_upload`, flipped by the upload-stop monitor) because
+        // the governor quota is `NonZeroU32` and cannot express "zero".
+        opts.disable_upload = false;
+        opts.ratelimits = LimitsConfig {
+            upload_bps: NonZeroU32::new(UPLOAD_RATE_LIMIT_BYTES_PER_SEC),
+            download_bps: None,
+        };
         // DHT ルーティング表 `dht.json` のみキャッシュ保存（設計 §3.1）:
         // Torrent データのディスク書き込みは 0 バイト。`dht.json` はピア発見を
         // 高速化するための極小ルーティングキャッシュで、Torrent ペイロードは一切
@@ -619,12 +797,17 @@ impl TorrentState {
         // Depends on `plugins/tauri-plugin-modules/Cargo.toml` enabling
         // librqbit's `disable-upload` feature (guarded in Cargo.toml; compile
         // error if the feature is dropped).
-        opts.disable_upload = true;
         opts.persistence = None;
         opts.default_storage_factory = Some(self.ram_registry.factory().boxed());
         let session = Session::new_with_opts(self.download_dir.clone(), opts)
             .await
             .map_err(|err| TorrentError::Session(format!("{err:#}")))?;
+        log::trace!(
+            target: "EnteiTrace",
+            "torrent_session_policy upload_enabled=true upload_limit_bps={} request_window={}",
+            UPLOAD_RATE_LIMIT_BYTES_PER_SEC,
+            UPLOAD_REQUEST_WINDOW_CHUNKS
+        );
         *guard = Some(session.clone());
         // Spawn the sweeper only AFTER the session exists, so a failed
         // `Session::new_with_opts` (retried later) cannot leave a sweeper running
@@ -793,12 +976,14 @@ impl TorrentState {
             if other_id == id {
                 return true;
             }
-            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, .. } = entry {
+            if let Entry::Active { torrent_id: other, tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, upload_stop, peer_metrics, .. } = entry {
                 if *other == torrent_id {
                     abort_tail_prefetch(tail_prefetch);
                     abort_head_bootstrap(head_bootstrap);
                     abort_first_cluster_prefetch(first_cluster_prefetch);
                     abort_warmup(warmup);
+                    abort_upload_stop(upload_stop);
+                    abort_peer_metrics(peer_metrics);
                     return false;
                 }
             }
@@ -806,11 +991,13 @@ impl TorrentState {
         });
         if let Some(entry) = entries.get_mut(id) {
             match entry {
-                Entry::Active { tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, .. } => {
+                Entry::Active { tail_prefetch, head_bootstrap, first_cluster_prefetch, warmup, upload_stop, peer_metrics, .. } => {
                     abort_tail_prefetch(tail_prefetch);
                     abort_head_bootstrap(head_bootstrap);
                     abort_first_cluster_prefetch(first_cluster_prefetch);
                     abort_warmup(warmup);
+                    abort_upload_stop(upload_stop);
+                    abort_peer_metrics(peer_metrics);
                 }
                 // Promoting a `WarmupPending` to `Active` also aborts its
                 // selecting-one-file pull and deletes its warmed cache dir;
@@ -828,7 +1015,9 @@ impl TorrentState {
                 tail_prefetch: None,
                 head_bootstrap: None,
                 first_cluster_prefetch: None,
+                upload_stop: None,
                 warmup: None,
+                peer_metrics: None,
             },
         );
         Ok(())
@@ -915,16 +1104,54 @@ impl TorrentState {
                 head_bootstrap,
                 first_cluster_prefetch,
                 warmup,
+                upload_stop,
+                peer_metrics,
                 ..
             } => {
                 abort_tail_prefetch(tail_prefetch);
                 abort_head_bootstrap(head_bootstrap);
                 abort_first_cluster_prefetch(first_cluster_prefetch);
                 abort_warmup(warmup);
+                abort_upload_stop(upload_stop);
+                abort_peer_metrics(peer_metrics);
             }
             Entry::WarmupPending { warmup, .. } => abort_warmup(warmup),
             Entry::Metadata { .. } => {}
         }
+    }
+
+    /// Install (replacing and aborting any previous) the upload-stop monitor of
+    /// an already-active torrent.
+    fn set_upload_stop(&self, id: &str, monitor: Option<UploadStopGuard>) -> Result<(), TorrentError> {
+        let mut entries = self.entries_lock()?;
+        let Some(Entry::Active { upload_stop, .. }) = entries.get_mut(id) else {
+            // The entry can only be Metadata here; drop the fresh monitor so
+            // its task is aborted instead of leaking it.
+            drop(monitor);
+            return Ok(());
+        };
+        abort_upload_stop(upload_stop);
+        *upload_stop = monitor;
+        Ok(())
+    }
+
+    /// Install (replacing and aborting any previous) the peer-metrics trace
+    /// logger of an already-active torrent.
+    fn set_peer_metrics(
+        &self,
+        id: &str,
+        logger: Option<PeerMetricsGuard>,
+    ) -> Result<(), TorrentError> {
+        let mut entries = self.entries_lock()?;
+        let Some(Entry::Active { peer_metrics, .. }) = entries.get_mut(id) else {
+            // The entry can only be Metadata here; drop the fresh logger so it
+            // aborts the just-spawned task instead of leaking it.
+            drop(logger);
+            return Ok(());
+        };
+        abort_peer_metrics(peer_metrics);
+        *peer_metrics = logger;
+        Ok(())
     }
 }
 
@@ -1139,8 +1366,22 @@ fn abort_first_cluster_prefetch(handle: &mut Option<FirstClusterPrefetchGuard>) 
     }
 }
 
+/// Abort a still-running upload-stop monitor, if any.
+fn abort_upload_stop(handle: &mut Option<UploadStopGuard>) {
+    if let Some(guard) = handle.take() {
+        guard.abort();
+    }
+}
+
 /// Abort a still-running warmup pull and delete its warmed-file cache (if any).
 fn abort_warmup(handle: &mut Option<WarmupGuard>) {
+    if let Some(guard) = handle.take() {
+        guard.abort();
+    }
+}
+
+/// Abort the peer-metrics trace logger, if any.
+fn abort_peer_metrics(handle: &mut Option<PeerMetricsGuard>) {
     if let Some(guard) = handle.take() {
         guard.abort();
     }
@@ -1219,11 +1460,6 @@ fn spawn_tail_prefetch(
             // the monitor's own 1 s tick, so polling it once per read keeps the
             // reaction time well inside the read budget.
             let mut pulled = 0u64;
-            // Latch: once real playback is observed (`playhead > 0`) it stays
-            // true for the rest of the task. A plain `playhead > 0` check flips
-            // back to `false` the instant the user seeks to the very start,
-            // which would hide a real stall risk during a head re-seek.
-            let mut seen_playback = false;
             {
                 let deadline = tokio::time::Instant::now() + TAIL_PREFETCH_TIMEOUT;
                 let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
@@ -1231,27 +1467,21 @@ fn spawn_tail_prefetch(
                     relay::existing()
                         .and_then(|r| r.streamer_for(&torrent_id, video_index))
                 };
-                let playhead = || {
-                    streamer().map(|s| {
-                        s.playhead_handle()
-                            .load(Ordering::Relaxed)
-                    })
-                };
                 loop {
                     let left = remaining(deadline);
                     if left.is_zero() || pulled >= target {
                         break;
                     }
                     // Playback-start-critical gate: the stall risk only pauses
-                    // the Cues pull once the player is actually consuming
-                    // (`playhead > 0`). Before that, pausing here would starve
-                    // the reads that make the buffer advance at all.
-                    let paused = streamer()
-                        .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0);
-                    if playhead().is_some_and(|p| p > 0) {
-                        seen_playback = true;
-                    }
-                    if paused && seen_playback {
+                    // the Cues pull once mpv has drawn its first frame
+                    // (`first_frame_drawn`). The playhead mirror is the relay's
+                    // served-byte cursor, not mpv's playback position — it
+                    // flips `> 0` on a 15 KiB header read, so it must not gate
+                    // here (it starved the first cluster on a slow swarm).
+                    let paused = streamer().is_some_and(|s| {
+                        s.prefetch_paused() && s.first_frame_drawn()
+                    });
+                    if paused {
                         // Real stall risk mid-playback: the whole swarm's
                         // bandwidth belongs to the player's live stream, so
                         // demote to `Prefetch` and give the risk time to clear
@@ -1276,20 +1506,23 @@ fn spawn_tail_prefetch(
                                         );
                                         break;
                                     }
-                                    if playhead().is_none_or(|p| p == 0) {
-                                        // Playback ended / session reset: stop
-                                        // contending for bandwidth.
+                                    if !s.first_frame_drawn() {
+                                        // The player is still on the pre-first-
+                                        // frame startup path (a seek reset the
+                                        // clock): the Cues are critical again,
+                                        // stop contending for bandwidth.
+                                        stream.set_kind(
+                                            librqbit::StreamKind::Demand,
+                                        );
                                         break;
                                     }
                                 }
                                 None => break,
                             }
                         }
-                        let still_paused = streamer()
-                            .is_some_and(|s| {
-                                s.prefetch_paused() && s.playhead() > 0
-                            })
-                            || !seen_playback;
+                        let still_paused = streamer().is_some_and(|s| {
+                            s.prefetch_paused() && s.first_frame_drawn()
+                        });
                         if still_paused {
                             log::info!(
                                 target: "EnteiTrace",
@@ -1394,13 +1627,7 @@ fn spawn_first_cluster_prefetch(
             relay::existing()
                 .and_then(|r| r.streamer_for(&torrent_id, video_index))
         };
-        let playhead = || {
-            streamer().map(|s| s.playhead_handle().load(Ordering::Relaxed))
-        };
         let mut pulled = 0u64;
-        // Latch: once real playback is observed (`playhead > 0`) it stays
-        // true, so a seek back to the very start cannot hide a real stall.
-        let mut seen_playback = false;
         let mut chunk = vec![0u8; TAIL_PREFETCH_CHUNK];
         if stream.seek(std::io::SeekFrom::Start(cluster_start)).await.is_err() {
             drop(stream);
@@ -1416,10 +1643,15 @@ fn spawn_first_cluster_prefetch(
         // old "demote to Prefetch + stop requesting" behaviour let the pull
         // stall at a few KiB forever (the second startup stall). Instead:
         //
-        // * While the player is mid-stall on LIVE playback we simply YIELD a
-        //   short sleep and resume — it keeps the swarm, we come back.
-        // * Before playback starts (`playhead == 0`) we never yield — mpv is
-        //   about to request the first `Cluster`, pausing would deadlock it.
+        // * While mpv is mid-stall on LIVE playback (first frame already
+        //   drawn) we simply YIELD a short sleep and resume — it keeps the
+        //   swarm, we come back.
+        // * Before the first frame is drawn we NEVER yield. The playhead
+        //   mirror is the relay's served-byte cursor, not mpv's playback
+        //   position: it flips `> 0` on a 15 KiB header read, which used to
+        //   latch the yield ON and starve this pull for the whole startup (96 s
+        //   for the first 2 MiB cluster). `first_frame_drawn` is the real
+        //   "mpv is consuming" signal.
         // * A read that times out (or errors) before `target` is RETRIED from
         //   the current offset rather than giving up; only the overall budget
         //   (or reaching `target`) ends the pull.
@@ -1428,12 +1660,9 @@ fn spawn_first_cluster_prefetch(
             if left.is_zero() || pulled >= target {
                 break;
             }
-            if playhead().is_some_and(|p| p > 0) {
-                seen_playback = true;
-            }
-            let risk_on = streamer()
-                .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0)
-                && seen_playback;
+            let risk_on = streamer().is_some_and(|s| {
+                s.prefetch_paused() && s.first_frame_drawn()
+            });
             if risk_on {
                 tokio::time::sleep(left.min(STALL_RISK_POLL)).await;
                 continue;
@@ -1726,6 +1955,35 @@ fn spawn_head_bootstrap(
             // decisive — a `NeedMore` bootstrap must also give up its priority
             // window once it has pulled what it could.
             stream.set_kind(librqbit::StreamKind::Prefetch);
+
+            // The 4 MiB warm-up read pass waits for mpv's first frame. Until a
+            // frame is drawn the swarm's bandwidth belongs to the header probe
+            // (already done) and the first-`Cluster` prefetch, so running the
+            // full 4 MiB pass right now would split bandwidth away from the
+            // startup-critical reads and slow down first-frame latency. Poll
+            // the streamer's first-frame latch (the web layer raises it once
+            // mpv reports a real `time-pos`); the header probe and the
+            // first-cluster pull are NOT gated on it and run regardless.
+            {
+                let deadline = tokio::time::Instant::now() + WARMUP_FIRST_FRAME_TIMEOUT;
+                loop {
+                    if relay::existing()
+                        .and_then(|r| r.streamer_for(&torrent_id, video_index))
+                        .is_some_and(|s| s.first_frame_drawn())
+                    {
+                        break;
+                    }
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        // mpv never drew a frame within budget (a slow swarm
+                        // still buffering, or a no-video-track file): proceed
+                        // with the warm-up anyway so the priority window is
+                        // not pinned forever.
+                        break;
+                    }
+                    tokio::time::sleep(left.min(WARMUP_FIRST_FRAME_POLL)).await;
+                }
+            }
 
             // First-`Cluster` prefetch: once the void is known, `mpv`'s very next
             // read lands at `void.end`. Warm that region ahead of the player with
@@ -2041,6 +2299,29 @@ pub async fn get_torrent_status(
     })
 }
 
+/// Latch the first-frame-drawn flag for one torrent session's streamer.
+///
+/// The web layer calls this the moment mpv reports a real `time-pos` for the
+/// relay stream (`nativePictureReady` evidence). The playback-critical prefetch
+/// gate (head bootstrap / first cluster / tail Cues) reads this latch instead of
+/// the playhead mirror, which is the relay's served-byte cursor — a 15 KiB
+/// header read flips it `> 0` long before mpv decodes a frame, which used to
+/// latch the stall-risk gate ON during startup and starve the first cluster
+/// (the 96 s / 21 KiB/s deadlock). Idempotent and safe to call repeatedly: the
+/// 200 ms poll loop re-raises it until the media is torn down.
+#[tauri::command]
+pub async fn notify_torrent_first_frame(
+    id: String,
+    video_index: usize,
+) -> Result<(), String> {
+    if let Some(relay) = relay::existing() {
+        if let Some(streamer) = relay.streamer_for(&id, video_index) {
+            streamer.set_first_frame_drawn();
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -> Result<(), String> {
     // The relay is unregistered first; the returned `Entry` (and any
@@ -2069,6 +2350,11 @@ pub async fn cancel_torrent(state: tauri::State<'_, TorrentState>, id: String) -
     };
 
     // Pause first so no new pieces are written while the torrent is removed.
+    // Also stop the upload immediately (playback-end stop path): the low-rate
+    // upload was only for earning tit-for-tat priority WHILE downloading, and
+    // `only_files` is empty so "all pieces complete" may never fire — leaving
+    // the teardown as the reliable place to cut the upload for good.
+    stop_torrent_upload(&handle, "playback_ended");
     let _ = session.pause(&handle).await;
     session
         .delete(TorrentIdOrHash::Id(torrent_id), true)
@@ -2739,6 +3025,25 @@ pub async fn select_torrent_files(
         .set_head_bootstrap(&id, head_bootstrap)
         .map_err(|err| err.message())?;
 
+    // Arm the upload-stop monitor: while we are leeching we upload at the tiny
+    // `UPLOAD_RATE_LIMIT_BYTES_PER_SEC` to earn tit-for-tat priority, and this
+    // 1 s poll flips librqbit's `disable_upload` to `true` the moment every
+    // SELECTED piece has landed (`stats.finished`). With `only_files` empty the
+    // normal download queue never completes on its own, so playback-end is the
+    // realistic stop path — `cancel_torrent` (below) stops the upload
+    // immediately and independently of this monitor.
+    state
+        .set_upload_stop(&id, Some(spawn_upload_stop_monitor(handle.clone())))
+        .map_err(|err| err.message())?;
+
+    // 1 s peer-metrics trace logger (design §2): the evidence line that turns
+    // "why is throughput only 130 KB/s" into a fact. Scoped to this torrent's
+    // session lifetime (aborted with the rest of the guards on teardown), so it
+    // never outlives the handle it polls.
+    state
+        .set_peer_metrics(&id, Some(spawn_peer_metrics_logger(handle.clone())))
+        .map_err(|err| err.message())?;
+
     // Hand the URL to the player immediately. The relay's `wait_streamable`
     // already blocks `mpv`'s first Range GET until data is flowing, so waiting
     // for the first byte / the Matroska header here (previously up to 20s of a
@@ -2894,42 +3199,50 @@ mod tests {
     use librqbit::TorrentMetaV1Info;
 
     #[test]
-    fn playback_critical_prefetch_never_pauses_before_first_playhead() {
+    fn playback_critical_prefetch_never_pauses_before_first_frame() {
         // The startup deadlock: with an empty player buffer the stall risk is
-        // raised (buffered-ahead = 0), which used to pause the very reads that
-        // fill it (head bootstrap / first cluster / tail Cues). The gate must
-        // only engage once the player is actually consuming (`playhead > 0`).
+        // raised (buffered-ahead = 0). The gate used to key on `playhead > 0`,
+        // but that mirror is the RELAY's served-byte cursor — it flips `> 0`
+        // the moment mpv reads the EBML header (or seeks), long before the
+        // first `Cluster` decodes, which latched the gate ON and starved the
+        // startup reads. It must key on `first_frame_drawn` instead: mpv has
+        // reported a real `time-pos`, proving a frame decoded.
         let stalled_at_start = tentacle::StreamerSnapshot {
             consume_rate: 0.0,
             consume_idle: true,
             runway_secs: Some(0.0),
             risk_on: true,
             goodput_samples: 0,
-            playhead_offset: 0,
+            playhead_offset: 15 * 1024, // the 15 KiB EBML header was served
+            first_frame_drawn: false,
             buffered_ahead_bytes: 0,
         };
         assert!(stalled_at_start.prefetch_paused(), "raw risk is ON");
         assert!(
             !stalled_at_start.playback_critical_paused(),
-            "a raised risk with playhead == 0 must NOT pause playback-critical prefetch"
+            "a raised risk before the first frame drawn must NOT pause \
+             playback-critical prefetch — even with playhead > 0 (a header read)"
         );
 
-        // Once the player has started consuming, the risk gate applies again:
-        // that is a genuine mid-playback stall and the bandwidth belongs to the
-        // live stream.
-        let stalled_mid_playback = tentacle::StreamerSnapshot {
-            playhead_offset: 1,
+        // Once mpv has drawn a frame, the risk gate applies again: that is a
+        // genuine mid-playback stall and the bandwidth belongs to the live
+        // stream. This is the explicit verification-gate assertion.
+        let stalled_after_first_frame = tentacle::StreamerSnapshot {
+            first_frame_drawn: true,
             ..stalled_at_start
         };
+        assert!(stalled_after_first_frame.first_frame_drawn);
+        assert!(stalled_after_first_frame.prefetch_paused());
         assert!(
-            stalled_mid_playback.playback_critical_paused(),
-            "risk ON with playhead > 0 must pause playback-critical prefetch"
+            stalled_after_first_frame.playback_critical_paused(),
+            "prefetch_paused && first_frame_drawn must pause \
+             playback-critical prefetch"
         );
 
-        // No risk -> never paused, regardless of playhead.
+        // No risk -> never paused, regardless of the frame state.
         let healthy = tentacle::StreamerSnapshot {
             risk_on: false,
-            playhead_offset: 0,
+            first_frame_drawn: true,
             ..stalled_at_start
         };
         assert!(!healthy.playback_critical_paused());
@@ -3107,10 +3420,13 @@ mod tests {
     fn computes_tail_prefetch_offsets() {
         assert_eq!(tail_prefetch_offset(0), None);
         assert_eq!(tail_prefetch_offset(TAIL_PREFETCH_MIN_FILE_LEN), None);
-        // Between the small-file floor and the window size the offset clamps to
-        // the start of the file (the tail stream simply reads from byte 0).
+        // Between the small-file floor (64 KiB) and the window size (128 KiB)
+        // the offset clamps to the start of the file (the tail stream simply
+        // reads from byte 0). Once the file exceeds the window the offset backs
+        // off from EOF by exactly the window, so a 1 MiB file tails the last
+        // 128 KiB, not the whole file.
         assert_eq!(tail_prefetch_offset(TAIL_PREFETCH_MIN_FILE_LEN + 1), Some(0));
-        assert_eq!(tail_prefetch_offset(1024 * 1024), Some(0));
+        assert_eq!(tail_prefetch_offset(1024 * 1024), Some(1024 * 1024 - TAIL_DEMAND_READAHEAD_BYTES));
         assert_eq!(
             tail_prefetch_offset(350 * 1024 * 1024),
             Some(350 * 1024 * 1024 - TAIL_DEMAND_READAHEAD_BYTES)
@@ -3128,8 +3444,8 @@ mod tests {
         assert!(offset + target >= file_len);
     }
 
-    /// The `Demand` window the tail stream opens is clamped to
-    /// `PROBE_DEMAND_MAX_BYTES` (2 MiB), never the full 8 MiB
+    /// The `Demand` window the tail stream opens is clamped to the Cues /
+    /// SeekHead window (`TAIL_CUES_TARGET_BYTES`, 128 KiB), never the full 8 MiB
     /// `TAIL_PREFETCH_BYTES` cap: the stream only needs the Cues / SeekHead, and
     /// anything wider would queue bandwidth the live playback needs. The stream
     /// itself seeks to the *start* of that window
@@ -3138,7 +3454,7 @@ mod tests {
     #[test]
     fn tail_demand_readahead_is_clamped_to_probe_window() {
         const _: () = assert!(TAIL_DEMAND_READAHEAD_BYTES < TAIL_PREFETCH_BYTES);
-        assert_eq!(TAIL_DEMAND_READAHEAD_BYTES, PROBE_DEMAND_MAX_BYTES);
+        assert_eq!(TAIL_DEMAND_READAHEAD_BYTES, TAIL_CUES_TARGET_BYTES);
         for file_len in [
             TAIL_PREFETCH_MIN_FILE_LEN + 1,
             1024 * 1024,
@@ -3158,7 +3474,7 @@ mod tests {
         let target = TAIL_DEMAND_READAHEAD_BYTES
             .min(TAIL_PREFETCH_BYTES)
             .min(file_len - offset);
-        assert_eq!(target, PROBE_DEMAND_MAX_BYTES);
+        assert_eq!(target, TAIL_CUES_TARGET_BYTES);
         assert_eq!(offset + target, file_len);
     }
 

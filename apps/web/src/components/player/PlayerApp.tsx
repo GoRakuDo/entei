@@ -158,6 +158,7 @@ import {
   parseSubtitleDirect,
   parseMediaFilenameDirect,
   installTauriDragDropPaths,
+  notifyTorrentFirstFrame,
   resolveContentUriNameDirect,
   serveContentUriDirect,
   setAndroidStatusBarVisibleDirect,
@@ -1248,6 +1249,7 @@ export default function PlayerApp() {
       torrentSession.beginSession({
         torrentId,
         videoUrl: direct.videoUrl,
+        videoIndex: direct.videoIndex,
         subtitleUrl: direct.subtitleUrl,
       });
       // In Tauri the native mpv engine renders the torrent relay stream
@@ -2788,6 +2790,20 @@ export default function PlayerApp() {
       clearInterval(id);
     };
   }, [isMpvNative]);
+
+  // Latch the torrent relay's first-frame-drawn gate the moment mpv reports a
+  // real `time-pos` for a relay source. The playback-critical prefetch gate
+  // (head bootstrap / first cluster / tail Cues) reads this latch instead of
+  // the relay's served-byte playhead — which flips `> 0` on a 15 KiB header
+  // read and used to starve the startup reads. Fire-and-forget: a missing
+  // plugin or a non-torrent native load must never surface as a UI error.
+  useEffect(() => {
+    if (!isMpvNative || mpvTime === null) return;
+    const torrentId = torrentSession.id;
+    const videoIndex = torrentSession.videoIndex;
+    if (torrentId === null || videoIndex === null) return;
+    void notifyTorrentFirstFrame(torrentId, videoIndex).catch(() => undefined);
+  }, [isMpvNative, mpvTime, torrentSession.id, torrentSession.videoIndex]);
 
   /**
    * Single play/pause entry point for every user transport trigger: the
