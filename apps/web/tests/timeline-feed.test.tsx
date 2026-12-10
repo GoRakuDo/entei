@@ -240,7 +240,7 @@ describe('TimelineFeed', () => {
 
   it('merges replies stored by another tab when toggling a like', async () => {
     renderFeed();
-    const likeButtons = await screen.findAllByRole('button', { name: /^Like/ });
+    const likeButtons = await screen.findAllByRole('button', { name: /^Suka/ });
 
     localStorage.setItem(
       TIMELINE_STORAGE_KEY,
@@ -272,7 +272,7 @@ describe('TimelineFeed', () => {
 
   it('toggles the like state and persists it', async () => {
     renderFeed();
-    const likeButtons = await screen.findAllByRole('button', { name: /^Like/ });
+    const likeButtons = await screen.findAllByRole('button', { name: /^Suka/ });
     const first = likeButtons[0]!;
     expect(first.getAttribute('aria-pressed')).toBe('false');
 
@@ -640,7 +640,7 @@ describe('TimelineFeed — post detail', () => {
     renderFeed();
     await screen.findAllByRole('listitem');
 
-    fireEvent.click(screen.getAllByRole('button', { name: /^Comment/ })[0]!);
+    fireEvent.click(screen.getAllByRole('button', { name: /^Komentar/ })[0]!);
 
     expect(screen.getByRole('heading', { name: 'Komentar' })).toBeTruthy();
   });
@@ -649,7 +649,7 @@ describe('TimelineFeed — post detail', () => {
     renderFeed();
     await screen.findAllByRole('listitem');
 
-    fireEvent.click(screen.getAllByRole('button', { name: /^Like/ })[0]!);
+    fireEvent.click(screen.getAllByRole('button', { name: /^Suka/ })[0]!);
 
     // The like action stops propagation, so the card's open handler never runs.
     expect(screen.queryByRole('heading', { name: 'Komentar' })).toBeNull();

@@ -24,9 +24,9 @@
  * saved the moment it happens — localStorage in the browser, localStorage +
  * SQLite on desktop. See features/settings/settings-store.ts.
  *
- * The dict is supplied by the Astro page (serializable) and the island follows
- * `entei:locale-change` for live language switching (React text is outside the
- * `[data-i18n]` pass).
+ * The dict is re-derived from `locale` on the client (see `getDictionary`
+ * below), so the island follows `entei:locale-change` for live language
+ * switching (React text is outside the `[data-i18n]` pass).
  * ---------------------------------------------------------------------------
  */
 
@@ -95,6 +95,8 @@ import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
 } from '@i18n/locale-events';
+import { getDictionary } from '@i18n/index';
+import { getSavedLocale } from '@i18n/preferences';
 import type { Dictionary, Locale } from '@i18n/types';
 
 const DEFAULT_SUBTITLE_SETTINGS: SubtitleAppearanceSettings = {
@@ -273,17 +275,27 @@ function isMobileViewport(): boolean {
 }
 
 export interface SettingsAppProps {
-  /** Full dictionary (all strings — serializable across the island). */
+  /** Full dictionary (all strings — serializable across the island).
+   *  KEPT for SSR/initial-render parity only: the component re-derives its
+   *  live dictionary from `locale` (see below) and ignores this prop after
+   *  hydration, so the page follows every language switch. */
   dict: Dictionary;
   /** Static-page locale (the island re-syncs on `entei:locale-change`). */
   locale: Locale;
 }
 
-export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
+export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
   const [selection, setSelection] = useState<SettingsSelection>(() =>
     readSelectionFromUrl(),
   );
   const [locale, setLocale] = useState<Locale>(initialLocale);
+  /* Re-derive the full dictionary from `locale` so the ENTIRE settings page
+     follows live language switches. The static `dict` prop (passed from
+     index.astro as `getDictionary('id')`) is intentionally NOT used: it is
+     always the Indonesian dictionary regardless of the active locale, which
+     is why the whole settings page used to render in Indonesian even when
+     the user had switched to Japanese or English. */
+  const dict = useMemo(() => getDictionary(locale), [locale]);
   /* The merged registry: built-in manifests + imported `*.module.json`. The
      sidebar submenu AND the landing grid both derive from it, so a newly
      imported module appears in both with no page-side wiring. */
@@ -360,6 +372,15 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
       setIsMobile(event.matches);
     mediaQuery.addEventListener('change', handleChange);
     return () => mediaQuery.removeEventListener('change', handleChange);
+  }, []);
+
+  /* Locale changes are dispatched by `locale-switcher.applyLocale()` when the
+     saved preference is applied on load (BEFORE this island hydrates, so the
+     mount-time listener misses it) and on every user switch. Re-read the saved
+     preference once on mount so the island starts on the user's actual locale
+     instead of the static `id` it was server-rendered with. */
+  useEffect(() => {
+    setLocale(getSavedLocale());
   }, []);
 
   /* Activate hybrid persistence (localStorage + desktop SQLite) and follow

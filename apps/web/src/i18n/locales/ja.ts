@@ -340,7 +340,7 @@ export const ja: Dictionary = {
   reader: {
     title: 'EPUBリーダー',
     description: '日本語の本を読むための部屋。このPhaseではまだ使えません。',
-    status: 'Coming Soon',
+    status: '準備中',
   },
   privacy: {
     local: 'アカウント不要。メディアは端末内に残ります。',
@@ -656,13 +656,13 @@ export const ja: Dictionary = {
   timeline: {
     heading: 'みんなのイマージョンタイムライン',
     composerPlaceholder: 'ポストするにはこっちから書きます！',
-    composerSubmit: 'Publish',
+    composerSubmit: '投稿',
     composerSubmitAriaLabel: 'ポストを投稿',
     avatarAlt: 'プロフィール画像',
-    actionComment: 'Comment',
-    actionLike: 'Like',
-    actionUnlike: 'Like を取り消す',
-    actionShare: 'Share',
+    actionComment: 'コメント',
+    actionLike: 'いいね',
+    actionUnlike: 'いいねを取り消す',
+    actionShare: '共有',
     shareCopied: 'ポストをコピーしました',
     shareFailed: 'コピーできませんでした',
     pullToRefresh: '引っ張って更新',

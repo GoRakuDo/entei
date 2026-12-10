@@ -72,6 +72,8 @@ import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
 } from '@i18n/locale-events';
+import { getDictionary } from '@i18n/index';
+import { getSavedLocale } from '@i18n/preferences';
 import type { Dictionary } from '@i18n/types';
 import './ImmersionToolsDialog.css';
 
@@ -225,6 +227,20 @@ export function ImmersionToolsDialog({
     };
     window.addEventListener(LOCALE_CHANGE_EVENT, handler);
     return () => window.removeEventListener(LOCALE_CHANGE_EVENT, handler);
+  }, []);
+
+  /* The trigger label + drawer copy are server-rendered from the static
+     Indonesian dictionary, and `locale-switcher.applyLocale()` applies the
+     saved preference BEFORE this island hydrates — so the mount-time listener
+     above misses that first dispatch and the shelf would stay Indonesian even
+     when the user has chosen Japanese. Re-read the saved locale once on mount
+     and re-derive the copy from it. */
+  useEffect(() => {
+    const dictionary = getDictionary(getSavedLocale());
+    setCopy({
+      trigger: dictionary.nav.destinationTools,
+      dict: dictionary.toolsDrawer,
+    });
   }, []);
 
   const active = isToolRoute(currentPath);

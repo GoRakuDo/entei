@@ -20,6 +20,7 @@ import { ImmersionToolsDialog } from '@/components/home/ImmersionToolsDialog';
 import { en } from '@/i18n/locales/en';
 import { ja } from '@/i18n/locales/ja';
 import { LOCALE_CHANGE_EVENT } from '@/i18n/locale-events';
+import { writePreference } from '@/i18n/preferences';
 
 beforeEach(() => {
   global.ResizeObserver = vi.fn(function () {
@@ -29,6 +30,7 @@ beforeEach(() => {
       disconnect: vi.fn(),
     };
   });
+  localStorage.clear();
 });
 
 afterEach(() => {
@@ -40,6 +42,12 @@ function renderDialog(
   variant: 'pill' | 'dock' | 'sidebar' = 'pill',
   currentPath = '/',
 ) {
+  // The island re-derives its copy from the SAVED locale on mount (the locale
+  // switcher applies the saved preference before hydration, so the mount-time
+  // listener would otherwise miss it). Persist `en` first so the English
+  // fixture below is what the island resolves to — mirroring how a real user
+  // with `en` saved reaches this component.
+  writePreference('en');
   return render(
     <ImmersionToolsDialog
       label={en.nav.destinationTools}
