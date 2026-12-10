@@ -104,6 +104,8 @@ impl MkvTrackReport {
 
 /// Matroska `Attachments` element (embedded fonts, cover art, …).
 const ID_ATTACHMENTS: u32 = 0x1941_A469;
+/// Matroska `Cluster` element: the first media-data block.
+const ID_CLUSTER: u32 = 0x1F43_B675;
 /// Matroska `Void` element: a padding placeholder parsers must skip.
 const ID_VOID: u32 = 0xEC;
 
@@ -221,6 +223,36 @@ pub fn parse_tracks(data: &[u8]) -> Result<Vec<MkvTrackInfo>, MkvError> {
     Ok(tracks)
 }
 
+/// Outcome of scanning a header prefix for a huge `Attachments` element.
+///
+/// This is deliberately three-valued. A two-valued `Option<VirtualVoidRange>`
+/// conflated two very different "no" answers:
+///
+/// - "I have read far enough to be CERTAIN no huge font block exists" — the
+///   header chain reached the first [`ID_CLUSTER`] (every font must live in the
+///   `Attachments` that precedes it) or ended the chain cleanly; and
+/// - "I have not seen enough bytes to judge yet" — the chain is cut off inside
+///   an element header with nothing decided.
+///
+/// The caller (the head bootstrap's leading-header probe) must treat these
+/// oppositely: [`AttachmentsVerdict::DefinitelyNone`] resolves the relay's void
+/// probe immediately (skipping is pointless), while
+/// [`AttachmentsVerdict::NeedMore`] means "keep reading / keep waiting". Falling
+/// back to `None` on the second is what made a slow swarm look like a font-less
+/// file and sent `mpv` streaming the whole 71 MiB block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttachmentsVerdict {
+    /// A voidable `Attachments` block was located: skip it in one hop.
+    Found(VirtualVoidRange),
+    /// The header is complete enough to be certain no huge `Attachments` block
+    /// exists before the first playback cluster. Nothing needs skipping.
+    DefinitelyNone,
+    /// The prefix is not yet long enough to decide — the element chain is cut
+    /// off before a verdict is possible. The caller must read more (or wait)
+    /// rather than assume there is nothing to skip.
+    NeedMore,
+}
+
 /// Scan a header prefix for a huge `Attachments` element worth voiding out.
 ///
 /// Entei renders subtitles in the web layer and never hands an MKV's embedded
@@ -243,62 +275,122 @@ pub fn parse_tracks(data: &[u8]) -> Result<Vec<MkvTrackInfo>, MkvError> {
 /// that is not yet fully present is *not* an error — only its header (ID +
 /// size VINT) must be within `data`, since the whole point is to avoid reading
 /// the payload at all.
-pub(crate) fn detect_large_attachments(prefix: &[u8], file_len: u64) -> Option<VirtualVoidRange> {
-    let (id, ebml_size, ebml_payload) = element_at(prefix, 0)?;
+pub(crate) fn detect_large_attachments(prefix: &[u8], file_len: u64) -> AttachmentsVerdict {
+    let Some((id, ebml_size, ebml_payload)) = element_at(prefix, 0) else {
+        return AttachmentsVerdict::NeedMore;
+    };
     if id != ID_EBML {
-        return None;
+        return AttachmentsVerdict::DefinitelyNone;
     }
     // The `Segment` sits immediately after the whole `EBML` element, so skip
     // past the header's own payload (which is where `ebml_payload` points).
-    let ebml_end = ebml_payload
-        .checked_add(usize::try_from(ebml_size?).ok()?)?;
+    let Some(ebml_size) = ebml_size else {
+        // An unknown-size `EBML` header cannot be walked past; the chain ends
+        // here. This is not a font verdict, so keep the old "ask for more"
+        // behaviour.
+        return AttachmentsVerdict::NeedMore;
+    };
+    let ebml_end = match usize::try_from(ebml_size) {
+        Ok(extra) => ebml_payload.checked_add(extra),
+        Err(_) => None,
+    };
+    let Some(ebml_end) = ebml_end else {
+        return AttachmentsVerdict::NeedMore;
+    };
     if ebml_end > prefix.len() {
-        return None;
+        return AttachmentsVerdict::NeedMore;
     }
 
     // `Segment` is the root container; its size may be unknown (live streams)
     // or cover the whole movie, so like [`walk`] we clamp it to the buffer.
-    let (seg_id, _seg_size, seg_payload) = element_at(prefix, ebml_end)?;
+    let Some((seg_id, _seg_size, seg_payload)) = element_at(prefix, ebml_end) else {
+        return AttachmentsVerdict::NeedMore;
+    };
     if seg_id != ID_SEGMENT {
-        return None;
+        return AttachmentsVerdict::DefinitelyNone;
     }
     let mut pos = seg_payload;
     while pos < prefix.len() {
-        let (id, size, payload_start) = element_at(prefix, pos)?;
+        // A cut-off element header (fewer bytes than the next element's ID +
+        // size VINT need) is the common "not enough header yet" case.
+        let Some((id, size, payload_start)) = element_at(prefix, pos) else {
+            return AttachmentsVerdict::NeedMore;
+        };
+        // FIRST, before any size comparison: reaching the first `Cluster` is
+        // itself a decisive "no fonts" verdict. Every embedded font must live
+        // in an `Attachments` that precedes the first media cluster, so the
+        // header chain ending at `Cluster` proves none exists — regardless of
+        // the cluster's declared size. A real cluster is megabytes large and
+        // always runs past the prefix, so checking the size first (below) would
+        // collapse this verdict into `NeedMore` and a font-less release would
+        // never resolve.
+        if id == ID_CLUSTER {
+            return AttachmentsVerdict::DefinitelyNone;
+        }
         let stop = match size {
-            // A top-level element with unknown size cannot be a bounded
-            // `Attachments` block we could safely void; stop scanning rather
-            // than guessing where it ends.
-            None => return None,
+            // An unknown-size element cannot be a bounded `Attachments` block
+            // we could safely void. If it is fully inside the prefix we can
+            // still scan past it for bounded siblings and the first cluster
+            // (the root `Segment` itself is unknown-size, as is any leading
+            // `Void`/`Info`); if it runs past the prefix we cannot know where
+            // it ends, so keep reading.
+            None => {
+                if payload_start > prefix.len() {
+                    return AttachmentsVerdict::NeedMore;
+                }
+                prefix.len()
+            }
             Some(len) => {
-                let len = usize::try_from(len).ok()?;
-                payload_start.checked_add(len)?
+                let Some(len) = usize::try_from(len).ok() else {
+                    return AttachmentsVerdict::NeedMore;
+                };
+                match payload_start.checked_add(len) {
+                    Some(stop) => stop,
+                    // A declared size that overflows `usize` cannot be walked;
+                    // the file is not a real font-less release, so ask for more
+                    // rather than conclude.
+                    None => return AttachmentsVerdict::NeedMore,
+                }
             }
         };
         if stop > prefix.len() {
             // This element's declared extent runs past the prefix. If its
             // *header* (ID + size VINT) is fully present, an `Attachments` can
             // still be judged on its declared size — that is the whole point of
-            // detecting it from a small prefix without reading the fonts. Any
-            // other element (or a cut-off header) is unjudgeable.
+            // detecting it from a small prefix without reading the fonts.
             if id == ID_ATTACHMENTS {
-                return attachments_range(pos, stop, file_len);
+                return attachments_range(pos, stop, file_len)
+                    .map(AttachmentsVerdict::Found)
+                    // Header fully present but declares a too-small / not-voidable
+                    // payload, and the chain is cut off here: a later sibling could
+                    // still be the huge block, so keep reading rather than conclude.
+                    .unwrap_or(AttachmentsVerdict::NeedMore);
             }
-            return None;
+            // Any other element cut off past the prefix: nothing decided.
+            return AttachmentsVerdict::NeedMore;
         }
         if id == ID_ATTACHMENTS {
             if let Some(range) = attachments_range(pos, stop, file_len) {
-                return Some(range);
+                return AttachmentsVerdict::Found(range);
             }
+            // A present-but-small (or not voidable) `Attachments` is still a
+            // decisive "no huge font block here" — keep scanning so a later
+            // sibling or the first cluster can be reached.
         }
         // A zero-length element still advances past its header.
         let next = stop.max(payload_start);
         if next <= pos {
-            return None;
+            // A malformed header here would loop forever; stop rather than
+            // spin. This is NOT a proven absence of fonts, so ask for more.
+            return AttachmentsVerdict::NeedMore;
         }
         pos = next;
     }
-    None
+    // The prefix ran out before the chain reached a decisive point (no huge
+    // `Attachments` seen, but also no first `Cluster` to prove the header is
+    // complete). This is exactly the "not enough header yet" case: a font
+    // block could still follow, so keep reading rather than conclude.
+    AttachmentsVerdict::NeedMore
 }
 
 /// Build a [`VirtualVoidRange`] from an `Attachments` element's byte span, but
@@ -834,8 +926,14 @@ mod tests {
 
     #[test]
     fn ignores_small_attachments() {
+        // A small `Attachments` with no `Cluster` after it in the prefix is not
+        // yet decisive: a later sibling could still be the huge block, so this
+        // is NeedMore rather than a definite "no fonts".
         let file = file_with_attachments(64 * 1024);
-        assert_eq!(detect_large_attachments(&file, file.len() as u64), None);
+        assert_eq!(
+            detect_large_attachments(&file, file.len() as u64),
+            AttachmentsVerdict::NeedMore
+        );
     }
 
     #[test]
@@ -843,7 +941,10 @@ mod tests {
         // Payload 2 MiB; the element header is the 4-byte ID + 8-byte size VINT.
         let payload = 2 * 1024 * 1024;
         let file = file_with_attachments(payload);
-        let range = detect_large_attachments(&file, file.len() as u64).expect("large attachments detected");
+        let range = match detect_large_attachments(&file, file.len() as u64) {
+            AttachmentsVerdict::Found(range) => range,
+            other => panic!("expected Found, got {other:?}"),
+        };
 
         // start = EBML(8 hdr + 12 payload = 20) + Segment header 12 + attachment
         // ID 4 + size VINT 8 = 44.
@@ -858,7 +959,10 @@ mod tests {
     fn void_header_preserves_total_byte_count() {
         let payload = 71 * 1024 * 1024 + 616;
         let file = file_with_attachments(payload);
-        let range = detect_large_attachments(&file, file.len() as u64).expect("detected");
+        let range = match detect_large_attachments(&file, file.len() as u64) {
+            AttachmentsVerdict::Found(range) => range,
+            other => panic!("expected Found, got {other:?}"),
+        };
 
         assert!(range.start + 9 <= range.end, "header must fit inside range");
         let header = range.void_header();
@@ -879,9 +983,123 @@ mod tests {
     }
 
     #[test]
-    fn returns_none_for_non_matroska() {
-        assert_eq!(detect_large_attachments(b"RIFFxxxx", 0), None);
-        assert_eq!(detect_large_attachments(&[], 0), None);
+    fn returns_definitely_none_for_non_matroska() {
+        // A non-Matroska document is not "unknown yet" — it can never carry
+        // Matroska fonts, so this is decisive.
+        assert_eq!(
+            detect_large_attachments(b"RIFFxxxx", 0),
+            AttachmentsVerdict::DefinitelyNone
+        );
+    }
+
+    #[test]
+    fn empty_or_cut_prefix_is_need_more() {
+        // Nothing read yet / a header cut mid-ID: not a verdict, ask for more.
+        assert_eq!(detect_large_attachments(&[], 0), AttachmentsVerdict::NeedMore);
+        assert_eq!(detect_large_attachments(&[0x1A], 1), AttachmentsVerdict::NeedMore);
+    }
+
+    #[test]
+    fn first_cluster_is_definitely_none() {
+        // THE STRUCTURAL REGRESSION TEST. A font-less file whose header runs
+        // straight into the first Cluster must resolve to `DefinitelyNone`,
+        // never to a vague "keep reading" that a slow-swarm timeout would
+        // misread as "fonts present" (the old 2-value `None` collapse that sent
+        // mpv streaming 75 MiB of fonts).
+        let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &[0x00; 64]);
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &cluster);
+        let mut file = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        file.extend_from_slice(&segment);
+
+        assert_eq!(
+            detect_large_attachments(&file, file.len() as u64),
+            AttachmentsVerdict::DefinitelyNone
+        );
+    }
+
+    #[test]
+    fn oversized_cluster_header_is_definitely_none() {
+        // A real cluster declares megabytes (a movie's video data), so it ALWAYS
+        // runs past the 128 KiB probe prefix. The `Cluster` verdict must fire on
+        // its HEADER alone — before any `stop > prefix.len()` size comparison —
+        // otherwise a font-less release would collapse into `NeedMore` and never
+        // resolve to "no fonts".
+        let cluster_payload = 3 * 1024 * 1024; // 3 MiB, far past the prefix
+        let mut segment_payload = vec![0x18, 0x53, 0x80, 0x67];
+        segment_payload.extend_from_slice(&size_vint_u64(10_000_000));
+        segment_payload.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75]);
+        segment_payload.extend_from_slice(&size_vint_u64(cluster_payload as u64));
+        segment_payload.extend_from_slice(&[0x00; 32]); // a few cluster bytes
+        let mut file = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        file.extend_from_slice(&segment_payload);
+        assert!(file.len() < cluster_payload, "prefix is far smaller than the declared cluster");
+
+        assert_eq!(
+            detect_large_attachments(&file, cluster_payload as u64 + 100),
+            AttachmentsVerdict::DefinitelyNone
+        );
+    }
+
+    #[test]
+    fn tracks_then_cluster_is_definitely_none() {
+        // Header chain: Info + Tracks then Cluster. Tracks is bounded and fully
+        // present, so we skip it and hit the Cluster — no fonts ahead.
+        let info = elem(&[0x15, 0x49, 0xA9, 0x66], &str_elem(&[0x4D, 0x80], "t"));
+        let tracks = elem(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &track_entry(1, 1, "und", "Video"),
+        );
+        let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &[0x00; 32]);
+        let mut segment_payload = info;
+        segment_payload.extend_from_slice(&tracks);
+        segment_payload.extend_from_slice(&cluster);
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &segment_payload);
+        let mut file = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        file.extend_from_slice(&segment);
+
+        assert_eq!(
+            detect_large_attachments(&file, file.len() as u64),
+            AttachmentsVerdict::DefinitelyNone
+        );
+    }
+
+    #[test]
+    fn cut_off_before_any_verdict_is_need_more() {
+        // Header cut inside a top-level element BEFORE reaching Attachments or
+        // a Cluster: nothing is decided, the chain could still carry a huge
+        // `Attachments` after the cut. This is the verdict a timeout must
+        // surface — NOT a false "no fonts". The fixture stops the prefix in
+        // the middle of a huge (not yet fully known) element.
+        let ebml = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        let ebml_len = ebml.len();
+        let mut info_payload = vec![0u8; 4096];
+        info_payload[0] = 0x15;
+        let info_start = elem(&[0x15, 0x49, 0xA9, 0x66], &info_payload);
+        let mut file = ebml;
+        file.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        file.extend_from_slice(&size_vint_u64(10_000_000));
+        file.extend_from_slice(&info_start);
+        // Cut inside the Info payload: header (ID + size) is present, but the
+        // element runs past the prefix, and we never reach a Cluster.
+        let cut = file.len() - 16;
+        assert!(cut > ebml_len + 12);
+        assert_eq!(
+            detect_large_attachments(&file[..cut], 10_000_000),
+            AttachmentsVerdict::NeedMore
+        );
+    }
+
+    #[test]
+    fn cut_off_mid_element_header_is_need_more() {
+        // Prefix stops in the middle of the FIRST element's size VINT: there is
+        // not even a header to judge, let alone a font verdict.
+        let ebml = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        let file = ebml;
+        let cut = file.len() - 2; // inside the EBML size VINT
+        assert_eq!(
+            detect_large_attachments(&file[..cut], cut as u64),
+            AttachmentsVerdict::NeedMore
+        );
     }
 
     #[test]
@@ -896,7 +1114,10 @@ mod tests {
         let mut file = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
         file.extend_from_slice(&segment);
 
-        let range = detect_large_attachments(&file, file.len() as u64).expect("detected inside unknown segment");
+        let range = match detect_large_attachments(&file, file.len() as u64) {
+            AttachmentsVerdict::Found(range) => range,
+            other => panic!("expected Found, got {other:?}"),
+        };
         assert_eq!(range.start as usize, ebml_len + 12);
     }
 
@@ -907,7 +1128,10 @@ mod tests {
         let file = file_with_attachments(2 * 1024 * 1024);
         let header_len = 8 + (2 + "matroska".len()) + 12 + 12;
         let cut = header_len + 64;
-        let range = detect_large_attachments(&file[..cut], file.len() as u64).expect("header-only prefix suffices");
+        let range = match detect_large_attachments(&file[..cut], file.len() as u64) {
+            AttachmentsVerdict::Found(range) => range,
+            other => panic!("expected Found, got {other:?}"),
+        };
         assert!(range.end - range.start >= 1024 * 1024);
     }
 
@@ -947,8 +1171,10 @@ mod tests {
         // `15400 .. 15400 + 12 + 74_998_452` (the real file uses a 4-byte VINT
         // and lands on 75013860; detection is VINT-length-agnostic either way).
         let file_len = (15400 + 12 + 74_998_452) as u64;
-        let range =
-            detect_large_attachments(&prefix, file_len).expect("real layout detected");
+        let range = match detect_large_attachments(&prefix, file_len) {
+            AttachmentsVerdict::Found(range) => range,
+            other => panic!("expected Found, got {other:?}"),
+        };
         assert_eq!(range.start, 15400);
         assert_eq!(range.end, file_len);
         assert_eq!(range.end - range.start, 74_998_464);

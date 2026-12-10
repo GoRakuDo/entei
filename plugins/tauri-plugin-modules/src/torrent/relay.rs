@@ -317,7 +317,12 @@ struct Session {
     ///
     /// A `watch` channel (not a plain lock) because `stream_file` needs to
     /// *wait* for resolution when `mpv`'s first GET races the probe, and a
-    /// `watch::Receiver` is the cheapest way to park until it flips.
+    /// `watch::Receiver` is the cheapest way to park until it flips. The
+    /// `Sender` is handed out alongside the `Receiver` (see
+    /// [`SessionParts::void_probe_sender`]) so a bounded wait that times out
+    /// can resolve the session ONCE to `Some(None)` — otherwise every later
+    /// GET/seek would park for another [`VOID_PROBE_WAIT`] on a probe that
+    /// never reports.
     void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
     /// The live *main playback* stream tracking state ([`SeekSession`]).
     seek: Arc<Mutex<SeekSession>>,
@@ -1193,6 +1198,7 @@ async fn stream_file(
         responsive: session_responsive,
         file_id,
         mime,
+        void_probe_sender,
         void_probe,
         seek,
         streamer,
@@ -1256,12 +1262,28 @@ async fn stream_file(
     // Resolve the virtual `Void` range before classifying the window. A video
     // MKV's range is published by the background head-bootstrap probe, which
     // may still be pulling the leading header when this GET arrives, so wait a
-    // bounded interval for it. The wait is bounded by [`VOID_PROBE_WAIT`] and
-    // degrades to "no void" (the correct, just slower, behaviour) on timeout.
+    // bounded interval for it. The wait is bounded by [`VOID_PROBE_WAIT`].
+    //
+    // On timeout the probe is retired for the rest of the session:
+    // we publish `Some(None)` ("no void") ONCE through the session's Sender so
+    // this and every later GET/seek resolves in 0 s instead of parking for
+    // another [`VOID_PROBE_WAIT`] on a probe that never reported. The re-check
+    // before publishing guards the race where the bootstrap writes a real
+    // `Found` at the same moment the wait times out — we only retire the probe
+    // if it is still `None`, so a genuine verdict is never clobbered by
+    // `Some(None)`. Degrading to "no void" here is the correct slow-path
+    // fallback: the embedded-font block, if any, then streams from the torrent
+    // at playback speed (the shield still gates corruption) rather than hanging
+    // the player forever.
     let void = {
         let mut rx = void_probe;
-        if rx.borrow().is_none() {
-            let _ = tokio::time::timeout(VOID_PROBE_WAIT, rx.wait_for(|v| v.is_some())).await;
+        if rx.borrow().is_none()
+            && tokio::time::timeout(VOID_PROBE_WAIT, rx.wait_for(|v| v.is_some()))
+                .await
+                .is_err()
+            && rx.borrow().is_none()
+        {
+            void_probe_sender.send_replace(Some(None));
         }
         let resolved = *rx.borrow();
         resolved.flatten()
@@ -1435,6 +1457,7 @@ fn session_parts_of(session: &Session) -> SessionParts {
         responsive: session.responsive,
         file_id: session.file_id,
         mime: session.mime.clone(),
+        void_probe_sender: session.void_probe.clone(),
         void_probe: session.void_probe.subscribe(),
         seek: Arc::clone(&session.seek),
         streamer: Arc::clone(&session.streamer),
@@ -1454,6 +1477,11 @@ struct SessionParts {
     responsive: bool,
     file_id: usize,
     mime: String,
+    /// Sender half of the session's `void_probe` channel, kept alongside the
+    /// `Receiver` in [`SessionParts`] so `stream_file` can resolve the session
+    /// to `Some(None)` ONCE when its bounded wait times out (see the wait site
+    /// in [`stream_file`]).
+    void_probe_sender: watch::Sender<Option<Option<VirtualVoidRange>>>,
     void_probe: watch::Receiver<Option<Option<VirtualVoidRange>>>,
     /// Shared handle to the session's live main-playback tracking state.
     /// `Arc` so the served body's reader can clear its slot after the handler

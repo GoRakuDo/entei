@@ -1265,10 +1265,14 @@ fn spawn_head_bootstrap(
         return None;
     }
     let task = tauri::async_runtime::spawn(async move {
-        // Every exit path below (probe hit, probe miss, stream-open timeout,
-        // error) funnels through ONE `publish_void_verdict` call, so the relay's
-        // first GET always gets a bounded, correct verdict instead of waiting on
-        // a probe that never reports.
+        // A decisive verdict (probe hit / probe miss) funnels through ONE
+        // `publish_void_verdict` call, so the relay's first GET gets a bounded,
+        // correct answer instead of waiting on a probe that never reports. A
+        // NON-decisive exit (stream-open timeout, `NeedMore`, error) publishes
+        // NOTHING: it leaves the relay's void probe unresolved so the relay's
+        // own bounded [`VOID_PROBE_WAIT`] degrades safely (one `Some(None)` per
+        // session, published by the relay on timeout) instead of a premature
+        // "fonts absent" that would stream the whole embedded-font block.
         //
         // Bound only the *setup* (the `stream()` initialization await, which may
         // never return on a no-peer torrent) with a timeout. The header probe is
@@ -1356,8 +1360,30 @@ fn spawn_head_bootstrap(
         // the park happens only AFTER the resolve below so a probe resolution is
         // never delayed by (or blocked behind) the hold.
         let (_detected, hold_stream) = if let Some(mut stream) = opened {
+            // The probe now works with a THREE-valued verdict
+            // ([`mkv::AttachmentsVerdict`]): `Found` (skip the block),
+            // `DefinitelyNone` (the header chain provably reaches the first
+            // `Cluster` or ends with no voidable `Attachments`, so no fonts
+            // exist), or `NeedMore` (the chain is cut off before any verdict is
+            // possible — a font block could still follow).
+            //
+            // This is what retires the old structural defect: the previous
+            // two-valued `Option` collapsed "not yet judgeable" and "certainly
+            // font-less" into the same `None`, so a slow swarm that never
+            // delivered the `Attachments` header before the timeout published
+            // `None`, which the relay read as "no fonts" and let `mpv` stream
+            // the whole 71 MiB block. `NeedMore` is now distinct and — critically
+            // — is NOT published as a verdict: on timeout with `NeedMore` we
+            // simply leave the relay's void probe unresolved, so its own bounded
+            // `VOID_PROBE_WAIT` degrades to the correct (just slower)
+            // no-void path instead of a premature "fonts absent" that triggers
+            // a full font download.
             let mut probe = vec![0u8; HEADER_PROBE_BYTES];
             let mut probe_len = 0usize;
+            // Decided verdict: `Some(range)` = skip the block, `None` = certain
+            // no block. `false` while the verdict is still `NeedMore`.
+            let mut decided = false;
+            let mut found: Option<mkv::VirtualVoidRange> = None;
             {
                 let deadline = tokio::time::Instant::now() + HEADER_PROBE_TIMEOUT;
                 while probe_len < probe.len() {
@@ -1373,51 +1399,98 @@ fn spawn_head_bootstrap(
                             _ => break,
                         };
                     probe_len += read;
+                    // Per-chunk early verdict: `detect_large_attachments` only
+                    // needs the leading element chain up to the `Attachments`
+                    // header (ID + size VINT) — or to the first `Cluster` to
+                    // prove there are no fonts — so the first 16-32 KiB chunk
+                    // is usually enough. K-On! style files declare `Attachments`
+                    // at ~15 KiB, meaning the verdict lands on the very first
+                    // piece instead of after the full 128 KiB buffer fills.
+                    match mkv::detect_large_attachments(&probe[..probe_len], file_len) {
+                        mkv::AttachmentsVerdict::Found(range) => {
+                            // Seek past the block; a failed seek means the
+                            // stream cannot skip, so do NOT publish a verdict
+                            // at all — a false "no void" here would make the
+                            // player ignore a font block we know exists. Leave
+                            // `decided = false` so the unresolved probe falls
+                            // back to the relay's bounded wait.
+                            found = None;
+                            if stream.seek(std::io::SeekFrom::Start(range.end)).await.is_ok() {
+                                decided = true;
+                                found = Some(range);
+                            }
+                            break;
+                        }
+                        mkv::AttachmentsVerdict::DefinitelyNone => {
+                            decided = true;
+                            found = None;
+                            break;
+                        }
+                        // Chain cut off before any verdict is possible — keep
+                        // reading. This is the path that used to fall through
+                        // to a false `None` on timeout.
+                        mkv::AttachmentsVerdict::NeedMore => {}
+                    }
                 }
             }
-            probe.truncate(probe_len);
-
-            // If a huge `Attachments` block was found, jump the head stream
-            // straight to the byte after it so the priority window covers
-            // playback-critical bytes instead of embedded fonts the player will
-            // never read (Entei renders subtitles in the web layer). If the seek
-            // fails we report "nothing to void" rather than guessing.
-            let found = if let Some(range) = mkv::detect_large_attachments(&probe, file_len) {
-                if stream.seek(std::io::SeekFrom::Start(range.end)).await.is_ok() {
-                    Some(range)
-                } else {
-                    None
+            if !decided {
+                // Final pass over whatever arrived (timeout, EOF, or a header
+                // that only completes at the tail of the prefix): the per-chunk
+                // checks already covered every intermediate length.
+                match mkv::detect_large_attachments(&probe[..probe_len], file_len) {
+                    mkv::AttachmentsVerdict::Found(range) => {
+                        // Same as the per-chunk path: a failed seek must not
+                        // publish a false "no fonts" verdict.
+                        found = None;
+                        if stream.seek(std::io::SeekFrom::Start(range.end)).await.is_ok() {
+                            decided = true;
+                            found = Some(range);
+                        }
+                    }
+                    mkv::AttachmentsVerdict::DefinitelyNone => {
+                        decided = true;
+                        found = None;
+                    }
+                    // Still `NeedMore` after the whole probe budget: the swarm
+                    // never delivered enough of the header to judge. Deliberately
+                    // do NOT publish a false "no fonts" here — leave the relay's
+                    // void probe unresolved so its bounded `VOID_PROBE_WAIT`
+                    // handles the degradation (see the block comment above).
+                    mkv::AttachmentsVerdict::NeedMore => {
+                        decided = false;
+                        log::warn!(
+                            target: "EnteiTrace",
+                            "torrent_head_bootstrap verdict=need_more pulled={} parking_unresolved=true",
+                            probe_len
+                        );
+                    }
                 }
-            } else {
-                None
-            };
+            }
 
-            // Resolve the void probe RIGHT HERE, before any warm-up read. The
-            // verdict was fully decided by the 128 KiB header probe + seek above;
-            // the multi-second 4 MiB read pass must never sit between the verdict
-            // and the player's first GET (that was the 1-2 min `00:00/00:00`
-            // freeze). From this point on the relay serves the first GET at once.
-            publish_void_verdict(found);
-
-            // Demote from `Demand` back to `Prefetch` RIGHT HERE, before the
-            // 4 MiB warm-up read pass. The verdict is already out, so the relay
-            // serves the player's first GET immediately — the real playback
-            // stream must not race this background pass for bandwidth, and a
-            // `Demand`-tier 4 MiB window would stay pin-protected in the RAM
-            // store ahead of the live playback (a real cost on Android's 64 MiB
-            // budget). `Prefetch` keeps the priority pieces alive at the lowest
-            // tier, unpinned, so the swarm keeps being asked for the head
-            // without holding RAM the player may need.
-            stream.set_kind(librqbit::StreamKind::Prefetch);
+            // Resolve the void probe RIGHT HERE, before any warm-up read — but
+            // only when a decisive verdict was reached. On a `NeedMore` timeout
+            // we skip this entirely: no false "fonts absent" is published, and
+            // the relay's own `VOID_PROBE_WAIT` degrades safely instead.
+            if decided {
+                publish_void_verdict(found);
+            }
 
             // Read forward through the head window (clamped to file length) to
             // pull the Matroska header and early clusters onto disk. When we
             // skipped the attachments we are already parked at the first
             // post-Attachments element (Chapters, Cluster, …), so this pass warms
             // the first playback bytes. Bounded by HEAD_BOOTSTRAP_TIMEOUT via
-            // `read_forward`'s per-read deadline.
+            // `read_forward`'s per-read deadline. The stream is still on its
+            // initial `Demand` tier here so the warm-up runs at top priority.
             let target = HEAD_WINDOW_BYTES.min(stream.len());
             let pulled = read_forward(&mut stream, target, HEAD_BOOTSTRAP_TIMEOUT).await;
+            // Warm-up is done: unconditionally demote from `Demand` to
+            // `Prefetch` so the bootstrap never stays pinned ahead of the live
+            // playback on Android's 64 MiB RAM budget and stops competing for
+            // the player's bandwidth. This runs regardless of whether the void
+            // verdict was decisive — a `NeedMore` bootstrap must also give up
+            // its priority window once it has pulled what it could.
+            stream.set_kind(librqbit::StreamKind::Prefetch);
             log::info!(
                 target: "EnteiTrace",
                 "torrent_head_bootstrap file_len={} window={} pulled={} skipped={} parked=true",
@@ -1429,15 +1502,21 @@ fn spawn_head_bootstrap(
             (found, Some(stream))
         } else {
             // Either `stream()` never returned inside the budget or the file is
-            // empty; there is no stream to park, so publish "nothing to void" and
-            // fall through so the relay is never left waiting.
+            // empty. There is no stream to park, and — critically — we do NOT
+            // publish a "nothing to void" verdict here: an `opened == None`
+            // (usually the open timeout on a cold swarm) tells us nothing about
+            // whether the container carries fonts, so collapsing it to a
+            // decisive `Some(None)` would let `mpv` stream the whole embedded
+            // `Attachments` block. Leave the relay's void probe unresolved and
+            // let its own bounded [`VOID_PROBE_WAIT`] handle the degradation
+            // (one `Some(None)` per session, published by the relay on timeout),
+            // so a late-resolving swarm can still win the skip.
             log::info!(
                 target: "EnteiTrace",
-                "torrent_head_bootstrap file_len={} window={} pulled=0 parked=false",
+                "torrent_head_bootstrap file_len={} window={} pulled=0 parked=false verdict=unresolved",
                 file_len,
                 HEAD_WINDOW_BYTES
             );
-            publish_void_verdict(None);
             (None, None)
         };
 
