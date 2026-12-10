@@ -129,6 +129,7 @@ describe('MagnetInput — direct Tauri torrent flow', () => {
       '',
       {
         videoUrl: 'http://127.0.0.1:5555/stream/video',
+        videoIndex: 0,
         subtitleUrl: 'http://127.0.0.1:5555/stream/subtitle',
       },
     ));

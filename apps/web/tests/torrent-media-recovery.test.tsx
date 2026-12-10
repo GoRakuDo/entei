@@ -13,6 +13,7 @@ const RESET_LIMIT = 3;
 const DIRECT = {
   torrentId: 'torrent-1',
   videoUrl: 'http://127.0.0.1:45678/stream/torrent-1',
+  videoIndex: 0,
 };
 
 function Harness() {

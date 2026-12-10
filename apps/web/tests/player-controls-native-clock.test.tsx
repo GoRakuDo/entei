@@ -119,14 +119,16 @@ describe('PlayerControls — native mpv clock', () => {
   it('ignores the element position in native mode (the engine owns the clock)', () => {
     const video = makeVideo(0, 100);
     const { current } = renderControls(video, { nativeRender: true });
-    expect(current()).toBe('00:00');
+    // The engine has not reported a duration yet, so the clock is still
+    // unknown: it renders `--:--` (not a misleading `00:00 / 00:00`).
+    expect(current()).toBe('--:--');
 
     act(() => {
       video.currentTime = 42;
       fireEvent.timeUpdate(video);
     });
     // The shim's clock must never reach the display.
-    expect(current()).toBe('00:00');
+    expect(current()).toBe('--:--');
   });
 
   it('shows the engine position in native mode', () => {
