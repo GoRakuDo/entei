@@ -1,0 +1,186 @@
+---
+/**
+ * TitleBar — Entei custom window title bar (Tauri desktop only).
+ *
+ * The native Windows caption controls (minimize / maximize / close + Snap
+ * Layout) are drawn by `tauri-plugin-window-controls` as Win32 child windows
+ * above WebView2 — they overlay the top 36px of the window automatically, so
+ * this component draws ONLY the Entei-specific chrome:
+ *
+ *   [HubEmblem logo → /]  [← back]  [→ forward]  ………… (native − □ × sits here)
+ *
+ * - Hidden in the browser (not Tauri) via the `data-tauri` attribute on <html>
+ *   + CSS display:none.
+ * - Hidden on mobile (<768px) via CSS.
+ * - Drag region is a `flex: 1` spacer div (NOT the whole bar) so button clicks
+ *   are not swallowed by `data-tauri-drag-region`.
+ * - Height: `--entei-titlebar-height` (36px) — matches `window_controls_height(36)`
+ *   in src-tauri/src/lib.rs so content starts flush below the native controls.
+ * - Right-edge padding reserves space for the native caption buttons
+ *   (3 buttons × 46 logical px = 138px; padding 140px is the safe margin).
+ */
+import HubEmblem from '@components/icons/HubEmblem.astro';
+import { ArrowLeft, ArrowRight } from '@lucide/astro';
+import type { Dictionary } from '@i18n/types';
+
+interface Props {
+  dictionary: Dictionary;
+}
+
+const { dictionary } = Astro.props;
+---
+
+<!--
+  The data-tauri attribute is set on <html> by an inline script in this
+  component, so the CSS can show/hide the bar without JS framework hydration.
+-->
+<script is:inline>
+  (function () {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      document.documentElement.setAttribute('data-tauri', 'true');
+    }
+  })();
+</script>
+
+<div class="entei-titlebar" role="banner" aria-label={dictionary.nav.titlebarLabel}>
+  <a class="entei-titlebar-home" href="/" aria-label={dictionary.nav.titlebarHome}>
+    <HubEmblem class="entei-titlebar-logo" />
+  </a>
+  <button
+    type="button"
+    class="entei-titlebar-btn"
+    aria-label={dictionary.nav.titlebarBack}
+  >
+    <ArrowLeft class="entei-titlebar-icon" aria-hidden="true" />
+  </button>
+  <button
+    type="button"
+    class="entei-titlebar-btn"
+    aria-label={dictionary.nav.titlebarForward}
+  >
+    <ArrowRight class="entei-titlebar-icon" aria-hidden="true" />
+  </button>
+  <!-- Drag region: a separate flex:1 spacer so button clicks are not intercepted. -->
+  <div class="entei-titlebar-drag" data-tauri-drag-region aria-hidden="true"></div>
+</div>
+
+<script>
+  /**
+   * TitleBar history buttons — bound after every `astro:page-load` so the
+   * ClientRouter SPA swaps re-bind the fresh DOM. No cleanup needed: the
+   * listeners live on the button elements, which are replaced wholesale on
+   * navigation.
+   */
+  function initTitleBarHistory(): void {
+    const btns = document.querySelectorAll<HTMLButtonElement>('.entei-titlebar-btn');
+    if (btns.length < 2) return;
+    const [back, forward] = btns;
+    if (!back || !forward) return;
+    back.addEventListener('click', () => window.history.back());
+    forward.addEventListener('click', () => window.history.forward());
+  }
+  document.addEventListener('astro:page-load', initTitleBarHistory);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initTitleBarHistory);
+  } else {
+    initTitleBarHistory();
+  }
+</script>
+
+<style>
+  /* Hidden by default: only shown when <html data-tauri="true"> is set. */
+  .entei-titlebar {
+    display: none;
+  }
+
+  /* Desktop Tauri only */
+  @media (min-width: 768px) {
+    :global(html[data-tauri='true']) .entei-titlebar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      height: var(--entei-titlebar-height);
+      padding-inline: 8px;
+      /* Opaque bg — no bleed-through from the page wallpaper */
+      background-color: var(--entei-bg);
+      border-bottom: 1px solid oklch(100% 0 0deg / 0.08);
+      /* Reserve space for the native − □ × (3 × 46 = 138 logical px) */
+      padding-inline-end: 140px;
+      /* Above page content; below the native Win32 caption child windows */
+      z-index: var(--entei-z-topbar);
+      flex-shrink: 0;
+    }
+
+    .entei-titlebar-home {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: none;
+      background: none;
+      border-radius: var(--entei-radius-sm);
+      color: var(--entei-text);
+      text-decoration: none;
+      flex-shrink: 0;
+    }
+
+    .entei-titlebar-home:hover {
+      color: var(--entei-status-locked);
+    }
+
+    .entei-titlebar-home:focus-visible {
+      outline: 3px solid var(--entei-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .entei-titlebar-logo {
+      display: block;
+      width: 20px;
+      height: 20px;
+    }
+
+    .entei-titlebar-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 36px;
+      height: 28px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--entei-text-secondary);
+      border-radius: var(--entei-radius-sm);
+      transition:
+        color var(--entei-duration-fast) var(--entei-ease-productive),
+        background-color var(--entei-duration-fast) var(--entei-ease-productive);
+      flex-shrink: 0;
+    }
+
+    .entei-titlebar-btn:hover {
+      color: var(--entei-status-locked);
+      background-color: oklch(100% 0 0deg / 0.06);
+    }
+
+    .entei-titlebar-btn:focus-visible {
+      outline: 3px solid var(--entei-focus-ring);
+      outline-offset: 1px;
+    }
+
+    .entei-titlebar-icon {
+      width: 14px;
+      height: 14px;
+      stroke-width: 2.5;
+    }
+
+    /* Drag spacer: fills the remaining space; never a button. */
+    .entei-titlebar-drag {
+      flex: 1 1 auto;
+      align-self: stretch;
+      /* data-tauri-drag-region needs the element to be a hit target. */
+      pointer-events: auto;
+    }
+  }
+</style>

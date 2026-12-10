@@ -1,5 +1,10 @@
 mod trace;
 
+// Native Windows caption controls for the borderless main window. The builder
+// extension applies `decorations(false)` + the Win32 child-window controls
+// (minimize / maximize / close + Snap Layout) at `on_page_load`.
+use tauri_plugin_window_controls::WindowControlsBuilderExt;
+
 /// Dynamically toggle the webview background between opaque (default) and
 /// fully transparent (only while libmpv's child HWND paints native video).
 /// Windows WebView2 honours alpha 0; anything else is forced opaque by wry.
@@ -93,6 +98,11 @@ pub fn run() {
         // Native file dialog: the only way to obtain an absolute path for a
         // "choose media" click, because WebView2 never exposes `File.path`.
         .plugin(tauri_plugin_dialog::init())
+        // Native Windows caption controls: with the main window built
+        // borderless below, this draws the OS minimize / maximize / close
+        // buttons (with Windows 11 Snap Layout support) above the WebView2.
+        // No frontend integration — no JS, no capability.
+        .plugin(tauri_plugin_window_controls::init())
         // External link guard: intercept any navigation to an external HTTP(S)
         // URL and open it in the user's default system browser, keeping the
         // internal WebView2 shell strictly inside the Entei app.
@@ -128,6 +138,39 @@ pub fn run() {
         // if the session never writes a trace entry.
         .setup(|app| {
             trace::purge_on_startup(app.handle());
+
+            // Build the main window in code so the window-controls plugin's
+            // `WebviewWindowBuilder` extension can run: tauri.conf.json only
+            // accepts declarative windows, and `window_controls_height` has
+            // to sit on the builder chain to enable the borderless + native
+            // caption-control setup. The window starts `visible(false)` so the
+            // frontend can call `show()` after the first paint (flash-free
+            // startup, see the layout inline scripts).
+            {
+                use tauri::{WebviewUrl, WebviewWindowBuilder};
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                    .title("Entei")
+                    .inner_size(1280.0, 800.0)
+                    .min_inner_size(360.0, 600.0)
+                    .resizable(true)
+                    .visible(false)
+                    // Content background stays opaque (player transparency is
+                    // driven per-frame by `set_webview_transparent`).
+                    .transparent(false)
+                    .decorations(false)
+                    // Drag-and-drop is on by default in Tauri v2 (`dragDropEnabled`
+                    // only mattered as a config opt-out); nothing to re-enable here.
+                    .additional_browser_args(
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,FluentScrollbar \
+                         --enable-features=OverlayScrollbar \
+                         --autoplay-policy=no-user-gesture-required",
+                    )
+                    // 36 logical px: the native − □ × strip overlays the top
+                    // edge, matching the Entei title bar height token.
+                    .window_controls_height(36)
+                    .build()?;
+            }
+
             Ok(())
         });
 

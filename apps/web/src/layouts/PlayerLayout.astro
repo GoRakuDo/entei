@@ -21,6 +21,7 @@ import '@styles/global.css';
 import '@styles/player.css';
 import SeoHead from '@components/SeoHead.astro';
 import TopBar from '@components/home/TopBar.astro';
+import TitleBar from '@components/layout/TitleBar.astro';
 import { EnteiToaster } from '@components/EizouToaster';
 import { EnteiModuleOverlays } from '@/features/modules/module-overlays';
 import InteractiveBackground from '@components/home/InteractiveBackground.astro';
@@ -109,6 +110,7 @@ const dictionary: Dictionary = getDictionary(locale);
     </script>
   </head>
   <body>
+    <TitleBar dictionary={dictionary} />
     <InteractiveBackground />
     <div class="entei-status-bar-scrim" aria-hidden="true"></div>
     <a class="entei-skip-link" href="#entei-main" data-i18n="nav.skipToMain">
@@ -150,6 +152,33 @@ const dictionary: Dictionary = getDictionary(locale);
       const pathname = window.location.pathname;
       if (pathname !== '/player/' && pathname !== '/player') {
         void setAndroidStatusBarVisibleDirect(true);
+      }
+    </script>
+    {
+      /* Flash-free startup: the main window is created `visible(false)` in
+        src-tauri/src/lib.rs. After TWO animation frames (first frame
+        presented), reveal the window. Fail-soft — outside Tauri the guard
+        skips the whole block. */
+    }
+    <script>
+      import { isTauri } from '@/features/player/tauri-bridge';
+      import { getCurrentWindow } from '@tauri-apps/api/window';
+
+      const revealWindowAfterFirstPaint = () => {
+        if (!isTauri()) return;
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            getCurrentWindow().show().catch(() => {
+              /* window already visible, or the IPC failed — stay silent */
+            });
+          });
+        });
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', revealWindowAfterFirstPaint);
+      } else {
+        revealWindowAfterFirstPaint();
       }
     </script>
     {

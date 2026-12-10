@@ -404,6 +404,14 @@ export interface Dictionary {
     desktopNavLabel: string;
     /** Accessible name for mobile floating dock nav landmark */
     mobileDockLabel: string;
+    /** Accessible name for the desktop Tauri window title bar (logo + back / forward). */
+    titlebarLabel: string;
+    /** Accessible name for the title-bar back (history) button. */
+    titlebarBack: string;
+    /** Accessible name for the title-bar forward (history) button. */
+    titlebarForward: string;
+    /** Accessible name for the title-bar Home link (the Entei logo). */
+    titlebarHome: string;
   };
   /** Immersion Tools drawer (MODULE_ARCHITECTURE.md §4.2). */
   toolsDrawer: {

@@ -360,6 +360,10 @@ export const id: Dictionary = {
     destinationSettings: 'Pengaturan',
     desktopNavLabel: 'Navigasi halaman',
     mobileDockLabel: 'Navigasi halaman',
+    titlebarLabel: 'Bilah judul Entei',
+    titlebarBack: 'Kembali',
+    titlebarForward: 'Maju',
+    titlebarHome: 'Beranda Entei',
   },
   toolsDrawer: {
     title: 'Perkakas Imersi',

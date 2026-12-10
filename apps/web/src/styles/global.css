@@ -1000,3 +1000,26 @@ svg {
 html.entei-native-video .entei-status-bar-scrim {
   display: none;
 }
+
+/* ==========================================================================
+ * TAURI DESKTOP TITLE BAR OFFSET
+ * --------------------------------------------------------------------------
+ * On the Tauri desktop build the borderless main window draws the Entei title
+ * bar (36px) plus the native Windows caption controls (minimize / maximize /
+ * close) at the top edge (see TitleBar.astro and `window_controls_height(36)`
+ * in src-tauri/src/lib.rs). The browser build sets no `data-tauri` attribute
+ * on <html>, so every rule below is a no-op there and on mobile.
+ *
+ * Elements that anchor to `top: 0` of the VIEWPORT (the desktop reveal-pill
+ * zone here; the /settings/ + /search/ fixed overrides in their own sheets)
+ * would otherwise sit UNDER the 36px title bar and lose their top 36px of hit
+ * area, so they are re-anchored to the title bar's bottom edge. Elements in
+ * normal flow need no offset — the title bar is the first child of <body>, so
+ * it pushes them down for free.
+ * ========================================================================== */
+@media (min-width: 768px) {
+  html[data-tauri='true'] .entei-desktop-pill-zone--autohide,
+  html[data-tauri='true'] .entei-desktop-pill-zone--player {
+    top: var(--entei-titlebar-height);
+  }
+}

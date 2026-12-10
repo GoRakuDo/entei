@@ -32,6 +32,10 @@ tauri-plugin-database = { path = "../plugins/tauri-plugin-database" }
 tauri-plugin-mcp-bridge = "0.13.2"
 tauri-plugin-dialog = "2"
 open = "5.4"
+# Native Windows caption controls (minimize / maximize / close + Snap Layout)
+# rendered in Win32 child windows above WebView2. Used with the borderless
+# (`decorations: false`) main window so Entei draws its own title bar.
+tauri-plugin-window-controls = "0.2.1"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app
 # and its plugins emit) to logcat, so `adb logcat -s EnteiTrace` shows the

@@ -363,6 +363,10 @@ export const en: Dictionary = {
     destinationSettings: 'Settings',
     desktopNavLabel: 'Page navigation',
     mobileDockLabel: 'Page navigation',
+    titlebarLabel: 'Entei title bar',
+    titlebarBack: 'Back',
+    titlebarForward: 'Forward',
+    titlebarHome: 'Entei Home',
   },
   toolsDrawer: {
     title: 'Immersion Tools',

@@ -359,6 +359,10 @@ export const ja: Dictionary = {
     destinationSettings: '設定',
     desktopNavLabel: 'ページナビゲーション',
     mobileDockLabel: 'ページナビゲーション',
+    titlebarLabel: 'Entei タイトルバー',
+    titlebarBack: '戻る',
+    titlebarForward: '進む',
+    titlebarHome: 'Entei ホーム',
   },
   toolsDrawer: {
     title: 'イマージョンツール',

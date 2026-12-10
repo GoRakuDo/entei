@@ -58,6 +58,15 @@
     padding: var(--entei-space-16) 0 var(--entei-space-4);
     pointer-events: none;
   }
+
+  /* Tauri desktop: the fixed pill zone would sit under the 36px Entei title
+     bar and lose its top strip to the native caption controls. Re-anchor to
+     the title bar's bottom edge (`html[data-tauri='true']` raises specificity
+     above the `body[data-page='settings']` rule above; browser builds keep
+     `top: 0`). See global.css TAURI DESKTOP TITLE BAR OFFSET. */
+  html[data-tauri='true'] body[data-page='settings'] .entei-desktop-pill-zone {
+    top: var(--entei-titlebar-height);
+  }
 }
 
 .entei-settings-shell {

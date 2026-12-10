@@ -136,6 +136,11 @@
   /* ===== LAYOUT ===== */
   --entei-content-max: 72rem; /* desktop content ceiling (12.333) */
   --entei-topbar-height: 64px;
+  /* Native Windows caption-control strip height (Tauri desktop only). The
+     window-controls plugin overlays its − □ × at the top edge at this height
+     (see `window_controls_height(36)` in src-tauri/src/lib.rs), and the Entei
+     title bar matches it so content starts flush below the native controls. */
+  --entei-titlebar-height: 36px;
   /* Desktop Home left sidebar (SNS-style nav) width. The rail is fixed and
      vertically centered; it reserves no space inside the main content, so the
      timeline stays centered in the viewport. */
