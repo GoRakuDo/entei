@@ -1561,6 +1561,14 @@ export default function PlayerApp() {
             const height = event.payload?.height ?? 0;
             if (width <= 0 || height <= 0) return;
             nativeVideoSizeRef.current = { width, height };
+            // The engine has opened the source and settled on a frame size,
+            // so the picture is (about to be) on screen: open the wallpaper
+            // hole NOW instead of waiting up to a poll `tick` for the same
+            // evidence. `tick` stays as the fallback for a missed event.
+            if (!nativePictureReadyRef.current) {
+              nativePictureReadyRef.current = true;
+              setNativePictureReady(true);
+            }
             nativeSurfaceSyncRef.current?.();
           },
         );

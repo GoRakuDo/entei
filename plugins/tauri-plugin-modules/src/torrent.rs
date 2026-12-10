@@ -119,7 +119,38 @@ const HEADER_PROBE_BYTES: usize = 128 * 1024;
 const HEADER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wall-clock budget for one head bootstrap.
+///
+/// This bounds ONLY the background warm-up read pass that runs after the void
+/// probe has already been resolved (see `spawn_head_bootstrap`): the relay's
+/// first GET never waits on it, so it may stay generous.
 const HEAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Compile-time guarantee that the leading-header probe budget stays inside the
+/// relay's [`relay::VOID_PROBE_WAIT`] window.
+///
+/// `stream_file` parks an early GET for up to `VOID_PROBE_WAIT` waiting for the
+/// probe verdict. If this probe could legally run longer than that wait, a slow
+/// swarm would let the GET time out to "no void" and start downloading the whole
+/// embedded-font `Attachments` block — exactly what the probe exists to prevent.
+const _: () = assert!(HEADER_PROBE_TIMEOUT.as_secs() <= relay::VOID_PROBE_WAIT_SECS);
+
+/// Wall-clock budget for the stream-OPEN half of a head bootstrap only.
+///
+/// This bounds ONLY the `wait_until_initialized` + peer-slot acquire inside
+/// `stream_with_options` (the player's first GET is not issued yet, so nothing
+/// else waits on this half). Together with the leading-header probe that runs
+/// immediately afterwards it must fit inside the relay's
+/// [`relay::VOID_PROBE_WAIT`]: open (this bound) + probe
+/// ([`HEADER_PROBE_TIMEOUT`]) <= `VOID_PROBE_WAIT`, otherwise a slow swarm
+/// would push the whole verdict past the window and let the early GET fall
+/// through to a full `Attachments` download. Open is the cheap half (select a
+/// peer), so 5 s is generous and still leaves the probe its full 10 s.
+const HEAD_BOOTSTRAP_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+const _: () = assert!(
+    (HEAD_BOOTSTRAP_OPEN_TIMEOUT.as_secs() + HEADER_PROBE_TIMEOUT.as_secs())
+        <= relay::VOID_PROBE_WAIT_SECS
+);
 
 /// Files at or below this size are already covered by the head stream's 32 MiB
 /// lookahead, so a tail stream would be pure overhead.
@@ -1235,38 +1266,78 @@ fn spawn_head_bootstrap(
     }
     let task = tauri::async_runtime::spawn(async move {
         // Every exit path below (probe hit, probe miss, stream-open timeout,
-        // error) funnels through ONE `resolve_void_range_by_torrent` call at the
-        // bottom, so the relay's first GET always gets a bounded, correct
-        // verdict instead of waiting on a probe that never reports.
+        // error) funnels through ONE `publish_void_verdict` call, so the relay's
+        // first GET always gets a bounded, correct verdict instead of waiting on
+        // a probe that never reports.
         //
         // Bound only the *setup* (the `stream()` initialization await, which may
-        // never return on a no-peer torrent) with a timeout. The read passes are
-        // bounded separately by `read_forward`'s own budget, and the hold phase
-        // that follows is intentionally unbounded: this stream stays alive for
-        // the whole playback, keeping its priority window until the guard's
-        // `abort()` cancels the task and drops the stream.
-        let opened = tokio::time::timeout(HEAD_BOOTSTRAP_TIMEOUT, async {
+        // never return on a no-peer torrent) with a timeout. The header probe is
+        // bounded by `HEADER_PROBE_TIMEOUT`, and — critically — the void verdict
+        // is PUBLISHED the moment it is decided, long before the 4 MiB warm-up
+        // read pass below. The warm-up is bounded by `read_forward`'s own budget
+        // and runs purely in the background: the relay's first GET is never
+        // blocked behind it. The hold phase that follows is intentionally
+        // unbounded: this stream stays alive for the whole playback, keeping its
+        // priority window until the guard's `abort()` cancels the task and drops
+        // the stream.
+        //
+        // `publish_void_verdict` is the single completion point: it anchors the
+        // RAM registry's head edge zone at `void.end` (so once a huge
+        // `Attachments` block is skipped the sweeper stops protecting the
+        // embedded-font pieces and reclaims them for the player) and resolves
+        // every relay session parked on this file's `void_probe`. Passing
+        // `video_index` scopes the update to the file this bootstrap was spawned
+        // for, so a stale bootstrap cannot clobber a newer selection's range.
+        let publish_void_verdict = |detected: Option<mkv::VirtualVoidRange>| {
+            ram_registry.set_void_end(handle.id(), video_index, detected.map(|range| range.end));
+            let mut resolved = false;
+            if let Some(relay) = relay::existing() {
+                resolved =
+                    relay.resolve_void_range_by_torrent(&torrent_id, video_index, detected);
+            }
+            match detected {
+                Some(range) => log::info!(
+                    target: "EnteiTrace",
+                    "torrent_skip_attachments start={} end={} skipped_bytes={} relay_resolved={}",
+                    range.start,
+                    range.end,
+                    range.end - range.start,
+                    resolved
+                ),
+                None => log::info!(
+                    target: "EnteiTrace",
+                    "torrent_skip_attachments none relay_resolved={}",
+                    resolved
+                ),
+            }
+        };
+        let opened = tokio::time::timeout(HEAD_BOOTSTRAP_OPEN_TIMEOUT, async {
             handle
                 .clone()
                 .stream_with_options(
                     video_index,
-                    // `responsive = false` (the `with_kind` default): the first
-                    // 128 KiB this bootstrap reads decides whether the whole
-                    // 71 MB `Attachments` block is permanently zero-voided, so
-                    // it must only ever trust SHA-1-`Verified` bytes. A single
-                    // corrupt header byte could otherwise zero-void a perfectly
-                    // good video. The real playback `Stream` and `Demand` seeks
-                    // opened by the relay keep `responsive = true`.
+                    // `responsive = true` (design §3.2 fast path): the bootstrap must
+                    // pull the leading header within `HEADER_PROBE_TIMEOUT` so
+                    // the void verdict reaches the relay before the player's
+                    // first GET gives up waiting. On a cold swarm the strict
+                    // (verified-only) path could not land even one header piece
+                    // in that window, so the probe would time out and the player
+                    // would start downloading the whole embedded-font
+                    // `Attachments` block. Corruption on this throwaway header
+                    // read is bounded: the verdict only ever ZERO-VOIDS a block,
+                    // and the AdaptiveShield still gates the real playback
+                    // stream, which is what actually feeds `mpv`.
                     // `Demand` guarantees the head (EBML header / Tracks) is
                     // requested from peers immediately on selection, before the
-                    // player's first Range GET. Once the read pass below lands
-                    // the header on disk the stream is demoted back to
-                    // `Prefetch` (see the `set_kind` call before the hold loop)
-                    // so the 4 MiB window never stays pinned ahead of the live
-                    // playback on Android's 64 MiB RAM budget.
-                    librqbit::StreamOptions::with_kind(
+                    // player's first Range GET. Once the void verdict is published the stream
+                    // is demoted to `Prefetch` (right after the verdict, before
+                    // the 4 MiB warm-up read pass below) so the 4 MiB window
+                    // never stays pinned ahead of the live playback on
+                    // Android's 64 MiB RAM budget.
+                    librqbit::StreamOptions::with_options(
                         PREFETCH_STREAM_READAHEAD_BYTES,
                         librqbit::StreamKind::Demand,
+                        true,
                     ),
                 )
                 .await
@@ -1284,7 +1355,7 @@ fn spawn_head_bootstrap(
         // The block yields both the verdict and the still-open stream to park;
         // the park happens only AFTER the resolve below so a probe resolution is
         // never delayed by (or blocked behind) the hold.
-        let (detected, hold_stream) = if let Some(mut stream) = opened {
+        let (_detected, hold_stream) = if let Some(mut stream) = opened {
             let mut probe = vec![0u8; HEADER_PROBE_BYTES];
             let mut probe_len = 0usize;
             {
@@ -1311,12 +1382,33 @@ fn spawn_head_bootstrap(
             // playback-critical bytes instead of embedded fonts the player will
             // never read (Entei renders subtitles in the web layer). If the seek
             // fails we report "nothing to void" rather than guessing.
-            let mut found = None;
-            if let Some(range) = mkv::detect_large_attachments(&probe, file_len) {
+            let found = if let Some(range) = mkv::detect_large_attachments(&probe, file_len) {
                 if stream.seek(std::io::SeekFrom::Start(range.end)).await.is_ok() {
-                    found = Some(range);
+                    Some(range)
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
+
+            // Resolve the void probe RIGHT HERE, before any warm-up read. The
+            // verdict was fully decided by the 128 KiB header probe + seek above;
+            // the multi-second 4 MiB read pass must never sit between the verdict
+            // and the player's first GET (that was the 1-2 min `00:00/00:00`
+            // freeze). From this point on the relay serves the first GET at once.
+            publish_void_verdict(found);
+
+            // Demote from `Demand` back to `Prefetch` RIGHT HERE, before the
+            // 4 MiB warm-up read pass. The verdict is already out, so the relay
+            // serves the player's first GET immediately — the real playback
+            // stream must not race this background pass for bandwidth, and a
+            // `Demand`-tier 4 MiB window would stay pin-protected in the RAM
+            // store ahead of the live playback (a real cost on Android's 64 MiB
+            // budget). `Prefetch` keeps the priority pieces alive at the lowest
+            // tier, unpinned, so the swarm keeps being asked for the head
+            // without holding RAM the player may need.
+            stream.set_kind(librqbit::StreamKind::Prefetch);
 
             // Read forward through the head window (clamped to file length) to
             // pull the Matroska header and early clusters onto disk. When we
@@ -1337,46 +1429,22 @@ fn spawn_head_bootstrap(
             (found, Some(stream))
         } else {
             // Either `stream()` never returned inside the budget or the file is
-            // empty; there is no stream to park, so just report and fall through
-            // to the resolve below so the relay is never left waiting.
+            // empty; there is no stream to park, so publish "nothing to void" and
+            // fall through so the relay is never left waiting.
             log::info!(
                 target: "EnteiTrace",
                 "torrent_head_bootstrap file_len={} window={} pulled=0 parked=false",
                 file_len,
                 HEAD_WINDOW_BYTES
             );
+            publish_void_verdict(None);
             (None, None)
         };
 
-        // Single completion point: publish the verdict (detected range, or
-        // "nothing to void") so any GET parked on the probe wakes up. This runs
-        // BEFORE the park below so resolution is immediate.
-        //
-        // The registry's head edge zone is anchored at `void.end` here too, so
-        // once a huge `Attachments` block is skipped the sweeper stops protecting
-        // the embedded-font pieces and reclaims them for the player. Passing
-        // `video_index` scopes the update to the file this bootstrap was spawned
-        // for, so a stale bootstrap cannot clobber a newer selection's range.
-        ram_registry.set_void_end(handle.id(), video_index, detected.map(|range| range.end));
-        if let Some(relay) = relay::existing() {
-            let resolved =
-                relay.resolve_void_range_by_torrent(&torrent_id, video_index, detected);
-            match detected {
-                Some(range) => log::info!(
-                    target: "EnteiTrace",
-                    "torrent_skip_attachments start={} end={} skipped_bytes={} relay_resolved={}",
-                    range.start,
-                    range.end,
-                    range.end - range.start,
-                    resolved
-                ),
-                None => log::info!(
-                    target: "EnteiTrace",
-                    "torrent_skip_attachments none relay_resolved={}",
-                    resolved
-                ),
-            }
-        }
+        // NOTE: the void verdict was already published above, immediately after
+        // the header probe decided it — before the 4 MiB warm-up read pass and
+        // long before this park. Nothing is left to resolve here; a GET that
+        // arrives at any point from now on is answered at once.
 
         // Now park, holding the stream so its priority window stays alive for the
         // rest of the playback — UNLESS the streamer has raised the stall risk
@@ -1386,15 +1454,10 @@ fn spawn_head_bootstrap(
         // 1 s tick keeps the mirror current. Aborting the guard still cancels
         // this future outright.
         //
-        // Before parking, demote the stream from `Demand` back to `Prefetch`:
-        // the header + first cluster are already on disk, so a permanently
-        // `Demand`-tier 4 MiB window would sit pin-protected in the RAM store
-        // ahead of the live playback for the whole playback (a real cost on
-        // Android's 64 MiB budget). `Prefetch` keeps the priority pieces alive
-        // at the lowest tier, unpinned, so the swarm keeps being asked for the
-        // head without holding RAM the player may need.
+        // The stream was already demoted from `Demand` to `Prefetch` right after
+        // the void verdict (before the warm-up read pass), so nothing is left to
+        // demote here.
         if let Some(hold) = hold_stream {
-            hold.set_kind(librqbit::StreamKind::Prefetch);
             // Latch: only drop the hold once real playback has been observed
             // (`playhead > 0`). Without it a transient `runway = 0` right after
             // startup — before the player's first seek — would read as a stall

@@ -78,6 +78,10 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// probe only needs a handful of pieces, so 15 s is generous.
 const VOID_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Seconds inside [`VOID_PROBE_WAIT`], exposed so `torrent.rs` can compile-time
+/// assert the header probe stays inside this window (see `HEADER_PROBE_TIMEOUT`).
+pub(crate) const VOID_PROBE_WAIT_SECS: u64 = VOID_PROBE_WAIT.as_secs();
+
 /// How long a request may stay parked while the torrent finishes initializing.
 ///
 /// librqbit opens a torrent's storage only after its initial piece check, and on

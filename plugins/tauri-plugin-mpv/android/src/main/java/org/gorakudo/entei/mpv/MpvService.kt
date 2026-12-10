@@ -611,6 +611,10 @@ class MpvService : Service() {
             // options survive a dropped relay connection mid-stream.
             "cache" to "yes",
             "cache-pause-wait" to "10",
+            // mpv's default is `cache-pause-initial = no`, but we pin it explicitly so
+            // that any external config (mpv.conf, script overrides) can't silently
+            // re-enable the initial buffering pause that delays the first frame.
+            "cache-pause-initial" to "no",
             "demuxer-max-bytes" to "32MiB",
             "demuxer-max-back-bytes" to "16MiB",
             "demuxer-readahead-secs" to "10",

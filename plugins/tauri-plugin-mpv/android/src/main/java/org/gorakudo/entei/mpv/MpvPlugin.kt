@@ -457,9 +457,14 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         val payload = JSObject()
         payload.put("width", w)
         payload.put("height", h)
-        // `trigger` is safe off the main thread; it posts to the webview.
-        trigger("mpv-video-size", payload)
-        applyBoundsOnUi()
+        // `applyBoundsOnUi` posts to the UI thread and only invokes its
+        // callback after the SurfaceView has been through a real layout
+        // traversal (`view.post`). Firing `trigger` from that callback
+        // guarantees the surface is laid out & visible BEFORE the web layer
+        // opens the native hole, closing the transient-flicker window.
+        // `trigger` is safe to call from the UI thread; it just posts to the
+        // webview.
+        applyBoundsOnUi { trigger("mpv-video-size", payload) }
     }
 
     private fun onCmdResult(bundle: Bundle) {
