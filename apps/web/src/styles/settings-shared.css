@@ -340,37 +340,7 @@
     gap: var(--entei-space-24);
   }
 
-  .entei-desktop-sidebar-brand {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--entei-space-12);
-    min-height: var(--entei-touch-min);
-    padding-inline: var(--entei-space-12);
-    color: var(--entei-text);
-    font-family: var(--entei-font-system);
-    font-size: 1.25rem;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-decoration: none;
-    background: transparent;
-  }
-
-  /* brand hover: no visual change (no button pill background).
-     Matches the desktop pill brand behavior. */
-  .entei-desktop-sidebar-brand:hover {
-    color: var(--entei-text);
-    background-color: transparent;
-  }
-
-  .entei-desktop-sidebar-brand:focus-visible {
-    outline: 3px solid var(--entei-focus-ring);
-    outline-offset: 2px;
-  }
-
-  .entei-desktop-sidebar-brand-emblem {
-    width: 28px;
-    height: 28px;
-  }
+  /* (brand row removed — see TopBar.astro; the title bar owns the emblem.) */
 
   .entei-desktop-sidebar-list {
     display: flex;
@@ -436,22 +406,19 @@
   }
 
   @media (forced-colors: active) {
-    .entei-desktop-sidebar-link,
-    .entei-desktop-sidebar-brand {
+    .entei-desktop-sidebar-link {
       color: LinkText;
     }
     .entei-desktop-sidebar-link:hover,
     .entei-desktop-sidebar-link:focus-visible,
-    .entei-desktop-sidebar-link[aria-current='page'],
-    .entei-desktop-sidebar-brand:hover {
+    .entei-desktop-sidebar-link[aria-current='page'] {
       background-color: Highlight;
       color: HighlightText;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .entei-desktop-sidebar-link,
-    .entei-desktop-sidebar-brand {
+    .entei-desktop-sidebar-link {
       transition: none;
     }
   }

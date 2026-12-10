@@ -20,31 +20,51 @@
  *   (3 buttons × 46 logical px = 138px; padding 140px is the safe margin).
  */
 import HubEmblem from '@components/icons/HubEmblem.astro';
-import { ArrowLeft, ArrowRight } from '@lucide/astro';
+import { ArrowLeft, ArrowRight, PanelLeft } from '@lucide/astro';
 import type { Dictionary } from '@i18n/types';
 
 interface Props {
   dictionary: Dictionary;
+  /** Show the Settings sidebar toggle (right of the history buttons). Pass
+   *  true only on /settings/, where the toggle mirrors the sidebar's own
+   *  collapse control (`SettingsApp` `entei-settings-sidebar-toggle`). */
+  showSettingsToggle?: boolean;
 }
 
-const { dictionary } = Astro.props;
+const { dictionary, showSettingsToggle = false } = Astro.props;
 ---
 
 <!--
-  The data-tauri attribute is set on <html> by an inline script in this
-  component, so the CSS can show/hide the bar without JS framework hydration.
+  The bar is hidden by default and only revealed when the page is actually
+  running inside Tauri. The marker is written onto the BAR ELEMENT itself (not
+  <html>) and re-asserted on every `astro:page-load`, because the ClientRouter
+  SPA swap replaces this element: a marker living on <html> survived the swap
+  but the freshly swapped bar was never re-marked, so the logo + history
+  buttons silently disappeared after an in-app navigation.
 -->
 <script is:inline>
   (function () {
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    function mark() {
+      if (typeof window === 'undefined') return;
+      if (!('__TAURI_INTERNALS__' in window)) return;
       document.documentElement.setAttribute('data-tauri', 'true');
+      var bars = document.querySelectorAll('.entei-titlebar');
+      for (var i = 0; i < bars.length; i += 1) {
+        bars[i].setAttribute('data-tauri-ready', '');
+      }
     }
+    mark();
+    document.addEventListener('astro:page-load', mark);
+    document.addEventListener('DOMContentLoaded', mark);
   })();
 </script>
 
 <div class="entei-titlebar" role="banner" aria-label={dictionary.nav.titlebarLabel}>
   <a class="entei-titlebar-home" href="/" aria-label={dictionary.nav.titlebarHome}>
-    <HubEmblem class="entei-titlebar-logo" />
+    <!-- mono: the emblem is baked with a fixed fill, so recolour it via CSS
+         mask + currentColor to follow the wordmark colour. -->
+    <HubEmblem class="entei-titlebar-logo" mono />
+    <span class="entei-titlebar-brand">Entei</span>
   </a>
   <button
     type="button"
@@ -60,6 +80,21 @@ const { dictionary } = Astro.props;
   >
     <ArrowRight class="entei-titlebar-icon" aria-hidden="true" />
   </button>
+  {
+    /* Settings-only sidebar toggle, sitting right of the history buttons.
+       It mirrors the sidebar's own `entei-settings-sidebar-toggle` by
+       dispatching the same event that island listens for. */
+    showSettingsToggle && (
+      <button
+        type="button"
+        class="entei-titlebar-btn entei-titlebar-settings-toggle"
+        aria-label={dictionary.playerUI.settingsLabel}
+        data-entei-settings-sidebar-toggle
+      >
+        <PanelLeft class="entei-titlebar-icon" aria-hidden="true" />
+      </button>
+    )
+  }
   <!-- Drag region: a separate flex:1 spacer so button clicks are not intercepted. -->
   <div class="entei-titlebar-drag" data-tauri-drag-region aria-hidden="true"></div>
 </div>
@@ -87,24 +122,52 @@ const { dictionary } = Astro.props;
   }
 </script>
 
+<script>
+  /**
+   * Settings sidebar toggle (title bar, /settings/ only) — dispatches the same
+   * custom event the SettingsApp island listens for, so the title-bar button and
+   * the sidebar's own collapse button stay in sync. A fresh listener is bound on
+   * every `astro:page-load` because the ClientRouter swaps the button element.
+   */
+  function initTitleBarSettingsToggle(): void {
+    const toggle = document.querySelector<HTMLButtonElement>(
+      '[data-entei-settings-sidebar-toggle]',
+    );
+    if (!toggle) return;
+    toggle.addEventListener('click', () => {
+      // Same window custom event the SettingsApp island listens for — one
+      // source of truth for the sidebar's collapsed state.
+      window.dispatchEvent(new CustomEvent('entei:settings-sidebar-toggle'));
+    });
+  }
+  document.addEventListener('astro:page-load', initTitleBarSettingsToggle);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initTitleBarSettingsToggle);
+  } else {
+    initTitleBarSettingsToggle();
+  }
+</script>
+
 <style>
   /* Hidden by default: only shown when <html data-tauri="true"> is set. */
   .entei-titlebar {
     display: none;
   }
 
-  /* Desktop Tauri only */
+  /* Desktop Tauri only. `data-tauri-ready` is written onto the bar element by
+     the inline script above and re-asserted after every SPA navigation. */
   @media (min-width: 768px) {
-    :global(html[data-tauri='true']) .entei-titlebar {
+    :global(.entei-titlebar[data-tauri-ready]) {
       display: flex;
       align-items: center;
       gap: 8px;
       width: 100%;
       height: var(--entei-titlebar-height);
       padding-inline: 8px;
-      /* Opaque bg — no bleed-through from the page wallpaper */
-      background-color: var(--entei-bg);
-      border-bottom: 1px solid oklch(100% 0 0deg / 0.08);
+      /* Transparent: the page wallpaper + star field (`InteractiveBackground`)
+         is the only background layer, so the title bar reads as part of the
+         page instead of an opaque black strip above it. */
+      background-color: transparent;
       /* Reserve space for the native − □ × (3 × 46 = 138 logical px) */
       padding-inline-end: 140px;
       /* Above page content; below the native Win32 caption child windows */
@@ -115,16 +178,26 @@ const { dictionary } = Astro.props;
     .entei-titlebar-home {
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      width: 28px;
+      gap: 6px;
       height: 28px;
-      padding: 0;
+      padding: 0 6px 0 4px;
       border: none;
       background: none;
       border-radius: var(--entei-radius-sm);
       color: var(--entei-text);
       text-decoration: none;
       flex-shrink: 0;
+    }
+
+    /* Pixel/game font, same colour as the emblem: the wordmark reads as a
+       system label, not as page copy. */
+    :global(.entei-titlebar-brand) {
+      font-family: var(--entei-font-system);
+      font-size: 0.9375rem;
+      line-height: 1;
+      letter-spacing: 0.02em;
+      color: var(--entei-text);
+      white-space: nowrap;
     }
 
     .entei-titlebar-home:hover {
@@ -136,10 +209,16 @@ const { dictionary } = Astro.props;
       outline-offset: 2px;
     }
 
-    .entei-titlebar-logo {
+    /* `HubEmblem` is a child component, so Astro's scoped selector does not
+       reach its root SVG. `:global` is required or the SVG keeps its own
+       28x28 attributes and renders oversized. */
+    :global(.entei-titlebar-logo) {
       display: block;
-      width: 20px;
-      height: 20px;
+      width: 18px;
+      height: 18px;
+      /* Emblem follows the wordmark colour instead of its own hue. */
+      color: var(--entei-text);
+      flex-shrink: 0;
     }
 
     .entei-titlebar-btn {

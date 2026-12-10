@@ -4,26 +4,52 @@
  * The source artwork is stored as /brand/emblem.svg for favicon and UI reuse.
  *
  * `aria-hidden="true"` because the wordmark (live text) carries the name.
+ *
+ * Two render modes:
+ * - Default (`mono` falsy): `<img src="/brand/emblem.svg">`. The SVG carries a
+ *   baked-in `fill`, so this mode always draws the emblem's own hue.
+ * - `mono`: a `<span>` painted with CSS `mask` + `background-color: currentColor`.
+ *   Use this where the emblem must follow the surrounding text colour (title bar),
+ *   since CSS `color` cannot recolour a baked-in SVG `<img>`.
+ *   Existing callers pass no `mono`, so their rendering is unchanged.
  */
 interface Props {
   class?: string;
+  /** Render as a single-colour CSS-mask span that follows `currentColor`. */
+  mono?: boolean;
 }
 
-const { class: className = 'entei-emblem' } = Astro.props;
+const { class: className = 'entei-emblem', mono = false } = Astro.props;
 ---
 
-<img
-  class={className}
-  src="/brand/emblem.svg"
-  width="28"
-  height="28"
-  alt=""
-  aria-hidden="true"
-/>
+{
+  mono ? (
+    <span class={`${className} entei-emblem-mono`} role="presentation" aria-hidden="true"></span>
+  ) : (
+    <img
+      class={className}
+      src="/brand/emblem.svg"
+      width="28"
+      height="28"
+      alt=""
+      aria-hidden="true"
+    />
+  )
+}
 
 <style>
   .entei-emblem {
     display: block;
     flex-shrink: 0;
+  }
+
+  /* Single-colour mode: the SVG is used as a mask, so the emblem is painted in
+     `currentColor` and inherits the parent's `color`. */
+  .entei-emblem-mono {
+    display: block;
+    flex-shrink: 0;
+    background-color: currentColor;
+    -webkit-mask: url('/brand/emblem.svg') center / contain no-repeat;
+    mask: url('/brand/emblem.svg') center / contain no-repeat;
   }
 </style>

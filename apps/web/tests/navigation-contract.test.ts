@@ -138,7 +138,7 @@ const MOBILE_DESTINATIONS = [
 /**
  * Simulate the TopBar HTML output per the current structure.
  *
- * Home: desktop left sidebar (brand → Home → Profile → Tools → Settings),
+ * Home: desktop left sidebar (Home → Profile → Tools → Settings),
  *       no desktop pill zone, no mobile sticky header.
  * Every other route: desktop pill zone. Players get the `--player` modifier
  * (fixed, hover-revealed); all the rest get `--autohide` + the scroll marker.
@@ -207,7 +207,7 @@ function renderTopBarHtml(opts: {
     // Desktop Home left sidebar
     html += `<aside class="entei-desktop-sidebar" data-entei-desktop-sidebar>`;
     html += `<nav class="entei-desktop-sidebar-nav" aria-label="Page navigation" data-entei-desktop-nav data-i18n-aria-label="nav.desktopNavLabel">`;
-    html += `<a class="entei-desktop-sidebar-brand" href="/" data-entei-nav-destination="/"><span>Entei</span></a>`;
+    // Brand row removed (mirrors TopBar.astro): the title bar owns the emblem.
     html += `<ul class="entei-desktop-sidebar-list">`;
     for (const { route, labelKey } of SIDEBAR_DESTINATIONS) {
       const isActive = normalisePath(route) === activePath;
@@ -232,11 +232,11 @@ function renderTopBarHtml(opts: {
 
     html += `<nav class="entei-desktop-pill" aria-label="Page navigation" data-entei-desktop-nav data-i18n-aria-label="nav.desktopNavLabel">`;
 
-    // Brand = Home link
+    // Home = first pill entry (formerly the emblem+wordmark brand link).
     const homeActive = activePath === '/';
-    html += `<a class="entei-desktop-pill-brand" href="/"${homeActive ? ' aria-current="page"' : ''} data-entei-nav-destination="/"><span>Entei</span></a>`;
+    html += `<a class="entei-desktop-pill-link" href="/" aria-label="Home"${homeActive ? ' aria-current="page"' : ''} data-entei-nav-destination="/"><span data-i18n="nav.destinationHome">Home</span></a>`;
 
-    // Profile and Tools entries (Home is brand)
+    // Profile and Tools entries
     for (const { route, labelKey } of DESTINATIONS) {
       const isActive = normalisePath(route) === activePath;
       html += `<a class="entei-desktop-pill-link" href="${route}"${isActive ? ' aria-current="page"' : ''} data-entei-nav-destination="${route}"><span data-i18n="nav.${labelKey}">${labelKey}</span></a>`;
@@ -330,20 +330,20 @@ describe('Desktop nav surface by route', () => {
     expect(root.querySelector('[data-entei-desktop-nav-zone]')).toBeNull();
   });
 
-  it('Home (/): sidebar order is brand → Home → Profile → Tools → Settings', () => {
+  it('Home (/): sidebar order is Home → Profile → Tools → Settings (brand row removed)', () => {
     const html = renderTopBarHtml({ currentPath: '/' });
     const root = parseHtml(html);
     const sidebar = root.querySelector('[data-entei-desktop-sidebar]');
     expect(sidebar).not.toBeNull();
 
-    const brand = sidebar!.querySelector('.entei-desktop-sidebar-brand');
-    expect(brand).not.toBeNull();
-    expect(brand!.getAttribute('href')).toBe('/');
+    // The brand row (emblem + wordmark) was removed from the sidebar — the
+    // title bar already carries the same emblem + wordmark.
+    expect(root.querySelector('.entei-desktop-sidebar-brand')).toBeNull();
 
     const hrefs = Array.from(
       sidebar!.querySelectorAll('a[data-entei-nav-destination]'),
     ).map((link) => link.getAttribute('href'));
-    expect(hrefs).toEqual(['/', '/', '/profile/']);
+    expect(hrefs).toEqual(['/', '/profile/']);
 
     // Tools drawer + Settings entries are the last two list items and are
     // not navigation links.
@@ -355,11 +355,10 @@ describe('Desktop nav surface by route', () => {
     ).not.toBeNull();
   });
 
-  it('Home (/): brand carries no aria-current (Home row owns it)', () => {
+  it('Home (/): sidebar carries no brand link; the Home row owns aria-current', () => {
     const html = renderTopBarHtml({ currentPath: '/' });
     const root = parseHtml(html);
-    const brand = root.querySelector('.entei-desktop-sidebar-brand');
-    expect(brand!.hasAttribute('aria-current')).toBe(false);
+    expect(root.querySelector('.entei-desktop-sidebar-brand')).toBeNull();
     const homeRow = root.querySelector(
       '.entei-desktop-sidebar-link[aria-current="page"]',
     );
@@ -532,8 +531,8 @@ describe('Nav link href validation', () => {
     const html = renderTopBarHtml({ currentPath: '/' });
     const root = parseHtml(html);
     const allLinks = root.querySelectorAll('a[data-entei-nav-destination]');
-    // 3 sidebar (brand + Home + Profile) + 1 mobile (Home)
-    expect(allLinks.length).toBe(4);
+    // 2 sidebar (Home + Profile) + 1 mobile (Home)
+    expect(allLinks.length).toBe(3);
 
     for (const link of Array.from(allLinks)) {
       const href = link.getAttribute('href') || '';
@@ -753,11 +752,12 @@ describe('Nav link data-i18n attributes', () => {
     expect(desktopNav).not.toBeNull();
 
     const spans = desktopNav!.querySelectorAll('span[data-i18n]');
-    // Profile (Home is brand, no data-i18n on brand text). The Immersion
-    // Tools trigger is a React island, so its label is not in this markup.
-    expect(spans.length).toBe(1);
+    // Home + Profile pill links (the Home entry now carries data-i18n like
+    // the others). The Immersion Tools trigger is a React island, so its
+    // label is not in this markup.
+    expect(spans.length).toBe(2);
     const i18nKeys = Array.from(spans).map((s) => s.getAttribute('data-i18n'));
-    expect(i18nKeys).toEqual(['nav.destinationProfile']);
+    expect(i18nKeys).toEqual(['nav.destinationHome', 'nav.destinationProfile']);
   });
 
   it('desktop sidebar spans have data-i18n for Home and Profile', () => {
@@ -850,7 +850,7 @@ function setupNavDom(): void {
     '<meta name="description" content="test">';
   document.body.innerHTML = `
     <nav class="entei-desktop-pill" aria-label="Navigasi halaman" data-entei-desktop-nav data-i18n-aria-label="nav.desktopNavLabel">
-      <a href="/" class="entei-desktop-pill-brand" data-entei-nav-destination="/"><span>Entei</span></a>
+      <a href="/" class="entei-desktop-pill-link" aria-label="Home" data-entei-nav-destination="/"><span data-i18n="nav.destinationHome">Home</span></a>
       <a href="/profile/" data-entei-nav-destination="/profile/"><span data-i18n="nav.destinationProfile">Profil</span></a>
       <button type="button" data-entei-nav-tools><span data-i18n="nav.destinationTools">Perkakas Imersi</span></button>
     </nav>

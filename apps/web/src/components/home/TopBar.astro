@@ -33,7 +33,6 @@
  * Wordmark uses Pixelify Sans (font-system) for a consistent game-accent
  * feel across all pages.
  */
-import HubEmblem from '@components/icons/HubEmblem.astro';
 import { ImmersionToolsDialog } from '@components/home/ImmersionToolsDialog';
 import { ArrowLeft, House, Settings, User } from '@lucide/astro';
 
@@ -205,14 +204,8 @@ const mobileTitle = resolveMobileTitle();
         data-entei-desktop-nav
         data-i18n-aria-label="nav.desktopNavLabel"
       >
-        <a
-          class="entei-desktop-sidebar-brand"
-          href="/"
-          data-entei-nav-destination="/"
-        >
-          <HubEmblem class="entei-desktop-sidebar-brand-emblem" />
-          <span class="entei-desktop-sidebar-brand-text">Entei</span>
-        </a>
+        {/* Brand row removed: the title bar already shows the same emblem +
+            wordmark, so repeating it here duplicated the brand on every page. */}
         <ul class="entei-desktop-sidebar-list">
           {SIDEBAR_DESTINATIONS.map(({ route, labelKey, Icon }) => {
             const isActive = normalisePath(route) === activePath;
@@ -307,15 +300,22 @@ const mobileTitle = resolveMobileTitle();
         data-entei-desktop-nav
         data-i18n-aria-label="nav.desktopNavLabel"
       >
-        <!-- Brand = Home link (NAVIGATION_BAR.md: brandはpillの最初のHome link) -->
+        <!-- Home = first pill entry (NAVIGATION_BAR.md: brandはpillの最初のHome link).
+             The former [HubEmblem + "Entei"] brand link is replaced by a Home
+             icon button: the title bar already shows the emblem + wordmark, so
+             a text brand here duplicated it. Reuses .entei-desktop-pill-link so
+             the row matches the neighbouring pill items in look and height. -->
         <a
-          class="entei-desktop-pill-brand"
+          class="entei-desktop-pill-link"
           href="/"
+          aria-label={dictionary.nav.destinationHome}
           aria-current={activePath === '/' ? 'page' : undefined}
           data-entei-nav-destination="/"
         >
-          <HubEmblem class="entei-desktop-pill-icon" />
-          <span>Entei</span>
+          <House class="entei-desktop-pill-icon" aria-hidden="true" />
+          <span data-i18n="nav.destinationHome">
+            {dictionary.nav.destinationHome}
+          </span>
         </a>
         {
           DESKTOP_DESTINATIONS.map(({ route, labelKey, Icon }) => {
@@ -560,36 +560,10 @@ const mobileTitle = resolveMobileTitle();
         0 2px 4px -2px oklch(0% 0 0deg / 0.1);
     }
 
-    /* Brand = first Home link */
-    .entei-desktop-pill-brand {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--entei-space-8);
-      min-height: var(--entei-touch-min);
-      padding: var(--entei-space-4) var(--entei-space-8);
-      color: var(--entei-text);
-      font-family: var(--entei-font-system);
-      font-size: 1.25rem;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      text-decoration: none;
-      border-radius: var(--entei-radius-card);
-      transition: color var(--entei-duration-fast) var(--entei-ease-productive);
-    }
-
-    /* brand hover: no visual change (text + SVG color stay).
-       color: inherit overrides the global a:hover accent tint. */
-    .entei-desktop-pill-brand:hover {
-      color: inherit;
-    }
-
-    .entei-desktop-pill-brand:focus-visible {
-      outline: 3px solid var(--entei-focus-ring);
-      outline-offset: 2px;
-      color: var(--entei-text);
-    }
-
-    /* Brand text stays white (matches SVG emblem) — no accent purple override */
+    /* Brand = first Home link. The former `.entei-desktop-pill-brand`
+       (emblem + wordmark) CSS is removed: the Home entry is now a normal
+       `.entei-desktop-pill-link` (see template), styled identically to the
+       neighbouring pill items. */
 
     /* Destination links (Profile, Player) */
     .entei-desktop-pill-link {
@@ -655,23 +629,18 @@ const mobileTitle = resolveMobileTitle();
         background-color: Canvas;
         border-color: ButtonText;
       }
-      .entei-desktop-pill-brand,
       .entei-desktop-pill-link {
         color: LinkText;
       }
-      .entei-desktop-pill-brand:hover,
       .entei-desktop-pill-link:hover,
-      .entei-desktop-pill-brand:focus-visible,
       .entei-desktop-pill-link:focus-visible {
         background-color: Highlight;
         color: HighlightText;
       }
-      .entei-desktop-pill-brand[aria-current='page'],
       .entei-desktop-pill-link[aria-current='page'] {
         background-color: Highlight;
         color: HighlightText;
       }
-      .entei-desktop-pill-brand:focus-visible,
       .entei-desktop-pill-link:focus-visible {
         outline-color: HighlightText;
       }
@@ -679,7 +648,6 @@ const mobileTitle = resolveMobileTitle();
 
     /* Reduced motion */
     @media (prefers-reduced-motion: reduce) {
-      .entei-desktop-pill-brand,
       .entei-desktop-pill-link {
         transition: none;
       }

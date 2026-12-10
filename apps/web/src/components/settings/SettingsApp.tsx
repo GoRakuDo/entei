@@ -145,6 +145,13 @@ const MODULE_ICONS: Record<string, LucideIcon> = {
 /** localStorage key persisting the desktop sidebar's collapsed state. */
 const SIDEBAR_COLLAPSED_KEY = 'entei.settings.sidebarCollapsed';
 
+/**
+ * Window custom event bridging the title-bar sidebar toggle (an Astro island
+ * outside this React tree) to `toggleSidebar`. The title bar dispatches it;
+ * this component listens so both controls drive one source of truth.
+ */
+const SETTINGS_SIDEBAR_TOGGLE_EVENT = 'entei:settings-sidebar-toggle';
+
 /** localStorage key persisting the desktop "Modul" accordion open state. */
 const MODULE_EXPANDED_KEY = 'entei.settings.moduleExpanded';
 
@@ -327,6 +334,23 @@ export function SettingsApp({ dict, locale: initialLocale }: SettingsAppProps) {
       return next;
     });
   }, []);
+
+  /* Title-bar sidebar toggle (/settings/ only): the window title bar sits
+     outside this island, so its `entei-settings-sidebar-toggle` button bridges
+     here through a window custom event. Reusing the same `toggleSidebar`
+     keeps the title-bar control and the sidebar's own collapse button in sync
+     (both flip `sidebarCollapsed` and persist it). */
+  useEffect(() => {
+    window.addEventListener(
+      SETTINGS_SIDEBAR_TOGGLE_EVENT,
+      toggleSidebar as EventListener,
+    );
+    return () =>
+      window.removeEventListener(
+        SETTINGS_SIDEBAR_TOGGLE_EVENT,
+        toggleSidebar as EventListener,
+      );
+  }, [toggleSidebar]);
 
   /* Track the mobile breakpoint so the nav's active row and the Modul row's
      click behaviour match the layout that is actually on screen. */
