@@ -1171,11 +1171,12 @@ describe('Home left sidebar (HomeSidebar.astro, Home page only)', () => {
     expect(css).toMatch(
       /@media \(max-width: 767px\) \{\s*\.entei-desktop-sidebar \{\s*display: none;/,
     );
-    // Wide desktop (>=1200px): the rail leaves the flow so the feed can centre
-    // on the VIEWPORT centre line (the offset rail track made it look
-    // unbalanced). It is pinned under the title bar and vertically centred.
+    // Wide desktop (>=1200px): the rail leaves the flow and floats in the
+    // centre of the left gutter so the feed can centre on the VIEWPORT centre
+    // line (the offset rail track made it look unbalanced). It is pinned under
+    // the title bar and vertically centred.
     expect(css).toMatch(
-      /@media \(min-width: 768px\) \{\s*\/\*[\s\S]*?\.entei-desktop-sidebar \{\s*\/\*[\s\S]*?position: fixed;\s*left: 0;\s*top: var\(--entei-titlebar-offset\);/,
+      /@media \(min-width: 768px\) \{\s*\/\*[\s\S]*?\.entei-desktop-sidebar \{\s*\/\*[\s\S]*?position: fixed;\s*left: calc\(\(100% - 42rem\) \/ 4 - var\(--entei-sidebar-width\) \/ 2\);\s*top: var\(--entei-titlebar-offset\);/,
     );
     expect(css).toMatch(/justify-content: center;/);
     expect(css).toMatch(/height: calc\(100dvh - var\(--entei-titlebar-offset\)\);/);

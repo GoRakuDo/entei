@@ -803,10 +803,11 @@
   }
 
   .entei-desktop-sidebar {
-    /* Out of flow: the rail owns the left edge, the feed owns the viewport
-       centre. The leftover left area stays empty (widgets land there later). */
+    /* Out of flow: the rail floats in the CENTRE of the left gutter (the space
+       left of the viewport-centred 42rem feed), so the page reads as two
+       balanced halves instead of a rail glued to the window edge. */
     position: fixed;
-    left: 0;
+    left: calc((100% - 42rem) / 4 - var(--entei-sidebar-width) / 2);
     top: var(--entei-titlebar-offset);
     display: flex;
     flex-direction: column;
