@@ -112,10 +112,11 @@ const HEADER_PROBE_BYTES: usize = 128 * 1024;
 
 /// Wall-clock budget for the head bootstrap's leading-header probe.
 ///
-/// This is the bound behind the relay's [`relay::VOID_PROBE_WAIT`]: a GET that
-/// arrives before the probe finishes waits up to that long for a verdict, so
-/// this must comfortably fit inside it. The probe only needs a handful of
-/// pieces to read a header, so 10 s is generous and still leaves slack.
+/// The relay no longer parks a GET on this probe: the FIRST main-playback GET
+/// judges the leading header itself, inline in its body reader (see
+/// `relay::VoidAwareReader`). This bound is kept so the background bootstrap
+/// cannot grind forever on its own independent verdict — whoever decides first
+/// (bootstrap or relay) publishes to the session's void watch channel and wins.
 const HEADER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wall-clock budget for one head bootstrap.
@@ -125,32 +126,15 @@ const HEADER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// first GET never waits on it, so it may stay generous.
 const HEAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Compile-time guarantee that the leading-header probe budget stays inside the
-/// relay's [`relay::VOID_PROBE_WAIT`] window.
-///
-/// `stream_file` parks an early GET for up to `VOID_PROBE_WAIT` waiting for the
-/// probe verdict. If this probe could legally run longer than that wait, a slow
-/// swarm would let the GET time out to "no void" and start downloading the whole
-/// embedded-font `Attachments` block — exactly what the probe exists to prevent.
-const _: () = assert!(HEADER_PROBE_TIMEOUT.as_secs() <= relay::VOID_PROBE_WAIT_SECS);
-
 /// Wall-clock budget for the stream-OPEN half of a head bootstrap only.
 ///
-/// This bounds ONLY the `wait_until_initialized` + peer-slot acquire inside
-/// `stream_with_options` (the player's first GET is not issued yet, so nothing
-/// else waits on this half). Together with the leading-header probe that runs
-/// immediately afterwards it must fit inside the relay's
-/// [`relay::VOID_PROBE_WAIT`]: open (this bound) + probe
-/// ([`HEADER_PROBE_TIMEOUT`]) <= `VOID_PROBE_WAIT`, otherwise a slow swarm
-/// would push the whole verdict past the window and let the early GET fall
-/// through to a full `Attachments` download. Open is the cheap half (select a
-/// peer), so 5 s is generous and still leaves the probe its full 10 s.
+/// This bounds the `wait_until_initialized` + peer-slot acquire inside
+/// `stream_with_options`. The relay no longer waits on this bootstrap (its
+/// first GET judges inline), so this bound exists purely so a cold swarm cannot
+/// hang the background task forever before it even starts its own header probe.
+/// A non-decisive exit (open timeout, `NeedMore`, error) publishes nothing: the
+/// relay's inline judgment remains authoritative and waits for real bytes.
 const HEAD_BOOTSTRAP_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-
-const _: () = assert!(
-    (HEAD_BOOTSTRAP_OPEN_TIMEOUT.as_secs() + HEADER_PROBE_TIMEOUT.as_secs())
-        <= relay::VOID_PROBE_WAIT_SECS
-);
 
 /// Files at or below this size are already covered by the head stream's 32 MiB
 /// lookahead, so a tail stream would be pure overhead.

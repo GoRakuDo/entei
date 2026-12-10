@@ -44,7 +44,7 @@ use tokio::sync::{watch, OnceCell};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::mkv::{VirtualVoidRange, VOID_HEADER_LEN};
+use super::mkv::{self, VirtualVoidRange, VOID_HEADER_LEN};
 use super::tentacle::{AdaptiveShield, RamPieceRegistry, Streamer};
 
 /// Upper bound on registered sessions. Each selected video/subtitle registers
@@ -67,20 +67,19 @@ const MAX_ACTIVE_PLAYER_STREAMS: usize = 4;
 /// Read chunk size handed to the response body stream.
 const CHUNK_SIZE: usize = 64 * 1024;
 
-/// How long a `stream_file` GET may wait for the void-probe to resolve.
-///
-/// A video MKV's void range is undetermined until [`spawn_head_bootstrap`]'s
-/// leading-header probe finishes. `mpv`'s first `Range: bytes=0-` can arrive
-/// before that probe has pulled enough pieces to read the header, so without a
-/// wait the request would lock in `no void` and download the whole 71 MiB of
-/// embedded fonts. This bounds that wait so a slow probe degrades to the old
-/// (correct, just slower) behaviour instead of hanging the GET forever. The
-/// probe only needs a handful of pieces, so 15 s is generous.
-const VOID_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Read granularity of the inline void judgment (see
+/// [`VoidAwareReader::poll_read`]). The leading header is pulled in chunks of
+/// this size and judged after every chunk, so a K-On!-style file whose
+/// `Attachments` element starts ~15 KiB in resolves on the very first chunk.
+const VOID_INLINE_PROBE_CHUNK: usize = 16 * 1024;
 
-/// Seconds inside [`VOID_PROBE_WAIT`], exposed so `torrent.rs` can compile-time
-/// assert the header probe stays inside this window (see `HEADER_PROBE_TIMEOUT`).
-pub(crate) const VOID_PROBE_WAIT_SECS: u64 = VOID_PROBE_WAIT.as_secs();
+/// Upper bound on the leading-header prefix the inline void judgment will
+/// accumulate before giving up (mirrors `torrent::HEADER_PROBE_BYTES`). A
+/// Matroska header + a couple of top-level element headers fits well inside
+/// this, so an unusually large header is the only case that reaches the cap —
+/// and giving up there leaves the void UNRESOLVED (never "no fonts"), deferring
+/// to the background head bootstrap instead of risking a full font download.
+const VOID_INLINE_PROBE_BYTES: usize = 128 * 1024;
 
 /// How long a request may stay parked while the torrent finishes initializing.
 ///
@@ -255,12 +254,14 @@ pub(crate) async fn ensure() -> Result<Arc<Relay>, String> {
 ///
 /// `Relay::register` builds a [`Session`] straight from these, so pinning the
 /// pair here fixes the exact flag path the relay serves a GET through. The
-/// void-probe start value is `None` ("probe pending") for a session that will
-/// have its `Void` range resolved by the head-bootstrap probe, and `Some(None)`
-/// ("resolved, nothing to void") otherwise; `responsive` is passed through
-/// unchanged (see [`Session::responsive`]). A pure function (rather than inline
-/// logic in `register`) lets the tests cover both the subtitle and video paths
-/// without constructing a live [`ManagedTorrent`], which has no public test
+/// void state starts as `None` ("unresolved — the FIRST body read judges it
+/// inline") for a video MKV whose container may carry a huge `Attachments`
+/// block, and `Some(None)` ("resolved, nothing to void") for anything else (an
+/// audio-only file, a subtitle, a non-Matroska container) so its GETs never
+/// judge. `responsive` is passed through unchanged (see
+/// [`Session::responsive`]). A pure function (rather than inline logic in
+/// `register`) lets the tests cover both the subtitle and video paths without
+/// constructing a live [`ManagedTorrent`], which has no public test
 /// constructor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RegisterFlags {
@@ -308,21 +309,25 @@ struct Session {
     ///
     /// Three states on one channel:
     ///
-    /// - `None` — undetermined. A video MKV starts here and the head-bootstrap
-    ///   probe resolves it (see [`VOID_PROBE_WAIT`]).
+    /// - `None` — undetermined. A video MKV starts here and the FIRST body read
+///   of a main-playback GET judges it inline (see [`VoidAwareReader::
+///   probe_prefix`]); the background head bootstrap may also publish a
+///   verdict it reached independently (whoever decides first wins).
     /// - `Some(None)` — no huge `Attachments` to void; serve everything from
     ///   the torrent as normal.
     /// - `Some(Some(range))` — a huge `Attachments` was detected; `[range]` is
     ///   served as a virtual `Void` without touching the torrent.
     ///
-    /// A `watch` channel (not a plain lock) because `stream_file` needs to
-    /// *wait* for resolution when `mpv`'s first GET races the probe, and a
-    /// `watch::Receiver` is the cheapest way to park until it flips. The
-    /// `Sender` is handed out alongside the `Receiver` (see
-    /// [`SessionParts::void_probe_sender`]) so a bounded wait that times out
-    /// can resolve the session ONCE to `Some(None)` — otherwise every later
-    /// GET/seek would park for another [`VOID_PROBE_WAIT`] on a probe that
-    /// never reports.
+    /// A `watch` channel (not a plain lock) because a GET whose inline
+    /// judgment races the head bootstrap must be able to observe whichever
+    /// verdict lands first and defer to it. The `Sender` is handed out
+    /// alongside the `Receiver` (see [`SessionParts::void_probe_sender`]) so
+    /// the first main-playback GET can publish the verdict its inline judgment
+    /// reached. There is deliberately NO clock-based fallback: an unresolved
+    /// void NEVER degrades to "no fonts" — it simply keeps the body waiting
+    /// for real bytes until the swarm delivers the header (the HTTP headers
+    /// themselves go out immediately, so the player never times out waiting
+    /// for a status line).
     void_probe: watch::Sender<Option<Option<VirtualVoidRange>>>,
     /// The live *main playback* stream tracking state ([`SeekSession`]).
     seek: Arc<Mutex<SeekSession>>,
@@ -1259,35 +1264,17 @@ async fn stream_file(
         return head_response(status, start, length, file_len, &mime);
     }
 
-    // Resolve the virtual `Void` range before classifying the window. A video
-    // MKV's range is published by the background head-bootstrap probe, which
-    // may still be pulling the leading header when this GET arrives, so wait a
-    // bounded interval for it. The wait is bounded by [`VOID_PROBE_WAIT`].
-    //
-    // On timeout the probe is retired for the rest of the session:
-    // we publish `Some(None)` ("no void") ONCE through the session's Sender so
-    // this and every later GET/seek resolves in 0 s instead of parking for
-    // another [`VOID_PROBE_WAIT`] on a probe that never reported. The re-check
-    // before publishing guards the race where the bootstrap writes a real
-    // `Found` at the same moment the wait times out — we only retire the probe
-    // if it is still `None`, so a genuine verdict is never clobbered by
-    // `Some(None)`. Degrading to "no void" here is the correct slow-path
-    // fallback: the embedded-font block, if any, then streams from the torrent
-    // at playback speed (the shield still gates corruption) rather than hanging
-    // the player forever.
-    let void = {
-        let mut rx = void_probe;
-        if rx.borrow().is_none()
-            && tokio::time::timeout(VOID_PROBE_WAIT, rx.wait_for(|v| v.is_some()))
-                .await
-                .is_err()
-            && rx.borrow().is_none()
-        {
-            void_probe_sender.send_replace(Some(None));
-        }
-        let resolved = *rx.borrow();
-        resolved.flatten()
-    };
+    // Resolve whatever the session already knows about the virtual `Void` range.
+    // There is deliberately NO clock-based wait here any more: a video MKV whose
+    // verdict has not landed yet starts its FIRST main-playback GET's body with
+    // an inline judgment (see [`VoidAwareReader`]), so the leading header is
+    // judged the moment the swarm delivers it — never degraded to "no fonts" on
+    // a timer, and never blocking the HTTP headers (already sent below) either.
+    // The RAW channel value (`None` outer = unresolved) is what distinguishes
+    // "still judging" from "already resolved to no void", which the flattened
+    // view cannot tell apart — both read as no range.
+    let void_state = *void_probe.borrow();
+    let void = void_state.flatten();
 
     let readahead = relay.player_readahead_bytes();
     let is_probe = is_probe_window(start, length, file_len, void, closed_range);
@@ -1420,6 +1407,29 @@ async fn stream_file(
         cursor: Arc::clone(&slot.live_cursor),
     });
 
+    // ARM THE INLINE VOID JUDGMENT. A main-playback GET that (a) starts at byte
+    // 0 (the only place a voidable `Attachments` header can be judged from),
+    // (b) is NOT a small metadata probe, and (c) belongs to a session whose
+    // void is still UNRESOLVED carries the judgment in its own body reader.
+    // It reads the leading header (the bytes the player wants anyway), decides
+    // after every chunk, publishes the verdict to the session, and hands the
+    // judged bytes straight to the player — so the font block is skipped the
+    // instant the swarm delivers enough header, with no clock-based fallback to
+    // a false "no fonts". Anything already resolved (subtitles, audio, non-MKV,
+    // a prior GET's verdict, or the head bootstrap's) skips this entirely.
+    let inline_probe = if !is_probe && start == 0 && void_state.is_none() {
+        Some(InlineVoidProbe::Pending(PendingVoidProbe {
+            file_len,
+            buffer: Vec::with_capacity(VOID_INLINE_PROBE_BYTES),
+            drain: 0,
+            safe_upto: 0,
+            eof: false,
+            sender: void_probe_sender.clone(),
+        }))
+    } else {
+        None
+    };
+
     // The streamer (design §3.3) samples the live cursor as the playhead and
     // the reader's served-byte counter as its goodput, so every served byte
     // feeds through a counting reader. On a probe (a metadata read, not
@@ -1427,7 +1437,18 @@ async fn stream_file(
     // does not move and the bytes do not count as goodput.
     let body = Body::from_stream(ReaderStream::with_capacity(
         CountingReader {
-            inner: void_aware_stream(stream, start, end, void, tracking),
+            inner: void_aware_stream(
+                stream,
+                start,
+                end,
+                void,
+                tracking,
+                inline_probe,
+                VoidSource::Shared {
+                    sender: void_probe_sender,
+                    receiver: void_probe,
+                },
+            ),
             served: streamer.served_handle(),
             playhead: streamer.playhead_handle(),
             mirror_playhead: !is_probe,
@@ -1522,7 +1543,15 @@ struct VoidAwareReader<S> {
     /// Absolute file offset of the next byte the reader will produce.
     cursor: u64,
     end: u64,
-    void: Option<VirtualVoidRange>,
+    /// The void range in force for this reader, resolved lazily through
+    /// [`VoidSource`] on the first read. `None` simply means "no void" (the
+    /// common case: subtitles, audio, non-MKV, or an already-resolved video).
+    void: VoidSource,
+    /// Inline void judgment for the FIRST body read of a main-playback GET.
+    /// `Some` while the void is still unresolved and this reader owns the
+    /// judgment; drained to `None` as soon as the verdict lands (locally or
+    /// via the shared channel).
+    probe: Option<InlineVoidProbe>,
     /// Whether `stream` has been seeked to the start of the real segment the
     /// cursor currently sits in. Reset when the cursor crosses into a new
     /// real segment so exactly one seek is issued per segment.
@@ -1538,6 +1567,84 @@ struct VoidAwareReader<S> {
     cancelled_fut: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
+/// Where a body reader obtains its virtual-`Void` range.
+///
+/// Two implementations: a fixed range (`Static`, the historical behaviour and
+/// what every non-video session uses) and the session's live watch channel
+/// (`Shared`), which lets the reader observe a verdict the background head
+/// bootstrap publishes concurrently with this GET's own inline judgment.
+enum VoidSource {
+    Static(Option<VirtualVoidRange>),
+    Shared {
+        sender: watch::Sender<Option<Option<VirtualVoidRange>>>,
+        receiver: watch::Receiver<Option<Option<VirtualVoidRange>>>,
+    },
+}
+
+impl VoidSource {
+    /// The void range currently in force, consulting the shared channel when
+    /// this reader is wired to one. `None` = no void.
+    fn snapshot(&self) -> Option<VirtualVoidRange> {
+        match self {
+            VoidSource::Static(void) => *void,
+            VoidSource::Shared { receiver, .. } => receiver.borrow().flatten(),
+        }
+    }
+
+    /// Publish a freshly decided void range to the session so later GETs and
+    /// seeks resolve instantly. A no-op on a static source (which is only ever
+    /// already-resolved). The inline judgment calls this the moment it decides,
+    /// so every OTHER GET on this session (and any seek) picks the verdict up
+    /// with zero wait. Whoever publishes first wins, exactly as the watch
+    /// channel guarantees.
+    fn publish(&self, resolved: Option<VirtualVoidRange>) {
+        if let VoidSource::Shared { sender, .. } = self {
+            sender.send_replace(Some(resolved));
+        }
+    }
+}
+
+impl From<Option<VirtualVoidRange>> for VoidSource {
+    fn from(void: Option<VirtualVoidRange>) -> Self {
+        VoidSource::Static(void)
+    }
+}
+
+/// State of the FIRST-body-read inline void judgment a main-playback reader
+/// carries while the session's void is still unresolved.
+enum InlineVoidProbe {
+    /// Still judging. See [`PendingVoidProbe`] for the staged-byte model.
+    Pending(PendingVoidProbe),
+    /// The inline judgment decided there is nothing to void, hit its prefix
+    /// budget, or drained a `Found` window: the reader now serves real bytes
+    /// through the plain void-aware path.
+    Retired,
+}
+
+/// State of the FIRST-body-read inline void judgment a main-playback reader
+/// carries while the session's void is still unresolved.
+///
+/// The bytes read to judge with are the window's own leading bytes (the header
+/// always precedes any voidable `Attachments`), so they are staged here and
+/// handed to the player untouched — nothing is fetched twice and none is
+/// discarded. `drain` tracks how many staged bytes are already out the door;
+/// `safe_upto` bounds how far ahead of the verdict we may drain (never past a
+/// detected font block). The stream cursor is ahead of `self.cursor` by exactly
+/// `buffer.len() - drain` while draining.
+struct PendingVoidProbe {
+    file_len: u64,
+    buffer: Vec<u8>,
+    /// Staged bytes already handed to the player.
+    drain: usize,
+    /// `buffer[0..safe_upto]` is provably real (before any voidable block);
+    /// the reader may never drain past this.
+    safe_upto: usize,
+    /// The real stream hit EOF (a tiny file with no font block at all); stop
+    /// reading, drain what is left, then retire the probe.
+    eof: bool,
+    sender: watch::Sender<Option<Option<VirtualVoidRange>>>,
+}
+
 impl<S> VoidAwareReader<S> {
     // The cancellation check lives inline in `poll_read` (both the fast
     // `is_cancelled` bail and the `cancelled_fut.as_mut().poll(cx)` arm) so a
@@ -1547,8 +1654,12 @@ impl<S> VoidAwareReader<S> {
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> {
     /// The real (non-void) run the cursor currently sits in, if any.
-    fn real_segment_at(&self, pos: u64) -> Option<(u64, u64)> {
-        let Some(v) = self.void else {
+    fn real_segment_at(
+        &self,
+        pos: u64,
+        void: Option<VirtualVoidRange>,
+    ) -> Option<(u64, u64)> {
+        let Some(v) = void else {
             return Some((pos, self.end));
         };
         // Inside the void: no real bytes here.
@@ -1584,12 +1695,209 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> tokio::io::AsyncRea
                 "seek interrupted",
             )));
         }
+        // INLINE VOID JUDGMENT: while a main-playback GET at the very start of the
+        // file is still judging whether a huge `Attachments` block exists, read
+        // the leading header here (the same bytes the player wants anyway) and
+        // decide after every chunk. The verdict lands the moment the swarm
+        // delivers enough header — a slow swarm only delays it, it can never
+        // degrade it to a false "no fonts". The staged bytes are handed to the
+        // player untouched, so nothing is fetched twice. While this path is
+        // active the void is provably not yet reached (every voidable
+        // `Attachments` sits after the header), so serving real bytes is safe.
+        loop {
+            // Take the probe out so it can drive `self` without aliasing it.
+            // The reader is `Unpin` (every field is), so `as_mut().get_mut()`
+            // yields `&mut Self` without consuming the `Pin`.
+            let reader = self.as_mut().get_mut();
+            let Some(probe) = reader.probe.take() else {
+                return reader.poll_unpin(cx, buf);
+            };
+            match probe {
+                InlineVoidProbe::Retired => return reader.poll_unpin(cx, buf),
+                InlineVoidProbe::Pending(mut pending) => {
+                    let outcome = pending.poll(reader, cx, buf);
+                    match outcome {
+                        PollOutcome::Filled => {
+                            self.probe = Some(InlineVoidProbe::Pending(pending));
+                            return std::task::Poll::Ready(Ok(()));
+                        }
+                        PollOutcome::Pending => {
+                            self.probe = Some(InlineVoidProbe::Pending(pending));
+                            return std::task::Poll::Pending;
+                        }
+                        PollOutcome::Interrupted => {
+                            // Slot superseded: drop the probe (and its peer
+                            // slot with it) and fail the body now.
+                            return std::task::Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "seek interrupted",
+                            )));
+                        }
+                        PollOutcome::Error(err) => return std::task::Poll::Ready(Err(err)),
+                        // Judgment landed (None / Found drained / budget
+                        // exhausted) and every safe staged byte is out. Loop
+                        // with the probe retired into the normal path.
+                        PollOutcome::Retired => {
+                            self.probe = Some(InlineVoidProbe::Retired);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of one inline-probe poll step.
+enum PollOutcome {
+    /// The caller's buffer received drained bytes; the body stays open.
+    Filled,
+    /// The stream is still fetching header bytes; park the body.
+    Pending,
+    /// A newer seek cancelled this slot.
+    Interrupted,
+    /// The probe retired and produced no byte this poll; the caller continues
+    /// into the normal void-aware path.
+    Retired,
+    Error(std::io::Error),
+}
+
+impl PendingVoidProbe {
+    /// Drive one poll step of the inline void judgment against the reader's
+    /// underlying torrent stream. The reader's own `poll_unpin` continues the
+    /// normal path after retirement; while pending, this method owns the read.
+    fn poll<S>(
+        &mut self,
+        reader: &mut VoidAwareReader<S>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> PollOutcome
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+    {
+        // The reader is `Unpin`, so `&mut reader.stream` is a valid `Pin`.
+        // 1) Drain any already-staged, provably-safe bytes into the caller's
+        //    buffer first. `safe_upto` never advances past a detected font
+        //    block, so a `Found` verdict never leaks a font byte.
+        let staged = self.buffer.len().min(self.safe_upto);
+        if self.drain < staged {
+            let room = buf.remaining();
+            if room == 0 {
+                return PollOutcome::Filled;
+            }
+            let take = (staged - self.drain).min(room);
+            buf.put_slice(&self.buffer[self.drain..self.drain + take]);
+            self.drain += take;
+            reader.cursor += take as u64;
+            if let Some(tracking) = reader.tracking.as_ref() {
+                tracking.cursor.store(reader.cursor, Ordering::Relaxed);
+            }
+            return PollOutcome::Filled;
+        }
+
+        // 2) Nothing left to drain. If EOF was seen, everything judged real is
+        //    out and there is nothing more to read: retire.
+        if self.eof {
+            return PollOutcome::Retired;
+        }
+
+        // 3) Prefix cap reached without a decisive verdict: defer to the
+        //    background head bootstrap WITHOUT a false "no fonts". Everything
+        //    staged was judged `NeedMore`-safe (never inside a font block), so
+        //    mark it safe, drain on the recursion below, then retire.
+        if self.buffer.len() >= VOID_INLINE_PROBE_BYTES {
+            self.safe_upto = self.buffer.len();
+            self.eof = true;
+            return self.poll(reader, cx, buf);
+        }
+
+        // Read one more header chunk into the staging buffer and judge it.
+        // `poll_read` signals EOF by leaving the buffer empty, NOT by a count:
+        // a `Ready(Ok(()))` return still means "some bytes landed" whenever
+        // `filled().len() > 0`. Treating every `Ok` as EOF (the old bug) made
+        // any partial 1 KiB / 4 KiB fill retire the probe as if the file had
+        // ended, releasing the font block before the verdict could land.
+        let want = VOID_INLINE_PROBE_CHUNK.min(VOID_INLINE_PROBE_BYTES - self.buffer.len());
+        let mut chunk = vec![0u8; want];
+        let mut readbuf = tokio::io::ReadBuf::new(&mut chunk);
+        let read = match std::pin::Pin::new(&mut reader.stream)
+            .poll_read(cx, &mut readbuf)
+        {
+            std::task::Poll::Ready(Ok(())) => readbuf.filled().len(),
+            std::task::Poll::Ready(Err(err)) => return PollOutcome::Error(err),
+            std::task::Poll::Pending => {
+                if reader.cancel.is_cancelled()
+                    || reader.cancelled_fut.as_mut().poll(cx).is_ready()
+                {
+                    return PollOutcome::Interrupted;
+                }
+                return PollOutcome::Pending;
+            }
+        };
+        if read == 0 {
+            self.eof = true;
+        }
+        self.buffer.extend_from_slice(&chunk[..read]);
+
+        // Judge whatever we now hold. `detect_large_attachments` walks absolute
+        // file offsets, so the prefix starting at byte 0 is exactly the leading
+        // header it expects.
+        match mkv::detect_large_attachments(&self.buffer, self.file_len) {
+            mkv::AttachmentsVerdict::Found(range) => {
+                self.sender.send_replace(Some(Some(range)));
+                reader.void.publish(Some(range));
+                log::info!(
+                    target: "EnteiTrace",
+                    "relay_inline_void verdict=found start={} end={} judged_bytes={}",
+                    range.start,
+                    range.end,
+                    self.buffer.len()
+                );
+                // Everything before the block is real and safe to hand over;
+                // anything staged beyond it is a font byte and is discarded by
+                // never draining past `safe_upto`. Retire afterwards: the
+                // normal path re-seeks through the (now virtual) void.
+                self.safe_upto = range.start.min(self.buffer.len() as u64) as usize;
+                self.eof = true;
+                self.poll(reader, cx, buf)
+            }
+            mkv::AttachmentsVerdict::DefinitelyNone => {
+                self.sender.send_replace(Some(None));
+                reader.void.publish(None);
+                log::info!(
+                    target: "EnteiTrace",
+                    "relay_inline_void verdict=none judged_bytes={}",
+                    self.buffer.len()
+                );
+                self.safe_upto = self.buffer.len();
+                self.eof = true;
+                self.poll(reader, cx, buf)
+            }
+            mkv::AttachmentsVerdict::NeedMore => {
+                // Not enough header yet. Everything staged is before the first
+                // Cluster (or mid-header), so it is real and safe to hand over;
+                // the verdict itself waits for more bytes.
+                self.safe_upto = self.buffer.len();
+                self.poll(reader, cx, buf)
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> {
+    /// The normal void-aware read path (serve real / void bytes from the shared
+    /// void source), reached once the inline judgment has retired.
+    fn poll_unpin(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let void = self.void.snapshot();
         let pos = self.cursor;
-        match self.real_segment_at(pos) {
+        match self.real_segment_at(pos, void) {
             None => {
                 // Serve void bytes from memory: a 9-byte Void header at the
                 // void start, then zero padding. Never touches the torrent.
-                let Some(v) = self.void else {
+                let Some(v) = void else {
                     return std::task::Poll::Ready(Ok(()));
                 };
                 let void_end = v.end.min(self.end);
@@ -1780,8 +2088,10 @@ fn void_aware_stream<S>(
     stream: S,
     start: u64,
     end: u64,
-    void: Option<VirtualVoidRange>,
+    _void: Option<VirtualVoidRange>,
     tracking: Option<TrackingSlot>,
+    inline_probe: Option<InlineVoidProbe>,
+    void_source: VoidSource,
 ) -> VoidAwareReader<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static,
@@ -1795,12 +2105,35 @@ where
         stream,
         cursor: start,
         end,
-        void,
+        void: void_source,
+        probe: inline_probe,
         positioned: false,
         tracking,
         cancel,
         cancelled_fut,
     }
+}
+
+#[cfg(test)]
+fn void_aware_stream_for_test<S>(
+    stream: S,
+    start: u64,
+    end: u64,
+    void: Option<VirtualVoidRange>,
+    tracking: Option<TrackingSlot>,
+) -> VoidAwareReader<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static,
+{
+    void_aware_stream(
+        stream,
+        start,
+        end,
+        void,
+        tracking,
+        None,
+        VoidSource::Static(void),
+    )
 }
 
 #[cfg(test)]
@@ -2021,7 +2354,7 @@ mod tests {
         // A window that spans the whole void: the middle must be zeroed and
         // start with the 9-byte Void header, while the surrounding bytes stay
         // byte-exact.
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 0, 4048, Some(void), None);
+        let reader = void_aware_stream_for_test(FakeFile::new(file.clone()), 0, 4048, Some(void), None);
         let got = read_all(reader).await;
         assert_eq!(got.len(), 4048, "total length preserved");
         assert_eq!(&got[..1000], &file[..1000], "bytes before void untouched");
@@ -2046,7 +2379,7 @@ mod tests {
             start: 1000,
             end: 3048,
         };
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 1003, 4048, Some(void), None);
+        let reader = void_aware_stream_for_test(FakeFile::new(file.clone()), 1003, 4048, Some(void), None);
         let got = read_all(reader).await;
 
         assert_eq!(got.len(), 4048 - 1003, "window length preserved");
@@ -2069,7 +2402,7 @@ mod tests {
 
         // A window entirely inside the void: 9-byte header (only if the window
         // starts at void.start) then zeros — the torrent bytes must not leak.
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 1000, 2000, Some(void), None);
+        let reader = void_aware_stream_for_test(FakeFile::new(file.clone()), 1000, 2000, Some(void), None);
         let got = read_all(reader).await;
         assert_eq!(got.len(), 1000);
         assert_eq!(got[0], 0xEC);
@@ -2079,7 +2412,7 @@ mod tests {
     #[tokio::test]
     async fn void_reader_without_void_passes_bytes_through() {
         let file: Vec<u8> = (0u64..4096).map(|i| (i % 251) as u8).collect();
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 512, 2048, None, None);
+        let reader = void_aware_stream_for_test(FakeFile::new(file.clone()), 512, 2048, None, None);
         let got = read_all(reader).await;
         assert_eq!(got, &file[512..2048]);
     }
@@ -2093,9 +2426,180 @@ mod tests {
         };
         // Window starts at the byte right after the void (the next real
         // element): pure real bytes.
-        let reader = void_aware_stream(FakeFile::new(file.clone()), 3048, 4048, Some(void), None);
+        let reader = void_aware_stream_for_test(FakeFile::new(file.clone()), 3048, 4048, Some(void), None);
         let got = read_all(reader).await;
         assert_eq!(got, &file[3048..4048]);
+    }
+
+    /// A [`FakeFile`] that releases at most `max_chunk` bytes per `poll_read`,
+    /// no matter how much room the caller offers. Real torrent downloads and
+    /// the OS page cache routinely hand back a short read (1–4 KiB) long before
+    /// the requested 16 KiB, so this reproduces the partial-fill shape the
+    /// inline void judgment must survive.
+    struct PartialReadFile {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+    }
+
+    impl PartialReadFile {
+        fn new(data: Vec<u8>, max_chunk: usize) -> Self {
+            Self {
+                data,
+                pos: 0,
+                max_chunk,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for PartialReadFile {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let remaining = this.data.len().saturating_sub(this.pos);
+            if remaining == 0 {
+                // Genuine EOF: hand back an empty buffer.
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let n = buf.remaining().min(remaining).min(this.max_chunk);
+            buf.put_slice(&this.data[this.pos..this.pos + n]);
+            this.pos += n;
+            // A SHORT read is still `Ready(Ok(()))` with a partially-filled
+            // buffer — never `Pending`, and only `filled().len() == 0` is EOF.
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncSeek for PartialReadFile {
+        fn start_seek(
+            self: std::pin::Pin<&mut Self>,
+            position: std::io::SeekFrom,
+        ) -> std::io::Result<()> {
+            let this = self.get_mut();
+            let std::io::SeekFrom::Start(n) = position else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported seek",
+                ));
+            };
+            if n as usize > this.data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek out of range",
+                ));
+            }
+            this.pos = n as usize;
+            Ok(())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<u64>> {
+            std::task::Poll::Ready(Ok(self.get_mut().pos as u64))
+        }
+    }
+
+    /// `EBML` header + `Segment` whose only top-level child is an `Attachments`
+    /// element of `attachments_payload_len` bytes (a 1 MiB+ font block), laid
+    /// out the way [`mkv::detect_large_attachments`] walks it: absolute offsets
+    /// from file byte 0.
+    fn mkv_with_attachments(attachments_payload_len: usize) -> Vec<u8> {
+        // These mirror the private `elem`/`size_vint` helpers in mkv's tests.
+        fn size_vint(value: usize) -> Vec<u8> {
+            let mut bytes = vec![0x01u8];
+            bytes.extend_from_slice(&(value as u64).to_be_bytes()[1..]);
+            bytes
+        }
+        fn elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+            let mut bytes = id.to_vec();
+            bytes.extend_from_slice(&size_vint(payload.len()));
+            bytes.extend_from_slice(payload);
+            bytes
+        }
+        let ebml = elem(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &elem(&[0x42, 0x82], b"matroska"),
+        );
+        let attachments = elem(&[0x19, 0x41, 0xA4, 0x69], &vec![0u8; attachments_payload_len]);
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &attachments);
+        let mut file = ebml;
+        file.extend_from_slice(&segment);
+        file
+    }
+
+    #[tokio::test]
+    async fn inline_void_probe_survives_partial_reads_and_finds_fonts() {
+        // The bug: `poll_read` returned a byte count of 0 on every `Ok(())`, so
+        // the very first short fill (1 KiB here) looked like EOF. The probe
+        // retired having judged only 1 KiB, `detect_large_attachments` said
+        // `NeedMore`, and the void stayed unresolved — streaming the whole font
+        // block. With the fix the probe keeps accumulating across the short
+        // reads until the `Found` verdict lands and the void is published.
+        const KIB: usize = 1024;
+        const ATTACH_PAYLOAD: usize = 1024 * KIB; // 1 MiB, >= LARGE_ATTACHMENTS_MIN
+        let file = mkv_with_attachments(ATTACH_PAYLOAD);
+        let file_len = file.len() as u64;
+
+        // The verdict must land on the accumulated prefix.
+        let expected = match mkv::detect_large_attachments(&file, file_len) {
+            mkv::AttachmentsVerdict::Found(range) => range,
+            other => panic!("fixture should be a Found file, got {other:?}"),
+        };
+        // The font block starts after the leading header (EBML + Segment),
+        // never at 0.
+        assert!(expected.start > 0 && expected.start < expected.end);
+
+        // Arm a live inline probe (start == 0, void unresolved) on a file that
+        // only ever returns 1 KiB per poll. A `bytes=0-` main-playback window.
+        let (sender, receiver) = watch::channel(None);
+        let reader = void_aware_stream(
+            PartialReadFile::new(file.clone(), KIB),
+            0,
+            file_len,
+            None,
+            None,
+            Some(InlineVoidProbe::Pending(PendingVoidProbe {
+                file_len,
+                buffer: Vec::with_capacity(VOID_INLINE_PROBE_BYTES),
+                drain: 0,
+                safe_upto: 0,
+                eof: false,
+                sender: sender.clone(),
+            })),
+            VoidSource::Shared {
+                sender: sender.clone(),
+                receiver,
+            },
+        );
+
+        let got = read_all(reader).await;
+
+        // The verdict must have published the Found range to the session.
+        let published = sender
+            .borrow()
+            .expect("inline probe must resolve the void");
+        assert_eq!(published, Some(expected));
+
+        // Total byte count is preserved: the void is filled in, never dropped.
+        assert_eq!(got.len() as u64, file_len);
+
+        // Every byte before the font block is the real header, byte-exact.
+        assert_eq!(&got[..expected.start as usize], &file[..expected.start as usize]);
+
+        // `safe_upto` must stop exactly at `range.start`: the Void header sits
+        // at the block start and NOTHING beyond it (a font byte) is ever served.
+        let void_header = expected.void_header();
+        assert_eq!(&got[expected.start as usize..expected.start as usize + VOID_HEADER_LEN], &void_header);
+        assert!(
+            got[expected.start as usize + VOID_HEADER_LEN..expected.end as usize]
+                .iter()
+                .all(|b| *b == 0),
+            "the font payload must be zeroed, never streamed"
+        );
     }
 
     // --- Tail probe / header probe classification (design §3.4) -------------
@@ -2679,7 +3183,7 @@ mod tests {
             slot: Arc::clone(&slot),
             cursor: Arc::clone(&slot.live_cursor),
         };
-        let reader = void_aware_stream(PendingStream::new(), 0, 4096, None, Some(tracking));
+        let reader = void_aware_stream_for_test(PendingStream::new(), 0, 4096, None, Some(tracking));
         let cancel = slot.cancel.clone();
 
         // Cancel BEFORE reading: the very first `poll_read` must fail fast with
@@ -2711,7 +3215,7 @@ mod tests {
             slot: Arc::clone(&slot),
             cursor: Arc::clone(&slot.live_cursor),
         };
-        let mut reader = void_aware_stream(PendingStream::new(), 0, 4096, None, Some(tracking));
+        let mut reader = void_aware_stream_for_test(PendingStream::new(), 0, 4096, None, Some(tracking));
         let cancel = slot.cancel.clone();
 
         let counting = CountingWaker::new();
@@ -2759,7 +3263,7 @@ mod tests {
             cursor: Arc::clone(&slot.live_cursor),
         };
         let file: Vec<u8> = (0u64..4096).map(|i| (i % 251) as u8).collect();
-        let mut reader = void_aware_stream(FakeFile::new(file.clone()), 0, 4096, None, Some(tracking));
+        let mut reader = void_aware_stream_for_test(FakeFile::new(file.clone()), 0, 4096, None, Some(tracking));
         let mut buf = [0u8; 100];
         // A read of 100 bytes must advance the shared cursor by exactly 100.
         tokio::io::AsyncReadExt::read_exact(&mut reader, &mut buf)
