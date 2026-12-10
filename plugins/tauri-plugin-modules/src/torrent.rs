@@ -1235,7 +1235,12 @@ fn spawn_tail_prefetch(
                     if left.is_zero() || pulled >= target {
                         break;
                     }
-                    let paused = streamer().is_some_and(|s| s.prefetch_paused());
+                    // Playback-start-critical gate: the stall risk only pauses
+                    // the Cues pull once the player is actually consuming
+                    // (`playhead > 0`). Before that, pausing here would starve
+                    // the reads that make the buffer advance at all.
+                    let paused = streamer()
+                        .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0);
                     if playhead().is_some_and(|p| p > 0) {
                         seen_playback = true;
                     }
@@ -1274,7 +1279,9 @@ fn spawn_tail_prefetch(
                             }
                         }
                         let still_paused = streamer()
-                            .is_some_and(|s| s.prefetch_paused())
+                            .is_some_and(|s| {
+                                s.prefetch_paused() && s.playhead() > 0
+                            })
                             || !seen_playback;
                         if still_paused {
                             log::info!(
@@ -1404,7 +1411,13 @@ fn spawn_first_cluster_prefetch(
                 if left.is_zero() || pulled >= target {
                     break;
                 }
-                let paused = streamer().is_some_and(|s| s.prefetch_paused());
+                // Playback-start-critical gate: the stall risk only pauses the
+                // first-cluster pull once the player is actually consuming
+                // (`playhead > 0`). mpv requests the first `Cluster` right after
+                // reading the header, so pausing before that would leave it
+                // waiting forever (the startup deadlock).
+                let paused = streamer()
+                    .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0);
                 if playhead().is_some_and(|p| p > 0) {
                     seen_playback = true;
                 }
@@ -1440,7 +1453,7 @@ fn spawn_first_cluster_prefetch(
                         }
                     }
                     let still_paused = streamer()
-                        .is_some_and(|s| s.prefetch_paused())
+                        .is_some_and(|s| s.prefetch_paused() && s.playhead() > 0)
                         || !seen_playback;
                     if still_paused {
                         log::info!(
@@ -1801,44 +1814,36 @@ fn spawn_head_bootstrap(
         // long before this park. Nothing is left to resolve here; a GET that
         // arrives at any point from now on is answered at once.
 
-        // Now park, holding the stream so its priority window stays alive for the
-        // rest of the playback — UNLESS the streamer has raised the stall risk
-        // (design §3.3): then the hold is dropped immediately so the whole
-        // swarm's bandwidth is handed to the main playback stream. The risk is
-        // re-checked every [`STALL_RISK_POLL`] while parked; the monitor's own
-        // 1 s tick keeps the mirror current. Aborting the guard still cancels
-        // this future outright.
+        // Now park, holding the stream so its priority window stays alive for
+        // the rest of the playback. The stall risk (design §3.3) NEVER tears
+        // this hold down: `head_bootstrap` is the sole path that serves the
+        // leading header of the very first `bytes=0-` GET, so dropping it on a
+        // raised risk starves the player of the bytes it needs to even begin
+        // (the `head_bootstrap stall_risk=on hold_dropped=true` deadlock).
+        // Aborting the guard still cancels this future outright, releasing the
+        // peer slot at teardown.
         //
         // The stream was already demoted from `Demand` to `Prefetch` right after
         // the void verdict (before the warm-up read pass), so nothing is left to
         // demote here.
         if let Some(hold) = hold_stream {
-            // Latch: only drop the hold once real playback has been observed
-            // (`playhead > 0`). Without it a transient `runway = 0` right after
-            // startup — before the player's first seek — would read as a stall
-            // and tear the head window down before the header even lands.
-            let mut seen_playback = false;
-            loop {
-                tokio::time::sleep(STALL_RISK_POLL).await;
-                let streamer = relay::existing()
-                    .and_then(|r| r.streamer_for(&torrent_id, video_index));
-                if streamer.as_ref().is_some_and(|s| {
-                    s.playhead_handle().load(Ordering::Relaxed) > 0
-                }) {
-                    seen_playback = true;
-                }
-                let paused = streamer.is_some_and(|s| s.prefetch_paused());
-                if paused && seen_playback {
-                    log::info!(
-                        target: "EnteiTrace",
-                        "torrent_head_bootstrap stall_risk=on hold_dropped=true"
-                    );
-                    // Dropping the held stream frees the peer slot; returning
-                    // ends the task.
-                    drop(hold);
-                    return;
-                }
+            // Keep the held stream (and its peer slot / priority window) alive
+            // for the guard's whole lifetime.
+            let _keep_alive = &hold;
+            // The hold must outlive the guard: park until the guard aborts. The
+            // mirror is not polled here on purpose — a raised risk is ignored
+            // for the head window (see above). Log the fact once so a raised
+            // risk during startup is still visible in the trace.
+            if relay::existing()
+                .and_then(|r| r.streamer_for(&torrent_id, video_index))
+                .is_some_and(|s| s.prefetch_paused())
+            {
+                log::info!(
+                    target: "EnteiTrace",
+                    "torrent_head_bootstrap stall_risk_ignored=true hold_kept=true"
+                );
             }
+            std::future::pending::<()>().await;
         }
     });
     Some(HeadBootstrapGuard(Arc::new(PrefetchTask(task))))
@@ -2890,6 +2895,48 @@ mod tests {
     use crate::torrent::tentacle::{IDLE_TIMEOUT_FAST, IDLE_TIMEOUT_STRICT};
     use librqbit::storage::TorrentStorage;
     use librqbit::TorrentMetaV1Info;
+
+    #[test]
+    fn playback_critical_prefetch_never_pauses_before_first_playhead() {
+        // The startup deadlock: with an empty player buffer the stall risk is
+        // raised (buffered-ahead = 0), which used to pause the very reads that
+        // fill it (head bootstrap / first cluster / tail Cues). The gate must
+        // only engage once the player is actually consuming (`playhead > 0`).
+        let stalled_at_start = tentacle::StreamerSnapshot {
+            consume_rate: 0.0,
+            consume_idle: true,
+            runway_secs: Some(0.0),
+            risk_on: true,
+            goodput_samples: 0,
+            playhead_offset: 0,
+            buffered_ahead_bytes: 0,
+        };
+        assert!(stalled_at_start.prefetch_paused(), "raw risk is ON");
+        assert!(
+            !stalled_at_start.playback_critical_paused(),
+            "a raised risk with playhead == 0 must NOT pause playback-critical prefetch"
+        );
+
+        // Once the player has started consuming, the risk gate applies again:
+        // that is a genuine mid-playback stall and the bandwidth belongs to the
+        // live stream.
+        let stalled_mid_playback = tentacle::StreamerSnapshot {
+            playhead_offset: 1,
+            ..stalled_at_start
+        };
+        assert!(
+            stalled_mid_playback.playback_critical_paused(),
+            "risk ON with playhead > 0 must pause playback-critical prefetch"
+        );
+
+        // No risk -> never paused, regardless of playhead.
+        let healthy = tentacle::StreamerSnapshot {
+            risk_on: false,
+            playhead_offset: 0,
+            ..stalled_at_start
+        };
+        assert!(!healthy.playback_critical_paused());
+    }
 
     #[test]
     fn rejects_invalid_magnets() {

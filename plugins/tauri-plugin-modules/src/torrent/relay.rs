@@ -1570,6 +1570,11 @@ struct VoidAwareReader<S> {
     /// cursor currently sits in. Reset when the cursor crosses into a new
     /// real segment so exactly one seek is issued per segment.
     positioned: bool,
+    /// Wall-clock ms (relative to process start) at which the current
+    /// `poll_complete` wait for the segment seek began. Latched on the first
+    /// poll of a seek and cleared when it lands, so a wait that spans many
+    /// polls is measured end-to-end (see `relay_void_exit_wait`).
+    seek_wait_start_ms: Option<u128>,
     /// Live main-playback cursor tracking (`None` for a probe window, which
     /// must never move `playhead_off`).
     tracking: Option<TrackingSlot>,
@@ -1673,6 +1678,15 @@ struct PendingVoidProbe {
     /// Fired once when the inline judgment resolves to `Found` (see
     /// [`VoidFoundCallback`]). Consumed on fire so it can never fire twice.
     void_found: Option<VoidFoundCallback>,
+}
+
+/// Wall-clock milliseconds since the Unix epoch, for the `relay_void_exit_wait`
+/// diagnostic (so the logged duration lines up with the trace timestamps).
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
 }
 
 impl<S> VoidAwareReader<S> {
@@ -1957,11 +1971,33 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> VoidAwareReader<S> 
                 if !self.positioned {
                     std::pin::Pin::new(&mut self.stream)
                         .start_seek(std::io::SeekFrom::Start(seg_start))?;
-                    std::task::ready!(S::poll_complete(
-                        std::pin::Pin::new(&mut self.stream),
-                        cx,
-                    ))?;
-                    self.positioned = true;
+                    // Measure how long crossing into this real run blocks on
+                    // the missing pieces at its start (e.g. the byte right
+                    // after the 75 MiB `Attachments` void). `poll_complete` may
+                    // return `Pending` across many polls, so the start is
+                    // latched once and only logged when the seek lands. A wait
+                    // > 100 ms means the player sat on a pending piece here —
+                    // surfaced as `relay_void_exit_wait` so the actual cost of
+                    // the void is visible in the trace instead of inferred.
+                    if self.seek_wait_start_ms.is_none() {
+                        self.seek_wait_start_ms = Some(now_ms());
+                    }
+                    match S::poll_complete(std::pin::Pin::new(&mut self.stream), cx) {
+                        std::task::Poll::Ready(result) => {
+                            let result = result?;
+                            if let Some(started) = self.seek_wait_start_ms.take() {
+                                let waited = now_ms().saturating_sub(started);
+                                if waited > 100 {
+                                    log::trace!(
+                                        target: "EnteiTrace",
+                                        "relay_void_exit_wait ms={waited} seg_start={seg_start} pos={result}"
+                                    );
+                                }
+                            }
+                            self.positioned = true;
+                        }
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                    }
                 }
                 // Read only up to the segment's end so the stream can never run
                 // past the void (or window) edge. `cap` is that bound clamped to
@@ -2147,6 +2183,7 @@ where
         void: void_source,
         probe: inline_probe,
         positioned: false,
+        seek_wait_start_ms: None,
         tracking,
         cancel,
         cancelled_fut,

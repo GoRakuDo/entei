@@ -396,6 +396,20 @@ impl StreamerSnapshot {
     pub fn prefetch_paused(&self) -> bool {
         self.risk_on
     }
+
+    /// Whether a *playback-critical* prefetch (head bootstrap, first cluster,
+    /// tail Cues) must currently be paused.
+    ///
+    /// Playback-start-critical reads are only ever gated once the player has
+    /// actually started consuming (`playhead > 0`). Before that the risk gate
+    /// is ignored: with an empty buffer a raised risk would otherwise pause the
+    /// very reads that fill it, and the buffer would never advance — the
+    /// startup deadlock (the 75 MiB `Attachments` void consuming 24.6 s before
+    /// `media ready`, with the first-cluster prefetch parked at 64 KiB).
+    /// Pure so the gate is unit-testable without a live monitor.
+    pub fn playback_critical_paused(&self) -> bool {
+        self.prefetch_paused() && self.playhead_offset > 0
+    }
 }
 
 /// The lock-free surface the relay's hot path touches: the served-bytes
@@ -474,6 +488,14 @@ impl Streamer {
     /// Whether background prefetch should currently be paused.
     pub fn prefetch_paused(&self) -> bool {
         self.shared.prefetch_paused.load(Ordering::Relaxed)
+    }
+
+    /// The current playhead file offset (lock-free mirror read). `0` means the
+    /// player has not started consuming yet — the window in which playback-
+    /// critical prefetch (head bootstrap, first cluster, tail Cues) must never
+    /// be gated by the stall risk.
+    pub fn playhead(&self) -> u64 {
+        self.shared.playhead_offset.load(Ordering::Relaxed)
     }
 
     /// How many goodput samples are currently in the ring (diagnostics).
