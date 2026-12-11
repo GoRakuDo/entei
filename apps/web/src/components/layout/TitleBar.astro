@@ -106,6 +106,7 @@ const isSettingsActive =
     type="button"
     class="entei-titlebar-btn"
     aria-label={dictionary.nav.titlebarBack}
+    title={dictionary.nav.titlebarBack}
   >
     <ArrowLeft class="entei-titlebar-icon" aria-hidden="true" />
   </button>
@@ -113,6 +114,7 @@ const isSettingsActive =
     type="button"
     class="entei-titlebar-btn"
     aria-label={dictionary.nav.titlebarForward}
+    title={dictionary.nav.titlebarForward}
   >
     <ArrowRight class="entei-titlebar-icon" aria-hidden="true" />
   </button>
@@ -125,6 +127,7 @@ const isSettingsActive =
         type="button"
         class="entei-titlebar-btn entei-titlebar-settings-toggle"
         aria-label={dictionary.playerUI.settingsLabel}
+        title={dictionary.playerUI.settingsLabel}
         data-entei-settings-sidebar-toggle
       >
         <PanelLeft class="entei-titlebar-icon" aria-hidden="true" />
@@ -151,11 +154,15 @@ const isSettingsActive =
           ]}
           href="/"
           aria-label={dictionary.nav.destinationHome}
+          title={dictionary.nav.destinationHome}
           data-i18n-aria-label="nav.destinationHome"
           aria-current={activeNavPath === '/' ? 'page' : undefined}
           data-entei-nav-destination="/"
         >
           <House class="entei-titlebar-nav-icon" aria-hidden="true" />
+          <span class="entei-titlebar-nav-label" data-i18n="nav.destinationHome">
+            {dictionary.nav.destinationHome}
+          </span>
         </a>
         <a
           class:list={[
@@ -164,11 +171,15 @@ const isSettingsActive =
           ]}
           href="/profile/"
           aria-label={dictionary.nav.destinationProfile}
+          title={dictionary.nav.destinationProfile}
           data-i18n-aria-label="nav.destinationProfile"
           aria-current={isProfileActive ? 'page' : undefined}
           data-entei-nav-destination="/profile/"
         >
           <User class="entei-titlebar-nav-icon" aria-hidden="true" />
+          <span class="entei-titlebar-nav-label" data-i18n="nav.destinationProfile">
+            {dictionary.nav.destinationProfile}
+          </span>
         </a>
         <ImmersionToolsDialog
           client:load
@@ -184,11 +195,15 @@ const isSettingsActive =
           ]}
           href="/settings/"
           aria-label={dictionary.nav.destinationSettings}
+          title={dictionary.nav.destinationSettings}
           data-i18n-aria-label="nav.destinationSettings"
           aria-current={isSettingsActive ? 'page' : undefined}
           data-entei-nav-destination="/settings/"
         >
           <Settings class="entei-titlebar-nav-icon" aria-hidden="true" />
+          <span class="entei-titlebar-nav-label" data-i18n="nav.destinationSettings">
+            {dictionary.nav.destinationSettings}
+          </span>
         </a>
       </nav>
     )
@@ -264,7 +279,7 @@ const isSettingsActive =
     :global(.entei-titlebar[data-tauri-ready]) {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       width: 100%;
       height: var(--entei-titlebar-height);
       padding-inline: 8px;
@@ -379,21 +394,31 @@ const isSettingsActive =
       background-color: oklch(100% 0 0deg / 0.08);
     }
 
-    /* Nav group — 4px between the icon entries, tighter than the 8px bar gap
-       that separates the group from the history buttons. */
+    /* Nav group — 6px between entries, matching the bar gap so the divider
+       sits in an evenly-spaced slot instead of hugging one side. */
     .entei-titlebar-nav {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 6px;
       flex-shrink: 0;
     }
 
-    /* Nav icon buttons — 32x28, gold when the entry owns the current page.
-       Reuses .entei-titlebar-btn for the shared chrome (transparent bg, gold
-       hover, focus ring), so only the nav-specific box + active state live here. */
+    /* Nav entries are icon + LABEL (parity with the sidebar wording). The
+       explicit box keeps every entry the same 28px height and an identical
+       8px inline padding, so the group reads as evenly spaced. */
     .entei-titlebar-nav-btn {
-      width: 32px;
+      width: auto;
+      min-width: 32px;
+      padding-inline: 8px;
+      gap: 6px;
       color: var(--entei-text-secondary);
+    }
+
+    .entei-titlebar-nav-label {
+      font-family: var(--entei-font-body);
+      font-size: 0.8125rem;
+      line-height: 1;
+      white-space: nowrap;
     }
 
     .entei-titlebar-nav-btn--current {
@@ -413,11 +438,12 @@ const isSettingsActive =
 
     /* The Immersion Tools trigger is a client-rendered island, so Astro's
        scoped rules cannot reach it — `:global` restates the nav button box
-       (icon-only, label hidden like the mobile dock) for the React node. */
+       (icon + label, matching the sibling entries) for the React node. */
     :global(.entei-titlebar-nav .entei-nav-tools-trigger) {
-      width: 32px;
-      gap: 0;
-      padding: 0;
+      width: auto;
+      min-width: 32px;
+      padding-inline: 8px;
+      gap: 6px;
       color: var(--entei-text-secondary);
     }
 
@@ -426,7 +452,11 @@ const isSettingsActive =
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger > span) {
-      display: none;
+      display: inline;
+      font-family: var(--entei-font-body);
+      font-size: 0.8125rem;
+      line-height: 1;
+      white-space: nowrap;
     }
   }
 </style>
