@@ -569,6 +569,35 @@ html.entei-native-video .entei-player-video {
   /* Prevent overlay from obstructing controls touch targets */
 }
 
+/* --- Vertical alignment via data-ass-align ("<vertical>-<horizontal>"). ---
+   Inline `top` / `bottom` / `transform` were removed from SubtitleOverlay so
+   the chrome-retreat rules below (higher specificity) can override them.
+   Bottom (default) falls through to the base rule's `bottom` above. */
+.entei-subtitle-overlay[data-ass-align^='top'] {
+  top: var(--entei-space-24);
+  bottom: auto;
+}
+.entei-subtitle-overlay[data-ass-align^='middle'] {
+  top: 50%;
+  bottom: auto;
+  transform: translate(-50%, -50%);
+}
+/* Horizontal transform correction: base rule centers with
+   `left: 50%; transform: translateX(-50%)`. When the block is pinned to a
+   side via inline `left` / `right`, the centering transform must go. Source
+   order matters: these must come AFTER the `[data-ass-align^='middle']`
+   rule (same specificity) so they win for middle-left / middle-right. */
+.entei-subtitle-overlay[data-ass-align$='-left'] {
+  transform: translateX(0);
+}
+.entei-subtitle-overlay[data-ass-align$='-right'] {
+  transform: translateX(0);
+}
+.entei-subtitle-overlay[data-ass-align='middle-left'],
+.entei-subtitle-overlay[data-ass-align='middle-right'] {
+  transform: translateY(-50%);
+}
+
 /* --- Subtitle retreat while the controls chrome is visible ---
    When the top / bottom chrome (media name, seek bar, transport buttons) is
    on screen, anchored subtitles must not sit underneath it:
@@ -618,7 +647,9 @@ html.entei-native-video .entei-player-video {
 
 /* YouTube-style drop: when the controls layer auto-hides, slide the subtitle
    down toward the bottom edge (default 96px → 24px) so it does not float in
-   the middle of an unobstructed video. */
+   the middle of an unobstructed video.
+   EXCLUSIVE with the `[data-chrome-visible]` retreat rules above: chrome is
+   visible XOR controls-hidden, so only one of the two applies at a time. */
 .entei-player-surface:has(.entei-controls-layer--hidden) .entei-subtitle-overlay {
   /* min() guards against an upward jump when the user sets a small
      verticalPosition (< 16px): the drop can only move the subtitle DOWN. */

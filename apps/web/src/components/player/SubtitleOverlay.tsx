@@ -221,37 +221,24 @@ export function SubtitleOverlay({
       );
     });
 
-  // Inline styles for configurable appearance (all oklch values). Position and
-  // size are exposed as CSS custom properties (not inline `bottom` / `fontSize`)
-  // so player.css can override them per breakpoint and animate the subtitle
-  // downward when the controls layer auto-hides. Inline `bottom` / `top` must
-  // win over the `:has(...--hidden)` CSS drop rule.
-  const buildBlockStyle = (
-    gVertical: AssVertical,
-    gHorizontal: AssHorizontal,
-  ) => {
-    const blockPosition: React.CSSProperties =
-      gVertical === 'top'
-        ? { top: 'var(--entei-space-24)', bottom: 'auto' }
-        : gVertical === 'middle'
-          ? {
-              top: '50%',
-              bottom: 'auto',
-              transform: 'translate(-50%, -50%)',
-            }
-          : { bottom: `${appearance.verticalPosition}px` };
-    return {
+  // Inline styles for configurable appearance (all oklch values). Position is
+  // NOT written inline — `bottom` / `top` / `transform` are resolved by
+  // player.css from `data-ass-align` so the chrome-retreat rules (which raise
+  // specificity via `[data-chrome-visible]`) can win. Inline declarations would
+  // outrank every stylesheet rule and permanently defeat the retreat.
+  // Kept inline: the tunable offset custom property, horizontal left/right
+  // (only when not centered), padding, and background color.
+  const buildBlockStyle = (gHorizontal: AssHorizontal) =>
+    ({
       '--entei-subtitle-bottom': `${appearance.verticalPosition}px`,
       ...(gHorizontal === 'left'
         ? { left: 'var(--entei-space-24)', right: 'auto' }
         : gHorizontal === 'right'
           ? { left: 'auto', right: 'var(--entei-space-24)' }
           : {}),
-      ...blockPosition,
       padding: `${appearance.backgroundPadding}px ${appearance.backgroundPadding * 2}px`,
       backgroundColor: appearance.backgroundColor,
-    } as React.CSSProperties;
-  };
+    }) as React.CSSProperties;
 
   // SINGLE group → render exactly the LEGACY DOM (the wrapper itself is the
   // positioned block and the style/test/Yomitan contract sits on it).
@@ -267,7 +254,7 @@ export function SubtitleOverlay({
         data-entei-subtitle-overlay=""
         data-ass-align={`${vertical}-${horizontal}`}
         data-overlay-revealed={overlayRevealed}
-        style={buildBlockStyle(lead.vertical, lead.horizontal)}
+        style={buildBlockStyle(lead.horizontal)}
         onPointerEnter={handleEnter}
         onPointerLeave={handleLeave}
         onTouchStart={onTouchTap}
@@ -303,7 +290,7 @@ export function SubtitleOverlay({
             key={`${first.vertical}-${first.horizontal}-${first.key}-${gi}`}
             className="entei-subtitle-overlay entei-subtitle-overlay--stacked"
             data-ass-align={`${first.vertical}-${first.horizontal}`}
-            style={buildBlockStyle(first.vertical, first.horizontal)}
+            style={buildBlockStyle(first.horizontal)}
           >
             {renderLines(group)}
           </div>
