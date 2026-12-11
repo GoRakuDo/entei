@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { SUBTITLE_ACCEPT } from '../src/features/player/media-url';
 import {
   detectFormat,
+  detectSubtitleLang,
   findActiveCue,
   mergeRollingCues,
   parseSubtitle,
@@ -1124,5 +1125,38 @@ Another normal cue`;
     expect(result.cues[1]!.text).toBe('ASR duplicate');
     expect(result.cues[1]!.end).toBeCloseTo(7.0, 3);
     expect(result.cues[2]!.text).toBe('Another normal cue');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CJK language tagging for phrase-aware wrapping (`word-break: auto-phrase`).
+// Chromium segments by the ELEMENT's language, and Entei's document language is
+// the UI language (`id`); without this tag Japanese breaks between any two
+// ideographs (私の部 | 屋に…).
+// ---------------------------------------------------------------------------
+describe('detectSubtitleLang — CJK language tag for auto-phrase wrapping', () => {
+  it('detects Japanese from kana, even when Han is present', () => {
+    expect(detectSubtitleLang('ただ面積が 必要なのではなく （槙生）朝')).toBe('ja');
+    // Han only (no kana) → Chinese. '私の部屋に' would contain の/に (kana).
+    expect(detectSubtitleLang('私部屋')).toBe('zh');
+    expect(detectSubtitleLang('カタカナだけ')).toBe('ja');
+  });
+
+  it('detects Korean from Hangul', () => {
+    expect(detectSubtitleLang('안녕하세요')).toBe('ko');
+  });
+
+  it('detects Chinese from Han-only text', () => {
+    expect(detectSubtitleLang('我们的房间')).toBe('zh');
+  });
+
+  it('returns undefined for non-CJK text so Latin wrapping is untouched', () => {
+    expect(detectSubtitleLang('Hello there, world!')).toBeUndefined();
+    expect(detectSubtitleLang('')).toBeUndefined();
+    expect(detectSubtitleLang('12:34 — ok')).toBeUndefined();
+  });
+
+  it('keeps Japanese when Arabic digits and punctuation are mixed in', () => {
+    expect(detectSubtitleLang('第2話 01:23 すごい！')).toBe('ja');
   });
 });

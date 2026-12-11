@@ -642,6 +642,29 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
   return merged.map((cue, index) => (cue.id === index ? cue : { ...cue, id: index }));
 }
 
+/**
+ * Language tag for a subtitle's own text.
+ *
+ * Chromium resolves `word-break: auto-phrase` with ICU phrase segmentation for
+ * the ELEMENT's language. Entei's document language is the UI language (`id`),
+ * so without an explicit `lang` on the text element Japanese subtitles are
+ * segmented as Indonesian and fall back to breaking between any two ideographs
+ * (`私の部 | 屋に…`). Tagging the text with its real language lets the phrase
+ * dictionary apply (`…あなた / 私の部屋に…`).
+ *
+ * Kana is decisive for Japanese; Hangul for Korean; Han-only text is treated as
+ * Chinese. Non-CJK text returns `undefined` so the element inherits the
+ * document language and Latin wrapping is untouched.
+ */
+export function detectSubtitleLang(
+  text: string,
+): 'ja' | 'zh' | 'ko' | undefined {
+  if (/[\u3040-\u30ff]/.test(text)) return 'ja';
+  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(text)) return 'ko';
+  if (/[\u4e00-\u9fff]/.test(text)) return 'zh';
+  return undefined;
+}
+
 /** Fold whitespace runs (incl. U+3000) to single spaces and trim, for comparison. */
 function normalizeForRollingCompare(text: string): string {
   return text

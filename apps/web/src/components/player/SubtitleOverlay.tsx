@@ -20,6 +20,7 @@
 
 import { useMemo } from 'react';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
+import { detectSubtitleLang } from '@/features/player/subtitle-reader';
 import type { CaptionDisplayMode } from '@/features/player/control-helpers';
 import { shouldTriggerBlurHover } from '@/features/player/control-helpers';
 import {
@@ -214,6 +215,11 @@ export function SubtitleOverlay({
         <p
           key={item.key}
           className="entei-subtitle-overlay-text"
+          // The document language is the UI language (`id`), so `word-break:
+          // auto-phrase` would segment Japanese as Indonesian and break
+          // mid-word. Tagging the text with its own language enables the ICU
+          // phrase dictionary (see detectSubtitleLang).
+          lang={detectSubtitleLang(item.text)}
           style={textStyle}
         >
           {item.text}

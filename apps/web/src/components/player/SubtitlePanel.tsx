@@ -19,6 +19,7 @@
 
 import { useEffect, useCallback, useMemo } from 'react';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
+import { detectSubtitleLang } from '@/features/player/subtitle-reader';
 import {
   interpretAssDisplay,
   stripAssOverrideTags,
@@ -232,7 +233,12 @@ export function SubtitlePanel({
                     <span className="entei-subtitle-cue-time">
                       {formatTime(cue.start)}
                     </span>
-                    <span className="entei-subtitle-cue-text">{displayText}</span>
+                    <span
+                      className="entei-subtitle-cue-text"
+                      lang={detectSubtitleLang(displayText)}
+                    >
+                      {displayText}
+                    </span>
                   </button>
                   {onMineCue && (
                     <button
