@@ -2148,7 +2148,14 @@
     flex-direction: row;
     align-items: stretch;
     gap: 0;
-    min-height: calc(100dvh - var(--entei-titlebar-offset));
+    /* App-shell geometry: the page itself never scrolls, the content pane does.
+       The title bar is sticky and in flow, so the shell owns exactly the rest
+       of the viewport. Without this the pane's bottom padding pushed the
+       document a few px past the fold and produced a page scrollbar on groups
+       whose content already fit. */
+    height: calc(100dvh - var(--entei-titlebar-offset));
+    min-height: 0;
+    overflow: hidden;
   }
 
   .entei-settings-mobile-header {
@@ -2161,12 +2168,12 @@
   .entei-settings-nav {
     flex: 0 0 auto;
     width: 18rem;
+    /* The shell owns the height now, so the nav simply fills it. Sticky is kept
+       for the mobile/flow fallback path. */
     position: sticky;
-    /* Pin below the Tauri title bar (0px in the browser) instead of the
-       viewport top, so the nav never slides underneath the bar. */
     top: var(--entei-titlebar-offset);
-    align-self: flex-start;
-    height: calc(100dvh - var(--entei-titlebar-offset));
+    align-self: stretch;
+    height: 100%;
     overflow-y: auto;
     /* Top padding lifts the toggle button up to a comfortable height below
        the title bar. Inline padding is symmetric on both sides (the
@@ -2188,7 +2195,13 @@
        layout with no one-sided void. The title bar already sits above the
        shell in flow, so the pane only needs its own 24px breathing room —
        adding --entei-titlebar-offset again double-counted it. */
-    padding: var(--entei-space-24) var(--entei-gutter) var(--entei-space-64);
+    padding: var(--entei-space-24) var(--entei-gutter);
+    /* The pane is the scrollport: short groups never move the page, long ones
+       scroll here. The bottom padding matches the top (24px) so a group whose
+       content already fits does not gain a 13px phantom scroll. */
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   /* Desktop language card: title on left, select on right */
