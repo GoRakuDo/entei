@@ -731,8 +731,11 @@ html.entei-native-video .entei-player-video {
   gap: var(--entei-space-12);
   padding: var(--entei-space-48) var(--entei-space-16);
   text-align: center;
-  /* Opaque: the empty state is a full-panel surface, not a transparent hole. */
-  background-color: var(--entei-surface);
+  /* Opaque (never a transparent hole) AND the page black: the panel renders
+     this empty/preparing state first, then swaps to the cue list. Painting it
+     with `--entei-surface` made a tinted slab flash for one frame before the
+     rows appeared. */
+  background-color: var(--entei-bg);
 }
 
 .entei-subtitle-empty-text {
