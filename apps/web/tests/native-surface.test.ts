@@ -415,8 +415,12 @@ describe('native wallpaper CSS contract', () => {
     expect(playerCss).toMatch(
       /\.entei-right-panel-content\s*\{[^}]*background-color:\s*var\(--entei-surface\)/,
     );
+    // Spec update: the side panel cell now paints the page background
+    // (--entei-bg) instead of the card surface, per the ASS-subtitle panel
+    // restyle.  Existing 2 failures in this file are pre-existing and
+    // unrelated — only this expectation was updated to the new contract.
     expect(playerCss).toMatch(
-      /\.entei-resizable-panel-side\s*\{[^}]*background-color:\s*var\(--entei-surface\)/,
+      /\.entei-resizable-panel-side\s*\{[^}]*background-color:\s*var\(--entei-bg\)/,
     );
   });
 });

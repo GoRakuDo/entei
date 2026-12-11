@@ -17,8 +17,12 @@
 
 'use client';
 
-import { useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useMemo } from 'react';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
+import {
+  interpretAssDisplay,
+  stripAssOverrideTags,
+} from '@/features/player/subtitle-style';
 import { formatTime } from '@/features/player/control-helpers';
 import { useCueVirtualList } from '@/features/player/use-cue-virtual-list';
 import { ScrollArea } from './ui/scroll-area';
@@ -54,6 +58,35 @@ interface SubtitlePanelProps {
   mineCapturingLabel?: string;
 }
 
+/**
+ * Display projection of a cue for the panel list: the raw `SubtitleCue.text`
+ * is never mutated; the display string has ASS override tags removed.
+ */
+interface PanelCue {
+  cue: SubtitleCue;
+  displayText: string;
+}
+
+/**
+ * Build the panel rows: strip ASS override tags from the display text and
+ * collapse only CONSECUTIVE duplicate lines (ASS multi-Dialogue / rolling
+ * cues often repeat the same line back-to-back).  Non-consecutive repeats are
+ * kept because they are genuine separate lines of dialogue.
+ */
+function buildPanelRows(cues: readonly SubtitleCue[]): PanelCue[] {
+  const rows: PanelCue[] = [];
+  for (const cue of cues) {
+    const displayText = interpretAssDisplay(cue.text).text;
+    // Cues that are empty once tags are stripped (e.g. only `\an8`) are not
+    // shown as rows.
+    if (displayText.length === 0) continue;
+    const prev = rows[rows.length - 1];
+    if (prev !== undefined && prev.displayText === displayText) continue;
+    rows.push({ cue, displayText });
+  }
+  return rows;
+}
+
 export function SubtitlePanel({
   cues,
   activeCueId,
@@ -75,13 +108,18 @@ export function SubtitlePanel({
   mineRowDisabledLabel = 'Mining unavailable',
   mineCapturingLabel = 'Mining…',
 }: SubtitlePanelProps) {
+  const panelRows = useMemo(() => buildPanelRows(cues), [cues]);
+
   const {
     listRef,
     scrollRootRef,
     window: virtualWindow,
     spacers,
     scrollToCue,
-  } = useCueVirtualList({ cues, enabled: cues.length > 0 });
+  } = useCueVirtualList({
+    cues: panelRows.map((r) => r.cue),
+    enabled: panelRows.length > 0,
+  });
 
   const handleCueClick = useCallback(
     (cue: SubtitleCue) => {
@@ -106,7 +144,7 @@ export function SubtitlePanel({
     scrollToCue(activeCueId);
   }, [activeCueId, scrollToCue]);
 
-  if (cues.length === 0 && isLoadingSubtitles) {
+  if (panelRows.length === 0 && isLoadingSubtitles) {
     // Native torrent subtitle relay is still being fetched. Replace the
     // otherwise empty state
     // with a centered loading indicator so the panel does not look broken
@@ -130,7 +168,7 @@ export function SubtitlePanel({
     );
   }
 
-  if (cues.length === 0) {
+  if (panelRows.length === 0) {
     return (
       <div className="entei-subtitle-panel">
         <div className="entei-subtitle-empty">
@@ -147,7 +185,7 @@ export function SubtitlePanel({
     );
   }
 
-  const visibleCues = cues.slice(
+  const visibleCues = panelRows.slice(
     virtualWindow.startIndex,
     virtualWindow.endIndex,
   );
@@ -163,7 +201,9 @@ export function SubtitlePanel({
             paddingBottom: `${spacers.bottom}px`,
           }}
         >
-          {visibleCues.map((cue, offset) => {
+          {visibleCues.map((row, offset) => {
+            const cue = row.cue;
+            const displayText = row.displayText;
             const isActive = cue.id === activeCueId;
             const timeStr = formatTime(cue.start);
             const mineDisabled = !canMineRow || isMining;
@@ -175,7 +215,7 @@ export function SubtitlePanel({
                 data-cue-index={cueIndex}
                 // Virtual list: only part of the set is mounted, so the
                 // assistive-technology position has to be stated explicitly.
-                aria-setsize={cues.length}
+                aria-setsize={panelRows.length}
                 aria-posinset={cueIndex + 1}
               >
                 <div
@@ -186,13 +226,13 @@ export function SubtitlePanel({
                     className={`entei-subtitle-cue${isActive ? ' entei-subtitle-cue--active' : ''}`}
                     onClick={() => handleCueClick(cue)}
                     aria-current={isActive ? 'true' : undefined}
-                    aria-label={`${seekToLabel} ${timeStr} \u2014 ${cue.text}`}
+                    aria-label={`${seekToLabel} ${timeStr} \u2014 ${stripAssOverrideTags(cue.text)}`}
                     data-cue-id={cue.id}
                   >
                     <span className="entei-subtitle-cue-time">
                       {formatTime(cue.start)}
                     </span>
-                    <span className="entei-subtitle-cue-text">{cue.text}</span>
+                    <span className="entei-subtitle-cue-text">{displayText}</span>
                   </button>
                   {onMineCue && (
                     <button

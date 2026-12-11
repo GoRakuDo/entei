@@ -4308,7 +4308,7 @@ html.entei-player-immersive .entei-player-audio-area {
 /* The resizable panel cell around it: opaque for the same reason, so a
    collapsed panel column still blocks the desktop. */
 .entei-resizable-panel-side {
-  background-color: var(--entei-surface);
+  background-color: var(--entei-bg);
 }
 
 /* --- Tab selector bar ---

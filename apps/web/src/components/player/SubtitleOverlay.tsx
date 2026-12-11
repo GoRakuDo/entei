@@ -22,6 +22,11 @@ import { useMemo } from 'react';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
 import type { CaptionDisplayMode } from '@/features/player/control-helpers';
 import { shouldTriggerBlurHover } from '@/features/player/control-helpers';
+import {
+  assAlignmentHorizontal,
+  assAlignmentVertical,
+  interpretAssDisplay,
+} from '@/features/player/subtitle-style';
 
 interface SubtitleAppearanceSettings {
   fontSize: number; // px
@@ -55,7 +60,8 @@ interface SubtitleOverlayProps {
 }
 
 /**
- * Find the cue text for the active cue ID.
+ * Find the cue text for the active cue ID, with ASS override tags removed.
+ * The raw `SubtitleCue.text` is never rewritten — this is display-only.
  */
 function getCueText(
   cues: readonly SubtitleCue[],
@@ -63,7 +69,21 @@ function getCueText(
 ): string {
   if (activeId === null) return '';
   const cue = cues.find((c) => c.id === activeId);
-  return cue?.text ?? '';
+  if (!cue) return '';
+  // ASS cues may still carry override tags when they arrive through a path
+  // that does not pre-strip them (e.g. the torrent subtitle relay).
+  return interpretAssDisplay(cue.text).text;
+}
+
+/**
+ * Interpret ASS override tags of the active cue for positioning and inline
+ * styling. Returns null-style fields when the cue carries no ASS tags.
+ */
+function getCueStyle(cues: readonly SubtitleCue[], activeId: number | null) {
+  if (activeId === null) return null;
+  const cue = cues.find((c) => c.id === activeId);
+  if (!cue) return null;
+  return interpretAssDisplay(cue.text);
 }
 
 export function SubtitleOverlay({
@@ -81,8 +101,35 @@ export function SubtitleOverlay({
     [cues, activeCueId],
   );
 
-  // hidden mode: render nothing
+  const ass = useMemo(
+    () => getCueStyle(cues, activeCueId),
+    [cues, activeCueId],
+  );
+
+  // hidden mode: render nothing. Also hides cues that become empty once ASS
+  // override tags are stripped (e.g. a cue that is only `\an8`).
   if (!text || displayMode === 'hidden') return null;
+
+  // ASS alignment (\an1-9): vertical bucket chooses which edge anchors the
+  // overlay, horizontal bucket sets both the block position and the text
+  // alignment. The user's appearance.verticalPosition slider
+  // (--entei-subtitle-bottom) is the BOTTOM anchor and only applies when the
+  // cue is bottom-aligned (\an1/2/3 or no \an); for top/middle cues it is
+  // left untouched.
+  const vertical = assAlignmentVertical(ass?.alignment ?? null);
+  const horizontal = assAlignmentHorizontal(ass?.alignment ?? null);
+  // Inline styles must win over the :has(.entei-controls-layer--hidden) CSS
+  // drop rule, so bottom-anchored cues restate `bottom` explicitly.
+  const blockPosition: React.CSSProperties =
+    vertical === 'top'
+      ? { top: 'var(--entei-space-24)', bottom: 'auto' }
+      : vertical === 'middle'
+        ? {
+            top: '50%',
+            bottom: 'auto',
+            transform: 'translate(-50%, -50%)',
+          }
+        : { bottom: `${appearance.verticalPosition}px` };
 
   // Build class list
   const className = [
@@ -100,19 +147,40 @@ export function SubtitleOverlay({
   // the subtitle downward when the controls layer auto-hides.
   const overlayStyle = {
     '--entei-subtitle-bottom': `${appearance.verticalPosition}px`,
+    ...(horizontal === 'left'
+      ? { left: 'var(--entei-space-24)', right: 'auto' }
+      : horizontal === 'right'
+        ? { left: 'auto', right: 'var(--entei-space-24)' }
+        : {}),
+    ...blockPosition,
     padding: `${appearance.backgroundPadding}px ${appearance.backgroundPadding * 2}px`,
     backgroundColor: appearance.backgroundColor,
   } as React.CSSProperties;
 
   const textStyle = {
-    '--entei-subtitle-font-size': `${appearance.fontSize}px`,
-    color: appearance.textColor,
+    '--entei-subtitle-font-size': `${ass?.fontSize ?? appearance.fontSize}px`,
+    color: ass?.color ?? appearance.textColor,
+    fontWeight:
+      ass?.bold === null || ass?.bold === undefined
+        ? undefined
+        : ass.bold
+          ? 700
+          : 400,
+    fontStyle:
+      ass?.italic === null || ass?.italic === undefined
+        ? undefined
+        : ass.italic
+          ? 'italic'
+          : 'normal',
+    textAlign: horizontal,
   } as React.CSSProperties;
 
   return (
     <div
       className={className}
       data-entei-subtitle-overlay=""
+      // ASS alignment places the whole overlay block; expose it here.
+      data-ass-align={`${vertical}-${horizontal}`}
       data-overlay-revealed={
         displayMode === 'blurred' && isRevealed ? '' : undefined
       }
