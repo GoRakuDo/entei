@@ -667,7 +667,7 @@ html.entei-native-video .entei-player-video {
 .entei-subtitle-panel {
   display: flex;
   flex-direction: column;
-  background-color: var(--entei-surface);
+  background-color: var(--entei-bg);
   border-radius: var(--entei-radius-md);
   overflow: hidden;
   max-height: 70vh;
@@ -4299,7 +4299,9 @@ html.entei-player-immersive .entei-player-audio-area {
    The background is opaque on purpose: the panel column sits next to the
    media frame, and the wallpaper layer already covers it — this is the
    second line of defence, so the column can never show the desktop through
-   the transparent Tauri window even if the wallpaper hole were wrong. */
+   the transparent Tauri window even if the wallpaper hole were wrong. It uses
+   `--entei-bg` (the page black) rather than `--entei-surface` so the column
+   reads as part of the page instead of a tinted slab. */
 .entei-right-panel-inner {
   display: flex;
   flex-direction: column;
@@ -4307,7 +4309,7 @@ html.entei-player-immersive .entei-player-audio-area {
   min-height: 0;
   height: 100%;
   overflow: hidden;
-  background-color: var(--entei-surface);
+  background-color: var(--entei-bg);
   border-left: 1px solid oklch(0% 0 0deg / 0.08);
   container-type: inline-size;
   container-name: right-panel;
@@ -4400,7 +4402,8 @@ html.entei-player-immersive .entei-player-audio-area {
 
 /* --- Right panel content area (scrollable) ---
    Opaque like the panel shell: the content area is the part the user reads,
-   and it must never show the desktop through the transparent window. */
+   and it must never show the desktop through the transparent window. Uses
+   `--entei-bg` so the column matches the page black. */
 .entei-right-panel-content {
   display: flex;
   flex-direction: column;
@@ -4409,7 +4412,7 @@ html.entei-player-immersive .entei-player-audio-area {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  background-color: var(--entei-surface);
+  background-color: var(--entei-bg);
 }
 
 /* RightPanel adds a flex wrapper around SubtitlePanel. Give the panel the

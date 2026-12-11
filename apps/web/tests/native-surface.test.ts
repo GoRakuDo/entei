@@ -408,17 +408,20 @@ describe('native wallpaper CSS contract', () => {
 
   it('keeps the right panel column opaque', () => {
     // The panel column sits next to the media frame. The wallpaper layer
-    // covers it, and the panel paints its own opaque surface on top.
+    // covers it, and the panel paints its own opaque background on top.
+    // Spec update: the whole column (side cell, inner shell, scrollable
+    // content, subtitle panel) paints the PAGE black (`--entei-bg`) instead of
+    // the tinted card surface, so the column reads as part of the page. The
+    // opacity requirement is unchanged — only the colour token moved.
     expect(playerCss).toMatch(
-      /\.entei-right-panel-inner\s*\{[^}]*background-color:\s*var\(--entei-surface\)/,
+      /\.entei-right-panel-inner\s*\{[^}]*background-color:\s*var\(--entei-bg\)/,
     );
     expect(playerCss).toMatch(
-      /\.entei-right-panel-content\s*\{[^}]*background-color:\s*var\(--entei-surface\)/,
+      /\.entei-right-panel-content\s*\{[^}]*background-color:\s*var\(--entei-bg\)/,
     );
-    // Spec update: the side panel cell now paints the page background
-    // (--entei-bg) instead of the card surface, per the ASS-subtitle panel
-    // restyle.  Existing 2 failures in this file are pre-existing and
-    // unrelated — only this expectation was updated to the new contract.
+    expect(playerCss).toMatch(
+      /\.entei-subtitle-panel\s*\{[^}]*background-color:\s*var\(--entei-bg\)/,
+    );
     expect(playerCss).toMatch(
       /\.entei-resizable-panel-side\s*\{[^}]*background-color:\s*var\(--entei-bg\)/,
     );
