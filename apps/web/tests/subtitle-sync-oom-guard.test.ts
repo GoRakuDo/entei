@@ -241,6 +241,54 @@ describe('routeSubtitleSync', () => {
     // Unknown extension ("t") → fail-closed → sub-to-sub/toast.
     expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
   });
+
+  // --- libmpv extraction additions (both flags default to false, so every
+  // assertion above stays the pre-libmpv decision table) -----------------
+
+  it('auto + MKV + physical path → sub-to-audio (gate removed for libmpv)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasPhysicalPath: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('auto + physical path + embedded subtitle → sub-to-sub', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('auto + embedded subtitle without physical path still rides sub-to-sub', () => {
+    // Embedded tracks only exist when libmpv opened a path, but the router
+    // must not regress if the caller passes the flag without a path.
+    const route = routeSubtitleSync({ ...base, hasEmbeddedSubtitle: true });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('audio mode + MKV + physical path → sub-to-audio (no container gate)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasPhysicalPath: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('audio mode + MKV without physical path still toasts audio-unavailable', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+  });
 });
 
 // ---------------------------------------------------------------------------

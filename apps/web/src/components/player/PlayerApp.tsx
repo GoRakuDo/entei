@@ -36,6 +36,12 @@ import { syncSubtitleToAudio, syncSubtitleToReference } from '@/features/player/
 import { decodeToMono16k, readCappedPrefix } from '@/features/player/audio-decoder';
 import { routeSubtitleSync } from '@/features/player/subtitle-sync-gate';
 import {
+  mpvExtractAudioPcm,
+  mpvExtractSubtitleCues,
+  mpvListSubtitleTracks,
+  type ExtractedCue,
+} from '@/features/player/mpv-extract-client';
+import {
   createMediaUrl,
   revokeUrl,
   MEDIA_ACCEPT,
@@ -436,6 +442,10 @@ export default function PlayerApp() {
   const [loadError, setLoadError] = useState<string | null>(null);
   // Stage 2a: Track local file for tracker fingerprint computation
   const mediaFileRef = useRef<File | null>(null);
+  // libmpv extraction source: the absolute path libmpv opens directly. Null
+  // for a `blob:` browser pick, a torrent stream or a YouTube relay, in which
+  // case LazySync falls back to the legacy WebAudio pipeline.
+  const mediaPhysicalPathRef = useRef<string | null>(null);
   // Media-pick epoch: the native filename parse is one IPC round-trip, so a
   // newer pick can resolve first. A stale pick must not start a watch
   // session for the media that was replaced in the meantime.
@@ -1252,6 +1262,7 @@ export default function PlayerApp() {
       });
       endWatchSession();
       setIsYouTubeStream(false);
+      mediaPhysicalPathRef.current = null;
       // Leaving a YouTube MSE session: release it before the torrent source
       // takes over the element (prevents leaked buffers and a second audio
       // output during mining capture).
@@ -2141,6 +2152,7 @@ export default function PlayerApp() {
       });
       watchHistoryRecordedRef.current = false;
       mediaFileRef.current = null;
+      mediaPhysicalPathRef.current = null;
       void torrentSession.cancelActiveSession();
       activeTorrentUrlRef.current = null;
       setIsYouTubeStream(true);
@@ -2412,7 +2424,14 @@ export default function PlayerApp() {
       watchHistoryRecordedRef.current = false;
       youtubeVideoIdRef.current = null;
       setIsYouTubeStream(false);
-      // Stage 2a: Store local file reference for tracker fingerprint computation.
+      // Android `content://` has no asset-protocol form: libmpv cannot open
+      // the URI directly, so no physical path reaches the extractor either —
+      // LazySync stays on the WebAudio fallback for that branch.
+      const desktopPhysicalPath =
+        !isAndroid() && rawPhysicalPath && !isAndroidContentUri
+          ? rawPhysicalPath
+          : null;
+      mediaPhysicalPathRef.current = desktopPhysicalPath;
       mediaFileRef.current = file;
       // Desktop (Tauri): the episode number comes from the native filename
       // parser. That parse is one IPC round-trip, so a newer pick can land
@@ -3721,14 +3740,42 @@ export default function PlayerApp() {
     const referenceText = torrentSubtitleTextRef.current;
     if (isYouTubeStream) return;
 
-    const route = routeSubtitleSync({
-      mode,
-      torrentSessionActive: torrentSession.active,
-      hasReferenceText: !!referenceText,
-      mediaUrl,
-    });
-
     void runSync(async () => {
+      // libmpv extraction is async IPC, so the route is resolved *inside* the
+      // sync task: embedded-track detection happens below, then the router
+      // sees the result through `hasEmbeddedSubtitle`.
+      const physicalPath = mediaPhysicalPathRef.current;
+      const isTorrent = torrentSession.active;
+      let embeddedCues: ExtractedCue[] = [];
+      if (physicalPath && !isTorrent) {
+        try {
+          const tracks = await mpvListSubtitleTracks(physicalPath);
+          const ja = tracks.find(
+            (t) => t.lang === 'ja' || t.lang === 'jpn',
+          );
+          const chosen = ja ?? tracks[0];
+          if (chosen) {
+            embeddedCues = await mpvExtractSubtitleCues(
+              physicalPath,
+              chosen.id,
+            );
+          }
+        } catch (err) {
+          trace('player', 'mpv_embedded_subtitle_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      const route = routeSubtitleSync({
+        mode,
+        torrentSessionActive: isTorrent,
+        hasReferenceText: !!referenceText,
+        mediaUrl,
+        hasPhysicalPath: physicalPath !== null,
+        hasEmbeddedSubtitle: embeddedCues.length > 0,
+      });
+
       if (route.kind === 'toast') {
         notifySubtitleSyncError(
           route.reason === 'audio-unavailable'
@@ -3739,37 +3786,66 @@ export default function PlayerApp() {
       }
       const parsed = await parseSubtitleDirect(text);
       if (route.kind === 'sub-to-sub') {
-        if (!referenceText) {
+        if (!referenceText && embeddedCues.length === 0) {
           notifySubtitleSyncError(
             dictRef.current.playerUI.subtitleSyncNoReference,
           );
           return;
         }
-        const reference = await parseSubtitleDirect(referenceText);
+        // A user-picked reference wins; embedded tracks are the fallback so
+        // `auto` can sync without a sidecar file. Embedded cues arrive
+        // index-less (Rust returns plain rows), so assign positional ids —
+        // `syncSubtitleToReference` treats them as opaque keys.
+        const reference = referenceText
+          ? await parseSubtitleDirect(referenceText)
+          : null;
+        const referenceCues = reference
+          ? reference.cues
+          : embeddedCues.map((cue, i) => ({ ...cue, id: i }));
         const synced = await syncSubtitleToReference(
           parsed.cues,
-          reference.cues,
+          referenceCues,
         );
         applySyncedCues(synced);
         return;
       }
       // route.kind === 'sub-to-audio'
+      if (physicalPath) {
+        // libmpv decodes every container Chromium cannot — MKV / FLAC / Opus
+        // included — so no `isWebAudioDecodableFile` gate here.
+        const { samples, sampleRate } =
+          await mpvExtractAudioPcm(physicalPath);
+        const synced = await syncSubtitleToAudio(
+          parsed.cues,
+          samples,
+          sampleRate,
+        );
+        applySyncedCues(synced);
+        return;
+      }
       if (!mediaUrl) {
         notifySubtitleSyncError(
           dictRef.current.playerUI.subtitleSyncNoReference,
         );
         return;
       }
+      // WebAudio fallback: `blob:` / `asset:` URL without an absolute path
+      // (browser pick, Android `content://` relay). The container gate in
+      // `routeSubtitleSync` has already filtered out MKV / TS for this path.
       const response = await fetch(mediaUrl);
-      if (!response.ok) throw new Error('media could not be read for subtitle sync');
+      if (!response.ok)
+        throw new Error('media could not be read for subtitle sync');
       // Capped prefix read: the audio decoders (VAD + the sync engine) only
-      // consume
-      // the leading window, so reading a 1.4 GB MKV into an ArrayBuffer — and
-      // then copying it again inside decodeAudioData — used to OOM the webview
-      // before the sync even started.
+      // consume the leading window, so reading a 1.4 GB MKV into an
+      // ArrayBuffer — and then copying it again inside decodeAudioData —
+      // used to OOM the webview before the sync even started.
       const prefix = await readCappedPrefix(response);
       const { samples, sampleRate } = await decodeToMono16k(prefix);
-      const synced = await syncSubtitleToAudio(parsed.cues, samples, sampleRate);
+      const synced = await syncSubtitleToAudio(
+        parsed.cues,
+        samples,
+        sampleRate,
+      );
       applySyncedCues(synced);
     });
   }, [

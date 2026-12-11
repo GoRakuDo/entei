@@ -365,11 +365,11 @@ Magnet 再生では**音声ベースの字幕同期（sub-to-audio）を無効�
   - 自動モード（Magnet 再生中）: 字幕 LazySync を優先・音声フォールバックなし。
 - ローカル動画は従来どおり音声ベース（sub-to-audio）を使用可能。
 
-### 10.5 ローカル動画は従来どおり（変更なし）
+### 10.5 ローカル動画（2026-11 更新・libmpv 抽出へ移行）
 
-- 字幕ベース: 字幕全体の sub-to-sub（mkvgo 抽出 + subomatic 全体比較・既存）。
-- 音声ベース: sub-to-audio（decodeAudioData / companion PCM・既存）。
-- LazySync は Magnet 専用（ローカルには適用しない）。
+- **音声ベース**: 絶対パスを持つローカルファイルは **libmpv `mpv_extract_audio_pcm`** で 16 kHz モノ f32 PCM を抽出（MKV / FLAC / Opus も対応）。`blob:` / `asset:` URL のみのときは従来の WebAudio 経路にフォールバック（§10.8 参照）。
+- **字幕ベース**: 内蔵字幕は **libmpv `mpv_extract_subtitle_cues` で自動取得**（ユーザー選択はフォールバック）。ユーザーが字幕ファイルを選んだ場合はそれを優先。
+- LazySync は Magnet 専用（ローカルには適用しない）——同期エンジンの話で、音声/内蔵字幕の**抽出**はローカルも libmpv を使う（§12）。
 
 ### 10.6 実装ステップ
 
@@ -423,6 +423,8 @@ LazySync の「推定」は Rust（`plugins/tauri-plugin-subtitles`）に移植�
 `apps/web/src/features/player/audio-decoder.ts` に以下を追加し、`handleSyncSubtitle` は決定表 (`features/player/subtitle-sync-gate.ts`) を経由するよう変更した。
 
 ### 10.8.1 コンテナ判定ゲート `isWebAudioDecodableFile(nameOrUrl)`
+
+> **2026-11 更新**: このゲートは **WebAudio フォールバック経路にのみ**適用されるようになった。絶対パスを持つローカルファイルは libmpv が MKV / TS / AVI 等も直接デコードするため、ゲートはスキップされる（`routeSubtitleSync` の `hasPhysicalPath: true`）。ゲート自体は `blob:` / `asset:` URL しか持たない（Android `content://` リレー、ブラウザ pick）ケースで生きている。
 
 Chromium の `decodeAudioData` は Matroska/MPEG-TS 系を開けない。デコード不能が確定しているのに全量 read するのは二重に無駄なので、**拡張子ベースで事前ゲート**する（小文字化、`?query` / `#hash` は無視）。
 
@@ -505,3 +507,38 @@ headless 一時インスタンス（`vo=null`, `ao=null`, `pause=yes`, `force-wi
 ### 12.4 ASS 装飾は失われる
 
 `sub-text` が返すのは**平文テキストのみ**。位置 / 色 / フォント等の ASS 装飾タグは libmpv が剥がすため**保持されない**。これは同期計算に影響しない: 同期は timing（start / end）のみを使い、テキストは照合の材料に過ぎないため。
+
+### 12.5 Web 側統合（2026-11・WebAudio デコードからの差し替え）
+
+Rust 側コマンド（§12.1）を Web から叩くためのクライアント `apps/web/src/features/player/mpv-extract-client.ts` を追加。`tracedInvoke` 流儀を踏襲し、Rust の snake_case 引数（`path`, `track_id`）をそのまま送る。`mpv_extract_audio_pcm` の `samples: number[]` は `Float32Array` に変換して返す。**Tauri 外では明示エラー**（`subtitle extraction requires the Entei app`）。
+
+`handleSyncSubtitle`（`PlayerApp.tsx`）の変更:
+
+- **物理パスの保持**: `mediaPhysicalPathRef`（`PlayerApp.tsx` の新規 ref）に、Desktop の絶対パス（`selectLocalMedia` の `rawPhysicalPath`、Android `content://` は除外）を保存。torrent / YouTube は `null` にリセット。
+- **内蔵字幕の自動取得**: `handleSyncSubtitle` の**冒頭**で `physicalPath && !torrent` なら `mpvListSubtitleTracks` → 日本語優先で `mpvExtractSubtitleCues` を呼び、得た cue 列を参照字幕として使う。これで `auto` が字幕ベース（sub-to-sub）に自然に流れる。内蔵字幕が無い/画像字幕のみなら従来の音声ベース or Toast。
+- **音声経路の差し替え**: 物理パスがあるなら `mpvExtractAudioPcm(path)`（MKV でも動く）。`isWebAudioDecodableFile` のゲートは**この経路では撤去**。物理パスが無い場合のみ従来の `fetch` + `readCappedPrefix` + `decodeToMono16k` にフォールバック（安全側）。
+- ユーザーが字幕ファイルを選んだ場合は内蔵字幕より**優先**（`referenceText` があればそちらを使う）。
+
+### 12.6 `routeSubtitleSync` の新シグネチャ（後方互換）
+
+```ts
+routeSubtitleSync(args: {
+  mode: 'subtitle' | 'audio' | 'auto';
+  torrentSessionActive: boolean;
+  hasReferenceText: boolean;
+  mediaUrl: string | null;
+  hasPhysicalPath?: boolean;      // 既定 false
+  hasEmbeddedSubtitle?: boolean;  // 既定 false
+}): SubtitleSyncRoute
+```
+
+- `hasEmbeddedSubtitle` は `hasReferenceText || hasEmbeddedSubtitle` を新たな「参照あり」とみなす。
+- **物理パスあり**の場合は Chromium コンテナゲートを**スキップ**（libmpv が全部開けるため）。
+- **物理パスなし**の場合は従来どおりゲートを通し、MKV / TS は `sub-to-sub` or `audio-unavailable` Toast。
+- 新規フラグは両方既定 `false` なので、既存呼び出し（テスト含む）は**完全に同一の決定表**を保つ（`tests/subtitle-sync-oom-guard.test.ts` の既存 12 ケースは無修正で通る）。
+
+### 12.7 テスト
+
+- `tests/mpv-extract-client.test.ts`（7 件）: IPC コマンド id と snake_case 引数、`track_id` の既定 null / 明示値、`Float32Array` 変換、Tauri 外の明示エラー、異常応答の throw。
+- `tests/subtitle-sync-oom-guard.test.ts` に 5 件追加: 物理パスありで MKV → sub-to-audio（ゲート撤去）、物理パス + 内蔵字幕 → sub-to-sub、内蔵字幕のみ → sub-to-sub、audio モードで物理パスあり → sub-to-audio、物理パスなし MKV は従来 Toast。
+- 既存の `subtitle-sync.test.ts` / `subtitle-sync-oom-guard.test.ts`（旧分）/ `tauri-subtitles-bridge.test.ts` / `tauri-mpv-bridge.test.ts` は全て通過。

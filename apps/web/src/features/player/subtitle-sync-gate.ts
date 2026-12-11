@@ -20,33 +20,65 @@ export type SubtitleSyncRoute =
 /**
  * Pick the sync route for the current mode + media + reference state.
  *
- * - `auto` with a Web-Audio-undecodable container (MKV, TS, …): sub-to-sub
- *   when a reference subtitle exists, otherwise toast the existing
- *   "audio unavailable" message. Never attempts the full-media read.
- * - `audio` with an undecodable container: toast the same message.
+ * - `auto` with a physical path: libmpv drives the sync (audio OR embedded
+ *   subtitle), so the Web-Audio-undecodable gate is skipped — an MKV is as
+ *   reachable as an MP4.
+ * - `auto` with only a `blob:` / `asset:` URL (no absolute path): fall back to
+ *   the legacy Web-Audio pipeline, which still gates on the container.
+ * - `hasEmbeddedSubtitle` folds into the sub-to-sub decision so `auto` can
+ *   ride an embedded track even without a user-picked reference.
+ * - `audio` with an undecodable container AND no physical path: toast the
+ *   existing "audio unavailable" message.
  * - Everything else keeps its previous route.
+ *
+ * Both new flags default to `false` so existing callers keep the exact
+ * pre-libmpv decision table (see tests/subtitle-sync-oom-guard.test.ts).
  */
 export function routeSubtitleSync(args: {
   mode: 'subtitle' | 'audio' | 'auto';
   torrentSessionActive: boolean;
   hasReferenceText: boolean;
   mediaUrl: string | null;
+  /** Caller holds an absolute local path (libmpv-reachable). Default false. */
+  hasPhysicalPath?: boolean;
+  /** libmpv reports at least one embedded subtitle track. Default false. */
+  hasEmbeddedSubtitle?: boolean;
 }): SubtitleSyncRoute {
-  const { mode, torrentSessionActive, hasReferenceText, mediaUrl } = args;
+  const {
+    mode,
+    torrentSessionActive,
+    hasReferenceText,
+    mediaUrl,
+    hasPhysicalPath = false,
+    hasEmbeddedSubtitle = false,
+  } = args;
+  // Embedded tracks count as a reference: `auto` can sync sub-to-sub against
+  // them without the user picking a sidecar file.
+  const hasReference = hasReferenceText || hasEmbeddedSubtitle;
   if (torrentSessionActive && mode === 'audio') {
     return { kind: 'toast', reason: 'audio-unavailable' };
   }
   if (torrentSessionActive || mode === 'subtitle') {
-    return hasReferenceText
+    return hasReference
       ? { kind: 'sub-to-sub' }
       : { kind: 'toast', reason: 'no-reference' };
   }
-  // Local file path.
-  if (mediaUrl && !isWebAudioDecodableFile(mediaUrl)) {
+  // Local file path. With an absolute path libmpv owns decoding, so the
+  // Chromium-container gate is only consulted for URL-only sources.
+  if (
+    !hasPhysicalPath &&
+    mediaUrl &&
+    !isWebAudioDecodableFile(mediaUrl)
+  ) {
     if (mode === 'audio') return { kind: 'toast', reason: 'audio-unavailable' };
-    return hasReferenceText
+    return hasReference
       ? { kind: 'sub-to-sub' }
       : { kind: 'toast', reason: 'audio-unavailable' };
+  }
+  // `auto` with an embedded track can sync sub-to-sub even against a decodable
+  // container (or with no URL at all) — the reference already lives in the file.
+  if (mode === 'auto' && hasEmbeddedSubtitle) {
+    return { kind: 'sub-to-sub' };
   }
   return { kind: 'sub-to-audio' };
 }
