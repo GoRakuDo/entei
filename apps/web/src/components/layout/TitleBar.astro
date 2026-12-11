@@ -416,11 +416,11 @@ const isSettingsActive =
 
     /* Nav entries are icon + LABEL (parity with the sidebar wording). The
        explicit box keeps every entry the same 28px height and an identical
-       8px inline padding, so the group reads as evenly spaced. */
+       12px inline padding, so the group reads as evenly spaced. */
     .entei-titlebar-nav-btn {
       width: auto;
       min-width: 32px;
-      padding-inline: 8px;
+      padding-inline: var(--entei-space-12);
       gap: var(--entei-titlebar-glyph-gap);
       color: var(--entei-text-secondary);
     }
@@ -459,7 +459,7 @@ const isSettingsActive =
       width: auto;
       min-width: 32px;
       height: 28px;
-      padding: 0 8px;
+      padding: 0 var(--entei-space-12);
       gap: var(--entei-titlebar-glyph-gap);
       border: none;
       background: transparent;
