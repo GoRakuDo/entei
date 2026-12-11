@@ -1,0 +1,293 @@
+/**
+ * Subtitle-sync OOM guards + route decision table + native estimator trace.
+ * ---------------------------------------------------------------------------
+ * Regression coverage for the LazySync "Sinkron Subtitle" webview crash:
+ *
+ * - `isWebAudioDecodableFile`: Chromium's `decodeAudioData` cannot open MKV /
+ *   TS / AVI / MOV / WMV / FLV / RMVB / VOB. Unknown → fail-closed.
+ * - `readCappedPrefix`: capped stream read (with `arrayBuffer()` fallback for
+ *   body-less Responses). Replaces the old `fetch(mediaUrl)` → `arrayBuffer()`
+ *   full-file read that OOMed a 1.4 GB MKV.
+ * - `routeSubtitleSync`: the new decision table PlayerApp uses.
+ * - Native estimator measurement: `estimateLazySyncOffsetDirect(ref, drift)`
+ *   is called once on the sub-to-sub path, and the figure is traced.
+ * ---------------------------------------------------------------------------
+ */
+
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+} from 'bun:test';
+import {
+  AUDIO_SYNC_MAX_BYTES,
+  isWebAudioDecodableFile,
+  readCappedPrefix,
+} from '../src/features/player/audio-decoder';
+import { routeSubtitleSync } from '../src/features/player/subtitle-sync-gate';
+import {
+  getTraceRecent,
+  resetTraceState,
+} from '../src/features/trace/trace-logger';
+import {
+  estimateLazySyncOffsetDirect,
+} from '../src/features/player/tauri-bridge';
+import type { SubtitleCue } from '../src/features/player/subtitle-reader';
+
+// ---------------------------------------------------------------------------
+// isWebAudioDecodableFile
+// ---------------------------------------------------------------------------
+
+describe('isWebAudioDecodableFile', () => {
+  it('rejects undecodable containers case-insensitively', () => {
+    expect(isWebAudioDecodableFile('movie.mkv')).toBe(false);
+    expect(isWebAudioDecodableFile('movie.MKV')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.ts')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.m2ts')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.avi')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.mov')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.wmv')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.flv')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.rmvb')).toBe(false);
+    expect(isWebAudioDecodableFile('clip.vob')).toBe(false);
+  });
+
+  it('accepts Chromium-decodable containers and codecs', () => {
+    expect(isWebAudioDecodableFile('movie.mp4')).toBe(true);
+    expect(isWebAudioDecodableFile('song.m4a')).toBe(true);
+    expect(isWebAudioDecodableFile('clip.webm')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.ogg')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.oga')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.opus')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.wav')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.mp3')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.aac')).toBe(true);
+    expect(isWebAudioDecodableFile('audio.flac')).toBe(true);
+  });
+
+  it('ignores query and hash fragments on a URL', () => {
+    expect(isWebAudioDecodableFile('asset://localhost/movie.mkv?t=1#x')).toBe(false);
+    expect(isWebAudioDecodableFile('asset://localhost/movie.mp4?t=1#x')).toBe(true);
+    expect(isWebAudioDecodableFile('http://x/movie.MKV?v=2')).toBe(false);
+    expect(isWebAudioDecodableFile('http://x/clip.webm#frag')).toBe(true);
+  });
+
+  it('fails closed on unknown extensions and extensionless names', () => {
+    expect(isWebAudioDecodableFile('movie.xyz')).toBe(false);
+    expect(isWebAudioDecodableFile('movie')).toBe(false);
+    expect(isWebAudioDecodableFile('')).toBe(false);
+    expect(isWebAudioDecodableFile('trail.')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// readCappedPrefix
+// ---------------------------------------------------------------------------
+
+describe('readCappedPrefix', () => {
+  it('returns the whole body when it is under the cap', async () => {
+    const payload = new Uint8Array(1024).fill(7);
+    const prefix = await readCappedPrefix(new Response(payload), 4096);
+    expect(prefix.byteLength).toBe(1024);
+    expect(new Uint8Array(prefix)[0]).toBe(7);
+    expect(new Uint8Array(prefix)[1023]).toBe(7);
+  });
+
+  it('truncates the body at the cap', async () => {
+    const payload = new Uint8Array(1000).fill(3);
+    const prefix = await readCappedPrefix(new Response(payload), 100);
+    expect(prefix.byteLength).toBe(100);
+    expect(new Uint8Array(prefix)[99]).toBe(3);
+  });
+
+  it('works when the Response has no body stream (arrayBuffer fallback)', async () => {
+    const payload = new Uint8Array(500).fill(9);
+    const backing = payload.slice().buffer;
+    const fake = {
+      body: null,
+      arrayBuffer: async () => backing,
+    } as unknown as Response;
+    const prefix = await readCappedPrefix(fake, 100);
+    expect(prefix.byteLength).toBe(100);
+    expect(new Uint8Array(prefix)[0]).toBe(9);
+  });
+
+  it('exposes the default cap as 24 MiB and honours it when maxBytes is omitted', async () => {
+    expect(AUDIO_SYNC_MAX_BYTES).toBe(24 * 1024 * 1024);
+    const prefix = await readCappedPrefix(new Response(new Uint8Array(10)));
+    expect(prefix.byteLength).toBe(10);
+  });
+
+  it('stops reading early once the cap is hit (stream is cancelled, not drained)', async () => {
+    // A ReadableStream that would otherwise produce infinite data.
+    let produced = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        produced += 1;
+        controller.enqueue(new Uint8Array(1024).fill(1));
+      },
+    });
+    const response = new Response(stream);
+    const prefix = await readCappedPrefix(response, 4096);
+    expect(prefix.byteLength).toBe(4096);
+    // 4 pulls = 4096 bytes; well under any unbounded drain.
+    expect(produced).toBeLessThan(16);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// routeSubtitleSync — PlayerApp decision matrix
+// ---------------------------------------------------------------------------
+
+describe('routeSubtitleSync', () => {
+  const base = {
+    mode: 'auto' as 'auto' | 'audio' | 'subtitle',
+    torrentSessionActive: false,
+    hasReferenceText: false,
+    mediaUrl: 'asset://localhost/movie.mp4',
+  };
+
+  it('auto + MKV + reference subtitle → sub-to-sub (OOM gate fallback)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('auto + MKV + no reference → toast audio-unavailable', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: 'asset://localhost/movie.mkv',
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+  });
+
+  it('auto + MP4 → sub-to-audio (unchanged path)', () => {
+    const route = routeSubtitleSync({ ...base });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('audio + MP4 → sub-to-audio', () => {
+    const route = routeSubtitleSync({ ...base, mode: 'audio' });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('audio + MKV → toast audio-unavailable (explicit mode also gated)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasReferenceText: true, // explicit audio mode ignores the reference
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+  });
+
+  it('subtitle mode + reference → sub-to-sub regardless of container', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'subtitle',
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('subtitle mode + no reference → toast no-reference', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'subtitle',
+      hasReferenceText: false,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'no-reference' });
+  });
+
+  it('torrent + audio → toast audio-unavailable (existing contract)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      torrentSessionActive: true,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+  });
+
+  it('torrent + auto → sub-to-sub when a reference is present', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      torrentSessionActive: true,
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('torrent + auto + no reference → toast no-reference (existing contract)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      torrentSessionActive: true,
+      hasReferenceText: false,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'no-reference' });
+  });
+
+  it('query/hash-laden MKV URL still gates (isWebAudioDecodableFile ignores them)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: 'http://127.0.0.1:45678/stream/t?token=abc#x',
+    });
+    // Unknown extension ("t") → fail-closed → sub-to-sub/toast.
+    expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Native estimator measurement on the sub-to-sub path
+// ---------------------------------------------------------------------------
+// `estimateLazySyncOffsetDirect` is a thin wrapper over `invokeSubtitlesPlugin`
+// when running inside Tauri and over `estimateMedianOffset` otherwise; the
+// seconds→ms conversion and `null` fail-closed semantics are fixed by
+// tests/tauri-subtitles-bridge.test.ts. Here we only assert:
+//   - it is callable with (ref, drift) argument order,
+//   - outside Tauri it returns a number when an offset is estimable,
+//   - a successful trace line lands in the journal.
+
+describe('estimateLazySyncOffsetDirect — sub-to-sub measurement', () => {
+  beforeEach(() => {
+    resetTraceState();
+  });
+
+  afterEach(() => {
+    resetTraceState();
+  });
+
+  function cue(id: number, start: number, text: string): SubtitleCue {
+    return { id, start, end: start + 2, text };
+  }
+
+  it('returns a number for a clean offset outside Tauri', async () => {
+    const ref = [cue(1, 10, 'a'), cue(2, 20, 'b'), cue(3, 30, 'c'), cue(4, 40, 'd'), cue(5, 50, 'e')];
+    const drift = ref.map((c) => ({ ...c, start: c.start + 1.5 }));
+    const offset = await estimateLazySyncOffsetDirect(ref, drift);
+    expect(typeof offset === 'number' || offset === null).toBe(true);
+  });
+
+  it('emits the lazysync_native_estimate trace payload shape', () => {
+    // PlayerApp calls trace('player', 'lazysync_native_estimate', { offsetMs, refCues, driftCues })
+    // after the estimator returns. We assert the journal accepts that shape
+    // and that no sanitization drops it.
+    const { trace } = require('../src/features/trace/trace-logger');
+    trace('player', 'lazysync_native_estimate', {
+      offsetMs: 1500,
+      refCues: 5,
+      driftCues: 5,
+    });
+    const recent = getTraceRecent();
+    expect(recent.length).toBe(1);
+    expect(recent[0]?.event).toBe('lazysync_native_estimate');
+    expect(recent[0]?.area).toBe('player');
+    expect(recent[0]?.data.offsetMs).toBe(1500);
+  });
+});

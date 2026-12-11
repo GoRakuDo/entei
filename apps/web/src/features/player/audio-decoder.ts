@@ -1,14 +1,74 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Decodes a media file to mono 16 kHz f32 PCM for subomatic sub-to-audio
-// sync (stage 2a). User-confirmed target: mono + 16 kHz downsampled.
+// OOM guards for the sub-to-audio sync path (LazySync "Sinkron Subtitle").
+//
+// Three things live here:
+//
+// 1. `downsampleMono` — linear-interpolation 16 kHz mono downsampler used by
+//    `decodeToMono16k` (pre-existing; contract fixed by subtitle-sync-planner
+//    tests).
+//
+// 2. `isWebAudioDecodableFile` (new) — container gate. Chromium's
+//    `AudioContext.decodeAudioData` only understands a subset of containers
+//    (WebM/MP4/OGG + the standalone audio codecs). An MKV that carries Opus or
+//    FLAC inside the Matroska container decodes to silence/error, and a full
+//    read of it would have been wasted memory anyway. Fail-closed on anything
+//    we cannot positively identify.
+//
+// 3. `readCappedPrefix` (new) — the caller used to `arrayBuffer()` the whole
+//    asset URL — a 1.4 GB MKV is not unusual, and
+//    `decodeAudioData(arrayBuffer.slice(0))` copies it a second time, OOMing
+//    the webview before the sync even starts. We stream at most
+//    `AUDIO_SYNC_MAX_BYTES` and cancel the body — VAD/subomatic only consume
+//    the leading window.
+
+const TARGET_SAMPLE_RATE = 16_000;
 
 export interface DecodedAudio {
   samples: Float32Array;
   sampleRate: number;
 }
 
-const TARGET_SAMPLE_RATE = 16_000;
+/** Hard upper bound for the audio-sync prefix read (24 MiB). */
+export const AUDIO_SYNC_MAX_BYTES = 24 * 1024 * 1024;
+
+/** Extensions whose containers Chromium can hand to `decodeAudioData`. */
+const WEB_AUDIO_DECODABLE = new Set([
+  'mp4',
+  'm4a',
+  'webm',
+  'ogg',
+  'oga',
+  'opus',
+  'wav',
+  'mp3',
+  'aac',
+  'flac',
+]);
+
+/** Containers we KNOW Chromium cannot hand to `decodeAudioData`. Explicit
+ *  set so the fail-closed default below stays the single source of truth for
+ *  "unknown". */
+const WEB_AUDIO_UNDECODABLE = new Set([
+  'mkv',
+  'ts',
+  'm2ts',
+  'avi',
+  'mov',
+  'wmv',
+  'flv',
+  'rmvb',
+  'vob',
+]);
+
+/** Strip `?query` and `#hash` so an asset/relay URL still resolves. */
+function stripUrlSuffix(nameOrUrl: string): string {
+  const query = nameOrUrl.indexOf('?');
+  const hash = nameOrUrl.indexOf('#');
+  const cuts = [query, hash].filter((i) => i >= 0).sort((a, b) => a - b);
+  const cut = cuts[0];
+  return cut === undefined ? nameOrUrl : nameOrUrl.slice(0, cut);
+}
 
 /**
  * Linear-interpolation downsample of a mono f32 buffer to targetRate.
@@ -41,6 +101,75 @@ export function downsampleMono(
     out[i] = a + (b - a) * frac;
   }
   return out;
+}
+
+/**
+ * Whether a media file (given by name, path, or URL) is expected to decode
+ * through Web Audio. Unknown → false (fail-closed): the caller falls back to
+ * sub-to-sub or toasts instead of allocating gigabytes for a decode that
+ * would fail anyway.
+ */
+export function isWebAudioDecodableFile(nameOrUrl: string): boolean {
+  const cleaned = stripUrlSuffix(nameOrUrl);
+  const lastDot = cleaned.lastIndexOf('.');
+  if (lastDot === -1 || lastDot === cleaned.length - 1) return false;
+  const ext = cleaned.slice(lastDot + 1).toLowerCase();
+  if (WEB_AUDIO_DECODABLE.has(ext)) return true;
+  if (WEB_AUDIO_UNDECODABLE.has(ext)) return false;
+  return false;
+}
+
+/**
+ * Stream at most `maxBytes` from `response.body`, cancel the reader, and
+ * return the prefix as an ArrayBuffer. Falls back to `arrayBuffer()` (sliced
+ * to `maxBytes`) only when the runtime gives us no body stream.
+ *
+ * Never throws on a truncated body — the partial prefix is a legitimate
+ * return value; the downstream VAD consumes the leading window only.
+ */
+export async function readCappedPrefix(
+  response: Response,
+  maxBytes: number = AUDIO_SYNC_MAX_BYTES,
+): Promise<ArrayBuffer> {
+  const body = response.body;
+  if (!body) {
+    const full = await response.arrayBuffer();
+    return full.byteLength <= maxBytes ? full : full.slice(0, maxBytes);
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - total;
+      if (remaining <= 0) {
+        await reader.cancel();
+        break;
+      }
+      if (value.byteLength <= remaining) {
+        chunks.push(value);
+        total += value.byteLength;
+      } else {
+        chunks.push(value.slice(0, remaining));
+        total += remaining;
+        await reader.cancel();
+        break;
+      }
+    }
+  } finally {
+    // Best-effort: an already-cancelled reader rejects harmlessly.
+    await reader.cancel().catch(() => {});
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
 }
 
 /**

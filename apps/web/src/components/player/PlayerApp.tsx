@@ -33,7 +33,8 @@ import {
   findActiveCues,
 } from '@/features/player/subtitle-reader';
 import { syncSubtitleToAudio, syncSubtitleToReference } from '@/features/player/subtitle-sync';
-import { decodeToMono16k } from '@/features/player/audio-decoder';
+import { decodeToMono16k, readCappedPrefix } from '@/features/player/audio-decoder';
+import { routeSubtitleSync } from '@/features/player/subtitle-sync-gate';
 import {
   createMediaUrl,
   revokeUrl,
@@ -158,6 +159,7 @@ import {
   resolvePhysicalPath,
   parseSubtitleDirect,
   parseMediaFilenameDirect,
+  estimateLazySyncOffsetDirect,
   installTauriDragDropPaths,
   notifyTorrentFirstFrame,
   resolveContentUriNameDirect,
@@ -3714,27 +3716,48 @@ export default function PlayerApp() {
     const referenceText = torrentSubtitleTextRef.current;
     if (isYouTubeStream) return;
 
+    const route = routeSubtitleSync({
+      mode,
+      torrentSessionActive: torrentSession.active,
+      hasReferenceText: !!referenceText,
+      mediaUrl,
+    });
+
     void runSync(async () => {
-      if (torrentSession.active && mode === 'audio') {
+      if (route.kind === 'toast') {
         notifySubtitleSyncError(
-          dictRef.current.playerUI.subtitleSyncAudioUnavailable,
+          route.reason === 'audio-unavailable'
+            ? dictRef.current.playerUI.subtitleSyncAudioUnavailable
+            : dictRef.current.playerUI.subtitleSyncNoReference,
         );
         return;
       }
-      if (torrentSession.active || mode === 'subtitle') {
+      const parsed = await parseSubtitleDirect(text);
+      const inputFormat = parsed.format ?? 'vtt';
+      if (route.kind === 'sub-to-sub') {
         if (!referenceText) {
           notifySubtitleSyncError(
             dictRef.current.playerUI.subtitleSyncNoReference,
           );
           return;
         }
-        const [parsed, reference] = await Promise.all([
-          parseSubtitleDirect(text),
-          parseSubtitleDirect(referenceText),
-        ]);
+        const reference = await parseSubtitleDirect(referenceText);
+        // Diagnostic measurement only — the Web Worker estimate below stays
+        // authoritative. We log the native figure so the trace shows whether
+        // `subtitles_estimate_lazy_sync` ever runs (it previously had zero
+        // production call sites).
+        const nativeOffsetMs = await estimateLazySyncOffsetDirect(
+          reference.cues,
+          parsed.cues,
+        );
+        trace('player', 'lazysync_native_estimate', {
+          offsetMs: nativeOffsetMs,
+          refCues: reference.cues.length,
+          driftCues: parsed.cues.length,
+        });
         const synced = await syncSubtitleToReference(
           text,
-          parsed.format ?? 'vtt',
+          inputFormat,
           referenceText,
           reference.format ?? 'vtt',
           { onProgress: () => {} },
@@ -3742,8 +3765,7 @@ export default function PlayerApp() {
         await applySyncedSubtitle(synced);
         return;
       }
-      const parsed = await parseSubtitleDirect(text);
-      const inputFormat = parsed.format ?? 'vtt';
+      // route.kind === 'sub-to-audio'
       if (!mediaUrl) {
         notifySubtitleSyncError(
           dictRef.current.playerUI.subtitleSyncNoReference,
@@ -3752,9 +3774,12 @@ export default function PlayerApp() {
       }
       const response = await fetch(mediaUrl);
       if (!response.ok) throw new Error('media could not be read for subtitle sync');
-      const { samples, sampleRate } = await decodeToMono16k(
-        await response.arrayBuffer(),
-      );
+      // Capped prefix read: the audio decoders (VAD + subomatic) only consume
+      // the leading window, so reading a 1.4 GB MKV into an ArrayBuffer — and
+      // then copying it again inside decodeAudioData — used to OOM the webview
+      // before the sync even started.
+      const prefix = await readCappedPrefix(response);
+      const { samples, sampleRate } = await decodeToMono16k(prefix);
       const synced = await syncSubtitleToAudio(
         text,
         inputFormat,

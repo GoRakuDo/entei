@@ -359,6 +359,79 @@ Magnet 再生では**音声ベースの字幕同期（sub-to-audio）を無効�
    （オフセット推定・適用・更新・Magnet 音声無効化）。
 4. **レビュー → リリース → 実機確認**。
 
+### 10.7 Rust 移行: オフセット適用コマンド `subtitles_shift_cues_by_offset`
+
+LazySync の「推定」は Rust（`plugins/tauri-plugin-subtitles`）に移植済みだったが、「適用（cue シフト）」が TS に残っていた。本節はその適用を Rust に移植した際の契約を記す（追記のみ・既存記述は変更なし）。
+
+**配置**
+
+- ロジック: `plugins/tauri-plugin-subtitles/src/lazy_sync.rs` — `pub fn shift_cues_by_offset(cues: &[SubtitleCue], offset_ms: i64) -> Vec<SubtitleCue>`
+- コマンド: `plugins/tauri-plugin-subtitles/src/lib.rs` — `subtitles_shift_cues_by_offset(cues: Vec<SubtitleCue>, offset_ms: i64) -> Result<Vec<SubtitleCue>, String>`（`invoke_handler` に登録済み）
+
+既存の `subtitles_estimate_lazy_sync` と同じ流儀（DTO なしで `SubtitleCue` を直接、`tauri::async_runtime::spawn_blocking` でブロッキングスレッド実行）に統一。`SubtitleCue` の serde は `rename_all` 等なしの snake_case フィールド（`id`/`start`/`end`/`text`）を踏襲。
+
+**単位と型**
+
+| 項目 | 単位 | Rust 型 | TS 対応 |
+| --- | --- | --- | --- |
+| cue `start`/`end` | 秒 | `f64` | `SubtitleCue.start/end`（秒） |
+| `offset_ms` | ミリ秒 | `i64` | `offsetMs: number` |
+| 戻り値 cue | 秒 | `Vec<SubtitleCue>` | `SubtitleCue[]` |
+
+**TS との等価性（`apps/web/src/features/player/lazy-sync.ts` の `shiftCuesByOffset`）**
+
+以下を 1 つも変えずに再現している:
+
+1. **計算順序・丸め**: `offsetSec = offsetMs / 1000.0`（`i64` → `f64` 変換後に 1 回の除算）してから cue ごとに `start + offsetSec` / `end + offsetSec` を 1 回だけ加算。TS と同じ IEEE-754 の演算順序なので端数 ms（80/250/830ms など）で丸め差が出ない。
+2. **0ms は恒等**: `offset_ms == 0` の早期リターンで cue を ID 再採番したままコピー（TS の `offsetMs === 0` 分岐と同じ。`Number.isFinite` ガードは `i64` が常に有限なため不要）。
+3. **クランプ**: `start = max(0, start + offsetSec)`、`end = max(start, end + offsetSec)`（負値 start は 0 にクランプ、end はクランプ後の start を下回らない）。
+4. **崩壊 cue の除去**: `end <= start` の cue はスキップ（パーサと同じ規則）。部分クランプ（start=0、end>0）は残る。
+5. **ID 再採番・順序保持**: 戻り値の `id` は位置で振り直し（`shifted.len()`）、入力順序は保持（再ソートしない）。
+6. **非破壊**: `&[SubtitleCue]` を取るため入力スライスは変更されず、戻り値は独立した `Vec`（テストで clone 照合）。
+
+**テスト**
+
+`plugins/tauri-plugin-subtitles/tests/lazy_sync.rs` に TS スイート（`apps/web/tests/lazy-sync.test.ts` の `shiftCuesByOffset` describe）と同一入力・同一期待値で移植。カバー: 正/負/0ms、負値 start のクランプ境界、崩壊 cue の除去、ID 再採番・text 保持、空配列、端数 ms の浮動小数一致、順序保持、入力非破壊。lazy_sync テストは全 28 件（推定 18 + shift 系 10）が `cargo test` でパス。
+
+> 注: web 側（`apps/web/**`）は本タスクでは変更していない。`tracedInvoke` 側の呼び出し追加は別タスク。
+
+## 10.8 ローカル動画の音声同期 OOM 対策（2026-11）
+
+実機で「Sinkron Subtitle（LazySync）」ボタンを押すと `Processing...` が 1 分続き、その後 webview がクラッシュする事象が確認された。原因は `handleSyncSubtitle` の sub-to-audio 経路が `fetch(mediaUrl)` → `response.arrayBuffer()` でローカル MKV（1.4 GB 級）を丸ごとメモリに載せ、さらに `decodeAudioData(arrayBuffer.slice(0))` が**複製**するため OOM に至っていたこと。
+
+`apps/web/src/features/player/audio-decoder.ts` に以下を追加し、`handleSyncSubtitle` は決定表 (`features/player/subtitle-sync-gate.ts`) を経由するよう変更した。
+
+### 10.8.1 コンテナ判定ゲート `isWebAudioDecodableFile(nameOrUrl)`
+
+Chromium の `decodeAudioData` は Matroska/MPEG-TS 系を開けない。デコード不能が確定しているのに全量 read するのは二重に無駄なので、**拡張子ベースで事前ゲート**する（小文字化、`?query` / `#hash` は無視）。
+
+- **可**: `.mp4` `.m4a` `.webm` `.ogg` `.oga` `.opus` `.wav` `.mp3` `.aac` `.flac`
+- **不可**: `.mkv` `.ts` `.m2ts` `.avi` `.mov` `.wmv` `.flv` `.rmvb` `.vob`
+- **不明**は **fail-closed**（= 不可扱い）で音声同期しない。
+
+`auto` モードで不可のとき:
+
+1. 参照字幕があれば **sub-to-sub にフォールバック**（`syncSubtitleToReference`）。
+2. 参照字幕がなければ既存キー `playerUI.subtitleSyncAudioUnavailable` の Toast を出す（新規文言は追加しない）。
+
+`audio` 明示モードで不可のときも同じ Toast。
+
+### 10.8.2 全量読み禁止 `readCappedPrefix(response, maxBytes)`
+
+`AUDIO_SYNC_MAX_BYTES = 24 * 1024 * 1024`（24 MiB）を上限に `response.body.getReader()` でストリーム読みし、上限到達で `reader.cancel()`。`body` が無い環境のみ `arrayBuffer()` にフォールバックし、そこでも `byteLength` を `maxBytes` で `slice` する。切り捨てが起きても処理は続行する（既存 VAD は先頭のみで動作）。推定が成立しない場合は既存の fail-closed Toast に落ちる。
+
+### 10.8.3 ネイティブ推定器の診断トレース
+
+本番呼び出し 0 だった `estimateLazySyncOffsetDirect(refCues, driftCues)`（`tauri-bridge.ts:2299`、Rust `subtitles_estimate_lazy_sync`）を sub-to-sub 経路で 1 回呼び、結果を `trace('player', 'lazysync_native_estimate', { offsetMs, refCues, driftCues })` に 1 行残す。**Worker の同期結果が従来どおり優先**（挙動は変えない・ネイティブが `null` でも Worker 同期は続行）。まずは計測のみ。
+
+### 10.8.4 失敗時の Toast 化
+
+音声経路のあらゆる例外（decode 不能・fetch 失敗・途中キャンセル・OOM 直前の巨大読み回避）は `runSync` の catch → 既存の `notifySubtitleSyncError(err.message)` に到達する。`Processing...` を残さない（`finally` の `setIsSyncingSubtitle(false)` を必ず通す）。
+
+### 10.8.5 テスト
+
+`apps/web/tests/subtitle-sync-oom-guard.test.ts`（22 件）: 拡張子判定・URL クエリ/ハッシュ・fail-closed、prefix 読みの切り捨て/未満/`body` 無し/上限到達で早期 cancel、`routeSubtitleSync` の決定表（auto×MKV×参照有無、auto×MP4、audio×MKV、torrent+audio、torrent+auto、subtitle モード）、`estimateLazySyncOffsetDirect` の戻り値形状と `lazysync_native_estimate` trace ペイロード。
+
 ## 11. YouTube ASR Rolling Caption Dedup（2026-08-21）
 
 YouTube 自動生成字幕（ASR）は**ローリングウィンドウ**で Cue を生成する。 同一文が 2-3 個の連続 Cue に同一テキストで出現し、時間のみずれて拡張される（これが 字幕パネルの表示を埋める。実機確認: 2026-08-21 、YouTube が提供する VTT から。ただし ASR のタイミング行には `align:start position:` が含まれる。
