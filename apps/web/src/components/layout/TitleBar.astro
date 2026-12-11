@@ -275,13 +275,15 @@ const isSettingsActive =
 
   /* Desktop Tauri only. `data-tauri-ready` is written onto the bar element by
      the inline script above and re-asserted after every SPA navigation. */
-  /* Title-bar glyph scale. DESIGN.md rule: a button's text and its SVG share
-     one size, and the gap between them is 75% of that size. One custom
-     property pair keeps the history icons, the nav icons and every label on
-     the same rhythm. */
+  /* Title-bar glyph scale. The general button rule is "text size == SVG size,
+     gap = 75% of that size", but the title bar is chrome rather than page
+     content: at this scale 75% reads as a gap, so the bar uses a tighter 50%
+     ratio (verified in DevTools against the real window). One property pair
+     keeps the history icons, the nav icons and every label on the same
+     rhythm. */
   :global(.entei-titlebar) {
     --entei-titlebar-glyph: 0.875rem;
-    --entei-titlebar-glyph-gap: calc(0.875rem * 0.75);
+    --entei-titlebar-glyph-gap: calc(0.875rem * 0.5);
   }
 
   @media (min-width: 768px) {
