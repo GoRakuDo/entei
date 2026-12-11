@@ -218,12 +218,67 @@ export const PlayerControls = forwardRef<
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  /**
+   * Top / bottom chrome bars, measured so the subtitle overlay can retreat
+   * out from under the controls while they are visible (see player.css
+   * `--entei-player-chrome-top` / `--entei-player-chrome-bottom`).
+   */
+  const chromeTopRef = useRef<HTMLDivElement>(null);
+  const chromeBottomRef = useRef<HTMLDivElement>(null);
 
   // --- File open handler ---
   const handleFileOpenClick = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
     fileInputRef.current?.click();
   }, []);
+
+  // --- Measure chrome heights → CSS vars on the player surface ---
+  // While the controls are visible, the subtitle overlay retreats out from
+  // under the top/bottom chrome (see player.css). Heights are MEASURED via
+  // ResizeObserver, not hardcoded, so a responsive chrome or font-size change
+  // keeps the retreat exact. The vars live on `.entei-player-surface`; when
+  // the chrome is hidden (or absent) they are 0px so the overlay returns to
+  // its resting position — the existing YouTube-style drop is untouched.
+  useEffect(() => {
+    const surface = surfaceRef?.current;
+    if (!surface || !hasMedia) return;
+
+    const measure = () => {
+      // Only retreat while the controls are on screen; hidden chrome
+      // contributes 0 so the overlay sits at its normal resting spot.
+      const topH = isVisible
+        ? (chromeTopRef.current?.offsetHeight ?? 0)
+        : 0;
+      const bottomH = isVisible
+        ? (chromeBottomRef.current?.offsetHeight ?? 0)
+        : 0;
+      surface.style.setProperty(
+        '--entei-player-chrome-top',
+        `${Math.round(topH)}px`,
+      );
+      surface.style.setProperty(
+        '--entei-player-chrome-bottom',
+        `${Math.round(bottomH)}px`,
+      );
+    };
+
+    measure();
+    const targets = [chromeTopRef.current, chromeBottomRef.current].filter(
+      (el): el is HTMLDivElement => el !== null,
+    );
+    const ro = new ResizeObserver(measure);
+    for (const el of targets) ro.observe(el);
+    return () => ro.disconnect();
+  }, [surfaceRef, hasMedia, isVisible]);
+
+  // Expose visibility to CSS so the overlay retreat only applies while the
+  // chrome is actually on screen (`data-chrome-visible` on the surface).
+  useEffect(() => {
+    const surface = surfaceRef?.current;
+    if (!surface || !hasMedia) return;
+    if (isVisible) surface.setAttribute('data-chrome-visible', '');
+    else surface.removeAttribute('data-chrome-visible');
+  }, [surfaceRef, hasMedia, isVisible]);
 
   const handleFileInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -774,7 +829,7 @@ export const PlayerControls = forwardRef<
       aria-label={dict.controlsShow}
     >
       {/* --- Top bar: name + timeline + settings --- */}
-      <div className="entei-controls-top">
+      <div ref={chromeTopRef} className="entei-controls-top">
         {/* Fix #1: Media name rendered top-left with ellipsis + title */}
         {mediaName && (
           <span className="entei-controls-media-name" title={mediaName}>
@@ -851,7 +906,7 @@ export const PlayerControls = forwardRef<
       </div>
 
       {/* --- Two-row bottom bar: seek on top, controls below --- */}
-      <div className="entei-controls-bottom">
+      <div ref={chromeBottomRef} className="entei-controls-bottom">
         <div
           ref={seekAreaRef}
           className="entei-controls-seek"

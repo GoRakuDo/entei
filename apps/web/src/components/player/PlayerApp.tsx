@@ -30,6 +30,7 @@ import { usePanelRef } from 'react-resizable-panels';
 import {
   type SubtitleCue,
   findActiveCue,
+  findActiveCues,
 } from '@/features/player/subtitle-reader';
 import { syncSubtitleToAudio, syncSubtitleToReference } from '@/features/player/subtitle-sync';
 import { decodeToMono16k } from '@/features/player/audio-decoder';
@@ -465,6 +466,13 @@ export default function PlayerApp() {
     { line: number; message: string }[]
   >([]);
   const [activeCueId, setActiveCueId] = useState<number | null>(null);
+  /**
+   * EVERY cue active at the current time, in read order (capped).
+   * The overlay stacks all of them (ASS same-time Dialogue layering);
+   * `activeCueId` stays the single REPRESENTATIVE cue for the panel
+   * auto-scroll, Anki mining and audio clipping contracts.
+   */
+  const [activeCueIds, setActiveCueIds] = useState<number[]>([]);
 
   // --- Playback state ---
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1177,6 +1185,7 @@ export default function PlayerApp() {
     setCues(subDelayCues(subDelayStateRef.current));
     setSubtitleErrors(result.errors);
     setActiveCueId(null);
+    setActiveCueIds([]);
     subtitleTextRef.current = text;
   }, []);
 
@@ -2143,6 +2152,7 @@ export default function PlayerApp() {
       setCues([]);
       setSubtitleErrors([]);
       setActiveCueId(null);
+      setActiveCueIds([]);
       clearScreenshot();
       clearAudioClip();
       clearMiningPreview();
@@ -2292,6 +2302,7 @@ export default function PlayerApp() {
       setIsLoading(true);
       setLoadError(null);
       setActiveCueId(null);
+      setActiveCueIds([]);
       // Stage 2a: Clear subtitle text on media change (subtitles are media-specific)
       subtitleTextRef.current = null;
       // Also clear the rendered cues so stale subtitles don't linger — this
@@ -2732,6 +2743,7 @@ export default function PlayerApp() {
     (time: number) => {
       const active = findActiveCue(cues, time);
       setActiveCueId(active?.id ?? null);
+      setActiveCueIds(findActiveCues(cues, time).map((c) => c.id));
       // Keep the trace label in sync with the real position.
       traceMediaRef.current.time = time;
       if (watchSessionIsPlayingRef.current) {
@@ -3670,6 +3682,7 @@ export default function PlayerApp() {
       setCues(subDelayCues(subDelayStateRef.current));
       setSubtitleErrors(result.errors);
       setActiveCueId(null);
+      setActiveCueIds([]);
       subtitleTextRef.current = syncedText;
       // Both supported sync paths converge here — one success toast.
       notifySubtitleSyncSuccess(dictRef.current.playerUI.subtitleSyncSuccess);
@@ -3772,6 +3785,7 @@ export default function PlayerApp() {
     subDelayStateRef.current = next;
     setCues(subDelayCues(next));
     setActiveCueId(null);
+    setActiveCueIds([]);
     // Desktop native engine: mirror the offset so mpv renders the same timings.
     // Echoing an offset the engine itself pushed is idempotent (same value).
     // Skipped while the engine holds no matching media (local `blob:` pick).
@@ -5716,6 +5730,7 @@ export default function PlayerApp() {
       <SubtitleOverlay
         cues={cues}
         activeCueId={activeCueId}
+        activeCueIds={activeCueIds}
         displayMode={captionDisplayMode}
         isRevealed={isOverlayRevealed}
         onPointerEnter={handleOverlayPointerEnter}

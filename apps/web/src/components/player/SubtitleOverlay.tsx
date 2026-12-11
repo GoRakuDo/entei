@@ -26,6 +26,9 @@ import {
   assAlignmentHorizontal,
   assAlignmentVertical,
   interpretAssDisplay,
+  type AssDisplayText,
+  type AssHorizontal,
+  type AssVertical,
 } from '@/features/player/subtitle-style';
 
 interface SubtitleAppearanceSettings {
@@ -41,6 +44,13 @@ interface SubtitleOverlayProps {
   cues: readonly SubtitleCue[];
   /** ID of the currently active cue, or null. */
   activeCueId: number | null;
+  /**
+   * EVERY cue active right now, in read order (capped by the caller via
+   * `MAX_STACKED_ACTIVE_CUES`). The overlay stacks all of them so ASS's
+   * same-time Dialogue layering is reproduced. Optional: when omitted the
+   * overlay falls back to the single `activeCueId` (legacy callers / tests).
+   */
+  activeCueIds?: number[];
   /** P1.3a.2: Current caption display mode. */
   displayMode: CaptionDisplayMode;
   /**
@@ -60,35 +70,74 @@ interface SubtitleOverlayProps {
 }
 
 /**
- * Find the cue text for the active cue ID, with ASS override tags removed.
- * The raw `SubtitleCue.text` is never rewritten — this is display-only.
+ * Resolve ASS override tags of ONE cue for positioning and inline styling.
+ * Returns null when the cue carries no ASS tags (default style used).
  */
-function getCueText(
-  cues: readonly SubtitleCue[],
-  activeId: number | null,
-): string {
-  if (activeId === null) return '';
-  const cue = cues.find((c) => c.id === activeId);
-  if (!cue) return '';
-  // ASS cues may still carry override tags when they arrive through a path
-  // that does not pre-strip them (e.g. the torrent subtitle relay).
-  return interpretAssDisplay(cue.text).text;
-}
-
-/**
- * Interpret ASS override tags of the active cue for positioning and inline
- * styling. Returns null-style fields when the cue carries no ASS tags.
- */
-function getCueStyle(cues: readonly SubtitleCue[], activeId: number | null) {
-  if (activeId === null) return null;
-  const cue = cues.find((c) => c.id === activeId);
+function getCueStyle(cue: SubtitleCue | undefined): AssDisplayText | null {
   if (!cue) return null;
   return interpretAssDisplay(cue.text);
+}
+
+/** A single cue resolved into what the overlay needs to render it. */
+interface OverlayCueItem {
+  key: number;
+  text: string;
+  ass: AssDisplayText | null;
+  vertical: AssVertical;
+  horizontal: AssHorizontal;
+}
+/**
+ * A group of cues that share the same alignment and therefore stack inside
+ * ONE positioned overlay block (ASS layers several Dialogue lines at the same
+ * `\an` as a single block).
+ */
+type OverlayCueGroup = OverlayCueItem[];
+
+/**
+ * Resolve the cues to render, in read order, grouped so that consecutive cues
+ * sharing an alignment form one stacked block. A different alignment in the
+ * mix starts a new, independently positioned group. Tag-only cues (e.g. only
+ * `\an8`, empty once tags are stripped) are dropped.
+ */
+function buildOverlayGroups(
+  cues: readonly SubtitleCue[],
+  ids: readonly number[],
+): OverlayCueGroup[] {
+  const groups: OverlayCueGroup[] = [];
+  for (const id of ids) {
+    const cue = cues.find((c) => c.id === id);
+    if (!cue) continue;
+    const ass = getCueStyle(cue);
+    const text = ass?.text ?? '';
+    // Tag-only cue → renders nothing, same contract as before.
+    if (!text) continue;
+    const alignment = ass?.alignment ?? null;
+    const item: OverlayCueItem = {
+      key: cue.id,
+      text,
+      ass,
+      vertical: assAlignmentVertical(alignment),
+      horizontal: assAlignmentHorizontal(alignment),
+    };
+    const prevGroup = groups[groups.length - 1];
+    const prev = prevGroup?.[prevGroup.length - 1];
+    if (
+      prev &&
+      prev.vertical === item.vertical &&
+      prev.horizontal === item.horizontal
+    ) {
+      prevGroup.push(item);
+    } else {
+      groups.push([item]);
+    }
+  }
+  return groups;
 }
 
 export function SubtitleOverlay({
   cues,
   activeCueId,
+  activeCueIds,
   displayMode,
   isRevealed,
   onPointerEnter,
@@ -96,110 +145,170 @@ export function SubtitleOverlay({
   onTouchTap,
   appearance,
 }: SubtitleOverlayProps) {
-  const text = useMemo(
-    () => getCueText(cues, activeCueId),
-    [cues, activeCueId],
+  // Which cue ids to render. Prefer the multi-cue list (ASS same-time
+  // layering); fall back to the single representative cue when the caller
+  // did not pass `activeCueIds`.
+  const ids = useMemo(
+    () =>
+      activeCueIds !== undefined
+        ? activeCueIds
+        : activeCueId !== null
+          ? [activeCueId]
+          : [],
+    [activeCueIds, activeCueId],
   );
 
-  const ass = useMemo(
-    () => getCueStyle(cues, activeCueId),
-    [cues, activeCueId],
+  const groups = useMemo(
+    () => buildOverlayGroups(cues, ids),
+    [cues, ids],
   );
 
   // hidden mode: render nothing. Also hides cues that become empty once ASS
   // override tags are stripped (e.g. a cue that is only `\an8`).
-  if (!text || displayMode === 'hidden') return null;
+  if (groups.length === 0 || displayMode === 'hidden') return null;
 
-  // ASS alignment (\an1-9): vertical bucket chooses which edge anchors the
-  // overlay, horizontal bucket sets both the block position and the text
-  // alignment. The user's appearance.verticalPosition slider
-  // (--entei-subtitle-bottom) is the BOTTOM anchor and only applies when the
-  // cue is bottom-aligned (\an1/2/3 or no \an); for top/middle cues it is
-  // left untouched.
-  const vertical = assAlignmentVertical(ass?.alignment ?? null);
-  const horizontal = assAlignmentHorizontal(ass?.alignment ?? null);
-  // Inline styles must win over the :has(.entei-controls-layer--hidden) CSS
-  // drop rule, so bottom-anchored cues restate `bottom` explicitly.
-  const blockPosition: React.CSSProperties =
-    vertical === 'top'
-      ? { top: 'var(--entei-space-24)', bottom: 'auto' }
-      : vertical === 'middle'
-        ? {
-            top: '50%',
-            bottom: 'auto',
-            transform: 'translate(-50%, -50%)',
-          }
-        : { bottom: `${appearance.verticalPosition}px` };
+  // The wrapper's alignment / data-ass-align tracks the LEAD (first) group —
+  // it is the dominant block. Additional groups render as siblings.
+  const [leadGroup] = groups;
+  if (!leadGroup) return null;
+  const lead = leadGroup[0];
+  if (!lead) return null;
+  const vertical = lead.vertical;
+  const horizontal = lead.horizontal;
 
-  // Build class list
-  const className = [
-    'entei-subtitle-overlay',
-    displayMode === 'blurred' && !isRevealed
-      ? 'entei-subtitle-overlay--blurred'
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const blurred = displayMode === 'blurred' && !isRevealed;
+  // Only mouse hover drives the reveal timers (touch/pen must not schedule).
+  const handleEnter = (e: React.PointerEvent) => {
+    if (shouldTriggerBlurHover(e.pointerType)) onPointerEnter?.(e);
+  };
+  const handleLeave = (e: React.PointerEvent) => {
+    if (shouldTriggerBlurHover(e.pointerType)) onPointerLeave?.(e);
+  };
+  const overlayRevealed = blurred ? undefined : '';
 
-  // Inline styles for configurable appearance (all oklch values).
-  // Position/size are exposed as CSS custom properties (not inline `bottom`/
-  // `fontSize`) so player.css can override them per breakpoints and animate
-  // the subtitle downward when the controls layer auto-hides.
-  const overlayStyle = {
-    '--entei-subtitle-bottom': `${appearance.verticalPosition}px`,
-    ...(horizontal === 'left'
-      ? { left: 'var(--entei-space-24)', right: 'auto' }
-      : horizontal === 'right'
-        ? { left: 'auto', right: 'var(--entei-space-24)' }
-        : {}),
-    ...blockPosition,
-    padding: `${appearance.backgroundPadding}px ${appearance.backgroundPadding * 2}px`,
-    backgroundColor: appearance.backgroundColor,
-  } as React.CSSProperties;
+  /**
+   * Text lines of one group, rendered as sibling <p> (ASS layers several
+   * Dialogue lines at the same `\an` as one block).
+   */
+  const renderLines = (group: OverlayCueGroup) =>
+    group.map((item) => {
+      const ass = item.ass;
+      const textStyle = {
+        '--entei-subtitle-font-size': `${ass?.fontSize ?? appearance.fontSize}px`,
+        color: ass?.color ?? appearance.textColor,
+        fontWeight:
+          ass?.bold === null || ass?.bold === undefined
+            ? undefined
+            : ass.bold
+              ? 700
+              : 400,
+        fontStyle:
+          ass?.italic === null || ass?.italic === undefined
+            ? undefined
+            : ass.italic
+              ? 'italic'
+              : 'normal',
+        textAlign: item.horizontal,
+      } as React.CSSProperties;
+      return (
+        <p
+          key={item.key}
+          className="entei-subtitle-overlay-text"
+          style={textStyle}
+        >
+          {item.text}
+        </p>
+      );
+    });
 
-  const textStyle = {
-    '--entei-subtitle-font-size': `${ass?.fontSize ?? appearance.fontSize}px`,
-    color: ass?.color ?? appearance.textColor,
-    fontWeight:
-      ass?.bold === null || ass?.bold === undefined
-        ? undefined
-        : ass.bold
-          ? 700
-          : 400,
-    fontStyle:
-      ass?.italic === null || ass?.italic === undefined
-        ? undefined
-        : ass.italic
-          ? 'italic'
-          : 'normal',
-    textAlign: horizontal,
-  } as React.CSSProperties;
+  // Inline styles for configurable appearance (all oklch values). Position and
+  // size are exposed as CSS custom properties (not inline `bottom` / `fontSize`)
+  // so player.css can override them per breakpoint and animate the subtitle
+  // downward when the controls layer auto-hides. Inline `bottom` / `top` must
+  // win over the `:has(...--hidden)` CSS drop rule.
+  const buildBlockStyle = (
+    gVertical: AssVertical,
+    gHorizontal: AssHorizontal,
+  ) => {
+    const blockPosition: React.CSSProperties =
+      gVertical === 'top'
+        ? { top: 'var(--entei-space-24)', bottom: 'auto' }
+        : gVertical === 'middle'
+          ? {
+              top: '50%',
+              bottom: 'auto',
+              transform: 'translate(-50%, -50%)',
+            }
+          : { bottom: `${appearance.verticalPosition}px` };
+    return {
+      '--entei-subtitle-bottom': `${appearance.verticalPosition}px`,
+      ...(gHorizontal === 'left'
+        ? { left: 'var(--entei-space-24)', right: 'auto' }
+        : gHorizontal === 'right'
+          ? { left: 'auto', right: 'var(--entei-space-24)' }
+          : {}),
+      ...blockPosition,
+      padding: `${appearance.backgroundPadding}px ${appearance.backgroundPadding * 2}px`,
+      backgroundColor: appearance.backgroundColor,
+    } as React.CSSProperties;
+  };
 
+  // SINGLE group → render exactly the LEGACY DOM (the wrapper itself is the
+  // positioned block and the style/test/Yomitan contract sits on it).
+  if (groups.length === 1 && leadGroup) {
+    return (
+      <div
+        className={[
+          'entei-subtitle-overlay',
+          blurred ? 'entei-subtitle-overlay--blurred' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+        data-entei-subtitle-overlay=""
+        data-ass-align={`${vertical}-${horizontal}`}
+        data-overlay-revealed={overlayRevealed}
+        style={buildBlockStyle(lead.vertical, lead.horizontal)}
+        onPointerEnter={handleEnter}
+        onPointerLeave={handleLeave}
+        onTouchStart={onTouchTap}
+      >
+        {renderLines(leadGroup)}
+      </div>
+    );
+  }
+
+  // MULTIPLE groups (different `\an` at the same time) → a full-surface,
+  // transparent container whose children are independently positioned blocks.
   return (
     <div
-      className={className}
+      className={[
+        'entei-subtitle-overlay-stack',
+        blurred ? 'entei-subtitle-overlay-stack--blurred' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
       data-entei-subtitle-overlay=""
-      // ASS alignment places the whole overlay block; expose it here.
       data-ass-align={`${vertical}-${horizontal}`}
-      data-overlay-revealed={
-        displayMode === 'blurred' && isRevealed ? '' : undefined
-      }
-      style={overlayStyle}
-      onPointerEnter={(e) => {
-        // Only mouse hover triggers the cancel-restore callback.
-        // Touch/pen must not schedule or cancel the 1-second restore timer.
-        if (shouldTriggerBlurHover(e.pointerType)) onPointerEnter?.(e);
-      }}
-      onPointerLeave={(e) => {
-        // Only mouse hover-leave triggers the 1-second restore timer.
-        // Touch/pen must not schedule the restore timer.
-        if (shouldTriggerBlurHover(e.pointerType)) onPointerLeave?.(e);
-      }}
+      data-overlay-revealed={overlayRevealed}
+      data-overlay-blurred={blurred ? '' : undefined}
+      onPointerEnter={handleEnter}
+      onPointerLeave={handleLeave}
       onTouchStart={onTouchTap}
     >
-      <p className="entei-subtitle-overlay-text" style={textStyle}>
-        {text}
-      </p>
+      {groups.map((group, gi) => {
+        const first = group[0];
+        if (!first) return null;
+        return (
+          <div
+            key={`${first.vertical}-${first.horizontal}-${first.key}-${gi}`}
+            className="entei-subtitle-overlay entei-subtitle-overlay--stacked"
+            data-ass-align={`${first.vertical}-${first.horizontal}`}
+            style={buildBlockStyle(first.vertical, first.horizontal)}
+          >
+            {renderLines(group)}
+          </div>
+        );
+      })}
     </div>
   );
 }

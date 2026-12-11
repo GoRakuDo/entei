@@ -705,12 +705,47 @@ export function validateSubtitle(content: string): SubtitleError[] {
 // --- P1.3a.1: Shared active-cue lookup --------------------------------------
 
 /**
+ * Upper bound on how many same-time cues the overlay will stack.
+ * ASS files legitimately overlap several Dialogue lines (karaoke, layered
+ * translations), but a runaway file can emit dozens at one timestamp and turn
+ * the overlay into an unreadable wall.  4 keeps the common 2–3-line overlap
+ * fully visible while cutting off the pathological cases.
+ */
+export const MAX_STACKED_ACTIVE_CUES = 4;
+
+/**
+ * Find EVERY cue active at a given time, preserving the original array order
+ * (which is the parser's read/chronological order), capped at
+ * `MAX_STACKED_ACTIVE_CUES`.
+ *
+ * The boundary contract matches {@link findActiveCue}: inclusive start
+ * (`time >= cue.start`), exclusive end (`time < cue.end`).  Unlike the single
+ * variant this returns all matches, so ASS's simultaneous-Dialogue layering
+ * can be reproduced by stacking them in the overlay.
+ */
+export function findActiveCues(
+  cues: readonly SubtitleCue[],
+  time: number,
+): SubtitleCue[] {
+  const matches: SubtitleCue[] = [];
+  for (const cue of cues) {
+    if (time >= cue.start && time < cue.end) {
+      matches.push(cue);
+      if (matches.length >= MAX_STACKED_ACTIVE_CUES) break;
+    }
+  }
+  return matches;
+}
+
+/**
  * Find the active subtitle cue at a given time.
  * Inclusive start (time >= cue.start), exclusive end (time < cue.end).
  * Returns the matching cue, or null if no cue is active at `time`.
  *
- * This is the single source of truth for active-cue derivation, used by both
- * the subtitle panel (highlighting) and the overlay (text rendering).
+ * This is the single source of truth for the REPRESENTATIVE active cue, used
+ * by the subtitle panel (highlighting / auto-scroll), Anki mining and audio
+ * clipping.  The overlay uses {@link findActiveCues} instead so it can stack
+ * every same-time cue.
  */
 export function findActiveCue(
   cues: readonly SubtitleCue[],

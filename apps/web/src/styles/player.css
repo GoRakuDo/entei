@@ -563,8 +563,57 @@ html.entei-native-video .entei-player-video {
   background-color: oklch(0% 0 0 / 0.72); /* fallback; inline style overrides */
   pointer-events: auto;
   user-select: text;
-  transition: bottom var(--entei-duration-normal) var(--entei-ease-productive);
+  transition:
+    bottom var(--entei-duration-normal) var(--entei-ease-productive),
+    top var(--entei-duration-normal) var(--entei-ease-productive);
   /* Prevent overlay from obstructing controls touch targets */
+}
+
+/* --- Subtitle retreat while the controls chrome is visible ---
+   When the top / bottom chrome (media name, seek bar, transport buttons) is
+   on screen, anchored subtitles must not sit underneath it:
+   - top-aligned (\an7/8/9) → push DOWN by the top-chrome height
+   - bottom-aligned (default / \an1/2/3) → push UP by the bottom-chrome height
+   The heights are MEASURED by PlayerControls (ResizeObserver) into
+   --entei-player-chrome-top / --entei-player-chrome-bottom on the surface and
+   are 0px when the chrome is hidden or absent, so removing the attribute
+   returns the overlay to its resting position. The existing YouTube-style
+   drop (controls hidden → subtitle slides toward the bottom edge) below is
+   left untouched. */
+.entei-player-surface[data-chrome-visible] .entei-subtitle-overlay[data-ass-align^='top'] {
+  top: calc(var(--entei-space-24) + var(--entei-player-chrome-top, 0px));
+}
+.entei-player-surface[data-chrome-visible]
+  .entei-subtitle-overlay[data-ass-align^='bottom'] {
+  bottom: calc(
+    var(--entei-subtitle-bottom, var(--entei-space-96)) +
+      var(--entei-player-chrome-bottom, 0px)
+  );
+}
+
+/* Stacked overlay (different \an at the same time): a full-surface,
+   transparent container whose children are independently positioned blocks.
+   No pointer/background here — each child block carries its own. */
+.entei-subtitle-overlay-stack {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  pointer-events: none;
+  user-select: text;
+}
+/* The pointer handlers live on the stack wrapper; let hover reach it while
+   keeping the blocks individually interactive for Yomitan scans. */
+.entei-subtitle-overlay-stack .entei-subtitle-overlay--stacked {
+  pointer-events: auto;
+}
+.entei-subtitle-overlay-stack--blurred .entei-subtitle-overlay-text {
+  filter: blur(6px);
+  user-select: none;
+}
+
+/* Multiple cues sharing ONE alignment stack vertically inside a block. */
+.entei-subtitle-overlay .entei-subtitle-overlay-text + .entei-subtitle-overlay-text {
+  margin-top: var(--entei-space-4);
 }
 
 /* YouTube-style drop: when the controls layer auto-hides, slide the subtitle
