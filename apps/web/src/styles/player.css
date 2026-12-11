@@ -659,8 +659,15 @@ html.entei-native-video .entei-player-video {
    down toward the bottom edge (default 96px → 24px) so it does not float in
    the middle of an unobstructed video.
    EXCLUSIVE with the `[data-chrome-visible]` retreat rules above: chrome is
-   visible XOR controls-hidden, so only one of the two applies at a time. */
-.entei-player-surface:has(.entei-controls-layer--hidden) .entei-subtitle-overlay {
+   visible XOR controls-hidden, so only one of the two applies at a time.
+
+   SCOPE: bottom-aligned blocks only. This rule sets `bottom`, so applying it to
+   a top/middle block (whose `bottom` must stay `auto`) pinned BOTH edges and
+   stretched the box from the top edge down to the bottom edge the moment the
+   controls auto-hid. `[data-ass-align^='bottom']` is the default alignment, so
+   untagged cues keep the original drop. */
+.entei-player-surface:has(.entei-controls-layer--hidden)
+  .entei-subtitle-overlay[data-ass-align^='bottom'] {
   /* min() guards against an upward jump when the user sets a small
      verticalPosition (< 16px): the drop can only move the subtitle DOWN. */
   bottom: min(

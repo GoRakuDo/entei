@@ -142,9 +142,21 @@ describe('player.css — data-ass-align vertical alignment rules', () => {
     expect(playerCss).toMatch(/EXCLUSIVE with the `\[data-chrome-visible\]`/);
     const rule_ = rule(
       playerCss,
-      '.entei-player-surface:has(.entei-controls-layer--hidden) .entei-subtitle-overlay {',
+      ".entei-player-surface:has(.entei-controls-layer--hidden)\n  .entei-subtitle-overlay[data-ass-align^='bottom'] {",
     );
     expect(rule_).toContain('bottom: min(');
+  });
+
+  it('controls-hidden drop rule is scoped to bottom-aligned blocks only', () => {
+    // Setting `bottom` on a top/middle block (whose `bottom` must stay `auto`)
+    // pins BOTH edges and stretches the box from the top edge to the bottom
+    // edge. The drop must therefore never match an unaligned overlay.
+    expect(playerCss).not.toMatch(
+      /\.entei-player-surface:has\(\.entei-controls-layer--hidden\) \.entei-subtitle-overlay \{/,
+    );
+    expect(playerCss).toContain(
+      ".entei-subtitle-overlay[data-ass-align^='bottom'] {",
+    );
   });
 });
 
