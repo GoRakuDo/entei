@@ -27,6 +27,7 @@ import {
   assAlignmentHorizontal,
   assAlignmentVertical,
   interpretAssDisplay,
+  splitAssRuns,
   type AssDisplayText,
   type AssHorizontal,
   type AssVertical,
@@ -105,21 +106,7 @@ function buildOverlayGroups(
   ids: readonly number[],
 ): OverlayCueGroup[] {
   const groups: OverlayCueGroup[] = [];
-  for (const id of ids) {
-    const cue = cues.find((c) => c.id === id);
-    if (!cue) continue;
-    const ass = getCueStyle(cue);
-    const text = ass?.text ?? '';
-    // Tag-only cue → renders nothing, same contract as before.
-    if (!text) continue;
-    const alignment = ass?.alignment ?? null;
-    const item: OverlayCueItem = {
-      key: cue.id,
-      text,
-      ass,
-      vertical: assAlignmentVertical(alignment),
-      horizontal: assAlignmentHorizontal(alignment),
-    };
+  const push = (item: OverlayCueItem) => {
     const prevGroup = groups[groups.length - 1];
     const prev = prevGroup?.[prevGroup.length - 1];
     if (
@@ -131,6 +118,50 @@ function buildOverlayGroups(
     } else {
       groups.push([item]);
     }
+  };
+
+  for (const id of ids) {
+    const cue = cues.find((c) => c.id === id);
+    if (!cue) continue;
+    const ass = getCueStyle(cue);
+    const text = ass?.text ?? '';
+    // Tag-only cue → renders nothing, same contract as before.
+    if (!text) continue;
+
+    // A cue may carry SEVERAL alignment runs (two speakers concatenated into
+    // one Dialogue event, e.g. `{n8}TV line character line`). Each run is
+    // placed independently so the character's line lands at the bottom while
+    // the sign line stays on top. Single-run cues (the common case) keep the
+    // exact previous behaviour.
+    const runs = splitAssRuns(cue.text);
+    if (runs.length > 1) {
+      runs.forEach((run, runIndex) => {
+        push({
+          key: cue.id * 100 + runIndex,
+          text: run.text,
+          ass: {
+            text: run.text,
+            alignment: run.alignment,
+            fontSize: run.fontSize,
+            color: run.color,
+            bold: run.bold,
+            italic: run.italic,
+          },
+          vertical: assAlignmentVertical(run.alignment),
+          horizontal: assAlignmentHorizontal(run.alignment),
+        });
+      });
+      continue;
+    }
+
+    const alignment = ass?.alignment ?? null;
+    push({
+      key: cue.id,
+      text,
+      ass,
+      vertical: assAlignmentVertical(alignment),
+      horizontal: assAlignmentHorizontal(alignment),
+    });
   }
   return groups;
 }

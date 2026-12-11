@@ -22,6 +22,7 @@ import {
   type SubtitleCue,
 } from '../src/features/player/subtitle-reader';
 import { SubtitleOverlay } from '@/components/player/SubtitleOverlay';
+import { splitAssRuns } from '@/features/player/subtitle-style';
 
 const appearance = {
   fontSize: 20,
@@ -166,5 +167,111 @@ describe('SubtitleOverlay — same-time multi-cue stacking', () => {
     );
     expect(overlay.textContent).toBe('代表');
     cleanup();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ONE cue carrying TWO alignment runs.
+//
+// Some releases emulate two simultaneous speakers inside a single Dialogue
+// event by concatenating both lines and marking only the sign line with
+// {\an8} — rendering that as one block puts the character's reply on TOP
+// too, so the bottom line looks missing. A cue that really carries several
+// \an switches must be split and placed independently.
+// ---------------------------------------------------------------------------
+describe('SubtitleOverlay — multiple alignment runs inside one cue', () => {
+  function blocksOf(container: HTMLElement) {
+    return [...container.querySelectorAll('.entei-subtitle-overlay')].map((el) => ({
+      align: el.getAttribute('data-ass-align'),
+      lines: [...el.querySelectorAll('p')].map((p) => p.textContent),
+    }));
+  }
+
+  it('keeps a single-\an cue as one block (unchanged behaviour)', () => {
+    const cues: SubtitleCue[] = [
+      { id: 0, start: 15.77, end: 18.35, text: '{\\an8}それは 群れの数にも影響し おっかしいなあ' },
+    ];
+    const { container } = render(<SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />);
+    expect(blocksOf(container)).toEqual([
+      { align: 'top-center', lines: ['それは 群れの数にも影響し おっかしいなあ'] },
+    ]);
+    cleanup();
+  });
+
+  it('renders one block per switch when a cue carries several', () => {
+    const cues: SubtitleCue[] = [
+      { id: 0, start: 15.77, end: 18.35, text: '{\\an8}それは 群れの数にも影響し {\\an2}おっかしいなあ' },
+    ];
+    const { container } = render(<SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />);
+    expect(blocksOf(container)).toEqual([
+      { align: 'top-center', lines: ['それは 群れの数にも影響し'] },
+      { align: 'bottom-center', lines: ['おっかしいなあ'] },
+    ]);
+    cleanup();
+  });
+
+  it('keeps a leading untagged (bottom) run before the top run', () => {
+    const cues: SubtitleCue[] = [
+      { id: 0, start: 18.35, end: 18.89, text: 'おっかしいなあ {\\an8}群れが隣接すると…' },
+    ];
+    const { container } = render(<SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />);
+    expect(blocksOf(container)).toEqual([
+      { align: 'bottom-center', lines: ['おっかしいなあ'] },
+      { align: 'top-center', lines: ['群れが隣接すると…'] },
+    ]);
+    cleanup();
+  });
+});
+
+describe('splitAssRuns', () => {
+  it('returns a single run for a cue without tags', () => {
+    expect(splitAssRuns('ただの字幕')).toEqual([
+      { text: 'ただの字幕', alignment: null, fontSize: null, color: null, bold: null, italic: null },
+    ]);
+  });
+
+  it('returns a single run when the tag appears once at the start', () => {
+    const runs = splitAssRuns('{\\an8}それは 群れの数にも影響し おっかしいなあ');
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      text: 'それは 群れの数にも影響し おっかしいなあ',
+      alignment: 8,
+    });
+  });
+
+  it('splits at every switch and keeps the style in force per run', () => {
+    const runs = splitAssRuns('{\\an8\\fs30}上{\\an2}下');
+    expect(runs.map((r) => [r.text, r.alignment, r.fontSize])).toEqual([
+      ['上', 8, 30],
+      ['下', 2, 30],
+    ]);
+  });
+
+  it('keeps a leading untagged run at the inherited alignment', () => {
+    const runs = splitAssRuns('おっかしいなあ {\\an8}群れが隣接すると…');
+    expect(runs.map((r) => [r.text, r.alignment])).toEqual([
+      ['おっかしいなあ', null],
+      ['群れが隣接すると…', 8],
+    ]);
+  });
+
+  it('does not split on size / colour / bold tags', () => {
+    const runs = splitAssRuns('{\\an8\\fs40}A{\\c&H0000FF&}B{\\b1}C');
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      text: 'ABC',
+      alignment: 8,
+      fontSize: 40,
+      color: 'rgb(255, 0, 0)',
+      bold: true,
+    });
+  });
+
+  it('drops empty runs and converts a hard break to a newline', () => {
+    expect(splitAssRuns('{\\an8}')).toEqual([]);
+    const runs = splitAssRuns('{\\an8}A\\NB');
+    expect(runs).toEqual([
+      { text: 'A\nB', alignment: 8, fontSize: null, color: null, bold: null, italic: null },
+    ]);
   });
 });

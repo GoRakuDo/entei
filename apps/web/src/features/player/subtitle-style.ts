@@ -101,6 +101,87 @@ export function assAlignmentHorizontal(
 }
 
 /**
+ * One alignment run of a cue's display text.
+ */
+export interface AssTextRun {
+  /** Display text of this run (tags stripped, `\N` → `\n`, trimmed). */
+  text: string;
+  /** `\anN` in force for this run, or null when no `\an` was seen yet. */
+  alignment: number | null;
+  fontSize: number | null;
+  color: string | null;
+  bold: boolean | null;
+  italic: boolean | null;
+}
+
+/**
+ * Split a cue's raw text into runs that each carry their own alignment.
+ *
+ * WHY: some releases (SubsPlease among them) emulate two simultaneous speakers
+ * — a sign/TV line on top and a character line at the bottom — inside ONE
+ * Dialogue event by concatenating the two lines and marking only the top one
+ * with `{\an8}`, e.g.
+ *
+ *     {\an8}それは 群れの数にも影響し おっかしいなあ
+ *
+ * Rendering that as a single block puts the character's line at the top too,
+ * which is the "the other speaker never appears" bug. Splitting at every `\an`
+ * switch gives one run per alignment, so the overlay can place them
+ * independently.
+ *
+ * Files that put `\an` once at the start produce exactly ONE run and behave
+ * exactly as before (the caller keeps the single-block fast path).
+ *
+ * `\an` is the ONLY tag that starts a new run: size/colour/bold/italic changes
+ * stay inline within the current run, they never split a line.
+ */
+export function splitAssRuns(rawText: string): AssTextRun[] {
+  const runs: AssTextRun[] = [];
+  const style = {
+    alignment: null as number | null,
+    fontSize: null as number | null,
+    color: null as string | null,
+    bold: null as boolean | null,
+    italic: null as boolean | null,
+  };
+  let buffer = '';
+
+  const flush = () => {
+    const text = buffer.replace(/\\[Nn]/g, '\n').trim();
+    buffer = '';
+    if (text.length === 0) return;
+    runs.push({ text, ...style });
+  };
+
+  // A `{` preceded by a backslash (`\{`) is an escaped literal brace, not a
+  // tag-block opener — same contract as interpretAssDisplay.
+  const blockRegex = /(?<!\\){([^{}]*)\}/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = blockRegex.exec(rawText)) !== null) {
+    buffer += rawText.slice(cursor, match.index);
+    cursor = match.index + match[0].length;
+    const body = match[1] ?? '';
+    const alignmentBefore = style.alignment;
+    // Reuse the single-value interpreter so tag semantics never drift.
+    const probe = { text: '', ...style };
+    interpretTagBlock(body, probe);
+    // Alignment switch → close the run that was in force BEFORE the tag.
+    if (probe.alignment !== alignmentBefore) flush();
+    style.alignment = probe.alignment;
+    style.fontSize = probe.fontSize;
+    style.color = probe.color;
+    style.bold = probe.bold;
+    style.italic = probe.italic;
+  }
+  buffer += rawText.slice(cursor);
+  flush();
+
+  return runs;
+}
+
+/**
  * Interpret ASS override tags in a cue's raw text for display.
  * Pure: the input text is never mutated and `SubtitleCue.text` stays raw.
  */
