@@ -34,7 +34,11 @@
   display: flex;
   flex-direction: column;
   width: 100%;
-  min-height: 100dvh;
+  /* The title bar is sticky and IN FLOW, so it already consumes
+     --entei-titlebar-offset at the top of the page. Claiming a full 100dvh
+     here made the document 36px taller than the viewport, which produced a
+     scrollbar on a page whose content already fits. */
+  min-height: calc(100dvh - var(--entei-titlebar-offset));
 }
 
 /* ==========================================================================
@@ -2144,7 +2148,7 @@
     flex-direction: row;
     align-items: stretch;
     gap: 0;
-    min-height: 100dvh;
+    min-height: calc(100dvh - var(--entei-titlebar-offset));
   }
 
   .entei-settings-mobile-header {
@@ -2181,11 +2185,10 @@
     /* Full-width pane (flexes to fill the space right of the docked
        sidebar). The header + card column center themselves inside it via
        their own `margin-inline: auto`, so wide viewports keep a balanced
-       layout with no one-sided void. The top padding clears the title bar
-       (0px in the browser, 36px in Tauri) so the H1 title surfaces cleanly
-       just below it instead of hiding behind it. */
-    padding: calc(var(--entei-titlebar-offset) + var(--entei-space-24))
-      var(--entei-gutter) var(--entei-space-64);
+       layout with no one-sided void. The title bar already sits above the
+       shell in flow, so the pane only needs its own 24px breathing room —
+       adding --entei-titlebar-offset again double-counted it. */
+    padding: var(--entei-space-24) var(--entei-gutter) var(--entei-space-64);
   }
 
   /* Desktop language card: title on left, select on right */
