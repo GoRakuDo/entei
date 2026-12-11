@@ -147,3 +147,45 @@ describe('player.css — data-ass-align vertical alignment rules', () => {
     expect(rule_).toContain('bottom: min(');
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  Regression: the overlay must never stretch between BOTH edges.             */
+/*                                                                             */
+/*  On an alignment switch `bottom` goes 96px → `auto`. `auto` is not          */
+/*  interpolable, so with `transition: bottom …, top …` the browser kept the    */
+/*  OLD 96px for the whole 200ms while `top` was already animating — the box   */
+/*  stretched from the top edge all the way down to the bottom edge. Each      */
+/*  branch must transition only the edge that positions it.                    */
+/* -------------------------------------------------------------------------- */
+describe('player.css — overlay transitions exactly one edge', () => {
+  /** Slice the declaration block that starts at `selector`. */
+  function block(css: string, selector: string): string {
+    const start = css.indexOf(selector);
+    expect(start, `rule for ${selector}`).toBeGreaterThanOrEqual(0);
+    return css.slice(start, css.indexOf('}', start) + 1);
+  }
+
+  it('base overlay transitions `bottom` only (never `top`)', () => {
+    const base = block(playerCss, '.entei-subtitle-overlay {');
+    expect(base).toContain('transition: bottom var(--entei-duration-normal)');
+    expect(base).not.toMatch(/transition:[^;]*\btop\b/);
+  });
+
+  it('top-aligned overlay transitions `top` only', () => {
+    const topBlock = block(
+      playerCss,
+      ".entei-subtitle-overlay[data-ass-align^='top'] {",
+    );
+    expect(topBlock).toContain('transition: top var(--entei-duration-normal)');
+    expect(topBlock).not.toMatch(/transition:[^;]*\bbottom\b/);
+  });
+
+  it('middle-aligned overlay transitions `top` only', () => {
+    const middleBlock = block(
+      playerCss,
+      ".entei-subtitle-overlay[data-ass-align^='middle'] {",
+    );
+    expect(middleBlock).toContain('transition: top var(--entei-duration-normal)');
+    expect(middleBlock).not.toMatch(/transition:[^;]*\bbottom\b/);
+  });
+});

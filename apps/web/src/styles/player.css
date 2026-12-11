@@ -563,24 +563,34 @@ html.entei-native-video .entei-player-video {
   background-color: oklch(0% 0 0 / 0.72); /* fallback; inline style overrides */
   pointer-events: auto;
   user-select: text;
-  transition:
-    bottom var(--entei-duration-normal) var(--entei-ease-productive),
-    top var(--entei-duration-normal) var(--entei-ease-productive);
+  /* Only the axis that actually positions the block may animate. Animating
+     BOTH edges is what made the overlay stretch from the top all the way to
+     the bottom for one frame: on an alignment switch `bottom` goes 96px →
+     `auto`, which is not interpolable, so it kept the old 96px for the whole
+     transition while `top` was already animating. The alignment rules below
+     swap this to `top` for top/middle blocks. */
+  transition: bottom var(--entei-duration-normal) var(--entei-ease-productive);
   /* Prevent overlay from obstructing controls touch targets */
 }
 
 /* --- Vertical alignment via data-ass-align ("<vertical>-<horizontal>"). ---
    Inline `top` / `bottom` / `transform` were removed from SubtitleOverlay so
    the chrome-retreat rules below (higher specificity) can override them.
-   Bottom (default) falls through to the base rule's `bottom` above. */
+   Bottom (default) falls through to the base rule's `bottom` above.
+
+   Each branch transitions ONLY its own edge: `bottom: auto` cannot be
+   interpolated, so transitioning both edges at once stretched the box from
+   the top edge down to the bottom edge during the swap. */
 .entei-subtitle-overlay[data-ass-align^='top'] {
   top: var(--entei-space-24);
   bottom: auto;
+  transition: top var(--entei-duration-normal) var(--entei-ease-productive);
 }
 .entei-subtitle-overlay[data-ass-align^='middle'] {
   top: 50%;
   bottom: auto;
   transform: translate(-50%, -50%);
+  transition: top var(--entei-duration-normal) var(--entei-ease-productive);
 }
 /* Horizontal transform correction: base rule centers with
    `left: 50%; transform: translateX(-50%)`. When the block is pinned to a
