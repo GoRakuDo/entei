@@ -7,6 +7,9 @@ Default permissions for the subtitles plugin: native subtitle parsing, media fil
 - `allow-subtitles-parse`
 - `allow-subtitles-parse-filename`
 - `allow-subtitles-estimate-lazy-sync`
+- `allow-subtitles-shift-cues-by-offset`
+- `allow-jimaku-sync-to-reference`
+- `allow-jimaku-sync-to-audio`
 
 ## Permission Table
 
@@ -16,6 +19,58 @@ Default permissions for the subtitles plugin: native subtitle parsing, media fil
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`subtitles:allow-jimaku-sync-to-audio`
+
+</td>
+<td>
+
+Enables the jimaku_sync_to_audio command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:deny-jimaku-sync-to-audio`
+
+</td>
+<td>
+
+Denies the jimaku_sync_to_audio command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:allow-jimaku-sync-to-reference`
+
+</td>
+<td>
+
+Enables the jimaku_sync_to_reference command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:deny-jimaku-sync-to-reference`
+
+</td>
+<td>
+
+Denies the jimaku_sync_to_reference command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -91,6 +146,32 @@ Enables the subtitles_parse_filename command without any pre-configured scope.
 <td>
 
 Denies the subtitles_parse_filename command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:allow-subtitles-shift-cues-by-offset`
+
+</td>
+<td>
+
+Enables the subtitles_shift_cues_by_offset command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:deny-subtitles-shift-cues-by-offset`
+
+</td>
+<td>
+
+Denies the subtitles_shift_cues_by_offset command without any pre-configured scope.
 
 </td>
 </tr>

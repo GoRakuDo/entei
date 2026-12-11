@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-jimaku-sync-to-reference"
+description = "Enables the jimaku_sync_to_reference command without any pre-configured scope."
+commands.allow = ["jimaku_sync_to_reference"]
+
+[[permission]]
+identifier = "deny-jimaku-sync-to-reference"
+description = "Denies the jimaku_sync_to_reference command without any pre-configured scope."
+commands.deny = ["jimaku_sync_to_reference"]

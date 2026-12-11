@@ -231,3 +231,56 @@ pub fn estimate_offset_ms(
 fn js_round(value: f64) -> f64 {
     (value + 0.5).floor()
 }
+
+/// Apply a constant offset (ms) to cues: shift `start` / `end`, clamp
+/// negative starts to 0, and drop cues that collapse to a non-positive
+/// length (the same rule the parser uses). IDs are reindexed by position.
+/// The display is always derived from the ORIGINAL base cues, so repeated
+/// applications never accumulate drift.
+///
+/// Line-by-line port of `shiftCuesByOffset` in
+/// `apps/web/src/features/player/lazy-sync.ts`:
+///
+/// - `offset_ms` is milliseconds (matches the TS `offsetMs: number`);
+///   internally it is divided by 1000.0 exactly like the TS
+///   `offsetMs / 1000`, so the addition happens in the same IEEE-754
+///   order and no extra rounding difference is introduced.
+/// - An offset of 0 (the TS `offsetMs === 0` early return) is an identity
+///   apart from the ID reindex, which the TS version also performs.
+/// - The TS `Number.isFinite(offsetMs)` guard is a no-op here: an `i64`
+///   offset is always finite.
+/// - Starts clamp at 0 (`Math.max(0, …)`), ends clamp at the (clamped)
+///   start (`Math.max(start, …)`), and a cue is dropped when `end <= start`
+///   — identical conditions to the TS loop.
+/// - Order is preserved and the input slice is never mutated (the TS
+///   version builds a new array too).
+pub fn shift_cues_by_offset(cues: &[SubtitleCue], offset_ms: i64) -> Vec<SubtitleCue> {
+    if offset_ms == 0 {
+        return cues
+            .iter()
+            .enumerate()
+            .map(|(id, cue)| SubtitleCue {
+                id,
+                start: cue.start,
+                end: cue.end,
+                text: cue.text.clone(),
+            })
+            .collect();
+    }
+    let offset_sec = offset_ms as f64 / 1000.0;
+    let mut shifted: Vec<SubtitleCue> = Vec::new();
+    for cue in cues {
+        let start = (cue.start + offset_sec).max(0.0);
+        let end = (cue.end + offset_sec).max(start);
+        if end <= start {
+            continue;
+        }
+        shifted.push(SubtitleCue {
+            id: shifted.len(),
+            start,
+            end,
+            text: cue.text.clone(),
+        });
+    }
+    shifted
+}

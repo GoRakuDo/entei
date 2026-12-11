@@ -7,13 +7,25 @@
 //! returns seconds so it can be added to a cue's `start` / `end` directly.
 //! Both are covered here.
 
-use tauri_plugin_subtitles::{estimate_lazy_sync_offset, estimate_offset_ms, SubtitleCue};
+use tauri_plugin_subtitles::{
+    estimate_lazy_sync_offset, estimate_offset_ms, shift_cues_by_offset, SubtitleCue,
+};
 
 fn cue(id: usize, start: f64, text: &str) -> SubtitleCue {
     SubtitleCue {
         id,
         start,
         end: start + 2.0,
+        text: text.to_string(),
+    }
+}
+
+/// Same as the TS test helper: `end` defaults to `start + 2`.
+fn cue_end(id: usize, start: f64, text: &str, end: f64) -> SubtitleCue {
+    SubtitleCue {
+        id,
+        start,
+        end,
         text: text.to_string(),
     }
 }
@@ -240,9 +252,143 @@ fn detects_the_offset_when_the_reference_has_extra_sign_cues() {
 
 #[test]
 fn a_sub_frame_offset_is_reported_as_zero() {
-    // 50 ms is below the 100 ms sub-frame threshold.
+        // 50 ms is below the 100 ms sub-frame threshold.
     let drift = track(10, 5.0, 0.0, "ja");
     let reference = track(10, 5.0, 0.05, "en");
 
     assert_eq!(estimate_lazy_sync_offset(&reference, &drift), Some(0.0));
+}
+
+// ---------------------------------------------------------------------------
+// shift_cues_by_offset — ported one-to-one from the `shiftCuesByOffset`
+// describe block in `apps/web/tests/lazy-sync.test.ts` (same inputs, same
+// expected values).
+// ---------------------------------------------------------------------------
+
+/// The TS suite's module-level `cues`: [{0, 10, 12, A}, {1, 20, 22, B},
+/// {2, 30, 32, C}] (end defaults to start + 2).
+fn ts_base_cues() -> Vec<SubtitleCue> {
+    vec![
+        cue_end(0, 10.0, "A", 12.0),
+        cue_end(1, 20.0, "B", 22.0),
+        cue_end(2, 30.0, "C", 32.0),
+    ]
+}
+
+#[test]
+fn shift_shifts_start_and_end_by_the_offset() {
+    let cues = ts_base_cues();
+    let shifted = shift_cues_by_offset(&cues, 1500);
+    assert_eq!(shifted[0].start, 11.5);
+    assert_eq!(shifted[0].end, 13.5);
+    assert_eq!(shifted[0].text, "A");
+    assert_eq!(shifted[1].start, 21.5);
+    assert_eq!(shifted[1].end, 23.5);
+}
+
+#[test]
+fn shift_shifts_negatively_and_clamps_starts_to_zero() {
+    let cues = vec![cue_end(0, 1.0, "early", 3.0), cue_end(1, 20.0, "later", 22.0)];
+    let shifted = shift_cues_by_offset(&cues, -2000);
+    assert_eq!(shifted.len(), 2);
+    assert_eq!(shifted[0].start, 0.0);
+    assert_eq!(shifted[0].end, 1.0);
+    assert_eq!(shifted[0].text, "early");
+    assert_eq!(shifted[1].start, 18.0);
+    assert_eq!(shifted[1].end, 20.0);
+    assert_eq!(shifted[1].text, "later");
+}
+
+#[test]
+fn shift_drops_cues_that_collapse_to_non_positive_length() {
+    let collapsed = shift_cues_by_offset(&[cue_end(0, 1.0, "early", 2.0)], -3000);
+    assert!(collapsed.is_empty());
+
+    let partial = shift_cues_by_offset(&[cue_end(0, 1.0, "early", 3.0)], -2500);
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].start, 0.0);
+    assert!(partial[0].end > 0.0);
+}
+
+#[test]
+fn shift_reindexes_ids_and_preserves_text() {
+    let cues = ts_base_cues();
+    let shifted = shift_cues_by_offset(&cues, 500);
+    let ids: Vec<usize> = shifted.iter().map(|c| c.id).collect();
+    assert_eq!(ids, vec![0, 1, 2]);
+    let texts: Vec<&str> = shifted.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, vec!["A", "B", "C"]);
+}
+
+#[test]
+fn shift_returns_equivalent_cues_unchanged_for_a_zero_offset() {
+    let cues = ts_base_cues();
+    let shifted = shift_cues_by_offset(&cues, 0);
+    let starts: Vec<f64> = shifted.iter().map(|c| c.start).collect();
+    assert_eq!(starts, vec![10.0, 20.0, 30.0]);
+    // Identity apart from the ID reindex: end / text are untouched.
+    for (original, shifted) in cues.iter().zip(shifted.iter()) {
+        assert_eq!(shifted.id, original.id);
+        assert_eq!(shifted.end, original.end);
+        assert_eq!(shifted.text, original.text);
+    }
+}
+
+#[test]
+fn shift_accepts_an_empty_slice() {
+    assert!(shift_cues_by_offset(&[], 1500).is_empty());
+    assert!(shift_cues_by_offset(&[], 0).is_empty());
+    assert!(shift_cues_by_offset(&[], -2000).is_empty());
+}
+
+#[test]
+fn shift_does_not_round_away_fractional_milliseconds() {
+    // 80 ms and 250 ms must land on the exact same f64 the TS version
+    // produces (`offsetMs / 1000` then a single add) — no rounding step.
+    let cues = ts_base_cues();
+    let shifted_80 = shift_cues_by_offset(&cues, 80);
+    assert_eq!(shifted_80[0].start, 10.0 + 80.0_f64 / 1000.0);
+    assert_eq!(shifted_80[0].start, 10.08);
+
+    let shifted_250 = shift_cues_by_offset(&cues, 250);
+    assert_eq!(shifted_250[1].start, 20.0 + 250.0_f64 / 1000.0);
+    assert_eq!(shifted_250[1].start, 20.25);
+
+    // A fractional-ms offset produces a fractional-second result too.
+    let shifted_830 = shift_cues_by_offset(&cues, 830);
+    assert_eq!(shifted_830[2].start, 30.0 + 830.0_f64 / 1000.0);
+    assert_eq!(shifted_830[2].start, 30.83);
+}
+
+#[test]
+fn shift_preserves_order() {
+    // Out-of-order input is not re-sorted — the TS version does not sort.
+    let cues = vec![cue_end(0, 30.0, "C", 32.0), cue_end(1, 10.0, "A", 12.0)];
+    let shifted = shift_cues_by_offset(&cues, 1000);
+    let texts: Vec<&str> = shifted.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, vec!["C", "A"]);
+}
+
+#[test]
+fn shift_does_not_mutate_the_input_slice() {
+    let cues = ts_base_cues();
+    let before = cues.clone();
+    let _ = shift_cues_by_offset(&cues, 1500);
+    let _ = shift_cues_by_offset(&cues, -2000);
+    let _ = shift_cues_by_offset(&cues, 0);
+    assert_eq!(cues, before, "the input slice must stay untouched");
+    // The returned Vec is independent of the input.
+    let shifted = shift_cues_by_offset(&cues, 1500);
+    assert_ne!(shifted[0].start, cues[0].start);
+    assert_eq!(cues, before);
+}
+
+#[test]
+fn shift_moves_every_cue_backward_for_a_negative_offset() {
+    let cues = ts_base_cues();
+    let shifted = shift_cues_by_offset(&cues, -500);
+    for (original, shifted) in cues.iter().zip(shifted.iter()) {
+        assert_eq!(shifted.start, original.start - 0.5);
+        assert_eq!(shifted.end, original.end - 0.5);
+    }
 }

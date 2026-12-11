@@ -6,4 +6,7 @@ permissions = [
   "allow-subtitles-parse",
   "allow-subtitles-parse-filename",
   "allow-subtitles-estimate-lazy-sync",
+  "allow-subtitles-shift-cues-by-offset",
+  "allow-jimaku-sync-to-reference",
+  "allow-jimaku-sync-to-audio",
 ]

@@ -295,6 +295,30 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the jimaku_sync_to_audio command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-jimaku-sync-to-audio",
+          "markdownDescription": "Enables the jimaku_sync_to_audio command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the jimaku_sync_to_audio command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-jimaku-sync-to-audio",
+          "markdownDescription": "Denies the jimaku_sync_to_audio command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the jimaku_sync_to_reference command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-jimaku-sync-to-reference",
+          "markdownDescription": "Enables the jimaku_sync_to_reference command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the jimaku_sync_to_reference command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-jimaku-sync-to-reference",
+          "markdownDescription": "Denies the jimaku_sync_to_reference command without any pre-configured scope."
+        },
+        {
           "description": "Enables the subtitles_estimate_lazy_sync command without any pre-configured scope.",
           "type": "string",
           "const": "allow-subtitles-estimate-lazy-sync",
@@ -331,10 +355,22 @@
           "markdownDescription": "Denies the subtitles_parse_filename command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`",
+          "description": "Enables the subtitles_shift_cues_by_offset command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-subtitles-shift-cues-by-offset",
+          "markdownDescription": "Enables the subtitles_shift_cues_by_offset command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the subtitles_shift_cues_by_offset command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-subtitles-shift-cues-by-offset",
+          "markdownDescription": "Denies the subtitles_shift_cues_by_offset command without any pre-configured scope."
+        },
+        {
+          "description": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`\n- `allow-subtitles-shift-cues-by-offset`\n- `allow-jimaku-sync-to-reference`\n- `allow-jimaku-sync-to-audio`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`"
+          "markdownDescription": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`\n- `allow-subtitles-shift-cues-by-offset`\n- `allow-jimaku-sync-to-reference`\n- `allow-jimaku-sync-to-audio`"
         }
       ]
     }
