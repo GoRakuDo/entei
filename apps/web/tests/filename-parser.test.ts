@@ -85,9 +85,9 @@ describe('parseMediaFileName', () => {
     });
   });
 
-  it('BUG 1: "Frieren Season 2 - 05.mkv" → episode 5 (last standalone token)', () => {
+  it('BUG 1: "Frieren Season 2 - 05.mkv" → episode 5 (last standalone token, trailing season stripped)', () => {
     expect(parseMediaFileName('Frieren Season 2 - 05.mkv')).toEqual({
-      title: 'Frieren Season 2',
+      title: 'Frieren',
       episode: 5,
     });
   });
@@ -142,5 +142,42 @@ describe('parseMediaFileName', () => {
     expect(
       parseMediaFileName('Kimi no Na wa. (2016) (BD 1080p JPN).mkv'),
     ).toEqual({ title: 'Kimi no Na wa', episode: null });
+  });
+
+  // Trailing-season strip: a short-season marker stuck to the title end
+  // breaks catalog search ("Sousou no Frieren S2" → "Tidak ada hasil").
+  it('strips a trailing S2 season marker from the title', () => {
+    expect(
+      parseMediaFileName(
+        '[SubsPlease] Sousou no Frieren S2 - 04 (1080p) [698a197a].mkv',
+      ),
+    ).toEqual({ title: 'Sousou no Frieren', episode: 4 });
+  });
+
+  it('strips a trailing "2nd Season" marker from the title', () => {
+    expect(parseMediaFileName('Frieren 2nd Season - 05.mkv')).toEqual({
+      title: 'Frieren',
+      episode: 5,
+    });
+  });
+
+  it('does not empty the title when the whole name is a season marker', () => {
+    const parsed = parseMediaFileName('S2 - 04.mkv');
+    expect(parsed.title).not.toBe('');
+    expect(parsed.episode).toBe(4);
+  });
+
+  it('keeps a zero number in the title (not a season marker)', () => {
+    expect(parseMediaFileName('Steins;Gate 0 - 04.mkv')).toEqual({
+      title: 'Steins;Gate 0',
+      episode: 4,
+    });
+  });
+
+  it('strips only one trailing season marker (no chaining)', () => {
+    expect(parseMediaFileName('Frieren S2 S3 - 04.mkv')).toEqual({
+      title: 'Frieren S2',
+      episode: 4,
+    });
   });
 });

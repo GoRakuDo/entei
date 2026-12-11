@@ -24,15 +24,50 @@ const VARIANT_ENTRY_RE =
   /(?:\b(?:season|series)[\s._-]*\d+\b|\bs\d+\b|\b(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth)\s+season\b|\bmovie\b|!!)/i;
 const MIN_ENTRY_SCORE = 50;
 
+/**
+ * A season marker inside the media filename / path / query. Mirrors the
+ * filename-parser's vocabulary: `S2` / `Season 2` / `2nd Season` / `2ndSeason`
+ * / `second` / `!!`. The `!!` and `second` forms mean season 2 (the K-ON!!
+ * sequel notation), so they resolve to `2` rather than being dropped.
+ */
+const SEASON_HINT_RE =
+  /\bseason[\s._-]*(\d+)\b|\bs(\d+)\b|\b(\d+)(?:st|nd|rd|th)[\s._-]*season\b|\bsecond\b|!!/i;
+
+/** Extract the season number a media filename / path / query points at. */
+export function extractSeasonHint(context: string): number | null {
+  const m = SEASON_HINT_RE.exec(context);
+  if (!m) return null;
+  const num = m[1] ?? m[2] ?? m[3];
+  const parsed = num ? Number.parseInt(num, 10) : NaN;
+  return Number.isFinite(parsed) ? parsed : 2; // "second" / "!!" → 2
+}
+
+/**
+ * Whether an entry's title denotes the given season. Season 2 keeps the
+ * permissive `SEASON_2_ENTRY_RE` (it must still match the `K-ON!!` sequel
+ * notation); other seasons match the explicit season forms.
+ */
+function entryHasSeason(name: string, season: number): boolean {
+  if (season === 2) return SEASON_2_ENTRY_RE.test(name);
+  const suffix = season === 1 ? 'st' : season === 3 ? 'rd' : season === 4 ? 'th' : 'th';
+  return new RegExp(
+    `\\bseason[\\s._-]*${season}\\b|\\bs${season}\\b|\\b${season}${suffix}[\\s._-]*season\\b`,
+    'i',
+  ).test(name);
+}
+
 interface MediaPathHints {
+  season: number | null;
   season2: boolean;
   movie: boolean;
 }
 
 function getMediaPathHints(mediaPath: string, query: string): MediaPathHints {
   const context = `${mediaPath} ${query}`;
+  const season = extractSeasonHint(context);
   return {
-    season2: /(?:\bseason[\s._-]*2\b|\bs2\b|\bsecond\b|!!)/i.test(context),
+    season,
+    season2: season === 2,
     movie: /\bmovie\b/i.test(context),
   };
 }
@@ -67,18 +102,21 @@ export function pickJimakuEntry(
   if (!normalizedQuery) return null;
 
   const hints = getMediaPathHints(mediaPath, query);
+  // TS cannot narrow `hints.season` inside the closures below, so lift the
+  // scalar out once (it never changes for the lifetime of this call).
+  const hintSeason = hints.season;
   const exactEntries = entries.filter(
     (entry) => normalizeTitle(entry.name) === normalizedQuery,
   );
   // Exact match remains the first preference. When punctuation normalization
   // makes several variants exact (K-ON! / K-ON!!), use explicit context to
   // choose the matching variant; otherwise server order breaks the tie.
-  if (exactEntries.length > 0 && !hints.season2 && !hints.movie) {
+  if (exactEntries.length > 0 && hintSeason === null && !hints.movie) {
     return exactEntries.find((entry) => !VARIANT_ENTRY_RE.test(entry.name)) ?? exactEntries[0] ?? null;
   }
-  if (hints.season2) {
-    const exactSeason2 = exactEntries.find((entry) => SEASON_2_ENTRY_RE.test(entry.name));
-    if (exactSeason2) return exactSeason2;
+  if (hintSeason !== null) {
+    const exactSeason = exactEntries.find((entry) => entryHasSeason(entry.name, hintSeason));
+    if (exactSeason) return exactSeason;
   }
   if (hints.movie) {
     const exactMovie = exactEntries.find((entry) => MOVIE_ENTRY_RE.test(entry.name));
@@ -99,12 +137,12 @@ export function pickJimakuEntry(
     if (!contains) continue;
 
     let score = 60;
-    const isSeason2Entry = SEASON_2_ENTRY_RE.test(entry.name);
+    const isSeasonEntry = hints.season !== null && entryHasSeason(entry.name, hints.season);
     const isMovieEntry = MOVIE_ENTRY_RE.test(entry.name);
     const isVariantEntry = VARIANT_ENTRY_RE.test(entry.name);
 
-    if (hints.season2) {
-      score += isSeason2Entry ? 50 : -30;
+    if (hints.season !== null) {
+      score += isSeasonEntry ? 50 : -30;
     } else if (hints.movie) {
       score += isMovieEntry ? 50 : -30;
     } else {

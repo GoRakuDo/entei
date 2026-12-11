@@ -39,6 +39,18 @@ const EMPTY_PAREN_RE = /\([^()\p{L}\p{N}]*\)|（[^（）\p{L}\p{N}]*）/gu;
 const SEPARATOR_RE = /[._]+/g;
 const WHITESPACE_RE = /\s+/g;
 
+/** Trim trailing separators (dashes etc.) left by the episode cut. */
+const TRAILING_SEPARATOR_RE = /[\s-–]+$/g;
+
+/**
+ * A season marker sitting at the very END of the title (after the episode
+ * cut and trailing-separator trim). Mirrors the Rust `trailing_season_re`.
+ * `Part 2` / `Part II` are deliberately NOT matched — they can be part of
+ * the work's own title.
+ */
+const TRAILING_SEASON_RE =
+  /(?:\s*[-–]?\s*)(?:s\d{1,2}|season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s*season)$/i;
+
 /** Episode markers, in priority order (first match wins). */
 const EPISODE_PATTERNS: RegExp[] = [
   /(?<![A-Za-z])(?:S\d{1,2})?[Ee][Pp]?\s*(\d{1,3})/i, // EP01 / E01 / S01E01
@@ -118,7 +130,20 @@ function findEpisodeMatch(name: string): EpisodeMatch | null {
 function extractTitle(name: string, match: EpisodeMatch | null): string {
   if (match && match.index > 0) name = name.slice(0, match.index);
   // Trim trailing separators (dashes etc.) left by the episode cut.
-  return name.replace(/[\s-–]+$/g, '').trim();
+  let title = name.replace(TRAILING_SEPARATOR_RE, '').trim();
+  // Drop a season marker still stuck to the end of the title ("... Frieren
+  // S2" → "... Frieren"), so a shortened season tag cannot break catalog
+  // search. Applied ONCE (a single exec, not a global replace) so
+  // "Frieren S2 S3" only loses the trailing "S3". The trailing separator
+  // trim runs again because the matched marker may carry a leading dash.
+  // Never applied when it would empty the title ("S2 - 04" keeps "S2" as a
+  // usable fallback).
+  const season = TRAILING_SEASON_RE.exec(title);
+  if (season) {
+    const stripped = title.slice(0, season.index).replace(TRAILING_SEPARATOR_RE, '').trim();
+    if (stripped !== '') title = stripped;
+  }
+  return title;
 }
 
 /** Parse a media file name into { title, episode }. */

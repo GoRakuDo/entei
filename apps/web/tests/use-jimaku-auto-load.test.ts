@@ -107,6 +107,19 @@ describe('pickJimakuEntry', () => {
     expect(result?.id).toBe(3);
   });
 
+  it('prefers the 2nd-Season entry when the filename carries an S2 marker', () => {
+    // Reported case: [SubsPlease] Sousou no Frieren S2 - 04 (1080p) ....mkv
+    // The title is stripped to "Sousou no Frieren", but the S2 hint in the
+    // filename must prefer the "2nd Season" catalog entry over the base one.
+    const result = pickJimakuEntry(
+      [entry(729, 'Sousou no Frieren'), entry(730, 'Sousou no Frieren 2nd Season')],
+      'Sousou no Frieren',
+      '[SubsPlease] Sousou no Frieren S2 - 04 (1080p) [698a197a].mkv',
+    );
+    expect(result?.id).toBe(730);
+    expect(result?.name).toBe('Sousou no Frieren 2nd Season');
+  });
+
   it('keeps the exact Meitantei entry as the first preference', () => {
     const result = pickJimakuEntry(
       [entry(12426, 'Meitantei no Mama de Ite', false), entry(8, 'Chef wa Meitantei', false)],

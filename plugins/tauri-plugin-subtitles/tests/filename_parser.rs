@@ -89,13 +89,6 @@ fn a_year_is_not_an_episode() {
 }
 
 #[test]
-fn uses_the_last_standalone_token_as_the_episode() {
-    let parsed = parse_filename("Frieren Season 2 - 05.mkv");
-    assert_eq!(parsed.title, "Frieren Season 2");
-    assert_eq!(parsed.episode, Some(5));
-}
-
-#[test]
 fn keeps_a_four_digit_bare_number() {
     let parsed = parse_filename("One Piece - 1099.mp4");
     assert_eq!(parsed.title, "One Piece");
@@ -114,6 +107,61 @@ fn keeps_a_title_from_a_full_path() {
     let parsed = parse_filename("D:/Anime/K-ON!!/Season 2/K-ON!! - 01.mkv");
     assert_eq!(parsed.title, "K-ON!!");
     assert_eq!(parsed.episode, Some(1));
+}
+
+#[test]
+fn strips_a_trailing_s2_season_marker_from_the_title() {
+    // Reported case: the short-season "S2" must be dropped from the title
+    // so the jimaku search does not query "Sousou no Frieren S2".
+    let parsed = parse_filename(
+        "[SubsPlease] Sousou no Frieren S2 - 04 (1080p) [698a197a].mkv",
+    );
+    assert_eq!(parsed.title, "Sousou no Frieren");
+    assert_eq!(parsed.episode, Some(4));
+}
+
+#[test]
+fn strips_a_trailing_season_2_marker_from_the_title() {
+    // Bare standalone number "2" is the episode marker; the title
+    // "Frieren Season 2 - 05" cuts at the bare number, then the trailing
+    // "Season 2" is dropped from the title.
+    let parsed = parse_filename("Frieren Season 2 - 05.mkv");
+    assert_eq!(parsed.title, "Frieren");
+    assert_eq!(parsed.episode, Some(5));
+}
+
+#[test]
+fn strips_a_trailing_2nd_season_marker_from_the_title() {
+    let parsed = parse_filename("Frieren 2nd Season - 05.mkv");
+    assert_eq!(parsed.title, "Frieren");
+    assert_eq!(parsed.episode, Some(5));
+}
+
+#[test]
+fn does_not_empty_the_title_when_the_whole_name_is_a_season_marker() {
+    // "S2 - 04" parses the "04" as the episode; "S2" survives because
+    // stripping it would leave an empty title (a usable fallback beats none).
+    let parsed = parse_filename("S2 - 04.mkv");
+    assert!(!parsed.title.is_empty());
+    assert_eq!(parsed.episode, Some(4));
+}
+
+#[test]
+fn keeps_a_zero_number_in_the_title() {
+    // "Steins;Gate 0" — the standalone "0" is the episode (via bare_number_re),
+    // and it is NOT a season marker, so it stays in the title.
+    let parsed = parse_filename("Steins;Gate 0 - 04.mkv");
+    assert_eq!(parsed.title, "Steins;Gate 0");
+    assert_eq!(parsed.episode, Some(4));
+}
+
+#[test]
+fn strips_only_one_trailing_season_marker() {
+    // "Frieren S2 S3" → the trailing "S3" is removed once; "S2" remains so
+    // the removal never chains.
+    let parsed = parse_filename("Frieren S2 S3 - 04.mkv");
+    assert_eq!(parsed.title, "Frieren S2");
+    assert_eq!(parsed.episode, Some(4));
 }
 
 #[test]

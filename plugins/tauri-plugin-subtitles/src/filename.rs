@@ -101,6 +101,20 @@ fn trailing_separator_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[\s\-–]+$").expect("trailing separator regex"))
 }
 
+/// A season marker sitting at the very END of the title (after the episode
+/// cut and trailing-separator trim). Mirrors the TS `TRAILING_SEASON_RE`.
+/// `Part 2` / `Part II` are deliberately NOT matched — they can be part of
+/// the work's own title.
+fn trailing_season_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:\s*[-–]?\s*)(?:s[0-9]{1,2}|season\s*[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)\s*season)$"#,
+        )
+        .expect("trailing season regex")
+    })
+}
+
 fn context_folder_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -270,15 +284,31 @@ fn extract_title(name: &str, episode_match: Option<&EpisodeMatch>) -> String {
         // Cut before the matched episode marker (EP/E/第n話/SxxExx/1xnn/bare
         // number). Using the same match as `find_episode_match` keeps title
         // and episode consistent (e.g. "Frieren Season 2 - 05" → title keeps
-        // "Season 2 -").
+        // "Season 2 -", which the trailing-season strip below then drops).
         if found.index > 0 {
             name = name[..found.index].to_string();
         }
     }
     // Trim trailing separators (dashes etc.) left by the episode cut.
-    replace_all(trailing_separator_re(), &name, "")
+    let mut title = replace_all(trailing_separator_re(), &name, "")
         .trim()
-        .to_string()
+        .to_string();
+    // Drop a season marker still stuck to the end of the title ("... Frieren
+    // S2" → "... Frieren"), so a shortened season tag cannot break catalog
+    // search. Applied ONCE (a find + manual slice, not a global replace) so
+    // "Frieren S2 S3" only loses the trailing "S3". The trailing separator
+    // trim runs again because the matched marker may carry a leading dash.
+    // Never applied when it would empty the title ("S2 - 04" keeps "S2" as a
+    // usable fallback).
+    if let Ok(Some(found)) = trailing_season_re().find(&title) {
+        let stripped = replace_all(trailing_separator_re(), &title[..found.start()], "")
+            .trim()
+            .to_string();
+        if !stripped.is_empty() {
+            title = stripped;
+        }
+    }
+    title
 }
 
 /// `Number.parseInt(text, 10)`.
