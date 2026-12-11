@@ -3,6 +3,7 @@ import { SUBTITLE_ACCEPT } from '../src/features/player/media-url';
 import {
   detectFormat,
   findActiveCue,
+  mergeRollingCues,
   parseSubtitle,
   validateSubtitle,
   type SubtitleCue,
@@ -820,6 +821,111 @@ describe('findActiveCue', () => {
     const result = findActiveCue(cues, 1.5);
     expect(result?.text).toBe('fractional');
     expect(findActiveCue(cues, 3.7)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rolling (stacked) cue merge — SubsPlease ASS
+// ---------------------------------------------------------------------------
+
+describe('mergeRollingCues', () => {
+  it('collapses a touching A → AB pair into one cue (start=A.start, id=後者)', () => {
+    const cues = [
+      cue(0, 12.0, 12.4, '生息する獲物の 量によって決まります'),
+      cue(1, 12.4, 13.2, '生息する獲物の 量によって決まります 入るわけないか ごめん なんでもない'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.start).toBe(12.0);
+    expect(merged[0]!.end).toBe(13.2);
+    expect(merged[0]!.text).toBe(
+      '生息する獲物の 量によって決まります 入るわけないか ごめん なんでもない',
+    );
+  });
+
+  it('collapses a chain A → AB → ABC into a single cue', () => {
+    const cues = [
+      cue(0, 12.0, 12.4, 'A'),
+      cue(1, 12.4, 12.8, 'A B'),
+      cue(2, 12.8, 13.2, 'A B C'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.start).toBe(12.0);
+    expect(merged[0]!.end).toBe(13.2);
+    expect(merged[0]!.text).toBe('A B C');
+  });
+
+  it('keeps 2 cues when text is not a stacking (A → B)', () => {
+    const cues = [cue(0, 12.0, 12.4, 'A'), cue(1, 12.4, 13.2, 'B')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.text).toBe('A');
+    expect(merged[1]!.text).toBe('B');
+  });
+
+  it('keeps 2 cues when the gap exceeds 0.2 s', () => {
+    const cues = [cue(0, 12.0, 12.4, 'A'), cue(1, 12.9, 13.4, 'A B')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+  });
+
+  it('does NOT merge when the text gets SHORTER (AB → A)', () => {
+    const cues = [cue(0, 12.0, 12.4, 'A B'), cue(1, 12.4, 13.2, 'A')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.text).toBe('A B');
+  });
+
+  it('merges stacking that differs only by full-width / repeated whitespace', () => {
+    const cues = [cue(0, 12.0, 12.4, 'あ い'), cue(1, 12.4, 13.2, 'あ　い う')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(1);
+    // Raw next.text is kept (normalization is comparison-only).
+    expect(merged[0]!.text).toBe('あ　い う');
+  });
+
+  it('keeps ids unique and start ascending after merge', () => {
+    const cues = [
+      cue(0, 1.0, 1.4, 'A'),
+      cue(1, 1.4, 1.8, 'A B'),
+      cue(2, 5.0, 6.0, 'Standalone'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged.map((c) => c.id)).toEqual([0, 1]);
+    expect(merged.map((c) => c.start)).toEqual([1.0, 5.0]);
+    const ids = new Set(merged.map((c) => c.id));
+    expect(ids.size).toBe(merged.length);
+  });
+});
+
+describe('parseSubtitle — rolling ASS merge (SubsPlease fixture)', () => {
+  const assFragment = [
+    '[Script Info]',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    'Dialogue: 0,0:00:12.00,0:00:12.40,Default,,0,0,0,,生息する獲物の 量によって決まります',
+    'Dialogue: 0,0:00:12.40,0:00:13.20,Default,,0,0,0,,生息する獲物の 量によって決まります 入るわけないか ごめん なんでもない',
+  ].join('\n');
+
+  it('returns merged cues directly from the parse entry point', () => {
+    const result = parseSubtitle(assFragment);
+    expect(result.format).toBe('ass');
+    expect(result.cues).toHaveLength(1);
+    expect(result.cues[0]!.start).toBe(12.0);
+    expect(result.cues[0]!.end).toBe(13.2);
+    expect(result.cues[0]!.text).toBe(
+      '生息する獲物の 量によって決まります 入るわけないか ごめん なんでもない',
+    );
+  });
+
+  it('merged cue is active across the whole span and carries full text for mining', () => {
+    const result = parseSubtitle(assFragment);
+    expect(findActiveCue(result.cues, 12.1)?.id).toBe(result.cues[0]!.id);
+    expect(findActiveCue(result.cues, 13.0)?.text).toContain('入るわけないか');
+    // Whole span is one cue — previously the 12.4 boundary split two cues.
+    expect(findActiveCue(result.cues, 12.4)?.text).toContain('量によって決まります');
+    expect(findActiveCue(result.cues, 13.2)).toBeNull();
   });
 });
 

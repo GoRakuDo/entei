@@ -158,7 +158,9 @@ function parseSRT(content: string): SubtitleParseResult {
   }
 
   cues.sort((a, b) => a.start - b.start);
-  const normalized = normalizeCues(cues);
+  // SubsPlease-style rolling (stacked) ASS cues collapse into single cues.
+  const rolled = mergeRollingCues(cues);
+  const normalized = normalizeCues(rolled);
 
   return { cues: normalized, errors, format: 'srt' };
 }
@@ -288,7 +290,10 @@ function parseVTT(content: string): SubtitleParseResult {
   }
 
   cues.sort((a, b) => a.start - b.start);
-  const normalized = normalizeCues(cues);
+  // Rolling merge runs BEFORE same-start normalization so stacked lines that
+  // share a start time are already collapsed (mirrors the SRT path).
+  const rolled = mergeRollingCues(cues);
+  const normalized = normalizeCues(rolled);
 
   return { cues: normalized, errors, format: 'vtt' };
 }
@@ -395,7 +400,7 @@ function parseASS(content: string): SubtitleParseResult {
     if (!text || dialogue.end <= dialogue.start) continue;
     cues.push({ id: cues.length, start: dialogue.start, end: dialogue.end, text });
   }
-  return { cues: normalizeCues(cues), errors, format: 'ass' };
+  return { cues: normalizeCues(mergeRollingCues(cues)), errors, format: 'ass' };
 }
 
 // ---------------------------------------------------------------------------
@@ -560,6 +565,88 @@ function normalizeCues(cues: SubtitleCue[]): SubtitleCue[] {
   });
 
   return merged;
+}
+
+/**
+ * Merge SubsPlease-style rolling (stacked) ASS cues into single cues.
+ *
+ * Fansub ASS (e.g. SubsPlease) frequently emits a rapid pair of Dialogue
+ * lines where the second one REPEATS the first and appends the rest of the
+ * sentence — the overlay therefore flickers short-line → long-line while the
+ * panel shows both rows:
+ *
+ *   id=10  12.00 → 12.40  「生息する獲物の 量によって決まります」
+ *   id=11  12.40 → 13.20  「生息する獲物の 量によって決まります 入るわけないか ごめん なんでもない」
+ *
+ * This collapses such a run into ONE cue that spans from the FIRST line's
+ * start to the LAST line's end, carrying the fullest (last) text.
+ *
+ * A `prev` is absorbed into `next` only when ALL of the following hold:
+ *   1. Touching:      `|next.start - prev.end| <= 0.2 s` (these ASS files
+ *                     chain cues with no gap).
+ *   2. Stacked:       whitespace-normalized `next.text` STARTS WITH
+ *                     normalized `prev.text`.  Normalization folds runs of
+ *                     whitespace (incl. U+3000 ideographic space) to a
+ *                     single space and trims both ends — used for COMPARISON
+ *                     only; the raw `next.text` is kept as the merged text.
+ *   3. Growing:       normalized `next.text` is strictly longer.
+ *
+ * Chains (A → AB → ABC) collapse into a single cue (`start = A.start`,
+ * `end = ABC.end`, `text = ABC.text`).  Cues that do not satisfy every
+ * condition pass through unchanged, and source order is preserved.
+ *
+ * Unlike the YouTube ASR dedup this is format-agnostic and runs on the
+ * normalized cue list of EVERY parser (SRT/VTT/ASS), including cues returned
+ * by the native Rust parser.
+ */
+export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
+  if (cues.length === 0) return [];
+
+  // Mutable working copies — `cues` itself stays readonly.
+  const working = cues.map((cue) => ({ ...cue }));
+  const normalizedTexts = working.map((cue) => normalizeForRollingCompare(cue.text));
+  const merged: SubtitleCue[] = [];
+
+  // `head` is the running representative: the start of a potential rolling
+  // run, carrying the earliest start time.  When `working[i]` extends it we
+  // fold the fuller text/time into `head` instead of pushing either cue yet,
+  // so a chain (A→AB→ABC) collapses in a single pass.
+  let head = working[0]!;
+  let headNorm = normalizedTexts[0]!;
+
+  for (let i = 1; i < working.length; i += 1) {
+    const next = working[i]!;
+    const nextNorm = normalizedTexts[i]!;
+
+    const touching = Math.abs(next.start - head.end) <= 0.2;
+    const stacked = nextNorm.startsWith(headNorm) && nextNorm.length > headNorm.length;
+
+    if (touching && stacked) {
+      // Absorb `head` into `next`: the span now reaches back to head.start
+      // and carries the fuller (next) text.
+      head = { ...next, start: head.start };
+      headNorm = nextNorm;
+      continue;
+    }
+
+    merged.push(head);
+    head = next;
+    headNorm = nextNorm;
+  }
+
+  merged.push(head);
+
+  // Reindex so IDs stay unique and ascending — the single representative id
+  // of a merged run matches its final (fullest) source cue, preserving the
+  // `activeCueId` / panel scroll-key contract.
+  return merged.map((cue, index) => (cue.id === index ? cue : { ...cue, id: index }));
+}
+
+/** Fold whitespace runs (incl. U+3000) to single spaces and trim, for comparison. */
+function normalizeForRollingCompare(text: string): string {
+  return text
+    .replace(/[\s\u3000]+/g, ' ')
+    .trim();
 }
 
 // ---------------------------------------------------------------------------

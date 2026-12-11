@@ -26,6 +26,7 @@ import { traceError, tracedInvoke } from '@/features/trace/trace-logger';
 import { listen } from '@tauri-apps/api/event';
 import type { ScreenshotResult } from '@/features/player/screenshot-capture';
 import {
+  mergeRollingCues,
   parseSubtitle,
   type SubtitleCue,
   type SubtitleError,
@@ -2246,7 +2247,9 @@ export async function parseSubtitleDirect(
         { content, format: format ?? null },
       );
       const parsed = normalizeSubtitleParseResult(raw);
-      if (parsed) return parsed;
+      if (parsed) {
+        return { ...parsed, cues: mergeRollingCues(parsed.cues) };
+      }
     } catch {
       // Native parser unavailable — the TypeScript parser takes over.
     }
