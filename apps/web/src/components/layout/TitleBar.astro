@@ -437,14 +437,38 @@ const isSettingsActive =
     }
 
     /* The Immersion Tools trigger is a client-rendered island, so Astro's
-       scoped rules cannot reach it — `:global` restates the nav button box
-       (icon + label, matching the sibling entries) for the React node. */
+       scoped `.entei-titlebar-btn` (which carries the flex box, height and
+       radius) does NOT reach it — the scope hash is missing on the React node.
+       Restate the full button chrome here, then add the icon+label box. */
     :global(.entei-titlebar-nav .entei-nav-tools-trigger) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       width: auto;
       min-width: 32px;
-      padding-inline: 8px;
+      height: 28px;
+      padding: 0 8px;
       gap: 6px;
+      border: none;
+      background: transparent;
+      border-radius: var(--entei-radius-sm);
       color: var(--entei-text-secondary);
+      font-family: var(--entei-font-body);
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition:
+        color var(--entei-duration-fast) var(--entei-ease-productive),
+        background-color var(--entei-duration-fast) var(--entei-ease-productive);
+    }
+
+    :global(.entei-titlebar-nav .entei-nav-tools-trigger:hover) {
+      color: var(--entei-status-locked);
+      background-color: oklch(100% 0 0deg / 0.06);
+    }
+
+    :global(.entei-titlebar-nav .entei-nav-tools-trigger:focus-visible) {
+      outline: 3px solid var(--entei-focus-ring);
+      outline-offset: 1px;
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger[data-active='true']) {
