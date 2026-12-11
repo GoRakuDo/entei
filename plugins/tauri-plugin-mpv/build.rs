@@ -12,6 +12,9 @@ const COMMANDS: &[&str] = &[
     "mpv_set_bounds",
     "mpv_warmup",
     "mpv_release",
+    "mpv_list_subtitle_tracks",
+    "mpv_extract_subtitle_cues",
+    "mpv_extract_audio_pcm",
 ];
 
 fn main() {

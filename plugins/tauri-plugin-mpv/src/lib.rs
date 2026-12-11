@@ -34,6 +34,12 @@
 //! - `mpv_release()`         -> releases the engine on route exit (Android:
 //!   unbind + tear down `:mpv`; desktop: pause an existing instance only)
 //!
+//! Embedded-subtitle and audio extraction (`mpv_list_subtitle_tracks`,
+//! `mpv_extract_subtitle_cues`, `mpv_extract_audio_pcm`) is desktop-only and
+//! uses a **temporary, throwaway `mpv_handle`** so the playback instance's
+//! state is never touched. See the `extract` module for the verified probe
+//! results behind the approach.
+//!
 //! Resolution order for the shared library is `EIZOUDEN_MPV_PATH`, then the
 //! Tauri resource directory (`resources/windows/libmpv-2.dll`, then
 //! `resources/libmpv-2.dll`), then next to the executable, then the platform
@@ -130,6 +136,11 @@ type MpvTerminateDestroy = unsafe extern "C" fn(MpvHandle);
 /// libmpv (static storage), so it is never freed here.
 #[cfg(not(target_os = "android"))]
 type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+/// `mpv_wait_event(mpv_handle *, double timeout) -> mpv_event *`. Used by the
+/// extraction session to drive the playloop to EOF. The event payload layout
+/// is only read inside `extract`, so the pointer is left opaque here.
+#[cfg(not(target_os = "android"))]
+type MpvWaitEvent = unsafe extern "C" fn(MpvHandle, std::ffi::c_double) -> *mut c_void;
 
 /// Shared library file names tried on each candidate directory.
 #[cfg(all(windows, not(target_os = "android")))]
@@ -1633,6 +1644,14 @@ async fn mpv_release() -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------- //
+// Embedded subtitle / audio extraction. Desktop-only: Android owns its one
+// mpv through the Kotlin half, and a second Rust-side handle there would be a
+// second, headless engine. See `extract.rs` for the verified probe results
+// behind the approach.
+#[cfg(not(target_os = "android"))]
+pub mod extract;
+
 /// Validate a surface rectangle coming from the page.
 fn validate_bounds(width: i32, height: i32) -> Result<(), MpvError> {
     if width < 0 || height < 0 {
@@ -1768,7 +1787,13 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             mpv_set_tracks,
             mpv_set_bounds,
             mpv_warmup,
-            mpv_release
+            mpv_release,
+            #[cfg(not(target_os = "android"))]
+            extract::mpv_list_subtitle_tracks,
+            #[cfg(not(target_os = "android"))]
+            extract::mpv_extract_subtitle_cues,
+            #[cfg(not(target_os = "android"))]
+            extract::mpv_extract_audio_pcm
         ])
         .build()
 }

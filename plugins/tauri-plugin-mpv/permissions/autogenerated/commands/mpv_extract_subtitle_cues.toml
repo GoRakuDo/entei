@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mpv-extract-subtitle-cues"
+description = "Enables the mpv_extract_subtitle_cues command without any pre-configured scope."
+commands.allow = ["mpv_extract_subtitle_cues"]
+
+[[permission]]
+identifier = "deny-mpv-extract-subtitle-cues"
+description = "Denies the mpv_extract_subtitle_cues command without any pre-configured scope."
+commands.deny = ["mpv_extract_subtitle_cues"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mpv-list-subtitle-tracks"
+description = "Enables the mpv_list_subtitle_tracks command without any pre-configured scope."
+commands.allow = ["mpv_list_subtitle_tracks"]
+
+[[permission]]
+identifier = "deny-mpv-list-subtitle-tracks"
+description = "Denies the mpv_list_subtitle_tracks command without any pre-configured scope."
+commands.deny = ["mpv_list_subtitle_tracks"]

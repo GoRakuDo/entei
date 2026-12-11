@@ -473,3 +473,35 @@ YouTube 自動生成字幕（ASR）は**ローリングウィンドウ**で Cue 
 - **トーレント/VTT/ASS 字幕**: 全て変換されず、後ついている既存操作と同じ挙動を組む。
 - **判定基準**: タイミング行には `align:start position` が含まれること。
 - **テスト**: `tests/subtitle-reader.test.ts`の "YouTube ASR rolling-caption dedup" describe ブロック内に 10 つのテストあり、実機シナリオを含む。
+
+## 12. 内蔵字幕・音声の抽出は libmpv で行う（2026-11）
+
+内蔵字幕の cue 抽出と音声 PCM 抽出は **libmpv** で行う。**EBML パーサは持たない**（旧 `embedded.rs` は破棄）。libmpv がデマックスした結果を標準プロパティ／コマンドで読む方が、ordered chapter・PGS・codec delay などデマックス層の実装詳細を libmpv に任せられて正確。
+
+実装は `plugins/tauri-plugin-mpv/src/extract.rs`（desktop のみ。Android は Kotlin 側が唯一の mpv を持つため対象外）。再生用の `mpv_handle` とは**別の一時 `mpv_handle`** を呼び出しごとに作り、Drop で `mpv_terminate_destroy` するため、再生中プレイヤーの状態は一切壊さない。
+
+### 12.1 コマンド契約
+
+| コマンド (`plugin:mpv|*`) | 引数 | 戻り値 |
+| --- | --- | --- |
+| `mpv_list_subtitle_tracks` | `path` | `Vec<EmbeddedTrack>`（`{id, lang?, title?, codec?}`・`track-list` の `sub` のみ） |
+| `mpv_extract_subtitle_cues` | `path`, `track_id?` | `Vec<ExtractedCue>`（`{start, end, text}`・秒 f64） |
+| `mpv_extract_audio_pcm` | `path`, `track_id?` | `AudioPcm { sample_rate: 16000, samples: Vec<f32> }`（16 kHz モノラル f32） |
+
+- `track_id = None` は **日本語優先**（`lang` が `ja` / `jpn`）。無ければ最初の `sub` / `audio` トラック。
+- 3 コマンドとも `spawn_blocking` で実行（重い）。失敗は `Err(String)`（panic させない）。
+- ACL: `plugins/tauri-plugin-mpv/build.rs` の `COMMANDS` と `permissions/default.toml` に登録済み（`mpv:default` 経由で capability に反映）。
+
+### 12.2 字幕 cue 抽出の方式
+
+headless 一時インスタンス（`vo=null`, `ao=null`, `pause=yes`, `force-window=no`）で `sid` を **`mpv_initialize` 前**に `mpv_set_option_string` で指定し、`loadfile` → `seek 0 absolute` → `sub-step 1` を繰り返しながら `sub-start` / `sub-end` / `sub-text` を読む。`sub-start` が不変（EOF）になったら打ち切り。実ファイル `Yani Neko - 01` では英語トラックの cue を1秒未満で取得。
+
+### 12.3 音声 PCM 抽出の方式（`ao=pcm` 実測）
+
+`ao=pcm` はこのビルド（v0.42.0・エンコーダ非搭載）でも **使用可能**（実測: `current-ao=pcm`、`end-file` 到達、5.7分音声を約9秒で 48 kHz stereo f32 WAV 生成）。ポイントは `ao-pcm-file` を **base option として `mpv_initialize` 前に設定**すること。`loadfile` の per-file option 文字列に渡すと `loadfile` が `-4 invalid parameter` で失敗する（実測で確認）。
+
+`mpv_get_property` では PCM は取れないため、`ao=pcm` + `ao-pcm-file` が唯一の経路。抽出した WAV をデインターリーブしてモノラル化し、16 kHz にダウンサンプルして返す（同期計算はエンベロープ/タイミング特徴のみ使うため線形デシメーションで十分）。
+
+### 12.4 ASS 装飾は失われる
+
+`sub-text` が返すのは**平文テキストのみ**。位置 / 色 / フォント等の ASS 装飾タグは libmpv が剥がすため**保持されない**。これは同期計算に影響しない: 同期は timing（start / end）のみを使い、テキストは照合の材料に過ぎないため。

@@ -1,6 +1,6 @@
 ## Default Permission
 
-Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle and the route warmup / release lifecycle.
+Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.
 
 #### This default permission set includes the following:
 
@@ -17,6 +17,9 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 - `allow-mpv-set-bounds`
 - `allow-mpv-warmup`
 - `allow-mpv-release`
+- `allow-mpv-list-subtitle-tracks`
+- `allow-mpv-extract-subtitle-cues`
+- `allow-mpv-extract-audio-pcm`
 
 ## Permission Table
 
@@ -26,6 +29,58 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`mpv:allow-mpv-extract-audio-pcm`
+
+</td>
+<td>
+
+Enables the mpv_extract_audio_pcm command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-extract-audio-pcm`
+
+</td>
+<td>
+
+Denies the mpv_extract_audio_pcm command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:allow-mpv-extract-subtitle-cues`
+
+</td>
+<td>
+
+Enables the mpv_extract_subtitle_cues command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-extract-subtitle-cues`
+
+</td>
+<td>
+
+Denies the mpv_extract_subtitle_cues command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -101,6 +156,32 @@ Enables the mpv_get_video_size command without any pre-configured scope.
 <td>
 
 Denies the mpv_get_video_size command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:allow-mpv-list-subtitle-tracks`
+
+</td>
+<td>
+
+Enables the mpv_list_subtitle_tracks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-list-subtitle-tracks`
+
+</td>
+<td>
+
+Denies the mpv_list_subtitle_tracks command without any pre-configured scope.
 
 </td>
 </tr>
