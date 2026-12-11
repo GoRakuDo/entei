@@ -696,7 +696,15 @@ html.entei-native-video .entei-player-video {
   line-height: 1.5;
   color: oklch(98% 0 0deg); /* fallback; inline style overrides */
   white-space: pre-wrap;
+  /* CJK must not break inside a word (私の部 | 屋に). `auto-phrase` (Chromium
+     119+) wraps at ICU phrase boundaries instead. The `break-word` line right
+     above it is the progressive-enhancement fallback for engines that do not
+     know `auto-phrase`; `line-break: strict` additionally forbids breaks
+     before small kana and other non-starting characters. */
   word-break: break-word;
+  word-break: auto-phrase;
+  line-break: strict;
+  overflow-wrap: break-word;
   text-align: center;
   user-select: text;
 }
@@ -900,7 +908,11 @@ html.entei-native-video .entei-player-video {
 .entei-subtitle-cue-text {
   flex: 1;
   min-width: 0;
+  /* Same CJK rule as the overlay: phrase-aware wrap with a fallback. */
   word-break: break-word;
+  word-break: auto-phrase;
+  line-break: strict;
+  word-wrap: break-word;
 }
 
 /* --- Subtitle Cue Row (flex container for seek button + mine button) --- */
