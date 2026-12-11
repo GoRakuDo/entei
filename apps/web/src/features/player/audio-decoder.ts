@@ -19,8 +19,8 @@
 //    asset URL — a 1.4 GB MKV is not unusual, and
 //    `decodeAudioData(arrayBuffer.slice(0))` copies it a second time, OOMing
 //    the webview before the sync even starts. We stream at most
-//    `AUDIO_SYNC_MAX_BYTES` and cancel the body — VAD/subomatic only consume
-//    the leading window.
+//    `AUDIO_SYNC_MAX_BYTES` and cancel the body — VAD + the sync engine only
+//    consume the leading window.
 
 const TARGET_SAMPLE_RATE = 16_000;
 

@@ -35,7 +35,7 @@ interface SubtitleAppearanceSettings {
   backgroundColor: string; // oklch(...) string with alpha
   backgroundPadding: number; // 0-32
   verticalPosition: number; // 0-200 (bottom offset in px)
-  // subomatic sync mode — engine wiring deferred to a later stage
+  // JimakuSync sync mode
   syncMode?: SubtitleSyncMode;
 }
 
@@ -48,7 +48,7 @@ interface SubtitleAppearanceTabProps {
   onReset: () => void;
 }
 
-/** Sync mode options for the subomatic engine (stage ③). */
+/** Sync mode options for the JimakuSync engine. */
 const SYNC_MODES = [
   { value: 'subtitle', icon: Captions },
   { value: 'audio', icon: AudioLines },

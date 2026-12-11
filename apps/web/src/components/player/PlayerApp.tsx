@@ -159,7 +159,6 @@ import {
   resolvePhysicalPath,
   parseSubtitleDirect,
   parseMediaFilenameDirect,
-  estimateLazySyncOffsetDirect,
   installTauriDragDropPaths,
   notifyTorrentFirstFrame,
   resolveContentUriNameDirect,
@@ -3673,19 +3672,25 @@ export default function PlayerApp() {
   /** Mine a cue. When `overrideCue` is provided (row mining), the media is
    *  paused and seeked to cue.start before capture. Without override, mines
    *  the current active cue at whatever time the media is at. */
-  /** Apply the detected subtitle text (parsed cues + raw text) after sync. */
-  const applySyncedSubtitle = useCallback(
-    async (syncedText: string) => {
-      const result = await parseSubtitleDirect(syncedText);
+  /** Apply the synced subtitle CUES after sync.
+   *
+   * Takes cues directly (no parse→serialize round trip): a cue's `text`
+   * carries the raw source line — ASS `{...}` override tags included — which
+   * re-serializing would mangle. JimakuSync returns re-timed cues with the
+   * text untouched, so we swap them in verbatim. `subtitleTextRef` keeps the
+   * ORIGINAL text: nothing downstream re-serializes cues to text, and a
+   * stale-text-but-truthy ref is what `canSyncSubtitle` keys on.
+   */
+  const applySyncedCues = useCallback(
+    (syncedCues: SubtitleCue[]) => {
       subDelayStateRef.current = rebaseSubDelay(
         subDelayStateRef.current,
-        result.cues,
+        syncedCues,
       );
       setCues(subDelayCues(subDelayStateRef.current));
-      setSubtitleErrors(result.errors);
+      setSubtitleErrors([]);
       setActiveCueId(null);
       setActiveCueIds([]);
-      subtitleTextRef.current = syncedText;
       // Both supported sync paths converge here — one success toast.
       notifySubtitleSyncSuccess(dictRef.current.playerUI.subtitleSyncSuccess);
     },
@@ -3733,7 +3738,6 @@ export default function PlayerApp() {
         return;
       }
       const parsed = await parseSubtitleDirect(text);
-      const inputFormat = parsed.format ?? 'vtt';
       if (route.kind === 'sub-to-sub') {
         if (!referenceText) {
           notifySubtitleSyncError(
@@ -3742,27 +3746,11 @@ export default function PlayerApp() {
           return;
         }
         const reference = await parseSubtitleDirect(referenceText);
-        // Diagnostic measurement only — the Web Worker estimate below stays
-        // authoritative. We log the native figure so the trace shows whether
-        // `subtitles_estimate_lazy_sync` ever runs (it previously had zero
-        // production call sites).
-        const nativeOffsetMs = await estimateLazySyncOffsetDirect(
-          reference.cues,
-          parsed.cues,
-        );
-        trace('player', 'lazysync_native_estimate', {
-          offsetMs: nativeOffsetMs,
-          refCues: reference.cues.length,
-          driftCues: parsed.cues.length,
-        });
         const synced = await syncSubtitleToReference(
-          text,
-          inputFormat,
-          referenceText,
-          reference.format ?? 'vtt',
-          { onProgress: () => {} },
+          parsed.cues,
+          reference.cues,
         );
-        await applySyncedSubtitle(synced);
+        applySyncedCues(synced);
         return;
       }
       // route.kind === 'sub-to-audio'
@@ -3774,23 +3762,18 @@ export default function PlayerApp() {
       }
       const response = await fetch(mediaUrl);
       if (!response.ok) throw new Error('media could not be read for subtitle sync');
-      // Capped prefix read: the audio decoders (VAD + subomatic) only consume
+      // Capped prefix read: the audio decoders (VAD + the sync engine) only
+      // consume
       // the leading window, so reading a 1.4 GB MKV into an ArrayBuffer — and
       // then copying it again inside decodeAudioData — used to OOM the webview
       // before the sync even started.
       const prefix = await readCappedPrefix(response);
       const { samples, sampleRate } = await decodeToMono16k(prefix);
-      const synced = await syncSubtitleToAudio(
-        text,
-        inputFormat,
-        samples,
-        sampleRate,
-        { onProgress: () => {} },
-      );
-      await applySyncedSubtitle(synced);
+      const synced = await syncSubtitleToAudio(parsed.cues, samples, sampleRate);
+      applySyncedCues(synced);
     });
   }, [
-    applySyncedSubtitle,
+    applySyncedCues,
     isYouTubeStream,
     mediaUrl,
     runSync,

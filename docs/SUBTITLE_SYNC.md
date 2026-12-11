@@ -1,8 +1,23 @@
-# Subtitle Sync — subomatic 統合（字幕タイミング自動同期）
+# Subtitle Sync — JimakuSync 統合（字幕タイミング自動同期）
 
-> Entei の字幕タイミングズレ問題を解決する機能。サブタイトル同期エンジン **subomatic**（Apache-2.0・Rust・WASM対応）を Entei に統合し、字幕のタイミングを**音声**または**動画内字幕（参照）**に自動で合わせる。
+> Entei の字幕タイミングズレ問題を解決する機能。字幕同期エンジン **JimakuSync**（Rust・`plugins/tauri-plugin-subtitles` 内蔵・kaegi 論文ベースの alass クリーンルーム再実装）を Entei に統合し、字幕のタイミングを**音声**または**動画内字幕（参照）**に自動で合わせる。
 >
-> 状態: **実装完了（2026-08-14・PR #1 経由で main へマージ済み）**。ユーザー確定事項の一次ソース。実装記録は §9 参照。
+> 状態: **実装完了**。エンジンは **Rust（IPC・インプロセス）** で動作し、ブラウザ内の WASM / Web Worker は**廃止（2026-11 DEBLOAT）**しました。旧 WASM 構成の歴史は §3・§4・§9 に「旧: WASM」として残しています。
+
+## 0. 現行実装（JimakuSync・Rust）
+
+同期はすべて `plugins/tauri-plugin-subtitles`（**Rust・インプロセス・IPC**）が担います。ブラウザ側に WASM / Worker / 同期ロジックはありません。
+
+| コマンド (`plugin:subtitles|*`) | 引数 | 戻り値 |
+| --- | --- | --- |
+| `jimaku_sync_to_reference` | `drift_cues`, `ref_cues`（各 `{id, start, end, text}`・秒 f64） | `Vec<SubtitleCue>`（再タイミング済み cue 列） |
+| `jimaku_sync_to_audio` | `drift_cues`, `pcm_f32le`（**little-endian f32 モノラル**の生バイト列）, `sample_rate`（Hz・>0）, `vad`（`None`/`""`/`"earshot"`=既定 EarshotVad、`"energy"`=EnergyVad） | `Vec<SubtitleCue>` |
+
+- **戻り値は cue 列（テキストではない）**: 各 cue の `text` は入力の生テキスト（ASS なら `{...}` 上書きタグ込み）が**完全保持**されます。再パース/再シリアライズを挟まないためスタイルタグが崩れません。フロントは `applySyncedCues(cues)` で cue を直接差し替えます。
+- **進捗イベント** `jimaku-sync:progress`、ペイロード `{ stage: "vad" | "align", fraction: 0..1 }`（1% 間引き）。`jimaku_sync_to_reference` は `align` のみ、`jimaku_sync_to_audio` は `vad` → `align` の順で発行。
+- **フロント契約**: `apps/web/src/features/player/jimaku-sync-client.ts`（IPC クライアント）→ `subtitle-sync.ts`（薄いラッパー・`syncSubtitleToReference` / `syncSubtitleToAudio` は cue ベース）→ `PlayerApp.tsx#applySyncedCues`。
+- **進捗 UI**: 既存の `isSyncingSubtitle`（`Processing...`）表示のみ。進捗バーは新設しない。
+- **Tauri 外**: `jimaku-sync-client.ts` は明示的に `"subtitle sync requires the Entei app"` を投げる（Worker フォールバックは廃止）。
 
 ## 1. 目的
 
@@ -35,6 +50,8 @@
     - 旧仕様の「DL 待ち AlertDialog（2026-08-13）」は**廃止**。
 
 ## 3. subomatic 調査結果（2026-08-13・ローカル `A:\subomatic` + GitHub 確認）
+
+> **旧: WASM** — 当初は subomatic を **WASM でブラウザ内実行**する構成でした。現在この WASM / Worker は**廃止・削除済み**で、コアエンジンは Rust（§0）として取り込まれています。以下は歴史的記録です。
 
 ### 3.1 プロジェクト構成
 
@@ -90,6 +107,8 @@ const channel = audio.getChannelData(c);           // f32 PCM
 - `init()` を即時実行して WASM を事前ロード。
 
 ## 4. Entei 統合アーキテクチャ
+
+> **【廃止】旧: WASM 構成** — 以下は 2026-08〜2026-11 に使われていた**旧**構成です。現在は §0 の JimakuSync（Rust・IPC）がエンジンで、`public/wasm/`・Worker・`subtitle-sync-types.ts` は**削除済み**です。歴史的記録としてのみ残します。
 
 ```text
 [Entei /player/]
@@ -170,6 +189,8 @@ subomatic の `crates/subomatic-wasm/src/lib.rs` をフォーク・変更:
 - 音声・字幕データを外部にアップロードしない（ローカル完結・WASM 実行）。
 
 ## 9. 実装記録（2026-08-14・ブランチ `feature/subtitle-sync`）
+
+> **旧: WASM** — 以下のステージ①（WASM エンジン + Worker）はその後 JimakuSync（Rust・IPC）に**置き換えられ、資産は削除済み**です（§0 参照）。歴史として残します。
 
 ### 9.1 実装済み（コミット一覧・`feature/subtitle-sync` ブランチ上の履歴・PR #1 で main へ squash マージ済み）
 

@@ -83,7 +83,7 @@ export interface PlayerPreferences {
   subtitleSyncMode?: SubtitleSyncMode;
 }
 
-/** Sync mode for the subomatic engine (stage ③). */
+/** Sync mode for the JimakuSync engine. */
 export type SubtitleSyncMode = 'subtitle' | 'audio' | 'auto';
 
 /**

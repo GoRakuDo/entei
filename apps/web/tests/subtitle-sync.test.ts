@@ -1,169 +1,240 @@
 // SPDX-License-Identifier: Apache-2.0
-// Worker contract tests for the subomatic subtitle-sync helpers. The Web
-// Worker is mocked (instances captured) so we can drive onmessage/onerror;
-// the client-side wrapper logic (job payload, progress relay, done/error/
-// abort handling) is what is exercised here.
+// JimakuSync IPC client contract tests. The Rust plugin (`plugin:subtitles`)
+// is mocked at the IPC boundary — we capture the `tracedInvoke` command id +
+// args and drive progress through the `listen` handler — so we can pin the
+// exact wire contract the Player depends on:
+//
+//   1. the exact command ids and argument names (`drift_cues`, `ref_cues`,
+//      `pcm_f32le`, `sample_rate`);
+//   2. `Float32Array` → little-endian `f32` byte encoding;
+//   3. progress events reach `onProgress`, and the `listen` subscription is
+//      ALWAYS torn down (on success and on failure — no listener leak);
+//   4. outside Tauri the client throws rather than silently mis-syncing.
+// ---------------------------------------------------------------------------
 
-import { describe, expect, it, vi, beforeEach } from 'bun:test';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'bun:test';
+
+type InvokeCall = { cmd: string; args: Record<string, unknown> | undefined };
+
+const invokeCalls: InvokeCall[] = [];
+let invokeImpl: (cmd: string, args?: Record<string, unknown>) => unknown = () => [];
+
+let unlistenCalls = 0;
+let progressHandler: ((event: { payload: unknown }) => void) | null = null;
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(
+    async (
+      _name: string,
+      handler: (event: { payload: unknown }) => void,
+    ) => {
+      progressHandler = handler;
+      return () => {
+        unlistenCalls += 1;
+      };
+    },
+  ),
+}));
+
+vi.mock('@/features/player/tauri-bridge', () => ({
+  isTauri: vi.fn(() => true),
+}));
+
+vi.mock('@/features/trace/trace-logger', () => ({
+  tracedInvoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+    invokeCalls.push({ cmd, args });
+    return invokeImpl(cmd, args);
+  }),
+}));
+
+import { isTauri } from '@/features/player/tauri-bridge';
 import {
-  syncSubtitleToAudio,
-  syncSubtitleToReference,
-} from '../src/features/player/subtitle-sync';
+  jimakuSyncToAudio,
+  jimakuSyncToReference,
+  samplesToPcmF32Le,
+} from '../src/features/player/jimaku-sync-client';
+import type { SubtitleCue } from '../src/features/player/subtitle-reader';
 
-interface MockWorkerInstance {
-  onmessage: ((e: { data: unknown }) => void) | null;
-  onerror: ((e: { message?: string }) => void) | null;
-  postMessage: ReturnType<typeof vi.fn>;
-  terminate: ReturnType<typeof vi.fn>;
+function cue(id: number, start: number, text: string): SubtitleCue {
+  return { id, start, end: start + 2, text };
 }
 
-let workers: MockWorkerInstance[] = [];
+/** Install a fake Tauri runtime + a canned plugin reply. */
+function installTauri(impl?: typeof invokeImpl): void {
+  vi.mocked(isTauri).mockReturnValue(true);
+  if (impl) invokeImpl = impl;
+}
 
 beforeEach(() => {
-  workers = [];
-  class MockWorker {
-    onmessage: ((e: { data: unknown }) => void) | null = null;
-    onerror: ((e: { message?: string }) => void) | null = null;
-    postMessage = vi.fn();
-    terminate = vi.fn();
-    constructor() {
-      workers.push(this as unknown as MockWorkerInstance);
-    }
-  }
-  vi.stubGlobal('Worker', MockWorker);
+  invokeCalls.length = 0;
+  invokeImpl = () => [];
+  unlistenCalls = 0;
+  progressHandler = null;
+  installTauri();
 });
 
-function lastWorker(): MockWorkerInstance {
-  const w = workers[workers.length - 1];
-  if (!w) throw new Error('no worker created');
-  return w;
+afterEach(() => {
+  delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+});
+
+/** Fire one progress event through the captured `listen` handler. */
+function emitProgress(stage: string, fraction: number): void {
+  if (!progressHandler) throw new Error('no progress listener registered');
+  progressHandler({ payload: { stage, fraction } });
 }
 
-function dispatchDone(w: MockWorkerInstance, result: string) {
-  w.onmessage?.({ data: { type: 'done', result } });
+/** The single IPC call recorded so far (throws if none). */
+function onlyCall(): { cmd: string; args: Record<string, unknown> | undefined } {
+  const call = invokeCalls[0];
+  if (!call) throw new Error('expected exactly one IPC call, got none');
+  return call;
 }
 
-function dispatchError(w: MockWorkerInstance, message: string) {
-  w.onmessage?.({ data: { type: 'error', message } });
-}
-
-function dispatchProgress(w: MockWorkerInstance, stage: string, fraction: number) {
-  w.onmessage?.({ data: { type: 'progress', stage, fraction } });
-}
-
-describe('syncSubtitleToAudio', () => {
-  it('posts an audio-mode job with samples, sampleRate and options', async () => {
-    const promise = syncSubtitleToAudio('SRT', 'srt', new Float32Array([1, 2]), 8000, {
-      vad: 'energy',
-      outFormat: 'vtt',
-    });
-    const w = lastWorker();
-    const samples = new Float32Array([1, 2]);
-    expect(w.postMessage).toHaveBeenCalledWith(
-      {
-        mode: 'audio',
-        subText: 'SRT',
-        subFormat: 'srt',
-        samples,
-        sampleRate: 8000,
-        fps: 25,
-        outFormat: 'vtt',
-        vad: 'energy',
-      },
-      [samples.buffer],
-    );
-    dispatchDone(w, 'synced');
-    await expect(promise).resolves.toBe('synced');
-    expect(w.terminate).toHaveBeenCalled();
-  });
-
-  it('rejects with the worker error message and terminates', async () => {
-    const promise = syncSubtitleToAudio('SRT', 'srt', new Float32Array([1]), 8000);
-    const w = lastWorker();
-    dispatchError(w, 'bad input');
-    await expect(promise).rejects.toThrow('bad input');
-    expect(w.terminate).toHaveBeenCalled();
-  });
-
-  it('relays progress messages and resolves only on done', async () => {
-    const progress: Array<[string, number]> = [];
-    const promise = syncSubtitleToAudio('S', 'srt', new Float32Array([1]), 8000, {
-      onProgress: (stage, fraction) => progress.push([stage, fraction]),
-    });
-    const w = lastWorker();
-    dispatchProgress(w, 'speech', 0.5);
-    dispatchProgress(w, 'align', 0.25);
-    await expect(
-      Promise.race([promise.catch(() => 'rejected'), Promise.resolve('pending')]),
-    ).resolves.toBe('pending');
-    dispatchDone(w, 'done');
-    await expect(promise).resolves.toBe('done');
-    expect(progress).toEqual([
-      ['speech', 0.5],
-      ['align', 0.25],
+describe('samplesToPcmF32Le', () => {
+  it('encodes f32 samples as little-endian bytes', () => {
+    const bytes = samplesToPcmF32Le(new Float32Array([0.5, -0.5, 1, -1]));
+    expect(Array.from(bytes)).toEqual([
+      0x00, 0x00, 0x00, 0x3f, // 0.5
+      0x00, 0x00, 0x00, 0xbf, // -0.5
+      0x00, 0x00, 0x80, 0x3f, // 1
+      0x00, 0x00, 0x80, 0xbf, // -1
     ]);
   });
 
-  it('rejects with AbortError when the signal aborts', async () => {
-    const controller = new AbortController();
-    const promise = syncSubtitleToAudio('S', 'srt', new Float32Array([1]), 8000, {
-      signal: controller.signal,
-    });
-    lastWorker();
-    controller.abort();
-    await expect(promise).rejects.toMatchObject({
-      name: 'AbortError',
-      message: 'Subtitle sync aborted',
-    });
-  });
-
-  it('falls back when Worker is unsupported', async () => {
-    vi.stubGlobal('Worker', undefined);
-    await expect(
-      syncSubtitleToAudio('S', 'srt', new Float32Array([1]), 8000),
-    ).rejects.toThrow('not supported');
+  it('emits an empty buffer for empty input', () => {
+    expect(samplesToPcmF32Le(new Float32Array(0)).byteLength).toBe(0);
   });
 });
 
-describe('syncSubtitleToReference', () => {
-  it('posts a reference-mode job with both texts and default options', async () => {
-    const promise = syncSubtitleToReference('SUB', 'srt', 'REF', 'vtt', {
-      outFormat: 'ass',
-    });
-    const w = lastWorker();
-    expect(w.postMessage).toHaveBeenCalledWith({
-      mode: 'reference',
-      subText: 'SUB',
-      subFormat: 'srt',
-      refText: 'REF',
-      refFormat: 'vtt',
-      fps: 25,
-      outFormat: 'ass',
-      vad: '',
-    });
-    dispatchDone(w, 're-timed');
-    await expect(promise).resolves.toBe('re-timed');
+describe('jimakuSyncToReference', () => {
+  it('invokes the reference command with correct argument names', async () => {
+    const drift = [cue(0, 1, 'a')];
+    const ref = [cue(0, 1.5, 'b')];
+    invokeImpl = () => [{ id: 0, start: 1.5, end: 3.5, text: 'a' }];
+    const result = await jimakuSyncToReference(drift, ref);
+    expect(invokeCalls).toHaveLength(1);
+    const call = onlyCall();
+    expect(call.cmd).toBe('plugin:subtitles|jimaku_sync_to_reference');
+    expect(call.args?.drift_cues).toEqual([
+      { id: 0, start: 1, end: 3, text: 'a' },
+    ]);
+    expect(call.args?.ref_cues).toEqual([
+      { id: 0, start: 1.5, end: 3.5, text: 'b' },
+    ]);
+    expect(call.args?.pcm_f32le).toBeUndefined();
+    expect(result).toEqual([{ id: 0, start: 1.5, end: 3.5, text: 'a' }]);
   });
 
-  it('rejects when the worker errors', async () => {
-    const promise = syncSubtitleToReference('S', 'srt', 'R', 'srt');
-    const w = lastWorker();
-    dispatchError(w, 'reference parse failed');
-    await expect(promise).rejects.toThrow('reference parse failed');
-  });
-
-  it('relays progress without resolving early', async () => {
+  it('relays progress and unlistens on completion', async () => {
     const progress: Array<[string, number]> = [];
-    const promise = syncSubtitleToReference('S', 'srt', 'R', 'srt', {
-      onProgress: (stage, fraction) => progress.push([stage, fraction]),
+    const done = jimakuSyncToReference([cue(0, 1, 'a')], [cue(0, 1, 'b')], {
+      onProgress: (p) => progress.push([p.stage, p.fraction]),
     });
-    const w = lastWorker();
-    dispatchProgress(w, 'align', 0.75);
+    emitProgress('align', 0.25);
+    emitProgress('align', 0.75);
+    await done;
+    expect(progress).toEqual([
+      ['align', 0.25],
+      ['align', 0.75],
+    ]);
+    expect(unlistenCalls).toBe(1);
+  });
+
+  it('clamps out-of-range progress fractions', async () => {
+    const progress: Array<[string, number]> = [];
+    const done = jimakuSyncToReference([cue(0, 1, 'a')], [cue(0, 1, 'b')], {
+      onProgress: (p) => progress.push([p.stage, p.fraction]),
+    });
+    emitProgress('align', 1.5);
+    emitProgress('align', -0.5);
+    await done;
+    expect(progress).toEqual([
+      ['align', 1],
+      ['align', 0],
+    ]);
+  });
+});
+
+describe('jimakuSyncToAudio', () => {
+  it('invokes the audio command with LE PCM bytes and sample_rate', async () => {
+    const drift = [cue(0, 1, 'a')];
+    const samples = new Float32Array([0.5]);
+    invokeImpl = () => [{ id: 0, start: 1, end: 3, text: 'a' }];
+    const result = await jimakuSyncToAudio(drift, samples, 16000);
+    const call = onlyCall();
+    expect(call.cmd).toBe('plugin:subtitles|jimaku_sync_to_audio');
+    expect(call.args?.drift_cues).toEqual([
+      { id: 0, start: 1, end: 3, text: 'a' },
+    ]);
+    expect(Array.from(call.args?.pcm_f32le as Uint8Array)).toEqual([
+      0x00, 0x00, 0x00, 0x3f,
+    ]);
+    expect(call.args?.sample_rate).toBe(16000);
+    expect(result).toEqual([{ id: 0, start: 1, end: 3, text: 'a' }]);
+  });
+
+  it('relays vad and align progress phases', async () => {
+    const progress: Array<[string, number]> = [];
+    const done = jimakuSyncToAudio(
+      [cue(0, 1, 'a')],
+      new Float32Array([1]),
+      16000,
+      { onProgress: (p) => progress.push([p.stage, p.fraction]) },
+    );
+    emitProgress('vad', 0.5);
+    emitProgress('align', 1);
+    await done;
+    expect(progress).toEqual([
+      ['vad', 0.5],
+      ['align', 1],
+    ]);
+    expect(unlistenCalls).toBe(1);
+  });
+
+  it('rejects on IPC failure and still unlistens', async () => {
+    invokeImpl = () => {
+      throw new Error('vad exploded');
+    };
     await expect(
-      Promise.race([promise.catch(() => 'rejected'), Promise.resolve('pending')]),
-    ).resolves.toBe('pending');
-    dispatchDone(w, 'ok');
-    await expect(promise).resolves.toBe('ok');
-    expect(progress).toEqual([['align', 0.75]]);
+      jimakuSyncToAudio([cue(0, 1, 'a')], new Float32Array([1]), 16000),
+    ).rejects.toThrow('vad exploded');
+    expect(unlistenCalls).toBe(1);
+  });
+});
+
+describe('jimakuSyncToReference failure', () => {
+  it('rejects on IPC failure and still unlistens', async () => {
+    invokeImpl = () => {
+      throw new Error('align failed');
+    };
+    await expect(
+      jimakuSyncToReference([cue(0, 1, 'a')], [cue(0, 1, 'b')]),
+    ).rejects.toThrow('align failed');
+    expect(unlistenCalls).toBe(1);
+  });
+});
+
+describe('outside Tauri', () => {
+  it('throws instead of mis-syncing', async () => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    await expect(
+      jimakuSyncToReference([cue(0, 1, 'a')], [cue(0, 1, 'b')]),
+    ).rejects.toThrow('subtitle sync requires the Entei app');
+    await expect(
+      jimakuSyncToAudio([cue(0, 1, 'a')], new Float32Array([1]), 16000),
+    ).rejects.toThrow('subtitle sync requires the Entei app');
+    expect(invokeCalls).toHaveLength(0);
+  });
+});
+
+describe('cue text preservation', () => {
+  it('returns cue text verbatim (ASS override tags intact)', async () => {
+    const rawText = '{\\i1}Hello{\\i0} world';
+    invokeImpl = () => [{ id: 0, start: 1, end: 3, text: rawText }];
+    const result = await jimakuSyncToReference(
+      [cue(0, 1, rawText)],
+      [cue(0, 1, 'ref')],
+    );
+    expect(result[0]?.text).toBe(rawText);
   });
 });
