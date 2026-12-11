@@ -197,13 +197,18 @@ html.entei-native-video .entei-player-video {
 }
 
 /* --- Container --- */
-/* min-height fills the viewport BELOW the title bar (`--entei-titlebar-offset`
-   is 0px in the browser, 36px in Tauri), so the empty state never overflows by
-   the chrome height. */
+/* min-height fills the viewport BELOW the title bar AND below the main's own
+   block padding (`--entei-player-main-pad-block`, 0 on mobile). `--entei-
+   titlebar-offset` is 0px in the browser, 36px in Tauri. Without the padding
+   term the empty state overflowed the fold by exactly that padding and the page
+   grew a scrollbar even though the content fit. */
 .entei-player-container {
   position: relative;
   width: 100%;
-  min-height: calc(100dvh - var(--entei-titlebar-offset));
+  min-height: calc(
+    100dvh - var(--entei-titlebar-offset) -
+      var(--entei-player-main-pad-block, 0px)
+  );
 }
 
 /* --- Empty State --- */
@@ -3244,6 +3249,9 @@ body.entei-fullscreen-active .entei-mobile-dock {
 
 /* Remove main padding in immersive mode */
 html.entei-player-immersive body > .entei-player-main {
+  /* Padding is gone here, so the published block-padding term must go too or
+     `.entei-player-container` would subtract 48px it no longer owns. */
+  --entei-player-main-pad-block: 0px;
   padding: 0;
   height: calc(100dvh - var(--entei-titlebar-offset));
   overflow: hidden;

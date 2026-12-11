@@ -207,6 +207,13 @@ const dictionary: Dictionary = getDictionary(locale);
     flex-direction: column;
     width: 100%;
     outline: none;
+    /* Block padding is published as a variable so descendants that size
+       themselves against the viewport (`.entei-player-container`) can subtract
+       it. Without that, `100dvh - titlebar` inside a padded main made the page
+       48px taller than the fold and produced a phantom scrollbar. */
+    --entei-player-main-pad-block: calc(
+      var(--entei-space-16) + var(--entei-space-32)
+    );
     padding: var(--entei-space-16) var(--entei-gutter) var(--entei-space-32);
   }
 
@@ -218,6 +225,7 @@ const dictionary: Dictionary = getDictionary(locale);
      this via player.css. */
   @media (max-width: 767px) {
     .entei-player-main {
+      --entei-player-main-pad-block: 0px;
       padding: 0;
     }
   }
