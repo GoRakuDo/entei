@@ -275,11 +275,20 @@ const isSettingsActive =
 
   /* Desktop Tauri only. `data-tauri-ready` is written onto the bar element by
      the inline script above and re-asserted after every SPA navigation. */
+  /* Title-bar glyph scale. DESIGN.md rule: a button's text and its SVG share
+     one size, and the gap between them is 75% of that size. One custom
+     property pair keeps the history icons, the nav icons and every label on
+     the same rhythm. */
+  :global(.entei-titlebar) {
+    --entei-titlebar-glyph: 0.875rem;
+    --entei-titlebar-glyph-gap: calc(0.875rem * 0.75);
+  }
+
   @media (min-width: 768px) {
     :global(.entei-titlebar[data-tauri-ready]) {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: var(--entei-titlebar-glyph-gap);
       width: 100%;
       height: var(--entei-titlebar-height);
       padding-inline: 8px;
@@ -372,8 +381,8 @@ const isSettingsActive =
     }
 
     .entei-titlebar-icon {
-      width: 14px;
-      height: 14px;
+      width: var(--entei-titlebar-glyph);
+      height: var(--entei-titlebar-glyph);
       stroke-width: 2.5;
     }
 
@@ -394,12 +403,12 @@ const isSettingsActive =
       background-color: oklch(100% 0 0deg / 0.08);
     }
 
-    /* Nav group — 6px between entries, matching the bar gap so the divider
-       sits in an evenly-spaced slot instead of hugging one side. */
+    /* Nav group — the same 75%-of-glyph gap as the bar so the divider sits in
+       an evenly-spaced slot instead of hugging one side. */
     .entei-titlebar-nav {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: var(--entei-titlebar-glyph-gap);
       flex-shrink: 0;
     }
 
@@ -410,13 +419,14 @@ const isSettingsActive =
       width: auto;
       min-width: 32px;
       padding-inline: 8px;
-      gap: 6px;
+      gap: var(--entei-titlebar-glyph-gap);
       color: var(--entei-text-secondary);
     }
 
+    /* Text size == glyph size (DESIGN.md icon+text rule). */
     .entei-titlebar-nav-label {
       font-family: var(--entei-font-body);
-      font-size: 0.8125rem;
+      font-size: var(--entei-titlebar-glyph);
       line-height: 1;
       white-space: nowrap;
     }
@@ -430,8 +440,8 @@ const isSettingsActive =
        they keep their intrinsic size. */
     :global(.entei-titlebar-nav-icon),
     :global(.entei-titlebar-nav .entei-nav-tools-icon) {
-      width: 16px;
-      height: 16px;
+      width: var(--entei-titlebar-glyph);
+      height: var(--entei-titlebar-glyph);
       stroke-width: 2;
       color: inherit;
     }
@@ -448,7 +458,7 @@ const isSettingsActive =
       min-width: 32px;
       height: 28px;
       padding: 0 8px;
-      gap: 6px;
+      gap: var(--entei-titlebar-glyph-gap);
       border: none;
       background: transparent;
       border-radius: var(--entei-radius-sm);
@@ -478,7 +488,7 @@ const isSettingsActive =
     :global(.entei-titlebar-nav .entei-nav-tools-trigger > span) {
       display: inline;
       font-family: var(--entei-font-body);
-      font-size: 0.8125rem;
+      font-size: var(--entei-titlebar-glyph);
       line-height: 1;
       white-space: nowrap;
     }
