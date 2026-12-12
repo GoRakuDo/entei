@@ -62,6 +62,10 @@ use super::{
 // saw the real shutdown (it spun to the 10-minute timeout instead) and the cue
 // walk treated every tick as a shutdown.
 
+/// `MPV_EVENT_NONE` = 0 (client.h): `mpv_wait_event` returned no event (its
+/// timeout elapsed). The cue walk uses it as the "nothing this iteration" id so
+/// the pure verdict helper has a single shape.
+const MPV_EVENT_NONE: c_int = 0;
 /// `MPV_EVENT_SHUTDOWN` = 1 (client.h). **Not** 14 — that is the deprecated
 /// `MPV_EVENT_TICK`.
 const MPV_EVENT_SHUTDOWN: c_int = 1;
@@ -905,15 +909,18 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) -> Resul
 
 /// How the paused cue walk ended.
 ///
-/// Only [`WalkExit::EndOfTrack`] — i.e. END_FILE, or a confidently detected run
-/// off the end of the track — means the walk visited every cue the track has.
-/// Every other variant is a **cap / timeout / error / shutdown / idle**, i.e. the
-/// cue list is a prefix of the track; reporting it as success is the fail-open
-/// behaviour this type exists to make unrepresentable at the call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Only [`WalkExit::EndOfTrack`] — i.e. END_FILE with
+/// `reason == MPV_END_FILE_REASON_EOF`, or a confidently detected run off the
+/// end of the track (`eof-reached`) — means the walk visited every cue the track
+/// has. Every other variant is a **cap / timeout / error / shutdown / idle /
+/// non-EOF end-of-file**, i.e. the cue list is a prefix of the track; reporting
+/// it as success is the fail-open behaviour this type exists to make
+/// unrepresentable at the call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WalkExit {
-    /// Ran off the end of the track (`decide_step` said `Stop`, or the session
-    /// reported END_FILE).
+    /// Ran off the end of the track: END_FILE with
+    /// `reason == MPV_END_FILE_REASON_EOF` (the decode loop's only completion
+    /// proof), or `decide_step` said `Stop` — which only `eof-reached` can do.
     EndOfTrack,
     /// [`MAX_SUB_STEPS`] reached without reaching the end of the track.
     StepCap,
@@ -932,45 +939,105 @@ pub(crate) enum WalkExit {
     /// proof) and it also fires when a file is unloaded for any other reason.
     /// Treating it as the end of the track returned a cue prefix as complete.
     Idle,
+    /// `MPV_EVENT_END_FILE` whose payload does **not** prove end-of-file:
+    /// `reason` was STOP / QUIT / ERROR / REDIRECT / unknown, `error` was
+    /// negative, or the event carried no payload at all.
+    ///
+    /// Mirrors [`DecodeExit::Failed`] through [`classify_end_file`], so the walk
+    /// can never accept an end-of-file the decode loop rejects. Accepting any
+    /// END_FILE here returned the cues collected before a quit/shutdown/stop as
+    /// a complete track. `code` is the mpv error code, `detail` the classified
+    /// end-file reason (plus `mpv_error_string` text when a code is present).
+    Failed { code: c_int, detail: String },
 }
 
 impl WalkExit {
     /// Whether this exit proves the whole track was visited.
-    pub(crate) fn is_complete(self) -> bool {
+    pub(crate) fn is_complete(&self) -> bool {
         matches!(self, WalkExit::EndOfTrack)
-    }
-
-    /// The user-facing reason, used in the failure message.
-    pub(crate) fn reason(self) -> &'static str {
-        match self {
-            WalkExit::EndOfTrack => "reached the end of the track",
-            WalkExit::StepCap => "step cap reached before the end of the track",
-            WalkExit::Timeout => "timeout reached before the end of the track",
-            WalkExit::NoCue => "no cue was reached within the pre-advance budget",
-            WalkExit::StepFailed => "sub-step failed before the end of the track",
-            WalkExit::Shutdown => "the mpv session shut down before the end of the track",
-            WalkExit::Idle => "mpv went idle before the end of the track",
-        }
     }
 }
 
 /// The error reported when [`walk_cues_paused`] did not reach the end of the
 /// track. Pure so the message contract is unit-testable.
 pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
+    // `reason` names what ended the walk (the part a log line identifies) and
+    // `cause` names what ran out, so a reader sees both the event and the
+    // consequence.
+    let (reason, cause) = match &exit {
+        WalkExit::EndOfTrack => (
+            "reached the end of the track".to_string(),
+            "reaching the end of the track",
+        ),
+        WalkExit::StepCap => (
+            "step cap reached before the end of the track".to_string(),
+            "the 20000-step cap",
+        ),
+        WalkExit::Timeout => (
+            "timeout reached before the end of the track".to_string(),
+            "the 60-second ceiling",
+        ),
+        WalkExit::NoCue => (
+            "no cue was reached within the pre-advance budget".to_string(),
+            "the pre-advance budget",
+        ),
+        WalkExit::StepFailed => (
+            "sub-step failed before the end of the track".to_string(),
+            "a sub-step failure",
+        ),
+        WalkExit::Shutdown => (
+            "the mpv session shut down before the end of the track".to_string(),
+            "an mpv shutdown",
+        ),
+        WalkExit::Idle => (
+            "mpv went idle before the end of the track".to_string(),
+            "mpv going idle",
+        ),
+        WalkExit::Failed { code, detail } => (
+            format!("the file ended abnormally ({detail}, mpv error {code})"),
+            "an end-of-file that did not reach the end of the track",
+        ),
+    };
     format!(
-        "the subtitle cue walk stopped early ({}) after {}; the collected cues \
-         would be a truncated prefix of the track",
-        exit.reason(),
-        match exit {
-            WalkExit::EndOfTrack => "reaching the end of the track",
-            WalkExit::StepCap => "the 20000-step cap",
-            WalkExit::Timeout => "the 60-second ceiling",
-            WalkExit::NoCue => "the pre-advance budget",
-            WalkExit::StepFailed => "a sub-step failure",
-            WalkExit::Shutdown => "an mpv shutdown",
-            WalkExit::Idle => "mpv going idle",
-        }
+        "the subtitle cue walk stopped early ({reason}) after {cause}; the \
+         collected cues would be a truncated prefix of the track"
     )
+}
+
+/// What one playloop event — plus the step decision taken from the same
+/// iteration — means for the paused cue walk, or `None` to keep walking.
+///
+/// Pure, and built on [`decode_exit_for_event`] so the walk and the decode loop
+/// cannot disagree: **only** `END_FILE(reason == MPV_END_FILE_REASON_EOF)` with
+/// a non-negative `error` ends the track. Any other END_FILE (STOP / QUIT /
+/// ERROR / REDIRECT / unknown / negative error / no payload) becomes
+/// [`WalkExit::Failed`]; treating every END_FILE as success was the fail-open
+/// half of the asymmetry with [`require_complete_decode`].
+///
+/// `decision` carries the one completion signal that is **not** an event —
+/// `eof-reached` via [`decide_step`] — and it only applies when the event itself
+/// carried no verdict (`MPV_EVENT_NONE`, or any event the walk ignores).
+fn walk_exit_for_observation(
+    event_id: c_int,
+    end_file: Option<(c_int, c_int)>,
+    error_string: MpvErrorString,
+    decision: StepDecision,
+) -> Option<WalkExit> {
+    if let Some(exit) = decode_exit_for_event(event_id, end_file, error_string) {
+        return Some(match exit {
+            DecodeExit::EndFile => WalkExit::EndOfTrack,
+            // Unreachable from an event (`mpv_wait_event` never times the
+            // decode out; the loop does), kept so the mapping is total.
+            DecodeExit::Timeout => WalkExit::Timeout,
+            DecodeExit::Shutdown => WalkExit::Shutdown,
+            DecodeExit::Idle => WalkExit::Idle,
+            DecodeExit::Failed { code, detail } => WalkExit::Failed { code, detail },
+        });
+    }
+    if decision == StepDecision::Stop {
+        return Some(WalkExit::EndOfTrack);
+    }
+    None
 }
 
 /// Walk every subtitle event of the armed `sid` on a **paused** session.
@@ -988,8 +1055,11 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
 /// a cap ([`MAX_SUB_STEPS`] / [`SUB_CUE_TIMEOUT_SECS`] / [`PRE_ADVANCE_STEPS`])
 /// or a `sub-step` error is **not** an end of track, so those exits are errors:
 /// see [`WalkExit`] and [`walk_exit_error`]. The same applies to a session that
-/// shuts down or goes idle mid-walk — completion is proven by END_FILE and
-/// `eof-reached` only.
+/// shuts down or goes idle mid-walk, and to an END_FILE that did not carry
+/// `reason == MPV_END_FILE_REASON_EOF` (STOP / QUIT / ERROR / REDIRECT /
+/// unknown) or that carried a negative `error`. Completion is proven by
+/// END_FILE(reason=EOF) and `eof-reached` only — the same rule the decode loop
+/// uses in [`require_complete_decode`].
 fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, MpvError> {
     let mut cues: Vec<ExtractedCue> = Vec::new();
     // De-dup against EVERY cue seen so far: overlapping ASS events can render
@@ -1052,39 +1122,51 @@ fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, Mp
                 false
             };
             last_start = start;
-            // Safety: live handle, bound symbol; only `event_id` is read.
-            let event = unsafe { (session.wait_event)(session.handle, 0.01) };
-            let mut ended = false;
-            if !event.is_null() {
-                let id = unsafe { (*(event as *const MpvEvent)).event_id };
-                match classify_event(id) {
-                    WatchedEvent::EndFile => ended = true,
-                    // A shutdown is NOT an end of track: mpv fires it while the
-                    // handle is being destroyed, so the cue list stops wherever
-                    // the teardown landed.
-                    WatchedEvent::Shutdown => break 'walk WalkExit::Shutdown,
-                    // IDLE says "no file is playing", not "the track ended"; it
-                    // is not even guaranteed to arrive. Accepting it returned a
-                    // prefix of the track as a complete one.
-                    WatchedEvent::Idle => break 'walk WalkExit::Idle,
-                    // Anything else — including the deprecated TICK (14) — is
-                    // not a verdict on this file.
-                    WatchedEvent::Ignored => {}
-                }
-            }
+            // `eof-reached` is the only completion signal that does not arrive as
+            // an event, so it is read before the wait and folded into the same
+            // verdict below.
             let eof_reached = session
                 .get_property("eof-reached")
                 .map(|value| value.trim() == "yes")
                 .unwrap_or(false);
-            if ended
-                || decide_step(StepObservation {
-                    eof_reached,
-                    same_start_streak: stall,
-                    advanced,
-                    at_end_frozen,
-                }) == StepDecision::Stop
-            {
-                break 'walk WalkExit::EndOfTrack;
+            let decision = decide_step(StepObservation {
+                eof_reached,
+                same_start_streak: stall,
+                advanced,
+                at_end_frozen,
+            });
+            // Safety: live handle, bound symbol; only `event_id` / `data` are
+            // read.
+            let event = unsafe { (session.wait_event)(session.handle, 0.01) };
+            // END_FILE is the only event whose verdict lives in its payload
+            // (`mpv_event_end_file.reason` / `.error`); every other event is
+            // decided by its id alone. A null event is `MPV_EVENT_NONE`.
+            let mut event_id = MPV_EVENT_NONE;
+            let mut payload = None;
+            if !event.is_null() {
+                // Safety: non-null event pointer from libmpv; the payload stays
+                // valid until the next `wait_event`.
+                let event = unsafe { &*(event as *const MpvEvent) };
+                event_id = event.event_id;
+                if event.event_id == MPV_EVENT_END_FILE && !event.data.is_null() {
+                    // Safety: for END_FILE libmpv points `data` at an
+                    // `mpv_event_end_file`.
+                    let end = unsafe { &*(event.data as *const MpvEventEndFile) };
+                    payload = Some((end.reason, end.error));
+                }
+            }
+            // A shutdown is NOT an end of track (mpv fires it while the handle is
+            // being destroyed), IDLE says "no file is playing" rather than "the
+            // track ended", and an END_FILE only counts with
+            // `reason == MPV_END_FILE_REASON_EOF` — exactly the decode loop's
+            // rule. Anything else given a verdict here is a truncated prefix.
+            if let Some(exit) = walk_exit_for_observation(
+                event_id,
+                payload,
+                session.error_string,
+                decision,
+            ) {
+                break 'walk exit;
             }
             if session.command(&["sub-step", "1"]).is_err() {
                 break 'walk WalkExit::StepFailed;
@@ -2420,6 +2502,10 @@ mod tests {
             WalkExit::StepFailed,
             WalkExit::Shutdown,
             WalkExit::Idle,
+            WalkExit::Failed {
+                code: MPV_END_FILE_REASON_STOP,
+                detail: "end-of-file reason STOP".to_string(),
+            },
         ] {
             assert!(!partial.is_complete(), "{partial:?} is a partial walk");
             let message = walk_exit_error(partial);
@@ -2439,6 +2525,144 @@ mod tests {
         assert!(walk_exit_error(WalkExit::StepFailed).contains("sub-step"));
         assert!(walk_exit_error(WalkExit::Shutdown).contains("shut down"));
         assert!(walk_exit_error(WalkExit::Idle).contains("idle"));
+        let failed = walk_exit_error(WalkExit::Failed {
+            code: -13,
+            detail: "end-of-file reason QUIT".to_string(),
+        });
+        assert!(
+            failed.contains("QUIT") && failed.contains("-13"),
+            "an END_FILE failure must name the reason and the code: {failed}"
+        );
+    }
+
+    #[test]
+    fn walk_requires_an_eof_end_file_like_the_decode_loop() {
+        // The decode loop already fails anything but END_FILE(reason = EOF)
+        // (`only_an_eof_end_file_is_a_completed_decode`). The walk used to end on
+        // *any* END_FILE, so a quit / stop / shutdown / redirect mid-walk
+        // returned the cues collected so far as a complete track.
+        assert_eq!(
+            walk_exit_for_observation(
+                MPV_EVENT_END_FILE,
+                Some((MPV_END_FILE_REASON_EOF, 0)),
+                fake_error_string,
+                StepDecision::Continue,
+            ),
+            Some(WalkExit::EndOfTrack),
+            "END_FILE(reason=EOF) is the walk's completion proof"
+        );
+
+        for (reason, name) in [
+            (MPV_END_FILE_REASON_STOP, "STOP"),
+            (MPV_END_FILE_REASON_QUIT, "QUIT"),
+            (MPV_END_FILE_REASON_ERROR, "ERROR"),
+            (MPV_END_FILE_REASON_REDIRECT, "REDIRECT"),
+            (99, "UNKNOWN(99)"),
+        ] {
+            let exit = walk_exit_for_observation(
+                MPV_EVENT_END_FILE,
+                Some((reason, 0)),
+                fake_error_string,
+                StepDecision::Continue,
+            )
+            .expect("END_FILE always yields a walk verdict");
+            assert!(
+                !exit.is_complete(),
+                "END_FILE reason {reason} ({name}) must not end the track"
+            );
+            assert!(
+                matches!(exit, WalkExit::Failed { .. }),
+                "reason {name} must map to WalkExit::Failed, got {exit:?}"
+            );
+            let message = walk_exit_error(exit);
+            assert!(
+                message.contains(name),
+                "the message must name the end-file reason: {message}"
+            );
+            assert!(
+                message.contains("truncated prefix"),
+                "the message must say the cues are a prefix: {message}"
+            );
+        }
+
+        // A negative error code fails whatever the reason says.
+        let negative = walk_exit_for_observation(
+            MPV_EVENT_END_FILE,
+            Some((MPV_END_FILE_REASON_EOF, -13)),
+            fake_error_string,
+            StepDecision::Continue,
+        )
+        .expect("END_FILE always yields a walk verdict");
+        assert!(!negative.is_complete(), "a negative error code is not EOF");
+        assert!(
+            walk_exit_error(negative).contains("-13"),
+            "the message must carry the mpv error code"
+        );
+
+        // An END_FILE without a payload is a failure, never an end of track.
+        let payloadless = walk_exit_for_observation(
+            MPV_EVENT_END_FILE,
+            None,
+            fake_error_string,
+            StepDecision::Continue,
+        )
+        .expect("END_FILE always yields a walk verdict");
+        assert!(!payloadless.is_complete());
+        let payloadless_message = walk_exit_error(payloadless);
+        assert!(
+            payloadless_message.contains("no payload"),
+            "got: {payloadless_message}"
+        );
+
+        // An event verdict is never overridden by the step decision.
+        assert_eq!(
+            walk_exit_for_observation(
+                MPV_EVENT_SHUTDOWN,
+                None,
+                fake_error_string,
+                StepDecision::Stop,
+            ),
+            Some(WalkExit::Shutdown)
+        );
+    }
+
+    #[test]
+    fn an_eof_reached_step_still_ends_the_walk() {
+        // `eof-reached = yes` is the walk's second completion proof (a run off
+        // the end of the track); tightening END_FILE must not have disabled it.
+        let stop = decide_step(StepObservation {
+            eof_reached: true,
+            same_start_streak: 0,
+            advanced: false,
+            at_end_frozen: false,
+        });
+        assert_eq!(stop, StepDecision::Stop);
+        assert_eq!(
+            walk_exit_for_observation(MPV_EVENT_NONE, None, fake_error_string, stop),
+            Some(WalkExit::EndOfTrack),
+            "eof-reached still completes the walk"
+        );
+        // The same iteration without `eof-reached` keeps walking: no event and
+        // no completion signal is not a verdict.
+        assert_eq!(
+            walk_exit_for_observation(
+                MPV_EVENT_NONE,
+                None,
+                fake_error_string,
+                StepDecision::Continue,
+            ),
+            None
+        );
+        // A deprecated tick (14) also carries no verdict either way.
+        assert_eq!(
+            walk_exit_for_observation(
+                MPV_EVENT_TICK,
+                None,
+                fake_error_string,
+                StepDecision::Continue,
+            ),
+            None
+        );
     }
 
     #[test]
