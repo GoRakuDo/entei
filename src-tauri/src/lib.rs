@@ -16,7 +16,9 @@ fn set_webview_transparent(
     let color = if transparent {
         Some(tauri::utils::config::Color(0, 0, 0, 0))
     } else {
-        Some(tauri::utils::config::Color(0, 0, 1, 255))
+        // Restore the page background (`--entei-bg`, a near-black). Alpha 255
+        // keeps WebView2 an opaque compositor layer again.
+        Some(tauri::utils::config::Color(0, 0, 0, 255))
     };
     window.set_background_color(color).map_err(|e| e.to_string())
 }
@@ -145,10 +147,10 @@ pub fn run() {
             // to sit on the builder chain to enable the borderless + native
             // caption-control setup. The window starts `visible(false)` so the
             // frontend can call `show()` after the first paint (flash-free
-            // startup, see the layout inline scripts).
+            // startup, see apps/web/src/features/window/reveal-window.ts).
             {
                 use tauri::{WebviewUrl, WebviewWindowBuilder};
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                     .title("Entei")
                     .inner_size(1280.0, 800.0)
                     .min_inner_size(360.0, 600.0)
@@ -157,7 +159,10 @@ pub fn run() {
                     // Content background stays opaque (player transparency is
                     // driven per-frame by `set_webview_transparent`).
                     .transparent(false)
-                    .decorations(false)
+                    // `decorations(false)` is applied by the window-controls
+                    // plugin inside `window_controls_height` (see
+                    // tauri-plugin-window-controls 0.2.1 `builder.rs`), so it is
+                    // not repeated here.
                     // Drag-and-drop is on by default in Tauri v2 (`dragDropEnabled`
                     // only mattered as a config opt-out); nothing to re-enable here.
                     .additional_browser_args(
@@ -166,9 +171,26 @@ pub fn run() {
                          --autoplay-policy=no-user-gesture-required",
                     )
                     // 36 logical px: the native − □ × strip overlays the top
-                    // edge, matching the Entei title bar height token.
+                    // edge, matching the Entei title bar height token. This MUST
+                    // stay the last `on_page_load` setter on the builder chain —
+                    // Tauri keeps a single webview-level page-load handler and
+                    // `on_page_load` replaces it, so a later call would drop the
+                    // plugin's caption-controls install.
                     .window_controls_height(36)
                     .build()?;
+
+                // Startup watchdog. The frontend reveals the window after its
+                // first paint (`reveal-window.ts`, rAF raced against a 200ms
+                // timer, plus an `on_page_load` show below), but a hidden
+                // WebView can have rAF suspended AND the IPC round-trip can
+                // fail; without this the app would sit invisible forever with
+                // no trace. Showing an already-visible window is a no-op.
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                    }
+                });
             }
 
             Ok(())
@@ -185,6 +207,16 @@ pub fn run() {
     );
 
     builder
+        // Window reveal, layer 3 of 4 (see `apps/web/src/features/window/
+        // reveal-window.ts`). This is the APP-level page-load hook, which Tauri
+        // runs in addition to the webview-level one (manager/webview.rs calls
+        // both), so it does not disturb the window-controls plugin's handler.
+        // Showing an already-visible window is harmless.
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let _ = webview.window().show();
+            }
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 // When the main window is closed/destroyed, terminate the process immediately
