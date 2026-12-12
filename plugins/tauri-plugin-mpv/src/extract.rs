@@ -11,10 +11,13 @@
 //! module — `--o` / `encode-begin` return `invalid parameter`):
 //!
 //! - Embedded subtitle cues come from `sub-start` / `sub-end` / `sub-text`
-//!   while stepping with `sub-step 1` on a paused headless instance
-//!   (`vo = null`, `ao = null`, `sid` set before `mpv_initialize`). A real
-//!   probe on `Yani Neko - 01` enumerated 17 subtitle tracks and extracted the
-//!   English track's cues in under a second.
+//!   while stepping with `sub-step 1` on a **paused** headless instance
+//!   (`vo = null`, `ao = null`, `sid` set before `mpv_initialize`), after the
+//!   demuxer has read the whole file into its cache. A real probe on
+//!   `Yani Neko - 01` (17 subtitle tracks, 380-event Japanese track) returned
+//!   371 cues — every distinct start timestamp — in ~1.5 s, three runs byte
+//!   identical. Freezing the playhead and waiting for the read-ahead are both
+//!   required; see [`walk_cues_paused`] and [`wait_for_demux_cache`].
 //! - Audio PCM comes from `ao = pcm` with `ao-pcm-file` set as a **base
 //!   option** (setting it as a per-file `loadfile` option makes `loadfile`
 //!   fail with `-4 invalid parameter`). A probe wrote a 48 kHz stereo f32 WAV
@@ -24,6 +27,11 @@
 //! ASS positioning / colour / font tags are **not** preserved: `sub-text`
 //! yields plain text only. That is fine for sync — the timing (start/end)
 //! is what the sync calculation uses, and it is exact.
+//!
+//! Cue count can be lower than the track's event count: two ASS events that
+//! share one start timestamp are rendered by libass as a **single** cue whose
+//! text joins both lines (`\N`), so a 380-event track yields 371 cues — one
+//! per distinct timestamp, which is every timing the track contains.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::time::{Duration, Instant};
@@ -377,15 +385,6 @@ pub(crate) fn list_subtitle_tracks(path: &str) -> Result<Vec<EmbeddedTrack>, Mpv
 // Cue extraction
 // ----------------------------------------------------------------------
 
-/// Build the `sub-step` command sequence used by the stepping-only fallback
-/// cue walk (used when the file has no audio track to pace the demuxer with).
-///
-/// Pure function so the command contract is testable without libmpv: the
-/// extractor issues `max_steps` pairs of `["sub-step","1"]`.
-pub(crate) fn sub_step_sequence(max_steps: usize) -> Vec<[&'static str; 2]> {
-    (0..max_steps).map(|_| ["sub-step", "1"]).collect()
-}
-
 /// What the extractor observed after issuing one `sub-step`.
 ///
 /// Pure data so the stop decision is unit-testable without libmpv.
@@ -393,36 +392,41 @@ pub(crate) fn sub_step_sequence(max_steps: usize) -> Vec<[&'static str; 2]> {
 pub(crate) struct StepObservation {
     /// libmpv's `eof-reached` property read after the step.
     pub eof_reached: bool,
-    /// Whether the `sub-step` command itself returned an error.
-    pub step_failed: bool,
     /// How many consecutive steps `sub-start` has held the same value,
     /// including this one (a run of identical timestamps).
     pub same_start_streak: u32,
+    /// Whether the subtitle cursor has EVER advanced past `"0"`. While it has
+    /// not, `sub-start` sitting at `"0"` (or empty) is just the cursor not
+    /// being on a cue yet — NOT a stall — so the streak must not be evaluated
+    /// (probed: a walk that counted pre-advance `"0"` reads hit the 200-step
+    /// cap at ~1149 ms with only 3 cues of a 380-event track).
+    pub advanced: bool,
+    /// True when `time-pos` has reached `duration` (±0.5 s) **and**
+    /// `sub-start` is frozen at the same non-empty value as the previous
+    /// read. Independent run-off-the-end confirmation for sessions that never
+    /// fire END_FILE and never report `eof-reached`.
+    pub at_end_frozen: bool,
 }
 
 /// Number of consecutive identical `sub-start` values that means "stepped past
-/// the last cue". This is the ONLY dependable EOF signal in a throwaway
-/// headless session — verified on `Yani Neko - 01` (track 9):
-///
-/// - `sub-step` keeps returning `Ok` past the final cue (no `-4`), and
-/// - `eof-reached` stays `"no"` indefinitely (the headless demuxer never
-///   reports it), while
-/// - `sub-start` freezes at the last timestamp forever (observed 1869+ steps).
+/// the last cue".
 ///
 /// The threshold just has to clear the *legitimate* stall from overlapping ASS
 /// cues sharing one timestamp. The widest overlap cluster in the probe held for
-/// 16 steps; 200 leaves >12× margin before flagging EOF, while still stopping
-/// (at ~200 × ~5 ms/step) long before the [`MAX_SUB_STEPS`] cap.
+/// 16 steps; 200 leaves >12× margin before flagging the end, while still
+/// stopping quickly once the cursor is parked on the final event.
 const STALL_EOF_STEPS: u32 = 200;
 
 /// Whether the cue-stepping loop should stop after a step.
 ///
 /// Stops when the walk has run off the end of the track: the stall streak
-/// exceeds [`STALL_EOF_STEPS`], the demuxer reports EOF, or `sub-step` errors.
-/// Critically, a *short* stall in `sub-start` is **not** EOF: overlapping ASS
-/// events make `sub-start` repeat across several real, distinct cues, which is
-/// exactly what a low threshold used to misread as end-of-file (a 23-min
-/// episode was truncated to 14 cues at the first cluster).
+/// (counted ONLY after the cursor first advanced past `"0"`) exceeds
+/// [`STALL_EOF_STEPS`], the demuxer reports EOF, `sub-step` errors, or the
+/// cursor is confirmed frozen at the end of the timeline. Critically, a
+/// frozen `"0"` BEFORE the first real cue is demuxer warm-up, not EOF, and a
+/// *short* stall in `sub-start` is **not** EOF either: overlapping ASS events
+/// make `sub-start` repeat across several real, distinct cues, which is
+/// exactly what a low threshold used to misread as end-of-file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepDecision {
     Continue,
@@ -430,11 +434,18 @@ pub(crate) enum StepDecision {
 }
 
 pub(crate) fn decide_step(obs: StepObservation) -> StepDecision {
-    if obs.step_failed || obs.eof_reached || obs.same_start_streak >= STALL_EOF_STEPS {
-        StepDecision::Stop
-    } else {
-        StepDecision::Continue
+    if obs.eof_reached {
+        return StepDecision::Stop;
     }
+    // A frozen `"0"` (or empty) start BEFORE the first real cue is the
+    // demuxer warming up, not end-of-file: keep stepping.
+    if !obs.advanced {
+        return StepDecision::Continue;
+    }
+    if obs.at_end_frozen || obs.same_start_streak >= STALL_EOF_STEPS {
+        return StepDecision::Stop;
+    }
+    StepDecision::Continue
 }
 
 /// Upper bound on cue-advance steps per extraction. An episode carries a few
@@ -442,116 +453,150 @@ pub(crate) fn decide_step(obs: StepObservation) -> StepDecision {
 /// an unchanged `sub-start`), so this is a safety cap, not a precision knob.
 const MAX_SUB_STEPS: usize = 20_000;
 
-/// Wall-clock ceiling on the paced cue walk. The paced path reaches END_FILE
-/// in ~9 s on a 23.7-min episode; this is a generous bound, not a target.
+/// Bound on steps taken before the cursor ever reaches a cue.
+///
+/// On a fully-cached file the first cue is visible on the first read, so this
+/// only fires for a track with no text events (or a cache that never filled):
+/// it stops the walk instead of burning the whole [`MAX_SUB_STEPS`] budget.
+const PRE_ADVANCE_STEPS: u32 = 2_000;
+
+/// Wall-clock ceiling on the paused cue walk. The walk itself takes well under
+/// a second on a 23.7-min episode (371 steps); this is a generous bound.
 const SUB_CUE_TIMEOUT_SECS: u64 = 60;
 
-/// Extract every cue from one embedded subtitle track.
+/// Seconds of slack when comparing the demuxer cache position to the media
+/// duration. `demuxer-cache-duration` reports the media time covered by the
+/// *last packet the demuxer read*, so "full file read" lands one packet short
+/// of `duration` (probed: 1421.8 vs 1422.0 on `Yani Neko - 01`).
+const DEMUX_CACHE_SLACK_SECS: f64 = 1.0;
+
+/// How long the demuxer cache position may stand still before the walk gives up
+/// waiting for a fuller read-ahead (a file larger than [`CUE_CACHE_MAX_BYTES`]
+/// can never be fully cached, so waiting forever would waste the budget).
+const DEMUX_CACHE_IDLE_MS: u64 = 800;
+
+/// Hard ceiling on the read-ahead wait. A 574 MiB episode is fully cached in
+/// ~6 s cold / instantly warm; this only bounds a pathological read.
+const DEMUX_CACHE_WAIT_MS: u64 = 20_000;
+
+/// Upper bound on `demuxer-max-bytes` for the cue walk. The demuxer can only
+/// step through subtitle events it has actually read, so the cache has to hold
+/// (nearly) the whole file; capping it keeps a huge remux from exhausting RAM.
+const CUE_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Headroom added on top of the file size when sizing the demuxer cache.
+const CUE_CACHE_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// `demuxer-max-bytes` for a media file of `file_len` bytes.
 ///
-/// `track_id` selects the subtitle track; `None` prefers Japanese and falls
-/// back to the first subtitle track. Returns plain-text cues (ASS tags
-/// stripped by libmpv) sorted by start time.
-pub(crate) fn extract_subtitle_cues(
-    path: &str,
-    track_id: Option<i64>,
-) -> Result<Vec<ExtractedCue>, MpvError> {
-    // Enumerate tracks first (own session) so `track_id = None` can be
-    // resolved to a concrete id before arming `sid`.
-    let tracks = list_subtitle_tracks(path)?;
-    if tracks.is_empty() {
-        return Err(MpvError::Command {
-            op: "extract cues".to_string(),
-            detail: "the file has no embedded subtitle tracks".to_string(),
-        });
+/// The paused walk can only enumerate subtitle events the demuxer has read, and
+/// the demuxer stops reading once the cache is full. Sizing the cache to the
+/// file (+ headroom) is therefore what makes the walk cover the whole track;
+/// the cap keeps a very large file from reserving unbounded memory.
+pub(crate) fn cue_cache_bytes(file_len: u64) -> u64 {
+    file_len
+        .saturating_add(CUE_CACHE_HEADROOM_BYTES)
+        .min(CUE_CACHE_MAX_BYTES)
+}
+
+/// What the walk should do about a demuxer that has not finished reading yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheWaitDecision {
+    /// The demuxer has read (essentially) the whole file — start stepping.
+    Ready,
+    /// Still reading; keep waiting.
+    KeepWaiting,
+    /// The read stalled (cache cap) or the budget ran out — step with whatever
+    /// is cached rather than blocking the caller.
+    GiveUp,
+}
+
+/// Whether the demuxer has read enough of the file for the paused cue walk.
+///
+/// Pure so the wait contract is unit-testable without libmpv.
+pub(crate) fn decide_cache_wait(
+    cached_secs: f64,
+    duration_sec: f64,
+    idle_ms: u64,
+    waited_ms: u64,
+) -> CacheWaitDecision {
+    if duration_sec > 0.0 && cached_secs >= duration_sec - DEMUX_CACHE_SLACK_SECS {
+        return CacheWaitDecision::Ready;
     }
-    let resolved = track_id
-        .unwrap_or_else(|| pick_preferred_track(&tracks).unwrap_or(tracks[0].id));
-
-    // A pacing audio track is what makes full enumeration possible: the pcm
-    // AO consumes samples at full speed, dragging the demuxer through the
-    // whole file in seconds. Without it the demuxer stalls at the first
-    // buffered region (~89 s on the probe file) and only a handful of cues
-    // render. Resolve a Japanese-preferred audio track up front.
-    let audio_session = ExtractionSession::create(&[])?;
-    let count = audio_session.load_and_wait_tracks(path)?;
-    let mut audio_tracks = Vec::new();
-    for index in 0..count {
-        let prefix = format!("track-list/{index}/");
-        if audio_session
-            .get_property(&format!("{prefix}type"))
-            .as_deref()
-            == Some("audio")
-        {
-            audio_tracks.push(read_track(&audio_session, index));
-        }
+    if idle_ms >= DEMUX_CACHE_IDLE_MS || waited_ms >= DEMUX_CACHE_WAIT_MS {
+        return CacheWaitDecision::GiveUp;
     }
-    drop(audio_session);
-    if audio_tracks.is_empty() {
-        // Nothing to pace the demuxer with — fall back to the (slower, less
-        // complete) stepping-only walk rather than failing outright.
-        return extract_cues_by_stepping(path, resolved);
-    }
-    let aid = pick_preferred_track(&audio_tracks).unwrap_or(audio_tracks[0].id);
+    CacheWaitDecision::KeepWaiting
+}
 
-    let sid = resolved.to_string();
-    let aid_s = aid.to_string();
-    // Pacing audio goes to a throwaway wav we discard; it must not clobber
-    // the shared extraction temp path.
-    let pcm_path = std::env::temp_dir().join(format!(
-        "entei-sub-cues-{}.wav",
-        std::process::id()
-    ));
-    let pcm_str = pcm_path
-        .to_str()
-        .ok_or_else(|| {
-            MpvError::Invalid("temporary audio path is not valid UTF-8".to_string())
-        })?
-        .to_string();
-
-    let session = ExtractionSession::create(&[
-        ("sid", &sid.as_str()),
-        ("vid", "no"),
-        ("ao", "pcm"),
-        ("ao-pcm-file", &pcm_str),
-        ("aid", &aid_s),
-        ("idle", "no"),
-        ("keep-open", "no"),
-        ("pause", "no"),
-    ])?;
-    session.load_and_wait_ready(path)?;
-    let _ = session.command(&["seek", "0", "absolute"]);
-
-    let mut cues: Vec<ExtractedCue> = Vec::new();
-    // **Deterministic advancement.** The pcm AO drains the file in seconds, so
-    // the demuxer head races ahead of any wall-clock sampler; relying on the
-    // head to park on each cue (the previous approach, which only polled
-    // `sub-start` / `sub-text` and waited on a *non-blocking* `wait_event(0.0)`)
-    // let most cues render for zero iterations before the head moved on. That
-    // both truncated the result (an episode with hundreds of cues yielded ~10)
-    // and made the count depend on scheduler timing (measured 9 / 8 / 11 across
-    // three runs of the same file).
-    //
-    // Fix: advance one subtitle event per iteration with `sub-step 1`, exactly
-    // like the fallback walk, while keeping the pcm AO so the demuxer still
-    // reads ahead fast. `sub-step` visits every event in order regardless of
-    // how fast the head moves, so the count stops depending on wall-clock luck.
-    //
-    // De-dup against EVERY cue seen so far via a `HashSet` of keys: overlapping
-    // ASS events re-render an identical (start, end, text) across several
-    // steps, and two events that alternate on top make a consecutive-only
-    // check re-record A→B→A. Distinct events that merely share a timestamp are
-    // kept (their text differs).
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Guards a missed END_FILE: if `sub-step 1` errors past the final event and
-    // the END_FILE event is slow to arrive, the property values freeze and the
-    // walk would otherwise spin until the timeout. After this many consecutive
-    // identical `sub-start` readings the cursor is stuck at the end — stop.
-    // Same threshold the fallback walk uses, with ample margin over the widest
-    // legitimate same-timestamp overlap cluster (~16 steps).
-    let mut stall: u32 = 0;
-    let mut last_start = String::new();
+/// Block until the demuxer has read the file, judged by
+/// `demuxer-cache-duration` reaching the media duration.
+///
+/// **Why this wait exists.** `sub-step` cannot step past the packets the
+/// demuxer has read, so walking too early silently truncates the result to the
+/// cached prefix. That truncation is indistinguishable from EOF in the
+/// properties, and it is what made the old walk return 3–31 cues on one run and
+/// the full track on the next (same file, same track).
+///
+/// `demuxer-cache-state` (with its `eof` field) is empty in the libmpv build
+/// Entei ships; `demuxer-cache-duration` is the signal that actually reports
+/// progress there.
+fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) {
     let started = Instant::now();
+    let mut best: f64 = 0.0;
+    let mut idle_since = Instant::now();
     loop {
+        let cached = session
+            .get_property("demuxer-cache-duration")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if cached > best + 0.5 {
+            best = cached;
+            idle_since = Instant::now();
+        }
+        let decision = decide_cache_wait(
+            best,
+            duration_sec,
+            idle_since.elapsed().as_millis() as u64,
+            started.elapsed().as_millis() as u64,
+        );
+        if decision != CacheWaitDecision::KeepWaiting {
+            return;
+        }
+        // Yield to libmpv's demuxer thread. `wait_event` with a small timeout
+        // keeps the CPU idle without losing the progress poll.
+        // Safety: live handle, bound symbol; the event itself is not read.
+        let _ = unsafe { (session.wait_event)(session.handle, 0.005) };
+    }
+}
+
+/// Walk every subtitle event of the armed `sid` on a **paused** session.
+///
+/// **Why paused.** `sub-step <skip>` does not seek: it changes the subtitle
+/// delay so that the event `skip` steps away from the one currently displayed
+/// is shown at the *current playback time* (`cmd_sub_step_seek` in mpv's
+/// `player/command.c`). With a moving playhead the reference time changes on
+/// every call, so the walk visits an unpredictable subset of events — measured
+/// 40 / 139 / 55 cues across three runs of the same track. Freezing the
+/// playhead makes each `sub-step 1` advance exactly one event.
+///
+/// The walk stops once the cursor freezes after having advanced (the last event
+/// has been reached), when the session ends, when `sub-step` errors, or on the
+/// wall-clock ceiling.
+fn walk_cues_paused(session: &ExtractionSession) -> Vec<ExtractedCue> {
+    let mut cues: Vec<ExtractedCue> = Vec::new();
+    // De-dup against EVERY cue seen so far: overlapping ASS events can render
+    // the same (start, end, text) again on a later step, and two events that
+    // alternate on top make a consecutive-only check re-record A→B→A.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut last_start = String::new();
+    let mut stall: u32 = 0;
+    // Set once `sub-start` has moved past `"0"`. Before that the cursor is
+    // simply not on a cue yet, so a frozen value is not a stall.
+    let mut advanced = false;
+    let mut pre_advance_steps: u32 = 0;
+    let started = Instant::now();
+    for _ in 0..MAX_SUB_STEPS {
         if started.elapsed() >= Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
             break;
         }
@@ -568,92 +613,59 @@ pub(crate) fn extract_subtitle_cues(
                 });
             }
         }
+        if !advanced && !start.is_empty() && start.trim() != "0" {
+            advanced = true;
+        }
+        if !advanced {
+            pre_advance_steps += 1;
+            if pre_advance_steps > PRE_ADVANCE_STEPS {
+                break;
+            }
+        }
+        let frozen = advanced && !start.is_empty() && start == last_start;
+        if frozen {
+            stall += 1;
+        } else {
+            stall = 0;
+        }
+        // Defensive backstop: a frozen cursor with the playhead parked at the
+        // end of the file is an independent "run off the end" confirmation for
+        // sessions that never report EOF. Under the paused walk the playhead
+        // stays at 0, so this normally contributes nothing.
+        let at_end_frozen = if frozen {
+            let time_pos = session
+                .get_property("time-pos")
+                .and_then(|value| value.trim().parse::<f64>().ok());
+            let duration = session
+                .get_property("duration")
+                .and_then(|value| value.trim().parse::<f64>().ok());
+            matches!((time_pos, duration), (Some(tp), Some(dur)) if dur > 0.0 && tp >= dur - 0.5)
+        } else {
+            false
+        };
+        last_start = start;
         // Safety: live handle, bound symbol; only `event_id` is read.
-        let event = unsafe { (session.wait_event)(session.handle, 0.0) };
+        let event = unsafe { (session.wait_event)(session.handle, 0.01) };
         let mut ended = false;
         if !event.is_null() {
             let id = unsafe { (*(event as *const MpvEvent)).event_id };
-            if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
-                ended = true;
-            }
+            ended = id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN;
         }
-        // Track a frozen cursor (missed END_FILE). Reset the streak whenever the
-        // cursor advances so legitimate same-timestamp clusters don't trip it.
-        if start == last_start && !start.is_empty() {
-            stall += 1;
-        } else {
-            stall = 0;
-        }
-        last_start = start.clone();
-        if ended || stall >= STALL_EOF_STEPS {
-            break;
-        }
-        // Advance to the next subtitle event. `sub-step` is the deterministic
-        // cursor; combined with the pcm AO the walk still finishes in seconds.
-        let _ = session.command(&["sub-step", "1"]);
-    }
-    // The temporary wav is ours: remove it whichever way we got here.
-    let _ = std::fs::remove_file(&pcm_path);
-    cues.sort_by(|a, b| {
-        a.start
-            .partial_cmp(&b.start)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    cues.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.text == b.text);
-    Ok(cues)
-}
-
-/// Fallback cue walk used only when the file has no audio track to pace the
-/// demuxer with. Steps `sub-step` from the start and stops once `sub-start`
-/// has held still for [`STALL_EOF_STEPS`] steps (run-off-the-end) or the
-/// wall-clock ceiling is hit. Returns whatever cues were reachable — strictly
-/// fewer than the paced path, but never an error.
-fn extract_cues_by_stepping(path: &str, track_id: i64) -> Result<Vec<ExtractedCue>, MpvError> {
-    let sid = track_id.to_string();
-    let session = ExtractionSession::create(&[("sid", &sid)])?;
-    session.load_and_wait_ready(path)?;
-    let _ = session.command(&["seek", "0", "absolute"]);
-    std::thread::sleep(Duration::from_millis(300));
-
-    let mut cues = Vec::new();
-    let mut last_key = String::new();
-    let mut stall: u32 = 0;
-    let mut last_start = String::new();
-    let started = Instant::now();
-    for _ in sub_step_sequence(MAX_SUB_STEPS) {
-        let start = session.get_property("sub-start").unwrap_or_default();
-        let end = session.get_property("sub-end").unwrap_or_default();
-        let text = session.get_property("sub-text").unwrap_or_default();
-        if !text.is_empty() {
-            let key = format!("{start}|{end}|{text}");
-            if key != last_key {
-                cues.push(ExtractedCue {
-                    start: start.trim().parse().unwrap_or(0.0),
-                    end: end.trim().parse().unwrap_or(0.0),
-                    text,
-                });
-                last_key = key;
-            }
-        }
-        if start == last_start && !start.is_empty() {
-            stall += 1;
-        } else {
-            stall = 0;
-        }
-        last_start = start.clone();
-        if decide_step(StepObservation {
-            eof_reached: session
-                .get_property("eof-reached")
-                .map(|v| v.trim() == "yes")
-                .unwrap_or(false),
-            step_failed: false, // a sub-step error is surfaced by the loop below
-            same_start_streak: stall,
-        }) == StepDecision::Stop
+        let eof_reached = session
+            .get_property("eof-reached")
+            .map(|value| value.trim() == "yes")
+            .unwrap_or(false);
+        if ended
+            || decide_step(StepObservation {
+                eof_reached,
+                same_start_streak: stall,
+                advanced,
+                at_end_frozen,
+            }) == StepDecision::Stop
         {
             break;
         }
-        let _ = session.command(&["sub-step", "1"]);
-        if started.elapsed() > Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
+        if session.command(&["sub-step", "1"]).is_err() {
             break;
         }
     }
@@ -663,7 +675,59 @@ fn extract_cues_by_stepping(path: &str, track_id: i64) -> Result<Vec<ExtractedCu
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     cues.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.text == b.text);
-    Ok(cues)
+    cues
+}
+
+/// Extract every cue from one embedded subtitle track.
+///
+/// `track_id` selects the subtitle track; `None` prefers Japanese and falls
+/// back to the first subtitle track. Returns plain-text cues (ASS tags
+/// stripped by libmpv) sorted by start time.
+///
+/// The session is headless, muted and **paused**: no audio track is decoded.
+/// Two things are required for a complete, repeatable walk, and both are
+/// load-bearing:
+///
+/// 1. the demuxer must have read the whole file (so its cache can hold it) --
+///    see [`wait_for_demux_cache`] / [`cue_cache_bytes`];
+/// 2. the playhead must not move -- see [`walk_cues_paused`].
+pub(crate) fn extract_subtitle_cues(
+    path: &str,
+    track_id: Option<i64>,
+) -> Result<Vec<ExtractedCue>, MpvError> {
+    // Enumerate tracks first (own session) so `track_id = None` can be
+    // resolved to a concrete id before arming `sid`.
+    let tracks = list_subtitle_tracks(path)?;
+    if tracks.is_empty() {
+        return Err(MpvError::Command {
+            op: "extract cues".to_string(),
+            detail: "the file has no embedded subtitle tracks".to_string(),
+        });
+    }
+    let resolved = track_id
+        .unwrap_or_else(|| pick_preferred_track(&tracks).unwrap_or(tracks[0].id));
+    let sid = resolved.to_string();
+    let max_bytes = cue_cache_bytes(std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+        .to_string();
+
+    let session = ExtractionSession::create(&[
+        ("sid", sid.as_str()),
+        ("vid", "no"),
+        ("ao", "null"),
+        ("pause", "yes"),
+        ("demuxer-readahead-secs", "10000"),
+        ("demuxer-max-bytes", max_bytes.as_str()),
+        ("demuxer-max-back-bytes", "256MiB"),
+    ])?;
+    session.load_and_wait_ready(path)?;
+    let _ = session.command(&["seek", "0", "absolute"]);
+
+    let duration_sec = session
+        .get_property("duration")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    wait_for_demux_cache(&session, duration_sec);
+    Ok(walk_cues_paused(&session))
 }
 
 // ----------------------------------------------------------------------
@@ -1490,13 +1554,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sub_step_sequence_is_a_repeated_sub_step_pair() {
-        let seq = sub_step_sequence(3);
-        assert_eq!(seq.len(), 3);
-        for pair in &seq {
-            assert_eq!(*pair, ["sub-step", "1"]);
-        }
-        assert!(sub_step_sequence(0).is_empty());
+    fn demux_cache_wait_starts_only_once_the_read_ahead_is_complete() {
+        // Cache position one packet short of the duration still counts as read
+        // (probed: 1421.8 vs 1422.0 on `Yani Neko - 01`).
+        assert_eq!(
+            decide_cache_wait(1421.8, 1422.0, 0, 0),
+            CacheWaitDecision::Ready
+        );
+        // Still reading: keep waiting even when the position is stable.
+        assert_eq!(
+            decide_cache_wait(300.0, 1422.0, 500, 1000),
+            CacheWaitDecision::KeepWaiting
+        );
+        // Read stalled (cache cap): walk with what is cached rather than block.
+        assert_eq!(
+            decide_cache_wait(300.0, 1422.0, 900, 1000),
+            CacheWaitDecision::GiveUp
+        );
+        // Budget exhausted, even if the position is still creeping forward.
+        assert_eq!(
+            decide_cache_wait(1000.0, 1422.0, 0, DEMUX_CACHE_WAIT_MS),
+            CacheWaitDecision::GiveUp
+        );
+        // Unknown duration (probe failed): never report ready on the duration
+        // comparison alone; the idle/budget guards stop the wait.
+        assert_eq!(
+            decide_cache_wait(0.0, 0.0, 0, 0),
+            CacheWaitDecision::KeepWaiting
+        );
+    }
+
+    #[test]
+    fn cue_cache_sizes_to_the_file_and_caps_out() {
+        // 574 MiB episode: file + headroom, comfortably under the cap.
+        let episode: u64 = 574 * 1024 * 1024;
+        assert_eq!(
+            cue_cache_bytes(episode),
+            episode + CUE_CACHE_HEADROOM_BYTES
+        );
+        // A very large remux does not reserve unbounded memory.
+        assert_eq!(cue_cache_bytes(64 * 1024 * 1024 * 1024), CUE_CACHE_MAX_BYTES);
+        // Unknown file size falls back to the bare headroom.
+        assert_eq!(cue_cache_bytes(0), CUE_CACHE_HEADROOM_BYTES);
     }
 
     #[test]
@@ -1505,17 +1604,9 @@ mod tests {
         assert_eq!(
             decide_step(StepObservation {
                 eof_reached: true,
-                step_failed: false,
                 same_start_streak: 0,
-            }),
-            StepDecision::Stop
-        );
-        // So does a failed `sub-step` command.
-        assert_eq!(
-            decide_step(StepObservation {
-                eof_reached: false,
-                step_failed: true,
-                same_start_streak: 0,
+                advanced: true,
+                at_end_frozen: false,
             }),
             StepDecision::Stop
         );
@@ -1523,8 +1614,9 @@ mod tests {
         assert_eq!(
             decide_step(StepObservation {
                 eof_reached: false,
-                step_failed: false,
                 same_start_streak: 200,
+                advanced: true,
+                at_end_frozen: false,
             }),
             StepDecision::Stop
         );
@@ -1538,16 +1630,72 @@ mod tests {
         assert_eq!(
             decide_step(StepObservation {
                 eof_reached: false,
-                step_failed: false,
                 same_start_streak: 16,
+                advanced: true,
+                at_end_frozen: false,
             }),
             StepDecision::Continue
         );
         assert_eq!(
             decide_step(StepObservation {
                 eof_reached: false,
-                step_failed: false,
                 same_start_streak: 199,
+                advanced: true,
+                at_end_frozen: false,
+            }),
+            StepDecision::Continue
+        );
+    }
+
+    #[test]
+    fn pre_advance_zero_freeze_is_warmup_not_eof() {
+        // The regression this fixes: right after `seek 0`, before the demuxer
+        // has supplied its first subtitle packet, `sub-start` sits at `"0"`.
+        // Even a 200-step streak there must NOT stop the walk (probed: the old
+        // logic yielded 3 cues of a 261-cue track at ~1149 ms).
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                same_start_streak: 200,
+                advanced: false,
+                at_end_frozen: false,
+            }),
+            StepDecision::Continue
+        );
+        // And a `"0"` streak with `eof-reached = yes` still stops (the demuxer
+        // really did end without a single cue — e.g. a subtitle-less file).
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: true,
+                same_start_streak: 5,
+                advanced: false,
+                at_end_frozen: false,
+            }),
+            StepDecision::Stop
+        );
+    }
+
+    #[test]
+    fn at_end_frozen_stops_the_walk() {
+        // Playhead at `duration` (±0.5 s) with a frozen cursor is an
+        // independent run-off-the-end confirmation.
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                same_start_streak: 3,
+                advanced: true,
+                at_end_frozen: true,
+            }),
+            StepDecision::Stop
+        );
+        // Same playhead position but the cursor NOT frozen is mid-file (last
+        // cue still rendering): continue.
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                same_start_streak: 0,
+                advanced: true,
+                at_end_frozen: false,
             }),
             StepDecision::Continue
         );
