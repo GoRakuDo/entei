@@ -8,9 +8,8 @@
 // 2. outside Tauri every wrapper rejects with an explicit error and never
 //    touches `window.__TAURI_INTERNALS__`.
 //
-// The whole-file `mpv_extract_audio_pcm` command (and its `mpvExtractAudioPcm`
-// wrapper) was removed: nothing called it, and it shipped a multi-hour
-// `Vec<f32>` through JSON IPC.
+// The whole-file PCM command (and its `mpvExtractAudioPcm` wrapper) was removed:
+// nothing called it, and it shipped a multi-hour `Vec<f32>` through JSON IPC.
 
 import { describe, it, expect, vi, afterEach } from 'bun:test';
 import {

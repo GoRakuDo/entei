@@ -379,12 +379,18 @@ where
 /// mono f32 it decodes into (≈ 11.5 MB + ≈ 11.5 MB at 16 kHz mono f32, see
 /// [`tauri_plugin_mpv::extract::extract_audio_windows`]); nothing is held for
 /// the whole duration.
+///
+/// Desktop-only, like every consumer of the windowed pipeline: Android has no
+/// Rust-side libmpv, so the constant would be dead code there.
+#[cfg(not(target_os = "android"))]
 const SYNC_PROBE_SECS: f64 = 180.0;
 
 /// Margin trimmed from each side of a window before its cues count as offset
 /// evidence, in seconds. Cues touching a window's edge can bias the estimate
 /// (their speech counterpart may lie outside the decoded window), so only
 /// cues fully inside `[start + margin, end − margin]` participate.
+/// Desktop-only (see [`SYNC_PROBE_SECS`]).
+#[cfg(not(target_os = "android"))]
 const SYNC_WINDOW_MARGIN_SECS: f64 = 60.0;
 
 /// The window's **voting core**: the window trimmed by `margin_secs` on both
@@ -1104,7 +1110,7 @@ mod audio_from_file_tests {
         // malformed payload, so it must be an error.
         for extra in 1..=3usize {
             let mut truncated = bytes.clone();
-            truncated.extend(std::iter::repeat(0u8).take(extra));
+            truncated.extend(std::iter::repeat_n(0u8, extra));
             let err = decode_pcm_f32le(&truncated).expect_err("partial frame must be rejected");
             assert!(
                 err.contains("is not a multiple of 4 bytes"),

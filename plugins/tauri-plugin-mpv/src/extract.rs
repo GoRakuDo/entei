@@ -94,6 +94,9 @@ impl DecodeExit {
     }
 
     /// The failure message for an incomplete decode.
+    ///
+    /// Only called when [`DecodeExit::is_complete`] is false; the `EndFile`
+    /// arm exists to keep the match total and is never the error text.
     fn error(self) -> String {
         match self {
             DecodeExit::EndFile => "pcm decode completed".to_string(),

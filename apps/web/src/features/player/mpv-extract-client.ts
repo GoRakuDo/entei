@@ -24,9 +24,9 @@
 //   mpv_list_subtitle_tracks(path)
 //   mpv_extract_subtitle_cues(path, trackId)
 //
-// A whole-file `mpv_extract_audio_pcm` command used to exist here; it was removed
-// because a multi-hour track sent ~920 MB of `Vec<f32>` through JSON IPC and no
-// caller used it (the sync path decodes sampled windows in Rust instead).
+// A whole-file PCM command used to exist here; it was removed because a
+// multi-hour track sent ~920 MB of `Vec<f32>` through JSON IPC and no caller
+// used it (the sync path decodes sampled windows in Rust instead).
 
 import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
