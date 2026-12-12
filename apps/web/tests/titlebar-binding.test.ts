@@ -13,10 +13,14 @@
  *
  *   - the /settings/ toggle dispatched `entei:settings-sidebar-toggle` twice per
  *     click and the two dispatches cancelled the sidebar toggle out;
- *   - ← / → got two listeners too, but `history.back()` still fired once per
- *     click because both handlers share the cursor variable (the second sees
- *     `next === cursor` and bails). That duplicate was latent — which is why
- *     the listener COUNT is asserted below, not just the call count.
+ *   - ← / → got two listeners too, and two listeners can step the history
+ *     TWICE per click: both handlers close over the same cursor, so the second
+ *     one reads the value the first already advanced and `next !== cursor`
+ *     still holds (index 2, max 2 → `(2,2) → back → (1,2)`, then
+ *     `(1,2) → back → (0,2)`: `history.back()` runs twice). Only the edges
+ *     bail (`index === 0` for back, `index === max` for forward), so a single
+ *     click could skip one reachable history entry. That is why the listener
+ *     COUNT is asserted below, not just the call count.
  *
  * These are real DOM-level tests (jsdom is the suite environment) on the real
  * controller the component calls — not a copy of its logic.
@@ -31,7 +35,7 @@ import {
   bindSettingsSidebarToggle,
   createTitlebarHistoryController,
 } from '../src/features/window/titlebar-binding';
-import { HISTORY_INDEX_KEY } from '../src/features/window/titlebar-history';
+import { HISTORY_INDEX_KEY, stepHistory } from '../src/features/window/titlebar-history';
 
 interface FakeHistory {
   calls: string[];
@@ -120,9 +124,11 @@ describe('bindClickOnce', () => {
 describe('title bar history buttons', () => {
   it('installs exactly ONE click listener per button across re-inits', () => {
     // The count is the direct measure: `history.back()` alone can look correct
-    // even with two listeners, because both close over the SAME cursor
-    // variable, so the second handler sees `next === cursor` and bails. The
-    // listener count is what the element-side flag actually guarantees.
+    // in the disabled-edge cases, but two listeners step twice whenever the
+    // cursor is strictly inside the range — both close over the SAME cursor
+    // variable, so the second handler reads the already-advanced value and
+    // `next !== cursor` still holds. The listener count is what the
+    // element-side flag actually guarantees.
     const fake = createFakeHistory(2);
     const { back, forward } = mountHistoryButtons();
     const clicks = { back: 0, forward: 0 };
@@ -145,6 +151,22 @@ describe('title bar history buttons', () => {
     expect(clicks).toEqual({ back: 1, forward: 1 });
   });
 
+  it('proves the guard is load-bearing: two listeners would step TWICE inside the range', () => {
+    // The reason the element-side flag is not cosmetic, stated with the real
+    // step function the handlers call. Both handlers share ONE cursor, so the
+    // second reads the value the first already advanced and `next !== cursor`
+    // still holds — i.e. it would call `history.back()` a second time and skip
+    // one reachable entry. Only the edges bail.
+    const firstStep = stepHistory({ index: 2, max: 2 }, 'back');
+    expect(firstStep).toEqual({ index: 1, max: 2 });
+    const secondStep = stepHistory(firstStep, 'back');
+    expect(secondStep).toEqual({ index: 0, max: 2 }); // NOT a bail-out
+
+    // The only two positions where a duplicate listener is harmless:
+    expect(stepHistory({ index: 0, max: 2 }, 'back')).toEqual({ index: 0, max: 2 });
+    expect(stepHistory({ index: 2, max: 2 }, 'forward')).toEqual({ index: 2, max: 2 });
+  });
+
   it('calls history.back() ONCE per click when init runs twice (first load)', () => {
     const fake = createFakeHistory(2);
     const { back } = mountHistoryButtons();
@@ -157,7 +179,8 @@ describe('title bar history buttons', () => {
     expect(back.getAttribute('aria-disabled')).toBe('false');
 
     back.click();
-    // Two listeners would have appended two entries here.
+    // Two listeners would have called `history.back()` twice here (the cursor
+    // is strictly inside the range, so the second one does NOT bail).
     expect(fake.calls).toEqual(['back']);
 
     // ...and each click is still exactly one step, not one per listener.

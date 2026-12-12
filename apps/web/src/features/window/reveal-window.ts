@@ -15,12 +15,14 @@
  *      (`app/window_show_failed`) instead of being swallowed.
  *   3. `lib.rs` also calls `show()` from its app-level `on_page_load`
  *      (`PageLoadEvent::Finished`) — already-visible is a harmless no-op.
- *   4. `lib.rs` runs a 3s watchdog that calls `show()` unless the window is
- *      already visible (`Ok(true)` → no-op; `Ok(false)` → the reveal never
- *      landed, `Err` → the query itself failed, both still call `show()`, so
- *      checking visibility is never fail-open). A failed `show()` there is
- *      written to the same trace event this module uses
- *      (`app/window_show_failed`).
+ *   4. `lib.rs` runs a 3s watchdog, but ONLY while the window has never been
+ *      shown (`WINDOW_EVER_SHOWN` is `false`). That flag latches as soon as any
+ *      `show()` succeeds (`on_page_load`) or the watchdog observes the window
+ *      visible, so a window the USER hid inside the 3s window is left hidden —
+ *      the watchdog never overrides an explicit hide. It still forces the
+ *      window on screen when the reveal never landed at all (fail-closed).
+ *      A failed `show()` there is written to the same trace event this module
+ *      uses (`app/window_show_failed`).
  *
  * Outside Tauri (browser build) this is a no-op.
  */

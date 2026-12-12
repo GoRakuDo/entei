@@ -328,7 +328,12 @@ const isSettingsActive =
     --entei-titlebar-offset: var(--entei-titlebar-height);
   }
 
-  /* Hidden by default: only shown when <html data-tauri="true"> is set. */
+  /* Hidden by default. The reveal is NOT `<html data-tauri="true">`: it is
+     the rule below, `html[data-tauri-desktop='true'] .entei-titlebar[data-tauri-ready]`
+     inside `@media (min-width: 768px)` — desktop marker AND the ready flag the
+     module script writes, and 768px+ wide. Both extra conditions exist so a
+     stale/partial marker can never reveal the bar on Android or on narrow
+     windows. */
   .entei-titlebar {
     display: none;
   }

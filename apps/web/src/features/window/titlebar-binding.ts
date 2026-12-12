@@ -20,13 +20,16 @@
  *   - the /settings/ toggle dispatched `entei:settings-sidebar-toggle` TWICE per
  *     click, and the two dispatches cancelled the sidebar toggle out, so the
  *     title-bar button did nothing (reproduced, fixed);
- *   - the history buttons also ended up with two listeners, but
- *     `history.back()` still fired once per click there because both handlers
- *     close over the SAME cursor variable and the second sees
- *     `next === cursor` and bails. That duplicate was latent, not visible —
- *     still two listeners on one element, and any future per-listener state
- *     would double-fire. The guard removes it instead of relying on that
- *     accident.
+ *   - the history buttons also ended up with two listeners, and TWO listeners
+ *     can step the history twice per click. `next === cursor` does NOT stop
+ *     the second one: the handlers share the cursor variable, so the second
+ *     reads the value the first already advanced
+ *     (`index 2, max 2`: `(2,2) → back → (1,2)` then `(1,2) → back → (0,2)`,
+ *     so `next !== cursor` and `history.back()` runs a second time). Only the
+ *     edges bail — `index === 0` for back and `index === max` for forward.
+ *     With two listeners a single click can therefore overshoot the entry the
+ *     user asked for and skip one reachable history step. The guard keeps the
+ *     listener count at one; it is NOT a cosmetic cleanup.
  *
  * The guard therefore lives on the ELEMENT (`data-entei-history-bound` /
  * `data-entei-settings-bound`), not in a module variable: the ClientRouter

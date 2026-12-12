@@ -1,5 +1,30 @@
 mod trace;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// True once the main window has actually been put on screen — either because a
+/// `show()` call we made succeeded, or because we observed `is_visible() ==
+/// true`.
+///
+/// The startup watchdog needs this to tell "the reveal never landed" apart from
+/// "the window is hidden because the USER hid it", which look identical to
+/// `is_visible()`. Without it the watchdog re-shows a window the user hid
+/// within its 3s window.
+static WINDOW_EVER_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Watchdog decision, factored out so it can be unit-tested: show ONLY while the
+/// window has never been shown. This stays fail-closed in the intended
+/// direction — a window that was never revealed is still forced on screen —
+/// while never overriding a deliberate hide.
+fn watchdog_should_show(ever_shown: bool) -> bool {
+    !ever_shown
+}
+
+/// Record that the main window is (or just became) visible.
+fn mark_window_shown() {
+    WINDOW_EVER_SHOWN.store(true, Ordering::SeqCst);
+}
+
 // Native Windows caption controls for the borderless main window. The builder
 // extension applies `decorations(false)` + the Win32 child-window controls
 // (minimize / maximize / close + Snap Layout) at `on_page_load`.
@@ -191,39 +216,52 @@ pub fn run() {
                 // fail; without this the app would sit invisible forever with
                 // no trace.
                 //
-                // `Ok(true)` is the ONLY state that needs no action. `Ok(false)`
-                // (the reveal never landed) and `Err` (the query itself failed)
-                // both still call `show()`: assuming "already visible" when the
-                // query errors is the fail-OPEN that leaves a hidden window
-                // hidden forever. The old code called `show()`
-                // unconditionally, which also undid a deliberate hide made
-                // inside the 3s window (minimising keeps `is_visible()` true on
-                // Windows, so that case is now covered; an explicit hide that
-                // really clears the visible flag before 3s is still re-shown -
-                // accepted, because a watchdog that can leave the app
-                // invisible is the worse failure).
+                // The watchdog must NOT undo a deliberate hide, so it decides
+                // from `WINDOW_EVER_SHOWN` (see the static above) instead of
+                // from `is_visible()` alone:
+                //
+                //   - visible now            → record "ever shown", do nothing
+                //   - never shown so far     → `show()` (the reveal never
+                //                              landed); the query erroring
+                //                              counts as "never shown" so this
+                //                              stays fail-closed
+                //   - shown before, hidden   → the USER hid it; do nothing
+                //     now                      (3s-window hide stays hidden)
                 //
                 // The failure is written to the trace journal under the same
                 // event the frontend uses (`app/window_show_failed`).
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
+
+                    // Any layer's `show()` may have landed (including the
+                    // frontend's, which Rust never sees) — observing it visible
+                    // is enough to latch the flag.
                     if matches!(window.is_visible(), Ok(true)) {
+                        mark_window_shown();
                         return;
                     }
-                    if let Err(error) = window.show() {
-                        let message = error.to_string();
-                        eprintln!(
-                            "startup watchdog: failed to show the main window: {message}"
-                        );
-                        trace::log_event(
-                            &trace_handle,
-                            "app",
-                            "window_show_failed",
-                            Some(serde_json::json!({
-                                "reason": "startup-watchdog",
-                                "error": message,
-                            })),
-                        );
+
+                    if !watchdog_should_show(WINDOW_EVER_SHOWN.load(Ordering::SeqCst)) {
+                        return;
+                    }
+
+                    match window.show() {
+                        Ok(()) => mark_window_shown(),
+                        Err(error) => {
+                            let message = error.to_string();
+                            eprintln!(
+                                "startup watchdog: failed to show the main window: {message}"
+                            );
+                            trace::log_event(
+                                &trace_handle,
+                                "app",
+                                "window_show_failed",
+                                Some(serde_json::json!({
+                                    "reason": "startup-watchdog",
+                                    "error": message,
+                                })),
+                            );
+                        }
                     }
                 });
             }
@@ -246,10 +284,14 @@ pub fn run() {
         // reveal-window.ts`). This is the APP-level page-load hook, which Tauri
         // runs in addition to the webview-level one (manager/webview.rs calls
         // both), so it does not disturb the window-controls plugin's handler.
-        // Showing an already-visible window is harmless.
+        // Showing an already-visible window is harmless, and a SUCCESSFUL show
+        // latches `WINDOW_EVER_SHOWN` so the 3s watchdog does not re-show a
+        // window the user hid afterwards.
         .on_page_load(|webview, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                let _ = webview.window().show();
+            if payload.event() == tauri::webview::PageLoadEvent::Finished
+                && webview.window().show().is_ok()
+            {
+                mark_window_shown();
             }
         })
         .on_window_event(|window, event| {
@@ -263,4 +305,33 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_shows_the_window_when_it_was_never_shown() {
+        // Fail-closed: a window that never came on screen must still be forced.
+        assert!(watchdog_should_show(false));
+    }
+
+    #[test]
+    fn watchdog_keeps_a_deliberate_hide_after_a_successful_show() {
+        // Once something has shown the window, `is_visible() == false` means the
+        // USER hid it — the watchdog must not undo that.
+        assert!(!watchdog_should_show(true));
+    }
+
+    #[test]
+    fn a_successful_show_latches_the_ever_shown_flag() {
+        // Mirrors the watchdog/page-load success path: mark, then decide.
+        // Serialised with the other flag-touching test via a mutex-free but
+        // single-guard-restoring sequence (the static starts `false`).
+        mark_window_shown();
+        assert!(WINDOW_EVER_SHOWN.load(Ordering::SeqCst));
+        assert!(!watchdog_should_show(WINDOW_EVER_SHOWN.load(Ordering::SeqCst)));
+        WINDOW_EVER_SHOWN.store(false, Ordering::SeqCst);
+    }
 }
