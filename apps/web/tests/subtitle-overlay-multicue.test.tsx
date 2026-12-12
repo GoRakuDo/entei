@@ -275,3 +275,86 @@ describe('splitAssRuns', () => {
     ]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Blurred mode across a multi-group stack.
+//
+// The blur classes/attributes are the DOM half of the CSS contract pinned in
+// subtitle-overlay-position-css.test.tsx: the WRAPPER must carry
+// `entei-subtitle-overlay-stack--blurred` and must expose
+// `data-overlay-revealed` ONLY while revealed, because CSS resolves the
+// reveal at the wrapper (the child blocks never carry `--blurred`).
+// ---------------------------------------------------------------------------
+describe('SubtitleOverlay — blurred stacked overlay DOM contract', () => {
+  const stackedCues: SubtitleCue[] = [
+    { id: 0, start: 0, end: 10, text: '{\\an8}上のセリフ' },
+    { id: 1, start: 0, end: 10, text: '下のセリフ' },
+  ];
+
+  it('keeps the blur on the wrapper and no reveal attribute while hidden', () => {
+    render(
+      <SubtitleOverlay
+        {...makeOverlayProps(stackedCues, 0, [0, 1])}
+        displayMode="blurred"
+        isRevealed={false}
+      />,
+    );
+    const wrapper = document.querySelector('[data-entei-subtitle-overlay]')!;
+    expect(wrapper.classList.contains('entei-subtitle-overlay-stack--blurred')).toBe(
+      true,
+    );
+    expect(wrapper.hasAttribute('data-overlay-revealed')).toBe(false);
+    // Child blocks stay `--stacked` (never `--blurred`) — that asymmetry is
+    // exactly why CSS must resolve the reveal on the wrapper.
+    const blocks = wrapper.querySelectorAll('.entei-subtitle-overlay--stacked');
+    expect(blocks).toHaveLength(2);
+    for (const block of blocks) {
+      expect(block.classList.contains('entei-subtitle-overlay--blurred')).toBe(
+        false,
+      );
+    }
+    cleanup();
+  });
+
+  it('marks the wrapper revealed when the tap/hover reveal is active', () => {
+    render(
+      <SubtitleOverlay
+        {...makeOverlayProps(stackedCues, 0, [0, 1])}
+        displayMode="blurred"
+        isRevealed
+      />,
+    );
+    const wrapper = document.querySelector('[data-entei-subtitle-overlay]')!;
+    expect(wrapper.classList.contains('entei-subtitle-overlay-stack--blurred')).toBe(
+      false,
+    );
+    expect(wrapper.hasAttribute('data-overlay-revealed')).toBe(true);
+    cleanup();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Language tag: a KNOWN subtitle-track language must beat the script heuristic
+// (kanji-only Japanese is indistinguishable from Chinese by characters alone).
+// ---------------------------------------------------------------------------
+describe('SubtitleOverlay — subtitle language tag', () => {
+  it('tags text with the known track language', () => {
+    const cues: SubtitleCue[] = [{ id: 0, start: 0, end: 10, text: '私部屋' }];
+    render(
+      <SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} subtitleLang="ja" />,
+    );
+    const text = document.querySelector('.entei-subtitle-overlay-text')!;
+    expect(text.getAttribute('lang')).toBe('ja');
+    cleanup();
+  });
+
+  it('falls back to the heuristic when the track language is unknown', () => {
+    const cues: SubtitleCue[] = [{ id: 0, start: 0, end: 10, text: '私部屋' }];
+    render(<SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />);
+    const text = document.querySelector('.entei-subtitle-overlay-text')!;
+    // Kanji-only: the heuristic cannot tell Japanese from Chinese and reports
+    // `zh` (documented limitation) — the known-lang prop is the fix.
+    expect(text.getAttribute('lang')).toBe('zh');
+    cleanup();
+  });
+});

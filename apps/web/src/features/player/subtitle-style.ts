@@ -67,6 +67,13 @@ export function stripAssOverrideTags(text: string): string {
  * Accepts the common `&HBBGGRR&` and the shorter `&HBBGGRR` (trailing `&`
  * optional) forms, case-insensitive.
  * Returns null for anything that is not a 1-6 hex digit value.
+ *
+ * NOTE — deliberate exception to PROJECT_RULES #1621 ("all Entei colours use
+ * OKLCH"): this value is NOT an Entei design token. It is the CONTENT colour
+ * the subtitle author wrote in the ASS file, and it must reach the screen
+ * exactly as authored (an `oklch()` round-trip would shift hues and gamut-map
+ * colours the author chose). Entei's own surfaces, text and borders stay
+ * OKLCH-only; only per-cue authored subtitle colours are emitted as `rgb()`.
  */
 export function assColorToRgb(raw: string): string | null {
   const hex = raw.replace(/^&H/i, '').replace(/&$/, '');

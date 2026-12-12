@@ -554,11 +554,12 @@ describe('tauri-bridge — absolute local paths', () => {
     ).toBe('Z:\\Anime\\kimi no na wa.mkv');
   });
 
-  it('matchPhysicalPath accepts a lone dropped path with a renamed file', () => {
+  it('matchPhysicalPath refuses a lone dropped path with a different name', () => {
+    // Corrected contract: a lone path is NOT accepted on its own any more —
+    // the cache outlives the drop by `DROP_PATH_TTL_MS`, so accepting it made
+    // a second drop inside that window resolve to the FIRST file's path.
     const file = new File(['x'], 'renamed.mkv');
-    expect(matchPhysicalPath(file, ['Z:\\Anime\\ep01.mkv'], 1000, 900)).toBe(
-      'Z:\\Anime\\ep01.mkv',
-    );
+    expect(matchPhysicalPath(file, ['Z:\\Anime\\ep01.mkv'], 1000, 900)).toBeNull();
   });
 
   it('matchPhysicalPath refuses ambiguous multi-path drops and stale/empty drops', () => {

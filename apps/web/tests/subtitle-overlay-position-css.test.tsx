@@ -201,3 +201,135 @@ describe('player.css — overlay transitions exactly one edge', () => {
     expect(middleBlock).not.toMatch(/transition:[^;]*\bbottom\b/);
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  Regression: mobile/portrait `bottom` overrides must be bottom-only.        */
+/*                                                                             */
+/*  These rules assign `bottom`, so on a top/middle block (whose `bottom` must */
+/*  stay `auto`) they pinned BOTH edges and stretched the box over the whole   */
+/*  video — the portrait `.entei-player-surface:has(...)` rule outranks the    */
+/*  `[data-ass-align^='top']` rule, so `\an8` got `top: 24px` AND a          */
+/*  `bottom`. The match below is whitespace-insensitive because the real     */
+/*  CSS wraps selectors and declarations across lines.                        */
+/* -------------------------------------------------------------------------- */
+/** Flatten every whitespace run so multi-line selectors/declarations match. */
+const flatCss = playerCss.replace(/\s+/g, ' ');
+
+/** Body of the `@media` block whose prelude starts with `header` (flattened). */
+function mediaBody(css: string, header: string): string {
+  const start = css.indexOf(header);
+  expect(start, `media block ${header}`).toBeGreaterThanOrEqual(0);
+  const open = css.indexOf('{', start);
+  expect(open).toBeGreaterThanOrEqual(0);
+  let depth = 0;
+  for (let i = open; i < css.length; i += 1) {
+    if (css[i] === '{') depth += 1;
+    else if (css[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return css.slice(open + 1, i);
+    }
+  }
+  throw new Error(`unbalanced @media block: ${header}`);
+}
+
+/** Every rule inside `body` that declares `bottom`, as [selector, declaration]. */
+function bottomRules(body: string): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = ruleRe.exec(body)) !== null) {
+    const selector = (m[1] ?? '').trim();
+    const decls = (m[2] ?? '').split(';');
+    const setsBottom = decls.some((d) => d.trim().startsWith('bottom:'));
+    if (selector.length > 0 && setsBottom) out.push([selector, m[2] ?? '']);
+  }
+  return out;
+}
+
+describe('player.css — mobile overlay bottom overrides are bottom-only', () => {
+  it('portrait/tall-phone block only raises BOTTOM-aligned overlays', () => {
+    const body = mediaBody(
+      flatCss,
+      '@media (max-width: 767px) and (orientation: portrait)',
+    );
+    const rules = bottomRules(body);
+    // Both the resting offset and the controls-hidden drop live here.
+    expect(rules.length).toBeGreaterThanOrEqual(2);
+    for (const [selector] of rules) {
+      expect(selector).toContain("[data-ass-align^='bottom']");
+    }
+  });
+
+  it('the portrait drop cannot outrank the top-alignment rule', () => {
+    // Specificity guard: an unscoped `.entei-player-surface:has(...)
+    // .entei-subtitle-overlay` is (0,3,0) and DOES beat the (0,2,0)
+    // `[data-ass-align^='top']` rule that must keep `bottom: auto`.
+    expect(flatCss).not.toMatch(
+      /@media \(max-width: 767px\) and \(orientation: portrait\), \(max-width: 767px\) and \(min-height: 501px\) \{ [^@]*?\.entei-player-surface:has\(\.entei-controls-layer--hidden\) \.entei-subtitle-overlay \{/,
+    );
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Regression: blurred mode must survive multi-group (stacked) rendering.      */
+/*                                                                             */
+/*  In the stack the WRAPPER carries `--blurred` + `data-overlay-revealed`;    */
+/*  the child blocks are `.entei-subtitle-overlay--stacked` (never            */
+/*  `--blurred`). The reveal rule's `:not(.entei-subtitle-overlay--blurred)`  */
+/*  branch therefore matched every stacked child and forced `filter: none`,    */
+/*  so two simultaneous `\an` lines were never blurred.                     */
+/* -------------------------------------------------------------------------- */
+describe('player.css — blurred stacked overlay', () => {
+  /** Declaration block of the first rule whose selector list matches `sel`. */
+  function declBlock(selector: string): string {
+    const at = flatCss.indexOf(selector);
+    expect(at, `rule for ${selector}`).toBeGreaterThanOrEqual(0);
+    return flatCss.slice(at, flatCss.indexOf('}', at) + 1);
+  }
+
+  it('blurs the stacked children while unrevealed', () => {
+    const r = declBlock(
+      '.entei-subtitle-overlay-stack--blurred .entei-subtitle-overlay-text',
+    );
+    expect(r).toContain('filter: blur(6px)');
+  });
+
+  it('clears the blur on a revealed stack', () => {
+    const r = declBlock(
+      '.entei-subtitle-overlay-stack--blurred[data-overlay-revealed] .entei-subtitle-overlay-text',
+    );
+    expect(r).toContain('filter: none');
+    expect(r).toContain('user-select: text');
+  });
+
+  it('the revealed-stack rule outranks the stack blur rule', () => {
+    // Crude specificity count (classes + attribute selectors): the reveal must
+    // win the cascade without depending on source order.
+    const specificity = (selector: string) =>
+      (selector.match(/[.#[]/g) ?? []).length;
+    expect(
+      specificity(
+        '.entei-subtitle-overlay-stack--blurred[data-overlay-revealed] .entei-subtitle-overlay-text',
+      ),
+    ).toBeGreaterThan(
+      specificity(
+        '.entei-subtitle-overlay-stack--blurred .entei-subtitle-overlay-text',
+      ),
+    );
+  });
+
+  it('the unrevealed reveal branch excludes stacked children', () => {
+    expect(flatCss).toContain(
+      '.entei-subtitle-overlay:not(.entei-subtitle-overlay--blurred):not(.entei-subtitle-overlay--stacked) .entei-subtitle-overlay-text',
+    );
+  });
+
+  it('keeps the single-block blur contract intact', () => {
+    expect(declBlock('.entei-subtitle-overlay--blurred .entei-subtitle-overlay-text')).toContain(
+      'filter: blur(6px)',
+    );
+    expect(
+      declBlock('.entei-subtitle-overlay--blurred[data-overlay-revealed] .entei-subtitle-overlay-text'),
+    ).toContain('filter: none');
+  });
+});

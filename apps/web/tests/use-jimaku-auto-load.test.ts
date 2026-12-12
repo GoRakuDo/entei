@@ -205,7 +205,11 @@ describe('useJimakuAutoLoad', () => {
       expect.any(AbortSignal),
     );
     expect(client.files).toHaveBeenCalledWith('test-key', 729, 1, expect.any(AbortSignal));
-    expect(onSubtitleLoaded).toHaveBeenCalledWith(expect.stringContaining('WEBVTT'));
+    expect(onSubtitleLoaded).toHaveBeenCalledWith(
+      expect.stringContaining('WEBVTT'),
+      // Auto-load only applies files it filtered as Japanese.
+      'ja',
+    );
     expect(onOpenSearch).not.toHaveBeenCalled();
     // P4-1: spinner cleared once the subtitle is applied.
     expect(result.current.isLoading).toBe(false);
@@ -501,7 +505,10 @@ describe('useJimakuAutoLoad', () => {
       'https://jimaku.cc/dl/jp.srt',
       expect.any(AbortSignal),
     );
-    expect(onSubtitleLoaded).toHaveBeenCalledWith(expect.stringContaining('00:00:01'));
+    expect(onSubtitleLoaded).toHaveBeenCalledWith(
+      expect.stringContaining('00:00:01'),
+      'ja',
+    );
     expect(onOpenSearch).not.toHaveBeenCalled();
     expect(result.current.isLoading).toBe(false);
   });
@@ -533,7 +540,11 @@ describe('useJimakuAutoLoad', () => {
       undefined,
       expect.any(AbortSignal),
     );
-    expect(onSubtitleLoaded).toHaveBeenCalledWith(expect.stringContaining('WEBVTT'));
+    expect(onSubtitleLoaded).toHaveBeenCalledWith(
+      expect.stringContaining('WEBVTT'),
+      // Auto-load only applies files it filtered as Japanese.
+      'ja',
+    );
     expect(onOpenSearch).not.toHaveBeenCalled();
   });
 
@@ -571,7 +582,11 @@ describe('useJimakuAutoLoad', () => {
       'https://jimaku.cc/dl/a.srt',
       expect.any(AbortSignal),
     );
-    expect(onSubtitleLoaded).toHaveBeenCalledWith(expect.stringContaining('WEBVTT'));
+    expect(onSubtitleLoaded).toHaveBeenCalledWith(
+      expect.stringContaining('WEBVTT'),
+      // Auto-load only applies files it filtered as Japanese.
+      'ja',
+    );
     expect(onOpenSearch).not.toHaveBeenCalled();
   });
 

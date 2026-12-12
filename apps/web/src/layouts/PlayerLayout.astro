@@ -160,24 +160,12 @@ const dictionary: Dictionary = getDictionary(locale);
     </script>
     {
       /* Flash-free startup: the main window is created `visible(false)` in
-        src-tauri/src/lib.rs. After TWO animation frames (first frame
-        presented), reveal the window. Fail-soft — outside Tauri the guard
-        skips the whole block. */
+        src-tauri/src/lib.rs. `reveal-window.ts` races two animation frames
+        against a 200ms timer (a hidden WebView may never deliver a frame) and
+        traces a failed `show()`. Outside Tauri this is a no-op. */
     }
     <script>
-      import { isTauri } from '@/features/player/tauri-bridge';
-      import { getCurrentWindow } from '@tauri-apps/api/window';
-
-      const revealWindowAfterFirstPaint = () => {
-        if (!isTauri()) return;
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            getCurrentWindow().show().catch(() => {
-              /* window already visible, or the IPC failed — stay silent */
-            });
-          });
-        });
-      };
+      import { revealWindowAfterFirstPaint } from '@/features/window/reveal-window';
 
       if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', revealWindowAfterFirstPaint);

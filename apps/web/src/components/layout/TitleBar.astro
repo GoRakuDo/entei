@@ -10,8 +10,11 @@
  *   [HubEmblem logo → /]  [← back]  [→ forward]  ………… (native − □ × sits here)
  *
  * - Hidden in the browser (not Tauri) via the `data-tauri` attribute on <html>
- *   + CSS display:none.
+ *   + CSS display:none, and hidden on Android (`data-tauri-desktop` decides
+ *   whether the 36px layout offset is reserved at all).
  * - Hidden on mobile (<768px) via CSS.
+ * - History buttons carry `aria-disabled` when there is nowhere to go
+ *   (titlebar-history.ts).
  * - NAV INTEGRATION (2026-11): the desktop floating pill nav / Home left
  *   sidebar (formerly `TopBar.astro`) is removed and its destinations moved
  *   here: [logo Entei] [←] [→] │ [Home] [Profile] [Immersion Tools]
@@ -77,22 +80,43 @@ const isSettingsActive =
   SPA swap replaces this element: a marker living on <html> survived the swap
   but the freshly swapped bar was never re-marked, so the logo + history
   buttons silently disappeared after an in-app navigation.
+
+  `data-tauri` marks "any Tauri webview" (desktop AND Android).
+  `data-tauri-desktop` marks "Tauri with a native caption strip" and is the
+  ONLY key `--entei-titlebar-offset` reads (see titlebar-surface.ts). Android
+  used to inherit the desktop 36px offset and showed a dead band at the top of
+  every page; it now stays at 0.
+
+  Why a bundled (deferred) module instead of an inline script: the surface
+  classification is a tested pure function, so it has to be importable. The
+  window is created `visible(false)` and only revealed after the first paint
+  (reveal-window.ts), and deferred scripts run before `DOMContentLoaded`, so
+  the markers are always in place before anything is on screen.
 -->
-<script is:inline>
-  (function () {
-    function mark() {
-      if (typeof window === 'undefined') return;
-      if (!('__TAURI_INTERNALS__' in window)) return;
-      document.documentElement.setAttribute('data-tauri', 'true');
-      var bars = document.querySelectorAll('.entei-titlebar');
-      for (var i = 0; i < bars.length; i += 1) {
-        bars[i].setAttribute('data-tauri-ready', '');
-      }
+<script>
+  import { isTauri } from '@/features/player/tauri-bridge';
+  import {
+    classifyTitlebarSurface,
+    reservesTitlebarOffset,
+  } from '@/features/window/titlebar-surface';
+
+  function mark(): void {
+    const surface = classifyTitlebarSurface(isTauri(), navigator.userAgent);
+    if (surface === 'browser') return;
+    const root = document.documentElement;
+    root.setAttribute('data-tauri', 'true');
+    if (reservesTitlebarOffset(surface)) {
+      root.setAttribute('data-tauri-desktop', 'true');
+    } else {
+      root.removeAttribute('data-tauri-desktop');
     }
-    mark();
-    document.addEventListener('astro:page-load', mark);
-    document.addEventListener('DOMContentLoaded', mark);
-  })();
+    const bars = document.querySelectorAll('.entei-titlebar');
+    for (const bar of bars) bar.setAttribute('data-tauri-ready', '');
+  }
+
+  mark();
+  document.addEventListener('astro:page-load', mark);
+  document.addEventListener('DOMContentLoaded', mark);
 </script>
 
 <div class="entei-titlebar" role="banner" aria-label={dictionary.nav.titlebarLabel}>
@@ -104,7 +128,9 @@ const isSettingsActive =
   </a>
   <button
     type="button"
-    class="entei-titlebar-btn"
+    class="entei-titlebar-btn entei-titlebar-history-btn"
+    data-entei-history="back"
+    aria-disabled="true"
     aria-label={dictionary.nav.titlebarBack}
     title={dictionary.nav.titlebarBack}
   >
@@ -112,7 +138,9 @@ const isSettingsActive =
   </button>
   <button
     type="button"
-    class="entei-titlebar-btn"
+    class="entei-titlebar-btn entei-titlebar-history-btn"
+    data-entei-history="forward"
+    aria-disabled="true"
     aria-label={dictionary.nav.titlebarForward}
     title={dictionary.nav.titlebarForward}
   >
@@ -218,14 +246,70 @@ const isSettingsActive =
    * ClientRouter SPA swaps re-bind the fresh DOM. No cleanup needed: the
    * listeners live on the button elements, which are replaced wholesale on
    * navigation.
+   *
+   * `aria-disabled` mirrors the in-app cursor (titlebar-history.ts) so a button
+   * with nowhere to go is announced as disabled instead of silently doing
+   * nothing. The cursor is module state, so it survives SPA swaps.
    */
+  import {
+    historyAvailability,
+    initialHistoryCursor,
+    stepHistory,
+  } from '@/features/window/titlebar-history';
+
+  let cursor = initialHistoryCursor();
+  /** Last URL this bar synced with; a change means the app navigated. */
+  let syncedUrl: string | null = null;
+
+  function paintHistoryButtons(): void {
+    const { back, forward } = historyAvailability(cursor);
+    const map = { back, forward } as const;
+    for (const name of ['back', 'forward'] as const) {
+      const btn = document.querySelector<HTMLButtonElement>(
+        `[data-entei-history='${name}']`,
+      );
+      if (!btn) continue;
+      btn.setAttribute('aria-disabled', map[name] ? 'false' : 'true');
+    }
+  }
+
   function initTitleBarHistory(): void {
-    const btns = document.querySelectorAll<HTMLButtonElement>('.entei-titlebar-btn');
-    if (btns.length < 2) return;
-    const [back, forward] = btns;
-    if (!back || !forward) return;
-    back.addEventListener('click', () => window.history.back());
-    forward.addEventListener('click', () => window.history.forward());
+    // Detect a navigation by URL change instead of counting events: sync() runs
+    // both at first load and after every ClientRouter swap, so an event-count
+    // would double-count the initial page (and wrongly enable ←).
+    const url = window.location.pathname + window.location.search;
+    if (syncedUrl !== null && url !== syncedUrl) {
+      cursor = stepHistory(cursor, 'navigate');
+    }
+    syncedUrl = url;
+
+    // The ClientRouter replaces the buttons, so bind fresh elements every sync.
+    // No cleanup needed: the listeners die with the elements they sit on.
+    const back = document.querySelector<HTMLButtonElement>(
+      '[data-entei-history=\'back\']',
+    );
+    const forward = document.querySelector<HTMLButtonElement>(
+      '[data-entei-history=\'forward\']',
+    );
+    if (back) {
+      back.addEventListener('click', () => {
+        const next = stepHistory(cursor, 'back');
+        if (next === cursor) return;
+        cursor = next;
+        paintHistoryButtons();
+        window.history.back();
+      });
+    }
+    if (forward) {
+      forward.addEventListener('click', () => {
+        const next = stepHistory(cursor, 'forward');
+        if (next === cursor) return;
+        cursor = next;
+        paintHistoryButtons();
+        window.history.forward();
+      });
+    }
+    paintHistoryButtons();
   }
   document.addEventListener('astro:page-load', initTitleBarHistory);
   if (document.readyState === 'loading') {
@@ -262,9 +346,11 @@ const isSettingsActive =
 </script>
 
 <style>
-  /* The bar only consumes layout space in Tauri; publish that offset so sticky
-     sidebars can pin below it instead of sliding underneath. */
-  :global(html[data-tauri='true']) {
+  /* The bar only consumes layout space in Tauri DESKTOP; publish that offset so
+     sticky sidebars can pin below it instead of sliding underneath. Android
+     Tauri has no caption strip, so it must stay at 0 (a width-independent 36px
+     there left a dead band at the top of every page). */
+  :global(html[data-tauri-desktop='true']) {
     --entei-titlebar-offset: var(--entei-titlebar-height);
   }
 
@@ -274,18 +360,13 @@ const isSettingsActive =
   }
 
   /* Desktop Tauri only. `data-tauri-ready` is written onto the bar element by
-     the inline script above and re-asserted after every SPA navigation. */
-  /* Title-bar glyph scale. The general button rule is "text size == SVG size,
-     gap = 75% of that size", but the title bar is chrome rather than page
-     content: at this scale 75% reads as a gap, so the bar uses a tighter 50%
-     ratio (verified in DevTools against the real window). One property pair
-     keeps the history icons, the nav icons and every label on the same
-     rhythm. */
-  :global(.entei-titlebar) {
-    --entei-titlebar-glyph: 0.875rem;
-    --entei-titlebar-glyph-gap: calc(0.875rem * 0.5);
-  }
-
+     the module script above and re-asserted after every SPA navigation. */
+  /* Title-bar glyph scale (`--entei-titlebar-glyph` /
+     `--entei-titlebar-glyph-gap`) is declared in styles/tokens.css: the general
+     button rule is "text size == SVG size, gap = 75% of that size", but the
+     title bar is chrome rather than page content: at this scale 75% reads as a
+     gap, so the bar uses a tighter 50% ratio (verified in DevTools against the
+     real window). */
   @media (min-width: 768px) {
     :global(.entei-titlebar[data-tauri-ready]) {
       display: flex;
@@ -293,13 +374,13 @@ const isSettingsActive =
       gap: var(--entei-titlebar-glyph-gap);
       width: 100%;
       height: var(--entei-titlebar-height);
-      padding-inline: 8px;
+      padding-inline: var(--entei-titlebar-padding-inline);
       /* Transparent: the page wallpaper + star field (`InteractiveBackground`)
          is the only background layer, so the title bar reads as part of the
          page instead of an opaque black strip above it. */
       background-color: transparent;
       /* Reserve space for the native − □ × (3 × 46 = 138 logical px) */
-      padding-inline-end: 140px;
+      padding-inline-end: var(--entei-titlebar-caption-reserve);
       /* Pinned: the bar is chrome, not content. Without sticky it scrolled
          away with the page and the wordmark/history buttons vanished. */
       position: sticky;
@@ -312,9 +393,9 @@ const isSettingsActive =
     .entei-titlebar-home {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      height: 28px;
-      padding: 0 6px 0 4px;
+      gap: var(--entei-titlebar-gap);
+      height: var(--entei-titlebar-btn-height);
+      padding: 0 var(--entei-titlebar-gap) 0 var(--entei-titlebar-inset);
       border: none;
       background: none;
       border-radius: var(--entei-radius-sm);
@@ -348,8 +429,8 @@ const isSettingsActive =
        28x28 attributes and renders oversized. */
     :global(.entei-titlebar-logo) {
       display: block;
-      width: 18px;
-      height: 18px;
+      width: var(--entei-titlebar-logo-size);
+      height: var(--entei-titlebar-logo-size);
       /* Emblem follows the wordmark colour instead of its own hue. */
       color: var(--entei-text);
       flex-shrink: 0;
@@ -359,8 +440,8 @@ const isSettingsActive =
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 36px;
-      height: 28px;
+      width: var(--entei-titlebar-btn-width);
+      height: var(--entei-titlebar-btn-height);
       padding: 0;
       border: none;
       background: transparent;
@@ -401,7 +482,7 @@ const isSettingsActive =
     .entei-titlebar-divider {
       flex-shrink: 0;
       width: 1px;
-      height: 16px;
+      height: var(--entei-titlebar-divider-height);
       background-color: oklch(100% 0 0deg / 0.08);
     }
 
@@ -419,7 +500,7 @@ const isSettingsActive =
        12px inline padding, so the group reads as evenly spaced. */
     .entei-titlebar-nav-btn {
       width: auto;
-      min-width: 32px;
+      min-width: var(--entei-titlebar-nav-min-width);
       padding-inline: var(--entei-space-12);
       gap: var(--entei-titlebar-glyph-gap);
       color: var(--entei-text-secondary);
@@ -457,8 +538,8 @@ const isSettingsActive =
       align-items: center;
       justify-content: center;
       width: auto;
-      min-width: 32px;
-      height: 28px;
+      min-width: var(--entei-titlebar-nav-min-width);
+      height: var(--entei-titlebar-btn-height);
       padding: 0 var(--entei-space-12);
       gap: var(--entei-titlebar-glyph-gap);
       border: none;

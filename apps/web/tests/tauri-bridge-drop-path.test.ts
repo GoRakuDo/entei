@@ -26,7 +26,13 @@ describe('matchPhysicalPath', () => {
     ).toBeNull();
   });
 
-  it('accepts a lone dropped path even when the basename differs', () => {
+  it('refuses a lone dropped path whose basename differs', () => {
+    // Contract correction: this used to be accepted as "a renamed file still
+    // gets its real path", but the recorded drop lives for `DROP_PATH_TTL_MS`
+    // and the DOM `File` and the native event are not ordered — so dropping A
+    // and then B inside one window answered B's `File` with A's path and mpv
+    // opened the previous file. A late native path is recovered by the retry
+    // in `resolveDroppedFilePath`, which only accepts a basename match.
     expect(
       matchPhysicalPath(
         dropped('[SubsPlease] Ikoku Nikki - 08 (1080p) [E279AFB6].mkv'),
@@ -34,7 +40,7 @@ describe('matchPhysicalPath', () => {
         1000,
         900,
       ),
-    ).toBe('Z:\\Anime\\renamed.mkv');
+    ).toBeNull();
   });
 
   it('keeps a lone dropped path usable far past the old 2 s window', () => {
@@ -62,6 +68,8 @@ describe('matchPhysicalPath', () => {
   });
 
   it('matches a basename that differs only in case', () => {
+    // Case folding belongs to the path's own filesystem: a drive-letter path
+    // is Windows wherever the test runs, a POSIX path is not (see below).
     expect(
       matchPhysicalPath(
         dropped('EP01.MKV'),
@@ -70,6 +78,15 @@ describe('matchPhysicalPath', () => {
         900,
       ),
     ).toBe('Z:\\Anime\\ep01.mkv');
+  });
+
+  it('keeps POSIX paths case-sensitive', () => {
+    expect(
+      matchPhysicalPath(dropped('EP01.MKV'), ['/mnt/nas/ep01.mkv'], 1000, 900),
+    ).toBeNull();
+    expect(
+      matchPhysicalPath(dropped('ep01.mkv'), ['/mnt/nas/ep01.mkv'], 1000, 900),
+    ).toBe('/mnt/nas/ep01.mkv');
   });
 
   it('picks the matching one out of a multi-path drop', () => {

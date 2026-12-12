@@ -85,8 +85,12 @@ interface JimakuSearchDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Pre-filled title (current media name or parsed title from auto-load). */
   initialTitle: string;
-  /** Receives the downloaded subtitle text; the parent applies + closes. */
-  onSubtitleLoaded: (text: string) => void;
+  /**
+   * Receives the downloaded subtitle text plus the track language when the
+   * file name states it; the parent applies the text and closes.
+   * jimaku files without a language tag are Japanese by convention.
+   */
+  onSubtitleLoaded: (text: string, lang?: string | null) => void;
   /** Pass the selected jimaku catalog IDs to the record-time owner. */
   onMatchResolved?: (match: JimakuAutoLoadMatch) => void;
   /** Localized toast (rate-limit / auth / key-missing). */
@@ -380,7 +384,9 @@ export function JimakuSearchDialog({
           ? selectedEntry.entry.japanese_name.trim()
           : null,
     });
-    onSubtitleLoaded(result.data);
+    // jimaku's Japanese files carry no language tag; a file explicitly tagged
+    // as another language keeps an unknown tag so the text heuristic decides.
+    onSubtitleLoaded(result.data, isNonJapanese(selectedFile.name) ? null : 'ja');
     handleOpenChange(false);
   }, [
     selectedFile,

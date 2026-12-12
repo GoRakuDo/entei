@@ -1686,8 +1686,27 @@ type FileWithPath = File & { path?: unknown };
  * refused rather than guessed.
  */
 export const DROP_PATH_TTL_MS = 60_000;
+
+/**
+ * One-shot wait before a dropped `File` re-asks for its absolute path.
+ *
+ * Tauri's native drag-drop event and the DOM `drop` handler race: the `File`
+ * usually reaches us first. This window is the second chance — long enough for
+ * the IPC hop and short enough to stay invisible in the selection flow.
+ */
+export const DROP_PATH_RETRY_MS = 150;
+
 let lastDropPaths: string[] = [];
 let lastDropAt = 0;
+/**
+ * Live subscribers to the native drag-drop events.
+ *
+ * Player instances can overlap (a route swap mounts the new one before the old
+ * one unmounts), and the recorded paths are module state the two of them share.
+ * One instance's teardown must therefore not wipe the other's drop, so the
+ * cache is cleared only when the LAST subscriber lets go.
+ */
+let dragDropSubscribers = 0;
 
 /**
  * Normalise one native drop payload into usable absolute paths: strings only,
@@ -1706,10 +1725,26 @@ export function normalizeDropPaths(raw: unknown): string[] {
   return paths;
 }
 
-/** Remember the paths of ONE native drop; `0`/`[]` when the drop is unusable. */
+/**
+ * Forget the recorded drop.
+ *
+ * Called when the drop the paths belong to is GONE: an empty `drop` payload, a
+ * drag that started over, or a cancelled drag. Leaving the previous paths in
+ * place would let them answer a `File` from an unrelated drop for up to the
+ * whole TTL.
+ */
+function clearDropPaths(): void {
+  lastDropPaths = [];
+  lastDropAt = 0;
+}
+
+/** Remember the paths of ONE native drop; an empty payload invalidates it. */
 function recordDropPaths(raw: unknown): void {
   const paths = normalizeDropPaths(raw);
-  if (paths.length === 0) return;
+  if (paths.length === 0) {
+    clearDropPaths();
+    return;
+  }
   lastDropPaths = paths;
   lastDropAt = Date.now();
 }
@@ -1724,12 +1759,46 @@ function safeDecode(value: string): string {
 }
 
 /** Basename of a Windows, UNC or POSIX path (raw and percent-decoded forms). */
-function pathBasenames(path: string): string[] {
+function basenameVariants(path: string): string[] {
   const normalized = path.replace(/[\\/]+/g, '/');
   const base = normalized.slice(normalized.lastIndexOf('/') + 1);
-  const lower = base.toLowerCase();
-  const decoded = safeDecode(base).toLowerCase();
-  return decoded === lower ? [lower] : [lower, decoded];
+  const decoded = safeDecode(base);
+  return decoded === base ? [base] : [base, decoded];
+}
+
+/** True when the host OS itself ignores case in file names. */
+function isWindowsHost(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const platform = navigator.platform ?? '';
+  if (/win/i.test(platform)) return true;
+  return /windows/i.test(navigator.userAgent ?? '');
+}
+
+/**
+ * True when this path names a case-insensitive location.
+ *
+ * Case folding is a property of the filesystem the file LIVES on, so the path
+ * itself decides first: a drive-letter path (`Z:\\…`) is always Windows, and a
+ * POSIX path (`/mnt/nas/…`) always distinguishes `EP01.mkv` from `ep01.mkv`.
+ * Only a bare name (no directory in it) falls back to the host platform.
+ */
+function isCaseInsensitivePath(path: string): boolean {
+  if (/^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\/]/.test(path)) return true;
+  if (path.includes('/') || path.includes('\\')) return false;
+  return isWindowsHost();
+}
+
+/** Does this absolute path end in one of `names` (per this path's own casing)? */
+function pathMatchesName(
+  path: string,
+  names: readonly string[],
+): boolean {
+  const bases = basenameVariants(path);
+  if (isCaseInsensitivePath(path)) {
+    const lowered = names.map((name) => name.toLowerCase());
+    return bases.some((base) => lowered.includes(base.toLowerCase()));
+  }
+  return bases.some((base) => names.includes(base));
 }
 
 /**
@@ -1738,11 +1807,17 @@ function pathBasenames(path: string): string[] {
  *
  * - an empty list, or a drop older than [`DROP_PATH_TTL_MS`], resolves nothing
  *   (a stale or never-observed drop must never be guessed at);
- * - a basename match wins (case-insensitive, tolerant of percent-encoding);
- * - a LONE dropped path is accepted even when the basename differs — a drag →
- *   drop is 1:1 with the `File` the DOM reports, so a renamed file still gets
- *   its real path;
- * - an ambiguous multi-path drop with no match stays `null`.
+ * - a basename match wins (case-folded only where that filesystem does,
+ *   tolerant of percent-encoding);
+ * - NO basename match means `null`, even for a lone dropped path.
+ *
+ * The lone-path shortcut used to be accepted as "a renamed file still gets its
+ * real path", and it was wrong: the recorded drop lives for
+ * [`DROP_PATH_TTL_MS`] and the DOM `File` and the native event are not ordered,
+ * so dropping A and then B inside one second answered B's `File` with A's path
+ * (`libmpv` opened the previous file while the UI named the new one). A late
+ * native path is recovered by [`resolveDroppedFilePath`]'s retry instead, which
+ * only ever accepts a path whose basename matches.
  */
 export function matchPhysicalPath(
   file: File,
@@ -1752,12 +1827,8 @@ export function matchPhysicalPath(
 ): string | null {
   if (paths.length === 0 || droppedAt <= 0) return null;
   if (now - droppedAt > DROP_PATH_TTL_MS) return null;
-  const names = pathBasenames(file.name);
-  const exact = paths.find((path) =>
-    pathBasenames(path).some((base) => names.includes(base)),
-  );
-  if (exact) return exact;
-  return paths.length === 1 ? (paths[0] ?? null) : null;
+  const names = basenameVariants(file.name);
+  return paths.find((path) => pathMatchesName(path, names)) ?? null;
 }
 
 /**
@@ -1772,9 +1843,14 @@ export function matchPhysicalPath(
  *   different event target and has been observed to arrive first on Windows.
  *
  * Either one landing is enough — they never disagree about the contents.
+ *
+ * A drag that starts over or is cancelled (`enter` / `leave`, or an empty
+ * `paths` payload) CLEARS the cache: the paths recorded by the previous drag
+ * must never answer a `File` from this one.
  */
 export function installTauriDragDropPaths(): () => void {
   if (!isTauri()) return () => {};
+  dragDropSubscribers += 1;
   let disposed = false;
   const teardown: Array<() => void> = [];
   const track = (off: () => void): void => {
@@ -1789,6 +1865,14 @@ export function installTauriDragDropPaths(): () => void {
         (event) => recordDropPaths(event.payload?.paths),
       );
       track(off);
+      // The legacy bridge publishes the start and the cancellation of a drag
+      // on their own channels, so both are cleared explicitly. A cancelled
+      // legacy drag emits no `drag-drop`, so without these the last drop's
+      // paths would stay live for the whole TTL.
+      for (const eventName of ['tauri://drag-enter', 'tauri://drag-leave']) {
+        const offPhase = await listen(eventName, clearDropPaths);
+        track(offPhase);
+      }
     } catch {
       // No event bridge (e.g. a bare WebView2 host): `File.path` remains the
       // only resolver, and HTML `blob:` playback keeps working unchanged.
@@ -1798,7 +1882,10 @@ export function installTauriDragDropPaths(): () => void {
     try {
       const { getCurrentWebview } = await import('@tauri-apps/api/webview');
       const off = await getCurrentWebview().onDragDropEvent((event) => {
+        // `over` only carries a position, and `enter` / `leave` mark the drag
+        // that is NOT being dropped: every one of them ends the previous drop.
         if (event.payload.type === 'drop') recordDropPaths(event.payload.paths);
+        else clearDropPaths();
       });
       track(off);
     } catch {
@@ -1806,10 +1893,13 @@ export function installTauriDragDropPaths(): () => void {
     }
   })();
   return () => {
+    // Idempotent: React can call one teardown twice (StrictMode re-runs), and a
+    // second call must neither unlisten again nor decrement the shared count.
+    if (disposed) return;
     disposed = true;
     for (const off of teardown.splice(0)) off();
-    lastDropPaths = [];
-    lastDropAt = 0;
+    dragDropSubscribers = Math.max(0, dragDropSubscribers - 1);
+    if (dragDropSubscribers === 0) clearDropPaths();
   };
 }
 
@@ -1821,6 +1911,45 @@ export function resolvePhysicalPath(file: File): string | null {
     return direct;
   }
   return matchPhysicalPath(file, lastDropPaths, Date.now(), lastDropAt);
+}
+
+/** Outcome of [`resolveDroppedFilePath`]. */
+export type DroppedFilePath =
+  | { status: 'resolved'; path: string }
+  | { status: 'missing' }
+  /** A newer pick claimed the flow: this one must not select anything. */
+  | { status: 'superseded' };
+
+/**
+ * Resolve a dropped `File`'s absolute path, giving the native event one short
+ * second chance.
+ *
+ * The DOM `drop` handler and Tauri's drag-drop event are not ordered, so the
+ * fast path (the path is already recorded) never waits at all; only a `File`
+ * with no path yet waits [`DROP_PATH_RETRY_MS`] and asks once more.
+ *
+ * `isCurrent` is the caller's supersede check — a NEWER pick that started
+ * during the wait wins, and this call answers `superseded` so the caller can
+ * bail out without touching state. It is consulted only after an await.
+ */
+export async function resolveDroppedFilePath(
+  file: File,
+  options: {
+    retryMs?: number;
+    isCurrent?: () => boolean;
+  } = {},
+): Promise<DroppedFilePath> {
+  const direct = resolvePhysicalPath(file);
+  if (direct !== null) return { status: 'resolved', path: direct };
+  // Only Tauri can supply a late path: outside it `File.path` and the drop
+  // cache are never populated, so the caller keeps its `blob:` selection.
+  if (!isTauri()) return { status: 'missing' };
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, options.retryMs ?? DROP_PATH_RETRY_MS);
+  });
+  if (options.isCurrent && !options.isCurrent()) return { status: 'superseded' };
+  const late = resolvePhysicalPath(file);
+  return late === null ? { status: 'missing' } : { status: 'resolved', path: late };
 }
 
 /** Run one `plugin:mpv` command that returns a value, or null on any failure.

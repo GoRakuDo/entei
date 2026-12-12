@@ -250,25 +250,13 @@ const dictionary: Dictionary = getDictionary(locale);
     {
       /* Flash-free startup: the main window is created `visible(false)` in
         src-tauri/src/lib.rs, so it stays hidden until the first frame paints.
-        After TWO animation frames (i.e. the first frame has actually been
-        presented, not merely scheduled) we reveal the window. Fail-soft: a
-        rejection leaves the window closed rather than surfacing an error, and
-        outside Tauri (browser build) the guard skips the whole block. */
+        `reveal-window.ts` races two animation frames against a 200ms timer
+        (a hidden WebView may never deliver a frame) and traces a failed
+        `show()`; lib.rs adds an `on_page_load` show plus a 3s watchdog.
+        Outside Tauri (browser build) this is a no-op. */
     }
     <script>
-      import { isTauri } from '@/features/player/tauri-bridge';
-      import { getCurrentWindow } from '@tauri-apps/api/window';
-
-      const revealWindowAfterFirstPaint = () => {
-        if (!isTauri()) return;
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            getCurrentWindow().show().catch(() => {
-              /* window already visible, or the IPC failed — stay silent */
-            });
-          });
-        });
-      };
+      import { revealWindowAfterFirstPaint } from '@/features/window/reveal-window';
 
       if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', revealWindowAfterFirstPaint);

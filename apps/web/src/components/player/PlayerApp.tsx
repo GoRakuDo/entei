@@ -120,6 +120,7 @@ import { trace, traceError } from '@/features/trace/trace-logger';
 import { isFirefox } from '@/features/player/browser-detect';
 import {
   notifySubtitleSyncError,
+  notifySubtitleSyncInfo,
   notifyJimakuToast,
   notifySubtitleSyncSuccess,
   notifyMiningExportSuccess,
@@ -161,6 +162,7 @@ import {
   mpvSetBounds,
   mpvSetSubDelay,
   mpvWarmup,
+  resolveDroppedFilePath,
   resolvePhysicalPath,
   parseSubtitleDirect,
   parseMediaFilenameDirect,
@@ -294,15 +296,6 @@ const START_BUFFERING_SAFETY_MS = START_BUFFERING_DELAY_MS + 3000;
 
 /** Maximum length of a displayed media name (defense in depth). */
 const MAX_MEDIA_NAME_LENGTH = 255;
-
-/**
- * One-shot wait before re-resolving a dropped `File`'s absolute path.
- *
- * Tauri's native drag-drop event and the DOM `drop` handler race, so the path
- * can land a frame or two after the `File`. 150 ms is long enough for that IPC
- * hop and short enough to stay invisible in the selection flow.
- */
-const DROP_PATH_RETRY_MS = 150;
 
 /** sanitizeDisplayName — safe display text for the top-left controls and
  *  history. Control characters are removed, whitespace is normalized, and
@@ -458,6 +451,11 @@ export default function PlayerApp() {
   // newer pick can resolve first. A stale pick must not start a watch
   // session for the media that was replaced in the meantime.
   const mediaSelectEpochRef = useRef(0);
+  // Drop-path retry token: the 150 ms second chance a dropped `File` gets for
+  // its absolute path. Kept SEPARATE from `mediaSelectEpochRef` so a retry that
+  // finds no path can never invalidate a pick that is already in flight — only
+  // `selectLocalMedia` decides who is current.
+  const dropPathRetryRef = useRef(0);
   // Subtitle epoch: the native parse is async, so two subtitle loads can
   // resolve out of order. Only the newest load may replace the cues.
   const subtitleEpochRef = useRef(0);
@@ -492,6 +490,13 @@ export default function PlayerApp() {
    * auto-scroll, Anki mining and audio clipping contracts.
    */
   const [activeCueIds, setActiveCueIds] = useState<number[]>([]);
+  /**
+   * Language of the loaded subtitle TRACK, when a source told us (embedded
+   * MKV track `lang` via `mpv_list_subtitle_tracks`, a jimaku result). The
+   * overlay/panel prefer it over the script heuristic, which cannot tell a
+   * kanji-only Japanese line from Chinese. `null` = unknown → heuristic.
+   */
+  const [subtitleLang, setSubtitleLang] = useState<string | null>(null);
 
   // --- Playback state ---
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1189,24 +1194,30 @@ export default function PlayerApp() {
   // Desktop (Tauri): the parse runs in the native plugin, so a 3 000-cue
   // file no longer blocks the browser main thread. The browser build keeps
   // the TypeScript parser (the wrapper falls back to it).
-  const handleSubtitleText = useCallback(async (text: string) => {
-    const epoch = ++subtitleEpochRef.current;
-    const result = await parseSubtitleDirect(text);
-    // A newer subtitle load started while this one was parsing (manual pick
-    // vs. auto-load) — the newer load wins, the stale one is dropped.
-    if (epoch !== subtitleEpochRef.current) return;
-    // Re-anchor the sub-delay base to the freshly loaded cues (the current
-    // offset is kept) so a later native offset still shifts the originals.
-    subDelayStateRef.current = rebaseSubDelay(
-      subDelayStateRef.current,
-      result.cues,
-    );
-    setCues(subDelayCues(subDelayStateRef.current));
-    setSubtitleErrors(result.errors);
-    setActiveCueId(null);
-    setActiveCueIds([]);
-    subtitleTextRef.current = text;
-  }, []);
+  const handleSubtitleText = useCallback(
+    async (text: string, knownLang?: string | null) => {
+      const epoch = ++subtitleEpochRef.current;
+      const result = await parseSubtitleDirect(text);
+      // A newer subtitle load started while this one was parsing (manual pick
+      // vs. auto-load) — the newer load wins, the stale one is dropped.
+      if (epoch !== subtitleEpochRef.current) return;
+      // Re-anchor the sub-delay base to the freshly loaded cues (the current
+      // offset is kept) so a later native offset still shifts the originals.
+      subDelayStateRef.current = rebaseSubDelay(
+        subDelayStateRef.current,
+        result.cues,
+      );
+      setCues(subDelayCues(subDelayStateRef.current));
+      setSubtitleErrors(result.errors);
+      setActiveCueId(null);
+      setActiveCueIds([]);
+      // A source that knows the track language (jimaku) hands it over here;
+      // a plain sidecar pick has none → the heuristic decides.
+      setSubtitleLang(knownLang ?? null);
+      subtitleTextRef.current = text;
+    },
+    [],
+  );
 
   // Localized jimaku toast (rate-limit / auth / key-missing) — shared by the
   // auto-load hook and the search modal.
@@ -1392,19 +1403,33 @@ export default function PlayerApp() {
   // a libmpv child HWND owns the frame do we hand transparency back to the
   // WebView2. The unmount cleanup always returns the webview to opaque so no
   // other page can inherit a transparent window by accident.
+  //
+  // Generation guard: a flip of `isMpvNative` sends TWO calls (the old effect's
+  // cleanup `false`, the new effect's `true`), and a stale one settling last
+  // must not leave the window in the previous state. Every call claims a
+  // generation; a call that settles after a newer claim re-asserts the NEWEST
+  // value instead of leaving its own on top. A failure is cosmetic (it only
+  // leaves the background opaque), so it is only journalled, never surfaced.
+  const transparencyEpochRef = useRef(0);
+  const transparencyWantedRef = useRef(false);
+  const applyWebviewTransparency = useCallback((transparent: boolean) => {
+    const epoch = ++transparencyEpochRef.current;
+    transparencyWantedRef.current = transparent;
+    void setWebviewTransparent(transparent)
+      .catch(() => undefined)
+      .then(() => {
+        const wanted = transparencyWantedRef.current;
+        if (epoch === transparencyEpochRef.current || wanted === transparent) {
+          return;
+        }
+        void setWebviewTransparent(wanted).catch(() => undefined);
+      });
+  }, []);
   useEffect(() => {
     if (!isTauri()) return;
-    let cancelled = false;
-    // `setWebviewTransparent` goes through `tracedInvoke`, which records each
-    // call in the trace journal: failures still leave a line there. The UI
-    // never treats this as an error — a failed background toggle is cosmetic.
-    void setWebviewTransparent(isMpvNative).catch(() => undefined);
-    return () => {
-      if (cancelled) return;
-      cancelled = true;
-      void setWebviewTransparent(false).catch(() => undefined);
-    };
-  }, [isMpvNative]);
+    applyWebviewTransparency(isMpvNative);
+    return () => applyWebviewTransparency(false);
+  }, [isMpvNative, applyWebviewTransparency]);
 
   // --- Native surface: the rectangle the plugin and the wallpaper share ---
   //
@@ -2174,6 +2199,7 @@ export default function PlayerApp() {
       setSubtitleErrors([]);
       setActiveCueId(null);
       setActiveCueIds([]);
+      setSubtitleLang(null);
       clearScreenshot();
       clearAudioClip();
       clearMiningPreview();
@@ -2331,6 +2357,8 @@ export default function PlayerApp() {
       // Sub-delay is anchored to the previous media's timings: reset it.
       subDelayStateRef.current = createSubDelayState();
       setCues([]);
+      // The previous track's language does not describe the new media.
+      setSubtitleLang(null);
       // P3 auto-load: local file selected — auto-load jimaku subtitles.
       jimakuMatchRef.current = {
         anilistId: null,
@@ -2473,24 +2501,24 @@ export default function PlayerApp() {
   const handleMediaSelect = useCallback(
     (file: File) => {
       void (async () => {
-        // The DOM `drop` handler and Tauri's native drag-drop event race: the
-        // `File` can reach us BEFORE the absolute path does, which is why the
-        // same drop sometimes has a native path and sometimes not. One short
-        // retry recovers the late case; nothing else changes when the path is
-        // already known (the fast path never awaits a full 150 ms window).
+        // Claim this pick: a NEWER pick (drop or dialog) supersedes a retry
+        // that is still waiting, and this one then selects nothing. The claim
+        // is a drop-path token, not the media-pick epoch: this path may still
+        // end in "no path", and bumping the media epoch here would discard an
+        // earlier pick whose IPC result is still in flight — that pick would
+        // never recover, because only `selectLocalMedia` decides who is newest.
+        //
+        // The already-known path is resolved SYNCHRONOUSLY, so the browser path
+        // (a `blob:` pick, never a Tauri drop) enters `selectLocalMedia` without
+        // an extra microtask hop.
+        const retryToken = ++dropPathRetryRef.current;
         let physicalPath = resolvePhysicalPath(file);
-        // Only Tauri can supply a late path: outside it, `File.path` and the
-        // drop cache are never populated, so the browser keeps the synchronous
-        // `blob:` selection it has always had.
         if (physicalPath === null && isTauri()) {
-          // Claim this pick so a newer one that lands during the wait is not
-          // clobbered by this (older) selection.
-          const pickEpoch = ++mediaSelectEpochRef.current;
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, DROP_PATH_RETRY_MS);
+          const resolved = await resolveDroppedFilePath(file, {
+            isCurrent: () => retryToken === dropPathRetryRef.current,
           });
-          if (pickEpoch !== mediaSelectEpochRef.current) return;
-          physicalPath = resolvePhysicalPath(file);
+          if (resolved.status === 'superseded') return;
+          physicalPath = resolved.status === 'resolved' ? resolved.path : null;
         }
         if (physicalPath === null && isTauri()) {
           // Still nothing: play the `blob:` URL (HTML owns the source). The
@@ -2517,6 +2545,9 @@ export default function PlayerApp() {
   /** Tauri native dialog pick: an absolute path with no `File` object. */
   const handleMediaSelectPath = useCallback(
     (path: string, name: string) => {
+      // A dialog pick is a newer selection than any drop still waiting for its
+      // native path: claim the drop-path token so that retry selects nothing.
+      dropPathRetryRef.current += 1;
       void selectLocalMedia({
         name,
         mime: '',
@@ -3795,6 +3826,9 @@ export default function PlayerApp() {
           );
           const chosen = ja ?? tracks[0];
           if (chosen) {
+            // The container told us the track language — the panel/overlay tag
+            // their text with it instead of guessing from the script mix.
+            setSubtitleLang(chosen.lang);
             embeddedCues = await mpvExtractSubtitleCues(
               physicalPath,
               chosen.id,
@@ -3810,7 +3844,8 @@ export default function PlayerApp() {
       // A thin embedded extraction (libmpv exposes only the top-most rendered
       // ASS event, so a heavily overlapped track yields far fewer cues than it
       // has events) is NOT a trustworthy sync reference — fall back to audio.
-      // Toast the reason so the switch is never silent.
+      // A neutral INFO toast announces the fallback: this is a prediction the
+      // sync immediately honours, so red would sit next to the success toast.
       const mpvDurationValue = mpvDuration;
       const embeddedUsableAsReference = shouldUseEmbeddedAsReference(
         embeddedCues.length,
@@ -3825,7 +3860,7 @@ export default function PlayerApp() {
           cueCount: embeddedCues.length,
           durationSec: mpvDurationValue ?? 0,
         });
-        notifySubtitleSyncError(
+        notifySubtitleSyncInfo(
           dictRef.current.playerUI.subtitleSyncEmbeddedTooSparse,
         );
       }
@@ -5899,6 +5934,7 @@ export default function PlayerApp() {
         onPointerLeave={handleOverlayPointerLeave}
         onTouchTap={handleOverlayTouchTap}
         appearance={subtitleSettings}
+        subtitleLang={subtitleLang}
       />
       {/* Native engine warm-up overlay: libmpv owns the picture but has not
           painted the first frame yet (the Stream Now / relay start-up wait).
@@ -6321,6 +6357,7 @@ export default function PlayerApp() {
               onMineCue={handleMine}
               canMineRow={canMineRow}
               isMining={isMining}
+              subtitleLang={subtitleLang}
             />
           </ResizablePanel>
         </ResizablePanelGroup>
@@ -6348,6 +6385,7 @@ export default function PlayerApp() {
               onMineCue={handleMine}
               canMineRow={canMineRow}
               isMining={isMining}
+              subtitleLang={subtitleLang}
             />
           )}
           {subtitleErrorsBlock}

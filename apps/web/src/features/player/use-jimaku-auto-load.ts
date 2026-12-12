@@ -253,8 +253,12 @@ export interface JimakuAutoLoadMatch {
 }
 
 export interface JimakuAutoLoadCallbacks {
-  /** Replace the current subtitles (from auto-load). */
-  onSubtitleLoaded: (text: string) => void;
+  /**
+   * Replace the current subtitles (from auto-load). Auto-load only ever
+   * applies files it filtered as Japanese (`!isNonJapanese`), so the language
+   * is reported as `ja` instead of being re-guessed from the text.
+   */
+  onSubtitleLoaded: (text: string, lang?: string | null) => void;
   /** Pass the selected jimaku catalog IDs to the record-time owner. */
   onMatchResolved?: (match: JimakuAutoLoadMatch) => void;
   /** Fallback: open the search modal (P4 implements it; P3 only opens state). */
@@ -420,7 +424,7 @@ export function useJimakuAutoLoad({
               ? selectedEntry.japanese_name.trim()
               : null,
         });
-        onSubtitleLoaded(dl.data);
+        onSubtitleLoaded(dl.data, 'ja');
         lastTriggerRef.current = triggerKey;
       } finally {
         // Only the latest run clears its own controller: a superseded

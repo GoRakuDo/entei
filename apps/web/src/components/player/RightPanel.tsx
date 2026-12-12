@@ -55,6 +55,8 @@ interface RightPanelProps {
   canMineRow?: boolean;
   /** AM-4 Row Mining: whether mining capture is currently in flight. */
   isMining?: boolean;
+  /** Language of the loaded subtitle track, when known (embedded / jimaku). */
+  subtitleLang?: string | null;
 }
 
 export function RightPanel({
@@ -75,6 +77,7 @@ export function RightPanel({
   onMineCue,
   canMineRow,
   isMining,
+  subtitleLang,
 }: RightPanelProps) {
   const [activeTab, setActiveTab] = useState<RightPanelTab>('captions');
 
@@ -193,6 +196,7 @@ export function RightPanel({
             mineRowLabel={dict.mineRowLabel}
             mineRowDisabledLabel={dict.mineRowDisabled}
             mineCapturingLabel={dict.mineButtonCapturing}
+            subtitleLang={subtitleLang}
           />
         </div>
       )}

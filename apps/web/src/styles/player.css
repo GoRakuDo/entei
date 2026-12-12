@@ -717,10 +717,20 @@ html.entei-native-video .entei-player-video {
   user-select: none;
 }
 
-/* When revealed (pointer over / tapped), clear the blur and allow selection. */
-.entei-subtitle-overlay:not(.entei-subtitle-overlay--blurred)
+/* When revealed (pointer over / tapped), clear the blur and allow selection.
+   SCOPE: the `:not()` branch must exclude the STACKED child blocks too — a
+   multi-`\an` stack carries `--blurred` on the WRAPPER (the children are
+   `.entei-subtitle-overlay--stacked`, never `--blurred`), so without the second
+   `:not()` this branch matched every stacked child and forced `filter: none`,
+   silently defeating the stack's own blur rule above. */
+.entei-subtitle-overlay:not(.entei-subtitle-overlay--blurred):not(.entei-subtitle-overlay--stacked)
   .entei-subtitle-overlay-text,
 .entei-subtitle-overlay--blurred[data-overlay-revealed]
+  .entei-subtitle-overlay-text,
+/* Stack revealed: the wrapper is the element that carries both the
+   `--stacked`-blurred state and `data-overlay-revealed`, so the reveal is
+   resolved at the wrapper and applied to the children's text. */
+.entei-subtitle-overlay-stack--blurred[data-overlay-revealed]
   .entei-subtitle-overlay-text {
   filter: none;
   user-select: text;
@@ -755,7 +765,11 @@ html.entei-native-video .entei-player-video {
     line-height: 1.4;
   }
 
-  .entei-subtitle-overlay {
+  /* SCOPE: bottom-aligned blocks only, exactly like the desktop drop rules
+     above. These rules set `bottom`, so on a top/middle block (whose `bottom`
+     must stay `auto`) they pinned BOTH edges — `\an8` kept `top: 24px` AND got
+     a `bottom`, stretching the box over the whole video. */
+  .entei-subtitle-overlay[data-ass-align^='bottom'] {
     bottom: max(
       calc(var(--entei-space-96) - var(--entei-space-24)),
       calc(var(--entei-subtitle-bottom, var(--entei-space-96)) - var(--entei-space-24))
@@ -763,7 +777,7 @@ html.entei-native-video .entei-player-video {
   }
 
   .entei-player-surface:has(.entei-controls-layer--hidden)
-    .entei-subtitle-overlay {
+    .entei-subtitle-overlay[data-ass-align^='bottom'] {
     bottom: var(--entei-space-12);
   }
 }

@@ -11,7 +11,8 @@
  * - Explicit data-entei-subtitle-overlay attribute for Yomitan scan targeting.
  * - Does NOT stop propagation — PlayerApp surface handler ignores overlay targets.
  * - No aria-live (frequently changing text would be noisy for screen readers).
- * - No hardcoded lang; subtitle language is unknown.
+ * - The subtitle language tag comes from the caller's known track language when
+ *   available, otherwise from a script-ratio heuristic.
  * - Renders nothing when no active cue OR mode is 'hidden'.
  * - 'blurred': CSS filter blur applied; pointer/touch reveal managed by PlayerApp.
  * - All colors are canonical oklch(...) strings.
@@ -20,7 +21,7 @@
 
 import { useMemo } from 'react';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
-import { detectSubtitleLang } from '@/features/player/subtitle-reader';
+import { resolveSubtitleLang } from '@/features/player/subtitle-reader';
 import type { CaptionDisplayMode } from '@/features/player/control-helpers';
 import { shouldTriggerBlurHover } from '@/features/player/control-helpers';
 import {
@@ -69,6 +70,12 @@ interface SubtitleOverlayProps {
   onTouchTap?: () => void;
   /** P2.1: Configurable appearance settings. */
   appearance: SubtitleAppearanceSettings;
+  /**
+   * Language of the subtitle TRACK, when the caller knows it (an embedded
+   * MKV track's `lang`, a jimaku result). Preferred over the text heuristic
+   * inside {@link resolveSubtitleLang}; unknown/absent falls back to it.
+   */
+  subtitleLang?: string | null;
 }
 
 /**
@@ -82,7 +89,7 @@ function getCueStyle(cue: SubtitleCue | undefined): AssDisplayText | null {
 
 /** A single cue resolved into what the overlay needs to render it. */
 interface OverlayCueItem {
-  key: number;
+  key: string;
   text: string;
   ass: AssDisplayText | null;
   vertical: AssVertical;
@@ -137,7 +144,7 @@ function buildOverlayGroups(
     if (runs.length > 1) {
       runs.forEach((run, runIndex) => {
         push({
-          key: cue.id * 100 + runIndex,
+          key: `${cue.id}-${runIndex}`,
           text: run.text,
           ass: {
             text: run.text,
@@ -156,7 +163,7 @@ function buildOverlayGroups(
 
     const alignment = ass?.alignment ?? null;
     push({
-      key: cue.id,
+      key: `${cue.id}`,
       text,
       ass,
       vertical: assAlignmentVertical(alignment),
@@ -176,6 +183,7 @@ export function SubtitleOverlay({
   onPointerLeave,
   onTouchTap,
   appearance,
+  subtitleLang,
 }: SubtitleOverlayProps) {
   // Which cue ids to render. Prefer the multi-cue list (ASS same-time
   // layering); fall back to the single representative cue when the caller
@@ -249,8 +257,9 @@ export function SubtitleOverlay({
           // The document language is the UI language (`id`), so `word-break:
           // auto-phrase` would segment Japanese as Indonesian and break
           // mid-word. Tagging the text with its own language enables the ICU
-          // phrase dictionary (see detectSubtitleLang).
-          lang={detectSubtitleLang(item.text)}
+          // phrase dictionary. The caller's known track language wins; the
+          // heuristic is the fallback (see resolveSubtitleLang).
+          lang={resolveSubtitleLang(subtitleLang, item.text)}
           style={textStyle}
         >
           {item.text}

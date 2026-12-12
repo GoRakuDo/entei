@@ -5,7 +5,9 @@ import {
   detectSubtitleLang,
   findActiveCue,
   mergeRollingCues,
+  normalizeSubtitleLangTag,
   parseSubtitle,
+  resolveSubtitleLang,
   validateSubtitle,
   type SubtitleCue,
 } from '../src/features/player/subtitle-reader';
@@ -830,7 +832,7 @@ describe('findActiveCue', () => {
 // ---------------------------------------------------------------------------
 
 describe('mergeRollingCues', () => {
-  it('collapses a touching A → AB pair into one cue (start=A.start, id=後者)', () => {
+  it('collapses a touching A → AB pair into one cue (start=A.start, dense-reindexed id)', () => {
     const cues = [
       cue(0, 12.0, 12.4, '生息する獲物の 量によって決まります'),
       cue(1, 12.4, 13.2, '生息する獲物の 量によって決まります 入るわけないか ごめん なんでもない'),
@@ -1158,5 +1160,125 @@ describe('detectSubtitleLang — CJK language tag for auto-phrase wrapping', () 
 
   it('keeps Japanese when Arabic digits and punctuation are mixed in', () => {
     expect(detectSubtitleLang('第2話 01:23 すごい！')).toBe('ja');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rolling merge — false-merge guards.
+//
+// The bare `startsWith` + `longer` test merged any two touching cues whose texts
+// happened to share a prefix, which deleted a separate sentence's own timing
+// window (`Yes` 10.0-10.4 then `Yesterday I went…` 10.4-11.2 became one cue
+// showing `Yesterday…` from 10.0).
+// ---------------------------------------------------------------------------
+describe('mergeRollingCues — false-merge guards', () => {
+  it('does NOT merge when the head already ends a sentence', () => {
+    const cues = [
+      cue(0, 12.0, 12.4, '終わり。'),
+      cue(1, 12.4, 13.2, '終わり。次'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((c) => c.text)).toEqual(['終わり。', '終わり。次']);
+  });
+
+  it('does NOT merge a mid-word Latin continuation (Yes → Yesterday I went)', () => {
+    const cues = [
+      cue(0, 10.0, 10.4, 'Yes'),
+      cue(1, 10.4, 11.2, 'Yesterday I went to the store'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.text).toBe('Yes');
+    expect(merged[0]!.start).toBe(10.0);
+    expect(merged[1]!.start).toBe(10.4);
+  });
+
+  it('does NOT merge A → AB (structurally identical to Yes → Yesterday)', () => {
+    // `A`/`AB` and `Yes`/`Yesterday` cannot be told apart: in both the head is
+    // a prefix of the next cue's first word. Every mid-word Latin join is
+    // therefore refused (see isMidWordLatinJoin).
+    const cues = [cue(0, 12.0, 12.4, 'A'), cue(1, 12.4, 13.2, 'AB')];
+    expect(mergeRollingCues(cues)).toHaveLength(2);
+  });
+
+  it('does NOT merge A → AB C (continuation starts mid-word even though it has a space)', () => {
+    const cues = [cue(0, 12.0, 12.4, 'A'), cue(1, 12.4, 13.2, 'AB C')];
+    expect(mergeRollingCues(cues)).toHaveLength(2);
+  });
+
+  it('merges a CJK character continuation (あ → あい)', () => {
+    const cues = [cue(0, 12.0, 12.4, 'あ'), cue(1, 12.4, 13.2, 'あい')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.start).toBe(12.0);
+    expect(merged[0]!.text).toBe('あい');
+  });
+
+  it('merges a Latin continuation that lands on a word boundary (A → A B)', () => {
+    const cues = [cue(0, 12.0, 12.4, 'A'), cue(1, 12.4, 13.2, 'A B')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.text).toBe('A B');
+  });
+
+  it('dense-reindexes ids after a merge (source ids are NOT preserved)', () => {
+    const cues = [
+      cue(7, 12.0, 12.4, 'あ'),
+      cue(9, 12.4, 13.2, 'あい'),
+      cue(11, 20.0, 21.0, 'standalone'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged.map((c) => c.id)).toEqual([0, 1]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Language detection — script-ratio vote + known-language override.
+// ---------------------------------------------------------------------------
+describe('detectSubtitleLang — script ratio, not first match', () => {
+  it('does not relabel a Chinese line as Japanese for one stray kana', () => {
+    expect(detectSubtitleLang('我们的房间カ')).toBe('zh');
+  });
+
+  it('keeps Japanese when kana dominates the Han count', () => {
+    expect(detectSubtitleLang('私の部屋に')).toBe('ja');
+  });
+
+  it('reports Korean when Hangul dominates a Han mixture', () => {
+    expect(detectSubtitleLang('日本語안녕하세요')).toBe('ko');
+  });
+
+  it('still reports zh for Han-only text (documented limitation)', () => {
+    expect(detectSubtitleLang('私部屋')).toBe('zh');
+  });
+});
+
+describe('resolveSubtitleLang — known track language wins', () => {
+  it('uses the known language for kanji-only Japanese', () => {
+    expect(resolveSubtitleLang('ja', '私部屋')).toBe('ja');
+  });
+
+  it('accepts the tag spellings subtitle sources emit', () => {
+    expect(normalizeSubtitleLangTag('jpn')).toBe('ja');
+    expect(normalizeSubtitleLangTag('jp')).toBe('ja');
+    expect(normalizeSubtitleLangTag('ja-JP')).toBe('ja');
+    expect(normalizeSubtitleLangTag('Japanese')).toBe('ja');
+    expect(normalizeSubtitleLangTag('kor')).toBe('ko');
+    expect(normalizeSubtitleLangTag('chi')).toBe('zh');
+    expect(normalizeSubtitleLangTag('zh-Hans')).toBe('zh');
+  });
+
+  it('falls back to the heuristic for unknown / absent languages', () => {
+    expect(resolveSubtitleLang(null, '私部屋')).toBe('zh');
+    expect(resolveSubtitleLang(undefined, '안녕하세요')).toBe('ko');
+    expect(resolveSubtitleLang('', '私部屋')).toBe('zh');
+    expect(resolveSubtitleLang('klingon', '私部屋')).toBe('zh');
+    expect(resolveSubtitleLang('ja', 'Hello there')).toBe('ja');
+  });
+
+  it('returns undefined only when neither the tag nor the text is CJK', () => {
+    expect(normalizeSubtitleLangTag('en')).toBeNull();
+    expect(resolveSubtitleLang(null, 'Hello there')).toBeUndefined();
   });
 });

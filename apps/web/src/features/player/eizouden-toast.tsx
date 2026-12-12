@@ -29,6 +29,18 @@ export function notifySubtitleSyncError(label: string): void {
   });
 }
 
+/**
+ * Neutral subtitle-sync notice: a PREDICTION about what the sync will do
+ * ("built-in subtitles are sparse, so audio sync runs instead"), not a failure.
+ *
+ * Error styling would contradict the success toast that follows seconds later,
+ * so this is an info toast on its own id — it never replaces, or is replaced
+ * by, the error channel.
+ */
+export function notifySubtitleSyncInfo(label: string): void {
+  toast.info(label, { id: 'player-subtitle-sync-info' });
+}
+
 /** Jimaku auto-load toast (rate-limit / auth / key-missing) — info level. */
 export function notifyJimakuToast(label: string): void {
   toast.info(label, {

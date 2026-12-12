@@ -142,11 +142,33 @@
      title bar matches it so content starts flush below the native controls. */
   --entei-titlebar-height: 36px;
   /* Layout offset actually consumed by the title bar. 0 in the browser (the
-     bar is display:none there); the TitleBar component raises it to
-     `--entei-titlebar-height` only under `html[data-tauri='true']`. Sticky
+     bar is display:none there) AND 0 on Android Tauri (no caption strip, no
+     Entei bar). The TitleBar component raises it to `--entei-titlebar-height`
+     only under `html[data-tauri-desktop='true']` — desktop Tauri at ANY width,
+     because the native − □ × stay in the window frame below the 768px
+     breakpoint even though the Entei bar is hidden there. Sticky
      sidebars/pills use this so they never slide underneath the bar in Tauri
      nor leave a phantom gap in the browser. */
   --entei-titlebar-offset: 0px;
+
+  /* ===== TITLE BAR RHYTHM (Tauri desktop chrome) ===== */
+  /* Values that carry the title bar's spacing. They live here because
+     PROJECT_RULES #1641 puts every spacing value in this file: an undefined
+     custom property voids the whole declaration it appears in. */
+  --entei-titlebar-gap: 6px; /* logo↔wordmark and in-bar item gap */
+  --entei-titlebar-inset: 4px; /* home-link inline padding start */
+  --entei-titlebar-padding-inline: 8px; /* bar's own inline padding */
+  --entei-titlebar-btn-width: 36px; /* 28px box widened for a 36px hit area */
+  --entei-titlebar-btn-height: 28px;
+  --entei-titlebar-logo-size: 18px;
+  --entei-titlebar-divider-height: 16px;
+  --entei-titlebar-nav-min-width: 32px; /* nav entry hit target floor */
+  /* Reserved for the native − □ × (3 buttons × 46 logical px = 138px). */
+  --entei-titlebar-caption-reserve: 140px;
+  /* Icon scale of the bar. Chrome, not content: the bar uses a tighter 50%
+     gap ratio than the 75% content rule. */
+  --entei-titlebar-glyph: 0.875rem;
+  --entei-titlebar-glyph-gap: calc(var(--entei-titlebar-glyph) * 0.5);
   /* Desktop Home left sidebar (SNS-style nav) width. The rail is fixed and
      vertically centered; it reserves no space inside the main content, so the
      timeline stays centered in the viewport. */

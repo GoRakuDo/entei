@@ -332,7 +332,7 @@ export const ja: Dictionary = {
     subtitleSyncAudioUnavailable:
       'このファイルでは音声ベースの同期は利用できません。字幕モードを使用してください。',
     subtitleSyncEmbeddedTooSparse:
-      '内蔵字幕が少ないので音声で同期します',
+      '内蔵字幕は音声同期の基準に足りません。音声に合わせて同期します。',
     trackerLabel: 'トラッカー',
     trackerOn: 'オン',
     trackerOff: 'オフ',

@@ -19,10 +19,9 @@
 
 import { useEffect, useCallback, useMemo } from 'react';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
-import { detectSubtitleLang } from '@/features/player/subtitle-reader';
+import { resolveSubtitleLang } from '@/features/player/subtitle-reader';
 import {
   interpretAssDisplay,
-  stripAssOverrideTags,
 } from '@/features/player/subtitle-style';
 import { formatTime } from '@/features/player/control-helpers';
 import { useCueVirtualList } from '@/features/player/use-cue-virtual-list';
@@ -57,6 +56,11 @@ interface SubtitlePanelProps {
   mineRowDisabledLabel?: string;
   /** Localized label when mining is in progress. */
   mineCapturingLabel?: string;
+  /**
+   * Language of the subtitle TRACK when the caller knows it (embedded track
+   * `lang`, jimaku result); the text heuristic is the fallback.
+   */
+  subtitleLang?: string | null;
 }
 
 /**
@@ -108,6 +112,7 @@ export function SubtitlePanel({
   mineRowLabel = 'Mine this cue',
   mineRowDisabledLabel = 'Mining unavailable',
   mineCapturingLabel = 'Mining…',
+  subtitleLang,
 }: SubtitlePanelProps) {
   const panelRows = useMemo(() => buildPanelRows(cues), [cues]);
 
@@ -227,7 +232,11 @@ export function SubtitlePanel({
                     className={`entei-subtitle-cue${isActive ? ' entei-subtitle-cue--active' : ''}`}
                     onClick={() => handleCueClick(cue)}
                     aria-current={isActive ? 'true' : undefined}
-                    aria-label={`${seekToLabel} ${timeStr} \u2014 ${stripAssOverrideTags(cue.text)}`}
+                    // The accessible name must be the INTERPRETED display
+                    // text: `stripAssOverrideTags` leaves `\N` soft breaks and
+                    // stray tag debris that `interpretAssDisplay` already
+                    // resolved (and it is what the row visibly shows).
+                    aria-label={`${seekToLabel} ${timeStr} \u2014 ${displayText}`}
                     data-cue-id={cue.id}
                   >
                     <span className="entei-subtitle-cue-time">
@@ -235,7 +244,7 @@ export function SubtitlePanel({
                     </span>
                     <span
                       className="entei-subtitle-cue-text"
-                      lang={detectSubtitleLang(displayText)}
+                      lang={resolveSubtitleLang(subtitleLang, displayText)}
                     >
                       {displayText}
                     </span>

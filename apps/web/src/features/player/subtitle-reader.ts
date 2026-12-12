@@ -590,6 +590,13 @@ function normalizeCues(cues: SubtitleCue[]): SubtitleCue[] {
  *                     single space and trims both ends — used for COMPARISON
  *                     only; the raw `next.text` is kept as the merged text.
  *   3. Growing:       normalized `next.text` is strictly longer.
+ *   4. Not a closed sentence: the head's normalized text must NOT already end
+ *                     with sentence-final punctuation (`。！？.!?`).  Two
+ *                     touching, prefix-related cues where the FIRST one is a
+ *                     complete sentence are two sentences, not a rolling
+ *                     caption.
+ *   5. Not a mid-word Latin join: see `isMidWordLatinJoin` — the join point
+ *                     must not fall between two ASCII word characters.
  *
  * Chains (A → AB → ABC) collapse into a single cue (`start = A.start`,
  * `end = ABC.end`, `text = ABC.text`).  Cues that do not satisfy every
@@ -620,8 +627,10 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
 
     const touching = Math.abs(next.start - head.end) <= 0.2;
     const stacked = nextNorm.startsWith(headNorm) && nextNorm.length > headNorm.length;
+    const closedSentence = endsWithSentenceTerminal(headNorm);
+    const midWordLatin = isMidWordLatinJoin(headNorm, nextNorm);
 
-    if (touching && stacked) {
+    if (touching && stacked && !closedSentence && !midWordLatin) {
       // Absorb `head` into `next`: the span now reaches back to head.start
       // and carries the fuller (next) text.
       head = { ...next, start: head.start };
@@ -636,10 +645,68 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
 
   merged.push(head);
 
-  // Reindex so IDs stay unique and ascending — the single representative id
-  // of a merged run matches its final (fullest) source cue, preserving the
+  // Dense reindex: a source id is NOT preserved by the merge.  Consumers must
+  // take ids from the cues returned HERE (i.e. from `parseSubtitle().cues`),
+  // never from the raw source rows — the merged run carries the fullest text
+  // but a positional id, and duplicate/absent source ids would break the
   // `activeCueId` / panel scroll-key contract.
-  return merged.map((cue, index) => (cue.id === index ? cue : { ...cue, id: index }));
+  return merged.map((cue, index) => ({ ...cue, id: index }));
+}
+
+/** Characters that close a sentence in Japanese / Chinese / Latin text. */
+const SENTENCE_TERMINAL_RE = /[。！？.!?]$/;
+
+/**
+ * Whether the running (head) text already reads as a complete sentence.
+ *
+ * Rolling captions grow a sentence that is still open (`生息する獲物の` →
+ * `生息する獲物の 量によって決まります`).  A head that ends with `。` / `！` /
+ * `.` is done — the next touching cue is a DIFFERENT sentence that merely
+ * happens to share a prefix, and merging them would delete the first one's own
+ * timing window.
+ */
+function endsWithSentenceTerminal(normalizedHead: string): boolean {
+  return SENTENCE_TERMINAL_RE.test(normalizedHead);
+}
+
+/**
+ * Whether `next` continues `head` in the MIDDLE of a Latin word.
+ *
+ * Example (the bug this guards):
+ *
+ *   id=0  10.00 → 10.40  `Yes`
+ *   id=1  10.40 → 11.20  `Yesterday I went to the store`
+ *
+ * `next` starts with `head` and is longer, so the bare prefix test collapsed
+ * them into one cue showing `Yesterday I went to the store` from 10.00 — a
+ * different sentence, displayed 0.4 s early.
+ *
+ * WHY **every** mid-word Latin join is rejected (including `A` → `AB`):
+ * `Yes`/`Yesterday` and `A`/`AB` are STRUCTURALLY IDENTICAL — in both cases the
+ * head is a prefix of the first word of the next cue.  Nothing in the two
+ * strings distinguishes a genuine rolling extension from a coincidence, so any
+ * rule that rescues `A` → `AB` also rescues `Yes` → `Yesterday`.  The real
+ * damage of a false merge (a separate sentence collapses into one unreadable
+ * line, shown too early) is worse than the miss of a mid-word extension (the
+ * cues stay separate and still read correctly, one line at a time), so
+ * mid-word Latin joins are refused unconditionally.
+ *
+ * CJK continuation stays allowed (`あ` → `あい`): Japanese/Chinese have no word
+ * delimiters, so a character continuation there IS the normal rolling shape.
+ * A boundary (whitespace, punctuation, or any non-ASCII char) on either side
+ * of the join keeps the merge legal (`A` → `A B`).
+ */
+function isMidWordLatinJoin(headNorm: string, nextNorm: string): boolean {
+  const join = headNorm.length;
+  const before = headNorm.slice(0, join).slice(-1);
+  const after = nextNorm.slice(join, join + 1);
+  if (before.length === 0 || after.length === 0) return false;
+  return isAsciiWordChar(before) && isAsciiWordChar(after);
+}
+
+/** ASCII letters and digits — the only characters that form Latin "words". */
+function isAsciiWordChar(char: string): boolean {
+  return /^[A-Za-z0-9]$/.test(char);
 }
 
 /**
@@ -652,17 +719,96 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
  * (`私の部 | 屋に…`). Tagging the text with its real language lets the phrase
  * dictionary apply (`…あなた / 私の部屋に…`).
  *
- * Kana is decisive for Japanese; Hangul for Korean; Han-only text is treated as
- * Chinese. Non-CJK text returns `undefined` so the element inherits the
- * document language and Latin wrapping is untouched.
+ * The decision is a SCRIPT-RATIO vote, not a first-match test: a single stray
+ * kana inside a Chinese line must not relabel the whole line as Japanese
+ * (`我们的房间カ` is Chinese with one katakana).  Counting only CJK
+ * characters, Hangul wins from 50% up and kana wins from 30% up (Japanese prose
+ * is kana-majority; a kana share below 30% next to Han text is a stray kana
+ * inside Chinese).  Everything else with Han in it is `zh`.
+ *
+ * KNOWN LIMITATION: Han-only text is reported as `zh` because a bare run of
+ * ideographs carries no information that distinguishes Japanese from Chinese.
+ * `私部屋` is therefore tagged `zh` even though it is Japanese — an intentional
+ * mis-split accepted in exchange for never mis-tagging genuinely Chinese text.
+ * Callers that KNOW the track language (embedded MKV track `lang`, a jimaku
+ * result) must pass it to {@link resolveSubtitleLang} instead of relying on
+ * this heuristic.
+ *
+ * Non-CJK text returns `undefined` so the element inherits the document
+ * language and Latin wrapping is untouched.
  */
 export function detectSubtitleLang(
   text: string,
 ): 'ja' | 'zh' | 'ko' | undefined {
-  if (/[\u3040-\u30ff]/.test(text)) return 'ja';
-  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(text)) return 'ko';
-  if (/[\u4e00-\u9fff]/.test(text)) return 'zh';
-  return undefined;
+  const kana = countMatches(text, /[\u3040-\u30ff]/g);
+  const hangul = countMatches(text, /[\uac00-\ud7af\u1100-\u11ff]/g);
+  const han = countMatches(text, /[\u4e00-\u9fff]/g);
+
+  const cjk = kana + hangul + han;
+  if (cjk === 0) return undefined;
+  // Hangul is decisive on its own (Korean text may embed Hanja).
+  if (hangul / cjk >= 0.5) return 'ko';
+  // Japanese needs kana in meaningful proportion, not just one stray kana in
+  // an otherwise Chinese line.
+  if (kana / cjk >= KANA_DOMINANCE_SHARE) return 'ja';
+  return 'zh';
+}
+
+/**
+ * Minimum share of CJK characters that must be kana for the text to read as
+ * Japanese (`私の部屋に` = 2/5 = 0.4 → `ja`; `我们的房间カ` = 1/6 = 0.17 → `zh`).
+ */
+const KANA_DOMINANCE_SHARE = 0.3;
+
+/** BCP-47 primary subtags this module can tag an element with. */
+export type SubtitleLangTag = 'ja' | 'zh' | 'ko';
+
+/**
+ * Language tag for one subtitle text, preferring a language the CALLER already
+ * knows (the embedded track's `lang`, a jimaku result) over the heuristic.
+ *
+ * `known` accepts the spellings subtitle sources actually emit — ISO 639-1
+ * (`ja`), ISO 639-2/B (`jpn`), bare `jp`, regional tags (`ja-JP`, `zh-Hans`) and
+ * full English names (`Japanese`).  Anything unrecognized falls back to
+ * {@link detectSubtitleLang}, so an unknown/garbage tag can never degrade the
+ * tag below today's behaviour.
+ */
+export function resolveSubtitleLang(
+  known: string | null | undefined,
+  text: string,
+): SubtitleLangTag | undefined {
+  return normalizeSubtitleLangTag(known) ?? detectSubtitleLang(text);
+}
+
+/** Map a source language tag to `ja` / `zh` / `ko`, or null when unknown. */
+export function normalizeSubtitleLangTag(
+  known: string | null | undefined,
+): SubtitleLangTag | null {
+  if (typeof known !== 'string') return null;
+  // Primary subtag before `-` / `_`, lowercased: `ja-JP` → `ja`.
+  const primary = (known.trim().toLowerCase().split(/[-_]/)[0] ?? '').trim();
+  if (primary.length === 0) return null;
+  if (primary === 'ja' || primary === 'jpn' || primary === 'jp' || primary === 'japanese') {
+    return 'ja';
+  }
+  if (primary === 'ko' || primary === 'kor' || primary === 'kr' || primary === 'korean') {
+    return 'ko';
+  }
+  if (
+    primary === 'zh' ||
+    primary === 'chi' ||
+    primary === 'zho' ||
+    primary === 'cn' ||
+    primary === 'chinese'
+  ) {
+    return 'zh';
+  }
+  return null;
+}
+
+/** Count non-overlapping matches of a global regex in `text`. */
+function countMatches(text: string, pattern: RegExp): number {
+  return text.match(pattern)?.length ?? 0;
 }
 
 /** Fold whitespace runs (incl. U+3000) to single spaces and trim, for comparison. */
