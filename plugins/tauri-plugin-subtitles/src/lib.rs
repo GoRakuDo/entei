@@ -512,28 +512,69 @@ const SYNC_PROBE_SECS: f64 = 180.0;
 /// cues fully inside `[start + margin, end − margin]` participate.
 const SYNC_WINDOW_MARGIN_SECS: f64 = 60.0;
 
-/// Keep cues **fully inside** the trimmed window so edges don't bias the
-/// offset estimate: only cues with `start ≥ window.start + margin` and
-/// `end ≤ window.end − margin` survive. When the window is shorter than
-/// 120 s the margin shrinks to `length / 4` so short windows keep cues at all.
+/// The window's **voting core**: the window trimmed by `margin_secs` on both
+/// sides, i.e. the absolute time range `(from, to)` whose speech and cues can
+/// both be trusted to lie inside the decoded window. When the window is shorter
+/// than 120 s the margin shrinks to `length / 4` so short windows keep a core.
 /// Pure function, unit-tested without libmpv.
 #[cfg(not(target_os = "android"))]
-fn cues_within_window(
-    cues: &[SubtitleCue],
-    window: &tauri_plugin_mpv::extract::AudioWindow,
-    margin_secs: f64,
-) -> Vec<SubtitleCue> {
+fn window_core(window: &tauri_plugin_mpv::extract::AudioWindow, margin_secs: f64) -> (f64, f64) {
     let length = window.length_sec.max(0.0);
     let margin = if length < 120.0 {
         length / 4.0
     } else {
         margin_secs
     };
-    let from = window.start_sec + margin;
-    let to = window.start_sec + length - margin;
+    (
+        window.start_sec + margin,
+        window.start_sec + length - margin,
+    )
+}
+
+/// Keep cues **fully inside** the trimmed window so edges don't bias the
+/// offset estimate: only cues with `start ≥ window.start + margin` and
+/// `end ≤ window.end − margin` survive. Pure function, unit-tested without
+/// libmpv.
+#[cfg(not(target_os = "android"))]
+fn cues_within_window(
+    cues: &[SubtitleCue],
+    window: &tauri_plugin_mpv::extract::AudioWindow,
+    margin_secs: f64,
+) -> Vec<SubtitleCue> {
+    let (from, to) = window_core(window, margin_secs);
     cues.iter()
         .filter(|cue| cue.start >= from && cue.end <= to && cue.end > cue.start)
         .cloned()
+        .collect()
+}
+
+/// Keep reference speech spans **fully inside** the window's voting core — the
+/// symmetric counterpart of [`cues_within_window`].
+///
+/// Only cues fully inside the trimmed window may vote, so only speech fully
+/// inside that same trimmed range may be voted *for*. Without this asymmetry the
+/// reference keeps long spans that merely reach into the margin (an OP/ED music
+/// block, a cue stretched by a slide), and those spans are unmatched evidence
+/// that a block of cues can be slid *into* — while thinning the voting cue set
+/// (`cues_within_window`) lowers the score at the true offset. Measured on real
+/// media with the untrimmed reference, the global offset was pulled to
+/// +55.76 s (Yani Neko - 01) and −34.26 s (Akane-banashi - 02) where the true
+/// offset is ≈ 0 s; trimming the reference to the core returns both to within
+/// 0.1 s. Pure function, unit-tested without libmpv.
+#[cfg(not(target_os = "android"))]
+fn spans_within_window(
+    spans: &[jimaku_sync::JimakuSyncSpan],
+    window: &tauri_plugin_mpv::extract::AudioWindow,
+    margin_secs: f64,
+) -> Vec<jimaku_sync::JimakuSyncSpan> {
+    let (from, to) = window_core(window, margin_secs);
+    spans
+        .iter()
+        .copied()
+        .filter(|span| {
+            let (start, end) = (span.start as f64 / 1000.0, span.end as f64 / 1000.0);
+            start >= from && end <= to
+        })
         .collect()
 }
 
@@ -549,9 +590,11 @@ fn cues_within_window(
 /// 3. decode **only** those windows ([`tauri_plugin_mpv::extract::extract_audio_windows`],
 ///    one `loadfile` per window, `start`/`length` as base options), detect
 ///    speech per window, and place each window's spans on the whole timeline;
-/// 4. run one [`jimaku_sync::best_alignment_with_progress`] over all windowed
+/// 4. run one [`jimaku_sync::best_alignment_with_progress`] over the windowed
 ///    spans against the drift cues **fully inside** the trimmed windows
-///    ([`cues_within_window`]) — the default `split_penalty` forces a single
+///    ([`cues_within_window`]) — only reference spans **fully inside** the same
+///    trimmed window participate too ([`spans_within_window`]), so edge evidence
+///    cannot pull the offset. The default `split_penalty` forces a single
 ///    global shift, so the subset estimate yields one offset for all;
 /// 5. warp **all** cues (not just the estimation subset) with that offset.
 ///
@@ -592,8 +635,10 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
             estimation_cues
         };
 
-        // 3. Decode window by window; detect speech per window and place its
-        // spans on the whole-media timeline via the chunk's `start_sec`.
+        // 3. Decode window by window; detect speech per window, place its spans
+        // on the whole-media timeline via the chunk's `start_sec`, and keep only
+        // the spans inside the window's voting core (the same trimmed range the
+        // voting cues come from — see `spans_within_window`).
         let detector: Box<dyn jimaku_sync::Vad> = match vad.as_deref() {
             Some("energy") => Box::new(jimaku_sync::EnergyVad::default()),
             _ => Box::new(jimaku_sync::make_default_vad()),
@@ -612,13 +657,29 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
                 // `detector.detect` returns spans in **milliseconds** on the
                 // chunk's local timeline (see `Vad::detect`), so placement is
                 // `chunk.start_sec * 1000 + span` (same as the chunked path).
-                for span in detector.detect(&chunk.samples, chunk.sample_rate) {
-                    let start_ms = chunk.start_sec * 1000.0 + span.start as f64;
-                    let end_ms = chunk.start_sec * 1000.0 + span.end as f64;
-                    spans.push(jimaku_sync::JimakuSyncSpan::new(
-                        start_ms.round() as i64,
-                        end_ms.round() as i64,
-                    ));
+                let placed: Vec<jimaku_sync::JimakuSyncSpan> = detector
+                    .detect(&chunk.samples, chunk.sample_rate)
+                    .into_iter()
+                    .map(|span| {
+                        let start_ms = chunk.start_sec * 1000.0 + span.start as f64;
+                        let end_ms = chunk.start_sec * 1000.0 + span.end as f64;
+                        jimaku_sync::JimakuSyncSpan::new(
+                            start_ms.round() as i64,
+                            end_ms.round() as i64,
+                        )
+                    })
+                    .collect();
+                // Reference evidence is trimmed exactly like the voting cues, so
+                // a span reaching into the margin cannot attract an offset.
+                match windows.get(index) {
+                    Some(window) => spans.extend(spans_within_window(
+                        &placed,
+                        window,
+                        SYNC_WINDOW_MARGIN_SECS,
+                    )),
+                    // Unreachable: one chunk per window. Keep the evidence rather
+                    // than silently dropping a chunk if the extractor changes.
+                    None => spans.extend(placed),
                 }
                 emit.report("vad", (index + 1) as f64 / window_count);
                 Ok(())
@@ -734,6 +795,49 @@ mod audio_from_file_tests {
 
         // Empty input stays empty.
         assert!(cues_within_window(&[], &window, 30.0).is_empty());
+    }
+
+    #[test]
+    fn spans_within_window_drops_spans_that_only_reach_into_the_margin() {
+        use tauri_plugin_mpv::extract::AudioWindow;
+        let mk = |s: f64, e: f64| {
+            jimaku_sync::JimakuSyncSpan::new((s * 1000.0) as i64, (e * 1000.0) as i64)
+        };
+        let window = AudioWindow {
+            start_sec: 0.0,
+            length_sec: 180.0,
+        };
+        let spans = vec![
+            mk(20.0, 30.0),   // entirely before the core [60, 120] → dropped
+            mk(70.0, 80.0),   // fully inside the core → kept
+            mk(113.0, 163.0), // long span reaching past 120 → dropped
+        ];
+        assert_eq!(
+            spans_within_window(&spans, &window, 60.0),
+            vec![mk(70.0, 80.0)]
+        );
+
+        // A window shorter than 120 s shrinks the margin to length/4 → core [10, 30].
+        let short = AudioWindow {
+            start_sec: 0.0,
+            length_sec: 40.0,
+        };
+        let short_spans = vec![mk(5.0, 35.0), mk(12.0, 15.0)];
+        assert_eq!(
+            spans_within_window(&short_spans, &short, 60.0),
+            vec![mk(12.0, 15.0)]
+        );
+
+        // Windows are absolute on the media timeline, not window-local.
+        let shifted = AudioWindow {
+            start_sec: 621.0,
+            length_sec: 180.0,
+        };
+        let shifted_spans = vec![mk(600.0, 640.0), mk(700.0, 720.0)];
+        assert_eq!(
+            spans_within_window(&shifted_spans, &shifted, 60.0),
+            vec![mk(700.0, 720.0)]
+        );
     }
 
     #[test]

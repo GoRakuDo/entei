@@ -367,7 +367,8 @@ Magnet 再生では**音声ベースの字幕同期（sub-to-audio）を無効�
 
 ### 10.5 ローカル動画（2026-11 更新・libmpv 抽出へ移行）
 
-- **音声ベース**: 絶対パスを持つローカルファイルは **libmpv `mpv_extract_audio_pcm`** で 16 kHz モノ f32 PCM を抽出（MKV / FLAC / Opus も対応）。`blob:` / `asset:` URL のみのときは従来の WebAudio 経路にフォールバック（§10.8 参照）。
+- **音声ベース**: 絶対パスを持つローカルファイルは **libmpv の窓サンプリング抽出**（`jimaku_sync_to_audio_from_file` → `extract_audio_windows`）で 16 kHz モノ f32 PCM を抽出する（MKV / FLAC / Opus も対応）。全編ではなく head / middle / tail の **3 窓（各 180 秒）** だけをデコードするので、デコードコストは尺に依存しない。窓は `start` / `length` を **base option** で渡して 1 窓 = 1 `loadfile`。`blob:` / `asset:` URL のみのときは従来の WebAudio 経路にフォールバック（§10.8 参照）。
+  - **証拠の非対称を作らない（2026-12 修正）**: オフセット推定に参加する cue は「窓から両端 60 秒（60 秒未満の窓は `length/4`）を削った core の内側に完全に入るもの」だけ、という制約を **参照スパン側にも同じだけ適用** する（`cues_within_window` + `spans_within_window`）。片側だけ削ると、margin に食い込む長いスパン（OP/ED の音楽ブロック等）が「どのオフセットでも滑り込ませられる証拠」として残り、投票 cue が減った分だけ真値（≈0 秒）のスコアが負けてしまう。実測（`Yani Neko - 01` / `Akane-banashi - 02`）で未対称のままだと全体オフセットが **+55.76 秒 / −34.26 秒**、対称化後は **+0.08 秒 / +0.02 秒**。align エンジン（`align.rs`）と VAD（`earshot`）の数値には一切触らない。
 - **字幕ベース**: 内蔵字幕は **libmpv `mpv_extract_subtitle_cues` で自動取得**（ユーザー選択はフォールバック）。ユーザーが字幕ファイルを選んだ場合はそれを優先。
 - LazySync は Magnet 専用（ローカルには適用しない）——同期エンジンの話で、音声/内蔵字幕の**抽出**はローカルも libmpv を使う（§12）。
 
