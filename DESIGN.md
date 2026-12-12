@@ -602,6 +602,8 @@ the wrapper border must be accounted for explicitly:
   their `outline: none` erased the ring. Base rules for text controls must not
   declare `outline: none`.
 - Colours use OKLCH tokens only (3.4, project rule #1621).
+  Exception: per-cue subtitle colours authored inside a subtitle file (`\c`
+  in ASS) are passed through as `rgb()` — they are user content, not tokens.
 
 ---
 
@@ -702,7 +704,8 @@ the wrapper border must be accounted for explicitly:
 ## 14. Forbidden Patterns
 
 - Pure black or pure white
-- Non-OKLCH color notation in shipping source
+- Non-OKLCH color notation in shipping source (exception: subtitle-file
+  authored cue colours, see 8)
 - Undefined design tokens
 - Remote fonts
 - Generic stock imagery

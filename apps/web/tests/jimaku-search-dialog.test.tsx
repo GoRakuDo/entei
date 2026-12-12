@@ -236,6 +236,8 @@ describe('JimakuSearchDialog', () => {
     expect(client.download).toHaveBeenCalledWith('u1', expect.any(AbortSignal));
     expect(onSubtitleLoaded).toHaveBeenCalledWith(
       expect.stringContaining('WEBVTT'),
+      // Untagged jimaku files are Japanese by convention.
+      'ja',
     );
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });

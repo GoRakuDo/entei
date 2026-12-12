@@ -136,7 +136,7 @@ function buildOverlayGroups(
     if (!text) continue;
 
     // A cue may carry SEVERAL alignment runs (two speakers concatenated into
-    // one Dialogue event, e.g. `{n8}TV line character line`). Each run is
+    // one Dialogue event, e.g. `{\an8}TV line character line`). Each run is
     // placed independently so the character's line lands at the bottom while
     // the sign line stays on top. Single-run cues (the common case) keep the
     // exact previous behaviour.

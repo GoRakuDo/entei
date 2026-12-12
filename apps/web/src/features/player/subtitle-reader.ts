@@ -698,7 +698,7 @@ function endsWithSentenceTerminal(normalizedHead: string): boolean {
  */
 function isMidWordLatinJoin(headNorm: string, nextNorm: string): boolean {
   const join = headNorm.length;
-  const before = headNorm.slice(0, join).slice(-1);
+  const before = headNorm.slice(-1);
   const after = nextNorm.slice(join, join + 1);
   if (before.length === 0 || after.length === 0) return false;
   return isAsciiWordChar(before) && isAsciiWordChar(after);
@@ -708,6 +708,12 @@ function isMidWordLatinJoin(headNorm: string, nextNorm: string): boolean {
 function isAsciiWordChar(char: string): boolean {
   return /^[A-Za-z0-9]$/.test(char);
 }
+
+/**
+ * Minimum share of CJK characters that must be kana for the text to read as
+ * Japanese (`私の部屋に` = 2/5 = 0.4 → `ja`; `我们的房间カ` = 1/6 = 0.17 → `zh`).
+ */
+const KANA_DOMINANCE_SHARE = 0.3;
 
 /**
  * Language tag for a subtitle's own text.
@@ -754,12 +760,6 @@ export function detectSubtitleLang(
   return 'zh';
 }
 
-/**
- * Minimum share of CJK characters that must be kana for the text to read as
- * Japanese (`私の部屋に` = 2/5 = 0.4 → `ja`; `我们的房间カ` = 1/6 = 0.17 → `zh`).
- */
-const KANA_DOMINANCE_SHARE = 0.3;
-
 /** BCP-47 primary subtags this module can tag an element with. */
 export type SubtitleLangTag = 'ja' | 'zh' | 'ko';
 
@@ -780,6 +780,14 @@ export function resolveSubtitleLang(
   return normalizeSubtitleLangTag(known) ?? detectSubtitleLang(text);
 }
 
+/**
+ * Spellings subtitle sources actually emit for each language: ISO 639-1 (`ja`),
+ * ISO 639-2/B (`jpn`), bare `jp`, and the English name.
+ */
+const JAPANESE_TAGS = new Set(['ja', 'jpn', 'jp', 'japanese']);
+const KOREAN_TAGS = new Set(['ko', 'kor', 'kr', 'korean']);
+const CHINESE_TAGS = new Set(['zh', 'chi', 'zho', 'cn', 'chinese']);
+
 /** Map a source language tag to `ja` / `zh` / `ko`, or null when unknown. */
 export function normalizeSubtitleLangTag(
   known: string | null | undefined,
@@ -788,21 +796,9 @@ export function normalizeSubtitleLangTag(
   // Primary subtag before `-` / `_`, lowercased: `ja-JP` → `ja`.
   const primary = (known.trim().toLowerCase().split(/[-_]/)[0] ?? '').trim();
   if (primary.length === 0) return null;
-  if (primary === 'ja' || primary === 'jpn' || primary === 'jp' || primary === 'japanese') {
-    return 'ja';
-  }
-  if (primary === 'ko' || primary === 'kor' || primary === 'kr' || primary === 'korean') {
-    return 'ko';
-  }
-  if (
-    primary === 'zh' ||
-    primary === 'chi' ||
-    primary === 'zho' ||
-    primary === 'cn' ||
-    primary === 'chinese'
-  ) {
-    return 'zh';
-  }
+  if (JAPANESE_TAGS.has(primary)) return 'ja';
+  if (KOREAN_TAGS.has(primary)) return 'ko';
+  if (CHINESE_TAGS.has(primary)) return 'zh';
   return null;
 }
 

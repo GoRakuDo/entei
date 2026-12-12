@@ -2,7 +2,7 @@
 //
 // IPC client for the libmpv extraction commands shipped in
 // `plugins/tauri-plugin-mpv` (`mpv_list_subtitle_tracks`,
-// `mpv_extract_subtitle_cues`, `mpv_extract_audio_pcm`).
+// `mpv_extract_subtitle_cues`, `mpv_probe_audio_meta`).
 //
 // Unlike the playback mirrors in `tauri-bridge.ts`, these wrappers are the
 // PRIMARY sync path for LazySync — a local file with an absolute path is fed
@@ -17,15 +17,16 @@
 // is not an error — Tauri reads a missing optional key as `None` and silently
 // falls back to "Japanese preferred", which is why this must stay camelCase.
 //
-// `mpv_extract_audio_pcm` replies with `AudioPcm { sample_rate, samples }`
-// serialized as `#[serde(rename_all = "camelCase")]`, i.e. `sampleRate`.
+// `mpv_probe_audio_meta` is the audio-shape probe the sync path needs; it stays a
+// Rust-side call (`probe_audio_meta_blocking`) so no metadata round-trip is
+// required here.
 //
 //   mpv_list_subtitle_tracks(path)
 //   mpv_extract_subtitle_cues(path, trackId)
-//   mpv_extract_audio_pcm(path, trackId)
 //
-// `track_id = null` means "let libmpv pick" (Japanese preferred), which is the
-// default every caller wants.
+// A whole-file `mpv_extract_audio_pcm` command used to exist here; it was removed
+// because a multi-hour track sent ~920 MB of `Vec<f32>` through JSON IPC and no
+// caller used it (the sync path decodes sampled windows in Rust instead).
 
 import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
@@ -45,13 +46,6 @@ export interface ExtractedCue {
   /** Seconds from media start. */
   end: number;
   text: string;
-}
-
-/** Decoded primary audio, already downsampled to mono by libmpv. */
-export interface MpvAudioPcm {
-  sampleRate: number;
-  /** PCM samples as `f32`; libmpv hands over a plain array, we wrap it. */
-  samples: Float32Array;
 }
 
 /**
@@ -88,20 +82,4 @@ export async function mpvExtractSubtitleCues(
     trackId: trackId ?? null,
   })) as ExtractedCue[];
   return Array.isArray(result) ? result : [];
-}
-
-/** Extract the primary audio as mono f32 PCM (`trackId` null = Japanese preferred). */
-export async function mpvExtractAudioPcm(
-  path: string,
-  trackId?: number,
-): Promise<MpvAudioPcm> {
-  const invoke = requireTauriInvoke();
-  const raw = (await invoke('plugin:mpv|mpv_extract_audio_pcm', {
-    path,
-    trackId: trackId ?? null,
-  })) as { sampleRate: number; samples: number[] } | null;
-  if (!raw || !Array.isArray(raw.samples)) {
-    throw new Error('invalid mpv audio pcm reply');
-  }
-  return { sampleRate: raw.sampleRate, samples: new Float32Array(raw.samples) };
 }

@@ -727,9 +727,11 @@ html.entei-native-video .entei-player-video {
   .entei-subtitle-overlay-text,
 .entei-subtitle-overlay--blurred[data-overlay-revealed]
   .entei-subtitle-overlay-text,
-/* Stack revealed: the wrapper is the element that carries both the
-   `--stacked`-blurred state and `data-overlay-revealed`, so the reveal is
-   resolved at the wrapper and applied to the children's text. */
+/* Stack revealed: resolved at the WRAPPER (children only ever carry
+   `--stacked`), applied to the children's text. SubtitleOverlay also drops the
+   `--blurred` class while revealed, so this branch is the belt-and-braces
+   guarantee for any caller that keeps the mode class and toggles only the
+   reveal attribute. */
 .entei-subtitle-overlay-stack--blurred[data-overlay-revealed]
   .entei-subtitle-overlay-text {
   filter: none;
