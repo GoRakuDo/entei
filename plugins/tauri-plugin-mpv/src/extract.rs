@@ -57,14 +57,38 @@ const MPV_EVENT_IDLE: c_int = 11;
 const MPV_EVENT_END_FILE: c_int = 7;
 /// `MPV_EVENT_SHUTDOWN`.
 const MPV_EVENT_SHUTDOWN: c_int = 14;
-/// `mpv_event` layout. Only `event_id` is read.
+/// `mpv_end_file_reason::MPV_END_FILE_REASON_ERROR` (client.h).
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
+/// `mpv_event` layout (client.h). Only `event_id` and `data` are read.
+///
+/// The `error` field below is deliberately ignored: client.h marks it
+/// deprecated and states that the real failure reason lives in the
+/// `mpv_event_end_file` payload (`data`) for an END_FILE event.
 #[repr(C)]
 #[allow(dead_code)]
 struct MpvEvent {
     event_id: c_int,
-    _error: c_int,
+    /// Deprecated; see [`MpvEventEndFile::error`] instead.
+    error: c_int,
     _reply_userdata: u64,
-    _data: *mut c_void,
+    /// `mpv_event_end_file *` for [`MPV_EVENT_END_FILE`], else opaque.
+    data: *mut c_void,
+}
+
+/// `mpv_event_end_file` layout (client.h).
+///
+/// `reason == MPV_END_FILE_REASON_ERROR` or a negative `error` means the demuxer
+/// (or the audio chain) aborted the file — the pcm output is then a **partial**
+/// decode that looks perfectly valid on disk.
+#[repr(C)]
+#[allow(dead_code)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_entries: c_int,
 }
 
 /// Wall-clock ceiling on one pcm decode pass. A 4-hour film decodes far
@@ -74,22 +98,27 @@ const DECODE_TIMEOUT_SECS: u64 = 600;
 /// How one pcm decode pass ended.
 ///
 /// Only [`DecodeExit::EndFile`] proves the WAV on disk holds the whole
-/// decode. A timeout or a shutdown leaves a **partial** file whose `data` chunk
-/// looks perfectly valid, so reading it would report a truncated signal as a
-/// successful extraction — the caller must fail instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// decode. A timeout, a shutdown or an errored end-of-file leaves a **partial**
+/// file whose `data` chunk looks perfectly valid, so reading it would report a
+/// truncated signal as a successful extraction — the caller must fail instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DecodeExit {
-    /// `MPV_EVENT_END_FILE` / `MPV_EVENT_IDLE`: mpv finished the file.
+    /// `MPV_EVENT_END_FILE` with a clean reason / `MPV_EVENT_IDLE`: mpv
+    /// finished the file.
     EndFile,
     /// [`DECODE_TIMEOUT_SECS`] elapsed: the WAV is a partial decode.
     Timeout,
     /// `MPV_EVENT_SHUTDOWN`: the session died before the file ended.
     Shutdown,
+    /// `MPV_EVENT_END_FILE` carrying `reason == MPV_END_FILE_REASON_ERROR` or a
+    /// negative `error`: the decode aborted mid-file. `code` is the mpv error
+    /// code and `detail` its `mpv_error_string` text.
+    Failed { code: c_int, detail: String },
 }
 
 impl DecodeExit {
     /// Whether the decode reached the end of the file.
-    fn is_complete(self) -> bool {
+    fn is_complete(&self) -> bool {
         matches!(self, DecodeExit::EndFile)
     }
 
@@ -97,7 +126,7 @@ impl DecodeExit {
     ///
     /// Only called when [`DecodeExit::is_complete`] is false; the `EndFile`
     /// arm exists to keep the match total and is never the error text.
-    fn error(self) -> String {
+    fn error(&self) -> String {
         match self {
             DecodeExit::EndFile => "pcm decode completed".to_string(),
             DecodeExit::Timeout => format!(
@@ -106,8 +135,36 @@ impl DecodeExit {
             ),
             DecodeExit::Shutdown =>
                 "pcm decode did not complete: the mpv session shut down before end-of-file".to_string(),
+            DecodeExit::Failed { code, detail } => format!(
+                "pcm decode did not complete: mpv ended the file with an error \
+                 (mpv error {code}: {detail}), so the pcm output holds only a partial decode"
+            ),
         }
     }
+}
+
+/// Classify one `mpv_event_end_file` payload.
+///
+/// Pure so the contract is unit-testable without libmpv. A clean `EOF` / `STOP`
+/// / `QUIT` / `REDIRECT` reason with a non-negative `error` is
+/// [`DecodeExit::EndFile`]; `MPV_END_FILE_REASON_ERROR` or a negative `error` is
+/// [`DecodeExit::Failed`], which [`require_complete_decode`] turns into an error.
+fn classify_end_file(
+    reason: c_int,
+    error: c_int,
+    error_string: MpvErrorString,
+) -> DecodeExit {
+    if reason != MPV_END_FILE_REASON_ERROR && error >= 0 {
+        return DecodeExit::EndFile;
+    }
+    let detail = if error < 0 {
+        error_text(error_string, error)
+    } else {
+        // `MPV_END_FILE_REASON_ERROR` without a negative code: report the
+        // reason instead of pretending `mpv_error_string(0)` explains it.
+        format!("MPV_END_FILE_REASON_ERROR without a negative error code ({error})")
+    };
+    DecodeExit::Failed { code: error, detail }
 }
 
 /// Drive the session's playloop until the decode ends, the budget runs out or
@@ -119,14 +176,28 @@ fn wait_decode_end(session: &ExtractionSession) -> DecodeExit {
         if started.elapsed() > Duration::from_secs(DECODE_TIMEOUT_SECS) {
             return DecodeExit::Timeout;
         }
-        // Safety: live handle + bound symbol; only `event_id` is read.
+        // Safety: live handle + bound symbol; only `event_id` / `data` are read.
         let event = unsafe { (session.wait_event)(session.handle, 1.0) };
         if event.is_null() {
             continue;
         }
-        // Safety: non-null event pointer from libmpv; only `event_id` is read.
-        match unsafe { (*(event as *const MpvEvent)).event_id } {
-            MPV_EVENT_END_FILE | MPV_EVENT_IDLE => return DecodeExit::EndFile,
+        // Safety: non-null event pointer from libmpv; only `event_id` / `data`
+        // are read.
+        let event = unsafe { &*(event as *const MpvEvent) };
+        match event.event_id {
+            MPV_EVENT_END_FILE => {
+                if event.data.is_null() {
+                    return DecodeExit::Failed {
+                        code: 0,
+                        detail: "the END_FILE event carried no payload".to_string(),
+                    };
+                }
+                // Safety: for END_FILE libmpv points `data` at an
+                // `mpv_event_end_file` that lives until the next wait_event.
+                let end = unsafe { &*(event.data as *const MpvEventEndFile) };
+                return classify_end_file(end.reason, end.error, session.error_string);
+            }
+            MPV_EVENT_IDLE => return DecodeExit::EndFile,
             MPV_EVENT_SHUTDOWN => return DecodeExit::Shutdown,
             _ => {}
         }
@@ -585,8 +656,10 @@ pub(crate) enum CacheWaitDecision {
     Ready,
     /// Still reading; keep waiting.
     KeepWaiting,
-    /// The read stalled (cache cap) or the budget ran out — step with whatever
-    /// is cached rather than blocking the caller.
+    /// The read stalled (cache cap) or the budget ran out — the walk must NOT
+    /// start, because stepping over the cached prefix would silently truncate
+    /// the track. The caller turns this into an error (see
+    /// [`cache_give_up_error`]).
     GiveUp,
 }
 
@@ -627,6 +700,40 @@ pub(crate) fn demux_cache_shortfall(cached_secs: f64, duration_sec: f64) -> Opti
     None
 }
 
+/// The error text for a [`CacheWaitDecision::GiveUp`] verdict.
+///
+/// **`GiveUp` is always a failure.** It used to be tolerated, which let the walk
+/// run over whatever prefix happened to be cached: a track with 380 events was
+/// reported as 31 cues and nothing in the result said so. Even when the duration
+/// itself is unknown there is no way to prove the cache covers the file, so the
+/// message says exactly that instead of silently succeeding.
+pub(crate) fn cache_give_up_error(cached_secs: f64, duration_sec: f64) -> String {
+    match demux_cache_shortfall(cached_secs, duration_sec) {
+        Some(detail) => detail,
+        None => format!(
+            "the read-ahead stalled or timed out after {cached_secs:.1}s and the media \
+             duration is unknown ({duration_sec}); the cue walk cannot prove it read the \
+             whole subtitle track, so no cues are returned"
+        ),
+    }
+}
+
+/// Refuse to walk cues unless the media duration is known.
+///
+/// Both fail-closed gates downstream (the read-ahead check and the walk itself)
+/// compare against the duration; with `duration <= 0` or non-finite there is no
+/// way to tell "the track has 31 cues" from "only 31 were reached", so the
+/// extraction fails instead of guessing.
+pub(crate) fn require_known_duration(duration_sec: f64) -> Result<f64, String> {
+    if duration_sec.is_finite() && duration_sec > 0.0 {
+        return Ok(duration_sec);
+    }
+    Err(format!(
+        "could not read the media duration (got {duration_sec}), so a cue walk cannot \
+         prove it covered the whole subtitle track"
+    ))
+}
+
 /// Block until the demuxer has read the file, judged by
 /// `demuxer-cache-duration` reaching the media duration.
 ///
@@ -639,7 +746,8 @@ pub(crate) fn demux_cache_shortfall(cached_secs: f64, duration_sec: f64) -> Opti
 /// **Fails closed.** [`CacheWaitDecision::GiveUp`] used to be ignored, so the
 /// walk ran over whatever prefix happened to be cached and the caller could not
 /// tell the difference between "the track has 31 cues" and "only 31 were
-/// reached". It is now an error (see [`demux_cache_shortfall`]).
+/// reached". It is now always an error (see [`cache_give_up_error`]) — the wait
+/// only returns `Ok` from [`CacheWaitDecision::Ready`].
 ///
 /// `demuxer-cache-state` (with its `eof` field) is empty in the libmpv build
 /// Entei ships; `demuxer-cache-duration` is the signal that actually reports
@@ -665,13 +773,12 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) -> Resul
         ) {
             CacheWaitDecision::Ready => return Ok(()),
             CacheWaitDecision::GiveUp => {
-                return match demux_cache_shortfall(best, duration_sec) {
-                    Some(detail) => Err(MpvError::Command {
-                        op: "extract cues".to_string(),
-                        detail,
-                    }),
-                    None => Ok(()),
-                };
+                // Never fall through to the walk: a cached prefix is a partial
+                // track, and the walk could not tell the difference afterwards.
+                return Err(MpvError::Command {
+                    op: "extract cues".to_string(),
+                    detail: cache_give_up_error(best, duration_sec),
+                });
             }
             CacheWaitDecision::KeepWaiting => {}
         }
@@ -684,14 +791,15 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) -> Resul
 
 /// How the paused cue walk ended.
 ///
-/// Only [`WalkExit::EndOfTrack`] means the walk visited every cue the track has.
-/// Every other variant is a **cap / timeout / error**, i.e. the cue list is a
-/// prefix of the track; reporting it as success is the fail-open behaviour this
-/// type exists to make unrepresentable at the call site.
+/// Only [`WalkExit::EndOfTrack`] — i.e. END_FILE / IDLE / a confidently detected
+/// run off the end of the track — means the walk visited every cue the track
+/// has. Every other variant is a **cap / timeout / error / shutdown**, i.e. the
+/// cue list is a prefix of the track; reporting it as success is the fail-open
+/// behaviour this type exists to make unrepresentable at the call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WalkExit {
     /// Ran off the end of the track (`decide_step` said `Stop`, or the session
-    /// reported END_FILE / IDLE / SHUTDOWN).
+    /// reported END_FILE / IDLE).
     EndOfTrack,
     /// [`MAX_SUB_STEPS`] reached without reaching the end of the track.
     StepCap,
@@ -701,6 +809,10 @@ pub(crate) enum WalkExit {
     NoCue,
     /// `sub-step` itself errored, so the walk could not advance.
     StepFailed,
+    /// `MPV_EVENT_SHUTDOWN`: the session died mid-walk, so the cue list stops
+    /// wherever the shutdown landed. **Never** an end of track: mpv fires it
+    /// when the handle is being destroyed, not when a file ends.
+    Shutdown,
 }
 
 impl WalkExit {
@@ -717,6 +829,7 @@ impl WalkExit {
             WalkExit::Timeout => "timeout reached before the end of the track",
             WalkExit::NoCue => "no cue was reached within the pre-advance budget",
             WalkExit::StepFailed => "sub-step failed before the end of the track",
+            WalkExit::Shutdown => "the mpv session shut down before the end of the track",
         }
     }
 }
@@ -734,6 +847,7 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
             WalkExit::Timeout => "the 60-second ceiling",
             WalkExit::NoCue => "the pre-advance budget",
             WalkExit::StepFailed => "a sub-step failure",
+            WalkExit::Shutdown => "an mpv shutdown",
         }
     )
 }
@@ -818,9 +932,18 @@ fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, Mp
             // Safety: live handle, bound symbol; only `event_id` is read.
             let event = unsafe { (session.wait_event)(session.handle, 0.01) };
             let mut ended = false;
+            let mut shutdown = false;
             if !event.is_null() {
                 let id = unsafe { (*(event as *const MpvEvent)).event_id };
-                ended = id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN;
+                ended = id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE;
+                // A shutdown is NOT an end of track: mpv fires it while the
+                // handle is being destroyed, so the cue list stops wherever the
+                // teardown landed. Treating it as EndOfTrack returned a partial
+                // track as a complete one.
+                shutdown = id == MPV_EVENT_SHUTDOWN;
+            }
+            if shutdown {
+                break 'walk WalkExit::Shutdown;
             }
             let eof_reached = session
                 .get_property("eof-reached")
@@ -905,6 +1028,12 @@ pub(crate) fn extract_subtitle_cues(
         .get_property("duration")
         .and_then(|value| value.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
+    // Fail closed: without a duration neither the read-ahead gate nor the walk
+    // can tell a complete track from a cached prefix, so no cues are returned.
+    let duration_sec = require_known_duration(duration_sec).map_err(|detail| MpvError::Command {
+        op: "extract cues".to_string(),
+        detail,
+    })?;
     wait_for_demux_cache(&session, duration_sec)?;
     walk_cues_paused(&session)
 }
@@ -928,8 +1057,18 @@ struct WavInfo {
     is_float: bool,
     /// Byte offset of the first sample inside `bytes`.
     data_start: usize,
-    /// Length of the `data` chunk in bytes (clamped to the buffer).
+    /// Length of the `data` chunk in bytes, clamped to the buffer that was
+    /// parsed (the whole-file path parses the whole file, so this is exact
+    /// there; the streaming path parses only the header, so it uses
+    /// [`WavInfo::data_len_declared`] instead).
     data_len: usize,
+    /// The `data` chunk size exactly as written in the RIFF header, unclamped.
+    ///
+    /// The streaming reader needs the **declared** size: it parses only a 4 KiB
+    /// header window, so the clamped `data_len` would stop at that window's end
+    /// instead of the chunk's end. The declared size is also the upper bound that
+    /// makes a short read detectable (`consumed < data_len` ⇒ truncated file).
+    data_len_declared: u64,
 }
 
 /// Parse a RIFF/WAVE header. Returns the frame layout and the `data` chunk
@@ -947,6 +1086,7 @@ fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
     let mut bits_per_sample: u16 = 0;
     let mut data_start: Option<usize> = None;
     let mut data_len: usize = 0;
+    let mut data_len_declared: u64 = 0;
     while offset + 8 <= bytes.len() {
         let id = &bytes[offset..offset + 4];
         let size = u32::from_le_bytes([bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]]) as usize;
@@ -962,6 +1102,7 @@ fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
             }
             b"data" => {
                 data_start = Some(offset + 8);
+                data_len_declared = size as u64;
                 data_len = size.min(bytes.len().saturating_sub(offset + 8));
                 break; // we only need the header + data location
             }
@@ -997,6 +1138,7 @@ fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
         is_float,
         data_start,
         data_len,
+        data_len_declared,
     })
 }
 
@@ -1137,6 +1279,11 @@ fn decode_wav_data_mono(wav: &WavInfo, data: &[u8]) -> Result<Vec<f32>, MpvError
 /// chunk's start time on the media timeline (seconds), and whether it is the
 /// last chunk. Peak memory is O(`max_frames`), not O(duration). Pure I/O + the
 /// shared decoder, so it is testable without libmpv.
+///
+/// Reads are bounded by the **declared** `data` chunk length, not by physical
+/// EOF: chunks written after `data` (LIST/INFO metadata) are not signal and are
+/// ignored on purpose. A short read of the declared length is an error — that is
+/// exactly what a truncated decode looks like.
 fn stream_wav_frames(
     path: &std::path::Path,
     max_frames: usize,
@@ -1176,6 +1323,19 @@ fn stream_wav_frames(
     if bytes_per_frame == 0 {
         return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
     }
+    // The **declared** `data` chunk size is the reader's upper bound. It is a
+    // whole number of frames for a WAV mpv wrote, so a non-multiple means the
+    // file is malformed and the sample count would be ambiguous.
+    let data_len = wav.data_len_declared;
+    if data_len == 0 {
+        return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
+    }
+    if data_len % bytes_per_frame as u64 != 0 {
+        return Err(MpvError::Invalid(format!(
+            "WAV data chunk of {data_len} bytes is not a whole number of \
+             {bytes_per_frame}-byte frames"
+        )));
+    }
 
     // Seek straight to the first sample and stream the rest in frame-aligned
     // slices. A chunk is trimmed to frame boundaries so the decoder never sees
@@ -1188,6 +1348,7 @@ fn stream_wav_frames(
     let bytes_per_chunk = max_frames * bytes_per_frame;
     let mut buf = vec![0u8; bytes_per_chunk];
     let mut consumed_frames: u64 = 0;
+    let mut consumed_bytes: u64 = 0;
     // One chunk of look-ahead: a chunk may only be flagged `is_last` once the
     // reader has proven there is nothing after it. Sending the chunk that just
     // filled the buffer would leave `is_last = false` on the file's final chunk
@@ -1195,9 +1356,18 @@ fn stream_wav_frames(
     // a 1422 s file at 120 s chunks ends mid-chunk, but a 1200 s one does not).
     let mut held: Option<AudioChunk> = None;
     loop {
+        // Never read past the end of the `data` chunk. Bytes after it are
+        // deliberately ignored: a WAV may carry further chunks (LIST/INFO,
+        // bext, …) and those are metadata, not signal. Reading to physical EOF
+        // instead would decode them as samples.
+        let remaining = data_len - consumed_bytes;
+        if remaining == 0 {
+            break;
+        }
+        let want = bytes_per_chunk.min(remaining as usize);
         let mut filled = 0usize;
-        while filled < bytes_per_chunk {
-            match file.read(&mut buf[filled..]) {
+        while filled < want {
+            match file.read(&mut buf[filled..want]) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(err) => {
@@ -1208,6 +1378,11 @@ fn stream_wav_frames(
                 }
             }
         }
+        if filled == 0 {
+            // Physical EOF before the declared chunk end: caught below.
+            break;
+        }
+        consumed_bytes += filled as u64;
         let whole_frames = filled / bytes_per_frame;
         if whole_frames == 0 {
             break;
@@ -1238,6 +1413,17 @@ fn stream_wav_frames(
             op: "extract audio".to_string(),
             detail: format!("chunk consumer failed: {err}"),
         })?;
+    }
+    // Fail closed on a truncated WAV: a partial decode ends before its own
+    // `data` chunk does, and the header looks perfectly valid in that case.
+    if consumed_bytes < data_len {
+        return Err(MpvError::Command {
+            op: "extract audio".to_string(),
+            detail: format!(
+                "the pcm output is truncated: only {consumed_bytes} of {data_len} bytes \
+                 of the declared data chunk could be read"
+            ),
+        });
     }
     Ok(())
 }
@@ -1617,6 +1803,12 @@ pub fn extract_audio_windows(
     windows: &[AudioWindow],
     on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
 ) -> Result<(), String> {
+    // An empty request is a caller bug, not a successful no-op: returning `Ok`
+    // here reads as "the track has no audio to sample" and silently disables the
+    // sync evidence.
+    if windows.is_empty() {
+        return Err("no audio windows requested".to_string());
+    }
     let resolved = resolve_audio_track(path, track_id).map_err(|err| err.message())?;
     let aid = resolved.to_string();
     let total = windows.len();
@@ -1749,7 +1941,12 @@ fn probe_audio_meta(path: &str, track_id: Option<i64>) -> Result<AudioMeta, MpvE
             .get_property("audio-params/channel-count")
             .and_then(|s| s.trim().parse::<u16>().ok())
             .unwrap_or(0);
-        if sample_rate > 0 || started.elapsed() > PROBE_WAIT {
+        // Both fields have to be populated: `samplerate` is set before the
+        // channel layout is known, so stopping at a non-zero rate alone reported
+        // `channels = 0` for a perfectly normal stereo track.
+        if audio_probe_shape_is_known(sample_rate, channels)
+            || started.elapsed() > PROBE_WAIT
+        {
             break (sample_rate, channels);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1758,17 +1955,35 @@ fn probe_audio_meta(path: &str, track_id: Option<i64>) -> Result<AudioMeta, MpvE
         .get_property("duration")
         .and_then(|s| s.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
-    if sample_rate == 0 {
-        return Err(MpvError::Command {
-            op: "probe audio".to_string(),
-            detail: "could not read audio-params/samplerate".to_string(),
-        });
-    }
+    require_audio_probe_shape(sample_rate, channels)?;
     Ok(AudioMeta {
         sample_rate,
         channels,
         duration_sec,
         track_id: resolved,
+    })
+}
+
+/// Whether the probed audio shape is fully populated.
+///
+/// Pure so the contract is unit-testable without libmpv.
+fn audio_probe_shape_is_known(sample_rate: u32, channels: u16) -> bool {
+    sample_rate > 0 && channels > 0
+}
+
+/// Refuse a half-read audio shape.
+///
+/// A zero channel count used to be returned as success; the audio window sampler
+/// then sized its frames off a mono assumption that may not match the decoder.
+fn require_audio_probe_shape(sample_rate: u32, channels: u16) -> Result<(), MpvError> {
+    if audio_probe_shape_is_known(sample_rate, channels) {
+        return Ok(());
+    }
+    Err(MpvError::Command {
+        op: "probe audio".to_string(),
+        detail: format!(
+            "could not read audio-params (samplerate {sample_rate}, channel-count {channels})"
+        ),
     })
 }
 
@@ -2044,6 +2259,7 @@ mod tests {
             WalkExit::Timeout,
             WalkExit::NoCue,
             WalkExit::StepFailed,
+            WalkExit::Shutdown,
         ] {
             assert!(!partial.is_complete(), "{partial:?} is a partial walk");
             let message = walk_exit_error(partial);
@@ -2061,6 +2277,86 @@ mod tests {
         assert!(walk_exit_error(WalkExit::Timeout).contains("timeout"));
         assert!(walk_exit_error(WalkExit::NoCue).contains("pre-advance"));
         assert!(walk_exit_error(WalkExit::StepFailed).contains("sub-step"));
+        assert!(walk_exit_error(WalkExit::Shutdown).contains("shut down"));
+    }
+
+    #[test]
+    fn an_mpv_shutdown_is_not_an_end_of_track() {
+        // mpv fires SHUTDOWN when the handle is destroyed, not when a file ends.
+        // Treating it as EndOfTrack returned whatever prefix the walk had
+        // collected as a complete track; it must be an error instead.
+        assert!(!WalkExit::Shutdown.is_complete());
+        let message = walk_exit_error(WalkExit::Shutdown);
+        assert!(
+            message.contains("stopped early") && message.contains("shut down"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("truncated prefix"),
+            "the error must say the cues are a prefix: {message}"
+        );
+    }
+
+    /// Stand-in for `mpv_error_string` so END_FILE classification is testable
+    /// without libmpv.
+    unsafe extern "C" fn fake_error_string(_code: c_int) -> *const c_char {
+        c"test-error".as_ptr()
+    }
+
+    #[test]
+    fn end_file_with_an_error_is_a_failed_decode() {
+        // Clean reasons with a non-negative error are a completed decode.
+        for reason in [0, 2, 3, 5] {
+            assert_eq!(
+                classify_end_file(reason, 0, fake_error_string),
+                DecodeExit::EndFile,
+                "reason {reason} is a clean end-of-file"
+            );
+            assert!(require_complete_decode(classify_end_file(reason, 0, fake_error_string)).is_ok());
+        }
+        // `MPV_END_FILE_REASON_ERROR` (4) aborted the file: partial decode.
+        let reason_error = classify_end_file(MPV_END_FILE_REASON_ERROR, 0, fake_error_string);
+        assert!(!reason_error.is_complete(), "an ERROR reason is not complete");
+        // A negative error code is a failure whatever the reason says.
+        let failed = classify_end_file(0, -12, fake_error_string);
+        assert!(!failed.is_complete(), "a negative error code is not complete");
+        let message = require_complete_decode(failed)
+            .expect_err("END_FILE with error < 0 must fail the decode")
+            .message();
+        assert!(
+            message.contains("-12") && message.contains("test-error"),
+            "the message must carry the mpv code and its text: {message}"
+        );
+        assert!(
+            message.contains("partial decode"),
+            "the message must say the output is partial: {message}"
+        );
+        assert!(require_complete_decode(reason_error).is_err());
+    }
+
+    #[test]
+    fn an_unknown_duration_makes_the_cue_walk_fail_closed() {
+        assert_eq!(require_known_duration(1422.0), Ok(1422.0));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let detail = require_known_duration(bad)
+                .expect_err("a cue walk without a duration cannot prove completeness");
+            assert!(
+                detail.contains("could not read the media duration"),
+                "got: {detail}"
+            );
+        }
+        // `GiveUp` is fatal even when the duration is unknown: there is no way
+        // to prove the cached prefix covers the file.
+        assert!(cache_give_up_error(300.0, 1422.0).contains("truncate"));
+        let unknown = cache_give_up_error(0.0, 0.0);
+        assert!(
+            unknown.contains("duration is unknown"),
+            "an unknown duration must still be an error: {unknown}"
+        );
+        assert!(
+            cache_give_up_error(0.0, 0.0).contains("no cues are returned"),
+            "the message must state the outcome"
+        );
     }
 
     #[test]
@@ -2173,6 +2469,104 @@ mod tests {
         assert!(single[0].is_last);
     }
 
+    /// Build a mono 16 kHz f32 WAV whose RIFF header declares
+    /// `declared_data_len` bytes and whose body holds `samples`, optionally
+    /// followed by a trailer that must be ignored by the reader.
+    fn mono_float_wav(samples: &[f32], declared_data_len: u32, trailer: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + declared_data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
+        bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&16_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&(16_000_u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4_u16.to_le_bytes());
+        bytes.extend_from_slice(&32_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&declared_data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_bits().to_le_bytes());
+        }
+        bytes.extend_from_slice(trailer);
+        bytes
+    }
+
+    #[test]
+    fn stream_wav_rejects_a_data_chunk_shorter_than_declared() {
+        // The header promises 16 bytes (4 frames) but only 8 bytes (2 frames)
+        // are on disk: exactly what a truncated decode leaves behind, and the
+        // header still looks valid. Reading to physical EOF would report 2
+        // frames as a successful extraction.
+        let path = TempWav::new();
+        let bytes = mono_float_wav(&[0.1, 0.2], 16, &[]);
+        std::fs::write(path.path(), &bytes).expect("write the truncated fixture");
+
+        let mut seen = 0usize;
+        let err = stream_wav_frames(path.path(), 4, &mut |_| {
+            seen += 1;
+            Ok(())
+        })
+        .expect_err("a data chunk shorter than declared is a truncated decode");
+        assert!(
+            err.message().contains("truncated"),
+            "got: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("8 of 16"),
+            "the message must state the shortfall: {}",
+            err.message()
+        );
+        // The consumer still sees the frames that WERE readable, but the call
+        // ends in an error, so no caller can mistake the result for a complete
+        // decode.
+        assert_eq!(seen, 1, "the readable prefix is flushed before the failure");
+    }
+
+    #[test]
+    fn stream_wav_ignores_chunks_after_the_data_chunk() {
+        // `data` declares 16 bytes (4 frames); a LIST chunk follows it. The
+        // trailing bytes are metadata, not samples, so they must not be decoded
+        // and must not make the read look long.
+        let path = TempWav::new();
+        let mut trailer = Vec::new();
+        trailer.extend_from_slice(b"LIST");
+        trailer.extend_from_slice(&4_u32.to_le_bytes());
+        trailer.extend_from_slice(b"INFO");
+        let bytes = mono_float_wav(&[0.1, 0.2, 0.3, 0.4], 16, &trailer);
+        std::fs::write(path.path(), &bytes).expect("write the fixture with a trailer");
+
+        let mut chunks: Vec<AudioChunk> = Vec::new();
+        stream_wav_frames(path.path(), 4, &mut |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })
+        .expect("stream the trailer fixture");
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].samples.len(), 4, "only the data chunk is decoded");
+        assert!(chunks[0].is_last);
+        assert!((chunks[0].samples[3] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stream_wav_rejects_a_data_chunk_that_is_not_whole_frames() {
+        let path = TempWav::new();
+        // 10 bytes cannot be a whole number of 4-byte mono f32 frames.
+        let bytes = mono_float_wav(&[0.1, 0.2, 0.3], 10, &[]);
+        std::fs::write(path.path(), &bytes).expect("write the malformed fixture");
+        let err = stream_wav_frames(path.path(), 4, &mut |_| Ok(()))
+            .expect_err("a partial frame means the sample count is ambiguous");
+        assert!(
+            err.message().contains("whole number of"),
+            "got: {}",
+            err.message()
+        );
+    }
+
     #[test]
     fn zero_chunk_length_is_rejected() {
         let path = TempWav::new();
@@ -2183,6 +2577,35 @@ mod tests {
             "got: {}",
             err.message()
         );
+    }
+
+    #[test]
+    fn an_empty_window_list_is_an_error() {
+        // Returned before the track is resolved: an empty request is a caller
+        // bug, and `Ok(())` would read as "the track has nothing to sample",
+        // silently disabling the sync evidence.
+        let err = extract_audio_windows("unused-media.mkv", None, &[], &mut |_| Ok(()))
+            .expect_err("an empty window list must fail");
+        assert!(err.contains("no audio windows requested"), "got: {err}");
+    }
+
+    #[test]
+    fn probe_shape_needs_both_a_samplerate_and_a_channel_count() {
+        assert!(require_audio_probe_shape(48_000, 2).is_ok());
+        assert!(require_audio_probe_shape(16_000, 1).is_ok());
+        let no_channels = require_audio_probe_shape(48_000, 0)
+            .expect_err("channels = 0 is not a usable audio shape")
+            .message();
+        assert!(
+            no_channels.contains("channel-count 0"),
+            "got: {no_channels}"
+        );
+        assert!(require_audio_probe_shape(0, 2).is_err());
+        assert!(require_audio_probe_shape(0, 0).is_err());
+        // The poll loop keeps waiting until BOTH fields are populated.
+        assert!(!audio_probe_shape_is_known(48_000, 0));
+        assert!(!audio_probe_shape_is_known(0, 2));
+        assert!(audio_probe_shape_is_known(48_000, 2));
     }
 
     #[test]
