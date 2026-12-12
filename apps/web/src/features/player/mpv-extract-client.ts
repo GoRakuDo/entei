@@ -27,9 +27,15 @@
 // A whole-file PCM command used to exist here; it was removed because a
 // multi-hour track sent ~920 MB of `Vec<f32>` through JSON IPC and no caller
 // used it (the sync path decodes sampled windows in Rust instead).
+//
+// These wrappers take the media's ABSOLUTE local path, so they reach the bridge
+// through the RAW `invoke` and never through `tracedInvoke`: the journal's
+// `sanitize()` keeps `url`/path arguments, and `Z:\Anime\ep01.mkv` identifying
+// the user's private file layout must not be written to the 24 h trace file.
+// Extraction is therefore as invisible to the journal as `mpv_load` — see
+// `mpvInvokePath` in `tauri-bridge.ts`, which shares the rule.
 
 import { isTauri } from '@/features/player/tauri-bridge';
-import { tracedInvoke } from '@/features/trace/trace-logger';
 
 /** One embedded subtitle track as reported by libmpv's `track-list`. */
 export interface EmbeddedTrack {

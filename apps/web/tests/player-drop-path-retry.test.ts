@@ -284,6 +284,58 @@ describe('drop-path resolution — stale paths are invalidated', () => {
   });
 });
 
+describe('drop-path resolution — a recorded path answers exactly one `File`', () => {
+  it('does not hand a second drop the path the first one consumed', async () => {
+    install();
+    await settle();
+
+    // Drop A records `Z:\Anime\ep01.mkv`.
+    fireLegacy('tauri://drag-drop', { paths: ['Z:\\Anime\\ep01.mkv'] });
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBe(
+      'Z:\\Anime\\ep01.mkv',
+    );
+
+    // Drop B has the SAME basename, and its `enter` never arrives (a fast
+    // second drag can beat the event). The record must not answer B: that is
+    // the previous episode under the new file's name.
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBeNull();
+    expect(
+      await tauri.resolveDroppedFilePath(droppedFile('ep01.mkv'), {
+        retryMs: 5,
+      }),
+    ).toEqual({ status: 'missing' });
+
+    // B's own native path still wins when it lands.
+    const pending = tauri.resolveDroppedFilePath(droppedFile('ep01.mkv'));
+    setTimeout(
+      () => fireLegacy('tauri://drag-drop', { paths: ['Z:\\Other\\ep01.mkv'] }),
+      40,
+    );
+    expect(await pending).toEqual({
+      status: 'resolved',
+      path: 'Z:\\Other\\ep01.mkv',
+    });
+  });
+
+  it('a multi-file drop still resolves each of its own names once', async () => {
+    install();
+    await settle();
+    fireLegacy('tauri://drag-drop', {
+      paths: ['Z:\\A\\ep01.mkv', 'Z:\\A\\ep02.mkv'],
+    });
+
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBe(
+      'Z:\\A\\ep01.mkv',
+    );
+    expect(tauri.resolvePhysicalPath(droppedFile('ep02.mkv'))).toBe(
+      'Z:\\A\\ep02.mkv',
+    );
+    // Both are spent now: a third `File` of either name is not guessed.
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBeNull();
+    expect(tauri.resolvePhysicalPath(droppedFile('ep02.mkv'))).toBeNull();
+  });
+});
+
 describe('drop-path resolution — subscription lifetime', () => {
   it('unsubscribes every listener it installed', async () => {
     const off = install();

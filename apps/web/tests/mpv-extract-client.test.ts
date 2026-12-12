@@ -12,6 +12,7 @@
 // nothing called it, and it shipped a multi-hour `Vec<f32>` through JSON IPC.
 
 import { describe, it, expect, vi, afterEach } from 'bun:test';
+import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 import {
   mpvExtractSubtitleCues,
   mpvListSubtitleTracks,
@@ -108,5 +109,39 @@ describe('mpv-extract-client — inside Tauri', () => {
   it('returns [] for a missing track list instead of throwing', async () => {
     installTauri(() => null);
     expect(await mpvListSubtitleTracks('Z:\\a.mkv')).toEqual([]);
+  });
+});
+
+describe('mpv-extract-client — the absolute path never reaches the journal', () => {
+  it('records nothing for a successful extraction (raw invoke, not tracedInvoke)', async () => {
+    resetTraceState();
+    const calls = installTauri(() => [
+      { id: 1, lang: 'jpn', title: 'JP', codec: 'ass' },
+    ]);
+
+    await mpvListSubtitleTracks('Z:\\Anime\\ep01.mkv');
+    await mpvExtractSubtitleCues('Z:\\Anime\\ep01.mkv', 1);
+
+    // The IPC really happened — this is not a "no call, therefore no row" pass.
+    expect(calls).toHaveLength(2);
+    // `tracedInvoke` would have journalled both calls WITH their path argument.
+    // The extraction wrappers bypass it, so the 24 h trace file stays clean.
+    expect(getTraceRecent()).toHaveLength(0);
+    expect(JSON.stringify(getTraceRecent())).not.toContain('Anime');
+  });
+
+  it('records nothing for a failed extraction either', async () => {
+    resetTraceState();
+    installTauri(() => {
+      throw new Error('failed to open Z:\\Anime\\ep01.mkv');
+    });
+
+    await expect(mpvExtractSubtitleCues('Z:\\Anime\\ep01.mkv')).rejects.toThrow(
+      'failed to open',
+    );
+
+    // The wrapper throws to the caller (which decides how to report it); it
+    // never journals the rejection itself, so the path is not persisted.
+    expect(getTraceRecent()).toHaveLength(0);
   });
 });

@@ -105,4 +105,59 @@ describe('mpvLoad — the path never reaches the journal', () => {
     expect(journaledText()).not.toContain('Anime');
     expect(journaledText()).not.toContain('.mkv');
   });
+
+  // The engine is free to echo the argument it was handed — today's Rust
+  // commands do not, but nothing in the contract stops a future one from
+  // answering `failed to load <path>`. `traceError` persists `error.message`
+  // verbatim (`sanitize()` only strips secrets), so `mpvInvokePath` redacts
+  // path-shaped runs BEFORE journalling. These cases pin that redaction.
+  it('redacts a path echoed back in the rejection message', async () => {
+    installTauri(async () => {
+      throw new Error(`failed to load ${ABSOLUTE_PATH}`);
+    });
+
+    await mpvLoad(ABSOLUTE_PATH);
+
+    const text = journaledText();
+    expect(getTraceRecent()).toHaveLength(1);
+    expect(text).not.toContain('Anime');
+    expect(text).not.toContain('.mkv');
+    expect(text).not.toContain('Z:');
+    // Still diagnosable: the failure shape survives, the path does not.
+    expect(text).toContain('failed to load');
+    expect(text).toContain('<path>');
+  });
+
+  it('redacts a POSIX path, a UNC share and a bare file name', async () => {
+    const cases = [
+      '/mnt/nas/anime/ep01.mkv',
+      '\\\\nas\\anime\\ep01.mkv',
+      'ep01.mkv',
+    ];
+    for (const leaked of cases) {
+      resetTraceState();
+      installTauri(async () => {
+        throw new Error(`cannot open ${leaked}`);
+      });
+
+      await mpvLoad(ABSOLUTE_PATH);
+
+      const text = journaledText();
+      expect(text).toContain('cannot open');
+      expect(text).not.toContain('anime');
+      expect(text).not.toContain('.mkv');
+    }
+  });
+
+  it('keeps a host:port URL in the message readable', async () => {
+    // The drive-letter rule must not eat `http://` — otherwise every relay /
+    // libmpv URL error would lose the only useful part of its message.
+    installTauri(async () => {
+      throw new Error('cannot open http://127.0.0.1:8765/stream/abc');
+    });
+
+    await mpvLoad(ABSOLUTE_PATH);
+
+    expect(journaledText()).toContain('http://127.0.0.1:8765/stream/abc');
+  });
 });

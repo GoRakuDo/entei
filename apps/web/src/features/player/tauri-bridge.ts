@@ -1663,6 +1663,39 @@ async function mpvInvoke(
 }
 
 /**
+ * Path shapes that must never survive into a trace line.
+ *
+ * `traceError` persists `error.message` (`sanitize()` only redacts secret-like
+ * keys and magnet URIs), so an IPC rejection that echoes the argument it was
+ * given — `failed to load Z:\Anime\ep01.mkv` — would write the user's private
+ * file layout to the 24 h trace file. A caller cannot assume every engine error
+ * is path-free, so the message is redacted here, at the one place that knows
+ * the command owned a path.
+ */
+const PATH_LIKE_PATTERNS: readonly RegExp[] = [
+  // Windows drive path (`Z:\Anime\ep01.mkv`). The look-behind stops
+  // `http://host/x` from reading as the drive path `p:/host/x`.
+  /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>|,;)]*/g,
+  // UNC share (`\\nas\anime\ep01.mkv`).
+  /\\\\[^\s"'<>|,;)]*/g,
+  // Home-relative (`~/anime/ep01.mkv`) with at least one directory.
+  /(?<![A-Za-z0-9_])~[\\/][^\s"'<>|,;)]*/g,
+  // POSIX absolute path with at least one directory (`/mnt/nas/ep01.mkv`).
+  /(?<![A-Za-z0-9_:/-])\/(?:[^\s"'<>|,;)\/]+\/)+[^\s"'<>|,;)\/]*/g,
+];
+
+/** A bare media file name (`ep01.mkv`) that no directory rule above caught. */
+const MEDIA_FILE_NAME =
+  /[^\s"'<>|,;()/\\]*\.(?:mkv|mka|mks|mp4|m4v|webm|mov|avi|wmv|flv|ts|m2ts|mts|flac|opus|mp3|aac|m4a|wav|ogg|srt|ass|ssa|vtt|sup|sub|idx|pgs)\b/gi;
+
+/** Replace every path/file-name shaped run in `text` with `<path>`. */
+export function redactLocalPaths(text: string): string {
+  let out = text;
+  for (const pattern of PATH_LIKE_PATTERNS) out = out.replace(pattern, '<path>');
+  return out.replace(MEDIA_FILE_NAME, '<path>');
+}
+
+/**
  * Run one `plugin:mpv` command whose arguments describe a PRIVATE local file.
  *
  * `mpv_load` is the one mpv command that must not cross the journal: the
@@ -1671,8 +1704,9 @@ async function mpvInvoke(
  * file — the exact opposite of the "a local path never gets persisted"
  * contract above. Success therefore crosses the IPC bridge directly (the same
  * trade `mpvInvokeValue` makes for the 200 ms clock polls); a FAILURE is still
- * journalled, through `traceError`, but with the command name only so the path
- * never reaches the file either.
+ * journalled, through `traceError`, but the engine's message is path-redacted
+ * first ([`redactLocalPaths`]) and the argument list is never included, so no
+ * path reaches the file on either outcome.
  */
 async function mpvInvokePath(
   cmd: string,
@@ -1684,7 +1718,14 @@ async function mpvInvokePath(
   try {
     await invoke(cmd, args);
   } catch (error) {
-    traceError('ipc', 'invoke_error', error, { cmd });
+    // The message stays diagnosable, the path does not: an engine error that
+    // echoes its argument is reduced to `ipc invoke failed: failed to load
+    // <path>`. Keeping the shape of the failure is what makes a real libmpv
+    // report readable in the trace; keeping the literal path is what leaked.
+    const message = error instanceof Error ? error.message : String(error);
+    traceError('ipc', 'invoke_error', new Error(`ipc invoke failed: ${redactLocalPaths(message)}`), {
+      cmd,
+    });
   }
 }
 
@@ -1699,9 +1740,10 @@ async function mpvInvokePath(
  * journal (see [`mpvInvokePath`]), so an absolute local path never reaches the
  * 24 h trace file either.
  *
- * Note: the libmpv EXTRACTION commands (`mpv-extract-client.ts`) still pass
- * their path through `tracedInvoke`. That is a separate, still-open gap and is
- * not covered by the promise above.
+ * Note: the libmpv EXTRACTION commands (`mpv-extract-client.ts`) follow the
+ * same rule — they call the raw `invoke` rather than `tracedInvoke`, so a path
+ * given to `mpv_list_subtitle_tracks` / `mpv_extract_subtitle_cues` never
+ * enters the journal either (pinned by `tests/mpv-extract-client.test.ts`).
  * ------------------------------------------------------------------------- */
 
 type FileWithPath = File & { path?: unknown };
@@ -1779,6 +1821,27 @@ function recordDropPaths(raw: unknown): void {
   }
   lastDropPaths = paths;
   lastDropAt = Date.now();
+}
+
+/**
+ * Retire one recorded path once a `File` has been given it.
+ *
+ * A recorded path answers exactly ONE dropped `File`. Both event sources can
+ * miss the `enter` of the next drag (it is a separate event, and a fast second
+ * drag has been observed to start before it lands), so without this the still
+ * fresh record of drop A would answer the SAME basename dropped again — libmpv
+ * opening the previous episode under the new file's name. Consumption makes the
+ * record single-shot: the second `File` gets its own native path or nothing,
+ * and "nothing" is the safe answer (the `blob:` fallback still plays).
+ */
+function consumeDropPath(path: string): void {
+  const remaining = lastDropPaths.filter((entry) => entry !== path);
+  if (remaining.length === lastDropPaths.length) return;
+  if (remaining.length === 0) {
+    clearDropPaths();
+    return;
+  }
+  lastDropPaths = remaining;
 }
 
 /** `decodeURIComponent` that never throws on a malformed `%` tail. */
@@ -1968,7 +2031,9 @@ export function resolvePhysicalPath(file: File): string | null {
   if (typeof direct === 'string' && direct.trim().length > 0) {
     return direct;
   }
-  return matchPhysicalPath(file, lastDropPaths, Date.now(), lastDropAt);
+  const matched = matchPhysicalPath(file, lastDropPaths, Date.now(), lastDropAt);
+  if (matched !== null) consumeDropPath(matched);
+  return matched;
 }
 
 /** Outcome of [`resolveDroppedFilePath`]. */
