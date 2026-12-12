@@ -19,4 +19,5 @@ permissions = [
   "allow-mpv-list-subtitle-tracks",
   "allow-mpv-extract-subtitle-cues",
   "allow-mpv-extract-audio-pcm",
+  "allow-mpv-probe-audio-meta",
 ]

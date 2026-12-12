@@ -530,15 +530,20 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
         // whole-file decode + full-buffer VAD (measured RSS +1142 MB).
         let path_for_chunk = path.clone();
         // The subtitles crate owns the chunk size (`SYNC_CHUNK_SECS`), passed
-        // down to the streaming extractor. A const-assert above pins it equal
-        // to the mpv crate's `DEFAULT_CHUNK_SECS` so the two can't drift.
+        // down to the growing extractor. A const-assert above pins it equal to
+        // the mpv crate's `DEFAULT_CHUNK_SECS` so the two can't drift. The
+        // growing extractor (`extract_audio_pcm_growing`) tails the WAV mpv is
+        // still writing, so the read overlaps the decode and `loadfile` runs
+        // once — unlike the old streaming path, which waited for the decode to
+        // finish and only then read the WAV back (two full passes over the
+        // signal).
         let chunk_frames = (SYNC_CHUNK_SECS * 16_000.0) as usize;
         run_sync_to_audio_from_file_chunked(
             &drift_cues,
             vad.as_deref(),
             &mut |stage, fraction| emit.report(stage, fraction),
             move |on_chunk| {
-                tauri_plugin_mpv::extract::extract_audio_pcm_streaming(
+                tauri_plugin_mpv::extract::extract_audio_pcm_growing(
                     &path_for_chunk,
                     track_id,
                     chunk_frames,

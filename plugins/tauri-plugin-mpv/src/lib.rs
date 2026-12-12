@@ -1793,7 +1793,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             #[cfg(not(target_os = "android"))]
             extract::mpv_extract_subtitle_cues,
             #[cfg(not(target_os = "android"))]
-            extract::mpv_extract_audio_pcm
+            extract::mpv_extract_audio_pcm,
+            #[cfg(not(target_os = "android"))]
+            extract::mpv_probe_audio_meta
         ])
         .build()
 }

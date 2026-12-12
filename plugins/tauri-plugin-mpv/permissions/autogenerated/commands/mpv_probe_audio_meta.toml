@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mpv-probe-audio-meta"
+description = "Enables the mpv_probe_audio_meta command without any pre-configured scope."
+commands.allow = ["mpv_probe_audio_meta"]
+
+[[permission]]
+identifier = "deny-mpv-probe-audio-meta"
+description = "Denies the mpv_probe_audio_meta command without any pre-configured scope."
+commands.deny = ["mpv_probe_audio_meta"]

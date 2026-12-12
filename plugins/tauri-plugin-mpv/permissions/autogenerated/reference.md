@@ -20,6 +20,7 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 - `allow-mpv-list-subtitle-tracks`
 - `allow-mpv-extract-subtitle-cues`
 - `allow-mpv-extract-audio-pcm`
+- `allow-mpv-probe-audio-meta`
 
 ## Permission Table
 
@@ -260,6 +261,32 @@ Enables the mpv_play command without any pre-configured scope.
 <td>
 
 Denies the mpv_play command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:allow-mpv-probe-audio-meta`
+
+</td>
+<td>
+
+Enables the mpv_probe_audio_meta command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-probe-audio-meta`
+
+</td>
+<td>
+
+Denies the mpv_probe_audio_meta command without any pre-configured scope.
 
 </td>
 </tr>
