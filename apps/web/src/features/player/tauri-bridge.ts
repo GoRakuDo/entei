@@ -1662,28 +1662,84 @@ async function mpvInvoke(
 /* --- Absolute local paths --------------------------------------------------
  * Tauri v2's WebView2 does NOT expose an absolute path on the standard HTML
  * `File` object (tauri-apps/tauri#11156, wry#87), so a `Pilih Media` pick can
- * only reach mpv through the native `tauri://drag-drop` event, which carries
- * absolute paths. `file.path` is still honoured for runtimes that expose it.
- * Paths stay in module memory only: never persisted, traced or logged.
+ * only reach mpv through Tauri's native drag-drop events
+ * (`getCurrentWebview().onDragDropEvent()` and the legacy `tauri://drag-drop`),
+ * which carry absolute paths. `file.path` is still honoured for runtimes that
+ * expose it. Paths stay in module memory only: never persisted, traced or
+ * logged.
  * ------------------------------------------------------------------------- */
 
 type FileWithPath = File & { path?: unknown };
 
-/** Native drop paths are only meaningful for the drop that just happened. */
-export const DROP_PATH_TTL_MS = 2000;
+/**
+ * How long a native drop's absolute paths stay usable for a `File` that has
+ * none of its own.
+ *
+ * 60 s (was 2 s) because the two events are not ordered against each other: the
+ * DOM `drop` handler and Tauri's `drag-drop` event race, and a large local file
+ * (a 1.4 GB MKV takes seconds to hand over) can push the native event past a
+ * 2 s window. A wrong-but-plausible path is far worse than a late one, so the
+ * window stays bounded — a `File` resolved against a drop older than this is
+ * refused rather than guessed.
+ */
+export const DROP_PATH_TTL_MS = 60_000;
 let lastDropPaths: string[] = [];
 let lastDropAt = 0;
 
-/** Basename of a Windows, UNC or POSIX path, compared case-insensitively. */
-function pathBasename(path: string): string {
+/**
+ * Normalise one native drop payload into usable absolute paths: strings only,
+ * no blanks, no duplicates. Shared by BOTH event sources so they can never
+ * disagree about what a drop contained.
+ */
+export function normalizeDropPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const paths: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || paths.includes(trimmed)) continue;
+    paths.push(trimmed);
+  }
+  return paths;
+}
+
+/** Remember the paths of ONE native drop; `0`/`[]` when the drop is unusable. */
+function recordDropPaths(raw: unknown): void {
+  const paths = normalizeDropPaths(raw);
+  if (paths.length === 0) return;
+  lastDropPaths = paths;
+  lastDropAt = Date.now();
+}
+
+/** `decodeURIComponent` that never throws on a malformed `%` tail. */
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Basename of a Windows, UNC or POSIX path (raw and percent-decoded forms). */
+function pathBasenames(path: string): string[] {
   const normalized = path.replace(/[\\/]+/g, '/');
-  return normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+  const lower = base.toLowerCase();
+  const decoded = safeDecode(base).toLowerCase();
+  return decoded === lower ? [lower] : [lower, decoded];
 }
 
 /**
  * Pure resolver: pick the absolute path belonging to `file` from a native
- * drop list. A single dropped path is accepted even when the basename does not
- * match, so a renamed or oddly encoded file name never blocks direct playback.
+ * drop list.
+ *
+ * - an empty list, or a drop older than [`DROP_PATH_TTL_MS`], resolves nothing
+ *   (a stale or never-observed drop must never be guessed at);
+ * - a basename match wins (case-insensitive, tolerant of percent-encoding);
+ * - a LONE dropped path is accepted even when the basename differs — a drag →
+ *   drop is 1:1 with the `File` the DOM reports, so a renamed file still gets
+ *   its real path;
+ * - an ambiguous multi-path drop with no match stays `null`.
  */
 export function matchPhysicalPath(
   file: File,
@@ -1691,47 +1747,64 @@ export function matchPhysicalPath(
   now: number,
   droppedAt: number,
 ): string | null {
-  if (paths.length === 0 || now - droppedAt > DROP_PATH_TTL_MS) return null;
-  const name = file.name.toLowerCase();
-  const exact = paths.find((path) => pathBasename(path) === name);
+  if (paths.length === 0 || droppedAt <= 0) return null;
+  if (now - droppedAt > DROP_PATH_TTL_MS) return null;
+  const names = pathBasenames(file.name);
+  const exact = paths.find((path) =>
+    pathBasenames(path).some((base) => names.includes(base)),
+  );
   if (exact) return exact;
   return paths.length === 1 ? (paths[0] ?? null) : null;
 }
 
 /**
- * Subscribe to Tauri's native drag-drop event. Returns an unsubscribe fn.
+ * Subscribe to Tauri's native drag-drop paths. Returns an unsubscribe fn.
  * A no-op outside Tauri, so the standalone browser build never loads the
  * event bridge at runtime.
+ *
+ * Two sources, both normalised through [`recordDropPaths`]:
+ * - the official v2 `getCurrentWebview().onDragDropEvent()`, which is scoped to
+ *   this webview and is what carries the `drop` paths; and
+ * - the legacy global `tauri://drag-drop` listener, kept because it is a
+ *   different event target and has been observed to arrive first on Windows.
+ *
+ * Either one landing is enough — they never disagree about the contents.
  */
 export function installTauriDragDropPaths(): () => void {
   if (!isTauri()) return () => {};
   let disposed = false;
-  let unlisten: (() => void) | null = null;
+  const teardown: Array<() => void> = [];
+  const track = (off: () => void): void => {
+    if (disposed) off();
+    else teardown.push(off);
+  };
   void (async () => {
     try {
       const { listen } = await import('@tauri-apps/api/event');
       const off = await listen<{ paths?: unknown }>(
         'tauri://drag-drop',
-        (event) => {
-          const paths = event.payload?.paths;
-          if (!Array.isArray(paths)) return;
-          lastDropPaths = paths.filter(
-            (entry): entry is string =>
-              typeof entry === 'string' && entry.length > 0,
-          );
-          lastDropAt = Date.now();
-        },
+        (event) => recordDropPaths(event.payload?.paths),
       );
-      if (disposed) off();
-      else unlisten = off;
+      track(off);
     } catch {
       // No event bridge (e.g. a bare WebView2 host): `File.path` remains the
       // only resolver, and HTML `blob:` playback keeps working unchanged.
     }
   })();
+  void (async () => {
+    try {
+      const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+      const off = await getCurrentWebview().onDragDropEvent((event) => {
+        if (event.payload.type === 'drop') recordDropPaths(event.payload.paths);
+      });
+      track(off);
+    } catch {
+      // Same fallback as above: the legacy listener may still be alive.
+    }
+  })();
   return () => {
     disposed = true;
-    unlisten?.();
+    for (const off of teardown.splice(0)) off();
     lastDropPaths = [];
     lastDropAt = 0;
   };

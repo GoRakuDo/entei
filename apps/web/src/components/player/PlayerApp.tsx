@@ -295,6 +295,15 @@ const START_BUFFERING_SAFETY_MS = START_BUFFERING_DELAY_MS + 3000;
 /** Maximum length of a displayed media name (defense in depth). */
 const MAX_MEDIA_NAME_LENGTH = 255;
 
+/**
+ * One-shot wait before re-resolving a dropped `File`'s absolute path.
+ *
+ * Tauri's native drag-drop event and the DOM `drop` handler race, so the path
+ * can land a frame or two after the `File`. 150 ms is long enough for that IPC
+ * hop and short enough to stay invisible in the selection flow.
+ */
+const DROP_PATH_RETRY_MS = 150;
+
 /** sanitizeDisplayName — safe display text for the top-left controls and
  *  history. Control characters are removed, whitespace is normalized, and
  *  the length is capped so a hostile filename cannot break layout, logs,
@@ -2463,13 +2472,44 @@ export default function PlayerApp() {
   /** Browser pick, or a Tauri drop that also produced a `File`. */
   const handleMediaSelect = useCallback(
     (file: File) => {
-      void selectLocalMedia({
-        name: file.name,
-        mime: file.type,
-        bytes: file.size,
-        file,
-        physicalPath: resolvePhysicalPath(file),
-      });
+      void (async () => {
+        // The DOM `drop` handler and Tauri's native drag-drop event race: the
+        // `File` can reach us BEFORE the absolute path does, which is why the
+        // same drop sometimes has a native path and sometimes not. One short
+        // retry recovers the late case; nothing else changes when the path is
+        // already known (the fast path never awaits a full 150 ms window).
+        let physicalPath = resolvePhysicalPath(file);
+        // Only Tauri can supply a late path: outside it, `File.path` and the
+        // drop cache are never populated, so the browser keeps the synchronous
+        // `blob:` selection it has always had.
+        if (physicalPath === null && isTauri()) {
+          // Claim this pick so a newer one that lands during the wait is not
+          // clobbered by this (older) selection.
+          const pickEpoch = ++mediaSelectEpochRef.current;
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, DROP_PATH_RETRY_MS);
+          });
+          if (pickEpoch !== mediaSelectEpochRef.current) return;
+          physicalPath = resolvePhysicalPath(file);
+        }
+        if (physicalPath === null && isTauri()) {
+          // Still nothing: play the `blob:` URL (HTML owns the source). The
+          // trace row makes the downstream "no path" consequences — skipped
+          // embedded-subtitle extraction, no libmpv audio sync — traceable
+          // back to their real cause instead of looking like a codec problem.
+          trace('player', 'media_physical_path_missing', {
+            name: file.name,
+            bytes: file.size,
+          });
+        }
+        await selectLocalMedia({
+          name: file.name,
+          mime: file.type,
+          bytes: file.size,
+          file,
+          physicalPath,
+        });
+      })();
     },
     [selectLocalMedia],
   );
