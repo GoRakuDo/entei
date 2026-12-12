@@ -153,17 +153,64 @@ describe('readCappedPrefix', () => {
     expect(read).toBe(false);
   });
 
-  it('fails closed on a non-numeric / blank content-length', async () => {
-    for (const value of ['', 'abc', ' ', '-5']) {
+  it('fails closed on a non-numeric / blank / non-finite content-length', async () => {
+    // Every throw condition of the guard must be locked down, and none of
+    // them may allocate first: a regression that calls `arrayBuffer()`
+    // before validating would OOM and still pass a bare `rejects.toThrow`.
+    for (const value of [
+      '',
+      'abc',
+      ' ',
+      '-5',
+      'NaN',
+      'Infinity',
+      '-Infinity',
+    ]) {
+      let read = false;
       const fake = {
         body: null,
         headers: new Headers({ 'content-length': value }),
-        arrayBuffer: async () => new ArrayBuffer(8),
+        arrayBuffer: async () => {
+          read = true;
+          return new ArrayBuffer(8);
+        },
       } as unknown as Response;
       await expect(readCappedPrefix(fake, 1024)).rejects.toThrow(
         'unknown content length',
       );
+      expect(read).toBe(false);
     }
+  });
+
+  it('treats content-length equal to the cap as allowed and cap + 1 as over', async () => {
+    // The guard compares with `>`, so equality must pass. Without this pair a
+    // `>=` regression would reject exactly-at-cap bodies and nobody notices.
+    const cap = 1024;
+
+    let readExact = false;
+    const exact = {
+      body: null,
+      headers: new Headers({ 'content-length': String(cap) }),
+      arrayBuffer: async () => {
+        readExact = true;
+        return new ArrayBuffer(cap);
+      },
+    } as unknown as Response;
+    const prefix = await readCappedPrefix(exact, cap);
+    expect(readExact).toBe(true);
+    expect(prefix.byteLength).toBe(cap);
+
+    let readOver = false;
+    const over = {
+      body: null,
+      headers: new Headers({ 'content-length': String(cap + 1) }),
+      arrayBuffer: async () => {
+        readOver = true;
+        return new ArrayBuffer(cap + 1);
+      },
+    } as unknown as Response;
+    await expect(readCappedPrefix(over, cap)).rejects.toThrow('exceeds cap');
+    expect(readOver).toBe(false);
   });
 
   it('exposes the default cap as 24 MiB and honours it when maxBytes is omitted', async () => {
@@ -181,11 +228,24 @@ describe('readCappedPrefix', () => {
         controller.enqueue(new Uint8Array(1024).fill(1));
       },
     });
-    const response = new Response(stream);
+    // Spy on the reader's cancel(): the guard must cancel the body exactly
+    // once (in `finally`). A regression that cancels inside the read loop
+    // would still keep `produced` low, so the call count is the real contract.
+    const inner = stream.getReader();
+    const cancel = vi.fn(async () => {
+      await inner.cancel().catch(() => {});
+    });
+    const response = {
+      body: {
+        getReader: () => ({ read: () => inner.read(), cancel }),
+      },
+      headers: new Headers(),
+    } as unknown as Response;
     const prefix = await readCappedPrefix(response, 4096);
     expect(prefix.byteLength).toBe(4096);
     // 4 pulls = 4096 bytes; well under any unbounded drain.
     expect(produced).toBeLessThan(16);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });
 
