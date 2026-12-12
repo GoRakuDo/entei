@@ -685,33 +685,89 @@ pub(crate) struct StepObservation {
 /// stopping quickly once the cursor is parked on the final event.
 const STALL_EOF_STEPS: u32 = 200;
 
+/// Why the cue-stepping loop stopped.
+///
+/// The three reasons are **separate types, not a boolean**, because only
+/// [`TrackEnd::EofReached`] *proves* the walk reached the end of the track. The
+/// other two are heuristics that exist only because a **paused** mpv walk never
+/// raises `eof-reached` (probed: the playhead stays at 0, the cursor freezes on
+/// the last cue, and the property stays `no` until the session is destroyed).
+/// The caller maps them to different [`WalkExit`] variants so the difference
+/// survives into the exit value and the log line instead of being flattened
+/// into [`WalkExit::EndOfTrack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackEnd {
+    /// libmpv reported `eof-reached = yes`: the demuxer really did read to the
+    /// end of the file. The only *proof* of a completed walk.
+    EofReached,
+    /// `sub-start` held the same value for [`STALL_EOF_STEPS`] consecutive
+    /// steps after the cursor had advanced: the cursor is parked on the final
+    /// event, so no further cue will ever be shown.
+    Stalled,
+    /// `time-pos` reached `duration` (±0.5 s) **and** `sub-start` is frozen:
+    /// an independent run-off-the-end confirmation for sessions that neither
+    /// fire END_FILE nor report `eof-reached`.
+    AtEndFrozen,
+}
+
+impl TrackEnd {
+    /// Whether this stop is proof rather than a heuristic estimate.
+    pub(crate) fn is_eof_reached(self) -> bool {
+        matches!(self, TrackEnd::EofReached)
+    }
+
+    /// Short stable name for a log line.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            TrackEnd::EofReached => "eof-reached",
+            TrackEnd::Stalled => "stalled",
+            TrackEnd::AtEndFrozen => "at-end-frozen",
+        }
+    }
+}
+
 /// Whether the cue-stepping loop should stop after a step.
 ///
-/// Stops when the walk has run off the end of the track: the stall streak
-/// (counted ONLY after the cursor first advanced past `"0"`) exceeds
-/// [`STALL_EOF_STEPS`], the demuxer reports EOF, `sub-step` errors, or the
-/// cursor is confirmed frozen at the end of the timeline. Critically, a
-/// frozen `"0"` BEFORE the first real cue is demuxer warm-up, not EOF, and a
-/// *short* stall in `sub-start` is **not** EOF either: overlapping ASS events
-/// make `sub-start` repeat across several real, distinct cues, which is
-/// exactly what a low threshold used to misread as end-of-file.
+/// Stops when the walk has run off the end of the track: the demuxer reports
+/// EOF, the cursor is confirmed frozen at the end of the timeline, or the stall
+/// streak (counted ONLY after the cursor first advanced past `"0"`) exceeds
+/// [`STALL_EOF_STEPS`]. Critically, a frozen `"0"` BEFORE the first real cue is
+/// demuxer warm-up, not EOF, and a *short* stall in `sub-start` is **not** EOF
+/// either: overlapping ASS events make `sub-start` repeat across several real,
+/// distinct cues, which is exactly what a low threshold used to misread as
+/// end-of-file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepDecision {
     Continue,
-    Stop,
+    /// The walk ran off the end of the track; `end` records on what evidence.
+    Stop { end: TrackEnd },
 }
 
 pub(crate) fn decide_step(obs: StepObservation) -> StepDecision {
+    // Path 1 — proof: libmpv says the file was read to the end.
     if obs.eof_reached {
-        return StepDecision::Stop;
+        return StepDecision::Stop {
+            end: TrackEnd::EofReached,
+        };
     }
     // A frozen `"0"` (or empty) start BEFORE the first real cue is the
     // demuxer warming up, not end-of-file: keep stepping.
     if !obs.advanced {
         return StepDecision::Continue;
     }
-    if obs.at_end_frozen || obs.same_start_streak >= STALL_EOF_STEPS {
-        return StepDecision::Stop;
+    // Path 2 — heuristic: playhead parked at the end of the timeline with a
+    // frozen cursor.
+    if obs.at_end_frozen {
+        return StepDecision::Stop {
+            end: TrackEnd::AtEndFrozen,
+        };
+    }
+    // Path 3 — heuristic: the cursor has held one timestamp so long that only
+    // the final event can explain it.
+    if obs.same_start_streak >= STALL_EOF_STEPS {
+        return StepDecision::Stop {
+            end: TrackEnd::Stalled,
+        };
     }
     StepDecision::Continue
 }
@@ -909,19 +965,29 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) -> Resul
 
 /// How the paused cue walk ended.
 ///
-/// Only [`WalkExit::EndOfTrack`] — i.e. END_FILE with
-/// `reason == MPV_END_FILE_REASON_EOF`, or a confidently detected run off the
-/// end of the track (`eof-reached`) — means the walk visited every cue the track
-/// has. Every other variant is a **cap / timeout / error / shutdown / idle /
-/// non-EOF end-of-file**, i.e. the cue list is a prefix of the track; reporting
-/// it as success is the fail-open behaviour this type exists to make
-/// unrepresentable at the call site.
+/// A completed walk is either [`WalkExit::EndOfTrack`] — END_FILE with
+/// `reason == MPV_END_FILE_REASON_EOF` and a non-negative `error`, or
+/// `eof-reached` — or [`WalkExit::HeuristicEnd`], which is the end **inferred**
+/// from the cursor freezing because a paused walk never raises `eof-reached`.
+/// Both mean the walk visited every cue the track has. Every other variant is a
+/// **cap / timeout / error / shutdown / idle / non-EOF end-of-file**, i.e. the
+/// cue list is a prefix of the track; reporting it as success is the fail-open
+/// behaviour this type exists to make unrepresentable at the call site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WalkExit {
-    /// Ran off the end of the track: END_FILE with
-    /// `reason == MPV_END_FILE_REASON_EOF` (the decode loop's only completion
-    /// proof), or `decide_step` said `Stop` — which only `eof-reached` can do.
+    /// Ran off the end of the track **with proof**: END_FILE with
+    /// `reason == MPV_END_FILE_REASON_EOF` and `error >= 0` (the decode loop's
+    /// completion rule), or `eof-reached = yes`.
     EndOfTrack,
+    /// Ran off the end of the track **by inference**: [`TrackEnd::Stalled`] or
+    /// [`TrackEnd::AtEndFrozen`] — the cursor stopped moving, so nothing else
+    /// can follow. This is not proof of EOF; it exists because a paused mpv walk
+    /// leaves `eof-reached` at `no` and never fires END_FILE, so refusing the
+    /// heuristic would discard the whole cue list. A mid-file stall
+    /// misclassified as `Stalled` would therefore truncate the track — the
+    /// [`STALL_EOF_STEPS`] / pre-advance guards are what keep that from
+    /// happening.
+    HeuristicEnd { reason: &'static str },
     /// [`MAX_SUB_STEPS`] reached without reaching the end of the track.
     StepCap,
     /// [`SUB_CUE_TIMEOUT_SECS`] elapsed before the end of the track.
@@ -952,9 +1018,17 @@ pub(crate) enum WalkExit {
 }
 
 impl WalkExit {
-    /// Whether this exit proves the whole track was visited.
+    /// Whether this exit means the whole track was visited.
+    ///
+    /// `EndOfTrack` (proven) and `HeuristicEnd` (inferred from the cursor
+    /// freezing) are both `Ok`; every cap / timeout / error / shutdown / idle /
+    /// non-EOF END_FILE is not. See [`WalkExit::HeuristicEnd`] for why the
+    /// heuristic has to count as an end.
     pub(crate) fn is_complete(&self) -> bool {
-        matches!(self, WalkExit::EndOfTrack)
+        matches!(
+            self,
+            WalkExit::EndOfTrack | WalkExit::HeuristicEnd { .. }
+        )
     }
 }
 
@@ -968,6 +1042,12 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
         WalkExit::EndOfTrack => (
             "reached the end of the track".to_string(),
             "reaching the end of the track",
+        ),
+        // Unreachable: `HeuristicEnd` is a completed walk. Kept so the match
+        // stays total and a future caller that logs the exit has an arm.
+        WalkExit::HeuristicEnd { reason } => (
+            format!("reached the end of the track by the {reason} heuristic"),
+            "inferring the end of the track from a frozen cursor",
         ),
         WalkExit::StepCap => (
             "step cap reached before the end of the track".to_string(),
@@ -1009,14 +1089,20 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
 ///
 /// Pure, and built on [`decode_exit_for_event`] so the walk and the decode loop
 /// cannot disagree: **only** `END_FILE(reason == MPV_END_FILE_REASON_EOF)` with
-/// a non-negative `error` ends the track. Any other END_FILE (STOP / QUIT /
+/// a non-negative `error` (or `eof-reached`) proves the track was completed.
+/// Any other END_FILE (STOP / QUIT /
 /// ERROR / REDIRECT / unknown / negative error / no payload) becomes
 /// [`WalkExit::Failed`]; treating every END_FILE as success was the fail-open
 /// half of the asymmetry with [`require_complete_decode`].
 ///
 /// `decision` carries the one completion signal that is **not** an event —
-/// `eof-reached` via [`decide_step`] — and it only applies when the event itself
-/// carried no verdict (`MPV_EVENT_NONE`, or any event the walk ignores).
+/// `eof-reached` / the stall heuristics via [`decide_step`] — and it only
+/// applies when the event itself carried no verdict (`MPV_EVENT_NONE`, or any
+/// event the walk ignores). Its reason decides which completion it is: proof
+/// ([`TrackEnd::EofReached`] → [`WalkExit::EndOfTrack`]) or inference
+/// ([`TrackEnd::Stalled`] / [`TrackEnd::AtEndFrozen`] →
+/// [`WalkExit::HeuristicEnd`]). Flattening both into `EndOfTrack` let a mid-file
+/// stall be reported as a proven complete track.
 fn walk_exit_for_observation(
     event_id: c_int,
     end_file: Option<(c_int, c_int)>,
@@ -1034,8 +1120,14 @@ fn walk_exit_for_observation(
             DecodeExit::Failed { code, detail } => WalkExit::Failed { code, detail },
         });
     }
-    if decision == StepDecision::Stop {
-        return Some(WalkExit::EndOfTrack);
+    if let StepDecision::Stop { end } = decision {
+        return Some(if end.is_eof_reached() {
+            WalkExit::EndOfTrack
+        } else {
+            WalkExit::HeuristicEnd {
+                reason: end.reason(),
+            }
+        });
     }
     None
 }
@@ -1057,9 +1149,14 @@ fn walk_exit_for_observation(
 /// see [`WalkExit`] and [`walk_exit_error`]. The same applies to a session that
 /// shuts down or goes idle mid-walk, and to an END_FILE that did not carry
 /// `reason == MPV_END_FILE_REASON_EOF` (STOP / QUIT / ERROR / REDIRECT /
-/// unknown) or that carried a negative `error`. Completion is proven by
-/// END_FILE(reason=EOF) and `eof-reached` only — the same rule the decode loop
-/// uses in [`require_complete_decode`].
+/// unknown) or that carried a negative `error`.
+///
+/// Completion is proven by END_FILE(reason=EOF) and `eof-reached` — the same
+/// rule the decode loop uses in [`require_complete_decode`]. Because the walk
+/// runs **paused**, `eof-reached` never becomes `yes` (measured: the cursor
+/// freezes on the last cue at playhead 0 and the property stays `no`), so the
+/// frozen cursor is accepted as an **inferred** end ([`WalkExit::HeuristicEnd`])
+/// instead of discarding a fully walked track. That inference is logged.
 fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, MpvError> {
     let mut cues: Vec<ExtractedCue> = Vec::new();
     // De-dup against EVERY cue seen so far: overlapping ASS events can render
@@ -1124,7 +1221,13 @@ fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, Mp
             last_start = start;
             // `eof-reached` is the only completion signal that does not arrive as
             // an event, so it is read before the wait and folded into the same
-            // verdict below.
+            // verdict below. Reading it *before* `wait_event` means the property
+            // and ANY END_FILE delivered in this same iteration can be up to one
+            // `wait_event` timeout (10 ms) apart: they describe almost the same
+            // instant and, when they disagree, the END_FILE verdict wins (it is
+            // decided first) — if this iteration misses the transition, the next
+            // iteration reads the property again and picks it up. Nothing is
+            // lost: the loop only ends when one of the two fires.
             let eof_reached = session
                 .get_property("eof-reached")
                 .map(|value| value.trim() == "yes")
@@ -1174,6 +1277,17 @@ fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, Mp
         }
         WalkExit::StepCap
     };
+    // The end of the track was *inferred*, not proven (a paused walk never
+    // raises `eof-reached`). Kept out of `walk_exit_error` because this is not
+    // an error path, but a log line is the only way a reader can tell a
+    // heuristic end from a proven one.
+    if let WalkExit::HeuristicEnd { reason } = &exit {
+        eprintln!(
+            "tauri-plugin-mpv: subtitle cue walk ended on the '{reason}' heuristic after {} cue(s); \
+             `eof-reached` does not fire on a paused walk, so the end of the track was inferred",
+            cues.len()
+        );
+    }
     if !exit.is_complete() {
         return Err(MpvError::Command {
             op: "extract cues".to_string(),
@@ -2282,7 +2396,7 @@ mod tests {
 
     #[test]
     fn eof_stops_the_walk() {
-        // `eof-reached = yes` ends the walk.
+        // `eof-reached = yes` ends the walk — as a *proven* end.
         assert_eq!(
             decide_step(StepObservation {
                 eof_reached: true,
@@ -2290,9 +2404,12 @@ mod tests {
                 advanced: true,
                 at_end_frozen: false,
             }),
-            StepDecision::Stop
+            StepDecision::Stop {
+                end: TrackEnd::EofReached
+            }
         );
-        // A long stall in `sub-start` (run-off-the-end) stops the walk.
+        // A long stall in `sub-start` (run-off-the-end) also stops the walk,
+        // but only as the `stalled` heuristic.
         assert_eq!(
             decide_step(StepObservation {
                 eof_reached: false,
@@ -2300,8 +2417,46 @@ mod tests {
                 advanced: true,
                 at_end_frozen: false,
             }),
-            StepDecision::Stop
+            StepDecision::Stop {
+                end: TrackEnd::Stalled
+            }
         );
+    }
+
+    #[test]
+    fn the_three_stop_paths_stay_distinguishable() {
+        // The reason has to survive `decide_step`: folding it into a bare
+        // `Stop` let a mid-file stall be reported as a proven end of track.
+        let eof = decide_step(StepObservation {
+            eof_reached: true,
+            same_start_streak: 0,
+            advanced: true,
+            at_end_frozen: false,
+        });
+        let at_end = decide_step(StepObservation {
+            eof_reached: false,
+            same_start_streak: 3,
+            advanced: true,
+            at_end_frozen: true,
+        });
+        let stalled = decide_step(StepObservation {
+            eof_reached: false,
+            same_start_streak: STALL_EOF_STEPS,
+            advanced: true,
+            at_end_frozen: false,
+        });
+        assert_eq!(eof, StepDecision::Stop { end: TrackEnd::EofReached });
+        assert_eq!(at_end, StepDecision::Stop { end: TrackEnd::AtEndFrozen });
+        assert_eq!(stalled, StepDecision::Stop { end: TrackEnd::Stalled });
+        assert_ne!(eof, at_end);
+        assert_ne!(at_end, stalled);
+        // Only `eof-reached` is proof.
+        assert!(TrackEnd::EofReached.is_eof_reached());
+        assert!(!TrackEnd::Stalled.is_eof_reached());
+        assert!(!TrackEnd::AtEndFrozen.is_eof_reached());
+        assert_eq!(TrackEnd::EofReached.reason(), "eof-reached");
+        assert_eq!(TrackEnd::Stalled.reason(), "stalled");
+        assert_eq!(TrackEnd::AtEndFrozen.reason(), "at-end-frozen");
     }
 
     #[test]
@@ -2353,7 +2508,9 @@ mod tests {
                 advanced: false,
                 at_end_frozen: false,
             }),
-            StepDecision::Stop
+            StepDecision::Stop {
+                end: TrackEnd::EofReached
+            }
         );
     }
 
@@ -2368,7 +2525,9 @@ mod tests {
                 advanced: true,
                 at_end_frozen: true,
             }),
-            StepDecision::Stop
+            StepDecision::Stop {
+                end: TrackEnd::AtEndFrozen
+            }
         );
         // Same playhead position but the cursor NOT frozen is mid-file (last
         // cue still rendering): continue.
@@ -2495,6 +2654,16 @@ mod tests {
     #[test]
     fn walk_exit_only_accepts_a_run_off_the_end() {
         assert!(WalkExit::EndOfTrack.is_complete());
+        // The inferred end is a completed walk too — otherwise a paused walk
+        // (which never raises `eof-reached`) would return nothing at all.
+        assert!(WalkExit::HeuristicEnd {
+            reason: "stalled"
+        }
+        .is_complete());
+        assert!(WalkExit::HeuristicEnd {
+            reason: "at-end-frozen"
+        }
+        .is_complete());
         for partial in [
             WalkExit::StepCap,
             WalkExit::Timeout,
@@ -2502,8 +2671,10 @@ mod tests {
             WalkExit::StepFailed,
             WalkExit::Shutdown,
             WalkExit::Idle,
+            // `code` is the mpv **error** code slot, not the end-file reason:
+            // the reason only ever appears in `detail`.
             WalkExit::Failed {
-                code: MPV_END_FILE_REASON_STOP,
+                code: -13,
                 detail: "end-of-file reason STOP".to_string(),
             },
         ] {
@@ -2620,10 +2791,54 @@ mod tests {
                 MPV_EVENT_SHUTDOWN,
                 None,
                 fake_error_string,
-                StepDecision::Stop,
+                StepDecision::Stop {
+                    end: TrackEnd::EofReached
+                },
             ),
             Some(WalkExit::Shutdown)
         );
+    }
+
+    #[test]
+    fn only_an_eof_stepped_stop_is_a_proven_end_of_track() {
+        // `eof-reached` is proof and maps to `EndOfTrack`.
+        assert_eq!(
+            walk_exit_for_observation(
+                MPV_EVENT_NONE,
+                None,
+                fake_error_string,
+                StepDecision::Stop {
+                    end: TrackEnd::EofReached
+                },
+            ),
+            Some(WalkExit::EndOfTrack)
+        );
+        // The stall / at-end heuristics are the *inferred* end: they must not
+        // masquerade as `EndOfTrack`, but they must still complete the walk
+        // (a paused walk never raises `eof-reached`, so refusing them would
+        // discard the entire cue list).
+        for (end, reason) in [
+            (TrackEnd::Stalled, "stalled"),
+            (TrackEnd::AtEndFrozen, "at-end-frozen"),
+        ] {
+            let exit = walk_exit_for_observation(
+                MPV_EVENT_NONE,
+                None,
+                fake_error_string,
+                StepDecision::Stop { end },
+            )
+            .expect("a stepped stop always yields a verdict");
+            assert_eq!(
+                exit,
+                WalkExit::HeuristicEnd { reason },
+                "{end:?} must stay distinguishable from a proven end"
+            );
+            assert_ne!(exit, WalkExit::EndOfTrack);
+            assert!(
+                exit.is_complete(),
+                "{end:?} still completes the walk (is_complete == true)"
+            );
+        }
     }
 
     #[test]
@@ -2636,7 +2851,12 @@ mod tests {
             advanced: false,
             at_end_frozen: false,
         });
-        assert_eq!(stop, StepDecision::Stop);
+        assert_eq!(
+            stop,
+            StepDecision::Stop {
+                end: TrackEnd::EofReached
+            }
+        );
         assert_eq!(
             walk_exit_for_observation(MPV_EVENT_NONE, None, fake_error_string, stop),
             Some(WalkExit::EndOfTrack),
@@ -2699,6 +2919,7 @@ mod tests {
         // ignore the real shutdown and wait out its 10-minute timeout, and made
         // the cue walk abort a healthy walk on a tick. Pinning the numbers here
         // keeps that mistake from coming back unnoticed.
+        assert_eq!(MPV_EVENT_NONE, 0, "MPV_EVENT_NONE");
         assert_eq!(MPV_EVENT_SHUTDOWN, 1, "MPV_EVENT_SHUTDOWN");
         assert_eq!(MPV_EVENT_END_FILE, 7, "MPV_EVENT_END_FILE");
         assert_eq!(MPV_EVENT_IDLE, 11, "MPV_EVENT_IDLE");
