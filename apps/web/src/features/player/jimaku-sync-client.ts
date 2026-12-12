@@ -178,12 +178,24 @@ export async function jimakuSyncToAudio(
  *
  * `trackId` is an mpv subtitle/audio track id; `null` lets the engine prefer
  * the Japanese audio track. `vad` mirrors `jimakuSyncToAudio`.
+ *
+ * `path` may be ANY URL libmpv can open — not just a filesystem path. Torrent
+ * playback uses the local relay URL (`http://127.0.0.1:<port>/…`), which mpv
+ * streams from the same way it opens a file.
+ *
+ * `maxWindows` caps how many sampled windows the engine decodes (`None` = the
+ * default head/middle/tail, `Some(1)` = head only). Head-only is the torrent
+ * contract: reading the middle/tail makes the relay fetch the BACK of a file
+ * that is still downloading.
  */
 export async function jimakuSyncToAudioFromFile(
   path: string,
   driftCues: SubtitleCue[],
   trackId: number | null,
-  opts?: { onProgress?: (p: JimakuSyncProgress) => void },
+  opts?: {
+    onProgress?: (p: JimakuSyncProgress) => void;
+    maxWindows?: number;
+  },
 ): Promise<SubtitleCue[]> {
   if (!isTauri()) {
     throw new Error('subtitle sync requires the Entei app');
@@ -202,6 +214,8 @@ export async function jimakuSyncToAudioFromFile(
       // Rust treats `None` / `""` the same (default EarshotVad); omit when
       // unset so the payload stays minimal.
       vad: null,
+      // `null` keeps the default three windows; a number caps the sample count.
+      max_windows: opts?.maxWindows ?? null,
     });
     return normalizeCues(raw);
   } finally {

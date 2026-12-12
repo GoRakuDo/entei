@@ -3834,16 +3834,26 @@ export default function PlayerApp() {
         return;
       }
       // route.kind === 'sub-to-audio'
-      if (physicalPath) {
+      // Torrent media has no filesystem path: it lives behind the local relay
+      // (`http://127.0.0.1:<port>/…`) and libmpv opens that URL directly, so
+      // the audio track decodes in-process exactly like a local file.
+      // Only the HEAD window is sampled there: middle/tail would make the
+      // relay fetch the back half of a file that is still downloading. One
+      // global shift is all the default params estimate anyway (split_penalty
+      // = i64::MAX), so head-only keeps the offset usable.
+      const nativeTarget =
+        physicalPath ?? (isTorrent ? torrentSession.mediaUrl : null);
+      if (nativeTarget) {
         // libmpv decodes every container Chromium cannot — MKV / FLAC / Opus
         // included — so no `isWebAudioDecodableFile` gate here. The PCM is
         // decoded and consumed in-process on the Rust side (`jimaku_sync_to_
         // audio_from_file`); nothing crosses IPC, so peak memory stays flat
         // regardless of runtime.
         const synced = await syncSubtitleToAudioFromFile(
-          physicalPath,
+          nativeTarget,
           parsed.cues,
           null,
+          physicalPath ? undefined : { maxWindows: 1 },
         );
         applySyncedCues(synced);
         return;
@@ -3880,6 +3890,7 @@ export default function PlayerApp() {
     mpvDuration,
     runSync,
     torrentSession.active,
+    torrentSession.mediaUrl,
   ]);
 
   /**

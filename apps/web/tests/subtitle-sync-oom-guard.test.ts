@@ -206,13 +206,25 @@ describe('routeSubtitleSync', () => {
     expect(route).toEqual({ kind: 'toast', reason: 'no-reference' });
   });
 
-  it('torrent + audio → toast audio-unavailable (existing contract)', () => {
+  it('torrent + audio → sub-to-audio (relay URL is libmpv-reachable)', () => {
+    // The relay serves the torrent over `http://127.0.0.1:<port>/…`, which
+    // libmpv opens like a file, so audio sync is no longer blocked.
     const route = routeSubtitleSync({
       ...base,
       mode: 'audio',
       torrentSessionActive: true,
     });
-    expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('torrent + audio + reference → sub-to-audio (explicit audio ignores the reference)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      torrentSessionActive: true,
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
   });
 
   it('torrent + auto → sub-to-sub when a reference is present', () => {
@@ -224,11 +236,29 @@ describe('routeSubtitleSync', () => {
     expect(route).toEqual({ kind: 'sub-to-sub' });
   });
 
-  it('torrent + auto + no reference → toast no-reference (existing contract)', () => {
+  it('torrent + auto + embedded subtitle → sub-to-sub (reference wins over audio)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      torrentSessionActive: true,
+      hasEmbeddedSubtitle: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('torrent + auto + no reference → sub-to-audio (no longer a toast)', () => {
     const route = routeSubtitleSync({
       ...base,
       torrentSessionActive: true,
       hasReferenceText: false,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('torrent + subtitle mode → no-reference toast still fires', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'subtitle',
+      torrentSessionActive: true,
     });
     expect(route).toEqual({ kind: 'toast', reason: 'no-reference' });
   });

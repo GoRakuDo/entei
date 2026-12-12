@@ -357,17 +357,24 @@ Magnet で動画選択 → 再生開始（既存・progressive・serveTorrentMed
   以後も静かに更新を継続。ローカル（従来のボタン同期・applySyncedSubtitle）は
   成功 Toast「字幕同期成功!」を維持。
 
-### 10.4 Magnet での音声ベース無効化
+### 10.4 Magnet での音声ベース（2026-02 更新・無効化を撤去）
 
-Magnet 再生では**音声ベースの字幕同期（sub-to-audio）を無効化**する。
+> **旧仕様（〜2026-01）**: Magnet 再生では sub-to-audio を無効化し、音声モード選択時に
+> Toast「Magnet では音声ベースの同期は利用できません」を出していた。理由は
+> 「DL 完了 + 全編 PCM 変換 + VAD」が必要という前提だった。
+>
+> **現仕様**: この前提は解消済み。libmpv は relay URL（`http://127.0.0.1:<port>/…`）を
+> 直接開けるので PCM 変換は Rust 内で完結し、さらに窓サンプリングで**全編デコードはしない**。
+> torrent では **head 窓のみ**（`max_windows = Some(1)`）を読むため、DL 未完のファイル後半を
+> relay が取りに行かない。詳細は **§14**。
 
-- 理由: 音声ベースは「DL 完了 + 全編 PCM 変換 + VAD」が必要。
-  DL 済み部分だけでは VAD（音声活動検出）が不正確で、同期精度が出ない。
 - 挙動:
-  - 音声モード選択時（Magnet 再生中）: Toast「Magnet では音声ベースの
-    同期は利用できません。字幕モードを使用してください」（ローカルは従来どおり）。
-  - 自動モード（Magnet 再生中）: 字幕 LazySync を優先・音声フォールバックなし。
-- ローカル動画は従来どおり音声ベース（sub-to-audio）を使用可能。
+  - 音声モード選択時（Magnet 再生中）: **sub-to-audio**（head 窓のみ）。
+  - 自動モード（Magnet 再生中）: 参照字幕（ユーザー選択 or torrent のサイドカー字幕）が
+    あれば **sub-to-sub**、無ければ **sub-to-audio**。
+  - 字幕モード選択時で参照字幕が無い場合のみ Toast「参照字幕なし」
+    （`playerUI.subtitleSyncNoReference`）。
+- ローカル動画は従来どおり音声ベース（sub-to-audio・3 窓）を使用可能。
 
 ### 10.5 ローカル動画（2026-11 更新・libmpv 抽出へ移行）
 
@@ -458,7 +465,7 @@ Chromium の `decodeAudioData` は Matroska/MPEG-TS 系を開けない。デコ�
 
 ### 10.8.5 テスト
 
-`apps/web/tests/subtitle-sync-oom-guard.test.ts`（22 件）: 拡張子判定・URL クエリ/ハッシュ・fail-closed、prefix 読みの切り捨て/未満/`body` 無し/上限到達で早期 cancel、`routeSubtitleSync` の決定表（auto×MKV×参照有無、auto×MP4、audio×MKV、torrent+audio、torrent+auto、subtitle モード）、`estimateLazySyncOffsetDirect` の戻り値形状と `lazysync_native_estimate` trace ペイロード。
+`apps/web/tests/subtitle-sync-oom-guard.test.ts`（22 件）: 拡張子判定・URL クエリ/ハッシュ・fail-closed、prefix 読みの切り捨て/未満/`body` 無し/上限到達で早期 cancel、`routeSubtitleSync` の決定表（auto×MKV×参照有無、auto×MP4、audio×MKV、torrent+audio → sub-to-audio、torrent+auto×参照有無、subtitle モード）、`estimateLazySyncOffsetDirect` の戻り値形状と `lazysync_native_estimate` trace ペイロード。
 
 ## 11. YouTube ASR Rolling Caption Dedup（2026-08-21）
 
@@ -608,3 +615,72 @@ cue が薄い場合は音声ベース同期へフォールバックする方が�
 **本タスクでの実測**: 上記の PCM 経路について 4 時間相当の連結 WAV を用いたピークメモリ測定は
 **未計測**（外部計測 crate の build が 5 分でタイムアウト）。`extract.rs` の module doc に残る
 既知の実測（5.7 分トラックを ~9 秒で WAV 化）のみが参考値。
+
+## 14. Torrent 動画の音声ベース同期（head 窓のみ・2026-02）
+
+### 14.1 撤去した制限
+
+`routeSubtitleSync` は以前 `torrentSessionActive && mode === 'audio'` を
+`{ kind: 'toast', reason: 'audio-unavailable' }` で塞いでいた（memory #1823: 「Magnet の
+sub-to-audio はストリーミング中の全 DL 負荷回避のため無効化」）。この前提は**技術的に解消済み**:
+
+1. 音声抽出は libmpv が **URL を直接開ける**。`jimaku_sync_to_audio_from_file` は
+   `loadfile` に渡すだけなので、torrent の relay URL（`http://127.0.0.1:<port>/…`）は
+   ローカルファイルと同じ経路でデコードできる。
+2. 音声同期は**窓サンプリング**（head/middle/tail × `SYNC_PROBE_SECS = 180` 秒）に変更され、
+   全編デコードはしない。
+
+ただし middle / tail を読むと relay が**ファイル後半を取りに行く**（DL 未完なら待ちが発生）。
+そこで torrent では**head 窓だけ**をサンプリングする。
+
+### 14.2 `max_windows`（新引数）
+
+`jimaku_sync_to_audio_from_file(path, drift_cues, track_id, vad, max_windows)`:
+
+| `max_windows` | 挙動 | 用途 |
+| --- | --- | --- |
+| `None`（既定） | 従来どおり head / middle / tail（短尺は全体 1 窓） | ローカルファイル / 物理パスあり |
+| `Some(1)` | `[0, probe]` の head 窓のみ | **torrent（relay URL）** |
+| `Some(0)` | `Some(1)` にクランプ（サンプリング無効化は不可） | — |
+
+実装は純関数 `tauri_plugin_mpv::extract::limit_windows(windows, max_windows)`
+（`sync_windows` は昇順を返すので truncate で head が残る）。head だけでも実害が小さい理由:
+既定の `JimakuSyncParams` は `split_penalty = i64::MAX` で**全体シフト 1 本**を強制するため、
+middle/tail は精度を上げるのではなく fps 比判定にしか寄与せず、その比も捨てられる。
+
+### 14.3 Web 側の経路
+
+`handleSyncSubtitle` の sub-to-audio 分岐:
+
+```ts
+const nativeTarget = physicalPath ?? (isTorrent ? torrentSession.mediaUrl : null);
+if (nativeTarget) {
+  await syncSubtitleToAudioFromFile(nativeTarget, parsed.cues, null,
+    physicalPath ? undefined : { maxWindows: 1 });
+  return;
+}
+```
+
+- 物理パスあり（Desktop ローカル）→ 物理パス + 3 窓（従来どおり）。
+- torrent（物理パスなし）→ `torrentSession.mediaUrl`（relay URL）+ 1 窓。
+- どちらも無い `blob:` / `asset:` は従来の `fetch` + `readCappedPrefix` + `decodeToMono16k`。
+
+### 14.4 ルーティング（`routeSubtitleSync`）
+
+- `torrentSessionActive` のブロックは撤去。torrent では
+  - `mode === 'audio'` → **`sub-to-audio`**（明示 audio は参照字幕を無視。ローカルと同一契約）
+  - それ以外 → 参照字幕（ユーザー選択 or 内蔵）があれば **`sub-to-sub`**、無ければ **`sub-to-audio`**
+- 残る `audio-unavailable` Toast は **torrent ではない**ケースのみ（物理パスも無く、かつ
+  `blob:` / `asset:` の MKV 等デコード不能コンテナ）。文言から torrent への言及を撤去し、
+  `playerUI.subtitleSyncAudioUnavailable` を「このファイルでは音声ベースの同期は利用できません」
+  に変更（ja / en / id 3 言語、キー数は不変）。
+- `no-reference` Toast（参照字幕も内蔵字幕も無い）は**そのまま残す**。
+
+### 14.5 テスト
+
+- `apps/web/tests/subtitle-sync-oom-guard.test.ts`: torrent + audio → `sub-to-audio`、
+  torrent + auto + 参照 → `sub-to-sub`、torrent + auto + 内蔵 → `sub-to-sub`、
+  torrent + auto + 参照なし → `sub-to-audio`、torrent + subtitle モード + 参照なし →
+  `no-reference` Toast。
+- Rust: `plugins/tauri-plugin-mpv/src/extract.rs` に `limit_windows` の単体テスト
+  （`Some(1)` で 1 窓・`None` で 3 窓・`Some(0)` は 1 窓・過大な上限は無変化・空入力は空）。

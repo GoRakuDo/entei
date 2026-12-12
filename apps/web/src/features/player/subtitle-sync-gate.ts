@@ -55,6 +55,12 @@ export type SubtitleSyncRoute =
  *   existing "audio unavailable" message.
  * - Everything else keeps its previous route.
  *
+ * Torrent sessions are NOT excluded from audio sync any more. The relay URL
+ * (`http://127.0.0.1:<port>/…`) is libmpv-reachable, so the engine decodes the
+ * audio track straight from it; the caller caps that path to the HEAD window so
+ * a still-downloading file is never pulled from its tail (see
+ * `handleSyncSubtitle`). A reference subtitle still wins over audio.
+ *
  * Both new flags default to `false` so existing callers keep the exact
  * pre-libmpv decision table (see tests/subtitle-sync-oom-guard.test.ts).
  */
@@ -79,10 +85,18 @@ export function routeSubtitleSync(args: {
   // Embedded tracks count as a reference: `auto` can sync sub-to-sub against
   // them without the user picking a sidecar file.
   const hasReference = hasReferenceText || hasEmbeddedSubtitle;
-  if (torrentSessionActive && mode === 'audio') {
-    return { kind: 'toast', reason: 'audio-unavailable' };
+  // Torrent: the relay URL is libmpv-reachable, so audio sync is available.
+  // A reference subtitle still wins; an EXPLICIT `audio` mode keeps ignoring
+  // it, exactly like the local-file branch below. An explicit `subtitle` mode
+  // with nothing to sync against still toasts `no-reference`.
+  if (torrentSessionActive) {
+    if (mode === 'audio') return { kind: 'sub-to-audio' };
+    if (hasReference) return { kind: 'sub-to-sub' };
+    return mode === 'subtitle'
+      ? { kind: 'toast', reason: 'no-reference' }
+      : { kind: 'sub-to-audio' };
   }
-  if (torrentSessionActive || mode === 'subtitle') {
+  if (mode === 'subtitle') {
     return hasReference
       ? { kind: 'sub-to-sub' }
       : { kind: 'toast', reason: 'no-reference' };

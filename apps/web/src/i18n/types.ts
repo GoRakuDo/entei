@@ -141,7 +141,7 @@ export interface Dictionary {
     subtitleSyncSuccess: string;
     subtitleSyncNoReference: string;
     subtitleSyncNoSubtitle: string;
-    /** Audio-based subtitle sync is unavailable for torrents. */
+    /** Audio-based subtitle sync is unavailable for this file's container. */
     subtitleSyncAudioUnavailable: string;
     /** Embedded subtitle track too sparse; falling back to audio sync. */
     subtitleSyncEmbeddedTooSparse: string;

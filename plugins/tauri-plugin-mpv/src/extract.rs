@@ -1347,6 +1347,29 @@ pub fn sync_windows(duration_sec: f64, probe_secs: f64) -> Vec<AudioWindow> {
     windows
 }
 
+/// Cap a window set to at most `max_windows` — the head-first sample budget.
+///
+/// [`sync_windows`] returns its windows sorted ascending, so truncating keeps
+/// the head window (`[0, probe]`) and drops middle/tail. Head-only estimation is
+/// enough because the default sync params force a single global shift
+/// (`split_penalty = i64::MAX`), so extra windows only refine a ratio that is
+/// discarded anyway.
+///
+/// `None` keeps every window (the default three-window sample); `Some(0)` is
+/// clamped to `Some(1)` so a caller can never silently disable sampling.
+/// Torrent playback uses `Some(1)`: reading the middle/tail would make the
+/// local relay fetch the back of a file that is still downloading.
+pub fn limit_windows(windows: Vec<AudioWindow>, max_windows: Option<usize>) -> Vec<AudioWindow> {
+    match max_windows {
+        Some(max) => {
+            let mut windows = windows;
+            windows.truncate(max.max(1));
+            windows
+        }
+        None => windows,
+    }
+}
+
 /// Blocking duration probe: [`mpv_probe_audio_meta`] without crossing IPC.
 ///
 /// Window-sampled sync needs the media duration to place its windows, and
@@ -1737,6 +1760,29 @@ mod tests {
         let w = sync_windows(100.0, 180.0);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].length_sec, 100.0);
+    }
+
+    #[test]
+    fn limit_windows_head_only_keeps_the_first_window() {
+        // Default three-window sample, capped to the head sample (torrent).
+        let limited = limit_windows(sync_windows(1422.0, 180.0), Some(1));
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].start_sec, 0.0);
+        assert_eq!(limited[0].length_sec, 180.0);
+    }
+
+    #[test]
+    fn limit_windows_none_and_clamps_keep_the_default_sample() {
+        // `None` = unchanged (local file: head / middle / tail).
+        assert_eq!(limit_windows(sync_windows(1422.0, 180.0), None).len(), 3);
+        // `Some(0)` cannot disable sampling.
+        assert_eq!(limit_windows(sync_windows(1422.0, 180.0), Some(0)).len(), 1);
+        // A budget larger than the window count is a no-op.
+        assert_eq!(limit_windows(sync_windows(1422.0, 180.0), Some(9)).len(), 3);
+        // Short media already has one whole-file window either way.
+        assert_eq!(limit_windows(sync_windows(400.0, 180.0), Some(1)).len(), 1);
+        // Empty input stays empty.
+        assert!(limit_windows(Vec::new(), Some(1)).is_empty());
     }
 
     #[test]

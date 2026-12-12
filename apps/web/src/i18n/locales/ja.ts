@@ -328,7 +328,7 @@ export const ja: Dictionary = {
     subtitleSyncNoReference: 'この動画のベース字幕はないため同期されない',
     subtitleSyncNoSubtitle: '字幕が読み込まれていません',
     subtitleSyncAudioUnavailable:
-      'Torrent では音声ベースの同期は利用できません。字幕モードを使用してください。',
+      'このファイルでは音声ベースの同期は利用できません。字幕モードを使用してください。',
     subtitleSyncEmbeddedTooSparse:
       '内蔵字幕が少ないので音声で同期します',
     trackerLabel: 'トラッカー',

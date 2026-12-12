@@ -600,6 +600,13 @@ fn spans_within_window(
 ///
 /// Decode cost is flat in media duration; peak memory is one window
 /// (≈ 11.5 MB of f32). The heavy work runs on the blocking pool.
+///
+/// `max_windows` caps the sample budget: `None` keeps the default
+/// head/middle/tail probe, `Some(1)` decodes ONLY the head window. Torrent
+/// playback passes `Some(1)` — the media is served by the local relay while it
+/// is still downloading, so touching the middle/tail would pull the back of the
+/// file. Head-only still yields a usable offset because the default params
+/// force a single global shift ([`tauri_plugin_mpv::extract::limit_windows`]).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 async fn jimaku_sync_to_audio_from_file<R: Runtime>(
@@ -608,6 +615,7 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
     drift_cues: Vec<SubtitleCue>,
     track_id: Option<i64>,
     vad: Option<String>,
+    max_windows: Option<usize>,
 ) -> Result<Vec<SubtitleCue>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let vad = vad.filter(|v| !v.is_empty());
@@ -616,8 +624,10 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
         // 1. Duration probe — the windows need it. Fail closed on a bad probe.
         let meta =
             tauri_plugin_mpv::extract::probe_audio_meta_blocking(&path, track_id)?;
-        let windows =
-            tauri_plugin_mpv::extract::sync_windows(meta.duration_sec, SYNC_PROBE_SECS);
+        let windows = tauri_plugin_mpv::extract::limit_windows(
+            tauri_plugin_mpv::extract::sync_windows(meta.duration_sec, SYNC_PROBE_SECS),
+            max_windows,
+        );
         if windows.is_empty() {
             return Err("could not determine the media duration for windowed sync".to_string());
         }

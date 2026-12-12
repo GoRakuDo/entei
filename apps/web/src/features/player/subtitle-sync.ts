@@ -30,6 +30,13 @@ export type { JimakuSyncProgress };
 export interface SubtitleSyncOptions {
   /** Sub-to-audio progress: `stage` is "vad" | "align". */
   onProgress?: (stage: string, fraction: number) => void;
+  /**
+   * `syncSubtitleToAudioFromFile` only: cap the number of sampled windows the
+   * engine decodes. Omitted = the default head/middle/tail; `1` = head only.
+   * Torrent passes `1` because the relay would otherwise pull the tail of a
+   * file that is still downloading.
+   */
+  maxWindows?: number;
 }
 
 /**
@@ -66,6 +73,7 @@ export function syncSubtitleToAudio(
  * decoded in-process on the Rust side (PCM never crosses IPC). Use this for
  * MKV / long files where materialising PCM in the webview is wasteful.
  * `trackId` is an mpv audio track id; `null` lets the engine prefer Japanese.
+ * `path` may be a filesystem path or any libmpv-openable URL (torrent relay).
  */
 export function syncSubtitleToAudioFromFile(
   path: string,
@@ -75,5 +83,6 @@ export function syncSubtitleToAudioFromFile(
 ): Promise<SubtitleCue[]> {
   return syncToAudioFromFile(path, driftCues, trackId, {
     onProgress: (p) => options.onProgress?.(p.stage, p.fraction),
+    maxWindows: options.maxWindows,
   });
 }
