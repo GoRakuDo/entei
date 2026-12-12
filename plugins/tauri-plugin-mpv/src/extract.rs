@@ -1165,6 +1165,17 @@ pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> 
     if bytes_per_frame == 0 {
         return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
     }
+    // Fail closed on a truncated `data` chunk **before** the clamped slice is
+    // used. `data_len` is the number of bytes actually readable (clamped to the
+    // parsed buffer), `data_len_declared` is what the RIFF header promises; the
+    // two differ only when the file is short, and a short file would otherwise
+    // decode as a shorter-but-complete clip. Same rule as `stream_wav_frames`.
+    if wav.data_len as u64 != wav.data_len_declared {
+        return Err(MpvError::Invalid(format!(
+            "the WAV data chunk is truncated: the header declares {} bytes but only {} are present",
+            wav.data_len_declared, wav.data_len
+        )));
+    }
     let data = &bytes[wav.data_start..wav.data_start + wav.data_len];
     if data.len() < bytes_per_frame {
         return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
@@ -2643,6 +2654,39 @@ mod tests {
     fn parse_wav_rejects_non_wav_input() {
         assert!(parse_wav_to_16k_mono(b"not a wav").is_err());
         assert!(parse_wav_to_16k_mono(&[]).is_err());
+    }
+
+    #[test]
+    fn parse_wav_to_16k_mono_rejects_a_truncated_data_chunk() {
+        // The header declares 16 bytes (4 frames) but only 12 bytes (3 frames)
+        // are present: a decode cut short on disk, whose header still looks
+        // valid. The clamped `data_len` (12) must not be accepted as a complete
+        // 3-frame clip.
+        let bytes = mono_float_wav(&[0.1, 0.2, 0.3], 16, &[]);
+        let err = parse_wav_to_16k_mono(&bytes)
+            .expect_err("a data chunk shorter than declared is a truncated decode");
+        let message = err.message();
+        assert!(message.contains("truncated"), "got: {message}");
+        assert!(
+            message.contains("declares 16 bytes") && message.contains("only 12"),
+            "the message must state the declared and the readable length: {message}"
+        );
+    }
+
+    #[test]
+    fn parse_wav_to_16k_mono_accepts_a_complete_data_chunk() {
+        // 4 frames declared and 4 frames present, followed by a LIST chunk: the
+        // truncation guard must not fire, and the trailing metadata must stay
+        // undecoded.
+        let mut trailer = Vec::new();
+        trailer.extend_from_slice(b"LIST");
+        trailer.extend_from_slice(&4_u32.to_le_bytes());
+        trailer.extend_from_slice(b"INFO");
+        let bytes = mono_float_wav(&[0.1, 0.2, 0.3, 0.4], 16, &trailer);
+        let pcm = parse_wav_to_16k_mono(&bytes).expect("a complete data chunk decodes");
+        assert_eq!(pcm.sample_rate, 16_000);
+        assert_eq!(pcm.samples.len(), 4, "only the data chunk is decoded");
+        assert!((pcm.samples[3] - 0.4).abs() < 1e-6);
     }
 
     #[test]
