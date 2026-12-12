@@ -31,10 +31,15 @@ export interface DecodedAudio {
 /** Hard upper bound for the audio-sync prefix read (24 MiB). */
 export const AUDIO_SYNC_MAX_BYTES = 24 * 1024 * 1024;
 
-/** Extensions whose containers Chromium can hand to `decodeAudioData`. */
+/** Extensions whose containers Chromium can hand to `decodeAudioData`.
+ *  `m4b` is listed because it is an ISO-BMFF (MOV/MP4) file like `m4a` —
+ *  Chromium's `AudioFileReader` + FFmpegGlue sniffs the container bytes
+ *  (`container_names::DetermineContainer` → kContainerMOV), not the
+ *  extension, so an AAC-in-MP4 audiobook decodes the same way. */
 const WEB_AUDIO_DECODABLE = new Set([
   'mp4',
   'm4a',
+  'm4b',
   'webm',
   'ogg',
   'oga',
@@ -120,8 +125,13 @@ export function isWebAudioDecodableFile(nameOrUrl: string): boolean {
 
 /**
  * Stream at most `maxBytes` from `response.body`, cancel the reader, and
- * return the prefix as an ArrayBuffer. Falls back to `arrayBuffer()` (sliced
- * to `maxBytes`) only when the runtime gives us no body stream.
+ * return the prefix as an ArrayBuffer.
+ *
+ * `maxBytes` is a HARD upper bound: when the runtime gives us no body stream
+ * only `content-length` can prove the size, so a body-less response is read
+ * through `arrayBuffer()` solely when that header is present and within the
+ * cap. An unknown (or oversized) content length throws — allocating an
+ * unbounded buffer is exactly the OOM this guard exists to prevent.
  *
  * Never throws on a truncated body — the partial prefix is a legitimate
  * return value; the downstream VAD consumes the leading window only.
@@ -132,6 +142,20 @@ export async function readCappedPrefix(
 ): Promise<ArrayBuffer> {
   const body = response.body;
   if (!body) {
+    // Fail-closed on a size we cannot prove before allocating.
+    const header = response.headers?.get('content-length')?.trim() ?? '';
+    const declared = header === '' ? Number.NaN : Number(header);
+    if (!Number.isFinite(declared) || declared < 0) {
+      throw new Error(
+        'audio-sync prefix read: unknown content length (fail-closed)',
+      );
+    }
+    if (declared > maxBytes) {
+      throw new Error(
+        `audio-sync prefix read: content length ${declared} exceeds cap ${maxBytes}`,
+      );
+    }
+    // `content-length` can lie; the slice keeps the returned value capped.
     const full = await response.arrayBuffer();
     return full.byteLength <= maxBytes ? full : full.slice(0, maxBytes);
   }
@@ -144,17 +168,13 @@ export async function readCappedPrefix(
       if (done) break;
       if (!value) continue;
       const remaining = maxBytes - total;
-      if (remaining <= 0) {
-        await reader.cancel();
-        break;
-      }
+      if (remaining <= 0) break;
       if (value.byteLength <= remaining) {
         chunks.push(value);
         total += value.byteLength;
       } else {
         chunks.push(value.slice(0, remaining));
         total += remaining;
-        await reader.cancel();
         break;
       }
     }

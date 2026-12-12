@@ -104,6 +104,22 @@ describe('jimaku_sync_to_audio_from_file — IPC contract', () => {
     expect(calls[2]?.args?.maxWindows).toBe(2);
   });
 
+  it('degrades non-finite maxWindows to null (engine default) instead of NaN/Infinity', async () => {
+    // `Math.max(1, Math.floor(NaN))` is NaN and `Math.floor(Infinity)` is
+    // Infinity, so the clamp alone does NOT guarantee "whole number >= 1".
+    const calls = installTauri(() => []);
+    await jimakuSyncToAudioFromFile(RELAY, CUES, null, { maxWindows: Number.NaN });
+    await jimakuSyncToAudioFromFile(RELAY, CUES, null, {
+      maxWindows: Number.POSITIVE_INFINITY,
+    });
+    await jimakuSyncToAudioFromFile(RELAY, CUES, null, {
+      maxWindows: Number.NEGATIVE_INFINITY,
+    });
+    expect(calls[0]?.args?.maxWindows).toBeNull();
+    expect(calls[1]?.args?.maxWindows).toBeNull();
+    expect(calls[2]?.args?.maxWindows).toBeNull();
+  });
+
   it('keeps the filesystem-path signature untouched (3 windows)', async () => {
     const calls = installTauri(() => []);
     await jimakuSyncToAudioFromFile('Z:\\anime\\ep01.mkv', CUES, 2);

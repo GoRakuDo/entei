@@ -58,6 +58,10 @@ describe('isWebAudioDecodableFile', () => {
   it('accepts Chromium-decodable containers and codecs', () => {
     expect(isWebAudioDecodableFile('movie.mp4')).toBe(true);
     expect(isWebAudioDecodableFile('song.m4a')).toBe(true);
+    // M4B is an ISO-BMFF file like M4A (Chromium sniffs the container, not the
+    // extension), and the audio picker advertises it as accepted.
+    expect(isWebAudioDecodableFile('book.m4b')).toBe(true);
+    expect(isWebAudioDecodableFile('BOOK.M4B')).toBe(true);
     expect(isWebAudioDecodableFile('clip.webm')).toBe(true);
     expect(isWebAudioDecodableFile('audio.ogg')).toBe(true);
     expect(isWebAudioDecodableFile('audio.oga')).toBe(true);
@@ -103,16 +107,63 @@ describe('readCappedPrefix', () => {
     expect(new Uint8Array(prefix)[99]).toBe(3);
   });
 
-  it('works when the Response has no body stream (arrayBuffer fallback)', async () => {
+  it('falls back to arrayBuffer() only when content-length proves the size', async () => {
     const payload = new Uint8Array(500).fill(9);
     const backing = payload.slice().buffer;
     const fake = {
       body: null,
+      headers: new Headers({ 'content-length': '500' }),
       arrayBuffer: async () => backing,
     } as unknown as Response;
-    const prefix = await readCappedPrefix(fake, 100);
-    expect(prefix.byteLength).toBe(100);
+    const prefix = await readCappedPrefix(fake, 4096);
+    expect(prefix.byteLength).toBe(500);
     expect(new Uint8Array(prefix)[0]).toBe(9);
+  });
+
+  it('throws when a body-less response declares more than the cap', async () => {
+    let read = false;
+    const fake = {
+      body: null,
+      headers: new Headers({ 'content-length': '999999' }),
+      arrayBuffer: async () => {
+        read = true;
+        return new ArrayBuffer(999999);
+      },
+    } as unknown as Response;
+    await expect(readCappedPrefix(fake, 1024)).rejects.toThrow(
+      'exceeds cap',
+    );
+    // The oversized body must never be allocated.
+    expect(read).toBe(false);
+  });
+
+  it('fails closed when a body-less response has no content-length', async () => {
+    let read = false;
+    const fake = {
+      body: null,
+      headers: new Headers(),
+      arrayBuffer: async () => {
+        read = true;
+        return new ArrayBuffer(8);
+      },
+    } as unknown as Response;
+    await expect(readCappedPrefix(fake, 1024)).rejects.toThrow(
+      'unknown content length',
+    );
+    expect(read).toBe(false);
+  });
+
+  it('fails closed on a non-numeric / blank content-length', async () => {
+    for (const value of ['', 'abc', ' ', '-5']) {
+      const fake = {
+        body: null,
+        headers: new Headers({ 'content-length': value }),
+        arrayBuffer: async () => new ArrayBuffer(8),
+      } as unknown as Response;
+      await expect(readCappedPrefix(fake, 1024)).rejects.toThrow(
+        'unknown content length',
+      );
+    }
   });
 
   it('exposes the default cap as 24 MiB and honours it when maxBytes is omitted', async () => {

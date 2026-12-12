@@ -224,9 +224,12 @@ export async function jimakuSyncToAudioFromFile(
       // `null` keeps the default three windows; a number caps the sample count.
       // Normalized here as well: a 0 / negative / fractional window cap would
       // make the engine sample nothing (or round unpredictably), so the JS side
-      // guarantees a whole number >= 1 before it ever crosses IPC.
+      // guarantees a whole number >= 1 before it ever crosses IPC. A non-finite
+      // value (NaN / ±Infinity — `Math.max(1, NaN)` is NaN, `Math.floor(Inf)` is
+      // Inf) cannot be clamped into that guarantee, so it degrades to `null`
+      // (= the engine default) instead of sending garbage.
       maxWindows:
-        opts?.maxWindows === undefined
+        opts?.maxWindows === undefined || !Number.isFinite(opts.maxWindows)
           ? null
           : Math.max(1, Math.floor(opts.maxWindows)),
     });
