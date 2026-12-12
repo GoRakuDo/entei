@@ -35,7 +35,7 @@
 //!   unbind + tear down `:mpv`; desktop: pause an existing instance only)
 //!
 //! Embedded-subtitle and audio extraction (`mpv_list_subtitle_tracks`,
-//! `mpv_extract_subtitle_cues`, `mpv_extract_audio_pcm`) is desktop-only and
+//! `mpv_extract_subtitle_cues`, `mpv_probe_audio_meta`) is desktop-only and
 //! uses a **temporary, throwaway `mpv_handle`** so the playback instance's
 //! state is never touched. See the `extract` module for the verified probe
 //! results behind the approach.
@@ -1792,8 +1792,6 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             extract::mpv_list_subtitle_tracks,
             #[cfg(not(target_os = "android"))]
             extract::mpv_extract_subtitle_cues,
-            #[cfg(not(target_os = "android"))]
-            extract::mpv_extract_audio_pcm,
             #[cfg(not(target_os = "android"))]
             extract::mpv_probe_audio_meta
         ])

@@ -19,7 +19,6 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 - `allow-mpv-release`
 - `allow-mpv-list-subtitle-tracks`
 - `allow-mpv-extract-subtitle-cues`
-- `allow-mpv-extract-audio-pcm`
 - `allow-mpv-probe-audio-meta`
 
 ## Permission Table
@@ -30,32 +29,6 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 <th>Description</th>
 </tr>
 
-
-<tr>
-<td>
-
-`mpv:allow-mpv-extract-audio-pcm`
-
-</td>
-<td>
-
-Enables the mpv_extract_audio_pcm command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`mpv:deny-mpv-extract-audio-pcm`
-
-</td>
-<td>
-
-Denies the mpv_extract_audio_pcm command without any pre-configured scope.
-
-</td>
-</tr>
 
 <tr>
 <td>

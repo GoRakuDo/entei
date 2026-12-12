@@ -34,6 +34,8 @@
 //! per distinct timestamp, which is every timing the track contains.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -63,6 +65,80 @@ struct MpvEvent {
     _error: c_int,
     _reply_userdata: u64,
     _data: *mut c_void,
+}
+
+/// Wall-clock ceiling on one pcm decode pass. A 4-hour film decodes far
+/// faster than this; it only bounds a pathological (or hung) decode.
+const DECODE_TIMEOUT_SECS: u64 = 600;
+
+/// How one pcm decode pass ended.
+///
+/// Only [`DecodeExit::EndFile`] proves the WAV on disk holds the whole
+/// decode. A timeout or a shutdown leaves a **partial** file whose `data` chunk
+/// looks perfectly valid, so reading it would report a truncated signal as a
+/// successful extraction — the caller must fail instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeExit {
+    /// `MPV_EVENT_END_FILE` / `MPV_EVENT_IDLE`: mpv finished the file.
+    EndFile,
+    /// [`DECODE_TIMEOUT_SECS`] elapsed: the WAV is a partial decode.
+    Timeout,
+    /// `MPV_EVENT_SHUTDOWN`: the session died before the file ended.
+    Shutdown,
+}
+
+impl DecodeExit {
+    /// Whether the decode reached the end of the file.
+    fn is_complete(self) -> bool {
+        matches!(self, DecodeExit::EndFile)
+    }
+
+    /// The failure message for an incomplete decode.
+    fn error(self) -> String {
+        match self {
+            DecodeExit::EndFile => "pcm decode completed".to_string(),
+            DecodeExit::Timeout => format!(
+                "pcm decode did not complete: it timed out after {DECODE_TIMEOUT_SECS} s, \
+                 so the pcm output holds only a partial decode"
+            ),
+            DecodeExit::Shutdown =>
+                "pcm decode did not complete: the mpv session shut down before end-of-file".to_string(),
+        }
+    }
+}
+
+/// Drive the session's playloop until the decode ends, the budget runs out or
+/// mpv shuts down. `wait_event` blocks (up to 1 s per call), so this doubles as
+/// the sleep between polls and keeps the CPU idle while mpv decodes.
+fn wait_decode_end(session: &ExtractionSession) -> DecodeExit {
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(DECODE_TIMEOUT_SECS) {
+            return DecodeExit::Timeout;
+        }
+        // Safety: live handle + bound symbol; only `event_id` is read.
+        let event = unsafe { (session.wait_event)(session.handle, 1.0) };
+        if event.is_null() {
+            continue;
+        }
+        // Safety: non-null event pointer from libmpv; only `event_id` is read.
+        match unsafe { (*(event as *const MpvEvent)).event_id } {
+            MPV_EVENT_END_FILE | MPV_EVENT_IDLE => return DecodeExit::EndFile,
+            MPV_EVENT_SHUTDOWN => return DecodeExit::Shutdown,
+            _ => {}
+        }
+    }
+}
+
+/// Turn an incomplete decode into the error the caller must see.
+fn require_complete_decode(exit: DecodeExit) -> Result<(), MpvError> {
+    if exit.is_complete() {
+        return Ok(());
+    }
+    Err(MpvError::Command {
+        op: "extract audio".to_string(),
+        detail: exit.error(),
+    })
 }
 
 // ----------------------------------------------------------------------
@@ -529,6 +605,25 @@ pub(crate) fn decide_cache_wait(
     CacheWaitDecision::KeepWaiting
 }
 
+/// Why [`wait_for_demux_cache`] refused to hand the session to the cue walk.
+///
+/// `None` means the demuxer read (essentially) the whole file. `Some(reason)`
+/// is a **fail-closed** verdict: the walk would only see the cached prefix, and
+/// that truncation is not distinguishable from EOF afterwards, so the caller
+/// must report the extraction as failed instead of returning a short cue list.
+///
+/// Pure so the contract is unit-testable without libmpv.
+pub(crate) fn demux_cache_shortfall(cached_secs: f64, duration_sec: f64) -> Option<String> {
+    if duration_sec > 0.0 && cached_secs < duration_sec - DEMUX_CACHE_SLACK_SECS {
+        return Some(format!(
+            "the demuxer only read {cached_secs:.1}s of {duration_sec:.1}s before the \
+             read-ahead stalled or timed out; a cue walk over that prefix would silently \
+             truncate the subtitle track"
+        ));
+    }
+    None
+}
+
 /// Block until the demuxer has read the file, judged by
 /// `demuxer-cache-duration` reaching the media duration.
 ///
@@ -538,10 +633,15 @@ pub(crate) fn decide_cache_wait(
 /// properties, and it is what made the old walk return 3–31 cues on one run and
 /// the full track on the next (same file, same track).
 ///
+/// **Fails closed.** [`CacheWaitDecision::GiveUp`] used to be ignored, so the
+/// walk ran over whatever prefix happened to be cached and the caller could not
+/// tell the difference between "the track has 31 cues" and "only 31 were
+/// reached". It is now an error (see [`demux_cache_shortfall`]).
+///
 /// `demuxer-cache-state` (with its `eof` field) is empty in the libmpv build
 /// Entei ships; `demuxer-cache-duration` is the signal that actually reports
 /// progress there.
-fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) {
+fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) -> Result<(), MpvError> {
     let started = Instant::now();
     let mut best: f64 = 0.0;
     let mut idle_since = Instant::now();
@@ -554,20 +654,85 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) {
             best = cached;
             idle_since = Instant::now();
         }
-        let decision = decide_cache_wait(
+        match decide_cache_wait(
             best,
             duration_sec,
             idle_since.elapsed().as_millis() as u64,
             started.elapsed().as_millis() as u64,
-        );
-        if decision != CacheWaitDecision::KeepWaiting {
-            return;
+        ) {
+            CacheWaitDecision::Ready => return Ok(()),
+            CacheWaitDecision::GiveUp => {
+                return match demux_cache_shortfall(best, duration_sec) {
+                    Some(detail) => Err(MpvError::Command {
+                        op: "extract cues".to_string(),
+                        detail,
+                    }),
+                    None => Ok(()),
+                };
+            }
+            CacheWaitDecision::KeepWaiting => {}
         }
         // Yield to libmpv's demuxer thread. `wait_event` with a small timeout
         // keeps the CPU idle without losing the progress poll.
         // Safety: live handle, bound symbol; the event itself is not read.
         let _ = unsafe { (session.wait_event)(session.handle, 0.005) };
     }
+}
+
+/// How the paused cue walk ended.
+///
+/// Only [`WalkExit::EndOfTrack`] means the walk visited every cue the track has.
+/// Every other variant is a **cap / timeout / error**, i.e. the cue list is a
+/// prefix of the track; reporting it as success is the fail-open behaviour this
+/// type exists to make unrepresentable at the call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkExit {
+    /// Ran off the end of the track (`decide_step` said `Stop`, or the session
+    /// reported END_FILE / IDLE / SHUTDOWN).
+    EndOfTrack,
+    /// [`MAX_SUB_STEPS`] reached without reaching the end of the track.
+    StepCap,
+    /// [`SUB_CUE_TIMEOUT_SECS`] elapsed before the end of the track.
+    Timeout,
+    /// [`PRE_ADVANCE_STEPS`] elapsed without the cursor ever reaching a cue.
+    NoCue,
+    /// `sub-step` itself errored, so the walk could not advance.
+    StepFailed,
+}
+
+impl WalkExit {
+    /// Whether this exit proves the whole track was visited.
+    pub(crate) fn is_complete(self) -> bool {
+        matches!(self, WalkExit::EndOfTrack)
+    }
+
+    /// The user-facing reason, used in the failure message.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            WalkExit::EndOfTrack => "reached the end of the track",
+            WalkExit::StepCap => "step cap reached before the end of the track",
+            WalkExit::Timeout => "timeout reached before the end of the track",
+            WalkExit::NoCue => "no cue was reached within the pre-advance budget",
+            WalkExit::StepFailed => "sub-step failed before the end of the track",
+        }
+    }
+}
+
+/// The error reported when [`walk_cues_paused`] did not reach the end of the
+/// track. Pure so the message contract is unit-testable.
+pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
+    format!(
+        "the subtitle cue walk stopped early ({}) after {}; the collected cues \
+         would be a truncated prefix of the track",
+        exit.reason(),
+        match exit {
+            WalkExit::EndOfTrack => "reaching the end of the track",
+            WalkExit::StepCap => "the 20000-step cap",
+            WalkExit::Timeout => "the 60-second ceiling",
+            WalkExit::NoCue => "the pre-advance budget",
+            WalkExit::StepFailed => "a sub-step failure",
+        }
+    )
 }
 
 /// Walk every subtitle event of the armed `sid` on a **paused** session.
@@ -581,9 +746,11 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) {
 /// playhead makes each `sub-step 1` advance exactly one event.
 ///
 /// The walk stops once the cursor freezes after having advanced (the last event
-/// has been reached), when the session ends, when `sub-step` errors, or on the
-/// wall-clock ceiling.
-fn walk_cues_paused(session: &ExtractionSession) -> Vec<ExtractedCue> {
+/// has been reached), when the session ends, or when `sub-step` errors. Hitting
+/// a cap ([`MAX_SUB_STEPS`] / [`SUB_CUE_TIMEOUT_SECS`] / [`PRE_ADVANCE_STEPS`])
+/// or a `sub-step` error is **not** an end of track, so those exits are errors:
+/// see [`WalkExit`] and [`walk_exit_error`].
+fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, MpvError> {
     let mut cues: Vec<ExtractedCue> = Vec::new();
     // De-dup against EVERY cue seen so far: overlapping ASS events can render
     // the same (start, end, text) again on a later step, and two events that
@@ -596,78 +763,87 @@ fn walk_cues_paused(session: &ExtractionSession) -> Vec<ExtractedCue> {
     let mut advanced = false;
     let mut pre_advance_steps: u32 = 0;
     let started = Instant::now();
-    for _ in 0..MAX_SUB_STEPS {
-        if started.elapsed() >= Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
-            break;
-        }
-        let start = session.get_property("sub-start").unwrap_or_default();
-        let end = session.get_property("sub-end").unwrap_or_default();
-        let text = session.get_property("sub-text").unwrap_or_default();
-        if !text.is_empty() {
-            let key = format!("{start}|{end}|{text}");
-            if seen.insert(key) {
-                cues.push(ExtractedCue {
-                    start: start.trim().parse().unwrap_or(0.0),
-                    end: end.trim().parse().unwrap_or(0.0),
-                    text,
-                });
+    let exit = 'walk: {
+        for _ in 0..MAX_SUB_STEPS {
+            if started.elapsed() >= Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
+                break 'walk WalkExit::Timeout;
+            }
+            let start = session.get_property("sub-start").unwrap_or_default();
+            let end = session.get_property("sub-end").unwrap_or_default();
+            let text = session.get_property("sub-text").unwrap_or_default();
+            if !text.is_empty() {
+                let key = format!("{start}|{end}|{text}");
+                if seen.insert(key) {
+                    cues.push(ExtractedCue {
+                        start: start.trim().parse().unwrap_or(0.0),
+                        end: end.trim().parse().unwrap_or(0.0),
+                        text,
+                    });
+                }
+            }
+            if !advanced && !start.is_empty() && start.trim() != "0" {
+                advanced = true;
+            }
+            if !advanced {
+                pre_advance_steps += 1;
+                if pre_advance_steps > PRE_ADVANCE_STEPS {
+                    break 'walk WalkExit::NoCue;
+                }
+            }
+            let frozen = advanced && !start.is_empty() && start == last_start;
+            if frozen {
+                stall += 1;
+            } else {
+                stall = 0;
+            }
+            // Defensive backstop: a frozen cursor with the playhead parked at the
+            // end of the file is an independent "run off the end" confirmation for
+            // sessions that never report EOF. Under the paused walk the playhead
+            // stays at 0, so this normally contributes nothing.
+            let at_end_frozen = if frozen {
+                let time_pos = session
+                    .get_property("time-pos")
+                    .and_then(|value| value.trim().parse::<f64>().ok());
+                let duration = session
+                    .get_property("duration")
+                    .and_then(|value| value.trim().parse::<f64>().ok());
+                matches!((time_pos, duration), (Some(tp), Some(dur)) if dur > 0.0 && tp >= dur - 0.5)
+            } else {
+                false
+            };
+            last_start = start;
+            // Safety: live handle, bound symbol; only `event_id` is read.
+            let event = unsafe { (session.wait_event)(session.handle, 0.01) };
+            let mut ended = false;
+            if !event.is_null() {
+                let id = unsafe { (*(event as *const MpvEvent)).event_id };
+                ended = id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN;
+            }
+            let eof_reached = session
+                .get_property("eof-reached")
+                .map(|value| value.trim() == "yes")
+                .unwrap_or(false);
+            if ended
+                || decide_step(StepObservation {
+                    eof_reached,
+                    same_start_streak: stall,
+                    advanced,
+                    at_end_frozen,
+                }) == StepDecision::Stop
+            {
+                break 'walk WalkExit::EndOfTrack;
+            }
+            if session.command(&["sub-step", "1"]).is_err() {
+                break 'walk WalkExit::StepFailed;
             }
         }
-        if !advanced && !start.is_empty() && start.trim() != "0" {
-            advanced = true;
-        }
-        if !advanced {
-            pre_advance_steps += 1;
-            if pre_advance_steps > PRE_ADVANCE_STEPS {
-                break;
-            }
-        }
-        let frozen = advanced && !start.is_empty() && start == last_start;
-        if frozen {
-            stall += 1;
-        } else {
-            stall = 0;
-        }
-        // Defensive backstop: a frozen cursor with the playhead parked at the
-        // end of the file is an independent "run off the end" confirmation for
-        // sessions that never report EOF. Under the paused walk the playhead
-        // stays at 0, so this normally contributes nothing.
-        let at_end_frozen = if frozen {
-            let time_pos = session
-                .get_property("time-pos")
-                .and_then(|value| value.trim().parse::<f64>().ok());
-            let duration = session
-                .get_property("duration")
-                .and_then(|value| value.trim().parse::<f64>().ok());
-            matches!((time_pos, duration), (Some(tp), Some(dur)) if dur > 0.0 && tp >= dur - 0.5)
-        } else {
-            false
-        };
-        last_start = start;
-        // Safety: live handle, bound symbol; only `event_id` is read.
-        let event = unsafe { (session.wait_event)(session.handle, 0.01) };
-        let mut ended = false;
-        if !event.is_null() {
-            let id = unsafe { (*(event as *const MpvEvent)).event_id };
-            ended = id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN;
-        }
-        let eof_reached = session
-            .get_property("eof-reached")
-            .map(|value| value.trim() == "yes")
-            .unwrap_or(false);
-        if ended
-            || decide_step(StepObservation {
-                eof_reached,
-                same_start_streak: stall,
-                advanced,
-                at_end_frozen,
-            }) == StepDecision::Stop
-        {
-            break;
-        }
-        if session.command(&["sub-step", "1"]).is_err() {
-            break;
-        }
+        WalkExit::StepCap
+    };
+    if !exit.is_complete() {
+        return Err(MpvError::Command {
+            op: "extract cues".to_string(),
+            detail: walk_exit_error(exit),
+        });
     }
     cues.sort_by(|a, b| {
         a.start
@@ -675,7 +851,7 @@ fn walk_cues_paused(session: &ExtractionSession) -> Vec<ExtractedCue> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     cues.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.text == b.text);
-    cues
+    Ok(cues)
 }
 
 /// Extract every cue from one embedded subtitle track.
@@ -726,8 +902,8 @@ pub(crate) fn extract_subtitle_cues(
         .get_property("duration")
         .and_then(|value| value.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
-    wait_for_demux_cache(&session, duration_sec);
-    Ok(walk_cues_paused(&session))
+    wait_for_demux_cache(&session, duration_sec)?;
+    walk_cues_paused(&session)
 }
 
 // ----------------------------------------------------------------------
@@ -826,6 +1002,18 @@ fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
 /// Supports the layouts `ao = pcm` produces (32-bit float or 16-bit PCM, any
 /// channel count) plus plain `RIFF`/`WAVE` framing. Pure function so it is
 /// testable without libmpv.
+///
+/// **Memory shape.** This holds the caller's WAV `bytes` plus one de-interleaved
+/// mono f32 buffer and decimates that buffer **in place**, so peak is ≈ 2× one
+/// clip (but WAV bytes are ≈ 4 B/sample for f32 and ≈ 1 B/sample for 16-bit)
+/// rather than the 3× a separate `downsampled` allocation would cost. It is
+/// still O(the passed buffer), not O(media duration) — every caller passes one
+/// bounded slice (a streaming chunk, one sync window, or the whole-file path
+/// that the window sampler replaced). Fully streaming decode (never holding the
+/// WAV bytes) is possible only by rewriting the header walk into a
+/// frame-by-frame reader — deliberately not done: the only caller still passing
+/// a whole file is the retired-compat `extract_audio_pcm`, and the sync path
+/// already bounds every buffer to one window.
 pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> {
     let wav = parse_wav_header(bytes)?;
     let bytes_per_frame = (wav.bits_per_sample / 8) as usize * wav.channels as usize;
@@ -852,15 +1040,19 @@ pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> 
         mono.push(acc / wav.channels as f32);
     }
 
-    let downsampled = downsample_to_16k(&mono, wav.sample_rate);
-    if downsampled.len() > MAX_OUTPUT_SAMPLES {
+    // Decimate **in place**: a separate `downsampled` vector would keep a third
+    // full-length buffer alive next to the WAV bytes and `mono`. With mpv armed
+    // for 16 kHz mono (the shape every caller asks for) this is a no-op, so the
+    // common path allocates nothing extra.
+    downsample_to_16k_in_place(&mut mono, wav.sample_rate);
+    if mono.len() > MAX_OUTPUT_SAMPLES {
         return Err(MpvError::Invalid(
             "extracted audio exceeds the 4-hour output cap".to_string(),
         ));
     }
     Ok(AudioPcm {
         sample_rate: 16_000,
-        samples: downsampled,
+        samples: mono,
     })
 }
 
@@ -890,9 +1082,14 @@ fn decode_pcm_sample(
             if s + 3 > data.len() {
                 return Err(MpvError::Invalid("truncated 24-bit sample".to_string()));
             }
+            // 24-bit little-endian PCM is **signed**: the top byte is the sign
+            // extension. Widening straight into a `u32`/`i32` leaves the value
+            // positive, so every negative sample would come back above +1.0
+            // (0x800000 → +1.0 instead of -1.0). Shift the byte into the high
+            // byte of the i32 and arithmetic-shift it back to sign-extend.
             let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], 0]);
-            let signed = bits as i32;
-            Ok((signed as f32) / 8_388_608.0)
+            let signed = ((bits << 8) as i32) >> 8;
+            Ok(signed as f32 / 8_388_608.0)
         }
         4 => {
             if s + 4 > data.len() {
@@ -944,6 +1141,10 @@ fn stream_wav_frames(
 ) -> Result<(), MpvError> {
     use std::io::{Read, Seek, SeekFrom};
 
+    if max_frames == 0 {
+        return Err(MpvError::Invalid("max_frames must be > 0".to_string()));
+    }
+
     // Read just the header first (the RIFF chunks before `data`). 4 KiB is
     // plenty for the `fmt ` chunk plus any LIST/INFO metadata mpv writes.
     let mut file = std::fs::File::open(path).map_err(|err| MpvError::Command {
@@ -984,15 +1185,17 @@ fn stream_wav_frames(
     let bytes_per_chunk = max_frames * bytes_per_frame;
     let mut buf = vec![0u8; bytes_per_chunk];
     let mut consumed_frames: u64 = 0;
-    let mut eof = false;
-    while !eof {
+    // One chunk of look-ahead: a chunk may only be flagged `is_last` once the
+    // reader has proven there is nothing after it. Sending the chunk that just
+    // filled the buffer would leave `is_last = false` on the file's final chunk
+    // whenever the length is an exact multiple of the chunk size (a real case:
+    // a 1422 s file at 120 s chunks ends mid-chunk, but a 1200 s one does not).
+    let mut held: Option<AudioChunk> = None;
+    loop {
         let mut filled = 0usize;
         while filled < bytes_per_chunk {
             match file.read(&mut buf[filled..]) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
+                Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(err) => {
                     return Err(MpvError::Command {
@@ -1010,34 +1213,38 @@ fn stream_wav_frames(
         let mut samples = decode_wav_data_mono(&wav, slice)?;
         downsample_to_16k_in_place(&mut samples, wav.sample_rate);
         let start_sec = consumed_frames as f64 / wav.sample_rate as f64;
-        // `eof` is only set by a short read (Ok(0)) inside this iteration, so
-        // this chunk holds the final samples. A chunk that filled exactly (loop
-        // condition ended, not a short read) leaves `eof = false`; the next
-        // iteration reads 0 bytes, sends nothing, and breaks — so the last real
-        // chunk is still correctly flagged.
-        let is_last = eof;
-        on_chunk(AudioChunk {
+        consumed_frames += whole_frames as u64;
+        let chunk = AudioChunk {
             samples,
             sample_rate: 16_000,
             start_sec,
-            is_last,
-        })
-        .map_err(|err| MpvError::Command {
+            is_last: false,
+        };
+        // The previously held chunk is now known NOT to be the last one.
+        if let Some(previous) = held.replace(chunk) {
+            on_chunk(previous).map_err(|err| MpvError::Command {
+                op: "extract audio".to_string(),
+                detail: format!("chunk consumer failed: {err}"),
+            })?;
+        }
+    }
+    // Nothing left to read: the held chunk was the last one.
+    if let Some(mut last) = held {
+        last.is_last = true;
+        on_chunk(last).map_err(|err| MpvError::Command {
             op: "extract audio".to_string(),
             detail: format!("chunk consumer failed: {err}"),
         })?;
-        consumed_frames += whole_frames as u64;
-        // If the file ended mid-chunk we already sent the trailing whole frames;
-        // the loop exits on `eof`.
     }
     Ok(())
 }
 
 /// Linear-decimate `samples` at `source_rate` down to 16 kHz mono, in place.
 ///
-/// Streaming variant of [`downsample_to_16k`] that reuses the allocation. When
-/// the source is already 16 kHz (the shape `extract_audio_pcm` now asks mpv
-/// for) this is a no-op, so the common path does no resampling at all.
+/// This is the only decimator: it reuses the allocation, so decoding never holds
+/// a second full-length buffer. When the source is already 16 kHz (the shape
+/// mpv is armed for) this is a no-op, so the common path does no resampling at
+/// all.
 fn downsample_to_16k_in_place(samples: &mut Vec<f32>, source_rate: u32) {
     if source_rate == 16_000 || source_rate == 0 || samples.is_empty() {
         return;
@@ -1050,25 +1257,6 @@ fn downsample_to_16k_in_place(samples: &mut Vec<f32>, source_rate: u32) {
         samples[i] = samples[idx];
     }
     samples.truncate(out_len);
-}
-
-/// Linear-decimate `samples` at `source_rate` down to 16 kHz mono.
-///
-/// The sync layer only needs envelope/timing features, so plain decimation is
-/// enough and keeps the cost proportional to the output length.
-fn downsample_to_16k(samples: &[f32], source_rate: u32) -> Vec<f32> {
-    if source_rate == 16_000 || source_rate == 0 {
-        return samples.to_vec();
-    }
-    let step = source_rate as f64 / 16_000.0;
-    let out_len = (samples.len() as f64 / step) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = (i as f64 * step) as usize;
-        let idx = src.min(samples.len().saturating_sub(1));
-        out.push(samples[idx]);
-    }
-    out
 }
 
 /// Extract the primary audio track as 16 kHz mono f32, **blocking** the
@@ -1106,13 +1294,50 @@ fn resolve_audio_track(path: &str, track_id: Option<i64>) -> Result<i64, MpvErro
     }))
 }
 
-/// A uniquely-named temporary WAV path for the pcm AO to write into.
-fn pcm_temp_path() -> Result<std::path::PathBuf, MpvError> {
-    let path = std::env::temp_dir().join(format!(
-        "entei-audio-extract-{}.wav",
-        std::process::id()
-    ));
-    Ok(path)
+/// Monotonic counter for temporary WAV names, so two extractions running in the
+/// same process never write the same file.
+static PCM_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A uniquely named temporary WAV that the pcm AO writes into, removed on drop.
+///
+/// The name carries a per-process sequence number because the pid alone collides
+/// whenever two extractions overlap in one process (two windows of a sync, or a
+/// cue walk next to an audio decode) — they would truncate each other's file.
+///
+/// Removal lives in `Drop` so **every** exit path cleans up, including the `?`
+/// early returns from `load_and_wait_ready` / a failed read, which used to leak
+/// the file: the explicit `remove_file` calls sat after those returns.
+struct TempWav {
+    path: PathBuf,
+}
+
+impl TempWav {
+    /// Reserve a fresh name (the file itself is created by the pcm AO).
+    fn new() -> Self {
+        let seq = PCM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        TempWav {
+            path: std::env::temp_dir()
+                .join(format!("entei-audio-extract-{}-{seq}.wav", std::process::id())),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The path as a UTF-8 string, for mpv's `ao-pcm-file` option.
+    fn as_option_value(&self) -> Result<String, MpvError> {
+        self.path
+            .to_str()
+            .map(|path| path.to_string())
+            .ok_or_else(|| MpvError::Invalid("temporary audio path is not valid UTF-8".to_string()))
+    }
+}
+
+impl Drop for TempWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Extract the primary audio track as 16 kHz mono f32.
@@ -1121,11 +1346,8 @@ pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<Aud
 
     // Arm `ao = pcm` and `ao-pcm-file` as BASE options. Per-file placement is
     // rejected by `loadfile` in this build (probed: `-4 invalid parameter`).
-    let pcm_path = pcm_temp_path()?;
-    let pcm_path_str = pcm_path
-        .to_str()
-        .ok_or_else(|| MpvError::Invalid("temporary audio path is not valid UTF-8".to_string()))?
-        .to_string();
+    let pcm_path = TempWav::new();
+    let pcm_path_str = pcm_path.as_option_value()?;
 
     let aid = resolved.to_string();
     // Ask mpv for the **final** shape directly: 16 kHz mono f32. With these
@@ -1150,30 +1372,18 @@ pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<Aud
     // in seconds.
 
     session.load_and_wait_ready(path)?;
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(600) {
-            break;
-        }
-        // Safety: `handle` is a live handle and `wait_event` the bound symbol.
-        let event = unsafe { (session.wait_event)(session.handle, 1.0) };
-        if !event.is_null() {
-            // Safety: non-null event pointer from libmpv; only event_id read.
-            let id = unsafe { (*(event as *const MpvEvent)).event_id };
-            if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
-                break;
-            }
-        }
-    }
-    let bytes = std::fs::read(&pcm_path).map_err(|err| {
-        MpvError::Command {
-            op: "extract audio".to_string(),
-            detail: format!("could not read the pcm output: {err}"),
-        }
-    });
-    // The temporary WAV is ours: remove it whichever way the read went.
-    let _ = std::fs::remove_file(&pcm_path);
-    let bytes = bytes?;
+    // Only a completed decode may be read back: a timeout / shutdown leaves a
+    // partial WAV whose header looks valid.
+    require_complete_decode(wait_decode_end(&session))?;
+    // Tear mpv down **before** reading the WAV back: `mpv_terminate_destroy`
+    // closes and flushes the pcm AO's output file, so reading while the handle
+    // is still alive can race mpv's buffered writes.
+    drop(session);
+    let bytes = std::fs::read(pcm_path.path()).map_err(|err| MpvError::Command {
+        op: "extract audio".to_string(),
+        detail: format!("could not read the pcm output: {err}"),
+    })?;
+    // `pcm_path` drops here and removes the temporary WAV on every path.
     parse_wav_to_16k_mono(&bytes)
 }
 
@@ -1186,8 +1396,15 @@ pub const DEFAULT_CHUNK_SECS: f64 = 120.0;
 /// crate's default chunk length ([`DEFAULT_CHUNK_SECS`]).
 ///
 /// Convenience wrapper over [`extract_audio_pcm_streaming`] for callers that
-/// don't need to tune the chunk size — this is what the file-based subtitle
-/// sync command uses. `track_id = None` prefers Japanese audio.
+/// don't need to tune the chunk size. `track_id = None` prefers Japanese audio.
+///
+/// `Note:` after the windowed sync path replaced the chunked one, nothing in
+/// the workspace calls this (nor [`extract_audio_pcm_streaming`] — the subtitle
+/// sync now decodes head/middle/tail windows via [`extract_audio_windows`]).
+/// It is kept as the mpv plugin's bounded-streaming API: it shares the WAV
+/// header walk and per-chunk decoder with the window path, and dropping it would
+/// throw away the only full-file streaming entry point. Delete it together with
+/// its tests if no caller appears.
 pub fn extract_audio_pcm_streaming_chunked(
     path: &str,
     track_id: Option<i64>,
@@ -1222,15 +1439,13 @@ pub fn extract_audio_pcm_streaming(
     max_frames: usize,
     on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
 ) -> Result<(), String> {
+    if max_frames == 0 {
+        return Err("max_frames must be > 0".to_string());
+    }
     let resolved = resolve_audio_track(path, track_id).map_err(|err| err.message())?;
 
-    let pcm_path = pcm_temp_path().map_err(|err| err.message())?;
-    let pcm_path_str = pcm_path
-        .to_str()
-        .ok_or_else(|| {
-            "temporary audio path is not valid UTF-8".to_string()
-        })?
-        .to_string();
+    let pcm_path = TempWav::new();
+    let pcm_path_str = pcm_path.as_option_value().map_err(|err| err.message())?;
 
     let aid = resolved.to_string();
     // Same final-shape options as [`extract_audio_pcm`]: 16 kHz mono f32, so the
@@ -1250,29 +1465,16 @@ pub fn extract_audio_pcm_streaming(
     .map_err(|err| err.message())?;
     session.load_and_wait_ready(path).map_err(|err| err.message())?;
 
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(600) {
-            break;
-        }
-        // Safety: live handle + bound symbol; only `event_id` is read.
-        let event = unsafe { (session.wait_event)(session.handle, 1.0) };
-        if !event.is_null() {
-            let id = unsafe { (*(event as *const MpvEvent)).event_id };
-            if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
-                break;
-            }
-        }
-    }
+    // Only a completed decode may be read back: a partial WAV streams short.
+    require_complete_decode(wait_decode_end(&session)).map_err(|err| err.message())?;
     // Tear mpv down **before** reading the WAV back: `Drop` (here via an
     // explicit `drop`) runs `mpv_terminate_destroy`, which closes and flushes
     // the pcm AO's output file. Reading while the handle is still alive would
     // race mpv's buffered writes and see a truncated `data` chunk.
     drop(session);
-    // mpv has finished writing; now stream the WAV back from disk.
-    let result = stream_wav_frames(&pcm_path, max_frames, on_chunk).map_err(|err| err.message());
-    let _ = std::fs::remove_file(&pcm_path);
-    result
+    // mpv has finished writing; now stream the WAV back from disk. `pcm_path`
+    // drops at the end of this function and removes the file on every path.
+    stream_wav_frames(pcm_path.path(), max_frames, on_chunk).map_err(|err| err.message())
 }
 
 // ----------------------------------------------------------------------
@@ -1350,15 +1552,21 @@ pub fn sync_windows(duration_sec: f64, probe_secs: f64) -> Vec<AudioWindow> {
 /// Cap a window set to at most `max_windows` — the head-first sample budget.
 ///
 /// [`sync_windows`] returns its windows sorted ascending, so truncating keeps
-/// the head window (`[0, probe]`) and drops middle/tail. Head-only estimation is
-/// enough because the default sync params force a single global shift
-/// (`split_penalty = i64::MAX`), so extra windows only refine a ratio that is
-/// discarded anyway.
+/// the head window (`[0, probe]`) and drops middle/tail.
+///
+/// The default sync params force a single global shift
+/// (`split_penalty = i64::MAX`), so every cue takes the same offset either way —
+/// but the **fps ratio is not discarded**: it is estimated from whatever
+/// evidence is present and then applied to every cue (`scale_time`). With
+/// `Some(1)` the ratio is therefore selected from the head window's evidence
+/// alone, and its confidence is lower than a three-window sample — a wrong
+/// ratio mostly shows up toward the tail (at 24/25 the end of a 1400 s file is
+/// ~57 s off), which one head window cannot see. Torrent playback accepts that
+/// trade: reading the middle/tail would make the local relay fetch the back of a
+/// file that is still downloading.
 ///
 /// `None` keeps every window (the default three-window sample); `Some(0)` is
 /// clamped to `Some(1)` so a caller can never silently disable sampling.
-/// Torrent playback uses `Some(1)`: reading the middle/tail would make the
-/// local relay fetch the back of a file that is still downloading.
 pub fn limit_windows(windows: Vec<AudioWindow>, max_windows: Option<usize>) -> Vec<AudioWindow> {
     match max_windows {
         Some(max) => {
@@ -1387,8 +1595,13 @@ pub fn probe_audio_meta_blocking(path: &str, track_id: Option<i64>) -> Result<Au
 /// `mpv_initialize` and work). Each window decodes to its own temp WAV, is
 /// handed to `on_chunk` as a single [`AudioChunk`] placed at
 /// `start_sec` on the media timeline, and the temp file is removed before the
-/// next window starts, so peak memory is one window (a 3-minute window at
-/// 16 kHz mono f32 ≈ 11.5 MB).
+/// next window starts.
+///
+/// **Memory shape.** One window is live at a time, and that window's peak is its
+/// WAV bytes (`ao = pcm` at 16 kHz mono f32 ≈ 11.5 MB for 3 minutes) **plus** the
+/// mono f32 it is decoded into (≈ 11.5 MB), i.e. a few windows' worth — not the
+/// media duration. See [`parse_wav_to_16k_mono`] (it decimates in place to avoid
+/// a third full-length buffer).
 ///
 /// This function deliberately takes **no channel**: `on_chunk` is called
 /// directly and synchronously, so the consumer cannot deadlock against a
@@ -1415,11 +1628,8 @@ pub fn extract_audio_windows(
                 window.start_sec, window.length_sec
             ));
         }
-        let pcm_path = pcm_temp_path().map_err(|err| err.message())?;
-        let pcm_path_str = pcm_path
-            .to_str()
-            .ok_or_else(|| "temporary audio path is not valid UTF-8".to_string())?
-            .to_string();
+        let pcm_path = TempWav::new();
+        let pcm_path_str = pcm_path.as_option_value().map_err(|err| err.message())?;
         let start_s = format!("{}", window.start_sec);
         let length_s = format!("{}", window.length_sec);
         // Same final-shape options as `extract_audio_pcm`, plus the window
@@ -1442,30 +1652,16 @@ pub fn extract_audio_windows(
         .map_err(|err| err.message())?;
         session.load_and_wait_ready(path).map_err(|err| err.message())?;
 
-        let started = Instant::now();
-        loop {
-            if started.elapsed() > Duration::from_secs(600) {
-                break;
-            }
-            // Safety: live handle + bound symbol; only `event_id` is read.
-            let event = unsafe { (session.wait_event)(session.handle, 1.0) };
-            if !event.is_null() {
-                let id = unsafe { (*(event as *const MpvEvent)).event_id };
-                if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
-                    break;
-                }
-            }
-        }
+        // Only a completed decode may be read back; a timeout / shutdown would
+        // hand the VAD a short window and bias the offset estimate.
+        require_complete_decode(wait_decode_end(&session)).map_err(|err| err.message())?;
         // Drop before reading: `mpv_terminate_destroy` flushes and closes the
         // pcm AO's output file (same ordering as `extract_audio_pcm_streaming`).
         drop(session);
-        let bytes = std::fs::read(&pcm_path).map_err(|err| {
-            format!("could not read the window pcm output: {err}")
-        });
-        // The temp WAV is ours: remove it before the next window, whichever
-        // way the read went.
-        let _ = std::fs::remove_file(&pcm_path);
-        let bytes = bytes?;
+        let bytes = std::fs::read(pcm_path.path())
+            .map_err(|err| format!("could not read the window pcm output: {err}"))?;
+        // `pcm_path` drops at the end of this iteration and removes the temp
+        // WAV whatever happens next (including the `?` below).
         let pcm = parse_wav_to_16k_mono(&bytes).map_err(|err| err.message())?;
         on_chunk(AudioChunk {
             samples: pcm.samples,
@@ -1507,20 +1703,6 @@ pub async fn mpv_extract_subtitle_cues(
     .map_err(|err| format!("extraction task failed: {err}"))?
 }
 
-/// Extract the primary audio track as 16 kHz mono f32.
-///
-/// `track_id = None` prefers Japanese audio. Returns
-/// `Err("audio pcm extraction unavailable in this libmpv build")` only if the
-/// build genuinely lacks the pcm AO; this one has it.
-#[tauri::command]
-pub async fn mpv_extract_audio_pcm(path: String, track_id: Option<i64>) -> Result<AudioPcm, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        extract_audio_pcm(&path, track_id).map_err(|err| err.message())
-    })
-    .await
-    .map_err(|err| format!("extraction task failed: {err}"))?
-}
-
 /// Probe the decoded audio shape of one track **without decoding it**.
 ///
 /// Reads `audio-params/*` and `duration` off a paused, `ao = null` session.
@@ -1539,21 +1721,36 @@ pub async fn mpv_probe_audio_meta(
 }
 
 /// Blocking implementation of [`mpv_probe_audio_meta`].
+///
+/// `audio-params/*` is only populated once the selected track's audio chain is
+/// built, which happens **after** `track-list` fills in — so waiting for the
+/// track list alone read an empty property and reported sample rate 0. Wait for
+/// the track list, then poll `audio-params/samplerate` (with a short bound) so a
+/// slow decoder init cannot masquerade as "no audio".
 fn probe_audio_meta(path: &str, track_id: Option<i64>) -> Result<AudioMeta, MpvError> {
+    const PROBE_WAIT: Duration = Duration::from_secs(5);
+
     let resolved = resolve_audio_track(path, track_id)?;
     let aid = resolved.to_string();
     // No pcm output needed — `ao` stays `null`, so this opens + probes the file
     // and returns without ever writing a WAV.
     let session = ExtractionSession::create(&[("aid", &aid)])?;
-    session.load_and_wait_ready(path)?;
-    let sample_rate = session
-        .get_property("audio-params/samplerate")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    let channels = session
-        .get_property("audio-params/channel-count")
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(0);
+    session.load_and_wait_tracks(path)?;
+    let started = Instant::now();
+    let (sample_rate, channels) = loop {
+        let sample_rate = session
+            .get_property("audio-params/samplerate")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let channels = session
+            .get_property("audio-params/channel-count")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(0);
+        if sample_rate > 0 || started.elapsed() > PROBE_WAIT {
+            break (sample_rate, channels);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let duration_sec = session
         .get_property("duration")
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -1589,7 +1786,10 @@ mod tests {
             decide_cache_wait(300.0, 1422.0, 500, 1000),
             CacheWaitDecision::KeepWaiting
         );
-        // Read stalled (cache cap): walk with what is cached rather than block.
+        // Read stalled (cache cap) or the budget ran out: this is a FAILURE.
+        // Walking the cached prefix would silently truncate the track, so the
+        // wait returns `GiveUp` and the caller turns it into an error (see
+        // `demux_cache_shortfall`).
         assert_eq!(
             decide_cache_wait(300.0, 1422.0, 900, 1000),
             CacheWaitDecision::GiveUp
@@ -1814,6 +2014,175 @@ mod tests {
     }
 
     #[test]
+    fn demux_cache_give_up_is_fatal_unless_the_read_reached_the_duration() {
+        // The prefix that would have been walked: 300 s of a 1422 s episode.
+        let shortfall = demux_cache_shortfall(300.0, 1422.0)
+            .expect("a 300 s prefix of a 1422 s file must be a failure");
+        assert!(
+            shortfall.contains("300.0s of 1422.0s"),
+            "the message must state how much was read: {shortfall}"
+        );
+        assert!(
+            shortfall.contains("truncate"),
+            "the message must state the consequence: {shortfall}"
+        );
+        // One packet short of the duration is still complete (probed 1421.8/1422.0).
+        assert_eq!(demux_cache_shortfall(1421.8, 1422.0), None);
+        assert_eq!(demux_cache_shortfall(900.0, 900.0), None);
+        // An unknown duration cannot be compared, so it is not treated as short.
+        assert_eq!(demux_cache_shortfall(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn walk_exit_only_accepts_a_run_off_the_end() {
+        assert!(WalkExit::EndOfTrack.is_complete());
+        for partial in [
+            WalkExit::StepCap,
+            WalkExit::Timeout,
+            WalkExit::NoCue,
+            WalkExit::StepFailed,
+        ] {
+            assert!(!partial.is_complete(), "{partial:?} is a partial walk");
+            let message = walk_exit_error(partial);
+            assert!(
+                message.contains("stopped early"),
+                "the error must say the walk stopped early: {message}"
+            );
+            assert!(
+                message.contains("truncated prefix"),
+                "the error must say the cues are a prefix: {message}"
+            );
+        }
+        // The reason names the mechanism, so a log line identifies the cause.
+        assert!(walk_exit_error(WalkExit::StepCap).contains("step cap"));
+        assert!(walk_exit_error(WalkExit::Timeout).contains("timeout"));
+        assert!(walk_exit_error(WalkExit::NoCue).contains("pre-advance"));
+        assert!(walk_exit_error(WalkExit::StepFailed).contains("sub-step"));
+    }
+
+    #[test]
+    fn incomplete_pcm_decode_is_an_error() {
+        assert!(require_complete_decode(DecodeExit::EndFile).is_ok());
+        let timeout = require_complete_decode(DecodeExit::Timeout)
+            .expect_err("a timed-out decode is a partial WAV");
+        assert!(
+            timeout.message().contains("did not complete"),
+            "got: {}",
+            timeout.message()
+        );
+        let shutdown = require_complete_decode(DecodeExit::Shutdown)
+            .expect_err("a shut-down session is a partial WAV");
+        assert!(shutdown.message().contains("shut down"), "got: {}", shutdown.message());
+    }
+
+    #[test]
+    fn decode_pcm_sample_sign_extends_24_bit_signed_pcm() {
+        // 24-bit PCM is signed: the top bit is the sign. 0x800000 is the most
+        // negative value (-1.0) and 0x7FFFFF the most positive (just under 1.0).
+        let cases: [( [u8; 3], f32); 4] = [
+            ([0x00, 0x00, 0x80], -1.0),                       // 0x800000
+            ([0xFF, 0xFF, 0x7F], 8_388_607.0 / 8_388_608.0),  // 0x7FFFFF
+            ([0x00, 0x00, 0x00], 0.0),                        // 0
+            ([0xFF, 0xFF, 0xFF], -1.0 / 8_388_608.0),         // -1
+        ];
+        for (bytes, expected) in cases {
+            let sample = decode_pcm_sample(&bytes, 0, false, 3, 24).expect("valid 24-bit sample");
+            assert!(
+                (sample - expected).abs() < 1e-9,
+                "24-bit {bytes:02X?} decoded to {sample}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn temp_wav_names_are_unique_and_the_file_is_removed_on_drop() {
+        let first = TempWav::new();
+        let second = TempWav::new();
+        assert_ne!(first.path(), second.path(), "two extractions must not share a file");
+        let name = first
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a valid UTF-8 file name")
+            .to_string();
+        assert!(
+            name.starts_with(&format!("entei-audio-extract-{}-", std::process::id())),
+            "got {name}"
+        );
+        // Both names carry a different sequence number.
+        assert_ne!(name, second.path().file_name().unwrap().to_str().unwrap());
+
+        // `Drop` removes the file, which is what keeps the temp dir clean on the
+        // `?` early-return paths that used to skip the explicit `remove_file`.
+        std::fs::write(first.path(), b"partial").expect("write a temp file");
+        assert!(first.path().exists());
+        let path = first.path().to_path_buf();
+        drop(first);
+        assert!(!path.exists(), "TempWav::drop must remove the file");
+    }
+
+    #[test]
+    fn stream_wav_marks_the_final_chunk_even_on_an_exact_chunk_multiple() {
+        // 4 frames at 16 kHz mono 32-bit float = exactly two 2-frame chunks, so
+        // the final chunk fills the buffer completely — the case where the old
+        // "a short read means EOF" rule left `is_last = false` on the last chunk.
+        let path = TempWav::new();
+        let samples: Vec<f32> = vec![0.1, 0.2, 0.3, 0.4];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        let data_len = (samples.len() * 4) as u32;
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
+        bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&16_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&(16_000_u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4_u16.to_le_bytes());
+        bytes.extend_from_slice(&32_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in &samples {
+            bytes.extend_from_slice(&sample.to_bits().to_le_bytes());
+        }
+        std::fs::write(path.path(), &bytes).expect("write the wav fixture");
+
+        let mut chunks: Vec<AudioChunk> = Vec::new();
+        stream_wav_frames(path.path(), 2, &mut |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })
+        .expect("stream the fixture");
+
+        assert_eq!(chunks.len(), 2, "two 2-frame chunks");
+        assert!(!chunks[0].is_last, "the first chunk is never last");
+        assert!(chunks[1].is_last, "the exact-multiple final chunk must be flagged");
+        assert_eq!(chunks[1].start_sec, 2.0 / 16_000.0);
+        // A single-chunk file is flagged too.
+        let mut single: Vec<AudioChunk> = Vec::new();
+        stream_wav_frames(path.path(), 4, &mut |chunk| {
+            single.push(chunk);
+            Ok(())
+        })
+        .expect("stream the fixture as one chunk");
+        assert_eq!(single.len(), 1);
+        assert!(single[0].is_last);
+    }
+
+    #[test]
+    fn zero_chunk_length_is_rejected() {
+        let path = TempWav::new();
+        let err = stream_wav_frames(path.path(), 0, &mut |_| Ok(()))
+            .expect_err("max_frames = 0 cannot produce a chunk");
+        assert!(
+            err.message().contains("max_frames must be > 0"),
+            "got: {}",
+            err.message()
+        );
+    }
+
+    #[test]
     fn parse_wav_accepts_float_and_downsamples_to_16k() {
         // Build a minimal 48 kHz stereo f32 WAV with 4 frames.
         let samples: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.5, 0.0, -0.5, 0.0];
@@ -1852,21 +2221,22 @@ mod tests {
 
     #[test]
     fn downsample_passthrough_at_target_rate() {
-        let input = [0.1_f32, 0.2, 0.3];
-        let out = downsample_to_16k(&input, 16_000);
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0], 0.1);
-        assert_eq!(out[2], 0.3);
+        let mut samples = vec![0.1_f32, 0.2, 0.3];
+        downsample_to_16k_in_place(&mut samples, 16_000);
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0], 0.1);
+        assert_eq!(samples[2], 0.3);
     }
 
     #[test]
     fn downsample_decimates_higher_rates() {
-        // 48 kHz -> 16 kHz is a factor of 3.
-        let input: Vec<f32> = (0..30).map(|i| i as f32).collect();
-        let out = downsample_to_16k(&input, 48_000);
-        assert_eq!(out.len(), 10);
-        assert_eq!(out[0], 0.0);
-        assert_eq!(out[1], 3.0);
-        assert_eq!(out[9], 27.0);
+        // 48 kHz -> 16 kHz is a factor of 3. Decimation happens in place, so the
+        // allocation is reused and truncated to the output length.
+        let mut samples: Vec<f32> = (0..30).map(|i| i as f32).collect();
+        downsample_to_16k_in_place(&mut samples, 48_000);
+        assert_eq!(samples.len(), 10);
+        assert_eq!(samples[0], 0.0);
+        assert_eq!(samples[1], 3.0);
+        assert_eq!(samples[9], 27.0);
     }
 }

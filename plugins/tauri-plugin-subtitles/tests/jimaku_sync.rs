@@ -278,9 +278,12 @@ fn sync_to_audio_rejects_zero_sample_rate() {
 #[test]
 fn sync_to_audio_extreme_sample_rate_does_not_panic() {
     let drift = vec![cue(0, 0.0, 1.0, "a")];
-    // Must not panic on a pathological rate.
+    // Must not panic on a pathological rate. Three samples hold no detectable
+    // speech, and an empty detection is now an ERROR (fail-closed contract):
+    // returning the cues unchanged made a silent decode look like a sync.
     let out = run_sync_to_audio(&drift, &[0.1, 0.2, 0.3], u32::MAX, &mut |_| {});
-    assert!(out.is_ok());
+    let err = out.expect_err("no speech -> Err");
+    assert!(err.contains("no speech detected"), "got: {err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -304,30 +307,40 @@ fn sync_to_reference_with_empty_sides_does_not_panic() {
 fn sync_to_audio_with_empty_cues_does_not_panic() {
     let sr = 8_000u32;
     let samples = silence_tone_silence(sr, 0.5, 1.0);
-    assert!(run_sync_to_audio(&[], &samples, sr, &mut |_| {})
-        .unwrap()
-        .is_empty());
-    // Both empty.
-    assert!(run_sync_to_audio(&[], &[], sr, &mut |_| {})
-        .unwrap()
-        .is_empty());
+    // No cues to warp. Whatever the detector reports the call must not panic:
+    // detected speech yields an empty result, no speech yields the fail-closed
+    // "no speech detected" error.
+    match run_sync_to_audio(&[], &samples, sr, &mut |_| {}) {
+        Ok(out) => assert!(out.is_empty(), "no cues in, no cues out"),
+        Err(err) => assert!(err.contains("no speech detected"), "got: {err}"),
+    }
+    // Both empty: nothing to detect at all, so the pipeline fails closed rather
+    // than reporting an unchanged ("successful") empty result.
+    let err = run_sync_to_audio(&[], &[], sr, &mut |_| {}).unwrap_err();
+    assert!(err.contains("no speech detected"), "got: {err}");
 }
 
 #[test]
 fn sync_to_audio_with_tiny_pcm_does_not_panic() {
     let drift = vec![cue(0, 0.0, 1.0, "a")];
-    // 1 ms of audio: shorter than a single 20 ms frame.
-    assert!(run_sync_to_audio(&drift, &[0.5], 8_000, &mut |_| {}).is_ok());
-    assert!(run_sync_to_audio(&drift, &[], 8_000, &mut |_| {}).is_ok());
-    // Trailing bytes that don't fill a whole f32 are ignored (as_chunks drops
-    // the remainder) — same restore path the command uses.
+    // 1 ms of audio: shorter than a single 20 ms frame, so no speech is
+    // detected and the pipeline fails closed (was: Ok with unchanged cues).
+    let short_pcm = run_sync_to_audio(&drift, &[0.5], 8_000, &mut |_| {});
+    assert!(short_pcm.is_err(), "a single sample cannot hold speech");
+    let empty_pcm = run_sync_to_audio(&drift, &[], 8_000, &mut |_| {});
+    assert!(empty_pcm.is_err(), "empty PCM cannot hold speech");
+    // A `pcm_f32le` payload whose length is not a multiple of 4 cannot be a
+    // whole number of f32 frames. `as_chunks` reports the remainder separately;
+    // dropping it silently (the old `.0` accessor) would misplace every sample
+    // after it, so the command rejects such a payload.
     let short = pcm_f32le(&[0.5, 0.5]);
     let mut truncated = short.clone();
     truncated.push(0x00); // 1 stray byte
-    let frames = truncated.as_chunks::<4>().0;
-    let restored: Vec<f32> = frames.iter().map(|c| f32::from_le_bytes(*c)).collect();
-    assert_eq!(restored.len(), 2, "stray trailing byte dropped");
-    assert!(run_sync_to_audio(&drift, &restored, 8_000, &mut |_f: f64| {}).is_ok());
+    let (_, rest) = truncated.as_chunks::<4>();
+    assert_eq!(rest.len(), 1, "the stray byte must be visible, not silently dropped");
+    let (frames, rest) = short.as_chunks::<4>();
+    assert!(rest.is_empty());
+    assert_eq!(frames.len(), 2);
 }
 
 #[test]

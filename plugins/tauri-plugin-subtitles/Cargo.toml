@@ -36,6 +36,11 @@ earshot = { version = "1", optional = true }
 # would mean exposing that plumbing or duplicating it, for no reuse benefit
 # (exactly one consumer).
 tauri-plugin-mpv = { path = "../tauri-plugin-mpv" }
+# `log` facade (not a new third-party crate — the workspace already resolves it)
+# so the windowed sync can trace which evidence scope it estimated from
+# (`jimaku_sync_estimate_source: "core" | "full"`). Without an initialized
+# logger a `log::trace!` is a no-op, so this adds no output on its own.
+log = "0.4"
 
 [features]
 default = ["earshot"]
