@@ -440,23 +440,29 @@ const SYNC_WINDOW_MARGIN_SECS: f64 = 60.0;
 ///
 /// Three regimes, chosen so that every existing expectation survives:
 ///
-/// - `length <= 2 × margin_secs` → `length / 4`. The core is then half the window
-///   (`length / 2`), so a short window keeps a core instead of being trimmed
-///   away entirely (40 s → 10 s margin, 20 s core; 120 s → 30 s / 60 s).
-/// - `length >= 3 × margin_secs` → `margin_secs`. This is the **180 s probe
-///   window** ([`SYNC_PROBE_SECS`]) and every longer window, so the production
-///   default keeps its full 60 s margin and the evidence real media is estimated
-///   from does not move. It is *not* every window a real file can produce:
+/// - `length <= 2 × margin_secs` (`length <= 120 s`) → `length / 4`. The core is
+///   then half the window (`length / 2`), so a short window keeps a core instead
+///   of being trimmed away entirely (40 s → 10 s margin, 20 s core; 120 s →
+///   30 s / 60 s).
+/// - `length >= 3 × margin_secs` (`length >= 180 s`) → `margin_secs`. This is the
+///   **180 s probe window** ([`SYNC_PROBE_SECS`]) and every longer window,
+///   including the 3-window layout of media `>= 540 s`, so the production default
+///   keeps its full 60 s margin and the evidence real media is estimated from
+///   does not move. It is *not* every window a real file can produce:
 ///   [`tauri_plugin_mpv::extract::sync_windows`] hands media shorter than
-///   `3 × probe` (`< 540 s`) to the aligner as **one whole-file window**, so a
-///   120–180 s file takes the ramp margin below (all of it `< 60 s`) and a
-///   180–540 s file does land here.
-/// - in between → a linear ramp `length / 2 − margin_secs / 2`: the only
-///   transition that is continuous at both ends (30 s at 120 s, 60 s at 180 s)
-///   and keeps the core non-empty throughout (its width stays 60 s). This band is
-///   where the window is too long for `length / 4` and too short for the fixed
-///   margin; no 180 s probe window lands there, but a short **whole-file** window
-///   (a 120–180 s file) does, so it is a real path, not only a hand-over zone.
+///   `3 × probe` (`< 540 s`) to the aligner as **one whole-file window**, so the
+///   `180 s ≤ length < 540 s` whole-file window lands here with the fixed margin
+///   (see the next bullet for the band just below it).
+/// - in between (strictly `2 × margin_secs < length < 3 × margin_secs`, i.e.
+///   `120 s < length < 180 s`) → a linear ramp `length / 2 − margin_secs / 2`: the
+///   only transition that is continuous at both ends (30 s at 120 s, 60 s at
+///   180 s) and keeps the core non-empty throughout (its width stays 60 s). The
+///   `length == 120 s` boundary itself matches both formulas (30 s), so it is
+///   harmless that the first branch claims it. This
+///   band is where the window is too long for `length / 4` and too short for the
+///   fixed margin; no 180 s probe window lands there, but a whole-file window of a
+///   `120 s < length < 180 s` file does (all of its margins are `< 60 s`), so it
+///   is a real path, not only a hand-over zone.
 ///
 /// Continuity is the point. The earlier `length <= 2 × margin ? length / 4 :
 /// margin` branch jumped at 120 s: 119.99 s trimmed 29.9975 s (core 59.995 s)
