@@ -20,9 +20,13 @@
 //!   required; see [`walk_cues_paused`] and [`wait_for_demux_cache`].
 //! - Audio PCM comes from `ao = pcm` with `ao-pcm-file` set as a **base
 //!   option** (setting it as a per-file `loadfile` option makes `loadfile`
-//!   fail with `-4 invalid parameter`). A probe wrote a 48 kHz stereo f32 WAV
-//!   of a 5.7-minute track in ~9 s. PCM is not reachable through
-//!   `mpv_get_property`, so `ao = pcm` is the only route in this build.
+//!   fail with `-4 invalid parameter`). The **first** probe wrote a 48 kHz
+//!   stereo f32 WAV of a 5.7-minute track in ~9 s; every caller now also arms
+//!   `audio-samplerate = 16000`, `audio-channels = mono` and
+//!   `audio-format = float`, and the decoders re-downsample defensively, so the
+//!   **shipped** output is 16 kHz mono f32 (see [`AudioChunk`]). PCM is not
+//!   reachable through `mpv_get_property`, so `ao = pcm` is the only route in
+//!   this build.
 //!
 //! ASS positioning / colour / font tags are **not** preserved: `sub-text`
 //! yields plain text only. That is fine for sync — the timing (start/end)
@@ -51,25 +55,51 @@ use super::{
 // Event constants (client.h) — the extraction session's playloop driver.
 // ----------------------------------------------------------------------
 
-/// `MPV_EVENT_IDLE`.
-const MPV_EVENT_IDLE: c_int = 11;
-/// `MPV_EVENT_END_FILE`.
+// The values below are **fixed by `include/mpv/client.h`** and are asserted in
+// `event_and_reason_ids_match_client_h`: a wrong value here silently changes
+// what the loops consider "the file ended". `MPV_EVENT_SHUTDOWN` was 14 for a
+// while, which is the deprecated `MPV_EVENT_TICK` — the decode loop then never
+// saw the real shutdown (it spun to the 10-minute timeout instead) and the cue
+// walk treated every tick as a shutdown.
+
+/// `MPV_EVENT_SHUTDOWN` = 1 (client.h). **Not** 14 — that is the deprecated
+/// `MPV_EVENT_TICK`.
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+/// `MPV_EVENT_END_FILE` = 7 (client.h).
 const MPV_EVENT_END_FILE: c_int = 7;
-/// `MPV_EVENT_SHUTDOWN`.
-const MPV_EVENT_SHUTDOWN: c_int = 14;
-/// `mpv_end_file_reason::MPV_END_FILE_REASON_ERROR` (client.h).
+/// `MPV_EVENT_IDLE` = 11 (client.h): "playback was idle", i.e. no file is
+/// playing. client.h does not guarantee it is sent at start-up, and it also
+/// fires whenever a file is unloaded — so it proves **nothing** about the end
+/// of a file.
+const MPV_EVENT_IDLE: c_int = 11;
+
+/// `mpv_end_file_reason::MPV_END_FILE_REASON_EOF` = 0 — "end of file was
+/// reached". The **only** reason that proves the decoder consumed the file.
+const MPV_END_FILE_REASON_EOF: c_int = 0;
+/// `MPV_END_FILE_REASON_STOP` = 2 — "playback was stopped by an external
+/// action" (`stop` / new `loadfile`); the file did not reach its end.
+const MPV_END_FILE_REASON_STOP: c_int = 2;
+/// `MPV_END_FILE_REASON_QUIT` = 3 — "stopped by the quit command or player
+/// shutdown"; a partial decode.
+const MPV_END_FILE_REASON_QUIT: c_int = 3;
+/// `mpv_end_file_reason::MPV_END_FILE_REASON_ERROR` (client.h) = 4.
 const MPV_END_FILE_REASON_ERROR: c_int = 4;
+/// `MPV_END_FILE_REASON_REDIRECT` = 5 — playlist redirect; the file that was
+/// redirected away from is not decoded to its end here.
+const MPV_END_FILE_REASON_REDIRECT: c_int = 5;
 
 /// `mpv_event` layout (client.h). Only `event_id` and `data` are read.
 ///
-/// The `error` field below is deliberately ignored: client.h marks it
-/// deprecated and states that the real failure reason lives in the
-/// `mpv_event_end_file` payload (`data`) for an END_FILE event.
+/// `error` is never consulted: every call this module makes is a **synchronous**
+/// API call (`mpv_command`, `mpv_get_property_string`, …), so no reply event
+/// carries a result here. For an END_FILE event the failure detail lives in the
+/// `mpv_event_end_file` payload — see [`MpvEventEndFile::reason`] and
+/// [`MpvEventEndFile::error`].
 #[repr(C)]
 #[allow(dead_code)]
 struct MpvEvent {
     event_id: c_int,
-    /// Deprecated; see [`MpvEventEndFile::error`] instead.
+    /// Event-specific error code; unused, see the type-level note above.
     error: c_int,
     _reply_userdata: u64,
     /// `mpv_event_end_file *` for [`MPV_EVENT_END_FILE`], else opaque.
@@ -78,9 +108,10 @@ struct MpvEvent {
 
 /// `mpv_event_end_file` layout (client.h).
 ///
-/// `reason == MPV_END_FILE_REASON_ERROR` or a negative `error` means the demuxer
-/// (or the audio chain) aborted the file — the pcm output is then a **partial**
-/// decode that looks perfectly valid on disk.
+/// Only `reason == MPV_END_FILE_REASON_EOF` with a non-negative `error` proves
+/// the demuxer read the whole file. Every other reason (STOP / QUIT / ERROR /
+/// REDIRECT / unknown) or a negative `error` aborted it — the pcm output is then
+/// a **partial** decode that looks perfectly valid on disk.
 #[repr(C)]
 #[allow(dead_code)]
 struct MpvEventEndFile {
@@ -97,22 +128,30 @@ const DECODE_TIMEOUT_SECS: u64 = 600;
 
 /// How one pcm decode pass ended.
 ///
-/// Only [`DecodeExit::EndFile`] proves the WAV on disk holds the whole
-/// decode. A timeout, a shutdown or an errored end-of-file leaves a **partial**
-/// file whose `data` chunk looks perfectly valid, so reading it would report a
-/// truncated signal as a successful extraction — the caller must fail instead.
+/// Only [`DecodeExit::EndFile`] proves the WAV on disk holds the whole decode.
+/// A timeout, a shutdown, an idle transition or a non-`EOF` end-of-file reason
+/// leaves a **partial** file whose `data` chunk looks perfectly valid, so
+/// reading it would report a truncated signal as a successful extraction — the
+/// caller must fail instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecodeExit {
-    /// `MPV_EVENT_END_FILE` with a clean reason / `MPV_EVENT_IDLE`: mpv
-    /// finished the file.
+    /// `MPV_EVENT_END_FILE` with `reason == MPV_END_FILE_REASON_EOF` and a
+    /// non-negative `error`: mpv decoded the file to its end.
     EndFile,
     /// [`DECODE_TIMEOUT_SECS`] elapsed: the WAV is a partial decode.
     Timeout,
-    /// `MPV_EVENT_SHUTDOWN`: the session died before the file ended.
+    /// `MPV_EVENT_SHUTDOWN` (id 1): the session died before the file ended.
     Shutdown,
-    /// `MPV_EVENT_END_FILE` carrying `reason == MPV_END_FILE_REASON_ERROR` or a
-    /// negative `error`: the decode aborted mid-file. `code` is the mpv error
-    /// code and `detail` its `mpv_error_string` text.
+    /// `MPV_EVENT_IDLE` (id 11): mpv went idle, i.e. **no file is playing**.
+    /// client.h does not guarantee IDLE even arrives, and it also fires when a
+    /// file is unloaded for any other reason, so it cannot prove completion —
+    /// the pcm output may be a partial decode.
+    Idle,
+    /// `MPV_EVENT_END_FILE` with any reason other than `EOF` (STOP / QUIT /
+    /// ERROR / REDIRECT / unknown) or with a negative `error`: the decode
+    /// stopped before the end of the file. `code` is the mpv error code and
+    /// `detail` names the end-file reason (plus `mpv_error_string` text when a
+    /// code is present).
     Failed { code: c_int, detail: String },
 }
 
@@ -135,36 +174,115 @@ impl DecodeExit {
             ),
             DecodeExit::Shutdown =>
                 "pcm decode did not complete: the mpv session shut down before end-of-file".to_string(),
+            DecodeExit::Idle =>
+                "pcm decode did not complete: mpv went idle without reporting end-of-file, \
+                 so the pcm output holds only a partial decode"
+                    .to_string(),
             DecodeExit::Failed { code, detail } => format!(
-                "pcm decode did not complete: mpv ended the file with an error \
-                 (mpv error {code}: {detail}), so the pcm output holds only a partial decode"
+                "pcm decode did not complete: {detail} (mpv error {code}), so the pcm \
+                 output holds only a partial decode"
             ),
         }
     }
 }
 
+/// The end-file reason as the name client.h gives it (`EOF`, `STOP`, `QUIT`,
+/// `ERROR`, `REDIRECT`) or `UNKNOWN(n)` for a value this build does not know.
+///
+/// client.h says an unknown reason "should be treated as unknown", never as a
+/// successful end of file.
+fn end_file_reason_name(reason: c_int) -> String {
+    match reason {
+        MPV_END_FILE_REASON_EOF => "EOF".to_string(),
+        MPV_END_FILE_REASON_STOP => "STOP".to_string(),
+        MPV_END_FILE_REASON_QUIT => "QUIT".to_string(),
+        MPV_END_FILE_REASON_ERROR => "ERROR".to_string(),
+        MPV_END_FILE_REASON_REDIRECT => "REDIRECT".to_string(),
+        other => format!("UNKNOWN({other})"),
+    }
+}
+
 /// Classify one `mpv_event_end_file` payload.
 ///
-/// Pure so the contract is unit-testable without libmpv. A clean `EOF` / `STOP`
-/// / `QUIT` / `REDIRECT` reason with a non-negative `error` is
-/// [`DecodeExit::EndFile`]; `MPV_END_FILE_REASON_ERROR` or a negative `error` is
-/// [`DecodeExit::Failed`], which [`require_complete_decode`] turns into an error.
+/// Pure so the contract is unit-testable without libmpv. **Only
+/// `reason == MPV_END_FILE_REASON_EOF` with a non-negative `error` is
+/// [`DecodeExit::EndFile`].** `STOP` / `QUIT` / `REDIRECT` / `ERROR` / an
+/// unknown reason all leave a **partial** pcm file, so they are
+/// [`DecodeExit::Failed`] — which [`require_complete_decode`] turns into an
+/// error. Treating them as success reported a WAV cut short by a quit/shutdown
+/// as a complete extraction.
 fn classify_end_file(
     reason: c_int,
     error: c_int,
     error_string: MpvErrorString,
 ) -> DecodeExit {
-    if reason != MPV_END_FILE_REASON_ERROR && error >= 0 {
+    if reason == MPV_END_FILE_REASON_EOF && error >= 0 {
         return DecodeExit::EndFile;
     }
-    let detail = if error < 0 {
-        error_text(error_string, error)
+    let mut detail = format!("end-of-file reason {}", end_file_reason_name(reason));
+    if error < 0 {
+        // Only for a real code: `mpv_error_string(0)` is "success" and would
+        // read as if nothing went wrong.
+        detail.push_str(&format!(" with mpv error: {}", error_text(error_string, error)));
     } else {
-        // `MPV_END_FILE_REASON_ERROR` without a negative code: report the
-        // reason instead of pretending `mpv_error_string(0)` explains it.
-        format!("MPV_END_FILE_REASON_ERROR without a negative error code ({error})")
-    };
-    DecodeExit::Failed { code: error, detail }
+        detail.push_str(&format!(" (non-negative error code {error})"));
+    }
+    DecodeExit::Failed {
+        code: error,
+        detail,
+    }
+}
+
+/// What one playloop event means to the extraction loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchedEvent {
+    /// `MPV_EVENT_END_FILE` (7): the file ended; the payload decides success.
+    EndFile,
+    /// `MPV_EVENT_SHUTDOWN` (1): the handle is gone.
+    Shutdown,
+    /// `MPV_EVENT_IDLE` (11): no file is playing. Not a completion proof.
+    Idle,
+    /// Every other event — including the deprecated `MPV_EVENT_TICK` (14).
+    Ignored,
+}
+
+/// Map a raw `mpv_event_id` to what the extraction loops do with it.
+///
+/// Pure and the single source of truth for both loops, so a wrong constant
+/// cannot make one loop disagree with the other.
+fn classify_event(event_id: c_int) -> WatchedEvent {
+    match event_id {
+        MPV_EVENT_END_FILE => WatchedEvent::EndFile,
+        MPV_EVENT_SHUTDOWN => WatchedEvent::Shutdown,
+        MPV_EVENT_IDLE => WatchedEvent::Idle,
+        _ => WatchedEvent::Ignored,
+    }
+}
+
+/// The [`DecodeExit`] a watched event produces, or `None` when the decode loop
+/// must keep waiting.
+///
+/// `end_file` is `Some((reason, error))` for an END_FILE that carried a payload
+/// and `None` for a payload-less END_FILE. Pure, so the id → outcome table (in
+/// particular `MPV_EVENT_SHUTDOWN == 1` ending the loop and `MPV_EVENT_TICK ==
+/// 14` doing nothing at all) is unit-tested without libmpv.
+fn decode_exit_for_event(
+    event_id: c_int,
+    end_file: Option<(c_int, c_int)>,
+    error_string: MpvErrorString,
+) -> Option<DecodeExit> {
+    match classify_event(event_id) {
+        WatchedEvent::EndFile => Some(match end_file {
+            Some((reason, error)) => classify_end_file(reason, error, error_string),
+            None => DecodeExit::Failed {
+                code: 0,
+                detail: "the END_FILE event carried no payload".to_string(),
+            },
+        }),
+        WatchedEvent::Shutdown => Some(DecodeExit::Shutdown),
+        WatchedEvent::Idle => Some(DecodeExit::Idle),
+        WatchedEvent::Ignored => None,
+    }
 }
 
 /// Drive the session's playloop until the decode ends, the budget runs out or
@@ -184,22 +302,18 @@ fn wait_decode_end(session: &ExtractionSession) -> DecodeExit {
         // Safety: non-null event pointer from libmpv; only `event_id` / `data`
         // are read.
         let event = unsafe { &*(event as *const MpvEvent) };
-        match event.event_id {
-            MPV_EVENT_END_FILE => {
-                if event.data.is_null() {
-                    return DecodeExit::Failed {
-                        code: 0,
-                        detail: "the END_FILE event carried no payload".to_string(),
-                    };
-                }
-                // Safety: for END_FILE libmpv points `data` at an
-                // `mpv_event_end_file` that lives until the next wait_event.
-                let end = unsafe { &*(event.data as *const MpvEventEndFile) };
-                return classify_end_file(end.reason, end.error, session.error_string);
-            }
-            MPV_EVENT_IDLE => return DecodeExit::EndFile,
-            MPV_EVENT_SHUTDOWN => return DecodeExit::Shutdown,
-            _ => {}
+        // END_FILE is the only event whose verdict lives in its payload; every
+        // other watched event is decided by its id alone.
+        let payload = if event.event_id == MPV_EVENT_END_FILE && !event.data.is_null() {
+            // Safety: for END_FILE libmpv points `data` at an
+            // `mpv_event_end_file` that lives until the next wait_event.
+            let end = unsafe { &*(event.data as *const MpvEventEndFile) };
+            Some((end.reason, end.error))
+        } else {
+            None
+        };
+        if let Some(exit) = decode_exit_for_event(event.event_id, payload, session.error_string) {
+            return exit;
         }
     }
 }
@@ -791,15 +905,15 @@ fn wait_for_demux_cache(session: &ExtractionSession, duration_sec: f64) -> Resul
 
 /// How the paused cue walk ended.
 ///
-/// Only [`WalkExit::EndOfTrack`] — i.e. END_FILE / IDLE / a confidently detected
-/// run off the end of the track — means the walk visited every cue the track
-/// has. Every other variant is a **cap / timeout / error / shutdown**, i.e. the
+/// Only [`WalkExit::EndOfTrack`] — i.e. END_FILE, or a confidently detected run
+/// off the end of the track — means the walk visited every cue the track has.
+/// Every other variant is a **cap / timeout / error / shutdown / idle**, i.e. the
 /// cue list is a prefix of the track; reporting it as success is the fail-open
 /// behaviour this type exists to make unrepresentable at the call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WalkExit {
     /// Ran off the end of the track (`decide_step` said `Stop`, or the session
-    /// reported END_FILE / IDLE).
+    /// reported END_FILE).
     EndOfTrack,
     /// [`MAX_SUB_STEPS`] reached without reaching the end of the track.
     StepCap,
@@ -813,6 +927,11 @@ pub(crate) enum WalkExit {
     /// wherever the shutdown landed. **Never** an end of track: mpv fires it
     /// when the handle is being destroyed, not when a file ends.
     Shutdown,
+    /// `MPV_EVENT_IDLE`: mpv went idle, i.e. **no file is playing**. client.h
+    /// does not guarantee IDLE even arrives (so it cannot be a completion
+    /// proof) and it also fires when a file is unloaded for any other reason.
+    /// Treating it as the end of the track returned a cue prefix as complete.
+    Idle,
 }
 
 impl WalkExit {
@@ -830,6 +949,7 @@ impl WalkExit {
             WalkExit::NoCue => "no cue was reached within the pre-advance budget",
             WalkExit::StepFailed => "sub-step failed before the end of the track",
             WalkExit::Shutdown => "the mpv session shut down before the end of the track",
+            WalkExit::Idle => "mpv went idle before the end of the track",
         }
     }
 }
@@ -848,6 +968,7 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
             WalkExit::NoCue => "the pre-advance budget",
             WalkExit::StepFailed => "a sub-step failure",
             WalkExit::Shutdown => "an mpv shutdown",
+            WalkExit::Idle => "mpv going idle",
         }
     )
 }
@@ -866,7 +987,9 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
 /// has been reached), when the session ends, or when `sub-step` errors. Hitting
 /// a cap ([`MAX_SUB_STEPS`] / [`SUB_CUE_TIMEOUT_SECS`] / [`PRE_ADVANCE_STEPS`])
 /// or a `sub-step` error is **not** an end of track, so those exits are errors:
-/// see [`WalkExit`] and [`walk_exit_error`].
+/// see [`WalkExit`] and [`walk_exit_error`]. The same applies to a session that
+/// shuts down or goes idle mid-walk — completion is proven by END_FILE and
+/// `eof-reached` only.
 fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, MpvError> {
     let mut cues: Vec<ExtractedCue> = Vec::new();
     // De-dup against EVERY cue seen so far: overlapping ASS events can render
@@ -932,18 +1055,22 @@ fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, Mp
             // Safety: live handle, bound symbol; only `event_id` is read.
             let event = unsafe { (session.wait_event)(session.handle, 0.01) };
             let mut ended = false;
-            let mut shutdown = false;
             if !event.is_null() {
                 let id = unsafe { (*(event as *const MpvEvent)).event_id };
-                ended = id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE;
-                // A shutdown is NOT an end of track: mpv fires it while the
-                // handle is being destroyed, so the cue list stops wherever the
-                // teardown landed. Treating it as EndOfTrack returned a partial
-                // track as a complete one.
-                shutdown = id == MPV_EVENT_SHUTDOWN;
-            }
-            if shutdown {
-                break 'walk WalkExit::Shutdown;
+                match classify_event(id) {
+                    WatchedEvent::EndFile => ended = true,
+                    // A shutdown is NOT an end of track: mpv fires it while the
+                    // handle is being destroyed, so the cue list stops wherever
+                    // the teardown landed.
+                    WatchedEvent::Shutdown => break 'walk WalkExit::Shutdown,
+                    // IDLE says "no file is playing", not "the track ended"; it
+                    // is not even guaranteed to arrive. Accepting it returned a
+                    // prefix of the track as a complete one.
+                    WatchedEvent::Idle => break 'walk WalkExit::Idle,
+                    // Anything else — including the deprecated TICK (14) — is
+                    // not a verdict on this file.
+                    WatchedEvent::Ignored => {}
+                }
             }
             let eof_reached = session
                 .get_property("eof-reached")
@@ -1120,8 +1247,21 @@ fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
 
     // WAVE_FORMAT_EXTENSIBLE (0xFFFE) carries the real format in its
     // SubFormat GUID; mpv's pcm AO writes float (3) or PCM (1).
+    //
+    // Fail closed on a float tag that is not 32-bit: `decode_pcm_sample` reads
+    // **4 bytes** per float sample, so a `bps = 2` float header would make every
+    // frame boundary wrong and still return `Ok` with garbage. WAVE_FORMAT_
+    // IEEE_FLOAT is 32-bit (or 64-bit) by definition, never 16-bit.
     let is_float = match audio_format {
-        3 => true,
+        3 => {
+            if bits_per_sample != 32 {
+                return Err(MpvError::Invalid(format!(
+                    "WAVE_FORMAT_IEEE_FLOAT with {bits_per_sample}-bit samples is not a \
+                     valid float WAV: float samples must be 32-bit"
+                )));
+            }
+            true
+        }
         0xFFFE => bits_per_sample == 32, // mpv writes float32 extensible
         1 => false,
         other => {
@@ -1147,6 +1287,12 @@ fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
 /// Supports the layouts `ao = pcm` produces (32-bit float or 16-bit PCM, any
 /// channel count) plus plain `RIFF`/`WAVE` framing. Pure function so it is
 /// testable without libmpv.
+///
+/// **Unsupported depths fail closed.** [`decode_pcm_sample`] handles 16 / 24 /
+/// 32-bit PCM and 32-bit float only; 8-bit PCM (and any other depth) returns
+/// `MpvError::Invalid("unsupported PCM bit depth …")` instead of being decoded
+/// as noise, and a float WAV whose `bits_per_sample` is not 32 is rejected by
+/// [`parse_wav_header`].
 ///
 /// **Memory shape.** This holds the caller's WAV `bytes` plus one de-interleaved
 /// mono f32 buffer and decimates that buffer **in place**, so peak is ≈ 2× one
@@ -1286,10 +1432,12 @@ fn decode_wav_data_mono(wav: &WavInfo, data: &[u8]) -> Result<Vec<f32>, MpvError
 /// Read the `data` chunk of a WAV file in bounded frames, handing each chunk to
 /// `on_chunk` without ever holding the whole signal in memory.
 ///
-/// Each `on_chunk` receives raw mono f32 at the file's own sample rate, the
-/// chunk's start time on the media timeline (seconds), and whether it is the
-/// last chunk. Peak memory is O(`max_frames`), not O(duration). Pure I/O + the
-/// shared decoder, so it is testable without libmpv.
+/// Each `on_chunk` receives mono f32 **downsampled to 16 kHz** (the same shape
+/// [`AudioChunk`] documents; mpv is armed for 16 kHz mono, and a source at any
+/// other rate is decimated in place before the callback), the chunk's start time
+/// on the media timeline in seconds, and whether it is the last chunk. Peak
+/// memory is O(`max_frames`), not O(duration). Pure I/O + the shared decoder, so
+/// it is testable without libmpv.
 ///
 /// Reads are bounded by the **declared** `data` chunk length, not by physical
 /// EOF: chunks written after `data` (LIST/INFO metadata) are not signal and are
@@ -2271,6 +2419,7 @@ mod tests {
             WalkExit::NoCue,
             WalkExit::StepFailed,
             WalkExit::Shutdown,
+            WalkExit::Idle,
         ] {
             assert!(!partial.is_complete(), "{partial:?} is a partial walk");
             let message = walk_exit_error(partial);
@@ -2289,6 +2438,7 @@ mod tests {
         assert!(walk_exit_error(WalkExit::NoCue).contains("pre-advance"));
         assert!(walk_exit_error(WalkExit::StepFailed).contains("sub-step"));
         assert!(walk_exit_error(WalkExit::Shutdown).contains("shut down"));
+        assert!(walk_exit_error(WalkExit::Idle).contains("idle"));
     }
 
     #[test]
@@ -2314,22 +2464,145 @@ mod tests {
         c"test-error".as_ptr()
     }
 
+    /// `MPV_EVENT_TICK` = 14 (client.h, deprecated). Declared in the test only:
+    /// the extractor must never treat a tick as anything.
+    const MPV_EVENT_TICK: c_int = 14;
+
     #[test]
-    fn end_file_with_an_error_is_a_failed_decode() {
-        // Clean reasons with a non-negative error are a completed decode.
-        for reason in [0, 2, 3, 5] {
-            assert_eq!(
-                classify_end_file(reason, 0, fake_error_string),
-                DecodeExit::EndFile,
-                "reason {reason} is a clean end-of-file"
-            );
-            assert!(require_complete_decode(classify_end_file(reason, 0, fake_error_string)).is_ok());
+    fn event_and_reason_ids_match_client_h() {
+        // Copied from mpv v0.42.0 `include/mpv/client.h`. `MPV_EVENT_SHUTDOWN`
+        // was 14 (the deprecated TICK) for a while, which made the decode loop
+        // ignore the real shutdown and wait out its 10-minute timeout, and made
+        // the cue walk abort a healthy walk on a tick. Pinning the numbers here
+        // keeps that mistake from coming back unnoticed.
+        assert_eq!(MPV_EVENT_SHUTDOWN, 1, "MPV_EVENT_SHUTDOWN");
+        assert_eq!(MPV_EVENT_END_FILE, 7, "MPV_EVENT_END_FILE");
+        assert_eq!(MPV_EVENT_IDLE, 11, "MPV_EVENT_IDLE");
+        assert_eq!(MPV_EVENT_TICK, 14, "MPV_EVENT_TICK (deprecated)");
+        assert_ne!(MPV_EVENT_SHUTDOWN, MPV_EVENT_TICK, "1 is not the tick");
+
+        assert_eq!(MPV_END_FILE_REASON_EOF, 0, "MPV_END_FILE_REASON_EOF");
+        assert_eq!(MPV_END_FILE_REASON_STOP, 2, "MPV_END_FILE_REASON_STOP");
+        assert_eq!(MPV_END_FILE_REASON_QUIT, 3, "MPV_END_FILE_REASON_QUIT");
+        assert_eq!(MPV_END_FILE_REASON_ERROR, 4, "MPV_END_FILE_REASON_ERROR");
+        assert_eq!(MPV_END_FILE_REASON_REDIRECT, 5, "MPV_END_FILE_REASON_REDIRECT");
+
+        // The names are what the failure message shows for a partial decode.
+        assert_eq!(end_file_reason_name(MPV_END_FILE_REASON_EOF), "EOF");
+        assert_eq!(end_file_reason_name(MPV_END_FILE_REASON_STOP), "STOP");
+        assert_eq!(end_file_reason_name(MPV_END_FILE_REASON_QUIT), "QUIT");
+        assert_eq!(end_file_reason_name(MPV_END_FILE_REASON_ERROR), "ERROR");
+        assert_eq!(end_file_reason_name(MPV_END_FILE_REASON_REDIRECT), "REDIRECT");
+        assert_eq!(end_file_reason_name(99), "UNKNOWN(99)");
+    }
+
+    #[test]
+    fn the_extraction_loops_act_on_id_one_and_ignore_a_tick() {
+        // One id → outcome table shared by both loops.
+        for (id, expected) in [
+            (0, WatchedEvent::Ignored),  // MPV_EVENT_NONE
+            (1, WatchedEvent::Shutdown), // MPV_EVENT_SHUTDOWN
+            (6, WatchedEvent::Ignored),  // MPV_EVENT_START_FILE
+            (7, WatchedEvent::EndFile),  // MPV_EVENT_END_FILE
+            (8, WatchedEvent::Ignored),  // MPV_EVENT_FILE_LOADED
+            (11, WatchedEvent::Idle),    // MPV_EVENT_IDLE
+            (14, WatchedEvent::Ignored), // MPV_EVENT_TICK (deprecated)
+            (22, WatchedEvent::Ignored), // MPV_EVENT_PROPERTY_CHANGE
+        ] {
+            assert_eq!(classify_event(id), expected, "event id {id}");
         }
-        // `MPV_END_FILE_REASON_ERROR` (4) aborted the file: partial decode.
-        let reason_error = classify_end_file(MPV_END_FILE_REASON_ERROR, 0, fake_error_string);
-        assert!(!reason_error.is_complete(), "an ERROR reason is not complete");
-        // A negative error code is a failure whatever the reason says.
-        let failed = classify_end_file(0, -12, fake_error_string);
+    }
+
+    #[test]
+    fn a_shutdown_ends_the_decode_loop_and_a_tick_changes_nothing() {
+        // `wait_decode_end`: id 1 must stop the loop as Shutdown. With the old
+        // constant (14) it never matched and the loop spun until
+        // DECODE_TIMEOUT_SECS while the decode was already dead.
+        let shutdown = decode_exit_for_event(MPV_EVENT_SHUTDOWN, None, fake_error_string)
+            .expect("SHUTDOWN yields a verdict");
+        assert_eq!(shutdown, DecodeExit::Shutdown);
+        assert!(!shutdown.is_complete());
+
+        // A tick (14) must produce no verdict at all — the loop keeps waiting.
+        assert_eq!(decode_exit_for_event(MPV_EVENT_TICK, None, fake_error_string), None);
+        assert_eq!(decode_exit_for_event(0, None, fake_error_string), None);
+
+        // END_FILE without a payload is a failure, never a completed decode.
+        let payloadless = decode_exit_for_event(MPV_EVENT_END_FILE, None, fake_error_string)
+            .expect("END_FILE always yields a verdict");
+        assert!(!payloadless.is_complete());
+        assert!(
+            payloadless.error().contains("no payload"),
+            "got: {}",
+            payloadless.error()
+        );
+
+        // END_FILE carrying an EOF payload completes.
+        assert_eq!(
+            decode_exit_for_event(MPV_EVENT_END_FILE, Some((0, 0)), fake_error_string),
+            Some(DecodeExit::EndFile)
+        );
+    }
+
+    #[test]
+    fn idle_never_proves_completion() {
+        // client.h: IDLE means "playback was idle", i.e. no file is playing, and
+        // it is not guaranteed to be sent at start-up either — so it cannot
+        // prove the decode reached the end of the file.
+        let idle = decode_exit_for_event(MPV_EVENT_IDLE, None, fake_error_string)
+            .expect("IDLE ends the decode loop");
+        assert_eq!(idle, DecodeExit::Idle);
+        assert!(!idle.is_complete(), "IDLE is not a completed decode");
+        assert!(idle.error().contains("idle"), "got: {}", idle.error());
+        assert!(require_complete_decode(idle).is_err());
+
+        // The cue walk turns the same event into a failure, never EndOfTrack.
+        assert_eq!(classify_event(MPV_EVENT_IDLE), WatchedEvent::Idle);
+        assert!(!WalkExit::Idle.is_complete(), "IDLE is not an end of track");
+        assert!(walk_exit_error(WalkExit::Idle).contains("idle"));
+    }
+
+    #[test]
+    fn only_an_eof_end_file_is_a_completed_decode() {
+        // EOF (0) with a non-negative error code is the **only** completion
+        // proof.
+        assert_eq!(
+            classify_end_file(MPV_END_FILE_REASON_EOF, 0, fake_error_string),
+            DecodeExit::EndFile
+        );
+        assert!(require_complete_decode(classify_end_file(0, 0, fake_error_string)).is_ok());
+
+        // STOP / QUIT / ERROR / REDIRECT / unknown all leave a partial WAV: a
+        // quit or shutdown while the pcm AO was writing produces a file whose
+        // header and `data` chunk both look valid.
+        for (reason, name) in [
+            (MPV_END_FILE_REASON_STOP, "STOP"),
+            (MPV_END_FILE_REASON_QUIT, "QUIT"),
+            (MPV_END_FILE_REASON_ERROR, "ERROR"),
+            (MPV_END_FILE_REASON_REDIRECT, "REDIRECT"),
+            (99, "UNKNOWN(99)"),
+        ] {
+            let exit = classify_end_file(reason, 0, fake_error_string);
+            assert!(
+                !exit.is_complete(),
+                "reason {reason} ({name}) must not count as a completed decode"
+            );
+            let message = require_complete_decode(exit)
+                .expect_err("a non-EOF end-file must fail the decode")
+                .message();
+            assert!(
+                message.contains(name),
+                "the message must name the end-file reason: {message}"
+            );
+            assert!(
+                message.contains("partial decode"),
+                "the message must say the output is partial: {message}"
+            );
+        }
+
+        // A negative error code is a failure whatever the reason says, and the
+        // message carries the mpv code plus its `mpv_error_string` text.
+        let failed = classify_end_file(MPV_END_FILE_REASON_EOF, -12, fake_error_string);
         assert!(!failed.is_complete(), "a negative error code is not complete");
         let message = require_complete_decode(failed)
             .expect_err("END_FILE with error < 0 must fail the decode")
@@ -2339,10 +2612,13 @@ mod tests {
             "the message must carry the mpv code and its text: {message}"
         );
         assert!(
+            message.contains("EOF"),
+            "the message must still name the reason: {message}"
+        );
+        assert!(
             message.contains("partial decode"),
             "the message must say the output is partial: {message}"
         );
-        assert!(require_complete_decode(reason_error).is_err());
     }
 
     #[test]
@@ -2383,6 +2659,9 @@ mod tests {
         let shutdown = require_complete_decode(DecodeExit::Shutdown)
             .expect_err("a shut-down session is a partial WAV");
         assert!(shutdown.message().contains("shut down"), "got: {}", shutdown.message());
+        let idle = require_complete_decode(DecodeExit::Idle)
+            .expect_err("an idle session is a partial WAV");
+        assert!(idle.message().contains("idle"), "got: {}", idle.message());
     }
 
     #[test]
@@ -2654,6 +2933,27 @@ mod tests {
     fn parse_wav_rejects_non_wav_input() {
         assert!(parse_wav_to_16k_mono(b"not a wav").is_err());
         assert!(parse_wav_to_16k_mono(&[]).is_err());
+    }
+
+    #[test]
+    fn parse_wav_requires_32_bit_float_samples() {
+        // A float tag with a 16-bit `bits_per_sample` is not a valid WAV, but
+        // `decode_pcm_sample` reads 4 bytes per float sample regardless: every
+        // frame boundary would be wrong and the garbage would still come back
+        // as `Ok`. Reject it at the header instead.
+        let mut bytes = mono_float_wav(&[0.1, 0.2], 8, &[]);
+        // `fmt ` payload layout: format@20, channels@22, rate@24, byte rate@28,
+        // block align@32, bits per sample@34.
+        bytes[32..34].copy_from_slice(&2_u16.to_le_bytes()); // block align
+        bytes[34..36].copy_from_slice(&16_u16.to_le_bytes()); // bits per sample
+        let err = parse_wav_header(&bytes)
+            .err()
+            .expect("a float WAV must be 32-bit");
+        let message = err.message();
+        assert!(message.contains("IEEE_FLOAT"), "got: {message}");
+        assert!(message.contains("32-bit"), "got: {message}");
+        // The 32-bit float header the fixture actually writes still parses.
+        assert!(parse_wav_header(&mono_float_wav(&[0.1], 4, &[])).is_ok());
     }
 
     #[test]
