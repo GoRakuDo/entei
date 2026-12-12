@@ -160,4 +160,68 @@ describe('mpvLoad — the path never reaches the journal', () => {
 
     expect(journaledText()).toContain('http://127.0.0.1:8765/stream/abc');
   });
+
+  it('keeps a URL that ends in a media extension intact, yet redacts a bare name', async () => {
+    // The bare-file-name rule looks behind itself for `[A-Za-z0-9_:/.\-]`, so
+    // `https://example.com/ep01.mkv` stays whole while a file name that starts a
+    // word (`cannot open ep01.mkv`) is still rewritten. Both halves are pinned
+    // here: a look-behind that is too wide leaks a private name, one that is
+    // absent mangles the only useful part of a relay/engine URL.
+    const cases = [
+      { message: 'cannot open https://example.com/ep01.mkv', expectIntact: true },
+      { message: 'cannot open ep01.mkv', expectIntact: false },
+    ];
+    for (const { message, expectIntact } of cases) {
+      resetTraceState();
+      installTauri(async () => {
+        throw new Error(message);
+      });
+
+      await mpvLoad(ABSOLUTE_PATH);
+
+      const text = journaledText();
+      expect(text).toContain('cannot open');
+      if (expectIntact) {
+        expect(text).toContain(message);
+        expect(text).not.toContain('<path>');
+      } else {
+        expect(text).toContain('<path>');
+        expect(text).not.toContain('ep01.mkv');
+      }
+    }
+  });
+
+  it('redacts a media file that sits directly under the POSIX root', async () => {
+    // The directory rule needs one `/dir/`; without the root-level rule the
+    // basename of `/a.mkv` survived the redaction.
+    installTauri(async () => {
+      throw new Error('cannot open /a.mkv');
+    });
+
+    await mpvLoad(ABSOLUTE_PATH);
+
+    const text = journaledText();
+    expect(text).toContain('cannot open <path>');
+    expect(text).not.toContain('a.mkv');
+  });
+
+  it('redacts a home-relative path and non-ASCII file names', async () => {
+    const cases = [
+      { leaked: '~/a.mkv', needles: ['~/a.mkv', 'a.mkv'] },
+      { leaked: '日本語.mkv', needles: ['日本語', '.mkv'] },
+      { leaked: 'Z:\\アニメ\\第1話.mkv', needles: ['アニメ', '第1話', '.mkv'] },
+    ];
+    for (const { leaked, needles } of cases) {
+      resetTraceState();
+      installTauri(async () => {
+        throw new Error(`cannot open ${leaked}`);
+      });
+
+      await mpvLoad(ABSOLUTE_PATH);
+
+      const text = journaledText();
+      expect(text).toContain('cannot open <path>');
+      for (const needle of needles) expect(text).not.toContain(needle);
+    }
+  });
 });

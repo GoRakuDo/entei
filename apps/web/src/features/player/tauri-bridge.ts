@@ -17,9 +17,12 @@
  * Nothing in this module touches storage; upstream URLs are not logged, and
  * only the relay URLs are handed to the media element.
  *
- * Every IPC call goes through `tracedInvoke`, so the trace journal records
- * each command with its duration and outcome instead of every wrapper
- * repeating that bookkeeping.
+ * Most commands use `tracedInvoke`, so the trace journal records each command
+ * with its duration and outcome instead of every wrapper repeating that
+ * bookkeeping. The path/clipboard/clock/extraction calls deliberately bypass it
+ * (raw `window.__TAURI_INTERNALS__.invoke`): a local path argument or a 200 ms
+ * clock poll must not reach the journal, and `mpv_load` failures are journalled
+ * by hand through [`redactLocalPaths`] so the path never lands in the file.
  * --------------------------------------------------------------------------- */
 
 import { traceError, tracedInvoke } from '@/features/trace/trace-logger';
@@ -1662,6 +1665,13 @@ async function mpvInvoke(
   }
 }
 
+/** Media/container extensions a private local file can carry. */
+const MEDIA_EXTENSIONS =
+  'mkv|mka|mks|mp4|m4v|webm|mov|avi|wmv|flv|ts|m2ts|mts|flac|opus|mp3|aac|m4a|wav|ogg|srt|ass|ssa|vtt|sup|sub|idx|pgs';
+
+/** One run of characters that can belong to a path or a file name. */
+const PATH_RUN = '[^\\s"\'<>|,;()/\\\\]';
+
 /**
  * Path shapes that must never survive into a trace line.
  *
@@ -1682,11 +1692,31 @@ const PATH_LIKE_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z0-9_])~[\\/][^\s"'<>|,;)]*/g,
   // POSIX absolute path with at least one directory (`/mnt/nas/ep01.mkv`).
   /(?<![A-Za-z0-9_:/-])\/(?:[^\s"'<>|,;)\/]+\/)+[^\s"'<>|,;)\/]*/g,
+  // POSIX absolute path that sits directly under the root (`/a.mkv`). The rule
+  // above requires a directory and would leave that basename visible.
+  new RegExp(`(?<![A-Za-z0-9_:/-])/${PATH_RUN}*\\.(?:${MEDIA_EXTENSIONS})\\b`, 'gi'),
+  // Relative path with at least one directory (`Anime/ep01.mkv`). The
+  // look-behind and the `:`-free run keep a URL tail such as
+  // `https://host/a/ep01.mkv` and a scheme like `blob:http:/` out of this rule.
+  new RegExp(
+    `(?<![A-Za-z0-9_:/.\\\\-])(?:[^\\s"'<>|,;()/\\\\:]+/)+${PATH_RUN}*`,
+    'g',
+  ),
 ];
 
-/** A bare media file name (`ep01.mkv`) that no directory rule above caught. */
-const MEDIA_FILE_NAME =
-  /[^\s"'<>|,;()/\\]*\.(?:mkv|mka|mks|mp4|m4v|webm|mov|avi|wmv|flv|ts|m2ts|mts|flac|opus|mp3|aac|m4a|wav|ogg|srt|ass|ssa|vtt|sup|sub|idx|pgs)\b/gi;
+/**
+ * A bare media file name (`ep01.mkv`) that no directory rule above caught.
+ *
+ * The look-behind is what keeps a URL intact: without it the basename of
+ * `https://example.com/ep01.mkv` was rewritten to `<path>`, mangling the one
+ * part of a relay/engine URL that makes a trace line diagnosable. A file name
+ * that starts a line, or that follows whitespace/quotes/punctuation, still has
+ * none of `[A-Za-z0-9_:/.\-]` behind it and IS redacted.
+ */
+const MEDIA_FILE_NAME = new RegExp(
+  `(?<![A-Za-z0-9_:/.\\\\-])${PATH_RUN}*\\.(?:${MEDIA_EXTENSIONS})\\b`,
+  'gi',
+);
 
 /** Replace every path/file-name shaped run in `text` with `<path>`. */
 export function redactLocalPaths(text: string): string {
