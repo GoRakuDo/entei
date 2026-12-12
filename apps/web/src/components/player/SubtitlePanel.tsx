@@ -237,6 +237,12 @@ export function SubtitlePanel({
                     // stray tag debris that `interpretAssDisplay` already
                     // resolved (and it is what the row visibly shows).
                     aria-label={`${seekToLabel} ${timeStr} \u2014 ${displayText}`}
+                    // The accessible name embeds the cue text, and the
+                    // document language (id) would make a screen reader
+                    // pronounce it with Indonesian phonetics. The button
+                    // therefore carries the same resolved language as the
+                    // visible text span below.
+                    lang={resolveSubtitleLang(subtitleLang, displayText)}
                     data-cue-id={cue.id}
                   >
                     <span className="entei-subtitle-cue-time">

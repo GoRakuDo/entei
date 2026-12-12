@@ -686,6 +686,14 @@ html.entei-native-video .entei-player-video {
   .entei-subtitle-overlay {
     transition: none;
   }
+  /* The base rule above is (0,1,0); the `[data-ass-align^='top'|'middle']`
+     rules are (0,2,0) and would keep animating `top`. Repeat the same
+     specificity here so a reduced-motion user gets no movement for ANY
+     alignment, not just the default bottom one. */
+  .entei-subtitle-overlay[data-ass-align^='top'],
+  .entei-subtitle-overlay[data-ass-align^='middle'] {
+    transition: none;
+  }
 }
 
 .entei-subtitle-overlay-text {
