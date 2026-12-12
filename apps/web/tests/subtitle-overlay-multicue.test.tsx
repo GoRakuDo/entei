@@ -465,7 +465,9 @@ describe('SubtitleOverlay — a mid-line ASS tag never repaints earlier text', (
   });
 
   // MED-1: an inline px font-size on a span OUTRANKS player.css, and the
-  // portrait `font-size: clamp(...)` only reaches the <p>'s custom property.
+  // portrait `--entei-subtitle-mobile-size: min(max(...))` cap only reaches the
+  // <p>'s custom property (`player.css:773-776`, fed to `font-size` at :777;
+  // segments read the same property at :788-789).
   // So a segment whose size did not change must declare NO font-size.
   it('leaves font-size on the <p> for segments that keep the run size', () => {
     const cues: SubtitleCue[] = [

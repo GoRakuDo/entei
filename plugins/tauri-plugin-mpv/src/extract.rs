@@ -1095,11 +1095,11 @@ pub(crate) fn walk_exit_error(exit: WalkExit) -> String {
 /// [`WalkExit::Failed`]; treating every END_FILE as success was the fail-open
 /// half of the asymmetry with [`require_complete_decode`].
 ///
-/// `decision` carries the one completion signal that is **not** an event —
-/// `eof-reached` / the stall heuristics via [`decide_step`] — and it only
-/// applies when the event itself carried no verdict (`MPV_EVENT_NONE`, or any
-/// event the walk ignores). Its reason decides which completion it is: proof
-/// ([`TrackEnd::EofReached`] → [`WalkExit::EndOfTrack`]) or inference
+/// `decision` carries the completion verdicts that are **not** events —
+/// `eof-reached` and the stall / at-end heuristics from [`decide_step`] — and
+/// they only apply when the event itself carried no verdict (`MPV_EVENT_NONE`,
+/// or any event the walk ignores). Its reason decides which completion it is:
+/// proof ([`TrackEnd::EofReached`] → [`WalkExit::EndOfTrack`]) or inference
 /// ([`TrackEnd::Stalled`] / [`TrackEnd::AtEndFrozen`] →
 /// [`WalkExit::HeuristicEnd`]). Flattening both into `EndOfTrack` let a mid-file
 /// stall be reported as a proven complete track.
@@ -1219,15 +1219,17 @@ fn walk_cues_paused(session: &ExtractionSession) -> Result<Vec<ExtractedCue>, Mp
                 false
             };
             last_start = start;
-            // `eof-reached` is the only completion signal that does not arrive as
-            // an event, so it is read before the wait and folded into the same
-            // verdict below. Reading it *before* `wait_event` means the property
-            // and ANY END_FILE delivered in this same iteration can be up to one
-            // `wait_event` timeout (10 ms) apart: they describe almost the same
-            // instant and, when they disagree, the END_FILE verdict wins (it is
-            // decided first) — if this iteration misses the transition, the next
-            // iteration reads the property again and picks it up. Nothing is
-            // lost: the loop only ends when one of the two fires.
+            // `eof-reached` and the stall / at-end heuristics are BOTH completion
+            // verdicts that never arrive as an event; `eof-reached` is the one
+            // read straight from a property, so it is taken before the wait and
+            // folded into the same verdict below. Reading it *before* `wait_event`
+            // means the property and ANY END_FILE delivered in this same
+            // iteration can be up to one `wait_event` timeout (10 ms) apart: they
+            // describe almost the same instant and, when they disagree, the
+            // END_FILE verdict wins (it is decided first) — if this iteration
+            // misses the transition, the next iteration reads the property again
+            // and picks it up. Nothing is lost: the loop only ends when one of
+            // the two fires.
             let eof_reached = session
                 .get_property("eof-reached")
                 .map(|value| value.trim() == "yes")
