@@ -38,6 +38,17 @@ pub trait Vad {
     }
 }
 
+/// Construct the crate's default voice-activity detector: [`EarshotVad`] when
+/// the `earshot` feature is on, else [`EnergyVad`]. Lets the streaming sync
+/// consumer box the default without each call site duplicating the feature
+/// `cfg`.
+pub fn make_default_vad() -> impl Vad {
+    #[cfg(feature = "earshot")]
+    return EarshotVad::default();
+    #[cfg(not(feature = "earshot"))]
+    return EnergyVad::default();
+}
+
 /// A simple energy-threshold voice-activity detector.
 ///
 /// Frames the signal, marks frames whose RMS energy exceeds

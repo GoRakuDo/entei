@@ -312,6 +312,15 @@ pub fn best_alignment_with_progress(
     };
     let ratios = fps_ratios();
     let n = ratios.len() as f64;
+    // Prefer the identity ratio (1.0, first in `ratios`) unless another ratio
+    // wins by a clear margin. The scores are total overlap in ms, so the margin
+    // is scaled to the reference's total speech length — a small cue set
+    // clustered near the start can otherwise let a ratio like 24/25 absorb its
+    // own scaling error into per-cue offsets and win by a hair, when over a
+    // full runtime that ratio would drift far off and lose. The identity ratio
+    // needs no margin (a genuine speed shift scores well above it anyway).
+    let reference_speech_ms: i64 = reference.iter().map(|s| s.len()).sum();
+    let overlap_score_margin = (reference_speech_ms as f64 * 0.02) as i64;
     for (i, ratio) in ratios.into_iter().enumerate() {
         let scaled: Vec<JimakuSyncSpan> = cues
             .iter()
@@ -322,7 +331,10 @@ pub fn best_alignment_with_progress(
             align_offsets_with_progress(reference, &scaled, params, &mut |local| {
                 progress(base + local / n);
             });
-        if score > best.score {
+        // The identity ratio (index 0) wins all ties; every other ratio must
+        // clear the margin to displace it.
+        let margin = if i == 0 { 0 } else { overlap_score_margin };
+        if score > best.score + margin {
             best = JimakuSyncAlignment {
                 fps_ratio: ratio,
                 offsets,

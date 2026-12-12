@@ -84,10 +84,29 @@ pub struct EmbeddedTrack {
 /// `samples` stays on the caller's side of the IPC boundary: the whole point of
 /// the shared entry point below is that another plugin (or a command) can hold
 /// these samples in Rust and never serialize them to JSON.
+///
+/// `rename_all = "camelCase"` makes the serialized field `sampleRate`, which is
+/// what `mpv-extract-client.ts` reads (`raw.sample_rate` was `undefined` before
+/// — the IPC reply's `sampleRate` never matched the snake_case the client
+/// expected, so the webview saw a null rate).
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AudioPcm {
     pub sample_rate: u32,
     pub samples: Vec<f32>,
+}
+
+/// One bounded slice of decoded PCM, downsampled to 16 kHz mono f32.
+///
+/// `start_sec` is the chunk's first sample's offset on the media timeline, so a
+/// consumer can place spans detected inside the chunk back onto the whole-file
+/// timeline. `is_last` marks the final chunk of the stream.
+#[derive(Debug, Clone)]
+pub struct AudioChunk {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub start_sec: f64,
+    pub is_last: bool,
 }
 
 // ----------------------------------------------------------------------
@@ -488,16 +507,39 @@ pub(crate) fn extract_subtitle_cues(
     let _ = session.command(&["seek", "0", "absolute"]);
 
     let mut cues: Vec<ExtractedCue> = Vec::new();
-    // Overlapping ASS events re-render an identical (start, end, text) at
-    // several clock ticks (a 1 s event at a fine step renders ~20×). De-dup
-    // against EVERY cue seen so far, not just the previous one: when two
-    // events alternate on top, the previous key flips A→B→A, which a
-    // consecutive-only check would re-record. A `HashSet` of keys keeps one
-    // copy of each distinct rendering. Distinct cues that merely share a
-    // timestamp are kept (their text differs).
+    // **Deterministic advancement.** The pcm AO drains the file in seconds, so
+    // the demuxer head races ahead of any wall-clock sampler; relying on the
+    // head to park on each cue (the previous approach, which only polled
+    // `sub-start` / `sub-text` and waited on a *non-blocking* `wait_event(0.0)`)
+    // let most cues render for zero iterations before the head moved on. That
+    // both truncated the result (an episode with hundreds of cues yielded ~10)
+    // and made the count depend on scheduler timing (measured 9 / 8 / 11 across
+    // three runs of the same file).
+    //
+    // Fix: advance one subtitle event per iteration with `sub-step 1`, exactly
+    // like the fallback walk, while keeping the pcm AO so the demuxer still
+    // reads ahead fast. `sub-step` visits every event in order regardless of
+    // how fast the head moves, so the count stops depending on wall-clock luck.
+    //
+    // De-dup against EVERY cue seen so far via a `HashSet` of keys: overlapping
+    // ASS events re-render an identical (start, end, text) across several
+    // steps, and two events that alternate on top make a consecutive-only
+    // check re-record A→B→A. Distinct events that merely share a timestamp are
+    // kept (their text differs).
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Guards a missed END_FILE: if `sub-step 1` errors past the final event and
+    // the END_FILE event is slow to arrive, the property values freeze and the
+    // walk would otherwise spin until the timeout. After this many consecutive
+    // identical `sub-start` readings the cursor is stuck at the end — stop.
+    // Same threshold the fallback walk uses, with ample margin over the widest
+    // legitimate same-timestamp overlap cluster (~16 steps).
+    let mut stall: u32 = 0;
+    let mut last_start = String::new();
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
+    loop {
+        if started.elapsed() >= Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
+            break;
+        }
         let start = session.get_property("sub-start").unwrap_or_default();
         let end = session.get_property("sub-end").unwrap_or_default();
         let text = session.get_property("sub-text").unwrap_or_default();
@@ -513,12 +555,27 @@ pub(crate) fn extract_subtitle_cues(
         }
         // Safety: live handle, bound symbol; only `event_id` is read.
         let event = unsafe { (session.wait_event)(session.handle, 0.0) };
+        let mut ended = false;
         if !event.is_null() {
             let id = unsafe { (*(event as *const MpvEvent)).event_id };
             if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
-                break;
+                ended = true;
             }
         }
+        // Track a frozen cursor (missed END_FILE). Reset the streak whenever the
+        // cursor advances so legitimate same-timestamp clusters don't trip it.
+        if start == last_start && !start.is_empty() {
+            stall += 1;
+        } else {
+            stall = 0;
+        }
+        last_start = start.clone();
+        if ended || stall >= STALL_EOF_STEPS {
+            break;
+        }
+        // Advance to the next subtitle event. `sub-step` is the deterministic
+        // cursor; combined with the pcm AO the walk still finishes in seconds.
+        let _ = session.command(&["sub-step", "1"]);
     }
     // The temporary wav is ours: remove it whichever way we got here.
     let _ = std::fs::remove_file(&pcm_path);
@@ -602,12 +659,24 @@ fn extract_cues_by_stepping(path: &str, track_id: i64) -> Result<Vec<ExtractedCu
 /// WAV; the in-memory buffer is only the downsampled mono result.
 const MAX_OUTPUT_SAMPLES: usize = 4 * 60 * 60 * 16_000; // 4 hours @ 16 kHz
 
-/// Decode a WAV byte buffer and downsample to 16 kHz mono f32.
-///
-/// Supports the layouts `ao = pcm` produces (32-bit float or 16-bit PCM, any
-/// channel count) plus plain `RIFF`/`WAVE` framing. Pure function so it is
-/// testable without libmpv.
-pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> {
+/// The decoded WAV frame layout plus the location of the `data` chunk.
+/// Produced by [`parse_wav_header`] so both the whole-buffer reader
+/// ([`parse_wav_to_16k_mono`]) and the streaming reader
+/// ([`stream_wav_frames`]) share one header parser.
+struct WavInfo {
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    is_float: bool,
+    /// Byte offset of the first sample inside `bytes`.
+    data_start: usize,
+    /// Length of the `data` chunk in bytes (clamped to the buffer).
+    data_len: usize,
+}
+
+/// Parse a RIFF/WAVE header. Returns the frame layout and the `data` chunk
+/// bounds. Pure function so it is testable without libmpv.
+fn parse_wav_header(bytes: &[u8]) -> Result<WavInfo, MpvError> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(MpvError::Invalid("not a RIFF/WAVE file".to_string()));
     }
@@ -618,13 +687,14 @@ pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> 
     let mut channels: u16 = 0;
     let mut sample_rate: u32 = 0;
     let mut bits_per_sample: u16 = 0;
-    let mut data: Option<&[u8]> = None;
+    let mut data_start: Option<usize> = None;
+    let mut data_len: usize = 0;
     while offset + 8 <= bytes.len() {
         let id = &bytes[offset..offset + 4];
         let size = u32::from_le_bytes([bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]]) as usize;
-        let body = &bytes[offset + 8..(offset + 8 + size).min(bytes.len())];
         match id {
             b"fmt " => {
+                let body = &bytes[offset + 8..(offset + 8 + size).min(bytes.len())];
                 if body.len() >= 16 {
                     audio_format = u16::from_le_bytes([body[0], body[1]]);
                     channels = u16::from_le_bytes([body[2], body[3]]);
@@ -632,15 +702,22 @@ pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> 
                     bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
                 }
             }
-            b"data" => data = Some(body),
+            b"data" => {
+                data_start = Some(offset + 8);
+                data_len = size.min(bytes.len().saturating_sub(offset + 8));
+                break; // we only need the header + data location
+            }
             _ => {}
         }
         offset += 8 + size + (size & 1); // chunks are word-aligned
     }
 
-    let (Some(data), true) = (data, channels > 0 && sample_rate > 0) else {
+    let data_start = data_start.ok_or_else(|| {
+        MpvError::Invalid("WAV is missing fmt or data chunk".to_string())
+    })?;
+    if channels == 0 || sample_rate == 0 {
         return Err(MpvError::Invalid("WAV is missing fmt or data chunk".to_string()));
-    };
+    }
 
     // WAVE_FORMAT_EXTENSIBLE (0xFFFE) carries the real format in its
     // SubFormat GUID; mpv's pcm AO writes float (3) or PCM (1).
@@ -655,48 +732,48 @@ pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> 
         }
     };
 
-    let bytes_per_frame = (bits_per_sample / 8) as usize * channels as usize;
-    if bytes_per_frame == 0 || data.len() < bytes_per_frame {
+    Ok(WavInfo {
+        channels,
+        sample_rate,
+        bits_per_sample,
+        is_float,
+        data_start,
+        data_len,
+    })
+}
+
+/// Decode a WAV byte buffer and downsample to 16 kHz mono f32.
+///
+/// Supports the layouts `ao = pcm` produces (32-bit float or 16-bit PCM, any
+/// channel count) plus plain `RIFF`/`WAVE` framing. Pure function so it is
+/// testable without libmpv.
+pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> {
+    let wav = parse_wav_header(bytes)?;
+    let bytes_per_frame = (wav.bits_per_sample / 8) as usize * wav.channels as usize;
+    if bytes_per_frame == 0 {
+        return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
+    }
+    let data = &bytes[wav.data_start..wav.data_start + wav.data_len];
+    if data.len() < bytes_per_frame {
         return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
     }
 
     // De-interleave into mono f32 at the source rate.
     let frames = data.len() / bytes_per_frame;
     let mut mono: Vec<f32> = Vec::with_capacity(frames);
-    let bps = (bits_per_sample / 8) as usize;
+    let bps = (wav.bits_per_sample / 8) as usize;
     for frame in 0..frames {
         let frame_start = frame * bytes_per_frame;
         let mut acc = 0.0_f32;
-        for ch in 0..channels as usize {
+        for ch in 0..wav.channels as usize {
             let s = frame_start + ch * bps;
-            let sample = if is_float {
-                let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], data[s + 3]]);
-                f32::from_bits(bits)
-            } else {
-                match bps {
-                    2 => i16::from_le_bytes([data[s], data[s + 1]]) as f32 / 32768.0,
-                    3 => {
-                        let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], 0]);
-                        let signed = bits as i32;
-                        (signed as f32) / 8_388_608.0
-                    }
-                    4 => {
-                        let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], data[s + 3]]);
-                        (bits as i32) as f32 / 2_147_483_648.0
-                    }
-                    _ => {
-                        return Err(MpvError::Invalid(format!(
-                            "unsupported PCM bit depth {bits_per_sample}"
-                        )))
-                    }
-                }
-            };
+            let sample = decode_pcm_sample(data, s, wav.is_float, bps, wav.bits_per_sample)?;
             acc += sample;
         }
-        mono.push(acc / channels as f32);
+        mono.push(acc / wav.channels as f32);
     }
 
-    let downsampled = downsample_to_16k(&mono, sample_rate);
+    let downsampled = downsample_to_16k(&mono, wav.sample_rate);
     if downsampled.len() > MAX_OUTPUT_SAMPLES {
         return Err(MpvError::Invalid(
             "extracted audio exceeds the 4-hour output cap".to_string(),
@@ -706,6 +783,194 @@ pub(crate) fn parse_wav_to_16k_mono(bytes: &[u8]) -> Result<AudioPcm, MpvError> 
         sample_rate: 16_000,
         samples: downsampled,
     })
+}
+
+/// Decode one PCM sample at byte offset `s` into f32 in roughly `[-1, 1]`.
+fn decode_pcm_sample(
+    data: &[u8],
+    s: usize,
+    is_float: bool,
+    bps: usize,
+    bits_per_sample: u16,
+) -> Result<f32, MpvError> {
+    if is_float {
+        if s + 4 > data.len() {
+            return Err(MpvError::Invalid("truncated float sample".to_string()));
+        }
+        let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], data[s + 3]]);
+        return Ok(f32::from_bits(bits));
+    }
+    match bps {
+        2 => {
+            if s + 2 > data.len() {
+                return Err(MpvError::Invalid("truncated 16-bit sample".to_string()));
+            }
+            Ok(i16::from_le_bytes([data[s], data[s + 1]]) as f32 / 32768.0)
+        }
+        3 => {
+            if s + 3 > data.len() {
+                return Err(MpvError::Invalid("truncated 24-bit sample".to_string()));
+            }
+            let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], 0]);
+            let signed = bits as i32;
+            Ok((signed as f32) / 8_388_608.0)
+        }
+        4 => {
+            if s + 4 > data.len() {
+                return Err(MpvError::Invalid("truncated 32-bit sample".to_string()));
+            }
+            let bits = u32::from_le_bytes([data[s], data[s + 1], data[s + 2], data[s + 3]]);
+            Ok((bits as i32) as f32 / 2_147_483_648.0)
+        }
+        _ => Err(MpvError::Invalid(format!(
+            "unsupported PCM bit depth {bits_per_sample}"
+        ))),
+    }
+}
+
+/// Decode the whole `data` chunk of a `WavInfo` into mono f32 at the source
+/// rate. Used by the streaming reader (which already knows the frame layout).
+fn decode_wav_data_mono(wav: &WavInfo, data: &[u8]) -> Result<Vec<f32>, MpvError> {
+    let bytes_per_frame = (wav.bits_per_sample / 8) as usize * wav.channels as usize;
+    if bytes_per_frame == 0 || data.len() < bytes_per_frame {
+        return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
+    }
+    let frames = data.len() / bytes_per_frame;
+    let mut mono: Vec<f32> = Vec::with_capacity(frames);
+    let bps = (wav.bits_per_sample / 8) as usize;
+    for frame in 0..frames {
+        let frame_start = frame * bytes_per_frame;
+        let mut acc = 0.0_f32;
+        for ch in 0..wav.channels as usize {
+            let s = frame_start + ch * bps;
+            let sample = decode_pcm_sample(data, s, wav.is_float, bps, wav.bits_per_sample)?;
+            acc += sample;
+        }
+        mono.push(acc / wav.channels as f32);
+    }
+    Ok(mono)
+}
+
+/// Read the `data` chunk of a WAV file in bounded frames, handing each chunk to
+/// `on_chunk` without ever holding the whole signal in memory.
+///
+/// Each `on_chunk` receives raw mono f32 at the file's own sample rate, the
+/// chunk's start time on the media timeline (seconds), and whether it is the
+/// last chunk. Peak memory is O(`max_frames`), not O(duration). Pure I/O + the
+/// shared decoder, so it is testable without libmpv.
+fn stream_wav_frames(
+    path: &std::path::Path,
+    max_frames: usize,
+    on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
+) -> Result<(), MpvError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // Read just the header first (the RIFF chunks before `data`). 4 KiB is
+    // plenty for the `fmt ` chunk plus any LIST/INFO metadata mpv writes.
+    let mut file = std::fs::File::open(path).map_err(|err| MpvError::Command {
+        op: "extract audio".to_string(),
+        detail: format!("could not open the pcm output: {err}"),
+    })?;
+    let mut head = [0u8; 4096];
+    let header_len = {
+        let mut filled = 0usize;
+        while filled < head.len() {
+            match file.read(&mut head[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) => {
+                    return Err(MpvError::Command {
+                        op: "extract audio".to_string(),
+                        detail: format!("could not read the pcm header: {err}"),
+                    })
+                }
+            }
+        }
+        filled
+    };
+    let wav = parse_wav_header(&head[..header_len])?;
+    let bytes_per_frame = (wav.bits_per_sample / 8) as usize * wav.channels as usize;
+    if bytes_per_frame == 0 {
+        return Err(MpvError::Invalid("WAV data chunk is empty".to_string()));
+    }
+
+    // Seek straight to the first sample and stream the rest in frame-aligned
+    // slices. A chunk is trimmed to frame boundaries so the decoder never sees
+    // a partial frame.
+    file.seek(SeekFrom::Start(wav.data_start as u64))
+        .map_err(|err| MpvError::Command {
+            op: "extract audio".to_string(),
+            detail: format!("could not seek the pcm output: {err}"),
+        })?;
+    let bytes_per_chunk = max_frames * bytes_per_frame;
+    let mut buf = vec![0u8; bytes_per_chunk];
+    let mut consumed_frames: u64 = 0;
+    let mut eof = false;
+    while !eof {
+        let mut filled = 0usize;
+        while filled < bytes_per_chunk {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => filled += n,
+                Err(err) => {
+                    return Err(MpvError::Command {
+                        op: "extract audio".to_string(),
+                        detail: format!("could not read pcm data: {err}"),
+                    })
+                }
+            }
+        }
+        let whole_frames = filled / bytes_per_frame;
+        if whole_frames == 0 {
+            break;
+        }
+        let slice = &buf[..whole_frames * bytes_per_frame];
+        let mut samples = decode_wav_data_mono(&wav, slice)?;
+        downsample_to_16k_in_place(&mut samples, wav.sample_rate);
+        let start_sec = consumed_frames as f64 / wav.sample_rate as f64;
+        // `eof` is only set by a short read (Ok(0)) inside this iteration, so
+        // this chunk holds the final samples. A chunk that filled exactly (loop
+        // condition ended, not a short read) leaves `eof = false`; the next
+        // iteration reads 0 bytes, sends nothing, and breaks — so the last real
+        // chunk is still correctly flagged.
+        let is_last = eof;
+        on_chunk(AudioChunk {
+            samples,
+            sample_rate: 16_000,
+            start_sec,
+            is_last,
+        })
+        .map_err(|err| MpvError::Command {
+            op: "extract audio".to_string(),
+            detail: format!("chunk consumer failed: {err}"),
+        })?;
+        consumed_frames += whole_frames as u64;
+        // If the file ended mid-chunk we already sent the trailing whole frames;
+        // the loop exits on `eof`.
+    }
+    Ok(())
+}
+
+/// Linear-decimate `samples` at `source_rate` down to 16 kHz mono, in place.
+///
+/// Streaming variant of [`downsample_to_16k`] that reuses the allocation. When
+/// the source is already 16 kHz (the shape `extract_audio_pcm` now asks mpv
+/// for) this is a no-op, so the common path does no resampling at all.
+fn downsample_to_16k_in_place(samples: &mut Vec<f32>, source_rate: u32) {
+    if source_rate == 16_000 || source_rate == 0 || samples.is_empty() {
+        return;
+    }
+    let step = source_rate as f64 / 16_000.0;
+    let out_len = (samples.len() as f64 / step) as usize;
+    for i in 0..out_len {
+        let src = (i as f64 * step) as usize;
+        let idx = src.min(samples.len().saturating_sub(1));
+        samples[i] = samples[idx];
+    }
+    samples.truncate(out_len);
 }
 
 /// Linear-decimate `samples` at `source_rate` down to 16 kHz mono.
@@ -740,9 +1005,8 @@ pub fn extract_audio_pcm_blocking(path: &str, track_id: Option<i64>) -> Result<A
     extract_audio_pcm(path, track_id).map_err(|err| err.message())
 }
 
-/// Extract the primary audio track as 16 kHz mono f32.
-pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<AudioPcm, MpvError> {
-    // Enumerate audio tracks to resolve `track_id = None` (prefer Japanese).
+/// Resolve which audio track to decode. `track_id = None` prefers Japanese.
+fn resolve_audio_track(path: &str, track_id: Option<i64>) -> Result<i64, MpvError> {
     let session = ExtractionSession::create(&[])?;
     let count = session.load_and_wait_tracks(path)?;
     let mut audio_tracks = Vec::new();
@@ -758,28 +1022,46 @@ pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<Aud
             detail: "the file has no audio tracks".to_string(),
         });
     }
-    let resolved = track_id.unwrap_or_else(|| {
+    Ok(track_id.unwrap_or_else(|| {
         pick_preferred_track(&audio_tracks).unwrap_or(audio_tracks[0].id)
-    });
-    drop(session);
+    }))
+}
 
-    // Arm `ao = pcm` and `ao-pcm-file` as BASE options. Per-file placement is
-    // rejected by `loadfile` in this build (probed: `-4 invalid parameter`).
-    let pcm_path = std::env::temp_dir().join(format!(
+/// A uniquely-named temporary WAV path for the pcm AO to write into.
+fn pcm_temp_path() -> Result<std::path::PathBuf, MpvError> {
+    let path = std::env::temp_dir().join(format!(
         "entei-audio-extract-{}.wav",
         std::process::id()
     ));
+    Ok(path)
+}
+
+/// Extract the primary audio track as 16 kHz mono f32.
+pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<AudioPcm, MpvError> {
+    let resolved = resolve_audio_track(path, track_id)?;
+
+    // Arm `ao = pcm` and `ao-pcm-file` as BASE options. Per-file placement is
+    // rejected by `loadfile` in this build (probed: `-4 invalid parameter`).
+    let pcm_path = pcm_temp_path()?;
     let pcm_path_str = pcm_path
         .to_str()
         .ok_or_else(|| MpvError::Invalid("temporary audio path is not valid UTF-8".to_string()))?
         .to_string();
 
     let aid = resolved.to_string();
+    // Ask mpv for the **final** shape directly: 16 kHz mono f32. With these
+    // base options `ao = pcm` writes the already-downsampled mono signal, so the
+    // WAV on disk is ~96 KB/s (91 MB for 1422 s) instead of the 48 kHz stereo
+    // 384 KB/s (546 MB) the old configuration produced, and the Rust side no
+    // longer resamples at all (see `parse_wav_to_16k_mono`).
     let session = ExtractionSession::create(&[
         ("vid", "no"),
         ("ao", "pcm"),
         ("ao-pcm-file", &pcm_path_str),
         ("aid", &aid),
+        ("audio-samplerate", "16000"),
+        ("audio-channels", "mono"),
+        ("audio-format", "float"),
         ("idle", "no"),
         ("keep-open", "no"),
         ("pause", "no"),
@@ -814,6 +1096,105 @@ pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<Aud
     let _ = std::fs::remove_file(&pcm_path);
     let bytes = bytes?;
     parse_wav_to_16k_mono(&bytes)
+}
+
+/// Default streamed-chunk length, in seconds. Each chunk is
+/// `DEFAULT_CHUNK_SECS × 16000` samples ≈ 7.7 MB of f32 — small enough to keep
+/// peak memory bounded, long enough for the VAD's frame/merge thresholds to
+/// behave as they would on a whole-file pass.
+pub const DEFAULT_CHUNK_SECS: f64 = 120.0;
+
+/// Stream the primary audio track in bounded 16 kHz mono chunks using the
+/// crate's default chunk length ([`DEFAULT_CHUNK_SECS`]).
+///
+/// Convenience wrapper over [`extract_audio_pcm_streaming`] for callers that
+/// don't need to tune the chunk size — this is what the file-based subtitle
+/// sync command uses. `track_id = None` prefers Japanese audio.
+pub fn extract_audio_pcm_streaming_chunked(
+    path: &str,
+    track_id: Option<i64>,
+    on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
+) -> Result<(), String> {
+    let max_frames = (DEFAULT_CHUNK_SECS * 16_000.0) as usize;
+    extract_audio_pcm_streaming(path, track_id, max_frames, on_chunk)
+}
+
+/// Stream the primary audio track to `on_chunk` in bounded 16 kHz mono slices.
+///
+/// This is the memory-bounded counterpart to [`extract_audio_pcm`]: instead of
+/// reading a whole WAV into a `Vec`, it runs **one** mpv decode pass to a temp
+/// WAV on disk (mpv flushes it incrementally, so this process never holds the
+/// full signal), then streams the WAV's `data` chunk back in ~[`max_frames`]
+/// frame slices, calling `on_chunk` per slice. Peak memory is O(`max_frames`),
+/// not O(duration).
+///
+/// Design note: of the two options considered — reloading the file per chunk
+/// (`loadfile` + `start`/`length`, "Plan A") versus one decode pass streamed
+/// back from disk ("Plan C") — Plan C was chosen. Plan A re-opens and re-seeks
+/// the demuxer once per chunk (~12× for a 1422 s file at 120 s chunks), paying
+/// repeated open/seek/probe cost; Plan C pays exactly one decode pass and then
+/// sequential disk reads, which are cheap and perfectly cached. Both are
+/// O(chunk) in memory; Plan C is strictly faster at equal memory.
+///
+/// `max_frames` is the chunk length in 16 kHz samples (e.g. `120 * 16000`).
+/// `track_id = None` prefers Japanese audio.
+pub fn extract_audio_pcm_streaming(
+    path: &str,
+    track_id: Option<i64>,
+    max_frames: usize,
+    on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
+) -> Result<(), String> {
+    let resolved = resolve_audio_track(path, track_id).map_err(|err| err.message())?;
+
+    let pcm_path = pcm_temp_path().map_err(|err| err.message())?;
+    let pcm_path_str = pcm_path
+        .to_str()
+        .ok_or_else(|| {
+            "temporary audio path is not valid UTF-8".to_string()
+        })?
+        .to_string();
+
+    let aid = resolved.to_string();
+    // Same final-shape options as [`extract_audio_pcm`]: 16 kHz mono f32, so the
+    // streamed chunks need no resampling and the WAV on disk is small.
+    let session = ExtractionSession::create(&[
+        ("vid", "no"),
+        ("ao", "pcm"),
+        ("ao-pcm-file", &pcm_path_str),
+        ("aid", &aid),
+        ("audio-samplerate", "16000"),
+        ("audio-channels", "mono"),
+        ("audio-format", "float"),
+        ("idle", "no"),
+        ("keep-open", "no"),
+        ("pause", "no"),
+    ])
+    .map_err(|err| err.message())?;
+    session.load_and_wait_ready(path).map_err(|err| err.message())?;
+
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(600) {
+            break;
+        }
+        // Safety: live handle + bound symbol; only `event_id` is read.
+        let event = unsafe { (session.wait_event)(session.handle, 1.0) };
+        if !event.is_null() {
+            let id = unsafe { (*(event as *const MpvEvent)).event_id };
+            if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
+                break;
+            }
+        }
+    }
+    // Tear mpv down **before** reading the WAV back: `Drop` (here via an
+    // explicit `drop`) runs `mpv_terminate_destroy`, which closes and flushes
+    // the pcm AO's output file. Reading while the handle is still alive would
+    // race mpv's buffered writes and see a truncated `data` chunk.
+    drop(session);
+    // mpv has finished writing; now stream the WAV back from disk.
+    let result = stream_wav_frames(&pcm_path, max_frames, on_chunk).map_err(|err| err.message());
+    let _ = std::fs::remove_file(&pcm_path);
+    result
 }
 
 // ----------------------------------------------------------------------

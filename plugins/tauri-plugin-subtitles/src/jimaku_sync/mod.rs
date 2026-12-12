@@ -28,7 +28,7 @@ pub use align::{
     best_alignment, best_alignment_with_progress, scale_time, JimakuSyncAlignment,
     JimakuSyncParams, SearchRange,
 };
-pub use vad::{EnergyVad, Vad};
+pub use vad::{EnergyVad, Vad, make_default_vad};
 #[cfg(feature = "earshot")]
 pub use vad::EarshotVad;
 
