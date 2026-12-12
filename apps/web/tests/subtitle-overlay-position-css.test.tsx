@@ -333,3 +333,60 @@ describe('player.css — blurred stacked overlay', () => {
     ).toContain('filter: none');
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/*  MED-1: the portrait font-size cap must also reach ASS style segments.      */
+/*                                                                            */
+/*  A mid-line `\fs` change makes SubtitleOverlay emit an INLINE px font-size  */
+/*  on that one segment. An inline declaration outranks every stylesheet rule, */
+/*  and the cap on `.entei-subtitle-overlay-text` only works because the <p>   */
+/*  receives the size as a custom property — so `{\fs40}A{\c&H0000FF&}B` drew  */
+/*  B at a raw 40px on a 360px portrait phone while the rest of the line was   */
+/*  capped at 28px. The segment rule below restores the cap with the SAME      */
+/*  expression (one custom property), never a second hardcoded px value.       */
+/* -------------------------------------------------------------------------- */
+describe('player.css — portrait font-size cap reaches ASS segments', () => {
+  const header = '@media (max-width: 767px) and (orientation: portrait)';
+
+  /** Declarations of the rule whose selector is EXACTLY `selector`. */
+  function ruleDecls(body: string, selector: string): string | null {
+    const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = ruleRe.exec(body)) !== null) {
+      if ((m[1] ?? '').trim() === selector) return m[2] ?? '';
+    }
+    return null;
+  }
+
+  /**
+   * The portrait media body with comments stripped: a comment sits between the
+   * previous rule and the next selector, so an unstripped slice carries it as
+   * part of the selector text.
+   */
+  function portraitBody(): string {
+    return mediaBody(flatCss, header).replace(/\/\*[\s\S]*?\*\//g, ' ');
+  }
+
+  it('declares ONE cap expression, used by the <p>', () => {
+    const decls = ruleDecls(portraitBody(), '.entei-subtitle-overlay-text');
+    expect(decls).not.toBeNull();
+    expect(decls).toContain('--entei-subtitle-mobile-size: min(');
+    expect(decls).toContain(
+      'max(0.875rem, calc(var(--entei-subtitle-font-size, 1.125rem) * 0.8))',
+    );
+    expect(decls).toContain('font-size: var(--entei-subtitle-mobile-size)');
+  });
+
+  it('forces the same cap onto every ASS segment', () => {
+    const decls = ruleDecls(
+      portraitBody(),
+      '.entei-subtitle-overlay-text [data-entei-subtitle-segment]',
+    );
+    expect(decls).not.toBeNull();
+    expect(decls).toContain('font-size: var(--entei-subtitle-mobile-size)');
+    // Inline styles can only be beaten with !important.
+    expect(decls).toContain('!important');
+    // No second copy of the bounds on the segment rule.
+    expect(decls).not.toMatch(/[0-9.]+(?:px|rem)/);
+  });
+});
