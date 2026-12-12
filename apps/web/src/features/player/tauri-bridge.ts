@@ -1662,14 +1662,46 @@ async function mpvInvoke(
   }
 }
 
+/**
+ * Run one `plugin:mpv` command whose arguments describe a PRIVATE local file.
+ *
+ * `mpv_load` is the one mpv command that must not cross the journal: the
+ * journal's `sanitize()` only redacts secret-like keys and deliberately keeps
+ * `url`, so a successful load would write `Z:\Anime\…` into the 24 h trace
+ * file — the exact opposite of the "a local path never gets persisted"
+ * contract above. Success therefore crosses the IPC bridge directly (the same
+ * trade `mpvInvokeValue` makes for the 200 ms clock polls); a FAILURE is still
+ * journalled, through `traceError`, but with the command name only so the path
+ * never reaches the file either.
+ */
+async function mpvInvokePath(
+  cmd: string,
+  args: Record<string, unknown>,
+): Promise<void> {
+  if (!isTauri()) return;
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== 'function') return;
+  try {
+    await invoke(cmd, args);
+  } catch (error) {
+    traceError('ipc', 'invoke_error', error, { cmd });
+  }
+}
+
 /* --- Absolute local paths --------------------------------------------------
  * Tauri v2's WebView2 does NOT expose an absolute path on the standard HTML
  * `File` object (tauri-apps/tauri#11156, wry#87), so a `Pilih Media` pick can
  * only reach mpv through Tauri's native drag-drop events
  * (`getCurrentWebview().onDragDropEvent()` and the legacy `tauri://drag-drop`),
  * which carry absolute paths. `file.path` is still honoured for runtimes that
- * expose it. Paths stay in module memory only: never persisted, traced or
- * logged.
+ * expose it. The recorded paths stay in module memory: they are never
+ * persisted. `mpv_load` hands its path to the engine WITHOUT crossing the trace
+ * journal (see [`mpvInvokePath`]), so an absolute local path never reaches the
+ * 24 h trace file either.
+ *
+ * Note: the libmpv EXTRACTION commands (`mpv-extract-client.ts`) still pass
+ * their path through `tracedInvoke`. That is a separate, still-open gap and is
+ * not covered by the promise above.
  * ------------------------------------------------------------------------- */
 
 type FileWithPath = File & { path?: unknown };
@@ -1728,10 +1760,10 @@ export function normalizeDropPaths(raw: unknown): string[] {
 /**
  * Forget the recorded drop.
  *
- * Called when the drop the paths belong to is GONE: an empty `drop` payload, a
- * drag that started over, or a cancelled drag. Leaving the previous paths in
- * place would let them answer a `File` from an unrelated drop for up to the
- * whole TTL.
+ * Called when the drop the paths belong to is GONE: an empty `drop` payload, the
+ * `enter` of a new drag, or a cancelled drag (`leave` / `tauri://drag-leave`).
+ * Leaving the previous paths in place would let them answer a `File` from an
+ * unrelated drop for up to the whole TTL.
  */
 function clearDropPaths(): void {
   lastDropPaths = [];
@@ -1807,9 +1839,14 @@ function pathMatchesName(
  *
  * - an empty list, or a drop older than [`DROP_PATH_TTL_MS`], resolves nothing
  *   (a stale or never-observed drop must never be guessed at);
- * - a basename match wins (case-folded only where that filesystem does,
- *   tolerant of percent-encoding);
- * - NO basename match means `null`, even for a lone dropped path.
+ * - a SINGLE basename match wins (case-folded only where that filesystem
+ *   does, tolerant of percent-encoding);
+ * - NO basename match means `null`, even for a lone dropped path;
+ * - TWO OR MORE basename matches mean `null` too: `Z:\A\ep01.mkv` and
+ *   `Z:\B\ep01.mkv` dropped together are indistinguishable from a bare
+ *   `File.name`, and picking the first one would open the WRONG file in libmpv.
+ *   Ambiguity is answered fail-closed (the `blob:` fallback) rather than
+ *   guessed.
  *
  * The lone-path shortcut used to be accepted as "a renamed file still gets its
  * real path", and it was wrong: the recorded drop lives for
@@ -1828,7 +1865,13 @@ export function matchPhysicalPath(
   if (paths.length === 0 || droppedAt <= 0) return null;
   if (now - droppedAt > DROP_PATH_TTL_MS) return null;
   const names = basenameVariants(file.name);
-  return paths.find((path) => pathMatchesName(path, names)) ?? null;
+  const matches = paths.filter((path) => pathMatchesName(path, names));
+  // Exactly one owner, or nothing: see the ambiguity rule above. A repeated
+  // identical path (only reachable if a caller skips [`normalizeDropPaths`])
+  // still collapses to one match only after that dedup, so counting the raw
+  // matches is the honest reading of "how many files could this be".
+  if (matches.length !== 1) return null;
+  return matches[0] ?? null;
 }
 
 /**
@@ -1844,9 +1887,10 @@ export function matchPhysicalPath(
  *
  * Either one landing is enough — they never disagree about the contents.
  *
- * A drag that starts over or is cancelled (`enter` / `leave`, or an empty
- * `paths` payload) CLEARS the cache: the paths recorded by the previous drag
- * must never answer a `File` from this one.
+ * A drag that starts or is cancelled (`enter` / `leave`, or an empty `paths`
+ * payload) CLEARS the cache: the paths recorded by the previous drag must never
+ * answer a `File` from this one. `over` is the exception — it fires throughout a
+ * drag and can arrive AFTER the drop whose paths it would erase.
  */
 export function installTauriDragDropPaths(): () => void {
   if (!isTauri()) return () => {};
@@ -1882,10 +1926,24 @@ export function installTauriDragDropPaths(): () => void {
     try {
       const { getCurrentWebview } = await import('@tauri-apps/api/webview');
       const off = await getCurrentWebview().onDragDropEvent((event) => {
-        // `over` only carries a position, and `enter` / `leave` mark the drag
-        // that is NOT being dropped: every one of them ends the previous drop.
-        if (event.payload.type === 'drop') recordDropPaths(event.payload.paths);
-        else clearDropPaths();
+        const type = event.payload.type;
+        if (type === 'drop') {
+          recordDropPaths(event.payload.paths);
+          return;
+        }
+        // ONLY `enter` / `leave` end a drop: they mark the start and the
+        // cancellation of a DIFFERENT drag.
+        //
+        // `over` deliberately does NOT clear. It is a position-only event that
+        // fires continuously while a drag moves, and the two sources race: the
+        // legacy `tauri://drag-drop` (which carries the paths) has been
+        // observed to arrive FIRST, so a single trailing `over` would wipe the
+        // paths that just landed and the dropped `File` would lose its absolute
+        // path — libmpv then never opens the file. Clearing on `over` is only
+        // safe if `over` always precedes the drop of the same drag, which is
+        // not guaranteed; not clearing is safe either way, because `enter` of
+        // the NEXT drag and every `drop` still reset the cache.
+        if (type === 'enter' || type === 'leave') clearDropPaths();
       });
       track(off);
     } catch {
@@ -2181,7 +2239,9 @@ export function isMpvResolvableSource(url: string): boolean {
  */
 export async function mpvLoad(url: string): Promise<void> {
   if (!isMpvResolvableSource(url)) return;
-  await mpvInvoke('plugin:mpv|mpv_load', { url });
+  // Not `mpvInvoke`: the argument is the media's absolute path (or its relay
+  // URL) and must not be journalled — see [`mpvInvokePath`].
+  await mpvInvokePath('plugin:mpv|mpv_load', { url });
 }
 
 /** Resume native playback (`pause = no`). */

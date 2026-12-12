@@ -198,6 +198,37 @@ describe('drop-path resolution — a second drop never inherits the first path',
   });
 });
 
+describe('drop-path resolution — an ambiguous basename is never guessed', () => {
+  it('answers nothing when two dropped paths share one basename', async () => {
+    install();
+    await settle();
+
+    // Two files with the same name in different folders, dropped together.
+    // `File.name` cannot tell them apart, and picking the first one makes libmpv
+    // open `Z:\\A\\ep01.mkv` for the file the UI named `Z:\\B\\ep01.mkv`.
+    fireLegacy('tauri://drag-drop', {
+      paths: ['Z:\\A\\ep01.mkv', 'Z:\\B\\ep01.mkv'],
+    });
+
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBeNull();
+    // The retry keeps the same fail-closed answer: no path is ever invented.
+    expect(
+      await tauri.resolveDroppedFilePath(droppedFile('ep01.mkv'), {
+        retryMs: 5,
+      }),
+    ).toEqual({ status: 'missing' });
+
+    // An unambiguous name in the SAME drop still resolves — the rule is about
+    // ambiguity, not about dropping several files.
+    fireLegacy('tauri://drag-drop', {
+      paths: ['Z:\\A\\ep01.mkv', 'Z:\\B\\ep02.mkv'],
+    });
+    expect(tauri.resolvePhysicalPath(droppedFile('ep02.mkv'))).toBe(
+      'Z:\\B\\ep02.mkv',
+    );
+  });
+});
+
 describe('drop-path resolution — stale paths are invalidated', () => {
   it('clears the cache on an empty drop payload', async () => {
     install();
@@ -230,6 +261,25 @@ describe('drop-path resolution — stale paths are invalidated', () => {
     // The legacy bridge reports the cancellation on its own channel.
     fireLegacy('tauri://drag-drop', { paths: ['Z:\\Anime\\ep01.mkv'] });
     fireLegacy('tauri://drag-leave', {});
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBeNull();
+  });
+
+  it('a trailing `over` does not erase the drop that just landed', async () => {
+    install();
+    await settle();
+
+    // The legacy `drag-drop` (which carries the paths) has been observed to
+    // arrive FIRST, so the position-only `over` events of the same drag can
+    // still be in flight. Clearing on them would drop the paths and cost the
+    // file its absolute path — `over` therefore clears nothing.
+    fireLegacy('tauri://drag-drop', { paths: ['Z:\\Anime\\ep01.mkv'] });
+    fireWebview({ type: 'over', position: { x: 10, y: 10 } });
+    expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBe(
+      'Z:\\Anime\\ep01.mkv',
+    );
+
+    // `enter` of the NEXT drag still invalidates the previous drop.
+    fireWebview({ type: 'enter', paths: ['Z:\\Anime\\ep02.mkv'] });
     expect(tauri.resolvePhysicalPath(droppedFile('ep01.mkv'))).toBeNull();
   });
 });

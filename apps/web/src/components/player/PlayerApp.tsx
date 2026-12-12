@@ -1046,6 +1046,13 @@ export default function PlayerApp() {
         return;
       }
       if (mpvLoadEpochRef.current !== epoch) return;
+      // Unmount invalidates the load even though it also bumps the epoch: the
+      // epoch can be re-armed to the SAME value by a pick that was already
+      // waiting in its 150 ms drop-path retry when the route changed. `mpv_load`
+      // after the route-exit `mpv_release` re-binds `:mpv` and hands the NEW
+      // Player's engine a stale path, so the mount itself is checked here —
+      // right before the IPC, not after it.
+      if (!mountedRef.current) return;
       await mpvLoad(url);
       if (mpvLoadEpochRef.current !== epoch) return;
       // `mpv_load` already sets `pause=yes` on Desktop AND Android, so the
@@ -2273,6 +2280,10 @@ export default function PlayerApp() {
       physicalPath: string | null;
     }) => {
       const { name, mime, bytes, file, physicalPath: rawPhysicalPath } = input;
+      // A pick that resolved AFTER the route left must select nothing: every
+      // line below assigns live player state, and the native branch would even
+      // load the file into an engine that is being released underneath it.
+      if (!mountedRef.current) return;
       // Pick epoch: the native filename parse and the Android content:// relay
       // are IPC round-trips, so a newer pick can resolve first. Everything that
       // happens after an await below is gated on this generation, so a stale
@@ -2501,6 +2512,7 @@ export default function PlayerApp() {
   const handleMediaSelect = useCallback(
     (file: File) => {
       void (async () => {
+        if (!mountedRef.current) return;
         // Claim this pick: a NEWER pick (drop or dialog) supersedes a retry
         // that is still waiting, and this one then selects nothing. The claim
         // is a drop-path token, not the media-pick epoch: this path may still
