@@ -17,7 +17,15 @@
  *                            dead band at the top of every page)
  *
  * The runtime marker is written onto `<html>` by `TitleBar.astro`
- * (`data-tauri-desktop`), and the offset CSS keys off that attribute only.
+ * (`data-tauri-desktop`), and both the offset CSS and the bar's own visibility
+ * key off that attribute only.
+ *
+ * Classification FAILS CLOSED: desktop is an explicit allow-list (the three
+ * platforms that really draw a native caption strip), and anything the UA does
+ * not positively identify as one of them is treated as `android` — the zero
+ * offset, no bar state. An unknown UA used to fall into `desktop`, which
+ * resurrects the 36px dead band / overlapping bar the moment a Tauri build
+ * ships a UA string the regex misses.
  */
 export type TitlebarSurface = 'browser' | 'desktop' | 'android';
 
@@ -31,10 +39,25 @@ export function classifyTitlebarSurface(
   userAgent: string,
 ): TitlebarSurface {
   if (!isTauri) return 'browser';
-  return /android/i.test(userAgent) ? 'android' : 'desktop';
+  // Android/iOS UAs contain "Linux" (and "Mac OS X" in the iPadOS fake), so
+  // the mobile check must come first; the desktop check is the allow-list.
+  if (/android|iphone|ipad|ipod/i.test(userAgent)) return 'android';
+  if (/windows|macintosh|mac os x|linux/i.test(userAgent)) return 'desktop';
+  return 'android';
 }
 
 /** True when page chrome must reserve `--entei-titlebar-height` at the top. */
 export function reservesTitlebarOffset(surface: TitlebarSurface): boolean {
   return surface === 'desktop';
+}
+
+/**
+ * True when the `.entei-titlebar` element itself is allowed to render (>=768px
+ * only, per CSS). Publishing the bar without reserving its offset — or
+ * reserving the offset without the bar — is what produced both the Android dead
+ * band and the Android overlap, so visibility and offset are derived from the
+ * same predicate.
+ */
+export function showsTitlebar(surface: TitlebarSurface): boolean {
+  return reservesTitlebarOffset(surface);
 }

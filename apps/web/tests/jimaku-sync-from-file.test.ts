@@ -92,6 +92,18 @@ describe('jimaku_sync_to_audio_from_file — IPC contract', () => {
     expect(calls[0]?.args?.maxWindows).toBe(1);
   });
 
+  it('normalizes maxWindows to a whole number >= 1 before IPC', async () => {
+    // A 0 / negative / fractional window cap would make the engine sample
+    // nothing (or round unpredictably), so the JS side clamps it first.
+    const calls = installTauri(() => []);
+    await jimakuSyncToAudioFromFile(RELAY, CUES, null, { maxWindows: 0 });
+    await jimakuSyncToAudioFromFile(RELAY, CUES, null, { maxWindows: -3 });
+    await jimakuSyncToAudioFromFile(RELAY, CUES, null, { maxWindows: 2.7 });
+    expect(calls[0]?.args?.maxWindows).toBe(1);
+    expect(calls[1]?.args?.maxWindows).toBe(1);
+    expect(calls[2]?.args?.maxWindows).toBe(2);
+  });
+
   it('keeps the filesystem-path signature untouched (3 windows)', async () => {
     const calls = installTauri(() => []);
     await jimakuSyncToAudioFromFile('Z:\\anime\\ep01.mkv', CUES, 2);

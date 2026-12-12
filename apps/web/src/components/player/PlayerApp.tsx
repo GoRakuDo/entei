@@ -34,7 +34,7 @@ import {
 } from '@/features/player/subtitle-reader';
 import { syncSubtitleToAudio, syncSubtitleToReference, syncSubtitleToAudioFromFile } from '@/features/player/subtitle-sync';
 import { decodeToMono16k, readCappedPrefix } from '@/features/player/audio-decoder';
-import { routeSubtitleSync, shouldUseEmbeddedAsReference } from '@/features/player/subtitle-sync-gate';
+import { routeSubtitleSync, shouldAnnounceEmbeddedSparseFallback, shouldUseEmbeddedAsReference } from '@/features/player/subtitle-sync-gate';
 import {
   mpvExtractSubtitleCues,
   mpvListSubtitleTracks,
@@ -3844,25 +3844,18 @@ export default function PlayerApp() {
       // A thin embedded extraction (libmpv exposes only the top-most rendered
       // ASS event, so a heavily overlapped track yields far fewer cues than it
       // has events) is NOT a trustworthy sync reference — fall back to audio.
-      // A neutral INFO toast announces the fallback: this is a prediction the
-      // sync immediately honours, so red would sit next to the success toast.
       const mpvDurationValue = mpvDuration;
       const embeddedUsableAsReference = shouldUseEmbeddedAsReference(
         embeddedCues.length,
         mpvDurationValue ?? 0,
       );
-      if (
-        embeddedCues.length > 0 &&
-        !embeddedUsableAsReference &&
-        physicalPath
-      ) {
+      const sparseEmbedded =
+        embeddedCues.length > 0 && !embeddedUsableAsReference;
+      if (sparseEmbedded && physicalPath) {
         trace('player', 'embedded_subtitle_too_sparse', {
           cueCount: embeddedCues.length,
           durationSec: mpvDurationValue ?? 0,
         });
-        notifySubtitleSyncInfo(
-          dictRef.current.playerUI.subtitleSyncEmbeddedTooSparse,
-        );
       }
 
       const route = routeSubtitleSync({
@@ -3880,10 +3873,29 @@ export default function PlayerApp() {
         notifySubtitleSyncError(
           route.reason === 'audio-unavailable'
             ? dictRef.current.playerUI.subtitleSyncAudioUnavailable
-            : dictRef.current.playerUI.subtitleSyncNoReference,
+            : route.reason === 'media-unavailable'
+              ? dictRef.current.playerUI.subtitleSyncMediaUnavailable
+              : dictRef.current.playerUI.subtitleSyncNoReference,
         );
         return;
       }
+
+      // The sparse fallback toast predicts an AUDIO sync, so it may only fire
+      // once the route is known AND it actually is `sub-to-audio`. `subtitle`
+      // mode ends on `no-reference` or `sub-to-sub` — neither touches audio, so
+      // the old pre-route placement was a lie.
+      if (
+        shouldAnnounceEmbeddedSparseFallback({
+          route,
+          embeddedCueCount: embeddedCues.length,
+          embeddedUsableAsReference,
+        })
+      ) {
+        notifySubtitleSyncInfo(
+          dictRef.current.playerUI.subtitleSyncEmbeddedTooSparse,
+        );
+      }
+
       const parsed = await parseSubtitleDirect(text);
       if (route.kind === 'sub-to-sub') {
         if (!referenceText && embeddedCues.length === 0) {
@@ -3934,9 +3946,12 @@ export default function PlayerApp() {
         applySyncedCues(synced);
         return;
       }
+      // Type narrowing + defence in depth: `routeSubtitleSync` already returns
+      // `media-unavailable` when no source can be read, so this only keeps the
+      // non-null contract for `fetch`.
       if (!mediaUrl) {
         notifySubtitleSyncError(
-          dictRef.current.playerUI.subtitleSyncNoReference,
+          dictRef.current.playerUI.subtitleSyncMediaUnavailable,
         );
         return;
       }

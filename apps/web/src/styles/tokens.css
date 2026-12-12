@@ -174,6 +174,15 @@
      timeline stays centered in the viewport. */
   --entei-sidebar-width: 16rem;
 
+  /* ===== FOCUS RING & BORDERS ===== */
+  /* Outline geometry for every `:focus-visible` outline. Chrome (the title
+     bar) uses the tighter offset so the ring does not touch its 28px box. */
+  --entei-focus-outline-width: 3px;
+  --entei-focus-outline-offset: 2px;
+  --entei-focus-outline-offset-tight: 1px;
+  /* Hairline width for dividers (e.g. the title bar's nav separator). */
+  --entei-divider-width: 1px;
+
   /* ===== SAFE AREA (PHASE0.md 12.316) ===== */
   --entei-safe-top: env(safe-area-inset-top, 0px);
   --entei-safe-bottom: env(safe-area-inset-bottom, 0px);

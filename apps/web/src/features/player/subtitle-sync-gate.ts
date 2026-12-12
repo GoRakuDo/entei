@@ -39,7 +39,10 @@ export function shouldUseEmbeddedAsReference(
 export type SubtitleSyncRoute =
   | { kind: 'sub-to-sub' }
   | { kind: 'sub-to-audio' }
-  | { kind: 'toast'; reason: 'audio-unavailable' | 'no-reference' };
+  | {
+      kind: 'toast';
+      reason: 'audio-unavailable' | 'no-reference' | 'media-unavailable';
+    };
 
 /**
  * Pick the sync route for the current mode + media + reference state.
@@ -53,6 +56,9 @@ export type SubtitleSyncRoute =
  *   ride an embedded track even without a user-picked reference.
  * - `audio` with an undecodable container AND no physical path: toast the
  *   existing "audio unavailable" message.
+ * - No media at all (no absolute path AND no URL): both audio paths have
+ *   nothing to decode, so the toast names that cause — `media-unavailable` —
+ *   instead of claiming the subtitle reference is missing.
  * - Everything else keeps its previous route.
  *
  * Torrent sessions are NOT excluded from audio sync any more. The relay URL
@@ -118,5 +124,36 @@ export function routeSubtitleSync(args: {
   if (mode === 'auto' && hasEmbeddedSubtitle) {
     return { kind: 'sub-to-sub' };
   }
+  // Reaching here means the route is audio-based, which needs a readable
+  // source. With neither an absolute path nor a URL the Player holds no media
+  // (nothing opened yet, or the pick was cleared) — report THAT, not a missing
+  // subtitle reference. `sub-to-sub` needs no media at all, which is why this
+  // check sits after the subtitle branches and not before them.
+  if (!hasPhysicalPath && !mediaUrl) {
+    return { kind: 'toast', reason: 'media-unavailable' };
+  }
   return { kind: 'sub-to-audio' };
+}
+
+/**
+ * Whether the sparse-embedded INFO toast may fire.
+ *
+ * The toast announces an audio fallback ("syncing to audio instead"), so it is
+ * only truthful when the route actually BECAME `sub-to-audio`. Announcing it
+ * before the route was known contradicted two modes: `subtitle` without a
+ * reference ends on a `no-reference` toast (no audio sync happens) and
+ * `subtitle` with a reference syncs sub-to-sub against that reference (again no
+ * audio). The caller traces `embedded_subtitle_too_sparse` either way — this
+ * predicate gates the user-visible announcement alone.
+ */
+export function shouldAnnounceEmbeddedSparseFallback(args: {
+  route: SubtitleSyncRoute;
+  embeddedCueCount: number;
+  embeddedUsableAsReference: boolean;
+}): boolean {
+  return (
+    args.route.kind === 'sub-to-audio' &&
+    args.embeddedCueCount > 0 &&
+    !args.embeddedUsableAsReference
+  );
 }

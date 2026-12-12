@@ -333,6 +333,8 @@ export const ja: Dictionary = {
       'このファイルでは音声ベースの同期は利用できません。字幕モードを使用してください。',
     subtitleSyncEmbeddedTooSparse:
       '内蔵字幕は音声同期の基準に足りません。音声に合わせて同期します。',
+    subtitleSyncMediaUnavailable:
+      '再生中のメディアがありません。先にメディアを開いてください。',
     trackerLabel: 'トラッカー',
     trackerOn: 'オン',
     trackerOff: 'オフ',

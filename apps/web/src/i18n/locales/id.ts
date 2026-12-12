@@ -333,6 +333,8 @@ export const id: Dictionary = {
       'Sinkronisasi berbasis suara tidak tersedia untuk file ini. Gunakan mode subtitle.',
     subtitleSyncEmbeddedTooSparse:
       'Subtitle bawaan terlalu sedikit untuk dijadikan acuan — menyinkronkan ke audio.',
+    subtitleSyncMediaUnavailable:
+      'Tidak ada media yang dimuat. Buka berkas media terlebih dahulu.',
     trackerLabel: 'Tracker',
     trackerOn: 'HIDUP',
     trackerOff: 'MATI',

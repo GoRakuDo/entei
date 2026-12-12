@@ -335,6 +335,8 @@ export const en: Dictionary = {
       'Audio-based sync is unavailable for this file. Use subtitle mode.',
     subtitleSyncEmbeddedTooSparse:
       'Built-in subtitles are too sparse to sync against — syncing to audio instead.',
+    subtitleSyncMediaUnavailable:
+      'No media is loaded. Open a media file first.',
     // Tracker (IMMERSION_TRACKER Stage 2b)
     trackerLabel: 'Tracker',
     trackerOn: 'ON',

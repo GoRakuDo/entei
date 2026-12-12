@@ -87,6 +87,12 @@ const isSettingsActive =
   used to inherit the desktop 36px offset and showed a dead band at the top of
   every page; it now stays at 0.
 
+  `data-tauri-ready` REVEALS the bar (CSS) and is written only when the surface
+  also reserves the offset (`showsTitlebar`). Android Tauri at >=768px (tablet,
+  landscape phone) used to get the marker anyway: the bar appeared 36px tall
+  over content that was never pushed down for it. Marker and CSS selector are
+  gated twice on purpose (`html[data-tauri-desktop='true']` in the stylesheet).
+
   Why a bundled (deferred) module instead of an inline script: the surface
   classification is a tested pure function, so it has to be importable. The
   window is created `visible(false)` and only revealed after the first paint
@@ -98,6 +104,7 @@ const isSettingsActive =
   import {
     classifyTitlebarSurface,
     reservesTitlebarOffset,
+    showsTitlebar,
   } from '@/features/window/titlebar-surface';
 
   function mark(): void {
@@ -110,8 +117,15 @@ const isSettingsActive =
     } else {
       root.removeAttribute('data-tauri-desktop');
     }
+    // The bar is revealed by `data-tauri-ready` only on a surface whose offset
+    // is reserved as well: showing it anywhere else overlaps page content (the
+    // bar is 36px tall and nothing pushes content down on Android).
+    const ready = showsTitlebar(surface);
     const bars = document.querySelectorAll('.entei-titlebar');
-    for (const bar of bars) bar.setAttribute('data-tauri-ready', '');
+    for (const bar of bars) {
+      if (ready) bar.setAttribute('data-tauri-ready', '');
+      else bar.removeAttribute('data-tauri-ready');
+    }
   }
 
   mark();
@@ -250,16 +264,25 @@ const isSettingsActive =
    * `aria-disabled` mirrors the in-app cursor (titlebar-history.ts) so a button
    * with nowhere to go is announced as disabled instead of silently doing
    * nothing. The cursor is module state, so it survives SPA swaps.
+   *
+   * The cursor position is stored ON THE HISTORY ENTRY (`history.state`), not
+   * inferred from a URL change: the ClientRouter fires `astro:page-load` for the
+   * entry a browser back/forward popped to, and a URL-diff there double-stepped
+   * the cursor (back → `(0,1)` became `(1,1)` on page load, killing →). Reading
+   * the entry's own index makes the sync idempotent.
    */
   import {
+    cursorForEntry,
     historyAvailability,
     initialHistoryCursor,
+    readHistoryIndex,
     stepHistory,
+    withHistoryIndex,
   } from '@/features/window/titlebar-history';
 
   let cursor = initialHistoryCursor();
-  /** Last URL this bar synced with; a change means the app navigated. */
-  let syncedUrl: string | null = null;
+  /** False once the first sync of this document has run. */
+  let synced = false;
 
   function paintHistoryButtons(): void {
     const { back, forward } = historyAvailability(cursor);
@@ -273,15 +296,27 @@ const isSettingsActive =
     }
   }
 
-  function initTitleBarHistory(): void {
-    // Detect a navigation by URL change instead of counting events: sync() runs
-    // both at first load and after every ClientRouter swap, so an event-count
-    // would double-count the initial page (and wrongly enable ←).
-    const url = window.location.pathname + window.location.search;
-    if (syncedUrl !== null && url !== syncedUrl) {
-      cursor = stepHistory(cursor, 'navigate');
+  /** Record this entry's position without disturbing the router's own keys. */
+  function storeCursor(): void {
+    try {
+      window.history.replaceState(
+        withHistoryIndex(window.history.state, cursor.index),
+        '',
+      );
+    } catch {
+      // Sandboxed documents refuse replaceState. The cursor then stays in memory
+      // only, which degrades to the old "back/forward does not persist" — never
+      // to a wrong direction.
     }
-    syncedUrl = url;
+  }
+
+  function initTitleBarHistory(): void {
+    cursor = cursorForEntry(
+      readHistoryIndex(window.history.state),
+      synced ? cursor : null,
+    );
+    synced = true;
+    storeCursor();
 
     // The ClientRouter replaces the buttons, so bind fresh elements every sync.
     // No cleanup needed: the listeners die with the elements they sit on.
@@ -311,7 +346,19 @@ const isSettingsActive =
     }
     paintHistoryButtons();
   }
+
   document.addEventListener('astro:page-load', initTitleBarHistory);
+  // A popstate that the router does not turn into a page load (e.g. the history
+  // entry lacks router state) still restores the right cursor. Idempotent with
+  // the sync above: both read the same entry's stored index.
+  window.addEventListener('popstate', () => {
+    const stored = readHistoryIndex(window.history.state);
+    // An entry the app never wrote has no position to restore; leaving the
+    // cursor alone (instead of stepping it) keeps a single decision per event.
+    if (stored === null) return;
+    cursor = cursorForEntry(stored, cursor);
+    paintHistoryButtons();
+  });
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initTitleBarHistory);
   } else {
@@ -359,8 +406,10 @@ const isSettingsActive =
     display: none;
   }
 
-  /* Desktop Tauri only. `data-tauri-ready` is written onto the bar element by
-     the module script above and re-asserted after every SPA navigation. */
+  /* Desktop Tauri only, and DOUBLE-gated: `data-tauri-ready` is written only
+     when the surface reserves the offset (see the module script above), and the
+     selector additionally requires `html[data-tauri-desktop='true']` so a stale
+     or wrongly written marker can never reveal the bar on Android. */
   /* Title-bar glyph scale (`--entei-titlebar-glyph` /
      `--entei-titlebar-glyph-gap`) is declared in styles/tokens.css: the general
      button rule is "text size == SVG size, gap = 75% of that size", but the
@@ -368,7 +417,7 @@ const isSettingsActive =
      gap, so the bar uses a tighter 50% ratio (verified in DevTools against the
      real window). */
   @media (min-width: 768px) {
-    :global(.entei-titlebar[data-tauri-ready]) {
+    :global(html[data-tauri-desktop='true'] .entei-titlebar[data-tauri-ready]) {
       display: flex;
       align-items: center;
       gap: var(--entei-titlebar-glyph-gap);
@@ -420,8 +469,8 @@ const isSettingsActive =
     }
 
     .entei-titlebar-home:focus-visible {
-      outline: 3px solid var(--entei-focus-ring);
-      outline-offset: 2px;
+      outline: var(--entei-focus-outline-width) solid var(--entei-focus-ring);
+      outline-offset: var(--entei-focus-outline-offset);
     }
 
     /* `HubEmblem` is a child component, so Astro's scoped selector does not
@@ -459,8 +508,8 @@ const isSettingsActive =
     }
 
     .entei-titlebar-btn:focus-visible {
-      outline: 3px solid var(--entei-focus-ring);
-      outline-offset: 1px;
+      outline: var(--entei-focus-outline-width) solid var(--entei-focus-ring);
+      outline-offset: var(--entei-focus-outline-offset-tight);
     }
 
     .entei-titlebar-icon {
@@ -481,7 +530,7 @@ const isSettingsActive =
        from the history buttons; the nav group inside uses its own 4px gap). */
     .entei-titlebar-divider {
       flex-shrink: 0;
-      width: 1px;
+      width: var(--entei-divider-width);
       height: var(--entei-titlebar-divider-height);
       background-color: oklch(100% 0 0deg / 0.08);
     }
@@ -560,8 +609,8 @@ const isSettingsActive =
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger:focus-visible) {
-      outline: 3px solid var(--entei-focus-ring);
-      outline-offset: 1px;
+      outline: var(--entei-focus-outline-width) solid var(--entei-focus-ring);
+      outline-offset: var(--entei-focus-outline-offset-tight);
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger[data-active='true']) {

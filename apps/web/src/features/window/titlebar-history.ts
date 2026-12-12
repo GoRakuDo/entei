@@ -13,10 +13,23 @@
  * `index` is the position inside the entries this session walked through and
  * `max` is the furthest position reached, so → stays enabled after going back.
  *
- * Note: this is best-effort. If the user lands mid-history (an entry the app
- * never navigated through), the cursor starts at 0 and ← reads as disabled.
- * Undoing that would require walking `history.state`, which the ClientRouter
- * does not populate predictably.
+ * The position is persisted PER HISTORY ENTRY in `history.state` (under
+ * `HISTORY_INDEX_KEY`, alongside the ClientRouter's own `index`/`scrollX`
+ * keys, which are preserved). That is what makes ←/→ survive a browser-driven
+ * back/forward: the ClientRouter fires `astro:page-load` for the entry it
+ * popped to, and a URL-change-based "this is a navigation" guess there would
+ * step the cursor a second time (back → `(0,1)` became `(1,1)` on page load,
+ * so → was disabled forever). Reading the entry's own stored index is immune to
+ * that, and it is idempotent — replaying a sync for the same entry produces the
+ * same cursor.
+ *
+ * `max` (the furthest position reached) cannot live in `history.state`
+ * usefully: an entry written before the user walked forward keeps its stale
+ * value, so it stays in memory for the lifetime of the document.
+ *
+ * Note: this is best-effort. If the user lands mid-history on an entry the app
+ * never wrote (a link from outside the app), the cursor falls back to the
+ * navigation step and ← may read as disabled.
  */
 export interface HistoryCursor {
   /** Position inside the entries this session navigated through. */
@@ -26,6 +39,9 @@ export interface HistoryCursor {
 }
 
 export type HistoryStep = 'navigate' | 'back' | 'forward';
+
+/** `history.state` key holding this entry's position in the in-app history. */
+export const HISTORY_INDEX_KEY = 'enteiHistoryIndex';
 
 export interface HistoryAvailability {
   back: boolean;
@@ -51,6 +67,56 @@ export function stepHistory(cursor: HistoryCursor, step: HistoryStep): HistoryCu
         ? { index: cursor.index + 1, max: cursor.max }
         : cursor;
   }
+}
+
+/**
+ * Read the position stored on a `history.state` value. Returns null for every
+ * shape that is not a usable index, so an unknown/absent state never throws and
+ * never fabricates a position.
+ */
+export function readHistoryIndex(state: unknown): number | null {
+  if (typeof state !== 'object' || state === null) return null;
+  const value = (state as Record<string, unknown>)[HISTORY_INDEX_KEY];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * The `history.state` value that records `index` for the current entry,
+ * preserving every key the ClientRouter owns (`index`, `scrollX`, `scrollY`).
+ */
+export function withHistoryIndex(
+  state: unknown,
+  index: number,
+): Record<string, unknown> {
+  const base =
+    typeof state === 'object' && state !== null
+      ? (state as Record<string, unknown>)
+      : {};
+  return { ...base, [HISTORY_INDEX_KEY]: index };
+}
+
+/**
+ * Cursor for the entry that just became active.
+ *
+ * `storedIndex` is the entry's own `history.state` position (null when the app
+ * never wrote one) and `previous` is the cursor before this sync — null on the
+ * very first sync of the document, where "nothing written yet" means "fresh
+ * load", not "navigated". Both cases keep ← disabled on first paint while a
+ * real ClientRouter navigation still enables it.
+ */
+export function cursorForEntry(
+  storedIndex: number | null,
+  previous: HistoryCursor | null,
+): HistoryCursor {
+  if (storedIndex !== null) {
+    return { index: storedIndex, max: Math.max(previous?.max ?? 0, storedIndex) };
+  }
+  return previous === null
+    ? initialHistoryCursor()
+    : stepHistory(previous, 'navigate');
 }
 
 /** Which history buttons have somewhere to go. */

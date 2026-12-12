@@ -147,6 +147,8 @@ export interface Dictionary {
     subtitleSyncAudioUnavailable: string;
     /** Embedded subtitle track too sparse; falling back to audio sync. */
     subtitleSyncEmbeddedTooSparse: string;
+    /** No media source at all (no path/URL) — nothing to sync audio against. */
+    subtitleSyncMediaUnavailable: string;
     // P1: jimaku.cc subtitle integration
     jimakuHeading: string;
     jimakuDesc: string;

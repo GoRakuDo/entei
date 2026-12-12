@@ -222,7 +222,13 @@ export async function jimakuSyncToAudioFromFile(
       // unset so the payload stays minimal.
       vad: null,
       // `null` keeps the default three windows; a number caps the sample count.
-      maxWindows: opts?.maxWindows ?? null,
+      // Normalized here as well: a 0 / negative / fractional window cap would
+      // make the engine sample nothing (or round unpredictably), so the JS side
+      // guarantees a whole number >= 1 before it ever crosses IPC.
+      maxWindows:
+        opts?.maxWindows === undefined
+          ? null
+          : Math.max(1, Math.floor(opts.maxWindows)),
     });
     return normalizeCues(raw);
   } finally {

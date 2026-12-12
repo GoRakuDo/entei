@@ -27,7 +27,7 @@ import {
   isWebAudioDecodableFile,
   readCappedPrefix,
 } from '../src/features/player/audio-decoder';
-import { routeSubtitleSync } from '../src/features/player/subtitle-sync-gate';
+import { routeSubtitleSync, shouldAnnounceEmbeddedSparseFallback } from '../src/features/player/subtitle-sync-gate';
 import {
   getTraceRecent,
   resetTraceState,
@@ -318,6 +318,178 @@ describe('routeSubtitleSync', () => {
       hasReferenceText: true,
     });
     expect(route).toEqual({ kind: 'toast', reason: 'audio-unavailable' });
+  });
+
+  // --- sparse embedded extraction (PlayerApp maps it to
+  // `hasEmbeddedSubtitle: false` because a thin track is not a usable
+  // reference) ------------------------------------------------------------
+
+  it('subtitle mode + sparse embedded + no reference → no-reference (no audio sync)', () => {
+    // Regression: this used to announce the sparse→audio fallback toast and
+    // then end on `no-reference`. Both paths ignored audio.
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'subtitle',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+      hasReferenceText: false,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'no-reference' });
+  });
+
+  it('subtitle mode + sparse embedded + sidecar reference → sub-to-sub', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'subtitle',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+
+  it('audio mode + sparse embedded → sub-to-audio (only case that really falls back)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('sparse embedded with auto mode and a physical path → sub-to-audio', () => {
+    // The test above mirrors PlayerApp's `hasEmbeddedSubtitle: false` mapping,
+    // and the MKV container gate is skipped because libmpv owns decoding.
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: 'asset://localhost/movie.mkv',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  // --- no media at all ---------------------------------------------------
+
+  it('null mediaUrl without a physical path → media-unavailable (not no-reference)', () => {
+    // The cause is "no media is loaded", not "no subtitle reference exists".
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: null,
+      hasPhysicalPath: false,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'media-unavailable' });
+  });
+
+  it('null mediaUrl without a path in audio mode → media-unavailable', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'audio',
+      mediaUrl: null,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'media-unavailable' });
+  });
+
+  it('null mediaUrl with a physical path still syncs to audio (libmpv owns it)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mediaUrl: null,
+      hasPhysicalPath: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+  });
+
+  it('null mediaUrl + subtitle mode + reference stays sub-to-sub (needs no media)', () => {
+    const route = routeSubtitleSync({
+      ...base,
+      mode: 'subtitle',
+      mediaUrl: null,
+      hasReferenceText: true,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// shouldAnnounceEmbeddedSparseFallback — the toast must match the real route
+// ---------------------------------------------------------------------------
+// "Syncing to audio instead" is only true on the `sub-to-audio` route. The
+// table below is the 4-case matrix from the review (mode × reference).
+
+describe('shouldAnnounceEmbeddedSparseFallback', () => {
+  const sparse = { embeddedCueCount: 20, embeddedUsableAsReference: false };
+
+  it('auto + sparse embedded → sub-to-audio → toast fires', () => {
+    const route = routeSubtitleSync({
+      mode: 'auto',
+      torrentSessionActive: false,
+      hasReferenceText: false,
+      mediaUrl: 'asset://localhost/movie.mp4',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+    expect(shouldAnnounceEmbeddedSparseFallback({ route, ...sparse })).toBe(true);
+  });
+
+  it('audio + sparse embedded → sub-to-audio → toast fires', () => {
+    const route = routeSubtitleSync({
+      mode: 'audio',
+      torrentSessionActive: false,
+      hasReferenceText: false,
+      mediaUrl: 'asset://localhost/movie.mp4',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+    });
+    expect(route).toEqual({ kind: 'sub-to-audio' });
+    expect(shouldAnnounceEmbeddedSparseFallback({ route, ...sparse })).toBe(true);
+  });
+
+  it('subtitle + sparse embedded + no reference → no-reference toast, no sparse toast', () => {
+    const route = routeSubtitleSync({
+      mode: 'subtitle',
+      torrentSessionActive: false,
+      hasReferenceText: false,
+      mediaUrl: 'asset://localhost/movie.mp4',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+    });
+    expect(route).toEqual({ kind: 'toast', reason: 'no-reference' });
+    expect(shouldAnnounceEmbeddedSparseFallback({ route, ...sparse })).toBe(false);
+  });
+
+  it('subtitle + sparse embedded + reference → sub-to-sub, no sparse toast', () => {
+    const route = routeSubtitleSync({
+      mode: 'subtitle',
+      torrentSessionActive: false,
+      hasReferenceText: true,
+      mediaUrl: 'asset://localhost/movie.mp4',
+      hasPhysicalPath: true,
+      hasEmbeddedSubtitle: false,
+    });
+    expect(route).toEqual({ kind: 'sub-to-sub' });
+    expect(shouldAnnounceEmbeddedSparseFallback({ route, ...sparse })).toBe(false);
+  });
+
+  it('an empty extraction never announces a sparse fallback', () => {
+    expect(
+      shouldAnnounceEmbeddedSparseFallback({
+        route: { kind: 'sub-to-audio' },
+        embeddedCueCount: 0,
+        embeddedUsableAsReference: false,
+      }),
+    ).toBe(false);
+  });
+
+  it('a DENSE extraction never announces a sparse fallback', () => {
+    expect(
+      shouldAnnounceEmbeddedSparseFallback({
+        route: { kind: 'sub-to-audio' },
+        embeddedCueCount: 98,
+        embeddedUsableAsReference: true,
+      }),
+    ).toBe(false);
   });
 });
 
