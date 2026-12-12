@@ -1698,9 +1698,15 @@ const PATH_LIKE_PATTERNS: readonly RegExp[] = [
   // Relative path with at least one directory (`Anime/ep01.mkv`). The
   // look-behind and the `:`-free run keep a URL tail such as
   // `https://host/a/ep01.mkv` and a scheme like `blob:http:/` out of this rule.
+  // The final segment must END in a media extension: without that condition a
+  // slash-bearing token that is not a path at all — `cannot open lib/mpv`, or
+  // `cannot open ffmpeg: video/mkv codec` — was rewritten to `<path>` and threw
+  // away the only diagnostic detail the line carried. `i` keeps an uppercase
+  // extension (`Anime/ep01.MKV`) inside the rule; the bare-name rule below
+  // cannot catch it because its look-behind rejects the preceding `/`.
   new RegExp(
-    `(?<![A-Za-z0-9_:/.\\\\-])(?:[^\\s"'<>|,;()/\\\\:]+/)+${PATH_RUN}*`,
-    'g',
+    `(?<![A-Za-z0-9_:/.\\\\-])(?:[^\\s"'<>|,;()/\\\\:]+/)+${PATH_RUN}*\\.(?:${MEDIA_EXTENSIONS})\\b`,
+    'gi',
   ),
 ];
 

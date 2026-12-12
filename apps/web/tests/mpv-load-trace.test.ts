@@ -19,7 +19,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
-import { mpvLoad } from '@/features/player/tauri-bridge';
+import { mpvLoad, redactLocalPaths } from '@/features/player/tauri-bridge';
 
 interface Internals {
   __TAURI_INTERNALS__?: {
@@ -188,6 +188,54 @@ describe('mpvLoad — the path never reaches the journal', () => {
         expect(text).toContain('<path>');
         expect(text).not.toContain('ep01.mkv');
       }
+    }
+  });
+
+  it('leaves a slash-bearing token that is not a path readable', async () => {
+    // The relative rule used to panic on any `a/b` run, so an engine message
+    // that names a LIBRARY or a CODEC instead of a file lost its diagnostic
+    // value: `cannot open lib/mpv` became `cannot open <path>` and
+    // `cannot open ffmpeg: video/mkv codec` became
+    // `cannot open ffmpeg: <path> codec`. The rule now requires the final
+    // segment to end in a media extension, matching the `Anime/ep01.mkv`
+    // examples in its own comment.
+    const cases = ['cannot open lib/mpv', 'cannot open ffmpeg: video/mkv codec'];
+    for (const message of cases) {
+      resetTraceState();
+      installTauri(async () => {
+        throw new Error(message);
+      });
+
+      await mpvLoad(ABSOLUTE_PATH);
+
+      const text = journaledText();
+      expect(text).toContain(message);
+      expect(text).not.toContain('<path>');
+    }
+  });
+
+  it('still redacts a relative path that ends in a media extension', async () => {
+    const cases = ['Anime/ep01.mkv', 'Anime/EP01.MKV', 'sub/dir/日本語.srt'];
+    for (const leaked of cases) {
+      resetTraceState();
+      installTauri(async () => {
+        throw new Error(`cannot open ${leaked}`);
+      });
+
+      await mpvLoad(ABSOLUTE_PATH);
+
+      const text = journaledText();
+      expect(text).toContain('cannot open <path>');
+      expect(text).not.toContain('Anime');
+      expect(text).not.toContain('sub/dir');
+      expect(text).not.toContain('日本語');
+    }
+  });
+
+  it('keeps a URL intact under the extension-qualified relative rule', () => {
+    const cases = ['https://example.com/ep01.mkv', 'blob:http://localhost/1234'];
+    for (const intact of cases) {
+      expect(redactLocalPaths(`cannot open ${intact}`)).toBe(`cannot open ${intact}`);
     }
   });
 
