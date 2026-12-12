@@ -1408,4 +1408,12 @@ describe('parseSubtitle — ASS escapes and nested override blocks', () => {
   it('drops a malformed nested block whole', () => {
     expect(parseSubtitle(assLine('{\\an8{foo}}本文')).cues[0]?.text).toBe('本文');
   });
+
+  it('does not let a \\p1 inside a nested block enter drawing mode', () => {
+    // The discarded block is skipped before its tags are read, so the `\p1`
+    // inside it can never hide the text that follows it.
+    expect(parseSubtitle(assLine('{\\an8{foo}\\p1}本文')).cues[0]?.text).toBe(
+      '本文',
+    );
+  });
 });

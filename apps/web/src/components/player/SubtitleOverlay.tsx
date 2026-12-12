@@ -239,16 +239,21 @@ export function SubtitleOverlay({
    * `runFontSize` is the size the `<p>` already publishes through
    * `--entei-subtitle-font-size`. A segment that does NOT change the size must
    * leave `font-size` alone: an inline px would outrank player.css, and the
-   * portrait/phone clamp (`@media (max-width: 767px)… { font-size: clamp(…) }`)
-   * only reaches the `<p>`'s custom property — so `{\fs40}A{\c…}B` used to
-   * render B at 40px on a 360px phone while the rest of the line was capped.
+   * portrait/phone cap lives in that stylesheet as
+   * `--entei-subtitle-mobile-size: min(max(…))` (a custom property derived from
+   * `--entei-subtitle-font-size`) that only reaches the `<p>` — so
+   * `{\fs40}A{\c…}B` used to render B at 40px on a 360px phone while the rest
+   * of the line was capped. player.css now also forces that same property onto
+   * `[data-entei-subtitle-segment]`, which is why a mid-line size change stays
+   * capped instead of escaping through the inline style.
    */
   const segmentStyle = (
     segment: AssTextSegment,
     runFontSize: number | null,
   ): React.CSSProperties => ({
     // Only a MID-LINE size change needs an explicit font-size. The equivalent
-    // segment CSS in player.css clamps it with the same expression as the <p>.
+    // segment CSS in player.css caps it with the very same custom property
+    // (`--entei-subtitle-mobile-size`) the <p> uses.
     ...(segment.fontSize !== null && segment.fontSize !== runFontSize
       ? { fontSize: `${segment.fontSize}px` }
       : {}),
