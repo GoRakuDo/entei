@@ -5,8 +5,7 @@
 // Three things live here:
 //
 // 1. `downsampleMono` — linear-interpolation 16 kHz mono downsampler used by
-//    `decodeToMono16k` (pre-existing; contract fixed by subtitle-sync-planner
-//    tests).
+//    `decodeToMono16k` (pre-existing; contract fixed by audio-decoder tests).
 //
 // 2. `isWebAudioDecodableFile` (new) — container gate. Chromium's
 //    `AudioContext.decodeAudioData` only understands a subset of containers

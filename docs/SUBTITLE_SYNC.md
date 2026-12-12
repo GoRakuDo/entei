@@ -28,16 +28,18 @@
 
 ## 2. 確定スペック（ユーザー確定・2026-08-13）
 
+> **旧: WASM** — 本書は 2026-08-13 時点の確定記録です。WASM エンジン前提の項目（③・④・⑩）は **retired** で、現行は §0 の Rust（JimakuSync）です。
+
 1. **同期モードは両方実装する**（sub-to-audio + sub-to-sub）。
 2. **sub-to-sub の参照ソース**は**動画に入った字幕**（= 動画に内蔵/紐づく字幕トラック）。例: 動画内の英語字幕を参照として、ユーザーが選択・インポートした字幕を自動でタイミング合わせする。
-3. **エンジン**: subomatic（Apache-2.0・クリーンルーム実装・kaegi論文ベース・alass の GPL ソース不使用）を **WASM でブラウザ内実行**。アップロードなし・ローカル完結。
-4. **クレジット追加機能は除去する**: subomatic の WASM バインディングは出力字幕の末尾に「Synced with subomatic.github.io」クレジットを追加するが（`lib.rs:19`・web アプリ用）、**Entei 統合ではこの Function を外す**カスタムビルドを行う。
-5. **音声デコード**: sub-to-audio はブラウザの **WebAudio API**（`AudioContext` + `decodeAudioData`）でデコードし、モノラル f32 PCM を WASM へ渡す（= ffmpeg 不要・ブラウザ再生できる形式なら何でも対応）。
-6. **ライセンス**: Apache-2.0・`NOTICE` 保存義務あり（§4(d)）。Entei への統合は問題なし。サードパーティ（libav 等）は CLI のみで WASM パスは不使用。
+3. **エンジン**: subomatic（Apache-2.0・クリーンルーム実装・kaegi論文ベース・alass の GPL ソース不使用）のアルゴリズムを採用。アップロードなし・ローカル完結（**retired**: 旧「WASM でブラウザ内実行」は廃止、現行は §0 の Rust JimakuSync・インプロセス）。
+4. **クレジット追加機能は除去する**: subomatic の WASM バインディングは出力字幕の末尾に「Synced with subomatic.github.io」クレジットを追加するが（`lib.rs:19`・web アプリ用）、**統合側ではこの Function を使わない**（**retired**: WASM バインディング自体が削除済み。Rust 移植版はクレジットを付けない）。
+5. **音声デコード**: sub-to-audio は WebAudio API（`AudioContext` + `decodeAudioData`）でモノラル f32 PCM にし、**エンジンへ渡す**（旧: WASM → 現行: Rust IPC）。物理パスを持つローカルファイルは libmpv が PCM を出すため WebAudio は使わない（§12.5）。WebAudio 経路は物理パス無しのフォールバックとして現役。
+6. **ライセンス**: Apache-2.0・`NOTICE` 保存義務あり（§4(d)）。Entei への統合は問題なし。サードパーティ（libav 等）は CLI のみで、ブラウザ側のデコードには不使用。
 7. **Sync モード（設定モーダルの 3 トグル・排他選択）**: **字幕 / 音声 / 自動** の 3 モード。**デフォルトは自動モード**（2026-09-06 変更: 従来字幕モード）。
 8. **字幕モードの挙動**: 動画内字幕（参照）がない場合、Toast 通知「この動画のベース字幕はないため同期されない」を表示し、**以降何もしない**（= 自動で音声モードにフォールバックしない。ユーザーは手動で音声モードへ切り替えられる）。
 9. **自動モードの挙動**: **sub-to-sub を優先**し、動画内字幕がない場合に**自動で sub-to-audio** へフォールバックする。
-10. **実装順**: ①エンジン（WASM カスタムビルド + Worker）→ ②データフロー（同期処理の流れ）→ ③設定トグル UI → ④同期ボタン等のフロント UI（**フロント UI は最後**）。
+10. **実装順**: ①エンジン（**retired**: 旧 WASM カスタムビルド + Worker → 現行 Rust JimakuSync）→ ②データフロー（同期処理の流れ）→ ③設定トグル UI → ④同期ボタン等のフロント UI（**フロント UI は最後**）。
 11. **ソース種別ごとの対応（2026-08-13 確定）**:
     - **YouTube 動画**: 検知して**同期ボタンを出さない**（= YouTube の自動字幕タイミングはほぼ正確なため同期不要）。
     - **ローカルファイル**: `decodeAudioData` で高速フルデコード（EizouDendenshi 不要）。
@@ -162,6 +164,8 @@ subomatic の `crates/subomatic-wasm/src/lib.rs` をフォーク・変更:
 
 ## 6. 実装手順
 
+> **旧: WASM** — 手順①②は廃止され、Rust（JimakuSync・§0）に置き換わっています。以下は 2026-08-13 時点の計画記録です。
+
 **実装順（ユーザー確定・2026-08-13）: ①エンジン → ②データフロー → ③設定トグル UI → ④フロント UI（最後）**
 
 1. **カスタム WASM ビルド**: `A:\subomatic` をフォーク（Entei 配下にコピー or git submodule 判断）→ クレジット除去 → `wasm-pack build` → `apps/web/public/wasm/` へ配置。`NOTICE` を Entei に保持。
@@ -171,22 +175,22 @@ subomatic の `crates/subomatic-wasm/src/lib.rs` をフォーク・変更:
 5. **モード解決ロジック**: 設定モード（字幕/音声/自動）× ソース種別（YouTube/ローカル/Magnet）から実行モードを決定（YouTube → 同期ボタン非表示。字幕モードで参照字幕なし → Toast「この動画のベース字幕はないため同期されない」で中断。自動モード → sub-to-sub 優先・なければ sub-to-audio。Magnet + 字幕 → LazySync（§10・DL 済み cue から同期）。Magnet + 音声 → 無効化（§10.4・Toast「Magnet では音声ベースの同期は利用できません。字幕モードを使用してください」）。ローカル + 音声 → sub-to-audio 従来どおり）。
 6. **設定トグル UI**: 設定モーダルに Sync モード 3 トグル（字幕/音声/自動・デフォルト自動・localStorage 永続化・i18n 3言語）。
 7. **フロント UI（最後）**: SubtitlePanel に同期ボタン・プログレス・結果反映（i18n 3言語）。
-8. **テスト**: ロジック（Worker 契約・PCM 変換・モード解決・プログレス・エラー経路）のみユニットテスト。WASM 自体は subomatic 側のテストで担保。
+8. **テスト**: ロジック（PCM 変換・モード解決・エラー経路）のみユニットテスト。エンジン本体は Rust 側（`plugins/tauri-plugin-subtitles`）のテストで担保。
 9. **ドキュメント同期**: 本ドキュメント + PLAYER_PHASES.md 等。
 
 ## 7. 未確定事項（要確認）
 
 - [x] **sub-to-sub の「動画内字幕」の取得手段 — 確定（2026-08-13・実測済み）**: **Magnet 動画**は companion の `fetchMagnetSubtitle`（実装済み）で内蔵字幕ファイルを取得。**ローカル動画**は MKV 内蔵の字幕トラックが `video.textTracks` に公開されないことを実測確認（Chromium は Matroska の字幕トラックを無視）→ **参照用の字幕ファイルをユーザーが選択**する形にフォールバック。
 - [ ] 同期結果の保存方法（プレイヤーセッション内のみ / ファイル書き出し）— 現状はセッション内反映のみ
-- [ ] subomatic のフォーク配置（Entei リポジトリ内コピー / 別リポジトリ）
-- [x] earshot（ニューラル VAD）の WASM サイズ — **実測済み: 234,656 bytes（0.22 MB）**。実行時間は実機テストで 3 分音声が数十秒で完了（VAD + align フェーズ）を確認。
+- [ ] ~~subomatic のフォーク配置（Entei リポジトリ内コピー / 別リポジトリ）~~ — **retired**: アルゴリズムは Rust へ移植済みで、配置判断は不要になった。
+- [x] earshot（ニューラル VAD）のサイズ — **実測済み: 234,656 bytes（0.22 MB）**（旧 WASM ビルド時）。実行時間は実機テストで 3 分音声が数十秒で完了（VAD + align フェーズ）を確認。
 
 ## 8. ライセンス・禁止事項
 
 - subomatic は **Apache-2.0**（`NOTICE` の保持義務）。Entei への統合は許可。`NOTICE` を必ず同梱する。
 - **alass の GPL ソースは使用しない**（subomatic はクリーンルーム実装・Entei 側でも踏襲）。
-- libav は CLI 専用（WASM パスでは不使用）— Entei ブラウザ側には関係なし。
-- 音声・字幕データを外部にアップロードしない（ローカル完結・WASM 実行）。
+- libav は CLI 専用（ブラウザ側のデコード経路では不使用）。
+- 音声・字幕データを外部にアップロードしない（ローカル完結・インプロセス実行）。
 
 ## 9. 実装記録（2026-08-14・ブランチ `feature/subtitle-sync`）
 
@@ -211,7 +215,7 @@ subomatic の `crates/subomatic-wasm/src/lib.rs` をフォーク・変更:
 
 1. **`__wbindgen_free` エラー** — Worker の `loadWasm()` が WASM 初期化（`__wbg_init`）を呼ばず、生の wasm インスタンスのエクスポートを直接呼んでいた。wasm-bindgen のラッパーは初期化後に**トップレベルのラッパー関数**（`sync_to_audio` / `sync_to_reference`）を使う必要がある（生インスタンスを呼ぶと戻り値が `[0,0,1028,1]` のような配列になり文字列が壊れる）。
 2. **`fps must be positive and finite, got 0`** — fps 未指定時に Worker が 0 を渡し、Rust の `check_fps` が拒否。デフォルト 25 に設定（クライアント `subtitle-sync.ts` と Worker の二重バリデーション）。
-3. **ブラウザキャッシュ** — public/ 配下の raw JS（worker）がブラウザにキャッシュされ、修正が反映されなかった。`?v=2` キャッシュバスター（`SUBTITLE_SYNC_WORKER_VERSION` 定数・BUMP コメント付き）を追加。**注意: worker.js を変更したら `SUBTITLE_SYNC_WORKER_VERSION` をインクリメントすること**（忘れるとブラウザが古い worker を使い続ける）。
+3. **ブラウザキャッシュ** — public/ 配下の raw JS（worker）がブラウザにキャッシュされ、修正が反映されなかった。`?v=2` キャッシュバスター（`SUBTITLE_SYNC_WORKER_VERSION` 定数・BUMP コメント付き）を追加（**retired**: `public/wasm/` と worker.js は削除済み。この注意は現行では無効）。
 4. **字幕設定の永続化バグ（副産物）** — `SettingsTabs` が `SubtitleAppearanceSettings`（`fontSize` 等）を `PlayerPreferences`（`subtitleFontSize` 等）に**キー名変換せずスプレッド**していたため、字幕設定が一切保存されていなかった。明示的マッピングで修正（`07a4f7b` に含む）。
 
 ### 9.3 実機検証結果（2026-08-14・ローカル動画 + 実際のドラマクリップ）
@@ -446,7 +450,7 @@ Chromium の `decodeAudioData` は Matroska/MPEG-TS 系を開けない。デコ�
 
 ### 10.8.3 ネイティブ推定器の診断トレース
 
-本番呼び出し 0 だった `estimateLazySyncOffsetDirect(refCues, driftCues)`（`tauri-bridge.ts:2299`、Rust `subtitles_estimate_lazy_sync`）を sub-to-sub 経路で 1 回呼び、結果を `trace('player', 'lazysync_native_estimate', { offsetMs, refCues, driftCues })` に 1 行残す。**Worker の同期結果が従来どおり優先**（挙動は変えない・ネイティブが `null` でも Worker 同期は続行）。まずは計測のみ。
+本番呼び出し 0 だった `estimateLazySyncOffsetDirect(refCues, driftCues)`（`tauri-bridge.ts:2299`、Rust `subtitles_estimate_lazy_sync`）を sub-to-sub 経路で 1 回呼び、結果を `trace('player', 'lazysync_native_estimate', { offsetMs, refCues, driftCues })` に 1 行残す。**JimakuSync の同期結果が従来どおり優先**（挙動は変えない・ネイティブが `null` でも同期は続行）。まずは計測のみ。
 
 ### 10.8.4 失敗時の Toast 化
 

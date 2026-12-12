@@ -10,7 +10,7 @@ M4Bオーディオブックなどの音声専用メディアを、動画プレ�
 
 - `apps/web/src/features/player/media-url.ts` の `AUDIO_EXTENSIONS` に `m4b` が含まれており、M4Bは受付済みである。MIMEではなく拡張子を正として音声として扱う。
 - `apps/web/src/components/player/PlayerApp.tsx` には既存の audio-area がある。現在は音符アイコン・ファイル名・`<audio>`を表示し、`PlayerControls`、再生位置、速度、履歴・セッションの既存経路を共有している。
-- 字幕同期やMKV処理で、ブラウザ内WASMを使う前例がある。ただし音声プレイヤーのジャケット抽出はWASM処理として設計しない。
+- 字幕同期はかつてブラウザ内WASM（subomatic + Web Worker）で実行していたが、2026-11にRust（JimakuSync・`plugins/tauri-plugin-subtitles`）へ移行済みで、ブラウザ側のWASM/Workerは削除されている（retired）。なお音声プレイヤーのジャケット抽出はWASM処理として設計しない。
 - `docs/PROFILE.md` §10-11 に、`watch_history` のプロフィール履歴表示と `watch_sessions` のセッション詳細表示が定義されている。音声もこのlocal IndexedDB基盤へ接続する。
 
 ## 3. 画面設計
