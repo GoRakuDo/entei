@@ -16,6 +16,13 @@
 // bridge). Outside Tauri there is no engine — we throw rather than fall back,
 // because a silent fallback would mis-sync a subtitle and look like a bug in
 // the player. Worker/WASM fallbacks were retired.
+//
+// Argument names are the Tauri v2 contract: the Rust commands declare those
+// parameters in snake_case with no `rename_all`, so the macro registers them as
+// **camelCase** on the JS side (`driftCues`, `refCues`, `pcmF32le`,
+// `sampleRate`, `trackId`, `maxWindows`). A snake_case key is not translated —
+// a required one fails with `missing required key <camelName>`, and an
+// `Option<_>` one is silently read as `None`.
 // ---------------------------------------------------------------------------
 
 import { listen } from '@tauri-apps/api/event';
@@ -75,7 +82,7 @@ function pushF32Le(out: Uint8Array, offset: number, value: number): void {
 
 /**
  * Convert mono `f32` samples to the little-endian byte buffer the plugin
- * expects (`pcm_f32le`). Copies through a fresh buffer so a caller's
+ * expects (`pcmF32le`). Copies through a fresh buffer so a caller's
  * `Float32Array` view/offset never leaks into the IPC payload.
  */
 export function samplesToPcmF32Le(samples: Float32Array): Uint8Array {
@@ -126,8 +133,8 @@ export async function jimakuSyncToReference(
   }
   try {
     const raw = await tracedInvoke(CMD_SYNC_TO_REFERENCE, {
-      drift_cues: driftCues.map(toWireCue),
-      ref_cues: refCues.map(toWireCue),
+      driftCues: driftCues.map(toWireCue),
+      refCues: refCues.map(toWireCue),
     });
     return normalizeCues(raw);
   } finally {
@@ -158,11 +165,11 @@ export async function jimakuSyncToAudio(
   }
   try {
     const raw = await tracedInvoke(CMD_SYNC_TO_AUDIO, {
-      drift_cues: driftCues.map(toWireCue),
+      driftCues: driftCues.map(toWireCue),
       // Pass the byte buffer directly (not `Array.from`) so a multi-minute
       // PCM window is not inflated into a JSON number array over IPC.
-      pcm_f32le: samplesToPcmF32Le(samples),
-      sample_rate: sampleRate,
+      pcmF32le: samplesToPcmF32Le(samples),
+      sampleRate,
     });
     return normalizeCues(raw);
   } finally {
@@ -209,13 +216,13 @@ export async function jimakuSyncToAudioFromFile(
   try {
     const raw = await tracedInvoke(CMD_SYNC_TO_AUDIO_FROM_FILE, {
       path,
-      drift_cues: driftCues.map(toWireCue),
-      track_id: trackId,
+      driftCues: driftCues.map(toWireCue),
+      trackId,
       // Rust treats `None` / `""` the same (default EarshotVad); omit when
       // unset so the payload stays minimal.
       vad: null,
       // `null` keeps the default three windows; a number caps the sample count.
-      max_windows: opts?.maxWindows ?? null,
+      maxWindows: opts?.maxWindows ?? null,
     });
     return normalizeCues(raw);
   } finally {

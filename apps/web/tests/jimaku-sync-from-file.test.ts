@@ -3,13 +3,18 @@
 // IPC contract for `jimaku_sync_to_audio_from_file` (TORRENT audio sync).
 // ---------------------------------------------------------------------------
 // The torrent path feeds libmpv the local relay URL instead of a filesystem
-// path and caps the sample budget to the HEAD window (`max_windows: 1`), so a
+// path and caps the sample budget to the HEAD window (`maxWindows: 1`), so a
 // still-downloading file is never pulled from its tail. These assertions pin
 // the three things that would silently break it:
 //
-// 1. the exact command id and snake_case argument names;
-// 2. `max_windows` is sent explicitly (`null` by default = head/middle/tail,
-//    `1` = head only) — an omitted key would fail Tauri's arg deserialization;
+// 1. the exact command id and camelCase argument names — Tauri v2 registers
+//    the Rust `drift_cues` / `track_id` / `max_windows` parameters as
+//    `driftCues` / `trackId` / `maxWindows`, and a snake_case key is NOT
+//    translated (the required ones fail with `invalid args`, the `Option<_>`
+//    ones are silently read as `None`, which silently drops the head-only
+//    window cap);
+// 2. `maxWindows` is sent explicitly (`null` by default = head/middle/tail,
+//    `1` = head only) — an omitted key would fall back to the default too;
 // 3. the wrapper in `subtitle-sync.ts` forwards `maxWindows` unchanged.
 
 import { describe, it, expect, vi, afterEach } from 'bun:test';
@@ -52,7 +57,7 @@ const CUES: SubtitleCue[] = [{ id: 3, start: 1.5, end: 3, text: 'halo' }];
 const RELAY = 'http://127.0.0.1:45678/stream/video.mkv';
 
 describe('jimaku_sync_to_audio_from_file — IPC contract', () => {
-  it('sends the relay URL plus an explicit null max_windows by default', async () => {
+  it('sends the relay URL plus an explicit null maxWindows by default', async () => {
     const calls = installTauri(() => [{ start: 1.5, end: 3, text: 'halo' }]);
     const synced = await jimakuSyncToAudioFromFile(RELAY, CUES, null);
     expect(synced).toEqual([{ id: 0, start: 1.5, end: 3, text: 'halo' }]);
@@ -62,18 +67,29 @@ describe('jimaku_sync_to_audio_from_file — IPC contract', () => {
     );
     expect(calls[0]?.args).toEqual({
       path: RELAY,
-      drift_cues: [{ id: 3, start: 1.5, end: 3, text: 'halo' }],
-      track_id: null,
+      driftCues: [{ id: 3, start: 1.5, end: 3, text: 'halo' }],
+      trackId: null,
       vad: null,
       // `null` = engine default (head / middle / tail).
-      max_windows: null,
+      maxWindows: null,
     });
+    // No snake_case key may ride along: Tauri would ignore it silently.
+    for (const key of [
+      'drift_cues',
+      'ref_cues',
+      'pcm_f32le',
+      'sample_rate',
+      'track_id',
+      'max_windows',
+    ]) {
+      expect(calls[0]?.args?.[key]).toBeUndefined();
+    }
   });
 
-  it('forwards maxWindows as max_windows (torrent = head window only)', async () => {
+  it('forwards maxWindows as maxWindows (torrent = head window only)', async () => {
     const calls = installTauri(() => []);
     await jimakuSyncToAudioFromFile(RELAY, CUES, null, { maxWindows: 1 });
-    expect(calls[0]?.args?.max_windows).toBe(1);
+    expect(calls[0]?.args?.maxWindows).toBe(1);
   });
 
   it('keeps the filesystem-path signature untouched (3 windows)', async () => {
@@ -81,8 +97,8 @@ describe('jimaku_sync_to_audio_from_file — IPC contract', () => {
     await jimakuSyncToAudioFromFile('Z:\\anime\\ep01.mkv', CUES, 2);
     expect(calls[0]?.args).toMatchObject({
       path: 'Z:\\anime\\ep01.mkv',
-      track_id: 2,
-      max_windows: null,
+      trackId: 2,
+      maxWindows: null,
     });
   });
 
@@ -92,7 +108,7 @@ describe('jimaku_sync_to_audio_from_file — IPC contract', () => {
     expect(calls[0]?.cmd).toBe(
       'plugin:subtitles|jimaku_sync_to_audio_from_file',
     );
-    expect(calls[0]?.args?.max_windows).toBe(1);
+    expect(calls[0]?.args?.maxWindows).toBe(1);
     expect(calls[0]?.args?.path).toBe(RELAY);
   });
 

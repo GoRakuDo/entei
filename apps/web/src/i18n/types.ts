@@ -141,6 +141,8 @@ export interface Dictionary {
     subtitleSyncSuccess: string;
     subtitleSyncNoReference: string;
     subtitleSyncNoSubtitle: string;
+    /** A sync task threw; the raw error goes to the trace, not the toast. */
+    subtitleSyncFailed: string;
     /** Audio-based subtitle sync is unavailable for this file's container. */
     subtitleSyncAudioUnavailable: string;
     /** Embedded subtitle track too sparse; falling back to audio sync. */

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'bun:test';
 import {
   addTorrentDirect,
   cancelTorrentDirect,
-  getTorrentStatusDirect,
+  fetchTextDirect,  getTorrentStatusDirect,
   getVideoInfoDirect,
   getYtdlpStatusDirect,
   installYtdlpDirect,
@@ -57,6 +57,34 @@ afterEach(() => {
 });
 
 describe('tauri-bridge modules commands', () => {
+  // `modules_fetch_text(url, timeout_ms)` — the Rust parameter is
+  // `timeout_ms: Option<u64>`, and Tauri v2 does not translate key names, so a
+  // snake_case key is silently dropped (None). Pin the camelCase wire name.
+  it('sends the per-request fetch timeout as camelCase timeoutMs', async () => {
+    const calls = installTauri(() => 'body');
+    await expect(fetchTextDirect('https://example.test/a', 2500)).resolves.toBe(
+      'body',
+    );
+    await expect(fetchTextDirect('https://example.test/b')).resolves.toBe('body');
+    await expect(fetchTextDirect('https://example.test/c', 0)).resolves.toBe(
+      'body',
+    );
+    expect(calls).toEqual([
+      {
+        command: 'plugin:modules|modules_fetch_text',
+        args: { url: 'https://example.test/a', timeoutMs: 2500 },
+      },
+      {
+        command: 'plugin:modules|modules_fetch_text',
+        args: { url: 'https://example.test/b', timeoutMs: null },
+      },
+      {
+        command: 'plugin:modules|modules_fetch_text',
+        args: { url: 'https://example.test/c', timeoutMs: null },
+      },
+    ]);
+  });
+
   it('uses typed Jimaku commands with exact payload names', async () => {
     const entry = { id: 7, name: 'Title', flags: { anime: true } };
     const file = {

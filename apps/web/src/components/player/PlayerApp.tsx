@@ -3761,9 +3761,10 @@ export default function PlayerApp() {
     try {
       await task();
     } catch (err) {
-      notifySubtitleSyncError(
-        err instanceof Error ? err.message : 'subtitle sync failed',
-      );
+      // The toast is localized: a raw IPC message ("invalid args ...", a libmpv
+      // error) is for the trace journal, not for the user.
+      traceError('player', 'subtitle_sync_failed', err);
+      notifySubtitleSyncError(dictRef.current.playerUI.subtitleSyncFailed);
     } finally {
       setIsSyncingSubtitle(false);
     }

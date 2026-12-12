@@ -416,11 +416,14 @@ export async function fetchTextDirect(url: string, timeoutMs?: number): Promise<
   if (isTauri()) {
     // The native pipe honours the caller's per-request timeout (ms) when it is a
     // positive number; the plugin falls back to its own default otherwise.
-    const timeout_ms =
+    // The key MUST be `timeoutMs`: the Rust parameter is `timeout_ms: Option<u64>`
+    // and Tauri v2 does not translate key names, so a snake_case key is silently
+    // read as `None` and the per-request timeout would be dropped.
+    const nativeTimeoutMs =
       timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : null;
     return invokePluginCommand<string>('plugin:modules|modules_fetch_text', {
       url,
-      timeout_ms,
+      timeoutMs: nativeTimeoutMs,
     });
   }
   const controller = new AbortController();
@@ -2188,7 +2191,7 @@ export async function mpvSetBounds(
  *
  * - `subtitles_parse(content, format)` — SRT / VTT / ASS parsing.
  * - `subtitles_parse_filename(name)` — media file name → `{ title, episode }`.
- * - `subtitles_estimate_lazy_sync(ref_cues, drift_cues)` — LazySync offset.
+ * - `subtitles_estimate_lazy_sync(refCues, driftCues)` — LazySync offset.
  *
  * Inside Tauri the work runs on Rust's blocking thread pool (1–2 ms for a
  * 3 000-cue file) instead of the webview's JavaScript thread; outside Tauri

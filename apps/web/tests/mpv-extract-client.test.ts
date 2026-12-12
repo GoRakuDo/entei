@@ -65,7 +65,7 @@ describe('mpv-extract-client — outside Tauri', () => {
 });
 
 describe('mpv-extract-client — inside Tauri', () => {
-  it('calls mpv_list_subtitle_tracks with a snake_case path arg', async () => {
+  it('calls mpv_list_subtitle_tracks with a path arg', async () => {
     const calls = installTauri(() => [
       { id: 1, lang: 'jpn', title: 'JP', codec: 'ass' },
     ]);
@@ -78,25 +78,25 @@ describe('mpv-extract-client — inside Tauri', () => {
     expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv' });
   });
 
-  it('sends track_id null when trackId is undefined', async () => {
+  it('sends trackId null when trackId is undefined', async () => {
     const calls = installTauri(() => []);
     await mpvExtractSubtitleCues('Z:\\a.mkv');
     expect(calls[0]?.cmd).toBe('plugin:mpv|mpv_extract_subtitle_cues');
-    expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv', track_id: null });
+    expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv', trackId: null });
   });
 
-  it('forwards a numeric trackId as track_id', async () => {
+  it('forwards a numeric trackId as a camelCase trackId arg', async () => {
     const calls = installTauri(() => [
       { start: 0, end: 1, text: 'hi' },
     ]);
     const cues = await mpvExtractSubtitleCues('Z:\\a.mkv', 2);
     expect(cues).toEqual([{ start: 0, end: 1, text: 'hi' }]);
-    expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv', track_id: 2 });
+    expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv', trackId: 2 });
   });
 
-  it('wraps the Rust samples array into a Float32Array', async () => {
+  it('wraps the Rust samples array into a Float32Array (camelCase reply)', async () => {
     const calls = installTauri(() => ({
-      sample_rate: 16000,
+      sampleRate: 16000,
       samples: [0, 0.5, -0.25],
     }));
     const pcm = await mpvExtractAudioPcm('Z:\\a.mkv');
@@ -104,7 +104,30 @@ describe('mpv-extract-client — inside Tauri', () => {
     expect(pcm.samples).toBeInstanceOf(Float32Array);
     expect(Array.from(pcm.samples)).toEqual([0, 0.5, -0.25]);
     expect(calls[0]?.cmd).toBe('plugin:mpv|mpv_extract_audio_pcm');
-    expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv', track_id: null });
+    expect(calls[0]?.args).toEqual({ path: 'Z:\\a.mkv', trackId: null });
+  });
+
+  // Regression guard: the Rust `AudioPcm` is `#[serde(rename_all = "camelCase")]`,
+  // so the wire field is `sampleRate`. A legacy snake_case reply is NOT read.
+  it('reads sampleRate only from the camelCase reply field', async () => {
+    installTauri(() => ({ sample_rate: 16000, samples: [0.5] }));
+    const pcm = await mpvExtractAudioPcm('Z:\\a.mkv');
+    expect(pcm.sampleRate).toBeUndefined();
+    expect(Number.isFinite(pcm.sampleRate)).toBe(false);
+  });
+
+  // Regression guard: no snake_case key may reach the plugin. `trackId` is
+  // `Option<i64>`, so Tauri silently reads a missing optional key as `None`.
+  it('never sends snake_case IPC keys', async () => {
+    const calls = installTauri(() => ({ sampleRate: 16000, samples: [] }));
+    await mpvListSubtitleTracks('Z:\\a.mkv');
+    await mpvExtractSubtitleCues('Z:\\a.mkv', 3);
+    await mpvExtractAudioPcm('Z:\\a.mkv', 4);
+    for (const call of calls) {
+      for (const key of Object.keys(call.args ?? {})) {
+        expect(key.includes('_')).toBe(false);
+      }
+    }
   });
 
   it('returns [] for a missing track list instead of throwing', async () => {
@@ -113,7 +136,7 @@ describe('mpv-extract-client — inside Tauri', () => {
   });
 
   it('throws on a malformed audio reply', async () => {
-    installTauri(() => ({ sample_rate: 16000 }));
+    installTauri(() => ({ sampleRate: 16000 }));
     await expect(mpvExtractAudioPcm('Z:\\a.mkv')).rejects.toThrow(
       'invalid mpv audio pcm reply',
     );

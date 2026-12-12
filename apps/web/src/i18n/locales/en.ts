@@ -329,6 +329,8 @@ export const en: Dictionary = {
     subtitleSyncSuccess: 'Subtitle sync successful!',
     subtitleSyncNoReference: 'No base subtitle in this video, cannot sync',
     subtitleSyncNoSubtitle: 'No subtitle loaded',
+    subtitleSyncFailed:
+      'Subtitle sync failed. Check the trace log for details.',
     subtitleSyncAudioUnavailable:
       'Audio-based sync is unavailable for this file. Use subtitle mode.',
     subtitleSyncEmbeddedTooSparse:

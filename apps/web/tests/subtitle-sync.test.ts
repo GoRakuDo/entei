@@ -4,8 +4,8 @@
 // args and drive progress through the `listen` handler — so we can pin the
 // exact wire contract the Player depends on:
 //
-//   1. the exact command ids and argument names (`drift_cues`, `ref_cues`,
-//      `pcm_f32le`, `sample_rate`);
+//   1. the exact command ids and argument names (`driftCues`, `refCues`,
+//      `pcmF32le`, `sampleRate` — Tauri v2's camelCase wire contract);
 //   2. `Float32Array` → little-endian `f32` byte encoding;
 //   3. progress events reach `onProgress`, and the `listen` subscription is
 //      ALWAYS torn down (on success and on failure — no listener leak);
@@ -115,13 +115,13 @@ describe('jimakuSyncToReference', () => {
     expect(invokeCalls).toHaveLength(1);
     const call = onlyCall();
     expect(call.cmd).toBe('plugin:subtitles|jimaku_sync_to_reference');
-    expect(call.args?.drift_cues).toEqual([
+    expect(call.args?.driftCues).toEqual([
       { id: 0, start: 1, end: 3, text: 'a' },
     ]);
-    expect(call.args?.ref_cues).toEqual([
+    expect(call.args?.refCues).toEqual([
       { id: 0, start: 1.5, end: 3.5, text: 'b' },
     ]);
-    expect(call.args?.pcm_f32le).toBeUndefined();
+    expect(call.args?.pcmF32le).toBeUndefined();
     expect(result).toEqual([{ id: 0, start: 1.5, end: 3.5, text: 'a' }]);
   });
 
@@ -156,20 +156,20 @@ describe('jimakuSyncToReference', () => {
 });
 
 describe('jimakuSyncToAudio', () => {
-  it('invokes the audio command with LE PCM bytes and sample_rate', async () => {
+  it('invokes the audio command with LE PCM bytes and sampleRate', async () => {
     const drift = [cue(0, 1, 'a')];
     const samples = new Float32Array([0.5]);
     invokeImpl = () => [{ id: 0, start: 1, end: 3, text: 'a' }];
     const result = await jimakuSyncToAudio(drift, samples, 16000);
     const call = onlyCall();
     expect(call.cmd).toBe('plugin:subtitles|jimaku_sync_to_audio');
-    expect(call.args?.drift_cues).toEqual([
+    expect(call.args?.driftCues).toEqual([
       { id: 0, start: 1, end: 3, text: 'a' },
     ]);
-    expect(Array.from(call.args?.pcm_f32le as Uint8Array)).toEqual([
+    expect(Array.from(call.args?.pcmF32le as Uint8Array)).toEqual([
       0x00, 0x00, 0x00, 0x3f,
     ]);
-    expect(call.args?.sample_rate).toBe(16000);
+    expect(call.args?.sampleRate).toBe(16000);
     expect(result).toEqual([{ id: 0, start: 1, end: 3, text: 'a' }]);
   });
 
@@ -236,5 +236,49 @@ describe('cue text preservation', () => {
       [cue(0, 1, 'ref')],
     );
     expect(result[0]?.text).toBe(rawText);
+  });
+});
+
+// Regression guard for the shipped `jimaku_sync_to_reference` failure
+// (`invalid args ... missing required key driftCues`): the Rust commands declare
+// snake_case parameters with no `rename_all`, so Tauri v2 registers them as
+// camelCase. A snake_case key is NOT translated — the required ones fail the
+// call, and `Option<_>` ones are silently read as `None` — so the key SET is
+// pinned here for every function in the client.
+describe('Tauri v2 argument contract (camelCase keys only)', () => {
+  // Names that must never appear on the wire.
+  const SNAKE_KEYS = [
+    'drift_cues',
+    'ref_cues',
+    'pcm_f32le',
+    'sample_rate',
+    'track_id',
+    'max_windows',
+  ];
+
+  function expectNoSnakeKeys(args: Record<string, unknown> | undefined): void {
+    for (const key of SNAKE_KEYS) {
+      expect(args?.[key]).toBeUndefined();
+    }
+  }
+
+  it('jimakuSyncToReference sends exactly driftCues + refCues', async () => {
+    invokeImpl = () => [];
+    await jimakuSyncToReference([cue(0, 1, 'a')], [cue(0, 1, 'b')]);
+    const args = onlyCall().args;
+    expect(Object.keys(args ?? {}).sort()).toEqual(['driftCues', 'refCues']);
+    expectNoSnakeKeys(args);
+  });
+
+  it('jimakuSyncToAudio sends exactly driftCues + pcmF32le + sampleRate', async () => {
+    invokeImpl = () => [];
+    await jimakuSyncToAudio([cue(0, 1, 'a')], new Float32Array([1]), 16000);
+    const args = onlyCall().args;
+    expect(Object.keys(args ?? {}).sort()).toEqual([
+      'driftCues',
+      'pcmF32le',
+      'sampleRate',
+    ]);
+    expectNoSnakeKeys(args);
   });
 });

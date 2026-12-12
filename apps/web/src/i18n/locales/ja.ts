@@ -327,6 +327,8 @@ export const ja: Dictionary = {
     subtitleSyncSuccess: '字幕同期成功!',
     subtitleSyncNoReference: 'この動画のベース字幕はないため同期されない',
     subtitleSyncNoSubtitle: '字幕が読み込まれていません',
+    subtitleSyncFailed:
+      '字幕同期に失敗しました。詳細はトレースログを確認してください。',
     subtitleSyncAudioUnavailable:
       'このファイルでは音声ベースの同期は利用できません。字幕モードを使用してください。',
     subtitleSyncEmbeddedTooSparse:

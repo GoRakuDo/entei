@@ -327,6 +327,8 @@ export const id: Dictionary = {
     subtitleSyncNoReference:
       'Tidak ada subtitle dasar di video ini, tidak dapat disinkronkan',
     subtitleSyncNoSubtitle: 'Tidak ada subtitle yang dimuat',
+    subtitleSyncFailed:
+      'Sinkronisasi subtitle gagal. Periksa log trace untuk detail.',
     subtitleSyncAudioUnavailable:
       'Sinkronisasi berbasis suara tidak tersedia untuk file ini. Gunakan mode subtitle.',
     subtitleSyncEmbeddedTooSparse:

@@ -11,11 +11,18 @@
 // `handleSyncSubtitle` can report them, and only the standalone browser build
 // is short-circuited with an explicit error.
 //
-// Argument names match the Rust command signatures exactly (Tauri v2 converts
-// camelCase JS keys to snake_case Rust parameters):
+// Argument names are the Tauri v2 wire contract: the Rust commands declare
+// `path` / `track_id` with no `rename_all`, so the macro registers them as
+// `path` / `trackId` on the JS side. `trackId` is `Option<i64>`, so a WRONG key
+// is not an error — Tauri reads a missing optional key as `None` and silently
+// falls back to "Japanese preferred", which is why this must stay camelCase.
+//
+// `mpv_extract_audio_pcm` replies with `AudioPcm { sample_rate, samples }`
+// serialized as `#[serde(rename_all = "camelCase")]`, i.e. `sampleRate`.
+//
 //   mpv_list_subtitle_tracks(path)
-//   mpv_extract_subtitle_cues(path, track_id)
-//   mpv_extract_audio_pcm(path, track_id)
+//   mpv_extract_subtitle_cues(path, trackId)
+//   mpv_extract_audio_pcm(path, trackId)
 //
 // `track_id = null` means "let libmpv pick" (Japanese preferred), which is the
 // default every caller wants.
@@ -78,7 +85,7 @@ export async function mpvExtractSubtitleCues(
   const invoke = requireTauriInvoke();
   const result = (await invoke('plugin:mpv|mpv_extract_subtitle_cues', {
     path,
-    track_id: trackId ?? null,
+    trackId: trackId ?? null,
   })) as ExtractedCue[];
   return Array.isArray(result) ? result : [];
 }
@@ -91,10 +98,10 @@ export async function mpvExtractAudioPcm(
   const invoke = requireTauriInvoke();
   const raw = (await invoke('plugin:mpv|mpv_extract_audio_pcm', {
     path,
-    track_id: trackId ?? null,
-  })) as { sample_rate: number; samples: number[] } | null;
+    trackId: trackId ?? null,
+  })) as { sampleRate: number; samples: number[] } | null;
   if (!raw || !Array.isArray(raw.samples)) {
     throw new Error('invalid mpv audio pcm reply');
   }
-  return { sampleRate: raw.sample_rate, samples: new Float32Array(raw.samples) };
+  return { sampleRate: raw.sampleRate, samples: new Float32Array(raw.samples) };
 }
