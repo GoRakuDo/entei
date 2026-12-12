@@ -216,6 +216,33 @@ pub(crate) fn align_offsets_with_progress(
     }
     let coverage = Coverage::new(&reference);
 
+    // Fast path for the default global-shift configuration
+    // (`split_penalty == i64::MAX`): the piecewise DP below never switches
+    // offsets in this configuration — `switch_score` is `dp[prev_best] -
+    // i64::MAX` (saturating, i.e. ~0) and `dp[k] >= 0` always wins it, so
+    // every cue simply stays at its own delta and the final score per delta
+    // is the plain cumulative sum of overlaps. That means the O(cues × deltas)
+    // `back` table (`cue count × delta count × 8 B` — ~168 MB for a 4-hour
+    // film at 3500 cues × 6001 deltas) buys nothing: accumulate one score per
+    // delta (O(deltas) memory), argmax at the end, and every offset is that
+    // winning delta. The saturating addition order matches the DP row update
+    // exactly, so the result is identical.
+    if params.split_penalty == i64::MAX {
+        let mut cumulative: Vec<i64> = vec![0; deltas.len()];
+        let total = cues.len() as f64;
+        for (idx, cue) in cues.iter().enumerate() {
+            for (k, &delta) in deltas.iter().enumerate() {
+                cumulative[k] = cumulative[k].saturating_add(coverage.overlap(cue.shifted(delta)));
+            }
+            if idx % 64 == 0 {
+                progress((idx + 1) as f64 / total);
+            }
+        }
+        progress(1.0);
+        let k = best_index(&cumulative, &deltas);
+        return (vec![deltas[k]; cues.len()], cumulative[k]);
+    }
+
     // `dp[k]` = best score for cues so far with the current cue at `deltas[k]`.
     let mut dp: Vec<i64> = deltas
         .iter()
@@ -451,6 +478,99 @@ mod tests {
                 (off - expected).abs() <= SearchRange::default().step,
                 "cue {i}: expected ~{expected}, got {off}"
             );
+        }
+    }
+
+    /// The `split_penalty == i64::MAX` fast path must produce the exact same
+    /// offsets and score as the piecewise DP it replaced. The naive DP is
+    /// re-implemented here (test-only, with the backtracking table) and a
+    /// randomized oracle check compares both over many reference/cue sets.
+    #[test]
+    fn infinite_penalty_fast_path_matches_the_piecewise_dp() {
+        struct Rng(u64);
+        impl Rng {
+            fn bits(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn range(&mut self, n: i64) -> i64 {
+                (self.bits() % n as u64) as i64
+            }
+        }
+        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+
+        // Naive replica of the pre-optimization DP (with back table).
+        fn naive_dp(
+            reference: &[JimakuSyncSpan],
+            cues: &[JimakuSyncSpan],
+            params: &JimakuSyncParams,
+        ) -> (Vec<i64>, i64) {
+            if cues.is_empty() {
+                return (Vec::new(), 0);
+            }
+            let merged = merge_spans(reference);
+            let deltas = delta_grid(params.range);
+            if merged.is_empty() || deltas.is_empty() {
+                return (vec![0; cues.len()], 0);
+            }
+            let coverage = Coverage::new(&merged);
+            let mut dp: Vec<i64> = deltas
+                .iter()
+                .map(|&delta| coverage.overlap(cues[0].shifted(delta)))
+                .collect();
+            let mut back: Vec<Vec<usize>> = Vec::new();
+            for cue in &cues[1..] {
+                let prev_best = best_index(&dp, &deltas);
+                let switch_score = dp[prev_best].saturating_sub(params.split_penalty);
+                let mut row = vec![0i64; deltas.len()];
+                let mut row_back = vec![0usize; deltas.len()];
+                for (k, &delta) in deltas.iter().enumerate() {
+                    let (from, base) = if dp[k] >= switch_score {
+                        (k, dp[k])
+                    } else {
+                        (prev_best, switch_score)
+                    };
+                    row[k] = coverage.overlap(cue.shifted(delta)).saturating_add(base);
+                    row_back[k] = from;
+                }
+                dp = row;
+                back.push(row_back);
+            }
+            let mut k = best_index(&dp, &deltas);
+            let score = dp[k];
+            let mut offsets = vec![0i64; cues.len()];
+            offsets[cues.len() - 1] = deltas[k];
+            for i in (1..cues.len()).rev() {
+                k = back[i - 1][k];
+                offsets[i - 1] = deltas[k];
+            }
+            (offsets, score)
+        }
+
+        for _ in 0..200 {
+            // Random reference spans on a coarse timeline.
+            let mut t = rng.range(30_000);
+            let mut reference = Vec::new();
+            for _ in 0..rng.range(20) {
+                t += rng.range(2_000);
+                let len = 200 + rng.range(3_000);
+                reference.push(JimakuSyncSpan::new(t, t + len));
+                t += len;
+            }
+            // Cues: random subset-ish spread of the timeline.
+            let mut cues = Vec::new();
+            let mut c = rng.range(1_000);
+            for _ in 0..rng.range(60) {
+                c += rng.range(3_000);
+                let len = 300 + rng.range(2_000);
+                cues.push(JimakuSyncSpan::new(c, c + len));
+            }
+            let params = JimakuSyncParams::default();
+            let fast = align_offsets_with_progress(&reference, &cues, &params, &mut |_| {});
+            let naive = naive_dp(&reference, &cues, &params);
+            assert_eq!(fast, naive, "fast path diverged\nref={reference:?}\ncues={cues:?}");
         }
     }
 

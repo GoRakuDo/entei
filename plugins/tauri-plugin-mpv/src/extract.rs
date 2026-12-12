@@ -1118,239 +1118,6 @@ pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<Aud
 /// peak memory bounded, long enough for the VAD's frame/merge thresholds to
 /// behave as they would on a whole-file pass.
 pub const DEFAULT_CHUNK_SECS: f64 = 120.0;
-
-/// Extract the primary audio track as 16 kHz mono f32 by **reading the WAV as
-/// mpv writes it** (the "growing file" strategy).
-///
-/// `loadfile` runs **exactly once**: mpv is armed with `ao = pcm` and decodes
-/// the whole track straight to a temp WAV, while a reader thread tails that
-/// same WAV concurrently and pushes each frame-aligned slice to `on_chunk`.
-/// Peak memory is one chunk. This is the fast path for large files: unlike
-/// [`extract_audio_pcm_streaming`] (which waits for the decode to finish and
-/// only then reads the WAV back — two full passes over the signal) the read
-/// overlaps the decode, so the total wall clock approaches the single decode
-/// cost.
-///
-/// Two correctness notes that the streaming reader can ignore but this one
-/// cannot, because it reads a file that is still being written:
-///
-/// - **The RIFF header's `data` size is not trusted.** mpv may still be writing
-///   when the reader starts, so the declared `data` chunk length can be zero or
-///   stale. The reader bounds itself by the *actual file length* (`metadata()`),
-///   minus the `data` start offset, instead.
-/// - **A short read is not EOF.** The writer may simply be behind. A read that
-///   returns fewer bytes than requested but more than zero is retried until the
-///   writer catches up or mpv signals end-of-file; only a true `Ok(0)` at the
-///   current known length ends the stream.
-///
-/// `chunk_frames` is the chunk length in 16 kHz samples (e.g. `2 * 16000`).
-/// `track_id = None` prefers Japanese audio.
-pub fn extract_audio_pcm_growing(
-    path: &str,
-    track_id: Option<i64>,
-    chunk_frames: usize,
-    on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
-) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::sync_channel;
-    use std::sync::Arc;
-
-    let resolved = resolve_audio_track(path, track_id).map_err(|err| err.message())?;
-    let pcm_path = pcm_temp_path().map_err(|err| err.message())?;
-    let pcm_path_str = pcm_path
-        .to_str()
-        .ok_or_else(|| "temporary audio path is not valid UTF-8".to_string())?
-        .to_string();
-
-    let aid = resolved.to_string();
-    // One decode pass, straight to a 16 kHz mono f32 WAV (same final-shape
-    // options as [`extract_audio_pcm`]). `loadfile` happens inside
-    // `load_and_wait_ready` — exactly once, here.
-    let session = ExtractionSession::create(&[
-        ("vid", "no"),
-        ("ao", "pcm"),
-        ("ao-pcm-file", &pcm_path_str),
-        ("aid", &aid),
-        ("audio-samplerate", "16000"),
-        ("audio-channels", "mono"),
-        ("audio-format", "float"),
-        ("idle", "no"),
-        ("keep-open", "no"),
-        ("pause", "no"),
-    ])
-    .map_err(|err| err.message())?;
-    session.load_and_wait_ready(path).map_err(|err| err.message())?;
-
-    // Reader: tail the growing WAV on a separate thread so reading overlaps the
-    // decode. Chunks go through a bounded `data_tx`/`data_rx` to a forwarder
-    // (below) that calls `on_chunk`, so a slow consumer applies back-pressure
-    // without stalling the decode.
-    let (data_tx, data_rx) = sync_channel::<Result<AudioChunk, String>>(4);
-    let reader_path = pcm_path.clone();
-    // Set by the decode driver once mpv has stopped writing (handle dropped, pcm
-    // file flushed + closed). The reader polls it to tell "writer behind" from
-    // "writer finished".
-    let writer_done = Arc::new(AtomicBool::new(false));
-    let reader_done = writer_done.clone();
-    let reader = std::thread::spawn(move || {
-        let push = |chunk: AudioChunk| data_tx.send(Ok(chunk)).is_ok();
-        let fail = |msg: String| {
-            let _ = data_tx.send(Err(msg));
-        };
-
-        // Wait for mpv to create the file.
-        let mut file = loop {
-            match std::fs::File::open(&reader_path) {
-                Ok(f) => break f,
-                Err(_) => {
-                    if reader_done.load(Ordering::Relaxed) {
-                        fail("pcm output was never created".to_string());
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
-        // Read the RIFF/fmt/data headers. The pcm AO writes them before any
-        // samples, so once the file reaches `data_start` bytes they are stable.
-        let head = loop {
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
-            if len >= 44 {
-                let mut head = vec![0u8; len.min(4096)];
-                if file.read_exact(&mut head).is_ok() {
-                    break head;
-                }
-            }
-            if reader_done.load(Ordering::Relaxed) {
-                fail("pcm output ended before a readable header".to_string());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let wav = match parse_wav_header(&head) {
-            Ok(w) => w,
-            Err(e) => {
-                fail(e.message());
-                return;
-            }
-        };
-        let bytes_per_frame = (wav.bits_per_sample / 8) as usize * wav.channels as usize;
-        if bytes_per_frame == 0 {
-            fail("WAV data chunk is empty".to_string());
-            return;
-        }
-        if file.seek(SeekFrom::Start(wav.data_start as u64)).is_err() {
-            fail("could not seek the pcm output".to_string());
-            return;
-        }
-
-        let bytes_per_chunk = chunk_frames * bytes_per_frame;
-        let mut buf = vec![0u8; bytes_per_chunk];
-        let mut consumed_frames: u64 = 0;
-        loop {
-            // Bound what we may read by the ACTUAL file length minus the data
-            // start — never by the header's declared `data` size, which lags or
-            // stays 0 while mpv is still writing.
-            let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-            let data_end = file_len.max(wav.data_start);
-            let available = data_end - wav.data_start;
-            let already = consumed_frames * bytes_per_frame as u64;
-            let readable = if (available as u64) > already {
-                (available as u64 - already) as usize
-            } else {
-                0
-            };
-            let want = readable.min(bytes_per_chunk);
-            let mut filled = 0;
-            while filled < want {
-                match file.read(&mut buf[filled..want]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(_) => break,
-                }
-            }
-            let whole_frames = filled / bytes_per_frame;
-            if whole_frames > 0 {
-                let slice = &buf[..whole_frames * bytes_per_frame];
-                let mut samples = match decode_wav_data_mono(&wav, slice) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        fail(e.message());
-                        return;
-                    }
-                };
-                downsample_to_16k_in_place(&mut samples, wav.sample_rate);
-                let start_sec = consumed_frames as f64 / wav.sample_rate as f64;
-                consumed_frames += whole_frames as u64;
-                if !push(AudioChunk {
-                    samples,
-                    sample_rate: 16_000,
-                    start_sec,
-                    is_last: false,
-                }) {
-                    return; // consumer gone; stop reading
-                }
-                // Carry any trailing partial frame into the next round.
-                let leftover = filled - whole_frames * bytes_per_frame;
-                if leftover > 0 {
-                    buf.copy_within(filled - leftover..filled, 0);
-                    let _ = file.seek(SeekFrom::Current(-(leftover as i64)));
-                }
-                continue;
-            }
-            // No full frame this round: either the writer is behind (yield and
-            // re-poll) or it has finished and we have consumed everything.
-            if reader_done.load(Ordering::Relaxed) && readable == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
-
-    // Decode driver (this thread): wait for mpv to finish writing the whole
-    // track. NO `quit` here — mpv decodes to EOF on its own; we only observe the
-    // terminal event.
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(600) {
-            break;
-        }
-        // Safety: live handle + bound symbol; only `event_id` is read.
-        let event = unsafe { (session.wait_event)(session.handle, 1.0) };
-        if !event.is_null() {
-            let id = unsafe { (*(event as *const MpvEvent)).event_id };
-            if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
-                break;
-            }
-        }
-    }
-    // Dropping the handle runs `mpv_terminate_destroy`, which flushes and closes
-    // the pcm file. Only after this is the writer truly done.
-    drop(session);
-    writer_done.store(true, Ordering::Relaxed);
-    let _ = reader.join();
-
-    // Forward everything the reader produced; surface a reader error.
-    let mut result = Ok(());
-    for msg in data_rx {
-        match msg {
-            Ok(chunk) => {
-                if let Err(e) = on_chunk(chunk) {
-                    result = Err(e);
-                    break;
-                }
-            }
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&pcm_path);
-    result
-}
-
 /// Stream the primary audio track in bounded 16 kHz mono chunks using the
 /// crate's default chunk length ([`DEFAULT_CHUNK_SECS`]).
 ///
@@ -1442,6 +1209,185 @@ pub fn extract_audio_pcm_streaming(
     let result = stream_wav_frames(&pcm_path, max_frames, on_chunk).map_err(|err| err.message());
     let _ = std::fs::remove_file(&pcm_path);
     result
+}
+
+// ----------------------------------------------------------------------
+// Windowed audio sampling (subtitle-to-audio sync)
+// ----------------------------------------------------------------------
+
+/// One bounded time window of the media timeline to decode.
+///
+/// Window-sampled sync decodes only these spans instead of the whole track,
+/// so the decode cost is proportional to [`sync_windows`]' probe length, not
+/// to the media duration — a 4-hour film costs the same as the 3×3-minute
+/// windows it samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioWindow {
+    pub start_sec: f64,
+    pub length_sec: f64,
+}
+
+/// Windows for offset estimation: head, middle, tail (≈3 min each by
+/// default).
+///
+/// - Duration ≥ `3 × probe_secs`: three disjoint windows — head `[0, probe]`,
+///   middle `[(dur-probe)/2, probe]`, tail `[dur-probe, probe]` — so the
+///   offset evidence spans the whole runtime and a wrong fps ratio cannot
+///   absorb its scaling error near one end.
+/// - Duration < `3 × probe_secs`: one whole-file window `[0, dur]`.
+///
+/// Windows are clamped inside `[0, duration]`, sorted ascending and
+/// de-duplicated. A non-finite or non-positive `duration_sec` / `probe_secs`
+/// returns an empty vec — the caller must treat that as a probe failure
+/// (fail-closed), not as "decode everything".
+pub fn sync_windows(duration_sec: f64, probe_secs: f64) -> Vec<AudioWindow> {
+    if !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !probe_secs.is_finite()
+        || probe_secs <= 0.0
+    {
+        return Vec::new();
+    }
+    if duration_sec < 3.0 * probe_secs {
+        return vec![AudioWindow {
+            start_sec: 0.0,
+            length_sec: duration_sec,
+        }];
+    }
+    let probe = probe_secs.min(duration_sec);
+    let mut windows = vec![
+        AudioWindow {
+            start_sec: 0.0,
+            length_sec: probe,
+        },
+        AudioWindow {
+            start_sec: ((duration_sec - probe) / 2.0).max(0.0),
+            length_sec: probe,
+        },
+        AudioWindow {
+            start_sec: (duration_sec - probe).max(0.0),
+            length_sec: probe,
+        },
+    ];
+    // Clamp inside the timeline, sort ascending, drop duplicates (same start
+    // to the millisecond — e.g. head/mid/tail collapsing on short media).
+    for w in &mut windows {
+        w.start_sec = w.start_sec.max(0.0);
+        w.length_sec = w.length_sec.min((duration_sec - w.start_sec).max(0.0));
+    }
+    windows.sort_by(|a, b| a.start_sec.partial_cmp(&b.start_sec).unwrap_or(std::cmp::Ordering::Equal));
+    windows.dedup_by(|a, b| {
+        (a.start_sec * 1000.0).round() == (b.start_sec * 1000.0).round()
+    });
+    windows.retain(|w| w.length_sec > 0.0);
+    windows
+}
+
+/// Blocking duration probe: [`mpv_probe_audio_meta`] without crossing IPC.
+///
+/// Window-sampled sync needs the media duration to place its windows, and
+/// runs on a blocking thread inside the subtitles plugin, so it calls this
+/// in-process instead of the Tauri command.
+pub fn probe_audio_meta_blocking(path: &str, track_id: Option<i64>) -> Result<AudioMeta, String> {
+    probe_audio_meta(path, track_id).map_err(|err| err.message())
+}
+
+/// Decode only the requested windows and hand each to `on_chunk`.
+///
+/// One `loadfile` per window with `start` / `length` armed as **base options**
+/// (per-file `loadfile` options are rejected by `loadfile` in this build —
+/// probed `-4 invalid parameter` — while base options land before
+/// `mpv_initialize` and work). Each window decodes to its own temp WAV, is
+/// handed to `on_chunk` as a single [`AudioChunk`] placed at
+/// `start_sec` on the media timeline, and the temp file is removed before the
+/// next window starts, so peak memory is one window (a 3-minute window at
+/// 16 kHz mono f32 ≈ 11.5 MB).
+///
+/// This function deliberately takes **no channel**: `on_chunk` is called
+/// directly and synchronously, so the consumer cannot deadlock against a
+/// producer the way the discarded growing-file extractor did.
+///
+/// `track_id = None` prefers Japanese audio.
+pub fn extract_audio_windows(
+    path: &str,
+    track_id: Option<i64>,
+    windows: &[AudioWindow],
+    on_chunk: &mut dyn FnMut(AudioChunk) -> Result<(), String>,
+) -> Result<(), String> {
+    let resolved = resolve_audio_track(path, track_id).map_err(|err| err.message())?;
+    let aid = resolved.to_string();
+    let total = windows.len();
+    for (index, window) in windows.iter().enumerate() {
+        if !window.start_sec.is_finite()
+            || window.start_sec < 0.0
+            || !window.length_sec.is_finite()
+            || window.length_sec <= 0.0
+        {
+            return Err(format!(
+                "invalid audio window (start {}, length {})",
+                window.start_sec, window.length_sec
+            ));
+        }
+        let pcm_path = pcm_temp_path().map_err(|err| err.message())?;
+        let pcm_path_str = pcm_path
+            .to_str()
+            .ok_or_else(|| "temporary audio path is not valid UTF-8".to_string())?
+            .to_string();
+        let start_s = format!("{}", window.start_sec);
+        let length_s = format!("{}", window.length_sec);
+        // Same final-shape options as `extract_audio_pcm`, plus the window
+        // bounds as base options (`start` / `length` are mpv playback-range
+        // options; armed here they bound this window's decode only).
+        let session = ExtractionSession::create(&[
+            ("vid", "no"),
+            ("ao", "pcm"),
+            ("ao-pcm-file", &pcm_path_str),
+            ("aid", &aid),
+            ("audio-samplerate", "16000"),
+            ("audio-channels", "mono"),
+            ("audio-format", "float"),
+            ("start", &start_s),
+            ("length", &length_s),
+            ("idle", "no"),
+            ("keep-open", "no"),
+            ("pause", "no"),
+        ])
+        .map_err(|err| err.message())?;
+        session.load_and_wait_ready(path).map_err(|err| err.message())?;
+
+        let started = Instant::now();
+        loop {
+            if started.elapsed() > Duration::from_secs(600) {
+                break;
+            }
+            // Safety: live handle + bound symbol; only `event_id` is read.
+            let event = unsafe { (session.wait_event)(session.handle, 1.0) };
+            if !event.is_null() {
+                let id = unsafe { (*(event as *const MpvEvent)).event_id };
+                if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
+                    break;
+                }
+            }
+        }
+        // Drop before reading: `mpv_terminate_destroy` flushes and closes the
+        // pcm AO's output file (same ordering as `extract_audio_pcm_streaming`).
+        drop(session);
+        let bytes = std::fs::read(&pcm_path).map_err(|err| {
+            format!("could not read the window pcm output: {err}")
+        });
+        // The temp WAV is ours: remove it before the next window, whichever
+        // way the read went.
+        let _ = std::fs::remove_file(&pcm_path);
+        let bytes = bytes?;
+        let pcm = parse_wav_to_16k_mono(&bytes).map_err(|err| err.message())?;
+        on_chunk(AudioChunk {
+            samples: pcm.samples,
+            sample_rate: pcm.sample_rate,
+            start_sec: window.start_sec,
+            is_last: index + 1 == total,
+        })?;
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------
@@ -1605,6 +1551,55 @@ mod tests {
             }),
             StepDecision::Continue
         );
+    }
+
+    #[test]
+    fn sync_windows_long_media_gives_three_disjoint_windows() {
+        // 1422 s (23.7-min episode), 180 s probe: head / middle / tail.
+        let windows = sync_windows(1422.0, 180.0);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].start_sec, 0.0);
+        assert_eq!(windows[0].length_sec, 180.0);
+        assert_eq!(windows[1].start_sec, 621.0); // (1422-180)/2
+        assert_eq!(windows[1].length_sec, 180.0);
+        assert_eq!(windows[2].start_sec, 1242.0); // 1422-180
+        assert_eq!(windows[2].length_sec, 180.0);
+        // Disjoint and ascending.
+        assert!(windows[0].start_sec + windows[0].length_sec <= windows[1].start_sec);
+        assert!(windows[1].start_sec + windows[1].length_sec <= windows[2].start_sec);
+    }
+
+    #[test]
+    fn sync_windows_short_media_gives_one_whole_window() {
+        let windows = sync_windows(400.0, 180.0); // 400 < 3*180
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].start_sec, 0.0);
+        assert_eq!(windows[0].length_sec, 400.0);
+    }
+
+    #[test]
+    fn sync_windows_at_exact_boundary_and_clamps_length() {
+        // duration == 3*probe exactly: head/mid/tail are still three distinct
+        // windows touching but not overlapping.
+        let windows = sync_windows(540.0, 180.0);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[1].start_sec, 180.0);
+        assert_eq!(windows[2].start_sec, 360.0);
+        // Degenerate: media shorter than the probe clamps the length.
+        let w = sync_windows(100.0, 180.0);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].length_sec, 100.0);
+    }
+
+    #[test]
+    fn sync_windows_rejects_invalid_input() {
+        assert!(sync_windows(0.0, 180.0).is_empty());
+        assert!(sync_windows(-5.0, 180.0).is_empty());
+        assert!(sync_windows(f64::NAN, 180.0).is_empty());
+        assert!(sync_windows(f64::INFINITY, 180.0).is_empty());
+        assert!(sync_windows(1422.0, 0.0).is_empty());
+        assert!(sync_windows(1422.0, -1.0).is_empty());
+        assert!(sync_windows(1422.0, f64::NAN).is_empty());
     }
 
     #[test]

@@ -38,9 +38,10 @@ pub mod jimaku_sync;
 
 // Desktop-only: the mpv PCM extractor resolves `libmpv-2.dll` / `libmpv.so` at
 // runtime, which only exists on desktop (Android owns its own Kotlin mpv). The
-// file-based sync commands below use the **streaming** extractor
-// (`extract_audio_pcm_streaming`) to keep peak memory bounded; the whole-file
-// `extract_audio_pcm_blocking` remains available to other callers.
+// file-based sync command uses the **window-sampling** extractor
+// (`extract_audio_windows`) so decode cost is proportional to the sampled
+// windows, not the media duration; the streaming and whole-file extractors
+// remain available to other callers.
 #[cfg(not(target_os = "android"))]
 pub use tauri_plugin_mpv::extract::extract_audio_pcm_blocking;
 
@@ -498,20 +499,64 @@ pub fn collect_and_align_spans(
     Ok(jimaku_sync::apply_alignment(drift_cues, &alignment))
 }
 
+/// Per-window speech probe length, in seconds. Window-sampled sync decodes
+/// head / middle / tail windows of this length ([`SYNC_PROBE_SECS`] × 3 ≈
+/// 9 minutes of audio, ≈ 35 MB at 16 kHz mono f32, one window at a time) so
+/// the decode cost is flat in the media duration — a 4-hour film costs the
+/// same as a 24-minute episode.
+const SYNC_PROBE_SECS: f64 = 180.0;
+
+/// Margin trimmed from each side of a window before its cues count as offset
+/// evidence, in seconds. Cues touching a window's edge can bias the estimate
+/// (their speech counterpart may lie outside the decoded window), so only
+/// cues fully inside `[start + margin, end − margin]` participate.
+const SYNC_WINDOW_MARGIN_SECS: f64 = 60.0;
+
+/// Keep cues **fully inside** the trimmed window so edges don't bias the
+/// offset estimate: only cues with `start ≥ window.start + margin` and
+/// `end ≤ window.end − margin` survive. When the window is shorter than
+/// 120 s the margin shrinks to `length / 4` so short windows keep cues at all.
+/// Pure function, unit-tested without libmpv.
+#[cfg(not(target_os = "android"))]
+fn cues_within_window(
+    cues: &[SubtitleCue],
+    window: &tauri_plugin_mpv::extract::AudioWindow,
+    margin_secs: f64,
+) -> Vec<SubtitleCue> {
+    let length = window.length_sec.max(0.0);
+    let margin = if length < 120.0 {
+        length / 4.0
+    } else {
+        margin_secs
+    };
+    let from = window.start_sec + margin;
+    let to = window.start_sec + length - margin;
+    cues.iter()
+        .filter(|cue| cue.start >= from && cue.end <= to && cue.end > cue.start)
+        .cloned()
+        .collect()
+}
+
 /// Warp a drift subtitle track onto speech detected in the media's own audio
 /// track — subtitle-to-audio sync that stays **entirely in Rust**.
 ///
-/// The previous path decoded the audio via [`tauri_plugin_mpv`] and shipped the
-/// samples to the webview as JSON before handing them back to
-/// [`jimaku_sync_to_audio`]. For a 23-minute episode that is ~23 million
-/// floats serialized across IPC twice, costing 26–32 s. Here the same libmpv
-/// extractor runs in-process and the PCM never leaves Rust: the command
-/// decodes, detects speech, aligns and returns only the re-timed cue list.
-/// The heavy work runs on the blocking pool.
+/// Window-sampled pipeline (replaces both the whole-file decode and the
+/// discarded growing-file extractor):
 ///
-/// `track_id = None` prefers Japanese audio. `vad` mirrors the old command:
-/// `"energy"` forces the energy threshold, `None`/`""`/`"earshot"` use the
-/// default ([`jimaku_sync::EarshotVad`] when the feature is on).
+/// 1. probe the media duration ([`tauri_plugin_mpv::extract::probe_audio_meta_blocking`]);
+/// 2. pick head / middle / tail windows ([`tauri_plugin_mpv::extract::sync_windows`],
+///    [`SYNC_PROBE_SECS`] each; one whole-file window on short media);
+/// 3. decode **only** those windows ([`tauri_plugin_mpv::extract::extract_audio_windows`],
+///    one `loadfile` per window, `start`/`length` as base options), detect
+///    speech per window, and place each window's spans on the whole timeline;
+/// 4. run one [`jimaku_sync::best_alignment_with_progress`] over all windowed
+///    spans against the drift cues **fully inside** the trimmed windows
+///    ([`cues_within_window`]) — the default `split_penalty` forces a single
+///    global shift, so the subset estimate yields one offset for all;
+/// 5. warp **all** cues (not just the estimation subset) with that offset.
+///
+/// Decode cost is flat in media duration; peak memory is one window
+/// (≈ 11.5 MB of f32). The heavy work runs on the blocking pool.
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 async fn jimaku_sync_to_audio_from_file<R: Runtime>(
@@ -524,33 +569,85 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let vad = vad.filter(|v| !v.is_empty());
         let mut emit = ProgressEmitter::new(&app);
-        // The streaming path: one mpv decode pass to a temp WAV, streamed back
-        // in bounded chunks through a bounded channel to the VAD consumer. Peak
-        // memory is O(chunk), not O(duration) — this is what replaces the old
-        // whole-file decode + full-buffer VAD (measured RSS +1142 MB).
-        let path_for_chunk = path.clone();
-        // The subtitles crate owns the chunk size (`SYNC_CHUNK_SECS`), passed
-        // down to the growing extractor. A const-assert above pins it equal to
-        // the mpv crate's `DEFAULT_CHUNK_SECS` so the two can't drift. The
-        // growing extractor (`extract_audio_pcm_growing`) tails the WAV mpv is
-        // still writing, so the read overlaps the decode and `loadfile` runs
-        // once — unlike the old streaming path, which waited for the decode to
-        // finish and only then read the WAV back (two full passes over the
-        // signal).
-        let chunk_frames = (SYNC_CHUNK_SECS * 16_000.0) as usize;
-        run_sync_to_audio_from_file_chunked(
-            &drift_cues,
-            vad.as_deref(),
-            &mut |stage, fraction| emit.report(stage, fraction),
-            move |on_chunk| {
-                tauri_plugin_mpv::extract::extract_audio_pcm_growing(
-                    &path_for_chunk,
-                    track_id,
-                    chunk_frames,
-                    on_chunk,
-                )
+
+        // 1. Duration probe — the windows need it. Fail closed on a bad probe.
+        let meta =
+            tauri_plugin_mpv::extract::probe_audio_meta_blocking(&path, track_id)?;
+        let windows =
+            tauri_plugin_mpv::extract::sync_windows(meta.duration_sec, SYNC_PROBE_SECS);
+        if windows.is_empty() {
+            return Err("could not determine the media duration for windowed sync".to_string());
+        }
+
+        // 2. Offset-evidence cues: only cues fully inside the trimmed windows
+        // participate in the estimate; on a sparse track that could be empty,
+        // in which case fall back to the full track rather than refusing.
+        let estimation_cues: Vec<SubtitleCue> = windows
+            .iter()
+            .flat_map(|w| cues_within_window(&drift_cues, w, SYNC_WINDOW_MARGIN_SECS))
+            .collect();
+        let estimation_cues = if estimation_cues.is_empty() {
+            drift_cues.clone()
+        } else {
+            estimation_cues
+        };
+
+        // 3. Decode window by window; detect speech per window and place its
+        // spans on the whole-media timeline via the chunk's `start_sec`.
+        let detector: Box<dyn jimaku_sync::Vad> = match vad.as_deref() {
+            Some("energy") => Box::new(jimaku_sync::EnergyVad::default()),
+            _ => Box::new(jimaku_sync::make_default_vad()),
+        };
+        let mut spans: Vec<jimaku_sync::JimakuSyncSpan> = Vec::new();
+        let window_count = windows.len() as f64;
+        let decoded = std::cell::Cell::new(0usize);
+        tauri_plugin_mpv::extract::extract_audio_windows(
+            &path,
+            track_id,
+            &windows,
+            &mut |chunk| {
+                let index = decoded.get();
+                decoded.set(index + 1);
+                emit.report("decode", (index + 1) as f64 / window_count);
+                // `detector.detect` returns spans in **milliseconds** on the
+                // chunk's local timeline (see `Vad::detect`), so placement is
+                // `chunk.start_sec * 1000 + span` (same as the chunked path).
+                for span in detector.detect(&chunk.samples, chunk.sample_rate) {
+                    let start_ms = chunk.start_sec * 1000.0 + span.start as f64;
+                    let end_ms = chunk.start_sec * 1000.0 + span.end as f64;
+                    spans.push(jimaku_sync::JimakuSyncSpan::new(
+                        start_ms.round() as i64,
+                        end_ms.round() as i64,
+                    ));
+                }
+                emit.report("vad", (index + 1) as f64 / window_count);
+                Ok(())
             },
-        )
+        )?;
+        if spans.is_empty() {
+            return Err("no speech detected in the sampled audio windows".to_string());
+        }
+
+        // 4. One alignment pass over all windowed spans. The default params
+        // force one global shift, so the estimation subset's offsets are all
+        // equal — extend that single offset to the full cue list.
+        emit.report("align", 0.0);
+        let drift = jimaku_sync::spans_of(&estimation_cues);
+        let alignment = jimaku_sync::best_alignment_with_progress(
+            &spans,
+            &drift,
+            &jimaku_sync::JimakuSyncParams::default(),
+            &mut |f| emit.report("align", f),
+        );
+        let global_offset = alignment.offsets.last().copied().unwrap_or(0);
+        let full = jimaku_sync::JimakuSyncAlignment {
+            fps_ratio: alignment.fps_ratio,
+            offsets: vec![global_offset; drift_cues.len()],
+            score: alignment.score,
+        };
+
+        // 5. Warp ALL cues (the estimation subset only chose the offset).
+        Ok(jimaku_sync::apply_alignment(&drift_cues, &full))
     })
     .await
     .map_err(|err| format!("subtitle sync (audio from file) task failed: {err}"))
@@ -606,6 +703,37 @@ mod audio_from_file_tests {
             end,
             text: format!("line {id}"),
         }
+    }
+
+    #[test]
+    fn cues_within_window_drops_edge_cues_and_shrinks_margin_on_short_windows() {
+        use tauri_plugin_mpv::extract::AudioWindow;
+        let mk = |id: usize, s: f64, e: f64| cue(id, s, e);
+        let cues = vec![
+            mk(0, 10.0, 12.0), // before from-margin (30) → dropped
+            mk(1, 35.0, 40.0), // fully inside [30, 120] → kept
+            mk(2, 100.0, 121.0), // end past to-margin (120) → dropped
+            mk(3, 60.0, 59.0), // empty cue → dropped
+        ];
+        let window = AudioWindow {
+            start_sec: 0.0,
+            length_sec: 150.0,
+        };
+        let kept = cues_within_window(&cues, &window, 30.0);
+        assert_eq!(kept.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1]);
+
+        // A window shorter than 120 s shrinks the margin to length/4.
+        let short = AudioWindow {
+            start_sec: 0.0,
+            length_sec: 40.0,
+        };
+        let short_cues = vec![mk(0, 12.0, 15.0), mk(1, 5.0, 35.0)];
+        // margin = 10 → keep cues inside [10, 30]: cue 0 only.
+        let kept = cues_within_window(&short_cues, &short, 60.0);
+        assert_eq!(kept.iter().map(|c| c.id).collect::<Vec<_>>(), vec![0]);
+
+        // Empty input stays empty.
+        assert!(cues_within_window(&[], &window, 30.0).is_empty());
     }
 
     #[test]
