@@ -27,10 +27,11 @@ import { shouldTriggerBlurHover } from '@/features/player/control-helpers';
 import {
   assAlignmentHorizontal,
   assAlignmentVertical,
-  interpretAssDisplay,
   splitAssRuns,
   type AssDisplayText,
   type AssHorizontal,
+  type AssTextRun,
+  type AssTextSegment,
   type AssVertical,
 } from '@/features/player/subtitle-style';
 
@@ -79,18 +80,39 @@ interface SubtitleOverlayProps {
 }
 
 /**
- * Resolve ASS override tags of ONE cue for positioning and inline styling.
- * Returns null when the cue carries no ASS tags (default style used).
+ * A run resolved into the flat shape the overlay positions and renders.
+ * `segments` is what actually paints (per-style-change spans); `ass` is the
+ * run-level aggregate kept for the alignment/appearance contract.
  */
-function getCueStyle(cue: SubtitleCue | undefined): AssDisplayText | null {
-  if (!cue) return null;
-  return interpretAssDisplay(cue.text);
+function runToOverlayRun(run: AssTextRun): {
+  text: string;
+  ass: AssDisplayText;
+  segments: AssTextSegment[];
+} {
+  return {
+    text: run.text,
+    segments: run.segments,
+    ass: {
+      text: run.text,
+      alignment: run.alignment,
+      fontSize: run.fontSize,
+      color: run.color,
+      bold: run.bold,
+      italic: run.italic,
+    },
+  };
 }
 
 /** A single cue resolved into what the overlay needs to render it. */
 interface OverlayCueItem {
   key: string;
   text: string;
+  /**
+   * Inline-styled slices in display order. An ASS tag applies FORWARD only, so
+   * `{\c&H0000FF&}` mid-line must not repaint the text before it (see
+   * AssTextSegment). Every run has at least one segment.
+   */
+  segments: AssTextSegment[];
   ass: AssDisplayText | null;
   vertical: AssVertical;
   horizontal: AssHorizontal;
@@ -130,44 +152,27 @@ function buildOverlayGroups(
   for (const id of ids) {
     const cue = cues.find((c) => c.id === id);
     if (!cue) continue;
-    const ass = getCueStyle(cue);
-    const text = ass?.text ?? '';
-    // Tag-only cue → renders nothing, same contract as before.
-    if (!text) continue;
 
+    // EVERY cue goes through splitAssRuns, including the single-run case: the
+    // run carries the per-segment style, and using the cue-level aggregate
+    // (interpretAssDisplay) here would repaint the whole line with the LAST
+    // style in it. A tag-only cue yields zero runs and renders nothing, same
+    // contract as before.
+    //
     // A cue may carry SEVERAL alignment runs (two speakers concatenated into
     // one Dialogue event, e.g. `{\an8}TV line character line`). Each run is
     // placed independently so the character's line lands at the bottom while
-    // the sign line stays on top. Single-run cues (the common case) keep the
-    // exact previous behaviour.
-    const runs = splitAssRuns(cue.text);
-    if (runs.length > 1) {
-      runs.forEach((run, runIndex) => {
-        push({
-          key: `${cue.id}-${runIndex}`,
-          text: run.text,
-          ass: {
-            text: run.text,
-            alignment: run.alignment,
-            fontSize: run.fontSize,
-            color: run.color,
-            bold: run.bold,
-            italic: run.italic,
-          },
-          vertical: assAlignmentVertical(run.alignment),
-          horizontal: assAlignmentHorizontal(run.alignment),
-        });
+    // the sign line stays on top.
+    splitAssRuns(cue.text).forEach((run, runIndex) => {
+      const resolved = runToOverlayRun(run);
+      push({
+        key: `${cue.id}-${runIndex}`,
+        text: resolved.text,
+        segments: resolved.segments,
+        ass: resolved.ass,
+        vertical: assAlignmentVertical(run.alignment),
+        horizontal: assAlignmentHorizontal(run.alignment),
       });
-      continue;
-    }
-
-    const alignment = ass?.alignment ?? null;
-    push({
-      key: `${cue.id}`,
-      text,
-      ass,
-      vertical: assAlignmentVertical(alignment),
-      horizontal: assAlignmentHorizontal(alignment),
     });
   }
   return groups;
@@ -227,11 +232,35 @@ export function SubtitleOverlay({
   const overlayRevealed = blurred ? undefined : '';
 
   /**
+   * Inline style of ONE segment. `null` means "inherit", so a segment only
+   * declares the properties its own tags set — that is what keeps an ASS tag
+   * from reaching backwards over the text before it.
+   */
+  const segmentStyle = (segment: AssTextSegment): React.CSSProperties => ({
+    // The authored `\fs` size wins over the user appearance setting. Kept as
+    // px on the span: player.css reads --entei-subtitle-font-size on the <p>
+    // only, so a mid-line size change has to be an explicit font-size.
+    ...(segment.fontSize !== null ? { fontSize: `${segment.fontSize}px` } : {}),
+    ...(segment.color !== null ? { color: segment.color } : {}),
+    ...(segment.bold !== null
+      ? { fontWeight: segment.bold ? 700 : 400 }
+      : {}),
+    ...(segment.italic !== null
+      ? { fontStyle: segment.italic ? 'italic' : 'normal' }
+      : {}),
+  });
+
+  /**
    * Text lines of one group, rendered as sibling <p> (ASS layers several
    * Dialogue lines at the same `\an` as one block).
+   *
+   * A line with a single segment renders its text directly (legacy DOM, the
+   * common case). A line whose style changes mid-way renders one <span> per
+   * segment so each override applies only to the text AFTER it.
    */
   const renderLines = (group: OverlayCueGroup) =>
     group.map((item) => {
+      const leadSegment = item.segments[0];
       const ass = item.ass;
       const textStyle = {
         '--entei-subtitle-font-size': `${ass?.fontSize ?? appearance.fontSize}px`,
@@ -250,6 +279,7 @@ export function SubtitleOverlay({
               : 'normal',
         textAlign: item.horizontal,
       } as React.CSSProperties;
+      const singleSegment = item.segments.length <= 1;
       return (
         <p
           key={item.key}
@@ -262,7 +292,20 @@ export function SubtitleOverlay({
           lang={resolveSubtitleLang(subtitleLang, item.text)}
           style={textStyle}
         >
-          {item.text}
+          {singleSegment || !leadSegment
+            ? item.text
+            : item.segments.map((segment, segmentIndex) => (
+                <span
+                  key={`${item.key}-seg-${segmentIndex}`}
+                  // No class: the segment must inherit every layout rule of
+                  // .entei-subtitle-overlay-text (blur, wrapping, selection)
+                  // and only override the properties its tags authored.
+                  data-entei-subtitle-segment=""
+                  style={segmentStyle(segment)}
+                >
+                  {segment.text}
+                </span>
+              ))}
         </p>
       );
     });

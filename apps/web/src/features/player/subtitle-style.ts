@@ -12,7 +12,8 @@
  *   optional style/alignment description come out.  No mutation.
  *
  * Scope (deliberately minimal, YAGNI):
- * - INTERPRETED: `\anN` (position), `\fs<size>` (font size), `\c&H...&` /
+ * - INTERPRETED: `\anN` (position), legacy `\aN` (SSA v4 alignment, mapped onto
+ *   the `\an` numpad digits), `\fs<size>` (font size), `\c&H...&` /
  *   `\1c&H...&` (primary colour, BGR), `\b1`/`\b0` (bold), `\i1`/`\i0` (italic).
  * - IGNORED but still stripped from display: `\fn` (font family — Entei keeps
  *   its default font), `\fe`, `\bord`, `\shad`, `\blur`, `\be`, `\fsp`,
@@ -22,13 +23,19 @@
  *   PlayRes coordinate system; a naive mapping would place cues outside the
  *   video.  They are stripped from display only.
  *
- * Escaping: in ASS a `\{` is a literal `{`.  This module only treats a block
- * that STARTS with `{` and ENDS with `}` as a tag block, so `\{literal\}`
- * survives untouched (the backslash is not part of the block delimiters).
+ * Escaping: in ASS `\{` / `\}` are literal braces.  Tag/escape scanning lives
+ * in `ass-tokenizer.ts`, which is SHARED with `subtitle-reader.ts`, so the mined
+ * text and the displayed text can never disagree: `\{literal\}` comes out as
+ * `{literal}` in BOTH layers.
  *
  * SRT and WebVTT do not carry these tags, so for those formats the cue text
  * is returned unchanged and the default style is used.
  * --------------------------------------------------------------------------- */
+
+import {
+  splitAssTagList,
+  tokenizeAssText,
+} from './ass-tokenizer';
 
 export interface AssDisplayText {
   /** Text with all `{...}` override blocks removed, whitespace-normalized. */
@@ -52,13 +59,15 @@ export type AssHorizontal = 'left' | 'center' | 'right';
 
 /**
  * Strip every `{...}` override block from a cue's display text.
- * Only blocks that start with `{` and end with `}` are removed; ASS's `\{`
- * escape (a literal brace) is left in place.
+ * Override scanning (nested blocks, `\{` escapes) is delegated to the shared
+ * tokenizer, so this layer and the reader strip exactly the same spans.
  */
 export function stripAssOverrideTags(text: string): string {
-  // A `{` directly preceded by a backslash is ASS's escaped literal brace
-  // (`\{`), NOT a tag-block opener.  The negative lookbehind skips it.
-  return text.replace(/(?<!\\)\{[^{}]*\}/g, '');
+  let stripped = '';
+  for (const token of tokenizeAssText(text)) {
+    if (token.type === 'text') stripped += token.text;
+  }
+  return stripped;
 }
 
 /**
@@ -108,10 +117,33 @@ export function assAlignmentHorizontal(
 }
 
 /**
+ * One inline-styled slice of a run.
+ *
+ * WHY segments exist: an ASS override tag applies from the point where it
+ * appears FORWARD ONLY. `{\an8\fs40}A{\c&H0000FF&}B{\b1}C` draws `A` in the
+ * default colour, `B` in red and `C` in red + bold.  Collapsing a run to a
+ * single style made the LAST style retroactive over the whole run (`A` drew
+ * red and bold), so the style in force is recorded per boundary here.
+ */
+export interface AssTextSegment {
+  /** Display text of this segment (tags stripped, `\N` → `\n`). */
+  text: string;
+  fontSize: number | null;
+  color: string | null;
+  bold: boolean | null;
+  italic: boolean | null;
+}
+
+/**
  * One alignment run of a cue's display text.
+ *
+ * The run-level fields (`text`, `fontSize`, `color`, ...) are BACK-COMPAT
+ * aggregates: `text` is the concatenation of `segments`, and the style fields
+ * describe the style in force when the run STARTS.  Renderers must use
+ * `segments` — the aggregates cannot express a mid-run style change.
  */
 export interface AssTextRun {
-  /** Display text of this run (tags stripped, `\N` → `\n`, trimmed). */
+  /** Display text of this run (all segments concatenated, trimmed). */
   text: string;
   /** `\anN` in force for this run, or null when no `\an` was seen yet. */
   alignment: number | null;
@@ -119,7 +151,15 @@ export interface AssTextRun {
   color: string | null;
   bold: boolean | null;
   italic: boolean | null;
+  /** Per-style-change slices in display order. Never empty for a kept run. */
+  segments: AssTextSegment[];
 }
+
+/** Every field an ASS override tag can change (all of AssDisplayText but the text). */
+type AssTagTarget = Omit<AssDisplayText, 'text'>;
+
+/** Mutable style state carried through one cue's tag stream. */
+type RunStyle = AssTagTarget;
 
 /**
  * Split a cue's raw text into runs that each carry their own alignment.
@@ -140,50 +180,87 @@ export interface AssTextRun {
  * exactly as before (the caller keeps the single-block fast path).
  *
  * `\an` is the ONLY tag that starts a new run: size/colour/bold/italic changes
- * stay inline within the current run, they never split a line.
+ * never split a line, they start a new SEGMENT inside the current run (see
+ * {@link AssTextSegment}) so a mid-line style change cannot retroactively
+ * restyle the text that came before it.
  */
 export function splitAssRuns(rawText: string): AssTextRun[] {
   const runs: AssTextRun[] = [];
-  const style = {
-    alignment: null as number | null,
-    fontSize: null as number | null,
-    color: null as string | null,
-    bold: null as boolean | null,
-    italic: null as boolean | null,
+  const style: RunStyle = {
+    alignment: null,
+    fontSize: null,
+    color: null,
+    bold: null,
+    italic: null,
   };
+  let segments: AssTextSegment[] = [];
   let buffer = '';
 
-  const flush = () => {
-    const text = buffer.replace(/\\[Nn]/g, '\n').trim();
+  /** Close the pending text with the style currently in force. */
+  const flushSegment = () => {
+    const text = buffer.replace(/\\[Nn]/g, '\n');
     buffer = '';
     if (text.length === 0) return;
-    runs.push({ text, ...style });
+    segments.push({
+      text,
+      fontSize: style.fontSize,
+      color: style.color,
+      bold: style.bold,
+      italic: style.italic,
+    });
   };
 
-  // A `{` preceded by a backslash (`\{`) is an escaped literal brace, not a
-  // tag-block opener — same contract as interpretAssDisplay.
-  const blockRegex = /(?<!\\){([^{}]*)\}/g;
-  let cursor = 0;
-  let match: RegExpExecArray | null;
+  /** Close the pending run, trimming only the outer edges of its segments. */
+  const flushRun = () => {
+    flushSegment();
+    if (segments.length === 0) return;
+    const first = segments[0]!;
+    const last = segments[segments.length - 1]!;
+    first.text = first.text.replace(/^\s+/, '');
+    last.text = last.text.replace(/\s+$/, '');
+    const kept = segments.filter((segment) => segment.text.length > 0);
+    segments = [];
+    if (kept.length === 0) return;
+    const lead = kept[0]!;
+    runs.push({
+      text: kept.map((segment) => segment.text).join(''),
+      alignment: style.alignment,
+      fontSize: lead.fontSize,
+      color: lead.color,
+      bold: lead.bold,
+      italic: lead.italic,
+      segments: kept,
+    });
+  };
 
-  while ((match = blockRegex.exec(rawText)) !== null) {
-    buffer += rawText.slice(cursor, match.index);
-    cursor = match.index + match[0].length;
-    const body = match[1] ?? '';
-    const alignmentBefore = style.alignment;
-    // Reuse the single-value interpreter so tag semantics never drift.
-    const probe = { text: '', ...style };
-    interpretTagBlock(body, probe);
-    // Alignment switch → close the run that was in force BEFORE the tag.
-    if (probe.alignment !== alignmentBefore) flush();
+  for (const token of tokenizeAssText(rawText)) {
+    if (token.type === 'text') {
+      buffer += token.text;
+      continue;
+    }
+    const before: RunStyle = { ...style };
+    const probe: RunStyle = { ...style };
+    interpretTagBlock(token.body, probe);
+    if (probe.alignment !== before.alignment) {
+      // Alignment switch → close the run that was in force BEFORE the tag.
+      flushRun();
+    } else if (
+      probe.fontSize !== before.fontSize ||
+      probe.color !== before.color ||
+      probe.bold !== before.bold ||
+      probe.italic !== before.italic
+    ) {
+      // Visual change → close the segment so the new style starts HERE and
+      // never reaches back over the text already buffered.
+      flushSegment();
+    }
     style.alignment = probe.alignment;
     style.fontSize = probe.fontSize;
     style.color = probe.color;
     style.bold = probe.bold;
     style.italic = probe.italic;
   }
-  buffer += rawText.slice(cursor);
-  flush();
+  flushRun();
 
   return runs;
 }
@@ -202,20 +279,15 @@ export function interpretAssDisplay(rawText: string): AssDisplayText {
     italic: null,
   };
 
-  // Split into literal text and tag-block captures.  A `{` preceded by a
-  // backslash (`\{`, an escaped literal brace) is NOT a block start, so the
-  // lookbehind skips it and the escape survives.
-  const blockRegex = /(?<!\\)\{([^{}]*)\}/g;
-  let cursor = 0;
+  // Split into literal text and override-block bodies with the SHARED
+  // tokenizer, so `\{` / `\}` escapes unescape identically here and in the
+  // reader (the data layer), and a nested block such as `{\an8{foo}}` is
+  // dropped whole instead of leaving a `{\an8}` fragment on screen.
   let text = '';
-  let match: RegExpExecArray | null;
-
-  while ((match = blockRegex.exec(rawText)) !== null) {
-    text += rawText.slice(cursor, match.index);
-    cursor = match.index + match[0].length;
-    interpretTagBlock(match[1] ?? '', result);
+  for (const token of tokenizeAssText(rawText)) {
+    if (token.type === 'text') text += token.text;
+    else interpretTagBlock(token.body, result);
   }
-  text += rawText.slice(cursor);
 
   // ASS line breaks (\N / \n) become a soft break in display.
   result.text = text.replace(/\\[Nn]/g, '\n').trim();
@@ -223,22 +295,50 @@ export function interpretAssDisplay(rawText: string): AssDisplayText {
   return result;
 }
 
-function interpretTagBlock(block: string, out: AssDisplayText): void {
+function interpretTagBlock(block: string, out: AssTagTarget): void {
   // Tags inside one block are separated by a leading backslash: \an8\fs24.
-  const tags = block.split('\\');
-  for (const tag of tags) {
-    if (tag.length === 0) continue;
+  // A backslash inside parentheses belongs to the enclosing tag, so the split
+  // is parenthesis-aware (see splitAssTagList).
+  for (const tag of splitAssTagList(block)) {
     applyTag(tag, out);
   }
 }
 
-function applyTag(tag: string, out: AssDisplayText): void {
+/**
+ * Legacy SSA v4 alignment codes (`\a`) → the `\an` numpad digit they mean.
+ *
+ * ASS spec ("legacylegend"): 1/2/3 = bottom left/center/right,
+ * 5/6/7 = top left/center/right, 9/10/11 = middle left/center/right.
+ * `\an` uses numpad digits (7/8/9 top, 4/5/6 middle, 1/2/3 bottom), hence the
+ * permutation below.  4, 8 and 0 are NOT legacy codes and are ignored.
+ */
+const LEGACY_ALIGNMENT: Readonly<Record<number, number>> = {
+  1: 1,
+  2: 2,
+  3: 3,
+  5: 7,
+  6: 8,
+  7: 9,
+  9: 4,
+  10: 5,
+  11: 6,
+};
+
+function applyTag(tag: string, out: AssTagTarget): void {
   let m: RegExpMatchArray | null;
 
-  // \anN — alignment (also legacy \aS where S is a legacy alignment code).
+  // \anN — alignment (numpad layout).
   if ((m = /^an(\d)$/.exec(tag)) !== null) {
     const n = Number(m[1]);
     if (n >= 1 && n <= 9) out.alignment = n;
+    return;
+  }
+
+  // \aN — LEGACY SSA v4 alignment, mapped onto the \an digits.  Tested AFTER
+  // \an so the modern two-letter tag keeps its own meaning.
+  if ((m = /^a(\d{1,2})$/.exec(tag)) !== null) {
+    const mapped = LEGACY_ALIGNMENT[Number(m[1])];
+    if (mapped !== undefined) out.alignment = mapped;
     return;
   }
 

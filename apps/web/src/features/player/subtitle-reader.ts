@@ -10,7 +10,15 @@
  * - Normalizes and sorts cues by start time.
  * - Handles malformed timing gracefully.
  * - Single shared tag-stripping helper (merged from duplicates).
+ * - ASS override-tag scanning is shared with the display layer through
+ *   `ass-tokenizer.ts`, so `\{` escapes and nested blocks are handled
+ *   identically in the mined text and the rendered text.
  * --------------------------------------------------------------------------- */
+
+import {
+  splitAssTagList,
+  tokenizeAssText,
+} from './ass-tokenizer';
 
 export interface SubtitleCue {
   /** Unique identifier (index-based after normalization). */
@@ -304,32 +312,23 @@ function parseVTT(content: string): SubtitleParseResult {
 
 /** Read the visible text of an ASS dialogue, omitting styling and drawings. */
 function extractASSText(rawText: string): string {
-  const parts = rawText.split(/\{([^{}]*?)\}/g);
   let drawing = false;
   let text = '';
 
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i]!;
-    if (i % 2 === 0) {
-      if (!drawing) text += part;
+  // Override-block scanning (nested braces, `\{` / `\}` escapes) is delegated
+  // to the SAME tokenizer the display layer uses, so the mined text and the
+  // on-screen text can never disagree about where a tag ends.
+  for (const token of tokenizeAssText(rawText)) {
+    if (token.type === 'text') {
+      if (!drawing) text += token.text;
       continue;
     }
-
-    let depth = 0;
-    let tag = '';
-    const applyTag = () => {
+    for (const tag of splitAssTagList(token.body)) {
       const match = /^p(-?\d+)/.exec(tag);
       if (match) drawing = Number(match[1]) !== 0;
-      tag = '';
-    };
-    for (const char of part) {
-      if (char === '(') depth += 1;
-      else if (char === ')') depth = Math.max(0, depth - 1);
-      if (char === '\\' && depth === 0) applyTag();
-      else if (tag || char !== '\\') tag += char;
     }
-    applyTag();
   }
+
   return text.replace(/\\[Nn]/g, ' ');
 }
 
@@ -653,6 +652,9 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
   return merged.map((cue, index) => ({ ...cue, id: index }));
 }
 
+/** Characters that may trail a sentence terminal inside a quoted span. */
+const TRAILING_CLOSER_RE = /[」』）】》〉”’"'\)\]]+$/;
+
 /** Characters that close a sentence in Japanese / Chinese / Latin text. */
 const SENTENCE_TERMINAL_RE = /[。！？.!?]$/;
 
@@ -664,9 +666,17 @@ const SENTENCE_TERMINAL_RE = /[。！？.!?]$/;
  * `.` is done — the next touching cue is a DIFFERENT sentence that merely
  * happens to share a prefix, and merging them would delete the first one's own
  * timing window.
+ *
+ * The terminal may be followed by a closing quote / bracket
+ * (`「終わり。」`).  Testing the raw tail would leave `」` as the last character
+ * and treat a finished quoted sentence as still open, which merged
+ * `「終わり。」` with `「終わり。」次の文` and deleted the first cue's display
+ * window — so the trailing closers are stripped BEFORE the test.
  */
 function endsWithSentenceTerminal(normalizedHead: string): boolean {
-  return SENTENCE_TERMINAL_RE.test(normalizedHead);
+  const withoutClosers = normalizedHead.replace(TRAILING_CLOSER_RE, '');
+  if (withoutClosers.length === 0) return false;
+  return SENTENCE_TERMINAL_RE.test(withoutClosers);
 }
 
 /**

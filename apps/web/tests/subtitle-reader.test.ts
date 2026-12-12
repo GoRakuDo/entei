@@ -1182,6 +1182,27 @@ describe('mergeRollingCues — false-merge guards', () => {
     expect(merged.map((c) => c.text)).toEqual(['終わり。', '終わり。次']);
   });
 
+  it('does NOT merge a quoted sentence whose terminal is followed by a closer', () => {
+    // MED-2: the head `「終わり。」` ends with `」`, so a raw terminal test said
+    // "still open" and merged it with the NEXT sentence, deleting this cue's
+    // own display window.
+    const cues = [
+      cue(0, 12.0, 12.4, '「終わり。」'),
+      cue(1, 12.4, 13.2, '「終わり。」次の文'),
+    ];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((c) => c.text)).toEqual(['「終わり。」', '「終わり。」次の文']);
+  });
+
+  it('does NOT merge when the terminal sits inside ANY closing bracket', () => {
+    for (const closer of ['」', '』', '）', '】', '》', '”']) {
+      const head = '終わり。' + closer;
+      const cues = [cue(0, 12.0, 12.4, head), cue(1, 12.4, 13.2, head + '次')];
+      expect(mergeRollingCues(cues)).toHaveLength(2);
+    }
+  });
+
   it('does NOT merge a mid-word Latin continuation (Yes → Yesterday I went)', () => {
     const cues = [
       cue(0, 10.0, 10.4, 'Yes'),
@@ -1280,5 +1301,83 @@ describe('resolveSubtitleLang — known track language wins', () => {
   it('returns undefined only when neither the tag nor the text is CJK', () => {
     expect(normalizeSubtitleLangTag('en')).toBeNull();
     expect(resolveSubtitleLang(null, 'Hello there')).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Boundary tables — the exact thresholds, so a silent off-by-one in the
+// comparison operators cannot pass unnoticed.
+// ---------------------------------------------------------------------------
+describe('mergeRollingCues — touching-gap boundary (0.2 s)', () => {
+  const cases: Array<[number, number]> = [
+    [0.2, 1], // gap == tolerance → MERGE
+    [0.21, 2], // gap > tolerance → no merge
+  ];
+  for (const [gap, expected] of cases) {
+    it(`gap ${gap}s → ${expected} cue(s)`, () => {
+      const cues = [cue(0, 0.6, 1.0, 'A'), cue(1, 1.0 + gap, 2.0, 'A B')];
+      expect(mergeRollingCues(cues)).toHaveLength(expected);
+    });
+  }
+});
+
+describe('detectSubtitleLang — KANA_DOMINANCE_SHARE boundary (0.30)', () => {
+  const cases: Array<[number, number, 'ja' | 'zh']> = [
+    [29, 71, 'zh'], // 0.29 < 0.30 → Chinese with a stray kana
+    [30, 70, 'ja'], // 0.30 == threshold → Japanese
+    [31, 69, 'ja'], // 0.31 > threshold → Japanese
+  ];
+  for (const [kana, han, expected] of cases) {
+    it(`${kana} kana / ${han} han → ${expected}`, () => {
+      const text = 'あ'.repeat(kana) + '漢'.repeat(han);
+      expect(detectSubtitleLang(text)).toBe(expected);
+    });
+  }
+});
+
+describe('detectSubtitleLang — HANGUL dominance boundary (0.50)', () => {
+  const cases: Array<[number, number, 'ko' | 'zh']> = [
+    [49, 51, 'zh'], // 0.49 < 0.50 → not Korean
+    [50, 50, 'ko'], // 0.50 == threshold → Korean
+    [51, 49, 'ko'], // 0.51 > threshold → Korean
+  ];
+  for (const [hangul, han, expected] of cases) {
+    it(`${hangul} hangul / ${han} han → ${expected}`, () => {
+      const text = '한'.repeat(hangul) + '漢'.repeat(han);
+      expect(detectSubtitleLang(text)).toBe(expected);
+    });
+  }
+});
+
+describe('resolveSubtitleLang — regional and unknown tags (table)', () => {
+  const cases: Array<[string, string, 'ja' | 'zh' | 'ko' | undefined]> = [
+    ['zh-Hant', '私部屋', 'zh'], // script subtag dropped → zh
+    ['zh-Hant', '私の部屋に', 'zh'], // the KNOWN tag beats the kana heuristic
+    ['ko-KR', '漢字', 'ko'],
+    ['pt-BR', '私部屋', 'zh'], // unknown tag → heuristic
+    ['pt-BR', 'Hello there', undefined], // non-CJK stays untagged
+  ];
+  for (const [tag, text, expected] of cases) {
+    it(`${tag} + ${text} → ${expected}`, () => {
+      expect(resolveSubtitleLang(tag, text)).toBe(expected);
+    });
+  }
+});
+
+describe('parseSubtitle — ASS escapes and nested override blocks', () => {
+  const assLine = (text: string) =>
+    '[Script Info]\n[Events]\n' +
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n' +
+    'Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,' +
+    text;
+
+  it('unescapes literal braces the same way the display layer does', () => {
+    expect(parseSubtitle(assLine('\\{literal\\}')).cues[0]?.text).toBe(
+      '{literal}',
+    );
+  });
+
+  it('drops a malformed nested block whole', () => {
+    expect(parseSubtitle(assLine('{\\an8{foo}}本文')).cues[0]?.text).toBe('本文');
   });
 });

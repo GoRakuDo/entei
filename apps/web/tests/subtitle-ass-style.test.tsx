@@ -57,9 +57,14 @@ describe('stripAssOverrideTags', () => {
     ).toBe('赤');
   });
 
-  it('leaves ASS escaped literal braces (\\{) intact', () => {
-    // `\{` is a literal `{` in ASS — the block regex requires a bare `{`.
-    expect(stripAssOverrideTags('\\{literal\\}')).toBe('\\{literal\\}');
+  it('unescapes ASS literal braces to plain braces (same as the reader)', () => {
+    // `\{` / `\}` are literal braces in ASS. The display layer
+    // and the reader share one tokenizer, so BOTH emit a plain brace — the
+    // mined Anki text and the on-screen text can never disagree.
+    expect(stripAssOverrideTags('\\{literal\\}')).toBe('{literal}');
+  });
+  it('drops a MALFORMED NESTED block whole (no `{an8}` fragment left behind)', () => {
+    expect(stripAssOverrideTags('{\\an8{foo}}本文')).toBe('本文');
   });
 });
 
@@ -104,9 +109,43 @@ describe('interpretAssDisplay', () => {
     expect(r.fontSize).toBe(24);
   });
 
-  it('escapes are not broken: \\{literal\\} stays literal', () => {
+  it('unescapes \\{literal\\} to {literal}', () => {
     const r = interpretAssDisplay('\\{literal\\}');
-    expect(r.text).toBe('\\{literal\\}');
+    expect(r.text).toBe('{literal}');
+  });
+
+  // MED-3: legacy SSA v4 `\aN` codes are MAPPED onto the `\an`
+  // numpad digits (ASS spec legacylegend), not silently ignored.
+  it('maps legacy \\aN alignment codes onto the \\an digits', () => {
+    const cases: Array<[string, number]> = [
+      ['a1', 1],
+      ['a2', 2],
+      ['a3', 3],
+      ['a5', 7],
+      ['a6', 8],
+      ['a7', 9],
+      ['a9', 4],
+      ['a10', 5],
+      ['a11', 6],
+    ];
+    for (const [tag, expected] of cases) {
+      expect(interpretAssDisplay('{\\' + tag + '}本文').alignment).toBe(expected);
+    }
+  });
+
+  it('ignores 4 / 8 / 0 which are NOT legacy alignment codes', () => {
+    for (const tag of ['a4', 'a8', 'a0']) {
+      expect(interpretAssDisplay('{\\' + tag + '}本文').alignment).toBeNull();
+    }
+  });
+
+  it('applies \\an and legacy \\a in written order', () => {
+    // \\an2 wins, then the legacy \\a7 (= top-right, digit 9) overrides it.
+    expect(interpretAssDisplay('{\\an2\\a7}本文').alignment).toBe(9);
+  });
+
+  it('drops a malformed nested block whole', () => {
+    expect(interpretAssDisplay('{\\an8{foo}}本文').text).toBe('本文');
   });
 
   it('a tag-only cue becomes an empty display string (hidden)', () => {

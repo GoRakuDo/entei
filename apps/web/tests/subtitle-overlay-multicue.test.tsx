@@ -226,7 +226,17 @@ describe('SubtitleOverlay — multiple alignment runs inside one cue', () => {
 describe('splitAssRuns', () => {
   it('returns a single run for a cue without tags', () => {
     expect(splitAssRuns('ただの字幕')).toEqual([
-      { text: 'ただの字幕', alignment: null, fontSize: null, color: null, bold: null, italic: null },
+      {
+        text: 'ただの字幕',
+        alignment: null,
+        fontSize: null,
+        color: null,
+        bold: null,
+        italic: null,
+        segments: [
+          { text: 'ただの字幕', fontSize: null, color: null, bold: null, italic: null },
+        ],
+      },
     ]);
   });
 
@@ -255,24 +265,41 @@ describe('splitAssRuns', () => {
     ]);
   });
 
-  it('does not split on size / colour / bold tags', () => {
+  // CONTRACT CORRECTION (not a relaxation): an ASS override tag applies from
+  // where it appears FORWARD ONLY. The previous expectation pinned the bug —
+  // `A` was drawn in the FINAL style (red + bold) even though neither tag was
+  // in force yet when `A` was read.
+  it('does not split runs on size / colour / bold, but records SEGMENTS', () => {
     const runs = splitAssRuns('{\\an8\\fs40}A{\\c&H0000FF&}B{\\b1}C');
     expect(runs).toHaveLength(1);
-    expect(runs[0]).toMatchObject({
-      text: 'ABC',
-      alignment: 8,
-      fontSize: 40,
-      color: 'rgb(255, 0, 0)',
-      bold: true,
-    });
+    expect(runs[0]).toMatchObject({ text: 'ABC', alignment: 8 });
+    // `A` = declared defaults, `B` = red, `C` = red + bold.
+    expect(
+      runs[0]!.segments.map((seg) => ({
+        text: seg.text,
+        fontSize: seg.fontSize,
+        color: seg.color,
+        bold: seg.bold,
+      })),
+    ).toEqual([
+      { text: 'A', fontSize: 40, color: null, bold: null },
+      { text: 'B', fontSize: 40, color: 'rgb(255, 0, 0)', bold: null },
+      { text: 'C', fontSize: 40, color: 'rgb(255, 0, 0)', bold: true },
+    ]);
   });
 
   it('drops empty runs and converts a hard break to a newline', () => {
     expect(splitAssRuns('{\\an8}')).toEqual([]);
     const runs = splitAssRuns('{\\an8}A\\NB');
-    expect(runs).toEqual([
-      { text: 'A\nB', alignment: 8, fontSize: null, color: null, bold: null, italic: null },
-    ]);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      text: 'A\nB',
+      alignment: 8,
+      fontSize: null,
+      color: null,
+      bold: null,
+      italic: null,
+    });
   });
 });
 
@@ -355,6 +382,46 @@ describe('SubtitleOverlay — subtitle language tag', () => {
     // Kanji-only: the heuristic cannot tell Japanese from Chinese and reports
     // `zh` (documented limitation) — the known-lang prop is the fix.
     expect(text.getAttribute('lang')).toBe('zh');
+    cleanup();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MID-LINE ASS STYLE CHANGES: forward-only.
+//
+// `{\an8\fs40}A{\c&H0000FF&}B{\b1}C` means A in the DEFAULT style, B in
+// red, C in red + bold. The overlay used to resolve ONE style per run and
+// spread it over the whole run, so A was painted red and bold too.
+// ---------------------------------------------------------------------------
+describe('SubtitleOverlay — a mid-line ASS tag never repaints earlier text', () => {
+  it('renders one span per style segment (A default, B red, C red+bold)', () => {
+    const cues: SubtitleCue[] = [
+      {
+        id: 0,
+        start: 0,
+        end: 10,
+        text: '{\\an8\\fs40}A{\\c&H0000FF&}B{\\b1}C',
+      },
+    ];
+    const { container } = render(
+      <SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />,
+    );
+    const spans = [...container.querySelectorAll('[data-entei-subtitle-segment]')];
+    expect(spans.map((span) => span.textContent)).toEqual(['A', 'B', 'C']);
+    // Colour appears only from B onward, bold only from C onward.
+    expect(spans.map((span) => (span as HTMLElement).style.color)).toEqual([
+      '',
+      'rgb(255, 0, 0)',
+      'rgb(255, 0, 0)',
+    ]);
+    expect(
+      spans.map((span) => (span as HTMLElement).style.fontWeight),
+    ).toEqual(['', '', '700']);
+    // The <p> carries the FIRST style only, never the last one.
+    const paragraph = container.querySelector('.entei-subtitle-overlay-text')!;
+    expect(paragraph.textContent).toBe('ABC');
+    expect((paragraph as HTMLElement).style.color).not.toBe('rgb(255, 0, 0)');
+    expect((paragraph as HTMLElement).style.fontWeight).not.toBe('700');
     cleanup();
   });
 });
