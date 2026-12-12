@@ -199,7 +199,8 @@ fn sync_to_reference_warps_and_reindexes() {
         .map(|(i, c)| cue(100 + i, c.start + 1.5, c.end + 1.5, &format!("line{i}")))
         .collect();
 
-    let out = run_sync_to_reference(&drift, &reference, &mut |_| {});
+    let out = run_sync_to_reference(&drift, &reference, &mut |_| {})
+        .expect("a non-empty reference must sync");
 
     assert_eq!(out.len(), drift.len());
     let ids: Vec<usize> = out.iter().map(|c| c.id).collect();
@@ -291,15 +292,22 @@ fn sync_to_audio_extreme_sample_rate_does_not_panic() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sync_to_reference_with_empty_sides_does_not_panic() {
+fn sync_to_reference_fails_closed_without_reference_cues() {
     let a = vec![cue(0, 0.0, 1.0, "a")];
-    // Both empty.
-    assert!(run_sync_to_reference(&[], &[], &mut |_| {}).is_empty());
-    // One side empty -> engine returns zero offsets, cues pass through unwrapped.
-    let out = run_sync_to_reference(&a, &[], &mut |_| {});
-    assert_eq!(out.len(), 1);
-    assert!((out[0].start - 0.0).abs() < 1e-9);
-    let out = run_sync_to_reference(&[], &a, &mut |_| {});
+    // Fail closed, symmetrically with the audio path ("no speech detected"):
+    // the aligner reports zero offsets when it has no reference spans, so an
+    // empty reference used to come back as "already in sync" — a silent success
+    // for a track that was never actually synced.
+    let err = run_sync_to_reference(&a, &[], &mut |_| {})
+        .expect_err("an empty reference must fail closed");
+    assert_eq!(err, "no reference subtitle cues");
+    let err = run_sync_to_reference(&[], &[], &mut |_| {})
+        .expect_err("both sides empty must fail closed");
+    assert_eq!(err, "no reference subtitle cues");
+    // An empty DRIFT track with a valid reference is not an error: there is
+    // simply nothing to warp.
+    let out = run_sync_to_reference(&[], &a, &mut |_| {})
+        .expect("a valid reference with no drift cues is a no-op");
     assert!(out.is_empty());
 }
 
@@ -377,7 +385,8 @@ fn parity_fixed_reference_input_produces_exact_ms() {
         .map(|(i, c)| cue(i, c.start + 1.5, c.end + 1.5, &format!("d{i}")))
         .collect();
 
-    let out = run_sync_to_reference(&drift, &reference, &mut |_| {});
+    let out = run_sync_to_reference(&drift, &reference, &mut |_| {})
+        .expect("a non-empty reference must sync");
 
     // Expected (ms) after removing the +1500 ms drift — exactly the reference.
     let expected_ms: [(i64, i64); 4] = [(0, 2000), (5000, 7000), (10000, 12000), (15000, 17000)];
@@ -418,7 +427,7 @@ fn parity_known_offset_audio_pipeline_matches_reference_warp() {
     // speech (a neural detector correctly rejects them), so request energy here.
     let via_audio =
         run_sync_to_audio_with_vad(&drift, &samples, sr, Some("energy"), &mut |_| {}).unwrap();
-    let via_reference = run_sync_to_reference(&drift, &reference, &mut |_| {});
+    let via_reference = run_sync_to_reference(&drift, &reference, &mut |_| {}).unwrap();
 
     for (a, r) in via_audio.iter().zip(via_reference.iter()) {
         assert_eq!(

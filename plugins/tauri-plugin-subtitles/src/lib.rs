@@ -175,11 +175,20 @@ async fn subtitles_shift_cues_by_offset(
 
 /// The core of subtitle-to-subtitle sync, split out so it can be unit tested
 /// without the Tauri test harness (the progress sink is a plain closure here).
+///
+/// Fails closed on an empty reference: the aligner treats "no reference spans"
+/// as "nothing to change" and returns zero offsets, so a missing/empty
+/// reference track would report the drift cues as already in sync. That is the
+/// same silent success the audio path refuses ("no speech detected"), and the
+/// two paths must be symmetric.
 pub fn run_sync_to_reference(
     drift_cues: &[SubtitleCue],
     ref_cues: &[SubtitleCue],
     progress: &mut dyn FnMut(f64),
-) -> Vec<SubtitleCue> {
+) -> Result<Vec<SubtitleCue>, String> {
+    if ref_cues.is_empty() {
+        return Err("no reference subtitle cues".to_string());
+    }
     let reference = jimaku_sync::spans_of(ref_cues);
     let drift = jimaku_sync::spans_of(drift_cues);
     let alignment = jimaku_sync::best_alignment_with_progress(
@@ -188,7 +197,7 @@ pub fn run_sync_to_reference(
         &jimaku_sync::JimakuSyncParams::default(),
         &mut |f| progress(f),
     );
-    jimaku_sync::apply_alignment(drift_cues, &alignment)
+    Ok(jimaku_sync::apply_alignment(drift_cues, &alignment))
 }
 
 /// The core of subtitle-to-audio sync, split out so it can be unit tested
@@ -262,6 +271,11 @@ fn detect_speech(
 /// `text` is preserved verbatim; `id` is reindexed by position. The alignment
 /// searches common frame-rate ratios plus a per-cue offset grid — the same
 /// engine the retired WASM build used, so results match it for equal input.
+///
+/// Fails closed when `ref_cues` is empty ("no reference subtitle cues"): with no
+/// reference spans the aligner reports zero offsets, which would hand the webview
+/// an "already in sync" track that was never synced — the same silent success the
+/// audio path refuses with "no speech detected".
 #[tauri::command]
 async fn jimaku_sync_to_reference<R: Runtime>(
     app: tauri::AppHandle<R>,
@@ -274,6 +288,9 @@ async fn jimaku_sync_to_reference<R: Runtime>(
     })
     .await
     .map_err(|err| format!("subtitle sync (reference) task failed: {err}"))
+    // spawn_blocking yields `Result<Result<Vec,_>, JoinError>`: flatten the task
+    // error and the sync's own error into the command's single `Result`.
+    .and_then(std::convert::identity)
 }
 
 /// Rebuild mono f32 samples from a little-endian byte buffer.
@@ -321,12 +338,20 @@ async fn jimaku_sync_to_audio<R: Runtime>(
         let vad = vad.filter(|v| !v.is_empty());
         let mut emit = ProgressEmitter::new(&app);
         // The core reports bare fractions for both the VAD and the align phase;
-        // `run_sync_to_audio` runs them back-to-back, so tag the first as `vad`
-        // until it hands off to the aligner.
+        // `run_sync_to_audio` runs them back-to-back, so the first `1.0` hands
+        // off from `vad` to `align`.
         let stage = std::cell::Cell::new("vad");
         run_sync_to_audio_with_vad(&drift_cues, &samples, sample_rate, vad.as_deref(), &mut |f| {
             if stage.get() == "vad" && f >= 1.0 {
                 stage.set("align");
+                // The VAD's closing `1.0` belongs to `vad`, and the align phase
+                // must OPEN at `0.0`. Reporting the handoff as `align 1.0` made
+                // `ProgressEmitter` record a completed align phase, so every
+                // real align fraction after it was throttled away and the bar
+                // sat at 100 % for the whole search.
+                emit.report("vad", 1.0);
+                emit.report("align", 0.0);
+                return;
             }
             emit.report(stage.get(), f)
         })
@@ -364,8 +389,13 @@ where
     run_sync_to_audio_with_vad(drift_cues, &pcm.samples, pcm.sample_rate, vad, &mut |f| {
         if stage.get() == "vad" && f >= 1.0 {
             stage.set("align");
-            // The aligner reports its own 0..1; don't let the closing `vad 1.0`
-            // (which fires after `f >= 1.0`) be mistaken for align progress.
+            // The VAD's closing `1.0` is `vad`'s, not align's, and the align
+            // phase opens at `0.0` — reporting the handoff as `align 1.0` made
+            // the webview emitter record a finished align phase and throttle
+            // away every real align fraction (the bar stuck at 100 %).
+            progress("vad", 1.0);
+            progress("align", 0.0);
+            return;
         }
         progress(stage.get(), f)
     })
@@ -393,28 +423,51 @@ const SYNC_PROBE_SECS: f64 = 180.0;
 #[cfg(not(target_os = "android"))]
 const SYNC_WINDOW_MARGIN_SECS: f64 = 60.0;
 
-/// The window's **voting core**: the window trimmed by `margin_secs` on both
-/// sides, i.e. the absolute time range `(from, to)` whose speech and cues can
-/// both be trusted to lie inside the decoded window. A window no longer than
-/// `2 × margin_secs` shrinks the margin to `length / 4` so it keeps a core.
+/// The margin trimmed from each side of a `length_sec` window, in seconds.
 ///
-/// The short-window test is `length <= 2 × margin`, not `length < 120`: with the
-/// fixed 60 s margin and a `length < 120` test, a **120 s** window (the
-/// whole-file window [`tauri_plugin_mpv::extract::sync_windows`] returns for a
-/// 120 s clip) trimmed 60 s off each side, leaving the core `[60, 60]` — zero
-/// width, so every cue and span fell out and the sync always failed with "no
-/// speech detected". Tying the threshold to the margin keeps the invariant
-/// "the core is never empty" for every length while leaving the default 180 s
-/// window's margin at 60 s.
+/// Three regimes, chosen so that every existing expectation survives:
+///
+/// - `length <= 2 × margin_secs` → `length / 4`. The core is then half the window
+///   (`length / 2`), so a short window keeps a core instead of being trimmed
+///   away entirely (40 s → 10 s margin, 20 s core; 120 s → 30 s / 60 s).
+/// - `length >= 3 × margin_secs` → `margin_secs`. This keeps the **production
+///   default** unchanged: [`SYNC_PROBE_SECS`] is 180 s and
+///   [`SYNC_WINDOW_MARGIN_SECS`] is 60 s, so every real window keeps its 60 s
+///   margin and the evidence real media is estimated from does not move.
+/// - in between → a linear ramp `length / 2 − margin_secs / 2`: the only
+///   transition that is continuous at both ends (30 s at 120 s, 60 s at 180 s)
+///   and keeps the core non-empty throughout (its width stays 60 s). This band is
+///   where the window is too long for `length / 4` and too short for the fixed
+///   margin; no production window lands there, so it is a safe hand-over zone.
+///
+/// Continuity is the point. The earlier `length <= 2 × margin ? length / 4 :
+/// margin` branch jumped at 120 s: 119.99 s trimmed 29.9975 s (core 59.995 s)
+/// while 120.01 s trimmed the full 60 s (core 0.01 s). A 120.01 s clip is
+/// delivered as a **single** whole-file window, so its core collapsed to
+/// nothing, every cue and span fell out, and the estimate dropped to the
+/// untrimmed [`EstimationEvidence::Full`] fallback. `window_margin` has no such
+/// edge: it is continuous and monotone non-decreasing in `length`.
+/// Pure function, unit-tested without libmpv.
+#[cfg(not(target_os = "android"))]
+fn window_margin(length_sec: f64, margin_secs: f64) -> f64 {
+    let length = length_sec.max(0.0);
+    if length <= 2.0 * margin_secs {
+        length / 4.0
+    } else if length >= 3.0 * margin_secs {
+        margin_secs
+    } else {
+        length / 2.0 - margin_secs / 2.0
+    }
+}
+
+/// The window's **voting core**: the window trimmed by
+/// [`window_margin`] on both sides, i.e. the absolute time range `(from, to)`
+/// whose speech and cues can both be trusted to lie inside the decoded window.
 /// Pure function, unit-tested without libmpv.
 #[cfg(not(target_os = "android"))]
 fn window_core(window: &tauri_plugin_mpv::extract::AudioWindow, margin_secs: f64) -> (f64, f64) {
     let length = window.length_sec.max(0.0);
-    let margin = if length <= 2.0 * margin_secs {
-        length / 4.0
-    } else {
-        margin_secs
-    };
+    let margin = window_margin(length, margin_secs);
     (
         window.start_sec + margin,
         window.start_sec + length - margin,
@@ -468,53 +521,59 @@ fn spans_within_window(
         .collect()
 }
 
-/// Which trim the offset-estimation evidence comes from.
+/// Reference speech spans and the drift cues they are matched against, at
+/// **one** trim scope.
 ///
-/// The pair **(`reference` speech spans, drift cues)** must always be built at
-/// one scope: a cue set trimmed to the windows' voting cores scored against
-/// whole-timeline speech (or the reverse) is exactly the asymmetry that pulled
-/// a real estimate to +55.76 s, because the untrimmed side keeps unmatched
-/// evidence a block of cues can be slid *into*. This type exists so the scope is
-/// chosen **once**, in [`estimation_evidence`], instead of being decided
-/// separately per side.
+/// The pair must always be built at one scope: a cue set trimmed to the windows'
+/// voting cores scored against whole-timeline speech (or the reverse) is exactly
+/// the asymmetry that pulled a real estimate to +55.76 s, because the untrimmed
+/// side keeps unmatched evidence a block of cues can be slid *into*.
+///
+/// The scope and its payload are **the same variant**, so a ``Core`` span set
+/// paired with whole-track cues is not expressible at all — an earlier plain
+/// struct with a separate `scope` field only made that mix a convention. The
+/// pair can only be produced by [`estimation_evidence`] and taken apart by
+/// [`EstimationEvidence::into_parts`].
 #[cfg(not(target_os = "android"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EvidenceScope {
+#[derive(Debug)]
+enum EstimationEvidence {
     /// Spans and cues both restricted to each window's voting core.
-    Core,
+    Core {
+        spans: Vec<jimaku_sync::JimakuSyncSpan>,
+        cues: Vec<SubtitleCue>,
+    },
     /// Spans and cues both whole-timeline (no trim at all).
-    Full,
+    Full {
+        spans: Vec<jimaku_sync::JimakuSyncSpan>,
+        cues: Vec<SubtitleCue>,
+    },
 }
 
 #[cfg(not(target_os = "android"))]
-impl EvidenceScope {
+impl EstimationEvidence {
     /// The name used in the `jimaku_sync_estimate_source` trace line.
-    fn as_str(self) -> &'static str {
+    fn scope_name(&self) -> &'static str {
         match self {
-            EvidenceScope::Core => "core",
-            EvidenceScope::Full => "full",
+            EstimationEvidence::Core { .. } => "core",
+            EstimationEvidence::Full { .. } => "full",
+        }
+    }
+
+    /// Split the pair into `(spans, cues)`. Both halves always come from the
+    /// same variant, so the caller cannot mix trims.
+    fn into_parts(self) -> (Vec<jimaku_sync::JimakuSyncSpan>, Vec<SubtitleCue>) {
+        match self {
+            EstimationEvidence::Core { spans, cues }
+            | EstimationEvidence::Full { spans, cues } => (spans, cues),
         }
     }
 }
 
-/// Reference speech spans and the drift cues they are matched against, drawn
-/// from **one** [`EvidenceScope`].
-///
-/// Constructing this is the only way the alignment step can be handed a pair,
-/// so a trimmed/full mix is not expressible: see [`estimation_evidence`].
-#[cfg(not(target_os = "android"))]
-#[derive(Debug)]
-struct EstimationEvidence {
-    scope: EvidenceScope,
-    spans: Vec<jimaku_sync::JimakuSyncSpan>,
-    cues: Vec<SubtitleCue>,
-}
-
 /// Pair the reference spans with the drift cues, at one scope for both sides.
 ///
-/// The **normal** path is [`EvidenceScope::Core`]: only cues fully inside a
+/// The **normal** path is [`EstimationEvidence::Core`]: only cues fully inside a
 /// window's voting core may vote, and only speech inside that same range may be
-/// voted *for*. The **fallback** is [`EvidenceScope::Full`], and it is taken
+/// voted *for*. The **fallback** is [`EstimationEvidence::Full`], and it is taken
 /// only when no cue at all lies inside any core (an OP/ED-heavy or cold-open
 /// sparse track where the sampled windows hold no dialogue cue). In that case
 /// both sides drop the trim together — `spans = raw_spans` (untrimmed) and
@@ -537,14 +596,12 @@ fn estimation_evidence(
         .flat_map(|window| cues_within_window(drift_cues, window, SYNC_WINDOW_MARGIN_SECS))
         .collect();
     if core_cues.is_empty() {
-        EstimationEvidence {
-            scope: EvidenceScope::Full,
+        EstimationEvidence::Full {
             spans: raw_spans,
             cues: drift_cues.to_vec(),
         }
     } else {
-        EstimationEvidence {
-            scope: EvidenceScope::Core,
+        EstimationEvidence::Core {
             spans: core_spans,
             cues: core_cues,
         }
@@ -694,11 +751,11 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
         // 3. Pair the detections with the voting cues at ONE trim scope (core
         // normally, whole timeline only when no cue lies inside any core).
         let evidence = windowed_evidence(&drift_cues, &windows, &detected);
-        log::trace!(
-            "jimaku_sync_estimate_source: {:?}",
-            evidence.scope.as_str()
-        );
-        if evidence.spans.is_empty() {
+        log::trace!("jimaku_sync_estimate_source: {}", evidence.scope_name());
+        // Both halves come from the same variant, so the estimate can never be
+        // scored across two different trims.
+        let (spans, cues) = evidence.into_parts();
+        if spans.is_empty() {
             return Err("no speech detected in the sampled audio windows".to_string());
         }
 
@@ -706,9 +763,9 @@ async fn jimaku_sync_to_audio_from_file<R: Runtime>(
         // force one global shift, so the estimation subset's offsets are all
         // equal — extend that single offset to the full cue list.
         emit.report("align", 0.0);
-        let drift = jimaku_sync::spans_of(&evidence.cues);
+        let drift = jimaku_sync::spans_of(&cues);
         let alignment = jimaku_sync::best_alignment_with_progress(
-            &evidence.spans,
+            &spans,
             &drift,
             &jimaku_sync::JimakuSyncParams::default(),
             &mut |f| emit.report("align", f),
@@ -940,6 +997,42 @@ mod audio_from_file_tests {
     }
 
     #[test]
+    fn progress_closes_vad_and_opens_align_at_zero() {
+        // Regression guard: the VAD's closing 1.0 used to be reported as
+        // `align 1.0`, so `ProgressEmitter` recorded a finished align phase and
+        // throttled away every real align fraction — the bar jumped to 100 % at
+        // the handoff and then sat there for the whole search.
+        let drift = vec![cue(0, 1.0, 2.0), cue(1, 3.0, 4.0)];
+        let mut reports: Vec<(&'static str, f64)> = Vec::new();
+        run_sync_to_audio_from_file(
+            "Z:\\synthetic.mkv",
+            &drift,
+            None,
+            Some("energy"),
+            &mut |stage, fraction| reports.push((stage, fraction)),
+            |_path, _track| Ok(synthetic_pcm()),
+        )
+        .expect("sync should succeed on synthetic audio");
+
+        let first_align = reports
+            .iter()
+            .position(|(stage, _)| *stage == "align")
+            .expect("an align phase must be reported");
+        assert_eq!(
+            reports[first_align].1, 0.0,
+            "align must OPEN at 0.0, not at the VAD's 1.0: {reports:?}"
+        );
+        assert!(
+            reports[..first_align].contains(&("vad", 1.0)),
+            "vad must be closed at 1.0 before align opens: {reports:?}"
+        );
+        assert!(
+            reports[first_align..].iter().any(|(_, f)| *f > 0.0),
+            "align must report real progress after opening: {reports:?}"
+        );
+    }
+
+    #[test]
     fn surfaces_decode_errors_as_err() {
         let drift = vec![cue(0, 0.0, 1.0)];
         let result = run_sync_to_audio_from_file(
@@ -980,20 +1073,37 @@ mod audio_from_file_tests {
         // only reach into the margin drop out of the reference as well.
         let drift = vec![cue(0, 70.0, 80.0), cue(1, 10.0, 20.0)];
         let core = windowed_evidence(&drift, &windows, &detected);
-        assert_eq!(core.scope, EvidenceScope::Core);
-        assert_eq!(core.spans, vec![span_ms(70.0, 80.0)]);
-        assert_eq!(core.cues.len(), 1);
-        assert_eq!(core.cues[0].id, 0);
+        assert!(
+            matches!(core, EstimationEvidence::Core { .. }),
+            "a cue inside the core must select the Core variant"
+        );
+        let (core_spans, core_cues) = core.into_parts();
+        assert_eq!(core_spans, vec![span_ms(70.0, 80.0)]);
+        assert_eq!(core_cues.len(), 1);
+        assert_eq!(core_cues[0].id, 0);
 
         // Fallback path: no cue lies inside any core, so BOTH sides drop the trim
-        // together — the cue set becomes the whole track and the reference keeps
-        // every detection. Trimming only one side is the +55.76 s shape.
-        let outside = vec![cue(0, 5.0, 10.0)];
+        // together — the cue set becomes the WHOLE track (several cues, all
+        // outside the core, all retained: a subset would hide a "kept only the
+        // core-adjacent cues" regression) and the reference keeps every
+        // detection. Trimming only one side is the +55.76 s shape.
+        let outside = vec![
+            cue(0, 5.0, 10.0),
+            cue(1, 15.0, 20.0),
+            cue(2, 150.0, 160.0),
+        ];
         let full = windowed_evidence(&outside, &windows, &detected);
-        assert_eq!(full.scope, EvidenceScope::Full);
-        assert_eq!(full.spans, detected[0]);
-        assert_eq!(full.cues.len(), 1);
-        assert_eq!(full.cues[0].id, 0);
+        assert!(
+            matches!(full, EstimationEvidence::Full { .. }),
+            "no cue inside any core must select the Full variant"
+        );
+        let (full_spans, full_cues) = full.into_parts();
+        assert_eq!(full_spans, detected[0]);
+        assert_eq!(
+            full_cues.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "Full must keep every cue of the track, not a subset"
+        );
     }
 
     #[test]
@@ -1034,12 +1144,13 @@ mod audio_from_file_tests {
         ];
 
         let evidence = windowed_evidence(&drift, &windows, &detected);
-        assert_eq!(evidence.scope, EvidenceScope::Core);
+        assert!(matches!(evidence, EstimationEvidence::Core { .. }));
+        let (spans, cues) = evidence.into_parts();
         // Placement added each window's `start_sec`, and all three cues/spans
         // survived the core trim.
-        assert_eq!(evidence.cues.len(), 3);
+        assert_eq!(cues.len(), 3);
         assert_eq!(
-            evidence.spans,
+            spans,
             vec![
                 span_ms(70.0, 80.0),
                 span_ms(696.0, 706.0),
@@ -1047,21 +1158,165 @@ mod audio_from_file_tests {
             ]
         );
 
-        let reference = jimaku_sync::spans_of(&evidence.cues);
+        let reference = jimaku_sync::spans_of(&cues);
         let alignment = jimaku_sync::best_alignment_with_progress(
-            &evidence.spans,
+            &spans,
+            &reference,
+            &jimaku_sync::JimakuSyncParams::default(),
+            &mut |_| {},
+        );
+        let offset_ms = alignment.offsets.last().copied().unwrap_or(0);
+        // The offset grid is 20 ms and these cues sit on whole seconds, so the
+        // optimum is unique: no ±500 ms slop that would also accept 2.5 s.
+        assert_eq!(
+            offset_ms, 3000,
+            "expected exactly the +3.0 s shift onto the speech spans"
+        );
+        // The default params force a single global shift, so every cue carries it.
+        assert_eq!(alignment.offsets, vec![offset_ms; 3]);
+    }
+
+    #[test]
+    fn window_margin_is_continuous_across_the_short_window_threshold() {
+        use tauri_plugin_mpv::extract::AudioWindow;
+        // The old `length <= 2 * margin ? length / 4 : margin` branch jumped at
+        // length == 120: 119.99 s trimmed 29.9975 s (core 59.995 s) while 120.01 s
+        // trimmed the FULL 60 s (core 0.01 s). A 120.01 s clip is delivered as one
+        // whole-file window, so its core vanished, every cue and span fell out and
+        // the estimate dropped to the untrimmed Full fallback.
+        //
+        // Expected (length, margin, core width) for margin_secs = 60. The 180 s row
+        // is the production default window, which must KEEP its 60 s margin so the
+        // evidence real media is estimated from is unchanged.
+        let table = [
+            (40.0_f64, 10.0_f64, 20.0_f64),
+            (119.99, 29.9975, 59.995),
+            (120.0, 30.0, 60.0),
+            (120.01, 30.005, 60.0),
+            (150.0, 45.0, 60.0),
+            (179.99, 59.995, 60.0),
+            (180.0, 60.0, 60.0),
+            (240.0, 60.0, 120.0),
+            (540.0, 60.0, 420.0),
+        ];
+        let mut previous = None;
+        for (length, margin, core_width) in table {
+            let window = AudioWindow {
+                start_sec: 0.0,
+                length_sec: length,
+            };
+            let (from, to) = window_core(&window, 60.0);
+            assert!(
+                (window_margin(length, 60.0) - margin).abs() < 1e-9,
+                "length {length}: window_margin {} != {margin}",
+                window_margin(length, 60.0)
+            );
+            assert!(
+                (from - margin).abs() < 1e-9,
+                "length {length}: core starts at {from}, expected {margin}"
+            );
+            assert!(
+                (to - from - core_width).abs() < 1e-9,
+                "length {length}: core width {} != {core_width}",
+                to - from
+            );
+            assert!(to > from, "length {length}: the core must stay non-empty");
+            if let Some((previous_length, previous_margin)) = previous {
+                assert!(
+                    margin >= previous_margin,
+                    "the margin must be monotone non-decreasing: {previous_length} s -> {length} s"
+                );
+                // Continuity: the margin never grows faster than half the window
+                // (the steepest regime is the linear ramp). At the old 120 s edge
+                // it grew by 30 s over 20 ms.
+                let growth = margin - previous_margin;
+                let window_growth = length - previous_length;
+                assert!(
+                    growth <= 0.5 * window_growth + 1e-9,
+                    "margin jumps by {growth} s when the window grows by {window_growth} s \
+                     ({previous_length} s -> {length} s)"
+                );
+            }
+            previous = Some((length, margin));
+        }
+
+        // The HIGH-1 core: a 120.01 s window (one whole-file window) keeps a 60 s
+        // core instead of the 0.01 s the old branch left.
+        let just_over = AudioWindow {
+            start_sec: 0.0,
+            length_sec: 120.01,
+        };
+        let (from, to) = window_core(&just_over, 60.0);
+        assert!((to - from - 60.0).abs() < 1e-9, "core width {} at 120.01 s", to - from);
+
+        // 179.99 s and 180 s converge on the same 60 s margin.
+        assert!((window_margin(179.99, 60.0) - window_margin(180.0, 60.0)).abs() <= 0.01);
+        assert!((window_margin(180.0, 60.0) - 60.0).abs() < 1e-9);
+        assert!((window_margin(540.0, 60.0) - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn full_scope_keeps_a_long_op_ed_span_from_attracting_the_offset() {
+        use tauri_plugin_mpv::extract::AudioWindow;
+        // Regression guard for the +55.76 s incident. The Full fallback scores an
+        // UNTRIMMED reference, so a 20–25 s OP/ED music span that no cue overlaps
+        // is exactly the "unmatched evidence" a block of cues can be slid into
+        // (measured: +55.76 s on Yani Neko - 01, −34.26 s on Akane-banashi - 02
+        // with the untrimmed reference). This drift track is already in sync, so
+        // the estimate must stay at ~0 even on the untrimmed path.
+        let windows = vec![
+            AudioWindow {
+                start_sec: 0.0,
+                length_sec: 180.0,
+            },
+            AudioWindow {
+                start_sec: 1242.0,
+                length_sec: 180.0,
+            },
+        ];
+        // Cores: [60, 120] and [1302, 1362]. Music spans sit outside them.
+        let detected = vec![
+            vec![
+                span_ms(3.0, 25.0),    // 22 s OP music
+                span_ms(68.0, 74.0),   // dialogue inside the core
+                span_ms(155.0, 177.0), // 22 s ED music
+            ],
+            vec![
+                span_ms(5.0, 30.0), // 25 s music span (absolute 1247–1272)
+                span_ms(70.0, 76.0),
+            ],
+        ];
+        // No cue is fully inside either core → Full. Cues sit on the OP/ED spans
+        // and in the gaps between them, already in sync (true offset 0 s).
+        let drift = vec![
+            cue(0, 5.0, 12.0),
+            cue(1, 50.0, 56.0),
+            cue(2, 130.0, 137.0),
+            cue(3, 160.0, 168.0),
+            cue(4, 1250.0, 1258.0),
+        ];
+        let evidence = windowed_evidence(&drift, &windows, &detected);
+        assert!(
+            matches!(evidence, EstimationEvidence::Full { .. }),
+            "the fixture must exercise the Full fallback"
+        );
+        let (spans, cues) = evidence.into_parts();
+        assert_eq!(cues.len(), drift.len(), "Full keeps the whole track");
+        assert_eq!(spans.len(), 5, "Full keeps every detection");
+
+        let reference = jimaku_sync::spans_of(&cues);
+        let alignment = jimaku_sync::best_alignment_with_progress(
+            &spans,
             &reference,
             &jimaku_sync::JimakuSyncParams::default(),
             &mut |_| {},
         );
         let offset_ms = alignment.offsets.last().copied().unwrap_or(0);
         assert!(
-            (offset_ms as f64 / 1000.0 - 3.0).abs() <= 0.5,
-            "expected a global +3.0 s shift onto the speech spans, got {} s",
+            (offset_ms as f64 / 1000.0).abs() <= 0.5,
+            "an in-sync track must stay at 0 s under the untrimmed Full scope, got {} s",
             offset_ms as f64 / 1000.0
         );
-        // The default params force a single global shift, so every cue carries it.
-        assert_eq!(alignment.offsets, vec![offset_ms; 3]);
     }
 
     #[test]
