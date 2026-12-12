@@ -150,6 +150,11 @@ pub fn run() {
             // startup, see apps/web/src/features/window/reveal-window.ts).
             {
                 use tauri::{WebviewUrl, WebviewWindowBuilder};
+                // Cloned BEFORE the builder consumes `app` for the window, and
+                // BEFORE the watchdog thread takes ownership of `window`: the
+                // thread needs an `AppHandle` to write its failure to the same
+                // trace journal the web layer writes to.
+                let trace_handle = app.handle().clone();
                 let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                     .title("Entei")
                     .inner_size(1280.0, 800.0)
@@ -186,17 +191,38 @@ pub fn run() {
                 // fail; without this the app would sit invisible forever with
                 // no trace.
                 //
-                // The reveal is UNCONDITIONAL. Showing an already-visible
-                // window is a no-op, so a visibility test buys nothing — and
-                // the only sensible way to write one (`is_visible().
-                // unwrap_or(true)`) fails OPEN: with JS not running, the page
-                // load never finishing and `is_visible()` erroring, the guard
-                // read "already visible" and the window stayed hidden forever.
+                // `Ok(true)` is the ONLY state that needs no action. `Ok(false)`
+                // (the reveal never landed) and `Err` (the query itself failed)
+                // both still call `show()`: assuming "already visible" when the
+                // query errors is the fail-OPEN that leaves a hidden window
+                // hidden forever. The old code called `show()`
+                // unconditionally, which also undid a deliberate hide made
+                // inside the 3s window (minimising keeps `is_visible()` true on
+                // Windows, so that case is now covered; an explicit hide that
+                // really clears the visible flag before 3s is still re-shown -
+                // accepted, because a watchdog that can leave the app
+                // invisible is the worse failure).
+                //
+                // The failure is written to the trace journal under the same
+                // event the frontend uses (`app/window_show_failed`).
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
+                    if matches!(window.is_visible(), Ok(true)) {
+                        return;
+                    }
                     if let Err(error) = window.show() {
+                        let message = error.to_string();
                         eprintln!(
-                            "startup watchdog: failed to show the main window: {error}"
+                            "startup watchdog: failed to show the main window: {message}"
+                        );
+                        trace::log_event(
+                            &trace_handle,
+                            "app",
+                            "window_show_failed",
+                            Some(serde_json::json!({
+                                "reason": "startup-watchdog",
+                                "error": message,
+                            })),
                         );
                     }
                 });

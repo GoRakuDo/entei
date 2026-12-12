@@ -109,13 +109,23 @@ const isSettingsActive =
 
   function mark(): void {
     const surface = classifyTitlebarSurface(isTauri(), navigator.userAgent);
-    if (surface === 'browser') return;
     const root = document.documentElement;
-    root.setAttribute('data-tauri', 'true');
-    if (reservesTitlebarOffset(surface)) {
-      root.setAttribute('data-tauri-desktop', 'true');
-    } else {
+    // Position markers are REMOVED, not just skipped, on a surface that must
+    // not have them: this function runs again on every `astro:page-load` of the
+    // same document, so a marker left behind by an earlier surface (dev-server
+    // reload, UA emulation, a previous Tauri build) would keep the 36px offset
+    // and an empty bar on a page that has neither (titlebar-surface.test.ts:
+    // "browser → no markers"). Both removals are idempotent.
+    if (surface === 'browser') {
+      root.removeAttribute('data-tauri');
       root.removeAttribute('data-tauri-desktop');
+    } else {
+      root.setAttribute('data-tauri', 'true');
+      if (reservesTitlebarOffset(surface)) {
+        root.setAttribute('data-tauri-desktop', 'true');
+      } else {
+        root.removeAttribute('data-tauri-desktop');
+      }
     }
     // The bar is revealed by `data-tauri-ready` only on a surface whose offset
     // is reserved as well: showing it anywhere else overlaps page content (the
@@ -257,112 +267,31 @@ const isSettingsActive =
 <script>
   /**
    * TitleBar history buttons — bound after every `astro:page-load` so the
-   * ClientRouter SPA swaps re-bind the fresh DOM. No cleanup needed: the
-   * listeners live on the button elements, which are replaced wholesale on
-   * navigation.
+   * ClientRouter SPA swaps re-bind the fresh DOM.
    *
-   * `aria-disabled` mirrors the in-app cursor (titlebar-history.ts) so a button
-   * with nowhere to go is announced as disabled instead of silently doing
-   * nothing. The cursor is module state, so it survives SPA swaps.
-   *
-   * The cursor position is stored ON THE HISTORY ENTRY (`history.state`), not
-   * inferred from a URL change: the ClientRouter fires `astro:page-load` for the
-   * entry a browser back/forward popped to, and a URL-diff there double-stepped
-   * the cursor (back → `(0,1)` became `(1,1)` on page load, killing →). Reading
-   * the entry's own index makes the sync idempotent.
+   * The binding itself lives in `features/window/titlebar-binding.ts` because
+   * this script reaches `init()` TWICE on the first load (bundled scripts are
+   * deferred, so `readyState` is already `interactive` here, AND the
+   * ClientRouter fires `astro:page-load` for the initial load as well). Two
+   * unguarded listeners made one click call `history.back()` twice. The
+   * element-side `data-entei-history-bound` flag inside `bindClickOnce` is what
+   * keeps it to one — see the module header for the full failure story.
    */
-  import {
-    cursorForEntry,
-    historyAvailability,
-    initialHistoryCursor,
-    readHistoryIndex,
-    stepHistory,
-    withHistoryIndex,
-  } from '@/features/window/titlebar-history';
+  import { createTitlebarHistoryController } from '@/features/window/titlebar-binding';
 
-  let cursor = initialHistoryCursor();
-  /** False once the first sync of this document has run. */
-  let synced = false;
+  const titlebarHistory = createTitlebarHistoryController(document, window);
 
-  function paintHistoryButtons(): void {
-    const { back, forward } = historyAvailability(cursor);
-    const map = { back, forward } as const;
-    for (const name of ['back', 'forward'] as const) {
-      const btn = document.querySelector<HTMLButtonElement>(
-        `[data-entei-history='${name}']`,
-      );
-      if (!btn) continue;
-      btn.setAttribute('aria-disabled', map[name] ? 'false' : 'true');
-    }
-  }
-
-  /** Record this entry's position without disturbing the router's own keys. */
-  function storeCursor(): void {
-    try {
-      window.history.replaceState(
-        withHistoryIndex(window.history.state, cursor.index),
-        '',
-      );
-    } catch {
-      // Sandboxed documents refuse replaceState. The cursor then stays in memory
-      // only, which degrades to the old "back/forward does not persist" — never
-      // to a wrong direction.
-    }
-  }
-
-  function initTitleBarHistory(): void {
-    cursor = cursorForEntry(
-      readHistoryIndex(window.history.state),
-      synced ? cursor : null,
-    );
-    synced = true;
-    storeCursor();
-
-    // The ClientRouter replaces the buttons, so bind fresh elements every sync.
-    // No cleanup needed: the listeners die with the elements they sit on.
-    const back = document.querySelector<HTMLButtonElement>(
-      '[data-entei-history=\'back\']',
-    );
-    const forward = document.querySelector<HTMLButtonElement>(
-      '[data-entei-history=\'forward\']',
-    );
-    if (back) {
-      back.addEventListener('click', () => {
-        const next = stepHistory(cursor, 'back');
-        if (next === cursor) return;
-        cursor = next;
-        paintHistoryButtons();
-        window.history.back();
-      });
-    }
-    if (forward) {
-      forward.addEventListener('click', () => {
-        const next = stepHistory(cursor, 'forward');
-        if (next === cursor) return;
-        cursor = next;
-        paintHistoryButtons();
-        window.history.forward();
-      });
-    }
-    paintHistoryButtons();
-  }
-
-  document.addEventListener('astro:page-load', initTitleBarHistory);
+  document.addEventListener('astro:page-load', () => titlebarHistory.init());
   // A popstate that the router does not turn into a page load (e.g. the history
   // entry lacks router state) still restores the right cursor. Idempotent with
   // the sync above: both read the same entry's stored index.
-  window.addEventListener('popstate', () => {
-    const stored = readHistoryIndex(window.history.state);
-    // An entry the app never wrote has no position to restore; leaving the
-    // cursor alone (instead of stepping it) keeps a single decision per event.
-    if (stored === null) return;
-    cursor = cursorForEntry(stored, cursor);
-    paintHistoryButtons();
-  });
+  window.addEventListener('popstate', () =>
+    titlebarHistory.restoreFromPopstate(),
+  );
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initTitleBarHistory);
+    document.addEventListener('DOMContentLoaded', () => titlebarHistory.init());
   } else {
-    initTitleBarHistory();
+    titlebarHistory.init();
   }
 </script>
 
@@ -371,18 +300,16 @@ const isSettingsActive =
    * Settings sidebar toggle (title bar, /settings/ only) — dispatches the same
    * custom event the SettingsApp island listens for, so the title-bar button and
    * the sidebar's own collapse button stay in sync. A fresh listener is bound on
-   * every `astro:page-load` because the ClientRouter swaps the button element.
+   * every `astro:page-load` because the ClientRouter swaps the button element;
+   * `bindClickOnce` skips an element that already carries one (the first load
+   * reaches this twice, and two dispatches cancelled the toggle out).
    */
+  import { bindSettingsSidebarToggle } from '@/features/window/titlebar-binding';
+
   function initTitleBarSettingsToggle(): void {
-    const toggle = document.querySelector<HTMLButtonElement>(
-      '[data-entei-settings-sidebar-toggle]',
+    bindSettingsSidebarToggle(document, (event) =>
+      window.dispatchEvent(event),
     );
-    if (!toggle) return;
-    toggle.addEventListener('click', () => {
-      // Same window custom event the SettingsApp island listens for — one
-      // source of truth for the sidebar's collapsed state.
-      window.dispatchEvent(new CustomEvent('entei:settings-sidebar-toggle'));
-    });
   }
   document.addEventListener('astro:page-load', initTitleBarSettingsToggle);
   if (document.readyState === 'loading') {

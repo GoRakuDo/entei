@@ -273,6 +273,26 @@ pub async fn trace_log(app: AppHandle, entries: Vec<TraceEntry>) -> Result<(), S
     append(&app, entries)
 }
 
+/// Append ONE trace line from native code, through the very same write path.
+///
+/// The web layer goes through the `trace_log` command; native-side events
+/// (e.g. `window_show_failed` from the startup watchdog in `lib.rs`) had no way
+/// in at all, so their failures only reached `eprintln!` and never the journal.
+/// The event/area names match the ones the frontend uses, so a reader of the
+/// file sees one stream.
+///
+/// Best-effort by construction: a trace that cannot be written must never break
+/// the caller (the app is starting up when this runs).
+pub fn log_event(app: &AppHandle, area: &str, event: &str, data: Option<serde_json::Value>) {
+    let entry = TraceEntry {
+        ts: None,
+        area: area.to_string(),
+        event: event.to_string(),
+        data,
+    };
+    let _ = append(app, vec![entry]);
+}
+
 /// Absolute path of the trace directory (for diagnostics / QA).
 #[tauri::command]
 pub fn trace_dir_path(app: AppHandle) -> Result<String, String> {
