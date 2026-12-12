@@ -1196,11 +1196,39 @@ describe('mergeRollingCues — false-merge guards', () => {
   });
 
   it('does NOT merge when the terminal sits inside ANY closing bracket', () => {
-    for (const closer of ['」', '』', '）', '】', '》', '”']) {
+    // This array MIRRORS the character class of TRAILING_CLOSER_RE in
+    // subtitle-reader.ts — every closer the regex knows, not a sample of it.
+    // A narrower list silently left `〉’"')\]` unguarded.
+    for (const closer of [
+      '」',
+      '』',
+      '）',
+      '】',
+      '》',
+      '〉',
+      '”',
+      '’',
+      '"',
+      "'",
+      ')',
+      ']',
+    ]) {
       const head = '終わり。' + closer;
       const cues = [cue(0, 12.0, 12.4, head), cue(1, 12.4, 13.2, head + '次')];
       expect(mergeRollingCues(cues)).toHaveLength(2);
     }
+  });
+
+  it('does NOT merge a head that is ONLY closing brackets', () => {
+    // LOW-4: `」` (1.0–1.4) + `」次` (1.4–2.0) satisfied the bare prefix test,
+    // so the first cue was absorbed and its 0.4 s window disappeared. A
+    // bracket-only line carries no sentence to extend — it stays its own cue.
+    const cues = [cue(0, 1.0, 1.4, '」'), cue(1, 1.4, 2.0, '」次')];
+    const merged = mergeRollingCues(cues);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((c) => c.text)).toEqual(['」', '」次']);
+    expect([merged[0]!.start, merged[0]!.end]).toEqual([1.0, 1.4]);
+    expect([merged[1]!.start, merged[1]!.end]).toEqual([1.4, 2.0]);
   });
 
   it('does NOT merge a mid-word Latin continuation (Yes → Yesterday I went)', () => {

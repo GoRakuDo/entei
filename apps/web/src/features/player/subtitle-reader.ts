@@ -323,6 +323,9 @@ function extractASSText(rawText: string): string {
       if (!drawing) text += token.text;
       continue;
     }
+    // A malformed block carrying a nested `{` is dropped WHOLE, so a `\p1`
+    // hidden inside it never toggles drawing mode either.
+    if (token.discard === true) continue;
     for (const tag of splitAssTagList(token.body)) {
       const match = /^p(-?\d+)/.exec(tag);
       if (match) drawing = Number(match[1]) !== 0;
@@ -627,9 +630,16 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
     const touching = Math.abs(next.start - head.end) <= 0.2;
     const stacked = nextNorm.startsWith(headNorm) && nextNorm.length > headNorm.length;
     const closedSentence = endsWithSentenceTerminal(headNorm);
+    const closerOnlyHead = isCloserOnlyLine(headNorm);
     const midWordLatin = isMidWordLatinJoin(headNorm, nextNorm);
 
-    if (touching && stacked && !closedSentence && !midWordLatin) {
+    if (
+      touching &&
+      stacked &&
+      !closedSentence &&
+      !closerOnlyHead &&
+      !midWordLatin
+    ) {
       // Absorb `head` into `next`: the span now reaches back to head.start
       // and carries the fuller (next) text.
       head = { ...next, start: head.start };
@@ -677,6 +687,28 @@ function endsWithSentenceTerminal(normalizedHead: string): boolean {
   const withoutClosers = normalizedHead.replace(TRAILING_CLOSER_RE, '');
   if (withoutClosers.length === 0) return false;
   return SENTENCE_TERMINAL_RE.test(withoutClosers);
+}
+
+/**
+ * Whether the head text is nothing but closing brackets / quotes (`」`, `）`).
+ *
+ * Example (the bug this guards):
+ *
+ *   id=0  1.00 → 1.40  `」`
+ *   id=1  1.40 → 2.00  `」次`
+ *
+ * `next` starts with `head` and is longer, so the bare prefix test absorbed
+ * the first cue: its 0.4 s display window vanished and ONLY `」次` was shown
+ * from 1.00. A head made purely of closers carries no sentence to extend (it
+ * is usually the tail of a line the source split across events), so it is
+ * never a rolling prefix — the cues stay separate and each keeps its timing.
+ *
+ * This is deliberately NOT folded into `endsWithSentenceTerminal`: that
+ * predicate answers "is this sentence finished?", and a bracket-only line is
+ * not a finished sentence at all.
+ */
+function isCloserOnlyLine(normalizedHead: string): boolean {
+  return normalizedHead.replace(TRAILING_CLOSER_RE, '').length === 0;
 }
 
 /**

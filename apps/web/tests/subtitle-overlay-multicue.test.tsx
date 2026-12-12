@@ -47,6 +47,22 @@ function makeOverlayProps(
   };
 }
 
+/**
+ * Assert the LEGACY single-segment DOM: the line is ONE text node inside the
+ * <p> and no per-segment <span> exists. A line whose style never changes must
+ * not gain spans — the blur / selection / Yomitan contract sits on the <p>.
+ */
+function expectLegacyLine(container: HTMLElement) {
+  const lines = container.querySelectorAll('.entei-subtitle-overlay-text');
+  expect(lines.length).toBeGreaterThanOrEqual(1);
+  expect(container.querySelector('[data-entei-subtitle-segment]')).toBeNull();
+  for (const line of lines) {
+    expect(line.childNodes).toHaveLength(1);
+    expect(line.childNodes[0]!.nodeType).toBe(3); // Node.TEXT_NODE
+    expect(line.firstChild!.nodeValue).toBe(line.textContent);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // findActiveCues (pure)
 // ---------------------------------------------------------------------------
@@ -166,6 +182,7 @@ describe('SubtitleOverlay — same-time multi-cue stacking', () => {
       false,
     );
     expect(overlay.textContent).toBe('代表');
+    expectLegacyLine(overlay as HTMLElement);
     cleanup();
   });
 });
@@ -195,6 +212,8 @@ describe('SubtitleOverlay — multiple alignment runs inside one cue', () => {
     expect(blocksOf(container)).toEqual([
       { align: 'top-center', lines: ['それは 群れの数にも影響し おっかしいなあ'] },
     ]);
+    // One style-in-force for the whole line ⇒ the legacy DOM, not spans.
+    expectLegacyLine(container);
     cleanup();
   });
 
@@ -299,6 +318,26 @@ describe('splitAssRuns', () => {
       color: null,
       bold: null,
       italic: null,
+    });
+  });
+
+  // LOW-5: a block containing a NESTED `{` is malformed. Splitting it applied
+  // only the tags that survived the split — `{\an8{foo}\b1}X` lost `\an8`
+  // (alignment: null) while `\b1` still restyled the text. The WHOLE block is
+  // discarded now.
+  it('ignores every tag of a block that contains a nested brace', () => {
+    const runs = splitAssRuns('{\\an8{foo}\\b1}X');
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toEqual({
+      text: 'X',
+      alignment: null,
+      fontSize: null,
+      color: null,
+      bold: null,
+      italic: null,
+      segments: [
+        { text: 'X', fontSize: null, color: null, bold: null, italic: null },
+      ],
     });
   });
 });
@@ -422,6 +461,47 @@ describe('SubtitleOverlay — a mid-line ASS tag never repaints earlier text', (
     expect(paragraph.textContent).toBe('ABC');
     expect((paragraph as HTMLElement).style.color).not.toBe('rgb(255, 0, 0)');
     expect((paragraph as HTMLElement).style.fontWeight).not.toBe('700');
+    cleanup();
+  });
+
+  // MED-1: an inline px font-size on a span OUTRANKS player.css, and the
+  // portrait `font-size: clamp(...)` only reaches the <p>'s custom property.
+  // So a segment whose size did not change must declare NO font-size.
+  it('leaves font-size on the <p> for segments that keep the run size', () => {
+    const cues: SubtitleCue[] = [
+      { id: 0, start: 0, end: 10, text: '{\\an8\\fs40}A{\\c&H0000FF&}B' },
+    ];
+    const { container } = render(
+      <SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />,
+    );
+    const spans = [...container.querySelectorAll('[data-entei-subtitle-segment]')];
+    expect(spans.map((span) => (span as HTMLElement).style.fontSize)).toEqual([
+      '',
+      '',
+    ]);
+    const paragraph = container.querySelector(
+      '.entei-subtitle-overlay-text',
+    ) as HTMLElement;
+    // The authored size still wins — through the custom property the cap reads.
+    expect(paragraph.style.getPropertyValue('--entei-subtitle-font-size')).toBe(
+      '40px',
+    );
+    expect(paragraph.style.fontSize).toBe('');
+    cleanup();
+  });
+
+  it('emits an inline font-size only for a MID-LINE size change', () => {
+    const cues: SubtitleCue[] = [
+      { id: 0, start: 0, end: 10, text: '{\\an8\\fs40}A{\\fs20}B' },
+    ];
+    const { container } = render(
+      <SubtitleOverlay {...makeOverlayProps(cues, 0, [0])} />,
+    );
+    const spans = [...container.querySelectorAll('[data-entei-subtitle-segment]')];
+    expect(spans.map((span) => (span as HTMLElement).style.fontSize)).toEqual([
+      '',
+      '20px',
+    ]);
     cleanup();
   });
 });

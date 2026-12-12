@@ -235,12 +235,23 @@ export function SubtitleOverlay({
    * Inline style of ONE segment. `null` means "inherit", so a segment only
    * declares the properties its own tags set — that is what keeps an ASS tag
    * from reaching backwards over the text before it.
+   *
+   * `runFontSize` is the size the `<p>` already publishes through
+   * `--entei-subtitle-font-size`. A segment that does NOT change the size must
+   * leave `font-size` alone: an inline px would outrank player.css, and the
+   * portrait/phone clamp (`@media (max-width: 767px)… { font-size: clamp(…) }`)
+   * only reaches the `<p>`'s custom property — so `{\fs40}A{\c…}B` used to
+   * render B at 40px on a 360px phone while the rest of the line was capped.
    */
-  const segmentStyle = (segment: AssTextSegment): React.CSSProperties => ({
-    // The authored `\fs` size wins over the user appearance setting. Kept as
-    // px on the span: player.css reads --entei-subtitle-font-size on the <p>
-    // only, so a mid-line size change has to be an explicit font-size.
-    ...(segment.fontSize !== null ? { fontSize: `${segment.fontSize}px` } : {}),
+  const segmentStyle = (
+    segment: AssTextSegment,
+    runFontSize: number | null,
+  ): React.CSSProperties => ({
+    // Only a MID-LINE size change needs an explicit font-size. The equivalent
+    // segment CSS in player.css clamps it with the same expression as the <p>.
+    ...(segment.fontSize !== null && segment.fontSize !== runFontSize
+      ? { fontSize: `${segment.fontSize}px` }
+      : {}),
     ...(segment.color !== null ? { color: segment.color } : {}),
     ...(segment.bold !== null
       ? { fontWeight: segment.bold ? 700 : 400 }
@@ -301,7 +312,7 @@ export function SubtitleOverlay({
                   // .entei-subtitle-overlay-text (blur, wrapping, selection)
                   // and only override the properties its tags authored.
                   data-entei-subtitle-segment=""
-                  style={segmentStyle(segment)}
+                  style={segmentStyle(segment, ass?.fontSize ?? null)}
                 >
                   {segment.text}
                 </span>

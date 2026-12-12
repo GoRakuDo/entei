@@ -240,7 +240,7 @@ export function splitAssRuns(rawText: string): AssTextRun[] {
     }
     const before: RunStyle = { ...style };
     const probe: RunStyle = { ...style };
-    interpretTagBlock(token.body, probe);
+    interpretTagBlock(token.body, probe, token.discard === true);
     if (probe.alignment !== before.alignment) {
       // Alignment switch → close the run that was in force BEFORE the tag.
       flushRun();
@@ -286,7 +286,7 @@ export function interpretAssDisplay(rawText: string): AssDisplayText {
   let text = '';
   for (const token of tokenizeAssText(rawText)) {
     if (token.type === 'text') text += token.text;
-    else interpretTagBlock(token.body, result);
+    else interpretTagBlock(token.body, result, token.discard === true);
   }
 
   // ASS line breaks (\N / \n) become a soft break in display.
@@ -295,7 +295,21 @@ export function interpretAssDisplay(rawText: string): AssDisplayText {
   return result;
 }
 
-function interpretTagBlock(block: string, out: AssTagTarget): void {
+/**
+ * Interpret every tag of ONE override block into `out`.
+ *
+ * `discard` is set for a malformed block that contained a NESTED `{`. Such a
+ * block is dropped WHOLE: interpreting the tags around the nesting would apply
+ * only the ones that happen to survive the split (`{\an8{foo}\b1}` used to
+ * yield `alignment: null, bold: true` — the author's `\an8` silently lost
+ * while `\b1` still restyled the text).
+ */
+function interpretTagBlock(
+  block: string,
+  out: AssTagTarget,
+  discard = false,
+): void {
+  if (discard) return;
   // Tags inside one block are separated by a leading backslash: \an8\fs24.
   // A backslash inside parentheses belongs to the enclosing tag, so the split
   // is parenthesis-aware (see splitAssTagList).

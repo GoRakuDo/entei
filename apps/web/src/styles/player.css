@@ -767,12 +767,26 @@ html.entei-native-video .entei-player-video {
 @media (max-width: 767px) and (orientation: portrait),
   (max-width: 767px) and (min-height: 501px) {
   .entei-subtitle-overlay-text {
-    font-size: clamp(
-      0.875rem,
-      calc(var(--entei-subtitle-font-size, 1.125rem) * 0.8),
+    /* ONE expression for the portrait cap. `min(max(…))` is how it is
+       written so the segment rule below reuses it verbatim (no second copy of
+       the bounds, no hardcoded px). */
+    --entei-subtitle-mobile-size: min(
+      max(0.875rem, calc(var(--entei-subtitle-font-size, 1.125rem) * 0.8)),
       1.75rem
     );
+    font-size: var(--entei-subtitle-mobile-size);
     line-height: 1.4;
+  }
+
+  /* A mid-line `\fs` makes SubtitleOverlay emit an INLINE px font-size on that
+     segment. An inline declaration outranks every stylesheet rule, so without
+     this rule the cap above was bypassed for the restyled part of the line
+     (`{\fs40}A{\c&H0000FF&}B` drew B at 40px on a 360px portrait phone).
+     `!important` is the only way to beat an inline value; the value it forces
+     is the SAME custom property the <p> uses, so a segment can never exceed
+     the cap of its own line. */
+  .entei-subtitle-overlay-text [data-entei-subtitle-segment] {
+    font-size: var(--entei-subtitle-mobile-size) !important;
   }
 
   /* SCOPE: bottom-aligned blocks only, exactly like the desktop drop rules

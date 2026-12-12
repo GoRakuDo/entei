@@ -14,7 +14,9 @@
  * - A `{` that is not escaped opens an override block that runs to its
  *   MATCHING `}`. Nested braces are balanced, so the malformed
  *   `{\an8{foo}}本文` discards the WHOLE block instead of leaving a
- *   `{\an8}本文` fragment on screen.
+ *   `{\an8}本文` fragment on screen. A block that turns out to be nested is
+ *   emitted with `discard: true`, so no consumer interprets ANY tag inside it
+ *   (`{\an8{foo}\b1}X` must apply neither `\an8` nor `\b1`).
  * - An unterminated `{` (no matching `}`) is NOT a tag: releases use a bare
  *   `{` as literal text, so it stays visible rather than eating the line.
  * --------------------------------------------------------------------------- */
@@ -22,7 +24,18 @@
 /** One token of an ASS text/override stream. */
 export type AssToken =
   | { type: 'text'; text: string }
-  | { type: 'tag'; body: string };
+  | {
+      type: 'tag';
+      body: string;
+      /**
+       * TRUE when the block contained a NESTED `{`. A nested block is malformed
+       * (`{\an8{foo}\b1}`): no reader can tell which inner braces the author
+       * meant as tags, so the WHOLE block is discarded — consumers must ignore
+       * `body` entirely instead of interpreting the tags around the nesting
+       * (`\an8` would be lost while `\b1` still reached the text).
+       */
+      discard?: true;
+    };
 
 /**
  * Split an ASS raw text into literal-text tokens and override-block tokens.
@@ -65,14 +78,19 @@ export function tokenizeAssText(rawText: string): AssToken[] {
     // Walk to the matching `}`, balancing nested braces and skipping escapes.
     let depth = 1;
     let close = -1;
+    let nested = false;
     for (let scan = index + 1; scan < rawText.length; scan += 1) {
       const c = rawText[scan]!;
       if (c === '\\' && (rawText[scan + 1] === '{' || rawText[scan + 1] === '}')) {
         scan += 1;
         continue;
       }
-      if (c === '{') depth += 1;
-      else if (c === '}') {
+      if (c === '{') {
+        // A brace INSIDE an override block is malformed: flag the token so the
+        // consumers drop the whole block (see {@link AssToken}).
+        nested = true;
+        depth += 1;
+      } else if (c === '}') {
         depth -= 1;
         if (depth === 0) {
           close = scan;
@@ -89,7 +107,10 @@ export function tokenizeAssText(rawText: string): AssToken[] {
     }
 
     pushText();
-    tokens.push({ type: 'tag', body: rawText.slice(index + 1, close) });
+    const body = rawText.slice(index + 1, close);
+    tokens.push(
+      nested ? { type: 'tag', body, discard: true } : { type: 'tag', body },
+    );
     index = close + 1;
   }
 

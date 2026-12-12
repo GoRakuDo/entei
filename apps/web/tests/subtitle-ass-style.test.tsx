@@ -148,6 +148,21 @@ describe('interpretAssDisplay', () => {
     expect(interpretAssDisplay('{\\an8{foo}}本文').text).toBe('本文');
   });
 
+  // LOW-5: the block used to be SPLIT around the nesting, so only the tags
+  // that happened to survive reached `out` — `{\an8{foo}\b1}X` measured
+  // `alignment: null, bold: true` (the author's `\an8` lost, `\b1` kept).
+  it('applies NO tag of a block that contains a nested brace', () => {
+    const r = interpretAssDisplay('{\\an8{foo}\\b1}X');
+    expect(r).toEqual({
+      text: 'X',
+      alignment: null,
+      fontSize: null,
+      color: null,
+      bold: null,
+      italic: null,
+    });
+  });
+
   it('a tag-only cue becomes an empty display string (hidden)', () => {
     const r = interpretAssDisplay('{\\an8}');
     expect(r.text).toBe('');
@@ -220,12 +235,19 @@ describe('SubtitleOverlay — ASS tags', () => {
     const cues: SubtitleCue[] = [
       { id: 0, start: 0, end: 2, text: '{\\an8}上のセリフ' },
     ];
-    render(<SubtitleOverlay {...makeOverlayProps(cues, 0)} />);
+    const { container } = render(<SubtitleOverlay {...makeOverlayProps(cues, 0)} />);
     const el = document.querySelector('[data-entei-subtitle-overlay]');
     expect(el).not.toBeNull();
     expect(el!.textContent).toBe('上のセリフ');
     expect(el!.textContent).not.toContain('{');
     expect(el!.getAttribute('data-ass-align')).toBe('top-center');
+    // One style for the whole line ⇒ LEGACY DOM: the <p> holds exactly one
+    // text node and no per-segment span is created.
+    const line = container.querySelector('.entei-subtitle-overlay-text')!;
+    expect(container.querySelector('[data-entei-subtitle-segment]')).toBeNull();
+    expect(line.childNodes).toHaveLength(1);
+    expect(line.childNodes[0]!.nodeType).toBe(3); // Node.TEXT_NODE
+    expect(line.firstChild!.nodeValue).toBe('上のセリフ');
     cleanup();
   });
 
