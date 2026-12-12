@@ -2,9 +2,10 @@ mod trace;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// True once the main window has actually been put on screen — either because a
-/// `show()` call we made succeeded, or because we observed `is_visible() ==
-/// true`.
+/// True once the main window has actually been put on screen — because a
+/// `show()` call we made succeeded, because we observed `is_visible() == true`,
+/// or because the frontend reported its own successful `show()` through the
+/// `mark_window_shown` command.
 ///
 /// The startup watchdog needs this to tell "the reveal never landed" apart from
 /// "the window is hidden because the USER hid it", which look identical to
@@ -21,6 +22,16 @@ fn watchdog_should_show(ever_shown: bool) -> bool {
 }
 
 /// Record that the main window is (or just became) visible.
+///
+/// Also exposed as the `mark_window_shown` app command: the frontend's own
+/// `show()` (`reveal-window.ts`) is a `core:window:allow-show` PLUGIN call, so
+/// Rust never learns that it succeeded. Without this report a startup whose
+/// page-load `show()` failed, but whose frontend reveal worked, left the flag
+/// `false` — and a user who hid the window inside the watchdog's 3s window got
+/// it re-shown at 3s. The frontend ignores the reply, so a failure here can
+/// never break the reveal itself (the watchdog still falls back to observing
+/// `is_visible()`); the body is a single atomic store either way.
+#[tauri::command]
 fn mark_window_shown() {
     WINDOW_EVER_SHOWN.store(true, Ordering::SeqCst);
 }
@@ -159,7 +170,11 @@ pub fn run() {
             trace::trace_log,
             trace::trace_dir_path,
             open_external_url,
-            set_webview_transparent
+            set_webview_transparent,
+            // App-local command (no capability entry: this crate declares no
+            // app permission manifest, so `generate_handler!` commands are
+            // callable as-is — same as `trace_log` above).
+            mark_window_shown
         ])
         // Retention runs at startup too, so a stale day file is removed even
         // if the session never writes a trace entry.
@@ -233,9 +248,11 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
 
-                    // Any layer's `show()` may have landed (including the
-                    // frontend's, which Rust never sees) — observing it visible
-                    // is enough to latch the flag.
+                    // Any layer's `show()` may have landed — including the
+                    // frontend's, which reports itself through the
+                    // `mark_window_shown` command (the flag is then already set
+                    // and `watchdog_should_show` returns false). Observing the
+                    // window visible is the second, Rust-only latch.
                     if matches!(window.is_visible(), Ok(true)) {
                         mark_window_shown();
                         return;
@@ -280,13 +297,16 @@ pub fn run() {
     );
 
     builder
-        // Window reveal, layer 3 of 4 (see `apps/web/src/features/window/
+        // Window reveal, layer 4 of 5 (see `apps/web/src/features/window/
         // reveal-window.ts`). This is the APP-level page-load hook, which Tauri
         // runs in addition to the webview-level one (manager/webview.rs calls
         // both), so it does not disturb the window-controls plugin's handler.
         // Showing an already-visible window is harmless, and a SUCCESSFUL show
         // latches `WINDOW_EVER_SHOWN` so the 3s watchdog does not re-show a
-        // window the user hid afterwards.
+        // window the user hid afterwards. A FAILED show latches nothing — the
+        // frontend still reports its own successful `show()` through the
+        // `mark_window_shown` command (layer 2), so this is only one of the
+        // ways the flag gets set.
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished
                 && webview.window().show().is_ok()
@@ -326,9 +346,10 @@ mod tests {
 
     #[test]
     fn a_successful_show_latches_the_ever_shown_flag() {
-        // Mirrors the watchdog/page-load success path: mark, then decide.
-        // Serialised with the other flag-touching test via a mutex-free but
-        // single-guard-restoring sequence (the static starts `false`).
+        // Mirrors the watchdog/page-load/frontend-latch success path: mark,
+        // then decide. The other two tests call the pure `watchdog_should_show`
+        // and never touch the static, so no serialisation is needed — this test
+        // restores the static to `false` itself.
         mark_window_shown();
         assert!(WINDOW_EVER_SHOWN.load(Ordering::SeqCst));
         assert!(!watchdog_should_show(WINDOW_EVER_SHOWN.load(Ordering::SeqCst)));
