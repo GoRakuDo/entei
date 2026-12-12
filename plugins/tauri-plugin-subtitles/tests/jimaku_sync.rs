@@ -312,6 +312,47 @@ fn sync_to_reference_fails_closed_without_reference_cues() {
 }
 
 #[test]
+fn sync_to_reference_fails_closed_when_reference_cues_have_no_duration() {
+    // A non-empty reference is not the same as a usable one: a cue with
+    // `start == end` becomes an EMPTY span, `merge_spans` drops every empty span,
+    // and the aligner then reports zero offsets — so this reference used to come
+    // back as "already in sync", the silent success the audio path refuses with
+    // "no speech detected". Only checking `ref_cues.is_empty()` missed it.
+    let drift = vec![cue(0, 1.0, 2.0, "a"), cue(1, 3.0, 4.0, "b")];
+    let zero_length = vec![cue(0, 1.0, 1.0, "degenerate")];
+    let err = run_sync_to_reference(&drift, &zero_length, &mut |_| {})
+        .expect_err("a zero-duration reference must fail closed");
+    assert_eq!(err, "reference cues have no duration");
+
+    // Same for an inverted cue (`end < start`) and for a list where every cue is
+    // degenerate — the check is on the total duration, not on the count.
+    let inverted = vec![cue(0, 5.0, 2.0, "inverted")];
+    let err = run_sync_to_reference(&drift, &inverted, &mut |_| {})
+        .expect_err("an inverted reference cue must fail closed");
+    assert_eq!(err, "reference cues have no duration");
+    let all_degenerate = vec![
+        cue(0, 1.0, 1.0, "a"),
+        cue(1, 2.0, 2.0, "b"),
+        cue(2, 9.0, 4.0, "c"),
+    ];
+    let err = run_sync_to_reference(&drift, &all_degenerate, &mut |_| {})
+        .expect_err("an all-degenerate reference must fail closed");
+    assert_eq!(err, "reference cues have no duration");
+
+    // ONE cue with real duration is enough evidence: empty spans mixed in are
+    // dropped by the aligner's merge, exactly as upstream does.
+    let mixed = vec![
+        cue(0, 1.0, 1.0, "degenerate"),
+        cue(1, 0.0, 3.0, "real"),
+    ];
+    let out = run_sync_to_reference(&drift, &mixed, &mut |_| {})
+        .expect("one real reference cue must still sync");
+    assert_eq!(out.len(), drift.len(), "the drift track is warped, not dropped");
+    assert_eq!(out[0].text, "a");
+    assert_eq!(out[1].text, "b");
+}
+
+#[test]
 fn sync_to_audio_with_empty_cues_does_not_panic() {
     let sr = 8_000u32;
     let samples = silence_tone_silence(sr, 0.5, 1.0);
