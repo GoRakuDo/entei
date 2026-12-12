@@ -6,12 +6,14 @@ fn main() {
     // Android / non-Windows builds keep the plain tauri_build::build() path.
     //
     // Known limitation (kept deliberately): `#[cfg(windows)]` below is the
-    // **host** predicate, not the target. Every configuration this project
-    // builds is native (Windows, Android on Windows/Linux, Linux), so host and
-    // target agree. A Windows **cross**-build for a non-Windows target would
-    // wrongly attach a Windows manifest — switching to
-    // `#[cfg(target_os = "windows")]` would fix it, but nothing exercises that
-    // path (no cross target in CI), so the change could not be validated here.
+    // **host** predicate, not the target. What this project actually builds
+    // today is native — Windows on Windows, Android via a Linux/Termux or
+    // Windows host toolchain, Linux on Linux — so host and target agree in
+    // every configuration that has been tried. A **cross**-build of a
+    // non-Windows target FROM Windows would wrongly attach a Windows manifest;
+    // switching to `#[cfg(target_os = "windows")]` would fix that, but no
+    // cross target is exercised in CI, so the change could not be validated
+    // here. Cross-compiling is unsupported, not "native by definition".
     #[cfg(windows)]
     {
         let windows = tauri_build::WindowsAttributes::new()

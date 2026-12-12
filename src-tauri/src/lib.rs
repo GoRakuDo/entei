@@ -184,11 +184,20 @@ pub fn run() {
                 // timer, plus an `on_page_load` show below), but a hidden
                 // WebView can have rAF suspended AND the IPC round-trip can
                 // fail; without this the app would sit invisible forever with
-                // no trace. Showing an already-visible window is a no-op.
+                // no trace.
+                //
+                // The reveal is UNCONDITIONAL. Showing an already-visible
+                // window is a no-op, so a visibility test buys nothing — and
+                // the only sensible way to write one (`is_visible().
+                // unwrap_or(true)`) fails OPEN: with JS not running, the page
+                // load never finishing and `is_visible()` erroring, the guard
+                // read "already visible" and the window stayed hidden forever.
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
-                    if !window.is_visible().unwrap_or(true) {
-                        let _ = window.show();
+                    if let Err(error) = window.show() {
+                        eprintln!(
+                            "startup watchdog: failed to show the main window: {error}"
+                        );
                     }
                 });
             }
