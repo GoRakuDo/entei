@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the jimaku_sync_to_audio command without any pre-configured scope."
         },
         {
+          "description": "Enables the jimaku_sync_to_audio_from_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-jimaku-sync-to-audio-from-file",
+          "markdownDescription": "Enables the jimaku_sync_to_audio_from_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the jimaku_sync_to_audio_from_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-jimaku-sync-to-audio-from-file",
+          "markdownDescription": "Denies the jimaku_sync_to_audio_from_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the jimaku_sync_to_reference command without any pre-configured scope.",
           "type": "string",
           "const": "allow-jimaku-sync-to-reference",
@@ -367,10 +379,10 @@
           "markdownDescription": "Denies the subtitles_shift_cues_by_offset command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`\n- `allow-subtitles-shift-cues-by-offset`\n- `allow-jimaku-sync-to-reference`\n- `allow-jimaku-sync-to-audio`",
+          "description": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`\n- `allow-subtitles-shift-cues-by-offset`\n- `allow-jimaku-sync-to-reference`\n- `allow-jimaku-sync-to-audio`\n- `allow-jimaku-sync-to-audio-from-file`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`\n- `allow-subtitles-shift-cues-by-offset`\n- `allow-jimaku-sync-to-reference`\n- `allow-jimaku-sync-to-audio`"
+          "markdownDescription": "Default permissions for the subtitles plugin: native subtitle parsing, media filename parsing and LazySync offset estimation.\n#### This default permission set includes:\n\n- `allow-subtitles-parse`\n- `allow-subtitles-parse-filename`\n- `allow-subtitles-estimate-lazy-sync`\n- `allow-subtitles-shift-cues-by-offset`\n- `allow-jimaku-sync-to-reference`\n- `allow-jimaku-sync-to-audio`\n- `allow-jimaku-sync-to-audio-from-file`"
         }
       ]
     }

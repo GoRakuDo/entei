@@ -10,6 +10,7 @@ Default permissions for the subtitles plugin: native subtitle parsing, media fil
 - `allow-subtitles-shift-cues-by-offset`
 - `allow-jimaku-sync-to-reference`
 - `allow-jimaku-sync-to-audio`
+- `allow-jimaku-sync-to-audio-from-file`
 
 ## Permission Table
 
@@ -42,6 +43,32 @@ Enables the jimaku_sync_to_audio command without any pre-configured scope.
 <td>
 
 Denies the jimaku_sync_to_audio command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:allow-jimaku-sync-to-audio-from-file`
+
+</td>
+<td>
+
+Enables the jimaku_sync_to_audio_from_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`subtitles:deny-jimaku-sync-to-audio-from-file`
+
+</td>
+<td>
+
+Denies the jimaku_sync_to_audio_from_file command without any pre-configured scope.
 
 </td>
 </tr>

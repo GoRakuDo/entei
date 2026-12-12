@@ -32,11 +32,10 @@ import {
   findActiveCue,
   findActiveCues,
 } from '@/features/player/subtitle-reader';
-import { syncSubtitleToAudio, syncSubtitleToReference } from '@/features/player/subtitle-sync';
+import { syncSubtitleToAudio, syncSubtitleToReference, syncSubtitleToAudioFromFile } from '@/features/player/subtitle-sync';
 import { decodeToMono16k, readCappedPrefix } from '@/features/player/audio-decoder';
-import { routeSubtitleSync } from '@/features/player/subtitle-sync-gate';
+import { routeSubtitleSync, shouldUseEmbeddedAsReference } from '@/features/player/subtitle-sync-gate';
 import {
-  mpvExtractAudioPcm,
   mpvExtractSubtitleCues,
   mpvListSubtitleTracks,
   type ExtractedCue,
@@ -3767,13 +3766,38 @@ export default function PlayerApp() {
         }
       }
 
+      // A thin embedded extraction (libmpv exposes only the top-most rendered
+      // ASS event, so a heavily overlapped track yields far fewer cues than it
+      // has events) is NOT a trustworthy sync reference — fall back to audio.
+      // Toast the reason so the switch is never silent.
+      const mpvDurationValue = mpvDuration;
+      const embeddedUsableAsReference = shouldUseEmbeddedAsReference(
+        embeddedCues.length,
+        mpvDurationValue ?? 0,
+      );
+      if (
+        embeddedCues.length > 0 &&
+        !embeddedUsableAsReference &&
+        physicalPath
+      ) {
+        trace('player', 'embedded_subtitle_too_sparse', {
+          cueCount: embeddedCues.length,
+          durationSec: mpvDurationValue ?? 0,
+        });
+        notifySubtitleSyncError(
+          dictRef.current.playerUI.subtitleSyncEmbeddedTooSparse,
+        );
+      }
+
       const route = routeSubtitleSync({
         mode,
         torrentSessionActive: isTorrent,
         hasReferenceText: !!referenceText,
         mediaUrl,
         hasPhysicalPath: physicalPath !== null,
-        hasEmbeddedSubtitle: embeddedCues.length > 0,
+        // A sparse extraction is treated as if no embedded track existed so
+        // the router naturally steers toward audio sync.
+        hasEmbeddedSubtitle: embeddedCues.length > 0 && embeddedUsableAsReference,
       });
 
       if (route.kind === 'toast') {
@@ -3812,13 +3836,14 @@ export default function PlayerApp() {
       // route.kind === 'sub-to-audio'
       if (physicalPath) {
         // libmpv decodes every container Chromium cannot — MKV / FLAC / Opus
-        // included — so no `isWebAudioDecodableFile` gate here.
-        const { samples, sampleRate } =
-          await mpvExtractAudioPcm(physicalPath);
-        const synced = await syncSubtitleToAudio(
+        // included — so no `isWebAudioDecodableFile` gate here. The PCM is
+        // decoded and consumed in-process on the Rust side (`jimaku_sync_to_
+        // audio_from_file`); nothing crosses IPC, so peak memory stays flat
+        // regardless of runtime.
+        const synced = await syncSubtitleToAudioFromFile(
+          physicalPath,
           parsed.cues,
-          samples,
-          sampleRate,
+          null,
         );
         applySyncedCues(synced);
         return;
@@ -3852,6 +3877,7 @@ export default function PlayerApp() {
     applySyncedCues,
     isYouTubeStream,
     mediaUrl,
+    mpvDuration,
     runSync,
     torrentSession.active,
   ]);

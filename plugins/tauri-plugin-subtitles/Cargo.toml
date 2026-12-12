@@ -24,6 +24,18 @@ fancy-regex = "0.14"
 # sharper than the energy threshold on music/SFX). Optional so the crate still
 # builds — falling back to `EnergyVad` — when the feature is off.
 earshot = { version = "1", optional = true }
+# Subtitle-to-audio sync needs the media's PCM, which only libmpv can decode
+# (MKV / FLAC / Opus that Chromium's `decodeAudioData` cannot touch). The mpv
+# plugin exposes a **blocking, in-process** extractor that returns samples by
+# value on the Rust side, so the PCM never crosses IPC as JSON. A path
+# dependency (not a shared crate) is correct here and acyclic: the mpv plugin
+# does NOT depend on subtitles, and subtitles adds no dependency back. The
+# alternative — carving the extractor into a `crates/entei-mpv-extract`
+# shared crate — was rejected because `extract.rs` is tightly coupled to the
+# mpv plugin's private `ExtractionSession` / symbol-loading helpers; moving it
+# would mean exposing that plumbing or duplicating it, for no reuse benefit
+# (exactly one consumer).
+tauri-plugin-mpv = { path = "../tauri-plugin-mpv" }
 
 [features]
 default = ["earshot"]

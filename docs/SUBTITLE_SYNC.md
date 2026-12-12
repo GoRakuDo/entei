@@ -542,3 +542,64 @@ routeSubtitleSync(args: {
 - `tests/mpv-extract-client.test.ts`（7 件）: IPC コマンド id と snake_case 引数、`track_id` の既定 null / 明示値、`Float32Array` 変換、Tauri 外の明示エラー、異常応答の throw。
 - `tests/subtitle-sync-oom-guard.test.ts` に 5 件追加: 物理パスありで MKV → sub-to-audio（ゲート撤去）、物理パス + 内蔵字幕 → sub-to-sub、内蔵字幕のみ → sub-to-sub、audio モードで物理パスあり → sub-to-audio、物理パスなし MKV は従来 Toast。
 - 既存の `subtitle-sync.test.ts` / `subtitle-sync-oom-guard.test.ts`（旧分）/ `tauri-subtitles-bridge.test.ts` / `tauri-mpv-bridge.test.ts` は全て通過。
+
+## 13. libmpv `sub-text` の限界と薄い内蔵字幕のフォールバック（2026-12）
+
+### 13.1 `sub-text` は重なった ASS イベントの最上位 1 件しか返さない
+
+libmpv の `sub-text` プロパティは、同一時間帯に `Layer` で積み重なった ASS `Dialogue:` のうち
+**レンダリング対象の最上位 1 件**しか文字列として公開しない。ASS では複数の `Dialogue:` が
+同じ時間帯に重なるのが普通なので、構造的に重なった行は libmpv 経由では参照できない。
+
+実測（`[Erai-raws] Yani Neko - 01` track 9・23.7 分）:
+
+| 手段 | 抽出件数 | 所要時間 |
+| --- | --- | --- |
+| ffmpeg で `.ass` ダンプ（ground truth） | **261** Dialogue events | ~0.36 s |
+| libmpv `sub-start` / `sub-end` / `sub-text` を `sub-step 1` で送る | **73–98**（実行ごとに非決定的） | < 1 s |
+
+取り分は全体の約 35%。さらにこの libmpv ビルド（Entei 同梱 `libmpv-2.dll`・v0.42.0・encoder なし）
+では `--o` / `encode-begin` が `invalid parameter` を返すため、`dump-subs` 相当の全イベント取得
+ルートも使えない。ffmpeg サブプロセスは一時的に実装したが、**「新しい外部依存を増やさない」方針
+により撤去**した（`plugins/tauri-plugin-mpv/src/ffmpeg_extract.rs` と `src/bin/probe.rs` は削除、
+`lib.rs` の `pub mod ffmpeg_extract;` も削除）。上記の 261 vs 73-98 の実測値は、このモジュールが
+存在した期間に得られた知見としてここに残す。
+
+### 13.2 薄い場合は音声ベース同期へ自動フォールバック
+
+内蔵字幕を参照として使うかは Web 側の純関数
+`shouldUseEmbeddedAsReference(cueCount, durationSec)`
+（`apps/web/src/features/player/subtitle-sync-gate.ts`）が判定する。
+
+- 判定: `cueCount >= 30 && cueCount >= durationSec / 30`
+  - 1422 s（23.7 分）なら **47.4 件以上**必要（実際の境界は 47=false / 48=true）。
+- `durationSec` が `0` / 非有限なら `cueCount >= 30` のみで判定（duration 未確定でも dense な
+  トラックを弾かない安全側）。
+- `false` の場合、`PlayerApp.tsx#handleSyncSubtitle` は **内蔵字幕を参照に使わず**
+  `jimaku_sync_to_audio_from_file`（音声ベース同期）へ回し、**トーストで理由を明示**する
+  （i18n キー `subtitleSyncEmbeddedTooSparse`・`ja` / `en` / `id` の 3 言語で追加）。
+
+`routeSubtitleSync` には「疎な内蔵字幕は存在しないものとして扱う」フラグ
+（`hasEmbeddedSubtitle: embeddedCues.length > 0 && embeddedUsableAsReference`）を渡し、router が
+自然に音声経路へ誘導するようにしている。
+
+### 13.3 ffmpeg は同梱しない方針
+
+字幕の完全抽出が必要になった場合の選択肢として:
+
+- (a) EBML パーサを自前で書く（MKV の `Segments` → `Tracks` → `BlockGroup` を直接読む）
+- (b) ffmpeg を同梱する
+
+の 2 つがあるが、いずれも**新しい外部依存を増やす**ため現時点では採用しない。libmpv で抽出できる
+cue が薄い場合は音声ベース同期へフォールバックする方が、依存を増やさずに同期品質を保てる。
+
+### 13.4 音声 PCM は Rust 内で閉じ、ピークメモリは尺に比例しない
+
+`jimaku_sync_to_audio_from_file`（`plugins/tauri-plugin-subtitles/src/lib.rs`）は PCM を
+**Rust 内に閉じ込めて** VAD → align まで通し、Web 側には再タイミング済み cue 列だけを返す。
+旧 `mpv_extract_audio_pcm`（IPC で PCM を JSON として往復）は 4 時間尺で ~920 MB の `Vec<f32>` を
+確保し Android では OOM していたが、現行経路では PCM が IPC を跨がないため尺に比例しない。
+
+**本タスクでの実測**: 上記の PCM 経路について 4 時間相当の連結 WAV を用いたピークメモリ測定は
+**未計測**（外部計測 crate の build が 5 分でタイムアウト）。`extract.rs` の module doc に残る
+既知の実測（5.7 分トラックを ~9 秒で WAV 化）のみが参考値。

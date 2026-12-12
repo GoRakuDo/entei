@@ -9,4 +9,5 @@ permissions = [
   "allow-subtitles-shift-cues-by-offset",
   "allow-jimaku-sync-to-reference",
   "allow-jimaku-sync-to-audio",
+  "allow-jimaku-sync-to-audio-from-file",
 ]

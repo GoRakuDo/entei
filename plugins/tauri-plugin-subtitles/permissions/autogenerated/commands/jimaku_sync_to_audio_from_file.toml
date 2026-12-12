@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-jimaku-sync-to-audio-from-file"
+description = "Enables the jimaku_sync_to_audio_from_file command without any pre-configured scope."
+commands.allow = ["jimaku_sync_to_audio_from_file"]
+
+[[permission]]
+identifier = "deny-jimaku-sync-to-audio-from-file"
+description = "Denies the jimaku_sync_to_audio_from_file command without any pre-configured scope."
+commands.deny = ["jimaku_sync_to_audio_from_file"]

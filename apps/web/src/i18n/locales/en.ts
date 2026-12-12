@@ -331,6 +331,8 @@ export const en: Dictionary = {
     subtitleSyncNoSubtitle: 'No subtitle loaded',
     subtitleSyncAudioUnavailable:
       'Audio-based sync is unavailable for torrents. Use subtitle mode.',
+    subtitleSyncEmbeddedTooSparse:
+      'Built-in subs are too sparse — syncing to audio instead.',
     // Tracker (IMMERSION_TRACKER Stage 2b)
     trackerLabel: 'Tracker',
     trackerOn: 'ON',

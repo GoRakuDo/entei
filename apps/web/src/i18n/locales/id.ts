@@ -329,6 +329,8 @@ export const id: Dictionary = {
     subtitleSyncNoSubtitle: 'Tidak ada subtitle yang dimuat',
     subtitleSyncAudioUnavailable:
       'Sinkronisasi berbasis suara tidak tersedia untuk torrent. Gunakan mode subtitle.',
+    subtitleSyncEmbeddedTooSparse:
+      'Subtitle bawaan terlalu sedikit — menyinkronkan ke audio.',
     trackerLabel: 'Tracker',
     trackerOn: 'HIDUP',
     trackerOff: 'MATI',

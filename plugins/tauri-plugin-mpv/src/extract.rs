@@ -80,6 +80,10 @@ pub struct EmbeddedTrack {
 }
 
 /// Decoded audio, downsampled to 16 kHz mono f32.
+///
+/// `samples` stays on the caller's side of the IPC boundary: the whole point of
+/// the shared entry point below is that another plugin (or a command) can hold
+/// these samples in Rust and never serialize them to JSON.
 #[derive(Debug, Serialize)]
 pub struct AudioPcm {
     pub sample_rate: u32,
@@ -339,14 +343,64 @@ pub(crate) fn list_subtitle_tracks(path: &str) -> Result<Vec<EmbeddedTrack>, Mpv
 // Cue extraction
 // ----------------------------------------------------------------------
 
-/// Build the `sub-step` command sequence used to walk a subtitle track to EOF.
+/// Build the `sub-step` command sequence used by the stepping-only fallback
+/// cue walk (used when the file has no audio track to pace the demuxer with).
 ///
 /// Pure function so the command contract is testable without libmpv: the
-/// extractor issues `max_steps` pairs of `["sub-step","1"]`. Each step advances
-/// to the next cue; the extractor stops early once `sub-start` stops changing
-/// (EOF), so `max_steps` is only an upper bound.
+/// extractor issues `max_steps` pairs of `["sub-step","1"]`.
 pub(crate) fn sub_step_sequence(max_steps: usize) -> Vec<[&'static str; 2]> {
     (0..max_steps).map(|_| ["sub-step", "1"]).collect()
+}
+
+/// What the extractor observed after issuing one `sub-step`.
+///
+/// Pure data so the stop decision is unit-testable without libmpv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepObservation {
+    /// libmpv's `eof-reached` property read after the step.
+    pub eof_reached: bool,
+    /// Whether the `sub-step` command itself returned an error.
+    pub step_failed: bool,
+    /// How many consecutive steps `sub-start` has held the same value,
+    /// including this one (a run of identical timestamps).
+    pub same_start_streak: u32,
+}
+
+/// Number of consecutive identical `sub-start` values that means "stepped past
+/// the last cue". This is the ONLY dependable EOF signal in a throwaway
+/// headless session — verified on `Yani Neko - 01` (track 9):
+///
+/// - `sub-step` keeps returning `Ok` past the final cue (no `-4`), and
+/// - `eof-reached` stays `"no"` indefinitely (the headless demuxer never
+///   reports it), while
+/// - `sub-start` freezes at the last timestamp forever (observed 1869+ steps).
+///
+/// The threshold just has to clear the *legitimate* stall from overlapping ASS
+/// cues sharing one timestamp. The widest overlap cluster in the probe held for
+/// 16 steps; 200 leaves >12× margin before flagging EOF, while still stopping
+/// (at ~200 × ~5 ms/step) long before the [`MAX_SUB_STEPS`] cap.
+const STALL_EOF_STEPS: u32 = 200;
+
+/// Whether the cue-stepping loop should stop after a step.
+///
+/// Stops when the walk has run off the end of the track: the stall streak
+/// exceeds [`STALL_EOF_STEPS`], the demuxer reports EOF, or `sub-step` errors.
+/// Critically, a *short* stall in `sub-start` is **not** EOF: overlapping ASS
+/// events make `sub-start` repeat across several real, distinct cues, which is
+/// exactly what a low threshold used to misread as end-of-file (a 23-min
+/// episode was truncated to 14 cues at the first cluster).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepDecision {
+    Continue,
+    Stop,
+}
+
+pub(crate) fn decide_step(obs: StepObservation) -> StepDecision {
+    if obs.step_failed || obs.eof_reached || obs.same_start_streak >= STALL_EOF_STEPS {
+        StepDecision::Stop
+    } else {
+        StepDecision::Continue
+    }
 }
 
 /// Upper bound on cue-advance steps per extraction. An episode carries a few
@@ -354,10 +408,15 @@ pub(crate) fn sub_step_sequence(max_steps: usize) -> Vec<[&'static str; 2]> {
 /// an unchanged `sub-start`), so this is a safety cap, not a precision knob.
 const MAX_SUB_STEPS: usize = 20_000;
 
+/// Wall-clock ceiling on the paced cue walk. The paced path reaches END_FILE
+/// in ~9 s on a 23.7-min episode; this is a generous bound, not a target.
+const SUB_CUE_TIMEOUT_SECS: u64 = 60;
+
 /// Extract every cue from one embedded subtitle track.
 ///
-/// `track_id` selects the track; `None` prefers Japanese and falls back to the
-/// first subtitle track.
+/// `track_id` selects the subtitle track; `None` prefers Japanese and falls
+/// back to the first subtitle track. Returns plain-text cues (ASS tags
+/// stripped by libmpv) sorted by start time.
 pub(crate) fn extract_subtitle_cues(
     path: &str,
     track_id: Option<i64>,
@@ -371,62 +430,167 @@ pub(crate) fn extract_subtitle_cues(
             detail: "the file has no embedded subtitle tracks".to_string(),
         });
     }
-    let resolved = track_id.unwrap_or_else(|| {
-        pick_preferred_track(&tracks).unwrap_or(tracks[0].id)
-    });
+    let resolved = track_id
+        .unwrap_or_else(|| pick_preferred_track(&tracks).unwrap_or(tracks[0].id));
+
+    // A pacing audio track is what makes full enumeration possible: the pcm
+    // AO consumes samples at full speed, dragging the demuxer through the
+    // whole file in seconds. Without it the demuxer stalls at the first
+    // buffered region (~89 s on the probe file) and only a handful of cues
+    // render. Resolve a Japanese-preferred audio track up front.
+    let audio_session = ExtractionSession::create(&[])?;
+    let count = audio_session.load_and_wait_tracks(path)?;
+    let mut audio_tracks = Vec::new();
+    for index in 0..count {
+        let prefix = format!("track-list/{index}/");
+        if audio_session
+            .get_property(&format!("{prefix}type"))
+            .as_deref()
+            == Some("audio")
+        {
+            audio_tracks.push(read_track(&audio_session, index));
+        }
+    }
+    drop(audio_session);
+    if audio_tracks.is_empty() {
+        // Nothing to pace the demuxer with — fall back to the (slower, less
+        // complete) stepping-only walk rather than failing outright.
+        return extract_cues_by_stepping(path, resolved);
+    }
+    let aid = pick_preferred_track(&audio_tracks).unwrap_or(audio_tracks[0].id);
 
     let sid = resolved.to_string();
-    let session = ExtractionSession::create(&[("sid", &sid)])?;
+    let aid_s = aid.to_string();
+    // Pacing audio goes to a throwaway wav we discard; it must not clobber
+    // the shared extraction temp path.
+    let pcm_path = std::env::temp_dir().join(format!(
+        "entei-sub-cues-{}.wav",
+        std::process::id()
+    ));
+    let pcm_str = pcm_path
+        .to_str()
+        .ok_or_else(|| {
+            MpvError::Invalid("temporary audio path is not valid UTF-8".to_string())
+        })?
+        .to_string();
+
+    let session = ExtractionSession::create(&[
+        ("sid", &sid.as_str()),
+        ("vid", "no"),
+        ("ao", "pcm"),
+        ("ao-pcm-file", &pcm_str),
+        ("aid", &aid_s),
+        ("idle", "no"),
+        ("keep-open", "no"),
+        ("pause", "no"),
+    ])?;
     session.load_and_wait_ready(path)?;
+    let _ = session.command(&["seek", "0", "absolute"]);
 
-    // Rewind to the start and hold on the first cue.
-    session.command(&["seek", "0", "absolute"])?;
-    std::thread::sleep(Duration::from_millis(300));
-
-    let mut cues = Vec::new();
-    let mut last_start: Option<String> = None;
-    let mut unchanged = 0;
+    let mut cues: Vec<ExtractedCue> = Vec::new();
+    // Overlapping ASS events re-render an identical (start, end, text) at
+    // several clock ticks (a 1 s event at a fine step renders ~20×). De-dup
+    // against EVERY cue seen so far, not just the previous one: when two
+    // events alternate on top, the previous key flips A→B→A, which a
+    // consecutive-only check would re-record. A `HashSet` of keys keeps one
+    // copy of each distinct rendering. Distinct cues that merely share a
+    // timestamp are kept (their text differs).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let started = Instant::now();
-    for step in sub_step_sequence(MAX_SUB_STEPS) {
-        let start = session.get_property("sub-start");
-        let end = session.get_property("sub-end");
-        let text = session.get_property("sub-text");
-        if let Some(body) = text {
-            if !body.is_empty() {
+    while started.elapsed() < Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
+        let start = session.get_property("sub-start").unwrap_or_default();
+        let end = session.get_property("sub-end").unwrap_or_default();
+        let text = session.get_property("sub-text").unwrap_or_default();
+        if !text.is_empty() {
+            let key = format!("{start}|{end}|{text}");
+            if seen.insert(key) {
                 cues.push(ExtractedCue {
-                    start: start
-                        .as_deref()
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                        .unwrap_or(0.0),
-                    end: end
-                        .as_deref()
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                        .unwrap_or(0.0),
-                    text: body,
+                    start: start.trim().parse().unwrap_or(0.0),
+                    end: end.trim().parse().unwrap_or(0.0),
+                    text,
                 });
             }
         }
-        // EOF: `sub-start` unchanged (None or the same) for several steps.
-        if start == last_start {
-            unchanged += 1;
-            if unchanged >= 5 {
+        // Safety: live handle, bound symbol; only `event_id` is read.
+        let event = unsafe { (session.wait_event)(session.handle, 0.0) };
+        if !event.is_null() {
+            let id = unsafe { (*(event as *const MpvEvent)).event_id };
+            if id == MPV_EVENT_END_FILE || id == MPV_EVENT_IDLE || id == MPV_EVENT_SHUTDOWN {
                 break;
             }
-        } else {
-            unchanged = 0;
-        }
-        last_start = start;
-        let op = [step[0], step[1]];
-        if session.command(&op).is_err() {
-            break;
-        }
-        if started.elapsed() > Duration::from_secs(120) {
-            return Err(MpvError::Command {
-                op: "extract cues".to_string(),
-                detail: "timed out stepping through subtitles".to_string(),
-            });
         }
     }
+    // The temporary wav is ours: remove it whichever way we got here.
+    let _ = std::fs::remove_file(&pcm_path);
+    cues.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    cues.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.text == b.text);
+    Ok(cues)
+}
+
+/// Fallback cue walk used only when the file has no audio track to pace the
+/// demuxer with. Steps `sub-step` from the start and stops once `sub-start`
+/// has held still for [`STALL_EOF_STEPS`] steps (run-off-the-end) or the
+/// wall-clock ceiling is hit. Returns whatever cues were reachable — strictly
+/// fewer than the paced path, but never an error.
+fn extract_cues_by_stepping(path: &str, track_id: i64) -> Result<Vec<ExtractedCue>, MpvError> {
+    let sid = track_id.to_string();
+    let session = ExtractionSession::create(&[("sid", &sid)])?;
+    session.load_and_wait_ready(path)?;
+    let _ = session.command(&["seek", "0", "absolute"]);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut cues = Vec::new();
+    let mut last_key = String::new();
+    let mut stall: u32 = 0;
+    let mut last_start = String::new();
+    let started = Instant::now();
+    for _ in sub_step_sequence(MAX_SUB_STEPS) {
+        let start = session.get_property("sub-start").unwrap_or_default();
+        let end = session.get_property("sub-end").unwrap_or_default();
+        let text = session.get_property("sub-text").unwrap_or_default();
+        if !text.is_empty() {
+            let key = format!("{start}|{end}|{text}");
+            if key != last_key {
+                cues.push(ExtractedCue {
+                    start: start.trim().parse().unwrap_or(0.0),
+                    end: end.trim().parse().unwrap_or(0.0),
+                    text,
+                });
+                last_key = key;
+            }
+        }
+        if start == last_start && !start.is_empty() {
+            stall += 1;
+        } else {
+            stall = 0;
+        }
+        last_start = start.clone();
+        if decide_step(StepObservation {
+            eof_reached: session
+                .get_property("eof-reached")
+                .map(|v| v.trim() == "yes")
+                .unwrap_or(false),
+            step_failed: false, // a sub-step error is surfaced by the loop below
+            same_start_streak: stall,
+        }) == StepDecision::Stop
+        {
+            break;
+        }
+        let _ = session.command(&["sub-step", "1"]);
+        if started.elapsed() > Duration::from_secs(SUB_CUE_TIMEOUT_SECS) {
+            break;
+        }
+    }
+    cues.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    cues.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.text == b.text);
     Ok(cues)
 }
 
@@ -563,6 +727,19 @@ fn downsample_to_16k(samples: &[f32], source_rate: u32) -> Vec<f32> {
     out
 }
 
+/// Extract the primary audio track as 16 kHz mono f32, **blocking** the
+/// calling thread.
+///
+/// This is the in-process entry point other plugins call so audio stays on
+/// the Rust side of the IPC boundary: the samples are returned by value and
+/// never serialized to JSON. Spawn it on a blocking thread (`spawn_blocking`)
+/// rather than calling from an async context.
+///
+/// `track_id = None` prefers Japanese audio, falling back to the first track.
+pub fn extract_audio_pcm_blocking(path: &str, track_id: Option<i64>) -> Result<AudioPcm, String> {
+    extract_audio_pcm(path, track_id).map_err(|err| err.message())
+}
+
 /// Extract the primary audio track as 16 kHz mono f32.
 pub(crate) fn extract_audio_pcm(path: &str, track_id: Option<i64>) -> Result<AudioPcm, MpvError> {
     // Enumerate audio tracks to resolve `track_id = None` (prefer Japanese).
@@ -695,6 +872,60 @@ mod tests {
             assert_eq!(*pair, ["sub-step", "1"]);
         }
         assert!(sub_step_sequence(0).is_empty());
+    }
+
+    #[test]
+    fn eof_stops_the_walk() {
+        // `eof-reached = yes` ends the walk.
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: true,
+                step_failed: false,
+                same_start_streak: 0,
+            }),
+            StepDecision::Stop
+        );
+        // So does a failed `sub-step` command.
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                step_failed: true,
+                same_start_streak: 0,
+            }),
+            StepDecision::Stop
+        );
+        // A long stall in `sub-start` (run-off-the-end) stops the walk.
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                step_failed: false,
+                same_start_streak: 200,
+            }),
+            StepDecision::Stop
+        );
+    }
+
+    #[test]
+    fn a_short_sub_start_stall_is_not_eof() {
+        // Overlapping ASS cues make `sub-start` repeat across real, distinct
+        // cues. The widest probe cluster held 16 steps; well under the
+        // threshold, so the walk must continue and not truncate mid-file.
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                step_failed: false,
+                same_start_streak: 16,
+            }),
+            StepDecision::Continue
+        );
+        assert_eq!(
+            decide_step(StepObservation {
+                eof_reached: false,
+                step_failed: false,
+                same_start_streak: 199,
+            }),
+            StepDecision::Continue
+        );
     }
 
     #[test]

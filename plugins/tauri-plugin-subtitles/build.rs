@@ -5,6 +5,7 @@ const COMMANDS: &[&str] = &[
     "subtitles_shift_cues_by_offset",
     "jimaku_sync_to_reference",
     "jimaku_sync_to_audio",
+    "jimaku_sync_to_audio_from_file",
 ];
 
 fn main() {

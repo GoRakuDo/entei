@@ -18,6 +18,7 @@
 
 import {
   jimakuSyncToAudio as syncToAudio,
+  jimakuSyncToAudioFromFile as syncToAudioFromFile,
   jimakuSyncToReference as syncToReference,
   type JimakuSyncProgress,
 } from './jimaku-sync-client';
@@ -56,6 +57,23 @@ export function syncSubtitleToAudio(
   options: SubtitleSyncOptions = {},
 ): Promise<SubtitleCue[]> {
   return syncToAudio(driftCues, samples, sampleRate, {
+    onProgress: (p) => options.onProgress?.(p.stage, p.fraction),
+  });
+}
+
+/**
+ * Align a subtitle's cues to speech in a LOCAL FILE's own audio track,
+ * decoded in-process on the Rust side (PCM never crosses IPC). Use this for
+ * MKV / long files where materialising PCM in the webview is wasteful.
+ * `trackId` is an mpv audio track id; `null` lets the engine prefer Japanese.
+ */
+export function syncSubtitleToAudioFromFile(
+  path: string,
+  driftCues: SubtitleCue[],
+  trackId: number | null,
+  options: SubtitleSyncOptions = {},
+): Promise<SubtitleCue[]> {
+  return syncToAudioFromFile(path, driftCues, trackId, {
     onProgress: (p) => options.onProgress?.(p.stage, p.fraction),
   });
 }

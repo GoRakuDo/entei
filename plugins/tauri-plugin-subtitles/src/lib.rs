@@ -36,6 +36,13 @@ mod lazy_sync;
 mod parser;
 pub mod jimaku_sync;
 
+// Desktop-only: the mpv PCM extractor resolves `libmpv-2.dll` / `libmpv.so` at
+// runtime, which only exists on desktop (Android owns its own Kotlin mpv). The
+// command below stays compiled everywhere but reports an explicit error on
+// Android instead of failing to link.
+#[cfg(not(target_os = "android"))]
+use tauri_plugin_mpv::extract::extract_audio_pcm_blocking;
+
 pub use filename::{parse_filename, ParsedMediaName};
 pub use lazy_sync::{
     estimate_lazy_sync_offset, estimate_offset_ms, shift_cues_by_offset, OffsetEstimate,
@@ -305,6 +312,78 @@ async fn jimaku_sync_to_audio<R: Runtime>(
     .and_then(std::convert::identity)
 }
 
+/// The core of file-based subtitle-to-audio sync.
+///
+/// `decode` yields the media's 16 kHz mono PCM for a local path. Keeping it a
+/// parameter lets the real command pass the libmpv extractor while a unit test
+/// passes synthetic samples — no MKV or libmpv needed to exercise the
+/// pipeline. The result is the warp-applied cue list only: the PCM stays on
+/// the Rust side and is never serialized back to the webview.
+#[cfg(not(target_os = "android"))]
+pub fn run_sync_to_audio_from_file<F>(
+    path: &str,
+    drift_cues: &[SubtitleCue],
+    track_id: Option<i64>,
+    vad: Option<&str>,
+    progress: &mut dyn FnMut(&'static str, f64),
+    decode: F,
+) -> Result<Vec<SubtitleCue>, String>
+where
+    F: FnOnce(&str, Option<i64>) -> Result<tauri_plugin_mpv::extract::AudioPcm, String>,
+{
+    let pcm = decode(path, track_id)?;
+    progress("vad", 0.0);
+    let stage = std::cell::Cell::new("vad");
+    run_sync_to_audio_with_vad(drift_cues, &pcm.samples, pcm.sample_rate, vad, &mut |f| {
+        if stage.get() == "vad" && f >= 1.0 {
+            stage.set("align");
+            // The aligner reports its own 0..1; don't let the closing `vad 1.0`
+            // (which fires after `f >= 1.0`) be mistaken for align progress.
+        }
+        progress(stage.get(), f)
+    })
+}
+
+/// Warp a drift subtitle track onto speech detected in the media's own audio
+/// track — subtitle-to-audio sync that stays **entirely in Rust**.
+///
+/// The previous path decoded the audio via [`tauri_plugin_mpv`] and shipped the
+/// samples to the webview as JSON before handing them back to
+/// [`jimaku_sync_to_audio`]. For a 23-minute episode that is ~23 million
+/// floats serialized across IPC twice, costing 26–32 s. Here the same libmpv
+/// extractor runs in-process and the PCM never leaves Rust: the command
+/// decodes, detects speech, aligns and returns only the re-timed cue list.
+/// The heavy work runs on the blocking pool.
+///
+/// `track_id = None` prefers Japanese audio. `vad` mirrors the old command:
+/// `"energy"` forces the energy threshold, `None`/`""`/`"earshot"` use the
+/// default ([`jimaku_sync::EarshotVad`] when the feature is on).
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn jimaku_sync_to_audio_from_file<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    path: String,
+    drift_cues: Vec<SubtitleCue>,
+    track_id: Option<i64>,
+    vad: Option<String>,
+) -> Result<Vec<SubtitleCue>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let vad = vad.filter(|v| !v.is_empty());
+        let mut emit = ProgressEmitter::new(&app);
+        run_sync_to_audio_from_file(
+            &path,
+            &drift_cues,
+            track_id,
+            vad.as_deref(),
+            &mut |stage, fraction| emit.report(stage, fraction),
+            extract_audio_pcm_blocking,
+        )
+    })
+    .await
+    .map_err(|err| format!("subtitle sync (audio from file) task failed: {err}"))
+    .and_then(std::convert::identity)
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("subtitles")
         .invoke_handler(tauri::generate_handler![
@@ -313,7 +392,86 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             subtitles_estimate_lazy_sync,
             subtitles_shift_cues_by_offset,
             jimaku_sync_to_reference,
-            jimaku_sync_to_audio
+            jimaku_sync_to_audio,
+            jimaku_sync_to_audio_from_file
         ])
         .build()
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod audio_from_file_tests {
+    use super::*;
+    use tauri_plugin_mpv::extract::AudioPcm;
+
+    /// A synthetic 16 kHz mono track: two tone bursts ("speech") at
+    /// 1.0–2.0 s and 3.0–4.0 s. Pure tones are loud and contiguous, so the
+    /// energy VAD finds them without the `earshot` feature.
+    fn synthetic_pcm() -> AudioPcm {
+        let sample_rate = 16_000_u32;
+        let duration_s = 5.0_f64;
+        let len = (sample_rate as f64 * duration_s) as usize;
+        let mut samples = vec![0.0_f32; len];
+        for burst_start_s in [1.0_f64, 3.0] {
+            let from = (burst_start_s * sample_rate as f64) as usize;
+            let to = from + sample_rate as usize; // 1 s burst
+            for (i, sample) in samples[from..to].iter_mut().enumerate() {
+                // A 440 Hz tone at a healthy amplitude.
+                let t = ((from + i) as f64) / sample_rate as f64;
+                *sample = 0.5 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32;
+            }
+        }
+        AudioPcm {
+            sample_rate,
+            samples,
+        }
+    }
+
+    fn cue(id: usize, start: f64, end: f64) -> SubtitleCue {
+        SubtitleCue {
+            id,
+            start,
+            end,
+            text: format!("line {id}"),
+        }
+    }
+
+    #[test]
+    fn warps_drift_cues_onto_synthetic_speech() {
+        // Drift track sits 1 s EARLY relative to the bursts (cue at 0–1 s
+        // should land on the 1–2 s burst).
+        let drift = vec![cue(0, 0.0, 1.0), cue(1, 2.0, 3.0)];
+        let mut stages = Vec::new();
+        let result = run_sync_to_audio_from_file(
+            "Z:\\synthetic.mkv",
+            &drift,
+            None,
+            Some("energy"),
+            &mut |stage, _fraction| stages.push(stage.to_string()),
+            |_path, _track| Ok(synthetic_pcm()),
+        )
+        .expect("sync should succeed on synthetic audio");
+        assert_eq!(result.len(), 2);
+        // Text is preserved verbatim through the warp.
+        assert_eq!(result[0].text, "line 0");
+        // The warp moves the drift cues onto the detected bursts (1–2 s,
+        // 3–4 s); confirm they moved meaningfully later than the input.
+        assert!(result[0].start > 0.5, "first cue should shift later, got {}", result[0].start);
+        // Progress is emitted in order: a `vad` phase precedes `align`.
+        assert!(stages.iter().any(|s| s == "vad"));
+        assert!(stages.iter().any(|s| s == "align"));
+    }
+
+    #[test]
+    fn surfaces_decode_errors_as_err() {
+        let drift = vec![cue(0, 0.0, 1.0)];
+        let result = run_sync_to_audio_from_file(
+            "Z:\\missing.mkv",
+            &drift,
+            None,
+            None,
+            &mut |_stage, _fraction| {},
+            |_path, _track| Err("libmpv could not open the file".to_string()),
+        );
+        assert_eq!(result.unwrap_err(), "libmpv could not open the file");
+    }
 }

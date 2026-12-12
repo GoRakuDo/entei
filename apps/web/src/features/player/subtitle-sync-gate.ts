@@ -11,6 +11,30 @@
 
 import { isWebAudioDecodableFile } from './audio-decoder';
 
+/**
+ * An embedded subtitle track is only a trustworthy reference when it covers
+ * the runtime densely enough. libmpv exposes the top-most rendered ASS event
+ * only, so a heavily overlapped track yields far fewer cues than it has
+ * events (measured: 98 of 261 on a 24-minute episode). A thin extraction is
+ * therefore NOT used as the sync reference — the caller falls back to
+ * audio-based sync instead.
+ *
+ * `durationSec <= 0` / non-finite (duration not yet known) degrades to the
+ * absolute floor alone, so an unknown runtime never blocks a dense track.
+ */
+export function shouldUseEmbeddedAsReference(
+  cueCount: number,
+  durationSec: number,
+): boolean {
+  // Absolute floor: below this the track is too sparse to anchor a sync
+  // regardless of runtime.
+  if (cueCount < 30) return false;
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return true;
+  // Density floor: ~1 cue per 30 s of runtime. A 24-min episode (1422 s)
+  // needs >= 48 cues; the measured 73–98 clears it, a sparse 20 does not.
+  return cueCount >= durationSec / 30;
+}
+
 /** Which concrete action `handleSyncSubtitle` should take. */
 export type SubtitleSyncRoute =
   | { kind: 'sub-to-sub' }

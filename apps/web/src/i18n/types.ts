@@ -143,6 +143,8 @@ export interface Dictionary {
     subtitleSyncNoSubtitle: string;
     /** Audio-based subtitle sync is unavailable for torrents. */
     subtitleSyncAudioUnavailable: string;
+    /** Embedded subtitle track too sparse; falling back to audio sync. */
+    subtitleSyncEmbeddedTooSparse: string;
     // P1: jimaku.cc subtitle integration
     jimakuHeading: string;
     jimakuDesc: string;

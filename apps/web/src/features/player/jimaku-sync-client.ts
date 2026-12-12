@@ -35,6 +35,8 @@ const JIMAKU_SYNC_PROGRESS_EVENT = 'jimaku-sync:progress';
 /** The exact command ids the plugin registers (a typo here fails silently). */
 const CMD_SYNC_TO_REFERENCE = 'plugin:subtitles|jimaku_sync_to_reference';
 const CMD_SYNC_TO_AUDIO = 'plugin:subtitles|jimaku_sync_to_audio';
+const CMD_SYNC_TO_AUDIO_FROM_FILE =
+  'plugin:subtitles|jimaku_sync_to_audio_from_file';
 
 /** Coerce one raw IPC cue into a `SubtitleCue`, or null when malformed. */
 function normalizeCue(raw: unknown): SubtitleCue | null {
@@ -161,6 +163,45 @@ export async function jimakuSyncToAudio(
       // PCM window is not inflated into a JSON number array over IPC.
       pcm_f32le: samplesToPcmF32Le(samples),
       sample_rate: sampleRate,
+    });
+    return normalizeCues(raw);
+  } finally {
+    unlisten?.();
+  }
+}
+
+/**
+ * Align a drift subtitle track onto speech in a LOCAL FILE's own audio track,
+ * decoding the PCM in-process on the Rust side (no PCM crosses IPC). This is
+ * the low-memory path: a 4-hour film does not materialise its samples in the
+ * webview.
+ *
+ * `trackId` is an mpv subtitle/audio track id; `null` lets the engine prefer
+ * the Japanese audio track. `vad` mirrors `jimakuSyncToAudio`.
+ */
+export async function jimakuSyncToAudioFromFile(
+  path: string,
+  driftCues: SubtitleCue[],
+  trackId: number | null,
+  opts?: { onProgress?: (p: JimakuSyncProgress) => void },
+): Promise<SubtitleCue[]> {
+  if (!isTauri()) {
+    throw new Error('subtitle sync requires the Entei app');
+  }
+  let unlisten: (() => void) | null = null;
+  try {
+    unlisten = await subscribeProgress((p) => opts?.onProgress?.(p));
+  } catch {
+    /* Progress is best-effort: a missing event bridge must not fail the sync. */
+  }
+  try {
+    const raw = await tracedInvoke(CMD_SYNC_TO_AUDIO_FROM_FILE, {
+      path,
+      drift_cues: driftCues.map(toWireCue),
+      track_id: trackId,
+      // Rust treats `None` / `""` the same (default EarshotVad); omit when
+      // unset so the payload stays minimal.
+      vad: null,
     });
     return normalizeCues(raw);
   } finally {
