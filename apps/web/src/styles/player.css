@@ -1196,7 +1196,7 @@ html.entei-native-video .entei-player-video {
 .entei-player-error-text {
   font-family: var(--entei-font-body);
   font-size: 0.875rem;
-  color: var(--entei-destructive-foreground);
+  color: var(--entei-text);
   text-align: center;
 }
 
@@ -1601,7 +1601,7 @@ html.entei-native-video .entei-player-video {
 .entei-controls-media-name {
   font-family: var(--entei-font-system);
   font-size: 0.8125rem;
-  color: oklch(100% 0 0deg / 0.9);
+  color: var(--entei-text);
   text-shadow: 0 1px 3px oklch(0% 0 0deg / 0.5);
   max-width: 50%;
   overflow: hidden;

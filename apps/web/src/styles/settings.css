@@ -2703,7 +2703,7 @@
 }
 .entei-anki-marker-combobox-chevron:hover {
   opacity: 1;
-  color: var(--entei-text-primary);
+  color: var(--entei-text);
 }
 .entei-anki-marker-combobox-chevron:focus-visible {
   outline: 2px solid var(--entei-focus-ring);

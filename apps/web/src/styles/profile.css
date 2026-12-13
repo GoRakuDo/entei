@@ -286,12 +286,12 @@
 
 .entei-profile-tabs-list [data-slot='tabs-trigger']:hover {
   background-color: var(--entei-btn-color);
-  color: oklch(0.94 0.015 265deg);
+  color: var(--entei-text);
 }
 
 .entei-profile-tabs-list [data-slot='tabs-trigger'][data-state='active'] {
   background-color: var(--entei-btn-color);
-  color: oklch(0.97 0.01 265deg);
+  color: var(--entei-text);
   font-weight: 600;
 }
 

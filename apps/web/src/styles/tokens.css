@@ -30,11 +30,11 @@
   --entei-surface-elevated: oklch(30.96% 0.15 271.29deg);
 
   /* --- 2. Typography (文字テキスト) --- */
-  /* Strong white — reserved for prominent headings and emphasized titles only. */
-  --entei-text-primary: oklch(95% 0.005 285deg);
-  /* Off-white — base / normal text color for the whole application so body
-     text is gentle on the eyes; primary stays reserved for strong headings
-     and emphasized titles. */
+  /* Alias of --entei-text-secondary so no pure-white text remains anywhere.
+     CSS custom properties resolve at use time, so definition order is irrelevant. */
+  --entei-text-primary: var(--entei-text-secondary);
+  /* Off-white — the single text color for the whole application, so body
+     text is gentle on the eyes. --entei-text-primary aliases this token. */
   --entei-text-secondary: oklch(85.99% 0.071 282.16deg);
   /* Footer, supplementary text. */
   --entei-text-muted: oklch(70% 0.01 270deg);
@@ -58,7 +58,11 @@
      Legacy names preserved so existing styles and custom themes do not break.
      Each maps onto exactly one core group token above — no new color values. */
   --entei-purple-400: var(--entei-accent-hover);
-  --entei-white-base: var(--entei-text-primary);
+  /* Literal, NOT var(--entei-text-primary): --entei-text-primary now aliases
+     --entei-text-secondary, and global.css overrides --entei-text-secondary to
+     var(--entei-white-base) under prefers-contrast: more. Keeping this literal
+     breaks that cycle (primary → secondary → white-base → literal). */
+  --entei-white-base: oklch(95% 0.005 285deg);
   --entei-black-950: var(--entei-bg);
   /* Base / normal text color for the whole application — off-white so body
      text is gentle on the eyes; primary text stays reserved for strong
