@@ -1539,7 +1539,10 @@ html.entei-native-video .entei-player-video {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: var(--entei-space-8) var(--entei-space-12);
+  /* L-shaped spacing fix (user screenshots): one token for all four edges so
+     the top bar and the bottom bar share the same left/top/right/bottom inset
+     instead of the previous 8px vertical / 12px horizontal pair. */
+  padding: var(--entei-space-16);
   pointer-events: none;
   z-index: 10;
   opacity: 1;
