@@ -1539,17 +1539,26 @@ html.entei-native-video .entei-player-video {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  /* L-shaped spacing fix (user screenshots): the horizontal edges and the
-     bottom share one 16px inset, while the top gets 24px — 16px read as
-     "cramped above, unbalanced against the left" under the 36px title bar.
-     Left/right stay 16px (user: left is already right). */
-  padding: var(--entei-space-24) var(--entei-space-16) var(--entei-space-16);
+  /* Uniform inset on desktop: all four edges share one 24px value (user:
+     "desktop is 24 on every side"). Narrow and landscape-immersive screens
+     scale this down to 16px / 8px in the media queries below — one value
+     applied to all four sides in every mode, never an L-shaped mix. */
+  padding: var(--entei-space-24);
   pointer-events: none;
   z-index: 10;
   opacity: 1;
   transition:
     opacity var(--entei-duration-normal) var(--entei-ease-productive),
     transform var(--entei-duration-normal) var(--entei-ease-productive);
+}
+
+/* Mobile portrait: a 24px inset eats too much of a ~390px wide surface, so
+   all four edges drop to 16px. Declared BEFORE the landscape-immersive block
+   below so that block still wins where both queries match (e.g. 640x390). */
+@media (max-width: 640px) {
+  .entei-controls-layer {
+    padding: var(--entei-space-16);
+  }
 }
 
 /* Interactive children of the controls layer must be clickable. */
@@ -3045,7 +3054,9 @@ html.entei-native-video .entei-player-video {
   }
 
   .entei-controls-layer {
-    padding: var(--entei-space-4) var(--entei-space-8);
+    /* Landscape immersive: 4px was too tight against the screen edge; 8px on
+       all four sides keeps the chrome grabbable without covering the frame. */
+    padding: var(--entei-space-8);
   }
 
   .entei-controls-media-name {
