@@ -39,7 +39,8 @@
   --color-primary: var(--entei-accent);
   --color-primary-foreground: var(--entei-text-primary);
   --color-destructive: oklch(55% 0.2 25deg);
-  --color-destructive-foreground: var(--entei-text-primary);
+  /* Kept bright for WCAG AA on the destructive surface; other text uses the off-white alias. */
+  --color-destructive-foreground: oklch(95% 0.005 285deg);
 
   --radius-sm: var(--entei-radius-sm);
   --radius-md: var(--entei-radius-md);
