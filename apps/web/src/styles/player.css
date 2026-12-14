@@ -1539,10 +1539,11 @@ html.entei-native-video .entei-player-video {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  /* L-shaped spacing fix (user screenshots): one token for all four edges so
-     the top bar and the bottom bar share the same left/top/right/bottom inset
-     instead of the previous 8px vertical / 12px horizontal pair. */
-  padding: var(--entei-space-16);
+  /* L-shaped spacing fix (user screenshots): the horizontal edges and the
+     bottom share one 16px inset, while the top gets 24px — 16px read as
+     "cramped above, unbalanced against the left" under the 36px title bar.
+     Left/right stay 16px (user: left is already right). */
+  padding: var(--entei-space-24) var(--entei-space-16) var(--entei-space-16);
   pointer-events: none;
   z-index: 10;
   opacity: 1;
@@ -1604,10 +1605,11 @@ html.entei-native-video .entei-player-video {
 /* --- Controls Media Name (top-left, ellipsis) --- */
 .entei-controls-media-name {
   font-family: var(--entei-font-system);
-  /* Matches the 18px lucide icons to its right (user request); the font
-     family stays the system stack. */
-  font-size: 1.125rem;
-  /* Fixed line box so the 18px type cannot shift the top-bar centreline. */
+  /* 1rem (16px) is the size the user settled on in DevTools; the font family
+     stays the system stack. */
+  font-size: 1rem;
+  /* Fixed line box (1.5 → 24px) so the type cannot shift the top-bar
+     centreline; the top bar height comes from the 44px icon buttons. */
   line-height: 1.5;
   color: var(--entei-text);
   text-shadow: 0 1px 3px oklch(0% 0 0deg / 0.5);
