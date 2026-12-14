@@ -116,6 +116,17 @@ export function SubtitlePanel({
 }: SubtitlePanelProps) {
   const panelRows = useMemo(() => buildPanelRows(cues), [cues]);
 
+  // The virtual list hook memoises its O(n) work (id map, measured heights,
+  // offset table) against the identity of the `cues` array it receives. Passing
+  // `panelRows.map(...)` inline allocated a fresh array on every render and
+  // invalidated all three memos, so every scroll frame rebuilt them for the
+  // whole subtitle. Keep the projected array stable and derive it from
+  // `panelRows` (itself stable per `cues`).
+  const virtualCues = useMemo(
+    () => panelRows.map((row) => row.cue),
+    [panelRows],
+  );
+
   const {
     listRef,
     scrollRootRef,
@@ -123,8 +134,8 @@ export function SubtitlePanel({
     spacers,
     scrollToCue,
   } = useCueVirtualList({
-    cues: panelRows.map((r) => r.cue),
-    enabled: panelRows.length > 0,
+    cues: virtualCues,
+    enabled: virtualCues.length > 0,
   });
 
   const handleCueClick = useCallback(
