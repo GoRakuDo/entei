@@ -1539,26 +1539,18 @@ html.entei-native-video .entei-player-video {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  /* Uniform inset on desktop: all four edges share one 24px value (user:
-     "desktop is 24 on every side"). Narrow and landscape-immersive screens
-     scale this down to 16px / 8px in the media queries below — one value
-     applied to all four sides in every mode, never an L-shaped mix. */
-  padding: var(--entei-space-24);
+  /* Uniform inset: all four edges share one 16px value (user: "desktop is 16
+     on every side"). This single base value also covers mobile portrait — the
+     former 640px override duplicated it and was dropped. Only landscape
+     immersive scales further down to 8px below — one value applied to all
+     four sides in every mode, never an L-shaped mix. */
+  padding: var(--entei-space-16);
   pointer-events: none;
   z-index: 10;
   opacity: 1;
   transition:
     opacity var(--entei-duration-normal) var(--entei-ease-productive),
     transform var(--entei-duration-normal) var(--entei-ease-productive);
-}
-
-/* Mobile portrait: a 24px inset eats too much of a ~390px wide surface, so
-   all four edges drop to 16px. Declared BEFORE the landscape-immersive block
-   below so that block still wins where both queries match (e.g. 640x390). */
-@media (max-width: 640px) {
-  .entei-controls-layer {
-    padding: var(--entei-space-16);
-  }
 }
 
 /* Interactive children of the controls layer must be clickable. */
@@ -1626,6 +1618,9 @@ html.entei-native-video .entei-player-video {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 8px lift off the left edge keeps the name from hugging the rim while the
+     max-width: 50% clip box stays untouched. */
+  padding-left: var(--entei-space-8);
 }
 
 /* PlayerControls measures the copy against this clipped box; only a name that
