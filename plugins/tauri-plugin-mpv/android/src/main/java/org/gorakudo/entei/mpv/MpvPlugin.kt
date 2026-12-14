@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -128,6 +129,18 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
     /** The native picture surface, inserted behind the WebView. */
     private var surfaceView: SurfaceView? = null
+
+    /**
+     * Always-present opaque black plate at the BOTTOM of the content view
+     * (index 0), directly under [surfaceView].
+     *
+     * Deliberately unconditional: it is never toggled by `nativePictureReady`,
+     * `isMpvNative`, an HTML class or any other state. Whatever the native
+     * picture does not own reads as pure black instead of letting the window /
+     * intermediate container backgrounds decide what shows through, so the
+     * player backdrop cannot depend on a web-layer flag that failed to arrive.
+     */
+    private var backdropView: View? = null
 
     /** The last Surface the holder produced; re-sent if `:mpv` reconnects. */
     @Volatile
@@ -493,15 +506,21 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         if (surfaceView != null) return true
         val root = activity.findViewById<View>(android.R.id.content) as? ViewGroup
             ?: return false
+        // The black plate goes in FIRST so it ends up at index 0 (bottom-most);
+        // the picture surface is then inserted directly above it. Anything the
+        // surface does not cover shows the plate.
+        ensureBackdrop(root)
         val view = SurfaceView(activity)
         view.setZOrderMediaOverlay(false)
         view.holder.addCallback(surfaceCallback)
         // Added GONE at MATCH_PARENT: the holder only creates a Surface once
         // the view is laid out AND visible, so staying hidden keeps
         // `surfaceCreated` from firing while `bounds` is still `[0,0,0,0]`.
+        // Index 1 = immediately above the index-0 backdrop and still BELOW the
+        // WebView (whose container sits at index 2 after both insertions).
         root.addView(
             view,
-            0,
+            if (backdropView != null) 1 else 0,
             android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -511,6 +530,29 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         surfaceView = view
         Log.i(TAG, "surface view added (hidden, awaiting bounds)")
         return true
+    }
+
+    /**
+     * Insert the always-on black plate at index 0 of the content view.
+     *
+     * Called from [ensureSurfaceView] (plugin `load`, i.e. app start), so it
+     * exists for the whole life of the player route with no state gating.
+     * Idempotent: a second call is a no-op.
+     */
+    private fun ensureBackdrop(root: ViewGroup) {
+        if (backdropView != null) return
+        val plate = View(activity)
+        plate.setBackgroundColor(Color.BLACK)
+        root.addView(
+            plate,
+            0,
+            android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        backdropView = plate
+        Log.i(TAG, "backdrop plate added at index 0 (always-on, no state gating)")
     }
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
