@@ -1601,13 +1601,69 @@ html.entei-native-video .entei-player-video {
 /* --- Controls Media Name (top-left, ellipsis) --- */
 .entei-controls-media-name {
   font-family: var(--entei-font-system);
-  font-size: 0.8125rem;
+  /* Matches the 18px lucide icons to its right (user request); the font
+     family stays the system stack. */
+  font-size: 1.125rem;
+  /* Fixed line box so the 18px type cannot shift the top-bar centreline. */
+  line-height: 1.5;
   color: var(--entei-text);
   text-shadow: 0 1px 3px oklch(0% 0 0deg / 0.5);
   max-width: 50%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* PlayerControls measures the copy against this clipped box; only a name that
+   is really cut off gets data-truncated="true". Short names keep the static
+   ellipsis layout and never move. */
+.entei-controls-media-name-track {
+  display: inline-flex;
+  width: max-content;
+  white-space: nowrap;
+}
+
+.entei-controls-media-name-copy {
+  flex: none;
+}
+
+/* Narrow screens: glide the name left and loop instead of leaving it clipped.
+   The second copy comes from ::after (no extra text node) and the 2rem gap
+   between copies is what the -50% - 1rem keyframe shift consumes, so the
+   wrap is seamless and both ends keep breathing room. */
+@media (max-width: 640px), (orientation: landscape) and (max-height: 500px) {
+  .entei-controls-media-name[data-truncated='true'] {
+    text-overflow: clip;
+    mask-image: linear-gradient(
+      90deg,
+      oklch(0% 0 0deg) 0%,
+      oklch(0% 0 0deg) 92%,
+      oklch(0% 0 0deg / 0) 100%
+    );
+  }
+
+  .entei-controls-media-name[data-truncated='true']
+    .entei-controls-media-name-track {
+    animation: entei-media-name-marquee var(--entei-media-name-loop, 12s) linear
+      infinite;
+  }
+
+  .entei-controls-media-name[data-truncated='true']
+    .entei-controls-media-name-track::after {
+    content: attr(data-copy);
+    flex: none;
+    padding-inline-start: var(--entei-space-32);
+    white-space: nowrap;
+  }
+}
+
+@keyframes entei-media-name-marquee {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(calc(-50% - var(--entei-space-16)));
+  }
 }
 
 /* --- Controls Top Right --- */
@@ -2952,6 +3008,24 @@ html.entei-native-video .entei-player-video {
 
   .entei-controls-feedback {
     transition: none;
+  }
+
+  /* No motion: a truncated name falls back to the static ellipsis. */
+  .entei-controls-media-name[data-truncated='true'] {
+    text-overflow: ellipsis;
+    mask-image: none;
+  }
+
+  .entei-controls-media-name[data-truncated='true']
+    .entei-controls-media-name-track {
+    animation: none;
+    display: inline;
+    width: auto;
+  }
+
+  .entei-controls-media-name[data-truncated='true']
+    .entei-controls-media-name-track::after {
+    content: none;
   }
 }
 

@@ -22,6 +22,7 @@ import {
   useMemo,
   forwardRef,
   useImperativeHandle,
+  type CSSProperties,
   type RefObject,
 } from 'react';
 import {
@@ -225,6 +226,45 @@ export const PlayerControls = forwardRef<
    */
   const chromeTopRef = useRef<HTMLDivElement>(null);
   const chromeBottomRef = useRef<HTMLDivElement>(null);
+  /**
+   * Top-left media name: the clipped box and the measured text copy, so the
+   * narrow-screen marquee only runs when the name is actually cut off.
+   */
+  const mediaNameBoxRef = useRef<HTMLSpanElement>(null);
+  const mediaNameCopyRef = useRef<HTMLSpanElement>(null);
+  const [isMediaNameTruncated, setIsMediaNameTruncated] = useState(false);
+  /** Seconds per marquee loop — ~40px/s so very long names don't crawl. */
+  const [mediaNameLoopSeconds, setMediaNameLoopSeconds] = useState(12);
+
+  // --- Marquee the media name only when it is really clipped ---
+  // Measured (not guessed from string length): the copy keeps its natural
+  // text width inside the clipped box, so `copy > box` means the ellipsis is
+  // on screen. Short names stay static; long ones scroll on narrow widths
+  // (the animation itself is gated to narrow media queries in player.css).
+  useEffect(() => {
+    const box = mediaNameBoxRef.current;
+    const copy = mediaNameCopyRef.current;
+    if (!box || !copy) return;
+
+    const measure = () => {
+      const boxWidth = box.clientWidth;
+      const copyWidth = copy.getBoundingClientRect().width;
+      const truncated = boxWidth > 0 && copyWidth > boxWidth + 1;
+      setIsMediaNameTruncated(truncated);
+      if (truncated) {
+        setMediaNameLoopSeconds(
+          Math.min(30, Math.max(6, Math.round(copyWidth / 40))),
+        );
+      }
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(box);
+    ro.observe(copy);
+    return () => ro.disconnect();
+  }, [mediaName]);
 
   // --- File open handler ---
   const handleFileOpenClick = useCallback((e: React.MouseEvent) => {
@@ -832,8 +872,28 @@ export const PlayerControls = forwardRef<
       <div ref={chromeTopRef} className="entei-controls-top">
         {/* Fix #1: Media name rendered top-left with ellipsis + title */}
         {mediaName && (
-          <span className="entei-controls-media-name" title={mediaName}>
-            {mediaName}
+          <span
+            ref={mediaNameBoxRef}
+            className="entei-controls-media-name"
+            title={mediaName}
+            data-truncated={isMediaNameTruncated ? 'true' : undefined}
+            style={
+              isMediaNameTruncated
+                ? ({
+                    '--entei-media-name-loop': `${mediaNameLoopSeconds}s`,
+                  } as CSSProperties)
+                : undefined
+            }
+          >
+            <span
+              ref={mediaNameCopyRef}
+              className="entei-controls-media-name-track"
+              data-copy={mediaName}
+            >
+              <span className="entei-controls-media-name-copy">
+                {mediaName}
+              </span>
+            </span>
           </span>
         )}
         <div className="entei-controls-top-right">
