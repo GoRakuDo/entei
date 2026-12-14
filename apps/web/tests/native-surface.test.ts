@@ -350,14 +350,78 @@ describe('native wallpaper CSS contract', () => {
   });
 
   it('keeps the media frame itself transparent (the picture lives behind it)', () => {
-    const frame = ruleText(
+    // ONLY the picture's own rectangle is peeled back. The container, the
+    // layout, the media area and the surface never paint a background, so
+    // they are not part of the transparency list any more: the frame's opaque
+    // layer is the dedicated plane below, not a peeled background.
+    const wrapper = ruleText(
       playerRules,
-      'html.entei-native-video .entei-player-container',
+      'html.entei-native-video .entei-player-video-wrapper',
     );
+    expect(wrapper).toContain('background-color: transparent');
+    expect(playerRules).not.toContain(
+      'html.entei-native-video .entei-player-media-area,',
+    );
+    expect(playerRules).not.toContain(
+      'html.entei-native-video .entei-player-container,',
+    );
+    // The `<video>` element stays mounted as the transport shim and never
+    // paints over the native picture.
+    expect(
+      ruleBody(playerRules, 'html.entei-native-video .entei-player-video {'),
+    ).toContain('opacity: 0');
+  });
+
+  it('paints the frame outside the picture with a plane of its own', () => {
+    // The wallpaper alone cannot cover the frame: it sits at `z-index: -1`,
+    // so everything above it (subtitle rows scrolling under the sticky media
+    // area, the right panel, the mobile tab bar) paints OVER the wallpaper and
+    // therefore showed through the transparent picture rectangle. The media
+    // frame carries a second, opaque plane that repeats the same hole.
+    const frame = ruleBody(
+      playerRules,
+      'html.entei-native-video .entei-player-media-area {',
+    );
+    // The box is the picture's window: the plane is the `::after`, and the
+    // frame's `clip-path` trims that plane back to the frame.
     expect(frame).toContain('background-color: transparent');
-    expect(frame).toContain('.entei-player-media-area');
-    expect(frame).toContain('.entei-player-surface');
-    expect(frame).toContain('.entei-player-video-wrapper');
+    expect(frame).toContain('clip-path: inset(0)');
+
+    const plane = ruleBody(
+      playerRules,
+      'html.entei-native-video .entei-player-media-area::after {',
+    );
+    // `position: absolute` (not `fixed`): a fixed layer escapes an ancestor
+    // clip, so it could not be limited to the media frame.
+    expect(plane).toContain('position: absolute');
+    expect(plane).toContain('pointer-events: none');
+    // Below every overlay INSIDE the frame (controls z-index 15, subtitle
+    // overlay z-index 1, buffering/error overlays with no z-index at all), so
+    // a letterboxed picture can never hide the chrome.
+    expect(plane).toContain('z-index: -1');
+    expect(plane).toContain('background-color: var(--entei-bg)');
+    expect(plane).toContain(`clip-path: var(${NATIVE_HOLE_PROPERTY}, none)`);
+    // Off by default: only the layouts that pin the frame to the viewport
+    // origin may switch the plane on (the hole path is viewport-space).
+    expect(plane).toContain('content: none');
+
+    // The frame is the plane's containing block and sits above the subtitle
+    // tab bar (z-index 24).
+    expect(playerRules).toMatch(
+      /@media \(min-width: 768px\) \{\s*html\.entei-native-video \.entei-player-media-area \{\s*position: relative;\s*z-index: 25;/,
+    );
+
+    // The three layouts that pin the frame: mobile sticky, landscape
+    // immersive, desktop immersive.
+    expect(playerRules).toMatch(
+      /@media \(max-width: 767px\) \{\s*html\.entei-native-video \.entei-player-media-area::after \{\s*content: '';/,
+    );
+    expect(playerRules).toMatch(
+      /@media \(orientation: landscape\) and \(max-height: 500px\) \{\s*html\.entei-native-video\s*\.entei-player-media-area::after \{\s*content: '';/,
+    );
+    expect(playerRules).toMatch(
+      /html\.entei-player-immersive\.entei-native-video\s*\.entei-player-media-area::after \{\s*content: '';\s*top: calc\(-1 \* var\(--entei-titlebar-offset, 0px\)\);/,
+    );
   });
 
   it('shares one wallpaper between the layer and the native hole', () => {

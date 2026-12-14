@@ -1248,3 +1248,51 @@ Sentence Mining:
 - **実機 E2E 未実施:** ネイティブパースの Tauri 実窓動作は未確認（ブラウザ版のフォールバック経路と Rust 単体テストで担保している）
 - **`starts_with_ci` はバイト比較:** JS の `startsWith` は文字単位だが、比較対象が ASCII ヘッダーのため結果は一致する。ヘッダーに非 ASCII を含める場合は文字単位の比較へ変える必要がある
 - **`PlayerApp.tsx` 側はメディア切替で世代が進まない:** `selectLocalMedia` と YouTube ストリーム受諾は `setCues([])` で字幕を破棄するが `subtitleEpochRef` を進めないため、**手動字幕選択や jimaku 自動取得の応答がメディア切替より後に解決すると旧メディアの cue が新メディアへ入る**同型の競合が残る。今回の修正対象は `AudioPlayer.tsx` のみで、PlayerApp 側は要判断
+
+## 31. メディア枠自身の不透明面（ネイティブ映像の貫通とスワイプ時黒フラッシュ）
+
+> **追加日:** 2026-11-11
+> **対象:** `apps/web/src/styles/player.css`, `apps/web/tests/native-surface.test.ts`
+
+### 症状と課題
+
+Android 実機（`html.className` = `entei-player-immersive entei-video-loaded`、つまり `entei-native-video` が立ったネイティブ再生中）で、**映像枠の外側に字幕パネルの DOM がにじみ出して見える**。スワイプ中は黒フラッシュが乗る。
+
+### 真因
+
+§27 で壁紙を `html::before`（`position: fixed; inset: 0; z-index: -1`）へ移した結果、**壁紙は「最背面」になった**。`z-index: -1` はすべての DOM より下なので、壁紙が穴を開けていても、**その上に描かれる要素（スティッキーなメディア枠の下をスクロールする字幕リスト、右パネル、モバイルのタブバー）が透明な映像矩形をそのまま通り抜けて見える**。§27 までの設計は「枠の外を塗る不透明面」を壁紙だけに依存していたため、この経路が塞がっていなかった。
+
+さらに、穴を運ぶ `--entei-native-hole` の座標系に制約がある。
+
+- `native-surface.ts` の `buildNativePictureHole` は `getBoundingClientRect()` の結果、つまり **viewport 座標**で path を作る。
+- CSS Masking の `clip-path: path()` は**その要素自身の border-box 左上**を原点に取る。
+- 現在の読み手 `html::before` は `position: fixed; inset: 0` なので原点が一致して正しい。
+- したがって **`.entei-player-media-area` 自身に `clip-path` を貼ると、枠のオフセット分だけ穴がずれて映像が欠ける**（desktop は `--entei-titlebar-offset: 36px` を持つ）。このため「枠の箱」に穴を描かせる方式は採れない。
+
+### 修正契約
+
+| 項目 | 契約 |
+|---|---|
+| 不透明面の所有者 | メディア枠が**自分専用の不透明面**を持つ（`.entei-player-media-area::after`）。`background-color: var(--entei-bg)` ＋ `clip-path: var(--entei-native-hole, none)` で「枠 − 映像」を塗る |
+| 座標系 | 面は `position: absolute; top: 0; left: 0; width: 100vw; height: 100dvh`。**viewport 原点に置いてから**親の `clip-path: inset(0)` で枠まで切り戻す。これで viewport 座標の穴が正確に一致する |
+| `fixed` を使わない理由 | `position: fixed` の子は祖先のクリップを**逃げる**（Chrome で実測）。枠に限定できないため `absolute` を使う |
+| `overflow` を使わない理由 | `overflow` はスクロールコンテナを作る（`global.css` の `<body>` 契約と同じ理由）。`clip-path: inset(0)` はクリップだけを行う |
+| 面の重なり順 | 面は `z-index: -1`。枠自身がスタッキングコンテキスト（`clip-path` ＋ モバイルの `z-index: 25`）なので、**枠の外側ではページ内容より上・枠の内側ではコントロール（z 15）や字幕オーバーレイ（z 1）より下**になる。レターボックスで枠より小さい映像でも操作 UI が隠れない |
+| 枠の箱 | `background-color: transparent` のまま。箱の背景は穴を運べず、映像の窓を塞ぐだけ。モバイルのスティッキー壁（`--entei-black-950`）もこれで無効化される |
+| 透明化リスト | `container` / `layout` / `media-area` / `surface` をリストから外す。残すのは `video-wrapper`（唯一の不透明背景）と `<video>`（`opacity: 0`）だけ |
+| 二重の保険 | `global.css` の壁紙側 `clip-path: var(--entei-native-hole, none)` は**残す** |
+| 有効範囲 | 面は**枠が viewport 原点に固定される 3 レイアウトでのみ**有効（`<768px` のスティッキー枠 / landscape immersive / `entei-player-immersive`）。スクロールするレイアウトでは枠が動いて面の箱と穴が食い違うため、従来挙動（壁紙の穴のみ）を維持する |
+| 変更しないもの | `native-surface.ts` の穴生成、`PlayerApp.tsx` の `setHole` / `planNativeSurfaceUpdate`、`MainActivity.kt` の WebView 透明化 |
+
+### 検証
+
+- `bun run check`（apps/web）: **0 errors / 0 warnings**
+- `bun test --isolate`: **3194 pass / 2 fail** — 失敗は既知の 2 件（壁紙の `width: 100vw` と `background-image: none`）のみ。旧「透明化リスト」を固定していた CSS 契約テストは新契約へ更新した
+- `lightningcss` で `player.css` / `global.css` をパースし、構文エラーが無いことを確認
+- Chrome 実測（data URL ハーネス）: `clip-path: inset(0)` を貼った祖先は `position: absolute` の子をクリップする／`position: fixed` の子はクリップしない／`z-index: -1` の面は祖先スタッキングコンテキストに閉じ込められ、z-index 無しオーバーレイの下・z 15 のコントロールの下に描かれる
+
+### 既知の指摘（Known issues / Low findings）
+
+- **実機 E2E 未実施:** Android 実機での「字幕パネル貫通ゼロ」「スワイプ時黒フラッシュなし」は未確認（E2E 待ち）。
+- **768〜1023px のスクロールレイアウト:** 面を有効化していないため従来挙動のまま（枠がスクロールすると面の箱と viewport 座標の穴が食い違うため）。
+- **モバイル縦の前提:** `top: 0; left: 0` はメディア枠が viewport 左上に接する（main padding 0・TopBar 非表示・sticky `top: 0`）ときにのみ成立する。前提が崩れるレイアウトを足す場合は面のオフセットも一緒に見直すこと。

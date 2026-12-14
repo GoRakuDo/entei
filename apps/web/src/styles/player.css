@@ -174,7 +174,17 @@
  *
  * The wallpaper layer is the app-wide opacity guarantee: every pixel outside
  * the hole is painted by the wallpaper, so no panel, dialog, drawer or layout
- * gap can ever show the desktop through the transparent Tauri window. */
+ * gap can ever show the desktop through the transparent Tauri window.
+ *
+ * The wallpaper alone is NOT enough on the page itself, because it sits at
+ * `z-index: -1` (the very bottom layer): any element above it — the sticky
+ * media area's scrolled-through subtitle list, the right panel, the mobile tab
+ * bar — paints OVER the wallpaper and therefore shows through the transparent
+ * frame. The media frame therefore owns a SECOND opaque plane of its own
+ * (`.entei-player-media-area::after` below), which carries the same hole and
+ * sits above the page content. YouTube's mobile player solves it the same way:
+ * the video rectangle punches a hole in a black plane that belongs to the
+ * player, and everything that scrolls under it stays behind that plane. */
 
 /* The media frame is the native picture's OWN window: it must not paint
    anything, or the picture behind the webview would be covered. This is
@@ -185,16 +195,103 @@ html.entei-native-video {
   background-image: none !important;
 }
 
-html.entei-native-video .entei-player-container,
-html.entei-native-video .entei-player-layout,
-html.entei-native-video .entei-player-media-area,
-html.entei-native-video .entei-player-surface,
+/* Only the picture's own rectangle is made transparent. Container / layout /
+   surface never paint a background at all, so they are not listed here: the
+   frame's opaque layer is the plane below, not a peeled background. */
 html.entei-native-video .entei-player-video-wrapper {
   background-color: transparent;
 }
 
 html.entei-native-video .entei-player-video {
   opacity: 0;
+}
+
+/* --- Native video: the media frame paints its own opaque plane ---
+ * `--entei-native-hole` is written by PlayerApp from `getBoundingClientRect()`,
+ * i.e. in VIEWPORT coordinates, and `clip-path: path()` resolves against the
+ * element's OWN border box. The plane therefore has to start at the viewport
+ * origin: a viewport-sized layer that is clipped back to the media frame by
+ * its parent. That draws exactly "frame minus picture", so everything outside
+ * the picture — letterbox bars, and the strip where subtitle rows scroll
+ * underneath the sticky frame — is opaque and the desktop can never come
+ * through.
+ *
+ * The plane is `position: absolute`, NOT `fixed`: a fixed layer escapes an
+ * ancestor clip (measured in Chrome), the absolute one is clipped by the
+ * media frame's `clip-path` below. `clip-path` is preferred over `overflow`
+ * so no scroll container is created anywhere on the player page (see the
+ * `<body>` overflow contract in global.css).
+ *
+ * The frame's own box stays transparent — it is the picture's window, and a
+ * box background could not carry the viewport-space hole anyway. This also
+ * neutralises the mobile sticky wall (`--entei-black-950` in the <768px
+ * block), which would otherwise cover the native picture. */
+html.entei-native-video .entei-player-media-area {
+  background-color: transparent;
+  /* Trims the viewport-sized plane back to the media frame. */
+  clip-path: inset(0);
+}
+
+/* Below 768px the frame is already `position: sticky` with `z-index: 25`
+   (its own mobile block) — that is the containing block AND the stacking
+   level above the subtitle tab bar (24). Wider layouts need both here. */
+@media (min-width: 768px) {
+  html.entei-native-video .entei-player-media-area {
+    position: relative;
+    z-index: 25;
+  }
+}
+
+html.entei-native-video .entei-player-media-area::after {
+  /* Enabled only where the frame is pinned to the viewport origin (see the
+     contexts below); `display: none` would leave `clip-path` unobservable,
+     so the switch is `content`. */
+  content: none;
+  position: absolute;
+  /* Offsets are per-context: the plane's border box has to land on the
+     viewport origin for the viewport-space hole to line up. */
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100dvh;
+  /* Below every child of the frame: the controls layer, the subtitle
+     overlay, the buffering/error overlays. The frame itself is a stacking
+     context (`clip-path` + its own z-index), so the plane still paints above
+     the page content the frame covers — that is the whole point — while no
+     overlay inside the frame is ever hidden by it. */
+  z-index: -1;
+  pointer-events: none;
+  background-color: var(--entei-bg);
+  clip-path: var(--entei-native-hole, none);
+}
+
+/* The plane is only correct while the frame is pinned: a scrolling frame
+ * moves the plane's box away from the viewport origin while the hole keeps
+ * tracking the viewport. These are exactly the three layouts that pin it, so
+ * a scrolling page keeps the previous behaviour (wallpaper hole only). */
+
+/* Mobile portrait: sticky media area at the viewport top-left. */
+@media (max-width: 767px) {
+  html.entei-native-video .entei-player-media-area::after {
+    content: '';
+  }
+}
+
+/* Landscape immersive: main padding is 0 and the frame starts right below
+   the title bar (0px on Android, 36px in Tauri desktop). */
+@media (orientation: landscape) and (max-height: 500px) {
+  html.entei-native-video .entei-player-media-area::after {
+    content: '';
+    top: calc(-1 * var(--entei-titlebar-offset, 0px));
+  }
+}
+
+/* Desktop immersive (media loaded, >=1024px): no page scroll, frame pinned
+   below the title bar at the left edge. */
+html.entei-player-immersive.entei-native-video
+  .entei-player-media-area::after {
+  content: '';
+  top: calc(-1 * var(--entei-titlebar-offset, 0px));
 }
 
 /* --- Container --- */
