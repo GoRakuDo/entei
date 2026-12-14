@@ -64,6 +64,18 @@ object MpvIpc {
      */
     const val MSG_WARMUP = 12
 
+    /**
+     * Hand the active subtitle to the engine so mpv draws it itself.
+     * Bundle: [KEY_REQ_ID]/[KEY_SUB_PATH]. An EMPTY path clears: the external
+     * track is removed and `sub-visibility` goes back to `no`.
+     *
+     * Android cannot stack the HTML subtitle DOM between the video surface and
+     * the player UI (one WebView = one surface, so a DOM element is either
+     * above or below the picture, never below it while the controls stay
+     * above), so the picture and its text share mpv's own surface instead.
+     */
+    const val MSG_SUB_ADD = 13
+
     // Shutdown is intentionally NOT a message: tearing the engine down goes
     // through `unbindService` -> `MpvService.onDestroy`, so libmpv is destroyed
     // on the service's single mpv thread and the `:mpv` process exits without a
@@ -102,6 +114,7 @@ object MpvIpc {
     const val KEY_OK = "ok"
     const val KEY_ERROR = "error"
     const val KEY_PATH = "path"
+    const val KEY_SUB_PATH = "subPath"
 
     /** Convenience builders so both sides construct bundles identically. */
     fun msg(what: Int, reqId: Long = 0L): Message =

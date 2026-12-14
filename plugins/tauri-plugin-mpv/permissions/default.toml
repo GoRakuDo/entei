@@ -1,7 +1,7 @@
 "$schema" = "schemas/schema.json"
 
 [default]
-description = """Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle."""
+description = """Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, engine-rendered subtitles (Android), audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle."""
 permissions = [
   "allow-mpv-load",
   "allow-mpv-play",
@@ -12,6 +12,7 @@ permissions = [
   "allow-mpv-get-video-size",
   "allow-mpv-screenshot",
   "allow-mpv-set-sub-delay",
+  "allow-mpv-sub-add",
   "allow-mpv-set-tracks",
   "allow-mpv-set-bounds",
   "allow-mpv-warmup",

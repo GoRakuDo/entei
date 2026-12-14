@@ -1296,3 +1296,37 @@ Android 実機（`html.className` = `entei-player-immersive entei-video-loaded`�
 - **実機 E2E 未実施:** Android 実機での「字幕パネル貫通ゼロ」「スワイプ時黒フラッシュなし」は未確認（E2E 待ち）。
 - **768〜1023px のスクロールレイアウト:** 面を有効化していないため従来挙動のまま（枠がスクロールすると面の箱と viewport 座標の穴が食い違うため）。
 - **モバイル縦の前提:** `top: 0; left: 0` はメディア枠が viewport 左上に接する（main padding 0・TopBar 非表示・sticky `top: 0`）ときにのみ成立する。前提が崩れるレイアウトを足す場合は面のオフセットも一緒に見直すこと。
+
+## 32. Android の層順を「UI > mpv（映像＋字幕）> 黒板」に確定し、字幕をエンジン描画へ移管
+
+### 症状（実機スクショ）
+Android 実機（ネイティブ mpv 再生）で、字幕の箱「狼は厳しく追い払います」が映像の上に重なって表示されていた。Yosia の指摘は「層順が違う。プレイヤーUI（SVG）が最上位、mpv が中層、字幕は最背面であるべき」。
+
+### なぜ「3 層」がそのままでは作れないか（実測した制約）
+`android.R.id.content` の子は `[0] 黒板 / [1] SurfaceView(mpv) / [2] WebView` の 3 つだけ。**WebView は 1 枚**で、プレイヤーUI（`PlayerControls` の SVG）と字幕（`SubtitleOverlay`）は同じ `.entei-player-surface` の中の同じドキュメントにいる（`PlayerApp.tsx` のレンダーツリー）。SurfaceView は自身の描画位置で window のキャンバスに穴を抜き（`punchHole`、DST_OUT/CLEAR）、**後に描かれた兄弟 View だけがその上に合成される**（[SurfaceView API](https://developer.android.com/reference/android/view/SurfaceView): "Sibling views that normally appear on top of the SurfaceView are composited by the view hierarchy"、`setZOrderMediaOverlay` は "他の SurfaceView の上・window の背後"、`setZOrderOnTop` は "window 全体の上で UI が一切見えなくなる"）。つまり前後を決める単位は **View** であって DOM 要素ではない。mpv を WebView の前に出すと動画矩形内の DOM（字幕・左上タイトル・右上 SVG アイコン）が一斉に消え、後ろに置くと字幕が映像を覆う。Z サンドイッチ（UI < mpv < 字幕）は 1 枚の WebView では物理的に作れない。
+
+### 採用した解（B 案）
+字幕を DOM からエンジンへ移管した。層は次のとおりで、観測上も要求どおりになる。
+
+```
+上  : プレイヤーUI（WebView DOM — コントロール / SVG / パネル）
+中  : mpv SurfaceView（映像フレーム＋エンジンが描く字幕）
+下  : 黒板（backdrop plate, index 0）
+```
+
+- `mpv_sub_add(content, format)` を追加（Kotlin `@Command` → `MpvIpc.MSG_SUB_ADD` → `MpvService.applySubtitle`）。字幕テキストは main プロセスの `cacheDir` に 1 枠だけ書き出し（`entei-native-sub.<srt|ass|vtt>`、上書き・別拡張子は削除）、`:mpv` が **同じアプリ UID の共有 cache** から読む。空 `content` は「字幕なし」（`sub-remove` + `sub-visibility=no`）。
+- `loadfile ... replace` はプレイリスト項目を差し替えるため外部字幕は消える。`file-loaded` プロパティ（`MPV_FORMAT_FLAG`）を監視し、**読み込み完了時点で**保持している字幕を再アタッチする。`file-loaded` は mpv のイベントスレッドから来るので `handler.post` で mpv スレッドへ戻してから実行する。
+- `sub-ass-override=force` を `BASE_OPTIONS` に追加。ASS のヘッダが持つ位置・スタイルを無視し、常に利用者側の下部スタイルで描く（映像の中央にテキストを置かれる事故を防ぐ）。`sid=no` / `sub-visibility=no` は初期値のまま維持し、字幕を渡されたときだけ有効化する。
+- Web 側: `features/player/native-subtitle.ts`（純関数）が形式判定（ASS は `[Script Info]` か ASS 形式の `Dialogue:` 行のみ／WebVTT／SRT）と「cue → SRT」変換を持ち、`PlayerApp` は `isAndroid() && isMpvNative` のときだけ **HTML の `SubtitleOverlay` を描画しない**（`engineOwnsSubtitles`）。右パネルの字幕リストとマイニングは従来どおり `cues` を使う。字幕は `handleSubtitleText` / `applySyncedCues` / メディア変更時のクリア / `loadMpvPaused` の 4 点でエンジンへ送出する。
+- 字幕の `sub-delay` は既存の `mpv_set_sub_delay` がそのまま効く（エンジンが自前で時刻をずらすので、渡す SRT にオフセットを焼き込まない）。
+- `mpv_screenshot` の `video` モードは mpv 仕様どおり字幕を含まないため、ANKI_MINER のスクショに字幕が焼き込まれる回帰はない。
+
+### ゲート
+- `:tauri-plugin-mpv:compileDebugKotlin` 成功（`MpvPlugin.class` / `MpvIpc.class` 再生成を確認）
+- `cargo check -p tauri-plugin-mpv` 成功（desktop 側は `mpv_sub_add` を「Android 専用」として明示的に拒否するのみで、Windows の挙動は不変）
+- `astro check`: 0 errors / 0 warnings
+- `bun test tests/native-subtitle.test.ts tests/tauri-mpv-bridge.test.ts` 全パス（形式判定が「本文が `Dialogue:` で始まる SRT」を ASS と誤認するバグをテストが先に検出し、判定を ASS 時刻形式必須へ修正した）
+
+### 既知のリスク / 次の一手
+- **実機未検証:** libass が Android のシステムフォントを解決できるか（fontconfig の有無）は未確認。豆腐（tofu）や字幕非表示になった場合は、`sub-font` / `sub-fonts-dir` の明示、あるいは SRT へ事前変換してから渡す方向で対処する。
+- **字幕スタイル設定の一部が無効:** Android ではフォントサイズ・色・背景の見た目設定がエンジン描画に反映されない（`sub-font-size` / `sub-color` へ写像するのは別作業）。「ぼかし」モードも libmpv では再現できず、`visible` と同じ表示になる。

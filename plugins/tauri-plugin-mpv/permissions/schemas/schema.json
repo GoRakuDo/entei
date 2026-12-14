@@ -475,6 +475,18 @@
           "markdownDescription": "Denies the mpv_set_tracks command without any pre-configured scope."
         },
         {
+          "description": "Enables the mpv_sub_add command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mpv-sub-add",
+          "markdownDescription": "Enables the mpv_sub_add command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mpv_sub_add command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mpv-sub-add",
+          "markdownDescription": "Denies the mpv_sub_add command without any pre-configured scope."
+        },
+        {
           "description": "Enables the mpv_warmup command without any pre-configured scope.",
           "type": "string",
           "const": "allow-mpv-warmup",
@@ -487,10 +499,10 @@
           "markdownDescription": "Denies the mpv_warmup command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.\n#### This default permission set includes:\n\n- `allow-mpv-load`\n- `allow-mpv-play`\n- `allow-mpv-pause`\n- `allow-mpv-seek`\n- `allow-mpv-get-time`\n- `allow-mpv-get-duration`\n- `allow-mpv-get-video-size`\n- `allow-mpv-screenshot`\n- `allow-mpv-set-sub-delay`\n- `allow-mpv-set-tracks`\n- `allow-mpv-set-bounds`\n- `allow-mpv-warmup`\n- `allow-mpv-release`\n- `allow-mpv-list-subtitle-tracks`\n- `allow-mpv-extract-subtitle-cues`\n- `allow-mpv-probe-audio-meta`",
+          "description": "Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, engine-rendered subtitles (Android), audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.\n#### This default permission set includes:\n\n- `allow-mpv-load`\n- `allow-mpv-play`\n- `allow-mpv-pause`\n- `allow-mpv-seek`\n- `allow-mpv-get-time`\n- `allow-mpv-get-duration`\n- `allow-mpv-get-video-size`\n- `allow-mpv-screenshot`\n- `allow-mpv-set-sub-delay`\n- `allow-mpv-sub-add`\n- `allow-mpv-set-tracks`\n- `allow-mpv-set-bounds`\n- `allow-mpv-warmup`\n- `allow-mpv-release`\n- `allow-mpv-list-subtitle-tracks`\n- `allow-mpv-extract-subtitle-cues`\n- `allow-mpv-probe-audio-meta`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.\n#### This default permission set includes:\n\n- `allow-mpv-load`\n- `allow-mpv-play`\n- `allow-mpv-pause`\n- `allow-mpv-seek`\n- `allow-mpv-get-time`\n- `allow-mpv-get-duration`\n- `allow-mpv-get-video-size`\n- `allow-mpv-screenshot`\n- `allow-mpv-set-sub-delay`\n- `allow-mpv-set-tracks`\n- `allow-mpv-set-bounds`\n- `allow-mpv-warmup`\n- `allow-mpv-release`\n- `allow-mpv-list-subtitle-tracks`\n- `allow-mpv-extract-subtitle-cues`\n- `allow-mpv-probe-audio-meta`"
+          "markdownDescription": "Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, engine-rendered subtitles (Android), audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.\n#### This default permission set includes:\n\n- `allow-mpv-load`\n- `allow-mpv-play`\n- `allow-mpv-pause`\n- `allow-mpv-seek`\n- `allow-mpv-get-time`\n- `allow-mpv-get-duration`\n- `allow-mpv-get-video-size`\n- `allow-mpv-screenshot`\n- `allow-mpv-set-sub-delay`\n- `allow-mpv-sub-add`\n- `allow-mpv-set-tracks`\n- `allow-mpv-set-bounds`\n- `allow-mpv-warmup`\n- `allow-mpv-release`\n- `allow-mpv-list-subtitle-tracks`\n- `allow-mpv-extract-subtitle-cues`\n- `allow-mpv-probe-audio-meta`"
         }
       ]
     }

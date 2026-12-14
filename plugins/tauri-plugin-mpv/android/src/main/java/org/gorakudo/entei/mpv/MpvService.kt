@@ -91,6 +91,14 @@ class MpvService : Service() {
     @Volatile
     private var mediaReadyLogged = false
 
+    /**
+     * The external subtitle file the web layer last handed over; empty when it
+     * asked for no subtitles. Re-applied after every `file-loaded` (a new
+     * `loadfile` drops the entry's external tracks) and on `sub-add`.
+     */
+    @Volatile
+    private var activeSubPath: String = ""
+
     private val eventObserver = object : MPVLib.EventObserver {
         override fun eventProperty(property: String, value: Long) =
             pushProp(property, longValue = value)
@@ -299,6 +307,12 @@ class MpvService : Service() {
                 })
             }
 
+            MpvIpc.MSG_SUB_ADD -> {
+                val reqId = bundle.getLong(MpvIpc.KEY_REQ_ID)
+                activeSubPath = bundle.getString(MpvIpc.KEY_SUB_PATH).orEmpty()
+                sendResult(replyTo, reqId, runCatching { applySubtitle(activeSubPath) })
+            }
+
             MpvIpc.MSG_SET_SUB_DELAY -> {
                 val reqId = bundle.getLong(MpvIpc.KEY_REQ_ID)
                 val seconds = bundle.getDouble(MpvIpc.KEY_SECONDS)
@@ -332,6 +346,31 @@ class MpvService : Service() {
 
             else -> Log.w(TAG, "unknown msg ${msg.what}")
         }
+    }
+
+    /**
+     * Make the engine's subtitle state match [path].
+     *
+     * `path` empty = "no subtitles": the external track is dropped and
+     * `sub-visibility` returns to `no`, which is the state [BASE_OPTIONS]
+     * starts in (the engine never draws text unless the web layer handed it
+     * something). A non-empty path replaces whatever external track was there
+     * before, so repeated subtitle loads cannot stack.
+     *
+     * Runs on [handler]'s looper (like every other engine touch).
+     */
+    private fun applySubtitle(path: String) {
+        val engine = ensureMpv()
+        // `MPVLib.command` discards the return code, which is what this needs:
+        // removing a track that was never added is an ordinary "nothing to do",
+        // not an error worth failing the caller's invoke over.
+        runCatching { engine.command(arrayOf("sub-remove")) }
+        if (path.isEmpty()) {
+            runCatching { engine.setPropertyString("sub-visibility", "no") }
+            return
+        }
+        runMpvCommand(engine, "sub-add", path, "select")
+        engine.setPropertyString("sub-visibility", "yes")
     }
 
     /**
@@ -411,6 +450,18 @@ class MpvService : Service() {
             lastTimePosValue = v
         }
         if (name == "duration") maybeLogMediaReady(doubleValue)
+        // `loadfile` replaces the playlist entry, and external `sub-add` tracks
+        // belong to that entry — so every new file starts with subtitles gone.
+        // `file-loaded` is the only signal that the new entry is actually live,
+        // so the external track the web layer handed us is re-attached here.
+        // Posted onto [handler] because engine calls must not run on mpv's own
+        // event thread (they are serialised by that single looper by design).
+        if (name == "file-loaded" && flagValue == true && activeSubPath.isNotEmpty()) {
+            handler.post {
+                runCatching { applySubtitle(activeSubPath) }
+                    .onFailure { Log.w(TAG, "subtitle re-attach after load failed", it) }
+            }
+        }
         pushRawProp(name, doubleValue, longValue, flagValue)
     }
 
@@ -595,6 +646,13 @@ class MpvService : Service() {
             "alang" to "ja,jpn",
             "sid" to "no",
             "sub-visibility" to "no",
+            // Subtitles are drawn by THIS engine on Android (the web layer
+            // cannot place its DOM text below the picture while keeping the
+            // controls above it), so honour the file's dialogue text but not
+            // its embedded style/positioning: `force` keeps every cue on the
+            // user's own bottom-centred style instead of letting an ASS header
+            // park text over the middle of the picture.
+            "sub-ass-override" to "force",
             "idle" to "yes",
             "screenshot-format" to "jpeg",
             "screenshot-jpeg-quality" to "90",
@@ -632,6 +690,7 @@ class MpvService : Service() {
             "dheight" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "pause" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
             "eof-reached" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
+            "file-loaded" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
         )
     }
 }

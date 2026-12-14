@@ -40,6 +40,7 @@ import {
   type ParsedMediaName,
 } from '@/features/player/filename-parser';
 import { estimateMedianOffset } from '@/features/player/lazy-sync';
+import type { NativeSubtitleFormat } from '@/features/player/native-subtitle';
 import type { JimakuEntry, JimakuFile } from '@/features/player/jimaku-client';
 import type {
   NadeshikoContextOptions,
@@ -2416,6 +2417,25 @@ export async function mpvSeek(seconds: number): Promise<void> {
 export async function mpvSetSubDelay(seconds: number): Promise<void> {
   if (!Number.isFinite(seconds)) return;
   await mpvInvoke('plugin:mpv|mpv_set_sub_delay', { seconds });
+}
+
+/**
+ * Hand the active subtitle to the engine so Android's mpv draws it itself.
+ *
+ * Android-only on purpose: one WebView cannot place its subtitle DOM between
+ * the video surface and its own controls, so the engine owns the text there
+ * (see `features/player/native-subtitle.ts`). Desktop keeps the web overlay,
+ * where the plugin rejects this command instead of stacking a second copy of
+ * the cues under the first.
+ *
+ * An empty `content` clears: the engine drops the external track and stops
+ * drawing text.
+ */
+export async function mpvSubAddNative(
+  content: string,
+  format: NativeSubtitleFormat,
+): Promise<void> {
+  await mpvInvoke('plugin:mpv|mpv_sub_add', { content, format });
 }
 
 /**

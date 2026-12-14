@@ -8,6 +8,7 @@ const COMMANDS: &[&str] = &[
     "mpv_get_video_size",
     "mpv_screenshot",
     "mpv_set_sub_delay",
+    "mpv_sub_add",
     "mpv_set_tracks",
     "mpv_set_bounds",
     "mpv_warmup",

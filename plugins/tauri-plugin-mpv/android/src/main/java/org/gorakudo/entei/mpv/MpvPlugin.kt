@@ -28,6 +28,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -145,6 +146,17 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
     /** The last Surface the holder produced; re-sent if `:mpv` reconnects. */
     @Volatile
     private var currentSurface: Surface? = null
+
+    /**
+     * The cache file carrying the active subtitle to `:mpv`, or null when no
+     * subtitle is loaded.
+     *
+     * Written here (the main process) and read by `:mpv` as an ordinary file:
+     * both processes share the app's cache dir, and neither the app nor the
+     * engine may depend on a path the other one cannot open. Deleted on release
+     * / destroy so a subtitle never outlives the playback that used it.
+     */
+    private var nativeSubtitleFile: File? = null
 
     /**
      * A `mpv_load` parked until a real Surface exists. See [mpv_load]: feeding
@@ -393,6 +405,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         MpvIpc.MSG_SEEK -> "seek"
         MpvIpc.MSG_SET_TRACKS -> "set-tracks"
         MpvIpc.MSG_SET_SUB_DELAY -> "set-sub-delay"
+        MpvIpc.MSG_SUB_ADD -> "sub-add"
         MpvIpc.MSG_LOAD -> "load"
         MpvIpc.MSG_SCREENSHOT -> "screenshot"
         MpvIpc.MSG_WARMUP -> "warmup"
@@ -727,6 +740,8 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         pendingTimeouts.clear()
         cancelPendingLoad("mpv engine released")
         rejectPendingOutbound("mpv engine released")
+        // The staged subtitle belongs to the playback that is going away.
+        clearSubtitleFile()
         // Cancel the queued outbound timers BEFORE clearing: without this, the
         // Runnable handles are dropped but never removed from [ipcHandler],
         // leaking timers that still fire and re-reject Invokes the release
@@ -1025,6 +1040,93 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Hand the active subtitle to the engine so mpv renders it itself.
+     *
+     * Layer contract on Android: the player UI (SVG buttons) is the top layer,
+     * the mpv SurfaceView owns the picture *and* its text in the middle, and the
+     * black backdrop plate is the bottom. A single WebView cannot place a DOM
+     * element between those two surfaces (its content is drawn as one block
+     * above or below the whole SurfaceView), so subtitle text must be produced
+     * by the engine rather than painted over the picture by the page.
+     *
+     * `content` is the subtitle file's text (SRT / ASS / WebVTT) exactly as the
+     * web layer parsed it; an EMPTY `content` means "remove the subtitles".
+     * The file name carries the format because mpv (and libass behind it) picks
+     * its parser from the extension.
+     */
+    @Command
+    fun mpv_sub_add(invoke: Invoke) {
+        if (destroyed) {
+            invoke.reject("mpv plugin destroyed")
+            return
+        }
+        val args = invoke.getArgs()
+        val content = args.optString("content", "")
+        val format = args.optString("format", "srt").trim().lowercase()
+        if (format != "srt" && format != "ass" && format != "vtt") {
+            invoke.reject("subtitle format must be `srt`, `ass` or `vtt`")
+            return
+        }
+        if (content.length > MAX_SUBTITLE_CHARS) {
+            invoke.reject("subtitle is too large to hand to mpv")
+            return
+        }
+        val path = if (content.isBlank()) {
+            clearSubtitleFile()
+            ""
+        } else {
+            val file = writeSubtitleFile(content, format)
+            if (file == null) {
+                invoke.reject("could not stage the subtitle file")
+                return
+            }
+            file.absolutePath
+        }
+        Log.i(TAG, "mpv_sub_add: ${if (path.isEmpty()) "clear" else "${content.length} chars"}")
+        sendCommand(MpvIpc.MSG_SUB_ADD, invoke) { bundle ->
+            bundle.putString(MpvIpc.KEY_SUB_PATH, path)
+        }
+    }
+
+    /**
+     * Write [content] to the single staged subtitle slot and return the file.
+     *
+     * One fixed base name per format: a new subtitle always replaces the old
+     * one, so repeated loads cannot leave orphaned files behind, and a stale
+     * file of a DIFFERENT format is removed (mpv would otherwise be handed two
+     * paths for the same playback).
+     */
+    private fun writeSubtitleFile(content: String, format: String): File? {
+        val dir = context.cacheDir ?: return null
+        val file = File(dir, "$SUBTITLE_FILE_BASE.$format")
+        return try {
+            for (other in SUBTITLE_FORMATS) {
+                if (other == format) continue
+                File(dir, "$SUBTITLE_FILE_BASE.$other").delete()
+            }
+            file.writeText(content, Charsets.UTF_8)
+            nativeSubtitleFile = file
+            file
+        } catch (error: Throwable) {
+            Log.e(TAG, "subtitle file write failed", error)
+            null
+        }
+    }
+
+    /**
+     * Delete every staged subtitle file (the current slot plus any file of
+     * another format a previous load left behind). Called when the web layer
+     * cancels the subtitles, and on release / destroy so text never outlives
+     * the playback that produced it.
+     */
+    private fun clearSubtitleFile() {
+        nativeSubtitleFile?.delete()
+        nativeSubtitleFile = null
+        val dir = context.cacheDir ?: return
+        for (format in SUBTITLE_FORMATS) File(dir, "$SUBTITLE_FILE_BASE.$format").delete()
+    }
+
     @Command
     fun mpv_set_sub_delay(invoke: Invoke) {
         val seconds = invoke.getArgs().optDouble("seconds", Double.NaN)
@@ -1047,12 +1149,10 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
      * to the long-edge cap, encodes the same `data:image/jpeg;base64,...` the
      * desktop plugin produces, and deletes the temp file in a `finally`.
      *
-     * `mode` is accepted for wire compatibility with the desktop command, but
-     * on Android a `subtitles` capture is identical to a `video` one: Entei
-     * renders every subtitle cue in HTML above the native picture, so mpv's
-     * own frame buffer holds the video alone. The mode is forwarded so the
-     * `:mpv` side's `screenshot-to-file` stays desktop-shaped, not because it
-     * changes the bytes.
+     * `mode` is accepted for wire compatibility with the desktop command. On
+     * Android both modes are now genuinely different: the engine draws the
+     * active subtitle itself (see [mpv_sub_add]), so `subtitles` captures the
+     * text along with the frame, exactly as mpv defines it.
      */
     @Command
     fun mpv_screenshot(invoke: Invoke) {
@@ -1169,6 +1269,7 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
         pendingTimeouts.clear()
         cancelPendingLoad("mpv engine destroyed")
         rejectPendingOutbound("mpv engine destroyed")
+        clearSubtitleFile()
         // Cancel the queued outbound timers BEFORE clearing (and before the
         // ipc thread is torn down below): dropping the Runnable handles without
         // `removeCallbacks` would leave timers pending on a thread that is about
@@ -1201,6 +1302,22 @@ class MpvPlugin(private val activity: android.app.Activity) : Plugin(activity) {
 
         /** JPEG quality for a mining screenshot. */
         private const val SCREENSHOT_QUALITY = 90
+
+        /**
+         * Base name of the staged subtitle file. Fixed (not per-load) so a new
+         * subtitle always overwrites the previous one.
+         */
+        private const val SUBTITLE_FILE_BASE = "entei-native-sub"
+
+        /** Every extension the staged subtitle slot can take. */
+        private val SUBTITLE_FORMATS = listOf("srt", "ass", "vtt")
+
+        /**
+         * Upper bound on a subtitle handed to `:mpv` (~8 MiB of UTF-16 text).
+         * Real subtitle files are two orders of magnitude smaller; anything
+         * past this is not a subtitle and must not be written to the cache.
+         */
+        private const val MAX_SUBTITLE_CHARS = 4 * 1024 * 1024
 
         /** Mask a media URL for diagnostics so no token/host reaches logcat. */
         private fun describeUrl(url: String): String {

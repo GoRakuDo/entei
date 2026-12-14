@@ -1541,6 +1541,38 @@ async fn mpv_set_sub_delay(seconds: f64) -> Result<(), String> {
         .map_err(|err| err.message())
 }
 
+/// `mpv_sub_add(content, format)` — hand the active subtitle to the engine so
+/// mpv draws it itself.
+///
+/// Android only, and deliberately so: there the whole picture *and* its text
+/// live in the engine's own surface (the player UI is the layer above it, the
+/// black backdrop the layer below), because one WebView cannot place a DOM
+/// element under the video surface while keeping its controls on top. Desktop
+/// keeps rendering subtitles in the web layer above the embedded picture, so
+/// this command has no desktop implementation and says so instead of silently
+/// stacking a second set of cues under the first.
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn mpv_sub_add<R: Runtime>(
+    app: AppHandle<R>,
+    content: String,
+    format: Option<String>,
+) -> Result<(), String> {
+    mpv_mobile(
+        &app,
+        "mpv_sub_add",
+        serde_json::json!({ "content": content, "format": format }),
+    )
+    .await
+    .map(drop)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn mpv_sub_add(_content: String, _format: Option<String>) -> Result<(), String> {
+    Err(MpvError::Invalid("mpv_sub_add is Android-only".to_string()).message())
+}
+
 #[cfg(target_os = "android")]
 #[tauri::command]
 async fn mpv_set_tracks<R: Runtime>(
@@ -1784,6 +1816,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             mpv_get_video_size,
             mpv_screenshot,
             mpv_set_sub_delay,
+            mpv_sub_add,
             mpv_set_tracks,
             mpv_set_bounds,
             mpv_warmup,

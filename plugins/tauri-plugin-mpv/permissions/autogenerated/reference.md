@@ -1,6 +1,6 @@
 ## Default Permission
 
-Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.
+Default permissions for the mpv plugin: media load, play/pause, absolute seek, native clock reads, screenshot capture, subtitle delay, engine-rendered subtitles (Android), audio/subtitle track selection, the native surface rectangle, the route warmup / release lifecycle, and embedded subtitle/audio extraction on a throwaway mpv handle.
 
 #### This default permission set includes the following:
 
@@ -13,6 +13,7 @@ Default permissions for the mpv plugin: media load, play/pause, absolute seek, n
 - `allow-mpv-get-video-size`
 - `allow-mpv-screenshot`
 - `allow-mpv-set-sub-delay`
+- `allow-mpv-sub-add`
 - `allow-mpv-set-tracks`
 - `allow-mpv-set-bounds`
 - `allow-mpv-warmup`
@@ -416,6 +417,32 @@ Enables the mpv_set_tracks command without any pre-configured scope.
 <td>
 
 Denies the mpv_set_tracks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:allow-mpv-sub-add`
+
+</td>
+<td>
+
+Enables the mpv_sub_add command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mpv:deny-mpv-sub-add`
+
+</td>
+<td>
+
+Denies the mpv_sub_add command without any pre-configured scope.
 
 </td>
 </tr>

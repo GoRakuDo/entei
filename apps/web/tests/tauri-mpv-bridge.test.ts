@@ -30,6 +30,7 @@ import {
   mpvScreenshot,
   mpvSetBounds,
   mpvSetSubDelay,
+  mpvSubAddNative,
   mpvWarmup,
   leavePlayerMpv,
   setMpvNativeActive,
@@ -440,8 +441,24 @@ describe('tauri-bridge mpv wrappers — inside Tauri', () => {
     ]);
   });
 
-  it('normalizes a missing track to null so the engine keeps its own pick', async () => {
+  it('hands the active subtitle to the engine with its format', async () => {
     const calls = installTauri();
+
+    await mpvSubAddNative('1\n00:00:00,000 --> 00:00:02,000\nあれ\n', 'srt');
+    await mpvSubAddNative('', 'ass');
+
+    expect(calls).toEqual([
+      {
+        cmd: 'plugin:mpv|mpv_sub_add',
+        args: { content: '1\n00:00:00,000 --> 00:00:02,000\nあれ\n', format: 'srt' },
+      },
+      // An empty content is the "remove the subtitles" signal, never a drop:
+      // the engine has to be told, or the previous file's text keeps drawing.
+      { cmd: 'plugin:mpv|mpv_sub_add', args: { content: '', format: 'ass' } },
+    ]);
+  });
+
+  it('normalizes a missing track to null so the engine keeps its own pick', async () => {    const calls = installTauri();
 
     await mpvSetTracks('2');
     await mpvSetTracks(null, '3');
