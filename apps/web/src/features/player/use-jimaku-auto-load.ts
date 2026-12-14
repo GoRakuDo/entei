@@ -27,47 +27,105 @@ const MIN_ENTRY_SCORE = 50;
 /**
  * A season marker inside the media filename / path / query. Mirrors the
  * filename-parser's vocabulary: `S2` / `Season 2` / `2nd Season` / `2ndSeason`
- * / `second` / `!!`. The `!!` and `second` forms mean season 2 (the K-ON!!
- * sequel notation), so they resolve to `2` rather than being dropped.
+ * / `second` / `!!` plus the explicit `S2E01` episode notation. The `!!` and
+ * `second` forms mean season 2 (the K-ON!! sequel notation), so they resolve
+ * to `2` rather than being dropped.
+ *
+ * `S2E01` needs its own alternative: the plain `sN` form requires a word
+ * boundary after the digits, and `S04E01` has none between `04` and `E`
+ * (measured: `Dr. Stone S04E01.mkv` used to yield no hint at all).
  */
 const SEASON_HINT_RE =
-  /\bseason[\s._-]*(\d+)\b|\bs(\d+)\b|\b(\d+)(?:st|nd|rd|th)[\s._-]*season\b|\bsecond\b|!!/i;
+  /\bseason[\s._-]*(\d+)\b|\bs(\d+)[\s._-]*e\d+\b|\bs(\d+)\b|\b(\d+)(?:st|nd|rd|th)[\s._-]*season\b|\bsecond\b|!!/i;
 
 /** Extract the season number a media filename / path / query points at. */
 export function extractSeasonHint(context: string): number | null {
   const m = SEASON_HINT_RE.exec(context);
   if (!m) return null;
-  const num = m[1] ?? m[2] ?? m[3];
+  // Groups: 1 = `season N`, 2 = `S#E##`, 3 = `S#`, 4 = `Nth Season`.
+  const num = m[1] ?? m[2] ?? m[3] ?? m[4];
   const parsed = num ? Number.parseInt(num, 10) : NaN;
   return Number.isFinite(parsed) ? parsed : 2; // "second" / "!!" → 2
 }
 
 /**
- * Whether an entry's title denotes the given season. Season 2 keeps the
- * permissive `SEASON_2_ENTRY_RE` (it must still match the `K-ON!!` sequel
- * notation); other seasons match the explicit season forms.
+ * Sequels published under their own subtitle instead of a season number.
+ * Measured on the live catalog (`query=Dr Stone&anime=true`):
+ * `Dr. STONE: NEW WORLD` (AniList 131518) is season 2 and
+ * `Dr. STONE: SCIENCE FUTURE` (AniList 172019) is season 4 — neither title
+ * ever says `season N`, so the literal forms alone can never match them.
+ *
+ * A trailing `Part N` is a cour split, not a season (`SCIENCE FUTURE Part 3`
+ * is still season 4), so only the subtitle itself is matched here.
  */
-function entryHasSeason(name: string, season: number): boolean {
-  if (season === 2) return SEASON_2_ENTRY_RE.test(name);
-  const suffix = season === 1 ? 'st' : season === 3 ? 'rd' : season === 4 ? 'th' : 'th';
-  return new RegExp(
-    `\\bseason[\\s._-]*${season}\\b|\\bs${season}\\b|\\b${season}${suffix}[\\s._-]*season\\b`,
-    'i',
-  ).test(name);
+const SEASON_NAME_HINTS: ReadonlyArray<{ season: number; pattern: RegExp }> = [
+  { season: 2, pattern: /\bnew world\b/i },
+  { season: 4, pattern: /\bscience future\b/i },
+];
+
+/**
+ * Whether one title string denotes the given season. Season 2 keeps the
+ * permissive `SEASON_2_ENTRY_RE` (it must still match the `K-ON!!` sequel
+ * notation); other seasons match the explicit season forms. A sequel subtitle
+ * counts only for its own season and never for the base season (a `season 1`
+ * hint must not be satisfied by `NEW WORLD` / `SCIENCE FUTURE`).
+ */
+function titleHasSeason(title: string, season: number): boolean {
+  if (season === 2 && SEASON_2_ENTRY_RE.test(title)) return true;
+  const suffix = season === 1 ? 'st' : season === 3 ? 'rd' : 'th';
+  if (
+    new RegExp(
+      `\\bseason[\\s._-]*${season}\\b|\\bs${season}\\b|\\b${season}${suffix}[\\s._-]*season\\b`,
+      'i',
+    ).test(title)
+  ) {
+    return true;
+  }
+  return (
+    season >= 2 &&
+    SEASON_NAME_HINTS.some((hint) => hint.season === season && hint.pattern.test(title))
+  );
+}
+
+/**
+ * Whether an entry denotes the given season, in any of the titles the catalog
+ * carries for it (`name` / `english_name` / `japanese_name`) — the sequel
+ * subtitle is regularly only spelled out in the localized names.
+ */
+function entryHasSeason(entry: JimakuEntry, season: number): boolean {
+  for (const candidate of [entry.name, entry.english_name, entry.japanese_name]) {
+    if (typeof candidate !== 'string') continue;
+    if (titleHasSeason(candidate, season)) return true;
+  }
+  return false;
+}
+
+/**
+ * Every normalized title an entry can be matched against. `name` is the
+ * canonical jimaku title, but the catalog also carries `english_name` /
+ * `japanese_name` — a query built from a release filename regularly matches
+ * one of those instead (e.g. entry `Kimi no Na wa` vs query `Your Name`).
+ * Deduplicated so a single entry never counts twice.
+ */
+function entryTitles(entry: JimakuEntry): string[] {
+  const titles: string[] = [];
+  for (const candidate of [entry.name, entry.english_name, entry.japanese_name]) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = normalizeTitle(candidate);
+    if (normalized && !titles.includes(normalized)) titles.push(normalized);
+  }
+  return titles;
 }
 
 interface MediaPathHints {
   season: number | null;
-  season2: boolean;
   movie: boolean;
 }
 
 function getMediaPathHints(mediaPath: string, query: string): MediaPathHints {
   const context = `${mediaPath} ${query}`;
-  const season = extractSeasonHint(context);
   return {
-    season,
-    season2: season === 2,
+    season: extractSeasonHint(context),
     movie: /\bmovie\b/i.test(context),
   };
 }
@@ -105,17 +163,27 @@ export function pickJimakuEntry(
   // TS cannot narrow `hints.season` inside the closures below, so lift the
   // scalar out once (it never changes for the lifetime of this call).
   const hintSeason = hints.season;
-  const exactEntries = entries.filter(
-    (entry) => normalizeTitle(entry.name) === normalizedQuery,
+  // A hinted season only carries information when the catalog actually holds a
+  // season-specific entry for it. When it does not, the hint is meaningless for
+  // this work — a long-running show whose later seasons are catalogued under
+  // their own subtitle (e.g. `Dr. STONE: SCIENCE FUTURE` is season 4 but its
+  // title never says `season 4`) — so it is treated as absent instead of
+  // pushing every candidate to -30 and leaving the auto-load on `null`.
+  const seasonForMatching =
+    hintSeason !== null && entries.some((entry) => entryHasSeason(entry, hintSeason))
+      ? hintSeason
+      : null;
+  const exactEntries = entries.filter((entry) =>
+    entryTitles(entry).includes(normalizedQuery),
   );
   // Exact match remains the first preference. When punctuation normalization
   // makes several variants exact (K-ON! / K-ON!!), use explicit context to
   // choose the matching variant; otherwise server order breaks the tie.
-  if (exactEntries.length > 0 && hintSeason === null && !hints.movie) {
+  if (exactEntries.length > 0 && seasonForMatching === null && !hints.movie) {
     return exactEntries.find((entry) => !VARIANT_ENTRY_RE.test(entry.name)) ?? exactEntries[0] ?? null;
   }
-  if (hintSeason !== null) {
-    const exactSeason = exactEntries.find((entry) => entryHasSeason(entry.name, hintSeason));
+  if (seasonForMatching !== null) {
+    const exactSeason = exactEntries.find((entry) => entryHasSeason(entry, seasonForMatching));
     if (exactSeason) return exactSeason;
   }
   if (hints.movie) {
@@ -130,18 +198,20 @@ export function pickJimakuEntry(
   let bestScore = 0;
 
   for (const entry of entries) {
-    const normalizedName = normalizeTitle(entry.name);
-    if (!normalizedName) continue;
-    const contains =
-      normalizedName.includes(normalizedQuery) || normalizedQuery.includes(normalizedName);
+    const titles = entryTitles(entry);
+    if (titles.length === 0) continue;
+    const contains = titles.some(
+      (title) => title.includes(normalizedQuery) || normalizedQuery.includes(title),
+    );
     if (!contains) continue;
 
     let score = 60;
-    const isSeasonEntry = hints.season !== null && entryHasSeason(entry.name, hints.season);
+    const isSeasonEntry =
+      seasonForMatching !== null && entryHasSeason(entry, seasonForMatching);
     const isMovieEntry = MOVIE_ENTRY_RE.test(entry.name);
     const isVariantEntry = VARIANT_ENTRY_RE.test(entry.name);
 
-    if (hints.season !== null) {
+    if (seasonForMatching !== null) {
       score += isSeasonEntry ? 50 : -30;
     } else if (hints.movie) {
       score += isMovieEntry ? 50 : -30;

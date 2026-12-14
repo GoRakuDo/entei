@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'bun:test';
 import { renderHook } from '@testing-library/react';
 import { act } from 'react';
 import {
+  extractSeasonHint,
   normalizeTitle,
   pickJimakuEntry,
   pickJimakuSubtitle,
@@ -127,6 +128,162 @@ describe('pickJimakuEntry', () => {
       'Meitantei no Mama de Ite EP01.mkv',
     );
     expect(result?.id).toBe(12426);
+  });
+});
+
+// Real jimaku catalog rows for Dr. STONE (`query=Dr Stone&anime=true`). The
+// sequel cours are published under their own subtitles and never say
+// "season 4": `NEW WORLD` is season 2, `SCIENCE FUTURE` is season 4
+// (AniList 172019), and a trailing `Part N` is a cour split rather than a
+// season.
+const drStone = (): JimakuEntry[] => [
+  {
+    id: 730,
+    name: 'Dr. STONE',
+    english_name: 'Dr. Stone',
+    japanese_name: 'ドクターストーン',
+    anilist_id: 105333,
+    flags: { anime: true },
+  },
+  {
+    id: 3679,
+    name: 'Dr. STONE: NEW WORLD',
+    english_name: 'Dr. Stone: New World',
+    japanese_name: 'ドクターストーン NEW WORLD',
+    anilist_id: 131518,
+    flags: { anime: true },
+  },
+  {
+    id: 7845,
+    name: 'Dr. STONE: NEW WORLD Part 2',
+    english_name: 'Dr. Stone: New World Part 2',
+    japanese_name: 'ドクターストーン NEW WORLD Part 2',
+    anilist_id: 162670,
+    flags: { anime: true },
+  },
+  {
+    id: 8473,
+    name: 'Dr. STONE: SCIENCE FUTURE',
+    english_name: 'Dr. Stone: Science Future',
+    japanese_name: 'ドクターストーン SCIENCE FUTURE',
+    anilist_id: 172019,
+    flags: { anime: true },
+  },
+  {
+    id: 11779,
+    name: 'Dr. STONE: SCIENCE FUTURE Part 3',
+    english_name: 'Dr. Stone: Science Future Part 3',
+    japanese_name: 'ドクターストーン SCIENCE FUTURE Part 3',
+    anilist_id: 199221,
+    flags: { anime: true },
+  },
+];
+
+describe('extractSeasonHint', () => {
+  it('reads the season out of the S04E01 episode notation', () => {
+    // Reported bug: `\bs(\d+)\b` cannot match `S04E01` (no word boundary
+    // between `04` and `E`), so the hint was null and the base entry won.
+    expect(extractSeasonHint('Dr. Stone S04E01.mkv Dr. Stone')).toBe(4);
+    expect(extractSeasonHint('Dr. Stone S04.E01.mkv Dr. Stone')).toBe(4);
+    expect(extractSeasonHint('[SubsPlease] Sousou no Frieren S2E04 (1080p).mkv')).toBe(2);
+  });
+
+  it('keeps the existing season spellings working', () => {
+    expect(extractSeasonHint('Dr. Stone Season 4/Dr. Stone - 01.mkv')).toBe(4);
+    expect(extractSeasonHint('Dr. Stone 4th Season/Dr. Stone - 01.mkv')).toBe(4);
+    expect(extractSeasonHint('Dr. Stone S4/Dr. Stone - 01.mkv')).toBe(4);
+    expect(extractSeasonHint('K-ON!! 01.mkv')).toBe(2);
+    expect(extractSeasonHint('Dr. Stone - 01.mkv')).toBeNull();
+  });
+});
+
+describe('pickJimakuEntry — sequel subtitles stand in for a season number', () => {
+  it('picks `SCIENCE FUTURE` for a `Season 4` folder', () => {
+    // Regression: the season hint used to be dropped because no candidate said
+    // "season 4", so auto-load fell back to the base season-1 entry.
+    const result = pickJimakuEntry(drStone(), 'Dr. Stone', 'Dr. Stone Season 4/Dr. Stone - 01.mkv');
+    expect(result?.id).toBe(8473);
+    expect(result?.name).toBe('Dr. STONE: SCIENCE FUTURE');
+  });
+
+  it('picks `SCIENCE FUTURE` for the `4th Season` folder form', () => {
+    const result = pickJimakuEntry(drStone(), 'Dr. Stone', 'Dr. Stone 4th Season/Dr. Stone - 01.mkv');
+    expect(result?.id).toBe(8473);
+  });
+
+  it('picks `SCIENCE FUTURE` for the S04E01 filename form', () => {
+    const result = pickJimakuEntry(drStone(), 'Dr. Stone', 'Dr. Stone S04E01.mkv');
+    expect(result?.id).toBe(8473);
+    expect(result?.name).toBe('Dr. STONE: SCIENCE FUTURE');
+  });
+
+  it('picks `NEW WORLD` for a `Season 2` folder', () => {
+    const result = pickJimakuEntry(drStone(), 'Dr. Stone', 'Dr. Stone Season 2/Dr. Stone - 01.mkv');
+    expect(result?.id).toBe(3679);
+    expect(result?.name).toBe('Dr. STONE: NEW WORLD');
+  });
+
+  it('treats a `Part N` cour split as the same season', () => {
+    // `SCIENCE FUTURE Part 3` is still season 4 even though the title says 3.
+    const onlyPart3 = drStone().filter((e) => e.id === 730 || e.id === 11779);
+    const result = pickJimakuEntry(onlyPart3, 'Dr. Stone', 'Dr. Stone Season 4/Dr. Stone - 01.mkv');
+    expect(result?.id).toBe(11779);
+  });
+
+  it('keeps the base entry for a season-1 hint', () => {
+    // Mis-fire guard: `NEW WORLD` / `SCIENCE FUTURE` must never be taken for
+    // the base season.
+    const result = pickJimakuEntry(drStone(), 'Dr. Stone', 'Dr. Stone Season 1/Dr. Stone - 01.mkv');
+    expect(result?.id).toBe(730);
+  });
+
+  it('matches a sequel subtitle that only appears in english_name', () => {
+    const englishOnly = drStone().map((e) =>
+      e.id === 8473 ? { ...e, name: 'Dr. STONE 4', english_name: 'Dr. Stone: Science Future' } : e,
+    );
+    const result = pickJimakuEntry(englishOnly, 'Dr. Stone', 'Dr. Stone S04E01.mkv');
+    expect(result?.id).toBe(8473);
+  });
+
+  it('still rejects completely unrelated candidates', () => {
+    // MIN_ENTRY_SCORE stays a hard floor (a season match is not a licence to
+    // accept anything).
+    expect(pickJimakuEntry([entry(9, 'An Unrelated Show')], 'Dr. Stone', 'Dr. Stone S04E01.mkv')).toBeNull();
+  });
+
+  it('still prefers the 2nd-Season entry when the catalog has one', () => {
+    // The relaxation must only kick in when NO entry carries the hinted
+    // season — Frieren must keep selecting `2nd Season`.
+    const result = pickJimakuEntry(
+      [entry(729, 'Sousou no Frieren'), entry(730, 'Sousou no Frieren 2nd Season')],
+      'Sousou no Frieren',
+      '[SubsPlease] Sousou no Frieren S2E04 (1080p).mkv',
+    );
+    expect(result?.id).toBe(730);
+  });
+});
+
+describe('pickJimakuEntry — english_name / japanese_name matching', () => {
+  const yourName = (): JimakuEntry[] => [
+    {
+      id: 1,
+      name: 'Kimi no Na wa',
+      english_name: 'Your Name.',
+      japanese_name: '君の名は。',
+      flags: { anime: true, movie: true },
+    },
+  ];
+
+  it('matches an entry through english_name', () => {
+    // `name` alone would never match: "kimi no na wa" has nothing in common
+    // with the release title "Your Name".
+    const result = pickJimakuEntry(yourName(), 'Your Name', 'Your Name (2016).mkv');
+    expect(result?.id).toBe(1);
+  });
+
+  it('matches an entry through japanese_name', () => {
+    const result = pickJimakuEntry(yourName(), '君の名は。', '君の名は。.mkv');
+    expect(result?.id).toBe(1);
   });
 });
 

@@ -122,7 +122,7 @@ describe('JimakuSearchDialog', () => {
     expect(screen.getByText('Sousou no Frieren')).toBeTruthy();
   });
 
-  it('merges both catalogs, dedupes by id, sorts A-Z, and badges each row', async () => {
+  it('merges both catalogs, dedupes by id, keeps API relevancy order, and badges each row', async () => {
     client.search
       .mockResolvedValueOnce({
         ok: true,
@@ -144,7 +144,9 @@ describe('JimakuSearchDialog', () => {
     const names = Array.from(
       document.querySelectorAll('.entei-jimaku-row-text'),
     ).map((node) => node.textContent);
-    expect(names).toEqual(['Alpha', 'Beta', 'Zettai']);
+    // Input order is the API's score-descending order (Zettai before Alpha),
+    // so an A-Z resort would be visible here as Alpha-first.
+    expect(names).toEqual(['Zettai', 'Alpha', 'Beta']);
     expect(screen.getAllByText('ア')).toHaveLength(2);
     expect(screen.getAllByText('ド')).toHaveLength(1);
   });

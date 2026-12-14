@@ -2,8 +2,10 @@
  * JimakuSearchDialog — JIMAKU.CC manual search modal (mockup redesign).
  * ---------------------------------------------------------------------------
  * One title query searches anime and drama catalogs in parallel, dedupes by
- * entry id, sorts by name A-Z, and shows one mixed list with 「ア」/「ド」
- * badges. Selecting an entry opens its subtitle files; a file row only
+ * entry id, and shows one mixed list with 「ア」/「ド」 badges. The API orders
+ * each catalog by its own relevancy score (jimaku sorts by sublime_fuzzy
+ * score descending), so the merged list keeps that order instead of
+ * re-sorting by name — an A-Z resort pushed the real match below the noise. Selecting an entry opens its subtitle files; a file row only
  * selects, and the bottom Load action downloads it. The API key and its
  * inline entry form stay memory/localStorage only — never logged.
  * --------------------------------------------------------------------------- */
@@ -98,11 +100,6 @@ interface JimakuSearchDialogProps {
   dict: JimakuSearchDialogDict;
 }
 
-const ENTRY_COLLATOR = new Intl.Collator('en', {
-  sensitivity: 'base',
-  numeric: true,
-});
-
 /** Shimmer bone widths, staggered so the wait state reads as a file list. */
 const SKELETON_ROW_WIDTHS = ['62%', '48%', '71%', '55%', '66%'];
 
@@ -143,7 +140,16 @@ function JimakuListSkeleton() {
   );
 }
 
-/** Merge both catalog searches into one deduped, A-Z sorted list. */
+/**
+ * Merge both catalog searches into one deduped list, preserving API order.
+ *
+ * Each response arrives in jimaku's own relevancy order (sublime_fuzzy score
+ * descending), so the entries are concatenated as-is: within a catalog the
+ * best match stays first, and never gets demoted by an alphabetical resort.
+ * Anime goes first because the anime catalog is this player's primary target
+ * and because its scores carry the strongest matches; the drama tail keeps
+ * its own score order after it. Dedupe is by entry id, keeping the first hit.
+ */
 export function mergeJimakuEntries(
   anime: JimakuResult<JimakuEntry[]>,
   drama: JimakuResult<JimakuEntry[]>,
@@ -165,12 +171,8 @@ export function mergeJimakuEntries(
   };
   add(anime);
   add(drama);
-  return {
-    entries: Array.from(byId.values()).sort((a, b) =>
-      ENTRY_COLLATOR.compare(a.entry.name, b.entry.name),
-    ),
-    errors,
-  };
+  // Map preserves insertion order, so the API relevancy order survives.
+  return { entries: Array.from(byId.values()), errors };
 }
 
 export function JimakuSearchDialog({

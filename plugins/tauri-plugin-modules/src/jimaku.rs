@@ -157,6 +157,11 @@ impl JimakuClient {
                 .find(|error| error.kind != JimakuErrorKind::Empty)
                 .unwrap_or_else(|| JimakuError::new(JimakuErrorKind::Empty)));
         }
+        // NOTE: dead path — the player UI searches anime and drama itself and
+        // merges both responses in `JimakuSearchDialog.mergeJimakuEntries`, so
+        // nothing calls this today. Do NOT name-sort when it gets wired up:
+        // jimaku already returns each catalog in sublime_fuzzy score-descending
+        // order, and an A-Z sort buries the real match under name-only noise.
         entries.sort_by(|left, right| compare_entry_names(&left.name, &right.name));
         entries.dedup_by_key(|entry| entry.id);
         Ok(entries)
