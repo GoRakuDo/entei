@@ -4677,6 +4677,13 @@ html.entei-player-immersive .entei-player-audio-area {
   border-radius: var(--entei-radius-lg);
 }
 
+/* Even 8px inset on all four sides of the dropdown: top/bottom from the
+   viewport, between the two panel items (already 8px), and before the action
+   group. Replaces the stock `p-1` (4px) for a balanced rhythm. */
+.entei-right-panel-select-content [data-slot='select-viewport'] {
+  padding: var(--entei-space-8);
+}
+
 /* Panel-switch items are 44px tall with a 4px gap between them — comfortable
    touch targets and a visible rhythm, instead of the stock 32px packed rows.
    Spacing lives on the items (not the viewport) so Radix's scroll/position
@@ -4712,6 +4719,7 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-right-panel-dropdown-actions {
   display: flex;
   align-items: stretch;
+  margin-top: var(--entei-space-8);
 }
 
 .entei-right-panel-select-separator {
