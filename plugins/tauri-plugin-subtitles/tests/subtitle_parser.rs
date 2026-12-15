@@ -978,3 +978,83 @@ fn detects_the_ass_format_for_a_multibyte_title_without_panicking() {
 
     assert_eq!(detect_format(ass), Some("ass"));
 }
+
+// ---------------------------------------------------------------------------
+// ASS alignment — Style Alignment column + inline `\an` / legacy `\a`
+// ---------------------------------------------------------------------------
+
+const ASS_STYLED_HEADER: &str = concat!(
+    "[Script Info]\n",
+    "Title: Test\n",
+    "ScriptType: v4.00+\n",
+    "\n",
+    "[V4+ Styles]\n",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, \
+BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, \
+Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+    "Style: Dial-JPN,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,\
+1,2,2,2,10,10,10,1\n",
+    "Style: Dial-JPN-TOP,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,\
+0,0,1,2,2,8,10,10,10,1\n",
+    "Style: TopLeft,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,\
+1,2,2,7,10,10,10,1\n",
+    "Style: BottomRight,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,\
+0,0,1,2,2,3,10,10,10,1\n",
+    "\n",
+    "[Events]\n",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+);
+
+#[test]
+fn reads_ass_style_alignment_into_a_leading_an_tag() {
+    // Real Haruhana fixture shape: top/bottom placement lives on the STYLE
+    // (`Dial-JPN-TOP` = 8, `Dial-JPN` = 2), not on the dialogue text.
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 7,0:00:17.35,0:00:19.25,Dial-JPN-TOP,,0,0,0,,群れが隣接すると\nDialogue: 7,0:00:17.93,0:00:19.25,Dial-JPN,,0,0,0,,姉もさ"
+    );
+    let result = parse(&ass);
+    assert_eq!(result.cues.len(), 2);
+    assert_eq!(result.cues[0].text, "{\\an8}群れが隣接すると");
+    // Alignment 2 is the ASS default (bottom-center): no tag is added.
+    assert_eq!(result.cues[1].text, "姉もさ");
+}
+
+#[test]
+fn inline_an_override_wins_over_the_style_alignment() {
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 0,0:00:01.00,0:00:02.00,Dial-JPN-TOP,,0,0,0,,{{\\an2}}下に置く"
+    );
+    let result = parse(&ass);
+    assert_eq!(result.cues[0].text, "下に置く");
+}
+
+#[test]
+fn keeps_horizontal_alignments_from_styles_and_overrides() {
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 0,0:00:01.00,0:00:02.00,TopLeft,,0,0,0,,左上\nDialogue: 0,0:00:03.00,0:00:04.00,BottomRight,,0,0,0,,右下\nDialogue: 0,0:00:05.00,0:00:06.00,Dial-JPN,,0,0,0,,{{\\an1}}下左\nDialogue: 0,0:00:07.00,0:00:08.00,Dial-JPN,,0,0,0,,{{\\an9}}上右"
+    );
+    let result = parse(&ass);
+    let texts: Vec<&str> = result.cues.iter().map(|cue| cue.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["{\\an7}左上", "{\\an3}右下", "{\\an1}下左", "{\\an9}上右"]
+    );
+}
+
+#[test]
+fn maps_legacy_ssa_alignment_codes() {
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 0,0:00:01.00,0:00:02.00,Dial-JPN,,0,0,0,,{{\\a6}}上"
+    );
+    let result = parse(&ass);
+    assert_eq!(result.cues[0].text, "{\\an8}上");
+}
+
+#[test]
+fn ignores_a_malformed_nested_alignment_block() {
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 0,0:00:01.00,0:00:02.00,Dial-JPN,,0,0,0,,{{\\an8{{foo}}}}本文"
+    );
+    let result = parse(&ass);
+    assert_eq!(result.cues[0].text, "本文");
+}

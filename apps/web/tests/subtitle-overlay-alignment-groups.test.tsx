@@ -14,7 +14,11 @@
 
 import { describe, it, expect } from 'bun:test';
 import { render, cleanup } from '@testing-library/react';
-import type { SubtitleCue } from '../src/features/player/subtitle-reader';
+import {
+  findActiveCues,
+  parseSubtitle,
+  type SubtitleCue,
+} from '../src/features/player/subtitle-reader';
 import { SubtitleOverlay } from '@/components/player/SubtitleOverlay';
 
 const appearance = {
@@ -111,5 +115,86 @@ describe('SubtitleOverlay — alignment groups (\\an8 top + \\an2 bottom)', () =
     expect(blocks[0]!.textContent).toBe('上');
     expect(blocks[1]!.textContent).toBe('下');
     cleanup();
+  });
+
+  it('parses a Haruhana-shaped ASS and renders top/bottom as TWO blocks (end-to-end)', () => {
+    // Real fixture shape: placement comes from the Style Alignment column.
+    const ass = [
+      '[Script Info]',
+      'Title: Ikoku Nikki 08',
+      '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Dial-JPN,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+      'Style: Dial-JPN-TOP,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1',
+      '',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 7,0:00:17.35,0:00:19.25,Dial-JPN-TOP,,0,0,0,,群れが隣接すると',
+      'Dialogue: 7,0:00:17.93,0:00:19.25,Dial-JPN,,0,0,0,,姉もさ',
+    ].join('\n');
+    const parsed = parseSubtitle(ass);
+    const active = findActiveCues(parsed.cues, 19.0);
+    expect(active.map((cue) => cue.text)).toEqual([
+      '{\\an8}群れが隣接すると',
+      '姉もさ',
+    ]);
+    render(
+      <SubtitleOverlay {...props(parsed.cues, active.map((cue) => cue.id))} />,
+    );
+
+    const blocks = stackedBlocks();
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]!.getAttribute('data-ass-align')).toBe('top-center');
+    expect(blocks[1]!.getAttribute('data-ass-align')).toBe('bottom-center');
+    expect(blocks[0]!.textContent).toBe('群れが隣接すると');
+    expect(blocks[1]!.textContent).toBe('姉もさ');
+    cleanup();
+  });
+
+  it('splits \\an8 + \\an1 runs into top-center and bottom-left blocks', () => {
+    const cues: SubtitleCue[] = [
+      { id: 0, start: 0, end: 10, text: '{\\an8}上{\\an1}下左' },
+    ];
+    render(<SubtitleOverlay {...props(cues, [0])} />);
+
+    const blocks = stackedBlocks();
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]!.getAttribute('data-ass-align')).toBe('top-center');
+    expect(blocks[1]!.getAttribute('data-ass-align')).toBe('bottom-left');
+    expect(blocks[0]!.textContent).toBe('上');
+    expect(blocks[1]!.textContent).toBe('下左');
+    // Horizontal placement reaches CSS: left inline anchor + left text-align.
+    expect(blocks[1]!.style.left).toBe('var(--entei-space-24)');
+    const leftLine = blocks[1]!.querySelector<HTMLElement>(
+      '.entei-subtitle-overlay-text',
+    )!;
+    expect(leftLine.style.textAlign).toBe('left');
+    cleanup();
+  });
+
+  it('treats \\an3 as bottom-right and \\an7 / \\an9 as top-left / top-right', () => {
+    const cases: Array<[string, string, 'left' | 'right', 'top' | 'bottom']> = [
+      ['{\\an3}下右', 'bottom-right', 'right', 'bottom'],
+      ['{\\an7}上左', 'top-left', 'left', 'top'],
+      ['{\\an9}上右', 'top-right', 'right', 'top'],
+    ];
+    for (const [text, align, horizontal, vertical] of cases) {
+      const cues: SubtitleCue[] = [{ id: 0, start: 0, end: 10, text }];
+      render(<SubtitleOverlay {...props(cues, [0])} />);
+      const overlay = document.querySelector<HTMLElement>(
+        '[data-entei-subtitle-overlay]',
+      )!;
+      expect(overlay.getAttribute('data-ass-align')).toBe(align);
+      // Horizontal anchor is written inline; the same `data-ass-align` value
+      // matches player.css `[data-ass-align$='-left']` / `'-right'` rules.
+      expect(overlay.style[horizontal]).toBe('var(--entei-space-24)');
+      const line = overlay.querySelector<HTMLElement>(
+        '.entei-subtitle-overlay-text',
+      )!;
+      expect(line.style.textAlign).toBe(horizontal);
+      expect(align.startsWith(vertical)).toBe(true);
+      cleanup();
+    }
   });
 });

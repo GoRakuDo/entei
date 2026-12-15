@@ -19,6 +19,11 @@ import {
   splitAssTagList,
   tokenizeAssText,
 } from './ass-tokenizer';
+import {
+  extractAssAlignment,
+  leadingAssAlignment,
+  stripAssOverrideTags,
+} from './subtitle-style';
 
 export interface SubtitleCue {
   /** Unique identifier (index-based after normalization). */
@@ -337,7 +342,17 @@ function extractASSText(rawText: string): string {
 
 function parseASS(content: string): SubtitleParseResult {
   const errors: SubtitleError[] = [];
-  const dialogues: Array<{ start: number; end: number; text: string }> = [];
+  const dialogues: Array<{
+    start: number;
+    end: number;
+    text: string;
+    style: string | undefined;
+  }> = [];
+  /** `[V4+ Styles]` name → Alignment digit (1-9). ASS stores placement on the
+   * STYLE (`Dial-JPN-TOP` = 8, `Dial-JPN` = 2), not on the dialogue text, so
+   * without this table every cue loses its top/bottom/left/right position. */
+  const styles = new Map<string, number>();
+  let styleFields: string[] = [];
   let eventFields: string[] = [];
   let section = '';
 
@@ -348,6 +363,30 @@ function parseASS(content: string): SubtitleParseResult {
       section = line.slice(1, line.indexOf(']')).toLowerCase();
       continue;
     }
+
+    if (section === 'v4+ styles' || section === 'v4 styles') {
+      const format = /^Format\s*:\s*(.*)$/i.exec(line);
+      if (format) {
+        styleFields = format[1]!.split(/\s*,\s*/);
+        continue;
+      }
+      const style = /^Style\s*:\s*(.*)$/i.exec(line);
+      if (!style || styleFields.length === 0) continue;
+      const fields = style[1]!.split(',');
+      if (fields.length > styleFields.length) {
+        fields.splice(styleFields.length - 1, fields.length, fields.slice(styleFields.length - 1).join(','));
+      }
+      const nameIndex = styleFields.indexOf('Name');
+      const alignIndex = styleFields.indexOf('Alignment');
+      if (nameIndex < 0 || alignIndex < 0) continue;
+      const name = fields[nameIndex]?.trim();
+      const alignment = Number(fields[alignIndex]?.trim());
+      if (name && Number.isInteger(alignment) && alignment >= 1 && alignment <= 9) {
+        styles.set(name, alignment);
+      }
+      continue;
+    }
+
     if (section !== 'events') continue;
 
     const format = /^Format\s*:\s*(.*)$/i.exec(line);
@@ -379,6 +418,10 @@ function parseASS(content: string): SubtitleParseResult {
       start: parseTime(fields[eventFields.indexOf('Start')]?.trim()),
       end: parseTime(fields[eventFields.indexOf('End')]?.trim()),
       text: fields[textIndex]!,
+      style:
+        eventFields.indexOf('Style') >= 0
+          ? fields[eventFields.indexOf('Style')]?.trim()
+          : undefined,
     });
   }
 
@@ -398,8 +441,20 @@ function parseASS(content: string): SubtitleParseResult {
       });
       continue;
     }
-    const text = stripTags(extractASSText(dialogue.text));
-    if (!text || dialogue.end <= dialogue.start) continue;
+    const visible = stripTags(extractASSText(dialogue.text));
+    if (!visible || dialogue.end <= dialogue.start) continue;
+    // Alignment: an inline `\an`/`\a` override wins; otherwise the style's
+    // Alignment column decides (ASS default is 2 = bottom-center). The digit
+    // is re-emitted as a leading `{\anN}` tag so the overlay's existing
+    // alignment groups place the cue — top/middle/bottom and left/center/right
+    // alike — without any display-layer change.
+    const styleAlignment =
+      dialogue.style !== undefined ? (styles.get(dialogue.style) ?? null) : null;
+    const alignment = extractAssAlignment(dialogue.text) ?? styleAlignment;
+    const text =
+      alignment !== null && alignment !== 2
+        ? `{\\an${alignment}}${visible}`
+        : visible;
     cues.push({ id: cues.length, start: dialogue.start, end: dialogue.end, text });
   }
   return { cues: normalizeCues(mergeRollingCues(cues)), errors, format: 'ass' };
@@ -641,8 +696,17 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
       !midWordLatin
     ) {
       // Absorb `head` into `next`: the span now reaches back to head.start
-      // and carries the fuller (next) text.
-      head = { ...next, start: head.start };
+      // and carries the fuller (next) text. The head's LEADING alignment tag
+      // (`{\an8}` …) describes the line itself — when the fuller cue does not
+      // restate it, carry it over so the merged cue keeps its placement
+      // (top stays top, and `\an1`/`\an3`/`\an7`/`\an9` keep left/right).
+      const headAlignment = leadingAssAlignment(head.text);
+      const nextAlignment = leadingAssAlignment(next.text);
+      const mergedText =
+        headAlignment !== null && nextAlignment === null
+          ? `{\\an${headAlignment}}${next.text}`
+          : next.text;
+      head = { ...next, text: mergedText, start: head.start };
       headNorm = nextNorm;
       continue;
     }
@@ -849,9 +913,11 @@ function countMatches(text: string, pattern: RegExp): number {
   return text.match(pattern)?.length ?? 0;
 }
 
-/** Fold whitespace runs (incl. U+3000) to single spaces and trim, for comparison. */
+/** Fold whitespace runs (incl. U+3000) to single spaces and trim, for comparison.
+ * ASS override blocks are stripped first so a cue and its rolling continuation
+ * compare by VISIBLE text even when only one of them carries `{\an8}`. */
 function normalizeForRollingCompare(text: string): string {
-  return text
+  return stripAssOverrideTags(text)
     .replace(/[\s\u3000]+/g, ' ')
     .trim();
 }

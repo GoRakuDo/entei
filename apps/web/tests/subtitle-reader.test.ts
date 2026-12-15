@@ -1417,3 +1417,116 @@ describe('parseSubtitle — ASS escapes and nested override blocks', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// ASS alignment — Style Alignment column + inline `\an` / legacy `\a`
+// ---------------------------------------------------------------------------
+
+describe('parseSubtitle — ASS alignment survives the parse', () => {
+  const styledAss = (dialogues: string[]) =>
+    [
+      '[Script Info]',
+      'Title: Test',
+      '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Dial-JPN,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+      'Style: Dial-JPN-TOP,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1',
+      'Style: TopLeft,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,7,10,10,10,1',
+      'Style: BottomRight,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,3,10,10,10,1',
+      '',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      ...dialogues,
+    ].join('\n');
+
+  it('reads the Style Alignment column into a leading \\an tag (Haruhana fixture shape)', () => {
+    // Real Haruhana ASS: placement lives on the STYLE (`Dial-JPN-TOP` = 8,
+    // `Dial-JPN` = 2), not on the dialogue text. Without the style table both
+    // lines fell to bottom-center and merged into ONE overlay box.
+    const result = parseSubtitle(
+      styledAss([
+        'Dialogue: 7,0:00:17.35,0:00:19.25,Dial-JPN-TOP,,0,0,0,,群れが隣接すると',
+        'Dialogue: 7,0:00:17.93,0:00:19.25,Dial-JPN,,0,0,0,,姉もさ',
+      ]),
+    );
+    expect(result.cues).toHaveLength(2);
+    expect(result.cues[0]!.text).toBe('{\\an8}群れが隣接すると');
+    // Alignment 2 is the ASS default (bottom-center): no tag is added.
+    expect(result.cues[1]!.text).toBe('姉もさ');
+  });
+
+  it('lets an inline \\an override win over the style alignment', () => {
+    const result = parseSubtitle(
+      styledAss([
+        'Dialogue: 0,0:00:01.00,0:00:02.00,Dial-JPN-TOP,,0,0,0,,{\\an2}下に置く',
+      ]),
+    );
+    expect(result.cues[0]!.text).toBe('下に置く');
+  });
+
+  it('keeps horizontal alignments from styles and overrides', () => {
+    const result = parseSubtitle(
+      styledAss([
+        'Dialogue: 0,0:00:01.00,0:00:02.00,TopLeft,,0,0,0,,左上',
+        'Dialogue: 0,0:00:03.00,0:00:04.00,BottomRight,,0,0,0,,右下',
+        'Dialogue: 0,0:00:05.00,0:00:06.00,Dial-JPN,,0,0,0,,{\\an1}下左',
+        'Dialogue: 0,0:00:07.00,0:00:08.00,Dial-JPN,,0,0,0,,{\\an9}上右',
+      ]),
+    );
+    expect(result.cues.map((cue) => cue.text)).toEqual([
+      '{\\an7}左上',
+      '{\\an3}右下',
+      '{\\an1}下左',
+      '{\\an9}上右',
+    ]);
+  });
+
+  it('maps legacy SSA \\a alignment codes', () => {
+    const result = parseSubtitle(
+      styledAss([
+        'Dialogue: 0,0:00:01.00,0:00:02.00,Dial-JPN,,0,0,0,,{\\a6}上',
+      ]),
+    );
+    expect(result.cues[0]!.text).toBe('{\\an8}上');
+  });
+});
+
+describe('mergeRollingCues — alignment is preserved across the merge', () => {
+  it('keeps the head cue leading \\an8 when the fuller continuation is untagged', () => {
+    const merged = mergeRollingCues([
+      { id: 0, start: 18.0, end: 18.5, text: '{\\an8}群れが隣接すると' },
+      { id: 1, start: 18.5, end: 20.0, text: '群れが隣接すると 姉もさ' },
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.start).toBe(18.0);
+    expect(merged[0]!.end).toBe(20.0);
+    expect(merged[0]!.text).toBe('{\\an8}群れが隣接すると 姉もさ');
+  });
+
+  it('keeps horizontal alignments (\\an1 / \\an3 / \\an7 / \\an9) across the merge', () => {
+    const cases: Array<[string, string]> = [
+      ['{\\an1}下左', '{\\an1}下左 つづき'],
+      ['{\\an3}下右', '{\\an3}下右 つづき'],
+      ['{\\an7}上左', '{\\an7}上左 つづき'],
+      ['{\\an9}上右', '{\\an9}上右 つづき'],
+    ];
+    for (const [headText, expected] of cases) {
+      const merged = mergeRollingCues([
+        { id: 0, start: 18.0, end: 18.5, text: headText },
+        { id: 1, start: 18.5, end: 20.0, text: headText.replace(/^\{[^}]*\}/, '') + ' つづき' },
+      ]);
+      expect(merged).toHaveLength(1);
+      expect(merged[0]!.text).toBe(expected);
+    }
+  });
+
+  it('prefers the continuation cue own alignment when it carries one', () => {
+    const merged = mergeRollingCues([
+      { id: 0, start: 18.0, end: 18.5, text: '{\\an8}群れが隣接すると' },
+      { id: 1, start: 18.5, end: 20.0, text: '{\\an2}群れが隣接すると 姉もさ' },
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.text).toBe('{\\an2}群れが隣接すると 姉もさ');
+  });
+});

@@ -71,6 +71,63 @@ export function stripAssOverrideTags(text: string): string {
 }
 
 /**
+ * Alignment digit (1-9) carried by ONE override block, or null when the block
+ * has no `\an` / legacy `\a` tag. A malformed nested block is discarded whole,
+ * exactly like {@link interpretAssDisplay}.
+ */
+export function assAlignmentFromBlock(
+  block: string,
+  discard = false,
+): number | null {
+  const out: AssTagTarget = {
+    alignment: null,
+    fontSize: null,
+    color: null,
+    bold: null,
+    italic: null,
+  };
+  interpretTagBlock(block, out, discard);
+  return out.alignment;
+}
+
+/**
+ * Alignment digit in force at the END of a cue's raw override stream (`\an` /
+ * legacy `\a`, last one wins), or null when the cue never sets one.
+ *
+ * Used by the ASS reader to carry Style-derived / inline alignment into
+ * `SubtitleCue.text` as a leading `{\anN}` tag — the display layer already
+ * resolves placement from that tag.
+ */
+export function extractAssAlignment(rawText: string): number | null {
+  let alignment: number | null = null;
+  for (const token of tokenizeAssText(rawText)) {
+    if (token.type === 'text') continue;
+    const next = assAlignmentFromBlock(token.body, token.discard === true);
+    if (next !== null) alignment = next;
+  }
+  return alignment;
+}
+
+/**
+ * Alignment digit of the LEADING override block(s) of a cue text, or null
+ * when visible text starts before any `\an` tag.
+ *
+ * Used by the rolling merge so the head cue's alignment survives when the
+ * fuller continuation cue carries none.
+ */
+export function leadingAssAlignment(rawText: string): number | null {
+  for (const token of tokenizeAssText(rawText)) {
+    if (token.type === 'text') {
+      if (token.text.trim().length > 0) return null;
+      continue;
+    }
+    const alignment = assAlignmentFromBlock(token.body, token.discard === true);
+    if (alignment !== null) return alignment;
+  }
+  return null;
+}
+
+/**
  * Convert an ASS `&HBBGGRR&` colour value to a CSS `rgb()` string.
  * ASS stores colours in blue-green-red order; CSS wants red-green-blue.
  * Accepts the common `&HBBGGRR&` and the shorter `&HBBGGRR` (trailing `&`

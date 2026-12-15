@@ -24,6 +24,7 @@
 //! and is reported as an invalid timing, exactly like the npm package).
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Detected subtitle format.
 pub const FORMAT_SRT: &str = "srt";
@@ -366,6 +367,9 @@ struct AssDialogue {
     end: f64,
     /// Dialogue text with the override blocks removed.
     text: String,
+    /// ASS alignment digit (1-9): an inline `\an` / legacy `\a` override wins,
+    /// otherwise the dialogue Style's `Alignment` column decides.
+    alignment: Option<u8>,
     /// Set when the dialogue could not be mapped onto the `[Events]` field
     /// order. `ass-compiler` throws for such a dialogue, which aborts the
     /// whole file — the same happens here.
@@ -375,12 +379,17 @@ struct AssDialogue {
 fn parse_ass(content: &str) -> SubtitleParseResult {
     let mut errors: Vec<SubtitleError> = Vec::new();
     let mut events_format: Vec<String> = Vec::new();
+    let mut style_format: Vec<String> = Vec::new();
+    // `[V4+ Styles]` name → `Alignment` digit (1-9). ASS carries placement on
+    // the STYLE (`Dial-JPN-TOP` = 8, `Dial-JPN` = 2), not on the dialogue
+    // text, so without this table every cue loses top/bottom/left/right.
+    let mut styles: HashMap<String, u8> = HashMap::new();
     let mut dialogues: Vec<AssDialogue> = Vec::new();
 
     // Section scan — mirrors `ass-compiler`'s `parse()`:
     //  - `;` starts a comment line and is ignored;
     //  - a `[Section]` header switches the active section;
-    //  - only `[Events]` carries the data Entei needs.
+    //  - `[V4+ Styles]` carries the Alignment table, `[Events]` the cues.
     let mut state = 0u8;
     for raw_line in split_lines(content) {
         let line = js_trim(raw_line);
@@ -398,6 +407,21 @@ fn parse_ass(content: &str) -> SubtitleParseResult {
             state = 0;
         }
 
+        if state == 2 {
+            if is_ass_format_line(line) {
+                style_format = parse_ass_format(line);
+                continue;
+            }
+            if let Some((key, value)) = split_ass_event_line(line) {
+                if key.eq_ignore_ascii_case("style") {
+                    if let Some((name, alignment)) = parse_ass_style(value, &style_format) {
+                        styles.insert(name, alignment);
+                    }
+                }
+            }
+            continue;
+        }
+
         if state != 3 {
             continue;
         }
@@ -408,7 +432,7 @@ fn parse_ass(content: &str) -> SubtitleParseResult {
         }
         if let Some((key, value)) = split_ass_event_line(line) {
             if key.eq_ignore_ascii_case("dialogue") {
-                dialogues.push(parse_ass_dialogue(value, &events_format));
+                dialogues.push(parse_ass_dialogue(value, &events_format, &styles));
             }
             // `Comment:` events are not cues.
         }
@@ -490,6 +514,14 @@ fn parse_ass(content: &str) -> SubtitleParseResult {
         if dialogue.end <= dialogue.start {
             continue;
         }
+        // Alignment: inline `\an`/`\a` wins, else the style's Alignment
+        // (ASS default 2 = bottom-center). Re-emit it as a leading `{\anN}`
+        // tag so the display layer places top/middle/bottom AND
+        // left/center/right without any display-layer change.
+        let text = match dialogue.alignment {
+            Some(alignment) if alignment != 2 => format!("{{\\an{alignment}}}{text}"),
+            _ => text,
+        };
         cues.push(SubtitleCue {
             id: cues.len(),
             start: dialogue.start,
@@ -553,8 +585,153 @@ fn split_ass_event_line(line: &str) -> Option<(String, &str)> {
     Some((key.to_string(), line[colon + 1..].trim_start()))
 }
 
+/// Parse one `Style:` line against the `[V4+ Styles]` `Format:` order.
+///
+/// Mirrors the TS reader: split on `,`, merge any overflow into the last
+/// declared column, then read the trimmed `Name` and `Alignment` fields.
+/// Returns `None` unless Alignment is an integer digit 1-9.
+fn parse_ass_style(value: &str, format: &[String]) -> Option<(String, u8)> {
+    if format.is_empty() {
+        return None;
+    }
+    let mut fields: Vec<String> = value.split(',').map(|part| part.to_string()).collect();
+    if fields.len() > format.len() {
+        let tail = fields[format.len() - 1..].join(",");
+        fields.truncate(format.len() - 1);
+        fields.push(tail);
+    }
+    let name_index = format.iter().position(|key| key == "Name")?;
+    let align_index = format.iter().position(|key| key == "Alignment")?;
+    let name = js_trim(fields.get(name_index)?).to_string();
+    let alignment = js_number(js_trim(fields.get(align_index)?));
+    if name.is_empty() || !alignment.is_finite() || alignment.fract() != 0.0 {
+        return None;
+    }
+    if !(1.0..=9.0).contains(&alignment) {
+        return None;
+    }
+    Some((name, alignment as u8))
+}
+
+/// Legacy SSA v4 `\a` codes → the `\an` numpad digit they mean.
+///
+/// Mirrors `LEGACY_ALIGNMENT` in `subtitle-style.ts`.
+fn legacy_alignment(code: u32) -> Option<u8> {
+    match code {
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        5 => Some(7),
+        6 => Some(8),
+        7 => Some(9),
+        9 => Some(4),
+        10 => Some(5),
+        11 => Some(6),
+        _ => None,
+    }
+}
+
+/// Alignment digit (1-9) carried by ONE override block, or `None`.
+///
+/// Mirrors `applyTag` in `subtitle-style.ts`: `\anN` (1-9) wins over the
+/// legacy `\aN` code, and the last tag in the block decides.
+fn ass_alignment_from_block(block: &str) -> Option<u8> {
+    let mut alignment = None;
+    for tag in parse_ass_tags(block) {
+        if let Some(rest) = tag.strip_prefix("an") {
+            if rest.len() == 1 {
+                let digit = rest.as_bytes()[0];
+                if (b'1'..=b'9').contains(&digit) {
+                    alignment = Some(digit - b'0');
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = tag.strip_prefix('a') {
+            if !rest.is_empty()
+                && rest.len() <= 2
+                && rest.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                if let Some(mapped) = legacy_alignment(rest.parse().unwrap_or(0)) {
+                    alignment = Some(mapped);
+                }
+            }
+        }
+    }
+    alignment
+}
+
+/// Alignment digit in force at the END of a dialogue's raw override stream
+/// (`\an` / legacy `\a`, last one wins), or `None` when never set.
+///
+/// Mirrors `extractAssAlignment` in `subtitle-style.ts`: `\{` / `\}` escapes
+/// are literal braces, nested `{` blocks are malformed and discarded whole,
+/// and an unterminated `{` is literal text.
+fn extract_ass_alignment(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    let mut alignment = None;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            if index + 1 < bytes.len()
+                && (bytes[index + 1] == b'{' || bytes[index + 1] == b'}')
+            {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+
+        let mut depth = 1i32;
+        let mut close: Option<usize> = None;
+        let mut nested = false;
+        let mut scan = index + 1;
+        while scan < bytes.len() {
+            let byte = bytes[scan];
+            if byte == b'\\'
+                && scan + 1 < bytes.len()
+                && (bytes[scan + 1] == b'{' || bytes[scan + 1] == b'}')
+            {
+                scan += 2;
+                continue;
+            }
+            if byte == b'{' {
+                nested = true;
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(scan);
+                    break;
+                }
+            }
+            scan += 1;
+        }
+
+        match close {
+            Some(end) => {
+                if !nested {
+                    if let Some(found) = ass_alignment_from_block(&text[index + 1..end]) {
+                        alignment = Some(found);
+                    }
+                }
+                index = end + 1;
+            }
+            None => index += 1,
+        }
+    }
+
+    alignment
+}
+
 /// Parse one `Dialogue:` value against the `[Events]` field order.
-fn parse_ass_dialogue(value: &str, format: &[String]) -> AssDialogue {
+fn parse_ass_dialogue(value: &str, format: &[String], styles: &HashMap<String, u8>) -> AssDialogue {
     // The fields are kept as slices of `value` — only their byte offsets are
     // tracked, so splitting a dialogue line allocates nothing.
     let mut fields: Vec<(&str, usize)> = Vec::with_capacity(format.len().max(4));
@@ -579,6 +756,8 @@ fn parse_ass_dialogue(value: &str, format: &[String]) -> AssDialogue {
     let mut start = f64::NAN;
     let mut end = f64::NAN;
     let mut text = String::new();
+    let mut raw_text = String::new();
+    let mut style = String::new();
     let mut has_text = false;
 
     for index in 0..mapped {
@@ -592,7 +771,9 @@ fn parse_ass_dialogue(value: &str, format: &[String]) -> AssDialogue {
         match key {
             "Start" => start = parse_ass_time(field),
             "End" => end = parse_ass_time(field),
+            "Style" => style = field.to_string(),
             "Text" => {
+                raw_text = field.to_string();
                 text = extract_ass_text(field);
                 has_text = true;
             }
@@ -615,10 +796,13 @@ fn parse_ass_dialogue(value: &str, format: &[String]) -> AssDialogue {
         None
     };
 
+    let alignment = extract_ass_alignment(&raw_text).or_else(|| styles.get(&style).copied());
+
     AssDialogue {
         start,
         end,
         text,
+        alignment,
         unmappable,
     }
 }
