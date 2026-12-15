@@ -6369,6 +6369,7 @@ export default function PlayerApp() {
               cues={cues}
               isLoadingSubtitles={isLoadingSubtitles}
               activeCueId={activeCueId}
+              activeCueIds={activeCueIds}
               onCueClick={handleCueClick}
               onSubtitleSelect={handleSubtitleSelect}
               subtitleAccept={SUBTITLE_ACCEPT}
@@ -6397,6 +6398,7 @@ export default function PlayerApp() {
               cues={cues}
               isLoadingSubtitles={isLoadingSubtitles}
               activeCueId={activeCueId}
+              activeCueIds={activeCueIds}
               onCueClick={handleCueClick}
               onSubtitleSelect={handleSubtitleSelect}
               subtitleAccept={SUBTITLE_ACCEPT}

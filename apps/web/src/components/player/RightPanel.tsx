@@ -36,6 +36,8 @@ interface RightPanelProps {
   /** Torrent subtitle relay is still being read into the caption panel. */
   isLoadingSubtitles?: boolean;
   activeCueId: number | null;
+  /** Every cue active at the current time (same-time layering). */
+  activeCueIds?: number[];
   onCueClick: (cue: SubtitleCue) => void;
   onSubtitleSelect: (file: File) => void;
   subtitleAccept: string;
@@ -65,6 +67,7 @@ export function RightPanel({
   cues,
   isLoadingSubtitles = false,
   activeCueId,
+  activeCueIds,
   onCueClick,
   onSubtitleSelect,
   subtitleAccept,
@@ -182,6 +185,7 @@ export function RightPanel({
           <SubtitlePanel
             cues={cues}
             activeCueId={activeCueId}
+            activeCueIds={activeCueIds}
             onCueClick={onCueClick}
             onSubtitleSelect={onSubtitleSelect}
             subtitleAccept={subtitleAccept}

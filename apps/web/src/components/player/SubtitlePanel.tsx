@@ -33,6 +33,13 @@ import { Pickaxe } from 'lucide-react';
 interface SubtitlePanelProps {
   cues: SubtitleCue[];
   activeCueId: number | null;
+  /**
+   * EVERY cue active at the current time (same-time ASS layering). When
+   * present, every listed cue is highlighted; `activeCueId` remains the
+   * single representative cue used for auto-scroll. Falls back to
+   * `[activeCueId]` when omitted so single-cue callers keep working.
+   */
+  activeCueIds?: number[];
   onCueClick: (cue: SubtitleCue) => void;
   onSubtitleSelect?: (file: File) => void;
   subtitleAccept?: string;
@@ -95,6 +102,7 @@ function buildPanelRows(cues: readonly SubtitleCue[]): PanelCue[] {
 export function SubtitlePanel({
   cues,
   activeCueId,
+  activeCueIds,
   onCueClick,
   onSubtitleSelect,
   subtitleAccept,
@@ -157,9 +165,11 @@ export function SubtitlePanel({
   // window to contain it and corrects the position against its real
   // geometry — the estimate never decides the final position.
   useEffect(() => {
-    if (activeCueId === null) return;
-    scrollToCue(activeCueId);
-  }, [activeCueId, scrollToCue]);
+    const scrollId =
+      activeCueId ?? (activeCueIds && activeCueIds.length > 0 ? activeCueIds[0]! : null);
+    if (scrollId === null) return;
+    scrollToCue(scrollId);
+  }, [activeCueId, activeCueIds, scrollToCue]);
 
   if (panelRows.length === 0 && isLoadingSubtitles) {
     // Native torrent subtitle relay is still being fetched. Replace the
@@ -221,7 +231,10 @@ export function SubtitlePanel({
           {visibleCues.map((row, offset) => {
             const cue = row.cue;
             const displayText = row.displayText;
-            const isActive = cue.id === activeCueId;
+            const isActive =
+              activeCueIds !== undefined
+                ? activeCueIds.includes(cue.id)
+                : cue.id === activeCueId;
             const timeStr = formatTime(cue.start);
             const mineDisabled = !canMineRow || isMining;
             const cueIndex = virtualWindow.startIndex + offset;
