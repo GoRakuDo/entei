@@ -143,11 +143,6 @@ import {
   setSubDelayOffset,
   subDelayCues,
 } from '@/features/player/sub-delay';
-import {
-  buildNativeSubtitle,
-  type NativeSubtitlePayload,
-} from '@/features/player/native-subtitle';
-
 import type {
   YtdlpStreamSource,
   YtdlpVideoInfo,
@@ -165,7 +160,6 @@ import {
   mpvSeek,
   mpvSetBounds,
   mpvSetSubDelay,
-  mpvSubAddNative,
   mpvWarmup,
   resolveDroppedFilePath,
   resolvePhysicalPath,
@@ -1005,46 +999,6 @@ export default function PlayerApp() {
   // them, otherwise mpv would seek/pause a stale file or sing next to the
   // element.
   const mpvActiveRef = useRef(false);
-
-  // Android native subtitles: the engine draws the active cue itself.
-  //
-  // Layer contract there — player UI (WebView DOM) on top, mpv SurfaceView
-  // (picture + text) in the middle, black backdrop at the bottom. One WebView
-  // is drawn as a single block, so its subtitle DOM can never sit between the
-  // video surface and the SVG controls that live in the same document; painting
-  // it above the picture is exactly the dark subtitle box that covered the
-  // video, and painting it below paints it nowhere. The payload is therefore
-  // held here and handed to libmpv, which keeps the text inside its own layer.
-  //
-  // The ref (not just state) is what lets a subtitle loaded BEFORE the media
-  // land in the engine the moment the load finishes, and what lets a subtitle
-  // survive a source switch that keeps the warm engine alive.
-  const nativeSubtitlePayloadRef = useRef<NativeSubtitlePayload | null>(null);
-  /** Send one payload to the engine now (no bookkeeping). Android only. */
-  const sendNativeSubtitle = useCallback(
-    (payload: NativeSubtitlePayload | null) => {
-      if (!isAndroid() || !mpvActiveRef.current) return;
-      // Fire-and-forget: a subtitle that fails to reach the engine must never
-      // block playback, and the next load/selection retries it anyway.
-      void mpvSubAddNative(payload?.content ?? '', payload?.format ?? 'srt').catch(
-        (err: unknown) => traceError('player', 'native_subtitle_failed', err),
-      );
-    },
-    [],
-  );
-  const pushNativeSubtitle = useCallback(
-    (build: () => NativeSubtitlePayload | null) => {
-      // Guarded BEFORE `build()`: serializing 3 000 cues back to SRT is real
-      // main-thread work, and desktop has no engine-side subtitle at all — the
-      // DOM overlay renders there. Off Android this is a free no-op.
-      const payload = isAndroid() ? build() : null;
-      nativeSubtitlePayloadRef.current = payload;
-      // Store-only when the engine is not the renderer yet: the payload is
-      // re-sent from [loadMpvPaused] once mpv owns the picture.
-      sendNativeSubtitle(payload);
-    },
-    [sendNativeSubtitle],
-  );
   // Each local native load owns a generation. A late completion from a media
   // that has already been replaced must never reactivate native capture.
   const mpvLoadEpochRef = useRef(0);
@@ -1110,11 +1064,6 @@ export default function PlayerApp() {
       setMpvNativeActive(true);
       setIsMpvNative(true);
       setIsLoading(false);
-      // A subtitle loaded BEFORE this source (picked ahead of the media, or kept
-      // across a source switch that reuses the warm engine) is staged into the
-      // engine now: `loadfile` replaced the playlist entry, so nothing on the
-      // engine side is left holding the previous text.
-      pushNativeSubtitle(() => nativeSubtitlePayloadRef.current);
       // NOTE: the wallpaper hole is NOT opened here. `mpv_load` only enqueues
       // an async `loadfile`; the engine has not drawn a single frame yet and
       // the (desktop) mpv child window may still be absent/transparent, so
@@ -1140,32 +1089,10 @@ export default function PlayerApp() {
     });
     mpvLoadQueueRef.current = settledLoad;
     return settledLoad;
-  }, [pushNativeSubtitle]);
+  }, []);
   /** True while mpv owns the picture and sound for the current media. Drives
    *  the HTML element's `muted` and decode-error suppression. */
   const [isMpvNative, setIsMpvNative] = useState(false);
-  /**
-   * Android: the engine draws the active cue inside its own surface.
-   *
-   * The DOM overlay is suppressed there because the picture and the text share
-   * one layer (mpv) that sits BELOW the player UI and ABOVE the black backdrop:
-   * a second overlay painted by the page would be the same dark box over the
-   * video the layer order exists to prevent. Desktop keeps the overlay — the
-   * embedded picture sits in a hole punched in the wallpaper, so DOM text above
-   * it IS the visible subtitle.
-   */
-  const engineOwnsSubtitles = isAndroid() && isMpvNative;
-
-  // Android: the caption mode lives in the engine (it owns the text there).
-  // `hidden` clears the engine's subtitle; `blurred` cannot be reproduced by
-  // libmpv's text renderer, so it shows like `visible` instead of silently
-  // disagreeing with the control's label. A no-op on desktop and browsers.
-  useEffect(() => {
-    if (!engineOwnsSubtitles) return;
-    sendNativeSubtitle(
-      captionDisplayMode === 'hidden' ? null : nativeSubtitlePayloadRef.current,
-    );
-  }, [captionDisplayMode, engineOwnsSubtitles, sendNativeSubtitle]);
   /** Native mpv clock while it renders; null outside native mode. */
   const [mpvTime, setMpvTime] = useState<number | null>(null);
   /** The same clock as a ref, for callbacks that must not re-create on every
@@ -1294,10 +1221,8 @@ export default function PlayerApp() {
       // a plain sidecar pick has none → the heuristic decides.
       setSubtitleLang(knownLang ?? null);
       subtitleTextRef.current = text;
-      // Android: the engine owns the cue text (see [pushNativeSubtitle]).
-      pushNativeSubtitle(() => buildNativeSubtitle(text, result.cues));
     },
-    [pushNativeSubtitle],
+    [],
   );
 
   // Localized jimaku toast (rate-limit / auth / key-missing) — shared by the
@@ -2274,7 +2199,6 @@ export default function PlayerApp() {
       startWatchSession(videoId ? `youtube:${videoId}` : null, null);
       // New media identity: drop the previous subtitles and mining captures.
       subtitleTextRef.current = null;
-      pushNativeSubtitle(() => null);
       // Sub-delay belongs to the previous media's timings: reset the base.
       subDelayStateRef.current = createSubDelayState();
       setCues([]);
@@ -2328,7 +2252,6 @@ export default function PlayerApp() {
       clearMiningPreview,
       handleSubtitleText,
       releaseMpv,
-      pushNativeSubtitle,
       torrentSession,
     ],
   );
@@ -2439,7 +2362,6 @@ export default function PlayerApp() {
       setActiveCueIds([]);
       // Stage 2a: Clear subtitle text on media change (subtitles are media-specific)
       subtitleTextRef.current = null;
-      pushNativeSubtitle(() => null);
       // Also clear the rendered cues so stale subtitles don't linger — this
       // also lets the jimaku auto-load spinner show (cues.length === 0).
       // Sub-delay is anchored to the previous media's timings: reset it.
@@ -2582,7 +2504,6 @@ export default function PlayerApp() {
       startWatchSession,
       loadMpvPaused,
       releaseMpv,
-      pushNativeSubtitle,
     ],
   );
 
@@ -3870,13 +3791,10 @@ export default function PlayerApp() {
       setSubtitleErrors([]);
       setActiveCueId(null);
       setActiveCueIds([]);
-      // Android: the engine re-loads the re-timed cues (no source text form
-      // survives a sync), so the SRT is rebuilt from the synced cue times.
-      pushNativeSubtitle(() => buildNativeSubtitle(null, syncedCues));
       // Both supported sync paths converge here — one success toast.
       notifySubtitleSyncSuccess(dictRef.current.playerUI.subtitleSyncSuccess);
     },
-    [setCues, setSubtitleErrors, setActiveCueId, pushNativeSubtitle],
+    [setCues, setSubtitleErrors, setActiveCueId],
   );
 
   /** Shared try/catch/finally for sync tasks (subtitle + audio paths). */
@@ -6032,20 +5950,18 @@ export default function PlayerApp() {
           )}
         </div>
       )}
-      {!engineOwnsSubtitles && (
-        <SubtitleOverlay
-          cues={cues}
-          activeCueId={activeCueId}
-          activeCueIds={activeCueIds}
-          displayMode={captionDisplayMode}
-          isRevealed={isOverlayRevealed}
-          onPointerEnter={handleOverlayPointerEnter}
-          onPointerLeave={handleOverlayPointerLeave}
-          onTouchTap={handleOverlayTouchTap}
-          appearance={subtitleSettings}
-          subtitleLang={subtitleLang}
-        />
-      )}
+      <SubtitleOverlay
+        cues={cues}
+        activeCueId={activeCueId}
+        activeCueIds={activeCueIds}
+        displayMode={captionDisplayMode}
+        isRevealed={isOverlayRevealed}
+        onPointerEnter={handleOverlayPointerEnter}
+        onPointerLeave={handleOverlayPointerLeave}
+        onTouchTap={handleOverlayTouchTap}
+        appearance={subtitleSettings}
+        subtitleLang={subtitleLang}
+      />
       {/* Native engine warm-up overlay: libmpv owns the picture but has not
           painted the first frame yet (the Stream Now / relay start-up wait).
           Without this the user stares at a black media area plus a misleading
