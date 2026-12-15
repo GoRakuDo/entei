@@ -1733,8 +1733,7 @@ html.entei-player-immersive.entei-native-video
   cursor: pointer;
   transition:
     color var(--entei-duration-fast) var(--entei-ease-productive),
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    filter var(--entei-duration-fast) var(--entei-ease-productive);
+    background-color var(--entei-duration-fast) var(--entei-ease-productive);
   flex-shrink: 0;
 }
 
@@ -1743,13 +1742,23 @@ html.entei-player-immersive.entei-native-video
   background-color: var(--entei-btn-color);
 }
 
-/* Gold hover glow (tokens.css --entei-gold-glow) — DESKTOP POINTER ONLY.
-   Rule #2695: a touch tap leaves a sticky :hover behind, so the glow must not
-   exist below 768px or on a hover-less device. The gold `color` above is left
-   ungated on purpose (existing behaviour, mobile rows already neutralise it).
-   `:not(:disabled)` keeps a disabled Mine button dark. */
+/* The gold glow (tokens.css --entei-gold-glow) belongs to the ICON, not to the
+   button: `filter` paints the halo around the element's own painted box, so on
+   the button it outlined the hover background box (yellow rectangle) instead of
+   lighting the glyph. The filter — and therefore its transition — sits on the
+   direct-child SVG (every `.entei-controls-btn` renders a bare Lucide icon and
+   nothing else). `color` stays on the button and reaches the glyph through
+   `currentColor`, so no rule needs to restate the gold. */
+.entei-controls-btn > svg {
+  transition: filter var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+/* DESKTOP POINTER ONLY. Rule #2695: a touch tap leaves a sticky :hover behind,
+   so the glow must not exist below 768px or on a hover-less device. The gold
+   `color` above is left ungated on purpose (existing behaviour, mobile rows
+   already neutralise it). `:not(:disabled)` keeps a disabled Mine button dark. */
 @media (hover: hover) and (min-width: 768px) {
-  .entei-controls-btn:hover:not(:disabled) {
+  .entei-controls-btn:hover:not(:disabled) > svg {
     filter: var(--entei-gold-glow);
   }
 }
@@ -3097,6 +3106,13 @@ html.entei-player-immersive.entei-native-video
     /* Landscape immersive: 4px was too tight against the screen edge; 8px on
        all four sides keeps the chrome grabbable without covering the frame. */
     padding: var(--entei-space-8);
+  }
+
+  /* Follow the layer's 8px inset above: the panel switcher keeps the same
+     block inset as the top-right icon buttons, so their centreline still
+     matches in landscape. */
+  .entei-right-panel-select-trigger {
+    margin-block: var(--entei-space-8);
   }
 
   /* Landscape: the top bar is wide, so let the name grow until the left
@@ -4621,7 +4637,13 @@ html.entei-player-immersive .entei-player-audio-area {
   flex-shrink: 0;
   align-self: stretch;
   min-height: var(--entei-touch-min);
-  margin: var(--entei-space-8) var(--entei-space-12);
+  /* Block inset = the controls layer's padding, never a number of its own.
+     Both boxes are `--entei-touch-min` tall, so equal block insets put the
+     switcher on the SAME centreline as the top-right icon buttons (measured
+     before the fix: icon centreY 37.99 vs switcher 29.98 with this at 8px).
+     The layer owns the 16px desktop inset; the landscape block below hands
+     both sides 8px together so the centreline survives that mode too. */
+  margin: var(--entei-space-16) var(--entei-space-12);
   padding: 0 var(--entei-space-12);
   border: 0;
   border-radius: var(--entei-radius-md);

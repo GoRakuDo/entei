@@ -214,7 +214,13 @@ describe('gold hover for buttongroups, comboboxes and text fields', () => {
  *   - tokens.css owns the glow, in OKLCH-token terms only (rule #1621).
  *   - `.entei-subtitle-cue-mine:hover` consumes the token (its literal
  *     drop-shadow used to be the single copy).
- *   - `filter` is part of the transition so the glow fades instead of snapping.
+ *   - The glow sits on the child SVG, never on the button: `filter` paints its
+ *     shadow around the element's whole painted box, so on the button it drew a
+ *     yellow halo around the hover BACKGROUND BOX instead of lighting the icon
+ *     (user report, 2026-11). `color: var(--entei-status-locked)` stays on the
+ *     button and reaches the glyph through `currentColor`.
+ *   - `filter` is part of the SVG's transition so the glow fades instead of
+ *     snapping.
  *   - The glow is hover-gated for desktop pointers ONLY: the plain
  *     `:hover` blocks must stay filter-free, and the glowing declaration must
  *     live inside `(hover: hover)` (rule #2695: no sticky tap-glare).
@@ -242,36 +248,56 @@ describe('gold hover glow (title bar + player controls)', () => {
     expect(mine).toContain('color: var(--entei-status-locked)');
   });
 
-  it('player control buttons transition filter and glow on desktop hover only', () => {
-    expect(block(playerCss, '.entei-controls-btn {')).toContain(
+  it('player control ICONS glow on desktop hover while the button box stays dark', () => {
+    // The filter must live on the glyph: on the button it outlined the hover
+    // background box instead of lighting the icon (user report 2026-11).
+    expect(block(playerCss, '.entei-controls-btn {')).not.toContain('filter');
+    expect(block(playerCss, '.entei-controls-btn > svg {')).toContain(
       'filter var(--entei-duration-fast) var(--entei-ease-productive)',
     );
     // The ungated :hover block stays colour/background only.
     expect(block(playerCss, '.entei-controls-btn:hover {')).not.toContain(
       'filter:',
     );
+    // No rule may put the glow back onto the button element itself.
+    expect(playerCss).not.toContain(
+      '.entei-controls-btn:hover:not(:disabled) {',
+    );
+    expect(playerCss).not.toContain(
+      '.entei-controls-btn:hover:not(:disabled),',
+    );
     // The glowing counterpart is hover-gated and skips disabled buttons.
-    const gated = rule(playerCss, '.entei-controls-btn:hover:not(:disabled)');
+    const gated = rule(
+      playerCss,
+      '.entei-controls-btn:hover:not(:disabled) > svg {',
+    );
     expect(gated).toContain(`filter: ${GOLD_GLOW}`);
     const gate = playerCss.lastIndexOf(
       '@media (hover: hover) and (min-width: 768px)',
-      playerCss.indexOf('.entei-controls-btn:hover:not(:disabled)'),
+      playerCss.indexOf('.entei-controls-btn:hover:not(:disabled) > svg'),
     );
     expect(gate).toBeGreaterThanOrEqual(0);
   });
 
-  it('title bar arrows and nav entries glow on hover: hover only', () => {
-    expect(block(titleBarSource, '.entei-titlebar-btn {')).toContain(
+  it('title bar arrows and nav entries glow on the ICON, on hover only', () => {
+    // filter (and its transition) live on the glyph — never on the button box.
+    expect(block(titleBarSource, '.entei-titlebar-btn {')).not.toContain(
+      'filter',
+    );
+    expect(block(titleBarSource, '.entei-titlebar-btn > svg {')).toContain(
       'filter var(--entei-duration-fast) var(--entei-ease-productive)',
     );
-    const triggerBlock = titleBarSource.slice(
-      titleBarSource.indexOf(
-        ':global(.entei-titlebar-nav .entei-nav-tools-trigger) {',
+    const triggerBlock = block(
+      titleBarSource,
+      ':global(.entei-titlebar-nav .entei-nav-tools-trigger) {',
+    );
+    expect(triggerBlock).not.toContain('filter');
+    expect(
+      block(
+        titleBarSource,
+        ':global(.entei-titlebar-nav .entei-nav-tools-trigger > svg) {',
       ),
-    );
-    expect(triggerBlock.slice(0, triggerBlock.indexOf('}'))).toContain(
-      'filter var(--entei-duration-fast) var(--entei-ease-productive)',
-    );
+    ).toContain('filter var(--entei-duration-fast) var(--entei-ease-productive)');
 
     // Neither hover block may carry the filter itself…
     const arrowHover = block(titleBarSource, '.entei-titlebar-btn:hover {');
@@ -283,7 +309,7 @@ describe('gold hover glow (title bar + player controls)', () => {
       ),
     ).not.toContain('filter:');
 
-    // …it lives in an `(hover: hover)` block for both.
+    // …it lives in an `(hover: hover)` block for both, on the SVG only.
     const glowStart = titleBarSource.indexOf('@media (hover: hover) {');
     expect(glowStart).toBeGreaterThanOrEqual(0);
     const glowBlock = titleBarSource.slice(
@@ -291,7 +317,10 @@ describe('gold hover glow (title bar + player controls)', () => {
       titleBarSource.indexOf('\n    }\n', glowStart),
     );
     expect(glowBlock).toContain(`filter: ${GOLD_GLOW}`);
-    expect(glowBlock).toContain('.entei-titlebar-btn:hover');
-    expect(glowBlock).toContain('entei-nav-tools-trigger:hover');
+    expect(glowBlock).toContain('.entei-titlebar-btn:hover > svg');
+    expect(glowBlock).toContain('entei-nav-tools-trigger:hover > svg');
+    // …and the button/trigger elements themselves stay glow-free.
+    expect(glowBlock).not.toContain('.entei-titlebar-btn:hover {');
+    expect(glowBlock).not.toContain('entei-nav-tools-trigger:hover) {');
   });
 });

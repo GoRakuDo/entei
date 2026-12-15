@@ -430,14 +430,19 @@ const isSettingsActive =
       border-radius: var(--entei-radius-sm);
       transition:
         color var(--entei-duration-fast) var(--entei-ease-productive),
-        background-color var(--entei-duration-fast) var(--entei-ease-productive),
-        filter var(--entei-duration-fast) var(--entei-ease-productive);
+        background-color var(--entei-duration-fast) var(--entei-ease-productive);
       flex-shrink: 0;
     }
 
     .entei-titlebar-btn:hover {
       color: var(--entei-status-locked);
       background-color: oklch(100% 0 0deg / 0.06);
+    }
+
+    /* The glow's transition follows the glow itself onto the GLYPH (see the
+       `(hover: hover)` block below for why the filter is not on the button). */
+    .entei-titlebar-btn > svg {
+      transition: filter var(--entei-duration-fast) var(--entei-ease-productive);
     }
 
     .entei-titlebar-btn:focus-visible {
@@ -533,8 +538,14 @@ const isSettingsActive =
       flex-shrink: 0;
       transition:
         color var(--entei-duration-fast) var(--entei-ease-productive),
-        background-color var(--entei-duration-fast) var(--entei-ease-productive),
-        filter var(--entei-duration-fast) var(--entei-ease-productive);
+        background-color var(--entei-duration-fast) var(--entei-ease-productive);
+    }
+
+    /* Icon-only glow: the filter sits on the island's SVG, not on the trigger
+       box (a whole-island global selector — the React roots carry no scope
+       hash, so this cannot be scoped even partially). */
+    :global(.entei-titlebar-nav .entei-nav-tools-trigger > svg) {
+      transition: filter var(--entei-duration-fast) var(--entei-ease-productive);
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger:hover) {
@@ -552,20 +563,25 @@ const isSettingsActive =
     }
 
     /* Gold hover glow — same `--entei-gold-glow` token as the player controls
-       and the subtitle cue Mine button (styles/tokens.css). The filter sits on
-       the BUTTON so the Lucide glyph AND the label span glow in one pass; the
-       label therefore needs no text-shadow of its own.
+       and the subtitle cue Mine button (styles/tokens.css).
+
+       The filter sits on the child SVG, NEVER on the button: `filter` paints its
+       shadow around the element's whole painted box, so on the button it drew a
+       yellow halo around the hover background (the user's "box glows" report).
+       On the glyph the halo follows the icon outline. `color` stays on the
+       button and reaches the glyph through `currentColor`. Only the icon
+       lights up; the nav LABEL text stays plain.
 
        Gated on `(hover: hover)`: this block is already desktop-only
        (min-width: 768px) and the bar only renders in Tauri desktop, but a
        touch tablet reports hover:none and must never keep a sticky tap-glare
        after a tap (rule #2695). */
     @media (hover: hover) {
-      .entei-titlebar-btn:hover {
+      .entei-titlebar-btn:hover > svg {
         filter: var(--entei-gold-glow);
       }
 
-      :global(.entei-titlebar-nav .entei-nav-tools-trigger:hover) {
+      :global(.entei-titlebar-nav .entei-nav-tools-trigger:hover > svg) {
         filter: var(--entei-gold-glow);
       }
     }
