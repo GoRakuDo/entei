@@ -123,6 +123,24 @@ describe('player.css — data-ass-align vertical alignment rules', () => {
     expect(leftAt).toBeGreaterThan(middleAt);
   });
 
+  it('desktop retreat uses ONE symmetric edge rule for top and bottom', () => {
+    // Both cues must sit the SAME distance from the video edge. The desktop
+    // block takes the TALLER measured chrome for both edges, so top and bottom
+    // can never drift apart (68px vs 176px before) and neither overlaps its
+    // own chrome.
+    const body = mediaBody(flatCss, '@media (min-width: 768px) and (min-height: 501px)');
+    const rules = bottomRules(body);
+    expect(rules.length).toBe(1);
+    const [selector, decls] = rules[0]!;
+    expect(selector).toContain("[data-ass-align^='bottom']");
+    expect(decls).toContain('max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))');
+    // The top branch inside the same block uses the identical expression.
+    const topBranch = body.slice(0, body.indexOf("[data-ass-align^='bottom']"));
+    expect(topBranch).toContain("[data-ass-align^='top']");
+    expect(topBranch).toContain('top: calc(');
+    expect(topBranch).toContain('max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))');
+  });
+
   it('chrome-retreat rules still exist for top and bottom', () => {
     expect(
       playerCss,

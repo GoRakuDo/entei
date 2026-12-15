@@ -747,6 +747,37 @@ html.entei-player-immersive.entei-native-video
   }
 }
 
+/* Desktop (>=768px and taller than 500px): ONE symmetric edge rule.
+   The top-aligned cue used to sit at 24px + chrome-top (68px) while the
+   bottom-aligned cue sat at 96px + chrome-bottom (176px) — a 108px vertical
+   mismatch. Both edges now share the SAME expression: 24px + the TALLER
+   measured chrome, so the two cues sit an identical distance from the video
+   edge and neither can collide with its own chrome. With the measured
+   1280x800 chrome (top 44px, bottom 80px) that is 24 + 80 = 104px on BOTH
+   edges: the bottom cue clears the seek bar by 8px and the top cue clears the
+   top bar by 44px. max() keeps a larger user verticalPosition (and any taller
+   chrome) from ever tucking the cue under the controls. Mobile /
+   landscape-immersive keep the rules above untouched. */
+@media (min-width: 768px) and (min-height: 501px) {
+  .entei-player-surface[data-chrome-visible]
+    .entei-subtitle-overlay[data-ass-align^='top'] {
+    top: calc(
+      var(--entei-space-24) +
+        max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))
+    );
+  }
+  .entei-player-surface[data-chrome-visible]
+    .entei-subtitle-overlay[data-ass-align^='bottom'] {
+    bottom: max(
+      var(--entei-subtitle-bottom, var(--entei-space-24)),
+      calc(
+        var(--entei-space-24) +
+          max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))
+      )
+    );
+  }
+}
+
 /* Stacked overlay (different \an at the same time): a full-surface,
    transparent container whose children are independently positioned blocks.
    No pointer/background here — each child block carries its own. */
