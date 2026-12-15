@@ -4652,15 +4652,18 @@ html.entei-player-immersive .entei-player-audio-area {
   min-width: var(--radix-select-trigger-width);
 }
 
-/* Radix's item-aligned positioner pins the popup to the height it measured from
-   the ITEM LIST alone and writes it inline (`height` / `min-height`), so an
-   action row added below the list was clipped by that frame. This switcher owns
-   the only such dropdown in the player: let its frame grow with its content
-   (the list still scrolls inside `max-height` when a viewport is short). */
-div:has(> .entei-right-panel-select-content) {
-  height: auto !important;
-  min-height: auto !important;
-}
+/* DO NOT resize Radix's item-aligned frame here.
+   `position="item-aligned"` renders a `position: fixed` wrapper that Radix
+   anchors with an inline `bottom: 0px` (or `top: 0px`) plus a MEASURED inline
+   `height` — that height is what lifts the selected item onto the trigger. The
+   frame is deliberately taller than the popup content and the popup sits at
+   its top edge, so nothing is clipped in the player (the switcher trigger is
+   at the panel top, leaving the whole window height under it).
+   Forcing `height: auto !important` shrinks the frame to the content height,
+   and because the anchor is `bottom: 0` the whole dropdown jumps to the BOTTOM
+   of the window (measured on the Tauri 1419x782 window: trigger y=48, popup
+   y=714). When the frame really is short (tiny window), Radix scrolls the
+   viewport instead — the stock behaviour. */
 
 /* --- Subtitle actions: ONE ButtonGroup (Jimaku.cc | JimakuSync) that lives
    INSIDE the panel-switcher dropdown, under the two panel choices. The inset
