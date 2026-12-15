@@ -21,6 +21,7 @@
  * --------------------------------------------------------------------------- */
 
 import type { CaptionDisplayMode } from './control-helpers';
+import { isAndroid } from './tauri-bridge';
 
 /** localStorage key. */
 const STORAGE_KEY = 'entei.player.prefs.v1';
@@ -48,13 +49,24 @@ const DEFAULT_CAPTION_DISPLAY_MODE: CaptionDisplayMode = 'visible';
 // - textColor: oklch(98% 0 0deg) — near white
 // - backgroundColor: oklch(0% 0 0 / 0.72) — black 72% opacity
 // - backgroundPadding: 8px uniform (was 4px vertical / 8px horizontal; unified to 8px)
-// - verticalPosition: 96px (was --entei-space-96 bottom offset)
+// - verticalPosition: 24px desktop / 16px Android — this is the base inset the
+//   CSS adds the measured chrome bar height to (see player.css
+//   --entei-subtitle-base). Platform default only applies when nothing is
+//   stored yet; an existing saved value is always respected.
 const DEFAULT_SUBTITLE_FONT_SIZE = 18;
 const DEFAULT_SUBTITLE_TEXT_COLOR = 'oklch(98% 0 0deg)';
 const DEFAULT_SUBTITLE_BACKGROUND_COLOR = 'oklch(0% 0 0 / 0.72)';
 const DEFAULT_SUBTITLE_BACKGROUND_PADDING = 8;
-const DEFAULT_SUBTITLE_VERTICAL_POSITION = 96;
+const DEFAULT_SUBTITLE_VERTICAL_POSITION_DESKTOP = 24;
+const DEFAULT_SUBTITLE_VERTICAL_POSITION_ANDROID = 16;
 const DEFAULT_SUBTITLE_SYNC_MODE: SubtitleSyncMode = 'auto';
+
+/** Platform default for the vertical position slider (desktop 24 / Android 16). */
+export function getDefaultSubtitleVerticalPosition(): number {
+  return isAndroid()
+    ? DEFAULT_SUBTITLE_VERTICAL_POSITION_ANDROID
+    : DEFAULT_SUBTITLE_VERTICAL_POSITION_DESKTOP;
+}
 
 /** Persisted player preference shape (v1, extended with optional subtitle appearance fields). */
 interface PlayerPreferenceData {
@@ -130,7 +142,7 @@ function getDefaultPreferences(): PlayerPreferences {
     subtitleTextColor: DEFAULT_SUBTITLE_TEXT_COLOR,
     subtitleBackgroundColor: DEFAULT_SUBTITLE_BACKGROUND_COLOR,
     subtitleBackgroundPadding: DEFAULT_SUBTITLE_BACKGROUND_PADDING,
-    subtitleVerticalPosition: DEFAULT_SUBTITLE_VERTICAL_POSITION,
+    subtitleVerticalPosition: getDefaultSubtitleVerticalPosition(),
     subtitleSyncMode: DEFAULT_SUBTITLE_SYNC_MODE,
   };
 }
@@ -274,12 +286,12 @@ function parseSubtitleBackgroundPadding(value: unknown): number {
   return DEFAULT_SUBTITLE_BACKGROUND_PADDING;
 }
 
-/** Parse subtitleVerticalPosition with fallback to default, clamped to [0, 200]. */
+/** Parse subtitleVerticalPosition with fallback to the platform default, clamped to [0, 200]. */
 function parseSubtitleVerticalPosition(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return Math.max(0, Math.min(200, Math.round(value)));
   }
-  return DEFAULT_SUBTITLE_VERTICAL_POSITION;
+  return getDefaultSubtitleVerticalPosition();
 }
 
 /** Sync mode (subtitle | audio | auto); anything else falls back to auto. */

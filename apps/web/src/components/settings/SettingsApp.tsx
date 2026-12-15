@@ -76,6 +76,7 @@ import {
 import { Switch } from '@/components/player/ui/switch';
 import { buildShortcuts } from '@/features/player/player-shortcuts';
 import {
+  getDefaultSubtitleVerticalPosition,
   readPlayerPreferences,
   writePlayerPreferences,
 } from '@/features/player/preferences';
@@ -104,7 +105,7 @@ const DEFAULT_SUBTITLE_SETTINGS: SubtitleAppearanceSettings = {
   textColor: 'oklch(98% 0 0deg)',
   backgroundColor: 'oklch(0% 0 0 / 0.72)',
   backgroundPadding: 8,
-  verticalPosition: 96,
+  verticalPosition: getDefaultSubtitleVerticalPosition(),
   syncMode: 'auto',
 };
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'bun:test';
 import {
+  getDefaultSubtitleVerticalPosition,
   readPlayerPreferences,
   writePlayerPreferences,
 } from '../src/features/player/preferences';
@@ -27,7 +28,7 @@ describe('readPlayerPreferences', () => {
     expect(prefs.subtitleTextColor).toBe('oklch(98% 0 0deg)');
     expect(prefs.subtitleBackgroundColor).toBe('oklch(0% 0 0 / 0.72)');
     expect(prefs.subtitleBackgroundPadding).toBe(8);
-    expect(prefs.subtitleVerticalPosition).toBe(96);
+    expect(prefs.subtitleVerticalPosition).toBe(24);
     expect(prefs.subtitleSyncMode).toBe('auto');
   });
 
@@ -48,7 +49,46 @@ describe('readPlayerPreferences', () => {
     expect(prefs.subtitleTextColor).toBe('oklch(98% 0 0deg)');
     expect(prefs.subtitleBackgroundColor).toBe('oklch(0% 0 0 / 0.72)');
     expect(prefs.subtitleBackgroundPadding).toBe(8);
-    expect(prefs.subtitleVerticalPosition).toBe(96);
+    expect(prefs.subtitleVerticalPosition).toBe(24);
+  });
+
+  it('defaults verticalPosition to 24 on desktop and 16 on Android', () => {
+    expect(getDefaultSubtitleVerticalPosition()).toBe(24);
+
+    // Android is Tauri + an Android user agent.
+    interface TauriWindow {
+      __TAURI_INTERNALS__?: Record<string, unknown>;
+    }
+    const w = globalThis as unknown as TauriWindow;
+    const prevInternals = w.__TAURI_INTERNALS__;
+    const prevUa = navigator.userAgent;
+    try {
+      w.__TAURI_INTERNALS__ = {};
+      Object.defineProperty(navigator, 'userAgent', {
+        value:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/151.0.0.0 Mobile Safari/537.36',
+        configurable: true,
+      });
+      expect(getDefaultSubtitleVerticalPosition()).toBe(16);
+      // A saved value is respected on Android too.
+      localStorage.setItem(
+        'entei.player.prefs.v1',
+        JSON.stringify({
+          schemaVersion: 1,
+          volume: 1,
+          playbackRate: 1,
+          subtitleVerticalPosition: 40,
+        }),
+      );
+      expect(readPlayerPreferences().subtitleVerticalPosition).toBe(40);
+    } finally {
+      if (prevInternals === undefined) delete w.__TAURI_INTERNALS__;
+      else w.__TAURI_INTERNALS__ = prevInternals;
+      Object.defineProperty(navigator, 'userAgent', {
+        value: prevUa,
+        configurable: true,
+      });
+    }
   });
 
   it('returns defaults for corrupted JSON', () => {
@@ -62,7 +102,7 @@ describe('readPlayerPreferences', () => {
     expect(prefs.subtitleTextColor).toBe('oklch(98% 0 0deg)');
     expect(prefs.subtitleBackgroundColor).toBe('oklch(0% 0 0 / 0.72)');
     expect(prefs.subtitleBackgroundPadding).toBe(8);
-    expect(prefs.subtitleVerticalPosition).toBe(96);
+    expect(prefs.subtitleVerticalPosition).toBe(24);
   });
 
   it('returns defaults for wrong schema version', () => {

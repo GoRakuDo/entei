@@ -94,10 +94,20 @@ describe('player.css — data-ass-align vertical alignment rules', () => {
     return css.slice(start, css.indexOf('}', start) + 1);
   }
 
-  it('top-aligned blocks pin to the 24px token with bottom reset', () => {
+  it('top-aligned blocks pin to the base inset + measured chrome-top with bottom reset', () => {
     const rule_ = rule(playerCss, topRule);
-    expect(rule_).toContain('top: var(--entei-space-24)');
+    expect(rule_).toContain(
+      'top: calc(var(--entei-subtitle-base) + var(--entei-player-chrome-top, 0px))',
+    );
     expect(rule_).toContain('bottom: auto');
+  });
+
+  it('base overlay pins bottom to the base inset + measured chrome-bottom', () => {
+    const base = rule(playerCss, '.entei-subtitle-overlay {');
+    expect(base).toContain(
+      '--entei-subtitle-base: var(--entei-subtitle-bottom, var(--entei-space-24))',
+    );
+    expect(base).toMatch(/bottom:\s*calc\(\s*var\(--entei-subtitle-base\)\s*\+\s*var\(--entei-player-chrome-bottom, 0px\)\s*\)/);
   });
 
   it('middle-aligned blocks center with translateY(-50%) kept', () => {
@@ -123,57 +133,52 @@ describe('player.css — data-ass-align vertical alignment rules', () => {
     expect(leftAt).toBeGreaterThan(middleAt);
   });
 
-  it('desktop retreat uses ONE symmetric edge rule for top and bottom', () => {
-    // Both cues must sit the SAME distance from the video edge. The desktop
-    // block takes the TALLER measured chrome for both edges, so top and bottom
-    // can never drift apart (68px vs 176px before) and neither overlaps its
-    // own chrome.
-    const body = mediaBody(flatCss, '@media (min-width: 768px) and (min-height: 501px)');
-    const rules = bottomRules(body);
-    expect(rules.length).toBe(1);
-    const [selector, decls] = rules[0]!;
-    expect(selector).toContain("[data-ass-align^='bottom']");
-    expect(decls).toContain('max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))');
-    // The top branch inside the same block uses the identical expression.
-    const topBranch = body.slice(0, body.indexOf("[data-ass-align^='bottom']"));
-    expect(topBranch).toContain("[data-ass-align^='top']");
-    expect(topBranch).toContain('top: calc(');
-    expect(topBranch).toContain('max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))');
-  });
-
-  it('chrome-retreat rules still exist for top and bottom', () => {
-    expect(
-      playerCss,
-    ).toContain(
-      ".entei-player-surface[data-chrome-visible] .entei-subtitle-overlay[data-ass-align^='top']",
-    );
-    expect(
-      playerCss,
-    ).toContain(
-      ".entei-player-surface[data-chrome-visible]\n  .entei-subtitle-overlay[data-ass-align^='bottom']",
-    );
-    expect(playerCss).toContain('var(--entei-player-chrome-top');
-    expect(playerCss).toContain('var(--entei-player-chrome-bottom');
-  });
-
-  it('controls-hidden drop rule documents exclusivity with data-chrome-visible retreat', () => {
-    expect(playerCss).toMatch(/EXCLUSIVE with the `\[data-chrome-visible\]`/);
-    const rule_ = rule(
-      playerCss,
-      ".entei-player-surface:has(.entei-controls-layer--hidden)\n  .entei-subtitle-overlay[data-ass-align^='bottom'] {",
-    );
-    expect(rule_).toContain('bottom: min(');
-  });
-
-  it('controls-hidden drop rule is scoped to bottom-aligned blocks only', () => {
-    // Setting `bottom` on a top/middle block (whose `bottom` must stay `auto`)
-    // pins BOTH edges and stretches the box from the top edge to the bottom
-    // edge. The drop must therefore never match an unaligned overlay.
+  it('positioning uses the slider base + measured chrome with NO max() and NO chrome-visible condition', () => {
+    // The slider (--entei-subtitle-bottom) is the base inset for BOTH edges;
+    // the measured bar height is added on top (0px while the chrome is
+    // hidden). max() would let a default slider value win over the formula,
+    // and a [data-chrome-visible] condition would drop the base when the
+    // chrome hides — neither is allowed.
     expect(playerCss).not.toMatch(
-      /\.entei-player-surface:has\(\.entei-controls-layer--hidden\) \.entei-subtitle-overlay \{/,
+      /data-chrome-visible[^}]*entei-subtitle-overlay\[data-ass-align/,
     );
-    expect(playerCss).toContain(
-      ".entei-subtitle-overlay[data-ass-align^='bottom'] {",
+    expect(playerCss).not.toMatch(
+      /bottom:\s*max\([^)]*entei-player-chrome-bottom/,
+    );
+    expect(playerCss).not.toContain(
+      'max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))',
+    );
+  });
+
+  it('mobile / landscape-immersive lowers the base default to 16px and keeps the same formula', () => {
+    // Android uses the same calc(base + chrome) formula; only the default base
+    // changes (16px instead of desktop's 24px). 8px was rejected as too tight.
+    // The slider still overrides the default via --entei-subtitle-bottom.
+    const body = mediaBody(
+      flatCss,
+      '@media (max-width: 767px), (orientation: landscape) and (max-height: 500px)',
+    );
+    expect(body).toContain(
+      '--entei-subtitle-base: var(--entei-subtitle-bottom, var(--entei-space-16))',
+    );
+    expect(body).not.toContain('top:');
+    expect(body).not.toContain('bottom:');
+  });
+
+  it('chrome heights are still added for both edges', () => {
+    expect(playerCss).toContain('var(--entei-player-chrome-top, 0px)');
+    expect(playerCss).toContain('var(--entei-player-chrome-bottom, 0px)');
+  });
+
+  it('no controls-hidden drop override (base formula applies with chrome vars at 0px)', () => {
+    // PlayerControls writes 0px into the chrome vars while the chrome is
+    // hidden, so calc(base + 0px) = base (24 desktop / 16 Android). A separate
+    // drop rule would override that base and break the spec.
+    expect(playerCss).not.toContain(
+      '.entei-player-surface:has(.entei-controls-layer--hidden)\n  .entei-subtitle-overlay',
+    );
+    expect(playerCss).not.toMatch(
+      /\.entei-player-surface:has\(\.entei-controls-layer--hidden\)\s+\.entei-subtitle-overlay/,
     );
   });
 });
@@ -265,17 +270,16 @@ function bottomRules(body: string): Array<[string, string]> {
 }
 
 describe('player.css — mobile overlay bottom overrides are bottom-only', () => {
-  it('portrait/tall-phone block only raises BOTTOM-aligned overlays', () => {
+  it('portrait/tall-phone block no longer overrides bottom at all', () => {
+    // The portrait block only caps the font size now. Bottom positioning comes
+    // from the base+chrome formula (16px base on mobile), so any bottom
+    // override here would pin BOTH edges on a top/middle block.
     const body = mediaBody(
       flatCss,
       '@media (max-width: 767px) and (orientation: portrait)',
     );
     const rules = bottomRules(body);
-    // Both the resting offset and the controls-hidden drop live here.
-    expect(rules.length).toBeGreaterThanOrEqual(2);
-    for (const [selector] of rules) {
-      expect(selector).toContain("[data-ass-align^='bottom']");
-    }
+    expect(rules.length).toBe(0);
   });
 
   it('the portrait drop cannot outrank the top-alignment rule', () => {

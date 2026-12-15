@@ -640,18 +640,23 @@ html.entei-player-immersive.entei-native-video
  * Uses normal DOM text — user-select: text for Yomitan scan compatibility.
  * Pointer events enabled for text selection and content-script access.
  * P2.1: Inline styles from SubtitleOverlay now drive:
- *   - --entei-subtitle-bottom (verticalPosition) → bottom
+ *   - --entei-subtitle-bottom (verticalPosition slider) → --entei-subtitle-base
  *   - padding (backgroundPadding)
  *   - background-color (backgroundColor)
  *   - --entei-subtitle-font-size (fontSize) / color on .entei-subtitle-overlay-text
  *   Position and font size use custom properties so player.css breakpoints
- *   and the controls-hidden drop can override/animate them. */
+ *   can override/animate them. */
 .entei-subtitle-overlay {
   position: absolute;
-  /* Vertical position is driven by the --entei-subtitle-bottom custom
-     property set inline by SubtitleOverlay (verticalPosition). Drops down
-     smoothly when the controls layer auto-hides (see :has rule below). */
-  bottom: var(--entei-subtitle-bottom, var(--entei-space-96));
+  /* Base inset = the Posisi vertikal slider (--entei-subtitle-bottom), default
+     24px on desktop and 16px on Android (see the mobile media query below).
+     The measured chrome height is ADDED on top of this base; the chrome vars
+     are 0px while the chrome is hidden, so the same formula gives the base
+     inset alone when the controls are gone. */
+  --entei-subtitle-base: var(--entei-subtitle-bottom, var(--entei-space-24));
+  bottom: calc(
+    var(--entei-subtitle-base) + var(--entei-player-chrome-bottom, 0px)
+  );
   left: 50%;
   transform: translateX(-50%);
   z-index: 15;
@@ -673,14 +678,14 @@ html.entei-player-immersive.entei-native-video
 
 /* --- Vertical alignment via data-ass-align ("<vertical>-<horizontal>"). ---
    Inline `top` / `bottom` / `transform` were removed from SubtitleOverlay so
-   the chrome-retreat rules below (higher specificity) can override them.
-   Bottom (default) falls through to the base rule's `bottom` above.
+   the stylesheet owns vertical positioning. Bottom (default) falls through to
+   the base rule's `bottom` above; top-aligned blocks use `top` below.
 
    Each branch transitions ONLY its own edge: `bottom: auto` cannot be
    interpolated, so transitioning both edges at once stretched the box from
    the top edge down to the bottom edge during the swap. */
 .entei-subtitle-overlay[data-ass-align^='top'] {
-  top: var(--entei-space-24);
+  top: calc(var(--entei-subtitle-base) + var(--entei-player-chrome-top, 0px));
   bottom: auto;
   transition: top var(--entei-duration-normal) var(--entei-ease-productive);
 }
@@ -706,75 +711,26 @@ html.entei-player-immersive.entei-native-video
   transform: translateY(-50%);
 }
 
-/* --- Subtitle retreat while the controls chrome is visible ---
-   When the top / bottom chrome (media name, seek bar, transport buttons) is
-   on screen, anchored subtitles must not sit underneath it:
-   - top-aligned (\an7/8/9) → push DOWN by the top-chrome height
-   - bottom-aligned (default / \an1/2/3) → push UP by the bottom-chrome height
-   The heights are MEASURED by PlayerControls (ResizeObserver) into
-   --entei-player-chrome-top / --entei-player-chrome-bottom on the surface and
-   are 0px when the chrome is hidden or absent, so removing the attribute
-   returns the overlay to its resting position. The existing YouTube-style
-   drop (controls hidden → subtitle slides toward the bottom edge) below is
-   left untouched. */
-.entei-player-surface[data-chrome-visible] .entei-subtitle-overlay[data-ass-align^='top'] {
-  top: calc(var(--entei-space-24) + var(--entei-player-chrome-top, 0px));
-}
-.entei-player-surface[data-chrome-visible]
-  .entei-subtitle-overlay[data-ass-align^='bottom'] {
-  bottom: calc(
-    var(--entei-subtitle-bottom, var(--entei-space-96)) +
-      var(--entei-player-chrome-bottom, 0px)
-  );
-}
-/* Mobile / landscape-immersive: bottom-aligned cues use the SAME rule as the
-   top-aligned ones above — a 24px edge inset plus the measured chrome height
-   — so both edges retreat by one identical rule and each clears its chrome
-   bar by 16px. The bottom chrome there is ~72px (24px seek + 4px gap + 44px
-   button row), so the old formula (96px resting + 72px chrome = 168px) lifted
-   the cue to the vertical middle of the video whenever the controls appeared
-   (pause); this puts it at 24 + 72 = 96px, just above the seek bar. The
-   max() keeps a larger user verticalPosition setting (and any taller chrome)
-   from ever tucking the cue under the controls. Desktop (>=768px and taller
-   than 500px) keeps the original formula. */
-@media (max-width: 767px), (orientation: landscape) and (max-height: 500px) {
-  .entei-player-surface[data-chrome-visible]
-    .entei-subtitle-overlay[data-ass-align^='bottom'] {
-    bottom: max(
-      var(--entei-subtitle-bottom, var(--entei-space-24)),
-      calc(var(--entei-space-24) + var(--entei-player-chrome-bottom, 0px))
-    );
-  }
-}
+/* --- Subtitle position: base inset + measured chrome bar ---
+   Both edges always use the SAME formula — the slider base inset plus the
+   measured height of the bar on their own edge:
+     top-aligned (\an7/8/9)  → top:    base + --entei-player-chrome-top
+     bottom-aligned (default) → bottom: base + --entei-player-chrome-bottom
+   The chrome heights are MEASURED by PlayerControls (ResizeObserver) into
+   --entei-player-chrome-top / --entei-player-chrome-bottom on the surface.
+   While the chrome is hidden those vars are 0px, so the same formula leaves
+   the cue at the plain base inset (24px desktop / 16px Android) — there is
+   no separate chrome-visible or controls-hidden override and no max(). */
 
-/* Desktop (>=768px and taller than 500px): ONE symmetric edge rule.
-   The top-aligned cue used to sit at 24px + chrome-top (68px) while the
-   bottom-aligned cue sat at 96px + chrome-bottom (176px) — a 108px vertical
-   mismatch. Both edges now share the SAME expression: 24px + the TALLER
-   measured chrome, so the two cues sit an identical distance from the video
-   edge and neither can collide with its own chrome. With the measured
-   1280x800 chrome (top 44px, bottom 80px) that is 24 + 80 = 104px on BOTH
-   edges: the bottom cue clears the seek bar by 8px and the top cue clears the
-   top bar by 44px. max() keeps a larger user verticalPosition (and any taller
-   chrome) from ever tucking the cue under the controls. Mobile /
-   landscape-immersive keep the rules above untouched. */
-@media (min-width: 768px) and (min-height: 501px) {
-  .entei-player-surface[data-chrome-visible]
-    .entei-subtitle-overlay[data-ass-align^='top'] {
-    top: calc(
-      var(--entei-space-24) +
-        max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))
-    );
-  }
-  .entei-player-surface[data-chrome-visible]
-    .entei-subtitle-overlay[data-ass-align^='bottom'] {
-    bottom: max(
-      var(--entei-subtitle-bottom, var(--entei-space-24)),
-      calc(
-        var(--entei-space-24) +
-          max(var(--entei-player-chrome-top, 0px), var(--entei-player-chrome-bottom, 0px))
-      )
-    );
+/* Android / landscape-immersive: the base inset defaults to 16px instead of
+   desktop's 24px. 8px was considered and rejected: the cue would sit only 8px
+   off the bar (visually cramped, especially above the 44px transport row),
+   while 24px pushed it too far into the video on a short phone viewport. The
+   slider (--entei-subtitle-bottom) still overrides the default and moves both
+   edges together. */
+@media (max-width: 767px), (orientation: landscape) and (max-height: 500px) {
+  .entei-subtitle-overlay {
+    --entei-subtitle-base: var(--entei-subtitle-bottom, var(--entei-space-16));
   }
 }
 
@@ -801,33 +757,6 @@ html.entei-player-immersive.entei-native-video
 /* Multiple cues sharing ONE alignment stack vertically inside a block. */
 .entei-subtitle-overlay .entei-subtitle-overlay-text + .entei-subtitle-overlay-text {
   margin-top: var(--entei-space-4);
-}
-
-/* YouTube-style drop: when the controls layer auto-hides, slide the subtitle
-   down toward the bottom edge (default 96px → 24px) so it does not float in
-   the middle of an unobstructed video.
-   EXCLUSIVE with the `[data-chrome-visible]` retreat rules above: chrome is
-   visible XOR controls-hidden, so only one of the two applies at a time.
-
-   SCOPE: bottom-aligned blocks only. This rule sets `bottom`, so applying it to
-   a top/middle block (whose `bottom` must stay `auto`) pinned BOTH edges and
-   stretched the box from the top edge down to the bottom edge the moment the
-   controls auto-hid. `[data-ass-align^='bottom']` is the default alignment, so
-   untagged cues keep the original drop. */
-.entei-player-surface:has(.entei-controls-layer--hidden)
-  .entei-subtitle-overlay[data-ass-align^='bottom'] {
-  /* min() guards against an upward jump when the user sets a small
-     verticalPosition (< 16px): the drop can only move the subtitle DOWN. */
-  bottom: min(
-    var(--entei-subtitle-bottom, var(--entei-space-96)),
-    max(
-      var(--entei-space-16),
-      calc(
-        var(--entei-subtitle-bottom, var(--entei-space-96)) -
-          (var(--entei-space-96) - var(--entei-space-24))
-      )
-    )
-  );
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -898,8 +827,7 @@ html.entei-player-immersive.entei-native-video
  * Portrait phones and wide landscape phones both get nearly the full video
  * width (avoids the narrow 640px cap on 820px+ landscape phones and prevents
  * 3-line tall stacks on narrow portrait phones). Narrow portrait additionally
- * caps the font size and lowers the resting bottom so the subtitle never
- * collides with the top video title. */
+ * caps the font size. */
 @media (max-width: 767px), (orientation: landscape) and (max-height: 500px) {
   .entei-subtitle-overlay {
     max-width: calc(100% - var(--entei-space-24));
@@ -908,8 +836,7 @@ html.entei-player-immersive.entei-native-video
 
 /* Portrait / tall-narrow phones: cap the effective font size (prevents 3-line
    stacks on 360px screens) while still scaling with the user's font-size
-   slider (clamp around an 0.8× factor), and lower the resting bottom so the
-   subtitle never collides with the top video title. Scoped to portrait AND
+   slider (clamp around an 0.8× factor). Scoped to portrait AND
    tall-narrow (min-height 501px) so small landscape-immersive phones (e.g.
    667x375) fall through to the landscape full-height rules instead. */
 @media (max-width: 767px) and (orientation: portrait),
@@ -935,22 +862,6 @@ html.entei-player-immersive.entei-native-video
      the cap of its own line. */
   .entei-subtitle-overlay-text [data-entei-subtitle-segment] {
     font-size: var(--entei-subtitle-mobile-size) !important;
-  }
-
-  /* SCOPE: bottom-aligned blocks only, exactly like the desktop drop rules
-     above. These rules set `bottom`, so on a top/middle block (whose `bottom`
-     must stay `auto`) they pinned BOTH edges — `\an8` kept `top: 24px` AND got
-     a `bottom`, stretching the box over the whole video. */
-  .entei-subtitle-overlay[data-ass-align^='bottom'] {
-    bottom: max(
-      calc(var(--entei-space-96) - var(--entei-space-24)),
-      calc(var(--entei-subtitle-bottom, var(--entei-space-96)) - var(--entei-space-24))
-    );
-  }
-
-  .entei-player-surface:has(.entei-controls-layer--hidden)
-    .entei-subtitle-overlay[data-ass-align^='bottom'] {
-    bottom: var(--entei-space-12);
   }
 }
 
