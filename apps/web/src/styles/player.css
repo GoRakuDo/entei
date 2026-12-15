@@ -4689,7 +4689,7 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 .entei-right-panel-select-content [role='option'] + [role='option'] {
-  margin-top: var(--entei-space-4);
+  margin-top: var(--entei-space-8);
 }
 
 /* DO NOT resize Radix's item-aligned frame here.
@@ -4712,7 +4712,6 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-right-panel-dropdown-actions {
   display: flex;
   align-items: stretch;
-  padding: var(--entei-space-8);
 }
 
 .entei-right-panel-select-separator {
