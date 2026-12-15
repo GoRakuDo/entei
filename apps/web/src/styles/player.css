@@ -1737,7 +1737,10 @@ html.entei-player-immersive.entei-native-video
    The second copy comes from ::after (no extra text node) and the 2rem gap
    between copies is what the -50% - 1rem keyframe shift consumes, so the
    wrap is seamless and both ends keep breathing room. */
-@media (max-width: 640px), (orientation: landscape) and (max-height: 500px) {
+/* Portrait narrow screens only: landscape has the width to show the whole
+   name up to the icon group (see the landscape block below), so it never
+   marquees. */
+@media (max-width: 640px) and (orientation: portrait) {
   .entei-controls-media-name[data-truncated='true'] {
     text-overflow: clip;
     mask-image: linear-gradient(
@@ -3151,8 +3154,13 @@ html.entei-player-immersive.entei-native-video
     padding: var(--entei-space-8);
   }
 
+  /* Landscape: the top bar is wide, so let the name grow until the left
+     edge of the top-right icon group (pickaxe) instead of capping it at a
+     percentage and marqueeing a name that actually fits. */
   .entei-controls-media-name {
-    max-width: 40%;
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
   }
 }
 
