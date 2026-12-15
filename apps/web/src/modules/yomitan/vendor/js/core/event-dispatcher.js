@@ -16,6 +16,14 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+// @ts-nocheck
+// Vendored Yomitan file: upstream code verbatim except for this directive. Every
+// `import('core')` JSDoc type below is unresolvable in this project (no `core` type
+// module is vendored), so TypeScript cannot see any use of the class-level
+// `@template TSurface` and raises a false ts(6133) "declared but never read". JS files
+// are not type-checked here (checkJs is off), so this silences the hint only; the
+// JSDoc types are still inferred for every consumer.
+
 /**
  * The following typedef is required because the JSDoc `implements` tag doesn't work with `import()`.
  * https://github.com/microsoft/TypeScript/issues/49905

@@ -11,15 +11,25 @@
  *  - every other pixel stays opaque, so the desktop never shows through the
  *    transparent Tauri window.
  *
- * The wallpaper itself is a PERMANENT layer (`html::before` in global.css):
- * it is painted on every route and in every state, native playback or not,
- * and no rule may ever peel it away. The layer carries the rectangular hole
- * for the native picture, and that hole is built from the very same
- * measurement the plugin is given.
+ * The wallpaper is a PERMANENT layer (`html::before` in global.css): it is
+ * painted on every route and in every state, native playback or not, and no
+ * rule may ever peel it away (the single `background-image: none` in the
+ * player stylesheet clears the ROOT canvas, not the wallpaper). The layer
+ * carries the rectangular hole for the native picture, and that hole is
+ * built from the very same measurement the plugin is given.
+ *
+ * A `z-index: -1` wallpaper is not enough by itself: everything above it
+ * (subtitle rows scrolling under the sticky frame, the right panel, the
+ * mobile tab bar) paints OVER it and would show through the picture
+ * rectangle. The media frame therefore owns a SECOND opaque plane
+ * (`.entei-player-media-area::after`, the same idea as YouTube's mobile
+ * player) that repeats the hole and stays `var(--entei-bg)` everywhere
+ * outside it.
  *
  * These tests pin the pure helpers and the stylesheet contract that keeps
- * the two apart: the wallpaper stays painted, and the hole never grows
- * bigger than the picture that shows through it.
+ * the two apart: the wallpaper stays painted, the frame plane stays opaque
+ * outside the picture, and the hole never grows bigger than the picture that
+ * shows through it.
  * ---------------------------------------------------------------------------
  */
 import { describe, expect, it } from 'bun:test';
@@ -319,34 +329,70 @@ describe('native wallpaper CSS contract', () => {
   const globalRules = stripComments(globalCss);
   const playerRules = stripComments(playerCss);
 
-  it('paints the wallpaper on a permanent layer behind every page', () => {
+  it('paints the wallpaper on a permanent, full-window layer', () => {
     const layer = ruleBody(globalRules, 'html::before {');
+    expect(layer).toContain('content: \'\'');
     expect(layer).toContain('position: fixed');
     expect(layer).toContain('top: 0');
     expect(layer).toContain('left: 0');
     expect(layer).toContain('bottom: 0');
-    // 100vw reaches the transparent scrollbar track: a strip that showed
-    // the desktop through the transparent Tauri window.
-    expect(layer).toContain('width: 100vw');
+    // Full-bleed comes from the `left: 0` / `right: 0` pair, NOT from
+    // `width: 100vw`. In WebView2/Chromium `100vw` excludes the classic
+    // scrollbar strip, so the layer stopped short of the window edge and
+    // that strip showed the desktop through the transparent Tauri window.
+    // `right: 0` reaches the true physical width, so the pair is the
+    // contract and the viewport unit is the regression.
+    expect(layer).toContain('right: 0');
+    expect(layer).not.toContain('width: 100vw');
     expect(layer).toContain('z-index: -1');
     expect(layer).toContain('pointer-events: none');
+    // Opaque on the very first frame, before the image has decoded.
+    expect(layer).toContain('background-color: var(--entei-bg)');
     expect(layer).toContain('background-image: var(--entei-bg-image)');
+    expect(layer).toContain('background-repeat: no-repeat');
+    expect(layer).toContain('background-size: var(--entei-bg-size)');
+    expect(layer).toContain('background-position: var(--entei-bg-position)');
+    // The hole is the ONLY cut in the wallpaper, and it falls back to
+    // `none` (a closed wall) until PlayerApp writes a measurement.
     expect(layer).toContain(`clip-path: var(${NATIVE_HOLE_PROPERTY}, none)`);
   });
 
-  it('never peels the wallpaper away', () => {
-    // The wallpaper is painted in EVERY state. No rule may remove the
-    // background image or switch the page background off: that is what made
-    // the desktop show through the transparent Tauri window for a few
-    // milliseconds while the wallpaper was late.
-    expect(playerRules).not.toContain('background-image: none');
-    expect(globalRules).not.toContain('background-image: none');
+  it('never peels the wallpaper away — only the root canvas is reset', () => {
+    // The wallpaper is painted in EVERY state. The picture's own rectangle
+    // is peeled back by the frame's opaque plane, never by removing the
+    // wallpaper: that is what made the desktop show through the transparent
+    // Tauri window for a few milliseconds while the wallpaper was late.
+    //
+    // EXACTLY ONE `background-image: none` is allowed, and it belongs to the
+    // root reset (`html.entei-native-video`): `html`'s own background
+    // propagates to the canvas — the very back of the webview — where it
+    // would cover the native picture. The wallpaper lives on the separate
+    // `html::before` pseudo-element, so the reset cannot peel it; a second
+    // `background-image: none` would be a peel and is rejected here.
+    const peels = playerRules.match(/background-image:\s*none/g) ?? [];
+    expect(peels).toHaveLength(1);
+    const rootReset = ruleBody(playerRules, 'html.entei-native-video {');
+    expect(rootReset).toContain('background-color: transparent');
+    expect(rootReset).toContain('background-image: none');
+
+    // No rule may ever clear the wallpaper layer's image — in the player
+    // stylesheet or in the global one.
+    expect(playerRules).not.toMatch(
+      /html::before\s*\{[^}]*background-image:\s*none/,
+    );
+    expect(globalRules).not.toMatch(
+      /html::before\s*\{[^}]*background-image:\s*none/,
+    );
+    // Nor may a native rule drop the layer's opaque colour: the wallpaper
+    // keeps painting the whole window (high contrast only recolours it).
+    expect(globalRules).toMatch(
+      /@media \(prefers-contrast: more\)[\s\S]*?html::before \{\s*background-color: var\(--entei-black-950\);\s*\}/,
+    );
+
     // `<body>` paints no background at all — not in the normal state and
     // not in the native state.
     expect(globalRules).not.toMatch(/^body\s*\{[^}]*background/m);
-    expect(playerRules).not.toMatch(
-      /html\.entei-native-video[^{]*\{[^}]*background-image/m,
-    );
+    expect(playerRules).not.toMatch(/^\s*body\s*\{[^}]*background/m);
   });
 
   it('keeps the media frame itself transparent (the picture lives behind it)', () => {
@@ -399,7 +445,15 @@ describe('native wallpaper CSS contract', () => {
     // overlay z-index 1, buffering/error overlays with no z-index at all), so
     // a letterboxed picture can never hide the chrome.
     expect(plane).toContain('z-index: -1');
+    // The plane is the opacity guarantee for everything inside the frame
+    // that is not the picture: letterbox bars and the strip where subtitle
+    // rows scroll under the sticky frame. `--entei-bg` is a solid colour
+    // token, and the plane may not contain any transparent background, or
+    // the desktop would show through those areas.
     expect(plane).toContain('background-color: var(--entei-bg)');
+    expect(plane).not.toContain('transparent');
+    // `none` is the closed wall: with no measurement written yet the plane
+    // is fully opaque, so the frame can never be open before the picture is.
     expect(plane).toContain(`clip-path: var(${NATIVE_HOLE_PROPERTY}, none)`);
     // Off by default: only the layouts that pin the frame to the viewport
     // origin may switch the plane on (the hole path is viewport-space).

@@ -157,7 +157,6 @@ function renderTopBarHtml(opts: {
   const activePath = normalisePath(currentPath);
   const isVideoPlayer = activePath === '/player';
   const isAudioPlayer = activePath === '/audio-player';
-  const isPlayer = isVideoPlayer || isAudioPlayer;
   const isHome = activePath === '/';
   const isSettings =
     activePath === '/settings' || activePath.startsWith('/settings/');

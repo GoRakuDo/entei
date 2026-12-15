@@ -25,7 +25,17 @@ export function arrayBufferUtf8Decode(arrayBuffer) {
     try {
         return new TextDecoder('utf-8').decode(arrayBuffer);
     } catch (e) {
-        return decodeURIComponent(escape(arrayBufferToBinaryString(arrayBuffer)));
+        // Percent-encode every byte instead of calling the deprecated `escape()`: for a
+        // binary string of byte values this yields the same `%XX` run `escape()` produced
+        // (`escape()` left ASCII raw, and raw ASCII decodes identically to its `%XX` form),
+        // so `decodeURIComponent` produces the same UTF-8 text and still throws `URIError`
+        // on malformed input.
+        const binary = arrayBufferToBinaryString(arrayBuffer);
+        let escaped = '';
+        for (let i = 0, ii = binary.length; i < ii; ++i) {
+            escaped += '%' + binary.charCodeAt(i).toString(16).padStart(2, '0');
+        }
+        return decodeURIComponent(escaped);
     }
 }
 

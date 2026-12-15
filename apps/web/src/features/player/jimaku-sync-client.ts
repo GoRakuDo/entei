@@ -96,7 +96,7 @@ export function samplesToPcmF32Le(samples: Float32Array): Uint8Array {
 }
 
 /** Subscribe to progress for ONE sync call; returns an always-safe unlisten. */
-function subscribeProgress(
+async function subscribeProgress(
   onProgress: (p: JimakuSyncProgress) => void,
 ): Promise<() => void> {
   return listen<unknown>(JIMAKU_SYNC_PROGRESS_EVENT, (event) => {

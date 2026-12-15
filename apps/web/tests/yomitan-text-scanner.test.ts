@@ -553,7 +553,10 @@ describe('scanAt — the published scan result covers a miss too', () => {
   function installTextUnderPointer(text: string): void {
     const node = document.createTextNode(text);
     document.body.replaceChildren(node);
-    document.caretRangeFromPoint = () => {
+    // Stubbed through a cast: `caretRangeFromPoint` is the deprecated API the scanner
+    // itself reads, so the stub is written the same way the cleanup at the end of the
+    // test unsets it.
+    (document as unknown as Record<string, unknown>).caretRangeFromPoint = () => {
       const range = document.createRange();
       range.setStart(node, 0);
       range.collapse(true);

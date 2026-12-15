@@ -4673,6 +4673,8 @@ html.entei-player-immersive .entei-player-audio-area {
    switcher needs the full panel width so the action row inside it fits. */
 .entei-right-panel-select-content {
   min-width: var(--radix-select-trigger-width);
+  /* Generous shadcn-style corners for the panel switcher dropdown. */
+  border-radius: var(--entei-radius-lg);
 }
 
 /* Panel-switch items are 44px tall with a 4px gap between them — comfortable
@@ -4682,6 +4684,7 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-right-panel-select-content [role='option'] {
   min-height: 44px;
   padding-block: 0;
+  padding-inline: var(--entei-space-12);
 }
 
 .entei-right-panel-select-content [role='option'] + [role='option'] {

@@ -54,12 +54,14 @@ interface Props {
   currentPath?: string;
 }
 
+// `Astro.props` is `Record<string, any>` in this file, so the cast is what gives the
+// destructured values the `Props` types.
 const {
   dictionary,
   showSettingsToggle = false,
   showNav = true,
   currentPath = '/',
-} = Astro.props;
+} = Astro.props as Props;
 
 /** Strip trailing slash except for root '/' so '/profile/' matches '/profile'. */
 function normaliseNavPath(p: string): string {

@@ -132,7 +132,7 @@ export interface AnkiNativeConnectionStatus {
  * reply into the same shape the desktop plugin returns (see
  * [`unwrapAnkidroidReply`]), so callers never branch on the platform.
  */
-export function ankiRequestDirect<T = unknown>(args: {
+export async function ankiRequestDirect<T = unknown>(args: {
   endpoint?: string;
   action: string;
   version?: number;

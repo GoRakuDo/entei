@@ -40,7 +40,9 @@ const SIDEBAR_DESTINATIONS = [
   },
 ] as const;
 
-const { dictionary, currentPath = '/' } = Astro.props;
+// `Astro.props` is `Record<string, any>` in this file, so the cast is what gives the
+// destructured values the `Props` types.
+const { dictionary, currentPath = '/' } = Astro.props as Props;
 
 /** Normalise currentPath: strip trailing slash except for root '/'. */
 function normalisePath(p: string): string {

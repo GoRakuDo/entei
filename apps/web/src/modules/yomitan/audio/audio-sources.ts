@@ -27,7 +27,7 @@
  * ---------------------------------------------------------------------------
  */
 
-import type { AudioSource, AudioSourceType } from '@gorakudo/yomitan-headless/settings';
+import type { AudioSourceType } from '@gorakudo/yomitan-headless/settings';
 
 /**
  * One playback source, as the two surfaces consume it.
@@ -107,7 +107,7 @@ export function toAudioSourceInfos(
   sources: unknown,
 ): AudioSourceInfo[] {
   const list = Array.isArray(sources) ? sources : [];
-  /** @type {Map<string, number>} how many of each type we have seen. */
+  /* How many of each type we have seen, so duplicates get a `nameIndex`. */
   const seen = new Map<string, number>();
   const resolved: AudioSourceInfo[] = [];
   for (const raw of list) {

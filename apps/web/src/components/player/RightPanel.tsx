@@ -32,7 +32,6 @@ import {
   SelectContent,
   SelectGroup,
   SelectItem,
-  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from '@/components/player/ui/select';
@@ -216,7 +215,6 @@ export function RightPanel({
           </SelectGroup>
           {dropdownActions && (
             <>
-              <SelectSeparator className="entei-right-panel-select-separator" />
               {dropdownActions}
             </>
           )}
