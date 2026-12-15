@@ -1756,9 +1756,10 @@ html.entei-player-immersive.entei-native-video
 /* DESKTOP POINTER ONLY. Rule #2695: a touch tap leaves a sticky :hover behind,
    so the glow must not exist below 768px or on a hover-less device. The gold
    `color` above is left ungated on purpose (existing behaviour, mobile rows
-   already neutralise it). `:not(:disabled)` keeps a disabled Mine button dark. */
+   already neutralise it). The glow applies on hover even when disabled so a
+   disabled Mine button still shows the gold glyph glow on pointer hover. */
 @media (hover: hover) and (min-width: 768px) {
-  .entei-controls-btn:hover:not(:disabled) > svg {
+  .entei-controls-btn:hover > svg {
     filter: var(--entei-gold-glow);
   }
 }
@@ -4674,6 +4675,19 @@ html.entei-player-immersive .entei-player-audio-area {
   min-width: var(--radix-select-trigger-width);
 }
 
+/* Panel-switch items are 44px tall with a 4px gap between them — comfortable
+   touch targets and a visible rhythm, instead of the stock 32px packed rows.
+   Spacing lives on the items (not the viewport) so Radix's scroll/position
+   math stays intact. */
+.entei-right-panel-select-content [role='option'] {
+  min-height: 44px;
+  padding-block: 0;
+}
+
+.entei-right-panel-select-content [role='option'] + [role='option'] {
+  margin-top: var(--entei-space-4);
+}
+
 /* DO NOT resize Radix's item-aligned frame here.
    `position="item-aligned"` renders a `position: fixed` wrapper that Radix
    anchors with an inline `bottom: 0px` (or `top: 0px`) plus a MEASURED inline
@@ -4760,10 +4774,6 @@ html.entei-player-immersive .entei-player-audio-area {
   .entei-right-panel-action-btn:hover:not(:disabled),
   .entei-right-panel-action-btn:hover:not(:disabled) svg {
     color: var(--entei-status-locked);
-  }
-
-  .entei-right-panel-action-btn:hover:not(:disabled) {
-    filter: var(--entei-gold-glow);
   }
 }
 

@@ -266,15 +266,16 @@ describe('gold hover glow (title bar + player controls)', () => {
     expect(playerCss).not.toContain(
       '.entei-controls-btn:hover:not(:disabled),',
     );
-    // The glowing counterpart is hover-gated and skips disabled buttons.
+    // The glowing counterpart is hover-gated. It applies even when disabled
+    // so a disabled Mine button still lights its gold glyph on hover.
     const gated = rule(
       playerCss,
-      '.entei-controls-btn:hover:not(:disabled) > svg {',
+      '.entei-controls-btn:hover > svg {',
     );
     expect(gated).toContain(`filter: ${GOLD_GLOW}`);
     const gate = playerCss.lastIndexOf(
       '@media (hover: hover) and (min-width: 768px)',
-      playerCss.indexOf('.entei-controls-btn:hover:not(:disabled) > svg'),
+      playerCss.indexOf('.entei-controls-btn:hover > svg'),
     );
     expect(gate).toBeGreaterThanOrEqual(0);
   });
