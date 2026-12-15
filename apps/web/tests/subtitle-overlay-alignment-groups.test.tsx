@@ -152,6 +152,41 @@ describe('SubtitleOverlay — alignment groups (\\an8 top + \\an2 bottom)', () =
     cleanup();
   });
 
+  it('renders Haruhana rows 64/65 (same start 7.74) as TWO separate blocks', () => {
+    // Both lines start at 7.74 — same-start normalization used to glue them
+    // into one cue, so the top line landed inside the bottom box.
+    const ass = [
+      '[Script Info]',
+      'Title: Ikoku Nikki 08',
+      '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Dial-JPN,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+      'Style: Dial-JPN-TOP,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1',
+      '',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 7,0:00:07.74,0:00:10.96,Dial-JPN-TOP,,0,0,0,,ただ面積が必要なのではなく',
+      'Dialogue: 7,0:00:07.74,0:00:11.90,Dial-JPN,,0,0,0,,朝　あなた　私の部屋に',
+    ].join('\n');
+    const parsed = parseSubtitle(ass);
+    expect(parsed.cues).toHaveLength(2);
+    const active = findActiveCues(parsed.cues, 10.0);
+    expect(active.map((cue) => cue.text)).toEqual([
+      '{\\an8}ただ面積が必要なのではなく',
+      '朝 あなた 私の部屋に',
+    ]);
+    render(<SubtitleOverlay {...props(parsed.cues, active.map((cue) => cue.id))} />);
+
+    const blocks = stackedBlocks();
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]!.getAttribute('data-ass-align')).toBe('top-center');
+    expect(blocks[1]!.getAttribute('data-ass-align')).toBe('bottom-center');
+    expect(blocks[0]!.textContent).toBe('ただ面積が必要なのではなく');
+    expect(blocks[1]!.textContent).toBe('朝 あなた 私の部屋に');
+    cleanup();
+  });
+
   it('splits \\an8 + \\an1 runs into top-center and bottom-left blocks', () => {
     const cues: SubtitleCue[] = [
       { id: 0, start: 0, end: 10, text: '{\\an8}上{\\an1}下左' },

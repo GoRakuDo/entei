@@ -576,12 +576,26 @@ function stripTags(text: string): string {
 }
 
 /**
+ * Placement bucket of a cue for same-start merging.
+ *
+ * A leading `{\anN}` tag decides the placement; an untagged cue is the ASS
+ * default (2 = bottom-center), which is also where SRT/VTT cues live. Cues on
+ * DIFFERENT placements (top vs bottom, left vs right) are two separate lines
+ * on screen — joining their text would glue a top line and a bottom line into
+ * one box, so they are never merged.
+ */
+function cuePlacement(text: string): number {
+  return leadingAssAlignment(text) ?? 2;
+}
+
+/**
  * Merge adjacent cues sharing the exact same start time into a single cue.
  * - Preserves source order for equal-start inputs (no sort-by-end).
  * - Joins nonempty text with a single space.
  * - Ends at max(end) of the group.
  * - Reindexes IDs after merge.
  * - Does NOT merge cues with different start times.
+ * - Does NOT merge cues with different placements (leading `{\anN}`).
  */
 function normalizeCues(cues: SubtitleCue[]): SubtitleCue[] {
   if (cues.length === 0) return [];
@@ -589,12 +603,13 @@ function normalizeCues(cues: SubtitleCue[]): SubtitleCue[] {
   const merged: SubtitleCue[] = [];
   let groupStart = cues[0]!.start;
   let groupEnd = cues[0]!.end;
+  let groupPlacement = cuePlacement(cues[0]!.text);
   const groupTexts: string[] = [];
   if (cues[0]!.text.length > 0) groupTexts.push(cues[0]!.text);
 
   for (let i = 1; i < cues.length; i++) {
     const current = cues[i]!;
-    if (current.start === groupStart) {
+    if (current.start === groupStart && cuePlacement(current.text) === groupPlacement) {
       // Same start time — merge into current group
       groupEnd = Math.max(groupEnd, current.end);
       if (current.text.length > 0) groupTexts.push(current.text);
@@ -608,6 +623,7 @@ function normalizeCues(cues: SubtitleCue[]): SubtitleCue[] {
       });
       groupStart = current.start;
       groupEnd = current.end;
+      groupPlacement = cuePlacement(current.text);
       groupTexts.length = 0;
       if (current.text.length > 0) groupTexts.push(current.text);
     }
@@ -683,6 +699,12 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
     const nextNorm = normalizedTexts[i]!;
 
     const touching = Math.abs(next.start - head.end) <= 0.2;
+    // Different placement (top vs bottom, left vs right) is a different line on
+    // screen: a rolling continuation never moves the caption, so mismatched
+    // placements are separate cues even when the text happens to be a prefix.
+    const samePlacement =
+      (leadingAssAlignment(head.text) ?? 2) ===
+      (leadingAssAlignment(next.text) ?? 2);
     const stacked = nextNorm.startsWith(headNorm) && nextNorm.length > headNorm.length;
     const closedSentence = endsWithSentenceTerminal(headNorm);
     const closerOnlyHead = isCloserOnlyLine(headNorm);
@@ -690,23 +712,16 @@ export function mergeRollingCues(cues: readonly SubtitleCue[]): SubtitleCue[] {
 
     if (
       touching &&
+      samePlacement &&
       stacked &&
       !closedSentence &&
       !closerOnlyHead &&
       !midWordLatin
     ) {
       // Absorb `head` into `next`: the span now reaches back to head.start
-      // and carries the fuller (next) text. The head's LEADING alignment tag
-      // (`{\an8}` …) describes the line itself — when the fuller cue does not
-      // restate it, carry it over so the merged cue keeps its placement
-      // (top stays top, and `\an1`/`\an3`/`\an7`/`\an9` keep left/right).
-      const headAlignment = leadingAssAlignment(head.text);
-      const nextAlignment = leadingAssAlignment(next.text);
-      const mergedText =
-        headAlignment !== null && nextAlignment === null
-          ? `{\\an${headAlignment}}${next.text}`
-          : next.text;
-      head = { ...next, text: mergedText, start: head.start };
+      // and carries the fuller (next) text. Placements match (guaranteed by
+      // `samePlacement`), so `next`'s own leading tag is already the right one.
+      head = { ...next, start: head.start };
       headNorm = nextNorm;
       continue;
     }

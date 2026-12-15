@@ -730,6 +730,75 @@ fn extract_ass_alignment(text: &str) -> Option<u8> {
     alignment
 }
 
+/// Placement digit from the LEADING override block(s) of a cue text, or `None`
+/// when visible text starts before any `\an` tag.
+///
+/// Mirrors `leadingAssAlignment` in `subtitle-style.ts`: a malformed nested
+/// block is discarded whole, `\{` / `\}` escapes are literal braces (so
+/// visible text), and an unterminated `{` is literal text too. Whitespace-only
+/// text before the first block is skipped.
+fn leading_ass_alignment(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            // Escaped brace or any other backslash starts visible text.
+            return None;
+        }
+        if byte != b'{' {
+            let ch = text[index..].chars().next()?;
+            if !js_whitespace(ch) {
+                return None;
+            }
+            index += ch.len_utf8();
+            continue;
+        }
+
+        let mut depth = 1i32;
+        let mut close: Option<usize> = None;
+        let mut nested = false;
+        let mut scan = index + 1;
+        while scan < bytes.len() {
+            let b = bytes[scan];
+            if b == b'\\'
+                && scan + 1 < bytes.len()
+                && (bytes[scan + 1] == b'{' || bytes[scan + 1] == b'}')
+            {
+                scan += 2;
+                continue;
+            }
+            if b == b'{' {
+                nested = true;
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(scan);
+                    break;
+                }
+            }
+            scan += 1;
+        }
+
+        match close {
+            Some(end) => {
+                if !nested {
+                    if let Some(found) = ass_alignment_from_block(&text[index + 1..end]) {
+                        return Some(found);
+                    }
+                }
+                index = end + 1;
+            }
+            // Unterminated `{` is literal visible text.
+            None => return None,
+        }
+    }
+
+    None
+}
+
 /// Parse one `Dialogue:` value against the `[Events]` field order.
 fn parse_ass_dialogue(value: &str, format: &[String], styles: &HashMap<String, u8>) -> AssDialogue {
     // The fields are kept as slices of `value` — only their byte offsets are
@@ -1275,6 +1344,16 @@ fn collapse_whitespace(text: &str) -> String {
     js_trim(&out).to_string()
 }
 
+/// Placement bucket of a cue for same-start merging.
+///
+/// Mirrors `cuePlacement` in `subtitle-reader.ts`: a leading `{\anN}` tag
+/// decides placement; an untagged cue is the ASS default (2 = bottom-center),
+/// which is also where SRT/VTT cues live. Cues on DIFFERENT placements (top vs
+/// bottom, left vs right) are separate lines on screen and never merge.
+fn cue_placement(text: &str) -> u8 {
+    leading_ass_alignment(text).unwrap_or(2)
+}
+
 /// Merge adjacent cues sharing the exact same start time into a single cue.
 ///
 /// - Preserves source order for equal-start inputs (no sort-by-end).
@@ -1282,6 +1361,7 @@ fn collapse_whitespace(text: &str) -> String {
 /// - Ends at max(end) of the group.
 /// - Reindexes IDs after merge.
 /// - Does NOT merge cues with different start times.
+/// - Does NOT merge cues with different placements (leading `{\anN}`).
 fn normalize_cues(cues: Vec<SubtitleCue>) -> Vec<SubtitleCue> {
     if cues.is_empty() {
         return Vec::new();
@@ -1292,20 +1372,21 @@ fn normalize_cues(cues: Vec<SubtitleCue>) -> Vec<SubtitleCue> {
     let first = iter.next().expect("at least one cue");
     let mut group_start = first.start;
     let mut group_end = first.end;
+    let mut group_placement = cue_placement(&first.text);
     let mut group_texts: Vec<String> = Vec::new();
     if !first.text.is_empty() {
         group_texts.push(first.text);
     }
 
     for current in iter {
-        if current.start == group_start {
-            // Same start time — merge into current group.
+        if current.start == group_start && cue_placement(&current.text) == group_placement {
+            // Same start time and same placement — merge into current group.
             group_end = group_end.max(current.end);
             if !current.text.is_empty() {
                 group_texts.push(current.text);
             }
         } else {
-            // Different start — flush previous group.
+            // Different start or placement — flush previous group.
             merged.push(SubtitleCue {
                 id: merged.len(),
                 start: group_start,
@@ -1314,6 +1395,7 @@ fn normalize_cues(cues: Vec<SubtitleCue>) -> Vec<SubtitleCue> {
             });
             group_start = current.start;
             group_end = current.end;
+            group_placement = cue_placement(&current.text);
             group_texts.clear();
             if !current.text.is_empty() {
                 group_texts.push(current.text);

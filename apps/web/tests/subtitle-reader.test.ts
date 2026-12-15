@@ -1456,6 +1456,36 @@ describe('parseSubtitle — ASS alignment survives the parse', () => {
     expect(result.cues[1]!.text).toBe('姉もさ');
   });
 
+  it('keeps same-start top/bottom lines as TWO cues (Haruhana row64/65 shape)', () => {
+    // Real Haruhana ASS rows 64/65: BOTH lines start at 7.74 (top style
+    // Dial-JPN-TOP = 8, bottom style Dial-JPN = 2). Same-start normalization
+    // used to glue them into one cue, producing a single box with the top text
+    // prefixed onto the bottom text.
+    const result = parseSubtitle(
+      styledAss([
+        'Dialogue: 7,0:00:07.74,0:00:10.96,Dial-JPN-TOP,,0,0,0,,ただ面積が必要なのではなく',
+        'Dialogue: 7,0:00:07.74,0:00:11.90,Dial-JPN,,0,0,0,,朝　あなた　私の部屋に',
+      ]),
+    );
+    expect(result.cues).toHaveLength(2);
+    expect(result.cues[0]!.text).toBe('{\\an8}ただ面積が必要なのではなく');
+    expect(result.cues[1]!.text).toBe('朝 あなた 私の部屋に');
+    expect(result.cues[0]!.start).toBe(7.74);
+    expect(result.cues[1]!.start).toBe(7.74);
+  });
+
+  it('still merges same-start lines on the SAME alignment', () => {
+    const result = parseSubtitle(
+      styledAss([
+        'Dialogue: 7,0:00:07.74,0:00:10.96,Dial-JPN-TOP,,0,0,0,,上その1',
+        'Dialogue: 7,0:00:07.74,0:00:11.90,Dial-JPN-TOP,,0,0,0,,上その2',
+      ]),
+    );
+    expect(result.cues).toHaveLength(1);
+    expect(result.cues[0]!.text).toBe('{\\an8}上その1 {\\an8}上その2');
+    expect(result.cues[0]!.end).toBe(11.9);
+  });
+
   it('lets an inline \\an override win over the style alignment', () => {
     const result = parseSubtitle(
       styledAss([
@@ -1493,10 +1523,23 @@ describe('parseSubtitle — ASS alignment survives the parse', () => {
 });
 
 describe('mergeRollingCues — alignment is preserved across the merge', () => {
-  it('keeps the head cue leading \\an8 when the fuller continuation is untagged', () => {
+  it('does NOT merge a \\an8 head with an untagged (bottom) continuation', () => {
+    // Untagged = ASS default alignment 2 (bottom-center). A top line and a
+    // bottom line are two separate boxes; merging them glued the top text onto
+    // the bottom box.
     const merged = mergeRollingCues([
       { id: 0, start: 18.0, end: 18.5, text: '{\\an8}群れが隣接すると' },
       { id: 1, start: 18.5, end: 20.0, text: '群れが隣接すると 姉もさ' },
+    ]);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.text).toBe('{\\an8}群れが隣接すると');
+    expect(merged[1]!.text).toBe('群れが隣接すると 姉もさ');
+  });
+
+  it('merges same-alignment rolling cues and keeps the \\an tag', () => {
+    const merged = mergeRollingCues([
+      { id: 0, start: 18.0, end: 18.5, text: '{\\an8}群れが隣接すると' },
+      { id: 1, start: 18.5, end: 20.0, text: '{\\an8}群れが隣接すると 姉もさ' },
     ]);
     expect(merged).toHaveLength(1);
     expect(merged[0]!.start).toBe(18.0);
@@ -1514,19 +1557,20 @@ describe('mergeRollingCues — alignment is preserved across the merge', () => {
     for (const [headText, expected] of cases) {
       const merged = mergeRollingCues([
         { id: 0, start: 18.0, end: 18.5, text: headText },
-        { id: 1, start: 18.5, end: 20.0, text: headText.replace(/^\{[^}]*\}/, '') + ' つづき' },
+        { id: 1, start: 18.5, end: 20.0, text: headText + ' つづき' },
       ]);
       expect(merged).toHaveLength(1);
       expect(merged[0]!.text).toBe(expected);
     }
   });
 
-  it('prefers the continuation cue own alignment when it carries one', () => {
+  it('does NOT merge when the continuation carries a different \\an tag', () => {
     const merged = mergeRollingCues([
       { id: 0, start: 18.0, end: 18.5, text: '{\\an8}群れが隣接すると' },
       { id: 1, start: 18.5, end: 20.0, text: '{\\an2}群れが隣接すると 姉もさ' },
     ]);
-    expect(merged).toHaveLength(1);
-    expect(merged[0]!.text).toBe('{\\an2}群れが隣接すると 姉もさ');
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.text).toBe('{\\an8}群れが隣接すると');
+    expect(merged[1]!.text).toBe('{\\an2}群れが隣接すると 姉もさ');
   });
 });

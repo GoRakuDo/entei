@@ -342,6 +342,34 @@ fn merges_ass_cues_sharing_the_same_start_time() {
 }
 
 #[test]
+fn does_not_merge_same_start_cues_on_different_alignments() {
+    // Haruhana rows 64/65: both lines start at 7.74, one top (style 8) and one
+    // bottom (style 2). They are two separate boxes and must stay two cues.
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 7,0:00:07.74,0:00:10.96,Dial-JPN-TOP,,0,0,0,,ただ面積が必要なのではなく\nDialogue: 7,0:00:07.74,0:00:11.90,Dial-JPN,,0,0,0,,朝　あなた　私の部屋に"
+    );
+
+    let result = parse(&ass);
+    assert_eq!(result.cues.len(), 2);
+    assert_eq!(result.cues[0].text, "{\\an8}ただ面積が必要なのではなく");
+    assert_eq!(result.cues[1].text, "朝 あなた 私の部屋に");
+    assert_eq!(result.cues[0].start, 7.74);
+    assert_eq!(result.cues[1].start, 7.74);
+}
+
+#[test]
+fn still_merges_same_start_cues_on_the_same_alignment() {
+    let ass = format!(
+        "{ASS_STYLED_HEADER}Dialogue: 7,0:00:07.74,0:00:10.96,Dial-JPN-TOP,,0,0,0,,上その1\nDialogue: 7,0:00:07.74,0:00:11.90,Dial-JPN-TOP,,0,0,0,,上その2"
+    );
+
+    let result = parse(&ass);
+    assert_eq!(result.cues.len(), 1);
+    assert_eq!(result.cues[0].text, "{\\an8}上その1 {\\an8}上その2");
+    assert_eq!(result.cues[0].end, 11.9);
+}
+
+#[test]
 fn does_not_merge_cues_with_different_start_times() {
     let srt = "1\n00:00:01,000 --> 00:00:04,000\nFirst\n\n2\n00:00:05,000 --> 00:00:08,000\nSecond";
 
