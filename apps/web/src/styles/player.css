@@ -1078,7 +1078,7 @@ html.entei-player-immersive.entei-native-video
   color: var(--entei-status-locked);
   background: transparent;
   border: none;
-  filter: drop-shadow(0 0 6px var(--entei-status-locked));
+  filter: var(--entei-gold-glow);
 }
 
 .entei-subtitle-cue-mine:focus-visible {
@@ -1761,13 +1761,25 @@ html.entei-player-immersive.entei-native-video
   cursor: pointer;
   transition:
     color var(--entei-duration-fast) var(--entei-ease-productive),
-    background-color var(--entei-duration-fast) var(--entei-ease-productive);
+    background-color var(--entei-duration-fast) var(--entei-ease-productive),
+    filter var(--entei-duration-fast) var(--entei-ease-productive);
   flex-shrink: 0;
 }
 
 .entei-controls-btn:hover {
   color: var(--entei-status-locked);
   background-color: var(--entei-btn-color);
+}
+
+/* Gold hover glow (tokens.css --entei-gold-glow) — DESKTOP POINTER ONLY.
+   Rule #2695: a touch tap leaves a sticky :hover behind, so the glow must not
+   exist below 768px or on a hover-less device. The gold `color` above is left
+   ungated on purpose (existing behaviour, mobile rows already neutralise it).
+   `:not(:disabled)` keeps a disabled Mine button dark. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-controls-btn:hover:not(:disabled) {
+    filter: var(--entei-gold-glow);
+  }
 }
 
 .entei-controls-btn:focus-visible {

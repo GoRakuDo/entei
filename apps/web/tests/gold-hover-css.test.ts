@@ -203,3 +203,95 @@ describe('gold hover for buttongroups, comboboxes and text fields', () => {
     expect(goldRules).toBeGreaterThan(tailwindImport);
   });
 });
+
+/**
+ * Gold hover GLOW for the three chrome icon families the user pointed at
+ * (title-bar history arrows + nav entries, player top-right icons, player
+ * bottom control icons) — all of them now share the single
+ * `--entei-gold-glow` token with the existing subtitle-cue Mine button.
+ *
+ * Pinned contract:
+ *   - tokens.css owns the glow, in OKLCH-token terms only (rule #1621).
+ *   - `.entei-subtitle-cue-mine:hover` consumes the token (its literal
+ *     drop-shadow used to be the single copy).
+ *   - `filter` is part of the transition so the glow fades instead of snapping.
+ *   - The glow is hover-gated for desktop pointers ONLY: the plain
+ *     `:hover` blocks must stay filter-free, and the glowing declaration must
+ *     live inside `(hover: hover)` (rule #2695: no sticky tap-glare).
+ */
+describe('gold hover glow (title bar + player controls)', () => {
+  const tokensCss = readStyles('tokens.css');
+  const titleBarSource = readFileSync(
+    resolve(process.cwd(), 'src/components/layout/TitleBar.astro'),
+    'utf8',
+  );
+  const GOLD_GLOW = 'var(--entei-gold-glow)';
+
+  it('tokens.css defines the shared glow token', () => {
+    expect(tokensCss).toContain(
+      '--entei-gold-glow: drop-shadow(0 0 6px var(--entei-status-locked));',
+    );
+    // No literal drop-shadow may be duplicated outside the token definition.
+    expect(tokensCss.split('drop-shadow(0 0 6px').length - 1).toBe(1);
+  });
+
+  it('the subtitle cue Mine hover consumes the token', () => {
+    const mine = block(playerCss, '.entei-subtitle-cue-mine:hover {');
+    expect(mine).toContain(`filter: ${GOLD_GLOW}`);
+    expect(mine).not.toContain('drop-shadow');
+    expect(mine).toContain('color: var(--entei-status-locked)');
+  });
+
+  it('player control buttons transition filter and glow on desktop hover only', () => {
+    expect(block(playerCss, '.entei-controls-btn {')).toContain(
+      'filter var(--entei-duration-fast) var(--entei-ease-productive)',
+    );
+    // The ungated :hover block stays colour/background only.
+    expect(block(playerCss, '.entei-controls-btn:hover {')).not.toContain(
+      'filter:',
+    );
+    // The glowing counterpart is hover-gated and skips disabled buttons.
+    const gated = rule(playerCss, '.entei-controls-btn:hover:not(:disabled)');
+    expect(gated).toContain(`filter: ${GOLD_GLOW}`);
+    const gate = playerCss.lastIndexOf(
+      '@media (hover: hover) and (min-width: 768px)',
+      playerCss.indexOf('.entei-controls-btn:hover:not(:disabled)'),
+    );
+    expect(gate).toBeGreaterThanOrEqual(0);
+  });
+
+  it('title bar arrows and nav entries glow on hover: hover only', () => {
+    expect(block(titleBarSource, '.entei-titlebar-btn {')).toContain(
+      'filter var(--entei-duration-fast) var(--entei-ease-productive)',
+    );
+    const triggerBlock = titleBarSource.slice(
+      titleBarSource.indexOf(
+        ':global(.entei-titlebar-nav .entei-nav-tools-trigger) {',
+      ),
+    );
+    expect(triggerBlock.slice(0, triggerBlock.indexOf('}'))).toContain(
+      'filter var(--entei-duration-fast) var(--entei-ease-productive)',
+    );
+
+    // Neither hover block may carry the filter itself…
+    const arrowHover = block(titleBarSource, '.entei-titlebar-btn:hover {');
+    expect(arrowHover).not.toContain('filter:');
+    expect(
+      block(
+        titleBarSource,
+        ':global(.entei-titlebar-nav .entei-nav-tools-trigger:hover) {',
+      ),
+    ).not.toContain('filter:');
+
+    // …it lives in an `(hover: hover)` block for both.
+    const glowStart = titleBarSource.indexOf('@media (hover: hover) {');
+    expect(glowStart).toBeGreaterThanOrEqual(0);
+    const glowBlock = titleBarSource.slice(
+      glowStart,
+      titleBarSource.indexOf('\n    }\n', glowStart),
+    );
+    expect(glowBlock).toContain(`filter: ${GOLD_GLOW}`);
+    expect(glowBlock).toContain('.entei-titlebar-btn:hover');
+    expect(glowBlock).toContain('entei-nav-tools-trigger:hover');
+  });
+});

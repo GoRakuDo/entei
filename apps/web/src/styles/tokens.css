@@ -187,6 +187,20 @@
   /* Hairline width for dividers (e.g. the title bar's nav separator). */
   --entei-divider-width: 1px;
 
+  /* ===== EFFECTS (gold hover glow) =====
+     One shared glow so every "this lights up gold" affordance reads the same:
+     the subtitle-cue mine button, the title-bar chrome (history arrows, nav
+     entries) and the player controls (mine / file / list, play / volume /
+     rate / captions / fullscreen).
+
+     `drop-shadow` keys off the rendered alpha of the whole element, so a single
+     filter on a button glows BOTH its Lucide SVG stroke and its text label
+     without blurring either (drop-shadow adds a shadow, it never filters the
+     source). That is why there is no separate `-text` variant: the black
+     legibility `text-shadow`s (media name, time readout) sit on OTHER elements
+     and are untouched by a filter on the button. */
+  --entei-gold-glow: drop-shadow(0 0 6px var(--entei-status-locked));
+
   /* ===== SAFE AREA (PHASE0.md 12.316) ===== */
   --entei-safe-top: env(safe-area-inset-top, 0px);
   --entei-safe-bottom: env(safe-area-inset-bottom, 0px);

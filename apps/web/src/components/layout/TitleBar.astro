@@ -430,7 +430,8 @@ const isSettingsActive =
       border-radius: var(--entei-radius-sm);
       transition:
         color var(--entei-duration-fast) var(--entei-ease-productive),
-        background-color var(--entei-duration-fast) var(--entei-ease-productive);
+        background-color var(--entei-duration-fast) var(--entei-ease-productive),
+        filter var(--entei-duration-fast) var(--entei-ease-productive);
       flex-shrink: 0;
     }
 
@@ -532,7 +533,8 @@ const isSettingsActive =
       flex-shrink: 0;
       transition:
         color var(--entei-duration-fast) var(--entei-ease-productive),
-        background-color var(--entei-duration-fast) var(--entei-ease-productive);
+        background-color var(--entei-duration-fast) var(--entei-ease-productive),
+        filter var(--entei-duration-fast) var(--entei-ease-productive);
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger:hover) {
@@ -547,6 +549,25 @@ const isSettingsActive =
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger[data-active='true']) {
       color: var(--entei-status-locked);
+    }
+
+    /* Gold hover glow — same `--entei-gold-glow` token as the player controls
+       and the subtitle cue Mine button (styles/tokens.css). The filter sits on
+       the BUTTON so the Lucide glyph AND the label span glow in one pass; the
+       label therefore needs no text-shadow of its own.
+
+       Gated on `(hover: hover)`: this block is already desktop-only
+       (min-width: 768px) and the bar only renders in Tauri desktop, but a
+       touch tablet reports hover:none and must never keep a sticky tap-glare
+       after a tap (rule #2695). */
+    @media (hover: hover) {
+      .entei-titlebar-btn:hover {
+        filter: var(--entei-gold-glow);
+      }
+
+      :global(.entei-titlebar-nav .entei-nav-tools-trigger:hover) {
+        filter: var(--entei-gold-glow);
+      }
     }
 
     :global(.entei-titlebar-nav .entei-nav-tools-trigger > span) {
