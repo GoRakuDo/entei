@@ -727,6 +727,25 @@ html.entei-player-immersive.entei-native-video
       var(--entei-player-chrome-bottom, 0px)
   );
 }
+/* Mobile / landscape-immersive: bottom-aligned cues use the SAME rule as the
+   top-aligned ones above — a 24px edge inset plus the measured chrome height
+   — so both edges retreat by one identical rule and each clears its chrome
+   bar by 16px. The bottom chrome there is ~72px (24px seek + 4px gap + 44px
+   button row), so the old formula (96px resting + 72px chrome = 168px) lifted
+   the cue to the vertical middle of the video whenever the controls appeared
+   (pause); this puts it at 24 + 72 = 96px, just above the seek bar. The
+   max() keeps a larger user verticalPosition setting (and any taller chrome)
+   from ever tucking the cue under the controls. Desktop (>=768px and taller
+   than 500px) keeps the original formula. */
+@media (max-width: 767px), (orientation: landscape) and (max-height: 500px) {
+  .entei-player-surface[data-chrome-visible]
+    .entei-subtitle-overlay[data-ass-align^='bottom'] {
+    bottom: max(
+      var(--entei-subtitle-bottom, var(--entei-space-24)),
+      calc(var(--entei-space-24) + var(--entei-player-chrome-bottom, 0px))
+    );
+  }
+}
 
 /* Stacked overlay (different \an at the same time): a full-surface,
    transparent container whose children are independently positioned blocks.
