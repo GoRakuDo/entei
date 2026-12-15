@@ -4833,13 +4833,11 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 /* --- Mobile (<768px) ---
-   On mobile the Player page must scroll vertically so the user can move
-   through long subtitle / Nadeshiko lists beneath the video. The media
-   area is made sticky so the player stays pinned to the viewport top
-   while the right panel (subtitles) scrolls underneath it. The previous
-   rule used a fixed-height grid + overflow:hidden, which made the page
-   itself non-scrollable and broke sticky; this rewrite switches to a
-   flex column that flows naturally. */
+   PORTRAIT phones get the fixed two-row split defined in the portrait block
+   further down (media on top, panel below, panel = the only scroller). The
+   flex rules below are the fall-through for the remaining small viewports —
+   in practice landscape phones (<=767px wide, <=500px tall), where the
+   landscape-immersive block above has already hidden the right panel. */
 @media (max-width: 767px) {
   .entei-player-layout--with-panel {
     display: flex;
@@ -4900,16 +4898,6 @@ html.entei-player-immersive .entei-player-audio-area {
     justify-content: center;
   }
 
-  /* Radix ScrollArea is no longer needed on mobile: the whole page
-     scrolls, so kill its internal scroll containers. Using !important
-     to defeat Radix's inline styles. */
-  .entei-subtitle-scroll-area,
-  .entei-subtitle-scroll-area [data-radix-scroll-area-viewport] {
-    overflow: visible !important;
-    height: auto !important;
-    max-height: none !important;
-  }
-
   /* Mobile tab bar wrapper: sticky below the sticky player media area,
      providing a full-width solid background so scrolled content passes
      underneath without bleeding through margins. The inner tabs retain
@@ -4929,6 +4917,109 @@ html.entei-player-immersive .entei-player-audio-area {
   .entei-right-panel-tabs {
     min-width: 0;
     margin: 0;
+  }
+}
+
+/* --- Mobile PORTRAIT: fixed two-row split (media / panel) ---
+   The subtitle WebView used to overlap and bleed through the mpv picture
+   because the PAGE scrolled: the sticky media frame stayed at the viewport
+   top while subtitle DOM scrolled up beneath it, so cue rows reached the
+   picture rectangle. z-index patches never fixed that — the structure did.
+   Here the page itself stops scrolling and becomes a fixed, viewport-high
+   two-row grid:
+
+     row 1 `auto`          media frame (no sticky, no top offset)
+     row 2 `minmax(0,1fr)` right panel — the ONLY scroll container
+
+   The panel row is clipped (`overflow: hidden`) and its content scrolls
+   inside it, so no cue row can ever reach row 1. Because the row heights
+   are resolved from the grid (not from a page scroll port), the picture
+   rectangle stays at the viewport origin — which is what
+   `--entei-native-hole` assumes.
+
+   `html.entei-video-loaded` scopes the root lock: /profile/ also loads this
+   stylesheet and the empty player state must keep scrolling normally.
+   global.css declares `html { overflow-y: scroll !important }` in the base
+   layer, so that one declaration still wins here; it is harmless — the
+   body is 100dvh and the content is clipped to exactly 100dvh, so the root
+   scroll range is 0 (scrollHeight === clientHeight). */
+@media (max-width: 767px) and (orientation: portrait) {
+  html.entei-video-loaded {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  html.entei-video-loaded body {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .entei-player-container {
+    height: 100dvh;
+    min-height: 0;
+  }
+
+  .entei-player-layout,
+  .entei-player-layout--with-panel {
+    display: grid;
+    /* The panel variant sets `1fr 320px` UNCONDITIONALLY (desktop resizable
+       layout), so the split must collapse it to one column explicitly — the
+       old flex rule did that implicitly by making the axes irrelevant. */
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100dvh;
+    min-height: 0;
+    max-height: none;
+    gap: 0;
+    overflow: hidden;
+  }
+
+  /* Row 1: pinned by the grid — NOT by `position: sticky`. `top: auto` is
+     explicit so the sticky `top: 0` from the <768px fall-through block can
+     never resurrect a viewport-anchored offset. z-index + the black backing
+     stay: `.entei-player-media-area::after` is the opaque plane that carries
+     the native-picture hole, and it needs the frame's own stacking level. */
+  .entei-player-media-area {
+    position: relative;
+    top: auto;
+    z-index: 25;
+    width: 100%;
+    background-color: var(--entei-black-950);
+  }
+
+  .entei-right-panel-inner {
+    max-width: 100%;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    border-left: none;
+    border-top: 1px solid oklch(0% 0 0deg / 0.08);
+    border-radius: 0;
+  }
+
+  .entei-right-panel-content {
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .entei-subtitle-panel {
+    max-height: none;
+  }
+
+  /* The tab bar is a static strip inside the panel column now: it no longer
+     has to hover below a sticky picture, so no sticky, no offset, no
+     stacking level of its own. */
+  .entei-right-panel-tabs-bar {
+    display: block;
+    position: static;
+    top: auto;
+    z-index: auto;
+    width: 100%;
+    background-color: var(--entei-surface);
+    padding: var(--entei-space-8) var(--entei-space-12);
+    border-bottom: 1px solid oklch(0% 0 0deg / 0.08);
   }
 }
 
