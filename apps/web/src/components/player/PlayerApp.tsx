@@ -6376,7 +6376,6 @@ export default function PlayerApp() {
               onSyncSubtitle={handleSyncSubtitle}
               canSyncSubtitle={!!subtitleTextRef.current}
               isSyncingSubtitle={isSyncingSubtitle}
-              syncMode={prefsRef.current.subtitleSyncMode ?? 'auto'}
               hideSyncSubtitle={hideSyncSubtitle}
               onOpenJimakuSearch={
                 hideJimakuSearch ? undefined : handleOpenJimakuSearch
@@ -6405,7 +6404,6 @@ export default function PlayerApp() {
               onSyncSubtitle={handleSyncSubtitle}
               canSyncSubtitle={!!subtitleTextRef.current}
               isSyncingSubtitle={isSyncingSubtitle}
-              syncMode={prefsRef.current.subtitleSyncMode ?? 'auto'}
               hideSyncSubtitle={hideSyncSubtitle}
               onOpenJimakuSearch={
                 hideJimakuSearch ? undefined : handleOpenJimakuSearch

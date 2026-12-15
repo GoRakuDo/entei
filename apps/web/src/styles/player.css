@@ -569,34 +569,6 @@ html.entei-player-immersive.entei-native-video
   outline-offset: 2px;
 }
 
-/* --- Subtitle sync (stage 4a) --- */
-.entei-subtitle-sync-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--entei-space-8);
-  width: auto;
-  min-height: var(--entei-touch-min);
-  margin: 0 var(--entei-space-12) var(--entei-space-8);
-  padding: 0 var(--entei-space-12);
-  border-radius: var(--entei-radius-md);
-  border: 1px solid oklch(100% 0 0deg / 0.12);
-  background-color: var(--entei-surface);
-  color: var(--entei-text-secondary);
-  font-size: 0.875rem;
-  cursor: pointer;
-  transition:
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-.entei-subtitle-sync-button:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-accent-hover);
-}
-.entei-subtitle-sync-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
 /* --- Subtitle Row --- */
 .entei-player-subtitle-row {
   display: flex;
@@ -4635,81 +4607,144 @@ html.entei-player-immersive .entei-player-audio-area {
   background-color: var(--entei-bg);
 }
 
-/* --- Tab selector bar ---
+/* --- Panel switcher bar (Subtitle / Konteks Select) ---
    Desktop wrapper is display:contents so it behaves as if absent in layout. */
 .entei-right-panel-tabs-bar {
   display: contents;
 }
 
-.entei-right-panel-tabs {
-  display: flex;
-  align-self: stretch;
-  gap: 0;
-  margin: var(--entei-space-8) var(--entei-space-12);
-  padding: 0;
-  border: 1px solid oklch(1 0 0deg / 0.1);
-  border-radius: var(--entei-radius-md);
-  background-color: oklch(1 0 0deg / 0.02);
+/* Border-free shadcn Select trigger. The component ships `border border-input`
+   + `dark:bg-input/30`; both are dropped so the switcher sits directly on the
+   panel surface (design: [CC] Subtitle ⌄ with no outline of its own). The
+   unlayered declaration outranks Tailwind's utility layer by design. */
+.entei-right-panel-select-trigger {
   flex-shrink: 0;
-}
-
-.entei-right-panel-tab {
-  display: inline-flex;
-  flex: 1;
-  align-items: center;
-  justify-content: center;
-  gap: var(--entei-space-8);
-  min-width: var(--entei-touch-min);
+  align-self: stretch;
   min-height: var(--entei-touch-min);
+  margin: var(--entei-space-8) var(--entei-space-12);
   padding: 0 var(--entei-space-12);
   border: 0;
-  border-right: 1px solid oklch(1 0 0deg / 0.1);
-  border-radius: 0;
-  background: transparent;
+  border-radius: var(--entei-radius-md);
+  background-color: transparent;
   color: var(--entei-text-secondary);
-  font-size: 0.8125rem;
+  font-size: 0.875rem;
   font-weight: 500;
+  box-shadow: none;
   cursor: pointer;
   transition:
     background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive),
-    border-color var(--entei-duration-fast) var(--entei-ease-productive);
-  white-space: nowrap;
+    color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-right-panel-tab:first-child {
-  border-radius: calc(var(--entei-radius-md) - 1px) 0 0
-    calc(var(--entei-radius-md) - 1px);
-}
-
-.entei-right-panel-tab:last-child {
-  border-right: 0;
-  border-radius: 0 calc(var(--entei-radius-md) - 1px)
-    calc(var(--entei-radius-md) - 1px) 0;
-}
-
-.entei-right-panel-tab:hover {
+.entei-right-panel-select-trigger:hover:not(:disabled) {
   background-color: var(--entei-btn-color);
 }
 
-.entei-right-panel-tab[aria-pressed='true'] {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
-  font-weight: 600;
-}
-
-.entei-right-panel-tab[aria-pressed='true']:hover {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
-}
-
-.entei-right-panel-tab:focus-visible {
+.entei-right-panel-select-trigger:focus-visible {
   outline: 2px solid var(--entei-accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
+}
+
+/* The dropdown is positioned `item-aligned` (selected item overlays the
+   trigger), which drops the popper viewport's trigger-width floor — the panel
+   switcher needs the full panel width so the action row inside it fits. */
+.entei-right-panel-select-content {
+  min-width: var(--radix-select-trigger-width);
+}
+
+/* Radix's item-aligned positioner pins the popup to the height it measured from
+   the ITEM LIST alone and writes it inline (`height` / `min-height`), so an
+   action row added below the list was clipped by that frame. This switcher owns
+   the only such dropdown in the player: let its frame grow with its content
+   (the list still scrolls inside `max-height` when a viewport is short). */
+div:has(> .entei-right-panel-select-content) {
+  height: auto !important;
+  min-height: auto !important;
+}
+
+/* --- Subtitle actions: ONE ButtonGroup (Jimaku.cc | JimakuSync) that lives
+   INSIDE the panel-switcher dropdown, under the two panel choices. The inset
+   (8px here + the viewport's 4px) keeps the group visually inside the popup
+   instead of hugging its bottom edge. --- */
+.entei-right-panel-dropdown-actions {
+  display: flex;
+  align-items: stretch;
+  padding: var(--entei-space-8);
+}
+
+.entei-right-panel-select-separator {
+  background-color: oklch(1 0 0deg / 0.12);
+}
+
+/* The group owns the single outer border + radius; the buttons inside stay
+   border-free so the shared 1px divider is the only internal line. */
+.entei-right-panel-action-group {
+  display: flex;
+  width: 100%;
+  border: 1px solid oklch(1 0 0deg / 0.12);
+  border-radius: var(--entei-radius-md);
+  background-color: transparent;
+  overflow: hidden;
+}
+
+.entei-right-panel-action-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: var(--entei-touch-min);
+  padding: 0 var(--entei-space-8);
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--entei-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  gap: var(--entei-space-8);
+  white-space: nowrap;
+  transition:
+    background-color var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive),
+    filter var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-right-panel-action-btn + .entei-right-panel-action-btn {
+  border-left: 1px solid oklch(1 0 0deg / 0.12);
+}
+
+.entei-right-panel-action-btn:hover:not(:disabled) {
+  background-color: var(--entei-btn-color);
+}
+
+.entei-right-panel-action-btn:focus-visible {
+  outline: 2px solid var(--entei-accent);
+  outline-offset: -2px;
+}
+
+.entei-right-panel-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.entei-right-panel-action-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Gold hover glow — desktop pointers only (rule #2695: no sticky tap-glare). */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-right-panel-action-btn:hover:not(:disabled),
+  .entei-right-panel-action-btn:hover:not(:disabled) svg {
+    color: var(--entei-status-locked);
+  }
+
+  .entei-right-panel-action-btn:hover:not(:disabled) {
+    filter: var(--entei-gold-glow);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .entei-right-panel-tab {
+  .entei-right-panel-select-trigger,
+  .entei-right-panel-action-btn {
     transition: none;
   }
 }
@@ -4736,23 +4771,6 @@ html.entei-player-immersive .entei-player-audio-area {
   flex: 1;
   min-height: 0;
   max-height: none;
-}
-
-/* --- Compact panel: hide tab labels, keep icon-only buttons accessible --- */
-@container right-panel (max-width: 120px) {
-  .entei-right-panel-tab-label {
-    display: none;
-  }
-  .entei-right-panel-tabs {
-    justify-content: center;
-    align-self: stretch;
-    margin: var(--entei-space-4);
-    gap: 0;
-    padding: 0;
-  }
-  .entei-right-panel-tab {
-    padding: 0;
-  }
 }
 
 /* --- Mining History styles --- */
@@ -4881,9 +4899,9 @@ html.entei-player-immersive .entei-player-audio-area {
 
   /* Mobile tab bar wrapper: sticky below the sticky player media area,
      providing a full-width solid background so scrolled content passes
-     underneath without bleeding through margins. The inner tabs retain
-     their rounded border and styling. Must override desktop display:contents
-     with display:block so the element generates a box for sticky & padding. */
+     underneath without bleeding through margins. The inner switcher keeps its
+     surface styling. Must override desktop display:contents with
+     display:block so the element generates a box for sticky & padding. */
   .entei-right-panel-tabs-bar {
     display: block;
     position: sticky;
@@ -4895,7 +4913,9 @@ html.entei-player-immersive .entei-player-audio-area {
     border-bottom: 1px solid oklch(0% 0 0deg / 0.08);
   }
 
-  .entei-right-panel-tabs {
+  /* The wrapper already owns the panel inset here, so the trigger's desktop
+     margins collapse to zero (same reset the old tab strip had). */
+  .entei-right-panel-select-trigger {
     min-width: 0;
     margin: 0;
   }
@@ -5001,6 +5021,10 @@ html.entei-player-immersive .entei-player-audio-area {
     background-color: var(--entei-surface);
     padding: var(--entei-space-8) var(--entei-space-12);
     border-bottom: 1px solid oklch(0% 0 0deg / 0.08);
+  }
+
+  .entei-right-panel-select-trigger {
+    margin: 0;
   }
 }
 
@@ -6636,24 +6660,9 @@ html.entei-player-immersive .entei-player-audio-area {
   }
 }
 
-/* --- P4: jimaku search modal + right-panel action row (§2.3) --- */
-
-/* Sync + search buttons sit side-by-side; the sync button's own margins are
-   reset inside the row so the two line up with the panel's content inset. */
-.entei-right-panel-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--entei-space-8);
-  padding: 0 var(--entei-space-12);
-  margin-bottom: var(--entei-space-8);
-}
-
-.entei-right-panel-actions .entei-subtitle-sync-button {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-}
-
+/* --- P4: jimaku search modal (§2.3) ---
+   (The dropdown action row lives beside the panel-switcher rules:
+   `.entei-right-panel-dropdown-actions` / `-action-group` / `-action-btn`.) */
 .entei-jimaku-search-dialog {
   /* Unified desktop modal width; the single form owns all padding. */
   max-width: 42.5rem;
@@ -7255,7 +7264,7 @@ html.entei-player-immersive .entei-player-audio-area {
   min-height: 0;
 }
 
-/* Search form mirrors .entei-right-panel-actions: no top padding, the
+/* Search form mirrors the panel-switcher row: no top padding, the
    8px gap lives below as margin, side inset matches the tab strip
    (space-12). Row height is the 44px touch minimum. */
 .entei-nadeshiko-form {

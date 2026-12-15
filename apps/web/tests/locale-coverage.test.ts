@@ -134,6 +134,11 @@ describe('ja.ts has no leftover English UI labels', () => {
       'playerUI.magnetInputSubmit',
       'playerUI.ankiConnect',
       'playerUI.ankiEndpointLabel',
+      // Brand names: the panel switcher's actions keep their product spelling in
+      // every locale (Jimaku.cc / JimakuSync).
+      'playerUI.jimakuSearchOpenButton',
+      'playerUI.subtitleSyncButton',
+      'playerUI.subtitleSyncButtonLabel',
     ]);
     const unexpected = identical.filter((key) => !allowed.has(key));
     expect(unexpected).toEqual([]);

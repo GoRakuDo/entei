@@ -293,35 +293,62 @@ function installIntersectionObserverStub() {
   };
 }
 
+/** The panel switcher is a border-free shadcn Select now: open it, then pick
+ *  the option. Replaces the old `fireEvent.click(getByText('Context'))` tab
+ *  click. */
+async function selectPanelOption(name: RegExp) {
+  fireEvent.click(screen.getByRole('combobox', { name: /Panel/i }));
+  fireEvent.click(await screen.findByRole('option', { name }));
+}
+
 describe('RightPanel — Nadeshiko context tab', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     window.localStorage.clear();
+    // Radix Select scrolls its items into view and captures the pointer; jsdom
+    // implements neither.
+    Element.prototype.scrollIntoView = vi.fn();
+    Element.prototype.hasPointerCapture = vi.fn(() => false);
+    Element.prototype.releasePointerCapture = vi.fn();
+    Element.prototype.setPointerCapture = vi.fn();
   });
 
-  it('renders the context tab label', () => {
-    const { getByRole } = render(
+  it('switches panels from the border-free switcher', async () => {
+    const { getByRole, getByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    const tab = getByRole('tab', { name: /Context/i });
-    expect(tab).toBeTruthy();
-    expect(tab.getAttribute('aria-controls')).toBe('right-panel-context');
+    // The closed trigger already shows the current choice.
+    const trigger = getByRole('combobox', { name: /Panel/i });
+    expect(trigger.textContent).toBe('Captions');
+
+    fireEvent.click(trigger);
+    const contextOption = await screen.findByRole('option', {
+      name: /Context/i,
+    });
+    // Both choices are listed, as the old tab pair was.
+    expect(screen.getByRole('option', { name: /Captions/i })).toBeTruthy();
+    fireEvent.click(contextOption);
+
+    // Selecting swaps the panel body.
+    expect(document.getElementById('right-panel-context')).not.toBeNull();
+    expect(document.getElementById('right-panel-captions')).toBeNull();
+    expect(getByText('Set API key')).toBeTruthy();
   });
 
-  it('shows the key-missing state when no key is stored', () => {
+  it('shows the key-missing state when no key is stored', async () => {
     const { getByText, getByPlaceholderText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     expect(getByText('Set API key')).toBeTruthy();
     expect(getByPlaceholderText('Enter API key')).toBeTruthy();
   });
 
-  it('saves the key to localStorage and clears the key-missing state', () => {
-    const { getByText, getByPlaceholderText, queryByText } = render(
+  it('saves the key to localStorage and clears the key-missing state', async () => {
+    const { getByPlaceholderText, queryByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     fireEvent.change(getByPlaceholderText('Enter API key'), {
       target: { value: 'KEY-123' },
     });
@@ -339,10 +366,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
       .spyOn(nadeshikoClient, 'searchNadeshikoSegments')
       .mockResolvedValue(makePage([]));
 
-    const { getByText } = render(
+    render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -392,7 +419,7 @@ describe('RightPanel — Nadeshiko context tab', () => {
     const { getByText, findByText, container } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -443,10 +470,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
       centerIdx: 0,
     });
 
-    const { getByText, findByText, container } = render(
+    const { findByText, container } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -502,10 +529,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText, findAllByLabelText } = render(
+      const { findAllByLabelText } = render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -608,10 +635,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         centerIdx: 1,
       });
 
-    const { getByText, findByText } = render(
+    const { findByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -631,10 +658,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
       makePage([]),
     );
 
-    const { getByText, findByText } = render(
+    const { findByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -651,10 +678,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
     }) as nadeshikoClient.NadeshikoError;
     vi.spyOn(nadeshikoClient, 'searchNadeshikoSegments').mockRejectedValue(err);
 
-    const { getByText, findByText } = render(
+    const { findByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -672,10 +699,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
     }) as nadeshikoClient.NadeshikoError;
     vi.spyOn(nadeshikoClient, 'searchNadeshikoSegments').mockRejectedValue(err);
 
-    const { getByText, findByText } = render(
+    const { findByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -692,10 +719,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
     }) as nadeshikoClient.NadeshikoError;
     vi.spyOn(nadeshikoClient, 'searchNadeshikoSegments').mockRejectedValue(err);
 
-    const { getByText, findByText } = render(
+    const { findByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -712,7 +739,7 @@ describe('RightPanel — Nadeshiko context tab', () => {
     const { getByText, findByText, queryByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     expect(getByText('Set API key')).toBeTruthy();
 
     window.localStorage.setItem('entei.nadeshiko.api-key.v1', 'NEW');
@@ -786,10 +813,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
       centerIdx: 1,
     });
 
-    const { getByText, findByText } = render(
+    const { findByText } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -838,10 +865,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         centerIdx: 0,
       });
 
-    const { getByText, rerender } = render(
+    const { rerender } = render(
       <RightPanel visible={true} {...baseProps()} />,
     );
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     const input = document.querySelector(
       'input[placeholder="Search"]',
     ) as HTMLInputElement;
@@ -863,7 +890,7 @@ describe('RightPanel — Nadeshiko context tab', () => {
 
     // A fresh search clears the set, so a re-search does fire the
     // fetch again (the guard only suppresses remounts, not new work).
-    fireEvent.click(getByText('Context'));
+    await selectPanelOption(/Context/i);
     fireEvent.change(input, { target: { value: 'q2' } });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await waitFor(() => {
@@ -938,10 +965,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText, findAllByText } = render(
+      const { findAllByText } = render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1011,10 +1038,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1061,10 +1088,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1117,10 +1144,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1180,10 +1207,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1252,10 +1279,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1308,10 +1335,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1383,10 +1410,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1463,10 +1490,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1539,10 +1566,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
           }),
         );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1601,10 +1628,10 @@ describe('RightPanel — Nadeshiko context tab', () => {
         },
       );
 
-      const { getByText } = render(
+      render(
         <RightPanel visible={true} {...baseProps()} />,
       );
-      fireEvent.click(getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;
@@ -1653,7 +1680,7 @@ describe('RightPanel — Nadeshiko context tab', () => {
       );
 
       render(<RightPanel visible={true} {...baseProps()} />);
-      fireEvent.click(screen.getByText('Context'));
+      await selectPanelOption(/Context/i);
       const input = document.querySelector(
         'input[placeholder="Search"]',
       ) as HTMLInputElement;

@@ -1,9 +1,15 @@
 /**
- * RightPanel — Tab selector switching between Captions and Nadeshiko Search.
+ * RightPanel — Panel switcher (Subtitle / Konteks) + subtitle actions.
  * ---------------------------------------------------------------------------
  * Desktop layout: placed inside a ResizablePanel (handled by PlayerApp).
  * Mobile layout: placed vertically below the player.
- * Tab state is NOT persisted; defaults to captions on each mount.
+ * Panel state is NOT persisted; defaults to captions on each mount.
+ * ---------------------------------------------------------------------------
+ * The panel switcher is a border-free shadcn `Select` (the old
+ * `.entei-right-panel-tab` button pair is gone): opening it lists the same two
+ * choices and the shadcn `SelectItem` check marks the current one. The two
+ * subtitle actions below it form ONE `ButtonGroup` — `Jimaku.cc` (opens the
+ * Jimaku search modal, unchanged) and `JimakuSync` (runs the existing sync).
  * ---------------------------------------------------------------------------
  * The Tracker ON/OFF switch + MiningHistoryPanel moved to the Tracker
  * dashboard (/tracker/) per docs/NADESHIKO_INTEGRATION.md §3.2.
@@ -13,15 +19,25 @@
 
 import { useState, useCallback } from 'react';
 import {
-  Captions,
   BrainCircuit,
-  RotateCwFadingClock,
+  Captions,
+  LoaderCircle,
   Search,
 } from 'lucide-react';
+import { TimerReset } from '@keyline-icons/react';
 import { Button } from '@/components/player/ui/button';
+import { ButtonGroup } from '@/components/player/ui/button-group';
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/player/ui/select';
 import { SubtitlePanel } from '@/components/player/SubtitlePanel';
 import { NadeshikoPanel } from '@/components/player/NadeshikoPanel';
-import { TypewriterLoading } from '@/components/player/TypewriterLoading';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
 import type { Dictionary } from '@i18n/types';
 
@@ -45,8 +61,6 @@ interface RightPanelProps {
   onSyncSubtitle?: () => void;
   canSyncSubtitle?: boolean;
   isSyncingSubtitle?: boolean;
-  /** Subtitle sync mode (subtitle / audio / auto). */
-  syncMode?: 'subtitle' | 'audio' | 'auto';
   /** Hide the sync button entirely (YouTube source — design §2-11). */
   hideSyncSubtitle?: boolean;
   /** P4 jimaku: opens the search modal (title pre-filled from media name). */
@@ -74,7 +88,6 @@ export function RightPanel({
   onSyncSubtitle,
   canSyncSubtitle = false,
   isSyncingSubtitle = false,
-  syncMode = 'auto',
   hideSyncSubtitle = false,
   onOpenJimakuSearch,
   onMineCue,
@@ -90,98 +103,138 @@ export function RightPanel({
 
   if (!visible) return null;
 
-  const tabBar = (
+  const hasActions = !hideSyncSubtitle || onOpenJimakuSearch !== undefined;
+
+  /** Subtitle actions live INSIDE the switcher dropdown (design: the dropdown
+   *  holds the two panel choices and, under a divider, the Jimaku.cc /
+   *  JimakuSync pair). Radix Select closes on item selection only, so these
+   *  plain buttons have to keep their press away from the item machinery:
+   *  the pointer/click events stop here instead of reaching the content. */
+  const dropdownActions = hasActions && (
+    <div
+      className="entei-right-panel-dropdown-actions"
+      onPointerDown={(event) => event.stopPropagation()}
+      onPointerUp={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <ButtonGroup className="entei-right-panel-action-group">
+        {onOpenJimakuSearch && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="entei-right-panel-action-btn"
+            onClick={onOpenJimakuSearch}
+            aria-label={dict.jimakuSearchOpenButton}
+            title={dict.jimakuSearchOpenButton}
+          >
+            <Search size={16} aria-hidden="true" />
+            <span className="entei-right-panel-action-label">
+              {dict.jimakuSearchOpenButton}
+            </span>
+          </Button>
+        )}
+        {!hideSyncSubtitle && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="entei-right-panel-action-btn"
+            onClick={onSyncSubtitle}
+            aria-label={dict.subtitleSyncButtonLabel}
+            title={dict.subtitleSyncButton}
+            disabled={!canSyncSubtitle || isSyncingSubtitle}
+          >
+            {/* The spinner is driven by `isSyncingSubtitle` alone: it stays up
+                for the whole `runSync` window (try/finally in PlayerApp),
+                which is exactly how long a torrent whose remaining pieces
+                still have to arrive keeps waiting. */}
+            {isSyncingSubtitle ? (
+              <LoaderCircle
+                size={16}
+                className="entei-spin"
+                aria-hidden="true"
+              />
+            ) : (
+              <>
+                <TimerReset size={16} aria-hidden="true" />
+                <span className="entei-right-panel-action-label">
+                  {dict.subtitleSyncButton}
+                </span>
+              </>
+            )}
+          </Button>
+        )}
+      </ButtonGroup>
+    </div>
+  );
+
+  const tabSelect = (
     <div className="entei-right-panel-tabs-bar">
-      <div
-        className="entei-right-panel-tabs"
-        role="tablist"
-        aria-label={dict.rightPanelTabsLabel}
+      <Select
+        value={activeTab}
+        onValueChange={(next) => handleTabChange(next as RightPanelTab)}
       >
-        <Button
-          variant={activeTab === 'captions' ? 'default' : 'ghost'}
-          size="sm"
-          className="entei-right-panel-tab"
-          role="tab"
-          aria-pressed={activeTab === 'captions'}
-          aria-selected={activeTab === 'captions'}
-          aria-controls="right-panel-captions"
-          aria-label={dict.rightPanelTabCaptions}
-          title={dict.rightPanelTabCaptions}
-          onClick={() => handleTabChange('captions')}
+        {/* Border-free trigger: the panel switcher sits on the panel surface
+            itself, so the shadcn `border` + `dark:bg-input/30` are dropped by
+            `.entei-right-panel-select-trigger` (player.css). */}
+        <SelectTrigger
+          className="entei-right-panel-select-trigger"
+          aria-label={dict.rightPanelTabsLabel}
         >
-          <Captions size={16} aria-hidden="true" />
-          <span className="entei-right-panel-tab-label">
-            {dict.rightPanelTabCaptions}
-          </span>
-        </Button>
-        <Button
-          variant={activeTab === 'context' ? 'default' : 'ghost'}
-          size="sm"
-          className="entei-right-panel-tab"
-          role="tab"
-          aria-pressed={activeTab === 'context'}
-          aria-selected={activeTab === 'context'}
-          aria-controls="right-panel-context"
-          aria-label={dict.contextTabLabel}
-          title={dict.contextTabLabel}
-          onClick={() => handleTabChange('context')}
+          <SelectValue>
+            {activeTab === 'captions' ? (
+              <Captions size={16} aria-hidden="true" />
+            ) : (
+              <BrainCircuit size={16} aria-hidden="true" />
+            )}
+            <span>
+              {activeTab === 'captions'
+                ? dict.rightPanelTabCaptions
+                : dict.contextTabLabel}
+            </span>
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent
+          className="entei-right-panel-select-content"
+          /* `item-aligned` is Radix's default popup placement (and what
+             shadcn's base Select calls `alignItemWithTrigger`): the selected
+             item lands EXACTLY on top of the trigger, the rest continues
+             below it. `popper` (this component's default) would hang the list
+             under the trigger instead. */
+          position="item-aligned"
         >
-          <BrainCircuit size={16} aria-hidden="true" />
-          <span className="entei-right-panel-tab-label">
-            {dict.contextTabLabel}
-          </span>
-        </Button>
-      </div>
+          <SelectGroup>
+            <SelectItem value="captions">
+              <Captions size={16} aria-hidden="true" />
+              <span>{dict.rightPanelTabCaptions}</span>
+            </SelectItem>
+            <SelectItem value="context">
+              <BrainCircuit size={16} aria-hidden="true" />
+              <span>{dict.contextTabLabel}</span>
+            </SelectItem>
+          </SelectGroup>
+          {dropdownActions && (
+            <>
+              <SelectSeparator className="entei-right-panel-select-separator" />
+              {dropdownActions}
+            </>
+          )}
+        </SelectContent>
+      </Select>
     </div>
   );
 
   return (
     <div className="entei-right-panel-inner">
-      {tabBar}
+      {tabSelect}
       {activeTab === 'captions' && (
         <div
           id="right-panel-captions"
-          role="tabpanel"
+          role="region"
           aria-label={dict.rightPanelTabCaptions}
           className="entei-right-panel-content"
         >
-          <div className="entei-right-panel-actions">
-            {!hideSyncSubtitle && (
-              <button
-                type="button"
-                className="entei-subtitle-sync-button"
-                onClick={onSyncSubtitle}
-                aria-label={dict.subtitleSyncButtonLabel}
-                title={dict.subtitleSyncButton}
-                disabled={!canSyncSubtitle || isSyncingSubtitle}
-              >
-                {isSyncingSubtitle && syncMode !== 'audio' ? (
-                  <TypewriterLoading
-                    text="PROCESSING"
-                    className="entei-typewriter--btn"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <>
-                    <RotateCwFadingClock size={16} aria-hidden="true" />
-                    <span>{dict.subtitleSyncButton}</span>
-                  </>
-                )}
-              </button>
-            )}
-            {onOpenJimakuSearch && (
-              <button
-                type="button"
-                className="entei-subtitle-sync-button entei-jimaku-search-button"
-                onClick={onOpenJimakuSearch}
-                aria-label={dict.jimakuSearchOpenButton}
-                title={dict.jimakuSearchOpenButton}
-              >
-                <Search size={16} aria-hidden="true" />
-                <span>{dict.jimakuSearchOpenButton}</span>
-              </button>
-            )}
-          </div>
           <SubtitlePanel
             cues={cues}
             activeCueId={activeCueId}
@@ -207,7 +260,7 @@ export function RightPanel({
       {activeTab === 'context' && (
         <div
           id="right-panel-context"
-          role="tabpanel"
+          role="region"
           aria-label={dict.contextTabLabel}
           className="entei-right-panel-content"
         >

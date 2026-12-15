@@ -1,18 +1,20 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'bun:test';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { RightPanel } from '@/components/player/RightPanel';
 import { en } from '@i18n/locales/en';
 
 const dict = en.playerUI;
 
-function renderPanel(overrides: {
+type Overrides = {
   onSyncSubtitle?: () => void;
+  onOpenJimakuSearch?: () => void;
   canSyncSubtitle?: boolean;
   isSyncingSubtitle?: boolean;
-  syncMode?: 'subtitle' | 'audio' | 'auto';
   hideSyncSubtitle?: boolean;
-} = {}) {
-  return render(
+};
+
+function panelEl(overrides: Overrides = {}) {
+  return (
     <RightPanel
       visible
       dict={dict}
@@ -22,47 +24,105 @@ function renderPanel(overrides: {
       onSubtitleSelect={vi.fn()}
       subtitleAccept=".vtt,.srt"
       onSyncSubtitle={overrides.onSyncSubtitle}
+      onOpenJimakuSearch={overrides.onOpenJimakuSearch}
       canSyncSubtitle={overrides.canSyncSubtitle}
       isSyncingSubtitle={overrides.isSyncingSubtitle}
-      syncMode={overrides.syncMode}
       hideSyncSubtitle={overrides.hideSyncSubtitle}
-    />,
+    />
   );
 }
 
-describe('RightPanel sync button', () => {
-  it('renders the sync button with label + icon and is enabled by default', () => {
+function renderPanel(overrides: Overrides = {}) {
+  return render(panelEl(overrides));
+}
+
+/** The panel switcher is a shadcn Select; both action buttons live inside its
+ *  dropdown, so every assertion about them starts by opening the menu. */
+async function openPanelMenu() {
+  fireEvent.click(screen.getByRole('combobox', { name: /Panel/i }));
+  await screen.findByRole('option', { name: new RegExp(dict.rightPanelTabCaptions, 'i') });
+}
+
+beforeEach(() => {
+  // Radix Select scrolls items into view and captures the pointer; jsdom
+  // implements neither.
+  Element.prototype.scrollIntoView = vi.fn();
+  Element.prototype.hasPointerCapture = vi.fn(() => false);
+  Element.prototype.releasePointerCapture = vi.fn();
+  Element.prototype.setPointerCapture = vi.fn();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe('RightPanel panel switcher', () => {
+  it('shows ONLY the border-free trigger while the menu is closed', () => {
     renderPanel({ canSyncSubtitle: true });
+    const trigger = screen.getByRole('combobox', { name: /Panel/i });
+    // No action button is mounted outside the dropdown any more.
+    expect(
+      screen.queryByRole('button', { name: dict.subtitleSyncButtonLabel }),
+    ).toBeNull();
+    expect(trigger.textContent).toBe(dict.rightPanelTabCaptions);
+    // The trigger carries no border of its own (design: [CC] Subtitle ⌄).
+    expect(trigger.className).toContain('entei-right-panel-select-trigger');
+  });
+
+  it('lists both panel choices in the menu', async () => {
+    renderPanel();
+    await openPanelMenu();
+    expect(
+      screen.getByRole('option', { name: new RegExp(dict.rightPanelTabCaptions, 'i') }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('option', { name: new RegExp(dict.contextTabLabel, 'i') }),
+    ).toBeTruthy();
+  });
+});
+
+describe('RightPanel sync button (inside the switcher dropdown)', () => {
+  it('renders the sync button with label + icon and is enabled by default', async () => {
+    renderPanel({ canSyncSubtitle: true });
+    await openPanelMenu();
     const btn = screen.getByRole('button', {
       name: dict.subtitleSyncButtonLabel,
     });
     expect(btn.getAttribute('aria-label')).toBe(dict.subtitleSyncButtonLabel);
     expect(btn.getAttribute('title')).toBe(dict.subtitleSyncButton);
     expect(btn.textContent).toContain(dict.subtitleSyncButton);
-    expect(btn.querySelector('svg')).not.toBeNull(); // RotateCwFadingClock icon
+    expect(btn.querySelector('svg')).not.toBeNull(); // TimerReset icon
     expect(btn.getAttribute('disabled')).toBeNull();
   });
 
-  it('fires onSyncSubtitle when clicked', () => {
+  it('fires onSyncSubtitle when clicked', async () => {
     const onSync = vi.fn();
     renderPanel({ onSyncSubtitle: onSync, canSyncSubtitle: true });
+    await openPanelMenu();
     fireEvent.click(
       screen.getByRole('button', { name: dict.subtitleSyncButtonLabel }),
     );
     expect(onSync).toHaveBeenCalledTimes(1);
   });
 
-  it('disables when cannot sync (no subtitle text)', () => {
+  it('disables when cannot sync (no subtitle text)', async () => {
     renderPanel({ canSyncSubtitle: false });
+    await openPanelMenu();
     const btn = screen.getByRole('button', {
       name: dict.subtitleSyncButtonLabel,
     });
     expect(btn.getAttribute('disabled')).not.toBeNull();
   });
 
-  it('disables while syncing', () => {
+  it('disables while syncing', async () => {
     const onSync = vi.fn();
-    renderPanel({ onSyncSubtitle: onSync, canSyncSubtitle: true, isSyncingSubtitle: true });
+    renderPanel({
+      onSyncSubtitle: onSync,
+      canSyncSubtitle: true,
+      isSyncingSubtitle: true,
+    });
+    await openPanelMenu();
     const btn = screen.getByRole('button', {
       name: dict.subtitleSyncButtonLabel,
     });
@@ -71,92 +131,72 @@ describe('RightPanel sync button', () => {
     expect(onSync).not.toHaveBeenCalled();
   });
 
-  it('hides the sync button when hideSyncSubtitle is true', () => {
+  it('hides the sync button when hideSyncSubtitle is true', async () => {
     renderPanel({ hideSyncSubtitle: true });
+    await openPanelMenu();
     expect(
       screen.queryByRole('button', { name: dict.subtitleSyncButtonLabel }),
     ).toBeNull();
   });
+
+  it('keeps the Jimaku.cc button in the same group as the sync button', async () => {
+    const onSearch = vi.fn();
+    renderPanel({ onOpenJimakuSearch: onSearch, canSyncSubtitle: true });
+    await openPanelMenu();
+    const search = screen.getByRole('button', {
+      name: dict.jimakuSearchOpenButton,
+    });
+    expect(search.textContent).toContain(dict.jimakuSearchOpenButton);
+    fireEvent.click(search);
+    expect(onSearch).toHaveBeenCalledTimes(1);
+    // The sync button is not the one that fired.
+    expect(
+      screen.getByRole('button', { name: dict.subtitleSyncButtonLabel }),
+    ).toBeTruthy();
+  });
 });
 
-describe('RightPanel sync button — TypewriterLoading while sub-to-sub syncing', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    // Mock matchMedia to return no reduced-motion preference (the
-    // TypewriterLoading animation then ticks with the fake timers).
-    window.matchMedia = vi.fn().mockImplementation(() => ({
-      matches: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }));
-  });
+/**
+ * Spinner contract: the button spins for the WHOLE `isSyncingSubtitle` window
+ * (PlayerApp's `runSync` is try/finally around the task) and reverts only when
+ * that flag drops. A magnet whose remaining pieces still have to arrive keeps
+ * the awaited sync pending, so the spinner stays up for its full duration —
+ * nothing in the panel times it out early.
+ */
+describe('RightPanel sync button — spinner while syncing', () => {
+  const syncButton = () =>
+    screen.getByRole('button', { name: dict.subtitleSyncButtonLabel });
 
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it('shows TypewriterLoading inside the button while syncing in subtitle mode', async () => {
-    renderPanel({
-      canSyncSubtitle: true,
-      isSyncingSubtitle: true,
-      syncMode: 'subtitle',
-    });
-    const btn = screen.getByRole('button', {
-      name: dict.subtitleSyncButtonLabel,
-    });
-
-    // Icon + static label are replaced by the typewriter while syncing.
-    const tw = btn.querySelector('.entei-typewriter--btn');
-    expect(tw).not.toBeNull();
-    expect(btn.querySelector('svg')).toBeNull();
+  it('swaps icon + label for the spinner while a sync task runs', async () => {
+    renderPanel({ canSyncSubtitle: true, isSyncingSubtitle: true });
+    await openPanelMenu();
+    const btn = syncButton();
+    expect(btn.querySelector('svg.entei-spin')).not.toBeNull();
     expect(btn.textContent).not.toContain(dict.subtitleSyncButton);
-
-    // The typewriter types out "PROCESSING" (10 chars × 120ms delay).
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(120 * 11);
-    });
-    expect(tw!.textContent).toContain('PROCESSING');
-
-    // Button stays disabled while syncing.
     expect(btn.getAttribute('disabled')).not.toBeNull();
   });
 
-  it('keeps icon + label while syncing in audio mode', () => {
-    renderPanel({
+  it('keeps spinning for as long as the flag stays true (no early timeout)', async () => {
+    const { rerender } = renderPanel({
       canSyncSubtitle: true,
       isSyncingSubtitle: true,
-      syncMode: 'audio',
     });
-    const btn = screen.getByRole('button', {
-      name: dict.subtitleSyncButtonLabel,
-    });
-
-    // Audio sync keeps the regular icon + label (the DL-wait dialog
-    // reports progress instead of the button).
-    expect(btn.querySelector('svg')).not.toBeNull();
-    expect(btn.querySelector('.entei-typewriter')).toBeNull();
-    expect(btn.textContent).toContain(dict.subtitleSyncButton);
+    await openPanelMenu();
+    // Same task, still running: the spinner must survive repeated renders.
+    rerender(panelEl({ canSyncSubtitle: true, isSyncingSubtitle: true }));
+    expect(syncButton().querySelector('svg.entei-spin')).not.toBeNull();
   });
 
-  it('shows TypewriterLoading while syncing in auto mode', async () => {
-    renderPanel({
+  it('restores the icon + label once the sync task settles', async () => {
+    const { rerender } = renderPanel({
       canSyncSubtitle: true,
       isSyncingSubtitle: true,
-      syncMode: 'auto',
     });
-    const btn = screen.getByRole('button', {
-      name: dict.subtitleSyncButtonLabel,
-    });
-    // Auto mode attempts sub-to-sub first — the typewriter is accurate
-    // during that phase (the dialog takes over on audio fallback).
-    expect(btn.querySelector('.entei-typewriter--btn')).not.toBeNull();
-    expect(btn.querySelector('svg')).toBeNull();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(120 * 11);
-    });
-    expect(
-      btn.querySelector('.entei-typewriter--btn')!.textContent,
-    ).toContain('PROCESSING');
+    await openPanelMenu();
+    rerender(panelEl({ canSyncSubtitle: true, isSyncingSubtitle: false }));
+    const btn = syncButton();
+    expect(btn.querySelector('svg.entei-spin')).toBeNull();
+    expect(btn.textContent).toContain(dict.subtitleSyncButton);
+    expect(btn.getAttribute('disabled')).toBeNull();
   });
 });
