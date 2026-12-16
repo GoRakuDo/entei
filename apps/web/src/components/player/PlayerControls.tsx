@@ -57,6 +57,7 @@ import {
   RATE_SLIDER_MAX,
   RATE_SLIDER_STEP,
   quantizePlaybackRate,
+  resolvePlaybackRate,
   PLAY_MODE_ORDER,
   playModeToSliderIndex,
   sliderIndexToPlayMode,
@@ -213,6 +214,11 @@ export const PlayerControls = forwardRef<
   const [prevVolume, setPrevVolume] = useState(volume > 0 ? volume : 0.5);
   const [isVolumeOpen, setIsVolumeOpen] = useState(false);
   const [isRateOpen, setIsRateOpen] = useState(false);
+  // Rate / play-mode sliders: Radix fires onValueChange on every drag frame.
+  // The in-drag position lives in these local drafts so the readout follows
+  // the finger, while the player is only called once on release (commit).
+  const [rateDraft, setRateDraft] = useState<number | null>(null);
+  const [playModeDraft, setPlayModeDraft] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   // Fix #7: isSeeking prevents timeupdate from overwriting dragged seek value
@@ -835,21 +841,45 @@ export const PlayerControls = forwardRef<
   );
 
   // --- Rate ---
+  // External rate changes (fast-forward, restored prefs, [ ] keys) win over a
+  // draft that an interrupted drag never committed.
+  useEffect(() => {
+    setRateDraft(null);
+  }, [playbackRate]);
+  useEffect(() => {
+    setPlayModeDraft(null);
+  }, [playMode]);
+
   const handleRateSelect = useCallback(
     (rate: number) => {
-      onPlaybackRateChange(rate);
+      // Exit guard: clamp into the slider range and drop a request for the
+      // rate already in effect, so a repeated commit can never become a
+      // second engine command.
+      const next = resolvePlaybackRate(playbackRate, rate);
+      if (next === null) return;
+      onPlaybackRateChange(next);
     },
-    [onPlaybackRateChange],
+    [playbackRate, onPlaybackRateChange],
   );
 
   /**
    * Rate slider (0–2x continuous). Quantized before it leaves the control
    * layer so the applied rate, the printed label and the persisted preference
    * are the same number (Radix hands back float step multiples).
+   *
+   * onValueChange fires on every drag frame, so it only moves the local
+   * draft; handleRateCommit is the single place that reaches the player.
    */
-  const handleRateSlide = useCallback(
+  const handleRateSlide = useCallback((value: number[]) => {
+    const next = value[0];
+    if (next === undefined) return;
+    setRateDraft(quantizePlaybackRate(next));
+  }, []);
+
+  const handleRateCommit = useCallback(
     (value: number[]) => {
       const next = value[0];
+      setRateDraft(null);
       if (next === undefined) return;
       handleRateSelect(quantizePlaybackRate(next));
     },
@@ -858,22 +888,37 @@ export const PlayerControls = forwardRef<
 
   // --- P2.1: Play mode (3-point slider — Normal / Condensed / Fast-forward) ---
   const playModeIndex = playModeToSliderIndex(playMode);
+  /** While dragging, the thumb follows the draft point; otherwise the mode. */
+  const modeSliderValue = playModeDraft ?? playModeIndex;
+  const activePlayMode = sliderIndexToPlayMode(modeSliderValue);
+  const activePlayModeIndex = playModeToSliderIndex(activePlayMode);
   /** Fast-forward mode drives the rate to FAST_FORWARD_RATE (3x), which is
    *  outside the slider range; the thumb parks at the 2x end and the numeric
-   *  label still prints the real rate. */
+   *  label still prints the real rate. During a drag the draft wins so the
+   *  readout follows the finger. */
   const rateSliderValue = quantizePlaybackRate(playbackRate);
+  const displayRate = rateDraft ?? rateSliderValue;
   const playModeLabels: Record<PlayMode, string> = {
     normal: dict.playModeNormal,
     condensed: dict.playModeCondensed,
     'fast-forward': dict.playModeFastForward,
   };
-  const handlePlayModeSlide = useCallback(
+  const handlePlayModeSlide = useCallback((value: number[]) => {
+    const index = value[0];
+    if (index === undefined) return;
+    setPlayModeDraft(index);
+  }, []);
+
+  const handlePlayModeCommit = useCallback(
     (value: number[]) => {
       const index = value[0];
+      setPlayModeDraft(null);
       if (index === undefined) return;
-      onPlayModeChange(sliderIndexToPlayMode(index));
+      const mode = sliderIndexToPlayMode(index);
+      if (mode === playMode) return;
+      onPlayModeChange(mode);
     },
-    [onPlayModeChange],
+    [playMode, onPlayModeChange],
   );
 
   // --- Fullscreen (Fix #3: standard + webkit fallback via helpers) ---
@@ -1146,7 +1191,19 @@ export const PlayerControls = forwardRef<
 
           <div className="entei-controls-bottom-right">
             {/* Rate — icon only */}
-            <Popover open={isRateOpen} onOpenChange={setIsRateOpen}>
+            <Popover
+              open={isRateOpen}
+              onOpenChange={(open) => {
+                setIsRateOpen(open);
+                if (!open) {
+                  // A drag interrupted by the popover closing never commits —
+                  // drop the drafts so the thumb/readout return to the
+                  // applied value.
+                  setRateDraft(null);
+                  setPlayModeDraft(null);
+                }
+              }}
+            >
               <PopoverTrigger asChild>
                 <button
                   type="button"
@@ -1169,16 +1226,17 @@ export const PlayerControls = forwardRef<
                 <div className="entei-rate-slider-row">
                   <Slider
                     className="entei-rate-slider"
-                    value={[rateSliderValue]}
+                    value={[displayRate]}
                     min={RATE_SLIDER_MIN}
                     max={RATE_SLIDER_MAX}
                     step={RATE_SLIDER_STEP}
                     onValueChange={handleRateSlide}
+                    onValueCommit={handleRateCommit}
                     aria-label={dict.rateAriaLabel}
-                    ariaValueText={`${playbackRate.toFixed(2)}x`}
+                    ariaValueText={`${displayRate.toFixed(2)}x`}
                   />
                   <span className="entei-rate-slider-value" aria-hidden="true">
-                    {playbackRate.toFixed(2)}x
+                    {displayRate.toFixed(2)}x
                   </span>
                 </div>
                 {/* P2.1: Playback mode — one slider, three points. */}
@@ -1186,22 +1244,21 @@ export const PlayerControls = forwardRef<
                 <p className="entei-rate-popover-title">{dict.playModeLabel}</p>
                 <Slider
                   className="entei-play-mode-slider"
-                  value={[playModeIndex]}
+                  value={[modeSliderValue]}
                   min={0}
                   max={PLAY_MODE_ORDER.length - 1}
                   step={1}
                   onValueChange={handlePlayModeSlide}
+                  onValueCommit={handlePlayModeCommit}
                   aria-label={dict.playModeLabel}
-                  ariaValueText={
-                    playModeLabels[PLAY_MODE_ORDER[playModeIndex]!]
-                  }
+                  ariaValueText={playModeLabels[activePlayMode]}
                 />
                 <div className="entei-play-mode-scale" aria-hidden="true">
                   {PLAY_MODE_ORDER.map((mode, index) => (
                     <span
                       key={mode}
                       className={
-                        index === playModeIndex
+                        index === activePlayModeIndex
                           ? 'entei-play-mode-scale-label entei-play-mode-scale-label--active'
                           : 'entei-play-mode-scale-label'
                       }

@@ -73,6 +73,19 @@ const Slider = React.forwardRef<
           aria-label={ariaLabel}
           aria-valuetext={ariaValueText}
           className="block h-5 w-5 rounded-full border-2 border-primary bg-background transition-colors focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+          onKeyDown={(event) => {
+            // Alt+ArrowLeft / Alt+ArrowRight are browser history navigation.
+            // Radix's Root keydown would treat them as Arrow steps and call
+            // preventDefault(), swallowing the navigation — stop the synthetic
+            // bubble here (and deliberately do NOT preventDefault) so the
+            // platform back/forward default runs untouched.
+            if (
+              event.altKey &&
+              (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+            ) {
+              event.stopPropagation();
+            }
+          }}
         />
       ))}
     </SliderPrimitive.Root>

@@ -36,6 +36,24 @@ export function quantizePlaybackRate(rate: number): number {
 }
 
 /**
+ * Resolve a requested rate into the value that should actually be applied,
+ * or null when it would be a no-op.
+ *
+ * The slider only commits on release, but keyboard steps, mode switches and
+ * stale renders can still request the rate that is already in effect — that
+ * must never become another engine command. `current` is compared raw so
+ * fast-forward's 3x (outside the slider's 0–2x range) is still distinguishable
+ * from a committed 2x.
+ */
+export function resolvePlaybackRate(
+  current: number,
+  requested: number,
+): number | null {
+  const next = quantizePlaybackRate(requested);
+  return next === current ? null : next;
+}
+
+/**
  * Next/previous discrete rate for the keyboard `[` / `]` steps.
  * A continuous slider rate (1.05x) is not a member of PLAYBACK_RATES, so an
  * indexOf() lookup returns -1 and the old code jumped to the wrong end of the

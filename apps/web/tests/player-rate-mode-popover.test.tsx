@@ -89,11 +89,25 @@ async function openRatePopover(
   };
 }
 
+const capturedPointers = new Set<Element>();
+
 describe('PlayerControls — rate + play-mode sliders', () => {
   beforeEach(() => {
+    capturedPointers.clear();
     global.ResizeObserver = vi.fn(function () {
       return { observe: vi.fn(), unobserve: vi.fn(), disconnect: vi.fn() };
     }) as unknown as typeof ResizeObserver;
+    // jsdom has no pointer-capture API; Radix tracks drags through it, so
+    // record capture per element for the duration of a test.
+    Element.prototype.setPointerCapture = vi.fn(function (this: Element) {
+      capturedPointers.add(this);
+    }) as unknown as typeof Element.prototype.setPointerCapture;
+    Element.prototype.hasPointerCapture = vi.fn(function (this: Element) {
+      return capturedPointers.has(this);
+    }) as unknown as typeof Element.prototype.hasPointerCapture;
+    Element.prototype.releasePointerCapture = vi.fn(function (this: Element) {
+      capturedPointers.delete(this);
+    }) as unknown as typeof Element.prototype.releasePointerCapture;
   });
 
   afterEach(() => {
@@ -180,6 +194,75 @@ describe('PlayerControls — rate + play-mode sliders', () => {
 
     expect(modeSlider.getAttribute('aria-valuenow')).toBe('2');
     fireEvent.keyDown(modeSlider, { key: 'ArrowLeft' });
+    expect(onPlayModeChange).toHaveBeenCalledWith('condensed');
+  });
+
+  it('keeps the parent rate call at zero while dragging and commits once on release', async () => {
+    const onPlaybackRateChange = vi.fn();
+    const { rateSlider } = await openRatePopover(1, { onPlaybackRateChange });
+    const root = document.querySelector<HTMLElement>('.entei-rate-slider');
+    expect(root).not.toBeNull();
+    root!.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        width: 200,
+        height: 8,
+        right: 200,
+        bottom: 8,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    // Press the track and drag across five frames (1.00 → 1.50x).
+    fireEvent.pointerDown(root!, { clientX: 100, pointerId: 1, button: 0 });
+    for (const x of [110, 120, 130, 140, 150]) {
+      fireEvent.pointerMove(root!, { clientX: x, pointerId: 1 });
+    }
+
+    // The readout and thumb follow the finger in real time, but the player
+    // has not been called once during the drag.
+    expect(
+      document.querySelector('.entei-rate-slider-value')?.textContent,
+    ).toBe('1.50x');
+    expect(rateSlider.getAttribute('aria-valuenow')).toBe('1.5');
+    expect(onPlaybackRateChange).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(root!, { clientX: 150, pointerId: 1 });
+    expect(onPlaybackRateChange).toHaveBeenCalledTimes(1);
+    expect(onPlaybackRateChange).toHaveBeenCalledWith(1.5);
+  });
+
+  it('lets Alt+Arrow pass through the rate slider without stepping or preventDefault', async () => {
+    const onPlaybackRateChange = vi.fn();
+    const { rateSlider } = await openRatePopover(1, { onPlaybackRateChange });
+
+    // fireEvent returns false when the event was defaultPrevented.
+    const altRight = fireEvent.keyDown(rateSlider, {
+      key: 'ArrowRight',
+      altKey: true,
+    });
+    const altLeft = fireEvent.keyDown(rateSlider, {
+      key: 'ArrowLeft',
+      altKey: true,
+    });
+
+    expect(altRight).toBe(true);
+    expect(altLeft).toBe(true);
+    expect(onPlaybackRateChange).not.toHaveBeenCalled();
+    expect(rateSlider.getAttribute('aria-valuenow')).toBe('1');
+  });
+
+  it('commits the play mode once per keyboard step', async () => {
+    const onPlayModeChange = vi.fn();
+    const { modeSlider } = await openRatePopover(1, {
+      playMode: 'normal',
+      onPlayModeChange,
+    });
+
+    fireEvent.keyDown(modeSlider, { key: 'ArrowRight' });
+    expect(onPlayModeChange).toHaveBeenCalledTimes(1);
     expect(onPlayModeChange).toHaveBeenCalledWith('condensed');
   });
 

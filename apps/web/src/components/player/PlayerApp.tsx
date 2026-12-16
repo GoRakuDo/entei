@@ -72,6 +72,7 @@ import {
   shouldCondensedSeek,
   shouldFastForward,
   FAST_FORWARD_RATE,
+  resolvePlaybackRate,
 } from '@/features/player/control-helpers';
 import {
   type LocaleChangeDetail,
@@ -3429,12 +3430,17 @@ export default function PlayerApp() {
   }, []);
 
   const handlePlaybackRateChange = useCallback((rate: number) => {
-    setPlaybackRate(rate);
-    manualPlaybackRateRef.current = rate;
-    trace('player', 'playback_rate', { rate });
+    // Defense in depth: clamp into the slider range and drop an identical
+    // re-send, so no caller can turn a repeated request into another engine
+    // command + trace line.
+    const next = resolvePlaybackRate(playbackRate, rate);
+    if (next === null) return;
+    setPlaybackRate(next);
+    manualPlaybackRateRef.current = next;
+    trace('player', 'playback_rate', { rate: next });
     writePlayerPreferences({
       volume: prefsRef.current.volume,
-      playbackRate: rate,
+      playbackRate: next,
       captionDisplayMode: prefsRef.current.captionDisplayMode,
       subtitleFontSize: prefsRef.current.subtitleFontSize,
       subtitleTextColor: prefsRef.current.subtitleTextColor,
@@ -3443,8 +3449,8 @@ export default function PlayerApp() {
       subtitleVerticalPosition: prefsRef.current.subtitleVerticalPosition,
       subtitleSyncMode: prefsRef.current.subtitleSyncMode,
     });
-    prefsRef.current = { ...prefsRef.current, playbackRate: rate };
-  }, []);
+    prefsRef.current = { ...prefsRef.current, playbackRate: next };
+  }, [playbackRate]);
 
   // P2.1: Play mode change handler
   const handlePlayModeChange = useCallback(

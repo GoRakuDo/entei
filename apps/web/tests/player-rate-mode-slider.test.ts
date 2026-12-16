@@ -15,6 +15,7 @@ import {
   RATE_SLIDER_MAX,
   RATE_SLIDER_STEP,
   quantizePlaybackRate,
+  resolvePlaybackRate,
   PLAY_MODE_ORDER,
   playModeToSliderIndex,
   sliderIndexToPlayMode,
@@ -51,6 +52,26 @@ describe('rate slider range', () => {
     // fast-forward mode drives the rate to 3x — outside the slider range
     expect(quantizePlaybackRate(3)).toBe(2);
     expect(quantizePlaybackRate(Number.NaN)).toBe(1);
+  });
+});
+
+describe('resolvePlaybackRate', () => {
+  it('clamps a requested rate into the 0–2x slider range', () => {
+    expect(resolvePlaybackRate(1, 3)).toBe(2);
+    expect(resolvePlaybackRate(1, -0.5)).toBe(0);
+  });
+
+  it('returns null when the requested rate is already in effect (no re-send)', () => {
+    expect(resolvePlaybackRate(1, 1)).toBeNull();
+    expect(resolvePlaybackRate(1.3, 0.05 * 26)).toBeNull();
+  });
+
+  it('returns the clamped/quantized value when it differs from current', () => {
+    expect(resolvePlaybackRate(1, 1.05)).toBe(1.05);
+    expect(resolvePlaybackRate(1, 0.05 * 30)).toBe(1.5);
+    // fast-forward's 3x sits outside the slider range and is distinguishable
+    // from a committed 2x.
+    expect(resolvePlaybackRate(3, 2)).toBe(2);
   });
 });
 
