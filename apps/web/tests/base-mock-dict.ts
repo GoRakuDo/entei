@@ -92,6 +92,7 @@ export const baseMockDict = {
   volumeSliderAriaLabel: 'Volume',
   rateLabel: 'Speed',
   rateAriaLabel: 'Rate',
+  rateCloseLabel: 'Close',
   fullscreenEnter: 'Fullscreen',
   fullscreenExit: 'Exit',
   fullscreenError: 'Error',

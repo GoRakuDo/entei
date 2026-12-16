@@ -17,6 +17,9 @@ import { render, cleanup, fireEvent, act } from '@testing-library/react';
 const capture = vi.hoisted(() => ({
   onMediaSelect: null as ((file: File) => void) | null,
   onToggleSubtitlePanel: null as (() => void) | null,
+  onToggleSpeedPanel: null as (() => void) | null,
+  onCloseSpeedPanel: null as (() => void) | null,
+  rightPanelView: 'standard',
   isSubtitlePanelVisible: true,
 }));
 
@@ -177,6 +180,7 @@ vi.mock('@/features/player/video-clip', () => ({
 vi.mock('@/components/player/PlayerControls', () => ({
   PlayerControls: vi.fn((props: Record<string, unknown>) => {
     capture.onToggleSubtitlePanel = props.onToggleSubtitlePanel as () => void;
+    capture.onToggleSpeedPanel = props.onToggleSpeedPanel as () => void;
     const visible = props.isSubtitlePanelVisible as boolean;
     capture.isSubtitlePanelVisible = visible;
 
@@ -238,7 +242,16 @@ vi.mock('@/components/player/MediaPicker', () => ({
 vi.mock('@/components/player/RightPanel', () => ({
   RightPanel: vi.fn((props: Record<string, unknown>) => {
     if (!props.visible) return null;
-    return <div data-testid="right-panel">RightPanel</div>;
+    capture.rightPanelView = String(props.view ?? 'standard');
+    capture.onCloseSpeedPanel = props.onCloseSpeedPanel as () => void;
+    return (
+      <div
+        data-testid="right-panel"
+        data-view={capture.rightPanelView}
+      >
+        RightPanel
+      </div>
+    );
   }),
 }));
 
@@ -281,6 +294,9 @@ beforeEach(() => {
   vi.useFakeTimers();
   capture.onMediaSelect = null;
   capture.onToggleSubtitlePanel = null;
+  capture.onToggleSpeedPanel = null;
+  capture.onCloseSpeedPanel = null;
+  capture.rightPanelView = 'standard';
   capture.isSubtitlePanelVisible = true;
   mocks.runAnkiConnectionFlow.mockReset();
   mocks.ankiConnectClientCtor.mockReset();
@@ -388,6 +404,41 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
       '.entei-player-layout--with-panel',
     );
     expect(layoutDiv).not.toBeNull();
+  });
+
+  it('swaps RightPanel to the speed view without touching the subtitle toggle', async () => {
+    mocks.runAnkiConnectionFlow.mockResolvedValue({
+      decks: ['Japanese'],
+      models: ['Basic'],
+      requireApiKey: false,
+    });
+
+    const { container } = render(<PlayerApp />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    loadMedia();
+
+    const panel = () =>
+      container
+        .querySelector('[data-testid="right-panel"]')
+        ?.getAttribute('data-view');
+    expect(panel()).toBe('standard');
+
+    // Gauge tap on Android portrait: the panel body becomes the speed view.
+    act(() => {
+      capture.onToggleSpeedPanel?.();
+    });
+    expect(panel()).toBe('speed');
+    expect(capture.isSubtitlePanelVisible).toBe(true);
+
+    // Tutup: the panel returns to its standard body.
+    act(() => {
+      capture.onCloseSpeedPanel?.();
+    });
+    expect(panel()).toBe('standard');
   });
 
   it('switches to --no-panel when Timeline control hides the panel', async () => {

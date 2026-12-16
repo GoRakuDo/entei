@@ -73,6 +73,7 @@ export const en: Dictionary = {
     volumeSliderAriaLabel: 'Volume',
     rateLabel: 'Speed',
     rateAriaLabel: 'Playback speed',
+    rateCloseLabel: 'Close',
     fullscreenEnter: 'Fullscreen',
     fullscreenExit: 'Exit fullscreen',
     fullscreenError: 'Could not enter fullscreen',

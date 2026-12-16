@@ -574,6 +574,17 @@ export default function PlayerApp() {
   const [isDesktop, setIsDesktop] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState(false);
   const [isLandscapeImmersive, setIsLandscapeImmersive] = useState(false);
+  const [isLandscape, setIsLandscape] = useState(false);
+
+  // --- Android portrait speed view ---
+  // Tapping the Gauge button swaps the RightPanel body to the speed UI. Kept
+  // separate from the subtitle toggle so closing the speed view restores the
+  // panel exactly as it was (open/collapsed, same tab).
+  const [isSpeedPanelOpen, setIsSpeedPanelOpen] = useState(false);
+  // In landscape the rate UI becomes a centred Dialog, so the panel falls
+  // back to its standard body while the device is rotated.
+  const speedPanelActive = isSpeedPanelOpen && !isLandscape;
+  const isRightPanelVisible = isSubtitlePanelVisible || speedPanelActive;
 
   // --- Panel layout persistence (desktop only) ---
   const [panelLayout, setPanelLayout] = useState(DEFAULT_LAYOUT);
@@ -643,6 +654,7 @@ export default function PlayerApp() {
     const landscapeImmersiveMql = window.matchMedia(
       '(orientation: landscape) and (max-height: 500px)',
     );
+    const landscapeMql = window.matchMedia('(orientation: landscape)');
     const mobileWidthMql = window.matchMedia('(max-width: 767px)');
     const coarsePointerMql = window.matchMedia('(pointer: coarse)');
     const setMobileViewport = () =>
@@ -652,6 +664,7 @@ export default function PlayerApp() {
       );
     setIsDesktop(desktopMql.matches);
     setIsLandscapeImmersive(landscapeImmersiveMql.matches);
+    setIsLandscape(landscapeMql.matches);
     setMobileViewport();
     const desktopHandler = (e: MediaQueryListEvent) => {
       // The layout branch depends on the viewport only. The right panel is
@@ -669,15 +682,19 @@ export default function PlayerApp() {
       setIsLandscapeImmersive(e.matches);
     };
     const mobileHandler = () => setMobileViewport();
+    const orientationHandler = (e: MediaQueryListEvent) =>
+      setIsLandscape(e.matches);
     desktopMql.addEventListener('change', desktopHandler);
     landscapeImmersiveMql.addEventListener('change', landscapeHandler);
     landscapeImmersiveMql.addEventListener('change', mobileHandler);
+    landscapeMql.addEventListener('change', orientationHandler);
     mobileWidthMql.addEventListener('change', mobileHandler);
     coarsePointerMql.addEventListener('change', mobileHandler);
     return () => {
       desktopMql.removeEventListener('change', desktopHandler);
       landscapeImmersiveMql.removeEventListener('change', landscapeHandler);
       landscapeImmersiveMql.removeEventListener('change', mobileHandler);
+      landscapeMql.removeEventListener('change', orientationHandler);
       mobileWidthMql.removeEventListener('change', mobileHandler);
       coarsePointerMql.removeEventListener('change', mobileHandler);
     };
@@ -695,7 +712,7 @@ export default function PlayerApp() {
   useEffect(() => {
     const panel = sidePanelRef.current;
     if (!panel) return;
-    if (isSubtitlePanelVisible) {
+    if (isRightPanelVisible) {
       if (!panel.isCollapsed()) return;
       // Reopen at the width the user last chose. The library forgets that
       // width when the group remounts (desktop <-> mobile), so the
@@ -712,7 +729,7 @@ export default function PlayerApp() {
       panel.collapse();
     }
   }, [
-    isSubtitlePanelVisible,
+    isRightPanelVisible,
     isDesktop,
     isLandscapeImmersive,
     panelLayout.sidePct,
@@ -1687,7 +1704,7 @@ export default function PlayerApp() {
   // picture and the desktop shows through the transparent window.
   useEffect(() => {
     nativeSurfaceSyncRef.current?.();
-  }, [isSubtitlePanelVisible, isDesktop, isLandscapeImmersive]);
+  }, [isRightPanelVisible, isDesktop, isLandscapeImmersive]);
 
   // The media frame is mounted through a callback ref: the layout branch can
   // remount the media area, and the native surface then has to follow the new
@@ -5862,7 +5879,7 @@ export default function PlayerApp() {
   // In landscape immersive mode the RightPanel is hidden by CSS
   // (player.css landscape query), so the layout must use --no-panel to avoid
   // reserving an empty side column.
-  const hasVisibleRightPanel = isSubtitlePanelVisible && !isLandscapeImmersive;
+  const hasVisibleRightPanel = isRightPanelVisible && !isLandscapeImmersive;
   const layoutClass = `entei-player-layout${hasVisibleRightPanel ? ' entei-player-layout--with-panel' : ' entei-player-layout--no-panel'}`;
 
   // --- Mobile sticky player height observer ---
@@ -6053,8 +6070,11 @@ export default function PlayerApp() {
           // The panel is collapsed in place (desktop) or unmounted (mobile /
           // immersive). Neither path remounts the media element, so no
           // position snapshot is needed and the toggle stays instant.
+          setIsSpeedPanelOpen(false);
           setIsSubtitlePanelVisible((visible) => !visible);
         }}
+        isLandscape={isLandscape}
+        onToggleSpeedPanel={() => setIsSpeedPanelOpen((open) => !open)}
         captionDisplayMode={captionDisplayMode}
         onCycleCaptionMode={handleCycleCaptionMode}
         volume={volume}
@@ -6322,14 +6342,14 @@ export default function PlayerApp() {
           orientation="horizontal"
           className="entei-resizable-group"
           defaultLayout={{
-            'entei-main': isSubtitlePanelVisible ? panelLayout.mainPct : 100,
-            'entei-side': isSubtitlePanelVisible ? panelLayout.sidePct : 0,
+            'entei-main': isRightPanelVisible ? panelLayout.mainPct : 100,
+            'entei-side': isRightPanelVisible ? panelLayout.sidePct : 0,
           }}
           onLayoutChanged={(layout, { isUserInteraction }) => {
             if (!isUserInteraction) return;
             // While the panel is closed the side column is 0% wide:
             // persisting that would store a broken layout.
-            if (!isSubtitlePanelVisible) return;
+            if (!isRightPanelVisible) return;
             const main = layout['entei-main'];
             const side = layout['entei-side'];
             if (typeof main === 'number' && typeof side === 'number') {
@@ -6342,7 +6362,7 @@ export default function PlayerApp() {
           <ResizablePanel
             id="entei-main"
             defaultSize={
-              isSubtitlePanelVisible ? `${panelLayout.mainPct}%` : '100%'
+              isRightPanelVisible ? `${panelLayout.mainPct}%` : '100%'
             }
             minSize="45%"
             className="entei-resizable-panel-main"
@@ -6355,13 +6375,13 @@ export default function PlayerApp() {
           <ResizableHandle
             withHandle
             className={`entei-resizable-handle${
-              isSubtitlePanelVisible ? '' : ' entei-resizable-handle--hidden'
+              isRightPanelVisible ? '' : ' entei-resizable-handle--hidden'
             }`}
           />
           <ResizablePanel
             id="entei-side"
             defaultSize={
-              isSubtitlePanelVisible ? `${panelLayout.sidePct}%` : '0%'
+              isRightPanelVisible ? `${panelLayout.sidePct}%` : '0%'
             }
             minSize="10%"
             maxSize="45%"
@@ -6371,7 +6391,13 @@ export default function PlayerApp() {
             className="entei-resizable-panel-side"
           >
             <RightPanel
-              visible={isSubtitlePanelVisible}
+              visible={isRightPanelVisible}
+              view={speedPanelActive ? 'speed' : 'standard'}
+              playbackRate={playbackRate}
+              onPlaybackRateChange={handlePlaybackRateChange}
+              playMode={playMode}
+              onPlayModeChange={handlePlayModeChange}
+              onCloseSpeedPanel={() => setIsSpeedPanelOpen(false)}
               dict={dict}
               cues={cues}
               isLoadingSubtitles={isLoadingSubtitles}
@@ -6397,9 +6423,15 @@ export default function PlayerApp() {
       ) : hasMedia ? (
         <div className={layoutClass}>
           <div className="entei-player-media-area">{mediaArea}</div>
-          {isSubtitlePanelVisible && (
+          {isRightPanelVisible && (
             <RightPanel
-              visible={isSubtitlePanelVisible}
+              visible={isRightPanelVisible}
+              view={speedPanelActive ? 'speed' : 'standard'}
+              playbackRate={playbackRate}
+              onPlaybackRateChange={handlePlaybackRateChange}
+              playMode={playMode}
+              onPlayModeChange={handlePlayModeChange}
+              onCloseSpeedPanel={() => setIsSpeedPanelOpen(false)}
               dict={dict}
               cues={cues}
               isLoadingSubtitles={isLoadingSubtitles}

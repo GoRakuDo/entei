@@ -48,19 +48,18 @@ import {
   PopoverContent,
 } from '@/components/player/ui/popover';
 import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+} from '@/components/player/ui/dialog';
+import { PlaybackRatePanel } from '@/components/player/PlaybackRatePanel';
+import {
   formatTime,
   clampSeek,
   toggleMute,
   computeBufferedEnd,
   BUFFERED_POLL_INTERVAL_MS,
-  RATE_SLIDER_MIN,
-  RATE_SLIDER_MAX,
-  RATE_SLIDER_STEP,
-  quantizePlaybackRate,
-  resolvePlaybackRate,
-  PLAY_MODE_ORDER,
-  playModeToSliderIndex,
-  sliderIndexToPlayMode,
+  resolveRateUiMode,
   nextControlsVisibility,
   shouldScheduleAutoHide,
   requestFullscreenCompat,
@@ -120,6 +119,10 @@ interface PlayerControlsProps {
   isTouchDevice: boolean;
   /** Mobile viewport hides volume controls; desktop touch devices stay unchanged. */
   isMobileViewport?: boolean;
+  /** Android orientation gate for the rate UI: portrait → panel, landscape → dialog. */
+  isLandscape?: boolean;
+  /** Android portrait: toggle the RightPanel's speed view. */
+  onToggleSpeedPanel?: () => void;
   reducedMotion: boolean;
   /** AM-4: Called when the Mine button is pressed. */
   onMine?: () => void;
@@ -191,6 +194,8 @@ export const PlayerControls = forwardRef<
     onPlayModeChange = () => {},
     isTouchDevice,
     isMobileViewport = false,
+    isLandscape = false,
+    onToggleSpeedPanel,
     reducedMotion,
     onMine,
     canMine,
@@ -214,11 +219,7 @@ export const PlayerControls = forwardRef<
   const [prevVolume, setPrevVolume] = useState(volume > 0 ? volume : 0.5);
   const [isVolumeOpen, setIsVolumeOpen] = useState(false);
   const [isRateOpen, setIsRateOpen] = useState(false);
-  // Rate / play-mode sliders: Radix fires onValueChange on every drag frame.
-  // The in-drag position lives in these local drafts so the readout follows
-  // the finger, while the player is only called once on release (commit).
-  const [rateDraft, setRateDraft] = useState<number | null>(null);
-  const [playModeDraft, setPlayModeDraft] = useState<number | null>(null);
+  const [isRateDialogOpen, setIsRateDialogOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   // Fix #7: isSeeking prevents timeupdate from overwriting dragged seek value
@@ -840,86 +841,10 @@ export const PlayerControls = forwardRef<
     [onVolumeChange],
   );
 
-  // --- Rate ---
-  // External rate changes (fast-forward, restored prefs, [ ] keys) win over a
-  // draft that an interrupted drag never committed.
-  useEffect(() => {
-    setRateDraft(null);
-  }, [playbackRate]);
-  useEffect(() => {
-    setPlayModeDraft(null);
-  }, [playMode]);
-
-  const handleRateSelect = useCallback(
-    (rate: number) => {
-      // Exit guard: clamp into the slider range and drop a request for the
-      // rate already in effect, so a repeated commit can never become a
-      // second engine command.
-      const next = resolvePlaybackRate(playbackRate, rate);
-      if (next === null) return;
-      onPlaybackRateChange(next);
-    },
-    [playbackRate, onPlaybackRateChange],
-  );
-
-  /**
-   * Rate slider (0–2x continuous). Quantized before it leaves the control
-   * layer so the applied rate, the printed label and the persisted preference
-   * are the same number (Radix hands back float step multiples).
-   *
-   * onValueChange fires on every drag frame, so it only moves the local
-   * draft; handleRateCommit is the single place that reaches the player.
-   */
-  const handleRateSlide = useCallback((value: number[]) => {
-    const next = value[0];
-    if (next === undefined) return;
-    setRateDraft(quantizePlaybackRate(next));
-  }, []);
-
-  const handleRateCommit = useCallback(
-    (value: number[]) => {
-      const next = value[0];
-      setRateDraft(null);
-      if (next === undefined) return;
-      handleRateSelect(quantizePlaybackRate(next));
-    },
-    [handleRateSelect],
-  );
-
-  // --- P2.1: Play mode (3-point slider — Normal / Condensed / Fast-forward) ---
-  const playModeIndex = playModeToSliderIndex(playMode);
-  /** While dragging, the thumb follows the draft point; otherwise the mode. */
-  const modeSliderValue = playModeDraft ?? playModeIndex;
-  const activePlayMode = sliderIndexToPlayMode(modeSliderValue);
-  const activePlayModeIndex = playModeToSliderIndex(activePlayMode);
-  /** Fast-forward mode drives the rate to FAST_FORWARD_RATE (3x), which is
-   *  outside the slider range; the thumb parks at the 2x end and the numeric
-   *  label still prints the real rate. During a drag the draft wins so the
-   *  readout follows the finger. */
-  const rateSliderValue = quantizePlaybackRate(playbackRate);
-  const displayRate = rateDraft ?? rateSliderValue;
-  const playModeLabels: Record<PlayMode, string> = {
-    normal: dict.playModeNormal,
-    condensed: dict.playModeCondensed,
-    'fast-forward': dict.playModeFastForward,
-  };
-  const handlePlayModeSlide = useCallback((value: number[]) => {
-    const index = value[0];
-    if (index === undefined) return;
-    setPlayModeDraft(index);
-  }, []);
-
-  const handlePlayModeCommit = useCallback(
-    (value: number[]) => {
-      const index = value[0];
-      setPlayModeDraft(null);
-      if (index === undefined) return;
-      const mode = sliderIndexToPlayMode(index);
-      if (mode === playMode) return;
-      onPlayModeChange(mode);
-    },
-    [playMode, onPlayModeChange],
-  );
+  // --- Rate surface ---
+  // Android picks the surface by orientation: portrait swaps the RightPanel
+  // body, landscape opens a centred Dialog. Desktop keeps the Popover.
+  const rateUiMode = resolveRateUiMode(isAndroid(), isLandscape);
 
   // --- Fullscreen (Fix #3: standard + webkit fallback via helpers) ---
   const handleFullscreenToggle = useCallback(
@@ -1190,85 +1115,94 @@ export const PlayerControls = forwardRef<
           </div>
 
           <div className="entei-controls-bottom-right">
-            {/* Rate — icon only */}
-            <Popover
-              open={isRateOpen}
-              onOpenChange={(open) => {
-                setIsRateOpen(open);
-                if (!open) {
-                  // A drag interrupted by the popover closing never commits —
-                  // drop the drafts so the thumb/readout return to the
-                  // applied value.
-                  setRateDraft(null);
-                  setPlayModeDraft(null);
-                }
-              }}
-            >
-              <PopoverTrigger asChild>
+            {/* Rate — icon only. Desktop keeps the Popover; Android portrait
+                toggles the RightPanel speed view; Android landscape opens the
+                centred rate Dialog. All three host PlaybackRatePanel. */}
+            {rateUiMode === 'popover' && (
+              <Popover open={isRateOpen} onOpenChange={setIsRateOpen}>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="entei-controls-btn entei-controls-rate-btn"
+                    aria-label={`${dict.rateAriaLabel}: ${playbackRate}x`}
+                    title={dict.rateLabel}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <Gauge size={18} />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  className="entei-rate-popover"
+                  side="top"
+                  align="center"
+                  onClick={stopProp}
+                  onPointerDown={stopProp}
+                >
+                  <PlaybackRatePanel
+                    variant="popover"
+                    dict={dict}
+                    playbackRate={playbackRate}
+                    onPlaybackRateChange={onPlaybackRateChange}
+                    playMode={playMode}
+                    onPlayModeChange={onPlayModeChange}
+                  />
+                </PopoverContent>
+              </Popover>
+            )}
+            {rateUiMode === 'panel' && (
+              <button
+                type="button"
+                className="entei-controls-btn entei-controls-rate-btn"
+                aria-label={`${dict.rateAriaLabel}: ${playbackRate}x`}
+                title={dict.rateLabel}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSpeedPanel?.();
+                }}
+              >
+                <Gauge size={18} />
+              </button>
+            )}
+            {rateUiMode === 'dialog' && (
+              <>
                 <button
                   type="button"
                   className="entei-controls-btn entei-controls-rate-btn"
                   aria-label={`${dict.rateAriaLabel}: ${playbackRate}x`}
                   title={dict.rateLabel}
-                  onClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsRateDialogOpen(true);
+                  }}
                 >
                   <Gauge size={18} />
                 </button>
-              </PopoverTrigger>
-              <PopoverContent
-                className="entei-rate-popover"
-                side="top"
-                align="center"
-                onClick={stopProp}
-                onPointerDown={stopProp}
-              >
-                <p className="entei-rate-popover-title">{dict.rateLabel}</p>
-                <div className="entei-rate-slider-row">
-                  <Slider
-                    className="entei-rate-slider"
-                    value={[displayRate]}
-                    min={RATE_SLIDER_MIN}
-                    max={RATE_SLIDER_MAX}
-                    step={RATE_SLIDER_STEP}
-                    onValueChange={handleRateSlide}
-                    onValueCommit={handleRateCommit}
-                    aria-label={dict.rateAriaLabel}
-                    ariaValueText={`${displayRate.toFixed(2)}x`}
-                  />
-                  <span className="entei-rate-slider-value" aria-hidden="true">
-                    {displayRate.toFixed(2)}x
-                  </span>
-                </div>
-                {/* P2.1: Playback mode — one slider, three points. */}
-                <div className="entei-rate-popover-divider" />
-                <p className="entei-rate-popover-title">{dict.playModeLabel}</p>
-                <Slider
-                  className="entei-play-mode-slider"
-                  value={[modeSliderValue]}
-                  min={0}
-                  max={PLAY_MODE_ORDER.length - 1}
-                  step={1}
-                  onValueChange={handlePlayModeSlide}
-                  onValueCommit={handlePlayModeCommit}
-                  aria-label={dict.playModeLabel}
-                  ariaValueText={playModeLabels[activePlayMode]}
-                />
-                <div className="entei-play-mode-scale" aria-hidden="true">
-                  {PLAY_MODE_ORDER.map((mode, index) => (
-                    <span
-                      key={mode}
-                      className={
-                        index === activePlayModeIndex
-                          ? 'entei-play-mode-scale-label entei-play-mode-scale-label--active'
-                          : 'entei-play-mode-scale-label'
-                      }
-                    >
-                      {playModeLabels[mode]}
-                    </span>
-                  ))}
-                </div>
-              </PopoverContent>
-            </Popover>
+                <Dialog
+                  open={isRateDialogOpen}
+                  onOpenChange={setIsRateDialogOpen}
+                >
+                  <DialogContent
+                    className="entei-rate-dialog"
+                    closeLabel={dict.dialogClose}
+                    aria-describedby={undefined}
+                    hideClose
+                  >
+                    <DialogTitle className="entei-sr-only">
+                      {dict.rateLabel}
+                    </DialogTitle>
+                    <PlaybackRatePanel
+                      variant="sheet"
+                      dict={dict}
+                      playbackRate={playbackRate}
+                      onPlaybackRateChange={onPlaybackRateChange}
+                      playMode={playMode}
+                      onPlayModeChange={onPlayModeChange}
+                      onClose={() => setIsRateDialogOpen(false)}
+                    />
+                  </DialogContent>
+                </Dialog>
+              </>
+            )}
 
             {/* P1.3a.2: Caption display mode cycle button — bottom-right. */}
             <button

@@ -73,6 +73,7 @@ export const ja: Dictionary = {
     volumeSliderAriaLabel: '音量',
     rateLabel: '速度',
     rateAriaLabel: '再生速度',
+    rateCloseLabel: '閉じる',
     fullscreenEnter: 'フルスクリーン',
     fullscreenExit: 'フルスクリーン終了',
     fullscreenError: 'フルスクリーンに切り替えられませんでした',

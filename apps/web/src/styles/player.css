@@ -3049,6 +3049,72 @@ html.entei-player-immersive.entei-native-video
   }
 }
 
+/* --- Android rate sheet (portrait right panel / landscape dialog) ---
+ * Shared PlaybackRatePanel 'sheet' layout: label + current value on one row,
+ * slider underneath, full-width close button. Reuses the desktop slider
+ * classes (.entei-rate-slider / .entei-play-mode-slider) for thumb + track. */
+.entei-rate-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--entei-space-8);
+  padding: var(--entei-space-16) var(--entei-space-12);
+}
+
+.entei-rate-sheet-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--entei-space-12);
+}
+
+.entei-rate-sheet-row--mode {
+  margin-top: var(--entei-space-12);
+}
+
+.entei-rate-sheet-label {
+  font-family: var(--entei-font-body);
+  font-size: 0.875rem;
+  color: var(--entei-text-secondary);
+}
+
+.entei-rate-sheet-value {
+  font-family: var(--entei-font-system);
+  font-size: 0.875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--entei-status-locked);
+}
+
+.entei-rate-sheet-slider,
+.entei-rate-sheet-mode-slider {
+  width: 100%;
+}
+
+.entei-rate-sheet-close {
+  width: 100%;
+  min-height: var(--entei-touch-min);
+  margin-top: var(--entei-space-16);
+  padding: 0 var(--entei-space-12);
+  border: 1px solid oklch(100% 0 0deg / 0.12);
+  border-radius: var(--entei-radius-md);
+  background-color: transparent;
+  color: var(--entei-text);
+  font-family: var(--entei-font-body);
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.entei-rate-sheet-close:active {
+  background-color: var(--entei-btn-color);
+}
+
+/* --- Android landscape rate Dialog --- */
+.entei-rate-dialog {
+  width: min(90vw, 420px);
+  max-width: 420px;
+}
+
 /* --- Fullscreen Error Feedback --- */
 .entei-controls-feedback {
   position: absolute;

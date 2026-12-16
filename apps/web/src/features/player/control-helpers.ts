@@ -54,6 +54,22 @@ export function resolvePlaybackRate(
 }
 
 /**
+ * Which surface hosts the rate UI when the Gauge button is tapped.
+ *   - desktop (and browser): the existing floating Popover, unchanged;
+ *   - Android portrait: the RightPanel swaps its body to the speed view;
+ *   - Android landscape: a centred Dialog (no side panel to swap there).
+ */
+export type RateUiMode = 'popover' | 'panel' | 'dialog';
+
+export function resolveRateUiMode(
+  isAndroidPlatform: boolean,
+  isLandscape: boolean,
+): RateUiMode {
+  if (!isAndroidPlatform) return 'popover';
+  return isLandscape ? 'dialog' : 'panel';
+}
+
+/**
  * Next/previous discrete rate for the keyboard `[` / `]` steps.
  * A continuous slider rate (1.05x) is not a member of PLAYBACK_RATES, so an
  * indexOf() lookup returns -1 and the old code jumped to the wrong end of the

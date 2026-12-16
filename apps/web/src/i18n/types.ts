@@ -106,6 +106,8 @@ export interface Dictionary {
     volumeSliderAriaLabel: string;
     rateLabel: string;
     rateAriaLabel: string;
+    /** Close action of the Android speed sheet / dialog ("Tutup"). */
+    rateCloseLabel: string;
     fullscreenEnter: string;
     fullscreenExit: string;
     fullscreenError: string;

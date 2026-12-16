@@ -74,6 +74,7 @@ export const id: Dictionary = {
     volumeSliderAriaLabel: 'Volume',
     rateLabel: 'Kecepatan',
     rateAriaLabel: 'Kecepatan pemutaran',
+    rateCloseLabel: 'Tutup',
     fullscreenEnter: 'Layar penuh',
     fullscreenExit: 'Keluar layar penuh',
     fullscreenError: 'Tidak dapat masuk layar penuh',
