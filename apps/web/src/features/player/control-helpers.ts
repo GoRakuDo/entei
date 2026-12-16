@@ -14,6 +14,46 @@
 export const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
 /**
+ * Rate slider range (PlayerControls). The UI is continuous, not the discrete
+ * PLAYBACK_RATES list: 0 is a legal media speed per the HTML spec ("The
+ * element's playbackRate can be 0.0" — the element stays playing but time does
+ * not advance), so the slider exposes it instead of stopping at 0.25x.
+ */
+export const RATE_SLIDER_MIN = 0;
+export const RATE_SLIDER_MAX = 2;
+/** 0.05 → 41 positions across 0–2x, fine enough to feel continuous to drag. */
+export const RATE_SLIDER_STEP = 0.05;
+
+/**
+ * Snap a raw slider value to the 2-decimal precision the UI displays.
+ * Radix returns step multiples as floats (0.05 * 6 = 0.30000000000000004), and
+ * the applied rate, the label and the persisted preference must be one number.
+ */
+export function quantizePlaybackRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1;
+  const clamped = Math.min(RATE_SLIDER_MAX, Math.max(RATE_SLIDER_MIN, rate));
+  return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Next/previous discrete rate for the keyboard `[` / `]` steps.
+ * A continuous slider rate (1.05x) is not a member of PLAYBACK_RATES, so an
+ * indexOf() lookup returns -1 and the old code jumped to the wrong end of the
+ * list; search by value instead. Already at an end → that end is returned.
+ */
+export function stepPlaybackRate(rate: number, direction: -1 | 1): number {
+  const EPSILON = 1e-9;
+  if (direction > 0) {
+    return (
+      PLAYBACK_RATES.find((r) => r > rate + EPSILON) ??
+      PLAYBACK_RATES[PLAYBACK_RATES.length - 1]!
+    );
+  }
+  const lower = PLAYBACK_RATES.filter((r) => r < rate - EPSILON);
+  return lower.length > 0 ? lower[lower.length - 1]! : PLAYBACK_RATES[0]!;
+}
+
+/**
  * Format seconds into MM:SS or HH:MM:SS.
  * Returns '--:--' for NaN, Infinity, or negative values.
  */
@@ -315,6 +355,29 @@ export function isControlTarget(target: EventTarget | null): boolean {
 
 /** Playback mode — mutually exclusive. */
 export type PlayMode = 'normal' | 'condensed' | 'fast-forward';
+
+/** Slider order for the play-mode control — index === slider position. */
+export const PLAY_MODE_ORDER = [
+  'normal',
+  'condensed',
+  'fast-forward',
+] as const satisfies readonly PlayMode[];
+
+/** Current mode → slider position (unknown mode falls back to position 0). */
+export function playModeToSliderIndex(mode: PlayMode): number {
+  const idx = PLAY_MODE_ORDER.indexOf(mode);
+  return idx === -1 ? 0 : idx;
+}
+
+/** Slider position → mode (rounded and clamped to the 3 valid points). */
+export function sliderIndexToPlayMode(index: number): PlayMode {
+  if (!Number.isFinite(index)) return PLAY_MODE_ORDER[0];
+  const clamped = Math.min(
+    PLAY_MODE_ORDER.length - 1,
+    Math.max(0, Math.round(index)),
+  );
+  return PLAY_MODE_ORDER[clamped]!;
+}
 
 /** P2.1: Constants for play mode behavior. */
 export const CONDENSED_SKIP_THRESHOLD_MS = 1000;

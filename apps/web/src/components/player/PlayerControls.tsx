@@ -47,14 +47,19 @@ import {
   PopoverTrigger,
   PopoverContent,
 } from '@/components/player/ui/popover';
-import { Checkbox } from '@/components/player/ui/checkbox';
 import {
   formatTime,
   clampSeek,
   toggleMute,
   computeBufferedEnd,
   BUFFERED_POLL_INTERVAL_MS,
-  PLAYBACK_RATES,
+  RATE_SLIDER_MIN,
+  RATE_SLIDER_MAX,
+  RATE_SLIDER_STEP,
+  quantizePlaybackRate,
+  PLAY_MODE_ORDER,
+  playModeToSliderIndex,
+  sliderIndexToPlayMode,
   nextControlsVisibility,
   shouldScheduleAutoHide,
   requestFullscreenCompat,
@@ -837,6 +842,40 @@ export const PlayerControls = forwardRef<
     [onPlaybackRateChange],
   );
 
+  /**
+   * Rate slider (0–2x continuous). Quantized before it leaves the control
+   * layer so the applied rate, the printed label and the persisted preference
+   * are the same number (Radix hands back float step multiples).
+   */
+  const handleRateSlide = useCallback(
+    (value: number[]) => {
+      const next = value[0];
+      if (next === undefined) return;
+      handleRateSelect(quantizePlaybackRate(next));
+    },
+    [handleRateSelect],
+  );
+
+  // --- P2.1: Play mode (3-point slider — Normal / Condensed / Fast-forward) ---
+  const playModeIndex = playModeToSliderIndex(playMode);
+  /** Fast-forward mode drives the rate to FAST_FORWARD_RATE (3x), which is
+   *  outside the slider range; the thumb parks at the 2x end and the numeric
+   *  label still prints the real rate. */
+  const rateSliderValue = quantizePlaybackRate(playbackRate);
+  const playModeLabels: Record<PlayMode, string> = {
+    normal: dict.playModeNormal,
+    condensed: dict.playModeCondensed,
+    'fast-forward': dict.playModeFastForward,
+  };
+  const handlePlayModeSlide = useCallback(
+    (value: number[]) => {
+      const index = value[0];
+      if (index === undefined) return;
+      onPlayModeChange(sliderIndexToPlayMode(index));
+    },
+    [onPlayModeChange],
+  );
+
   // --- Fullscreen (Fix #3: standard + webkit fallback via helpers) ---
   const handleFullscreenToggle = useCallback(
     async (e: React.MouseEvent) => {
@@ -1127,79 +1166,49 @@ export const PlayerControls = forwardRef<
                 onPointerDown={stopProp}
               >
                 <p className="entei-rate-popover-title">{dict.rateLabel}</p>
-                <div className="entei-rate-list">
-                  {PLAYBACK_RATES.map((rate) => (
-                    <button
-                      key={rate}
-                      type="button"
-                      className={`entei-rate-option${rate === playbackRate ? ' entei-rate-option--active' : ''}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRateSelect(rate);
-                        setIsRateOpen(false);
-                      }}
-                      aria-label={`${rate}x`}
-                    >
-                      {rate}x
-                    </button>
-                  ))}
+                <div className="entei-rate-slider-row">
+                  <Slider
+                    className="entei-rate-slider"
+                    value={[rateSliderValue]}
+                    min={RATE_SLIDER_MIN}
+                    max={RATE_SLIDER_MAX}
+                    step={RATE_SLIDER_STEP}
+                    onValueChange={handleRateSlide}
+                    aria-label={dict.rateAriaLabel}
+                    ariaValueText={`${playbackRate.toFixed(2)}x`}
+                  />
+                  <span className="entei-rate-slider-value" aria-hidden="true">
+                    {playbackRate.toFixed(2)}x
+                  </span>
                 </div>
-                {/* P2.1: Playback mode selection group (unified checkbox style) */}
+                {/* P2.1: Playback mode — one slider, three points. */}
                 <div className="entei-rate-popover-divider" />
                 <p className="entei-rate-popover-title">{dict.playModeLabel}</p>
-                <div
-                  className="entei-play-mode-group"
-                  role="radiogroup"
+                <Slider
+                  className="entei-play-mode-slider"
+                  value={[playModeIndex]}
+                  min={0}
+                  max={PLAY_MODE_ORDER.length - 1}
+                  step={1}
+                  onValueChange={handlePlayModeSlide}
                   aria-label={dict.playModeLabel}
-                >
-                  <label className="entei-play-mode-option">
-                    <Checkbox
-                      checked={playMode === 'normal'}
-                      onCheckedChange={() => onPlayModeChange('normal')}
-                      aria-label={dict.playModeNormal}
-                    />
+                  ariaValueText={
+                    playModeLabels[PLAY_MODE_ORDER[playModeIndex]!]
+                  }
+                />
+                <div className="entei-play-mode-scale" aria-hidden="true">
+                  {PLAY_MODE_ORDER.map((mode, index) => (
                     <span
+                      key={mode}
                       className={
-                        playMode === 'normal'
-                          ? 'entei-play-mode-label--active'
-                          : ''
+                        index === playModeIndex
+                          ? 'entei-play-mode-scale-label entei-play-mode-scale-label--active'
+                          : 'entei-play-mode-scale-label'
                       }
                     >
-                      {dict.playModeNormal}
+                      {playModeLabels[mode]}
                     </span>
-                  </label>
-                  <label className="entei-play-mode-option">
-                    <Checkbox
-                      checked={playMode === 'condensed'}
-                      onCheckedChange={() => onPlayModeChange('condensed')}
-                      aria-label={dict.playModeCondensed}
-                    />
-                    <span
-                      className={
-                        playMode === 'condensed'
-                          ? 'entei-play-mode-label--active'
-                          : ''
-                      }
-                    >
-                      {dict.playModeCondensed}
-                    </span>
-                  </label>
-                  <label className="entei-play-mode-option">
-                    <Checkbox
-                      checked={playMode === 'fast-forward'}
-                      onCheckedChange={() => onPlayModeChange('fast-forward')}
-                      aria-label={dict.playModeFastForward}
-                    />
-                    <span
-                      className={
-                        playMode === 'fast-forward'
-                          ? 'entei-play-mode-label--active'
-                          : ''
-                      }
-                    >
-                      {dict.playModeFastForward}
-                    </span>
-                  </label>
+                  ))}
                 </div>
               </PopoverContent>
             </Popover>

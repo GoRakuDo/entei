@@ -14,12 +14,19 @@ export interface SliderProps
    * bar behind the played range (YouTube-style). Omit to render nothing.
    */
   bufferPercent?: number;
+  /**
+   * Human-readable value for assistive tech (`aria-valuetext` on the thumb).
+   * Radix only exposes the numeric value there, and a bare number is not
+   * meaningful for every slider ("1.05x" for a rate, "Condensed" for a play
+   * mode), so callers pass the spoken form.
+   */
+  ariaValueText?: string;
 }
 
 const Slider = React.forwardRef<
   React.ComponentRef<typeof SliderPrimitive.Root>,
   SliderProps
->(({ className, value, defaultValue, bufferPercent, ...props }, ref) => {
+>(({ className, value, defaultValue, bufferPercent, ariaValueText, 'aria-label': ariaLabel, ...props }, ref) => {
   // Derive thumb count: controlled value → defaultValue → fallback 1
   const thumbCount = Array.isArray(value)
     ? value.length
@@ -60,6 +67,11 @@ const Slider = React.forwardRef<
       {Array.from({ length: thumbCount }, (_, i) => (
         <SliderPrimitive.Thumb
           key={i}
+          // `role="slider"` lives on the thumb, so the accessible name and the
+          // spoken value belong there — a label on the Root span is ignored by
+          // assistive tech.
+          aria-label={ariaLabel}
+          aria-valuetext={ariaValueText}
           className="block h-5 w-5 rounded-full border-2 border-primary bg-background transition-colors focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
         />
       ))}

@@ -29,8 +29,15 @@ const STORAGE_KEY = 'entei.player.prefs.v1';
 /** Current schema version. Bump when shape changes. */
 const SCHEMA_VERSION = 1;
 
-/** Valid playback rate values. */
-const VALID_PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+/**
+ * Persisted playback-rate bounds. The rate control is a continuous slider
+ * (0–2x), so any 2-decimal value is stored as-is instead of being snapped to a
+ * short list of fixed rates. 0 is deliberately NOT persisted: rate 0 is a
+ * transient freeze (the element keeps playing at speed 0, the spec allows it),
+ * and a stored 0 would reopen the player looking broken.
+ */
+const MIN_PERSISTED_PLAYBACK_RATE = 0.25;
+const MAX_PERSISTED_PLAYBACK_RATE = 2;
 
 /** Valid caption display modes. */
 const VALID_CAPTION_MODES: readonly CaptionDisplayMode[] = [
@@ -217,21 +224,14 @@ function clampVolume(v: number): number {
   return v;
 }
 
-/** Clamp playback rate to the nearest valid value. */
+/** Clamp playback rate to [0.25, 2] and round to 2 decimals (continuous slider). */
 function clampPlaybackRate(r: number): number {
-  if (isNaN(r)) return DEFAULT_PLAYBACK_RATE;
-  if (VALID_PLAYBACK_RATES.includes(r)) return r;
-  // Find nearest valid rate
-  let closest = DEFAULT_PLAYBACK_RATE;
-  let minDist = Infinity;
-  for (const valid of VALID_PLAYBACK_RATES) {
-    const dist = Math.abs(r - valid);
-    if (dist < minDist) {
-      minDist = dist;
-      closest = valid;
-    }
-  }
-  return closest;
+  if (!Number.isFinite(r)) return DEFAULT_PLAYBACK_RATE;
+  const clamped = Math.min(
+    MAX_PERSISTED_PLAYBACK_RATE,
+    Math.max(MIN_PERSISTED_PLAYBACK_RATE, r),
+  );
+  return Math.round(clamped * 100) / 100;
 }
 
 /** Parse captionDisplayMode with fallback to default. */

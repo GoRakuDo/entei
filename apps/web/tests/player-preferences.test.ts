@@ -153,7 +153,7 @@ describe('readPlayerPreferences', () => {
     expect(prefs.volume).toBe(0);
   });
 
-  it('rounds playback rate to nearest valid value', () => {
+  it('keeps a continuous playback rate as-is (rate slider is not a fixed list)', () => {
     const data = {
       schemaVersion: 1,
       volume: 1,
@@ -162,7 +162,31 @@ describe('readPlayerPreferences', () => {
     localStorage.setItem('entei.player.prefs.v1', JSON.stringify(data));
 
     const prefs = readPlayerPreferences();
-    expect(prefs.playbackRate).toBe(1.25);
+    expect(prefs.playbackRate).toBe(1.3);
+  });
+
+  it('clamps a persisted playback rate into the 0.25–2x window', () => {
+    localStorage.setItem(
+      'entei.player.prefs.v1',
+      JSON.stringify({ schemaVersion: 1, volume: 1, playbackRate: 3 }),
+    );
+    expect(readPlayerPreferences().playbackRate).toBe(2);
+
+    // Rate 0 is a transient freeze, never a stored preference: restarting the
+    // player at speed 0 would look like a broken, non-advancing video.
+    localStorage.setItem(
+      'entei.player.prefs.v1',
+      JSON.stringify({ schemaVersion: 1, volume: 1, playbackRate: 0 }),
+    );
+    expect(readPlayerPreferences().playbackRate).toBe(0.25);
+  });
+
+  it('rounds a persisted playback rate to the 2 decimals the UI prints', () => {
+    localStorage.setItem(
+      'entei.player.prefs.v1',
+      JSON.stringify({ schemaVersion: 1, volume: 1, playbackRate: 1.234 }),
+    );
+    expect(readPlayerPreferences().playbackRate).toBe(1.23);
   });
 
   it('handles NaN volume gracefully (JSON serializes NaN as null, so defaults)', () => {
@@ -766,7 +790,7 @@ describe('writePlayerPreferences', () => {
     expect(data.volume).toBe(0);
   });
 
-  it('rounds playback rate to nearest valid value', () => {
+  it('persists a continuous playback rate instead of snapping it', () => {
     writePlayerPreferences({
       volume: 1,
       playbackRate: 1.3,
@@ -780,7 +804,26 @@ describe('writePlayerPreferences', () => {
 
     const raw = localStorage.getItem('entei.player.prefs.v1');
     const data = JSON.parse(raw!);
-    expect(data.playbackRate).toBe(1.25);
+    expect(data.playbackRate).toBe(1.3);
+  });
+
+  it('clamps a below-minimum playback rate to the stored minimum', () => {
+    writePlayerPreferences({
+      volume: 1,
+      playbackRate: 0,
+      captionDisplayMode: 'visible',
+      subtitleFontSize: 18,
+      subtitleTextColor: 'oklch(98% 0 0deg)',
+      subtitleBackgroundColor: 'oklch(0% 0 0 / 0.72)',
+      subtitleBackgroundPadding: 8,
+      subtitleVerticalPosition: 96,
+    });
+
+    const raw = localStorage.getItem('entei.player.prefs.v1');
+    const data = JSON.parse(raw!);
+    // The slider can hold 0x (a freeze), but reopening the player at speed 0
+    // would look broken, so the stored value never goes below 0.25x.
+    expect(data.playbackRate).toBe(0.25);
   });
 
   it('clamps subtitleFontSize before persisting', () => {

@@ -19,7 +19,7 @@ import type { SubtitleCue } from '@/features/player/subtitle-reader';
 import {
   isControlTarget,
   clampSeek,
-  PLAYBACK_RATES,
+  stepPlaybackRate,
 } from '@/features/player/control-helpers';
 
 interface UseKeyboardShortcutsOptions {
@@ -164,25 +164,17 @@ export function useKeyboardShortcuts({
           break;
         }
 
-        case '[': {
-          e.preventDefault();
-          const currentIdx = PLAYBACK_RATES.indexOf(playbackRate);
-          if (currentIdx > 0) {
-            const newRate = PLAYBACK_RATES[currentIdx - 1]!;
-            setPlaybackRate(newRate);
-            media.playbackRate = newRate;
-          }
-          break;
-        }
-
+        case '[':
         case ']': {
           e.preventDefault();
-          const currentIdx = PLAYBACK_RATES.indexOf(playbackRate);
-          if (currentIdx < PLAYBACK_RATES.length - 1) {
-            const newRate = PLAYBACK_RATES[currentIdx + 1]!;
-            setPlaybackRate(newRate);
-            media.playbackRate = newRate;
-          }
+          // The rate slider is continuous, so the current rate (1.05x) is not a
+          // member of PLAYBACK_RATES: step by value instead of by list index.
+          const newRate = stepPlaybackRate(
+            playbackRate,
+            e.key === ']' ? 1 : -1,
+          );
+          setPlaybackRate(newRate);
+          media.playbackRate = newRate;
           break;
         }
       }

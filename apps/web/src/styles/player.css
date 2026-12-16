@@ -2903,7 +2903,11 @@ html.entei-player-immersive.entei-native-video
   border: none;
 }
 
-/* --- Rate Popover --- */
+/* --- Rate Popover ---
+ * Holds two sliders: the continuous playback rate (0–2x) and the 3-point play
+ * mode. Desktop keeps the compact 220px column. On phones the same popover is
+ * a slider surface — a drag track needs real width — so the mobile layout
+ * declares its own width instead of overriding the desktop one. */
 .entei-rate-popover {
   width: 220px;
   background-color: var(--entei-surface);
@@ -2912,6 +2916,15 @@ html.entei-player-immersive.entei-native-video
   box-shadow: 0 10px 25px oklch(0% 0 0deg / 0.4);
   padding: var(--entei-space-8);
   z-index: 50;
+}
+
+/* Mobile: wide enough to drag with a thumb, never wider than the viewport.
+ * --radix-popover-content-available-width is measured by Radix against the
+ * collision boundary, so the popover cannot overflow the screen edge. */
+@media (max-width: 767px) {
+  .entei-rate-popover {
+    width: min(90vw, 420px, var(--radix-popover-content-available-width, 90vw));
+  }
 }
 
 .entei-rate-popover-title {
@@ -2924,56 +2937,95 @@ html.entei-player-immersive.entei-native-video
   margin-bottom: var(--entei-space-4);
 }
 
-.entei-rate-list {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: var(--entei-space-2);
-}
-
-.entei-rate-option {
+/* --- Rate slider row: drag track + numeric readout --- */
+.entei-rate-slider-row {
   display: flex;
   align-items: center;
-  justify-content: center;
-  height: 36px;
-  padding: 0 var(--entei-space-4);
-  background: none;
-  border: 1px solid transparent;
-  border-radius: var(--entei-radius-sm);
+  gap: var(--entei-space-12);
+}
+
+.entei-rate-slider {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* 44px touch target without thickening the visual track */
+  padding-block: var(--entei-space-8);
+}
+
+.entei-rate-slider-value {
+  flex: 0 0 auto;
+  min-width: 3.5rem;
   font-family: var(--entei-font-system);
   font-size: 0.8125rem;
-  font-weight: 500;
-  color: var(--entei-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-.entei-rate-option:hover {
-  background-color: var(--entei-btn-color);
-}
-
-.entei-rate-option:focus-visible {
-  outline: 3px solid var(--entei-focus-ring);
-  outline-offset: 2px;
-}
-
-.entei-rate-option--active {
-  background-color: var(--entei-btn-color);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--entei-status-locked);
+  text-align: right;
 }
 
-.entei-rate-option--active:hover {
-  background-color: var(--entei-btn-color);
+/* --- Play mode slider (3 points: Normal / Condensed / Fast-forward) --- */
+.entei-play-mode-slider {
+  padding-block: var(--entei-space-8);
+}
+
+/* Slider visuals inside the rate popover: the same language as the seek and
+ * volume sliders (thin track, small solid accent thumb) instead of the 20px
+ * outlined shadcn default — this popover floats over the player, so its
+ * sliders have to read as part of it. */
+.entei-rate-slider [role='slider'],
+.entei-play-mode-slider [role='slider'] {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: 50%;
+  background-color: var(--entei-accent);
+  box-shadow: none;
+  /* Reserve the focus ring box so focus never shifts the layout. */
+  outline: 2px solid transparent;
+  outline-offset: 4px;
+}
+
+.entei-rate-slider [role='slider']:focus-visible,
+.entei-play-mode-slider [role='slider']:focus-visible {
+  outline-color: var(--entei-accent-hover);
+}
+
+.entei-rate-slider > span:first-child,
+.entei-play-mode-slider > span:first-child {
+  height: 3px;
+}
+
+.entei-play-mode-scale {
+  display: flex;
+  gap: var(--entei-space-4);
+  margin-top: var(--entei-space-2);
+}
+
+.entei-play-mode-scale-label {
+  flex: 1 1 0;
+  min-width: 0;
+  font-family: var(--entei-font-body);
+  font-size: 0.6875rem;
+  line-height: 1.25;
+  color: var(--entei-text-muted);
+  text-align: center;
+  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+/* Edge labels align to the slider ends so the active point reads where it is */
+.entei-play-mode-scale-label:first-child {
+  text-align: left;
+}
+
+.entei-play-mode-scale-label:last-child {
+  text-align: right;
+}
+
+.entei-play-mode-scale-label--active {
   color: var(--entei-status-locked);
+  font-weight: 600;
 }
 
-/* P2.1: Playback mode radio group inside rate popover
- * ---------------------------------------------------------------------------
- * Responsive: Desktop (pointer:fine) = compact standard shadcn-like group.
- *             Mobile  (pointer:coarse) = spacious 44px touch targets.
- * Checked dot is hollow/transparent — accent border only, no solid fill.
- * Hover uses existing Entei OKLCH tokens exclusively. */
+/* P2.1: Rate popover divider between the two slider groups. */
 
 /* --- Divider --- */
 .entei-rate-popover-divider {
@@ -2983,63 +3035,16 @@ html.entei-player-immersive.entei-native-video
   margin: var(--entei-space-12) 0;
 }
 
-/* --- Radio group container --- */
-.entei-play-mode-group {
-  display: flex;
-  flex-direction: column;
-  /* Mobile default: 8px row gap */
-  gap: var(--entei-space-8);
-}
-
-/* --- Radio row (label wrapper) --- */
-.entei-play-mode-option {
-  display: flex;
-  align-items: center;
-  gap: var(--entei-space-8);
-  /* Mobile default: 44px touch target, 12px horizontal padding */
-  min-height: var(--entei-touch-min);
-  padding: 0 var(--entei-space-12);
-  background-color: transparent;
-  border-radius: var(--entei-radius-sm);
-  font-family: var(--entei-font-body);
-  font-size: 0.8125rem;
-  color: var(--entei-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-.entei-play-mode-option:hover {
-  background-color: var(--entei-btn-color);
-}
-
-/* Desktop only: compact layout — no full-row focus outline.
- * Focus-visible is preserved on the actual RadioGroupItem. */
+/* Desktop only: compact spacing between the two slider groups. */
 @media (pointer: fine) {
   .entei-rate-popover-divider {
     margin: var(--entei-space-8) 0;
   }
-
-  .entei-play-mode-group {
-    gap: var(--entei-space-4);
-  }
-
-  .entei-play-mode-option {
-    min-height: 36px;
-    padding: 0 var(--entei-space-8);
-  }
 }
 
-/* --- Play mode selection: unified Checkbox style --- */
-.entei-play-mode-label--active {
-  color: var(--entei-status-locked);
-  font-weight: 600;
-}
-
-/* P2.1: Reduced motion — freeze hover/checked transitions */
+/* P2.1: Reduced motion — freeze the mode-label colour transition */
 @media (prefers-reduced-motion: reduce) {
-  .entei-play-mode-option {
+  .entei-play-mode-scale-label {
     transition: none;
   }
 }
