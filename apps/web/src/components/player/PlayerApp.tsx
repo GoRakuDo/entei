@@ -5932,7 +5932,7 @@ export default function PlayerApp() {
   const mediaArea = (
     <div
       ref={attachSurface}
-      className="entei-player-surface"
+      className={`entei-player-surface${speedPanelActive ? ' entei-player-surface--speed' : ''}`}
       onClick={handleSurfaceClick}
     >
       {displayMediaType === 'video' && (
