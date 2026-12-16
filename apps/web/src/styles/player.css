@@ -470,7 +470,9 @@ html.entei-player-immersive.entei-native-video
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  background-color: var(--entei-surface);
+  /* Let the Entei interactive background show through while the video loads;
+     mpv paints over it once frames arrive. */
+  background-color: transparent;
   border-radius: var(--entei-radius-md);
   overflow: hidden;
 }
