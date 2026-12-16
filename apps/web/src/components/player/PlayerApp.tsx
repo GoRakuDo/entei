@@ -575,22 +575,18 @@ export default function PlayerApp() {
   const [isDesktop, setIsDesktop] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState(false);
   const [isLandscapeImmersive, setIsLandscapeImmersive] = useState(false);
-  const [isLandscape, setIsLandscape] = useState(false);
 
-  // --- Android portrait speed view ---
+  // --- Player-frame overlay speed menu ---
   // Tapping the Gauge button replaces the WHOLE video frame with the speed
   // layer: the opaque speed sheet covers the frame and the controls layer
   // (title bar, icons, seek bar, transport / CC / fullscreen) is hidden via
   // `.entei-player-surface--speed .entei-controls-layer { display: none }`.
   // The right panel and subtitle toggle stay untouched, and the paused video
-  // frame remains behind the sheet.
+  // frame remains behind the sheet. Applies in BOTH portrait and landscape on
+  // every non-wide-desktop surface; wide desktop keeps the Popover.
   const [isSpeedPanelOpen, setIsSpeedPanelOpen] = useState(false);
-  // In landscape the rate UI is a centred Dialog owned by PlayerControls and
-  // in the desktop layout it stays the Popover, so the frame speed view only
-  // applies to the mobile portrait layout.
   const isDesktopLayout = isDesktop && !isLandscapeImmersive;
-  const speedPanelActive =
-    isSpeedPanelOpen && !isLandscape && !isDesktopLayout;
+  const speedPanelActive = isSpeedPanelOpen && !isDesktopLayout;
   const isRightPanelVisible = isSubtitlePanelVisible;
 
   // --- Panel layout persistence (desktop only) ---
@@ -661,7 +657,6 @@ export default function PlayerApp() {
     const landscapeImmersiveMql = window.matchMedia(
       '(orientation: landscape) and (max-height: 500px)',
     );
-    const landscapeMql = window.matchMedia('(orientation: landscape)');
     const mobileWidthMql = window.matchMedia('(max-width: 767px)');
     const coarsePointerMql = window.matchMedia('(pointer: coarse)');
     const setMobileViewport = () =>
@@ -671,7 +666,6 @@ export default function PlayerApp() {
       );
     setIsDesktop(desktopMql.matches);
     setIsLandscapeImmersive(landscapeImmersiveMql.matches);
-    setIsLandscape(landscapeMql.matches);
     setMobileViewport();
     const desktopHandler = (e: MediaQueryListEvent) => {
       // The layout branch depends on the viewport only. The right panel is
@@ -689,19 +683,15 @@ export default function PlayerApp() {
       setIsLandscapeImmersive(e.matches);
     };
     const mobileHandler = () => setMobileViewport();
-    const orientationHandler = (e: MediaQueryListEvent) =>
-      setIsLandscape(e.matches);
     desktopMql.addEventListener('change', desktopHandler);
     landscapeImmersiveMql.addEventListener('change', landscapeHandler);
     landscapeImmersiveMql.addEventListener('change', mobileHandler);
-    landscapeMql.addEventListener('change', orientationHandler);
     mobileWidthMql.addEventListener('change', mobileHandler);
     coarsePointerMql.addEventListener('change', mobileHandler);
     return () => {
       desktopMql.removeEventListener('change', desktopHandler);
       landscapeImmersiveMql.removeEventListener('change', landscapeHandler);
       landscapeImmersiveMql.removeEventListener('change', mobileHandler);
-      landscapeMql.removeEventListener('change', orientationHandler);
       mobileWidthMql.removeEventListener('change', mobileHandler);
       coarsePointerMql.removeEventListener('change', mobileHandler);
     };
@@ -6070,11 +6060,12 @@ export default function PlayerApp() {
             </p>
           </div>
         )}
-      {/* Android portrait speed view: the whole video frame is covered by the
-          speed layer (Kecepatan / Mode Pemutaran / Tutup only). The video
-          element stays mounted and paused behind it, and the controls layer
-          is hidden by CSS while `.entei-player-surface--speed` is set, so no
-          title / button can overlap the sheet. */}
+      {/* Player-frame overlay speed menu (portrait AND landscape): the whole
+          video frame is covered by the speed layer (Kecepatan / Mode
+          Pemutaran / Tutup only). The video element stays mounted and paused
+          behind it, and the controls layer is hidden by CSS while
+          `.entei-player-surface--speed` is set, so no title / button can
+          overlap the sheet. */}
       {speedPanelActive && (
         <div
           className="entei-speed-area"
@@ -6113,7 +6104,6 @@ export default function PlayerApp() {
           setIsSpeedPanelOpen(false);
           setIsSubtitlePanelVisible((visible) => !visible);
         }}
-        isLandscape={isLandscape}
         isDesktopLayout={isDesktopLayout}
         onToggleSpeedPanel={() => setIsSpeedPanelOpen((open) => !open)}
         captionDisplayMode={captionDisplayMode}

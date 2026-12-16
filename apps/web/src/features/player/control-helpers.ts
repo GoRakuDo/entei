@@ -57,26 +57,24 @@ export function resolvePlaybackRate(
  * Which surface hosts the rate UI when the Gauge button is tapped.
  *   - wide desktop (desktop layout, non-Android, non-mobile viewport): the
  *     existing floating Popover, unchanged;
- *   - any Android platform OR narrow/mobile viewport: the Popover is not
- *     usable there, so orientation decides —
- *       portrait  → the main-area speed sheet ('panel'),
- *       landscape → a centred Dialog ('dialog').
+ *   - anything else (Android platform OR narrow/mobile viewport, portrait OR
+ *     landscape): the player-frame overlay menu ('panel') that replaces the
+ *     whole video frame — there is no Dialog/modal surface.
  * "Android or narrow — whichever hits" is the trigger: a phone-sized desktop
- * browser window gets the same panel/dialog surfaces, and an Android tablet in
- * the desktop layout still gets them because isAndroidPlatform wins.
+ * browser window gets the same panel surface, and an Android tablet in the
+ * desktop layout still gets it because isAndroidPlatform wins.
  */
-export type RateUiMode = 'popover' | 'panel' | 'dialog';
+export type RateUiMode = 'popover' | 'panel';
 
 export function resolveRateUiMode(
   isAndroidPlatform: boolean,
-  isLandscape: boolean,
   isDesktopLayout = false,
   isMobileViewport = false,
 ): RateUiMode {
   const isWideDesktop =
     isDesktopLayout && !isAndroidPlatform && !isMobileViewport;
   if (isWideDesktop) return 'popover';
-  return isLandscape ? 'dialog' : 'panel';
+  return 'panel';
 }
 
 /**

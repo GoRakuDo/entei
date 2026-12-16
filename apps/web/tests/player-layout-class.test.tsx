@@ -539,7 +539,7 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
     }
   });
 
-  it('keeps the standard player UI in landscape (speed view is portrait-only)', async () => {
+  it('opens the same frame overlay speed menu in landscape (no Dialog)', async () => {
     mocks.runAnkiConnectionFlow.mockResolvedValue({
       decks: ['Japanese'],
       models: ['Basic'],
@@ -564,12 +564,27 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
       capture.onToggleSpeedPanel?.();
     });
 
-    expect(container.querySelector('.entei-speed-area')).toBeNull();
-    expect(container.querySelector('.entei-player-layout--speed')).toBeNull();
+    // Landscape uses the SAME player-frame overlay as portrait — never a
+    // Dialog/modal. The controls layer stays mounted but is hidden by CSS.
+    const surface = container.querySelector('.entei-player-surface');
+    const speedArea = container.querySelector('.entei-speed-area');
+    expect(speedArea).not.toBeNull();
+    expect(speedArea?.parentElement).toBe(surface);
+    expect(surface?.classList.contains('entei-player-surface--speed')).toBe(
+      true,
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(container.querySelector('.entei-test-controls')).not.toBeNull();
     expect(
       container.querySelector('[data-testid="right-panel"]'),
     ).not.toBeNull();
+
+    // Tutup closes the overlay and restores the controls.
+    fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
+    expect(container.querySelector('.entei-speed-area')).toBeNull();
+    expect(surface?.classList.contains('entei-player-surface--speed')).toBe(
+      false,
+    );
   });
 
   it('switches to --no-panel when Timeline control hides the panel', async () => {

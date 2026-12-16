@@ -3049,7 +3049,7 @@ html.entei-player-immersive.entei-native-video
   }
 }
 
-/* --- Android rate sheet (portrait right panel / landscape dialog) ---
+/* --- Speed overlay rate sheet ---
  * Shared PlaybackRatePanel 'sheet' layout: label + current value on one row,
  * slider underneath, full-width close button. Reuses the desktop slider
  * classes (.entei-rate-slider / .entei-play-mode-slider) for thumb + track. */
@@ -3109,14 +3109,16 @@ html.entei-player-immersive.entei-native-video
   background-color: var(--entei-btn-color);
 }
 
-/* --- Android portrait speed view ---
+/* --- Player-frame overlay speed menu (portrait AND landscape) ---
  * The Gauge button swaps the WHOLE video frame for the speed layer: the
  * opaque `.entei-speed-area` covers `.entei-player-surface` (the media frame)
  * and the controls layer is hidden outright
  * (`.entei-player-surface--speed .entei-controls-layer { display: none; }`),
  * so only Kecepatan / Mode Pemutaran / Tutup are visible — no title bar, no
  * icons, no seek bar and no transport buttons can overlap the sheet. The
- * paused video stays mounted behind the opaque plane. */
+ * paused video stays mounted behind the opaque plane. There is no Dialog
+ * (modal) surface: landscape uses the same frame overlay, with the sheet
+ * centred at a comfortable reading width. */
 .entei-speed-area {
   position: absolute;
   inset: 0;
@@ -3134,6 +3136,9 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-speed-area .entei-rate-sheet {
+  width: min(100%, 520px);
+  max-width: 520px;
+  margin-inline: auto;
   gap: 0;
   padding: 0;
 }
@@ -3148,33 +3153,6 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-speed-area .entei-rate-sheet-close {
-  margin-top: var(--entei-space-20);
-}
-
-/* --- Narrow / landscape rate Dialog ---
- * Centred dialog shared by landscape phones (e.g. a 360px-tall viewport) and
- * narrow desktop windows (`resolveRateUiMode` → 'dialog'). The panel must fit
- * inside the short viewport without an internal scrollbar and stay optically
- * balanced: the 20/24px padding, 16px section gap and 20px close-button gap
- * mirror the handwritten mockup. */
-.entei-rate-dialog {
-  width: min(90vw, 420px);
-  max-width: 420px;
-  /* 85vh on a 360px-tall landscape screen is 306px; the panel content is
-     ~250px, so this cap keeps the card centred with air around it. */
-  max-height: calc(100dvh - var(--entei-space-32));
-}
-
-.entei-rate-dialog .entei-rate-sheet {
-  gap: var(--entei-space-8);
-  padding: var(--entei-space-20) var(--entei-space-24);
-}
-
-.entei-rate-dialog .entei-rate-sheet-row--mode {
-  margin-top: var(--entei-space-16);
-}
-
-.entei-rate-dialog .entei-rate-sheet-close {
   margin-top: var(--entei-space-20);
 }
 

@@ -47,11 +47,6 @@ import {
   PopoverTrigger,
   PopoverContent,
 } from '@/components/player/ui/popover';
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-} from '@/components/player/ui/dialog';
 import { PlaybackRatePanel } from '@/components/player/PlaybackRatePanel';
 import {
   formatTime,
@@ -119,11 +114,9 @@ interface PlayerControlsProps {
   isTouchDevice: boolean;
   /** Mobile viewport hides volume controls; desktop touch devices stay unchanged. */
   isMobileViewport?: boolean;
-  /** Orientation gate for the rate UI: portrait → panel, landscape → dialog. */
-  isLandscape?: boolean;
   /** Desktop layout (>=768px, non-immersive): only then may the rate UI stay the Popover. */
   isDesktopLayout?: boolean;
-  /** Android portrait: toggle the main-area speed view. */
+  /** Toggle the player-frame overlay speed menu (all non-wide-desktop surfaces). */
   onToggleSpeedPanel?: () => void;
   reducedMotion: boolean;
   /** AM-4: Called when the Mine button is pressed. */
@@ -196,7 +189,6 @@ export const PlayerControls = forwardRef<
     onPlayModeChange = () => {},
     isTouchDevice,
     isMobileViewport = false,
-    isLandscape = false,
     isDesktopLayout = false,
     onToggleSpeedPanel,
     reducedMotion,
@@ -222,7 +214,6 @@ export const PlayerControls = forwardRef<
   const [prevVolume, setPrevVolume] = useState(volume > 0 ? volume : 0.5);
   const [isVolumeOpen, setIsVolumeOpen] = useState(false);
   const [isRateOpen, setIsRateOpen] = useState(false);
-  const [isRateDialogOpen, setIsRateDialogOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   // Fix #7: isSeeking prevents timeupdate from overwriting dragged seek value
@@ -846,12 +837,11 @@ export const PlayerControls = forwardRef<
 
   // --- Rate surface ---
   // Wide desktop (desktop layout, non-Android, non-mobile viewport) keeps the
-  // floating Popover. Anything that is Android OR a narrow/mobile viewport
-  // picks the surface by orientation: portrait swaps the player UI for the
-  // main-area speed sheet, landscape opens a centred Dialog.
+  // floating Popover. Anything that is Android OR a narrow/mobile viewport —
+  // in portrait AND landscape — toggles the player-frame overlay speed menu
+  // (no Dialog/modal surface exists).
   const rateUiMode = resolveRateUiMode(
     isAndroid(),
-    isLandscape,
     isDesktopLayout,
     isMobileViewport,
   );
@@ -1126,9 +1116,8 @@ export const PlayerControls = forwardRef<
 
           <div className="entei-controls-bottom-right">
             {/* Rate — icon only. Wide desktop keeps the Popover; Android or a
-                narrow/mobile viewport toggles the RightPanel speed view in
-                portrait and opens the centred rate Dialog in landscape. All
-                three host PlaybackRatePanel. */}
+                narrow/mobile viewport toggles the player-frame overlay speed
+                menu (portrait and landscape alike). Both host PlaybackRatePanel. */}
             {rateUiMode === 'popover' && (
               <Popover open={isRateOpen} onOpenChange={setIsRateOpen}>
                 <PopoverTrigger asChild>
@@ -1174,47 +1163,6 @@ export const PlayerControls = forwardRef<
                 <Gauge size={18} />
               </button>
             )}
-            {rateUiMode === 'dialog' && (
-              <>
-                <button
-                  type="button"
-                  className="entei-controls-btn entei-controls-rate-btn"
-                  aria-label={`${dict.rateAriaLabel}: ${playbackRate}x`}
-                  title={dict.rateLabel}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsRateDialogOpen(true);
-                  }}
-                >
-                  <Gauge size={18} />
-                </button>
-                <Dialog
-                  open={isRateDialogOpen}
-                  onOpenChange={setIsRateDialogOpen}
-                >
-                  <DialogContent
-                    className="entei-rate-dialog"
-                    closeLabel={dict.dialogClose}
-                    aria-describedby={undefined}
-                    hideClose
-                  >
-                    <DialogTitle className="entei-sr-only">
-                      {dict.rateLabel}
-                    </DialogTitle>
-                    <PlaybackRatePanel
-                      variant="sheet"
-                      dict={dict}
-                      playbackRate={playbackRate}
-                      onPlaybackRateChange={onPlaybackRateChange}
-                      playMode={playMode}
-                      onPlayModeChange={onPlayModeChange}
-                      onClose={() => setIsRateDialogOpen(false)}
-                    />
-                  </DialogContent>
-                </Dialog>
-              </>
-            )}
-
             {/* P1.3a.2: Caption display mode cycle button — bottom-right. */}
             <button
               type="button"

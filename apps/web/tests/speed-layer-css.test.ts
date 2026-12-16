@@ -1,14 +1,15 @@
 /**
- * Android portrait speed layer contract.
+ * Player-frame overlay speed menu contract (portrait AND landscape).
  * ---------------------------------------------------------------------------
  * Tapping the Gauge button must swap the WHOLE video frame for the speed
  * layer: the controls layer (title bar, icons, seek bar, transport / CC /
  * fullscreen) is hidden completely, and the speed area covers the frame with
- * only Kecepatan / Mode Pemutaran / Tutup. These tests pin the three things
- * that previously regressed into a double UI:
+ * only Kecepatan / Mode Pemutaran / Tutup. These tests pin the contract:
  *   1. the controls layer is display:none while --speed is active;
  *   2. the opaque speed area fills the frame (inset 0 + var(--entei-bg));
- *   3. the old bad hacks (340px frame growth, 72px/96px control-avoiding
+ *   3. the sheet is centred at a bounded reading width (landscape is wide);
+ *   4. there is no Dialog (.entei-rate-dialog) surface any more;
+ *   5. the old bad hacks (340px frame growth, 72px/96px control-avoiding
  *      padding) never come back.
  * ---------------------------------------------------------------------------
  */
@@ -49,6 +50,18 @@ describe('speed layer CSS contract', () => {
     expect(decls).toContain('position: absolute');
     expect(decls).toContain('inset: 0');
     expect(decls).toContain('background-color: var(--entei-bg)');
+  });
+
+  it('centres the rate sheet at a bounded width inside the frame overlay', () => {
+    const decls = ruleDecls(flatCss, '.entei-speed-area .entei-rate-sheet');
+    expect(decls).not.toBeNull();
+    expect(decls).toContain('max-width: 520px');
+    expect(decls).toContain('width: min(100%, 520px)');
+    expect(decls).toContain('margin-inline: auto');
+  });
+
+  it('has no Dialog/modal rate surface (.entei-rate-dialog removed)', () => {
+    expect(flatCss).not.toContain('.entei-rate-dialog');
   });
 
   it('keeps the old frame-growth and control-avoiding padding hacks removed', () => {
