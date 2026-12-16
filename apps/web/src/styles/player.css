@@ -2948,7 +2948,7 @@ html.entei-player-immersive.entei-native-video
   flex: 1 1 auto;
   min-width: 0;
   /* 44px touch target without thickening the visual track */
-  padding-block: var(--entei-space-8);
+  padding-block: var(--entei-space-16);
 }
 
 .entei-rate-slider-value {
@@ -2964,7 +2964,7 @@ html.entei-player-immersive.entei-native-video
 
 /* --- Play mode slider (3 points: Normal / Condensed / Fast-forward) --- */
 .entei-play-mode-slider {
-  padding-block: var(--entei-space-8);
+  padding-block: var(--entei-space-16);
 }
 
 /* Slider visuals inside the rate popover: the same language as the seek and
@@ -3147,13 +3147,18 @@ html.entei-player-immersive.entei-native-video
   margin-top: var(--entei-space-20);
 }
 
-.entei-speed-area .entei-rate-slider,
-.entei-speed-area .entei-play-mode-slider {
-  padding-block: var(--entei-space-4);
-}
-
 .entei-speed-area .entei-rate-sheet-close {
   margin-top: var(--entei-space-20);
+}
+
+/* Landscape: the speed sheet sits inside a much taller frame (>= 360px high),
+ * so the 20px portrait rhythm reads cramped between the empty top/bottom bands.
+ * Open the two vertical gaps to 32px; portrait keeps --entei-space-20. */
+@media (orientation: landscape) {
+  .entei-speed-area .entei-rate-sheet-row--mode,
+  .entei-speed-area .entei-rate-sheet-close {
+    margin-top: var(--entei-space-32);
+  }
 }
 
 /* --- Fullscreen Error Feedback --- */
