@@ -3113,9 +3113,8 @@ html.entei-player-immersive.entei-native-video
  * The Gauge button swaps ONLY the video frame's picture for the speed sheet.
  * `.entei-speed-area` sits inside `.entei-player-surface` (the media frame),
  * above the paused video element but below the controls layer (z-index 10),
- * which stays fully rendered and interactive on top. The translucent
- * page-black plane keeps the paused frame visible underneath while the
- * sliders stay readable.
+ * which stays fully rendered and interactive on top. The opaque page-black
+ * plane fully hides the paused frame underneath so the sliders stay readable.
  *
  * A 16:9 frame (~202px on a 360px-wide phone) cannot hold the title bar
  * (~60px), the sheet (~158px) and the transport controls (~88px) without
@@ -3133,7 +3132,7 @@ html.entei-player-immersive.entei-native-video
      16px inset + 24px seek + 4px gap + 44px row (+8 slack). */
   padding: 72px 0 96px;
   overflow: hidden;
-  background-color: color-mix(in oklch, var(--entei-bg) 80%, transparent);
+  background-color: var(--entei-bg);
 }
 
 .entei-speed-area .entei-rate-sheet {
