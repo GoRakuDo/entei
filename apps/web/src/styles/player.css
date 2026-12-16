@@ -946,7 +946,6 @@ html.entei-player-immersive.entei-native-video
   display: flex;
   gap: var(--entei-space-12);
   padding: var(--entei-space-12);
-  padding-top: 0;
   text-align: left;
   background: transparent;
   border: none;
