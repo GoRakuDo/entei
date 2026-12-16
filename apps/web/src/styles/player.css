@@ -1728,7 +1728,9 @@ html.entei-player-immersive.entei-native-video
   padding: 0;
   background: none;
   border: none;
-  border-radius: var(--entei-radius-sm);
+  /* Always a pill: when the hover background fades out it must stay round,
+     otherwise it snaps to a square mid-fade and flashes a rectangle. */
+  border-radius: var(--entei-radius-pill);
   color: var(--entei-text-secondary);
   cursor: pointer;
   transition:
@@ -1739,9 +1741,8 @@ html.entei-player-immersive.entei-native-video
 
 .entei-controls-btn:hover {
   color: var(--entei-status-locked);
-  /* Semi-transparent pill instead of a square highlight. */
+  /* Semi-transparent pill — fades back to zero on the same round shape. */
   background-color: var(--entei-btn-hover-bg);
-  border-radius: var(--entei-radius-pill);
 }
 
 /* The gold glow (tokens.css --entei-gold-glow) belongs to the ICON, not to the
