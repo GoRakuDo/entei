@@ -1739,7 +1739,9 @@ html.entei-player-immersive.entei-native-video
 
 .entei-controls-btn:hover {
   color: var(--entei-status-locked);
-  background-color: var(--entei-btn-color);
+  /* Semi-transparent pill instead of a square highlight. */
+  background-color: var(--entei-btn-hover-bg);
+  border-radius: var(--entei-radius-pill);
 }
 
 /* The gold glow (tokens.css --entei-gold-glow) belongs to the ICON, not to the
