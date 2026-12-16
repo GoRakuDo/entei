@@ -192,26 +192,25 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* DESIGN.md 8.13: exactly ONE visible boundary. :has() gives the wrapper the
-   2px inset ring while its control owns keyboard focus, and the control hands
-   its own inset outline over, so no second frame appears inside the box. The
-   class-scoped selector outranks global.css's unlayered textarea rule. */
+/* DESIGN.md 8.13: focus paints nothing (Yosia 2026-11). The wrapper keeps
+   its inset outline geometry so older engines still hand the ring over, but
+   the colour is suppressed app-wide in global.css and the border is no longer
+   repainted — the box looks identical before and after keyboard focus. */
 .entei-timeline-input-group:has(
     > [data-slot='input-group-control']:focus-visible:not([aria-invalid='true'])
   ) {
   outline: 2px solid var(--entei-focus-ring);
   outline-offset: -2px;
-  border-color: var(--entei-focus-ring);
 }
 
-/* Hand the ring over only where :has() can draw the replacement. On older
-   engines the textarea keeps global.css's inset outline instead of losing
-   keyboard focus entirely. */
+/* Hand the outline over only where :has() can draw the replacement. The
+   border is deliberately left at its resting colour: forcing it transparent
+   here used to make the field's frame disappear on focus, which is itself a
+   visible change. */
 @supports selector(:has(*)) {
   .entei-timeline-input-group
     > textarea:focus-visible:not([aria-invalid='true']) {
     outline: none;
-    border-color: transparent;
     box-shadow: none;
   }
 }

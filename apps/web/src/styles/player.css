@@ -2337,7 +2337,6 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-anki-input:focus-visible {
-  border-color: var(--entei-focus-ring);
   box-shadow: none;
 }
 
@@ -3761,7 +3760,6 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 .entei-mining-input:focus-visible {
-  border-color: var(--entei-focus-ring);
   box-shadow: none;
 }
 
@@ -4241,10 +4239,6 @@ html.entei-player-immersive .entei-player-audio-area {
     var(--entei-ease-productive);
 }
 
-.entei-append-panel-search-group:focus-within {
-  border-color: var(--entei-accent);
-}
-
 .entei-append-panel-search-input {
   flex: 1;
   min-width: 0;
@@ -4436,8 +4430,7 @@ html.entei-player-immersive .entei-player-audio-area {
 /* Focus ring on hit target */
 .entei-data-table [data-slot='checkbox']:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px
-    color-mix(in oklch, var(--entei-accent) 40%, transparent);
+  box-shadow: none;
 }
 
 /* Hover: subtle fill inside hit area */
@@ -5608,9 +5601,7 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 .entei-magnet-item-check:focus-visible {
-  border-color: var(--entei-focus-ring);
-  box-shadow: 0 0 0 3px
-    color-mix(in oklch, var(--entei-accent) 40%, transparent);
+  box-shadow: none;
 }
 
 /* --- Metadata-check skeleton (breadcrumb bar + file rows) --- */

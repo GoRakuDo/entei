@@ -227,7 +227,6 @@
 }
 
 .entei-profile-textarea:focus-visible {
-  border-color: var(--entei-focus-ring);
   box-shadow: none;
 }
 

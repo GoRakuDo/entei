@@ -538,7 +538,6 @@
 }
 
 .entei-anki-input:focus-visible {
-  border-color: var(--entei-focus-ring);
   box-shadow: none;
 }
 

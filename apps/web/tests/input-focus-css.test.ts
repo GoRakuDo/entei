@@ -1,8 +1,10 @@
 /**
  * Static contract test for the global text-input focus boundary (DESIGN.md 8.13).
  * ---------------------------------------------------------------------------
- * Approved reference: one 2px INSET outline in --entei-focus-ring, no outer
- * 3px ring. The old stack was:
+ * Approved reference (Yosia 2026-11): focus paints NOTHING. No outer ring, no
+ * inset hairline, no focus border colour — a text control looks identical
+ * before and after keyboard focus. The rules themselves stay, because the old
+ * stack's failure modes are all cascade failures that must not come back:
  *
  *   global.css  :focus-visible            → unlayered 3px OUTER outline
  *   input.tsx   focus-visible:ring-[3px] → Tailwind utility 3px box-shadow
@@ -10,15 +12,18 @@
  *
  * Unlayered CSS beats @layer utilities, so `outline-none` in the component
  * could not remove the outer outline. In a ButtonGroup the ring also escaped
- * over the neighbouring eye/key button. The fix is a single unlayered inset
- * rule in global.css, declared AFTER the base :focus-visible rule.
+ * over the neighbouring eye/key button. Today both colours resolve to
+ * `transparent`, and the Tailwind ring custom properties are zeroed in the
+ * unlayered `:focus-visible` block (see tests/focus-ring-free.test.ts).
  *
  * Review regressions pinned below:
  *   - A zero-specificity `:where()` rule lost to later-loaded player.css /
  *     profile.css base rules whose `outline: none` erased the ring by source
  *     order. The contract now uses explicit element selectors.
  *   - An `aria-invalid="true"` field was repainted purple on focus because the
- *     unlayered border-color beat the shadcn destructive utility.
+ *     unlayered border-color beat the shadcn destructive utility. Error
+ *     states keep their destructive border even though normal focus is
+ *     invisible.
  *   - The base `:focus-visible` 4px radius shrank 8px fields on focus.
  *
  * Pixel appearance is verified in the rendered browser; this test only pins
@@ -58,23 +63,29 @@ function block(css: string, selector: string): string {
 }
 
 describe('text input focus (DESIGN.md 8.13)', () => {
-  it('shadcn Input no longer ships a thick outer ring', () => {
+  it('shadcn Input ships no ring and no focus border colour', () => {
     expect(inputTsx).not.toContain('ring-[3px]');
     expect(inputTsx).not.toContain('ring-ring/50');
     expect(inputTsx).not.toContain('aria-invalid:ring-destructive');
-    expect(inputTsx).toContain('focus-visible:border-ring');
+    expect(inputTsx).not.toContain('focus-visible:border-ring');
+    expect(inputTsx).not.toMatch(/(?:^|[\s"'`*:])ring-/m);
     expect(inputTsx).toContain('aria-invalid:border-destructive');
+    // Focus suppresses paint instead of adding any.
+    expect(inputTsx).toContain('focus-visible:outline-none');
   });
 
-  it('global.css declares one inset boundary for every valid text control', () => {
+  it('global.css paints one inset boundary transparent for text controls', () => {
     expect(globalCss).not.toContain(
       ':where(input, textarea, select):focus-visible',
     );
     const rule = block(globalCss, VALID_RULE);
-    expect(rule).toContain('outline: 2px solid var(--entei-focus-ring)');
+    expect(rule).toContain('outline: 2px solid transparent');
     expect(rule).toContain('outline-offset: -2px');
     expect(rule).toContain('box-shadow: none');
-    expect(rule).toContain('border-color: var(--entei-focus-ring)');
+    expect(rule).not.toContain('var(--entei-focus-ring)');
+    // No border repaint either: the resting border belongs to the component.
+    // Re-adding one here produced an inherited currentColor border (gold).
+    expect(rule).not.toContain('border-color');
   });
 
   it('explicit element selectors outrank later-loaded single-class rules', () => {
@@ -135,11 +146,12 @@ describe('text input focus (DESIGN.md 8.13)', () => {
     expect(RADIUS_RULE).toContain(':not(input, textarea, select)');
   });
 
-  it('joined ButtonGroups use the same inset boundary with no outer ring', () => {
+  it('joined ButtonGroups use the same invisible inset boundary', () => {
     const rule = block(globalCss, GROUP_RULE);
-    expect(rule).toContain('outline: 2px solid var(--entei-focus-ring)');
+    expect(rule).toContain('outline: 2px solid transparent');
     expect(rule).toContain('outline-offset: -2px');
     expect(rule).toContain('box-shadow: none');
+    expect(rule).not.toContain('var(--entei-focus-ring)');
   });
 
   it('no 3px outer focus ring survives on text inputs', () => {
@@ -157,6 +169,22 @@ describe('text input focus (DESIGN.md 8.13)', () => {
           '0 0 0 3px',
         );
       }
+    }
+  });
+
+  it('no focus rule repaints a border with the ring colour', () => {
+    // Focus must change nothing visible. These four rules used to turn the
+    // border blue on focus; they now only suppress paint.
+    const cases = [
+      [playerCss, '.entei-anki-input:focus-visible'],
+      [playerCss, '.entei-mining-input:focus-visible'],
+      [playerCss, '.entei-magnet-item-check:focus-visible'],
+      [profileCss, '.entei-profile-textarea:focus-visible'],
+    ] as const;
+    for (const [css, selector] of cases) {
+      const rule = block(css, selector);
+      expect(rule, selector).not.toContain('border-color');
+      expect(rule, selector).not.toContain('0 0 0 3px');
     }
   });
 

@@ -333,16 +333,78 @@ a:hover {
 }
 
 /* ===== FOCUS MANAGEMENT (PHASE0.md 14.366-368) =====
- * Focus ring must be visible against both element and background (3:1 minimum).
- * Never remove focus outline; always provide a visible alternative.
+ * Focus indication is intentionally PAINTED OUT (Yosia 2026-11): a visible
+ * ring / glow / border on focus is unwanted in this player UI. Every focus
+ * rule below is therefore KEPT — geometry, cascade order and the
+ * aria-invalid exception stay exactly as they were — but its colour resolves
+ * to `transparent`, so focus changes nothing the eye can see.
+ *
+ * The rules must never be deleted: unlayered origin + source order is the
+ * only reason the layers here beat the later-loaded base rules in
+ * player.css / profile.css, and tests/input-focus-css.test.ts pins that
+ * cascade contract. Suppression belongs in the colour, not in the rule.
  */
 :focus {
   outline: none;
 }
 
 :focus-visible {
-  outline: 3px solid var(--entei-focus-ring);
+  outline: 3px solid transparent;
   outline-offset: 3px;
+  /* ROOT SUPPRESSION (Yosia 2026-11): Tailwind v4 composes every `ring-*`
+   * utility into these three custom properties and paints them through
+   * `box-shadow`. Zeroing them here — unlayered, so it outranks
+   * `@layer utilities` — means a component copied from shadcn tomorrow with
+   * `focus-visible:ring-2 focus-visible:ring-ring` still paints NOTHING on
+   * focus. The component classes stay clean (see
+   * tests/focus-ring-free.test.ts); this is the belt to that suspenders,
+   * because a utility can only be deleted once but styles can be re-added
+   * by any future edit. */
+  --tw-ring-shadow: 0 0 0 0 oklch(0% 0 0deg / 0);
+  --tw-inset-ring-shadow: 0 0 0 0 oklch(0% 0 0deg / 0);
+  --tw-ring-offset-shadow: 0 0 0 0 oklch(0% 0 0deg / 0);
+}
+
+/* ===== APP-WIDE FOCUS SUPPRESSION (Yosia 2026-11) =====
+ * No element in the app may show a focus outline — not now, and not after
+ * the next component or stylesheet is added. player.css (23 rules),
+ * profile.css (3), settings.css (13), settings-shared.css (5) and
+ * timeline.css (4) each declare their own `outline: Npx solid
+ * var(--entei-focus-ring)` (or `var(--entei-accent)`) unlayered and AFTER
+ * global.css, at higher specificity than a bare `:focus-visible`. A plain
+ * declaration here would lose to every one of them by specificity/source
+ * order — hence `!important`, which is load-bearing and must not be
+ * "cleaned up": it is the single place that guarantees the rule, so none of
+ * those 48 rules has to be edited (they stay as the cascade repairs they
+ * are) and nothing new can re-introduce a visible ring.
+ *
+ * Only the PAINT is suppressed: width and offset stay untouched, so no
+ * element reflows because of focus. Colour literals are OKLCH (rule #1621).
+ *
+ * `:focus-within` is part of the guard on purpose. Wrapper rules such as
+ * `.entei-module-input-card-field:has(.entei-module-input:focus-visible)` and
+ * `.entei-timeline-input-group:has(> [data-slot='input-group-control']:focus-visible)`
+ * outline the WRAPPER, which is never itself `:focus-visible` — but it is
+ * always `:focus-within` when its control owns keyboard focus, so this one
+ * guard reaches them too. */
+:focus-visible,
+:focus-within {
+  outline-color: transparent !important;
+}
+
+/* Mouse clicks never paint a focus ring (keyboard focus is transparent too,
+ * see above; this keeps the intent explicit for both input modalities). */
+
+/* ===== CHECKBOX / RADIO FOCUS GLOW =====
+ * Some hit targets (the data-table rows and the magnet file list) paint their
+ * focus ring through `box-shadow: 0 0 0 3px color-mix(--entei-accent)` instead
+ * of an outline — an outline-colour guard cannot reach that. Suppressed here,
+ * generically, so those rules can stay in player.css and no per-screen class
+ * is duplicated. box-shadow only: the resting shadow of every checkbox slot
+ * is `none` already, so nothing pops when focus arrives. */
+[data-slot='checkbox']:focus-visible,
+[data-slot='radio-group-item']:focus-visible {
+  box-shadow: none !important;
 }
 
 /* Text controls keep their own radius. Forcing 4px here made 8px fields
@@ -359,29 +421,38 @@ a:hover {
 }
 
 /* ===== TEXT INPUT FOCUS (DESIGN.md 8.13) =====
- * One inset hairline for every text control, on every page. Declared
- * unlayered so it beats BOTH Tailwind's utility layer (shadcn Input used to
- * ship `focus-visible:ring-[3px]`) and the base `:focus-visible` 3px outline
- * above. Those two stacked into a thick blue-violet double frame that also
- * broke out of joined ButtonGroups over the neighbouring segment.
+ * One inset hairline for every text control, on every page — now painted
+ * transparent (see FOCUS MANAGEMENT above): focusing a field no longer
+ * repaints its outline OR its border, so the control looks identical before
+ * and after keyboard focus.
  *
- * Inset is essential: borderless fields such as `.entei-timeline-textarea`
- * have no border of their own, so relying on `border-color` alone would make
- * keyboard focus disappear there. An inset outline never escapes the box.
+ * Declared unlayered so it beats BOTH Tailwind's utility layer and the base
+ * `:focus-visible` 3px outline above, and so the suppressed colours cannot
+ * be re-introduced by a later utility class. `box-shadow: none` stays: the
+ * shadcn ring utilities that used to stack a blue-violet glow are gone from
+ * the components, but this declaration keeps any stray shadow from coming
+ * back through a variant.
+ *
+ * NO `border-color` here on purpose. Focus must change nothing the eye can
+ * see, and the resting border already belongs to the component (or to
+ * player.css / profile.css). The four rules that used to repaint the border
+ * with `--entei-focus-ring` on focus are gone from their own stylesheets, so
+ * there is nothing left to override — adding a `border-color` back here only
+ * creates a *different* visible change (an inherited currentColor border,
+ * i.e. gold, because text controls colour their text gold on focus).
  *
  * Explicit element selectors (not :where()) raise specificity above the
  * single-class base rules in player.css / profile.css, which load AFTER
  * global.css. A zero-specificity :where() lost to those rules by source
- * order, and their `outline: none` erased the ring entirely.
+ * order.
  * Range/checkbox/radio keep their own shadcn focus treatment.
  * OKLCH only — no hex/rgb/hsl/named colours (project rule #1621). */
 input:focus-visible:not([type='range']):not([type='checkbox']):not([type='radio']):not([aria-invalid='true']),
 textarea:focus-visible:not([aria-invalid='true']),
 select:focus-visible:not([aria-invalid='true']) {
-  outline: 2px solid var(--entei-focus-ring);
+  outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: none;
-  border-color: var(--entei-focus-ring);
 }
 
 /* Invalid controls keep a destructive border AND inset outline on focus.
@@ -398,10 +469,9 @@ select:focus-visible[aria-invalid='true'] {
 }
 
 /* Joined groups (DESIGN.md 8.9): every segment — Input, Button, SelectTrigger
- * — gets the same inset boundary. shadcn Buttons ship a `ring-offset-2` outer
- * ring that would otherwise float above the adjacent segment. */
+ * — keeps the same inset boundary geometry, painted transparent. */
 [data-slot='button-group'] :focus-visible {
-  outline: 2px solid var(--entei-focus-ring);
+  outline: 2px solid transparent;
   outline-offset: -2px;
   box-shadow: none;
 }
@@ -547,7 +617,7 @@ textarea:is(:hover, :focus, :focus-visible):not(:disabled) {
 
 .entei-skip-link:focus-visible {
   transform: translateY(0);
-  outline: 3px solid var(--entei-focus-ring);
+  outline: 3px solid transparent;
   outline-offset: 3px;
 }
 
@@ -729,7 +799,7 @@ svg {
 }
 
 .entei-combobox-trigger:focus-visible {
-  outline: 3px solid var(--entei-focus-ring);
+  outline: 3px solid transparent;
   outline-offset: 2px;
 }
 
@@ -812,7 +882,7 @@ svg {
 }
 
 .entei-command-item:focus-visible {
-  outline: 3px solid var(--entei-focus-ring);
+  outline: 3px solid transparent;
   outline-offset: -2px;
 }
 

@@ -8,9 +8,9 @@ const inputVariants = cva(
   {
     variants: {
       variant: {
-        default: 'focus-visible:border-ring',
+        default: 'focus-visible:outline-none',
         borderless:
-          'border-none bg-transparent shadow-none p-0 focus-visible:ring-0 focus-visible:outline-none',
+          'border-none bg-transparent shadow-none p-0 focus-visible:outline-none',
       },
     },
     defaultVariants: {

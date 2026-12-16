@@ -632,7 +632,6 @@
 .entei-module-textarea:focus-visible {
   outline: 3px solid var(--entei-focus-ring);
   outline-offset: 2px;
-  border-color: var(--entei-focus-ring);
 }
 
 /* Not generically editable (array / section-header placeholders in the tree).
@@ -1716,7 +1715,6 @@
 .entei-module-input-card-field:has(.entei-module-input:focus-visible) {
   outline: 2px solid var(--entei-focus-ring);
   outline-offset: -2px;
-  border-color: var(--entei-focus-ring);
 }
 
 .entei-module-input-card-field .entei-module-input {
@@ -2660,9 +2658,6 @@
   padding-left: var(--entei-space-12);
   padding-right: var(--entei-space-8);
   transition: border-color 120ms ease;
-}
-.entei-anki-marker-combobox:focus-within {
-  border-color: var(--entei-focus-ring);
 }
 .entei-anki-marker-combobox-input {
   flex: 1 1 auto;
