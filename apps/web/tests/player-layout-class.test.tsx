@@ -423,7 +423,7 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
     expect(layoutDiv).not.toBeNull();
   });
 
-  it('swaps the whole top player UI for the speed sheet and Tutup restores it', async () => {
+  it('Android portrait speed view: swaps only the video frame for the speed sheet and Tutup restores it', async () => {
     mocks.runAnkiConnectionFlow.mockResolvedValue({
       decks: ['Japanese'],
       models: ['Basic'],
@@ -451,40 +451,40 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
       capture.onToggleSpeedPanel?.();
     });
 
-    // The whole player UI is structurally gone — not CSS-hidden.
-    expect(container.querySelector('.entei-test-controls')).toBeNull();
-    expect(container.querySelector('[data-testid="right-panel"]')).toBeNull();
-
-    // The shared speed sheet takes the main area instead — a direct sibling
-    // of the media area inside the player layout.
-    const layout = container.querySelector('.entei-player-layout--speed');
-    expect(layout).not.toBeNull();
-    expect(
-      layout?.querySelector('.entei-player-media-area > .entei-speed-area'),
-    ).toBeNull();
-    const speedArea = layout?.querySelector('.entei-speed-area') ?? null;
-    expect(speedArea).not.toBeNull();
-    expect(speedArea?.parentElement).toBe(layout);
-    expect(speedArea?.querySelector('.entei-rate-sheet')).not.toBeNull();
-    expect(
-      screen.getByRole('slider', { name: 'Rate' }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole('slider', { name: 'Mode Pemutaran' }),
-    ).toBeTruthy();
-    // Media area (the paused video surface) stays mounted behind the sheet.
-    expect(container.querySelector('.entei-player-media-area')).not.toBeNull();
-    // Subtitle toggle state is untouched.
-    expect(capture.isSubtitlePanelVisible).toBe(true);
-
-    // Tutup: back to the standard player UI, panel as it was.
-    fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
-    expect(container.querySelector('.entei-speed-area')).toBeNull();
-    expect(container.querySelector('.entei-player-layout--speed')).toBeNull();
+    // The controls layer and right panel are KEPT in the DOM.
     expect(container.querySelector('.entei-test-controls')).not.toBeNull();
     expect(
       container.querySelector('[data-testid="right-panel"]'),
     ).not.toBeNull();
+    expect(capture.isSubtitlePanelVisible).toBe(true);
+
+    // Only the video frame's surface gets the speed sheet: the speed area is
+    // INSIDE `.entei-player-media-area` (the 16:9 media frame), not in the
+    // layout/right-panel area.
+    const mediaArea = container.querySelector('.entei-player-media-area');
+    const surface = container.querySelector('.entei-player-surface');
+    const speedArea = container.querySelector('.entei-speed-area');
+    expect(mediaArea).not.toBeNull();
+    expect(speedArea).not.toBeNull();
+    expect(speedArea?.parentElement).toBe(surface);
+    expect(mediaArea?.contains(speedArea as Node)).toBe(true);
+    expect(speedArea?.querySelector('.entei-rate-sheet')).not.toBeNull();
+    expect(screen.getByRole('slider', { name: 'Rate' })).toBeTruthy();
+    expect(
+      screen.getByRole('slider', { name: 'Mode Pemutaran' }),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Tutup' })).toBeTruthy();
+    // The media surface (the 16:9 video frame) stays mounted behind the sheet.
+    expect(surface).not.toBeNull();
+
+    // Tutup: the speed sheet disappears, everything else was never removed.
+    fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
+    expect(container.querySelector('.entei-speed-area')).toBeNull();
+    expect(container.querySelector('.entei-test-controls')).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="right-panel"]'),
+    ).not.toBeNull();
+    expect(surface).not.toBeNull();
   });
 
   it('pauses playback when the speed view opens and never resumes on Tutup', async () => {

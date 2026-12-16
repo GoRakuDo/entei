@@ -578,15 +578,14 @@ export default function PlayerApp() {
   const [isLandscape, setIsLandscape] = useState(false);
 
   // --- Android portrait speed view ---
-  // Tapping the Gauge button swaps the whole top player UI (controls layer +
-  // right panel) for the speed sheet overlaid in the main area, while the
-  // paused video frame stays visible underneath. Kept separate from the
-  // subtitle toggle so closing the speed view restores the panel exactly as it
-  // was (open/collapsed, same tab).
+  // Tapping the Gauge button swaps ONLY the video frame's picture for the
+  // speed sheet (overlaid inside the 16:9 media surface, under the always-on
+  // controls layer). The controls, right panel and subtitle toggle stay
+  // untouched, and the paused video frame remains behind the sheet.
   const [isSpeedPanelOpen, setIsSpeedPanelOpen] = useState(false);
   // In landscape the rate UI is a centred Dialog owned by PlayerControls and
-  // in the desktop layout it stays the Popover, so the main-area speed view
-  // only applies to the mobile portrait layout.
+  // in the desktop layout it stays the Popover, so the frame speed view only
+  // applies to the mobile portrait layout.
   const isDesktopLayout = isDesktop && !isLandscapeImmersive;
   const speedPanelActive =
     isSpeedPanelOpen && !isLandscape && !isDesktopLayout;
@@ -5892,10 +5891,7 @@ export default function PlayerApp() {
   // In landscape immersive mode the RightPanel is hidden by CSS
   // (player.css landscape query), so the layout must use --no-panel to avoid
   // reserving an empty side column.
-  // The speed view replaces the right panel in the main area, so neither
-  // reserves a side column.
-  const hasVisibleRightPanel =
-    isRightPanelVisible && !isLandscapeImmersive && !speedPanelActive;
+  const hasVisibleRightPanel = isRightPanelVisible && !isLandscapeImmersive;
   const layoutClass = `entei-player-layout${hasVisibleRightPanel ? ' entei-player-layout--with-panel' : ' entei-player-layout--no-panel'}`;
 
   // --- Mobile sticky player height observer ---
@@ -5989,11 +5985,14 @@ export default function PlayerApp() {
           )}
         </div>
       )}
+      {/* The subtitle text layer belongs to the video picture: the speed view
+          replaces that picture, so the overlay renders nothing while the sheet
+          is up (its own 'hidden' mode — the component stays mounted). */}
       <SubtitleOverlay
         cues={cues}
         activeCueId={activeCueId}
         activeCueIds={activeCueIds}
-        displayMode={captionDisplayMode}
+        displayMode={speedPanelActive ? 'hidden' : captionDisplayMode}
         isRevealed={isOverlayRevealed}
         onPointerEnter={handleOverlayPointerEnter}
         onPointerLeave={handleOverlayPointerLeave}
@@ -6069,57 +6068,74 @@ export default function PlayerApp() {
             </p>
           </div>
         )}
-      {/* Android portrait speed view: the whole controls layer (title, seek
-          bar, transport, CC/fullscreen, top-right icons) is not rendered —
-          the speed sheet takes its place over the paused picture. */}
-      {!speedPanelActive && (
-        <PlayerControls
-          ref={controlsHandleRef}
-          mediaRef={sharedMediaRef}
-          surfaceRef={surfaceRef}
-          isPlaying={isPlaying}
-          isLoading={isLoading}
-          error={loadError}
-          hasMedia={hasMedia}
-          mediaType={displayMediaType}
-          mediaKey={displayMediaUrl!}
-          mediaName={mediaName}
-          dict={dict}
-          isSubtitlePanelVisible={isSubtitlePanelVisible}
-          onToggleSubtitlePanel={() => {
-            // The panel is collapsed in place (desktop) or unmounted (mobile /
-            // immersive). Neither path remounts the media element, so no
-            // position snapshot is needed and the toggle stays instant.
-            setIsSpeedPanelOpen(false);
-            setIsSubtitlePanelVisible((visible) => !visible);
-          }}
-          isLandscape={isLandscape}
-          isDesktopLayout={isDesktopLayout}
-          onToggleSpeedPanel={() => setIsSpeedPanelOpen((open) => !open)}
-          captionDisplayMode={captionDisplayMode}
-          onCycleCaptionMode={handleCycleCaptionMode}
-          volume={volume}
-          onVolumeChange={handleVolumeChange}
-          playbackRate={playbackRate}
-          onPlaybackRateChange={handlePlaybackRateChange}
-          onTogglePlayback={togglePlayback}
-          playMode={playMode}
-          onPlayModeChange={handlePlayModeChange}
-          isTouchDevice={isTouchDevice}
-          isMobileViewport={isMobileViewport}
-          reducedMotion={reducedMotion}
-          onMine={handleMine}
-          canMine={canMine}
-          isMining={isMining}
-          onFileOpen={handleFileOpen}
-          onFileOpenPath={handleMediaSelectPath}
-          fileAccept={`${MEDIA_ACCEPT},${SUBTITLE_ACCEPT}`}
-          fileOpenLabel={dict.fileOpenLabel}
-          externalTime={mpvTime}
-          externalDuration={mpvDuration}
-          nativeRender={isMpvNative}
-        />
+      {/* Android portrait speed view: the video frame's picture area (the 16:9
+          media surface) is covered by the speed sheet. The video element stays
+          mounted and paused behind it, and the controls layer stays on top so
+          title / icons / seek bar / transport / CC / fullscreen are untouched. */}
+      {speedPanelActive && (
+        <div
+          className="entei-speed-area"
+          role="region"
+          aria-label={dict.rateLabel}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <PlaybackRatePanel
+            variant="sheet"
+            dict={dict}
+            playbackRate={playbackRate}
+            onPlaybackRateChange={handlePlaybackRateChange}
+            playMode={playMode}
+            onPlayModeChange={handlePlayModeChange}
+            onClose={() => setIsSpeedPanelOpen(false)}
+          />
+        </div>
       )}
+      <PlayerControls
+        ref={controlsHandleRef}
+        mediaRef={sharedMediaRef}
+        surfaceRef={surfaceRef}
+        isPlaying={isPlaying}
+        isLoading={isLoading}
+        error={loadError}
+        hasMedia={hasMedia}
+        mediaType={displayMediaType}
+        mediaKey={displayMediaUrl!}
+        mediaName={mediaName}
+        dict={dict}
+        isSubtitlePanelVisible={isSubtitlePanelVisible}
+        onToggleSubtitlePanel={() => {
+          // The panel is collapsed in place (desktop) or unmounted (mobile /
+          // immersive). Neither path remounts the media element, so no
+          // position snapshot is needed and the toggle stays instant.
+          setIsSpeedPanelOpen(false);
+          setIsSubtitlePanelVisible((visible) => !visible);
+        }}
+        isLandscape={isLandscape}
+        isDesktopLayout={isDesktopLayout}
+        onToggleSpeedPanel={() => setIsSpeedPanelOpen((open) => !open)}
+        captionDisplayMode={captionDisplayMode}
+        onCycleCaptionMode={handleCycleCaptionMode}
+        volume={volume}
+        onVolumeChange={handleVolumeChange}
+        playbackRate={playbackRate}
+        onPlaybackRateChange={handlePlaybackRateChange}
+        onTogglePlayback={togglePlayback}
+        playMode={playMode}
+        onPlayModeChange={handlePlayModeChange}
+        isTouchDevice={isTouchDevice}
+        isMobileViewport={isMobileViewport}
+        reducedMotion={reducedMotion}
+        onMine={handleMine}
+        canMine={canMine}
+        isMining={isMining}
+        onFileOpen={handleFileOpen}
+        onFileOpenPath={handleMediaSelectPath}
+        fileAccept={`${MEDIA_ACCEPT},${SUBTITLE_ACCEPT}`}
+        fileOpenLabel={dict.fileOpenLabel}
+        externalTime={mpvTime}
+        externalDuration={mpvDuration}
+        nativeRender={isMpvNative}
+      />
       <ScreenshotPreviewDialog
         open={isScreenshotDialogOpen}
         onOpenChange={handleScreenshotDialogClose}
@@ -6437,51 +6453,31 @@ export default function PlayerApp() {
           </ResizablePanel>
         </ResizablePanelGroup>
       ) : hasMedia ? (
-        <div
-          className={`${layoutClass}${speedPanelActive ? ' entei-player-layout--speed' : ''}`}
-        >
+        <div className={layoutClass}>
           <div className="entei-player-media-area">{mediaArea}</div>
-          {speedPanelActive ? (
-            <div
-              className="entei-speed-area"
-              role="region"
-              aria-label={dict.rateLabel}
-            >
-              <PlaybackRatePanel
-                variant="sheet"
-                dict={dict}
-                playbackRate={playbackRate}
-                onPlaybackRateChange={handlePlaybackRateChange}
-                playMode={playMode}
-                onPlayModeChange={handlePlayModeChange}
-                onClose={() => setIsSpeedPanelOpen(false)}
-              />
-            </div>
-          ) : (
-            isRightPanelVisible && (
-              <RightPanel
-                visible={isRightPanelVisible}
-                dict={dict}
-                cues={cues}
-                isLoadingSubtitles={isLoadingSubtitles}
-                activeCueId={activeCueId}
-                activeCueIds={activeCueIds}
-                onCueClick={handleCueClick}
-                onSubtitleSelect={handleSubtitleSelect}
-                subtitleAccept={SUBTITLE_ACCEPT}
-                onSyncSubtitle={handleSyncSubtitle}
-                canSyncSubtitle={!!subtitleTextRef.current}
-                isSyncingSubtitle={isSyncingSubtitle}
-                hideSyncSubtitle={hideSyncSubtitle}
-                onOpenJimakuSearch={
-                  hideJimakuSearch ? undefined : handleOpenJimakuSearch
-                }
-                onMineCue={handleMine}
-                canMineRow={canMineRow}
-                isMining={isMining}
-                subtitleLang={subtitleLang}
-              />
-            )
+          {isRightPanelVisible && (
+            <RightPanel
+              visible={isRightPanelVisible}
+              dict={dict}
+              cues={cues}
+              isLoadingSubtitles={isLoadingSubtitles}
+              activeCueId={activeCueId}
+              activeCueIds={activeCueIds}
+              onCueClick={handleCueClick}
+              onSubtitleSelect={handleSubtitleSelect}
+              subtitleAccept={SUBTITLE_ACCEPT}
+              onSyncSubtitle={handleSyncSubtitle}
+              canSyncSubtitle={!!subtitleTextRef.current}
+              isSyncingSubtitle={isSyncingSubtitle}
+              hideSyncSubtitle={hideSyncSubtitle}
+              onOpenJimakuSearch={
+                hideJimakuSearch ? undefined : handleOpenJimakuSearch
+              }
+              onMineCue={handleMine}
+              canMineRow={canMineRow}
+              isMining={isMining}
+              subtitleLang={subtitleLang}
+            />
           )}
           {subtitleErrorsBlock}
         </div>

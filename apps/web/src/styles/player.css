@@ -3110,22 +3110,40 @@ html.entei-player-immersive.entei-native-video
 }
 
 /* --- Android portrait speed view ---
- * The Gauge button swaps the whole top player UI (controls layer + right
- * panel) for the speed sheet. The sheet is a structural sibling of the media
- * area, laid over the paused picture with a translucent page-black plane so
- * the last frame stays visible underneath while the sliders stay readable. */
-.entei-player-layout--speed {
-  position: relative;
-}
-
+ * The Gauge button swaps ONLY the video frame's picture for the speed sheet.
+ * `.entei-speed-area` sits inside `.entei-player-surface` (the 16:9 frame),
+ * above the paused video element but below the controls layer (z-index 10),
+ * which stays fully rendered and interactive on top. The translucent
+ * page-black plane keeps the paused frame visible underneath while the
+ * sliders stay readable; spacing is compacted so the two sliders and the
+ * close button fit inside the 16:9 rectangle. */
 .entei-speed-area {
   position: absolute;
   inset: 0;
-  z-index: 30;
+  z-index: 5;
   display: flex;
   flex-direction: column;
-  padding-top: var(--entei-safe-top);
+  justify-content: center;
+  overflow: hidden;
   background-color: color-mix(in oklch, var(--entei-bg) 80%, transparent);
+}
+
+.entei-speed-area .entei-rate-sheet {
+  gap: 0;
+  padding: var(--entei-space-8) var(--entei-space-16);
+}
+
+.entei-speed-area .entei-rate-sheet-row--mode {
+  margin-top: var(--entei-space-4);
+}
+
+.entei-speed-area .entei-rate-slider,
+.entei-speed-area .entei-play-mode-slider {
+  padding-block: var(--entei-space-4);
+}
+
+.entei-speed-area .entei-rate-sheet-close {
+  margin-top: var(--entei-space-4);
 }
 
 /* --- Android landscape rate Dialog --- */
