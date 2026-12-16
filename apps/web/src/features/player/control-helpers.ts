@@ -56,7 +56,7 @@ export function resolvePlaybackRate(
 /**
  * Which surface hosts the rate UI when the Gauge button is tapped.
  *   - desktop (and browser): the existing floating Popover, unchanged;
- *   - Android portrait: the RightPanel swaps its body to the speed view;
+ *   - Android portrait: the player UI swaps to the main-area speed sheet;
  *   - Android landscape: a centred Dialog (no side panel to swap there).
  */
 export type RateUiMode = 'popover' | 'panel' | 'dialog';
@@ -64,8 +64,9 @@ export type RateUiMode = 'popover' | 'panel' | 'dialog';
 export function resolveRateUiMode(
   isAndroidPlatform: boolean,
   isLandscape: boolean,
+  isDesktopLayout = false,
 ): RateUiMode {
-  if (!isAndroidPlatform) return 'popover';
+  if (!isAndroidPlatform || isDesktopLayout) return 'popover';
   return isLandscape ? 'dialog' : 'panel';
 }
 

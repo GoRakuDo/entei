@@ -37,31 +37,14 @@ import {
 } from '@/components/player/ui/select';
 import { SubtitlePanel } from '@/components/player/SubtitlePanel';
 import { NadeshikoPanel } from '@/components/player/NadeshikoPanel';
-import { PlaybackRatePanel } from '@/components/player/PlaybackRatePanel';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
-import type { PlayMode } from '@/features/player/control-helpers';
 import type { Dictionary } from '@i18n/types';
 
 type RightPanelTab = 'captions' | 'context';
 
-/** 'speed' (Android portrait) replaces the whole panel body with the speed UI. */
-export type RightPanelView = 'standard' | 'speed';
-
 interface RightPanelProps {
   /** Whether the panel is visible at all (controlled by existing toggle). */
   visible: boolean;
-  /**
-   * Android portrait: 'speed' swaps the panel body for the playback-speed UI
-   * instead of the tab switcher + subtitle/context tabs. The active tab state
-   * is untouched, so closing the speed view restores the previous tab.
-   */
-  view?: RightPanelView;
-  /** Speed view props (same values the PlayerControls rate UI uses). */
-  playbackRate?: number;
-  onPlaybackRateChange?: (rate: number) => void;
-  playMode?: PlayMode;
-  onPlayModeChange?: (mode: PlayMode) => void;
-  onCloseSpeedPanel?: () => void;
   dict: Dictionary['playerUI'];
   /** Subtitle panel props */
   cues: SubtitleCue[];
@@ -93,12 +76,6 @@ interface RightPanelProps {
 
 export function RightPanel({
   visible,
-  view = 'standard',
-  playbackRate = 1,
-  onPlaybackRateChange = () => {},
-  playMode = 'normal',
-  onPlayModeChange = () => {},
-  onCloseSpeedPanel,
   dict,
   cues,
   isLoadingSubtitles = false,
@@ -137,29 +114,6 @@ export function RightPanel({
   );
 
   if (!visible) return null;
-
-  if (view === 'speed') {
-    return (
-      <div className="entei-right-panel-inner">
-        <div
-          id="right-panel-speed"
-          role="region"
-          aria-label={dict.rateLabel}
-          className="entei-right-panel-content"
-        >
-          <PlaybackRatePanel
-            variant="sheet"
-            dict={dict}
-            playbackRate={playbackRate}
-            onPlaybackRateChange={onPlaybackRateChange}
-            playMode={playMode}
-            onPlayModeChange={onPlayModeChange}
-            onClose={onCloseSpeedPanel}
-          />
-        </div>
-      </div>
-    );
-  }
 
   const hasActions = !hideSyncSubtitle || onOpenJimakuSearch !== undefined;
 

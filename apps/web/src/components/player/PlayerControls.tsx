@@ -121,7 +121,9 @@ interface PlayerControlsProps {
   isMobileViewport?: boolean;
   /** Android orientation gate for the rate UI: portrait → panel, landscape → dialog. */
   isLandscape?: boolean;
-  /** Android portrait: toggle the RightPanel's speed view. */
+  /** Desktop layout (>=768px, non-immersive): the rate UI stays the Popover. */
+  isDesktopLayout?: boolean;
+  /** Android portrait: toggle the main-area speed view. */
   onToggleSpeedPanel?: () => void;
   reducedMotion: boolean;
   /** AM-4: Called when the Mine button is pressed. */
@@ -195,6 +197,7 @@ export const PlayerControls = forwardRef<
     isTouchDevice,
     isMobileViewport = false,
     isLandscape = false,
+    isDesktopLayout = false,
     onToggleSpeedPanel,
     reducedMotion,
     onMine,
@@ -842,9 +845,14 @@ export const PlayerControls = forwardRef<
   );
 
   // --- Rate surface ---
-  // Android picks the surface by orientation: portrait swaps the RightPanel
-  // body, landscape opens a centred Dialog. Desktop keeps the Popover.
-  const rateUiMode = resolveRateUiMode(isAndroid(), isLandscape);
+  // Android picks the surface by orientation: portrait swaps the player UI for
+  // the main-area speed sheet, landscape opens a centred Dialog. Desktop keeps
+  // the Popover.
+  const rateUiMode = resolveRateUiMode(
+    isAndroid(),
+    isLandscape,
+    isDesktopLayout,
+  );
 
   // --- Fullscreen (Fix #3: standard + webkit fallback via helpers) ---
   const handleFullscreenToggle = useCallback(

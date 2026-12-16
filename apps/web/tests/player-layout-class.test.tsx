@@ -11,15 +11,14 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
-import { render, cleanup, fireEvent, act } from '@testing-library/react';
+import { render, cleanup, fireEvent, act, screen } from '@testing-library/react';
+import type { Ref } from 'react';
 
 // --- Capture callbacks from mocked PlayerControls ---
 const capture = vi.hoisted(() => ({
   onMediaSelect: null as ((file: File) => void) | null,
   onToggleSubtitlePanel: null as (() => void) | null,
   onToggleSpeedPanel: null as (() => void) | null,
-  onCloseSpeedPanel: null as (() => void) | null,
-  rightPanelView: 'standard',
   isSubtitlePanelVisible: true,
 }));
 
@@ -125,6 +124,22 @@ vi.mock('@/features/player/control-helpers', () => ({
   isControlTarget: vi.fn(() => false),
   BLUR_RESTORE_TIMEOUT_MS: 1000,
   PLAYBACK_RATES: [1],
+  // PlaybackRatePanel (rendered by the Android portrait speed view) needs the
+  // real slider helpers — they are pure and carry no side effects.
+  RATE_SLIDER_MIN: 0.5,
+  RATE_SLIDER_MAX: 2,
+  RATE_SLIDER_STEP: 0.05,
+  quantizePlaybackRate: (rate: number) => rate,
+  resolvePlaybackRate: (current: number, requested: number) =>
+    requested === current ? null : requested,
+  PLAY_MODE_ORDER: ['normal', 'condensed', 'fast-forward'],
+  playModeToSliderIndex: (mode: string) =>
+    Math.max(
+      0,
+      ['normal', 'condensed', 'fast-forward'].indexOf(mode),
+    ),
+  sliderIndexToPlayMode: (index: number) =>
+    ['normal', 'condensed', 'fast-forward'][index] ?? 'normal',
 }));
 
 vi.mock('@/features/player/use-keyboard-shortcuts', () => ({
@@ -242,13 +257,8 @@ vi.mock('@/components/player/MediaPicker', () => ({
 vi.mock('@/components/player/RightPanel', () => ({
   RightPanel: vi.fn((props: Record<string, unknown>) => {
     if (!props.visible) return null;
-    capture.rightPanelView = String(props.view ?? 'standard');
-    capture.onCloseSpeedPanel = props.onCloseSpeedPanel as () => void;
     return (
-      <div
-        data-testid="right-panel"
-        data-view={capture.rightPanelView}
-      >
+      <div data-testid="right-panel">
         RightPanel
       </div>
     );
@@ -267,7 +277,15 @@ vi.mock('@i18n/index', () => ({
             ? 'Hide timeline'
             : prop === 'timelineShow'
               ? 'Show timeline'
-              : '',
+              : prop === 'rateAriaLabel'
+                ? 'Rate'
+                : prop === 'rateLabel'
+                  ? 'Kecepatan'
+                  : prop === 'playModeLabel'
+                    ? 'Mode Pemutaran'
+                    : prop === 'rateCloseLabel'
+                      ? 'Tutup'
+                      : '',
       },
     ),
     reader: { title: '', description: '', status: '' },
@@ -289,14 +307,13 @@ vi.mock('@i18n/locale-events', () => ({
 
 // Import AFTER mocks
 import PlayerApp from '@/components/player/PlayerApp';
+import { VideoPlayer } from '@/components/player/VideoPlayer';
 
 beforeEach(() => {
   vi.useFakeTimers();
   capture.onMediaSelect = null;
   capture.onToggleSubtitlePanel = null;
   capture.onToggleSpeedPanel = null;
-  capture.onCloseSpeedPanel = null;
-  capture.rightPanelView = 'standard';
   capture.isSubtitlePanelVisible = true;
   mocks.runAnkiConnectionFlow.mockReset();
   mocks.ankiConnectClientCtor.mockReset();
@@ -406,7 +423,7 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
     expect(layoutDiv).not.toBeNull();
   });
 
-  it('swaps RightPanel to the speed view without touching the subtitle toggle', async () => {
+  it('swaps the whole top player UI for the speed sheet and Tutup restores it', async () => {
     mocks.runAnkiConnectionFlow.mockResolvedValue({
       decks: ['Japanese'],
       models: ['Basic'],
@@ -421,24 +438,127 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
 
     loadMedia();
 
-    const panel = () =>
-      container
-        .querySelector('[data-testid="right-panel"]')
-        ?.getAttribute('data-view');
-    expect(panel()).toBe('standard');
+    // Standard player: controls layer (title / seek / transport / icons) and
+    // the subtitle right panel are mounted, no speed sheet.
+    expect(container.querySelector('.entei-test-controls')).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="right-panel"]'),
+    ).not.toBeNull();
+    expect(container.querySelector('.entei-speed-area')).toBeNull();
 
-    // Gauge tap on Android portrait: the panel body becomes the speed view.
+    // Gauge tap on Android portrait.
     act(() => {
       capture.onToggleSpeedPanel?.();
     });
-    expect(panel()).toBe('speed');
+
+    // The whole player UI is structurally gone — not CSS-hidden.
+    expect(container.querySelector('.entei-test-controls')).toBeNull();
+    expect(container.querySelector('[data-testid="right-panel"]')).toBeNull();
+
+    // The shared speed sheet takes the main area instead — a direct sibling
+    // of the media area inside the player layout.
+    const layout = container.querySelector('.entei-player-layout--speed');
+    expect(layout).not.toBeNull();
+    expect(
+      layout?.querySelector('.entei-player-media-area > .entei-speed-area'),
+    ).toBeNull();
+    const speedArea = layout?.querySelector('.entei-speed-area') ?? null;
+    expect(speedArea).not.toBeNull();
+    expect(speedArea?.parentElement).toBe(layout);
+    expect(speedArea?.querySelector('.entei-rate-sheet')).not.toBeNull();
+    expect(
+      screen.getByRole('slider', { name: 'Rate' }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('slider', { name: 'Mode Pemutaran' }),
+    ).toBeTruthy();
+    // Media area (the paused video surface) stays mounted behind the sheet.
+    expect(container.querySelector('.entei-player-media-area')).not.toBeNull();
+    // Subtitle toggle state is untouched.
     expect(capture.isSubtitlePanelVisible).toBe(true);
 
-    // Tutup: the panel returns to its standard body.
-    act(() => {
-      capture.onCloseSpeedPanel?.();
+    // Tutup: back to the standard player UI, panel as it was.
+    fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
+    expect(container.querySelector('.entei-speed-area')).toBeNull();
+    expect(container.querySelector('.entei-player-layout--speed')).toBeNull();
+    expect(container.querySelector('.entei-test-controls')).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="right-panel"]'),
+    ).not.toBeNull();
+  });
+
+  it('pauses playback when the speed view opens and never resumes on Tutup', async () => {
+    mocks.runAnkiConnectionFlow.mockResolvedValue({
+      decks: ['Japanese'],
+      models: ['Basic'],
+      requireApiKey: false,
     });
-    expect(panel()).toBe('standard');
+
+    // Mount a real <video> so PlayerApp's callback ref populates its media ref.
+    vi.mocked(VideoPlayer).mockImplementation(((props: {
+      ref?: Ref<HTMLVideoElement>;
+    }) => <video ref={props.ref} />) as never);
+
+    const pauseSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => {});
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play');
+
+    try {
+      const { container } = render(<PlayerApp />);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      loadMedia();
+      expect(container.querySelector('video')).not.toBeNull();
+
+      act(() => {
+        capture.onToggleSpeedPanel?.();
+      });
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
+      // Closing restores the UI but leaves the transport paused.
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+      expect(playSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(VideoPlayer).mockImplementation((() => null) as never);
+    }
+  });
+
+  it('keeps the standard player UI in landscape (speed view is portrait-only)', async () => {
+    mocks.runAnkiConnectionFlow.mockResolvedValue({
+      decks: ['Japanese'],
+      models: ['Basic'],
+      requireApiKey: false,
+    });
+
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(orientation: landscape)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+
+    const { container } = render(<PlayerApp />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    loadMedia();
+
+    act(() => {
+      capture.onToggleSpeedPanel?.();
+    });
+
+    expect(container.querySelector('.entei-speed-area')).toBeNull();
+    expect(container.querySelector('.entei-player-layout--speed')).toBeNull();
+    expect(container.querySelector('.entei-test-controls')).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="right-panel"]'),
+    ).not.toBeNull();
   });
 
   it('switches to --no-panel when Timeline control hides the panel', async () => {

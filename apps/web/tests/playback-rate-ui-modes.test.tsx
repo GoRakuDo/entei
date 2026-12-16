@@ -3,7 +3,8 @@
  * ---------------------------------------------------------------------------
  * Android gets its own rate surfaces while desktop stays untouched:
  *   - desktop           → existing Popover (rate + play-mode sliders),
- *   - Android portrait  → the Gauge button toggles the RightPanel's speed view,
+ *   - Android portrait  → the Gauge button pauses and swaps the whole top
+ *                         player UI for the speed sheet in the main area,
  *   - Android landscape → the Gauge button opens a centred Dialog.
  * All three host the single shared PlaybackRatePanel, so the sliders and the
  * close button are identical wherever the UI appears.
@@ -13,7 +14,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
 import { render, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import type { ComponentProps, RefObject } from 'react';
 import { PlayerControls } from '@/components/player/PlayerControls';
-import { RightPanel } from '@/components/player/RightPanel';
 import { resolveRateUiMode } from '@/features/player/control-helpers';
 import { baseMockDict } from './base-mock-dict';
 
@@ -78,6 +78,9 @@ describe('resolveRateUiMode', () => {
     expect(resolveRateUiMode(false, true)).toBe('popover');
     expect(resolveRateUiMode(true, false)).toBe('panel');
     expect(resolveRateUiMode(true, true)).toBe('dialog');
+    // Android tablets in the desktop layout keep the desktop Popover.
+    expect(resolveRateUiMode(true, false, true)).toBe('popover');
+    expect(resolveRateUiMode(true, true, true)).toBe('popover');
   });
 });
 
@@ -111,7 +114,7 @@ describe('PlayerControls — playback rate UI surfaces', () => {
     expect(onToggleSpeedPanel).not.toHaveBeenCalled();
   });
 
-  it('Android portrait: the Gauge button toggles the RightPanel speed view instead of a Popover/Dialog', () => {
+  it('Android portrait: the Gauge button toggles the main-area speed view instead of a Popover/Dialog', () => {
     setAndroid(true);
     const onToggleSpeedPanel = vi.fn();
     renderControls({ isLandscape: false, onToggleSpeedPanel });
@@ -151,51 +154,5 @@ describe('PlayerControls — playback rate UI surfaces', () => {
       screen.getByRole('button', { name: mockDict.rateCloseLabel }),
     );
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  });
-});
-
-describe('RightPanel — Android portrait speed view', () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  it('replaces the panel body with the shared rate sheet and Tutup closes it', () => {
-    const onCloseSpeedPanel = vi.fn();
-    const { container } = render(
-      <RightPanel
-        visible
-        view="speed"
-        playbackRate={1.8}
-        onPlaybackRateChange={() => {}}
-        playMode="normal"
-        onPlayModeChange={() => {}}
-        onCloseSpeedPanel={onCloseSpeedPanel}
-        dict={mockDict}
-        cues={[]}
-        activeCueId={null}
-        onCueClick={() => {}}
-        onSubtitleSelect={() => {}}
-        subtitleAccept=".srt"
-      />,
-    );
-
-    // Same shared sheet + same sliders as the landscape Dialog.
-    expect(container.querySelector('.entei-rate-sheet')).not.toBeNull();
-    expect(
-      screen.getByRole('slider', { name: mockDict.rateAriaLabel }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole('slider', { name: mockDict.playModeLabel }),
-    ).toBeTruthy();
-    // Current value + active mode name are shown on the right.
-    expect(container.querySelector('.entei-rate-sheet-value')?.textContent).toBe(
-      '1.80x',
-    );
-    expect(screen.getByText(mockDict.playModeNormal)).toBeTruthy();
-
-    fireEvent.click(
-      screen.getByRole('button', { name: mockDict.rateCloseLabel }),
-    );
-    expect(onCloseSpeedPanel).toHaveBeenCalledTimes(1);
   });
 });

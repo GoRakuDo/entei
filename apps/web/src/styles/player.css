@@ -3109,6 +3109,25 @@ html.entei-player-immersive.entei-native-video
   background-color: var(--entei-btn-color);
 }
 
+/* --- Android portrait speed view ---
+ * The Gauge button swaps the whole top player UI (controls layer + right
+ * panel) for the speed sheet. The sheet is a structural sibling of the media
+ * area, laid over the paused picture with a translucent page-black plane so
+ * the last frame stays visible underneath while the sliders stay readable. */
+.entei-player-layout--speed {
+  position: relative;
+}
+
+.entei-speed-area {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--entei-safe-top);
+  background-color: color-mix(in oklch, var(--entei-bg) 80%, transparent);
+}
+
 /* --- Android landscape rate Dialog --- */
 .entei-rate-dialog {
   width: min(90vw, 420px);

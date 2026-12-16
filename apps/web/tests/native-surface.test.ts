@@ -519,8 +519,9 @@ describe('native wallpaper CSS contract', () => {
   it('re-measures the surface when the layout changes', () => {
     // The right panel toggle remounts the media area: without a re-measure
     // the hole keeps the old frame while the picture follows the new one.
-    // isRightPanelVisible covers both the subtitle toggle and the Android
-    // portrait speed view (isSubtitlePanelVisible || speedPanelActive).
+    // isRightPanelVisible covers the subtitle panel toggle (the Android
+    // portrait speed view keeps the media area in place, so it needs no
+    // re-measure).
     expect(playerApp).toMatch(
       /nativeSurfaceSyncRef\.current\?\.\(\);\s*\}, \[isRightPanelVisible/,
     );
