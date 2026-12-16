@@ -4693,20 +4693,20 @@ html.entei-player-immersive .entei-player-audio-area {
   padding-block: 0;
   padding-inline: var(--entei-space-12);
   border-radius: var(--entei-radius-md);
-  /* DESIGN.md: glyph and icon share 1rem; gap is 75% (12px). */
-  font-size: 1rem;
-  gap: calc(1rem * 0.75);
+  /* DESIGN.md: glyph and icon share 0.875rem (14px); gap is 75% (10.5px). */
+  font-size: 0.875rem;
+  gap: calc(0.875rem * 0.75);
 }
 
-/* The leading glyph of each option is 1rem too (the check indicator is
+/* The leading glyph of each option is 0.875rem too (the check indicator is
    nested in its own span, so a direct-child selector keeps it untouched). */
 .entei-right-panel-select-content [role='option'] > svg {
-  width: 1rem;
-  height: 1rem;
+  width: 0.875rem;
+  height: 0.875rem;
 }
 
 .entei-right-panel-select-content [role='option'] + [role='option'] {
-  margin-top: var(--entei-space-8);
+  margin-top: var(--entei-space-4);
 }
 
 /* DO NOT resize Radix's item-aligned frame here.
@@ -4729,7 +4729,7 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-right-panel-dropdown-actions {
   display: flex;
   align-items: stretch;
-  margin-top: var(--entei-space-8);
+  margin-top: var(--entei-space-4);
 }
 
 .entei-right-panel-select-separator {
@@ -4757,9 +4757,9 @@ html.entei-player-immersive .entei-player-audio-area {
   background-color: transparent;
   color: var(--entei-text-secondary);
   /* DESIGN.md: glyph and icon are the same size; gap = 75% of that size. */
-  font-size: 1rem;
+  font-size: 0.875rem;
   font-weight: 500;
-  gap: calc(1rem * 0.75);
+  gap: calc(0.875rem * 0.75);
   white-space: nowrap;
   transition:
     background-color var(--entei-duration-fast) var(--entei-ease-productive),
@@ -4768,8 +4768,8 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 .entei-right-panel-action-btn > svg {
-  width: 1rem;
-  height: 1rem;
+  width: 0.875rem;
+  height: 0.875rem;
 }
 
 .entei-right-panel-action-btn + .entei-right-panel-action-btn {
