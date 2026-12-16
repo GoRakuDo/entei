@@ -17,7 +17,7 @@
  */
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import {
   BrainCircuit,
   Captions,
@@ -99,6 +99,19 @@ export function RightPanel({
   const handleTabChange = useCallback((tab: RightPanelTab) => {
     setActiveTab(tab);
   }, []);
+
+  /* The dropdown lists the ACTIVE tab first. `item-aligned` placement (below)
+   * pins the SELECTED item onto the trigger, so a second-place selection opened
+   * the popup upwards over the title bar and its close button. With the active
+   * entry at the top the popup always unfolds downwards and the trigger stays
+   * uncovered. Switch tabs and the order follows on the next render. */
+  const orderedTabs = useMemo<readonly RightPanelTab[]>(
+    () =>
+      activeTab === 'captions'
+        ? (['captions', 'context'] as const)
+        : (['context', 'captions'] as const),
+    [activeTab],
+  );
 
   if (!visible) return null;
 
@@ -204,14 +217,20 @@ export function RightPanel({
           position="item-aligned"
         >
           <SelectGroup>
-            <SelectItem value="captions">
-              <Captions size={16} aria-hidden="true" />
-              <span>{dict.rightPanelTabCaptions}</span>
-            </SelectItem>
-            <SelectItem value="context">
-              <BrainCircuit size={16} aria-hidden="true" />
-              <span>{dict.contextTabLabel}</span>
-            </SelectItem>
+            {orderedTabs.map((tab) => (
+              <SelectItem key={tab} value={tab}>
+                {tab === 'captions' ? (
+                  <Captions size={16} aria-hidden="true" />
+                ) : (
+                  <BrainCircuit size={16} aria-hidden="true" />
+                )}
+                <span>
+                  {tab === 'captions'
+                    ? dict.rightPanelTabCaptions
+                    : dict.contextTabLabel}
+                </span>
+              </SelectItem>
+            ))}
           </SelectGroup>
           {dropdownActions && (
             <>
