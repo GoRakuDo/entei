@@ -63,7 +63,9 @@ import {
   type CaptionDisplayMode,
   type PlayMode,
 } from '@/features/player/control-helpers';
-import { mpvSeek } from '@/features/player/tauri-bridge';
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from '@/features/player/media-url';
+import { isAndroid, isTauri, mpvSeek } from '@/features/player/tauri-bridge';
+import { acceptToExtensions, pathFileName } from '@/components/player/MediaPicker';
 
 /**
  * Minimum interval between live-scrub seeks while dragging the track.
@@ -121,6 +123,13 @@ interface PlayerControlsProps {
   isMining?: boolean;
   /** Called when the file-open button selects a file (routed by PlayerApp). */
   onFileOpen?: (file: File) => void;
+  /**
+   * Tauri desktop only: the native dialog pick as an absolute path + basename.
+   * A WebView2 `<input type=file>` never exposes the path (tauri#11156), so the
+   * pick can only reach the HTML element — which cannot decode HEVC 4:4:4
+   * 10-bit, leaving audio-only playback. This route sends the path to libmpv.
+   */
+  onFileOpenPath?: (path: string, name: string) => void;
   /** Accept attribute for the file input. */
   fileAccept?: string;
   /** Localized aria-label for the file-open button. */
@@ -181,6 +190,7 @@ export const PlayerControls = forwardRef<
     canMine,
     isMining,
     onFileOpen,
+    onFileOpenPath,
     fileAccept,
     fileOpenLabel,
     externalTime = null,
@@ -267,10 +277,47 @@ export const PlayerControls = forwardRef<
   }, [mediaName]);
 
   // --- File open handler ---
-  const handleFileOpenClick = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-    fileInputRef.current?.click();
-  }, []);
+  // Desktop routes the pick through the native dialog so an absolute path
+  // reaches libmpv (a WebView2 file input yields a `File` with no path, which
+  // can only feed the HTML element — audio-only for HEVC 4:4:4 10-bit).
+  // Android and the browser keep the `<input type=file>` flow unchanged.
+  const handleFileOpenClick = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (onFileOpenPath && isTauri() && !isAndroid()) {
+        void (async () => {
+          try {
+            const { open } = await import('@tauri-apps/plugin-dialog');
+            const label = fileOpenLabel ?? '';
+            // Only media extensions: this app has no path-based subtitle
+            // reader on desktop (subtitles go through the subtitle panel's
+            // own input), so offering `.srt` here would load one as media.
+            const extensions = acceptToExtensions(fileAccept ?? '').filter(
+              (ext) => VIDEO_EXTENSIONS.has(ext) || AUDIO_EXTENSIONS.has(ext),
+            );
+            const picked = await open({
+              multiple: false,
+              directory: false,
+              title: label,
+              ...(extensions.length > 0
+                ? { filters: [{ name: label, extensions }] }
+                : {}),
+            });
+            if (typeof picked === 'string' && picked.length > 0) {
+              onFileOpenPath(picked, pathFileName(picked));
+            }
+            // A cancelled dialog selects nothing — same as a cancelled input.
+          } catch {
+            // Dialog plugin unavailable: keep the browser picker reachable.
+            fileInputRef.current?.click();
+          }
+        })();
+        return;
+      }
+      fileInputRef.current?.click();
+    },
+    [fileAccept, fileOpenLabel, onFileOpenPath],
+  );
 
   // --- Measure chrome heights → CSS vars on the player surface ---
   // While the controls are visible, the subtitle overlay retreats out from

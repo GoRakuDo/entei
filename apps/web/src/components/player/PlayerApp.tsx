@@ -6065,6 +6065,7 @@ export default function PlayerApp() {
         canMine={canMine}
         isMining={isMining}
         onFileOpen={handleFileOpen}
+        onFileOpenPath={handleMediaSelectPath}
         fileAccept={`${MEDIA_ACCEPT},${SUBTITLE_ACCEPT}`}
         fileOpenLabel={dict.fileOpenLabel}
         externalTime={mpvTime}
