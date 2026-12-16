@@ -150,13 +150,13 @@ describe('player.css — mobile portrait two-row split', () => {
     expect(contentRule).toContain('overflow-x: hidden');
     expect(contentRule).toContain('min-height: 0');
 
-    const tabsRule = ruleDecls(portraitBody, '.entei-right-panel-tabs-bar');
-    expect(tabsRule).not.toBeNull();
-    expect(tabsRule).toContain('position: static');
-    expect(tabsRule).toContain('top: auto');
-    expect(tabsRule).toContain('z-index: auto');
-    expect(tabsRule).not.toContain('sticky');
-    expect(tabsRule).not.toContain('var(--entei-sticky-player-height');
+    // The bar needs no portrait rule of its own: the box (column flex stack,
+    // full width, inset, hairline) comes from the shared <768px block and the
+    // sticky position + `--entei-surface` plane are scoped to the landscape
+    // query, so the strip is static here by construction. A portrait rule that
+    // rewrites `position: static` and repaints the slab is exactly the defect
+    // that made the strip a navy step under the picture.
+    expect(ruleDecls(portraitBody, '.entei-right-panel-tabs-bar')).toBeNull();
   });
 
   it('restores the Radix viewport scroller (page-scroll patch is gone)', () => {

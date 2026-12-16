@@ -4667,11 +4667,17 @@ html.entei-player-immersive .entei-player-audio-area {
   outline-offset: -2px;
 }
 
-/* The dropdown is positioned `item-aligned` (selected item overlays the
-   trigger), which drops the popper viewport's trigger-width floor — the panel
-   switcher needs the full panel width so the action row inside it fits. */
+/* `item-aligned` placement NEVER defines `--radix-select-trigger-width` (only
+   the popper position does), so `min-width: var(--radix-select-trigger-width)`
+   here computed to `auto` — a dead declaration that left the popup's width
+   purely its own max-content (measured 250px on a 360px screen, while the
+   trigger was 121.94px wide). The correct width needs no override at all: it
+   comes from Radix's own item-aligned maths, which writes
+   `minWidth = triggerWidth + leftDelta` on the fixed wrapper and clamps the
+   wrapper's `left` to the content margin. A trigger that genuinely spans its
+   surface (see the mobile `.entei-right-panel-tabs-bar` column flex stack) makes
+   the popup span that same surface: measured 345px inside the 360px screen. */
 .entei-right-panel-select-content {
-  min-width: var(--radix-select-trigger-width);
   /* Generous shadcn-style corners for the panel switcher dropdown. */
   border-radius: var(--entei-radius-lg);
 }
@@ -4959,18 +4965,20 @@ html.entei-player-immersive .entei-player-audio-area {
     justify-content: center;
   }
 
-  /* Mobile tab bar wrapper: sticky below the sticky player media area,
-     providing a full-width solid background so scrolled content passes
-     underneath without bleeding through margins. The inner switcher keeps its
-     surface styling. Must override desktop display:contents with
-     display:block so the element generates a box for sticky & padding. */
+  /* Mobile tab bar wrapper. On desktop this element is `display: contents`
+     (the switcher is a direct child of the column-flex panel), so it only owns
+     a box on mobile — and that box must reproduce the SAME box model: a column
+     flex stack, because the trigger's width comes from its
+     `align-self: stretch`. A `display: block` wrapper drops that stretch and
+     collapses the switcher to its label width (measured 121.94px inside a
+     336px strip), which in turn collapsed the item-aligned dropdown to its own
+     max-content (250px on a 360px screen).
+     Everything declared here is shared by both mobile orientations: the
+     sticky position and the opaque plane are landscape-only (block below). */
   .entei-right-panel-tabs-bar {
-    display: block;
-    position: sticky;
-    top: var(--entei-sticky-player-height, 0px);
-    z-index: 24;
+    display: flex;
+    flex-direction: column;
     width: 100%;
-    background-color: var(--entei-surface);
     padding: var(--entei-space-8) var(--entei-space-12);
     border-bottom: 1px solid oklch(0% 0 0deg / 0.08);
   }
@@ -4980,6 +4988,22 @@ html.entei-player-immersive .entei-player-audio-area {
   .entei-right-panel-select-trigger {
     min-width: 0;
     margin: 0;
+  }
+}
+
+/* Mobile NON-portrait (narrow landscape window) is the only mobile layout whose
+   page still scrolls UNDER the tab bar, so that is the one place the bar has to
+   be sticky AND to paint an opaque plane for the content sliding beneath it.
+   The portrait layout pins the bar inside the fixed two-row grid with nothing
+   passing under it, so it paints nothing: the `--entei-surface` slab it used to
+   carry was a leftover of THIS sticky design and showed as a navy step between
+   the picture and the panel's own `--entei-bg`. */
+@media (max-width: 767px) and (orientation: landscape) {
+  .entei-right-panel-tabs-bar {
+    position: sticky;
+    top: var(--entei-sticky-player-height, 0px);
+    z-index: 24;
+    background-color: var(--entei-surface);
   }
 }
 
@@ -5071,20 +5095,12 @@ html.entei-player-immersive .entei-player-audio-area {
     max-height: none;
   }
 
-  /* The tab bar is a static strip inside the panel column now: it no longer
-     has to hover below a sticky picture, so no sticky, no offset, no
-     stacking level of its own. */
-  .entei-right-panel-tabs-bar {
-    display: block;
-    position: static;
-    top: auto;
-    z-index: auto;
-    width: 100%;
-    background-color: var(--entei-surface);
-    padding: var(--entei-space-8) var(--entei-space-12);
-    border-bottom: 1px solid oklch(0% 0 0deg / 0.08);
-  }
-
+  /* The bar needs no portrait rule of its own any more. Its box (column flex
+     stack, full width, inset, hairline) comes from the shared <768px block, and
+     the sticky position + opaque plane are scoped to the landscape query — so
+     here the strip is simply part of the panel surface. Leaving a `static`
+     rewrite plus a `--entei-surface` fill in this block is what made the strip
+     a lighter slab with a visible step under it. */
   .entei-right-panel-select-trigger {
     margin: 0;
   }
