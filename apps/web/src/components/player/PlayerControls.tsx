@@ -1003,21 +1003,25 @@ export const PlayerControls = forwardRef<
           )}
 
           {/* Fix #13: Timeline button hidden via CSS in landscape immersive */}
-          <button
-            type="button"
-            className="entei-controls-btn entei-controls-timeline-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSubtitlePanel();
-            }}
-            aria-pressed={isSubtitlePanelVisible}
-            aria-label={
-              isSubtitlePanelVisible ? dict.timelineHide : dict.timelineShow
-            }
-            title={dict.timelineToggle}
-          >
-            <Timeline size={18} />
-          </button>
+          {/* Android: the bottom `[≡] Subtitle` panel is always available,
+              so the top-right Timeline toggle is not rendered at all. */}
+          {!isAndroid() && (
+            <button
+              type="button"
+              className="entei-controls-btn entei-controls-timeline-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSubtitlePanel();
+              }}
+              aria-pressed={isSubtitlePanelVisible}
+              aria-label={
+                isSubtitlePanelVisible ? dict.timelineHide : dict.timelineShow
+              }
+              title={dict.timelineToggle}
+            >
+              <Timeline size={18} />
+            </button>
+          )}
         </div>
       </div>
 
