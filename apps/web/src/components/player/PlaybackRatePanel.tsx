@@ -127,40 +127,44 @@ export function PlaybackRatePanel({
   if (variant === 'sheet') {
     return (
       <div className="entei-rate-sheet">
-        <div className="entei-rate-sheet-row">
-          <span className="entei-rate-sheet-label">{dict.rateLabel}</span>
-          <span className="entei-rate-sheet-value" aria-hidden="true">
-            {displayRate.toFixed(2)}x
-          </span>
+        <div className="entei-rate-sheet-group">
+          <div className="entei-rate-sheet-row">
+            <span className="entei-rate-sheet-label">{dict.rateLabel}</span>
+            <span className="entei-rate-sheet-value" aria-hidden="true">
+              {displayRate.toFixed(2)}x
+            </span>
+          </div>
+          <Slider
+            className="entei-rate-slider entei-rate-sheet-slider"
+            value={[displayRate]}
+            min={RATE_SLIDER_MIN}
+            max={RATE_SLIDER_MAX}
+            step={RATE_SLIDER_STEP}
+            onValueChange={handleRateSlide}
+            onValueCommit={handleRateCommit}
+            aria-label={dict.rateAriaLabel}
+            ariaValueText={`${displayRate.toFixed(2)}x`}
+          />
         </div>
-        <Slider
-          className="entei-rate-slider entei-rate-sheet-slider"
-          value={[displayRate]}
-          min={RATE_SLIDER_MIN}
-          max={RATE_SLIDER_MAX}
-          step={RATE_SLIDER_STEP}
-          onValueChange={handleRateSlide}
-          onValueCommit={handleRateCommit}
-          aria-label={dict.rateAriaLabel}
-          ariaValueText={`${displayRate.toFixed(2)}x`}
-        />
-        <div className="entei-rate-sheet-row entei-rate-sheet-row--mode">
-          <span className="entei-rate-sheet-label">{dict.playModeLabel}</span>
-          <span className="entei-rate-sheet-value" aria-hidden="true">
-            {playModeLabels[activePlayMode]}
-          </span>
+        <div className="entei-rate-sheet-group">
+          <div className="entei-rate-sheet-row entei-rate-sheet-row--mode">
+            <span className="entei-rate-sheet-label">{dict.playModeLabel}</span>
+            <span className="entei-rate-sheet-value" aria-hidden="true">
+              {playModeLabels[activePlayMode]}
+            </span>
+          </div>
+          <Slider
+            className="entei-play-mode-slider entei-rate-sheet-mode-slider"
+            value={[modeSliderValue]}
+            min={0}
+            max={PLAY_MODE_ORDER.length - 1}
+            step={1}
+            onValueChange={handlePlayModeSlide}
+            onValueCommit={handlePlayModeCommit}
+            aria-label={dict.playModeLabel}
+            ariaValueText={playModeLabels[activePlayMode]}
+          />
         </div>
-        <Slider
-          className="entei-play-mode-slider entei-rate-sheet-mode-slider"
-          value={[modeSliderValue]}
-          min={0}
-          max={PLAY_MODE_ORDER.length - 1}
-          step={1}
-          onValueChange={handlePlayModeSlide}
-          onValueCommit={handlePlayModeCommit}
-          aria-label={dict.playModeLabel}
-          ariaValueText={playModeLabels[activePlayMode]}
-        />
         {onClose && (
           <button
             type="button"

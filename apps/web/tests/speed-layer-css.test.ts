@@ -60,6 +60,19 @@ describe('speed layer CSS contract', () => {
     expect(decls).toContain('margin-inline: auto');
   });
 
+  it('spreads the three sheet blocks automatically with the frame height', () => {
+    const area = ruleDecls(flatCss, '.entei-speed-area');
+    expect(area).toContain('container-type: size');
+    const sheet = ruleDecls(flatCss, '.entei-speed-area .entei-rate-sheet');
+    expect(sheet).toContain('height: 100%');
+    expect(sheet).toContain('justify-content: space-between');
+    const slider = ruleDecls(
+      flatCss,
+      '.entei-speed-area .entei-rate-slider, .entei-speed-area .entei-play-mode-slider',
+    );
+    expect(slider).toContain('cqh');
+  });
+
   it('has no Dialog/modal rate surface (.entei-rate-dialog removed)', () => {
     expect(flatCss).not.toContain('.entei-rate-dialog');
   });

@@ -3118,7 +3118,14 @@ html.entei-player-immersive.entei-native-video
  * icons, no seek bar and no transport buttons can overlap the sheet. The
  * paused video stays mounted behind the opaque plane. There is no Dialog
  * (modal) surface: landscape uses the same frame overlay, with the sheet
- * centred at a comfortable reading width. */
+ * centred at a comfortable reading width.
+ *
+ * The frame height varies wildly (a 360px-wide portrait 16:9 frame is only
+ * ~202px tall, a landscape frame is 360px+) so the sheet never hard-codes
+ * per-orientation pixel values: `.entei-speed-area` is a size query container
+ * and the three blocks (Kecepatan / Mode Pemutaran / Tutup) are spread to
+ * fill the frame with `space-between`, while the slider padding and inner
+ * gaps scale with `cqh` (clamped to the 8px token grid). */
 .entei-speed-area {
   position: absolute;
   inset: 0;
@@ -3126,9 +3133,10 @@ html.entei-player-immersive.entei-native-video
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: var(--entei-space-16);
+  padding: var(--entei-space-12) var(--entei-space-16);
   overflow: hidden;
   background-color: var(--entei-bg);
+  container-type: size;
 }
 
 .entei-player-surface--speed .entei-controls-layer {
@@ -3138,27 +3146,33 @@ html.entei-player-immersive.entei-native-video
 .entei-speed-area .entei-rate-sheet {
   width: min(100%, 520px);
   max-width: 520px;
+  height: 100%;
   margin-inline: auto;
-  gap: 0;
+  justify-content: space-between;
+  gap: clamp(var(--entei-space-4), 2cqh, var(--entei-space-12));
   padding: 0;
 }
 
-.entei-speed-area .entei-rate-sheet-row--mode {
-  margin-top: var(--entei-space-20);
+/* One label+slider block: the row stays tight to its own slider so only the
+ * three blocks spread apart. */
+.entei-speed-area .entei-rate-sheet-group {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(var(--entei-space-2), 1.5cqh, var(--entei-space-8));
 }
 
+/* 44px touch target at landscape height, tightened automatically when the
+ * frame is short (202px portrait frame → ~6px padding). */
+.entei-speed-area .entei-rate-slider,
+.entei-speed-area .entei-play-mode-slider {
+  padding-block: clamp(var(--entei-space-2), 4cqh, var(--entei-space-16));
+}
+
+/* `space-between` owns the block gaps inside the speed overlay, so the base
+ * sheet margins would double them. */
+.entei-speed-area .entei-rate-sheet-row--mode,
 .entei-speed-area .entei-rate-sheet-close {
-  margin-top: var(--entei-space-20);
-}
-
-/* Landscape: the speed sheet sits inside a much taller frame (>= 360px high),
- * so the 20px portrait rhythm reads cramped between the empty top/bottom bands.
- * Open the two vertical gaps to 32px; portrait keeps --entei-space-20. */
-@media (orientation: landscape) {
-  .entei-speed-area .entei-rate-sheet-row--mode,
-  .entei-speed-area .entei-rate-sheet-close {
-    margin-top: var(--entei-space-32);
-  }
+  margin-top: 0;
 }
 
 /* --- Fullscreen Error Feedback --- */
