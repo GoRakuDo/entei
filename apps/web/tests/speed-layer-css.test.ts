@@ -7,7 +7,7 @@
  * only Kecepatan / Mode Pemutaran / Tutup. These tests pin the contract:
  *   1. the controls layer is display:none while --speed is active;
  *   2. the opaque speed area fills the frame (inset 0 + var(--entei-bg));
- *   3. the sheet is centred at a bounded reading width (landscape is wide);
+ *   3. the sheet is centred at a bounded reading width with a bounded block gap;
  *   4. there is no Dialog (.entei-rate-dialog) surface any more;
  *   5. the old bad hacks (340px frame growth, 72px/96px control-avoiding
  *      padding) never come back.
@@ -60,12 +60,16 @@ describe('speed layer CSS contract', () => {
     expect(decls).toContain('margin-inline: auto');
   });
 
-  it('spreads the three sheet blocks automatically with the frame height', () => {
+  it('centres the three sheet blocks with a bounded gap that scales with the frame height', () => {
     const area = ruleDecls(flatCss, '.entei-speed-area');
     expect(area).toContain('container-type: size');
     const sheet = ruleDecls(flatCss, '.entei-speed-area .entei-rate-sheet');
     expect(sheet).toContain('height: 100%');
-    expect(sheet).toContain('justify-content: space-between');
+    expect(sheet).toContain('justify-content: center');
+    // The block gap stays bounded instead of being stretched across the frame
+    // (space-between blew the 88px blanks into the landscape layout).
+    expect(sheet).not.toContain('space-between');
+    expect(sheet).toMatch(/gap: clamp\([^;]*cqh[^;]*\)/);
     const slider = ruleDecls(
       flatCss,
       '.entei-speed-area .entei-rate-slider, .entei-speed-area .entei-play-mode-slider',

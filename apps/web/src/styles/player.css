@@ -3123,9 +3123,9 @@ html.entei-player-immersive.entei-native-video
  * The frame height varies wildly (a 360px-wide portrait 16:9 frame is only
  * ~202px tall, a landscape frame is 360px+) so the sheet never hard-codes
  * per-orientation pixel values: `.entei-speed-area` is a size query container
- * and the three blocks (Kecepatan / Mode Pemutaran / Tutup) are spread to
- * fill the frame with `space-between`, while the slider padding and inner
- * gaps scale with `cqh` (clamped to the 8px token grid). */
+ * and the three blocks (Kecepatan / Mode Pemutaran / Tutup) stay centred with
+ * a steady gap that scales with `cqh` (clamped to the 8px token grid), so a
+ * tall landscape frame keeps its spacing instead of stretching it apart. */
 .entei-speed-area {
   position: absolute;
   inset: 0;
@@ -3148,13 +3148,13 @@ html.entei-player-immersive.entei-native-video
   max-width: 520px;
   height: 100%;
   margin-inline: auto;
-  justify-content: space-between;
-  gap: clamp(var(--entei-space-4), 2cqh, var(--entei-space-12));
+  justify-content: center;
+  gap: clamp(var(--entei-space-16), 8cqh, var(--entei-space-24));
   padding: 0;
 }
 
 /* One label+slider block: the row stays tight to its own slider so only the
- * three blocks spread apart. */
+ * three blocks separate. */
 .entei-speed-area .entei-rate-sheet-group {
   display: flex;
   flex-direction: column;
@@ -3168,7 +3168,7 @@ html.entei-player-immersive.entei-native-video
   padding-block: clamp(var(--entei-space-2), 4cqh, var(--entei-space-16));
 }
 
-/* `space-between` owns the block gaps inside the speed overlay, so the base
+/* The sheet gap owns the block gaps inside the speed overlay, so the base
  * sheet margins would double them. */
 .entei-speed-area .entei-rate-sheet-row--mode,
 .entei-speed-area .entei-rate-sheet-close {
