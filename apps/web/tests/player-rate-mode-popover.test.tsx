@@ -62,6 +62,9 @@ function renderControls(overrides: Partial<ControlsProps> = {}) {
       onPlaybackRateChange={() => {}}
       onTogglePlayback={() => {}}
       isTouchDevice={false}
+      // This suite exercises the wide-desktop Popover surface.
+      isDesktopLayout
+      isMobileViewport={false}
       reducedMotion={false}
       {...overrides}
     />,

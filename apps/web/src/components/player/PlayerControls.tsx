@@ -119,9 +119,9 @@ interface PlayerControlsProps {
   isTouchDevice: boolean;
   /** Mobile viewport hides volume controls; desktop touch devices stay unchanged. */
   isMobileViewport?: boolean;
-  /** Android orientation gate for the rate UI: portrait → panel, landscape → dialog. */
+  /** Orientation gate for the rate UI: portrait → panel, landscape → dialog. */
   isLandscape?: boolean;
-  /** Desktop layout (>=768px, non-immersive): the rate UI stays the Popover. */
+  /** Desktop layout (>=768px, non-immersive): only then may the rate UI stay the Popover. */
   isDesktopLayout?: boolean;
   /** Android portrait: toggle the main-area speed view. */
   onToggleSpeedPanel?: () => void;
@@ -845,13 +845,15 @@ export const PlayerControls = forwardRef<
   );
 
   // --- Rate surface ---
-  // Android picks the surface by orientation: portrait swaps the player UI for
-  // the main-area speed sheet, landscape opens a centred Dialog. Desktop keeps
-  // the Popover.
+  // Wide desktop (desktop layout, non-Android, non-mobile viewport) keeps the
+  // floating Popover. Anything that is Android OR a narrow/mobile viewport
+  // picks the surface by orientation: portrait swaps the player UI for the
+  // main-area speed sheet, landscape opens a centred Dialog.
   const rateUiMode = resolveRateUiMode(
     isAndroid(),
     isLandscape,
     isDesktopLayout,
+    isMobileViewport,
   );
 
   // --- Fullscreen (Fix #3: standard + webkit fallback via helpers) ---
@@ -1123,9 +1125,10 @@ export const PlayerControls = forwardRef<
           </div>
 
           <div className="entei-controls-bottom-right">
-            {/* Rate — icon only. Desktop keeps the Popover; Android portrait
-                toggles the RightPanel speed view; Android landscape opens the
-                centred rate Dialog. All three host PlaybackRatePanel. */}
+            {/* Rate — icon only. Wide desktop keeps the Popover; Android or a
+                narrow/mobile viewport toggles the RightPanel speed view in
+                portrait and opens the centred rate Dialog in landscape. All
+                three host PlaybackRatePanel. */}
             {rateUiMode === 'popover' && (
               <Popover open={isRateOpen} onOpenChange={setIsRateOpen}>
                 <PopoverTrigger asChild>

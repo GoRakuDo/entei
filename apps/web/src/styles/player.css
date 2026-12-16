@@ -3151,10 +3151,31 @@ html.entei-player-immersive.entei-native-video
   margin-top: var(--entei-space-20);
 }
 
-/* --- Android landscape rate Dialog --- */
+/* --- Narrow / landscape rate Dialog ---
+ * Centred dialog shared by landscape phones (e.g. a 360px-tall viewport) and
+ * narrow desktop windows (`resolveRateUiMode` → 'dialog'). The panel must fit
+ * inside the short viewport without an internal scrollbar and stay optically
+ * balanced: the 20/24px padding, 16px section gap and 20px close-button gap
+ * mirror the handwritten mockup. */
 .entei-rate-dialog {
   width: min(90vw, 420px);
   max-width: 420px;
+  /* 85vh on a 360px-tall landscape screen is 306px; the panel content is
+     ~250px, so this cap keeps the card centred with air around it. */
+  max-height: calc(100dvh - var(--entei-space-32));
+}
+
+.entei-rate-dialog .entei-rate-sheet {
+  gap: var(--entei-space-8);
+  padding: var(--entei-space-20) var(--entei-space-24);
+}
+
+.entei-rate-dialog .entei-rate-sheet-row--mode {
+  margin-top: var(--entei-space-16);
+}
+
+.entei-rate-dialog .entei-rate-sheet-close {
+  margin-top: var(--entei-space-20);
 }
 
 /* --- Fullscreen Error Feedback --- */
