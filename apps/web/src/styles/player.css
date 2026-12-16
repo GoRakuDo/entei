@@ -3139,7 +3139,7 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-speed-area .entei-rate-sheet-row--mode {
-  margin-top: var(--entei-space-12);
+  margin-top: var(--entei-space-20);
 }
 
 .entei-speed-area .entei-rate-slider,
@@ -3148,7 +3148,7 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-speed-area .entei-rate-sheet-close {
-  margin-top: var(--entei-space-12);
+  margin-top: var(--entei-space-20);
 }
 
 /* --- Android landscape rate Dialog --- */
