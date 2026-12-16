@@ -3110,17 +3110,13 @@ html.entei-player-immersive.entei-native-video
 }
 
 /* --- Android portrait speed view ---
- * The Gauge button swaps ONLY the video frame's picture for the speed sheet.
- * `.entei-speed-area` sits inside `.entei-player-surface` (the media frame),
- * above the paused video element but below the controls layer (z-index 10),
- * which stays fully rendered and interactive on top. The opaque page-black
- * plane fully hides the paused frame underneath so the sliders stay readable.
- *
- * A 16:9 frame (~202px on a 360px-wide phone) cannot hold the title bar
- * (~60px), the sheet (~158px) and the transport controls (~88px) without
- * overlap, so while the speed view is open the frame itself grows to 340px
- * (`entei-player-surface--speed` below). Only the frame grows; the sheet
- * stays inside it and pads past the two control bands. */
+ * The Gauge button swaps the WHOLE video frame for the speed layer: the
+ * opaque `.entei-speed-area` covers `.entei-player-surface` (the media frame)
+ * and the controls layer is hidden outright
+ * (`.entei-player-surface--speed .entei-controls-layer { display: none; }`),
+ * so only Kecepatan / Mode Pemutaran / Tutup are visible — no title bar, no
+ * icons, no seek bar and no transport buttons can overlap the sheet. The
+ * paused video stays mounted behind the opaque plane. */
 .entei-speed-area {
   position: absolute;
   inset: 0;
@@ -3128,20 +3124,22 @@ html.entei-player-immersive.entei-native-video
   display: flex;
   flex-direction: column;
   justify-content: center;
-  /* Title bar: 16px inset + 44px buttons (+12 slack); bottom controls:
-     16px inset + 24px seek + 4px gap + 44px row (+8 slack). */
-  padding: 72px 0 96px;
+  padding: var(--entei-space-16);
   overflow: hidden;
   background-color: var(--entei-bg);
 }
 
+.entei-player-surface--speed .entei-controls-layer {
+  display: none;
+}
+
 .entei-speed-area .entei-rate-sheet {
   gap: 0;
-  padding: var(--entei-space-8) var(--entei-space-16);
+  padding: 0;
 }
 
 .entei-speed-area .entei-rate-sheet-row--mode {
-  margin-top: var(--entei-space-4);
+  margin-top: var(--entei-space-12);
 }
 
 .entei-speed-area .entei-rate-slider,
@@ -3150,7 +3148,7 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-speed-area .entei-rate-sheet-close {
-  margin-top: var(--entei-space-4);
+  margin-top: var(--entei-space-12);
 }
 
 /* --- Android landscape rate Dialog --- */
@@ -5187,14 +5185,6 @@ html.entei-player-immersive .entei-player-audio-area {
     z-index: 25;
     width: 100%;
     background-color: var(--entei-black-950);
-  }
-
-  /* Android portrait speed view: the frame grows past 16:9 so the title bar,
-     the speed sheet and the transport controls stack without overlapping.
-     Only the frame grows; the sheet stays inside it. */
-  .entei-player-surface--speed .entei-player-video-wrapper {
-    aspect-ratio: auto;
-    height: 340px;
   }
 
   .entei-right-panel-inner {

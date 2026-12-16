@@ -578,10 +578,12 @@ export default function PlayerApp() {
   const [isLandscape, setIsLandscape] = useState(false);
 
   // --- Android portrait speed view ---
-  // Tapping the Gauge button swaps ONLY the video frame's picture for the
-  // speed sheet (overlaid inside the 16:9 media surface, under the always-on
-  // controls layer). The controls, right panel and subtitle toggle stay
-  // untouched, and the paused video frame remains behind the sheet.
+  // Tapping the Gauge button replaces the WHOLE video frame with the speed
+  // layer: the opaque speed sheet covers the frame and the controls layer
+  // (title bar, icons, seek bar, transport / CC / fullscreen) is hidden via
+  // `.entei-player-surface--speed .entei-controls-layer { display: none }`.
+  // The right panel and subtitle toggle stay untouched, and the paused video
+  // frame remains behind the sheet.
   const [isSpeedPanelOpen, setIsSpeedPanelOpen] = useState(false);
   // In landscape the rate UI is a centred Dialog owned by PlayerControls and
   // in the desktop layout it stays the Popover, so the frame speed view only
@@ -6068,10 +6070,11 @@ export default function PlayerApp() {
             </p>
           </div>
         )}
-      {/* Android portrait speed view: the video frame's picture area (the 16:9
-          media surface) is covered by the speed sheet. The video element stays
-          mounted and paused behind it, and the controls layer stays on top so
-          title / icons / seek bar / transport / CC / fullscreen are untouched. */}
+      {/* Android portrait speed view: the whole video frame is covered by the
+          speed layer (Kecepatan / Mode Pemutaran / Tutup only). The video
+          element stays mounted and paused behind it, and the controls layer
+          is hidden by CSS while `.entei-player-surface--speed` is set, so no
+          title / button can overlap the sheet. */}
       {speedPanelActive && (
         <div
           className="entei-speed-area"

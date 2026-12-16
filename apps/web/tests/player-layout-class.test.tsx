@@ -451,7 +451,9 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
       capture.onToggleSpeedPanel?.();
     });
 
-    // The controls layer and right panel are KEPT in the DOM.
+    // The controls layer stays MOUNTED (state preserved) but the surface gets
+    // the --speed class whose CSS hides it completely; the right panel is
+    // untouched.
     expect(container.querySelector('.entei-test-controls')).not.toBeNull();
     expect(
       container.querySelector('[data-testid="right-panel"]'),
@@ -465,6 +467,11 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
     const surface = container.querySelector('.entei-player-surface');
     const speedArea = container.querySelector('.entei-speed-area');
     expect(mediaArea).not.toBeNull();
+    expect(surface).not.toBeNull();
+    // The --speed class hides the controls layer and drops on Tutup.
+    expect(surface?.classList.contains('entei-player-surface--speed')).toBe(
+      true,
+    );
     expect(speedArea).not.toBeNull();
     expect(speedArea?.parentElement).toBe(surface);
     expect(mediaArea?.contains(speedArea as Node)).toBe(true);
@@ -477,9 +484,13 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
     // The media surface (the 16:9 video frame) stays mounted behind the sheet.
     expect(surface).not.toBeNull();
 
-    // Tutup: the speed sheet disappears, everything else was never removed.
+    // Tutup: the speed sheet disappears, the --speed class is dropped so the
+    // controls layer shows again, everything else was never removed.
     fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
     expect(container.querySelector('.entei-speed-area')).toBeNull();
+    expect(surface?.classList.contains('entei-player-surface--speed')).toBe(
+      false,
+    );
     expect(container.querySelector('.entei-test-controls')).not.toBeNull();
     expect(
       container.querySelector('[data-testid="right-panel"]'),
