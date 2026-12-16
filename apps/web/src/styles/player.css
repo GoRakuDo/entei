@@ -4722,7 +4722,8 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-right-panel-dropdown-actions {
   display: flex;
   align-items: stretch;
-  margin-top: var(--entei-space-4);
+  /* The action group gets a slightly larger top gap than the panel options. */
+  margin-top: var(--entei-space-8);
 }
 
 .entei-right-panel-select-separator {
