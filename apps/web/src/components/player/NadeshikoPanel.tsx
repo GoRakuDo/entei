@@ -1049,33 +1049,38 @@ export function NadeshikoPanel({ dict }: NadeshikoPanelProps) {
 
   return (
     <div className="entei-nadeshiko-root">
-      <form
-        className="entei-nadeshiko-form"
-        onSubmit={handleSearch}
-        aria-label={dict.contextSearchAriaLabel}
-      >
-        <ButtonGroup className="entei-nadeshiko-form-group">
-          <Input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={dict.contextSearchPlaceholder}
-            aria-label={dict.contextSearchPlaceholder}
-            disabled={loading}
-          />
-          <Button
-            type="submit"
-            size="sm"
-            variant="outline"
-            className="entei-nadeshiko-search-btn"
-            disabled={loading || query.trim().length === 0}
-            aria-label={dict.contextSearchButton}
-            title={dict.contextSearchButton}
-          >
-            <Search size={16} aria-hidden="true" />
-          </Button>
-        </ButtonGroup>
-      </form>
+      {/* Don't offer a search box until an API key exists — otherwise the
+          user types a query that can never be submitted (the key-missing
+          banner below owns the screen in that state). */}
+      {error?.kind !== 'key-missing' && (
+        <form
+          className="entei-nadeshiko-form"
+          onSubmit={handleSearch}
+          aria-label={dict.contextSearchAriaLabel}
+        >
+          <ButtonGroup className="entei-nadeshiko-form-group">
+            <Input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={dict.contextSearchPlaceholder}
+              aria-label={dict.contextSearchPlaceholder}
+              disabled={loading}
+            />
+            <Button
+              type="submit"
+              size="sm"
+              variant="outline"
+              className="entei-nadeshiko-search-btn"
+              disabled={loading || query.trim().length === 0}
+              aria-label={dict.contextSearchButton}
+              title={dict.contextSearchButton}
+            >
+              <Search size={16} aria-hidden="true" />
+            </Button>
+          </ButtonGroup>
+        </form>
+      )}
 
       {errorBanner}
 
