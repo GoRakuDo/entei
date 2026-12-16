@@ -943,17 +943,19 @@ html.entei-player-immersive.entei-native-video
 .entei-subtitle-cue {
   display: flex;
   gap: var(--entei-space-12);
-  padding: var(--entei-space-12) var(--entei-space-16);
+  padding: var(--entei-space-12);
+  padding-top: 0;
   text-align: left;
   background: transparent;
   border: none;
   color: var(--entei-text-secondary);
-  font-family: var(--entei-font-body);
-  font-size: 0.875rem;
+  font-family: var(--entei-font-system);
+  font-size: 0.75rem;
   line-height: 1.5;
   cursor: pointer;
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
   min-height: var(--entei-touch-min);
+  min-width: 0;
 }
 
 .entei-subtitle-cue:focus-visible {
