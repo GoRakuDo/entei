@@ -1005,6 +1005,36 @@
   justify-content: center;
 }
 
+/* Secret-field controls (JIMAKU / Nadeshiko API keys). Defined ONCE here in
+   settings-shared.css (loaded by global.css on every page) rather than in
+   player.css — the same ModuleSecretField renders on both /settings/ and the
+   player, so a player-only stylesheet left these buttons unstyled on settings. */
+.entei-nadeshiko-form-group {
+  width: 100%;
+  min-height: var(--entei-touch-min);
+}
+
+.entei-nadeshiko-form-group > input {
+  height: auto;
+  min-height: var(--entei-touch-min);
+}
+
+.entei-nadeshiko-search-btn {
+  flex-shrink: 0;
+  min-height: var(--entei-touch-min);
+  background-color: var(--entei-btn-color);
+  border-color: transparent;
+}
+
+.entei-nadeshiko-search-btn > svg {
+  color: var(--entei-text);
+  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-nadeshiko-search-btn:hover > svg {
+  color: var(--entei-status-locked);
+}
+
 /* JIMAKU.CC settings (P2) — mirror of player.css */
 .entei-jimaku-section {
   display: flex;

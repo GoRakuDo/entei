@@ -7437,37 +7437,6 @@ html.entei-player-immersive .entei-player-audio-area {
   margin-bottom: var(--entei-space-8);
 }
 
-/* ButtonGroup spans the full content row: input flexes, search button
-   stays icon-sized. Merge with tab strip margins (space-12). */
-.entei-nadeshiko-form-group {
-  width: 100%;
-  min-height: var(--entei-touch-min);
-}
-
-.entei-nadeshiko-form-group > input {
-  height: auto;
-  min-height: var(--entei-touch-min);
-}
-
-/* Icon-only search button — same treatment as entei-picker-btn
-   (outline variant + surface hover fill + 44px touch minimum), so
-   the form controls read like the subtitle picker's file button. */
-.entei-nadeshiko-search-btn {
-  flex-shrink: 0;
-  min-height: var(--entei-touch-min);
-  background-color: var(--entei-btn-color);
-  border-color: transparent;
-}
-
-.entei-nadeshiko-search-btn > svg {
-  color: var(--entei-text);
-  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-.entei-nadeshiko-search-btn:hover > svg {
-  color: var(--entei-status-locked);
-}
-
 .entei-nadeshiko-error {
   display: flex;
   flex: 1;
