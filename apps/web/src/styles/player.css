@@ -2914,7 +2914,7 @@ html.entei-player-immersive.entei-native-video
   border: 1px solid oklch(100% 0 0deg / 0.1);
   border-radius: var(--entei-radius-lg);
   box-shadow: 0 10px 25px oklch(0% 0 0deg / 0.4);
-  padding: var(--entei-space-8);
+  padding: var(--entei-space-12);
   z-index: 50;
 }
 
