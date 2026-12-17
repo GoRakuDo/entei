@@ -7455,8 +7455,17 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-nadeshiko-search-btn {
   flex-shrink: 0;
   min-height: var(--entei-touch-min);
-  background-color: var(--entei-btn-hover-bg);
+  background-color: var(--entei-btn-color);
   border-color: transparent;
+}
+
+.entei-nadeshiko-search-btn > svg {
+  color: var(--entei-text);
+  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-nadeshiko-search-btn:hover > svg {
+  color: var(--entei-status-locked);
 }
 
 .entei-nadeshiko-error {
