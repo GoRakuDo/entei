@@ -2986,6 +2986,9 @@ html.entei-player-immersive.entei-native-video
 .entei-rate-slider > span:first-child,
 .entei-play-mode-slider > span:first-child {
   height: 3px;
+  /* Range covers this only when value > 0 (e.g. play mode at Normal). Keep the
+     bare track visible so the 3-point scale never reads as a lone dot. */
+  background-color: oklch(100% 0 0deg / 0.18);
 }
 
 /* --- Rate sheet (shared rate + play-mode body) ---
