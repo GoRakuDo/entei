@@ -5,14 +5,16 @@
  * is Android OR a narrow/mobile viewport uses the SINGLE player-frame overlay
  * speed menu ('panel') in BOTH portrait and landscape. There is no Dialog
  * (modal) surface anywhere — landscape opens the same frame overlay.
- * All surfaces host the single shared PlaybackRatePanel, so the sliders and
- * the close button are identical wherever the UI appears.
+ * All surfaces host the single shared PlaybackRatePanel body: the label +
+ * value rows and the sliders are identical wherever the UI appears. Only the
+ * overlay sheet renders the Tutup button; the desktop Popover never does.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
 import { render, cleanup, fireEvent, screen } from '@testing-library/react';
 import type { ComponentProps, RefObject } from 'react';
 import { PlayerControls } from '@/components/player/PlayerControls';
+import { PlaybackRatePanel } from '@/components/player/PlaybackRatePanel';
 import { resolveRateUiMode } from '@/features/player/control-helpers';
 import { baseMockDict } from './base-mock-dict';
 
@@ -115,10 +117,14 @@ describe('PlayerControls — playback rate UI surfaces', () => {
     expect(
       await screen.findByRole('slider', { name: mockDict.rateAriaLabel }),
     ).toBeTruthy();
-    expect(document.querySelector('.entei-rate-popover')).not.toBeNull();
+    const popover = document.querySelector('.entei-rate-popover');
+    expect(popover).not.toBeNull();
+    // The desktop Popover hosts the same shared body as the Android surface…
+    expect(popover?.querySelector('.entei-rate-sheet')).not.toBeNull();
+    // …but a Popover dismisses itself, so it must not offer a Tutup button.
+    expect(popover?.querySelector('.entei-rate-sheet-close')).toBeNull();
     // Desktop never renders an overlay sheet or a Dialog.
     expect(document.querySelector('.entei-rate-dialog')).toBeNull();
-    expect(document.querySelector('.entei-rate-sheet')).toBeNull();
     expect(onToggleSpeedPanel).not.toHaveBeenCalled();
   });
 
@@ -137,6 +143,7 @@ describe('PlayerControls — playback rate UI surfaces', () => {
       screen.queryByRole('slider', { name: mockDict.playModeLabel }),
     ).toBeNull();
     expect(document.querySelector('.entei-rate-dialog')).toBeNull();
+    // The overlay sheet itself lives in PlayerApp, not in the controls bar.
     expect(document.querySelector('.entei-rate-sheet')).toBeNull();
     expect(document.querySelector('.entei-rate-popover')).toBeNull();
   });
@@ -185,5 +192,79 @@ describe('PlayerControls — playback rate UI surfaces', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(document.querySelector('.entei-rate-dialog')).toBeNull();
     expect(document.querySelector('.entei-rate-popover')).toBeNull();
+  });
+});
+
+type PanelProps = ComponentProps<typeof PlaybackRatePanel>;
+const panelDict = baseMockDict as unknown as PanelProps['dict'];
+
+function renderPanel(overrides: Partial<PanelProps> = {}) {
+  return render(
+    <PlaybackRatePanel
+      dict={panelDict}
+      playbackRate={1.25}
+      onPlaybackRateChange={() => {}}
+      playMode="condensed"
+      onPlayModeChange={() => {}}
+      variant="popover"
+      {...overrides}
+    />,
+  );
+}
+
+describe('PlaybackRatePanel — one body for every surface', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('labels the rate and the mode with their value at the right end of the row', () => {
+    renderPanel({ variant: 'popover' });
+
+    const rows = Array.from(document.querySelectorAll('.entei-rate-sheet-row'));
+    expect(rows.length).toBe(2);
+    expect(rows[0]?.querySelector('.entei-rate-sheet-label')?.textContent).toBe(
+      panelDict.rateLabel,
+    );
+    expect(rows[0]?.querySelector('.entei-rate-sheet-value')?.textContent).toBe(
+      '1.25x',
+    );
+    expect(rows[1]?.querySelector('.entei-rate-sheet-label')?.textContent).toBe(
+      panelDict.playModeLabel,
+    );
+    expect(rows[1]?.querySelector('.entei-rate-sheet-value')?.textContent).toBe(
+      panelDict.playModeCondensed,
+    );
+  });
+
+  it('popover: no Tutup button, the Popover dismisses itself', () => {
+    renderPanel({ variant: 'popover' });
+
+    expect(document.querySelector('.entei-rate-sheet-close')).toBeNull();
+    expect(document.body.textContent).not.toContain(panelDict.rateCloseLabel);
+  });
+
+  it('popover: stays out of the Tutup path even if onClose is passed', () => {
+    const onClose = vi.fn();
+    renderPanel({ variant: 'popover', onClose });
+
+    const close = document.querySelector('.entei-rate-sheet-close');
+    expect(close).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('sheet: renders the Tutup button and reports the close', () => {
+    const onClose = vi.fn();
+    renderPanel({ variant: 'sheet', onClose });
+
+    const close = document.querySelector('.entei-rate-sheet-close');
+    expect(close?.textContent).toBe(panelDict.rateCloseLabel);
+    fireEvent.click(close!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('sheet: renders no Tutup button without an onClose handler', () => {
+    renderPanel({ variant: 'sheet' });
+
+    expect(document.querySelector('.entei-rate-sheet-close')).toBeNull();
   });
 });

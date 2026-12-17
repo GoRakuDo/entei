@@ -2927,39 +2927,33 @@ html.entei-player-immersive.entei-native-video
   }
 }
 
-.entei-rate-popover-title {
-  font-family: var(--entei-font-system);
-  font-size: 0.6875rem;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--entei-text-secondary);
-  margin-bottom: var(--entei-space-4);
+/* Desktop: the popover hosts the shared 'sheet' body — the label and its
+ * current value on one row, the slider underneath. The popover already owns
+ * the 12px box padding and the 220px column, so the sheet drops its own frame
+ * padding, keeps a compact rhythm and steps its type down one notch: the
+ * longest locale pair (en 'Playback mode' / 'Fast-forward') must never push the
+ * value out of the 220px box. */
+.entei-rate-popover .entei-rate-sheet {
+  padding: 0;
+  gap: var(--entei-space-4);
 }
 
-/* --- Rate slider row: drag track + numeric readout --- */
-.entei-rate-slider-row {
-  display: flex;
-  align-items: center;
-  gap: var(--entei-space-12);
+.entei-rate-popover .entei-rate-sheet-row {
+  gap: var(--entei-space-8);
 }
 
-.entei-rate-slider {
-  flex: 1 1 auto;
-  min-width: 0;
-  /* 44px touch target without thickening the visual track */
-  padding-block: var(--entei-space-16);
+.entei-rate-popover .entei-rate-sheet-row--mode {
+  margin-top: var(--entei-space-8);
 }
 
-.entei-rate-slider-value {
-  flex: 0 0 auto;
-  min-width: 3.5rem;
-  font-family: var(--entei-font-system);
+.entei-rate-popover .entei-rate-sheet-label,
+.entei-rate-popover .entei-rate-sheet-value {
   font-size: 0.8125rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--entei-status-locked);
-  text-align: right;
+}
+
+/* --- Rate slider: drag track with a 44px touch target --- */
+.entei-rate-slider {
+  padding-block: var(--entei-space-16);
 }
 
 /* --- Play mode slider (3 points: Normal / Condensed / Fast-forward) --- */
@@ -2967,10 +2961,10 @@ html.entei-player-immersive.entei-native-video
   padding-block: var(--entei-space-16);
 }
 
-/* Slider visuals inside the rate popover: the same language as the seek and
+/* Slider visuals inside the rate panel: the same language as the seek and
  * volume sliders (thin track, small solid accent thumb) instead of the 20px
- * outlined shadcn default — this popover floats over the player, so its
- * sliders have to read as part of it. */
+ * outlined shadcn default — the popover floats over the player and the sheet
+ * replaces the frame, so both have to read as part of the player. */
 .entei-rate-slider [role='slider'],
 .entei-play-mode-slider [role='slider'] {
   width: 12px;
@@ -2994,65 +2988,11 @@ html.entei-player-immersive.entei-native-video
   height: 3px;
 }
 
-.entei-play-mode-scale {
-  display: flex;
-  gap: var(--entei-space-4);
-  margin-top: var(--entei-space-2);
-}
-
-.entei-play-mode-scale-label {
-  flex: 1 1 0;
-  min-width: 0;
-  font-family: var(--entei-font-body);
-  font-size: 0.6875rem;
-  line-height: 1.25;
-  color: var(--entei-text-muted);
-  text-align: center;
-  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-/* Edge labels align to the slider ends so the active point reads where it is */
-.entei-play-mode-scale-label:first-child {
-  text-align: left;
-}
-
-.entei-play-mode-scale-label:last-child {
-  text-align: right;
-}
-
-.entei-play-mode-scale-label--active {
-  color: var(--entei-status-locked);
-  font-weight: 600;
-}
-
-/* P2.1: Rate popover divider between the two slider groups. */
-
-/* --- Divider --- */
-.entei-rate-popover-divider {
-  height: 1px;
-  background-color: oklch(100% 0 0deg / 0.08);
-  /* Mobile default: 12px vertical margins */
-  margin: var(--entei-space-12) 0;
-}
-
-/* Desktop only: compact spacing between the two slider groups. */
-@media (pointer: fine) {
-  .entei-rate-popover-divider {
-    margin: var(--entei-space-8) 0;
-  }
-}
-
-/* P2.1: Reduced motion — freeze the mode-label colour transition */
-@media (prefers-reduced-motion: reduce) {
-  .entei-play-mode-scale-label {
-    transition: none;
-  }
-}
-
-/* --- Speed overlay rate sheet ---
- * Shared PlaybackRatePanel 'sheet' layout: label + current value on one row,
- * slider underneath, full-width close button. Reuses the desktop slider
- * classes (.entei-rate-slider / .entei-play-mode-slider) for thumb + track. */
+/* --- Rate sheet (shared rate + play-mode body) ---
+ * One layout for every rate surface: label + current value on one row, slider
+ * underneath, and (frame-overlay surface only) a full-width close button.
+ * There is no second set of mode labels below the slider — the value on the
+ * row already names the active mode. */
 .entei-rate-sheet {
   display: flex;
   flex-direction: column;
@@ -3072,17 +3012,25 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-rate-sheet-label {
+  min-width: 0;
   font-family: var(--entei-font-body);
   font-size: 0.875rem;
   color: var(--entei-text-secondary);
 }
 
+/* `flex: 0 0 auto` + nowrap: the value owns the right end of the row and never
+ * shrinks or breaks in half, so a surface that is too narrow for the pair (the
+ * 220px desktop popover and a long locale) wraps the label instead of pushing
+ * the value out of the box. */
 .entei-rate-sheet-value {
+  flex: 0 0 auto;
   font-family: var(--entei-font-system);
   font-size: 0.875rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--entei-status-locked);
+  text-align: right;
+  white-space: nowrap;
 }
 
 .entei-rate-sheet-slider,

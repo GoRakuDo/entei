@@ -4,8 +4,11 @@
  * The rate control used to be an 8-button grid and the play mode three
  * checkboxes. Both are sliders now, and these tests pin the accessible
  * surface the user actually operates:
- *   - one continuous rate slider (0–2x) with the numeric readout beside it,
- *   - one 3-point mode slider whose value is the mode index,
+ *   - one continuous rate slider (0–2x) whose value sits at the right end of
+ *     its label row,
+ *   - one 3-point mode slider whose value is the mode index, with the active
+ *     mode named on its own label row (the old three-point scale labels are
+ *     gone),
  *   - keyboard stepping on the rate slider goes through onPlaybackRateChange,
  *   - the mode slider maps its single point to the right PlayMode.
  */
@@ -94,6 +97,13 @@ async function openRatePopover(
 
 const capturedPointers = new Set<Element>();
 
+/** The shared body prints one value per label row: rate first, mode second. */
+function sheetValues(): string[] {
+  return Array.from(document.querySelectorAll('.entei-rate-sheet-value')).map(
+    (el) => el.textContent ?? '',
+  );
+}
+
 describe('PlayerControls — rate + play-mode sliders', () => {
   beforeEach(() => {
     capturedPointers.clear();
@@ -128,10 +138,8 @@ describe('PlayerControls — rate + play-mode sliders', () => {
 
   it('prints the current rate as a 2-decimal number', async () => {
     await openRatePopover(1.25);
-    // The readout is aria-hidden (the slider carries aria-valuetext).
-    expect(
-      document.querySelector('.entei-rate-slider-value')?.textContent,
-    ).toBe('1.25x');
+    // Both readouts are aria-hidden (each slider carries aria-valuetext).
+    expect(sheetValues()[0]).toBe('1.25x');
   });
 
   it('steps the rate through the existing apply path on ArrowRight', async () => {
@@ -142,24 +150,36 @@ describe('PlayerControls — rate + play-mode sliders', () => {
     expect(onPlaybackRateChange).toHaveBeenCalledWith(1.05);
   });
 
-  it('renders the play mode as a 3-point slider with all three labels', async () => {
+  it('renders the play mode as a 3-point slider named on its label row', async () => {
     const { modeSlider } = await openRatePopover(1);
 
     expect(modeSlider.getAttribute('aria-valuemin')).toBe('0');
     expect(modeSlider.getAttribute('aria-valuemax')).toBe('2');
     expect(modeSlider.getAttribute('aria-valuenow')).toBe('0');
 
-    const labels = Array.from(
-      document.querySelectorAll('.entei-play-mode-scale-label'),
-    ).map((el) => el.textContent);
-    expect(labels).toEqual([
-      mockDict.playModeNormal,
-      mockDict.playModeCondensed,
-      mockDict.playModeFastForward,
-    ]);
+    // The active mode is named on the row, so the three scale labels that used
+    // to repeat every mode under the slider are gone.
+    expect(sheetValues()[1]).toBe(mockDict.playModeNormal);
+    expect(
+      document.querySelectorAll('.entei-play-mode-scale-label').length,
+    ).toBe(0);
   });
 
-  it('highlights the label of the active play mode', async () => {
+  it('keeps every label and its value on one row', async () => {
+    await openRatePopover(1);
+
+    const rows = Array.from(document.querySelectorAll('.entei-rate-sheet-row'));
+    expect(rows.length).toBe(2);
+    for (const row of rows) {
+      expect(row.querySelector('.entei-rate-sheet-label')).not.toBeNull();
+      // The value is the trailing child: right end of the same row.
+      expect(
+        row.lastElementChild?.classList.contains('entei-rate-sheet-value'),
+      ).toBe(true);
+    }
+  });
+
+  it('shows the active play mode as the value on its row', async () => {
     renderControls({ playMode: 'condensed' });
     fireEvent.click(
       screen.getByRole('button', {
@@ -171,10 +191,7 @@ describe('PlayerControls — rate + play-mode sliders', () => {
     });
     expect(modeSlider.getAttribute('aria-valuenow')).toBe('1');
 
-    const active = document.querySelector(
-      '.entei-play-mode-scale-label--active',
-    );
-    expect(active?.textContent).toBe(mockDict.playModeCondensed);
+    expect(sheetValues()[1]).toBe(mockDict.playModeCondensed);
   });
 
   it('maps a mode slider step to the matching PlayMode', async () => {
@@ -226,9 +243,7 @@ describe('PlayerControls — rate + play-mode sliders', () => {
 
     // The readout and thumb follow the finger in real time, but the player
     // has not been called once during the drag.
-    expect(
-      document.querySelector('.entei-rate-slider-value')?.textContent,
-    ).toBe('1.50x');
+    expect(sheetValues()[0]).toBe('1.50x');
     expect(rateSlider.getAttribute('aria-valuenow')).toBe('1.5');
     expect(onPlaybackRateChange).not.toHaveBeenCalled();
 
@@ -274,5 +289,14 @@ describe('PlayerControls — rate + play-mode sliders', () => {
 
     expect(document.querySelectorAll('.entei-rate-option').length).toBe(0);
     expect(document.querySelectorAll('[role="checkbox"]').length).toBe(0);
+  });
+
+  it('renders no close button: the desktop Popover dismisses itself', async () => {
+    await openRatePopover(1);
+
+    const popover = document.querySelector('.entei-rate-popover');
+    expect(popover).not.toBeNull();
+    expect(popover?.querySelector('.entei-rate-sheet-close')).toBeNull();
+    expect(popover?.textContent).not.toContain(mockDict.rateCloseLabel);
   });
 });
