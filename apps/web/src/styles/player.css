@@ -2953,12 +2953,12 @@ html.entei-player-immersive.entei-native-video
 
 /* --- Rate slider: drag track with a 44px touch target --- */
 .entei-rate-slider {
-  padding-block: var(--entei-space-16);
+  padding-block: var(--entei-space-12);
 }
 
 /* --- Play mode slider (3 points: Normal / Condensed / Fast-forward) --- */
 .entei-play-mode-slider {
-  padding-block: var(--entei-space-16);
+  padding-block: var(--entei-space-12);
 }
 
 /* Slider visuals inside the rate panel: the same language as the seek and
@@ -5113,6 +5113,12 @@ html.entei-player-immersive .entei-player-audio-area {
    body is 100dvh and the content is clipped to exactly 100dvh, so the root
    scroll range is 0 (scrollHeight === clientHeight). */
 @media (max-width: 767px) and (orientation: portrait) {
+  /* CJK readability: 1rem on the phone-width subtitle list (desktop stays
+     0.75rem). Scoped to portrait where the two-row split shows the panel. */
+  .entei-subtitle-cue {
+    font-size: 1rem;
+  }
+
   html.entei-video-loaded {
     height: 100dvh;
     overflow: hidden;
