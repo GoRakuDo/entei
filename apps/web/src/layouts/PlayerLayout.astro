@@ -19,11 +19,19 @@
  */
 import '@styles/global.css';
 import '@styles/player.css';
+/* The settings surface stylesheets: `/player/` and `/audio-player/` open the
+   same tree in a modal (`PlayerSettingsModal`), so the surface's own CSS has to
+   ship with these routes too. They contain `.entei-settings-*` /
+   `.entei-module-*` classes ONLY (no element or global selectors), so nothing
+   here reaches the player's own chrome. */
+import '@styles/settings.css';
+import '@styles/modules.css';
 import SeoHead from '@components/SeoHead.astro';
 import TopBar from '@components/home/TopBar.astro';
 import TitleBar from '@components/layout/TitleBar.astro';
 import { EnteiToaster } from '@components/EizouToaster';
 import { EnteiModuleOverlays } from '@/features/modules/module-overlays';
+import { PlayerSettingsModal } from '@/components/player/PlayerSettingsModal';
 import InteractiveBackground from '@components/home/InteractiveBackground.astro';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -130,6 +138,13 @@ const dictionary: Dictionary = getDictionary(locale);
       <slot />
     </main>
     <EnteiToaster client:load />
+    {
+      /* Settings MODAL — this layout is what scopes it to the two player
+        routes: `/settings/` (and every other page) mounts no island, so its
+        settings entry keeps navigating to the page. The island intercepts ONLY
+        the settings nav controls in the shared chrome; see the component. */
+    }
+    <PlayerSettingsModal client:only="react" locale={locale} />
     {
       /* Module overlays — whatever an ENABLED module draws over the whole app
         (today: the floating Yomitan popup, the card that opens next to a scanned

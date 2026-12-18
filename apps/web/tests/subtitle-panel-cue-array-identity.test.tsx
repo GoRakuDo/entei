@@ -19,6 +19,12 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'bun:test';
 import { render, cleanup } from '@testing-library/react';
+// Static import (not top-level `await import`) on purpose: on Bun 1.4.5 a
+// top-level dynamic import of a module whose dependency is replaced by a
+// `vi.mock` async factory that itself `await import`s the mocked module
+// deadlocks the test runner forever (measured 2026-11). `vi.mock` is hoisted
+// above this import, so the mock still applies.
+import { SubtitlePanel } from '@/components/player/SubtitlePanel';
 import type { SubtitleCue } from '@/features/player/subtitle-reader';
 
 /** Every `cues` array instance handed to the hook, in render order. */
@@ -28,16 +34,20 @@ const receivedCues: SubtitleCue[][] = [];
 // only the argument identity is recorded.
 vi.mock('@/features/player/use-cue-virtual-list', async () => {
   const actual = await import('@/features/player/use-cue-virtual-list');
+  // Capture the real hook NOW: on Bun 1.4.5 the namespace object returned by
+  // the dynamic import has its bindings rewritten to the mock once this
+  // factory returns, so calling `actual.useCueVirtualList` later would invoke
+  // this wrapper again → infinite recursion (stack overflow / hang).
+  const realUseCueVirtualList = actual.useCueVirtualList;
   return {
     ...actual,
     useCueVirtualList: (options: { cues: SubtitleCue[]; enabled: boolean }) => {
       receivedCues.push(options.cues);
-      return actual.useCueVirtualList(options);
+      return realUseCueVirtualList(options);
     },
   };
 });
 
-const { SubtitlePanel } = await import('@/components/player/SubtitlePanel');
 
 function manyCues(count: number): SubtitleCue[] {
   return Array.from({ length: count }, (_, i) => ({

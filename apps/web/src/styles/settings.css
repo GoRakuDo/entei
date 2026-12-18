@@ -2797,3 +2797,87 @@
   }
 }
 
+
+/* ==========================================================================
+   EMBEDDED SURFACE — `/player/` and `/audio-player/` settings MODAL
+   --------------------------------------------------------------------------
+   The two player routes mount this same tree inside a Dialog
+   (`components/player/PlayerSettingsModal.tsx` renders `<SettingsApp embedded>`).
+   The nav, the groups and the persistence are identical to `/settings/`; only
+   the geometry changes, because the shell no longer owns the viewport:
+
+   - the shell FILLS the dialog instead of claiming `100dvh` (which overflowed
+     the dialog box and produced a second, nested scrollbar), and
+   - the dialog itself is a bounded two-pane box on desktop and a true
+     full-screen surface on mobile (100dvh + safe areas).
+
+   `--embedded` is a modifier of the shell in this same stylesheet (the surface
+   owns its own geometry) — no rule here reaches the player's own UI, and no
+   player rule is cancelled out.
+   ========================================================================== */
+
+.entei-settings-shell--embedded {
+  /* Declared after the base + media-query geometry above, so it wins at the
+     same specificity: the dialog is the size authority, the shell fills it. */
+  height: 100%;
+  min-height: 0;
+}
+
+/* The dialog's × floats in the top-right corner (12px in, 44px box) over the
+   content pane's first card. Reserve that band on desktop so nothing is
+   painted underneath the control. On mobile the shell's own header owns that
+   row (see the padding-right below) and the pane starts below it. */
+@media (min-width: 768px) {
+  .entei-settings-shell--embedded .entei-settings-content {
+    padding-top: var(--entei-space-64);
+  }
+}
+
+/* Mobile drill-down header: the dialog's × sits at the same corner, so the
+   breadcrumb/title keeps clear of it instead of running underneath. */
+.entei-settings-shell--embedded .entei-settings-mobile-header {
+  padding-right: calc(var(--entei-touch-min) + var(--entei-space-16));
+}
+
+/* --------------------------------------------------------------------------
+   The dialog box itself.
+
+   `.entei-dialog-content` (player.css) is a centered, 42.5rem, `85vh`-
+   scrolling box for small dialogs. A settings surface needs its own shape:
+   a wide two-pane frame on desktop whose PANES scroll (never the dialog), and
+   the whole screen on mobile.
+   -------------------------------------------------------------------------- */
+.entei-dialog-content.entei-player-settings-dialog {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  width: min(64rem, calc(100vw - 2 * var(--entei-space-32)));
+  max-width: none;
+  height: min(46rem, calc(100dvh - 2 * var(--entei-space-32)));
+  max-height: none;
+}
+
+@media (max-width: 767px) {
+  /* Full-screen on a phone: the drill-down already uses the whole viewport,
+     and a floating card would waste the height the subtitle list needs. */
+  .entei-dialog-content.entei-player-settings-dialog {
+    inset: 0;
+    top: 0;
+    left: 0;
+    transform: none;
+    width: 100%;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    border: none;
+    border-radius: 0;
+  }
+
+  /* The × shares the top row with the drill-down header, which pads for
+     `--entei-safe-top` — so must the control, or it lands under a camera
+     cutout / status bar on a full-screen mobile dialog. */
+  .entei-player-settings-dialog .entei-dialog-close {
+    top: calc(var(--entei-safe-top) + var(--entei-space-12));
+  }
+}

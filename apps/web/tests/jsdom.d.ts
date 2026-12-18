@@ -5,7 +5,7 @@
  * OWN window — which `bun test`'s `environment = "jsdom"` cannot do, since it
  * hands every file the same reused window — has nothing to type against.
  *
- * Only the two members a document-building test touches are declared: the
+ * Only the members a document-building test touches are declared: the
  * constructor options and the window it returns. Anything wider would be a
  * hand-written copy of the library's API, which is exactly the kind of drift a
  * declaration file should not carry.
@@ -18,6 +18,10 @@ declare module 'jsdom' {
     /** Runs before the document is parsed — the seam a host window is faked in. */
     beforeParse?: (window: Window & typeof globalThis) => void;
     url?: string;
+    /** Fills in `requestAnimationFrame` / `cancelAnimationFrame` and
+     *  `getComputedStyle`-adjacent visual APIs, which Radix's focus/dismiss
+     *  layers call. */
+    pretendToBeVisual?: boolean;
   }
 
   export class JSDOM {

@@ -283,9 +283,34 @@ export interface SettingsAppProps {
   dict: Dictionary;
   /** Static-page locale (the island re-syncs on `entei:locale-change`). */
   locale: Locale;
+  /**
+   * Render this settings surface INSIDE a modal instead of owning a route.
+   *
+   * `/player/` and `/audio-player/` open the same tree in a Dialog
+   * (`components/player/PlayerSettingsModal.tsx`), so the island must stop
+   * behaving like a page while it is embedded:
+   *
+   * - `navigate()` updates ONLY the internal selection. No `pushState`, no
+   *   `/settings/` URL: the player's own route stays untouched, and the
+   *   browser Back button keeps meaning what it meant before the modal opened.
+   * - `popstate` is not observed (this island wrote no history entries).
+   * - The root "←" cannot leave the surface (there is no page to leave), so
+   *   it walks up to the modal's own menu and never closes the dialog.
+   * - The desktop sidebar rail and the Modul accordion are never persisted:
+   *   `entei.settings.sidebarCollapsed` / `entei.settings.moduleExpanded`
+   *   belong to `/settings/`, and opening the modal there must not change
+   *   what the page will look like next time. The sidebar is pinned open and
+   *   the accordion is memory-only for the lifetime of the dialog.
+   *
+   * Default `false` = the `/settings/` page, whose behaviour is unchanged.
+   */
+  embedded?: boolean;
 }
 
-export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
+export function SettingsApp({
+  locale: initialLocale,
+  embedded = false,
+}: SettingsAppProps) {
   const [selection, setSelection] = useState<SettingsSelection>(() =>
     readSelectionFromUrl(),
   );
@@ -312,40 +337,45 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
   const [isMobile, setIsMobile] = useState<boolean>(() => isMobileViewport());
   /* Desktop sidebar collapsed state (icon-only rail) — persisted so the
      choice survives reloads. Mobile ignores it (drill-down owns the nav). */
+  /* Embedded (modal) keeps the sidebar pinned open: the collapsed rail is a
+     `/settings/` page affordance, and its persisted flag must not be read (a
+     stored `true` would open the modal in a state the user never chose there)
+     nor written (closing the modal must leave the page exactly as it was). */
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
-    readBoolFlag(SIDEBAR_COLLAPSED_KEY, false),
+    embedded ? false : readBoolFlag(SIDEBAR_COLLAPSED_KEY, false),
   );
   /* Modules group accordion (desktop sidebar). true = children visible.
-     Toggling the Modules row collapses/expands the registered module list. */
+     Toggling the Modules row collapses/expands the registered module list.
+     Embedded starts expanded and stays memory-only (same reason as above). */
   const [moduleExpanded, setModuleExpanded] = useState<boolean>(() =>
-    readBoolFlag(MODULE_EXPANDED_KEY, true),
+    embedded ? true : readBoolFlag(MODULE_EXPANDED_KEY, true),
   );
 
   const toggleModuleExpanded = useCallback(() => {
     setModuleExpanded((prev) => {
       const next = !prev;
-      writeBoolFlag(MODULE_EXPANDED_KEY, next);
+      if (!embedded) writeBoolFlag(MODULE_EXPANDED_KEY, next);
       return next;
     });
-  }, []);
+  }, [embedded]);
 
   /* Ensure-expanded helper (entering the Modules group) — also persisted, but
      only when it is actually collapsed (no needless localStorage + DB write). */
   const expandModules = useCallback(() => {
     setModuleExpanded((prev) => {
       if (prev) return prev;
-      writeBoolFlag(MODULE_EXPANDED_KEY, true);
+      if (!embedded) writeBoolFlag(MODULE_EXPANDED_KEY, true);
       return true;
     });
-  }, []);
+  }, [embedded]);
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
-      writeBoolFlag(SIDEBAR_COLLAPSED_KEY, next);
+      if (!embedded) writeBoolFlag(SIDEBAR_COLLAPSED_KEY, next);
       return next;
     });
-  }, []);
+  }, [embedded]);
 
   /* Title-bar sidebar toggle (/settings/ only): the window title bar sits
      outside this island, so its `entei-settings-sidebar-toggle` button bridges
@@ -353,6 +383,9 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
      keeps the title-bar control and the sidebar's own collapse button in sync
      (both flip `sidebarCollapsed` and persist it). */
   useEffect(() => {
+    /* Embedded: the modal's sidebar is pinned open, so the title-bar toggle
+       (which only exists on `/settings/` anyway) must not collapse it. */
+    if (embedded) return;
     window.addEventListener(
       SETTINGS_SIDEBAR_TOGGLE_EVENT,
       toggleSidebar as EventListener,
@@ -362,7 +395,7 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
         SETTINGS_SIDEBAR_TOGGLE_EVENT,
         toggleSidebar as EventListener,
       );
-  }, [toggleSidebar]);
+  }, [toggleSidebar, embedded]);
 
   /* Track the mobile breakpoint so the nav's active row and the Modul row's
      click behaviour match the layout that is actually on screen. */
@@ -389,7 +422,10 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
   useEffect(() => {
     void initSettingsSync().then(() => {
       /* The DB→cache seed has settled, so the flags may have changed under us
-         (desktop DB restored a value the cache lacked) — re-read them now. */
+         (desktop DB restored a value the cache lacked) — re-read them now.
+         Embedded never re-reads them: the modal pins its own nav state and
+         must not adopt the page's stored rail/accordion values mid-session. */
+      if (embedded) return;
       setSidebarCollapsed(readBoolFlag(SIDEBAR_COLLAPSED_KEY, false));
       setModuleExpanded(readBoolFlag(MODULE_EXPANDED_KEY, true));
     });
@@ -403,7 +439,7 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
     };
     window.addEventListener(LOCALE_CHANGE_EVENT, handler);
     return () => window.removeEventListener(LOCALE_CHANGE_EVENT, handler);
-  }, []);
+  }, [embedded]);
 
   /* Keep the registry fresh: cross-tab toggles (`storage`) and same-tab
      imports (`entei:modules-changed`). */
@@ -480,7 +516,12 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
   );
 
   /* Navigate: update state + the URL so deep links and browser Back work.
-     `group === null` targets the bare `/settings/` (the mobile menu screen). */
+     `group === null` targets the bare `/settings/` (the mobile menu screen).
+
+     EMBEDDED (player modal): state only. The modal is opened over the player's
+     own route, so writing `/settings/?group=…` would (a) reveal a route the
+     user never asked for if they then reload, and (b) leave a stray history
+     entry behind every click inside the modal. */
   const navigate = useCallback(
     (
       group: SettingsGroup | null,
@@ -488,6 +529,7 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
       options: NavigateOptions = {},
     ) => {
       setSelection({ group, item });
+      if (embedded) return;
       const params = new URLSearchParams();
       if (group !== null) {
         params.set('group', group);
@@ -505,15 +547,17 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
         window.history.pushState(state, '', url);
       }
     },
-    [selection.group],
+    [selection.group, embedded],
   );
 
-  /* Browser Back / Forward re-read the URL. */
+  /* Browser Back / Forward re-read the URL. Embedded wrote no history entries,
+     so the player's own Back must stay completely its own business. */
   useEffect(() => {
+    if (embedded) return;
     const onPopState = () => setSelection(readSelectionFromUrl());
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [embedded]);
 
   /* Guard: if URL addresses a module without settings (or unknown module),
      redirect cleanly to the Modules landing grid. */
@@ -617,20 +661,25 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
 
   return (
     <div
-      className="entei-settings-shell"
+      className={`entei-settings-shell${embedded ? ' entei-settings-shell--embedded' : ''}`}
       data-depth={isMobileMenu(selection) ? 'menu' : 'detail'}
       data-collapsed={sidebarCollapsed ? 'true' : undefined}
     >
-      {/* Mobile drill-down back control (hidden on desktop via CSS). */}
+      {/* Mobile drill-down back control (hidden on desktop via CSS).
+          Embedded at the modal's top level there is nothing above the menu to
+          go back to (the dialog must not close itself), so the button is not
+          drawn at all rather than left as a dead control. */}
       <div className="entei-settings-mobile-header">
-        <button
-          type="button"
-          className="entei-settings-back"
-          onClick={backToMenu}
-          aria-label={settings.back}
-        >
-          <ArrowLeft className="entei-settings-back-icon" aria-hidden="true" />
-        </button>
+        {(embedded && selection.group === null) ? null : (
+          <button
+            type="button"
+            className="entei-settings-back"
+            onClick={backToMenu}
+            aria-label={settings.back}
+          >
+            <ArrowLeft className="entei-settings-back-icon" aria-hidden="true" />
+          </button>
+        )}
         {mobileCrumbs.length === 0 ? (
           <span className="entei-settings-mobile-title">{settings.title}</span>
         ) : (
@@ -949,6 +998,18 @@ export function SettingsApp({ locale: initialLocale }: SettingsAppProps) {
   );
 
   function backToMenu() {
+    /* EMBEDDED (player modal): there is no history of our own to walk and no
+       page to leave — "back" climbs to the modal's menu and stops there. The
+       dialog is closed only by its own ×, Escape, or a backdrop click. */
+    if (embedded) {
+      if (selection.group === 'module' && selection.item !== null) {
+        navigate('module', null);
+        return;
+      }
+      if (selection.group !== null) navigate(null, null);
+      return;
+    }
+
     /* True when the entry below the current one is the settings menu (every
        entry this island pushes records that). */
     const fromMenu =
