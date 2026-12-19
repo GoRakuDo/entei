@@ -137,11 +137,8 @@
   flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
-  border: 1px solid oklch(1 0 0 / 0.1);
   border-radius: var(--entei-radius-md);
   background: transparent;
-  transition: border-color var(--entei-duration-fast)
-    var(--entei-ease-productive);
 }
 
 .entei-timeline-input-group > textarea {
