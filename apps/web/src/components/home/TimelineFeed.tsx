@@ -837,6 +837,25 @@ export default function TimelineFeed() {
               <p className="entei-timeline-detail-body">{selectedPost.message}</p>
 
               <div className="entei-timeline-post-actions">
+                {/* Already inside the thread: show the comment count like the
+                    feed card does, but inert — there is nowhere further to go. */}
+                <button
+                  type="button"
+                  className="entei-timeline-action"
+                  aria-label={actionLabel(
+                    t.actionComment,
+                    formatMetricCount(thread.length),
+                  )}
+                  disabled
+                >
+                  <MessageSquare size={14} aria-hidden="true" />
+                  <span>{t.actionComment}</span>
+                  {thread.length > 0 && (
+                    <span className="entei-timeline-action-count">
+                      {formatMetricCount(thread.length)}
+                    </span>
+                  )}
+                </button>
                 <button
                   type="button"
                   className="entei-timeline-action"
