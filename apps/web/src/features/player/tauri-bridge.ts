@@ -2003,7 +2003,6 @@ export function installTauriDragDropPaths(): () => void {
   };
   void (async () => {
     try {
-      const { listen } = await import('@tauri-apps/api/event');
       const off = await listen<{ paths?: unknown }>(
         'tauri://drag-drop',
         (event) => recordDropPaths(event.payload?.paths),

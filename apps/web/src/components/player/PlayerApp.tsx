@@ -118,6 +118,7 @@ import type { DirectTorrentHandoff } from '@/components/player/MagnetInput';
 import { MagnetInput } from '@/components/player/MagnetInput';
 import { useTorrentSession } from '@/features/player/use-torrent-session';
 import { convertFileSrc } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { trace, traceError } from '@/features/trace/trace-logger';
 import { isFirefox } from '@/features/player/browser-detect';
 import {
@@ -1657,7 +1658,6 @@ export default function PlayerApp() {
     let unlisten: (() => void) | null = null;
     void (async () => {
       try {
-        const { listen } = await import('@tauri-apps/api/event');
         const off = await listen<{ width?: number; height?: number }>(
           'mpv-video-size',
           (event) => {
