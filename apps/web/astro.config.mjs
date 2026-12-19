@@ -1,4 +1,4 @@
-import { gzipSync, brotliCompressSync } from 'node:zlib';
+import { brotliCompressSync } from 'node:zlib';
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
 import react from '@astrojs/react';
-import mdx from '@astrojs/mdx';
 import tailwindcss from '@tailwindcss/vite';
 
 const THRESHOLD = 1024; // only compress files >= 1 KB
@@ -33,7 +32,8 @@ async function getAllFiles(dir, out = []) {
 /**
  * astro:build:done hook — compress built assets with gzip + brotli after
  * Astro has finished the whole build (dist fully populated, including
- * public/ copies), so there is no writeBundle race. Node zlib only.
+ * public/ copies), so there is no writeBundle race. gzip uses Bun's 5x
+ * faster native; brotli stays on node:zlib (no Bun API).
  */
 async function compressBuild(dir, logger) {
   const distDir = fileURLToPath(dir);
@@ -47,7 +47,7 @@ async function compressBuild(dir, logger) {
     if (size < THRESHOLD) continue; // only compress files >= 1 KB
     try {
       const data = await readFile(file);
-      await writeFile(`${file}.gz`, gzipSync(data));
+      await writeFile(`${file}.gz`, Bun.gzipSync(data));
       gz++;
       await writeFile(`${file}.br`, brotliCompressSync(data));
       br++;
@@ -72,10 +72,10 @@ export default defineConfig({
 
   // Astro 7.2 experimental incremental static builds (2026-08-07):
   // skips re-rendering prerendered pages whose code and data haven't changed.
-  // Routes opt in per-path via getStaticPaths() cacheKey; paths without a
-  // cacheKey are always rendered, so existing behavior is unchanged until a
-  // route opts in. Cache lives in cacheDir (node_modules/.astro/), so CI that
-  // persists that directory can reuse it across runs.
+  // Routes opt in per-path via getStaticPaths() cacheKey; no route opts in
+  // yet (all 8 static pages have no dynamic routes), so currently every page
+  // renders. Kept for when a route adds cacheKey. Cache lives in cacheDir
+  // (node_modules/.astro/), so CI that persists it can reuse it across runs.
   experimental: {
     incrementalBuild: true,
   },
@@ -90,7 +90,6 @@ export default defineConfig({
 
   integrations: [
     react(),
-    mdx(),
     sitemap({
       // Indexable route: Home `/` only. The EizouDendenshi tutorials and the
       // 404 page were removed (2026-11 DEBLOAT); Player preview, thanks-to and

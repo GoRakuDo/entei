@@ -13,7 +13,6 @@
     "test:watch": "bun test --isolate --watch"
   },
   "dependencies": {
-    "@astrojs/mdx": "^7.0.5",
     "@astrojs/react": "^6.0.1",
     "@astrojs/sitemap": "^3.7.3",
     "@fontsource/noto-serif-jp": "^5.3.0",
