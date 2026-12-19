@@ -1331,6 +1331,41 @@ html.entei-player-immersive.entei-native-video
   outline-offset: 2px;
 }
 
+/* Labelled close dock (`DialogContent showCloseLabel`). On desktop the dock
+   is `display: contents`, so the pill positions itself against the dialog
+   exactly like the corner × does. Mobile turns the dock into a bottom
+   gradient band (settings.css `.entei-player-settings-dialog`). */
+.entei-dialog-close-dock {
+  display: contents;
+}
+
+.entei-dialog-close.entei-dialog-close--labelled {
+  width: auto;
+  height: auto;
+  min-width: var(--entei-touch-min);
+  min-height: var(--entei-touch-min);
+  padding: var(--entei-space-8) var(--entei-space-24);
+  background-color: transparent;
+  border: 1px solid oklch(100% 0 0deg / 0.12);
+  border-radius: var(--entei-radius-pill);
+  font-family: var(--entei-font-body);
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--entei-text-secondary);
+  transition:
+    color var(--entei-duration-fast) var(--entei-ease-productive),
+    border-color var(--entei-duration-fast) var(--entei-ease-productive),
+    background-color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-dialog-close.entei-dialog-close--labelled:hover {
+  color: var(--entei-text);
+  border-color: oklch(100% 0 0deg / 0.24);
+  background-color: var(--entei-btn-color);
+}
+
 .entei-dialog-header {
   padding: var(--entei-space-16) var(--entei-space-24);
 }

@@ -213,6 +213,41 @@ describe('other nav controls are untouched', () => {
   });
 });
 
+describe('close button — labelled pill in the close dock', () => {
+  it('renders the locale label visibly (no × icon) inside the close dock', async () => {
+    renderModal();
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+
+    const close = body().getByRole('button', {
+      name: en.playerUI.dialogClose,
+    });
+    expect(close.classList.contains('entei-dialog-close--labelled')).toBe(
+      true,
+    );
+    expect(close.closest('.entei-dialog-close-dock')).not.toBeNull();
+    // Visible text, not the sr-only span, and no × SVG.
+    expect(close.textContent?.trim()).toBe(en.playerUI.dialogClose);
+    expect(close.querySelector('.entei-sr-only')).toBeNull();
+    expect(close.querySelector('svg')).toBeNull();
+  });
+
+  it('closes the dialog when the pill is clicked', async () => {
+    renderModal();
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+
+    fireEvent.click(
+      body().getByRole('button', { name: en.playerUI.dialogClose }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(body().queryByRole('dialog')).toBeNull();
+  });
+});
+
 describe('the /settings/ page state survives a modal session', () => {
   it('keeps the sidebar rail pinned open even when the page had it collapsed', async () => {
     localStorage.setItem(SIDEBAR_KEY, 'true');

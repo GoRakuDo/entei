@@ -2823,20 +2823,15 @@
   min-height: 0;
 }
 
-/* The dialog's × floats in the top-right corner (12px in, 44px box) over the
-   content pane's first card. Reserve that band on desktop so nothing is
-   painted underneath the control. On mobile the shell's own header owns that
-   row (see the padding-right below) and the pane starts below it. */
+/* The dialog's close pill floats in the top-right corner over the content
+   pane's first card. Reserve that band on desktop so nothing is painted
+   underneath the control. On mobile the close control moves to the bottom
+   gradient dock (see the mobile block below), so the header owns its row
+   without any corner reservation. */
 @media (min-width: 768px) {
   .entei-settings-shell--embedded .entei-settings-content {
     padding-top: var(--entei-space-64);
   }
-}
-
-/* Mobile drill-down header: the dialog's × sits at the same corner, so the
-   breadcrumb/title keeps clear of it instead of running underneath. */
-.entei-settings-shell--embedded .entei-settings-mobile-header {
-  padding-right: calc(var(--entei-touch-min) + var(--entei-space-16));
 }
 
 /* --------------------------------------------------------------------------
@@ -2854,7 +2849,7 @@
   padding: 0;
   width: min(64rem, calc(100vw - 2 * var(--entei-space-32)));
   max-width: none;
-  height: min(46rem, calc(100dvh - 2 * var(--entei-space-32)));
+  height: min(46rem, calc(100dvh - 2 * var(--entei-space-48)));
   max-height: none;
 }
 
@@ -2874,10 +2869,34 @@
     border-radius: 0;
   }
 
-  /* The × shares the top row with the drill-down header, which pads for
-     `--entei-safe-top` — so must the control, or it lands under a camera
-     cutout / status bar on a full-screen mobile dialog. */
-  .entei-player-settings-dialog .entei-dialog-close {
-    top: calc(var(--entei-safe-top) + var(--entei-space-12));
+  /* Close moves to the bottom on a gradient band that fades the scrolling
+     content out above it (the reference `[ Tutup ]` pill over the "Grad
+     Layer"). The dock itself ignores pointer events so content behind the
+     transparent top of the gradient stays interactive; only the pill takes
+     input. */
+  .entei-player-settings-dialog .entei-dialog-close-dock {
+    position: absolute;
+    inset: auto 0 0;
+    z-index: 2;
+    display: flex;
+    justify-content: flex-end;
+    padding: var(--entei-space-48) var(--entei-gutter)
+      calc(var(--entei-safe-bottom) + var(--entei-space-16));
+    background: linear-gradient(to top, var(--entei-surface) 0%, transparent 100%);
+    pointer-events: none;
+  }
+
+  .entei-player-settings-dialog .entei-dialog-close-dock .entei-dialog-close--labelled {
+    position: static;
+    pointer-events: auto;
+  }
+
+  /* The dock overlays the bottom of the pane: pad the scrollable content so
+     the last row can still be scrolled clear of the pill. */
+  .entei-settings-shell--embedded .entei-settings-content {
+    padding-bottom: calc(
+      var(--entei-space-48) + var(--entei-touch-min) +
+        var(--entei-safe-bottom) + var(--entei-space-16)
+    );
   }
 }

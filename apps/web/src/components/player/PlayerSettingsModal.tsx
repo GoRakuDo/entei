@@ -133,6 +133,7 @@ export function PlayerSettingsModal({
       <DialogContent
         className="entei-player-settings-dialog"
         closeLabel={dict.playerUI.dialogClose}
+        showCloseLabel
         /* The dialog has no visible title block of its own (the settings nav
            IS the header), so no description is advertised. */
         aria-describedby={undefined}

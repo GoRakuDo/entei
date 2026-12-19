@@ -37,6 +37,14 @@ const DialogContent = React.forwardRef<
      * duplicate the affordance with an X in the corner.
      */
     hideClose?: boolean;
+    /**
+     * Renders the close control as a visible text pill inside a close dock
+     * instead of the corner × icon. The dock is `display: contents` on
+     * desktop (the pill keeps the corner position) and becomes a bottom
+     * gradient band on mobile — see `.entei-dialog-close-dock` in player.css
+     * and the mobile `.entei-player-settings-dialog` rules in settings.css.
+     */
+    showCloseLabel?: boolean;
   }
 >(
   (
@@ -46,6 +54,7 @@ const DialogContent = React.forwardRef<
       closeLabel = 'Close',
       overlayClassName,
       hideClose = false,
+      showCloseLabel = false,
       onClick,
       ...props
     },
@@ -63,7 +72,13 @@ const DialogContent = React.forwardRef<
         {...props}
       >
         {children}
-        {hideClose ? null : (
+        {hideClose ? null : showCloseLabel ? (
+          <div className="entei-dialog-close-dock">
+            <DialogPrimitive.Close className="entei-dialog-close entei-dialog-close--labelled">
+              <span>{closeLabel}</span>
+            </DialogPrimitive.Close>
+          </div>
+        ) : (
           <DialogPrimitive.Close className="entei-dialog-close">
             <X size={16} />
             <span className="entei-sr-only">{closeLabel}</span>
