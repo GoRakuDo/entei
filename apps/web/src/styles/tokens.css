@@ -37,7 +37,7 @@
      text is gentle on the eyes. --entei-text-primary aliases this token. */
   --entei-text-secondary: oklch(85.99% 0.071 282.16deg);
   /* Footer, supplementary text. */
-  --entei-text-muted: oklch(70% 0.01 270deg);
+  --entei-text-muted: lab(55 3 -30 / 1);
 
   /* --- 3. Interactive / Controls (ボタン・アクセント) --- */
   /* Primary accent, focus ring, active border (Discord Blurple). */
