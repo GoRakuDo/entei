@@ -66,7 +66,6 @@
  * where it needs to differ. */
 .entei-timeline-composer-row,
 .entei-timeline-post-open,
-.entei-timeline-detail-post,
 .entei-timeline-reply,
 .entei-timeline-comment {
   display: grid;
@@ -403,11 +402,22 @@
   font-size: 0.8125rem;
 }
 
-.entei-timeline-post {
+/* Feed card AND focused thread post are the same card: one flex column with
+   block padding and a divider. The thread reuses the feed's inner
+   `.entei-timeline-post-open` grid + `.entei-timeline-post-actions` row, so the
+   avatar, author block, body and the three action pills sit at identical x/y in
+   both modes. */
+.entei-timeline-post,
+.entei-timeline-detail-post {
   display: flex;
   flex-direction: column;
   padding-block: var(--entei-space-12);
   border-bottom: 1px solid oklch(1 0 0 / 0.1);
+}
+
+/* Pointer affordance belongs to the feed card only: the focused thread post is
+   already open, so it keeps the card geometry but no click/hover styling. */
+.entei-timeline-post {
   /* The whole card opens the thread, including the padding and the action row
      gutter. Action pills stop propagation so Like/Share stay independent. */
   cursor: pointer;
@@ -440,10 +450,9 @@
   }
 }
 
-/* Content column of a feed post / focused post: author block, body and (in the
-   thread) the action row stack here. */
-.entei-timeline-post-main,
-.entei-timeline-detail-main {
+/* Content column of a feed post / focused post: author block, body and the
+   action row stack here in both modes. */
+.entei-timeline-post-main {
   display: flex;
   flex-direction: column;
   gap: var(--entei-space-12);
@@ -492,7 +501,8 @@
   white-space: nowrap;
 }
 
-.entei-timeline-post-body {
+.entei-timeline-post-body,
+.entei-timeline-detail-body {
   margin: 0;
   font-size: 0.9375rem;
   line-height: 1.6;
@@ -501,10 +511,9 @@
   overflow-wrap: anywhere;
 }
 
-/* Action row: indented onto the content column (44 + 16) so it sits on the
-   same line as the body above it and as the thread's action row below. Only
-   the feed row needs this — inside the thread the row already lives in the
-   content column of `.entei-timeline-detail-main`. */
+/* Action row: full-width row under the avatar + content grid, shared by the
+   feed card and the focused thread post, so the three pills (Komentar / Suka /
+   Bagikan) keep the same widths and positions in both modes. */
 .entei-timeline-post-actions {
   display: flex;
   align-items: center;
@@ -625,20 +634,10 @@
   line-height: 1;
 }
 
-/* Focused parent post: the same grid as every reply below it. */
-.entei-timeline-detail-post {
-  align-items: start;
-  padding-block: var(--entei-space-16);
-  border-bottom: 1px solid oklch(1 0 0 / 0.1);
-}
-
-.entei-timeline-detail-body {
-  margin: 0;
-  font-size: 0.9375rem;
-  line-height: 1.55;
-  color: var(--entei-text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+/* The focused post is already open: it inherits the feed card's grid and
+   action row, but not their click affordance. */
+.entei-timeline-detail-post .entei-timeline-post-open {
+  cursor: auto;
 }
 
 /* ===== REPLY COMPOSER ===== */

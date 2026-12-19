@@ -802,41 +802,51 @@ export default function TimelineFeed() {
             <h2 className="entei-timeline-detail-title">{t.postTitle}</h2>
           </div>
 
+          {/* The focused post reuses the feed card DOM verbatim
+              (`post-open` grid + `post-actions` row) so opening a post never
+              moves the avatar, the author block or the three action pills.
+              Only the behaviour differs: there is nowhere further to open, so
+              no role/tabIndex/onClick here. */}
           <article className="entei-timeline-detail-post">
-            <span className="entei-timeline-avatar">
-              <img src={selectedPost.avatar} alt="" loading="lazy" />
-            </span>
-            <div className="entei-timeline-detail-main">
-              <span className="entei-timeline-author">
-                <span className="entei-timeline-author-name">
-                  {selectedPost.authorName}
-                </span>
-                <span className="entei-timeline-author-meta">
-                  <span className="entei-timeline-author-handle">
-                    {selectedPost.authorHandle}
-                  </span>
-                  {now !== null && (
-                    <>
-                      <span
-                        className="entei-timeline-author-dot"
-                        aria-hidden="true"
-                      >
-                        ·
-                      </span>
-                      <time
-                        className="entei-timeline-time"
-                        dateTime={new Date(selectedPost.createdAt).toISOString()}
-                      >
-                        {formatRelativeTime(selectedPost.createdAt, now, locale)}
-                      </time>
-                    </>
-                  )}
-                </span>
+            <div className="entei-timeline-post-open">
+              <span className="entei-timeline-avatar">
+                <img src={selectedPost.avatar} alt="" loading="lazy" />
               </span>
+              <div className="entei-timeline-post-main">
+                <span className="entei-timeline-author">
+                  <span className="entei-timeline-author-name">
+                    {selectedPost.authorName}
+                  </span>
+                  <span className="entei-timeline-author-meta">
+                    <span className="entei-timeline-author-handle">
+                      {selectedPost.authorHandle}
+                    </span>
+                    {now !== null && (
+                      <>
+                        <span
+                          className="entei-timeline-author-dot"
+                          aria-hidden="true"
+                        >
+                          ·
+                        </span>
+                        <time
+                          className="entei-timeline-time"
+                          dateTime={new Date(selectedPost.createdAt).toISOString()}
+                        >
+                          {formatRelativeTime(selectedPost.createdAt, now, locale)}
+                        </time>
+                      </>
+                    )}
+                  </span>
+                </span>
 
-              <p className="entei-timeline-detail-body">{selectedPost.message}</p>
+                <p className="entei-timeline-detail-body">
+                  {selectedPost.message}
+                </p>
+              </div>
+            </div>
 
-              <div className="entei-timeline-post-actions">
+            <div className="entei-timeline-post-actions">
                 {/* Already inside the thread: show the comment count like the
                     feed card does, but inert — there is nowhere further to go. */}
                 <button
@@ -884,7 +894,6 @@ export default function TimelineFeed() {
                   <Share2 size={14} aria-hidden="true" />
                   <span>{t.actionShare}</span>
                 </button>
-              </div>
             </div>
           </article>
 

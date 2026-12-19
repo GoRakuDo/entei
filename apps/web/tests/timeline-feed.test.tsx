@@ -641,6 +641,40 @@ describe('TimelineFeed — post detail', () => {
     expect(screen.getByText(seedPost.message)).toBeTruthy();
   });
 
+  it('reuses the feed card DOM for the focused post', async () => {
+    const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
+
+    // Capture the feed card's action-row labels before the thread replaces it.
+    const feedCard = container.querySelector('.entei-timeline-post')!;
+    const feedActions = Array.from(
+      feedCard.querySelectorAll('.entei-timeline-post-actions > button'),
+    ).map((button) => button.textContent ?? '');
+    expect(feedCard.querySelector('.entei-timeline-post-open')).not.toBeNull();
+
+    fireEvent.click(screen.getByText(seedPost.message));
+
+    const detail = container.querySelector('.entei-timeline-detail-post')!;
+    // Same inner grid + action row as the feed card, so nothing shifts.
+    expect(detail.querySelector('.entei-timeline-post-open')).not.toBeNull();
+    expect(detail.querySelector('.entei-timeline-post-main')).not.toBeNull();
+    expect(detail.querySelector('.entei-timeline-detail-body')).not.toBeNull();
+
+    const detailActions = Array.from(
+      detail.querySelectorAll('.entei-timeline-post-actions > button'),
+    );
+    expect(detailActions.map((button) => button.textContent ?? '')).toEqual(
+      feedActions,
+    );
+    // The thread's Comment pill shows the reply count but is inert.
+    expect(detailActions[0]!.hasAttribute('disabled')).toBe(true);
+
+    // Only the behaviour differs: the focused post is not a second click target.
+    const open = detail.querySelector('.entei-timeline-post-open')!;
+    expect(open.getAttribute('role')).toBeNull();
+    expect(open.getAttribute('tabindex')).toBeNull();
+  });
+
   it('opens the detail view from the Comment button', async () => {
     renderFeed();
     await screen.findAllByRole('listitem');
