@@ -119,6 +119,99 @@
 - **フォーカス規約**: DESIGN.md §8.13 準拠。コンテナ全体に 2px の inset outline（`outline: 2px solid var(--entei-focus-ring); outline-offset: -2px`）を適用し、内部のテキストエリアは個別の外側リングを出さない。
 - **ボタンスタイル**: `--entei-btn-color`、ホバー時テキスト金色（`--entei-status-locked`）。
 
+## 6. 実装記録（第1フェーズ Freenet コントラクト最小版・2026-12-19 追加）
+
+タイムライン同期の実証を最優先し、Freenet コントラクトを1つだけ追加した。署名・認証は未実装（後述）。Web 側の配線（`apps/web/**`）は別タスク。
+
+| 追加ファイル | 役割 |
+| --- | --- |
+| `crates/entei-freenet-contract/Cargo.toml` | `cdylib` + `rlib`。`freenet-stdlib = "0.12.4"`（freenet-core workspace と同一バージョン） |
+| `crates/entei-freenet-contract/src/lib.rs` | `#[contract] impl ContractInterface`（state / delta / convergent merge / summary / delta-from-summary） |
+| `crates/entei-freenet-contract/tests/timeline.rs` | dedup・順序非依存・idempotent・window truncate・summary delta のユニットテスト 11 件 |
+| `crates/entei-freenet-contract/freenet.toml` / `initial_state.json` | `fdev` 用の contract 設定と初期状態（`[]`） |
+
+### 6.1 State 形式
+
+State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS = 200` 件）。クライアントは前後のラッパー構造を持たない。
+
+```json
+[{"id":"<blake3 hex>","author":"@handle","message":"...","created_at":1730000000}]
+```
+
+- **Delta** は 1 件の post オブジェクト、または post 配列。`parse_posts` が両方を受け付けるため、単発投稿と全状態同期が同じ経路を通る。
+- **`id`** はクライアントが算出する（author + message + created_at の blake3 hex を想定）。コントラクトは id を計算しないため、post の同一性は作者が入れた id そのもの。
+- **`created_at`** は Unix 秒（クライアント時計）。順序付けにのみ使い、信頼には使わない。
+
+### 6.2 収束（convergent merge）
+
+`update_state` は post 集合上の idempotent commutative monoid（Raven の `user-shard` と同じ設計）:
+
+1. **`id` で dedup**（grow-set）。
+2. 同じ `id` で本文が異なる場合は `(created_at, author, message)` の全順序で勝者を決める — 到着順ではなく2レコードのみの関数なので、レプリカが分岐しない。
+3. `(created_at, id)` 降順にソートし、`MAX_POSTS` に truncate。
+
+`validate_state` は state が解読可能・全 post の id が非空・件数が `MAX_POSTS` 以下・id が重複しないことを検証する（重複は `update_state` が dedup で保証する不変条件と同じ）。`validate_delta` は delta 側に同じ規則（件数超過は fail-closed で拒否）を適用する。
+
+### 6.3 summary / delta
+
+- `summarize_state` は post id のソート済みリストだけを返す（state 全体を返すと delta 計算が成立しないため。stdlib の契約上、state 相当サイズの summary は禁止）。
+- `get_state_delta`（= `state_delta_from_request`）は summary に無い post のみを返し、既に同期済みのピアには**0 バイトの delta**を返す（ネットワークはこれを「収束済み」と解釈してブロードキャストを省く）。
+
+### 6.4 key 算出
+
+Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。このコントラクトは parameters を使わない（空）ため、タイムラインは単一のインスタンスキーを持つ。
+
+```bash
+# WASM をビルドしてキーを確認する
+cargo build --target wasm32-unknown-unknown --release \
+  --manifest-path crates/entei-freenet-contract/Cargo.toml
+fdev inspect key \
+  target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm
+```
+
+- 生成物: `target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm`（約 253 KB）。
+- **コードを1バイトでも変えるとキーが変わる**ため、公開後の変更はコントラクトキーのローテーション（＝別タイムライン）になる。依存バージョン（`freenet-stdlib`）もキーに影響するので、意図的な移行として扱う。
+- `initial_state.json` は `[]`（空タイムライン）。
+
+### 6.5 未実装（意図的・将来課題）
+
+**署名・認証は省略している。** `author` と鍵の対応を検証しないため、現状は誰でも任意の `author` 文字列で投稿でき、なりすましを防げない。順序・件数・dedup は保護されているが、 authorship（誰が書いたか）は保護されていない。将来は parameters に公開鍵を載せる（または `EnteiPost` に署名バイト列を追加する）方式で、`validate_delta` で署名検証を強制する。これは post の wire 形式を変えるため、コントラクトキーのローテーションを伴う意図的な変更になる。
+
+## 7. 実装記録（Home フィードの Freenet 実配線・2026-12-19 追加）
+
+コントラクト公開（§6）に続き、Home のタイムラインをローカル Freenet ノードへ実際に配線した。UI は従来どおりで、ネットワークは**ベストエフォートの追加レイヤ**として重なる。
+
+| 追加/変更ファイル | 役割 |
+| --- | --- |
+| `apps/web/src/features/timeline/freenet-timeline.ts`（新規） | WebSocket クライアント・接続待ち・get/subscribe/update・純関数パース |
+| `apps/web/src/features/timeline/timeline-store.ts` | `mergePostsById` を export 化（フィードと Freenet マージの共有） |
+| `apps/web/src/components/home/TimelineFeed.tsx` | 接続 → `loadState` → `subscribe`、投稿時の `publishPost` |
+| `apps/web/tests/freenet-timeline.test.ts`（新規） | パース・変換・マージ・update 抽出の純関数テスト 20 件 |
+
+### 7.1 接続とデータ経路
+
+- エンドポイントは `ws://127.0.0.1:7509/v1/contract/command`（`VITE_FREENET_TIMELINE_WS_URL` で上書き可）、トークンは空文字（ローカルノード）。
+- コントラクトキーは `ContractKey.fromInstanceId(CONTRACT_ID).bytes()` を **instance / code 両スロット**に渡して構築する（この形でのみローカルノードが応答することを実測確認）。
+- `connect()` はソケットの OPEN を最大 5 秒待つ。ノード不在なら `false` を返して**静かに終了**し、例外もトーストも出さない。
+- **get は直列化**する（stdlib は pending get を契約インスタンス単位の FIFO で解決するため、並列発行は応答の取り違えを招く）。
+- `subscribe` の更新通知と **60 秒ごとの再 GET** の両方が `onPosts` を叩き、`mergeRemotePosts` が id で dedup する。通知が落ちても次の再 GET で収束する。
+
+### 7.2 wire ↔ フィードの変換
+
+- `parseFreenetState` は State（配列）でも delta（単一オブジェクト）でも受け、NUL パディングを除去し、壊れた JSON は `[]`、壊れた要素はその1件だけ捨てる。
+- `created_at`（epoch ms）→ `createdAt`。`author` は `authorName` に入れ、`authorHandle` は `deriveHandle`（`@` + 小文字スラッグ）、avatar は同梱の `/avatars/1.webp`。
+- リモート投稿は**永続化しない**（ネットワーク自体がストアなので、マウントごとに再取得する）。ローカル投稿は従来どおり localStorage / SQLite が真実源で、Freenet へは**追記のみ**。
+- ローカル投稿の publish はベストエフォート: 失敗してもローカル投稿は成立し、ロールバックしない。
+
+### 7.3 実測 E2E（ローカルノード稼働中）
+
+`FreenetTimelineClient` を実際に接続して確認した結果:
+
+1. `loadState()` が既存2件（`smoke-2` / `smoke-1`）を返した。
+2. `publishPost` で新規1件を送信 → 直後の `loadState()` が3件になり、送信した id を含んでいた。
+3. `subscribe` 中に別の投稿を publish → 通知コールバックが新規 id を受信した（`e2e-sub-*` ほか）。
+4. フィード形への変換とマージが期待どおり（新しい順・`@yosia` ハンドル・round-trip 一致）。
+
 ### 既知の指摘（Known issues / Low findings）
 
 プロジェクト規約（#1772）により記録：
@@ -127,3 +220,6 @@
 3. 旧Home専用コンポーネント（`HubIdentity.astro` / `DestinationDock.astro` / `LocalFirstNote.astro` / `future-features.mdx`）は参照ゼロのファイルとして残存（削除はユーザー確認後に実施）。
 4. `TimelineFeed.tsx` の pull-to-refresh 表示で、`aria-live="polite"` が `aria-hidden` 切り替えと同居しているため、スクリーンリーダーの読み上げが一部環境で不安定になる余地がある。将来のアクセシビリティ見直し時に常設の `role="status"` を `sr-only` に分離する。
 5. ポスト詳細ビューは実装・ユニットテスト完了時点で Chrome 実表示によるビジュアルQAが未実施（開発サーバー未起動のため）。spacing/contrast/モバイルのスティッキーヘッダー重なりは次回表示確認時に検証する。
+6. Freenet 由来の投稿はリモート専用の状態（`remotePosts`）で保持し、いいね・返信・Share は従来のローカル経路のまま。リモート投稿への返信はローカル保存で親 id を参照するが、返信自体は Freenet へは送っていない（返信の wire 形式は未設計）。
+7. `TimelineFeed` の接続状態表示（接続中／オフライン）は今回意図的に未実装。ノード不在時は完全に無音でローカル動作のみになる。
+8. `FreenetTimelineClient.disconnect()` 後の再接続は行わない（ノードが落ちた場合、ページ再マウントで復帰する）。常駐再接続はオフラインブラウザでの無駄な試行を避けるための意図的な設計。

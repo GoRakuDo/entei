@@ -74,6 +74,7 @@ import {
   formatMetricCount,
   formatRelativeTime,
   loadTimelineState,
+  mergePostsById,
   mergeTimelineComments,
   mergeTimelinePosts,
   readTimelineState,
@@ -83,6 +84,13 @@ import {
   type TimelineComment,
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
+import {
+  FreenetTimelineClient,
+  freenetPostToTimelinePost,
+  mergeRemotePosts,
+  timelinePostToFreenetPost,
+  type FreenetPost,
+} from '@/features/timeline/freenet-timeline';
 
 interface LocalAuthor {
   name: string;
@@ -126,20 +134,6 @@ function actionLabel(label: string, countLabel: string): string {
 /** Fill the `{count}` placeholder in the "show new posts" label. */
 export function formatNewPostsLabel(template: string, count: number): string {
   return template.replace('{count}', String(count));
-}
-
-/**
- * Union two post lists by id. `primary` wins on conflict, so a write from this
- * device is never replaced by an older copy of the same post.
- */
-function mergePostsById(
-  primary: readonly TimelinePost[],
-  secondary: readonly TimelinePost[],
-): TimelinePost[] {
-  const byId = new Map<string, TimelinePost>();
-  for (const post of secondary) byId.set(post.id, post);
-  for (const post of primary) byId.set(post.id, post);
-  return [...byId.values()];
 }
 
 /** Union two like-id lists (post ids are unique, so order is not meaningful). */
@@ -235,7 +229,13 @@ export default function TimelineFeed() {
   const [pullDistance, setPullDistance] = useState(0);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
+  // Posts that arrived over Freenet. Memory only: the network is the store, so
+  // they are re-fetched on every mount instead of being persisted locally.
+  const [remotePosts, setRemotePosts] = useState<TimelinePost[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  // Freenet session for this mount. `null` until the first connect resolves,
+  // and left null when no local node answers (the feed stays local).
+  const freenetRef = useRef<FreenetTimelineClient | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   // Posts the reader has not accepted yet. The snapshot is the parked payload;
@@ -313,8 +313,55 @@ export default function TimelineFeed() {
     localPostsRef.current = localPosts;
   }, [localPosts]);
 
+  /** Fold remote wire posts into the rendered feed (id-deduped, newest first). */
+  const adoptRemotePosts = useCallback((incoming: readonly FreenetPost[]) => {
+    if (incoming.length === 0) return;
+    const mapped = incoming.map(freenetPostToTimelinePost);
+    setRemotePosts((current) => mergeRemotePosts(current, mapped));
+  }, []);
+
+  // Freenet sync. Best effort by design: connect → load → subscribe, and on a
+  // node-less browser every step resolves quietly, so the local feed above is
+  // untouched (no toast, no error UI). `onPosts` is fed by both the update
+  // notifications and the client's 60 s reconciliation GET.
+  useEffect(() => {
+    const client = new FreenetTimelineClient();
+    let cancelled = false;
+    void (async () => {
+      const connected = await client.connect();
+      if (cancelled) {
+        client.disconnect();
+        return;
+      }
+      if (!connected) {
+        trace('home', 'freenet_offline', {});
+        return;
+      }
+      freenetRef.current = client;
+      const posts = await client.loadState();
+      if (cancelled) {
+        client.disconnect();
+        return;
+      }
+      adoptRemotePosts(posts);
+      const subscribed = await client.subscribe(adoptRemotePosts);
+      trace('home', 'freenet_ready', {
+        posts: posts.length,
+        subscribed,
+      });
+    })();
+    return () => {
+      cancelled = true;
+      freenetRef.current = null;
+      client.disconnect();
+    };
+  }, [adoptRemotePosts]);
+
   const t = getDictionary(locale).timeline;
-  const feed = useMemo(() => mergeTimelinePosts(localPosts), [localPosts]);
+  const feed = useMemo(
+    () => mergeTimelinePosts(mergePostsById(remotePosts, localPosts)),
+    [localPosts, remotePosts],
+  );
   const canPublish = clampTimelineMessage(draft).length > 0;
   const visiblePosts = useMemo(
     () => feed.slice(0, visibleCount),
@@ -542,6 +589,21 @@ export default function TimelineFeed() {
     [],
   );
 
+  /**
+   * Best-effort mirror of a local post onto the Freenet contract. The local
+   * write is already committed by the time this runs, so a failure (no node, a
+   * dropped socket) is silently ignored instead of rolling the publish back.
+   */
+  const publishToFreenet = useCallback((post: TimelinePost) => {
+    const client = freenetRef.current;
+    if (client === null) return;
+    void client
+      .publishPost(timelinePostToFreenetPost(post))
+      .then((published) => {
+        trace('home', 'freenet_publish', { postId: post.id, published });
+      });
+  }, []);
+
   const handlePublish = useCallback(
     (event: React.SyntheticEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -565,6 +627,7 @@ export default function TimelineFeed() {
             author: post.authorName,
             totalPosts: localPostsRef.current.length + 1,
           });
+          publishToFreenet(post);
         })();
         return;
       }
@@ -595,8 +658,9 @@ export default function TimelineFeed() {
         author: post.authorName,
         totalPosts: next.length,
       });
+      publishToFreenet(post);
     },
-    [author, draft, localPosts, likedIds, comments, persist],
+    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet],
   );
 
   const toggleLike = useCallback(

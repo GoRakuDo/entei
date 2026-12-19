@@ -392,6 +392,21 @@ export function createTimelinePost(
   };
 }
 
+/**
+ * Union two post lists by id. `primary` wins on conflict, so a local write is
+ * never replaced by an older copy of the same post. Shared with
+ * `freenet-timeline.ts`, which merges remote posts into the rendered feed.
+ */
+export function mergePostsById(
+  primary: readonly TimelinePost[],
+  secondary: readonly TimelinePost[],
+): TimelinePost[] {
+  const byId = new Map<string, TimelinePost>();
+  for (const post of secondary) byId.set(post.id, post);
+  for (const post of primary) byId.set(post.id, post);
+  return [...byId.values()];
+}
+
 /** Derive a display handle from the local profile name (`@kitsune_a9k2`). */
 export function deriveHandle(name: string): string {
   const slug = name
