@@ -2834,13 +2834,18 @@
   display: flex;
   justify-content: flex-end;
   padding: var(--entei-space-24);
-  background: var(--entei-surface);
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    var(--entei-surface) var(--entei-space-48)
+  );
   pointer-events: none;
 }
 
 .entei-player-settings-dialog .entei-dialog-close-dock .entei-dialog-close--labelled {
   position: static;
   pointer-events: auto;
+  background-color: var(--entei-surface);
 }
 
 /* No top-right × reservation: the pill lives at the bottom, so the content
