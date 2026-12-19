@@ -628,7 +628,7 @@
 /* Focused parent post: the same grid as every reply below it. */
 .entei-timeline-detail-post {
   align-items: start;
-  padding-block: var(--entei-space-12);
+  padding-block: var(--entei-space-16);
   border-bottom: 1px solid oklch(1 0 0 / 0.1);
 }
 
