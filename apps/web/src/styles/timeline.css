@@ -704,7 +704,6 @@
      and dividers span the full 42rem column width while keeping content neatly indented. */
   .entei-timeline-composer,
   .entei-timeline-post,
-  .entei-timeline-detail-head,
   .entei-timeline-detail-post,
   .entei-timeline-reply,
   .entei-timeline-comment {
@@ -724,39 +723,12 @@
     padding: 0 var(--entei-space-24);
   }
 
-  /* The page's TopBar owns the top edge on desktop, so the thread header
-     switches from mobile flex cards to desktop 36px grid aligned with the feed. */
+  /* Desktop: the TitleBar owns navigation (back/forward), so the thread
+     header is redundant — hide it entirely. Mobile keeps the card header. */
   .entei-timeline-detail-head {
-    display: grid;
-    grid-template-columns:
-      var(--entei-timeline-avatar-column)
-      minmax(0, 1fr);
-    column-gap: var(--entei-timeline-row-gap);
-    z-index: var(--entei-z-content);
-    min-height: 0;
-    padding-block: var(--entei-space-12);
-    background: transparent;
+    display: none;
   }
 
-  /* Bare icon button: the wallpaper shows through and the hover fill is the
-     only surface. Exactly 36x36px matching the avatar column. */
-  .entei-timeline-back {
-    width: var(--entei-timeline-avatar-column);
-    height: var(--entei-timeline-avatar-column);
-    border-color: transparent;
-    background-color: transparent;
-  }
-
-  /* Title as plain secondary text — no card to fight the reading column. */
-  .entei-timeline-detail-title {
-    height: auto;
-    padding: 0;
-    border-color: transparent;
-    background-color: transparent;
-    font-size: 1.0625rem;
-    font-weight: 700;
-    line-height: 1.25;
-  }
 }
 
 /* ===========================================================================
