@@ -511,7 +511,7 @@
 .entei-timeline-post-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: space-evenly;
   gap: var(--entei-space-4);
 }
 
