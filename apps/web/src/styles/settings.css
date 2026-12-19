@@ -2852,7 +2852,7 @@
    pane can use the full height from its own 24px top padding. */
 @media (min-width: 768px) {
   .entei-settings-shell--embedded .entei-settings-content {
-    padding-bottom: calc(var(--entei-touch-min) + var(--entei-space-48));
+    padding-bottom: calc(var(--entei-touch-min) + var(--entei-space-48) + var(--entei-space-24));
   }
 }
 
