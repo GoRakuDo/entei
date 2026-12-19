@@ -542,7 +542,7 @@
   flex-shrink: 0;
 }
 
-.entei-timeline-action:hover {
+.entei-timeline-action:hover:not(:disabled) {
   background-color: var(--entei-btn-color);
   color: var(--entei-text);
 }
