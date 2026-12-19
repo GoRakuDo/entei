@@ -2839,6 +2839,9 @@
     transparent 0%,
     var(--entei-surface) var(--entei-space-48)
   );
+  background-position: right bottom;
+  background-size: calc(100% - 18rem) 100%;
+  background-repeat: no-repeat;
   pointer-events: none;
 }
 
