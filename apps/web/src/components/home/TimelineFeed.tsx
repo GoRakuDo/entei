@@ -57,6 +57,10 @@ import { readLocalProfile } from '@/features/player/profile/profile-store';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace, traceError } from '@/features/trace/trace-logger';
 import {
+  readHistoryIndex,
+  withHistoryIndex,
+} from '@/features/window/titlebar-history';
+import {
   TIMELINE_POST_MAX_LENGTH,
   clampTimelineComment,
   clampTimelineMessage,
@@ -183,6 +187,33 @@ function hasTimelineHistoryEntry(): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The `history.state` value for a thread entry: the timeline marker plus the
+ * title bar's own cursor.
+ *
+ * The title bar's ← / → buttons read `enteiHistoryIndex` (`titlebar-history.ts`)
+ * and nothing else, so an entry pushed WITHOUT that key reads as "nowhere to go"
+ * and the desktop ← stays inert — and on desktop the title bar is the only way
+ * out of a thread (the in-thread back header is `display: none` there). The
+ * index therefore advances here exactly like a ClientRouter navigation; every
+ * key the router owns (`index`/`scrollX`/`scrollY`) is preserved by
+ * `withHistoryIndex()`, and the current position is the source of truth, with a
+ * missing/unwritten state falling back to 1 ("one entry back to the feed").
+ */
+function timelineHistoryState(
+  state: unknown,
+  postId: string,
+): Record<string, unknown> {
+  const base =
+    typeof state === 'object' && state !== null
+      ? (state as Record<string, unknown>)
+      : {};
+  return withHistoryIndex(
+    { ...base, enteiTimelinePost: postId },
+    (readHistoryIndex(state) ?? 0) + 1,
+  );
 }
 
 export default function TimelineFeed() {
@@ -619,9 +650,13 @@ export default function TimelineFeed() {
     setReplyDraft('');
     setSelectedPostId(postId);
     trace('home', 'post_open', { postId });
-    // Give the browser's Back button the same meaning as the header control.
+    // Give the browser's Back button AND the title bar's ← the same meaning as
+    // the header control: the entry carries the title-bar cursor too.
     try {
-      window.history.pushState({ enteiTimelinePost: postId }, '');
+      window.history.pushState(
+        timelineHistoryState(window.history.state, postId),
+        '',
+      );
     } catch {
       // History is unavailable in some embeddings; the back button still works.
     }

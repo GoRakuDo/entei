@@ -26,6 +26,11 @@ import {
   readTimelineState,
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
+import {
+  HISTORY_INDEX_KEY,
+  historyAvailability,
+  readHistoryIndex,
+} from '@/features/window/titlebar-history';
 
 /** The one joined shadcn-style box of a composer, by its form class. */
 function inputGroup(container: HTMLElement, formClass: string) {
@@ -740,6 +745,37 @@ describe('TimelineFeed — post detail', () => {
     expect(
       screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
     ).toBeTruthy();
+  });
+
+  it('advances the title bar history cursor when a thread opens', async () => {
+    // The title bar's ← reads ONLY `enteiHistoryIndex`, so the entry `openPost`
+    // pushes has to carry it or the desktop ← (the only exit on desktop) stays
+    // inert. A pre-existing position must be preserved and stepped by one.
+    window.history.replaceState(
+      { index: 4, scrollX: 0, scrollY: 0, [HISTORY_INDEX_KEY]: 2 },
+      '',
+    );
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    fireEvent.click(screen.getByText(seedPost.message));
+
+    const state = window.history.state as Record<string, unknown>;
+    expect(state.enteiTimelinePost).toBe(seedPost.id);
+    expect(readHistoryIndex(state)).toBe(3);
+    // Router-owned keys survive the push.
+    expect(state.index).toBe(4);
+    expect(state.scrollX).toBe(0);
+    expect(state.scrollY).toBe(0);
+    expect(historyAvailability({ index: 3, max: 3 }).back).toBe(true);
+  });
+
+  it('starts the thread entry at index 1 when no cursor was written', async () => {
+    window.history.replaceState({ index: 0 }, '');
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    fireEvent.click(screen.getByText(seedPost.message));
+
+    expect(readHistoryIndex(window.history.state)).toBe(1);
   });
 
   it('leaves the thread on browser back (popstate)', async () => {
