@@ -47,3 +47,8 @@ log = "0.4"
 [profile.release]
 strip = true
 lto = "thin"
+# Single codegen unit so thin-LTO can optimise across the whole crate graph
+# instead of only within one CGU; the cost is a slower release build.
+# `panic = "abort"` is deliberately NOT set: Tauri's IPC/window panic
+# handling assumes unwinding.
+codegen-units = 1

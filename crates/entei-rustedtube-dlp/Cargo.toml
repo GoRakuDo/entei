@@ -40,7 +40,13 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
-tokio = { version = "1", features = ["full"] }
+# Narrowed from `full` to the features this workspace actually uses:
+#   rt-multi-thread + macros → `#[tokio::main]` (cli) and `#[tokio::test]`
+#   fs                       → `tokio::fs::File` / `OpenOptions` (download)
+#   io-util                  → `tokio::io::AsyncWriteExt` (download, hls)
+# `net` / `time` arrive through reqwest's own tokio dependency; nothing here
+# calls `tokio::spawn`, `tokio::sync`, `tokio::select!` or `signal`.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "gzip", "brotli", "json", "stream", "cookies", "socks"] }
 futures-util = "0.3"
 clap = { version = "4", features = ["derive"] }

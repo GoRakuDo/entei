@@ -42,6 +42,7 @@ android {
             optimization {
                enable = true
             }
+            isMinifyEnabled = true
             proguardFiles(
                 *fileTree(".") {
                   include("**/*.pro")

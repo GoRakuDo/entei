@@ -9,7 +9,7 @@
     "frontendDist": "../apps/web/dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [],
     "security": {
       "csp": null,

@@ -1,0 +1,12 @@
+# One shared Cargo build directory for the whole repo.
+#
+# Without this, every crate root below built into its own target/ directory
+# (src-tauri, plugins/*, crates/entei-rustedtube-dlp), so identical
+# dependencies such as tauri / serde / tokio were compiled once per crate root
+# and any crate that changed forced a full rebuild of its own tree.
+#
+# The path is resolved relative to this file's parent directory (the repo
+# root), not to the current working directory, so a cargo build run from
+# src-tauri/ or from plugins/* all share <repo>/target.
+[build]
+target-dir = "target"
