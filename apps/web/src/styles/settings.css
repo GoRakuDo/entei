@@ -2833,7 +2833,8 @@
   z-index: 2;
   display: flex;
   justify-content: flex-end;
-  padding: var(--entei-space-16) var(--entei-space-24);
+  padding: var(--entei-space-24);
+  background: var(--entei-surface);
   pointer-events: none;
 }
 

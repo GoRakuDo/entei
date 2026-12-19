@@ -1361,9 +1361,7 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-dialog-close.entei-dialog-close--labelled:hover {
-  color: var(--entei-text);
-  border-color: oklch(100% 0 0deg / 0.24);
-  background-color: var(--entei-btn-color);
+  color: var(--entei-status-locked);
 }
 
 .entei-dialog-header {
