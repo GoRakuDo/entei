@@ -411,7 +411,7 @@
 .entei-timeline-detail-post {
   display: flex;
   flex-direction: column;
-  padding-block: var(--entei-space-12);
+  padding-block: var(--entei-space-16);
   border-bottom: 1px solid oklch(1 0 0 / 0.1);
 }
 
