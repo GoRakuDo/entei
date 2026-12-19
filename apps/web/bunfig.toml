@@ -12,3 +12,8 @@
 [test]
 preload = ["./tests/setup-bun.ts"]
 environment = "jsdom"
+
+# `bun lint` skips vendored third-party JS (yomitan): its `chrome` global
+# reference is not a bug in our code and would be the only lint error.
+[lint]
+ignorePatterns = ["src/modules/yomitan/vendor/**"]

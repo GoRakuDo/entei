@@ -9,7 +9,7 @@
     "build": "bun ../../node_modules/astro/bin/astro.mjs build",
     "preview": "bun ../../node_modules/astro/bin/astro.mjs preview",
     "check": "bun ../../node_modules/astro/bin/astro.mjs check",
-    "test": "bun test --isolate",
+    "test": "bun test --isolate --aot --environment=node",
     "test:watch": "bun test --isolate --watch"
   },
   "dependencies": {

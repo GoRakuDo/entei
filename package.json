@@ -16,7 +16,8 @@
     "test": "bun run --cwd=apps/web test",
     "tauri": "tauri",
     "format": "prettier --write \"apps/web/**/*.{ts,astro,css,md}\"",
-    "format:check": "prettier --check \"apps/web/**/*.{ts,astro,css,md}\""
+    "format:check": "bun fmt --check apps/web",
+    "lint": "bun lint apps/web/src apps/web/tests"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.1.0",

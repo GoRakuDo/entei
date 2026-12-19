@@ -1,0 +1,2 @@
+[lint]
+ignorePatterns = ["apps/web/src/modules/yomitan/vendor/**"]
