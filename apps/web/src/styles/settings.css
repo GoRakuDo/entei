@@ -2823,14 +2823,30 @@
   min-height: 0;
 }
 
-/* The dialog's close pill floats in the top-right corner over the content
-   pane's first card. Reserve that band on desktop so nothing is painted
-   underneath the control. On mobile the close control moves to the bottom
-   gradient dock (see the mobile block below), so the header owns its row
-   without any corner reservation. */
+/* The close pill sits in the dialog's bottom-right corner, on a dock that
+   ignores pointer events so the transparent part of the band never blocks
+   content; only the pill takes input. The content pane keeps a bottom
+   reserve so the last row can still be scrolled clear of the pill. */
+.entei-player-settings-dialog .entei-dialog-close-dock {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 2;
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--entei-space-16) var(--entei-space-24);
+  pointer-events: none;
+}
+
+.entei-player-settings-dialog .entei-dialog-close-dock .entei-dialog-close--labelled {
+  position: static;
+  pointer-events: auto;
+}
+
+/* No top-right × reservation: the pill lives at the bottom, so the content
+   pane can use the full height from its own 24px top padding. */
 @media (min-width: 768px) {
   .entei-settings-shell--embedded .entei-settings-content {
-    padding-top: var(--entei-space-64);
+    padding-bottom: calc(var(--entei-touch-min) + var(--entei-space-48));
   }
 }
 
@@ -2869,26 +2885,13 @@
     border-radius: 0;
   }
 
-  /* Close moves to the bottom on a gradient band that fades the scrolling
+  /* On a phone the dock gains a gradient band that fades the scrolling
      content out above it (the reference `[ Tutup ]` pill over the "Grad
-     Layer"). The dock itself ignores pointer events so content behind the
-     transparent top of the gradient stays interactive; only the pill takes
-     input. */
+     Layer") and respects the bottom safe area. */
   .entei-player-settings-dialog .entei-dialog-close-dock {
-    position: absolute;
-    inset: auto 0 0;
-    z-index: 2;
-    display: flex;
-    justify-content: flex-end;
     padding: var(--entei-space-48) var(--entei-gutter)
       calc(var(--entei-safe-bottom) + var(--entei-space-16));
     background: linear-gradient(to top, var(--entei-surface) 0%, transparent 100%);
-    pointer-events: none;
-  }
-
-  .entei-player-settings-dialog .entei-dialog-close-dock .entei-dialog-close--labelled {
-    position: static;
-    pointer-events: auto;
   }
 
   /* The dock overlays the bottom of the pane: pad the scrollable content so
