@@ -1348,7 +1348,7 @@ html.entei-player-immersive.entei-native-video
   background-color: transparent;
   border: 1px solid oklch(100% 0 0deg / 0.12);
   border-radius: var(--entei-radius-pill);
-  font-family: var(--entei-font-body);
+  font-family: var(--entei-font-system);
   font-size: 1rem;
   font-weight: 600;
   line-height: 1.2;
