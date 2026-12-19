@@ -211,6 +211,31 @@ describe('title bar history buttons', () => {
     expect(fake.calls).toEqual(['forward']);
   });
 
+  it('re-reads the stored entry index before stepping, so a stale cursor still goes back', () => {
+    // `TimelineFeed.openPost()` pushes a new entry with `pushState` and NO
+    // `astro:page-load`, so the in-memory cursor stays at the old position.
+    // The click handler must sync from `history.state` first; otherwise
+    // `stepHistory(cursor, 'back')` bails (`next === cursor`) and ← does
+    // nothing even though the button looks enabled.
+    const fake = createFakeHistory(0);
+    const { back } = mountHistoryButtons();
+    const controller = createTitlebarHistoryController(document, fake);
+    controller.init();
+
+    // openPost(): a new entry at index 1, written straight to history.
+    fake.history.state = { [HISTORY_INDEX_KEY]: 1, scrollX: 0 };
+
+    back.click();
+    expect(fake.calls).toEqual(['back']);
+    // The cursor now follows the real entry: index 0 of 1 → ← disabled, → enabled.
+    expect(back.getAttribute('aria-disabled')).toBe('true');
+    expect(
+      document
+        .querySelector('[data-entei-history="forward"]')
+        ?.getAttribute('aria-disabled'),
+    ).toBe('false');
+  });
+
   it('rebinds after an SPA swap replaces the buttons (fresh element keeps working)', () => {
     const fake = createFakeHistory(1);
     const first = mountHistoryButtons();

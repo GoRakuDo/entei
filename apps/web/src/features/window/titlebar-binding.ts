@@ -153,6 +153,15 @@ export function createTitlebarHistoryController(
     const btn = button(name);
     if (!btn) return;
     bindClickOnce(btn, HISTORY_BOUND_FLAG, () => {
+      // A caller such as `TimelineFeed.openPost()` can `pushState` a new entry
+      // without an `astro:page-load`, so the in-memory cursor can be stale here.
+      // Re-read the CURRENT entry's stored index before stepping, exactly like
+      // `restoreFromPopstate()` does; otherwise `stepHistory` computes
+      // `next === cursor` and the click silently does nothing.
+      const stored = readHistoryIndex(win.history.state);
+      if (stored !== null && stored !== cursor.index) {
+        cursor = { index: stored, max: Math.max(cursor.max, stored) };
+      }
       const next = stepHistory(cursor, name);
       // Nowhere to go: leave both the cursor and `history` untouched.
       if (next === cursor) return;
