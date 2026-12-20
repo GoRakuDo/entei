@@ -14,6 +14,7 @@
 import { afterEach, describe, expect, it, vi } from 'bun:test';
 import { act, renderHook } from '@testing-library/react';
 import { useKeyboardShortcuts } from '@/features/player/use-keyboard-shortcuts';
+import type { SubtitleCue } from '@/features/player/subtitle-reader';
 
 /** Minimal media element stand-in: jsdom has no media pipeline. */
 function makeMedia(paused: boolean): HTMLMediaElement {
@@ -114,5 +115,78 @@ describe('Space — element transport (browser build)', () => {
 
     expect(media.pause).toHaveBeenCalledTimes(1);
     expect(media.play).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * An open dialog (the settings modal, a source dialog, …) sits above the
+ * player and owns the keyboard: nothing typed inside it may reach the
+ * transport behind it.
+ */
+describe('dialog open — shortcuts stay with the dialog', () => {
+  function pressOn(element: HTMLElement, key: string): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', {
+      key,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      element.dispatchEvent(event);
+    });
+    return event;
+  }
+
+  function mountDialog(): { dialog: HTMLElement; inner: HTMLElement } {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const inner = document.createElement('div');
+    dialog.appendChild(inner);
+    document.body.appendChild(dialog);
+    return { dialog, inner };
+  }
+
+  it('does not toggle playback on Space inside role="dialog"', () => {
+    const { dialog, inner } = mountDialog();
+    try {
+      const media = makeMedia(true);
+      const onTogglePlayback = vi.fn();
+      renderShortcuts(media, { onTogglePlayback });
+
+      const event = pressOn(inner, ' ');
+
+      expect(onTogglePlayback).not.toHaveBeenCalled();
+      expect(media.play).not.toHaveBeenCalled();
+      // The dialog keeps the key: the player must not swallow it.
+      expect(event.defaultPrevented).toBe(false);
+    } finally {
+      dialog.remove();
+    }
+  });
+
+  it('does not seek on ArrowLeft / ArrowRight inside role="dialog"', () => {
+    const { dialog, inner } = mountDialog();
+    try {
+      const onCueClick = vi.fn();
+      const media = makeMedia(true);
+      const videoRef = { current: media };
+      renderHook(() =>
+        useKeyboardShortcuts({
+          videoRef,
+          cues: [{ id: 0, start: 0, end: 1, text: 'a' }] satisfies SubtitleCue[],
+          activeCueId: 0,
+          playbackRate: 1,
+          setPlaybackRate: () => {},
+          onCueClick,
+          enabled: true,
+        }),
+      );
+
+      pressOn(inner, 'ArrowLeft');
+      pressOn(inner, 'ArrowRight');
+
+      expect(onCueClick).not.toHaveBeenCalled();
+    } finally {
+      dialog.remove();
+    }
   });
 });

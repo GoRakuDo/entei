@@ -144,7 +144,7 @@ export function PlayerSettingsModal({
         {/* Radix unmounts the content when closed, so every open starts from a
             freshly mounted settings tree (its selection resets to the menu /
             General — never a stale pane from the previous visit). */}
-        <SettingsApp embedded locale={locale} dict={dict} />
+        <SettingsApp embedded locale={locale} />
       </DialogContent>
     </Dialog>
   );

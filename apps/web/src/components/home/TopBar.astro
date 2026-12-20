@@ -177,8 +177,10 @@ const mobileTitle = resolveMobileTitle();
     )
   }
   {
-    /* Settings — mobile Dock entry. Routes to the dedicated /settings/
-       page (the former settings modal was removed). */
+    /* Settings — mobile Dock entry. On `/player/` and `/audio-player/` an
+       island mounted by those two layouts intercepts this link and opens the
+       settings surface in a dialog (leaving the player would lose the loaded
+       media); every other route navigates to the dedicated /settings/ page. */
     <a
       class="entei-mobile-dock-link entei-nav-settings-trigger"
       href="/settings/"

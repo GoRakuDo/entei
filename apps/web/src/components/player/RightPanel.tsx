@@ -10,6 +10,9 @@
  * choices and the shadcn `SelectItem` check marks the current one. The two
  * subtitle actions below it form ONE `ButtonGroup` — `Jimaku.cc` (opens the
  * Jimaku search modal, unchanged) and `JimakuSync` (runs the existing sync).
+ * Both live INSIDE the dropdown, so the panel controls the Select (`open`) to
+ * close it before an action runs, and intercepts Tab / Shift+Tab / arrow keys
+ * to make that group reachable by keyboard (Radix Select swallows Tab).
  * ---------------------------------------------------------------------------
  * The Tracker ON/OFF switch + MiningHistoryPanel moved to the Tracker
  * dashboard (/tracker/) per docs/NADESHIKO_INTEGRATION.md §3.2.
@@ -17,7 +20,12 @@
  */
 'use client';
 
-import { useState, useCallback, useMemo } from 'react';
+import {
+  useCallback,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import {
   BrainCircuit,
   Captions,
@@ -95,6 +103,13 @@ export function RightPanel({
   subtitleLang,
 }: RightPanelProps) {
   const [activeTab, setActiveTab] = useState<RightPanelTab>('captions');
+  /* The dropdown is CONTROLLED on purpose: the action buttons live inside it,
+     so pressing one has to close the menu before its handler opens the Jimaku
+     modal (or starts a sync) — otherwise the dropdown keeps floating over the
+     dialog and blocks its close button. */
+  const [open, setOpen] = useState(false);
+  /** The Jimaku.cc / JimakuSync pair — also the keyboard entry point (below). */
+  const actionsRef = useRef<HTMLDivElement | null>(null);
 
   const handleTabChange = useCallback((tab: RightPanelTab) => {
     setActiveTab(tab);
@@ -105,17 +120,71 @@ export function RightPanel({
    * the popup upwards over the title bar and its close button. With the active
    * entry at the top the popup always unfolds downwards and the trigger stays
    * uncovered. Switch tabs and the order follows on the next render. */
-  const orderedTabs = useMemo<readonly RightPanelTab[]>(
-    () =>
-      activeTab === 'captions'
-        ? (['captions', 'context'] as const)
-        : (['context', 'captions'] as const),
-    [activeTab],
-  );
+  const orderedTabs: readonly RightPanelTab[] =
+    activeTab === 'captions'
+      ? (['captions', 'context'] as const)
+      : (['context', 'captions'] as const);
 
   if (!visible) return null;
 
   const hasActions = !hideSyncSubtitle || onOpenJimakuSearch !== undefined;
+
+  /** Enabled buttons of the action group, in DOM order. */
+  const actionButtons = (): HTMLButtonElement[] =>
+    Array.from(
+      actionsRef.current?.querySelectorAll<HTMLButtonElement>(
+        'button:not(:disabled)',
+      ) ?? [],
+    );
+
+  /** Hand focus back to the list: the checked item, else the first one. */
+  const focusSelectedItem = (content: HTMLElement) => {
+    const anchor =
+      content.querySelector<HTMLElement>(
+        '[data-slot="select-item"][data-state="checked"]',
+      ) ?? content.querySelector<HTMLElement>('[data-slot="select-item"]');
+    anchor?.focus();
+  };
+
+  /* Radix Select owns every key inside its content: the popup is a focus trap
+   * and Tab is swallowed unconditionally, so the action buttons that share the
+   * dropdown would be unreachable from the keyboard. The group STAYS inside
+   * the dropdown (design), and Tab / Shift+Tab / ArrowLeft / ArrowRight are
+   * intercepted here to walk into it and back out. Radix composes this handler
+   * BEFORE its own, so `preventDefault()` stops it from re-handling the key. */
+  const handleContentKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const buttons = actionButtons();
+    if (buttons.length === 0) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+
+    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      if (event.shiftKey) {
+        if (current <= 0) focusSelectedItem(event.currentTarget);
+        else buttons[current - 1]?.focus();
+        return;
+      }
+      if (current === -1) buttons[0]?.focus();
+      else if (current + 1 < buttons.length) buttons[current + 1]?.focus();
+      else focusSelectedItem(event.currentTarget);
+      return;
+    }
+
+    if (current === -1) return;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const next = current + (event.key === 'ArrowRight' ? 1 : -1);
+      buttons[Math.min(buttons.length - 1, Math.max(0, next))]?.focus();
+    }
+  };
+
+  /** Close the dropdown, THEN run the action: never both on screen at once. */
+  const runAction = (action: () => void) => {
+    setOpen(false);
+    action();
+  };
 
   /** Subtitle actions live INSIDE the switcher dropdown (design: the dropdown
    *  holds the two panel choices and, under a divider, the Jimaku.cc /
@@ -124,6 +193,7 @@ export function RightPanel({
    *  the pointer/click events stop here instead of reaching the content. */
   const dropdownActions = hasActions && (
     <div
+      ref={actionsRef}
       className="entei-right-panel-dropdown-actions"
       onPointerDown={(event) => event.stopPropagation()}
       onPointerUp={(event) => event.stopPropagation()}
@@ -136,7 +206,9 @@ export function RightPanel({
             variant="ghost"
             size="sm"
             className="entei-right-panel-action-btn"
-            onClick={onOpenJimakuSearch}
+            onClick={() => {
+              if (onOpenJimakuSearch) runAction(onOpenJimakuSearch);
+            }}
             aria-label={dict.jimakuSearchOpenButton}
             title={dict.jimakuSearchOpenButton}
           >
@@ -152,7 +224,9 @@ export function RightPanel({
             variant="ghost"
             size="sm"
             className="entei-right-panel-action-btn"
-            onClick={onSyncSubtitle}
+            onClick={() => {
+              if (onSyncSubtitle) runAction(onSyncSubtitle);
+            }}
             aria-label={dict.subtitleSyncButtonLabel}
             title={dict.subtitleSyncButton}
             disabled={!canSyncSubtitle || isSyncingSubtitle}
@@ -184,6 +258,8 @@ export function RightPanel({
   const tabSelect = (
     <div className="entei-right-panel-tabs-bar">
       <Select
+        open={open}
+        onOpenChange={setOpen}
         value={activeTab}
         onValueChange={(next) => handleTabChange(next as RightPanelTab)}
       >
@@ -193,6 +269,10 @@ export function RightPanel({
         <SelectTrigger
           className="entei-right-panel-select-trigger"
           aria-label={dict.rightPanelTabsLabel}
+          /* Sync progress has to be visible with the dropdown CLOSED: the
+             trigger itself carries `aria-busy` plus a spinner for the whole
+             `isSyncingSubtitle` window (same `entei-spin` as the button). */
+          aria-busy={isSyncingSubtitle || undefined}
         >
           <SelectValue>
             {activeTab === 'captions' ? (
@@ -205,6 +285,13 @@ export function RightPanel({
                 ? dict.rightPanelTabCaptions
                 : dict.contextTabLabel}
             </span>
+            {isSyncingSubtitle && (
+              <LoaderCircle
+                size={14}
+                className="entei-spin"
+                aria-hidden="true"
+              />
+            )}
           </SelectValue>
         </SelectTrigger>
         <SelectContent
@@ -215,6 +302,7 @@ export function RightPanel({
              below it. `popper` (this component's default) would hang the list
              under the trigger instead. */
           position="item-aligned"
+          onKeyDown={handleContentKeyDown}
         >
           <SelectGroup>
             {orderedTabs.map((tab) => (
@@ -232,11 +320,7 @@ export function RightPanel({
               </SelectItem>
             ))}
           </SelectGroup>
-          {dropdownActions && (
-            <>
-              {dropdownActions}
-            </>
-          )}
+          {dropdownActions}
         </SelectContent>
       </Select>
     </div>

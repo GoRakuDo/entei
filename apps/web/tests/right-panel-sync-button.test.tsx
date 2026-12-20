@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'bun:test';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { RightPanel } from '@/components/player/RightPanel';
 import { en } from '@i18n/locales/en';
 
@@ -147,12 +147,14 @@ describe('RightPanel sync button (inside the switcher dropdown)', () => {
       name: dict.jimakuSearchOpenButton,
     });
     expect(search.textContent).toContain(dict.jimakuSearchOpenButton);
+    // Same `role="group"` wrapper (ButtonGroup) as the sync button.
+    const group = search.closest('[data-slot="button-group"]');
+    expect(group).not.toBeNull();
+    expect(
+      group?.querySelector(`[aria-label="${dict.subtitleSyncButtonLabel}"]`),
+    ).not.toBeNull();
     fireEvent.click(search);
     expect(onSearch).toHaveBeenCalledTimes(1);
-    // The sync button is not the one that fired.
-    expect(
-      screen.getByRole('button', { name: dict.subtitleSyncButtonLabel }),
-    ).toBeTruthy();
   });
 });
 
@@ -198,5 +200,148 @@ describe('RightPanel sync button — spinner while syncing', () => {
     expect(btn.querySelector('svg.entei-spin')).toBeNull();
     expect(btn.textContent).toContain(dict.subtitleSyncButton);
     expect(btn.getAttribute('disabled')).toBeNull();
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * The action buttons live INSIDE the dropdown (design). Radix Select swallows
+ * Tab outright and only cycles its own items, so the panel intercepts
+ * Tab / Shift+Tab / ArrowLeft / ArrowRight to walk into the group and back —
+ * a keyboard user has to be able to reach and press Jimaku.cc / JimakuSync.
+ * ------------------------------------------------------------------------- */
+describe('RightPanel dropdown — keyboard reaches the action buttons', () => {
+  const searchButton = () =>
+    screen.getByRole('button', { name: dict.jimakuSearchOpenButton });
+  const syncButton = () =>
+    screen.getByRole('button', { name: dict.subtitleSyncButtonLabel });
+
+  /** Radix focuses the checked item on open; else fall back to the list. */
+  function focusedOrContent(): HTMLElement {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest('[role="listbox"]')) {
+      return active;
+    }
+    return screen.getByRole('listbox');
+  }
+
+  function press(key: string, init: Record<string, unknown> = {}) {
+    fireEvent.keyDown(focusedOrContent(), { key, ...init });
+  }
+
+  it('Tab from the list moves focus to Jimaku.cc', async () => {
+    renderPanel({ canSyncSubtitle: true, onOpenJimakuSearch: vi.fn() });
+    await openPanelMenu();
+    press('Tab');
+    expect(document.activeElement).toBe(searchButton());
+  });
+
+  it('Tab again reaches JimakuSync, which can then be pressed', async () => {
+    const onSync = vi.fn();
+    renderPanel({
+      canSyncSubtitle: true,
+      onOpenJimakuSearch: vi.fn(),
+      onSyncSubtitle: onSync,
+    });
+    await openPanelMenu();
+    press('Tab');
+    press('Tab');
+    const sync = syncButton();
+    expect(document.activeElement).toBe(sync);
+    fireEvent.click(sync);
+    expect(onSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('ArrowRight / ArrowLeft walk between the two buttons', async () => {
+    renderPanel({ canSyncSubtitle: true, onOpenJimakuSearch: vi.fn() });
+    await openPanelMenu();
+    press('Tab');
+    expect(document.activeElement).toBe(searchButton());
+    press('ArrowRight');
+    expect(document.activeElement).toBe(syncButton());
+    press('ArrowLeft');
+    expect(document.activeElement).toBe(searchButton());
+  });
+
+  it('Shift+Tab returns from the group to the panel list', async () => {
+    renderPanel({ canSyncSubtitle: true, onOpenJimakuSearch: vi.fn() });
+    await openPanelMenu();
+    press('Tab');
+    press('Tab', { shiftKey: true });
+    expect(
+      (document.activeElement as HTMLElement).getAttribute('data-slot'),
+    ).toBe('select-item');
+  });
+
+  it('never parks focus on a disabled sync button', async () => {
+    renderPanel({ canSyncSubtitle: false, onOpenJimakuSearch: vi.fn() });
+    await openPanelMenu();
+    press('Tab');
+    expect(document.activeElement).toBe(searchButton());
+    press('Tab');
+    const active = document.activeElement as HTMLElement;
+    expect(active).not.toBe(syncButton());
+    expect(active.getAttribute('data-slot')).toBe('select-item');
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * The dropdown is controlled: pressing an action closes it BEFORE the handler
+ * runs, so the popup (z-202) can never float over the Jimaku modal (z-201)
+ * or stay open next to a running sync.
+ * ------------------------------------------------------------------------- */
+describe('RightPanel dropdown — closes before the action runs', () => {
+  const trigger = () => screen.getByRole('combobox', { name: /Panel/i });
+
+  it('closes the dropdown when Jimaku.cc is pressed', async () => {
+    const onSearch = vi.fn();
+    renderPanel({ onOpenJimakuSearch: onSearch, canSyncSubtitle: true });
+    await openPanelMenu();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: dict.jimakuSearchOpenButton }),
+    );
+
+    expect(onSearch).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(trigger().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('closes the dropdown when JimakuSync is pressed', async () => {
+    const onSync = vi.fn();
+    renderPanel({ onSyncSubtitle: onSync, canSyncSubtitle: true });
+    await openPanelMenu();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: dict.subtitleSyncButtonLabel }),
+    );
+
+    expect(onSync).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * Sync progress has to be visible with the dropdown CLOSED: the trigger keeps
+ * a spinner and `aria-busy` for the whole `isSyncingSubtitle` window.
+ * ------------------------------------------------------------------------- */
+describe('RightPanel trigger — sync progress while the dropdown is shut', () => {
+  const trigger = () => screen.getByRole('combobox', { name: /Panel/i });
+
+  it('shows aria-busy + a spinner while a sync task runs', () => {
+    renderPanel({ canSyncSubtitle: true, isSyncingSubtitle: true });
+    expect(trigger().getAttribute('aria-busy')).toBe('true');
+    expect(trigger().querySelector('svg.entei-spin')).not.toBeNull();
+    // The panel name stays readable next to the spinner.
+    expect(trigger().textContent).toContain(dict.rightPanelTabCaptions);
+  });
+
+  it('clears both once the sync settles', () => {
+    const { rerender } = renderPanel({
+      canSyncSubtitle: true,
+      isSyncingSubtitle: true,
+    });
+    rerender(panelEl({ canSyncSubtitle: true, isSyncingSubtitle: false }));
+    expect(trigger().getAttribute('aria-busy')).toBeNull();
+    expect(trigger().querySelector('svg.entei-spin')).toBeNull();
   });
 });

@@ -127,10 +127,14 @@ export function clampAudioSeekTarget(time: number, duration: number): number {
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
+  /* An open dialog (settings modal, source dialog, …) owns the keyboard: its
+   * Space / Arrow keys must not also drive the audio transport. */
   return (
     target.matches(
       'button, input, select, textarea, a, [contenteditable="true"]',
-    ) || target.closest('button, input, select, textarea, a') !== null
+    ) ||
+    target.closest('button, input, select, textarea, a') !== null ||
+    target.closest('[role="dialog"]') !== null
   );
 }
 

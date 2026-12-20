@@ -277,10 +277,10 @@ function isMobileViewport(): boolean {
 
 export interface SettingsAppProps {
   /** Full dictionary (all strings — serializable across the island).
-   *  KEPT for SSR/initial-render parity only: the component re-derives its
-   *  live dictionary from `locale` (see below) and ignores this prop after
-   *  hydration, so the page follows every language switch. */
-  dict: Dictionary;
+   *  UNUSED / kept for compatibility only: the component re-derives its live
+   *  dictionary from `locale` (see below), which is the only way the page can
+   *  follow a live language switch. Do not pass it on new call sites. */
+  dict?: Dictionary;
   /** Static-page locale (the island re-syncs on `entei:locale-change`). */
   locale: Locale;
   /**

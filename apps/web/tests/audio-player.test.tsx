@@ -636,3 +636,80 @@ describe('AudioPlayer cover cache and playback resume', () => {
     );
   });
 });
+
+/* ---------------------------------------------------------------------------
+ * An open dialog (the settings modal, a source dialog, …) sits above the audio
+ * player and owns the keyboard: its Space / Arrow keys must not also drive the
+ * transport behind it.
+ * ------------------------------------------------------------------------- */
+describe('AudioPlayer keyboard — dialogs own the keyboard', () => {
+  /** Record every seek the transport performs. */
+  function spyCurrentTime(audio: HTMLMediaElement): number[] {
+    const seeks: number[] = [];
+    Object.defineProperty(audio, 'currentTime', {
+      configurable: true,
+      get: () => 10,
+      set: (value: number) => {
+        seeks.push(value);
+      },
+    });
+    return seeks;
+  }
+
+  function pressOn(element: HTMLElement, key: string): void {
+    act(() => {
+      fireEvent.keyDown(element, { key });
+    });
+  }
+
+  function mountDialog(): { dialog: HTMLElement; inner: HTMLElement } {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const inner = document.createElement('div');
+    dialog.appendChild(inner);
+    document.body.appendChild(dialog);
+    return { dialog, inner };
+  }
+
+  beforeEach(() => {
+    document.documentElement.lang = 'en';
+  });
+
+  afterEach(() => {
+    document.querySelector('[role="dialog"]')?.remove();
+  });
+
+  it('seeks on ArrowRight while no dialog is open', () => {
+    render(<AudioPlayer src="/book.m4b" title="Book title" cues={cues} />);
+    const audio = document.querySelector('audio') as HTMLMediaElement;
+    const seeks = spyCurrentTime(audio);
+
+    pressOn(document.body, 'ArrowRight');
+
+    expect(seeks).toEqual([20]);
+  });
+
+  it('leaves ArrowRight / ArrowLeft to an open role="dialog"', () => {
+    render(<AudioPlayer src="/book.m4b" title="Book title" cues={cues} />);
+    const audio = document.querySelector('audio') as HTMLMediaElement;
+    const seeks = spyCurrentTime(audio);
+    const { inner } = mountDialog();
+
+    pressOn(inner, 'ArrowRight');
+    pressOn(inner, 'ArrowLeft');
+
+    expect(seeks).toEqual([]);
+  });
+
+  it('leaves Space to an open role="dialog"', () => {
+    render(<AudioPlayer src="/book.m4b" title="Book title" cues={cues} />);
+    const audio = document.querySelector('audio') as HTMLMediaElement;
+    const play = vi.fn(() => Promise.resolve());
+    audio.play = play;
+    const { inner } = mountDialog();
+
+    pressOn(inner, ' ');
+
+    expect(play).not.toHaveBeenCalled();
+  });
+});
