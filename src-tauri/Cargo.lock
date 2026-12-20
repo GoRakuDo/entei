@@ -1986,6 +1986,7 @@ dependencies = [
  "android_logger",
  "anyhow",
  "freenet",
+ "freenet-stdlib",
  "log",
  "open",
  "serde",

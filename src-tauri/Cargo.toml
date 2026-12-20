@@ -49,6 +49,14 @@ tauri-plugin-window-controls = "0.2.1"
 freenet = { path = "../crates/freenet-core/crates/core" }
 anyhow = "1"
 
+# Contract/state types for the embedded timeline contract: `freenet_node.rs`
+# needs them to PUT the bundled WASM and to assert (in tests) that the committed
+# artifact still hashes to the contract id the web layer dials. Same version as
+# the `freenet` dependency above (0.12.4), so there is exactly one copy of these
+# types in the build.
+[dev-dependencies]
+freenet-stdlib = "0.12.4"
+
 # Android only: route the Rust `log` facade (and every `log::error!` the app
 # and its plugins emit) to logcat, so `adb logcat -s EnteiTrace` shows the
 # internal errors and panics that a Release APK cannot expose any other way.

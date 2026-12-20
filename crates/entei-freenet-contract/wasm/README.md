@@ -1,0 +1,65 @@
+# 同梱コントラクト WASM（`entei_freenet_contract.wasm`）
+
+アプリ（`src-tauri`）は起動時にこのファイルを自分の Freenet ノードへ PUT し、
+ホームのタイムラインコントラクトを常にホストした状態でクライアント API を開く。
+`src-tauri/build.rs` がこのファイルを `OUT_DIR` へコピーし、`freenet_node.rs` が
+`include_bytes!` で埋め込む。
+
+## なぜ git に入れているのか
+
+Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters）で決まる。
+つまり「アプリがホストするコントラクト」と「Web UI が読みに行くコントラクト ID」は、
+この 1 ファイルと定数 2 箇所が一致して初めて同じものになる。`target/` は
+`.gitignore` されているため、ビルド生成物をそのままでは同梱できず、追跡対象の
+このディレクトリに置いている。
+
+> ディレクトリ名が `dist/` ではなく `wasm/` なのは、リポジトリ全体の
+> `.gitignore` が Astro のビルド出力用に `dist/` を無視しており、そこに置くと
+> アーティファクトが git に入らないため。
+
+## 現在のキー
+
+```
+2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby
+```
+
+ピン留めしている箇所（**すべて同時に更新する**）:
+
+1. `src-tauri/src/freenet_node.rs` — `TIMELINE_CONTRACT_ID`
+2. `apps/web/src/features/timeline/freenet-timeline.ts` — `FREENET_TIMELINE_CONTRACT_ID`
+3. `apps/web/tests/freenet-timeline.test.ts` — 期待値
+
+## 再ビルド手順（`crates/entei-freenet-contract/src/lib.rs` を変更したら必須）
+
+```bash
+# 1. コントラクトのテスト
+cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml
+
+# 2. WASM をビルド（--release 必須。debug WASM はノードの PUT が拒否する）
+cargo build --target wasm32-unknown-unknown --release \
+  --manifest-path crates/entei-freenet-contract/Cargo.toml
+
+# 3. 同梱用に差し替え
+cp target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm \
+   crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
+
+# 4. 新しいキーを算出
+fdev get-contract-id --code crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
+
+# 5. 上の「ピン留めしている箇所」3 つとこの README のキーを更新
+
+# 6. 検証（src-tauri 側はこのディレクトリのハッシュ == ピン留め id を検証する）
+cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
+```
+
+`cargo test --lib freenet_node` の
+`the_embedded_wasm_hashes_to_the_pinned_contract_id` が落ちた場合は、
+**WASM と ID のどちらかが古い**。上記 2〜5 をやり直す。
+
+## 注意
+
+- `fdev build` の出力は使わない。あれは WASM の前に 8 バイトのバージョン +
+  32 バイトのハッシュヘッダを付けるため、`include_bytes!` で埋め込むと wasmtime が
+  opaque なエラーで拒否する（テストが `\0asm` マジックを検証している）。
+- このディレクトリの WASM を差し替えると**タイムラインのキーが変わる**。
+  既存の投稿は新キーでは読めない（旧キーのデータは切り離される）。

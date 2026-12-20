@@ -17,9 +17,11 @@
  * - **Best effort, never fatal.** A missing local node is a normal state: every
  *   method resolves to an empty/false value instead of throwing, so the feed
  *   keeps working exactly as it did offline (no toasts, no error UI).
- * - **Gets are serialized.** The stdlib matches pending requests FIFO per
- *   contract instance, so two concurrent gets can resolve each other's
- *   response. One queue, one outstanding get.
+ * - **Gets are serialized.** The stdlib carries NO request id: every response on
+ *   one socket is matched to the oldest outstanding request, whatever contract it
+ *   was for. Two concurrent gets would therefore resolve each other's response
+ *   (and a get racing a subscribe could consume its reply). One queue, one
+ *   outstanding get.
  * - **Notifications are only an optimisation.** A 60 s re-GET reconciles
  *   anything a dropped update notification missed.
  * - Parsing lives in the pure `parseFreenetState` / `mergeRemotePosts`
@@ -40,11 +42,25 @@ import {
   type ResponseHandler,
 } from '@freenetorg/freenet-stdlib';
 
-import { deriveHandle, mergePostsById, type TimelinePost } from './timeline-store';
+import {
+  deriveHandle,
+  mergePostsById,
+  mergeTimelinePosts,
+  type TimelinePost,
+} from './timeline-store';
 
 /** The published timeline contract instance (see docs §6.4). */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  'E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu';
+  '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby';
+
+/**
+ * Contract-side byte caps (`crates/entei-freenet-contract/src/lib.rs`,
+ * `MAX_MESSAGE_BYTES` / `MAX_AUTHOR_BYTES`). A delta that breaks either is
+ * rejected fail-closed by every replica, so the client truncates BEFORE it
+ * publishes instead of discovering the rejection as a silent no-op.
+ */
+export const FREENET_MAX_MESSAGE_BYTES = 360;
+export const FREENET_MAX_AUTHOR_BYTES = 64;
 
 /** Default local-node WebSocket endpoint. */
 export const FREENET_TIMELINE_DEFAULT_WS_URL =
@@ -83,6 +99,7 @@ export function resolveFreenetTimelineWsUrl(): string {
 }
 
 const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 
 /**
  * Decode contract bytes to text. The node pads some payloads with NUL bytes, so
@@ -99,16 +116,71 @@ function normalizePost(value: unknown): FreenetPost | null {
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as Record<string, unknown>;
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-  const author = typeof raw.author === 'string' ? raw.author.trim() : '';
-  const message = typeof raw.message === 'string' ? raw.message : '';
+  // Truncate to the contract's byte caps: an over-long peer post is stored as
+  // its truncated form here rather than poisoning the whole feed, and the caps
+  // are BYTES (Japanese text fills them sooner than Latin), so slicing by
+  // character would not do.
+  const author = truncateUtf8(
+    typeof raw.author === 'string' ? raw.author.trim() : '',
+    FREENET_MAX_AUTHOR_BYTES,
+  );
+  const message = truncateUtf8(
+    typeof raw.message === 'string' ? raw.message : '',
+    FREENET_MAX_MESSAGE_BYTES,
+  );
   const createdAt = raw.created_at;
-  if (id.length === 0 || author.length === 0 || message.length === 0) {
+  // The blank check uses `trim()` (the contract's own rule) while the stored
+  // text keeps its surrounding spaces, exactly as the author wrote it.
+  if (id.length === 0 || author.length === 0 || message.trim().length === 0) {
     return null;
   }
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
     return null;
   }
   return { id, author, message, created_at: createdAt };
+}
+
+/**
+ * Cut `value` to at most `maxBytes` UTF-8 bytes without splitting a code point
+ * (a broken surrogate would be re-encoded as U+FFFD and change the post).
+ */
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (utf8Length(value) <= maxBytes) return value;
+  let out = '';
+  let bytes = 0;
+  // `for...of` walks code points, so an astral character (surrogate pair in
+  // UTF-16, 4 bytes in UTF-8) is kept or dropped whole.
+  for (const char of value) {
+    const size = utf8Length(char);
+    if (bytes + size > maxBytes) break;
+    out += char;
+    bytes += size;
+  }
+  return out;
+}
+
+function utf8Length(value: string): number {
+  return textEncoder.encode(value).length;
+}
+
+/**
+ * Compare two strings by their UTF-8 bytes — the order the CONTRACT compares
+ * them in (Rust `String` ordering is byte ordering). JavaScript's `<` compares
+ * UTF-16 code units, which disagrees for astral characters versus BMP
+ * characters above U+E000, so using it here would let two peers pick different
+ * winners for the same post id and diverge.
+ */
+function compareUtf8(a: string, b: string): number {
+  if (a === b) return 0;
+  const left = textEncoder.encode(a);
+  const right = textEncoder.encode(b);
+  const shared = Math.min(left.length, right.length);
+  for (let index = 0; index < shared; index += 1) {
+    if (left[index] !== right[index]) {
+      return (left[index] as number) < (right[index] as number) ? -1 : 1;
+    }
+  }
+  return left.length < right.length ? -1 : 1;
 }
 
 /**
@@ -149,26 +221,86 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
   };
 }
 
-/** Feed post → wire post, so a local write reaches the network unchanged. */
+/**
+ * Feed post → wire post, so a local write reaches the network unchanged.
+ *
+ * Truncated to the contract's byte caps: the composer limits the draft by
+ * CHARACTERS (`TIMELINE_POST_MAX_LENGTH`), and 360 Japanese characters are over
+ * three times the contract's 360-byte budget, so a post that passes the composer
+ * would otherwise be rejected by every replica as an invalid delta and vanish
+ * from the network while staying in the local feed.
+ */
 export function timelinePostToFreenetPost(post: TimelinePost): FreenetPost {
   return {
     id: post.id,
-    author: post.authorHandle,
-    message: post.message,
+    author: truncateUtf8(post.authorHandle, FREENET_MAX_AUTHOR_BYTES),
+    message: truncateUtf8(post.message, FREENET_MAX_MESSAGE_BYTES),
     created_at: post.createdAt,
   };
 }
 
 /**
- * Union remote posts into the feed list: `base` (what is already rendered)
- * wins on an id clash, and the result is newest first. Remote posts are not
- * persisted, so this runs on every notification.
+ * The contract's winner rule, applied to feed posts.
+ *
+ * `crates/entei-freenet-contract` resolves two bodies claiming one id by the
+ * total order `(created_at, author, message)` — a pure function of the two
+ * records, so every replica picks the same winner regardless of arrival order.
+ * This mirrors it exactly (`author` is the wire `authorHandle`, and the string
+ * comparison is UTF-8 byte order). Using "first one wins" here instead would
+ * let this client keep a body the rest of the network has already replaced.
+ */
+function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
+  if (candidate.createdAt !== current.createdAt) {
+    return candidate.createdAt > current.createdAt;
+  }
+  const byAuthor = compareUtf8(candidate.authorHandle, current.authorHandle);
+  if (byAuthor !== 0) return byAuthor > 0;
+  return compareUtf8(candidate.message, current.message) > 0;
+}
+
+/**
+ * Union remote posts into the feed list by id, using the contract's winner rule
+ * so a re-delivered or conflicting copy converges the way every other replica
+ * converges. Newest first.
+ *
+ * Remote posts are not persisted, so this runs on every notification.
  */
 export function mergeRemotePosts(
   base: readonly TimelinePost[],
   remote: readonly TimelinePost[],
 ): TimelinePost[] {
-  return mergePostsById(base, remote).sort((a, b) => b.createdAt - a.createdAt);
+  const byId = new Map<string, TimelinePost>();
+  for (const post of base) byId.set(post.id, post);
+  for (const post of remote) {
+    const current = byId.get(post.id);
+    if (current === undefined || postWins(post, current)) {
+      byId.set(post.id, post);
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Feed composition                                                          */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * The Home feed: this device's posts (plus the bundled seeds) and everything
+ * that arrived over Freenet, unioned by id with the LOCAL copy winning, then
+ * sorted newest first.
+ *
+ * Local wins deliberately. A post this device wrote comes back over the network
+ * carrying only its wire fields — `author` is the derived handle and there is no
+ * avatar — so a remote-wins merge would silently rewrite the reader's own post
+ * from `Yosia` / their chosen avatar into `@yosia` / `/avatars/1.webp` the moment
+ * the 60 s re-GET returned it. The remote copy still supplies every id this
+ * device has never seen, which is the only thing it knows that local does not.
+ */
+export function mergeFeedPosts(
+  local: readonly TimelinePost[],
+  remote: readonly TimelinePost[],
+): TimelinePost[] {
+  return mergeTimelinePosts(mergePostsById(local, remote));
 }
 
 /* ------------------------------------------------------------------------ */

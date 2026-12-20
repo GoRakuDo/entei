@@ -41,6 +41,21 @@ use tauri::{AppHandle, Manager};
 /// `FREENET_TIMELINE_DEFAULT_WS_URL` (which hard-codes 7509).
 const NODE_PORT: u16 = 7509;
 
+/// The timeline contract instance this app hosts (see
+/// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
+const TIMELINE_CONTRACT_ID: &str = "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby";
+
+/// The contract's initial state: an empty timeline (`[]`), matching
+/// `crates/entei-freenet-contract/initial_state.json`.
+const TIMELINE_INITIAL_STATE: &[u8] = b"[]";
+
+/// The bundled contract WASM. `build.rs` copies it to `OUT_DIR` and sets the cfg
+/// when the artifact is committed; without it the app still runs (the timeline
+/// falls back to local-only) and the reason reaches the trace journal.
+#[cfg(entei_freenet_contract_wasm)]
+const TIMELINE_CONTRACT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entei_freenet_contract.wasm"));
+
 /// Directory (under `app_data_dir`) that holds the node's contracts, delegates,
 /// secrets, database and wasmtime compile cache.
 const NODE_DIR_NAME: &str = "freenet-node";
@@ -51,6 +66,14 @@ const BASE_BACKOFF_SECS: u64 = 1;
 /// Ceiling for the exponential retry delay. A permanently broken node settles
 /// at one attempt every 30 minutes rather than spinning.
 const MAX_BACKOFF_SECS: u64 = 1800;
+
+/// Re-probe interval while another process owns the port.
+///
+/// Deliberately short: a port that frees up is a node the timeline can use, so
+/// noticing within a minute is worth one failed bind attempt per minute on
+/// another process's port. The exponential ceiling above is NOT used here — a
+/// busy port is not this node's failure and must not inflate its ladder.
+const PORT_BUSY_REPROBE_SECS: u64 = 60;
 
 /// A node that ran at least this long counts as a healthy start, so its next
 /// failure starts the backoff over at 1s instead of continuing the old ladder.
@@ -174,21 +197,18 @@ fn supervise(app: AppHandle, root: PathBuf) {
             }
             Attempt::PortBusy(error) => {
                 // Someone else serves 7509, so there is nothing to run and
-                // nothing to escalate: re-probing is only worth doing rarely,
-                // and never with the 1s rung (a bind attempt every second would
-                // be noise on another process's port). The ceiling (30 min) is
-                // used unconditionally here: the accepted cost is that a node
-                // which releases the port is only noticed at the next probe,
-                // while the alternative — probing often — repeatedly touches a
-                // port another process owns. `failures` is left untouched: a
-                // busy port is not this node's failure, so it must not inflate
-                // the ladder a real failure would climb later.
+                // nothing to escalate: re-probe on a fixed short interval so a
+                // node that releases the port is picked up within a minute,
+                // without the 1s rung of the failure ladder (a bind attempt every
+                // second would be noise on another process's port). `failures` is
+                // left untouched: a busy port is not this node's failure, so it
+                // must not inflate the ladder a real failure would climb later.
                 report(
                     &app,
                     "node_port_busy",
                     serde_json::json!({ "port": NODE_PORT, "error": error }),
                 );
-                MAX_BACKOFF_SECS
+                PORT_BUSY_REPROBE_SECS
             }
         };
 
@@ -229,14 +249,18 @@ fn attempt(app: &AppHandle, root: &Path) -> Attempt {
 
     // The node owns a tokio runtime for its whole life, so it is driven to
     // completion here; this thread does nothing else until it stops.
-    match tauri::async_runtime::block_on(run(listener, dirs)) {
+    match tauri::async_runtime::block_on(run(app, listener, dirs)) {
         Ok(()) => Attempt::Ended,
         Err(error) => Attempt::Failed(format!("{error:#}")),
     }
 }
 
 /// Build the local-mode config and serve the client API until the node stops.
-async fn run(listener: std::net::TcpListener, dirs: NodeDirs) -> anyhow::Result<()> {
+async fn run(
+    app: &AppHandle,
+    listener: std::net::TcpListener,
+    dirs: NodeDirs,
+) -> anyhow::Result<()> {
     use freenet::config::ConfigArgs;
     use freenet::local_node::OperationMode;
 
@@ -246,22 +270,170 @@ async fn run(listener: std::net::TcpListener, dirs: NodeDirs) -> anyhow::Result<
     args.mode = Some(OperationMode::Local);
     // Loopback only, and no companion `::1` listener: the pre-bound listener
     // makes freenet skip the companion bind, which is what we want — the web
-    // layer dials the literal `127.0.0.1` and a busy `::1:7509` must not be
-    // able to fail the whole node.
+    // layer dials the literal `127.0.0.1` and a busy `::1:7509` must not be able
+    // to fail the whole node.
     args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
     args.ws_api.ws_api_port = Some(NODE_PORT);
     args.config_paths.config_dir = Some(dirs.config);
     args.config_paths.data_dir = Some(dirs.data);
-    args.config_paths.log_dir = Some(dirs.log);
+    args.config_paths.log_dir = Some(dirs.log.clone());
 
     let config = args.build().await?;
     let socket = config.ws_api.clone();
 
-    let executor = freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
-        .await
-        .map_err(|error| anyhow::anyhow!("node executor: {error}"))?;
+    // Install freenet's own log subscriber, pointed at the app-owned log dir.
+    //
+    // Without a subscriber every `tracing::error!`/`warn!` inside the node —
+    // contract validation failures, wasmtime problems, client-API rejections —
+    // is DROPPED: `tracing` events go nowhere until someone installs one, and
+    // the node is a library here, so nothing else does. The app's trace journal
+    // cannot see inside the node, so this file log is the only way a node-side
+    // failure stays diagnosable after the fact.
+    //
+    // freenet's own `set_logger` is used rather than a subscriber of our own: it
+    // is already a dependency (no new crate), it rate-limits and rotates the
+    // files, and it writes `freenet.log` / `freenet.error.*` where the
+    // operator-facing tooling looks. It is process-global and idempotent (it
+    // no-ops after the first call) and it PANICS on failure, so the call is
+    // caught here — a logging problem must not take the node down with it.
+    let log_dir = dirs.log.clone();
+    let logging = std::panic::catch_unwind(move || {
+        freenet::config::set_logger(None, None, Some(log_dir.as_path()));
+    });
+    if logging.is_err() {
+        report(
+            app,
+            "node_logging_failed",
+            serde_json::json!({ "log_dir": dirs.log.display().to_string() }),
+        );
+    }
+
+    let mut executor =
+        freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+            .await
+            .map_err(|error| anyhow::anyhow!("node executor: {error}"))?;
+
+    // Host the timeline contract BEFORE the client API starts serving, so the
+    // app's own UI never observes a node that lacks the contract it dials.
+    host_timeline_contract(app, &mut executor).await;
 
     freenet::run_local_node_with_listener(executor, socket, listener).await
+}
+
+/// PUT the bundled timeline contract into the node unless it is already hosted.
+///
+/// "Already hosted" is answered by a GET on the same executor the node will
+/// serve from, so it cannot disagree with what clients see. A re-PUT would also
+/// be safe (the contract merges an `[]` delta to a no-op) but it re-validates the
+/// whole stored state through wasmtime on every launch, which is exactly the
+/// work that GET just did.
+async fn host_timeline_contract(app: &AppHandle, executor: &mut freenet::local_node::Executor) {
+    #[cfg(not(entei_freenet_contract_wasm))]
+    {
+        // No artifact at build time; `build.rs` printed the path it looked for.
+        let _ = executor;
+        report(
+            app,
+            "contract_not_bundled",
+            serde_json::json!({
+                "contract_id": TIMELINE_CONTRACT_ID,
+                "reason": "entei_freenet_contract.wasm was absent at build time; see crates/entei-freenet-contract/wasm/README.md",
+            }),
+        );
+    }
+
+    #[cfg(entei_freenet_contract_wasm)]
+    {
+        match host_timeline_contract_on(executor).await {
+            HostOutcome::AlreadyHosted => report(
+                app,
+                "contract_present",
+                serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID }),
+            ),
+            HostOutcome::Put { hosted, wasm_bytes } => {
+                report(
+                    app,
+                    "contract_put",
+                    serde_json::json!({
+                        "contract_id": hosted,
+                        "expected": TIMELINE_CONTRACT_ID,
+                        "wasm_bytes": wasm_bytes,
+                    }),
+                );
+                // The key is derived from the WASM bytes, so a mismatch means the
+                // committed artifact and the pinned id disagree: the node now hosts
+                // a contract no UI dials, and the timeline stays empty with no
+                // error anywhere. `cargo test --lib freenet_node` catches this at
+                // build time; this line catches a build whose artifact was swapped
+                // after the fact.
+                if hosted != TIMELINE_CONTRACT_ID {
+                    report(
+                        app,
+                        "contract_key_mismatch",
+                        serde_json::json!({
+                            "hosted": hosted,
+                            "expected": TIMELINE_CONTRACT_ID,
+                            "hint": "rebuild crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm (see its README)",
+                        }),
+                    );
+                }
+            }
+            HostOutcome::Failed(error) => report(
+                app,
+                "contract_put_failed",
+                serde_json::json!({
+                    "contract_id": TIMELINE_CONTRACT_ID,
+                    "error": error,
+                    "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
+                }),
+            ),
+            HostOutcome::IdInvalid(error) => report(
+                app,
+                "contract_id_invalid",
+                serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID, "error": error }),
+            ),
+        }
+    }
+}
+
+/// What [`host_timeline_contract_on`] did, kept free of `AppHandle` so the whole
+/// decision is testable against a real executor (see the `hosts_the_bundled…`
+/// test, which PUTs the committed WASM into a real node store).
+#[cfg(entei_freenet_contract_wasm)]
+#[derive(Debug)]
+enum HostOutcome {
+    /// A GET answered: the node already holds this contract.
+    AlreadyHosted,
+    /// The PUT succeeded; `hosted` is the key the node derived from the bytes.
+    Put { hosted: String, wasm_bytes: usize },
+    /// The PUT itself failed, with the executor's own reason.
+    Failed(String),
+    /// The pinned id does not parse as a contract id (a typo, not a cold node).
+    IdInvalid(String),
+}
+
+/// The hosting decision, independent of the app handle and of the log sink.
+#[cfg(entei_freenet_contract_wasm)]
+async fn host_timeline_contract_on(executor: &mut freenet::local_node::Executor) -> HostOutcome {
+    match freenet::local_node::contract_is_hosted(executor, TIMELINE_CONTRACT_ID).await {
+        Ok(true) => return HostOutcome::AlreadyHosted,
+        Ok(false) => {}
+        Err(error) => return HostOutcome::IdInvalid(error),
+    }
+
+    match freenet::local_node::put_contract(
+        executor,
+        TIMELINE_CONTRACT_WASM.to_vec(),
+        TIMELINE_INITIAL_STATE.to_vec(),
+    )
+    .await
+    {
+        Ok(key) => HostOutcome::Put {
+            hosted: key.id().to_string(),
+            wasm_bytes: TIMELINE_CONTRACT_WASM.len(),
+        },
+        Err(error) => HostOutcome::Failed(error),
+    }
 }
 
 /// Write a node lifecycle entry to the app's trace journal.
@@ -326,7 +498,7 @@ mod tests {
             let secs = backoff_secs(failures);
             assert!(
                 (BASE_BACKOFF_SECS..=MAX_BACKOFF_SECS).contains(&secs),
-                "backoff({failures}) = {secs}s is outside 1..=60"
+                "backoff({failures}) = {secs}s is outside {BASE_BACKOFF_SECS}..={MAX_BACKOFF_SECS}"
             );
         }
     }
@@ -345,9 +517,134 @@ mod tests {
     #[test]
     fn a_busy_port_waits_a_long_interval_never_the_first_rung() {
         // Requirement: never hammer another process's port. The supervisor uses
-        // MAX_BACKOFF_SECS (30 min) for `Attempt::PortBusy`; pin that it is a
-        // long wait rather than the 1s rung.
-        assert!(MAX_BACKOFF_SECS >= 60 * 30);
-        assert!(backoff_secs(1) < MAX_BACKOFF_SECS);
+        // the fixed re-probe interval (not the 1s rung) for `Attempt::PortBusy`.
+        assert!(PORT_BUSY_REPROBE_SECS >= 60);
+        assert!(backoff_secs(1) < PORT_BUSY_REPROBE_SECS);
+        // It is still far below the failure ceiling: a port that frees up must be
+        // picked up in about a minute, not in 30.
+        assert!(PORT_BUSY_REPROBE_SECS < MAX_BACKOFF_SECS);
+    }
+
+    #[test]
+    fn the_pinned_contract_id_is_valid_base58_and_matches_the_web_layer() {
+        // `apps/web/src/features/timeline/freenet-timeline.ts` pins the same id in
+        // `FREENET_TIMELINE_CONTRACT_ID`. A drift here means the app hosts one
+        // contract while its UI dials another, and the timeline silently stays
+        // empty.
+        assert_eq!(
+            TIMELINE_CONTRACT_ID,
+            "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby"
+        );
+        // The id must parse as the node's own key type: a typo would otherwise
+        // only surface as a probe failure at runtime.
+        let parsed: freenet_stdlib::prelude::ContractInstanceId = TIMELINE_CONTRACT_ID
+            .parse()
+            .expect("contract id must parse");
+        assert_eq!(parsed.to_string(), TIMELINE_CONTRACT_ID);
+    }
+
+    #[test]
+    fn the_initial_state_is_an_empty_timeline() {
+        // `crates/entei-freenet-contract/initial_state.json` is `[]`; the contract
+        // parses an empty array as "no posts" and treats empty bytes the same way.
+        assert_eq!(TIMELINE_INITIAL_STATE, b"[]");
+    }
+
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn the_embedded_wasm_hashes_to_the_pinned_contract_id() {
+        // The one check that catches the real failure mode: a contract source
+        // change without rebuilding/replacing the committed WASM. The app would
+        // then host a DIFFERENT key than the one the web layer dials, with no
+        // error anywhere — just an empty timeline forever.
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+
+        let code = ContractCode::from(TIMELINE_CONTRACT_WASM.to_vec());
+        let derived = ContractInstanceId::from_params_and_code(Parameters::from(Vec::new()), code);
+        assert_eq!(
+            derived.to_string(),
+            TIMELINE_CONTRACT_ID,
+            "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm does not match \
+             TIMELINE_CONTRACT_ID — rebuild it (see that directory's README) and update the id \
+             in both this file and apps/web/src/features/timeline/freenet-timeline.ts"
+        );
+    }
+
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn the_embedded_wasm_is_a_wasm_module_not_the_fdev_package_header() {
+        // `fdev build` writes an 8-byte version + 32-byte hash header before the
+        // WASM magic. Handing that to wasmtime fails with an opaque error, so the
+        // committed artifact must be the raw module (what
+        // `cargo build --target wasm32-unknown-unknown` emits).
+        assert!(
+            TIMELINE_CONTRACT_WASM.starts_with(b"\0asm"),
+            "the bundled contract must start with the WASM magic"
+        );
+    }
+
+    /// The end-to-end proof for the startup PUT: a REAL local-mode executor over a
+    /// temp dir, the same decision the app runs at startup, and the node's own
+    /// answer afterwards.
+    ///
+    /// This is deliberately not mocked. The two things it can catch that no pure
+    /// test can are (a) the committed WASM being rejected by wasmtime/the
+    /// contract's `validate_state` — a `fdev build` artifact with its header
+    /// would pass every hash test above and still fail here — and (b) the probe
+    /// and the PUT disagreeing about "hosted", which would make the app re-PUT
+    /// (or skip) on every launch.
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn puts_the_bundled_contract_into_a_real_local_node_and_then_finds_it_hosted() {
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-freenet-put-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            let first = host_timeline_contract_on(&mut executor).await;
+            let second = host_timeline_contract_on(&mut executor).await;
+            (first, second)
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        match outcome.0 {
+            HostOutcome::Put { hosted, wasm_bytes } => {
+                assert_eq!(
+                    hosted, TIMELINE_CONTRACT_ID,
+                    "the node derived a different key from the bundled WASM"
+                );
+                assert_eq!(wasm_bytes, TIMELINE_CONTRACT_WASM.len());
+            }
+            other => panic!("a cold node must be PUT to, got {other:?}"),
+        }
+        assert!(
+            matches!(outcome.1, HostOutcome::AlreadyHosted),
+            "after the PUT the probe must report the contract hosted, got {:?}",
+            outcome.1
+        );
     }
 }

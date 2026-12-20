@@ -3,7 +3,9 @@
 //! These call `ContractInterface` directly against in-memory states; they do not
 //! need a WASM runtime.
 
-use entei_freenet_contract::{EnteiPost, EnteiTimelineContract, MAX_POSTS};
+use entei_freenet_contract::{
+    EnteiPost, EnteiTimelineContract, MAX_AUTHOR_BYTES, MAX_MESSAGE_BYTES, MAX_POSTS,
+};
 use freenet_stdlib::prelude::{
     ContractInterface, Parameters, State, StateDelta, StateSummary, UpdateData,
 };
@@ -13,7 +15,8 @@ fn post(n: u64) -> EnteiPost {
         id: format!("id-{n:04}"),
         author: "@yosia".to_string(),
         message: format!("post {n}"),
-        created_at: 1_700_000_000 + n,
+        // Epoch milliseconds, the unit the client puts on the wire.
+        created_at: 1_700_000_000_000 + n,
     }
 }
 
@@ -89,7 +92,7 @@ fn over_cap_drops_the_oldest_posts() {
 fn same_id_with_different_body_picks_a_deterministic_winner() {
     let mut newer = post(7);
     newer.message = "edited".to_string();
-    newer.created_at = 1_800_000_000;
+    newer.created_at = 1_800_000_000_000;
     let original = post(7);
 
     let forward = apply(&[], &[&[original.clone()], &[newer.clone()]]);
@@ -120,6 +123,73 @@ fn posts_with_blank_ids_are_rejected() {
         vec![delta_of(&[bad])],
     );
     assert!(result.is_err(), "blank id must be rejected");
+}
+
+/// The state count limit (`MAX_POSTS`) bounds how many posts a replica holds;
+/// these caps bound how big each one may be, which is the other half of the
+/// "no peer can inflate every replica's state" property.
+#[test]
+fn posts_over_the_byte_caps_are_rejected() {
+    let mut too_long = post(1);
+    too_long.message = "a".repeat(MAX_MESSAGE_BYTES + 1);
+    let mut author_too_long = post(2);
+    author_too_long.author = "a".repeat(MAX_AUTHOR_BYTES + 1);
+
+    for bad in [too_long, author_too_long] {
+        let result = EnteiTimelineContract::update_state(
+            Parameters::from(vec![]),
+            State::from(serde_json::to_vec(&Vec::<EnteiPost>::new()).unwrap()),
+            vec![delta_of(&[bad.clone()])],
+        );
+        assert!(result.is_err(), "oversized post must be rejected: {bad:?}");
+    }
+}
+
+#[test]
+fn posts_exactly_at_the_byte_caps_are_accepted() {
+    let mut at_limit = post(1);
+    at_limit.message = "a".repeat(MAX_MESSAGE_BYTES);
+    at_limit.author = "a".repeat(MAX_AUTHOR_BYTES);
+    let merged = apply(&[], &[&[at_limit]]);
+    assert_eq!(merged.len(), 1, "the caps are inclusive");
+}
+
+/// The caps are BYTE limits, so multibyte text fills them sooner. 120 Japanese
+/// characters are 360 bytes and fit; 121 are 363 and do not.
+#[test]
+fn byte_caps_count_utf8_bytes_not_characters() {
+    let mut fits = post(1);
+    fits.message = "あ".repeat(MAX_MESSAGE_BYTES / 3);
+    assert_eq!(fits.message.len(), MAX_MESSAGE_BYTES);
+    assert_eq!(apply(&[], &[&[fits]]).len(), 1);
+
+    let mut overflows = post(2);
+    overflows.message = "あ".repeat(MAX_MESSAGE_BYTES / 3 + 1);
+    assert!(overflows.message.len() > MAX_MESSAGE_BYTES);
+    let result = EnteiTimelineContract::update_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&Vec::<EnteiPost>::new()).unwrap()),
+        vec![delta_of(&[overflows])],
+    );
+    assert!(result.is_err(), "a 363-byte message must be rejected");
+}
+
+/// A stored state carrying an oversized post is not valid state either, so a
+/// node cannot be made to hold one by replaying a state that predates the cap.
+#[test]
+fn validate_state_rejects_an_oversized_stored_post() {
+    let mut bad = post(1);
+    bad.message = "a".repeat(MAX_MESSAGE_BYTES + 1);
+    let verdict = EnteiTimelineContract::validate_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&[bad]).unwrap()),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        verdict,
+        freenet_stdlib::prelude::ValidateResult::Invalid
+    );
 }
 
 #[test]

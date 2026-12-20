@@ -127,20 +127,25 @@
 | --- | --- |
 | `crates/entei-freenet-contract/Cargo.toml` | `cdylib` + `rlib`。`freenet-stdlib = "0.12.4"`（freenet-core workspace と同一バージョン） |
 | `crates/entei-freenet-contract/src/lib.rs` | `#[contract] impl ContractInterface`（state / delta / convergent merge / summary / delta-from-summary） |
-| `crates/entei-freenet-contract/tests/timeline.rs` | dedup・順序非依存・idempotent・window truncate・summary delta のユニットテスト 11 件 |
+| `crates/entei-freenet-contract/tests/timeline.rs` | dedup・順序非依存・idempotent・window truncate・summary delta・バイト上限のユニットテスト 15 件 |
 | `crates/entei-freenet-contract/freenet.toml` / `initial_state.json` | `fdev` 用の contract 設定と初期状態（`[]`） |
+| `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | **同梱用**のビルド済みコントラクト（git 追跡。更新手順は §6.5） |
 
 ### 6.1 State 形式
 
 State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS = 200` 件）。クライアントは前後のラッパー構造を持たない。
 
 ```json
-[{"id":"<blake3 hex>","author":"@handle","message":"...","created_at":1730000000}]
+[{"id":"<blake3 hex>","author":"@handle","message":"...","created_at":1730000000000}]
 ```
 
 - **Delta** は 1 件の post オブジェクト、または post 配列。`parse_posts` が両方を受け付けるため、単発投稿と全状態同期が同じ経路を通る。
 - **`id`** はクライアントが算出する（author + message + created_at の blake3 hex を想定）。コントラクトは id を計算しないため、post の同一性は作者が入れた id そのもの。
-- **`created_at`** は Unix 秒（クライアント時計）。順序付けにのみ使い、信頼には使わない。
+- **`created_at`** は **Unix ミリ秒**（クライアント時計）。順序付けにのみ使い、信頼には使わない。
+  （以前のこの節は「Unix 秒」と書いていたが、クライアントも `TimelinePost.createdAt` も最初からミリ秒だった。実装は変えずドキュメント側の誤記を訂正した。）
+- **サイズ上限**: `message` は **360 UTF-8 バイト**（`MAX_MESSAGE_BYTES`）、`author` は **64 バイト**（`MAX_AUTHOR_BYTES`）。`MAX_POSTS` が「何件」を制限するのに対し、この2つが「1件あたり何バイト」を制限する。
+  - バイト上限であって文字数上限ではないのは、守りたいのが各レプリカのメモリと帯域だから（360 文字の CJK は 1,080 バイトになり ASCII の3倍を占める）。
+  - `360` は UI の文字数上限（`TIMELINE_POST_MAX_LENGTH`）と同じ数値だが単位が違うため、日本語は早く埋まる。クライアントは公開前に切り詰める（`truncateUtf8`）ので、通常の投稿が拒否されることはない。この上限は悪意ある／バグったピアを縛るためのもの。
 
 ### 6.2 収束（convergent merge）
 
@@ -150,7 +155,7 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 2. 同じ `id` で本文が異なる場合は `(created_at, author, message)` の全順序で勝者を決める — 到着順ではなく2レコードのみの関数なので、レプリカが分岐しない。
 3. `(created_at, id)` 降順にソートし、`MAX_POSTS` に truncate。
 
-`validate_state` は state が解読可能・全 post の id が非空・件数が `MAX_POSTS` 以下・id が重複しないことを検証する（重複は `update_state` が dedup で保証する不変条件と同じ）。`validate_delta` は delta 側に同じ規則（件数超過は fail-closed で拒否）を適用する。
+`validate_state` は state が解読可能・全 post の id が非空・`author`/`message` が空でなくバイト上限内・件数が `MAX_POSTS` 以下・id が重複しないことを検証する（重複は `update_state` が dedup で保証する不変条件と同じ）。`validate_delta` は delta 側に同じ規則を適用する（件数超過もバイト上限超過も fail-closed で拒否）。
 
 ### 6.3 summary / delta
 
@@ -161,19 +166,44 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。このコントラクトは parameters を使わない（空）ため、タイムラインは単一のインスタンスキーを持つ。
 
+**現在のキー: `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`**
+
+（以前の `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` は、§6.1 のバイト上限をコントラクトに入れた時点で**廃止**した。旧キーに残っているデータは smoke テストのみだったため、切り離してよい。）
+
 ```bash
 # WASM をビルドしてキーを確認する
 cargo build --target wasm32-unknown-unknown --release \
   --manifest-path crates/entei-freenet-contract/Cargo.toml
-fdev inspect key \
+fdev get-contract-id --code \
   target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm
 ```
 
 - 生成物: `target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm`（約 253 KB）。
 - **コードを1バイトでも変えるとキーが変わる**ため、公開後の変更はコントラクトキーのローテーション（＝別タイムライン）になる。依存バージョン（`freenet-stdlib`）もキーに影響するので、意図的な移行として扱う。
 - `initial_state.json` は `[]`（空タイムライン）。
+- キーの更新箇所は**3つ**（＋テスト）: `crates/entei-freenet-contract/wasm/` の WASM、`src-tauri/src/freenet_node.rs` の `TIMELINE_CONTRACT_ID`、`apps/web/src/features/timeline/freenet-timeline.ts` の `FREENET_TIMELINE_CONTRACT_ID`。`src-tauri` のテストが「埋め込み WASM のハッシュ == ピン留めした id」を検証するので、ずれると `cargo test --lib freenet_node` が落ちる。
 
-### 6.5 未実装（意図的・将来課題）
+### 6.5 コントラクト WASM の更新手順（ソースを変えたら必ず実行）
+
+コントラクトのソースを変更しても、**アプリが同梱している WASM は自動では更新されない**。手順を踏まないと「アプリは旧キーをホストし、Web UI は新キーを読みに行く」という無言の空タイムラインになる（アプリのテストはこれを検出する）。
+
+1. ソースを直す: `crates/entei-freenet-contract/src/lib.rs`
+2. テスト: `cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml`
+3. WASM を再ビルド（**release** 必須。debug WASM はノードの PUT で拒否される）:
+   ```bash
+   cargo build --target wasm32-unknown-unknown --release \
+     --manifest-path crates/entei-freenet-contract/Cargo.toml
+   ```
+4. 同梱用に差し替え（このディレクトリが git 追跡対象。`target/` は `.gitignore` されているので直接は同梱できない）:
+   ```bash
+   cp target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm \
+      crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
+   ```
+5. 新しいキーを算出: `fdev get-contract-id --code crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm`
+6. キーを3箇所（上記 §6.4）と `apps/web/tests/freenet-timeline.test.ts` の期待値に反映
+7. 検証: `cargo test --lib freenet_node`（src-tauri）が緑であること
+
+### 6.6 未実装（意図的・将来課題）
 
 **署名・認証は省略している。** `author` と鍵の対応を検証しないため、現状は誰でも任意の `author` 文字列で投稿でき、なりすましを防げない。順序・件数・dedup は保護されているが、 authorship（誰が書いたか）は保護されていない。将来は parameters に公開鍵を載せる（または `EnteiPost` に署名バイト列を追加する）方式で、`validate_delta` で署名検証を強制する。これは post の wire 形式を変えるため、コントラクトキーのローテーションを伴う意図的な変更になる。
 
@@ -193,14 +223,18 @@ fdev inspect key \
 - エンドポイントは `ws://127.0.0.1:7509/v1/contract/command`（`VITE_FREENET_TIMELINE_WS_URL` で上書き可）、トークンは空文字（ローカルノード）。
 - コントラクトキーは `ContractKey.fromInstanceId(CONTRACT_ID).bytes()` を **instance / code 両スロット**に渡して構築する（この形でのみローカルノードが応答することを実測確認）。
 - `connect()` はソケットの OPEN を最大 5 秒待つ。ノード不在なら `false` を返して**静かに終了**し、例外もトーストも出さない。
-- **get は直列化**する（stdlib は pending get を契約インスタンス単位の FIFO で解決するため、並列発行は応答の取り違えを招く）。
+- **get は直列化**する（stdlib はリクエストに id を振らず、1本のソケットの応答を「最も古い未解決リクエスト」に対応させるだけなので、並列発行は応答の取り違えを招く）。
 - `subscribe` の更新通知と **60 秒ごとの再 GET** の両方が `onPosts` を叩き、`mergeRemotePosts` が id で dedup する。通知が落ちても次の再 GET で収束する。
 
 ### 7.2 wire ↔ フィードの変換
 
 - `parseFreenetState` は State（配列）でも delta（単一オブジェクト）でも受け、NUL パディングを除去し、壊れた JSON は `[]`、壊れた要素はその1件だけ捨てる。
+- 各 post はコントラクトと同じバイト上限（`message` 360B / `author` 64B）に `truncateUtf8` で切り詰める。文字単位で切るとサロゲートが壊れ、契約側で U+FFFD に化けるため code point 単位で切る。
+- 公開側（`timelinePostToFreenetPost`）も同じ上限で切り詰める。UI の上限は 360 **文字**、コントラクトの上限は 360 **バイト**なので、日本語で 360 文字の投稿はそのままだと契約に拒否され、ローカルにだけ残ってネットワークから消える。
 - `created_at`（epoch ms）→ `createdAt`。`author` は `authorName` に入れ、`authorHandle` は `deriveHandle`（`@` + 小文字スラッグ）、avatar は同梱の `/avatars/1.webp`。
 - リモート投稿は**永続化しない**（ネットワーク自体がストアなので、マウントごとに再取得する）。ローカル投稿は従来どおり localStorage / SQLite が真実源で、Freenet へは**追記のみ**。
+- **マージはローカル優先**（`mergeFeedPosts(local, remote)`）。自分の投稿がネットワークから戻ってくるときは wire のフィールドしか持たない（`author` = 派生ハンドル、アバターは既定）ので、remote 優先にすると60秒再 GET のたびに自分の投稿が `@handle` / `/avatars/1.webp` に書き換わる。remote は「この端末が知らない id」を埋めるためだけに使う。
+- `mergeRemotePosts` の同一 id 競合はコントラクトと同じ全順序 `(created_at, author, message)` で決める（文字列比較は UTF-8 バイト順。JS の `<` は UTF-16 順なので、絵文字と BMP 上位文字の間で Rust と判定がずれ、レプリカが分岐する）。
 - ローカル投稿の publish はベストエフォート: 失敗してもローカル投稿は成立し、ロールバックしない。
 
 ### 7.3 実測 E2E（ローカルノード稼働中）
@@ -211,6 +245,37 @@ fdev inspect key \
 2. `publishPost` で新規1件を送信 → 直後の `loadState()` が3件になり、送信した id を含んでいた。
 3. `subscribe` 中に別の投稿を publish → 通知コールバックが新規 id を受信した（`e2e-sub-*` ほか）。
 4. フィード形への変換とマージが期待どおり（新しい順・`@yosia` ハンドル・round-trip 一致）。
+
+## 8. 実装記録（アプリ内蔵ノードによるコントラクト自動ホスト・2026-12-21 追加）
+
+レビュー指摘の2つの BLOCKER を解消した。アプリは自分のプロセス内でノードを起動し、そのノードがタイムラインコントラクトを必ずホストした状態でクライアント API を開く。
+
+### 8.1 Tauri アプリ origin の信頼（submodule: freenet-core）
+
+**症状**: パッケージ済みアプリの WebView origin は `http://tauri.localhost`（macOS/iOS は `tauri://localhost`）。これは loopback でも `allowed-host` でもないため、クライアント API の WebSocket upgrade が全分岐で拒否され **403**。アプリは自分の内蔵ノードに接続できなかった。
+
+**修正**: `crates/core/src/client_events/websocket.rs` に `is_tauri_app_origin` を追加し、`permission_prompts.rs` の `is_origin_trusted` に第4の分岐として組み込んだ。
+
+- `is_localhost_origin` は**触っていない**（「localhost とは何か」の意味を保つため、別の述語に分けた）。
+- 安全性の根拠: `tauri.localhost` は OS が解決しない名前で、Tauri の WebView2/WKWebView がプロセス内で応答する。したがってこの origin を提供できるのはこのマシン上の Tauri アプリだけで、それは生ソケットを直接開けるのと同じクラスのプロセス。ノードの待ち受けは loopback のままで、リモート到達性は広がらない。
+- 一致は完全一致（`http://` / `https://` / `tauri://`、任意のポート）なので `http://tauri.localhost.evil.com` は拒否され続ける。`Origin: null` も従来どおり拒否。
+
+### 8.2 コントラクトの自動 PUT
+
+- **同梱**: `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm`（git 追跡。`target/` は ignore されるため直接は同梱できない）。`src-tauri/build.rs` が `OUT_DIR` へコピーし cfg `entei_freenet_contract_wasm` を立てる。アーティファクトが無い場合も**ビルドは失敗させない**（アプリはローカル専用で動き続けるべき）が、起動時に `contract_not_bundled` を trace に残す。
+- **PUT の位置**: ノードのクライアント API が listen を開始する**前**に、エグゼキュータへ直接 PUT する（`freenet::local_node::put_contract`、submodule に追加した公開ヘルパ）。UI の最初の GET と競合しない。
+- **未ホストの判定**: 同じエグゼキュータへの GET が成功するかで決める（クライアントが見るものと必ず一致する）。ピン留めした id が parse できない場合（タイポ）は `contract_id_invalid` として区別する。
+- **既ホスト時**: 何もしない（`contract_present`）。`[]` の再 PUT 自体は安全（コントラクトが no-op マージする）が、wasmtime で全 state を再検証する無駄があるため。
+- **結果は trace journal**: `contract_present` / `contract_put`（実際のキーと `expected`）/ `contract_key_mismatch` / `contract_put_failed`（エラーメッセージと WASM バイト数）。`TimelineFeed.tsx` 側の `freenet_ready` / `freenet_offline` と合わせて追える。
+- **実測**: `puts_the_bundled_contract_into_a_real_local_node_and_then_finds_it_hosted`（`cargo test --lib freenet_node`）が、**モック無しの実際のローカルエグゼキュータ**（一時ディレクトリ）に対して①未ホスト → PUT が成功しキーが `TIMELINE_CONTRACT_ID` と一致、②直後のプローブが `AlreadyHosted` を返す、を検証する。`fdev build` のヘッダ付き WASM はハッシュは合うが wasmtime が拒否するので、この経路でしか捕まえられない。
+
+### 8.3 ノードのログ
+
+ノードはライブラリとして使っているので `tracing` の購読者がおらず、ノード内の `error!` / `warn!`（コントラクト検証失敗、wasmtime の問題、クライアント API の拒否）が**すべて捨てられていた**。`freenet::config::set_logger(None, None, Some(&log_dir))` を起動時に呼び、`<app_data>/freenet-node/logs/` に書くようにした。新規依存は無し（freenet 側の既存実装をそのまま使う）。`set_logger` は失敗時に panic するので `catch_unwind` で囲み、失敗は `node_logging_failed` として trace に記録する。
+
+### 8.4 PortBusy の再プローブ
+
+`Attempt::PortBusy`（他のプロセスが 7509 を握っている）の待機を 30 分から **60 秒固定**（`PORT_BUSY_REPROBE_SECS`）に短縮した。ポートが空けば1分以内に拾えるようになり、それでも他プロセスのポートを毎秒叩くことはない。失敗ラダー（指数バックオフ、上限 1800 秒）は実失敗専用のまま変更していない。
 
 ### 既知の指摘（Known issues / Low findings）
 
@@ -223,3 +288,5 @@ fdev inspect key \
 6. Freenet 由来の投稿はリモート専用の状態（`remotePosts`）で保持し、いいね・返信・Share は従来のローカル経路のまま。リモート投稿への返信はローカル保存で親 id を参照するが、返信自体は Freenet へは送っていない（返信の wire 形式は未設計）。
 7. `TimelineFeed` の接続状態表示（接続中／オフライン）は今回意図的に未実装。ノード不在時は完全に無音でローカル動作のみになる。
 8. `FreenetTimelineClient.disconnect()` 後の再接続は行わない（ノードが落ちた場合、ページ再マウントで復帰する）。常駐再接続はオフラインブラウザでの無駄な試行を避けるための意図的な設計。
+9. **コントラクト WASM の同梱は手動**。`crates/entei-freenet-contract/src/lib.rs` を変更してもアプリの同梱 WASM は自動更新されない（§6.5 の手順が必要）。取りこぼしは `cargo test --lib freenet_node`（src-tauri）の「埋め込み WASM のハッシュ == ピン留め id」テストで検出する。
+10. `remotePosts` はメモリのみなので、リモート投稿への Like は再マウントで消える（Like 自体も Freenet へは送っていない）。

@@ -10,8 +10,15 @@
 //! [`MAX_POSTS`] entries:
 //!
 //! ```json
-//! [{"id":"<blake3 hex>","author":"@handle","message":"...","created_at":1730000000}]
+//! [{"id":"<blake3 hex>","author":"@handle","message":"...","created_at":1730000000000}]
 //! ```
+//!
+//! `created_at` is epoch **milliseconds** (what the client sends and what
+//! `TimelinePost.createdAt` holds). The number is only ever compared with other
+//! `created_at` values, so the unit matters for ordering humans expect, not for
+//! trust: any consistent unit would converge, but milliseconds is the one on the
+//! wire. (An earlier revision of this doc said "seconds" while the client sent
+//! milliseconds; the code was always milliseconds and the doc was wrong.)
 //!
 //! ## Delta
 //!
@@ -52,17 +59,41 @@ use std::collections::BTreeMap;
 /// (~200) applied to a single shared timeline.
 pub const MAX_POSTS: usize = 200;
 
+/// Upper bound on a post body, in UTF-8 **bytes**.
+///
+/// Why bytes and not characters: this is a size limit on what every replica has
+/// to store and gossip, and bytes are what cost memory and bandwidth. A
+/// character limit would let one peer's 360 CJK characters (1 080 bytes) occupy
+/// three times the space of another's 360 ASCII ones.
+///
+/// `360` matches the UI's per-post character limit
+/// (`TIMELINE_POST_MAX_LENGTH` in `apps/web/src/features/timeline/`). The two
+/// are deliberately the same number and NOT the same unit, so a post at the UI
+/// limit is only rejected when it is also 360 bytes or shorter — i.e. Japanese
+/// text fills the budget sooner than Latin text. The client truncates to this
+/// byte budget before publishing (see `normalizePost`), so a normal post never
+/// reaches the rejection path; the limit exists to bound a hostile or buggy
+/// peer, not to police the composer.
+pub const MAX_MESSAGE_BYTES: usize = 360;
+
+/// Upper bound on an author string, in UTF-8 bytes. A handle is a slug of a
+/// display name (`@kitsune_a9k2`), so 64 bytes is generous for any real name and
+/// far short of what a peer could otherwise stuff into the state.
+pub const MAX_AUTHOR_BYTES: usize = 64;
+
 /// One timeline post, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnteiPost {
     /// Client-chosen identity. The client derives it (blake3 over the author,
     /// message and timestamp) so the same post from two peers dedups.
     pub id: String,
-    /// Author handle / display key. UNAUTHENTICATED — see the module docs.
+    /// Author handle / display key, at most [`MAX_AUTHOR_BYTES`] UTF-8 bytes.
+    /// UNAUTHENTICATED — see the module docs.
     pub author: String,
-    /// Post body.
+    /// Post body, at most [`MAX_MESSAGE_BYTES`] UTF-8 bytes.
     pub message: String,
-    /// Unix seconds (client clock). Used only for ordering, never for trust.
+    /// Unix epoch **milliseconds** (client clock). Used only for ordering, never
+    /// for trust.
     pub created_at: u64,
 }
 
@@ -86,11 +117,25 @@ fn post_wins(candidate: &EnteiPost, current: &EnteiPost) -> bool {
         > (current.created_at, &current.author, &current.message)
 }
 
-/// A post is well-formed iff its id is non-empty after trimming. This is the
-/// only content rule: it keeps an empty id from collapsing every future post
-/// into one dedup slot.
+/// A post is well-formed iff:
+///
+/// - its `id` is non-empty after trimming — this keeps an empty id from
+///   collapsing every future post into one dedup slot;
+/// - its `author` is non-empty after trimming and at most
+///   [`MAX_AUTHOR_BYTES`] bytes;
+/// - its `message` is non-empty after trimming and at most
+///   [`MAX_MESSAGE_BYTES`] bytes.
+///
+/// The byte caps are what stop one peer from making every replica hold an
+/// arbitrarily large state: `MAX_POSTS` bounds the count, these bound the size.
 pub fn post_is_valid(post: &EnteiPost) -> bool {
+    let author = post.author.trim();
+    let message = post.message.trim();
     !post.id.trim().is_empty()
+        && !author.is_empty()
+        && author.len() <= MAX_AUTHOR_BYTES
+        && !message.is_empty()
+        && message.len() <= MAX_MESSAGE_BYTES
 }
 
 fn posts_are_valid(posts: &[EnteiPost]) -> bool {
@@ -113,7 +158,10 @@ pub fn parse_posts(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
 }
 
 /// Validate delta bytes (a post object or a post array) and return the posts.
-/// Same rules as `validate_state`, applied to the incoming side.
+/// Same rules as `validate_state`, applied to the incoming side. An oversized or
+/// otherwise invalid post fails the whole delta closed ([`ContractError::InvalidDelta`])
+/// rather than being silently dropped: a peer sending it is misbehaving, and
+/// dropping would make two replicas disagree on what the delta meant.
 pub fn validate_delta(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
     let posts = parse_posts(bytes)?;
     if !posts_are_valid(&posts) {
