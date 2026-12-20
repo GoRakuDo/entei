@@ -32,6 +32,7 @@ export const VALID_APP_ROUTES: readonly string[] = [
   '/search', // Yomitan module tool (its manifest declares /search/)
   '/thanks-to',
   '/tracker', // noindex redirect to /profile/ — still a real served page
+  '/onboarding', // first-run onboarding (mock)
 ];
 
 /** Strip query + hash and collapse a trailing slash (root `/` is kept). */

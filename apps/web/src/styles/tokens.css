@@ -140,6 +140,8 @@
 
   /* ===== LAYOUT ===== */
   --entei-content-max: 72rem; /* desktop content ceiling (12.333) */
+  /* Onboarding card ceiling — one narrow column on desktop; full-bleed on mobile. */
+  --entei-onboarding-card-max: 28rem;
   --entei-topbar-height: 64px;
   /* Native Windows caption-control strip height (Tauri desktop only). The
      window-controls plugin overlays its − □ × at the top edge at this height

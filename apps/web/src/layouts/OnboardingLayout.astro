@@ -1,0 +1,122 @@
+---
+/**
+ * OnboardingLayout — minimal chrome-free layout for `/onboarding/`.
+ *
+ * The first-run onboarding is its own surface: no TitleBar, no TopBar, no
+ * bottom navigation. Only what every page needs to boot correctly is kept:
+ * - global stylesheet (tokens, fonts, base reset)
+ * - critical background colour + noindex SEO head
+ * - FOUC-prevention locale pre-paint script + locale-switcher module
+ * - Android status-bar inset bridge
+ * - Tauri desktop reveal-window handshake (window starts hidden)
+ * - the shared interactive starfield background
+ *
+ * Page-specific copy lives in the React island (`OnboardingApp`), which
+ * follows `entei:locale-change` the same way TrackerDashboard does.
+ */
+import '@styles/global.css';
+import SeoHead from '@components/SeoHead.astro';
+import InteractiveBackground from '@components/home/InteractiveBackground.astro';
+import type { Locale } from '@i18n/types';
+
+interface Props {
+  locale?: Locale;
+  path?: string;
+  noindex?: boolean;
+}
+
+const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
+---
+
+<!doctype html>
+<html lang={locale}>
+  <head>
+    <meta charset="utf-8" />
+    <style is:inline>/* = tokens.css --entei-bg */html{background-color:oklch(5% 0.005 270deg);color-scheme:dark;}</style>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <SeoHead locale={locale} path={path} noindex={noindex} />
+
+    {
+      /* FOUC prevention — same contract as BaseLayout: apply saved locale
+         before first paint so the island hydrates with the right language. */
+    }
+    <script is:inline>
+      (function () {
+        try {
+          var raw = localStorage.getItem('entei.preferences.v1');
+          if (!raw) return;
+          var pref = JSON.parse(raw);
+          if (
+            pref &&
+            pref.schemaVersion === 1 &&
+            (pref.locale === 'ja' || pref.locale === 'en')
+          ) {
+            var el = document.documentElement;
+            el.lang = pref.locale;
+            el.dataset.enteiLocale = pref.locale;
+          }
+        } catch (e) {
+          /* localStorage unavailable or JSON corrupted — stay Indonesian */
+        }
+      })();
+    </script>
+
+    {
+      /* Android transparent status-bar insets — see BaseLayout.astro. */
+    }
+    <script is:inline>
+      (function () {
+        try {
+          var insets = window.__ENTEI_ANDROID_INSETS__;
+          if (!insets || typeof insets.getTopPx !== 'function' || typeof insets.getBottomPx !== 'function') return;
+          var top = Number(insets.getTopPx());
+          var bottom = Number(insets.getBottomPx());
+          var rootStyle = document.documentElement.style;
+          if (Number.isFinite(top) && top > 0) {
+            rootStyle.setProperty('--entei-safe-top', top + 'px');
+          }
+          if (Number.isFinite(bottom) && bottom > 0) {
+            rootStyle.setProperty('--entei-safe-bottom', bottom + 'px');
+          }
+        } catch (e) {
+          /* Bridge missing or threw — keep env()/0px CSS defaults */
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <InteractiveBackground />
+    <main id="entei-main" class="entei-onboarding-main" tabindex="-1">
+      <slot />
+    </main>
+
+    <script>
+      import '../scripts/locale-switcher.ts';
+    </script>
+    <script>
+      import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+
+      void setAndroidStatusBarVisibleDirect(true);
+    </script>
+    <script>
+      import { revealWindowAfterFirstPaint } from '@/features/window/reveal-window';
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', revealWindowAfterFirstPaint);
+      } else {
+        revealWindowAfterFirstPaint();
+      }
+    </script>
+  </body>
+</html>
+
+<style>
+  .entei-onboarding-main {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    min-height: 100dvh;
+    outline: none;
+  }
+</style>

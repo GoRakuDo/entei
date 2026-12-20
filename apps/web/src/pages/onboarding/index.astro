@@ -1,0 +1,20 @@
+---
+/**
+ * Onboarding — `/onboarding/`.
+ *
+ * First-run onboarding MOCK: the visual flow only (welcome → account →
+ * password → complete). Backend wiring (Discord OAuth, key derivation,
+ * encrypted password storage) is a later pass. `OnboardingApp` owns the step
+ * state and follows the in-app language switcher; the static HTML ships no
+ * chrome, just the client-only React island.
+ *
+ * Mock password mode: `?mode=restore` starts in the "use this account here"
+ * restore variant; the default is new-account creation.
+ */
+import OnboardingLayout from '@layouts/OnboardingLayout.astro';
+import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
+---
+
+<OnboardingLayout locale="id" path="/onboarding/" noindex={true}>
+  <OnboardingApp client:only="react" />
+</OnboardingLayout>

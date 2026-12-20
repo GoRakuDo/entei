@@ -764,4 +764,42 @@ export interface Dictionary {
     /** Shown when a post has no replies yet. */
     noComments: string;
   };
+  onboarding: {
+    stepAriaLabel: string;
+    /** Step counter; `{current}` and `{total}` are replaced with numbers. */
+    stepOf: string;
+    welcomeTitle: string;
+    welcomeDescription: string;
+    discordLogin: string;
+    skipForNow: string;
+    accountTitle: string;
+    accountConfirm: string;
+    usernameLabel: string;
+    usernameReadOnlyHint: string;
+    nicknameLabel: string;
+    nicknameHint: string;
+    nicknamePlaceholder: string;
+    back: string;
+    continue: string;
+    passwordTitleNew: string;
+    passwordDescriptionNew: string;
+    passwordTitleRestore: string;
+    passwordDescriptionRestore: string;
+    passwordLabel: string;
+    passwordPlaceholder: string;
+    passwordConfirmLabel: string;
+    passwordConfirmPlaceholder: string;
+    passwordNotice: string;
+    passwordTooShort: string;
+    passwordMismatch: string;
+    completeTitle: string;
+    completeDescription: string;
+    /** Greeting on the completion step; `{name}` is the chosen nickname. */
+    completeGreeting: string;
+    start: string;
+    avatarAlt: string;
+    mockToggleLabel: string;
+    mockModeNew: string;
+    mockModeRestore: string;
+  };
 }
