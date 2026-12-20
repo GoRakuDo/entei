@@ -30,8 +30,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   HISTORY_BOUND_FLAG,
+  HISTORY_CHANGED_EVENT,
   SETTINGS_SIDEBAR_TOGGLE_EVENT,
   bindClickOnce,
+  bindHistoryChanged,
   bindSettingsSidebarToggle,
   createTitlebarHistoryController,
 } from '../src/features/window/titlebar-binding';
@@ -236,6 +238,32 @@ describe('title bar history buttons', () => {
     ).toBe('false');
   });
 
+  it('repaints ← / → after the island writes a thread entry (entei:history-changed)', () => {
+    // `openPost()` pushes the entry with no popstate and no `astro:page-load`,
+    // so without this event ← kept the previous entry's `aria-disabled` and
+    // the desktop exit from a thread looked broken.
+    const fake = createFakeHistory(0);
+    const { back, forward } = mountHistoryButtons();
+    const controller = createTitlebarHistoryController(document, fake);
+    controller.init();
+    bindHistoryChanged(window, controller);
+
+    expect(back.getAttribute('aria-disabled')).toBe('true');
+
+    // openPost(): a thread entry one step further in, written straight to
+    // history (the cursor in memory still sits on the feed entry).
+    fake.history.state = { [HISTORY_INDEX_KEY]: 1 };
+    window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT));
+
+    expect(back.getAttribute('aria-disabled')).toBe('false');
+    expect(forward.getAttribute('aria-disabled')).toBe('true');
+
+    // The handler only re-reads and paints: a second event cannot step it.
+    window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT));
+    expect(back.getAttribute('aria-disabled')).toBe('false');
+    expect(fake.calls).toEqual([]);
+  });
+
   it('rebinds after an SPA swap replaces the buttons (fresh element keeps working)', () => {
     const fake = createFakeHistory(1);
     const first = mountHistoryButtons();
@@ -309,6 +337,7 @@ describe('TitleBar.astro contracts', () => {
     // regression: it cannot survive the double init.
     expect(titlebarAstro).not.toMatch(/addEventListener\('click'/);
     expect(titlebarAstro).toContain('createTitlebarHistoryController(document, window)');
+    expect(titlebarAstro).toContain('bindHistoryChanged(window, titlebarHistory)');
     expect(titlebarAstro).toContain('bindSettingsSidebarToggle(document,');
   });
 

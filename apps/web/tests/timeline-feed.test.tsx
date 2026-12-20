@@ -17,6 +17,8 @@ import TimelineFeed, {
   NEW_POSTS_POLL_INTERVAL_MS,
   PULL_REFRESH_MAX,
   PULL_REFRESH_THRESHOLD,
+  threadHistoryAction,
+  timelinePostFromState,
 } from '@/components/home/TimelineFeed';
 import {
   TIMELINE_POST_MAX_LENGTH,
@@ -115,6 +117,10 @@ beforeEach(() => {
   document.documentElement.lang = 'id';
   FakeIntersectionObserver.instances = [];
   vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+  // Each test starts on a fresh FEED entry: the history is shared by the whole
+  // file, and the island now restores the thread an entry points at, so a
+  // marker left behind by an earlier test would open a thread on mount.
+  window.history.replaceState({ index: 0 }, '');
 });
 
 afterEach(() => {
@@ -826,12 +832,33 @@ describe('TimelineFeed — post detail', () => {
     expect(readHistoryIndex(window.history.state)).toBe(1);
   });
 
+  it('announces the thread entry so the title bar repaints ← / →', async () => {
+    // `pushState` fires neither popstate nor `astro:page-load`; the bar learns
+    // about the new entry only from this event.
+    const seen: string[] = [];
+    const onChanged = (event: Event): void => {
+      seen.push(event.type);
+    };
+    window.addEventListener('entei:history-changed', onChanged);
+    try {
+      renderFeed();
+      await screen.findAllByRole('listitem');
+      fireEvent.click(screen.getByText(seedPost.message));
+    } finally {
+      window.removeEventListener('entei:history-changed', onChanged);
+    }
+
+    expect(seen).toEqual(['entei:history-changed']);
+  });
+
   it('leaves the thread on browser back (popstate)', async () => {
     renderFeed();
     await screen.findAllByRole('listitem');
     fireEvent.click(screen.getByText(seedPost.message));
     expect(screen.getByRole('heading', { name: 'Komentar' })).toBeTruthy();
 
+    // A real back pops to the FEED entry, i.e. a state without the marker.
+    window.history.replaceState({ index: 0 }, '');
     await act(async () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
@@ -839,6 +866,118 @@ describe('TimelineFeed — post detail', () => {
     expect(
       screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
     ).toBeTruthy();
+  });
+
+  it('restores the thread when popstate lands on a thread entry (title bar forward)', async () => {
+    // The title bar's → steps onto the entry `openPost` pushed. Reading the
+    // entry's own marker is what keeps the markup and the history agreeing —
+    // clearing the id unconditionally showed the feed while Back still left
+    // the page.
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    fireEvent.click(screen.getByText(seedPost.message));
+    const threadState = window.history.state as Record<string, unknown>;
+
+    // Back to the feed entry...
+    window.history.replaceState({ index: 0 }, '');
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(
+      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
+    ).toBeTruthy();
+
+    // ...then forward onto the thread entry again.
+    window.history.replaceState(threadState, '');
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByRole('heading', { name: 'Komentar' })).toBeTruthy();
+    expect(screen.getByText(seedPost.message)).toBeTruthy();
+  });
+
+  it('falls back to the feed when the entry points at a post that is gone', async () => {
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    fireEvent.click(screen.getByText(seedPost.message));
+    expect(screen.getByRole('heading', { name: 'Komentar' })).toBeTruthy();
+
+    // Another tab removed the post: the entry still names it, but there is no
+    // thread to show, so the feed is the only sane view.
+    window.history.replaceState(
+      { index: 0, enteiTimelinePost: 'deleted-post' },
+      '',
+    );
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(
+      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
+    ).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Komentar' })).toBeNull();
+  });
+
+  it('restores the thread the current history entry points at on mount', async () => {
+    // A remount on a thread entry (ClientRouter return, reload) must show that
+    // thread instead of dropping to the feed while the entry says "thread".
+    window.history.replaceState(
+      { index: 1, enteiTimelinePost: seedPost.id },
+      '',
+    );
+    renderFeed();
+
+    expect(await screen.findByRole('heading', { name: 'Komentar' })).toBeTruthy();
+    expect(
+      screen.queryByPlaceholderText('Tulis di sini untuk membuat pos!'),
+    ).toBeNull();
+  });
+
+  it('pushes exactly ONE thread entry when the card is clicked twice', async () => {
+    const push = vi.spyOn(window.history, 'pushState');
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    const card = screen.getAllByRole('listitem')[0]!;
+
+    await act(async () => {
+      fireEvent.click(card);
+      fireEvent.click(card);
+    });
+
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(window.history.state?.enteiTimelinePost).toBe(seedPost.id);
+  });
+
+  it('replaces (never stacks) when the current entry already is a thread entry', async () => {
+    // Two opens inside one event batch: the re-render has not landed, so the
+    // `selectedPostId` guard cannot help — the entry itself is the signal.
+    window.history.replaceState(
+      { index: 0, enteiTimelinePost: 'deleted-post' },
+      '',
+    );
+    const push = vi.spyOn(window.history, 'pushState');
+    renderFeed();
+    await screen.findAllByRole('listitem');
+
+    fireEvent.click(screen.getAllByRole('listitem')[0]!);
+
+    expect(push).not.toHaveBeenCalled();
+    expect(window.history.state?.enteiTimelinePost).toBe(seedPost.id);
+  });
+});
+
+describe('TimelineFeed — thread history entry contract', () => {
+  it('reads the thread post id out of a history state', () => {
+    expect(timelinePostFromState(null)).toBeNull();
+    expect(timelinePostFromState({ index: 3 })).toBeNull();
+    expect(timelinePostFromState({ enteiTimelinePost: 7 })).toBeNull();
+    expect(timelinePostFromState({ enteiTimelinePost: 'abc' })).toBe('abc');
+  });
+
+  it('pushes a fresh entry and replaces an existing thread entry', () => {
+    expect(threadHistoryAction(null)).toBe('push');
+    expect(threadHistoryAction({ index: 2 })).toBe('push');
+    expect(threadHistoryAction({ enteiTimelinePost: 'abc' })).toBe('replace');
   });
 });
 

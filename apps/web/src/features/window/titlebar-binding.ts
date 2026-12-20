@@ -58,6 +58,17 @@ export const SETTINGS_TOGGLE_BOUND_FLAG = 'enteiSettingsBound';
 /** Window custom event the `SettingsApp` island listens for. */
 export const SETTINGS_SIDEBAR_TOGGLE_EVENT = 'entei:settings-sidebar-toggle';
 
+/**
+ * Window custom event announcing that the app wrote `history.state` itself.
+ *
+ * `TimelineFeed.openPost()` pushes a thread entry with `pushState`, which fires
+ * neither `popstate` nor `astro:page-load` — the two things that make the title
+ * bar re-read the entry. Without an announcement the bar kept painting the
+ * PREVIOUS entry's availability, so ← stayed `aria-disabled` right after the
+ * thread opened (on desktop that button is the only exit).
+ */
+export const HISTORY_CHANGED_EVENT = 'entei:history-changed';
+
 const HISTORY_BUTTONS = ['back', 'forward'] as const;
 type HistoryButtonName = (typeof HISTORY_BUTTONS)[number];
 
@@ -197,6 +208,24 @@ export function createTitlebarHistoryController(
   }
 
   return { init, restoreFromPopstate };
+}
+
+/**
+ * Repaint the ← / → buttons after the app wrote a history entry on its own.
+ *
+ * The handler is `restoreFromPopstate()`, which only re-reads the current
+ * entry's stored index and paints — it never steps the cursor, so it is
+ * idempotent and even a listener registered twice cannot double-step the
+ * history. `TitleBar.astro` calls this once per document (its scripts are
+ * modules, so an SPA swap does not re-run them).
+ */
+export function bindHistoryChanged(
+  win: { addEventListener(type: string, handler: () => void): void },
+  controller: TitlebarHistoryController,
+): void {
+  win.addEventListener(HISTORY_CHANGED_EVENT, () =>
+    controller.restoreFromPopstate(),
+  );
 }
 
 /**

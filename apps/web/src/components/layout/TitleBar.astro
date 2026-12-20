@@ -278,8 +278,15 @@ const isSettingsActive =
    * unguarded listeners made one click call `history.back()` twice. The
    * element-side `data-entei-history-bound` flag inside `bindClickOnce` is what
    * keeps it to one — see the module header for the full failure story.
+   *
+   * These are MODULE scripts, so they run once per document: an SPA swap does
+   * not re-run them (only `init()` re-binds the fresh buttons). The window
+   * listeners below are therefore registered exactly once as well.
    */
-  import { createTitlebarHistoryController } from '@/features/window/titlebar-binding';
+  import {
+    bindHistoryChanged,
+    createTitlebarHistoryController,
+  } from '@/features/window/titlebar-binding';
 
   const titlebarHistory = createTitlebarHistoryController(document, window);
 
@@ -290,6 +297,10 @@ const isSettingsActive =
   window.addEventListener('popstate', () =>
     titlebarHistory.restoreFromPopstate(),
   );
+  // An island can write `history.state` itself (opening a timeline thread)
+  // with no popstate and no page load of its own; it announces that change so
+  // ← / → repaint instead of keeping the previous entry's availability.
+  bindHistoryChanged(window, titlebarHistory);
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => titlebarHistory.init());
   } else {

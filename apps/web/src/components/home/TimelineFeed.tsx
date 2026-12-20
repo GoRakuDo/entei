@@ -61,6 +61,7 @@ import {
   readHistoryIndex,
   withHistoryIndex,
 } from '@/features/window/titlebar-history';
+import { HISTORY_CHANGED_EVENT } from '@/features/window/titlebar-binding';
 import {
   TIMELINE_POST_MAX_LENGTH,
   clampTimelineComment,
@@ -88,6 +89,7 @@ import {
 import {
   FreenetTimelineClient,
   freenetPostToTimelinePost,
+  mergeFeedPosts,
   mergeRemotePosts,
   timelinePostToFreenetPost,
   type FreenetPost,
@@ -168,20 +170,46 @@ function mergeCommentsById(
 }
 
 /**
+ * The post id the given `history.state` points at, or null for the feed.
+ *
+ * The thread is part of the HISTORY, not just React state: an entry that
+ * carries `enteiTimelinePost` means "this entry is that post's thread". Both
+ * `popstate` and the first mount read it, so Back / Forward and a remount on a
+ * thread entry all land on the same view (a marker whose post no longer exists
+ * falls back to the feed).
+ */
+export function timelinePostFromState(state: unknown): string | null {
+  if (typeof state !== 'object' || state === null) return null;
+  const marker = (state as { enteiTimelinePost?: unknown }).enteiTimelinePost;
+  return typeof marker === 'string' ? marker : null;
+}
+
+/** `history.state` access that survives embeddings without a usable history. */
+function readTimelinePostMarker(): string | null {
+  try {
+    return timelinePostFromState(window.history.state);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How `openPost` writes its entry: `replace` when the current entry already is
+ * a thread entry (a second open must not stack a second one, or Back needs two
+ * presses to leave the thread), `push` otherwise.
+ */
+export function threadHistoryAction(state: unknown): 'push' | 'replace' {
+  return timelinePostFromState(state) === null ? 'push' : 'replace';
+}
+
+/**
  * True when the current history entry is the one `openPost` pushed for a
  * thread. Closing the thread must consume that entry (`history.back()`) rather
  * than stacking another one, or the browser's Back button would need two
  * presses to leave the page.
  */
 function hasTimelineHistoryEntry(): boolean {
-  try {
-    const state = window.history.state as
-      | { enteiTimelinePost?: unknown }
-      | null;
-    return typeof state?.enteiTimelinePost === 'string';
-  } catch {
-    return false;
-  }
+  return readTimelinePostMarker() !== null;
 }
 
 /**
@@ -196,6 +224,16 @@ function hasTimelineHistoryEntry(): boolean {
  * key the router owns (`index`/`scrollX`/`scrollY`) is preserved by
  * `withHistoryIndex()`, and the current position is the source of truth, with a
  * missing/unwritten state falling back to 1 ("one entry back to the feed").
+ *
+ * Note (known constraint, deliberately unchanged): the cursor written into the
+ * thread entry is the SAME `enteiHistoryIndex` the Astro ClientRouter's
+ * navigations advance, so a thread entry counts as one navigation in the shared
+ * in-app history. That is what makes ← leave the thread in one press and keeps
+ * → disabled inside it, but it also means the cursor is a session-wide position
+ * rather than a per-page one. A separate per-thread cursor would need a
+ * different title-bar contract; the current behaviour is what
+ * `titlebar-history.test.ts` and `timeline-feed.test.tsx` pin, so it is
+ * documented here instead of reworked.
  */
 function timelineHistoryState(
   state: unknown,
@@ -287,6 +325,21 @@ export default function TimelineFeed() {
       await syncFromStorage();
       const state = await loadTimelineState();
       if (cancelled) return;
+      // Restore the view the CURRENT history entry describes. On a plain Home
+      // load the entry is the feed (no marker); a remount on a thread entry (a
+      // ClientRouter return, a reload) must show that thread instead of
+      // silently dropping to the feed while the entry still says "thread".
+      // The marker only counts when the post still exists in the store — one
+      // another tab removed falls back to the feed. Remote (Freenet) posts are
+      // not consulted: they arrive after this read, and a thread entry is only
+      // ever written for a post that was on screen when it was opened.
+      const marker = readTimelinePostMarker();
+      if (
+        marker !== null &&
+        mergeTimelinePosts(state.posts).some((post) => post.id === marker)
+      ) {
+        setSelectedPostId(marker);
+      }
       trace('home', 'feed_ready', {
         posts: state.posts.length,
         likes: state.likedIds.length,
@@ -360,7 +413,7 @@ export default function TimelineFeed() {
 
   const t = getDictionary(locale).timeline;
   const feed = useMemo(
-    () => mergeTimelinePosts(mergePostsById(remotePosts, localPosts)),
+    () => mergeFeedPosts(localPosts, remotePosts),
     [localPosts, remotePosts],
   );
   const canPublish = clampTimelineMessage(draft).length > 0;
@@ -711,21 +764,37 @@ export default function TimelineFeed() {
 
   // Note: replies live in the post detail view — the feed's "Comment" button
   // opens that post's thread, so the button never lands on a dead end.
-  const openPost = useCallback((postId: string) => {
-    setReplyDraft('');
-    setSelectedPostId(postId);
-    trace('home', 'post_open', { postId });
-    // Give the browser's Back button AND the title bar's ← the same meaning as
-    // the header control: the entry carries the title-bar cursor too.
-    try {
-      window.history.pushState(
-        timelineHistoryState(window.history.state, postId),
-        '',
-      );
-    } catch {
-      // History is unavailable in some embeddings; the back button still works.
-    }
-  }, []);
+  const openPost = useCallback(
+    (postId: string) => {
+      // Re-entry guard: a double click (or a double Enter) must not stack a
+      // second thread entry — Back would then need two presses to leave the
+      // thread. `selectedPostId` covers the second click of a rendered pair and
+      // `threadHistoryAction` covers two opens in the SAME event batch, where
+      // the re-render has not landed yet.
+      if (selectedPostId !== null) return;
+      setReplyDraft('');
+      setSelectedPostId(postId);
+      trace('home', 'post_open', { postId });
+      // Give the browser's Back button AND the title bar's ← the same meaning as
+      // the header control: the entry carries the title-bar cursor too.
+      try {
+        const next = timelineHistoryState(window.history.state, postId);
+        if (threadHistoryAction(window.history.state) === 'replace') {
+          window.history.replaceState(next, '');
+        } else {
+          window.history.pushState(next, '');
+        }
+      } catch {
+        // History is unavailable in some embeddings; the back button still works.
+      }
+      // This write is not a navigation: no `popstate` and no `astro:page-load`
+      // follows, so the title bar would keep painting the PREVIOUS entry (←
+      // stayed `aria-disabled` right after the thread opened, and on desktop
+      // that is the only exit). Announce the change so it re-reads the entry.
+      window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT));
+    },
+    [selectedPostId],
+  );
 
   const closePost = useCallback(() => {
     trace('home', 'post_close', { postId: selectedPostId });
@@ -743,17 +812,26 @@ export default function TimelineFeed() {
     }
   }, [selectedPostId]);
 
-  // Browser back (and the hardware back gesture) leaves the thread. Clearing
-  // `selectedPostId` is what clears the thread: `selectedPost` is derived from
-  // it, so a null/undefined history state can never leave a stale post behind.
+  // Browser back / forward (and the hardware back gesture) show the view the
+  // ENTRY describes: a state carrying `enteiTimelinePost` is that post's thread,
+  // anything else is the feed. Clearing the id unconditionally (the previous
+  // behaviour) made the title bar's → land on "feed markup, thread entry in the
+  // history": the screen showed the feed while Back still left the page.
+  // `selectedPost` is derived from the id, so a marker for a post that is gone
+  // renders the feed and never a stale post.
   useEffect(() => {
     const onPopState = () => {
-      setSelectedPostId(null);
+      const marker = readTimelinePostMarker();
+      const restored =
+        marker !== null && feed.some((post) => post.id === marker)
+          ? marker
+          : null;
+      setSelectedPostId(restored);
       setReplyDraft('');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [feed]);
 
   const handleReply = useCallback(
     (event: React.SyntheticEvent<HTMLFormElement>) => {
