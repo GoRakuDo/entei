@@ -118,6 +118,11 @@ interface PlayerControlsProps {
   isDesktopLayout?: boolean;
   /** Toggle the player-frame overlay speed menu (all non-wide-desktop surfaces). */
   onToggleSpeedPanel?: () => void;
+  /**
+   * The Gauge button, exposed so the frame-overlay speed menu (rendered by the
+   * parent) can hand focus back to it when it closes.
+   */
+  rateButtonRef?: RefObject<HTMLButtonElement | null>;
   reducedMotion: boolean;
   /** AM-4: Called when the Mine button is pressed. */
   onMine?: () => void;
@@ -191,6 +196,7 @@ export const PlayerControls = forwardRef<
     isMobileViewport = false,
     isDesktopLayout = false,
     onToggleSpeedPanel,
+    rateButtonRef,
     reducedMotion,
     onMine,
     canMine,
@@ -1126,6 +1132,7 @@ export const PlayerControls = forwardRef<
               <Popover open={isRateOpen} onOpenChange={setIsRateOpen}>
                 <PopoverTrigger asChild>
                   <button
+                    ref={rateButtonRef}
                     type="button"
                     className="entei-controls-btn entei-controls-rate-btn"
                     aria-label={`${dict.rateAriaLabel}: ${playbackRate}x`}
@@ -1143,7 +1150,6 @@ export const PlayerControls = forwardRef<
                   onPointerDown={stopProp}
                 >
                   <PlaybackRatePanel
-                    variant="popover"
                     dict={dict}
                     playbackRate={playbackRate}
                     onPlaybackRateChange={onPlaybackRateChange}
@@ -1155,6 +1161,7 @@ export const PlayerControls = forwardRef<
             )}
             {rateUiMode === 'panel' && (
               <button
+                ref={rateButtonRef}
                 type="button"
                 className="entei-controls-btn entei-controls-rate-btn"
                 aria-label={`${dict.rateAriaLabel}: ${playbackRate}x`}

@@ -20,7 +20,6 @@ import {
   playModeToSliderIndex,
   sliderIndexToPlayMode,
   stepPlaybackRate,
-  PLAYBACK_RATES,
 } from '@/features/player/control-helpers';
 
 describe('rate slider range', () => {
@@ -121,7 +120,9 @@ describe('stepPlaybackRate', () => {
   it('parks at the ends instead of wrapping', () => {
     expect(stepPlaybackRate(2, 1)).toBe(2);
     expect(stepPlaybackRate(0.25, -1)).toBe(0.25);
-    // rate 0 (slider far left) steps back to the slowest discrete rate
-    expect(stepPlaybackRate(0, -1)).toBe(PLAYBACK_RATES[0]!);
+    // rate 0 (slider far left) is already the slowest position: the `[` key
+    // must stay there instead of jumping UP to 0.25x.
+    expect(stepPlaybackRate(0, -1)).toBe(0);
+    expect(stepPlaybackRate(0.1, -1)).toBe(0.1);
   });
 });

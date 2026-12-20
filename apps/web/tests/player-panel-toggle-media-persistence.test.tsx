@@ -114,20 +114,28 @@ vi.mock('@/features/player/subtitle-reader', () => ({
   findActiveCue: vi.fn(() => null),
 }));
 
-vi.mock('@/features/player/control-helpers', () => ({
-  formatTime: vi.fn(
-    (s: number) => `00:${Math.floor(s).toString().padStart(2, '0')}`,
-  ),
-  surfaceClickEffect: vi.fn(() => ({ setVisibility: null, togglePlay: false })),
-  nextCaptionDisplayMode: vi.fn(),
-  toggleMute: vi.fn(),
-  clampSeek: vi.fn(),
-  isFullscreenAvailable: vi.fn(() => false),
-  isDocumentFullscreen: vi.fn(() => false),
-  isControlTarget: vi.fn(() => false),
-  BLUR_RESTORE_TIMEOUT_MS: 1000,
-  PLAYBACK_RATES: [1],
-}));
+// PlayerApp derives the rate UI mode with the REAL resolveRateUiMode (the
+// player and the Gauge must agree on 'panel' vs 'popover'), so this stub
+// spreads the actual module and only overrides the event-bound helpers.
+vi.mock('@/features/player/control-helpers', async () => {
+  const actual =
+    await import('@/features/player/control-helpers');
+  return {
+    ...actual,
+    formatTime: vi.fn(
+      (s: number) => `00:${Math.floor(s).toString().padStart(2, '0')}`,
+    ),
+    surfaceClickEffect: vi.fn(() => ({ setVisibility: null, togglePlay: false })),
+    nextCaptionDisplayMode: vi.fn(),
+    toggleMute: vi.fn(),
+    clampSeek: vi.fn(),
+    isFullscreenAvailable: vi.fn(() => false),
+    isDocumentFullscreen: vi.fn(() => false),
+    isControlTarget: vi.fn(() => false),
+    BLUR_RESTORE_TIMEOUT_MS: 1000,
+    PLAYBACK_RATES: [1],
+  };
+});
 
 vi.mock('@/features/player/use-keyboard-shortcuts', () => ({
   useKeyboardShortcuts: vi.fn(),

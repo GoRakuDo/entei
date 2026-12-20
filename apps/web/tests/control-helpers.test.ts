@@ -196,6 +196,31 @@ describe('isControlTarget', () => {
     slider.appendChild(thumb);
     expect(isControlTarget(thumb)).toBe(true);
   });
+
+  /* An open dialog owns the keyboard: the settings modal (and every other
+   * Radix Dialog) sits above the player, so Space / Arrow / `[ ]` pressed in
+   * it must not also drive the transport behind it. */
+  it('returns true for anything inside role="dialog"', () => {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const plain = document.createElement('div');
+    dialog.appendChild(plain);
+    expect(isControlTarget(plain)).toBe(true);
+    expect(isControlTarget(dialog)).toBe(true);
+  });
+
+  it('stays false for a plain div NEXT TO an open dialog', () => {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const outside = document.createElement('div');
+    document.body.append(dialog, outside);
+    try {
+      expect(isControlTarget(outside)).toBe(false);
+    } finally {
+      dialog.remove();
+      outside.remove();
+    }
+  });
 });
 
 describe('PLAYBACK_RATES', () => {

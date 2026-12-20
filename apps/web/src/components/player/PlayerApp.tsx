@@ -73,6 +73,7 @@ import {
   shouldFastForward,
   FAST_FORWARD_RATE,
   resolvePlaybackRate,
+  resolveRateUiMode,
 } from '@/features/player/control-helpers';
 import {
   type LocaleChangeDetail,
@@ -587,7 +588,19 @@ export default function PlayerApp() {
   // every non-wide-desktop surface; wide desktop keeps the Popover.
   const [isSpeedPanelOpen, setIsSpeedPanelOpen] = useState(false);
   const isDesktopLayout = isDesktop && !isLandscapeImmersive;
-  const speedPanelActive = isSpeedPanelOpen && !isDesktopLayout;
+  // The overlay sheet may only exist where the Gauge button actually toggles it:
+  // resolveRateUiMode() is the SAME decision PlayerControls makes to render a
+  // Popover vs. the toggle button, so Android tablets in the desktop layout
+  // (>=768px) get a live Gauge instead of a button that flips a state nothing
+  // renders.
+  const rateUiMode = resolveRateUiMode(
+    isAndroid(),
+    isDesktopLayout,
+    isMobileViewport,
+  );
+  const speedPanelActive = isSpeedPanelOpen && rateUiMode === 'panel';
+  /** Gauge button ref: the overlay sheet hands focus back to it on close. */
+  const rateButtonRef = useRef<HTMLButtonElement | null>(null);
   const isRightPanelVisible = isSubtitlePanelVisible;
 
   // --- Panel layout persistence (desktop only) ---
@@ -6074,7 +6087,8 @@ export default function PlayerApp() {
           onClick={(event) => event.stopPropagation()}
         >
           <PlaybackRatePanel
-            variant="sheet"
+            showClose
+            returnFocusRef={rateButtonRef}
             dict={dict}
             playbackRate={playbackRate}
             onPlaybackRateChange={handlePlaybackRateChange}
@@ -6106,6 +6120,7 @@ export default function PlayerApp() {
         }}
         isDesktopLayout={isDesktopLayout}
         onToggleSpeedPanel={() => setIsSpeedPanelOpen((open) => !open)}
+        rateButtonRef={rateButtonRef}
         captionDisplayMode={captionDisplayMode}
         onCycleCaptionMode={handleCycleCaptionMode}
         volume={volume}

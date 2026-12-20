@@ -111,36 +111,10 @@ vi.mock('@/features/player/subtitle-reader', () => ({
   findActiveCue: vi.fn(() => null),
 }));
 
-vi.mock('@/features/player/control-helpers', () => ({
-  formatTime: vi.fn(
-    (s: number) => `00:${Math.floor(s).toString().padStart(2, '0')}`,
-  ),
-  surfaceClickEffect: vi.fn(() => ({ setVisibility: null, togglePlay: false })),
-  nextCaptionDisplayMode: vi.fn(),
-  toggleMute: vi.fn(),
-  clampSeek: vi.fn(),
-  isFullscreenAvailable: vi.fn(() => false),
-  isDocumentFullscreen: vi.fn(() => false),
-  isControlTarget: vi.fn(() => false),
-  BLUR_RESTORE_TIMEOUT_MS: 1000,
-  PLAYBACK_RATES: [1],
-  // PlaybackRatePanel (rendered by the Android portrait speed view) needs the
-  // real slider helpers — they are pure and carry no side effects.
-  RATE_SLIDER_MIN: 0.5,
-  RATE_SLIDER_MAX: 2,
-  RATE_SLIDER_STEP: 0.05,
-  quantizePlaybackRate: (rate: number) => rate,
-  resolvePlaybackRate: (current: number, requested: number) =>
-    requested === current ? null : requested,
-  PLAY_MODE_ORDER: ['normal', 'condensed', 'fast-forward'],
-  playModeToSliderIndex: (mode: string) =>
-    Math.max(
-      0,
-      ['normal', 'condensed', 'fast-forward'].indexOf(mode),
-    ),
-  sliderIndexToPlayMode: (index: number) =>
-    ['normal', 'condensed', 'fast-forward'][index] ?? 'normal',
-}));
+// control-helpers is NOT mocked: it is a pure module with no imports, and the
+// rate-surface decision (resolveRateUiMode) has to be the real one here — this
+// file pins the PlayerApp <-> PlayerControls agreement about which surface the
+// Gauge opens (PlayerControls itself is mocked below).
 
 vi.mock('@/features/player/use-keyboard-shortcuts', () => ({
   useKeyboardShortcuts: vi.fn(),
@@ -629,5 +603,87 @@ it('renders --with-panel when media loaded and subtitle panel visible', async ()
 
     // Timeline button aria-pressed updated
     expect(timelineBtn.getAttribute('aria-pressed')).toBe('false');
+  });
+});
+
+// Regression: Android in the DESKTOP layout (tablet, landscape, >=768px).
+// PlayerControls resolves the surface with resolveRateUiMode(isAndroid(), ...),
+// which returns 'panel' on Android regardless of the layout — the Gauge there is
+// a toggle, not a Popover. PlayerApp used to gate the overlay on `!isDesktopLayout`
+// alone, so the toggle flipped a state nothing rendered and the Gauge looked dead.
+describe('PlayerApp — Android desktop layout speed panel', () => {
+  it('opens the frame overlay speed menu on an Android tablet in the desktop layout', async () => {
+    mocks.runAnkiConnectionFlow.mockResolvedValue({
+      decks: ['Japanese'],
+      models: ['Basic'],
+      requireApiKey: false,
+    });
+
+    // Tablet landscape: desktop layout, wide viewport, not immersive.
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(min-width: 768px)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+
+    const { container } = render(<PlayerApp />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    loadMedia();
+
+    // Desktop layout is in effect: the resizable panel group, not the mobile
+    // `.entei-player-layout` branch.
+    expect(container.querySelector('.entei-resizable-group')).not.toBeNull();
+    expect(
+      container.querySelector('.entei-player-layout--with-panel'),
+    ).toBeNull();
+
+    // Now the SAME window is an Android tablet. isAndroid() is read while
+    // rendering, so one ordinary state update (the Timeline toggle) is enough
+    // for the derivation to run on Android in the desktop layout.
+    const target = window as unknown as Record<string, unknown>;
+    const originalUserAgent = window.navigator.userAgent;
+    target.__TAURI_INTERNALS__ = {};
+    Object.defineProperty(window.navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Linux; Android 13; SM-X700) AppleWebKit/537.36',
+      configurable: true,
+    });
+
+    try {
+      act(() => {
+        capture.onToggleSubtitlePanel?.();
+      });
+
+      // The desktop layout is unchanged…
+      expect(container.querySelector('.entei-resizable-group')).not.toBeNull();
+
+      // …and the Gauge still opens the overlay sheet (it used to flip a state
+      // that nothing rendered, because the gate was `!isDesktopLayout`).
+      act(() => {
+        capture.onToggleSpeedPanel?.();
+      });
+
+      const surface = container.querySelector('.entei-player-surface');
+      const speedArea = container.querySelector('.entei-speed-area');
+      expect(speedArea).not.toBeNull();
+      expect(speedArea?.parentElement).toBe(surface);
+      expect(surface?.classList.contains('entei-player-surface--speed')).toBe(
+        true,
+      );
+      expect(screen.getByRole('slider', { name: 'Rate' })).toBeTruthy();
+
+      // Tutup closes it again (the overlay owns its own dismissal).
+      fireEvent.click(screen.getByRole('button', { name: 'Tutup' }));
+      expect(container.querySelector('.entei-speed-area')).toBeNull();
+    } finally {
+      Object.defineProperty(window.navigator, 'userAgent', {
+        value: originalUserAgent,
+        configurable: true,
+      });
+      delete target.__TAURI_INTERNALS__;
+    }
   });
 });

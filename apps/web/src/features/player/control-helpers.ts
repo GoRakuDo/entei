@@ -82,15 +82,20 @@ export function resolveRateUiMode(
  * A continuous slider rate (1.05x) is not a member of PLAYBACK_RATES, so an
  * indexOf() lookup returns -1 and the old code jumped to the wrong end of the
  * list; search by value instead. Already at an end → that end is returned.
+ * Below the slowest discrete rate the slider can sit at 0 (a legal media
+ * speed), so a deceleration step there must stay put instead of jumping UP to
+ * 0.25x — the `[` key may never speed playback up.
  */
 export function stepPlaybackRate(rate: number, direction: -1 | 1): number {
   const EPSILON = 1e-9;
+  const slowest = PLAYBACK_RATES[0]!;
   if (direction > 0) {
     return (
       PLAYBACK_RATES.find((r) => r > rate + EPSILON) ??
       PLAYBACK_RATES[PLAYBACK_RATES.length - 1]!
     );
   }
+  if (rate <= slowest + EPSILON) return rate;
   const lower = PLAYBACK_RATES.filter((r) => r < rate - EPSILON);
   return lower.length > 0 ? lower[lower.length - 1]! : PLAYBACK_RATES[0]!;
 }
@@ -369,6 +374,12 @@ export function isControlTarget(target: EventTarget | null): boolean {
 
   // Fix #8: If target is inside a Radix Popover portal, treat as control
   if (target.closest('[data-radix-popover-content]') !== null) return true;
+
+  /* Any open dialog owns the keyboard: the settings modal (and every other
+   * Radix Dialog) is portaled over the player, so a Space / Arrow / `[ ]`
+   * pressed inside it must stay with the dialog instead of also driving the
+   * transport. `role="dialog"` covers both the Radix surface and plain ones. */
+  if (target.closest('[role="dialog"]') !== null) return true;
 
   const tag = target.tagName.toLowerCase();
   const role = target.getAttribute('role');

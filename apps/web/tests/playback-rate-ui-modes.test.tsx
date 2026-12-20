@@ -206,7 +206,6 @@ function renderPanel(overrides: Partial<PanelProps> = {}) {
       onPlaybackRateChange={() => {}}
       playMode="condensed"
       onPlayModeChange={() => {}}
-      variant="popover"
       {...overrides}
     />,
   );
@@ -218,7 +217,7 @@ describe('PlaybackRatePanel — one body for every surface', () => {
   });
 
   it('labels the rate and the mode with their value at the right end of the row', () => {
-    renderPanel({ variant: 'popover' });
+    renderPanel();
 
     const rows = Array.from(document.querySelectorAll('.entei-rate-sheet-row'));
     expect(rows.length).toBe(2);
@@ -236,25 +235,30 @@ describe('PlaybackRatePanel — one body for every surface', () => {
     );
   });
 
+  it('names the rate actually in effect even above the slider range (fast-forward)', () => {
+    // Fast-forward runs at 3x while the slider tops out at 2x: the readout must
+    // not clamp back to "2.00x", but the thumb stays inside its range.
+    renderPanel({ playbackRate: 3 });
+
+    const value = document.querySelector('.entei-rate-sheet-value');
+    expect(value?.textContent).toBe('3.00x');
+    const rateSlider = screen.getByRole('slider', {
+      name: panelDict.rateAriaLabel,
+    });
+    expect(rateSlider.getAttribute('aria-valuenow')).toBe('2');
+    expect(rateSlider.getAttribute('aria-valuetext')).toBe('3.00x');
+  });
+
   it('popover: no Tutup button, the Popover dismisses itself', () => {
-    renderPanel({ variant: 'popover' });
+    renderPanel();
 
     expect(document.querySelector('.entei-rate-sheet-close')).toBeNull();
     expect(document.body.textContent).not.toContain(panelDict.rateCloseLabel);
   });
 
-  it('popover: stays out of the Tutup path even if onClose is passed', () => {
+  it('overlay: renders the Tutup button and reports the close', () => {
     const onClose = vi.fn();
-    renderPanel({ variant: 'popover', onClose });
-
-    const close = document.querySelector('.entei-rate-sheet-close');
-    expect(close).toBeNull();
-    expect(onClose).not.toHaveBeenCalled();
-  });
-
-  it('sheet: renders the Tutup button and reports the close', () => {
-    const onClose = vi.fn();
-    renderPanel({ variant: 'sheet', onClose });
+    renderPanel({ showClose: true, onClose });
 
     const close = document.querySelector('.entei-rate-sheet-close');
     expect(close?.textContent).toBe(panelDict.rateCloseLabel);
@@ -262,9 +266,48 @@ describe('PlaybackRatePanel — one body for every surface', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('sheet: renders no Tutup button without an onClose handler', () => {
-    renderPanel({ variant: 'sheet' });
+  it('overlay: Esc closes it', () => {
+    const onClose = vi.fn();
+    renderPanel({ showClose: true, onClose });
+
+    fireEvent.keyDown(screen.getByRole('slider', { name: panelDict.rateAriaLabel }), {
+      key: 'Escape',
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('overlay: renders no Tutup button without showClose', () => {
+    renderPanel();
 
     expect(document.querySelector('.entei-rate-sheet-close')).toBeNull();
+  });
+
+  it('showClose is the only gate: an onClose alone renders no Tutup button', () => {
+    const onClose = vi.fn();
+    renderPanel({ onClose });
+
+    expect(document.querySelector('.entei-rate-sheet-close')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('moves focus into the surface on open and back to the trigger on close', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Gauge';
+    document.body.appendChild(trigger);
+    const returnFocusRef = { current: trigger } as RefObject<HTMLElement | null>;
+
+    const { unmount } = renderPanel({ showClose: true, onClose: () => {}, returnFocusRef });
+
+    // The focus is deferred by one task so the Radix thumb is indexed first.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // First slider, not the Tutup button.
+    expect(document.activeElement).toBe(
+      screen.getByRole('slider', { name: panelDict.rateAriaLabel }),
+    );
+
+    unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });
