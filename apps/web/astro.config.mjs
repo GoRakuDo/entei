@@ -1,4 +1,4 @@
-import { brotliCompressSync } from 'node:zlib';
+import { brotliCompressSync, gzipSync as nodeGzipSync } from 'node:zlib';
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,9 +32,13 @@ async function getAllFiles(dir, out = []) {
 /**
  * astro:build:done hook — compress built assets with gzip + brotli after
  * Astro has finished the whole build (dist fully populated, including
- * public/ copies), so there is no writeBundle race. gzip uses Bun's 5x
- * faster native; brotli stays on node:zlib (no Bun API).
+ * public/ copies), so there is no writeBundle race. gzip prefers Bun's
+ * ~5x faster native and falls back to node:zlib when the build is not run
+ * by Bun (a bare `node astro.mjs build`); brotli stays on node:zlib (Bun
+ * has no brotli API).
  */
+const gzip = (data) =>
+  typeof Bun !== 'undefined' ? Bun.gzipSync(data) : nodeGzipSync(data);
 async function compressBuild(dir, logger) {
   const distDir = fileURLToPath(dir);
   const files = await getAllFiles(distDir);
@@ -47,7 +51,7 @@ async function compressBuild(dir, logger) {
     if (size < THRESHOLD) continue; // only compress files >= 1 KB
     try {
       const data = await readFile(file);
-      await writeFile(`${file}.gz`, Bun.gzipSync(data));
+      await writeFile(`${file}.gz`, gzip(data));
       gz++;
       await writeFile(`${file}.br`, brotliCompressSync(data));
       br++;

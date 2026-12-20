@@ -46,6 +46,9 @@ regex = "1"
 #   io-util                  → `tokio::io::AsyncWriteExt` (download, hls)
 # `net` / `time` arrive through reqwest's own tokio dependency; nothing here
 # calls `tokio::spawn`, `tokio::sync`, `tokio::select!` or `signal`.
+# NOTE: if new code starts using `time` / `sync` directly (or relies on reqwest
+# being dropped), add those features explicitly here instead of assuming they
+# still arrive transitively.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "gzip", "brotli", "json", "stream", "cookies", "socks"] }
 futures-util = "0.3"

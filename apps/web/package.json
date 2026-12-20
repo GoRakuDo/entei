@@ -10,7 +10,7 @@
     "preview": "bun ../../node_modules/astro/bin/astro.mjs preview",
     "check": "bun ../../node_modules/astro/bin/astro.mjs check",
     "test": "bun test --isolate --aot --environment=node",
-    "test:watch": "bun test --isolate --watch"
+    "test:watch": "bun test --isolate --aot --environment=node --watch"
   },
   "dependencies": {
     "@astrojs/react": "^6.0.1",

@@ -15,7 +15,7 @@
     "check": "bun run --cwd=apps/web check",
     "test": "bun run --cwd=apps/web test",
     "tauri": "tauri",
-    "format": "prettier --write \"apps/web/**/*.{ts,astro,css,md}\"",
+    "format": "bun fmt --write apps/web",
     "format:check": "bun fmt --check apps/web",
     "lint": "bun lint apps/web/src apps/web/tests"
   },

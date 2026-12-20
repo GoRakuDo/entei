@@ -32,7 +32,10 @@
  *
  * 5. `import.meta.glob` is still unavailable under `bun test` on Bun 1.5.0
  *    (`typeof import.meta.glob === 'undefined'`), so the shim and the
- *    `module-(overlays|registry)` source transform remain required.
+ *    `module-(overlays|registry)` source transform remain required. The
+ *    `Bun.plugin` registration is gated on that check: registering any plugin
+ *    disables `--aot` (silently, no warning), so when a future Bun exposes
+ *    `import.meta.glob` the plugin is simply never registered.
  */
 
 import './jsdom-host';
@@ -61,10 +64,13 @@ interface BunRuntime {
 
 const bunRuntime = Bun as unknown as BunRuntime;
 
-bunRuntime.plugin({
-  name: 'import-meta-glob-shim',
-  setup(build) {
-    if (needsImportMetaGlobShim) {
+// Only register the plugin when the transform is actually needed: `Bun.plugin`
+// turns `--aot` off for the whole run, so an unconditional (no-op) plugin
+// would quietly cost every test file its precompiled module path.
+if (needsImportMetaGlobShim) {
+  bunRuntime.plugin({
+    name: 'import-meta-glob-shim',
+    setup(build) {
       build.onLoad({ filter: /module-(overlays|registry)\.(tsx?|ts)$/ }, async (args) => {
         const source = await bunRuntime.file(args.path).text();
         const loader = args.path.endsWith('.tsx') ? 'tsx' : 'ts';
@@ -74,9 +80,9 @@ bunRuntime.plugin({
         );
         return { contents, loader };
       });
-    }
-  },
-});
+    },
+  });
+}
 
 /** App root (parent of `tests/`), used by the `import.meta.glob` shim. */
 const appRoot = resolve((import.meta as unknown as { dir: string }).dir, '..');

@@ -256,7 +256,7 @@ Windows インストーラだけが Windows 版 exe を持ち、Android APK に�
 | 項目 | Windows | Android (APK) / その他 |
 | --- | --- | --- |
 | 実体の配置 | `src-tauri/resources/windows/yt-dlp.exe` | 配置しない |
-| バンドル宣言 | `src-tauri/tauri.windows.conf.json` の `bundle.resources: ["resources/windows/*"]` | なし（base `tauri.conf.json` に `resources` キー自体が存在しない） |
+| バンドル宣言 | `src-tauri/tauri.windows.conf.json` の `bundle.resources: ["resources/windows/libmpv-2.dll"]`（現行。§13 により `yt-dlp.exe` は同梱しない） | なし（base `tauri.conf.json` に `resources` キー自体が存在しない） |
 | インストール後の実体 | `<resource dir>/resources/windows/yt-dlp.exe` | — |
 | 解決関数 | `bundled_candidates()` が Windows でのみ候補を返す | `bundled_candidates()` は空を返す |
 
@@ -281,9 +281,12 @@ Windows インストーラだけが Windows 版 exe を持ち、Android APK に�
 - 見つかったものだけ採用するので、同梱が欠けたビルドでも従来どおり helper / `PATH` へ
   サイレントにフォールバックする（起動失敗にしない）。
 - **実測**: `cargo check --manifest-path src-tauri/Cargo.toml` 実行後、`tauri-build` が
-  `src-tauri/target/debug/resources/windows/yt-dlp.exe` を生成することを確認済み
-  （= `tauri.windows.conf.json` が実際に読まれ、glob が解決されている）。
-  同梱 exe 単体の `--version` は `2026.07.04`。
+  `<repo>/target/debug/resources/windows/libmpv-2.dll` を生成することを確認済み
+  （= `tauri.windows.conf.json` が実際に読まれ、リソース宣言が解決されている）。
+  出力先が `<repo>/target` なのは `.cargo/config.toml` の `[build] target-dir` による
+  リポジトリ共有ビルドディレクトリ統一のため。現行 config は `libmpv-2.dll` のみを宣言して
+  おり、`yt-dlp.exe` は §13 の動的ダウンロードへ移行済み（同梱 exe 単体の `--version` =
+  `2026.07.04` は旧レイアウトの記録）。
 
 ### 8.1.2 Android（APK）は別方式
 

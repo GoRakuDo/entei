@@ -10,3 +10,20 @@
 # src-tauri/ or from plugins/* all share <repo>/target.
 [build]
 target-dir = "target"
+
+# One-time cleanup after migrating to the shared target dir.
+#
+# The old per-crate-root build output is now dead weight (nothing reads it):
+#
+#   src-tauri/target
+#   plugins/tauri-plugin-*/target
+#   crates/*/target
+#
+# Delete it manually once, with no build running — do NOT delete
+# `<repo>/target` (that is the live shared directory):
+#
+#   Windows CMD :  rmdir /s /q src-tauri\target & for /d %d in (plugins\* crates\*) do @if exist %d\target rmdir /s /q %d\target
+#   bash / Termux: rm -rf src-tauri/target plugins/*/target crates/*/target
+#
+# Cargo does not remove these itself, and leaving them only wastes disk
+# (each holds a full copy of the dependency tree).
