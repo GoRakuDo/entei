@@ -168,14 +168,16 @@
 .entei-onboarding-hex {
   display: block;
   width: 9rem;
-  height: 10rem;
-  color: color-mix(in oklch, var(--entei-text-secondary) 42%, transparent);
+  height: 9rem;
+  overflow: hidden;
+  border-radius: var(--entei-radius-card);
 }
 
-.entei-onboarding-hex svg {
+.entei-onboarding-hex-image {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
 }
 
 .entei-onboarding-display-name {
@@ -222,7 +224,7 @@
   width: 100%;
   min-height: var(--entei-touch-min);
   padding: var(--entei-space-8) var(--entei-space-16);
-  background-color: color-mix(in oklch, var(--entei-surface) 24%, transparent);
+  background-color: var(--entei-surface);
   border: 1px solid color-mix(in oklch, var(--entei-text-secondary) 34%, transparent);
   border-radius: var(--entei-radius-lg);
   font-family: var(--entei-font-body);
@@ -248,8 +250,8 @@
   width: 100%;
   min-height: var(--entei-touch-min);
   padding: var(--entei-space-12) var(--entei-space-16);
-  background-color: transparent;
-  border: 1px solid color-mix(in oklch, var(--entei-text-secondary) 44%, transparent);
+  background-color: var(--entei-btn-color);
+  border: 0;
   border-radius: var(--entei-radius-lg);
   font-family: var(--entei-font-body);
   font-size: 1rem;
@@ -264,8 +266,7 @@
 
 @media (hover: hover) {
   .entei-onboarding-submit:hover {
-    background-color: color-mix(in oklch, var(--entei-accent-primary) 18%, transparent);
-    border-color: var(--entei-accent-hover);
+    color: var(--entei-status-locked);
   }
 }
 

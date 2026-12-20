@@ -73,18 +73,11 @@ function DiscordIcon() {
   );
 }
 
-/** Hexagonal avatar placeholder (single straight-edged outline, no photo). */
+/** Avatar preview (bundled profile image, rounded corners). */
 function HexAvatar({ label }: { label: string }) {
   return (
     <div className="entei-onboarding-hex" role="img" aria-label={label}>
-      <svg viewBox="0 0 100 112" aria-hidden="true" focusable="false">
-        <polygon
-          points="50,2 97,29 97,83 50,110 3,83 3,29"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-        />
-      </svg>
+      <img className="entei-onboarding-hex-image" src="/avatars/1.webp" alt="" />
     </div>
   );
 }
