@@ -30,11 +30,9 @@
   margin-inline: auto;
   max-width: var(--entei-onboarding-card-max);
   padding: var(--entei-space-24) var(--entei-space-20);
-  /* Solid card so the flowing field never fights the copy (reference: dark
-     rounded panel with a hairline border on top of the field). */
-  background-color: color-mix(in oklch, var(--entei-bg) 94%, transparent);
-  border: 1px solid color-mix(in oklch, var(--entei-text-secondary) 22%, transparent);
-  border-radius: var(--entei-radius-card);
+  /* No card: the copy sits directly on the flowing field (reference). */
+  background-color: transparent;
+  border: 0;
 }
 
 .entei-onboarding-section {
@@ -75,7 +73,7 @@
 }
 
 .entei-onboarding-wordmark {
-  font-family: var(--entei-font-display);
+  font-family: var(--entei-font-system);
   font-size: clamp(3rem, 12vw, 4.5rem);
   font-weight: 700;
   line-height: 1;
@@ -108,7 +106,7 @@
   min-height: var(--entei-touch-min);
   padding: var(--entei-space-12) clamp(var(--entei-space-16), 7vw, var(--entei-space-24));
   background-color: oklch(57.74% 0.2091 273.85deg);
-  border: 1px solid color-mix(in oklch, var(--entei-text-secondary) 18%, transparent);
+  border: 0;
   border-radius: var(--entei-radius-pill);
   font-family: var(--entei-font-body);
   font-size: clamp(0.875rem, 3.6vw, 1rem);
@@ -332,8 +330,8 @@
     aspect-ratio: 3 / 4;
     max-height: calc(100dvh - var(--entei-space-96));
     padding: var(--entei-space-32);
-    border: 1px solid color-mix(in oklch, var(--entei-text-secondary) 10%, transparent);
-    box-shadow: 0 24px 64px oklch(0% 0 0deg / 0.45);
+    border: 0;
+    box-shadow: none;
   }
 
   .entei-onboarding-welcome {
