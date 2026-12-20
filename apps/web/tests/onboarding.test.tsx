@@ -6,6 +6,8 @@
  * - `?mode=restore` opens the "Welcome back" variant with a single password
  * - Mock toggle switches between the new-account and restore variants
  * - Red field-label validation: password < 8 chars, taken username, empty password
+ * - Enter submits the form (the submit button lives inside `<form>`)
+ * - Focus lands on the step's first field; errors reach screen readers via `role="alert"`
  * - Locale follow-through (`entei:locale-change` / `documentElement.lang`)
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
@@ -29,6 +31,11 @@ afterEach(() => {
 
 function clickDiscord() {
   fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+}
+
+/** The red field label (the same copy also lives in the SR-only alert region). */
+function labelText(text: string) {
+  return screen.getByText(text, { selector: 'label' });
 }
 
 function fillAccount({
@@ -76,6 +83,19 @@ describe('onboarding welcome step', () => {
     expect(screen.getByLabelText('パスワード')).toBeInTheDocument();
   });
 
+  it('exposes the wordmark as the page heading', () => {
+    render(<OnboardingApp />);
+
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('ENTEI');
+  });
+
+  it('moves focus to the first field when the step changes', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    expect(document.activeElement).toBe(screen.getByLabelText('ニックネーム'));
+  });
+
   it('navigates home once the account form is valid', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
@@ -98,12 +118,43 @@ describe('onboarding account validation', () => {
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).not.toHaveBeenCalled();
-    const label = screen.getByText('パスワードが短すぎます');
+    const label = labelText('パスワードが短すぎます');
     expect(label).toHaveAttribute('data-invalid', 'true');
     expect(screen.getByLabelText('パスワードが短すぎます')).toHaveAttribute(
       'aria-invalid',
       'true',
     );
+  });
+
+  it('submits with Enter because the button lives inside the form', () => {
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    clickDiscord();
+    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'password123' });
+
+    const button = screen.getByTestId('onboarding-submit-account');
+    const form = button.closest('form');
+    expect(button).toHaveAttribute('type', 'submit');
+    expect(form).not.toBeNull();
+
+    // Implicit submission from a text input is a form submit event.
+    fireEvent.submit(form!);
+    expect(navigate).toHaveBeenCalledWith('/');
+  });
+
+  it('announces the error through a live region, not just the red label', () => {
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    clickDiscord();
+    expect(screen.getByRole('alert').textContent).toBe('');
+
+    fillAccount({ username: 'yosia', password: 'password123' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('ユーザー名は既に使用されています');
+    expect(alert).toHaveClass('entei-sr-only');
   });
 
   it('marks the username label red when the name is taken', () => {
@@ -115,7 +166,7 @@ describe('onboarding account validation', () => {
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).not.toHaveBeenCalled();
-    expect(screen.getByText('ユーザー名は既に使用されています')).toHaveAttribute(
+    expect(labelText('ユーザー名は既に使用されています')).toHaveAttribute(
       'data-invalid',
       'true',
     );
@@ -127,7 +178,7 @@ describe('onboarding account validation', () => {
     clickDiscord();
     fillAccount({ username: 'yosia', password: 'password123' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
-    expect(screen.getByText('ユーザー名は既に使用されています')).toBeInTheDocument();
+    expect(labelText('ユーザー名は既に使用されています')).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('ユーザー名は既に使用されています'), {
       target: { value: 'yosiakefas' },
@@ -142,8 +193,8 @@ describe('onboarding account validation', () => {
     fillAccount({ username: 'yosia', password: 'x' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    expect(screen.getByText('ユーザー名は既に使用されています')).toBeInTheDocument();
-    expect(screen.queryByText('パスワードが短すぎます')).not.toBeInTheDocument();
+    expect(labelText('ユーザー名は既に使用されています')).toBeInTheDocument();
+    expect(screen.queryByText('パスワードが短すぎます', { selector: 'label' })).not.toBeInTheDocument();
   });
 });
 
@@ -168,10 +219,7 @@ describe('onboarding restore step', () => {
     fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
 
     expect(navigate).not.toHaveBeenCalled();
-    expect(screen.getByText('パスワードを入力してください')).toHaveAttribute(
-      'data-invalid',
-      'true',
-    );
+    expect(labelText('パスワードを入力してください')).toHaveAttribute('data-invalid', 'true');
   });
 
   it('navigates home with any non-empty password', () => {
@@ -184,6 +232,14 @@ describe('onboarding restore step', () => {
     fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
 
     expect(navigate).toHaveBeenCalledWith('/');
+  });
+
+  it('focuses the password field on the restore step', () => {
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    expect(document.activeElement).toBe(screen.getByLabelText('パスワード'));
   });
 
   it('switches between new and restore with the mock toggle', () => {

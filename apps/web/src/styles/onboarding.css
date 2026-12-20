@@ -78,6 +78,8 @@
   font-weight: 700;
   line-height: 1;
   letter-spacing: 0.06em;
+  /* `<h1>` for document structure; the reset's margins are not wanted here. */
+  margin: 0;
   color: var(--entei-text-secondary);
 }
 
@@ -196,8 +198,12 @@
 }
 
 .entei-onboarding-form {
+  /* The submit button lives INSIDE the form (Enter submits it), so the form
+     itself has to claim the leftover height for `margin-top: auto` on the
+     button to keep pinning it to the bottom edge. */
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   gap: var(--entei-space-16);
 }
 
@@ -217,7 +223,7 @@
 }
 
 .entei-onboarding-label[data-invalid='true'] {
-  color: oklch(66.81% 0.1852 23.56deg);
+  color: var(--entei-danger-text);
 }
 
 .entei-onboarding-input {
@@ -236,7 +242,7 @@
 }
 
 .entei-onboarding-input[aria-invalid='true'] {
-  border-color: oklch(62.56% 0.1933 23.03deg);
+  border-color: var(--entei-danger-border);
 }
 
 @media (hover: hover) {

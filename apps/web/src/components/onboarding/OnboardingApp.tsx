@@ -15,7 +15,7 @@
  * Follows the app language via `document.documentElement.lang` and the
  * `entei:locale-change` CustomEvent (same contract as TrackerDashboard).
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -83,6 +83,14 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   const [password, setPassword] = useState('');
   const [fieldError, setFieldError] = useState<FieldError>(null);
   const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | null>(null);
+  /** First focusable field of the current step (focus lands here on step change). */
+  const firstFieldRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    // The step change replaces the button that was pressed, so focus would fall
+    // back to <body>. Hand it to the step's first field instead.
+    firstFieldRef.current?.focus();
+  }, [step]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -157,6 +165,15 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
 
   const passwordInvalid = fieldError === 'password';
   const usernameInvalid = fieldError === 'username';
+  /** Live-region copy: the same localized message the red label shows. */
+  const alertMessage = passwordInvalid ? passwordLabel : usernameInvalid ? usernameLabel : '';
+  /* The red label alone is visual-only; this visually-hidden alert carries the
+     same message to screen readers. Both form steps render it, never at once. */
+  const errorAnnouncement = (
+    <p className="entei-sr-only" role="alert" data-testid="onboarding-alert">
+      {alertMessage}
+    </p>
+  );
 
   return (
     <div className="entei-onboarding-root">
@@ -168,7 +185,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
             data-testid="onboarding-step-welcome"
           >
             <div className="entei-onboarding-brand">
-              <span className="entei-onboarding-wordmark">{BRAND_NAME}</span>
+              <h1 className="entei-onboarding-wordmark">{BRAND_NAME}</h1>
               <span className="entei-onboarding-credit">{t.brandCredit}</span>
             </div>
 
@@ -212,12 +229,15 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 submitAccount();
               }}
             >
+              {errorAnnouncement}
+
               <div className="entei-onboarding-field">
                 <label className="entei-onboarding-label" htmlFor="onboarding-nickname">
                   {t.nicknameLabel}
                 </label>
                 <input
                   id="onboarding-nickname"
+                  ref={firstFieldRef}
                   className="entei-onboarding-input"
                   type="text"
                   value={nickname}
@@ -269,16 +289,15 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                   }}
                 />
               </div>
-            </form>
 
-            <button
-              type="button"
-              className="entei-onboarding-submit"
-              data-testid="onboarding-submit-account"
-              onClick={submitAccount}
-            >
-              {t.continueLabel}
-            </button>
+              <button
+                type="submit"
+                className="entei-onboarding-submit"
+                data-testid="onboarding-submit-account"
+              >
+                {t.continueLabel}
+              </button>
+            </form>
           </section>
         )}
 
@@ -310,6 +329,8 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 submitRestore();
               }}
             >
+              {errorAnnouncement}
+
               <div className="entei-onboarding-field">
                 <label
                   className="entei-onboarding-label"
@@ -320,6 +341,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 </label>
                 <input
                   id="onboarding-password"
+                  ref={firstFieldRef}
                   className="entei-onboarding-input"
                   type="password"
                   value={password}
@@ -331,16 +353,15 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                   }}
                 />
               </div>
-            </form>
 
-            <button
-              type="button"
-              className="entei-onboarding-submit"
-              data-testid="onboarding-submit-restore"
-              onClick={submitRestore}
-            >
-              {t.continueLabel}
-            </button>
+              <button
+                type="submit"
+                className="entei-onboarding-submit"
+                data-testid="onboarding-submit-restore"
+              >
+                {t.continueLabel}
+              </button>
+            </form>
           </section>
         )}
       </div>

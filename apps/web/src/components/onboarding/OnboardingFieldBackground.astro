@@ -18,6 +18,9 @@
  *   accent = `--entei-accent-primary`.
  * - `prefers-reduced-motion: reduce` paints one static frame; `document.hidden`
  *   suspends the loop; the canvas follows the viewport.
+ * - Lifecycle: `stop()` + every listener are torn down on `astro:before-swap` /
+ *   `pagehide`, and the field re-inits on `astro:page-load`, so a ClientRouter
+ *   round trip never leaves a second rAF loop running.
  * - Canvas2D fallback consumes the same instance array when WebGL2 is absent.
  */
 ---
@@ -429,9 +432,13 @@ void main() {
     if (!ctx) return null;
     const sentence = value.trim();
     if (!sentence) return null;
-    ctx.fillStyle = '#000000';
+    // Validity gate = the CSS engine itself. The previous probe assigned the
+    // candidate to `fillStyle` and compared it with a `#000000` sentinel, which
+    // cannot tell "unparsed" from "actually black" without a hex regex.
+    if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function') {
+      if (!CSS.supports('color', sentence)) return null;
+    }
     ctx.fillStyle = sentence;
-    if (String(ctx.fillStyle) === '#000000' && !/^#0{3,6}$/i.test(sentence)) return null;
     ctx.clearRect(0, 0, 1, 1);
     ctx.fillRect(0, 0, 1, 1);
     const data = ctx.getImageData(0, 0, 1, 1).data;
@@ -655,7 +662,7 @@ void main() {
   // Driver: pointer energy, rAF loop, reduced motion, visibility
   // ---------------------------------------------------------------------------
 
-  function startField(canvas: HTMLCanvasElement): void {
+  function startField(canvas: HTMLCanvasElement): () => void {
     const reduceQuery =
       typeof window.matchMedia === 'function'
         ? window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -684,7 +691,7 @@ void main() {
       activeCanvas = fresh;
       handle = createCanvas2dField(fresh, sampler);
     }
-    if (!handle) return;
+    if (!handle) return () => {};
     activeCanvas.dataset.enteiFieldMode = mode;
 
     const activeHandle = handle;
@@ -788,8 +795,53 @@ void main() {
 
     if (document.hidden) paintOnce();
     else start();
+
+    // Full teardown: the loop AND every listener. A second init on the same
+    // document would otherwise leave the old handlers pointing at a canvas
+    // that is no longer in the DOM.
+    return () => {
+      stop();
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('pointermove', onPointerMove);
+      document.documentElement.removeEventListener('pointerleave', onPointerLeave);
+      document.removeEventListener('visibilitychange', onVisibility);
+      reduceQuery?.removeEventListener('change', onMotionPreference);
+    };
   }
 
-  const canvas = document.getElementById(CANVAS_ID);
-  if (canvas instanceof HTMLCanvasElement) startField(canvas);
+  // ---------------------------------------------------------------------------
+  // Boot / teardown (one loop per document, ClientRouter-safe)
+  // ---------------------------------------------------------------------------
+
+  /** Holds the teardown of the live loop. On `window` (not a module binding) so
+   *  a second execution of this script still sees — and stops — the first. */
+  const STOP_KEY = '__enteiOnboardingFieldStop';
+  type StopStore = Record<string, (() => void) | undefined>;
+
+  function stopField(): void {
+    const store = window as unknown as StopStore;
+    const stop = store[STOP_KEY];
+    store[STOP_KEY] = undefined;
+    stop?.();
+  }
+
+  function initField(): void {
+    // Double-loop guard: always stop the previous generation first.
+    stopField();
+    const canvas = document.getElementById(CANVAS_ID);
+    if (!(canvas instanceof HTMLCanvasElement)) return;
+    (window as unknown as StopStore)[STOP_KEY] = startField(canvas);
+  }
+
+  // ClientRouter: stop BEFORE the old DOM is swapped out, then re-init on the
+  // new page (module scripts do not re-execute on SPA navigation).
+  document.addEventListener('astro:before-swap', stopField);
+  window.addEventListener('pagehide', stopField);
+  document.addEventListener('astro:page-load', initField);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initField);
+  } else {
+    initField();
+  }
 </script>
