@@ -20,6 +20,7 @@ import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
 import '@styles/onboarding.css';
+import { HexAvatar } from '@/components/ui/hex-avatar';
 
 type Step = 'welcome' | 'account' | 'restore';
 
@@ -70,15 +71,6 @@ function DiscordIcon() {
         d="M20.317 4.369A19.79 19.79 0 0 0 15.885 3c-.2.36-.43.84-.6 1.23a14.7 14.7 0 0 0-4.57 0A12.6 12.6 0 0 0 10.1 3a19.74 19.74 0 0 0-4.43 1.37C2.6 8.6 1.9 12.72 2.25 16.78a19.9 19.9 0 0 0 5.99 3.02c.48-.65.9-1.34 1.26-2.07a12.9 12.9 0 0 1-1.99-.95c.17-.12.33-.25.49-.38a14.2 14.2 0 0 0 12 0c.16.13.32.26.49.38-.63.38-1.3.7-2 .95.36.73.78 1.42 1.26 2.07a19.86 19.86 0 0 0 5.99-3.02c.42-4.7-.7-8.78-2.92-12.41ZM8.84 14.33c-1.18 0-2.15-1.08-2.15-2.4 0-1.33.95-2.41 2.15-2.41 1.2 0 2.17 1.09 2.15 2.4 0 1.33-.95 2.41-2.15 2.41Zm6.32 0c-1.18 0-2.15-1.08-2.15-2.4 0-1.33.95-2.41 2.15-2.41 1.2 0 2.17 1.09 2.15 2.4 0 1.33-.94 2.41-2.15 2.41Z"
       />
     </svg>
-  );
-}
-
-/** Avatar preview (bundled profile image, rounded corners). */
-function HexAvatar({ label }: { label: string }) {
-  return (
-    <div className="entei-onboarding-hex" role="img" aria-label={label}>
-      <img className="entei-onboarding-hex-image" src="/avatars/1.webp" alt="" />
-    </div>
   );
 }
 
@@ -203,7 +195,11 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
             data-testid="onboarding-step-account"
           >
             <div className="entei-onboarding-avatar-block">
-              <HexAvatar label={t.avatarPlaceholderAlt} />
+              <HexAvatar
+                className="entei-onboarding-hex"
+                src="/avatars/1.webp"
+                alt={t.avatarPlaceholderAlt}
+              />
             </div>
 
             <form
@@ -291,7 +287,11 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
             data-testid="onboarding-step-restore"
           >
             <div className="entei-onboarding-avatar-block">
-              <HexAvatar label={t.avatarPlaceholderAlt} />
+              <HexAvatar
+                className="entei-onboarding-hex"
+                src="/avatars/1.webp"
+                alt={t.avatarPlaceholderAlt}
+              />
               <span className="entei-onboarding-display-name" data-testid="onboarding-display-name">
                 {MOCK_DISPLAY_NAME}
               </span>

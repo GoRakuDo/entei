@@ -46,6 +46,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { HexAvatar } from '@/components/ui/hex-avatar';
 
 import { getDictionary } from '@i18n/index';
 import {
@@ -833,20 +834,9 @@ export default function TimelineFeed() {
         {t.heading}
       </h1>
 
-      {/* Rounded-hexagon avatar contour. Declared once here so the composer
-          avatar and every post avatar share the same smooth-cornered shape
-          (see `.entei-timeline-avatar` in `styles/timeline.css`). */}
-      <svg
-        className="entei-timeline-avatar-clip-defs"
-        aria-hidden="true"
-        focusable="false"
-      >
-        <defs>
-          <clipPath id="entei-hex-clip" clipPathUnits="objectBoundingBox">
-            <path d="M0.661 0.0805L0.839 0.1695Q1 0.25 1 0.43L1 0.57Q1 0.75 0.839 0.8305L0.661 0.9195Q0.5 1 0.339 0.9195L0.161 0.8305Q0 0.75 0 0.57L0 0.43Q0 0.25 0.161 0.1695L0.339 0.0805Q0.5 0 0.661 0.0805Z" />
-          </clipPath>
-        </defs>
-      </svg>
+      {/* Shared rounded-hexagon avatar contour lives in `ui/hex-avatar`
+          (`.entei-hex-avatar` in `styles/global.css`), so every page shows the
+          same shape. */}
 
       {isDetail && selectedPost !== null ? (
         /* ===== POST DETAIL (thread) ===== */
@@ -873,9 +863,7 @@ export default function TimelineFeed() {
               no role/tabIndex/onClick here. */}
           <article className="entei-timeline-detail-post">
             <div className="entei-timeline-post-open">
-              <span className="entei-timeline-avatar">
-                <img src={selectedPost.avatar} alt="" loading="lazy" />
-              </span>
+              <HexAvatar className="entei-timeline-avatar" src={selectedPost.avatar} />
               <div className="entei-timeline-post-main">
                 <span className="entei-timeline-author">
                   <span className="entei-timeline-author-name">
@@ -965,11 +953,11 @@ export default function TimelineFeed() {
               control comes first in the DOM so focus moves from the textarea
               into the footer actions (official InputGroupAddon contract). */}
           <form className="entei-timeline-reply" onSubmit={handleReply}>
-            <span className="entei-timeline-avatar">
-              {author !== null && (
-                <img src={author.avatar} alt={t.avatarAlt} loading="lazy" />
-              )}
-            </span>
+            <HexAvatar
+              className="entei-timeline-avatar"
+              src={author?.avatar}
+              alt={t.avatarAlt}
+            />
             <div className="entei-timeline-input-group" data-slot="input-group">
               <textarea
                 className="entei-timeline-reply-input"
@@ -1011,9 +999,10 @@ export default function TimelineFeed() {
             <ul className="entei-timeline-comments" role="list">
               {thread.map((comment) => (
                 <li className="entei-timeline-comment" key={comment.id}>
-                  <span className="entei-timeline-avatar">
-                    <img src={comment.author.avatar} alt="" loading="lazy" />
-                  </span>
+                  <HexAvatar
+                    className="entei-timeline-avatar"
+                    src={comment.author.avatar}
+                  />
                   <div className="entei-timeline-comment-main">
                     <span className="entei-timeline-author">
                       <span className="entei-timeline-author-name">
@@ -1081,11 +1070,11 @@ export default function TimelineFeed() {
 
           <form className="entei-timeline-composer" onSubmit={handlePublish}>
             <div className="entei-timeline-composer-row">
-              <span className="entei-timeline-avatar">
-                {author !== null && (
-                  <img src={author.avatar} alt={t.avatarAlt} loading="lazy" />
-                )}
-              </span>
+              <HexAvatar
+                className="entei-timeline-avatar"
+                src={author?.avatar}
+                alt={t.avatarAlt}
+              />
               <div
                 className="entei-timeline-input-group"
                 data-slot="input-group"
@@ -1178,9 +1167,7 @@ export default function TimelineFeed() {
                       openPost(post.id);
                     }}
                   >
-                    <span className="entei-timeline-avatar">
-                      <img src={post.avatar} alt="" loading="lazy" />
-                    </span>
+                    <HexAvatar className="entei-timeline-avatar" src={post.avatar} />
                     <div className="entei-timeline-post-main">
                       <span className="entei-timeline-author">
                         <span className="entei-timeline-author-name">

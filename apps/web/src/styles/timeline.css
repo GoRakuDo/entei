@@ -96,31 +96,13 @@
    wrapper background showing through the outer clip, and the image
    carries its own inset clip. `border` cannot be used here because
    clip-path cuts the border off along the diagonal edges. */
-.entei-timeline-avatar-clip-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-/* The avatar is always exactly one grid track wide. */
+/* The avatar is always exactly one grid track wide. The contour itself
+   (clipPath + img cover) comes from the shared `.entei-hex-avatar` in
+   `styles/global.css`. */
 .entei-timeline-avatar {
   display: block;
   width: var(--entei-timeline-avatar-column);
   height: var(--entei-timeline-avatar-column);
-  padding: 0;
-  background-color: transparent;
-  clip-path: url(#entei-hex-clip);
-}
-
-.entei-timeline-avatar img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  background-color: var(--entei-surface);
-  clip-path: url(#entei-hex-clip);
 }
 
 /* ===== INPUT GROUP (shadcn InputGroup, align="block-end") =====
