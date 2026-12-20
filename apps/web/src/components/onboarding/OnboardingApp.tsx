@@ -16,11 +16,11 @@
  * `entei:locale-change` CustomEvent (same contract as TrackerDashboard).
  */
 import { useEffect, useMemo, useState } from 'react';
+import { HexAvatar } from '@/components/ui/hex-avatar';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
 import '@styles/onboarding.css';
-import { HexAvatar } from '@/components/ui/hex-avatar';
 
 type Step = 'welcome' | 'account' | 'restore';
 
@@ -195,11 +195,13 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
             data-testid="onboarding-step-account"
           >
             <div className="entei-onboarding-avatar-block">
-              <HexAvatar
-                className="entei-onboarding-hex"
-                src="/avatars/1.webp"
-                alt={t.avatarPlaceholderAlt}
-              />
+              <div className="entei-onboarding-avatar-glow">
+                <HexAvatar
+                  className="entei-onboarding-hex"
+                  src="/avatars/1.webp"
+                  alt={t.avatarPlaceholderAlt}
+                />
+              </div>
             </div>
 
             <form
@@ -287,11 +289,13 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
             data-testid="onboarding-step-restore"
           >
             <div className="entei-onboarding-avatar-block">
-              <HexAvatar
-                className="entei-onboarding-hex"
-                src="/avatars/1.webp"
-                alt={t.avatarPlaceholderAlt}
-              />
+              <div className="entei-onboarding-avatar-glow">
+                <HexAvatar
+                  className="entei-onboarding-hex"
+                  src="/avatars/1.webp"
+                  alt={t.avatarPlaceholderAlt}
+                />
+              </div>
               <span className="entei-onboarding-display-name" data-testid="onboarding-display-name">
                 {MOCK_DISPLAY_NAME}
               </span>

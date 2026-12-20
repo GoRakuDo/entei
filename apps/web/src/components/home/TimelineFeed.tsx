@@ -834,10 +834,6 @@ export default function TimelineFeed() {
         {t.heading}
       </h1>
 
-      {/* Shared rounded-hexagon avatar contour lives in `ui/hex-avatar`
-          (`.entei-hex-avatar` in `styles/global.css`), so every page shows the
-          same shape. */}
-
       {isDetail && selectedPost !== null ? (
         /* ===== POST DETAIL (thread) ===== */
         <div className="entei-timeline-detail">

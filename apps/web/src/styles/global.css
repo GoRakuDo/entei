@@ -1073,15 +1073,17 @@ html.entei-native-video .entei-status-bar-scrim {
 
 /* ===== SHARED ROUNDED-HEXAGON AVATAR =====
  * One contour for every avatar in the app (Home feed, thread view, composer,
- * onboarding). Sizes come from the caller's own class; this block only owns
- * the shape so no page re-declares the clipPath. */
+ * onboarding). The contour itself is an inline `clip-path: url(#…)` that
+ * `ui/hex-avatar.tsx` puts on both this span and its image; this block owns the
+ * box behaviour only, so no page re-declares the shape. */
 .entei-hex-avatar {
   display: block;
   position: relative;
   flex-shrink: 0;
   padding: 0;
-  background-color: transparent;
-  clip-path: url(#entei-hex-clip);
+  /* The surface is painted by the clipped span itself, so an avatar without a
+     `src` still shows the hexagon face instead of a clipped hole. */
+  background-color: var(--entei-surface);
 }
 
 .entei-hex-avatar img {
@@ -1090,7 +1092,6 @@ html.entei-native-video .entei-status-bar-scrim {
   height: 100%;
   object-fit: cover;
   background-color: var(--entei-surface);
-  clip-path: url(#entei-hex-clip);
 }
 
 .entei-hex-avatar-defs {

@@ -165,13 +165,19 @@
   padding-top: var(--entei-space-16);
 }
 
+.entei-onboarding-avatar-glow {
+  /* The glow sits on a clip-free ancestor: `filter` on the clipped element
+     itself is cut away by its own clip-path, so the drop-shadow never showed. */
+  display: block;
+  filter: drop-shadow(0 0 12px color-mix(in oklch, var(--entei-accent-primary) 30%, transparent));
+}
+
 .entei-onboarding-hex {
   /* Contour comes from the shared `.entei-hex-avatar` (global.css); this only
      picks the onboarding size. */
   display: block;
   width: 7.5rem;
   height: 8.4rem;
-  filter: drop-shadow(0 0 12px color-mix(in oklch, var(--entei-accent-primary) 30%, transparent));
 }
 
 .entei-onboarding-display-name {

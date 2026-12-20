@@ -88,17 +88,10 @@
   align-items: start;
 }
 
-/* Rounded-hexagon avatar frame (pointy-top, per approved mockup).
-   The contour lives in one SVG `clipPath` (`#entei-hex-clip`, rendered by
-   the `TimelineFeed` island) using `objectBoundingBox` units, so the six
-   corners stay smoothly rounded and scale exactly at any avatar size.
-   The 1px inset is a frame hairline, not layout padding: the ring is the
-   wrapper background showing through the outer clip, and the image
-   carries its own inset clip. `border` cannot be used here because
-   clip-path cuts the border off along the diagonal edges. */
-/* The avatar is always exactly one grid track wide. The contour itself
-   (clipPath + img cover) comes from the shared `.entei-hex-avatar` in
-   `styles/global.css`. */
+/* Rounded-hexagon avatar frame (pointy-top, per approved mockup). The avatar is
+   always exactly one grid track wide; the contour itself (inline clipPath + img
+   cover) comes from the shared `ui/hex-avatar` / `.entei-hex-avatar` in
+   `styles/global.css`, so nothing here re-declares the shape. */
 .entei-timeline-avatar {
   display: block;
   width: var(--entei-timeline-avatar-column);

@@ -139,10 +139,24 @@ describe('TimelineFeed', () => {
     expect(headings).toHaveLength(1);
     expect(headings[0]!.getAttribute('id')).toBe('entei-timeline-heading');
 
-    const clip = container.querySelector('#entei-hex-clip');
-    expect(clip?.getAttribute('clipPathUnits')).toBe('objectBoundingBox');
-    // Smooth rounded corners: the contour uses quadratic joins, not sharp vertices.
-    expect(clip?.querySelector('path')?.getAttribute('d')).toContain('Q');
+    const clips = [...container.querySelectorAll('clipPath')];
+    expect(clips.length).toBeGreaterThan(0);
+    const clipIds = clips.map((clip) => clip.getAttribute('id'));
+    // Per-instance ids: no duplicated document id for the shared contour.
+    expect(new Set(clipIds).size).toBe(clipIds.length);
+    for (const clip of clips) {
+      expect(clip.getAttribute('clipPathUnits')).toBe('objectBoundingBox');
+      // Smooth rounded corners: the contour uses quadratic joins, not sharp vertices.
+      expect(clip.querySelector('path')?.getAttribute('d')).toContain('Q');
+    }
+
+    const avatars = [...container.querySelectorAll('span.entei-hex-avatar')];
+    expect(avatars.length).toBeGreaterThan(0);
+    for (const avatar of avatars) {
+      const referenced = /url\("?#([^)"]+)"?\)/.exec(avatar.getAttribute('style') ?? '')?.[1];
+      expect(referenced).toBeTruthy();
+      expect(clipIds).toContain(referenced!);
+    }
   });
 
   it('keeps Publish disabled until the draft has content', () => {
