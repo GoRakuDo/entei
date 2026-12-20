@@ -1,27 +1,24 @@
 ---
 /**
- * OnboardingFieldBackground — flowing stroke field behind `/onboarding/`.
+ * OnboardingFieldBackground — nomask.ai hero field, ported 1:1.
  * ---------------------------------------------------------------------------
- * Reimplementation of the "sea of short strokes" hero background, following
- * the nomask field math:
+ * Source: https://nomask.ai/ bundle (FieldCanvas / fields / math).
+ * See `A:\Temp\nomask-field-spec.md` for the extracted spec this follows.
  *
- * - Upper sea: a static grid of thin, near-vertical strokes. Tilt comes from
- *   `atan(18 * n * cos(A)) + t` (clamped to ±10° so it always reads as `|`),
- *   and ink darkness breathes by row through `0.17 + 0.17 * clamp(a)`.
- * - Two wave crests (back = higher, front = lower), each with its own
- *   frequencies / speeds / phase, sampled into `Z`, `Dg`, `Ct`, `glow` and
- *   `presence` exactly like the ocean figure. Wave strokes are wide (2.2×)
- *   and carry their own glow ridge, so the two crests read separately.
- * - Pointer energy pushes the waves DOWN (gaussian bump around pointer X,
- *   energy decays back to zero). Disabled under reduced motion.
- *
- * Implementation notes:
- * - WebGL2 instanced rendering, one quad instance per stroke.
- * - Colours come from `getComputedStyle` CSS custom properties (parsed via a
- *   1×1 Canvas2D probe), so no HEX/RGB literal is hardcoded here (#1621).
+ * - Instanced WebGL2 lines: 1 instance = 1 stroke, attributes
+ *   `a_line(vec4 x, y, halfDx, halfDy)` + `a_style(vec2 alpha, tint)`.
+ * - Shaders are the spec's verbatim pair; blend is premultiplied source-over
+ *   (`ONE, ONE_MINUS_SRC_ALPHA`), clear (0, 0, 0, 0).
+ * - Layers per cell: sea (static, always), mask (static, fades at heroHeight),
+ *   ocean (live, two crests back/front, accent + wide + separate glow instances
+ *   with tint = 4).
+ * - Pointer motion only adds `energy` (decays exp(-dt*1.6)); the crest gauss
+ *   term is negated so the waves are pushed DOWN, as requested.
+ * - Colours: ink = canvas CSS `color` (fallback `--entei-text-secondary`),
+ *   accent = `--entei-accent-primary`.
  * - `prefers-reduced-motion: reduce` paints one static frame; `document.hidden`
- *   suspends the loop; canvas resizes with the viewport.
- * - Canvas2D fallback mirrors the same formulas when WebGL2 is unavailable.
+ *   suspends the loop; the canvas follows the viewport.
+ * - Canvas2D fallback consumes the same instance array when WebGL2 is absent.
  */
 ---
 
@@ -50,187 +47,370 @@
   const CANVAS_ID = 'entei-onboarding-field';
   const MAX_DEVICE_PIXEL_RATIO = 2;
   const TAU = 6.283185307179586;
-  /** Hard cap on stroke tilt (radians): the sea must always read as `|`. */
-  const MAX_TILT = 0.1745329; // 10°
-  const WAVE_WIDTH_SCALE = 2.2;
 
   const INK_VAR = '--entei-text-secondary';
   const ACCENT_VAR = '--entei-accent-primary';
-  const ACCENT_HOVER_VAR = '--entei-accent-hover';
 
-  const VERTEX_SHADER = `#version 300 es
-precision highp float;
+  // ---------------------------------------------------------------------------
+  // Noise (math: 1024-entry table + quintic value noise + 3-octave fbm)
+  // ---------------------------------------------------------------------------
 
-layout(location = 0) in vec2 aCorner;
+  const NOISE_SEED = 20261106;
+  const noiseTable = (() => {
+    const table = new Float32Array(1024);
+    let s = NOISE_SEED >>> 0;
+    for (let i = 0; i < 1024; i += 1) {
+      s ^= s << 13;
+      s >>>= 0;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      s >>>= 0;
+      table[i] = s / 4294967296;
+    }
+    return table;
+  })();
 
-uniform vec2 uResolution;
-uniform float uTime;
-uniform float uStep;
-uniform int uCols;
-uniform float uHalfWidth;
-uniform vec2 uPointer;
-uniform float uEnergy;
+  const noiseHash = (n: number, a: number): number =>
+    noiseTable[(Math.imul(n, 73856093) ^ Math.imul(a, 19349663)) & 1023]!;
 
-out vec2 vLocal;
-out float vShade;
-out float vAccent;
-out float vInk;
+  const noiseFade = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10);
 
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-void main() {
-  int id = gl_InstanceID;
-  int cols = uCols;
-  int col = id % cols;
-  int row = id / cols;
-
-  vec2 center = (vec2(float(col), float(row)) + 0.5) * uStep;
-  float w = uResolution.x;
-  float hs = uResolution.y;
-
-  // ---- sea (static): near-vertical tilt + row ink density ----
-  float n = 6.2831853 / max(360.0, w * 0.36);
-  float A = center.x * n + center.y * 0.011
-    + vnoise(vec2(center.x / (w * 0.9) + 4.2, center.y / (w * 0.9) + 7.7)) * 5.0;
-  float tilt = (vnoise(vec2(center.x / (w * 1.44) + 1.3, center.y / (w * 1.44) + 2.9)) - 0.5) * 0.16;
-  // Gain adapts the nomask 18 so atan() + tilt always stays inside ±10°.
-  float gain = min(18.0, 0.085 / n);
-  float ang = clamp(atan(gain * n * cos(A)) + tilt, -${MAX_TILT.toFixed(7)}, ${MAX_TILT.toFixed(7)});
-  float a = 0.5 + 0.5 * sin(center.y / 230.0 * 6.2831853
-    + vnoise(vec2(center.x / 700.0 + 9.1, center.y / 700.0 + 3.3)) * 4.0);
-  float inkSea = 0.17 + 0.17 * clamp(a, 0.3, 0.95);
-
-  // ---- ocean: back wave (higher) and front wave (lower) ----
-  float D = center.x / w * 6.2831853;
-  float E = uTime;
-  float nt = sin(E * 0.21 + 0.4);
-  float ot = sin(E * 0.17 + 1.9);
-  float tt = sin(E * 0.33 + 0.7);
-
-  float backWave = hs - (
-    (0.2 + 0.09 * nt) * hs +
-    (0.08 * sin(D * 0.9 - E * 0.42 + 0.9)
-      + 0.045 * sin(D * 2.1 + E * 0.63)
-      + 0.02 * sin(D * 4.7 - E * 1.25)
-      + 0.06 * tt) * hs
-  );
-  float frontWave = hs - (
-    (0.12 + 0.07 * ot) * hs +
-    (0.065 * sin(D * 1.3 + E * 0.37 + 2.0)
-      + 0.035 * sin(D * 2.9 - E * 0.71 + 1.1)
-      + 0.015 * sin(D * 6.1 + E * 1.6)
-      + 0.04 * tt) * hs
-  );
-
-  // Pointer energy pushes the crests DOWN (increasing screen y).
-  float bumpDx = (center.x - uPointer.x) / (w * 0.16);
-  float bump = uEnergy * exp(-bumpDx * bumpDx);
-  backWave += bump * hs * 0.24;
-  frontWave += bump * hs * 0.16;
-
-  // Smooth continuous bands: no hard switch between sea and wave, so the
-  // strokes fade into the crest instead of stepping row by row.
-  float bb = uStep;
-  float dB = center.y - backWave;
-  float dF = center.y - frontWave;
-  float bandB = smoothstep(-bb * 0.8, bb * 2.4, dB);
-  float bandF = smoothstep(-bb * 0.8, bb * 2.4, dF);
-  float band = clamp(max(bandB, bandF), 0.0, 1.0);
-  float ridgeB = exp(-pow((dB - bb * 0.6) / (bb * 2.4), 2.0));
-  float ridgeF = exp(-pow((dF - bb * 0.6) / (bb * 2.4), 2.0));
-  float overlap = bandB * bandF;
-  float ridge = max(ridgeB, ridgeF);
-
-  // Brightness peaks along each crest and fades smoothly below it.
-  float depthBelow = max(max(dB, dF), 0.0);
-  float fade = exp(-depthBelow / (hs * 0.32));
-  float glow = clamp(band * 0.82 + ridge * 0.45 + overlap * 0.22, 0.0, 1.0);
-  float shade = clamp(0.28 + 0.45 * band * fade + 0.42 * ridge, 0.0, 0.95);
-
-  // The wave band curls with the flow field (as in the soft original), while
-  // the upper sea stays near-vertical.
-  float flow = (vnoise(vec2(center.x * 0.0016, center.y * 0.0016 + uTime * 0.05)) - 0.5) * 2.2
-    + sin(center.x * 0.0026 + center.y * 0.0019 + uTime * 0.40) * 0.35;
-  float waveAng = ang + band * flow;
-
-  vAccent = glow;
-  vShade = shade;
-  vInk = mix(clamp(inkSea * 1.9, 0.0, 1.0), 0.06, band);
-
-  float lenScale = 0.62 + 3.0 * band;
-  float halfLen = uStep * 0.42 * lenScale;
-  float halfWid = uHalfWidth * (1.0 + 0.65 * band);
-
-  if (center.x < -uStep || center.x > w + uStep ||
-      center.y < -uStep || center.y > hs + uStep) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    vLocal = vec2(0.0);
-    return;
+  function noiseValue(n: number, a: number): number {
+    const n0 = Math.floor(n);
+    const a0 = Math.floor(a);
+    const fn = noiseFade(n - n0);
+    const fa = noiseFade(a - a0);
+    const v00 = noiseHash(n0, a0);
+    const v10 = noiseHash(n0 + 1, a0);
+    const v01 = noiseHash(n0, a0 + 1);
+    const v11 = noiseHash(n0 + 1, a0 + 1);
+    const top = v00 + (v10 - v00) * fn;
+    const bottom = v01 + (v11 - v01) * fn;
+    return top + (bottom - top) * fa;
   }
 
-  vec2 local = vec2(aCorner.x * halfWid, aCorner.y * halfLen);
-  float cs = cos(waveAng);
-  float sn = sin(waveAng);
-  vec2 rotated = vec2(local.x * cs - local.y * sn, local.x * sn + local.y * cs);
-  vec2 pos = center + rotated;
+  const noiseFbm = (n: number, a: number): number =>
+    noiseValue(n, a) * 0.62 +
+    noiseValue(n * 2.03 + 7.1, a * 2.03 + 3.3) * 0.28 +
+    noiseValue(n * 4.1 + 1.7, a * 4.1 + 9.2) * 0.1;
 
-  vec2 clip = (pos / uResolution) * 2.0 - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  vLocal = aCorner;
+  const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const smoothstep = (e0: number, e1: number, x: number): number => {
+    const t = clamp01((x - e0) / (e1 - e0));
+    return t * t * (3 - 2 * t);
+  };
+
+  /** Grid pitch matching the nomask density curve. */
+  function gridStep(width: number): number {
+    return width < 700 ? 8.5 : Math.min(13, Math.max(9, width / 128));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Field sampler — produces the instance array (x, y, halfDx, halfDy, alpha, tint)
+  // ---------------------------------------------------------------------------
+
+  const INSTANCE_STRIDE = 6;
+  /** Per-layer stroke length option (spec §7 `options.length`): short dashes
+   *  for the static sea/mask layers, full-length strokes for the live ocean. */
+  const SEA_LENGTH = 0.45;
+  const OCEAN_LENGTH = 1;
+
+  interface FieldSampler {
+    resize(width: number, height: number): void;
+    build(timeSec: number, pointerX: number, energy: number): Float32Array;
+  }
+
+  function createSampler(): FieldSampler {
+    let width = 1;
+    let height = 1;
+    let step = 9;
+    let cols = 1;
+    let rows = 1;
+    let heroHeight = 1;
+    let nSea = 0;
+    let fSea = 1;
+    let fMask = 1;
+    let flowUnit = 1;
+
+    let baseAngle = new Float32Array(0);
+    let baseInk = new Float32Array(0);
+    let basePresence = new Float32Array(0);
+    let flowA = new Float32Array(0);
+    let ambient = new Float32Array(0);
+    let backY = new Float32Array(0);
+    let frontY = new Float32Array(0);
+    let instances = new Float32Array(0);
+
+    const resize = (w: number, h: number): void => {
+      width = Math.max(1, w);
+      height = Math.max(1, h);
+      step = gridStep(width);
+      cols = Math.ceil(width / step) + 1;
+      rows = Math.ceil(height / step) + 1;
+      heroHeight = height;
+      nSea = TAU / Math.max(360, width * 0.36);
+      fSea = Math.max(600, width * 0.9);
+      fMask = width * 0.42;
+      flowUnit = width * 0.24;
+
+      const cells = cols * rows;
+      baseAngle = new Float32Array(cells);
+      baseInk = new Float32Array(cells);
+      basePresence = new Float32Array(cells);
+      flowA = new Float32Array(cells);
+      ambient = new Float32Array(cells);
+      backY = new Float32Array(cols);
+      frontY = new Float32Array(cols);
+      instances = new Float32Array(cells * 2 * INSTANCE_STRIDE);
+
+      for (let row = 0; row < rows; row += 1) {
+        const y = (row + 0.5) * step;
+        for (let col = 0; col < cols; col += 1) {
+          const x = (col + 0.5) * step;
+          const i = row * cols + col;
+
+          // sea (static)
+          const A =
+            x * nSea +
+            y * 0.011 +
+            noiseValue(x / fSea + 4.2, y / fSea + 7.7) * 5;
+          const t =
+            (noiseValue(x / (fSea * 1.6) + 1.3, y / (fSea * 1.6) + 2.9) - 0.5) * 0.16;
+          const seaAngle = Math.atan(18 * nSea * Math.cos(A)) + t;
+          const a =
+            0.5 +
+            0.5 *
+              Math.sin((y / 230) * TAU + noiseValue(x / 700 + 9.1, y / 700 + 3.3) * 4);
+          const seaInk = 0.17 + 0.17 * clamp01((a - 0.3) / (0.95 - 0.3));
+
+          // mask (static, fades out at the hero bottom)
+          const presence = 1 - smoothstep(heroHeight - step, heroHeight + step, y);
+          let ink = seaInk;
+          let pres = 1;
+          if (presence > 0) {
+            const fbm = noiseFbm(x / fMask + 14.1, y / fMask + 24);
+            ink = 0.24 + 0.16 * clamp01((fbm - 0.3) / (0.7 - 0.3));
+            pres = presence;
+          }
+
+          baseAngle[i] = seaAngle;
+          baseInk[i] = ink;
+          basePresence[i] = pres;
+          const fa = noiseValue(x / flowUnit, y / flowUnit);
+          flowA[i] = fa;
+          ambient[i] = 0.12 + 0.07 * fa;
+        }
+      }
+    };
+
+    const build = (timeSec: number, pointerX: number, energy: number): Float32Array => {
+      const E = timeSec;
+      const X = Math.min(width * 1.8, height);
+      const Y = Math.min(width * 1.1, height);
+      const J = 0.8 * Math.sin(E * 0.11);
+      const nt = 0.5 + 0.5 * Math.sin((E * TAU) / 23);
+      const ot = 0.5 + 0.5 * Math.sin((E * TAU) / 37 + 1.3);
+      const b = step * 0.6;
+      const de = TAU / 260;
+      const ue = TAU / 420;
+      const pointerSigma = width * 0.11;
+
+      // Crest lines depend only on x, so they are computed once per column.
+      for (let col = 0; col < cols; col += 1) {
+        const x = (col + 0.5) * step;
+        const D = (x / width) * TAU;
+        const dxp = (x - pointerX) / pointerSigma;
+        const tt = Math.exp(-dxp * dxp) * energy;
+        // The spec's crest term lifts the wave; negate it to push DOWN.
+        backY[col] =
+          height -
+          ((0.2 + 0.09 * nt) * X +
+            (0.08 * Math.sin(D * 0.9 - E * 0.42 + J) +
+              0.045 * Math.sin(D * 2.1 + E * 0.63) +
+              0.02 * Math.sin(D * 4.7 - E * 1.25) -
+              0.06 * tt) *
+              Y);
+        frontY[col] =
+          height -
+          ((0.12 + 0.07 * ot) * X +
+            (0.065 * Math.sin(D * 1.3 + E * 0.37 + 2) +
+              0.035 * Math.sin(D * 2.9 - E * 0.71 + 1.1) +
+              0.015 * Math.sin(D * 6.1 + E * 1.6) -
+              0.04 * tt) *
+              Y);
+      }
+
+      let count = 0;
+      for (let row = 0; row < rows; row += 1) {
+        const y = (row + 0.5) * step;
+        if (y < -step || y > height + step) continue;
+        for (let col = 0; col < cols; col += 1) {
+          const x = (col + 0.5) * step;
+          if (x < -step || x > width + step) continue;
+          const i = row * cols + col;
+
+          const yb = backY[col]!;
+          const yf = frontY[col]!;
+          const pBack = y > yb - b ? smoothstep(-b, b, y - yb) : 0;
+          const pFront = y > yf - b ? smoothstep(-b, b, y - yf) : 0;
+          const presence = Math.max(pBack, pFront);
+
+          let angle = baseAngle[i]!;
+          let alpha: number;
+          let tint = 0;
+          let glow = 0;
+          let lengthOption = SEA_LENGTH;
+
+          if (presence > 0) {
+            // ---- ocean figure (live, two crests) ----
+            const a = flowA[i]!;
+            const db = y - yb;
+            const df = y - yf;
+            const Ib = Math.exp(-(((db - step * 1.2) / (step * 1.8)) ** 2));
+            const If = Math.exp(-(((df - step * 1.2) / (step * 1.8)) ** 2));
+            const Z = Math.min(1, pBack * 0.62 + pFront * 0.55);
+            const Dg = Math.max(pBack * Ib, 0.8 * pFront * If);
+            const Ct = Math.min(1, 0.3 + 0.36 * Z + 0.3 * Dg + 0.2 * a * Z);
+            const wv = noiseValue(
+              x / (flowUnit * 0.7) + 5.5,
+              y / (flowUnit * 0.7) + 9.1,
+            );
+            glow = Math.min(1, (0.2 + 0.45 * a + 0.5 * wv) * Z + 0.6 * Dg);
+            const L = noiseValue(
+              x / (flowUnit * 0.5) + 17.3,
+              y / (flowUnit * 0.5) + 3.9,
+            );
+            const tt2 = noiseValue(
+              x / (flowUnit * 1.3) + 3.3,
+              y / (flowUnit * 1.3) + 8.8,
+            );
+            const lt =
+              (0.26 + 0.22 * Dg) *
+              (0.4 + 0.6 * L) *
+              Math.sin(x * de + y * ue - E * 1.7 + tt2 * 1.2);
+            angle = baseAngle[i]! + lt;
+            alpha = Ct;
+            tint = 3; // accent wide
+            lengthOption = OCEAN_LENGTH;
+          } else {
+            // Layers overwrite the base ambient ink; presence fades the mask
+            // layer out at the hero bottom back to the ambient level.
+            const pres = basePresence[i]!;
+            alpha = ambient[i]! * (1 - pres) + baseInk[i]! * pres;
+            tint = 0; // ink
+          }
+
+          if (alpha < 0.0015) continue;
+          if (alpha > 1) alpha = 1;
+
+          const halfLen = (step * lengthOption + step * 0.3 * alpha) * 0.5;
+          // The spec's angle is measured from the vertical, so the stroke
+          // direction is (sin, cos) rather than the memo's literal (cos, sin).
+          const halfDx = Math.sin(angle) * halfLen;
+          const halfDy = Math.cos(angle) * halfLen;
+
+          let o = count * INSTANCE_STRIDE;
+          instances[o] = x;
+          instances[o + 1] = y;
+          instances[o + 2] = halfDx;
+          instances[o + 3] = halfDy;
+          instances[o + 4] = alpha;
+          instances[o + 5] = tint;
+          count += 1;
+
+          if (glow > 0.0015) {
+            o = count * INSTANCE_STRIDE;
+            instances[o] = x;
+            instances[o + 1] = y;
+            instances[o + 2] = halfDx;
+            instances[o + 3] = halfDy;
+            instances[o + 4] = Math.min(1, glow);
+            instances[o + 5] = 4; // glow
+            count += 1;
+          }
+        }
+      }
+
+      return instances.subarray(0, count * INSTANCE_STRIDE);
+    };
+
+    return { resize, build };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shaders (verbatim from the extracted spec)
+  // ---------------------------------------------------------------------------
+
+  const VERTEX_SHADER = `#version 300 es
+uniform vec2 u_size;
+uniform float u_ratio;
+layout(location = 0) in vec2 a_corner;
+layout(location = 1) in vec4 a_line;
+layout(location = 2) in vec2 a_style;
+out vec2 v_local;
+out vec2 v_extent;
+out float v_alpha;
+flat out float v_tint;
+
+const float WIDE = 2.2;
+const float GLOW = 2.1;
+
+void main() {
+    float tint = a_style.y;
+    bool isRect = tint > 1.5 && tint < 2.5;
+    bool isGlow = tint > 3.5;
+    float halfLength = length(a_line.zw);
+    vec2 along = halfLength > 0.0 ? a_line.zw / halfLength : vec2(1.0, 0.0);
+    vec2 across = vec2(-along.y, along.x);
+    float halfWidth = isRect ? a_style.x
+        : isGlow ? max(halfLength, 1.5) * GLOW
+        : (0.9 + 0.45 * a_style.x) * 0.5 * (tint > 2.5 ? WIDE : 1.0);
+    float pad = 1.0 / u_ratio;
+    vec2 reach = vec2(halfLength + (isRect ? 0.0 : halfWidth) + pad, halfWidth + pad);
+    vec2 position = a_line.xy + along * a_corner.x * reach.x + across * a_corner.y * reach.y;
+    vec2 clip = position / u_size * 2.0 - 1.0;
+    gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+    v_local = a_corner * reach * u_ratio;
+    v_extent = vec2(halfLength, halfWidth) * u_ratio;
+    v_alpha = isRect ? 1.0 : a_style.x;
+    v_tint = tint;
 }
 `;
 
   const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
-
-uniform vec3 uInk;
-uniform vec3 uAccent;
-uniform vec3 uAccentHover;
-
-in vec2 vLocal;
-in float vShade;
-in float vAccent;
-in float vInk;
-
-out vec4 outColor;
+uniform vec3 u_ink;
+uniform vec3 u_accent;
+uniform float u_glow;
+in vec2 v_local;
+in vec2 v_extent;
+in float v_alpha;
+flat in float v_tint;
+out vec4 color;
 
 void main() {
-  float d = length(vec2(vLocal.x, max(abs(vLocal.y) - 0.42, 0.0)));
-  float alpha = 1.0 - smoothstep(0.58, 1.0, d);
-  if (alpha <= 0.001) discard;
-
-  vec3 accentTone = mix(uAccent, uAccentHover, clamp(vAccent, 0.0, 1.0));
-  vec3 color = mix(uInk * vInk, accentTone * vShade, clamp(vAccent, 0.0, 1.0));
-  outColor = vec4(color, alpha);
+    if (v_tint > 3.5) {
+        float reach = length(vec2(max(abs(v_local.x) - v_extent.x, 0.0), v_local.y)) / v_extent.y;
+        float fall = max(0.0, 1.0 - reach);
+        float light = fall * fall * v_alpha * u_glow;
+        color = vec4(u_accent * light, light);
+        return;
+    }
+    float edge;
+    if (v_tint > 1.5 && v_tint < 2.5) {
+        vec2 box = abs(v_local) - v_extent;
+        edge = max(box.x, box.y);
+    } else {
+        edge = length(vec2(max(abs(v_local.x) - v_extent.x, 0.0), v_local.y)) - v_extent.y;
+    }
+    float alpha = clamp(0.5 - edge, 0.0, 1.0) * v_alpha;
+    color = vec4((v_tint > 0.5 ? u_accent : u_ink) * alpha, alpha);
 }
 `;
 
-  function readCssColor(varName: string, fallback: Rgb): Rgb {
-    if (typeof document === 'undefined') return fallback;
-    let raw = '';
-    try {
-      raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
-    } catch {
-      raw = '';
-    }
-    if (!raw) return fallback;
-    return parseCssColor(raw) ?? fallback;
-  }
+  // ---------------------------------------------------------------------------
+  // Colour helpers (CSS tokens parsed by the browser, never hardcoded — #1621)
+  // ---------------------------------------------------------------------------
 
   let probeCtx: CanvasRenderingContext2D | null = null;
 
@@ -258,10 +438,33 @@ void main() {
     return [data[0]! / 255, data[1]! / 255, data[2]! / 255];
   }
 
-  /** Grid pitch matching the nomask density curve. */
-  function gridStep(width: number): number {
-    return width < 700 ? 8.5 : Math.min(13, Math.max(9, width / 128));
+  function readCssColor(varName: string, fallback: Rgb): Rgb {
+    let raw = '';
+    try {
+      raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+    } catch {
+      raw = '';
+    }
+    if (!raw) return fallback;
+    return parseCssColor(raw) ?? fallback;
   }
+
+  function readInkColor(canvas: HTMLCanvasElement): Rgb {
+    try {
+      const own = getComputedStyle(canvas).color;
+      const parsed = own ? parseCssColor(own) : null;
+      if (parsed) return parsed;
+    } catch {
+      /* fall through to the token */
+    }
+    return readCssColor(INK_VAR, [0.86, 0.86, 0.9]);
+  }
+
+  const readAccentColor = (): Rgb =>
+    readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85]);
+
+  const luminance = (rgb: Rgb): number =>
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
 
   function compile(gl: WebGL2RenderingContext, type: number, source: string) {
     const shader = gl.createShader(type);
@@ -277,19 +480,14 @@ void main() {
   }
 
   interface FieldHandle {
-    render(nowMs: number): void;
     resize(): void;
+    render(timeSec: number, pointerX: number, energy: number): void;
   }
-
-  // Shared pointer interaction state: energy injected by pointer motion decays
-  // back to zero, pushing the two waves down around pointer X.
-  let pointerX = -99999;
-  let pointerY = -99999;
-  let pointerEnergy = 0;
 
   function createWebglField(
     canvas: HTMLCanvasElement,
     gl: WebGL2RenderingContext,
+    sampler: FieldSampler,
   ): FieldHandle | null {
     const vs = compile(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
     const fs = compile(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
@@ -305,232 +503,157 @@ void main() {
     }
     gl.useProgram(program);
 
+    const uSize = gl.getUniformLocation(program, 'u_size');
+    const uRatio = gl.getUniformLocation(program, 'u_ratio');
+    const uInk = gl.getUniformLocation(program, 'u_ink');
+    const uAccent = gl.getUniformLocation(program, 'u_accent');
+    const uGlow = gl.getUniformLocation(program, 'u_glow');
+
+    // Unit quad corners (2 triangles).
     const quad = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
-    const buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    const quadBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(0, 0);
 
-    const uResolution = gl.getUniformLocation(program, 'uResolution');
-    const uTime = gl.getUniformLocation(program, 'uTime');
-    const uStep = gl.getUniformLocation(program, 'uStep');
-    const uCols = gl.getUniformLocation(program, 'uCols');
-    const uHalfWidth = gl.getUniformLocation(program, 'uHalfWidth');
-    const uInk = gl.getUniformLocation(program, 'uInk');
-    const uAccent = gl.getUniformLocation(program, 'uAccent');
-    const uAccentHover = gl.getUniformLocation(program, 'uAccentHover');
-    const uPointer = gl.getUniformLocation(program, 'uPointer');
-    const uEnergy = gl.getUniformLocation(program, 'uEnergy');
+    const instanceBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, INSTANCE_STRIDE * 4, 0);
+    gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, INSTANCE_STRIDE * 4, 16);
+    gl.vertexAttribDivisor(2, 1);
 
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(0, 0, 0, 0);
 
-    let width = 1;
-    let height = 1;
-    let cols = 1;
-    let rows = 1;
-    let step = 9;
-    let palette: { ink: Rgb; accent: Rgb; accentHover: Rgb } | null = null;
+    let ink: Rgb = [0.86, 0.86, 0.9];
+    let accent: Rgb = [0.45, 0.36, 0.85];
 
-    const refreshPalette = () => {
-      palette = {
-        ink: readCssColor(INK_VAR, [0.86, 0.86, 0.9]),
-        accent: readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85]),
-        accentHover: readCssColor(ACCENT_HOVER_VAR, [0.6, 0.5, 1]),
-      };
-      gl.uniform3f(uInk, palette.ink[0], palette.ink[1], palette.ink[2]);
-      gl.uniform3f(uAccent, palette.accent[0], palette.accent[1], palette.accent[2]);
-      gl.uniform3f(
-        uAccentHover,
-        palette.accentHover[0],
-        palette.accentHover[1],
-        palette.accentHover[2],
+    const refreshPalette = (): void => {
+      ink = readInkColor(canvas);
+      accent = readAccentColor();
+      gl.uniform3f(uInk, ink[0], ink[1], ink[2]);
+      gl.uniform3f(uAccent, accent[0], accent[1], accent[2]);
+      gl.uniform1f(uGlow, luminance(ink) > 0.5 ? 0.42 : 0.22);
+    };
+
+    const resize = (): void => {
+      const cssWidth = Math.max(1, window.innerWidth);
+      const cssHeight = Math.max(1, window.innerHeight);
+      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO);
+      canvas.width = Math.round(cssWidth * dpr);
+      canvas.height = Math.round(cssHeight * dpr);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform2f(uSize, cssWidth, cssHeight);
+      gl.uniform1f(uRatio, canvas.width / cssWidth);
+      sampler.resize(cssWidth, cssHeight);
+      refreshPalette();
+      // Pre-allocate the instance buffer for the largest possible frame
+      // (one stroke + one glow per cell).
+      const step = gridStep(cssWidth);
+      const cells =
+        (Math.ceil(cssWidth / step) + 1) * (Math.ceil(cssHeight / step) + 1);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        cells * 2 * INSTANCE_STRIDE * 4,
+        gl.DYNAMIC_DRAW,
       );
     };
 
-    const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO);
-      width = Math.max(1, window.innerWidth);
-      height = Math.max(1, window.innerHeight);
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
-      step = gridStep(width);
-      cols = Math.ceil(width / step) + 1;
-      rows = Math.ceil(height / step) + 1;
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.uniform2f(uResolution, width, height);
-      gl.uniform1f(uStep, step);
-      gl.uniform1i(uCols, cols);
-      gl.uniform1f(uHalfWidth, Math.max(0.45, step * 0.062));
-    };
-
-    resize();
-    refreshPalette();
-
-    const render = (nowMs: number) => {
-      if (!palette) refreshPalette();
-      gl.clearColor(0, 0, 0, 0);
+    const render = (timeSec: number, pointerX: number, energy: number): void => {
+      const data = sampler.build(timeSec, pointerX, energy);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.uniform1f(uTime, nowMs / 1000);
-      gl.uniform2f(uPointer, pointerX, pointerY);
-      gl.uniform1f(uEnergy, pointerEnergy);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cols * rows);
+      if (data.length === 0) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, data.length / INSTANCE_STRIDE);
     };
 
-    return { render, resize };
+    return { resize, render };
   }
 
-  function createCanvas2dField(canvas: HTMLCanvasElement): FieldHandle | null {
+  function createCanvas2dField(
+    canvas: HTMLCanvasElement,
+    sampler: FieldSampler,
+  ): FieldHandle | null {
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
 
-    const hash21 = (px: number, py: number) => {
-      let x = px * 123.34;
-      let y = py * 456.21;
-      x -= Math.floor(x);
-      y -= Math.floor(y);
-      const d = x * (x + 45.32) + y * (y + 45.32);
-      x += d;
-      y += d;
-      const p = x * y;
-      return p - Math.floor(p);
-    };
-    const vnoise = (px: number, py: number) => {
-      const ix = Math.floor(px);
-      const iy = Math.floor(py);
-      const fx = px - ix;
-      const fy = py - iy;
-      const ux = fx * fx * (3 - 2 * fx);
-      const uy = fy * fy * (3 - 2 * fy);
-      const a = hash21(ix, iy);
-      const b = hash21(ix + 1, iy);
-      const c = hash21(ix, iy + 1);
-      const d = hash21(ix + 1, iy + 1);
-      return (a + (b - a) * ux) * (1 - uy) + (c + (d - c) * ux) * uy;
-    };
-    const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-
     let width = 1;
     let height = 1;
-    let step = 9;
-    const toCss = (rgb: Rgb, alpha: number) =>
-      `rgba(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(
-        rgb[2] * 255,
-      )}, ${clamp(alpha, 0, 1).toFixed(3)})`;
+    let ink: Rgb = [0.86, 0.86, 0.9];
+    let accent: Rgb = [0.45, 0.36, 0.85];
 
-    const inkRgb = () => readCssColor(INK_VAR, [0.86, 0.86, 0.9]);
-    const accentRgb = () => readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85]);
-    const accentHoverRgb = () => readCssColor(ACCENT_HOVER_VAR, [0.6, 0.5, 1]);
+    const toCss = (rgb: Rgb, alpha: number): string =>
+      `rgba(${Math.round(clamp01(rgb[0]) * 255)}, ${Math.round(
+        clamp01(rgb[1]) * 255,
+      )}, ${Math.round(clamp01(rgb[2]) * 255)}, ${clamp01(alpha).toFixed(3)})`;
 
-    const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO);
+    const resize = (): void => {
       width = Math.max(1, window.innerWidth);
       height = Math.max(1, window.innerHeight);
+      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO);
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      step = gridStep(width);
+      sampler.resize(width, height);
+      ink = readInkColor(canvas);
+      accent = readAccentColor();
     };
 
-    resize();
+    const render = (timeSec: number, pointerX: number, energy: number): void => {
+      const data = sampler.build(timeSec, pointerX, energy);
+      const count = data.length / INSTANCE_STRIDE;
+      const glowGain = luminance(ink) > 0.5 ? 0.42 : 0.22;
 
-    const render = (nowMs: number) => {
-      const t = nowMs / 1000;
-      const w = width;
-      const hs = height;
-      const n = TAU / Math.max(360, w * 0.36);
-      const E = t;
-      const ntS = Math.sin(E * 0.21 + 0.4);
-      const otS = Math.sin(E * 0.17 + 1.9);
-      const ttS = Math.sin(E * 0.33 + 0.7);
-
-      ctx.clearRect(0, 0, w, hs);
+      ctx.clearRect(0, 0, width, height);
       ctx.lineCap = 'round';
 
-      for (let y = step * 0.5; y < hs + step; y += step) {
-        for (let x = step * 0.5; x < w + step; x += step) {
-          const A =
-            x * n + y * 0.011 + vnoise(x / (w * 0.9) + 4.2, y / (w * 0.9) + 7.7) * 5;
-          const tilt = (vnoise(x / (w * 1.44) + 1.3, y / (w * 1.44) + 2.9) - 0.5) * 0.16;
-          const gain = Math.min(18, 0.085 / n);
-          const ang = clamp(Math.atan(gain * n * Math.cos(A)) + tilt, -MAX_TILT, MAX_TILT);
-          const a =
-            0.5 + 0.5 * Math.sin((y / 230) * TAU + vnoise(x / 700 + 9.1, y / 700 + 3.3) * 4);
-          const inkSea = 0.17 + 0.17 * clamp(a, 0.3, 0.95);
+      // Pass 0 = glow instances, pass 1 = strokes (glow sits underneath).
+      for (let pass = 0; pass < 2; pass += 1) {
+        const wantGlow = pass === 0;
+        for (let k = 0; k < count; k += 1) {
+          const o = k * INSTANCE_STRIDE;
+          const x = data[o]!;
+          const y = data[o + 1]!;
+          const hdx = data[o + 2]!;
+          const hdy = data[o + 3]!;
+          const alpha = data[o + 4]!;
+          const tint = data[o + 5]!;
+          const isGlow = tint > 3.5;
+          if (isGlow !== wantGlow) continue;
 
-          const D = (x / w) * TAU;
-          let backWave =
-            hs -
-            ((0.2 + 0.09 * ntS) * hs +
-              (0.08 * Math.sin(D * 0.9 - E * 0.42 + 0.9) +
-                0.045 * Math.sin(D * 2.1 + E * 0.63) +
-                0.02 * Math.sin(D * 4.7 - E * 1.25) +
-                0.06 * ttS) *
-                hs);
-          let frontWave =
-            hs -
-            ((0.12 + 0.07 * otS) * hs +
-              (0.065 * Math.sin(D * 1.3 + E * 0.37 + 2.0) +
-                0.035 * Math.sin(D * 2.9 - E * 0.71 + 1.1) +
-                0.015 * Math.sin(D * 6.1 + E * 1.6) +
-                0.04 * ttS) *
-                hs);
-
-          const bumpDx = (x - pointerX) / (w * 0.16);
-          const bump = pointerEnergy * Math.exp(-bumpDx * bumpDx);
-          backWave += bump * hs * 0.24;
-          frontWave += bump * hs * 0.16;
-
-          const bb = step;
-          const dB = y - backWave;
-          const dF = y - frontWave;
-          const smooth = (edge0: number, edge1: number, x: number) => {
-            const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
-            return t * t * (3 - 2 * t);
-          };
-          const bandB = smooth(-bb * 0.8, bb * 2.4, dB);
-          const bandF = smooth(-bb * 0.8, bb * 2.4, dF);
-          const band = clamp(Math.max(bandB, bandF), 0, 1);
-          const ridgeB = Math.exp(-Math.pow((dB - bb * 0.6) / (bb * 2.4), 2));
-          const ridgeF = Math.exp(-Math.pow((dF - bb * 0.6) / (bb * 2.4), 2));
-          const ridge = Math.max(ridgeB, ridgeF);
-          const depthBelow = Math.max(Math.max(dB, dF), 0);
-          const fade = Math.exp(-depthBelow / (hs * 0.32));
-          const glow = clamp(band * 0.82 + ridge * 0.45 + bandB * bandF * 0.22, 0, 1);
-          const shade = clamp(0.28 + 0.45 * band * fade + 0.42 * ridge, 0, 0.95);
-          const flow =
-            (vnoise(x * 0.0016, y * 0.0016 + t * 0.05) - 0.5) * 2.2 +
-            Math.sin(x * 0.0026 + y * 0.0019 + t * 0.4) * 0.35;
-          const waveAng = ang + band * flow;
-
-          const len = step * 0.42 * (0.62 + 3.0 * band);
-          ctx.lineWidth = step * 0.12 * (1 + 0.65 * band);
-
-          if (glow > 0.01) {
-            const tone = glow > 0.5 ? accentHoverRgb() : accentRgb();
-            const inkAlpha = clamp(inkSea * 1.9, 0, 1) * (1 - glow);
-            ctx.strokeStyle = toCss(tone, shade * glow);
-            if (inkAlpha > 0.05) {
-              ctx.strokeStyle = toCss(inkRgb(), inkAlpha);
-            }
+          if (isGlow) {
+            const halfLen = Math.hypot(hdx, hdy);
+            const halfWidth = Math.max(halfLen, 1.5) * 2.1;
+            ctx.strokeStyle = toCss(accent, alpha * glowGain * 0.32);
+            ctx.lineWidth = halfWidth * 2;
           } else {
-            ctx.strokeStyle = toCss(inkRgb(), clamp(inkSea * 1.9, 0, 1));
+            const halfWidth =
+              (0.9 + 0.45 * alpha) * 0.5 * (tint > 2.5 ? 2.2 : 1);
+            ctx.strokeStyle = toCss(tint > 0.5 ? accent : ink, alpha);
+            ctx.lineWidth = halfWidth * 2;
           }
-
-          const dx = Math.sin(waveAng) * len * 0.5;
-          const dy = Math.cos(waveAng) * len * 0.5;
           ctx.beginPath();
-          ctx.moveTo(x - dx, y + dy);
-          ctx.lineTo(x + dx, y - dy);
+          ctx.moveTo(x - hdx, y - hdy);
+          ctx.lineTo(x + hdx, y + hdy);
           ctx.stroke();
         }
       }
     };
 
-    return { render, resize };
+    return { resize, render };
   }
+
+  // ---------------------------------------------------------------------------
+  // Driver: pointer energy, rAF loop, reduced motion, visibility
+  // ---------------------------------------------------------------------------
 
   function startField(canvas: HTMLCanvasElement): void {
     const reduceQuery =
@@ -538,6 +661,7 @@ void main() {
         ? window.matchMedia('(prefers-reduced-motion: reduce)')
         : null;
 
+    const sampler = createSampler();
     let handle: FieldHandle | null = null;
     let mode = 'canvas2d';
     let activeCanvas = canvas;
@@ -549,7 +673,7 @@ void main() {
       premultipliedAlpha: true,
     });
     if (gl) {
-      handle = createWebglField(canvas, gl);
+      handle = createWebglField(canvas, gl, sampler);
       if (handle) mode = 'webgl2';
     }
     if (!handle) {
@@ -558,7 +682,7 @@ void main() {
       const fresh = canvas.cloneNode(false) as HTMLCanvasElement;
       canvas.replaceWith(fresh);
       activeCanvas = fresh;
-      handle = createCanvas2dField(fresh);
+      handle = createCanvas2dField(fresh, sampler);
     }
     if (!handle) return;
     activeCanvas.dataset.enteiFieldMode = mode;
@@ -567,40 +691,41 @@ void main() {
     let frameId = 0;
     let frames = 0;
     let running = false;
+    let pointerX = -99999;
+    let energy = 0;
+    let lastFrame = performance.now();
 
-    let lastDecay = performance.now();
-    const ENERGY_TAU_MS = 1100;
-    const decayEnergy = (now: number) => {
-      const dt = Math.min(120, Math.max(0, now - lastDecay));
-      lastDecay = now;
-      if (pointerEnergy > 0) {
-        pointerEnergy *= Math.exp(-dt / ENERGY_TAU_MS);
-        if (pointerEnergy < 0.001) pointerEnergy = 0;
+    const decay = (now: number): void => {
+      const dt = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000));
+      lastFrame = now;
+      if (energy > 0) {
+        energy *= Math.exp(-dt * 1.6);
+        if (energy < 0.001) energy = 0;
       }
     };
 
-    const paintOnce = () => {
+    const paintOnce = (): void => {
       const now = performance.now();
-      decayEnergy(now);
-      activeHandle.render(now);
+      decay(now);
+      activeHandle.render(now / 1000, pointerX, energy);
       frames += 1;
       activeCanvas.dataset.enteiFieldFrames = String(frames);
-      activeCanvas.dataset.enteiFieldEnergy = pointerEnergy.toFixed(3);
+      activeCanvas.dataset.enteiFieldEnergy = energy.toFixed(3);
     };
 
-    const tick = (now: number) => {
+    const tick = (now: number): void => {
       if (!running) return;
-      decayEnergy(now);
-      activeHandle.render(now);
+      decay(now);
+      activeHandle.render(now / 1000, pointerX, energy);
       frames += 1;
       if (frames % 10 === 0) {
         activeCanvas.dataset.enteiFieldFrames = String(frames);
-        activeCanvas.dataset.enteiFieldEnergy = pointerEnergy.toFixed(3);
+        activeCanvas.dataset.enteiFieldEnergy = energy.toFixed(3);
       }
       frameId = window.requestAnimationFrame(tick);
     };
 
-    const stop = () => {
+    const stop = (): void => {
       running = false;
       if (frameId) {
         window.cancelAnimationFrame(frameId);
@@ -608,57 +733,56 @@ void main() {
       }
     };
 
-    const start = () => {
+    const start = (): void => {
       if (running) return;
       if (reduceQuery?.matches) {
         paintOnce();
         return;
       }
       running = true;
+      lastFrame = performance.now();
       frameId = window.requestAnimationFrame(tick);
     };
 
-    // Pointer energy: motion adds a little, a press adds a burst; release
-    // lets the decay bring the wave back. Disabled under reduced motion.
     let lastPointerX = 0;
     let pointerSeen = false;
-    const addEnergy = (amount: number) => {
+    const addEnergy = (amount: number): void => {
       if (reduceQuery?.matches) return;
-      pointerEnergy = Math.min(1, pointerEnergy + amount);
+      energy = Math.min(1.5, energy + amount);
     };
-    const onPointerMove = (event: PointerEvent) => {
-      const dx = pointerSeen ? Math.abs(event.clientX - lastPointerX) : 0;
+    const onPointerMove = (event: PointerEvent): void => {
+      const dist = pointerSeen ? Math.abs(event.clientX - lastPointerX) : 0;
       pointerSeen = true;
       lastPointerX = event.clientX;
       pointerX = event.clientX;
-      pointerY = event.clientY;
-      addEnergy(Math.min(0.22, dx * 0.0035 + 0.012));
+      addEnergy(dist * 0.006);
     };
-    const onPointerDown = (event: PointerEvent) => {
-      pointerX = event.clientX;
-      pointerY = event.clientY;
-      addEnergy(0.25);
+    const onPointerLeave = (): void => {
+      energy = 0;
     };
 
-    const onResize = () => {
+    const onResize = (): void => {
       activeHandle.resize();
       if (!running) paintOnce();
     };
 
-    const onVisibility = () => {
+    const onVisibility = (): void => {
       if (document.hidden) stop();
       else start();
     };
 
-    const onMotionPreference = () => {
+    const onMotionPreference = (): void => {
       stop();
       if (reduceQuery?.matches) paintOnce();
       else start();
     };
 
+    activeHandle.resize();
     window.addEventListener('resize', onResize, { passive: true });
     window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    document.documentElement.addEventListener('pointerleave', onPointerLeave, {
+      passive: true,
+    });
     document.addEventListener('visibilitychange', onVisibility);
     reduceQuery?.addEventListener('change', onMotionPreference);
 
