@@ -276,11 +276,6 @@ function isMobileViewport(): boolean {
 }
 
 export interface SettingsAppProps {
-  /** Full dictionary (all strings — serializable across the island).
-   *  UNUSED / kept for compatibility only: the component re-derives its live
-   *  dictionary from `locale` (see below), which is the only way the page can
-   *  follow a live language switch. Do not pass it on new call sites. */
-  dict?: Dictionary;
   /** Static-page locale (the island re-syncs on `entei:locale-change`). */
   locale: Locale;
   /**
@@ -316,11 +311,10 @@ export function SettingsApp({
   );
   const [locale, setLocale] = useState<Locale>(initialLocale);
   /* Re-derive the full dictionary from `locale` so the ENTIRE settings page
-     follows live language switches. The static `dict` prop (passed from
-     index.astro as `getDictionary('id')`) is intentionally NOT used: it is
-     always the Indonesian dictionary regardless of the active locale, which
-     is why the whole settings page used to render in Indonesian even when
-     the user had switched to Japanese or English. */
+     follows live language switches. No dictionary is accepted as a prop: a
+     static one (e.g. `getDictionary('id')`) is always Indonesian regardless
+     of the active locale, which is why the whole settings page used to render
+     in Indonesian even when the user had switched to Japanese or English. */
   const dict = useMemo(() => getDictionary(locale), [locale]);
   /* The merged registry: built-in manifests + imported `*.module.json`. The
      sidebar submenu AND the landing grid both derive from it, so a newly

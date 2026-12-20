@@ -11,12 +11,13 @@ type Overrides = {
   canSyncSubtitle?: boolean;
   isSyncingSubtitle?: boolean;
   hideSyncSubtitle?: boolean;
+  visible?: boolean;
 };
 
 function panelEl(overrides: Overrides = {}) {
   return (
     <RightPanel
-      visible
+      visible={overrides.visible ?? true}
       dict={dict}
       cues={[]}
       activeCueId={null}
@@ -343,5 +344,45 @@ describe('RightPanel trigger — sync progress while the dropdown is shut', () =
     rerender(panelEl({ canSyncSubtitle: true, isSyncingSubtitle: false }));
     expect(trigger().getAttribute('aria-busy')).toBeNull();
     expect(trigger().querySelector('svg.entei-spin')).toBeNull();
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * Visibility is a prop: hiding the panel unmounts the Select, so the menu
+ * state must not survive and pop open by itself on the next show.
+ * ------------------------------------------------------------------------- */
+describe('RightPanel dropdown — visibility', () => {
+  it('does not reopen the menu when the panel comes back', async () => {
+    const { rerender } = renderPanel({
+      canSyncSubtitle: true,
+      onOpenJimakuSearch: vi.fn(),
+    });
+    await openPanelMenu();
+
+    rerender(panelEl({ visible: false }));
+    expect(screen.queryByRole('listbox')).toBeNull();
+
+    rerender(panelEl({ visible: true }));
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(
+      screen.getByRole('combobox', { name: /Panel/i }).getAttribute(
+        'aria-expanded',
+      ),
+    ).toBe('false');
+  });
+
+  it('names the action group for screen readers', async () => {
+    renderPanel({ canSyncSubtitle: true, onOpenJimakuSearch: vi.fn() });
+    await openPanelMenu();
+    const group = screen.getByRole('group', {
+      name: `${dict.jimakuSearchOpenButton} / ${dict.subtitleSyncButtonLabel}`,
+    });
+    // Same wrapper the two buttons live in — placement is unchanged.
+    expect(
+      group.querySelector(`[aria-label="${dict.subtitleSyncButtonLabel}"]`),
+    ).not.toBeNull();
+    expect(
+      group.querySelector(`[aria-label="${dict.jimakuSearchOpenButton}"]`),
+    ).not.toBeNull();
   });
 });

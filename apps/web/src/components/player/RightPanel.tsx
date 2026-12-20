@@ -22,6 +22,7 @@
 
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -111,6 +112,14 @@ export function RightPanel({
   /** The Jimaku.cc / JimakuSync pair — also the keyboard entry point (below). */
   const actionsRef = useRef<HTMLDivElement | null>(null);
 
+  /* Hiding the panel unmounts the Select without closing it, so the state
+   * would survive and the menu would pop open by itself the next time the
+   * panel is shown. Clear it while hidden (`open && visible` below is only
+   * the belt to this braces). */
+  useEffect(() => {
+    if (!visible) setOpen(false);
+  }, [visible]);
+
   const handleTabChange = useCallback((tab: RightPanelTab) => {
     setActiveTab(tab);
   }, []);
@@ -199,7 +208,16 @@ export function RightPanel({
       onPointerUp={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
     >
-      <ButtonGroup className="entei-right-panel-action-group">
+      <ButtonGroup
+        className="entei-right-panel-action-group"
+        /* A `role="group"` inside `role="listbox"` is not announced as an
+           operable element on its own, so the group names itself: a screen
+           reader reaches it as "Jimaku.cc / JimakuSync group" instead of
+           falling straight from the list items to an unnamed container.
+           Note: composed from existing locale strings — a dedicated key
+           ("Subtitle actions") would need the three locale files. */
+        aria-label={`${dict.jimakuSearchOpenButton} / ${dict.subtitleSyncButtonLabel}`}
+      >
         {onOpenJimakuSearch && (
           <Button
             type="button"
@@ -258,7 +276,7 @@ export function RightPanel({
   const tabSelect = (
     <div className="entei-right-panel-tabs-bar">
       <Select
-        open={open}
+        open={open && visible}
         onOpenChange={setOpen}
         value={activeTab}
         onValueChange={(next) => handleTabChange(next as RightPanelTab)}
