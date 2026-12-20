@@ -9,14 +9,14 @@
  * - FOUC-prevention locale pre-paint script + locale-switcher module
  * - Android status-bar inset bridge
  * - Tauri desktop reveal-window handshake (window starts hidden)
- * - the shared interactive starfield background
+ * - the onboarding flow-field background (`OnboardingFieldBackground`)
  *
  * Page-specific copy lives in the React island (`OnboardingApp`), which
  * follows `entei:locale-change` the same way TrackerDashboard does.
  */
 import '@styles/global.css';
 import SeoHead from '@components/SeoHead.astro';
-import InteractiveBackground from '@components/home/InteractiveBackground.astro';
+import OnboardingFieldBackground from '@components/onboarding/OnboardingFieldBackground.astro';
 import type { Locale } from '@i18n/types';
 
 interface Props {
@@ -85,7 +85,7 @@ const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
     </script>
   </head>
   <body>
-    <InteractiveBackground />
+    <OnboardingFieldBackground />
     <main id="entei-main" class="entei-onboarding-main" tabindex="-1">
       <slot />
     </main>
@@ -112,6 +112,8 @@ const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
 
 <style>
   .entei-onboarding-main {
+    position: relative;
+    z-index: 1;
     flex: 1 0 auto;
     display: flex;
     flex-direction: column;

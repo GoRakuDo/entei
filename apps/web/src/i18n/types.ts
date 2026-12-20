@@ -765,39 +765,22 @@ export interface Dictionary {
     noComments: string;
   };
   onboarding: {
-    stepAriaLabel: string;
-    /** Step counter; `{current}` and `{total}` are replaced with numbers. */
-    stepOf: string;
-    welcomeTitle: string;
-    welcomeDescription: string;
-    discordLogin: string;
-    skipForNow: string;
-    accountTitle: string;
-    accountConfirm: string;
-    usernameLabel: string;
-    usernameReadOnlyHint: string;
+    /** "ENTEI" wordmark credit line under the logo. */
+    brandCredit: string;
+    discordSignIn: string;
+    discordTerms: string;
+    avatarPlaceholderAlt: string;
     nicknameLabel: string;
-    nicknameHint: string;
-    nicknamePlaceholder: string;
-    back: string;
-    continue: string;
-    passwordTitleNew: string;
-    passwordDescriptionNew: string;
-    passwordTitleRestore: string;
-    passwordDescriptionRestore: string;
+    usernameLabel: string;
     passwordLabel: string;
-    passwordPlaceholder: string;
-    passwordConfirmLabel: string;
-    passwordConfirmPlaceholder: string;
-    passwordNotice: string;
+    /** Submit button on the account / restore steps ("Lanjutkan"). */
+    continueLabel: string;
+    /** Field label swapped in red when the password is too short. */
     passwordTooShort: string;
-    passwordMismatch: string;
-    completeTitle: string;
-    completeDescription: string;
-    /** Greeting on the completion step; `{name}` is the chosen nickname. */
-    completeGreeting: string;
-    start: string;
-    avatarAlt: string;
+    /** Field label swapped in red when the password is empty (restore step). */
+    passwordEmpty: string;
+    /** Field label swapped in red when the username is already taken. */
+    usernameTaken: string;
     mockToggleLabel: string;
     mockModeNew: string;
     mockModeRestore: string;

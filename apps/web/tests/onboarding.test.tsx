@@ -2,12 +2,11 @@
  * Onboarding mock — behavioral tests (`/onboarding/`).
  * ---------------------------------------------------------------------------
  * Covers:
- * - Step flow: welcome → account → password → complete
- * - Password validation: < 8 chars and confirm mismatch both block advance
- * - Nickname edits carry through to the completion greeting
- * - `?mode=restore` selects the restore password variant (no confirm field)
- * - Mock new/restore toggle switches the password variant
- * - Skip link and final start button navigate to `/`
+ * - Welcome → account → home navigation (no completion screen)
+ * - `?mode=restore` opens the "Welcome back" variant with a single password
+ * - Mock toggle switches between the new-account and restore variants
+ * - Red field-label validation: password < 8 chars, taken username, empty password
+ * - Locale follow-through (`entei:locale-change` / `documentElement.lang`)
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -28,187 +27,203 @@ afterEach(() => {
   document.documentElement.lang = '';
 });
 
-function clickLogin() {
-  fireEvent.click(screen.getByRole('button', { name: 'Discord でログイン' }));
+function clickDiscord() {
+  fireEvent.click(screen.getByTestId('onboarding-discord-button'));
 }
 
-function clickContinue() {
-  const buttons = screen.getAllByRole('button', { name: '続ける' });
-  fireEvent.click(buttons[0]!);
-}
-
-function fillPassword(password: string, confirm?: string) {
-  fireEvent.change(screen.getByLabelText('パスワード'), { target: { value: password } });
-  if (confirm !== undefined) {
-    fireEvent.change(screen.getByLabelText('パスワード（確認）'), {
-      target: { value: confirm },
-    });
+function fillAccount({
+  nickname = '',
+  username = '',
+  password = '',
+}: {
+  nickname?: string;
+  username?: string;
+  password?: string;
+}) {
+  if (nickname) {
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: nickname } });
+  }
+  if (username) {
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: username } });
+  }
+  if (password) {
+    fireEvent.change(screen.getByLabelText('パスワード'), { target: { value: password } });
   }
 }
 
-describe('onboarding step flow', () => {
-  it('advances welcome → account → password → complete', () => {
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
+describe('onboarding welcome step', () => {
+  it('shows the wordmark, credit line and Discord pill', () => {
+    render(<OnboardingApp />);
 
     expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+    expect(screen.getByText('ENTEI')).toBeInTheDocument();
+    expect(screen.getByText('GoRakudo 作')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-discord-button')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        '※「サインイン」を押すと、当社の規定に同意したものとみなされます。',
+      ),
+    ).toBeInTheDocument();
+  });
 
-    clickLogin();
+  it('advances to the account step', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
-
-    clickContinue();
-    expect(screen.getByTestId('onboarding-step-password')).toBeInTheDocument();
-
-    fillPassword('password123', 'password123');
-    clickContinue();
-    expect(screen.getByTestId('onboarding-step-complete')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Entei をはじめる' }));
-    expect(navigate).toHaveBeenCalledWith('/');
-  });
-
-  it('back buttons return to the previous step', () => {
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
-
-    clickLogin();
-    fireEvent.click(screen.getByRole('button', { name: '戻る' }));
-    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
-
-    clickLogin();
-    clickContinue();
-    fireEvent.click(screen.getByRole('button', { name: '戻る' }));
-    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
-  });
-
-  it('skip link navigates to "/"', () => {
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
-
-    fireEvent.click(screen.getByRole('link', { name: 'スキップ（あとで）' }));
-    expect(navigate).toHaveBeenCalledWith('/');
-  });
-});
-
-describe('onboarding password validation', () => {
-  function renderAtPassword(mode = 'new') {
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
-    clickLogin();
-    clickContinue();
-    if (mode === 'restore') {
-      fireEvent.click(screen.getByRole('button', { name: '復元' }));
-    }
-    return navigate;
-  }
-
-  it('blocks a password shorter than 8 characters', () => {
-    renderAtPassword();
-    fillPassword('short', 'short');
-    clickContinue();
-
-    expect(screen.getByTestId('onboarding-step-password')).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'パスワードは8文字以上で入力してください。',
-    );
-  });
-
-  it('blocks mismatched confirmation in new mode', () => {
-    renderAtPassword();
-    fillPassword('password123', 'password124');
-    clickContinue();
-
-    expect(screen.getByTestId('onboarding-step-password')).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent('パスワードが一致しません。');
-  });
-
-  it('advances once the password is valid and matches', () => {
-    renderAtPassword();
-    fillPassword('password123', 'password123');
-    clickContinue();
-
-    expect(screen.getByTestId('onboarding-step-complete')).toBeInTheDocument();
-  });
-
-  it('restore mode shows a single password field without the confirm field', () => {
-    renderAtPassword('restore');
-
+    expect(screen.getByLabelText('ニックネーム')).toBeInTheDocument();
+    expect(screen.getByLabelText('ユーザー名')).toBeInTheDocument();
     expect(screen.getByLabelText('パスワード')).toBeInTheDocument();
-    expect(screen.queryByLabelText('パスワード（確認）')).not.toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'このアカウントで使ってます？' })).toBeInTheDocument();
   });
 
-  it('?mode=restore starts the password step in restore mode', () => {
-    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+  it('navigates home once the account form is valid', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
-    clickLogin();
-    clickContinue();
+    clickDiscord();
+    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'password123' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    expect(screen.getByRole('heading', { name: 'このアカウントで使ってます？' })).toBeInTheDocument();
-    expect(screen.queryByLabelText('パスワード（確認）')).not.toBeInTheDocument();
+    expect(navigate).toHaveBeenCalledWith('/');
   });
 });
 
-describe('onboarding account step', () => {
-  it('shows the mock Discord username as read-only and the nickname editable', () => {
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
-    clickLogin();
-
-    const username = screen.getByLabelText('Discord ユーザー名') as HTMLInputElement;
-    expect(username).toHaveValue('yosia');
-    expect(username).toHaveAttribute('readonly');
-
-    const nickname = screen.getByLabelText('ニックネーム') as HTMLInputElement;
-    expect(nickname).not.toHaveAttribute('readonly');
-    expect(nickname).toHaveValue('');
-  });
-
-  it('reflects the edited nickname on the completion step', () => {
+describe('onboarding account validation', () => {
+  it('marks the password label red when shorter than 8 characters', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
-    clickLogin();
-    const nickname = screen.getByLabelText('ニックネーム') as HTMLInputElement;
-    fireEvent.change(nickname, { target: { value: 'Yosia-senpai' } });
-    expect(nickname).toHaveValue('Yosia-senpai');
+    clickDiscord();
+    fillAccount({ username: 'yosiakefas', password: 'short' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    clickContinue();
-    fillPassword('password123', 'password123');
-    clickContinue();
-
-    expect(screen.getByTestId('onboarding-complete-name')).toHaveTextContent(
-      'Yosia-senpai さん、ようこそ',
+    expect(navigate).not.toHaveBeenCalled();
+    const label = screen.getByText('パスワードが短すぎます');
+    expect(label).toHaveAttribute('data-invalid', 'true');
+    expect(screen.getByLabelText('パスワードが短すぎます')).toHaveAttribute(
+      'aria-invalid',
+      'true',
     );
   });
-});
 
-describe('onboarding mock mode toggle', () => {
-  it('switches the password step between new and restore variants', () => {
+  it('marks the username label red when the name is taken', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
-    clickLogin();
-    clickContinue();
-    expect(screen.getByLabelText('パスワード（確認）')).toBeInTheDocument();
+    clickDiscord();
+    fillAccount({ username: 'yosia', password: 'password123' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(screen.getByText('ユーザー名は既に使用されています')).toHaveAttribute(
+      'data-invalid',
+      'true',
+    );
+  });
+
+  it('clears the red state as soon as the field changes', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    fillAccount({ username: 'yosia', password: 'password123' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+    expect(screen.getByText('ユーザー名は既に使用されています')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('ユーザー名は既に使用されています'), {
+      target: { value: 'yosiakefas' },
+    });
+    expect(screen.getByLabelText('ユーザー名')).toBeInTheDocument();
+  });
+
+  it('checks the taken username before the password length', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    fillAccount({ username: 'yosia', password: 'x' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    expect(screen.getByText('ユーザー名は既に使用されています')).toBeInTheDocument();
+    expect(screen.queryByText('パスワードが短すぎます')).not.toBeInTheDocument();
+  });
+});
+
+describe('onboarding restore step', () => {
+  it('opens the welcome-back variant from ?mode=restore', () => {
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-display-name')).toHaveTextContent('Yosia Kefas');
+    expect(screen.getByText('@yosia_id')).toBeInTheDocument();
+    expect(screen.queryByLabelText('ニックネーム')).not.toBeInTheDocument();
+  });
+
+  it('marks the password label red when it is empty', () => {
+    const navigate = vi.fn();
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    clickDiscord();
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(screen.getByText('パスワードを入力してください')).toHaveAttribute(
+      'data-invalid',
+      'true',
+    );
+  });
+
+  it('navigates home with any non-empty password', () => {
+    const navigate = vi.fn();
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    clickDiscord();
+    fireEvent.change(screen.getByLabelText('パスワード'), { target: { value: 'p' } });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    expect(navigate).toHaveBeenCalledWith('/');
+  });
+
+  it('switches between new and restore with the mock toggle', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '復元' }));
-    expect(screen.queryByLabelText('パスワード（確認）')).not.toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'このアカウントで使ってます？' })).toBeInTheDocument();
+    clickDiscord();
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '新規' }));
-    expect(screen.getByLabelText('パスワード（確認）')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'パスワードを決める' })).toBeInTheDocument();
+    clickDiscord();
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+  });
+});
+
+describe('onboarding locale', () => {
+  it('renders the English copy when the active locale is en', () => {
+    setLocale('en');
+    render(<OnboardingApp />);
+
+    expect(screen.getByText('by GoRakudo')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        '*By pressing "Sign in" you agree to our terms and conditions, written or otherwise.',
+      ),
+    ).toBeInTheDocument();
   });
 
-  it('follows the active locale dictionary', () => {
-    setLocale('en');
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
+  it('renders the Indonesian copy when the active locale is id', () => {
+    setLocale('id');
+    render(<OnboardingApp />);
 
-    expect(screen.getByRole('heading', { name: 'Welcome to Entei' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Log in with Discord' })).toBeInTheDocument();
+    expect(screen.getByText('oleh GoRakudo')).toBeInTheDocument();
+    clickDiscord();
+    expect(screen.getByLabelText('Nama Panggilan')).toBeInTheDocument();
+    expect(screen.getByLabelText('Nama Pengguna')).toBeInTheDocument();
+    expect(screen.getByLabelText('Password')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-submit-account')).toHaveTextContent('Lanjutkan');
   });
 });

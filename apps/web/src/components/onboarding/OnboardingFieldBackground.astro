@@ -1,0 +1,575 @@
+---
+/**
+ * OnboardingFieldBackground — flowing stroke field behind `/onboarding/`.
+ * ---------------------------------------------------------------------------
+ * A self-contained reimplementation of the "sea of short strokes" hero
+ * background: the whole viewport is filled with a grid of very short vertical
+ * strokes, each rotated by a slowly drifting noise flow field, and a wave band
+ * near the bottom lifts and lights them up in the accent colour.
+ *
+ * Implementation notes:
+ * - WebGL2 instanced rendering, one quad instance per stroke (no per-frame
+ *   CPU work, no attribute buffers beyond the unit quad).
+ * - Colours are read from `getComputedStyle` CSS custom properties and
+ *   converted to RGB through a 1×1 Canvas2D probe, so HEX/RGB literals are
+ *   never hardcoded here (PROJECT_RULES #1621).
+ * - `prefers-reduced-motion: reduce` paints a single static frame.
+ * - `document.hidden` suspends the loop.
+ * - Canvas2D fallback when WebGL2 is unavailable.
+ */
+---
+
+<canvas
+  id="entei-onboarding-field"
+  class="entei-onboarding-field"
+  aria-hidden="true"
+  data-entei-field-mode="pending"
+></canvas>
+
+<style>
+  .entei-onboarding-field {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+</style>
+
+<script>
+  type Rgb = [number, number, number];
+
+  const CANVAS_ID = 'entei-onboarding-field';
+  const MAX_DEVICE_PIXEL_RATIO = 2;
+  /** Target grid pitch in CSS px — larger = fewer instances = cheaper. */
+  const GRID_STEP_DESKTOP = 11;
+  const GRID_STEP_MOBILE = 10;
+
+  const INK_VAR = '--entei-text-secondary';
+  const ACCENT_VAR = '--entei-accent-primary';
+  const ACCENT_HOVER_VAR = '--entei-accent-hover';
+
+  const VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aCorner;
+
+uniform vec2 uResolution;
+uniform float uTime;
+uniform float uStep;
+uniform int uCols;
+uniform float uHalfWidth;
+uniform vec2 uPointer;
+uniform float uEnergy;
+
+out vec2 vLocal;
+out float vShade;
+out float vAccent;
+out float vInk;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float flowAngle(vec2 p, float t) {
+  float a = vnoise(p * 0.0016 + vec2(t * 0.055, -t * 0.034)) - 0.5;
+  float b = vnoise(p * 0.0052 + vec2(-t * 0.082, t * 0.051)) - 0.5;
+  float c = sin(p.x * 0.0026 + p.y * 0.0019 + t * 0.42);
+  return a * 2.0 + b * 0.85 + c * 0.30;
+}
+
+void main() {
+  int id = gl_InstanceID;
+  int cols = uCols;
+  int col = id % cols;
+  int row = id / cols;
+
+  vec2 center = (vec2(float(col), float(row)) + 0.5) * uStep;
+  float ang = flowAngle(center, uTime);
+
+  // Gentle drift so the field reads as flowing rather than static noise.
+  center += vec2(cos(ang), sin(ang)) * (sin(uTime * 0.55 + center.x * 0.01) * uStep * 0.18);
+
+  // Pointer energy: a gaussian lift centred on the pointer X that decays.
+  float bumpDx = (center.x - uPointer.x) / (uResolution.x * 0.16);
+  float bump = uEnergy * exp(-bumpDx * bumpDx);
+
+  // Two stacked wave crests: a higher far wave and a lower near wave, each
+  // with its own frequencies, speeds and phase, so they cross independently.
+  float farWave = uResolution.y * 0.74
+    - sin(center.x * 0.0052 + uTime * 0.62) * uResolution.y * 0.085
+    - sin(center.x * 0.0139 - uTime * 0.94) * uResolution.y * 0.034
+    - sin(center.x * 0.0027 + uTime * 0.34) * uResolution.y * 0.055;
+  float nearWave = uResolution.y * 0.88
+    - sin(center.x * 0.0037 - uTime * 0.48 + 1.7) * uResolution.y * 0.070
+    - sin(center.x * 0.0089 + uTime * 0.71) * uResolution.y * 0.028
+    - sin(center.x * 0.0019 - uTime * 0.29) * uResolution.y * 0.042;
+  farWave -= bump * uResolution.y * 0.24;
+  nearWave -= bump * uResolution.y * 0.16;
+
+  float farDepth = center.y - farWave;
+  float nearDepth = center.y - nearWave;
+  float farBand = smoothstep(-uResolution.y * 0.010, uResolution.y * 0.065, farDepth);
+  float nearBand = smoothstep(-uResolution.y * 0.010, uResolution.y * 0.065, nearDepth);
+  float farCrest = exp(-abs(farDepth) / (uResolution.y * 0.100));
+  float nearCrest = exp(-abs(nearDepth) / (uResolution.y * 0.085));
+  float band = clamp(farBand + nearBand, 0.0, 1.0);
+  float crest = max(farCrest, nearCrest);
+  float overlap = farBand * nearBand;
+  vAccent = clamp(
+    farBand * 0.80 + nearBand * 0.85 + farCrest * 0.60 + nearCrest * 0.65 + overlap * 0.30 + bump * 0.35,
+    0.0,
+    1.0
+  );
+
+  // Travelling ink-density wave so the upper field breathes instead of sitting still.
+  float drift = 0.5 + 0.5 * (
+    sin(center.x * 0.0030 - uTime * 0.62 + center.y * 0.0011) * 0.65 +
+    sin(center.x * 0.0071 + uTime * 0.38 - center.y * 0.0023) * 0.35
+  );
+
+  float lenScale = mix(0.55, 1.45, band);
+  float halfLen = uStep * 0.40 * lenScale;
+  vShade = mix(0.26, 0.78, band) + crest * 0.45;
+  vInk = mix(mix(0.46, 1.06, drift), 0.04, band) + crest * 0.04 + bump * 0.10;
+
+  if (center.x < -uStep || center.x > uResolution.x + uStep ||
+      center.y < -uStep || center.y > uResolution.y + uStep) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vLocal = vec2(0.0);
+    return;
+  }
+
+  vec2 local = vec2(aCorner.x * uHalfWidth, aCorner.y * halfLen);
+  float cs = cos(ang);
+  float sn = sin(ang);
+  vec2 rotated = vec2(local.x * cs - local.y * sn, local.x * sn + local.y * cs);
+  vec2 pos = center + rotated;
+
+  vec2 clip = (pos / uResolution) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  vLocal = aCorner;
+}
+`;
+
+  const FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+uniform vec3 uInk;
+uniform vec3 uAccent;
+uniform vec3 uAccentHover;
+
+in vec2 vLocal;
+in float vShade;
+in float vAccent;
+in float vInk;
+
+out vec4 outColor;
+
+void main() {
+  float d = length(vec2(vLocal.x, max(abs(vLocal.y) - 0.42, 0.0)));
+  float alpha = 1.0 - smoothstep(0.58, 1.0, d);
+  if (alpha <= 0.001) discard;
+
+  vec3 accentTone = mix(uAccent, uAccentHover, clamp(vAccent, 0.0, 1.0));
+  vec3 color = mix(uInk * vInk, accentTone * vShade, clamp(vAccent, 0.0, 1.0));
+  outColor = vec4(color, alpha);
+}
+`;
+
+  function readCssColor(varName: string, fallback: Rgb): Rgb {
+    if (typeof document === 'undefined') return fallback;
+    let raw = '';
+    try {
+      raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+    } catch {
+      raw = '';
+    }
+    if (!raw) return fallback;
+    return parseCssColor(raw) ?? fallback;
+  }
+
+  let probeCtx: CanvasRenderingContext2D | null = null;
+
+  function getProbeCtx(): CanvasRenderingContext2D | null {
+    if (probeCtx) return probeCtx;
+    const probe = document.createElement('canvas');
+    probe.width = 1;
+    probe.height = 1;
+    probeCtx = probe.getContext('2d', { willReadFrequently: true });
+    return probeCtx;
+  }
+
+  /** Convert any CSS colour string to RGB using the browser's own parser. */
+  function parseCssColor(value: string): Rgb | null {
+    const ctx = getProbeCtx();
+    if (!ctx) return null;
+    const sentence = value.trim();
+    if (!sentence) return null;
+    ctx.fillStyle = '#000000';
+    ctx.fillStyle = sentence;
+    // An unsupported value leaves the previous fillStyle untouched.
+    if (String(ctx.fillStyle) === '#000000' && !/^#0{3,6}$/i.test(sentence)) return null;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillRect(0, 0, 1, 1);
+    const data = ctx.getImageData(0, 0, 1, 1).data;
+    return [data[0]! / 255, data[1]! / 255, data[2]! / 255];
+  }
+
+  function gridStep(width: number): number {
+    return width < 768 ? GRID_STEP_MOBILE : GRID_STEP_DESKTOP;
+  }
+
+  function compile(gl: WebGL2RenderingContext, type: number, source: string) {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  interface FieldHandle {
+    render(nowMs: number): void;
+    resize(): void;
+  }
+
+  // Shared pointer interaction state: energy injected by pointer motion decays
+  // back to zero, lifting the waves with a gaussian bump around pointer X.
+  let pointerX = -99999;
+  let pointerY = -99999;
+  let pointerEnergy = 0;
+
+  function createWebglField(
+    canvas: HTMLCanvasElement,
+    gl: WebGL2RenderingContext,
+  ): FieldHandle | null {
+    const vs = compile(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
+    const fs = compile(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+    if (!vs || !fs) return null;
+    const program = gl.createProgram();
+    if (!program) return null;
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+
+    const quad = new Float32Array([
+      -1, -1, 1, -1, -1, 1,
+      -1, 1, 1, -1, 1, 1,
+    ]);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const uResolution = gl.getUniformLocation(program, 'uResolution');
+    const uTime = gl.getUniformLocation(program, 'uTime');
+    const uStep = gl.getUniformLocation(program, 'uStep');
+    const uCols = gl.getUniformLocation(program, 'uCols');
+    const uHalfWidth = gl.getUniformLocation(program, 'uHalfWidth');
+    const uInk = gl.getUniformLocation(program, 'uInk');
+    const uAccent = gl.getUniformLocation(program, 'uAccent');
+    const uAccentHover = gl.getUniformLocation(program, 'uAccentHover');
+    const uPointer = gl.getUniformLocation(program, 'uPointer');
+    const uEnergy = gl.getUniformLocation(program, 'uEnergy');
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+    let width = 1;
+    let height = 1;
+    let cols = 1;
+    let rows = 1;
+    let step = GRID_STEP_DESKTOP;
+    let palette: { ink: Rgb; accent: Rgb; accentHover: Rgb } | null = null;
+
+    const refreshPalette = () => {
+      palette = {
+        ink: readCssColor(INK_VAR, [0.86, 0.86, 0.9]),
+        accent: readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85]),
+        accentHover: readCssColor(ACCENT_HOVER_VAR, [0.6, 0.5, 1]),
+      };
+      gl.uniform3f(uInk, palette.ink[0], palette.ink[1], palette.ink[2]);
+      gl.uniform3f(uAccent, palette.accent[0], palette.accent[1], palette.accent[2]);
+      gl.uniform3f(
+        uAccentHover,
+        palette.accentHover[0],
+        palette.accentHover[1],
+        palette.accentHover[2],
+      );
+    };
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO);
+      width = Math.max(1, window.innerWidth);
+      height = Math.max(1, window.innerHeight);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      step = gridStep(width);
+      cols = Math.ceil(width / step) + 1;
+      rows = Math.ceil(height / step) + 1;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform2f(uResolution, width, height);
+      gl.uniform1f(uStep, step);
+      gl.uniform1i(uCols, cols);
+      gl.uniform1f(uHalfWidth, Math.max(0.55, step * 0.072));
+    };
+
+    resize();
+    refreshPalette();
+
+    const render = (nowMs: number) => {
+      if (!palette) refreshPalette();
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform1f(uTime, nowMs / 1000);
+      gl.uniform2f(uPointer, pointerX, pointerY);
+      gl.uniform1f(uEnergy, pointerEnergy);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cols * rows);
+    };
+
+    return { render, resize };
+  }
+
+  function createCanvas2dField(canvas: HTMLCanvasElement): FieldHandle | null {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    let width = 1;
+    let height = 1;
+    let step = GRID_STEP_DESKTOP;
+    let ink = 'rgba(220, 220, 230, 0.16)';
+    let accent = 'rgba(120, 96, 220, 0.55)';
+    let accentHover = 'rgba(160, 132, 255, 0.8)';
+
+    const toCss = (rgb: Rgb, alpha: number) =>
+      `rgba(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(
+        rgb[2] * 255,
+      )}, ${alpha})`;
+
+    const refreshPalette = () => {
+      ink = toCss(readCssColor(INK_VAR, [0.86, 0.86, 0.9]), 0.2);
+      accent = toCss(readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85]), 0.6);
+      accentHover = toCss(readCssColor(ACCENT_HOVER_VAR, [0.6, 0.5, 1]), 0.85);
+    };
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DEVICE_PIXEL_RATIO);
+      width = Math.max(1, window.innerWidth);
+      height = Math.max(1, window.innerHeight);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      step = gridStep(width);
+    };
+
+    resize();
+    refreshPalette();
+
+    const render = (nowMs: number) => {
+      const t = nowMs / 1000;
+      ctx.clearRect(0, 0, width, height);
+      ctx.lineCap = 'round';
+      ctx.lineWidth = Math.max(1, step * 0.14);
+
+      for (let y = step * 0.5; y < height + step; y += step) {
+        for (let x = step * 0.5; x < width + step; x += step) {
+          const nx = Math.sin(x * 0.0021 + t * 0.22) + Math.sin(y * 0.0016 - t * 0.17);
+          const ang = nx * 1.1 + Math.sin(x * 0.007 - t * 0.4) * 0.5;
+
+          const bumpDx = (x - pointerX) / (width * 0.16);
+          const bump = pointerEnergy * Math.exp(-bumpDx * bumpDx);
+          const farWave =
+            height * 0.74 -
+            Math.sin(x * 0.0052 + t * 0.62) * height * 0.085 -
+            Math.sin(x * 0.0139 - t * 0.94) * height * 0.034 -
+            Math.sin(x * 0.0027 + t * 0.34) * height * 0.055 -
+            bump * height * 0.24;
+          const nearWave =
+            height * 0.88 -
+            Math.sin(x * 0.0037 - t * 0.48 + 1.7) * height * 0.07 -
+            Math.sin(x * 0.0089 + t * 0.71) * height * 0.028 -
+            Math.sin(x * 0.0019 - t * 0.29) * height * 0.042 -
+            bump * height * 0.16;
+          const farDepth = y - farWave;
+          const nearDepth = y - nearWave;
+          const farBand = farDepth < 0 ? 0 : Math.min(1, farDepth / (height * 0.05));
+          const nearBand = nearDepth < 0 ? 0 : Math.min(1, nearDepth / (height * 0.05));
+          const band = Math.min(1, farBand + nearBand);
+          const crest = Math.max(
+            Math.exp(-Math.abs(farDepth) / (height * 0.10)),
+            Math.exp(-Math.abs(nearDepth) / (height * 0.085)),
+          );
+          const accentMix = Math.min(
+            1,
+            farBand * 0.8 + nearBand * 0.85 + crest * 0.6 + farBand * nearBand * 0.3 + bump * 0.35,
+          );
+
+          const len = step * 0.4 * (1 + band * 0.9);
+          const cx = x + Math.cos(ang) * step * 0.18;
+          const cy = y + Math.sin(ang) * step * 0.18;
+
+          ctx.strokeStyle =
+            accentMix > 0.45 ? (accentMix > 0.8 ? accentHover : accent) : ink;
+          ctx.beginPath();
+          ctx.moveTo(cx - Math.sin(ang) * len * 0.5, cy + Math.cos(ang) * len * 0.5);
+          ctx.lineTo(cx + Math.sin(ang) * len * 0.5, cy - Math.cos(ang) * len * 0.5);
+          ctx.stroke();
+        }
+      }
+    };
+
+    return { render, resize };
+  }
+
+  function startField(canvas: HTMLCanvasElement): void {
+    const reduceQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+
+    let handle: FieldHandle | null = null;
+    let mode = 'canvas2d';
+
+    const gl = canvas.getContext('webgl2', {
+      alpha: true,
+      antialias: false,
+      depth: false,
+      premultipliedAlpha: true,
+    });
+    if (gl) {
+      handle = createWebglField(canvas, gl);
+      if (handle) mode = 'webgl2';
+    }
+    if (!handle) handle = createCanvas2dField(canvas);
+    if (!handle) return;
+    canvas.dataset.enteiFieldMode = mode;
+
+    const activeHandle = handle;
+    let frameId = 0;
+    let frames = 0;
+    let running = false;
+
+    let lastDecay = performance.now();
+    const ENERGY_TAU_MS = 1100;
+    const decayEnergy = (now: number) => {
+      const dt = Math.min(120, Math.max(0, now - lastDecay));
+      lastDecay = now;
+      if (pointerEnergy > 0) {
+        pointerEnergy *= Math.exp(-dt / ENERGY_TAU_MS);
+        if (pointerEnergy < 0.001) pointerEnergy = 0;
+      }
+    };
+
+    const paintOnce = () => {
+      const now = performance.now();
+      decayEnergy(now);
+      activeHandle.render(now);
+      frames += 1;
+      canvas.dataset.enteiFieldFrames = String(frames);
+      canvas.dataset.enteiFieldEnergy = pointerEnergy.toFixed(3);
+    };
+
+    const tick = (now: number) => {
+      if (!running) return;
+      decayEnergy(now);
+      activeHandle.render(now);
+      frames += 1;
+      if (frames % 10 === 0) {
+        canvas.dataset.enteiFieldFrames = String(frames);
+        canvas.dataset.enteiFieldEnergy = pointerEnergy.toFixed(3);
+      }
+      frameId = window.requestAnimationFrame(tick);
+    };
+
+    // Pointer energy: motion adds a little, a press adds a burst; release
+    // simply lets the decay bring the wave back. Disabled under reduced motion.
+    let lastPointerX = 0;
+    let pointerSeen = false;
+    const addEnergy = (amount: number) => {
+      if (reduceQuery?.matches) return;
+      pointerEnergy = Math.min(1, pointerEnergy + amount);
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      const dx = pointerSeen ? Math.abs(event.clientX - lastPointerX) : 0;
+      pointerSeen = true;
+      lastPointerX = event.clientX;
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      addEnergy(Math.min(0.22, dx * 0.0035 + 0.012));
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      addEnergy(0.25);
+    };
+
+    const stop = () => {
+      running = false;
+      if (frameId) {
+        window.cancelAnimationFrame(frameId);
+        frameId = 0;
+      }
+    };
+
+    const start = () => {
+      if (running) return;
+      if (reduceQuery?.matches) {
+        paintOnce();
+        return;
+      }
+      running = true;
+      frameId = window.requestAnimationFrame(tick);
+    };
+
+    const onResize = () => {
+      activeHandle.resize();
+      if (!running) paintOnce();
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    const onMotionPreference = () => {
+      stop();
+      if (reduceQuery?.matches) paintOnce();
+      else start();
+    };
+
+    window.addEventListener('resize', onResize, { passive: true });
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
+    reduceQuery?.addEventListener('change', onMotionPreference);
+
+    if (document.hidden) paintOnce();
+    else start();
+  }
+
+  const canvas = document.getElementById(CANVAS_ID);
+  if (canvas instanceof HTMLCanvasElement) startField(canvas);
+</script>

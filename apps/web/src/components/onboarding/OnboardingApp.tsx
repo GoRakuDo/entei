@@ -4,35 +4,35 @@
  * UI + step flow ONLY. Backend (Discord OAuth, key derivation, encrypted
  * password storage) is intentionally not wired here; a later pass connects
  * the steps. The mock surface is:
- *   - welcome → account confirmation → password (new | restore) → complete
- *   - Discord login button simply advances to the account step
- *   - mock profile values come from the dictionary (local avatar `/avatars/1.webp`)
- *   - `?mode=restore` starts the password step in restore mode, and a small
- *     labelled mock toggle in the corner switches new/restore at any time
- *   - password validation: 8+ chars, plus confirm-match in new mode
+ *   - welcome (ENTEI wordmark + Discord pill) → account | welcome-back
+ *   - `?mode=restore` opens the "Welcome back" variant with a single password
+ *   - validation is field-label based (no inline error paragraphs):
+ *       · password shorter than 8 chars → red label `passwordTooShort`
+ *       · password empty (restore)      → red label `passwordEmpty`
+ *       · username `yosia` (mock) taken → red label `usernameTaken`
+ *   - a valid submit navigates straight to `/` (there is no completion screen)
  *
  * Follows the app language via `document.documentElement.lang` and the
  * `entei:locale-change` CustomEvent (same contract as TrackerDashboard).
  */
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Check } from 'lucide-react';
-import { SettingsButton } from '@/components/settings/SettingsButton';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
 import '@styles/onboarding.css';
 
-type Step = 'welcome' | 'account' | 'password' | 'complete';
-type PasswordMode = 'new' | 'restore';
+type Step = 'welcome' | 'account' | 'restore';
 
-const STEPS: readonly Step[] = ['welcome', 'account', 'password', 'complete'];
 const MIN_PASSWORD_LENGTH = 8;
-const BRAND_NAME = 'Entei';
-const MOCK_AVATAR_SRC = '/avatars/1.webp';
+const BRAND_NAME = 'ENTEI';
+/** Mock backend: this username always reports "already taken". */
+const TAKEN_USERNAME = 'yosia';
 // Mock Discord identity (not localized copy — a later pass replaces this with OAuth).
-const MOCK_USERNAME = 'yosia';
-const MOCK_DISPLAY_NAME = 'Yosia';
-const MOCK_NICKNAME = 'Yosia';
+const MOCK_DISPLAY_NAME = 'Yosia Kefas';
+const MOCK_HANDLE = '@yosia_id';
+
+/** Which field carries the red label, plus which copy it shows. */
+type FieldError = 'password' | 'username' | null;
 
 export interface OnboardingAppProps {
   /** Navigation hook (defaults to a real same-tab navigation). Tests inject a spy. */
@@ -45,7 +45,7 @@ function getInitialLocale(): Locale {
   return 'id';
 }
 
-function getInitialPasswordMode(): PasswordMode {
+function getInitialMode(): 'new' | 'restore' {
   if (typeof window === 'undefined') return 'new';
   const params = new URLSearchParams(window.location.search);
   return params.get('mode') === 'restore' ? 'restore' : 'new';
@@ -55,14 +55,49 @@ function defaultNavigate(path: string): void {
   window.location.href = path;
 }
 
+function DiscordIcon() {
+  return (
+    <svg
+      className="entei-onboarding-discord-icon"
+      viewBox="0 0 24 24"
+      width={20}
+      height={20}
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        fill="currentColor"
+        d="M20.317 4.369A19.79 19.79 0 0 0 15.885 3c-.2.36-.43.84-.6 1.23a14.7 14.7 0 0 0-4.57 0A12.6 12.6 0 0 0 10.1 3a19.74 19.74 0 0 0-4.43 1.37C2.6 8.6 1.9 12.72 2.25 16.78a19.9 19.9 0 0 0 5.99 3.02c.48-.65.9-1.34 1.26-2.07a12.9 12.9 0 0 1-1.99-.95c.17-.12.33-.25.49-.38a14.2 14.2 0 0 0 12 0c.16.13.32.26.49.38-.63.38-1.3.7-2 .95.36.73.78 1.42 1.26 2.07a19.86 19.86 0 0 0 5.99-3.02c.42-4.7-.7-8.78-2.92-12.41ZM8.84 14.33c-1.18 0-2.15-1.08-2.15-2.4 0-1.33.95-2.41 2.15-2.41 1.2 0 2.17 1.09 2.15 2.4 0 1.33-.95 2.41-2.15 2.41Zm6.32 0c-1.18 0-2.15-1.08-2.15-2.4 0-1.33.95-2.41 2.15-2.41 1.2 0 2.17 1.09 2.15 2.4 0 1.33-.94 2.41-2.15 2.41Z"
+      />
+    </svg>
+  );
+}
+
+/** Hexagonal avatar placeholder (single straight-edged outline, no photo). */
+function HexAvatar({ label }: { label: string }) {
+  return (
+    <div className="entei-onboarding-hex" role="img" aria-label={label}>
+      <svg viewBox="0 0 100 112" aria-hidden="true" focusable="false">
+        <polygon
+          points="50,2 97,29 97,83 50,110 3,83 3,29"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+        />
+      </svg>
+    </div>
+  );
+}
+
 export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppProps) {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [step, setStep] = useState<Step>('welcome');
-  const [passwordMode, setPasswordMode] = useState<PasswordMode>(getInitialPasswordMode);
+  const [mode, setMode] = useState<'new' | 'restore'>(getInitialMode);
   const [nickname, setNickname] = useState('');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [fieldError, setFieldError] = useState<FieldError>(null);
+  const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | null>(null);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -76,138 +111,116 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   const dict = useMemo<Dictionary>(() => getDictionary(locale), [locale]);
   const t = dict.onboarding;
 
-  const displayNickname = nickname.trim() || MOCK_NICKNAME;
-  const stepIndex = STEPS.indexOf(step);
-  const stepText = t.stepOf
-    .replace('{current}', String(stepIndex + 1))
-    .replace('{total}', String(STEPS.length));
-
-  const goToWelcome = () => {
-    setError(null);
-    setStep('welcome');
+  const clearErrors = () => {
+    setFieldError(null);
+    setErrorKind(null);
   };
 
   const goToAccount = () => {
-    setError(null);
+    clearErrors();
+    setPassword('');
     setStep('account');
   };
 
-  const goToPassword = () => {
-    setError(null);
+  const goToRestore = () => {
+    clearErrors();
     setPassword('');
-    setConfirm('');
-    setStep('password');
+    setStep('restore');
   };
 
-  const submitPassword = () => {
+  const submitAccount = () => {
+    if (username.trim().toLowerCase() === TAKEN_USERNAME) {
+      setFieldError('username');
+      setErrorKind('taken');
+      return;
+    }
     if (password.length < MIN_PASSWORD_LENGTH) {
-      setError(t.passwordTooShort);
+      setFieldError('password');
+      setErrorKind('short');
       return;
     }
-    if (passwordMode === 'new' && confirm !== password) {
-      setError(t.passwordMismatch);
-      return;
-    }
-    setError(null);
-    setStep('complete');
+    clearErrors();
+    onNavigate('/');
   };
 
-  const selectMode = (mode: PasswordMode) => {
-    setPasswordMode(mode);
-    setError(null);
+  const selectMode = (next: 'new' | 'restore') => {
+    setMode(next);
+    setStep('welcome');
     setPassword('');
-    setConfirm('');
+    clearErrors();
   };
+
+  const submitRestore = () => {
+    if (password.length === 0) {
+      setFieldError('password');
+      setErrorKind('empty');
+      return;
+    }
+    clearErrors();
+    onNavigate('/');
+  };
+
+  const passwordLabel =
+    fieldError === 'password' && errorKind === 'short'
+      ? t.passwordTooShort
+      : fieldError === 'password' && errorKind === 'empty'
+        ? t.passwordEmpty
+        : t.passwordLabel;
+
+  const usernameLabel =
+    fieldError === 'username' && errorKind === 'taken' ? t.usernameTaken : t.usernameLabel;
+
+  const passwordInvalid = fieldError === 'password';
+  const usernameInvalid = fieldError === 'username';
 
   return (
     <div className="entei-onboarding-root">
-      <div className="entei-onboarding-card">
-        <header className="entei-onboarding-progress" aria-label={t.stepAriaLabel}>
-          <ol className="entei-onboarding-dots">
-            {STEPS.map((s, index) => (
-              <li
-                key={s}
-                className="entei-onboarding-dot"
-                data-state={
-                  index < stepIndex ? 'done' : index === stepIndex ? 'current' : 'todo'
-                }
-                aria-current={index === stepIndex ? 'step' : undefined}
-              />
-            ))}
-          </ol>
-          <span className="entei-onboarding-step-label">{stepText}</span>
-        </header>
+      <div className="entei-onboarding-stack">
+        {step === 'welcome' && (
+          <section
+            key="welcome"
+            className="entei-onboarding-section entei-onboarding-welcome"
+            data-testid="onboarding-step-welcome"
+          >
+            <div className="entei-onboarding-brand">
+              <span className="entei-onboarding-wordmark">{BRAND_NAME}</span>
+              <span className="entei-onboarding-credit">{t.brandCredit}</span>
+            </div>
 
-        <div key={step} className="entei-onboarding-step">
-          {step === 'welcome' && (
-            <section className="entei-onboarding-section" data-testid="onboarding-step-welcome">
-              <div className="entei-onboarding-brand">
-                <img
-                  className="entei-onboarding-emblem"
-                  src="/brand/emblem.svg"
-                  width={48}
-                  height={48}
-                  alt=""
-                  aria-hidden="true"
-                />
-                <span className="entei-onboarding-wordmark">{BRAND_NAME}</span>
-              </div>
-              <h1 className="entei-onboarding-title">{t.welcomeTitle}</h1>
-              <p className="entei-onboarding-description">{t.welcomeDescription}</p>
-              <div className="entei-onboarding-actions">
-                <SettingsButton fullWidth onClick={goToAccount}>
-                  {t.discordLogin}
-                </SettingsButton>
-                <a
-                  className="entei-onboarding-skip"
-                  href="/"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    onNavigate('/');
-                  }}
-                >
-                  {t.skipForNow}
-                </a>
-              </div>
-            </section>
-          )}
+            <div className="entei-onboarding-welcome-body">
+              <button
+                type="button"
+                className="entei-onboarding-discord"
+                data-testid="onboarding-discord-button"
+                onClick={mode === 'restore' ? goToRestore : goToAccount}
+              >
+                <span className="entei-onboarding-discord-text">{t.discordSignIn}</span>
+                <DiscordIcon />
+                <span className="entei-onboarding-discord-brand">Discord</span>
+              </button>
+              <p className="entei-onboarding-terms">{t.discordTerms}</p>
+            </div>
+          </section>
+        )}
 
-          {step === 'account' && (
-            <section className="entei-onboarding-section" data-testid="onboarding-step-account">
-              <h1 className="entei-onboarding-title">{t.accountTitle}</h1>
-              <div className="entei-onboarding-profile">
-                <img
-                  className="entei-onboarding-avatar"
-                  src={MOCK_AVATAR_SRC}
-                  width={64}
-                  height={64}
-                  alt={t.avatarAlt}
-                />
-                <div className="entei-onboarding-profile-text">
-                  <span className="entei-onboarding-display-name" data-testid="onboarding-display-name">
-                    {MOCK_DISPLAY_NAME}
-                  </span>
-                  <span className="entei-onboarding-confirm">{t.accountConfirm}</span>
-                </div>
-              </div>
+        {step === 'account' && (
+          <section
+            key="account"
+            className="entei-onboarding-section entei-onboarding-form-step"
+            data-testid="onboarding-step-account"
+          >
+            <div className="entei-onboarding-avatar-block">
+              <HexAvatar label={t.avatarPlaceholderAlt} />
+            </div>
 
-              <div className="entei-onboarding-field">
-                <label className="entei-onboarding-label" htmlFor="onboarding-username">
-                  {t.usernameLabel}
-                </label>
-                <input
-                  id="onboarding-username"
-                  className="entei-onboarding-input"
-                  type="text"
-                  value={MOCK_USERNAME}
-                  readOnly
-                  aria-describedby="onboarding-username-hint"
-                />
-                <p id="onboarding-username-hint" className="entei-onboarding-hint">
-                  {t.usernameReadOnlyHint}
-                </p>
-              </div>
-
+            <form
+              className="entei-onboarding-form"
+              noValidate
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitAccount();
+              }}
+            >
               <div className="entei-onboarding-field">
                 <label className="entei-onboarding-label" htmlFor="onboarding-nickname">
                   {t.nicknameLabel}
@@ -217,133 +230,122 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                   className="entei-onboarding-input"
                   type="text"
                   value={nickname}
-                  placeholder={t.nicknamePlaceholder}
                   autoComplete="nickname"
                   onChange={(e) => setNickname(e.target.value)}
-                  aria-describedby="onboarding-nickname-hint"
                 />
-                <p id="onboarding-nickname-hint" className="entei-onboarding-hint">
-                  {t.nicknameHint}
-                </p>
               </div>
 
-              <div className="entei-onboarding-actions">
-                <SettingsButton fullWidth onClick={goToPassword}>
-                  {t.continue}
-                </SettingsButton>
-                <button type="button" className="entei-onboarding-back" onClick={goToWelcome}>
-                  <ArrowLeft size={14} aria-hidden="true" />
-                  <span>{t.back}</span>
-                </button>
+              <div className="entei-onboarding-field">
+                <label
+                  className="entei-onboarding-label"
+                  data-invalid={usernameInvalid ? 'true' : undefined}
+                  htmlFor="onboarding-username"
+                >
+                  {usernameLabel}
+                </label>
+                <input
+                  id="onboarding-username"
+                  className="entei-onboarding-input"
+                  type="text"
+                  value={username}
+                  autoComplete="username"
+                  aria-invalid={usernameInvalid}
+                  onChange={(e) => {
+                    setUsername(e.target.value);
+                    if (fieldError === 'username') clearErrors();
+                  }}
+                />
               </div>
-            </section>
-          )}
 
-          {step === 'password' && (
-            <section className="entei-onboarding-section" data-testid="onboarding-step-password">
-              <h1 className="entei-onboarding-title">
-                {passwordMode === 'new' ? t.passwordTitleNew : t.passwordTitleRestore}
-              </h1>
-              <p className="entei-onboarding-description">
-                {passwordMode === 'new'
-                  ? t.passwordDescriptionNew
-                  : t.passwordDescriptionRestore}
-              </p>
-
-              <form
-                className="entei-onboarding-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  submitPassword();
-                }}
-              >
-                <div className="entei-onboarding-field">
-                  <label className="entei-onboarding-label" htmlFor="onboarding-password">
-                    {t.passwordLabel}
-                  </label>
-                  <input
-                    id="onboarding-password"
-                    className="entei-onboarding-input"
-                    type="password"
-                    value={password}
-                    placeholder={t.passwordPlaceholder}
-                    autoComplete={passwordMode === 'new' ? 'new-password' : 'current-password'}
-                    aria-invalid={error === t.passwordTooShort}
-                    aria-describedby={error ? 'onboarding-password-error' : undefined}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      if (error) setError(null);
-                    }}
-                  />
-                </div>
-
-                {passwordMode === 'new' && (
-                  <div className="entei-onboarding-field">
-                    <label className="entei-onboarding-label" htmlFor="onboarding-password-confirm">
-                      {t.passwordConfirmLabel}
-                    </label>
-                    <input
-                      id="onboarding-password-confirm"
-                      className="entei-onboarding-input"
-                      type="password"
-                      value={confirm}
-                      placeholder={t.passwordConfirmPlaceholder}
-                      autoComplete="new-password"
-                      aria-invalid={error === t.passwordMismatch}
-                      aria-describedby={error ? 'onboarding-password-error' : undefined}
-                      onChange={(e) => {
-                        setConfirm(e.target.value);
-                        if (error) setError(null);
-                      }}
-                    />
-                  </div>
-                )}
-
-                {passwordMode === 'new' && (
-                  <p className="entei-onboarding-notice">{t.passwordNotice}</p>
-                )}
-
-                {error && (
-                  <p
-                    id="onboarding-password-error"
-                    className="entei-onboarding-error"
-                    role="alert"
-                  >
-                    {error}
-                  </p>
-                )}
-
-                <div className="entei-onboarding-actions">
-                  <SettingsButton type="submit" fullWidth>
-                    {t.continue}
-                  </SettingsButton>
-                  <button type="button" className="entei-onboarding-back" onClick={goToAccount}>
-                    <ArrowLeft size={14} aria-hidden="true" />
-                    <span>{t.back}</span>
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
-
-          {step === 'complete' && (
-            <section className="entei-onboarding-section" data-testid="onboarding-step-complete">
-              <div className="entei-onboarding-check" aria-hidden="true">
-                <Check size={32} strokeWidth={2.5} />
+              <div className="entei-onboarding-field">
+                <label
+                  className="entei-onboarding-label"
+                  data-invalid={passwordInvalid ? 'true' : undefined}
+                  htmlFor="onboarding-password"
+                >
+                  {passwordLabel}
+                </label>
+                <input
+                  id="onboarding-password"
+                  className="entei-onboarding-input"
+                  type="password"
+                  value={password}
+                  autoComplete="new-password"
+                  aria-invalid={passwordInvalid}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldError === 'password') clearErrors();
+                  }}
+                />
               </div>
-              <h1 className="entei-onboarding-title">{t.completeTitle}</h1>
-              <p className="entei-onboarding-description">{t.completeDescription}</p>
-              <p className="entei-onboarding-greeting" data-testid="onboarding-complete-name">
-                {t.completeGreeting.replace('{name}', displayNickname)}
-              </p>
-              <div className="entei-onboarding-actions">
-                <SettingsButton fullWidth onClick={() => onNavigate('/')}>
-                  {t.start}
-                </SettingsButton>
+            </form>
+
+            <button
+              type="button"
+              className="entei-onboarding-submit"
+              data-testid="onboarding-submit-account"
+              onClick={submitAccount}
+            >
+              {t.continueLabel}
+            </button>
+          </section>
+        )}
+
+        {step === 'restore' && (
+          <section
+            key="restore"
+            className="entei-onboarding-section entei-onboarding-form-step"
+            data-testid="onboarding-step-restore"
+          >
+            <div className="entei-onboarding-avatar-block">
+              <HexAvatar label={t.avatarPlaceholderAlt} />
+              <span className="entei-onboarding-display-name" data-testid="onboarding-display-name">
+                {MOCK_DISPLAY_NAME}
+              </span>
+              <span className="entei-onboarding-handle">{MOCK_HANDLE}</span>
+            </div>
+
+            <form
+              className="entei-onboarding-form"
+              noValidate
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitRestore();
+              }}
+            >
+              <div className="entei-onboarding-field">
+                <label
+                  className="entei-onboarding-label"
+                  data-invalid={passwordInvalid ? 'true' : undefined}
+                  htmlFor="onboarding-password"
+                >
+                  {passwordLabel}
+                </label>
+                <input
+                  id="onboarding-password"
+                  className="entei-onboarding-input"
+                  type="password"
+                  value={password}
+                  autoComplete="current-password"
+                  aria-invalid={passwordInvalid}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldError === 'password') clearErrors();
+                  }}
+                />
               </div>
-            </section>
-          )}
-        </div>
+            </form>
+
+            <button
+              type="button"
+              className="entei-onboarding-submit"
+              data-testid="onboarding-submit-restore"
+              onClick={submitRestore}
+            >
+              {t.continueLabel}
+            </button>
+          </section>
+        )}
       </div>
 
       <div
@@ -352,11 +354,10 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
         aria-label={t.mockToggleLabel}
         data-testid="onboarding-mock-toggle"
       >
-        <span className="entei-onboarding-mock-label">MOCK</span>
         <button
           type="button"
           className="entei-onboarding-mock-btn"
-          aria-pressed={passwordMode === 'new'}
+          aria-pressed={mode === 'new'}
           onClick={() => selectMode('new')}
         >
           {t.mockModeNew}
@@ -364,7 +365,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
         <button
           type="button"
           className="entei-onboarding-mock-btn"
-          aria-pressed={passwordMode === 'restore'}
+          aria-pressed={mode === 'restore'}
           onClick={() => selectMode('restore')}
         >
           {t.mockModeRestore}
