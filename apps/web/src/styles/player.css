@@ -1360,8 +1360,11 @@ html.entei-player-immersive.entei-native-video
     background-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-dialog-close.entei-dialog-close--labelled:hover {
-  color: var(--entei-status-locked);
+/* Gold label hover — desktop pointers only (rule #2695: no sticky tap-gold). */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-dialog-close.entei-dialog-close--labelled:hover {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-dialog-header {
@@ -1806,18 +1809,6 @@ html.entei-player-immersive.entei-native-video
 .entei-controls-btn:focus-visible {
   outline: 3px solid var(--entei-focus-ring);
   outline-offset: 2px;
-}
-
-/* Status dot for Settings when no subtitles loaded */
-.entei-controls-status-dot {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background-color: var(--entei-gold-base);
-  position: absolute;
-  top: 6px;
-  right: 6px;
 }
 
 /* --- Two-row Bottom Bar ---
@@ -3231,10 +3222,11 @@ html.entei-player-immersive.entei-native-video
 
   /* Follow the layer's 8px inset above: the panel switcher keeps the same
      block inset as the top-right icon buttons, so their centreline still
-     matches in landscape. */
-  .entei-right-panel-select-trigger {
-    margin-block: var(--entei-space-8);
-  }
+     matches in landscape.
+     The rule itself lives AFTER the desktop base block below — the base
+     `margin: 16px 12px` has the same specificity and comes later in the
+     file, so a rule here lost the cascade and the switcher sat 16px down
+     (centreY 37.99 vs 29.98). See `landscape immersive: switcher centreline`. */
 
   /* Landscape: the top bar is wide, so let the name grow until the left
      edge of the top-right icon group (pickaxe) instead of capping it at a
@@ -4773,13 +4765,17 @@ html.entei-player-immersive .entei-player-audio-area {
     color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-right-panel-select-trigger:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-}
-
 .entei-right-panel-select-trigger:focus-visible {
   outline: 2px solid var(--entei-accent);
   outline-offset: -2px;
+}
+
+/* Desktop pointer only (rule #2695): a touch tap leaves a sticky :hover
+   background on the switcher until the user taps elsewhere. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-right-panel-select-trigger:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 /* `item-aligned` placement NEVER defines `--radix-select-trigger-width` (only
@@ -4798,8 +4794,9 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 /* Even 8px inset on all four sides of the dropdown: top/bottom from the
-   viewport, between the two panel items (already 8px), and before the action
-   group. Replaces the stock `p-1` (4px) for a balanced rhythm. */
+   viewport, and before the action group. Replaces the stock `p-1` (4px) for a
+   balanced rhythm. The gap BETWEEN the two panel items is 4px and comes from
+   the `[role='option'] + [role='option']` rule below, not from this inset. */
 .entei-right-panel-select-content [data-slot='select-viewport'] {
   padding: var(--entei-space-8);
 }
@@ -4809,7 +4806,7 @@ html.entei-player-immersive .entei-player-audio-area {
    Spacing lives on the items (not the viewport) so Radix's scroll/position
    math stays intact. */
 .entei-right-panel-select-content [role='option'] {
-  min-height: 44px;
+  min-height: var(--entei-touch-min);
   padding-block: 0;
   padding-inline: var(--entei-space-12);
   border-radius: var(--entei-radius-md);
@@ -4844,17 +4841,13 @@ html.entei-player-immersive .entei-player-audio-area {
 
 /* --- Subtitle actions: ONE ButtonGroup (Jimaku.cc | JimakuSync) that lives
    INSIDE the panel-switcher dropdown, under the two panel choices. The inset
-   (8px here + the viewport's 4px) keeps the group visually inside the popup
+   (8px here + the viewport's 8px) keeps the group visually inside the popup
    instead of hugging its bottom edge. --- */
 .entei-right-panel-dropdown-actions {
   display: flex;
   align-items: stretch;
   /* The action group gets a slightly larger top gap than the panel options. */
   margin-top: var(--entei-space-8);
-}
-
-.entei-right-panel-select-separator {
-  background-color: oklch(1 0 0deg / 0.12);
 }
 
 /* The group owns the single outer border + radius; the buttons inside stay
@@ -4897,10 +4890,6 @@ html.entei-player-immersive .entei-player-audio-area {
   border-left: 1px solid oklch(1 0 0deg / 0.12);
 }
 
-.entei-right-panel-action-btn:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-}
-
 .entei-right-panel-action-btn:focus-visible {
   outline: 2px solid var(--entei-accent);
   outline-offset: -2px;
@@ -4917,8 +4906,13 @@ html.entei-player-immersive .entei-player-audio-area {
   text-overflow: ellipsis;
 }
 
-/* Gold hover glow — desktop pointers only (rule #2695: no sticky tap-glare). */
+/* Gold hover glow — desktop pointers only (rule #2695: no sticky tap-glare).
+   The hover BACKGROUND lives here too, so a touch tap leaves no sticky fill. */
 @media (hover: hover) and (min-width: 768px) {
+  .entei-right-panel-action-btn:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+  }
+
   .entei-right-panel-action-btn:hover:not(:disabled),
   .entei-right-panel-action-btn:hover:not(:disabled) svg {
     color: var(--entei-status-locked);
@@ -5224,6 +5218,20 @@ html.entei-player-immersive .entei-player-audio-area {
      a lighter slab with a visible step under it. */
   .entei-right-panel-select-trigger {
     margin: 0;
+  }
+}
+
+/* --- Landscape immersive: switcher centreline (>=768px) ---
+   Moved here from the landscape block above: that copy had the SAME
+   specificity (0,1,0) as the desktop base `margin: 16px 12px` and lost the
+   cascade to it, so the switcher sat 16px down while the top-right icon
+   buttons sat 8px down (measured centreY 37.99 vs 29.98). Declared after the
+   base rule it wins, and the `min-width: 768px` guard keeps the phone
+   landscape layouts (which zero the margin on their own wrapper inset) out of
+   it. The whole rule set is unlayered, so no `!important` is needed. */
+@media (orientation: landscape) and (max-height: 500px) and (min-width: 768px) {
+  .entei-right-panel-select-trigger {
+    margin-block: var(--entei-space-8);
   }
 }
 

@@ -2165,7 +2165,7 @@
 
   .entei-settings-nav {
     flex: 0 0 auto;
-    width: 18rem;
+    width: var(--entei-settings-nav-width);
     /* The shell owns the height now, so the nav simply fills it. Sticky is kept
        for the mobile/flow fallback path. */
     position: sticky;
@@ -2289,7 +2289,7 @@
 
 @media (min-width: 1024px) {
   .entei-settings-nav {
-    width: 18rem;
+    width: var(--entei-settings-nav-width);
   }
 
   .entei-settings-shell[data-collapsed='true'] .entei-settings-nav {
@@ -2840,7 +2840,7 @@
     var(--entei-surface) var(--entei-space-36)
   );
   background-position: right bottom;
-  background-size: calc(100% - 18rem) 100%;
+  background-size: calc(100% - var(--entei-settings-nav-width)) 100%;
   background-repeat: no-repeat;
   pointer-events: none;
 }

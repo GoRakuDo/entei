@@ -200,3 +200,51 @@ describe('action-style buttons: mobile uses transient :active (<=1s fade)', () =
     );
   });
 });
+
+/**
+ * Second wave of the same contract (#2695): the player's panel switcher, its
+ * action group and the labelled dialog close, plus the Home timeline's post
+ * card, action pills and thread back card. All of them painted a persistent
+ * `:hover` fill / gold label that stayed lit after a finger tap.
+ *
+ * Contract: every one of those `:hover` rules must sit inside
+ * `@media (hover: hover) and (min-width: 768px)` — so a phone (no hover) and a
+ * narrow window (no desktop pointer) never match them at all.
+ */
+describe('player + timeline surfaces: desktop :hover is gated to hover-capable >=768px', () => {
+  const timelineCss = readStyles('timeline.css');
+
+  const PLAYER_SELECTORS = [
+    '.entei-right-panel-select-trigger:hover:not(:disabled)',
+    '.entei-right-panel-action-btn:hover:not(:disabled)',
+    '.entei-dialog-close.entei-dialog-close--labelled:hover',
+  ];
+  const TIMELINE_SELECTORS = [
+    '.entei-timeline-post:hover',
+    '.entei-timeline-action:hover:not(:disabled)',
+    '.entei-timeline-back:hover',
+  ];
+
+  it('player.css keeps the switcher / action group / labelled close hover in the gate', () => {
+    const gate = mediaBlocks(playerCss, DESKTOP_HOVER_GATE).join('\n');
+    for (const selector of PLAYER_SELECTORS) {
+      expect(gate, `gate block should declare ${selector}`).toContain(`${selector} {`);
+    }
+  });
+
+  it('timeline.css keeps the post / action / back hover in the gate', () => {
+    const gate = mediaBlocks(timelineCss, DESKTOP_HOVER_GATE).join('\n');
+    for (const selector of TIMELINE_SELECTORS) {
+      expect(gate, `gate block should declare ${selector}`).toContain(`${selector} {`);
+    }
+  });
+
+  it('no ungated :hover rule for these surfaces remains', () => {
+    for (const selector of PLAYER_SELECTORS) {
+      expectSelectorGated(playerCss, selector, DESKTOP_HOVER_GATE, 'player.css');
+    }
+    for (const selector of TIMELINE_SELECTORS) {
+      expectSelectorGated(timelineCss, selector, DESKTOP_HOVER_GATE, 'timeline.css');
+    }
+  });
+});

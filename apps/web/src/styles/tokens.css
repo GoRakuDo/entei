@@ -36,8 +36,10 @@
   /* Off-white — the single text color for the whole application, so body
      text is gentle on the eyes. --entei-text-primary aliases this token. */
   --entei-text-secondary: oklch(85.99% 0.071 282.16deg);
-  /* Footer, supplementary text. */
-  --entei-text-muted: lab(55 3 -30 / 1);
+  /* Footer, supplementary text. Converted from `lab(55 3 -30 / 1)` to OKLCH
+     (rule #1621: OKLCH only) — the equivalent colour reads slightly
+     blue-grey, one step dimmer than --entei-text-secondary. */
+  --entei-text-muted: oklch(61.73% 0.0825 268.54deg);
 
   /* --- 3. Interactive / Controls (ボタン・アクセント) --- */
   /* Primary accent, focus ring, active border (Discord Blurple). */
@@ -53,6 +55,12 @@
   /* --- 4. Gold / System Highlight (ゴールド・システム強調) --- */
   /* System label, locked status accent. */
   --entei-gold: oklch(85% 0.15 85deg);
+
+  /* --- 5. Status: Danger (エラー表示) --- */
+  /* Invalid-field label text. */
+  --entei-danger-text: oklch(66.81% 0.1852 23.56deg);
+  /* Invalid-input border. */
+  --entei-danger-border: oklch(62.56% 0.1933 23.03deg);
 
   /* --- Palette Primitives & Backward Compatibility Aliases ---
      Legacy names preserved so existing styles and custom themes do not break.
@@ -176,6 +184,11 @@
      gap ratio than the 75% content rule. */
   --entei-titlebar-glyph: 0.875rem;
   --entei-titlebar-glyph-gap: calc(var(--entei-titlebar-glyph) * 0.5);
+  /* Settings nav rail width on desktop (the two-pane settings shell). The
+     content pane's close-dock gradient subtracts exactly this width, so both
+     sides read the same value from here. */
+  --entei-settings-nav-width: 18rem;
+
   /* Desktop Home left sidebar (SNS-style nav) width. The rail is fixed and
      vertically centered; it reserves no space inside the main content, so the
      timeline stays centered in the viewport. */

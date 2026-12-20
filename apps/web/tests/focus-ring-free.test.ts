@@ -47,6 +47,27 @@ function componentFiles(dir = srcDir): string[] {
   return out;
 }
 
+/**
+ * Every .css file under src/ — `src/styles/*` AND the component / module
+ * stylesheets that live next to their component (ImmersionToolsDialog.css,
+ * AudioPlayer.css, the Yomitan module sheets). A focus rule in those files is
+ * as real as one in player.css, so the sweep below walks all of them.
+ */
+function styleFiles(dir = srcDir): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...styleFiles(full));
+      continue;
+    }
+    if (entry.name.endsWith('.css')) out.push(full);
+  }
+  return out;
+}
+
+const cssFiles = styleFiles();
+
 /** A `ring-*` utility token, anchored so `--entei-focus-ring` never matches. */
 const RING_UTILITY =
   /(?:^|[\s"'`*:])(?:[a-z0-9[\]-]+:)*ring-(?:0|1|2|4|8|inset|offset|\[|ring|black|white|current|transparent)/;
@@ -194,15 +215,20 @@ describe('global.css cannot paint a focus ring', () => {
     // border into the ring/accent colour, and must not paint a `0 0 0 Npx`
     // glow through box-shadow. This is what keeps the four border-colour
     // deletions (player.css x3, profile.css x1) and the two glow removals
-    // from creeping back in a future restyle.
+    // from creeping back in a future restyle. Scanned across EVERY stylesheet
+    // under src/ (the component / module sheets outside src/styles included),
+    // because those focus outlines are the ones the global guard neutralises
+    // without anyone noticing they were re-added.
     const focusBlocks: { selector: string; body: string }[] = [];
-    for (const name of readdirSync(stylesDir)) {
-      if (!name.endsWith('.css')) continue;
-      const css = readFile(resolve(stylesDir, name));
+    for (const file of cssFiles) {
+      const css = readFile(file);
       for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
         const selector = (match[1] ?? '').trim();
         if (!selector.includes(':focus')) continue;
-        focusBlocks.push({ selector: `${name} → ${selector}`, body: match[2] ?? '' });
+        focusBlocks.push({
+          selector: `${relative(srcDir, file)} → ${selector}`,
+          body: match[2] ?? '',
+        });
       }
     }
     expect(focusBlocks.length).toBeGreaterThan(40);
@@ -243,4 +269,47 @@ describe('global.css cannot paint a focus ring', () => {
       'timeline.css',
     ]);
   });
+});
+/**
+ * The same guarantee, one layer down: a stylesheet (not a component) can paint
+ * a focus ring with a Tailwind ARBITRARY-value utility — `focus-visible:shadow-[…]`
+ * paints the box-shadow ring, and `focus-visible:border-<colour>` repaints the
+ * border on focus. Both survive the component scan above because they are
+ * written in CSS (`@apply`, or a hand-written utility in a co-located sheet).
+ *
+ * Scanned across every `.css` file under `src` — the styles directory AND
+ * the co-located sheets, not just `src/styles` —
+ * because the co-located component / module sheets are exactly where such a
+ * utility would be copied in unnoticed. `focus-visible:border-transparent` is
+ * deliberately legal: it REMOVES a border on focus, it never paints one.
+ */
+describe('no Tailwind arbitrary focus ring in any stylesheet', () => {
+  const TAILWIND_FOCUS_SHADOW = /focus-visible:shadow-\[/;
+  const TAILWIND_FOCUS_BORDER = /focus-visible:border-(?!transparent)/;
+
+  it('the walk covers the co-located sheets too (sanity)', () => {
+    const relativeFiles = cssFiles.map((file) => relative(srcDir, file).replaceAll('\\', '/'));
+    expect(relativeFiles.length).toBeGreaterThan(10);
+    expect(relativeFiles).toContain('styles/player.css');
+    expect(relativeFiles.some((file) => !file.startsWith('styles/'))).toBe(true);
+  });
+
+  for (const [label, pattern] of [
+    ['focus-visible:shadow-[…] ring', TAILWIND_FOCUS_SHADOW],
+    ['focus-visible:border-<colour>', TAILWIND_FOCUS_BORDER],
+  ] as const) {
+    it(`no ${label} survives in any stylesheet under src`, () => {
+      const offenders: string[] = [];
+      for (const file of cssFiles) {
+        const text = readFile(file);
+        const match = text.match(pattern);
+        if (!match) continue;
+        const line = text.slice(0, match.index).split('\n').length;
+        offenders.push(
+          `${relative(srcDir, file).replaceAll('\\', '/')}:${line} → ${match[0]}`,
+        );
+      }
+      expect(offenders).toEqual([]);
+    });
+  }
 });

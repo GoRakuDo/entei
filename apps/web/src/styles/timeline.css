@@ -99,9 +99,9 @@
 }
 
 /* ===== INPUT GROUP (shadcn InputGroup, align="block-end") =====
- * One joined box owns only the hairline border and radius: the surface stays
- * transparent so the page wallpaper shows through. The textarea is a
- * borderless control at the top; the addon below it is the block-end footer.
+ * One joined box owns only the radius: the surface stays transparent so the
+ * page wallpaper shows through, and the box paints NO border of its own (the
+ * textarea is borderless too, so the composer reads as text on the page).
  * `data-slot` mirrors the official composition so the same DOM can later be
  * swapped for the registry components without changing the tests. Official
  * contract: the addon follows the control in DOM order so keyboard focus moves
@@ -174,10 +174,10 @@
   outline-offset: -2px;
 }
 
-/* Hand the outline over only where :has() can draw the replacement. The
-   border is deliberately left at its resting colour: forcing it transparent
-   here used to make the field's frame disappear on focus, which is itself a
-   visible change. */
+/* Hand the outline over only where :has() can draw the replacement. Nothing
+   here is a border change: the box paints no border at all (see the Input
+   group block above), so the frame is identical before and after keyboard
+   focus — only the transparent outline geometry moves to the wrapper. */
 @supports selector(:has(*)) {
   .entei-timeline-input-group
     > textarea:focus-visible:not([aria-invalid='true']) {
@@ -400,17 +400,23 @@
     var(--entei-ease-productive);
 }
 
-.entei-timeline-post:hover {
-  background-color: oklch(1 0 0 / 0.03);
+/* Desktop pointer only (rule #2695): a touch tap leaves the 3% wash on the
+   card until the user taps elsewhere. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-timeline-post:hover {
+    background-color: oklch(1 0 0 / 0.03);
+  }
 }
 
 /* Inner click surface: avatar + content column. Keeps the keyboard affordance
    (focus ring) on the readable content while the whole card handles pointer
-   clicks. Block padding only — an inline inset here would push the avatar off
-   the shared grid and make the page jump when a post opens. */
+   clicks. It deliberately declares NO block padding: the card above owns the
+   16px inset, and the 12px this rule used to add stacked with it to an
+   effective 28px, which pushed the first/last line of every post away from its
+   divider. An inline inset here would also push the avatar off the shared grid
+   and make the page jump when a post opens. */
 .entei-timeline-post-open {
   align-items: start;
-  padding-block: var(--entei-space-12);
   cursor: pointer;
 }
 
@@ -526,9 +532,13 @@
   flex-shrink: 0;
 }
 
-.entei-timeline-action:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-text);
+/* Desktop pointer only (rule #2695): a touch tap leaves the pill filled and its
+   label brightened until the user taps elsewhere. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-timeline-action:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
 }
 
 .entei-timeline-action:active {
@@ -582,9 +592,12 @@
     color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-timeline-back:hover {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-text);
+/* Desktop pointer only (rule #2695): no sticky fill on the back card. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-timeline-back:hover {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
 }
 
 .entei-timeline-back:active {
@@ -698,12 +711,13 @@
     padding: 0 var(--entei-space-24);
   }
 
-  /* Desktop: the TitleBar owns navigation (back/forward), so the thread
-     header is redundant — hide it entirely. Mobile keeps the card header. */
-  .entei-timeline-detail-head {
+  /* Desktop TAURI only: there the TitleBar owns navigation (back/forward), so
+     the thread header is redundant — hide it. The desktop BROWSER has no title
+     bar (TitleBar.astro hides it outside `html[data-tauri-desktop='true']`), so
+     the card header must stay as the only way back; mobile always keeps it. */
+  html[data-tauri-desktop='true'] .entei-timeline-detail-head {
     display: none;
   }
-
 }
 
 /* ===========================================================================
