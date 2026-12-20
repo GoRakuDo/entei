@@ -36,6 +36,18 @@ open = "5.4"
 # rendered in Win32 child windows above WebView2. Used with the borderless
 # (`decorations: false`) main window so Entei draws its own title bar.
 tauri-plugin-window-controls = "0.2.1"
+# In-process Freenet local node, started for the whole life of the app. The
+# Home timeline talks to it over `ws://127.0.0.1:7509/v1/contract/command`
+# (see apps/web/src/features/timeline/freenet-timeline.ts), so the node has to
+# run inside this process: Android forbids exec'ing a bundled binary from app
+# data (see project rule on Chaquopy), and a child process would not follow the
+# app's data dir or its lifetime.
+#
+# Local mode only uses the `redb` + `wasmtime-backend` defaults; it never joins
+# the ring, so no transport is started. The `freenet` crate's own binary
+# (`freenet local`) is NOT built by this dependency, only the library.
+freenet = { path = "../crates/freenet-core/crates/core" }
+anyhow = "1"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app
 # and its plugins emit) to logcat, so `adb logcat -s EnteiTrace` shows the

@@ -1,3 +1,4 @@
+mod freenet_node;
 mod trace;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -180,6 +181,12 @@ pub fn run() {
         // if the session never writes a trace entry.
         .setup(|app| {
             trace::purge_on_startup(app.handle());
+
+            // The Freenet local node runs for the whole app lifetime: the Home
+            // timeline's P2P half dials its WebSocket API. Started here (not
+            // lazily from a command) so the socket is up before the first
+            // timeline read, and non-blocking so startup never waits on it.
+            freenet_node::start(app.handle());
 
             // Build the main window in code so the window-controls plugin's
             // `WebviewWindowBuilder` extension can run: tauri.conf.json only
