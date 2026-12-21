@@ -324,7 +324,7 @@ fdev get-contract-id --code \
 
 - **subscribe は1本だけ**: `subscribe()` と `refresh()` は同じ `connect()` を共有するため、両方の継続が「未購読」を見て `api.subscribe()` を2回送りうる。stdlib のソケットは request id を持たないので2本目の応答が GET の応答を食う。`startSubscription()` を `subscribing` プロミスでメモ化し、失敗時のみ `null` に戻す。
 - **ソケット同一性**: `handler()` は1ソケット専属で、`holder.socket !== this.api` の遅延 `onOpen/onClose/onErr` は無視する（タイムアウトで捨てた旧ソケットの幽霊イベントが新セッションを落とさない）。`handleConnectionLost()` は `api` を null にした後にそのソケットを `disconnect()` する。
-- **60 s interval は接続中だけ**: `startRefreshLoop()` は購読成功時に起動する（オフラインで回り続けない）。
+- **60 s interval は接続中だけ**: `startRefreshLoop()` は購読成功時に起動し、セッションが死んだら止める。`handleConnectionLost()`（WS close / error）が `stopRefreshLoop()` を呼ぶので、切断中に interval が残って閉じたソケットへ毎分 `loadState()`（＝失敗する GET）を撃ち続けることはない。復帰は backoff の再接続が担い、購読し直した時点で interval が張り直される。
 - **`disconnect()` は最終**: 以後の `subscribe()` は `disposed` 判定で即 `false` を返し、interval も wake リスナーも作らない。
 
 ### 9.5 UI とトレース

@@ -22,6 +22,7 @@ import {
   FREENET_TIMELINE_CONTRACT_ID,
   FREENET_TIMELINE_RECONNECT_BASE_MS,
   FREENET_TIMELINE_RECONNECT_MAX_MS,
+  FREENET_TIMELINE_REFRESH_MS,
   FreenetTimelineClient,
   extractUpdateBytes,
   freenetPostToTimelinePost,
@@ -791,6 +792,30 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     sockets[0]?.handler.onErr?.({ cause: 'host error' });
     expect(client.isConnected).toBe(false);
     expect(sockets[0]?.closed).toBe(true);
+  });
+
+  it('stops the 60 s reconciliation loop when the node drops the socket', async () => {
+    const { client, sockets } = build({ posts: [post({ id: 'remote-1' })] });
+    expect(await client.subscribe(() => {})).toBe(true);
+    expect(sockets[0]?.getCalls).toBe(1);
+    // Connected: the reconciliation interval is the only timer armed.
+    expect(jest.getTimerCount()).toBe(1);
+
+    sockets[0]?.handler.onClose?.(1006, 'node went away');
+    await flush();
+    expect(client.isConnected).toBe(false);
+    // Offline: the interval is gone, so only the backoff timer is armed. A
+    // leaked interval would show up as a second timer here.
+    expect(jest.getTimerCount()).toBe(1);
+
+    // A whole reconciliation period passes while the node is away: the dropped
+    // socket must never be GETed again (one rejected GET per minute is exactly
+    // what a leaked interval produced), and the retry loop still recovers.
+    jest.advanceTimersByTime(FREENET_TIMELINE_REFRESH_MS);
+    await flush();
+    expect(sockets[0]?.getCalls).toBe(1);
+    expect(sockets.length).toBeGreaterThan(1);
+    expect(client.isConnected).toBe(true);
   });
 
   it('stays inert after disconnect(): no timers, no listeners, no socket', async () => {

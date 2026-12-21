@@ -175,8 +175,11 @@
 }
 
 .entei-onboarding-hex {
-  /* Contour comes from the shared `.entei-hex-avatar` (global.css); this only
-     picks the onboarding size. */
+  /* Contour comes from the shared `.entei-hex-avatar` (global.css + the
+     measured geometry in `ui/hex-avatar.tsx`); this only picks the onboarding
+     size. At this size the automatic rounding caps at 10 px instead of
+     following the box ratio, which is what keeps the shape a hexagon here
+     rather than a circle. */
   display: block;
   width: 7.5rem;
   height: 8.4rem;

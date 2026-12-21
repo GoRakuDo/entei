@@ -1,13 +1,29 @@
 /**
  * Tests for the shared rounded-hexagon avatar (`ui/hex-avatar`).
  * ---------------------------------------------------------------------------
- * The clipPath id used to be a single document-wide constant, so a page with
- * many avatars carried one duplicate id per instance. These tests pin the
- * per-instance contract: unique ids, and every `url(#…)` pointing at its own.
+ * Two contracts are pinned here:
+ *
+ * 1. **Per-instance clip ids.** The clipPath id used to be a single
+ *    document-wide constant, so a page with many avatars carried one duplicate
+ *    id per instance. Each instance now owns its own id and every `url(#…)`
+ *    points at it.
+ * 2. **The contour geometry.** The rounding is a PIXEL length, so the shape is
+ *    a function of the measured box (and of an explicit `radius`). The shipped
+ *    36 px avatar must keep its exact shape, a large box must cap the rounding
+ *    instead of turning into a circle, and a non-square box must round every
+ *    corner by the same number of px.
  */
 import { afterEach, describe, expect, it } from 'bun:test';
-import { cleanup, render } from '@testing-library/react';
-import { HexAvatar } from '@/components/ui/hex-avatar';
+import { act, cleanup, render } from '@testing-library/react';
+import {
+  HEX_AVATAR_AUTO_CUT_MAX_PX,
+  HEX_AVATAR_AUTO_CUT_RATIO,
+  HEX_AVATAR_FALLBACK_CLIP_PATH,
+  HexAvatar,
+  hexAvatarPath,
+  resolveHexAvatarCut,
+  type HexAvatarSize,
+} from '@/components/ui/hex-avatar';
 
 afterEach(cleanup);
 
@@ -15,6 +31,70 @@ afterEach(cleanup);
 function clipUrl(element: Element): string | undefined {
   // jsdom serialises the fragment as `url("#id")`, browsers as `url(#id)`.
   return /url\("?#([^)"]+)"?\)/.exec(element.getAttribute('style') ?? '')?.[1];
+}
+
+/** Every `x y` coordinate pair in a path, in draw order. */
+function coords(path: string): Array<[number, number]> {
+  return [...path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((match) => [
+    Number(match[1]),
+    Number(match[2]),
+  ]);
+}
+
+/** The fallback contour scaled to px, i.e. the shape shipped before measurement. */
+function shippedPathPx(size: HexAvatarSize): string {
+  return HEX_AVATAR_FALLBACK_CLIP_PATH.replace(
+    /(-?[\d.]+) (-?[\d.]+)/g,
+    (_match, x: string, y: string) =>
+      `${Number(x) * size.width} ${Number(y) * size.height}`,
+  );
+}
+
+/** The six vertices of a `size` box, in draw order. */
+function vertices({ width, height }: HexAvatarSize): Array<[number, number]> {
+  return [
+    [width / 2, 0],
+    [width, height / 4],
+    [width, (height * 3) / 4],
+    [width / 2, height],
+    [0, (height * 3) / 4],
+    [0, height / 4],
+  ];
+}
+
+function distance(a: [number, number], b: [number, number]): number {
+  return Math.hypot(b[0] - a[0], b[1] - a[1]);
+}
+
+/**
+ * Replace `ResizeObserver` with one whose callback the test fires by hand, so
+ * the measured contour can be exercised in jsdom (which reports a 0 × 0 box).
+ */
+function stubResizeObserver(): {
+  report: (size: HexAvatarSize) => void;
+  restore: () => void;
+} {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const original = globals.ResizeObserver;
+  const callbacks: Array<(entries: Array<{ contentRect: HexAvatarSize }>) => void> = [];
+  globals.ResizeObserver = class {
+    constructor(callback: (entries: Array<{ contentRect: HexAvatarSize }>) => void) {
+      callbacks.push(callback);
+    }
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  };
+  return {
+    report: (size) => {
+      act(() => {
+        for (const callback of callbacks) callback([{ contentRect: size }]);
+      });
+    },
+    restore: () => {
+      globals.ResizeObserver = original;
+    },
+  };
 }
 
 describe('HexAvatar', () => {
@@ -42,15 +122,46 @@ describe('HexAvatar', () => {
     });
   });
 
-  it('keeps the objectBoundingBox contour with its rounded joins', () => {
+  it('renders the fallback contour before the box has been measured', () => {
+    // jsdom reports a 0 × 0 box, so this is also the SSR / first-paint frame.
     const { container } = render(<HexAvatar />);
     const clip = container.querySelector('clipPath');
     expect(clip?.getAttribute('clipPathUnits')).toBe('objectBoundingBox');
     const shape = clip?.querySelector('path')?.getAttribute('d') ?? '';
-    expect(shape.startsWith('M0.661 0.0805')).toBe(true);
-    expect(shape.endsWith('Z')).toBe(true);
+    expect(shape).toBe(HEX_AVATAR_FALLBACK_CLIP_PATH);
     // Smooth rounded corners: the contour uses quadratic joins, not sharp vertices.
     expect(shape).toContain('Q');
+  });
+
+  it('switches to the measured contour once the box has a size', () => {
+    const stub = stubResizeObserver();
+    try {
+      const { container } = render(<HexAvatar className="entei-onboarding-hex" />);
+      stub.report({ width: 120, height: 134 });
+
+      const clip = container.querySelector('clipPath');
+      expect(clip?.getAttribute('clipPathUnits')).toBe('userSpaceOnUse');
+      const size = { width: 120, height: 134 };
+      expect(clip?.querySelector('path')?.getAttribute('d')).toBe(
+        hexAvatarPath(size, resolveHexAvatarCut(size)),
+      );
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it('applies an explicit radius in px', () => {
+    const stub = stubResizeObserver();
+    try {
+      const size = { width: 120, height: 134 };
+      const { container } = render(<HexAvatar radius={3} />);
+      stub.report(size);
+      const withRadius = container.querySelector('path')?.getAttribute('d');
+      expect(withRadius).toBe(hexAvatarPath(size, 3));
+      expect(withRadius).not.toBe(hexAvatarPath(size, resolveHexAvatarCut(size)));
+    } finally {
+      stub.restore();
+    }
   });
 
   it('renders the clipped empty box when there is no src', () => {
@@ -75,5 +186,114 @@ describe('HexAvatar', () => {
     const images = [...container.querySelectorAll('img')];
     expect(images[0]!.getAttribute('alt')).toBe('');
     expect(images[1]!.getAttribute('alt')).toBe('Kitsune');
+  });
+});
+
+describe('hex-avatar geometry', () => {
+  const home: HexAvatarSize = { width: 36, height: 36 };
+
+  it('keeps the 36 px Home avatar pixel-identical to the shipped contour', () => {
+    const cut = resolveHexAvatarCut(home);
+    // 0.18 × 36: the rounding of the shipped contour (it keeps 0.14 of the
+    // vertical edges straight), so nothing about the Home feed moves.
+    expect(cut).toBeCloseTo(6.48, 6);
+
+    const generated = coords(hexAvatarPath(home, cut));
+    const shipped = coords(shippedPathPx(home));
+    // Same contour, drawn from a different starting vertex.
+    expect(generated).toHaveLength(shipped.length - 1);
+    for (const [x, y] of shipped) {
+      expect(
+        generated.some(
+          ([gx, gy]) => Math.abs(gx - x) < 0.002 && Math.abs(gy - y) < 0.002,
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('caps the automatic rounding on a large box instead of following the ratio', () => {
+    const onboarding: HexAvatarSize = { width: 120, height: 134 };
+    expect(resolveHexAvatarCut(onboarding)).toBe(HEX_AVATAR_AUTO_CUT_MAX_PX);
+    // The uncapped ratio would round by ~21 px here — a circle, not a hexagon.
+    expect(Math.min(120, 134) * HEX_AVATAR_AUTO_CUT_RATIO).toBeGreaterThan(
+      HEX_AVATAR_AUTO_CUT_MAX_PX,
+    );
+    // Below the cap the ratio still applies (the Home avatar's size and up).
+    expect(resolveHexAvatarCut({ width: 48, height: 48 })).toBeCloseTo(
+      48 * HEX_AVATAR_AUTO_CUT_RATIO,
+      6,
+    );
+  });
+
+  it('takes an explicit radius over the automatic one', () => {
+    expect(resolveHexAvatarCut({ width: 120, height: 134 }, 3)).toBe(3);
+    expect(resolveHexAvatarCut({ width: 120, height: 134 }, 0)).toBe(0);
+    // A non-finite or negative radius falls back to the automatic rounding.
+    expect(resolveHexAvatarCut({ width: 120, height: 134 }, Number.NaN)).toBe(
+      HEX_AVATAR_AUTO_CUT_MAX_PX,
+    );
+    expect(resolveHexAvatarCut({ width: 120, height: 134 }, -4)).toBe(
+      HEX_AVATAR_AUTO_CUT_MAX_PX,
+    );
+  });
+
+  it('changes the contour when the radius changes', () => {
+    const auto = hexAvatarPath(home, resolveHexAvatarCut(home));
+    const sharper = hexAvatarPath(home, resolveHexAvatarCut(home, 2));
+    const rounder = hexAvatarPath(home, resolveHexAvatarCut(home, 5));
+    expect(sharper).not.toBe(auto);
+    expect(rounder).not.toBe(auto);
+    expect(sharper).not.toBe(rounder);
+    // A bigger radius starts the corner further from the vertex, so the first
+    // stop sits closer to the box edge (the straight run gets shorter).
+    expect(coords(rounder)[0]![0]).toBeLessThan(coords(sharper)[0]![0]);
+  });
+
+  it('keeps the rounding uniform in px on a non-square box', () => {
+    // A wide box: the vertical edges are 50 px and the diagonal ones 152 px.
+    // A ratio-based contour would stretch the corners with the aspect ratio.
+    const wide: HexAvatarSize = { width: 300, height: 100 };
+    const cut = resolveHexAvatarCut(wide);
+    expect(cut).toBe(HEX_AVATAR_AUTO_CUT_MAX_PX);
+
+    const points = coords(hexAvatarPath(wide, cut));
+    for (const vertex of vertices(wide)) {
+      const stops = points.filter((point) => {
+        const span = distance(point, vertex);
+        return span > 0.001 && span < cut * 1.5;
+      });
+      expect(stops).toHaveLength(2);
+      for (const stop of stops) expect(distance(stop, vertex)).toBeCloseTo(cut, 1);
+    }
+  });
+
+  it('clamps the cut so a straight run always survives', () => {
+    // 40 % of the 18 px vertical edge of a 36 px box = 7.2 px, whatever the
+    // caller asks for: two corners can never meet in the middle of an edge.
+    const clamped = hexAvatarPath(home, 7.2);
+    expect(hexAvatarPath(home, 100)).toBe(clamped);
+    expect(hexAvatarPath(home, 1_000)).toBe(clamped);
+    // Every contour stays inside its own box.
+    for (const [x, y] of coords(clamped)) {
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(x).toBeLessThanOrEqual(home.width);
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(y).toBeLessThanOrEqual(home.height);
+    }
+  });
+
+  it('draws the same box-covering hexagon as the fallback, just in px', () => {
+    const square: HexAvatarSize = { width: 100, height: 100 };
+    const shape = hexAvatarPath(square, resolveHexAvatarCut(square));
+    const corners = coords(shape);
+    for (const [x, y] of corners) {
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(x).toBeLessThanOrEqual(100);
+      expect(y).toBeLessThanOrEqual(100);
+    }
+    // Pointy top and bottom, flat left and right (the fallback's own layout).
+    expect(shape.startsWith('M')).toBe(true);
+    expect(shape.endsWith('Z')).toBe(true);
   });
 });

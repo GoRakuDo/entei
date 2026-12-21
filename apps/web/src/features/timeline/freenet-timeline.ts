@@ -734,6 +734,10 @@ export class FreenetTimelineClient {
     this.api = null;
     this.key = null;
     this.subscribed = false;
+    // A dead session has nothing to reconcile: leaving the 60 s interval armed
+    // would keep firing `loadState()` at a closed socket (one rejected GET per
+    // minute) for as long as the node stays away. The retry loop owns recovery.
+    this.stopRefreshLoop();
     this.settle(false);
     // `api` is cleared BEFORE closing so the socket's own onClose is recognised
     // as stale (see `handler`), and a socket that errored without closing is
@@ -838,13 +842,21 @@ export class FreenetTimelineClient {
   /**
    * Re-GET on a timer. Notifications can be lost (the node only forwards what
    * its peers push), so this reconciles the feed while the session is live. A
-   * closed socket is the retry loop's business, not this timer's.
+   * closed socket is the retry loop's business, not this timer's — which is why
+   * `handleConnectionLost()` stops it instead of letting it GET a dead socket.
    */
   private startRefreshLoop(): void {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = setInterval(() => {
       void this.loadState().then((posts) => this.emit(posts));
     }, FREENET_TIMELINE_REFRESH_MS);
+  }
+
+  /** Stop the reconciliation timer (idempotent). */
+  private stopRefreshLoop(): void {
+    if (this.refreshTimer === null) return;
+    clearInterval(this.refreshTimer);
+    this.refreshTimer = null;
   }
 
   /** Publish one post as a delta. `false` means the write did not happen. */
@@ -884,10 +896,7 @@ export class FreenetTimelineClient {
     this.subscribed = false;
     this.cancelReconnect();
     this.detachWakeListeners();
-    if (this.refreshTimer !== null) {
-      clearInterval(this.refreshTimer);
-      this.refreshTimer = null;
-    }
+    this.stopRefreshLoop();
     const api = this.api;
     this.api = null;
     this.key = null;
