@@ -56,6 +56,13 @@ export interface TimelinePost {
   id: string;
   authorName: string;
   authorHandle: string;
+  /**
+   * The author's Freenet identity id (base58 key-set id, docs §10.3), when this
+   * post carries one. Remote posts always do; local posts do when the device
+   * has an unlocked identity at publish time. It is what tells "my own post
+   * echoing back" from "someone else wrote the same text" (`mergeFeedPosts`).
+   */
+  authorId?: string;
   /** Bundled `/avatars/N.webp` path or a processed image data URL. */
   avatar: string;
   message: string;

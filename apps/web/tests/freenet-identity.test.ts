@@ -7,6 +7,8 @@
  *   the trace journal (neither the command name nor the password),
  * - the signing command is called with camelCase args and returns the parsed
  *   wire post (or `null` when Rust answers with something unusable),
+ * - the handle it sends is the one PINNED to the identity, so a profile rename
+ *   cannot make one key sign under two names,
  * - the status command is traced (it carries no secrets),
  * - Android (Tauri too) is treated as "no identity runtime" for ①.
  */
@@ -21,6 +23,11 @@ import {
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
+import {
+  IDENTITY_HANDLE_STORAGE_KEY,
+  pinIdentityHandle,
+  readIdentityHandle,
+} from '@/features/timeline/freenet-identity-handle';
 
 const STATUS = {
   exists: true,
@@ -76,6 +83,9 @@ function removeAndroidUserAgent() {
 
 beforeEach(() => {
   resetTraceState();
+  // The pinned handle lives in localStorage; a leaked pin from an earlier test
+  // would make the next one sign under the wrong name.
+  localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
 });
 
 afterEach(() => {
@@ -187,7 +197,7 @@ describe('traced commands (no secrets)', () => {
 
   it('returns null without a Tauri runtime', async () => {
     expect(await fetchFreenetIdentityStatus()).toBeNull();
-    expect(await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' })).toBeNull();
+    expect(await signFreenetPost({ created_at: 1, handle: '@x', message: 'm', authorId: null })).toBeNull();
   });
 
   it('locks through tracedInvoke', async () => {
@@ -198,12 +208,15 @@ describe('traced commands (no secrets)', () => {
 });
 
 describe('signFreenetPost', () => {
+  const AUTHOR_ID = STATUS.authorId;
+
   it('calls the Rust signer with camelCase args and parses the wire post', async () => {
     const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
     const signed = await signFreenetPost({
       created_at: 1_730_000_000_000,
       handle: '@yosia',
       message: 'こんにちは',
+      authorId: AUTHOR_ID,
     });
     expect(calls).toEqual([
       {
@@ -214,6 +227,45 @@ describe('signFreenetPost', () => {
     expect(signed).toEqual(SIGNED_POST);
   });
 
+  it('pins the handle on first use and keeps it after a profile rename', async () => {
+    installTauri({ freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }) });
+
+    // First publish: the profile's handle is pinned to this identity.
+    await signFreenetPost({
+      created_at: 1,
+      handle: '@first_name',
+      message: 'a',
+      authorId: AUTHOR_ID,
+    });
+    expect(readIdentityHandle(AUTHOR_ID)).toBe('@first_name');
+
+    // The reader renames the profile; the next post keeps the pinned name, so
+    // the same key never signs under two different names.
+    const second = installTauri({
+      freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }),
+    });
+    await signFreenetPost({
+      created_at: 2,
+      handle: '@renamed',
+      message: 'b',
+      authorId: AUTHOR_ID,
+    });
+    expect(second.calls[0]?.args.handle).toBe('@first_name');
+  });
+
+  it('does not reuse a handle pinned to a different identity', async () => {
+    pinIdentityHandle('someOtherIdentityId', '@theirs');
+    const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
+    await signFreenetPost({
+      created_at: 1,
+      handle: '@mine',
+      message: 'm',
+      authorId: AUTHOR_ID,
+    });
+    expect(calls[0]?.args.handle).toBe('@mine');
+    expect(readIdentityHandle(AUTHOR_ID)).toBe('@mine');
+  });
+
   it('returns null when the signed post is incomplete (old wire shape)', async () => {
     installTauri({
       freenet_timeline_sign_post: () => {
@@ -222,7 +274,7 @@ describe('signFreenetPost', () => {
       },
     });
     expect(
-      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
+      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm', authorId: AUTHOR_ID }),
     ).toBeNull();
   });
 
@@ -233,7 +285,14 @@ describe('signFreenetPost', () => {
       },
     });
     expect(
-      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
+      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm', authorId: AUTHOR_ID }),
+    ).toBeNull();
+  });
+
+  it('refuses to sign a blank handle', async () => {
+    installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
+    expect(
+      await signFreenetPost({ created_at: 1, handle: '   ', message: 'm', authorId: null }),
     ).toBeNull();
   });
 });

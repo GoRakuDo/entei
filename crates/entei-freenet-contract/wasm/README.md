@@ -23,11 +23,14 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C
 ```
 
-ピン留めしている箇所（**すべて同時に更新する**）:
+ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
 
-1. `src-tauri/src/freenet_node.rs` — `TIMELINE_CONTRACT_ID`
-2. `apps/web/src/features/timeline/freenet-timeline.ts` — `FREENET_TIMELINE_CONTRACT_ID`
-3. `apps/web/tests/freenet-timeline.test.ts` — 期待値
+1. `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — この WASM 自体（`--release` で再ビルドして差し替え）
+2. `src-tauri/src/freenet_node.rs` — `TIMELINE_CONTRACT_ID`
+3. 同上 — テストのピン留め値（`the_embedded_wasm_hashes_to_the_pinned_contract_id`）
+4. `apps/web/src/features/timeline/freenet-timeline.ts` — `FREENET_TIMELINE_CONTRACT_ID`
+5. `apps/web/tests/freenet-timeline.test.ts` — 期待値
+6. `docs/FREENET_SOCIAL_TIMELINE.md` — §6.4 と本文（この README の「現在のキー」も含む）
 
 ## 再ビルド手順（`crates/entei-freenet-contract/src/lib.rs` を変更したら必須）
 

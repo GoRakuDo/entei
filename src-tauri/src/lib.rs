@@ -185,6 +185,12 @@ pub fn run() {
             // local signing key used by the timeline. `create`/`unlock` take a
             // password, so the web layer calls them through the RAW `invoke`
             // (never `tracedInvoke`) and these commands never journal args.
+            //
+            // No capability entry today (this crate declares no app ACL
+            // manifest). REVISIT IF THAT EVER CHANGES: an app permission
+            // manifest would make these ACL-gated, and a missing entry would
+            // break signing silently — check every command below against
+            // `capabilities/*.json` at that point.
             freenet_identity::freenet_identity_status,
             freenet_identity::freenet_identity_create,
             freenet_identity::freenet_identity_unlock,

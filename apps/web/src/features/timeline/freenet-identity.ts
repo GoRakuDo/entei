@@ -25,6 +25,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
 import { parseSignedFreenetPost, type FreenetPost } from './freenet-timeline';
+import { resolveIdentityHandle } from './freenet-identity-handle';
 
 /** Public identity state (never contains key material). */
 export interface FreenetIdentityStatus {
@@ -119,23 +120,41 @@ export async function lockFreenetIdentity(): Promise<FreenetIdentityStatus | nul
 /** Inputs for one signed post (all public — the message is about to be public). */
 export interface SignTimelinePostInput {
   created_at: number;
+  /**
+   * The handle the post should carry. It is a CANDIDATE: the handle pinned to
+   * this identity wins (see `freenet-identity-handle.ts` for why a signed
+   * handle is fixed rather than re-derived from the profile), so a profile
+   * rename never changes what a signed post claims.
+   */
   handle: string;
   message: string;
+  /**
+   * The signer's identity id, from the status the caller already fetched.
+   * Passed in (not re-read here) so signing costs exactly one IPC round trip;
+   * `null` only when no identity is readable, in which case no pin applies.
+   */
+  authorId: string | null;
 }
 
 /**
  * `freenet_timeline_sign_post` — Rust computes the canonical id and payload,
  * signs it, and hands back the complete wire post. `null` means the post could
  * not be signed (locked identity, over-cap input, IPC failure).
+ *
+ * The handle is resolved here (not in Rust) because the pin lives with the
+ * profile store, which is the web layer's business: Rust only ever signs what
+ * it is handed, so the verifier's definition of the payload stays untouched.
  */
 export async function signFreenetPost(
   input: SignTimelinePostInput,
 ): Promise<FreenetPost | null> {
   if (!identityRuntimeAvailable()) return null;
+  const handle = resolveIdentityHandle(input.authorId, input.handle);
+  if (handle.length === 0) return null;
   try {
     const raw = await tracedInvoke('freenet_timeline_sign_post', {
       createdAt: input.created_at,
-      handle: input.handle,
+      handle,
       message: input.message,
     });
     return parseSignedFreenetPost(raw);

@@ -11,6 +11,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
+import { readLocalProfile } from '@/features/player/profile/profile-store';
+import {
+  IDENTITY_HANDLE_STORAGE_KEY,
+  readIdentityHandle,
+} from '@/features/timeline/freenet-identity-handle';
 
 const toast = vi.hoisted(() => ({
   error: vi.fn(),
@@ -84,6 +89,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
   removeTauri();
   removeAndroidUserAgent();
   document.documentElement.lang = '';
@@ -200,7 +206,74 @@ describe('onboarding identity (desktop Tauri)', () => {
     submitAccountForm('correct horse battery');
 
     expect(navigate).toHaveBeenCalledWith('/');
-    expect(calls).toHaveLength(0);
+    // No identity command: Android has no identity runtime in ①. (The profile
+    // upsert is not an identity call — the chosen name is saved on every
+    // platform, see `persistChosenName`.)
+    expect(calls.filter((call) => call.command.startsWith('freenet_identity'))).toHaveLength(0);
+    expect(calls.filter((call) => call.command === 'freenet_timeline_sign_post')).toHaveLength(0);
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('saves the chosen name to the profile BEFORE creating the identity', async () => {
+    const order: string[] = [];
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      'plugin:database|db_upsert_profile': () => {
+        order.push('profile');
+        return null;
+      },
+      freenet_identity_create: () => {
+        order.push('identity');
+        return STATUS;
+      },
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'agent' } });
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'Agen San' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(order).toEqual(['profile', 'identity']);
+    // The saved profile carries the chosen name, so the handle that gets pinned
+    // to the new identity is `@agen_san` rather than the placeholder profile.
+    expect(readLocalProfile().name).toBe('Agen San');
+    expect(readIdentityHandle(STATUS.authorId)).toBe('@agen_san');
+  });
+
+  it('falls back to the username for both the profile and the pinned handle', async () => {
+    // No nickname typed: the profile AND the pin must both come from the same
+    // resolved name, or the identity is pinned to a name the profile never had.
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    // The Discord reply pre-fills the nickname, so clear it first.
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'Kitsune X' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(readLocalProfile().name).toBe('Kitsune X');
+    expect(readIdentityHandle(STATUS.authorId)).toBe('@kitsune_x');
   });
 });

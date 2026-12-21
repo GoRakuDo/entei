@@ -194,6 +194,9 @@ describe('freenetPostToTimelinePost', () => {
       // The display name now comes from the signed `handle`, not `author`.
       authorName: '@yosia',
       authorHandle: '@yosia',
+      // The signing identity id travels with the post so `mergeFeedPosts` can
+      // tell our own echo from someone else's identical text.
+      authorId: post().author,
       avatar: FREENET_REMOTE_AVATAR,
       message: 'Freenet実証テスト',
       createdAt: 1_766_100_000_000,
@@ -207,6 +210,15 @@ describe('freenetPostToTimelinePost', () => {
     expect(converted.authorName).toBe('@kitsune_a9k2');
     expect(converted.authorHandle).toBe('@kitsune_a9k2');
     expect(converted.authorName).not.toBe(post().author);
+  });
+
+  it('uses the signed handle verbatim (the @ is not doubled)', () => {
+    // The composer derives `@slug` before signing, so the wire handle already
+    // carries the `@`; re-deriving it would render `@@slug`.
+    const converted = freenetPostToTimelinePost(post({ handle: '@yosia' }));
+    expect(converted.authorHandle).toBe('@yosia');
+    // A handle stored without the marker still renders as one.
+    expect(freenetPostToTimelinePost(post({ handle: 'yosia' })).authorHandle).toBe('@yosia');
   });
 
   it('defaults the avatar to the bundled set', () => {
@@ -354,12 +366,16 @@ describe('mergeFeedPosts', () => {
     expect(mine?.avatar).toBe('/avatars/4.webp');
   });
 
+  const MY_ID = 'myIdentityIdBase58xxxxxxxxxxxxxxxxxxxxxxxxxxx';
+  const OTHER_ID = 'otherIdentityIdBase58xxxxxxxxxxxxxxxxxxxxxxxx';
+
   /** The wire id is `blake3(author ‖ created_at_be ‖ message)`, so our own
    *  post echoing back has a DIFFERENT id than the local SQLite row. */
   function wireEchoOf(local: TimelinePost): TimelinePost {
     return freenetPostToTimelinePost(
       post({
         id: 'c'.repeat(64),
+        author: local.authorId ?? MY_ID,
         handle: local.authorHandle,
         message: local.message,
         created_at: local.createdAt,
@@ -372,6 +388,7 @@ describe('mergeFeedPosts', () => {
       id: 'local-1',
       authorName: 'Yosia',
       authorHandle: '@yosia',
+      authorId: MY_ID,
       avatar: '/avatars/4.webp',
       message: '自分の投稿',
       createdAt: 1_700_000_000_000,
@@ -380,6 +397,96 @@ describe('mergeFeedPosts', () => {
     const mine = merged.filter((item) => item.message === '自分の投稿');
     expect(mine).toHaveLength(1);
     expect(mine[0]?.id).toBe('local-1');
+  });
+
+  // After a restart the local row read back from storage has no `authorId`
+  // (it is only tagged in memory at publish time), but the device still knows
+  // its own identity — so the echo must still be recognised, or every own post
+  // would appear twice on every launch.
+  it('recognises our own echo after a restart, from the device identity', () => {
+    const localFromStorage: TimelinePost = {
+      id: 'local-1',
+      authorName: 'Yosia',
+      authorHandle: '@yosia',
+      avatar: '/avatars/4.webp',
+      message: '再起動後の投稿',
+      createdAt: 1_700_000_000_000,
+    };
+    const echo = freenetPostToTimelinePost(
+      post({
+        id: 'c'.repeat(64),
+        author: MY_ID,
+        handle: '@yosia',
+        message: '再起動後の投稿',
+        created_at: 1_700_000_000_000,
+      }),
+    );
+    const count = (posts: TimelinePost[]) =>
+      posts.filter((item) => item.message === '再起動後の投稿').length;
+    expect(count(mergeFeedPosts([localFromStorage], [echo]))).toBe(2);
+    expect(
+      count(mergeFeedPosts([localFromStorage], [echo], { selfAuthorId: MY_ID })),
+    ).toBe(1);
+    // Without knowing our identity the remote copy is kept (it is a real post
+    // by someone), never silently dropped.
+    expect(
+      count(mergeFeedPosts([localFromStorage], [echo], { selfAuthorId: null })),
+    ).toBe(2);
+  });
+
+  // The echo check must key on the SIGNING IDENTITY, not on the display fields.
+  // `handle` is self-declared, so a different person may legitimately post the
+  // same text at the same millisecond under the same handle; keying on
+  // `(createdAt, handle, message)` would silently swallow their post as "mine".
+  it('keeps another identity\u2019s post even when ms, handle and text all match', () => {
+    const local: TimelinePost = {
+      id: 'local-1',
+      authorName: 'Yosia',
+      authorHandle: '@yosia',
+      authorId: MY_ID,
+      avatar: '/avatars/4.webp',
+      message: '同じ文面',
+      createdAt: 1_700_000_000_000,
+    };
+    const impostor = freenetPostToTimelinePost(
+      post({
+        id: 'e'.repeat(64),
+        author: OTHER_ID,
+        handle: '@yosia',
+        message: '同じ文面',
+        created_at: 1_700_000_000_000,
+      }),
+    );
+    const count = (posts: TimelinePost[]) =>
+      posts.filter((item) => item.message === '同じ文面').length;
+    // Both with the local row tagged and with only the device identity known.
+    expect(count(mergeFeedPosts([local], [impostor]))).toBe(2);
+    expect(count(mergeFeedPosts([local], [impostor], { selfAuthorId: MY_ID }))).toBe(2);
+  });
+
+  it('never treats a local post without an identity id as the source of an echo', () => {
+    // Browser-mode / pre-identity rows carry no `authorId`; suppressing their
+    // remote twins would hide a real post.
+    const local: TimelinePost = {
+      id: 'local-1',
+      authorName: 'Yosia',
+      authorHandle: '@yosia',
+      avatar: '/avatars/4.webp',
+      message: '文面',
+      createdAt: 1_700_000_000_000,
+    };
+    const remote = [
+      freenetPostToTimelinePost(
+        post({
+          id: 'f'.repeat(64),
+          author: MY_ID,
+          handle: '@yosia',
+          message: '文面',
+          created_at: 1_700_000_000_000,
+        }),
+      ),
+    ];
+    expect(mergeFeedPosts([local], remote).filter((item) => item.message === '文面')).toHaveLength(2);
   });
 
   it('still shows another author\u2019s post that shares a timestamp and message', () => {

@@ -68,7 +68,6 @@ import {
   utf8Length,
 } from './freenet-limits';
 import {
-  deriveHandle,
   mergePostsById,
   mergeTimelinePosts,
   type TimelinePost,
@@ -237,11 +236,6 @@ export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
   return { id, author, handle, message, created_at: createdAt, pubkey, sig };
 }
 
-/** Validate and narrow one wire post; `null` when a required field is wrong. */
-function normalizePost(value: unknown): FreenetPost | null {
-  return parseSignedFreenetPost(value);
-}
-
 /**
  * Compare two strings by their UTF-8 bytes — the order the CONTRACT compares
  * them in (Rust `String` ordering is byte ordering). JavaScript's `<` compares
@@ -282,7 +276,7 @@ export function parseFreenetState(
   const list = Array.isArray(parsed) ? parsed : [parsed];
   const posts: FreenetPost[] = [];
   for (const item of list) {
-    const post = normalizePost(item);
+    const post = parseSignedFreenetPost(item);
     if (post !== null) posts.push(post);
   }
   return posts;
@@ -295,7 +289,14 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
     // `author` is now the identity id (base58 key-set hash), so the display
     // name comes from the signed `handle` instead.
     authorName: post.handle,
-    authorHandle: deriveHandle(post.handle),
+    // The wire handle is already `@slug` (`deriveHandle` output, computed by
+    // the composer before signing), so it is used verbatim — re-deriving it
+    // would double the `@`.
+    authorHandle: post.handle.startsWith('@') ? post.handle : `@${post.handle}`,
+    // The signing identity id. Only this id can tell "my own post echoing
+    // back" from "someone else posted the same text at the same millisecond"
+    // (`mergeFeedPosts`).
+    authorId: post.author,
     avatar: FREENET_REMOTE_AVATAR,
     message: post.message,
     createdAt: post.created_at,
@@ -364,26 +365,53 @@ export function mergeRemotePosts(
  * the local store's id is assigned by SQLite (or `local-…` in the browser),
  * while the wire id is the canonical `blake3(author ‖ created_at_be ‖ message)`
  * the signer computed (docs §10.3). So an id-only union would show every post
- * twice once it echoes back. A remote post is therefore treated as an echo of
- * a local post when its `(createdAt, handle, message)` triple matches one —
- * the content is identical by construction, since the signature covers all
- * three.
+ * twice once it echoes back.
+ *
+ * The echo test is therefore two-sided and identity-based:
+ *
+ *  1. a local post that carries an `authorId` claims `(createdAt, message, id)`;
+ *  2. with the device's own identity (`selfAuthorId`, from
+ *     `freenet_identity_status`) a remote post signed by that identity whose
+ *     `(createdAt, message)` matches a local post is also an echo — this is the
+ *     path that survives a restart, because a local row read back from storage
+ *     has no `authorId`.
+ *
+ * Keying on the SIGNING IDENTITY (never on the display fields alone) is
+ * deliberate: `handle` is self-declared, so a different person may legitimately
+ * post the same text in the same millisecond under the same handle, and a
+ * `(createdAt, handle, message)` key would silently swallow their post as
+ * "mine".
  */
+export interface MergeFeedOptions {
+  /**
+   * This device's Freenet identity id, when it has one. Lets an echo of our own
+   * post be recognised even when the local row predates the identity tag.
+   */
+  selfAuthorId?: string | null;
+}
+
 export function mergeFeedPosts(
   local: readonly TimelinePost[],
   remote: readonly TimelinePost[],
+  options: MergeFeedOptions = {},
 ): TimelinePost[] {
-  const localKeys = new Set(
-    local.map(
-      (post) => `${post.createdAt}\u0000${post.authorHandle}\u0000${post.message}`,
-    ),
-  );
-  const fresh = remote.filter(
-    (post) =>
-      !localKeys.has(
-        `${post.createdAt}\u0000${post.authorHandle}\u0000${post.message}`,
-      ),
-  );
+  const selfAuthorId = options.selfAuthorId ?? null;
+  const contentKey = (post: TimelinePost): string =>
+    `${post.createdAt}\u0000${post.message}`;
+  const claimedByAuthor = new Set<string>();
+  const localContents = new Set<string>();
+  for (const post of local) {
+    const content = contentKey(post);
+    localContents.add(content);
+    if (post.authorId !== undefined) {
+      claimedByAuthor.add(`${content}\u0000${post.authorId}`);
+    }
+  }
+  const fresh = remote.filter((post) => {
+    const content = contentKey(post);
+    if (claimedByAuthor.has(`${content}\u0000${post.authorId}`)) return false;
+    return !(selfAuthorId !== null && post.authorId === selfAuthorId && localContents.has(content));
+  });
   return mergeTimelinePosts(mergePostsById(local, fresh));
 }
 

@@ -61,10 +61,56 @@ const IDENTITY_DIR: &str = "freenet-identity";
 const IDENTITY_FILE: &str = "identity.json";
 /// File format version (bump = a new on-disk layout).
 const IDENTITY_VERSION: u32 = 1;
-/// Argon2id label recorded in the header. The numbers are the crate defaults
-/// (`Params::DEFAULT`), spelled out so an older file stays readable if the
-/// defaults ever move.
-const KDF_LABEL: &str = "argon2id:m=19456,t=2,p=1";
+/// The KDF parameters used when SEALING a new identity.
+///
+/// The header records whatever these were at seal time, and `open_identity`
+/// reads that record back — so raising these numbers later keeps every existing
+/// file readable instead of locking the user out of their own key material.
+const KDF_M_COST: u32 = argon2::Params::DEFAULT_M_COST;
+const KDF_T_COST: u32 = argon2::Params::DEFAULT_T_COST;
+const KDF_P_COST: u32 = argon2::Params::DEFAULT_P_COST;
+
+/// Format of the header's `kdf` string: `argon2id:m=<MiB blocks>,t=<passes>,p=<threads>`.
+/// Parsed (not just compared) on unlock, so the file itself carries the cost.
+const KDF_ALGORITHM: &str = "argon2id";
+
+/// Build the `kdf` header string for the given cost parameters.
+fn kdf_label(m_cost: u32, t_cost: u32, p_cost: u32) -> String {
+    format!("{KDF_ALGORITHM}:m={m_cost},t={t_cost},p={p_cost}")
+}
+
+/// The Argon2 cost parameters recorded in a header's `kdf` string.
+///
+/// Strict on purpose: an unparseable or out-of-range value is an error, never a
+/// silent fallback to the defaults (a fallback would derive the wrong key and
+/// report "wrong password" for a file that is merely newer than this build).
+fn parse_kdf(label: &str) -> Result<argon2::Params, String> {
+    let unsupported = || format!("unsupported kdf {label}");
+    let (algorithm, rest) = label.split_once(':').ok_or_else(unsupported)?;
+    if algorithm != KDF_ALGORITHM {
+        return Err(unsupported());
+    }
+    let mut m_cost: Option<u32> = None;
+    let mut t_cost: Option<u32> = None;
+    let mut p_cost: Option<u32> = None;
+    for field in rest.split(',') {
+        let (key, value) = field.split_once('=').ok_or_else(unsupported)?;
+        let parsed: u32 = value.parse().map_err(|_| unsupported())?;
+        match key {
+            "m" => m_cost = Some(parsed),
+            "t" => t_cost = Some(parsed),
+            "p" => p_cost = Some(parsed),
+            // An unknown key means the string came from a different format, not
+            // from this one with extra numbers — refuse rather than guess.
+            _ => return Err(unsupported()),
+        }
+    }
+    let (Some(m_cost), Some(t_cost), Some(p_cost)) = (m_cost, t_cost, p_cost) else {
+        return Err(unsupported());
+    };
+    argon2::Params::new(m_cost, t_cost, p_cost, None)
+        .map_err(|e| format!("invalid kdf {label}: {e}"))
+}
 /// Argon2 salt length.
 const SALT_LEN: usize = 16;
 /// XChaCha20-Poly1305 nonce length.
@@ -166,14 +212,16 @@ fn public_identity(seed: &[u8; SEED_LEN]) -> Result<(String, String), String> {
     Ok((author_id, hex_encode(&verifying.to_bytes())))
 }
 
-/// Argon2id stretch of `password` with `salt` into a 32-byte key.
-///
-/// The parameters are the crate defaults and match [`KDF_LABEL`].
-fn derive_key(password: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+/// Argon2id stretch of `password` with `salt` into a 32-byte key, using the
+/// cost parameters recorded in the identity file.
+fn derive_key(
+    password: &str,
+    salt: &[u8; SALT_LEN],
+    params: argon2::Params,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
     if password.len() > MAX_PASSWORD_LEN {
         return Err("password too long".to_string());
     }
-    let params = argon2::Params::DEFAULT;
     let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     argon
@@ -223,7 +271,7 @@ fn seal_identity(
 
     let header = IdentityHeader {
         version: IDENTITY_VERSION,
-        kdf: KDF_LABEL.to_string(),
+        kdf: kdf_label(KDF_M_COST, KDF_T_COST, KDF_P_COST),
         salt: hex_encode(&salt),
         nonce: hex_encode(&nonce_bytes),
         created_at,
@@ -231,7 +279,8 @@ fn seal_identity(
         pubkey_hex,
     };
     let aad = serde_json::to_vec(&header).map_err(|e| format!("header encode failed: {e}"))?;
-    let key = derive_key(password, &salt)?;
+    let params = parse_kdf(&header.kdf)?;
+    let key = derive_key(password, &salt, params)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
         .map_err(|_| "cipher init failed".to_string())?;
     let ciphertext = cipher
@@ -258,9 +307,9 @@ fn open_identity(file: &IdentityFile, password: &str) -> Result<Zeroizing<[u8; S
             file.header.version
         ));
     }
-    if file.header.kdf != KDF_LABEL {
-        return Err(format!("unsupported kdf {}", file.header.kdf));
-    }
+    // The cost parameters come from the FILE, not from this build's constants:
+    // a future build that raises them must still open today's files.
+    let params = parse_kdf(&file.header.kdf)?;
     let salt_bytes = hex_decode(&file.header.salt)?;
     let salt: [u8; SALT_LEN] = salt_bytes
         .as_slice()
@@ -273,7 +322,7 @@ fn open_identity(file: &IdentityFile, password: &str) -> Result<Zeroizing<[u8; S
         .map_err(|_| "invalid nonce length".to_string())?;
     let ciphertext = hex_decode(&file.ciphertext)?;
     let aad = serde_json::to_vec(&file.header).map_err(|e| format!("header encode failed: {e}"))?;
-    let key = derive_key(password, &salt)?;
+    let key = derive_key(password, &salt, params)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
         .map_err(|_| "cipher init failed".to_string())?;
     let plaintext = cipher
@@ -497,7 +546,7 @@ mod tests {
     fn sealed_identity_round_trips_with_the_right_password() {
         let file = seal_identity(&SEED, "correct horse battery staple", 1_730_000_000_000).unwrap();
         assert_eq!(file.header.version, 1);
-        assert_eq!(file.header.kdf, KDF_LABEL);
+        assert_eq!(file.header.kdf, kdf_label(KDF_M_COST, KDF_T_COST, KDF_P_COST));
         assert_eq!(file.header.created_at, 1_730_000_000_000);
         // The ciphertext is not the seed in disguise.
         assert_ne!(hex_decode(&file.ciphertext).unwrap(), SEED.to_vec());
@@ -599,17 +648,53 @@ mod tests {
     }
 
     #[test]
-    fn kdf_label_matches_the_argon2_defaults() {
-        let params = argon2::Params::DEFAULT;
-        assert_eq!(
-            KDF_LABEL,
-            format!(
-                "argon2id:m={},t={},p={}",
-                params.m_cost(),
-                params.t_cost(),
-                params.p_cost()
-            )
-        );
+    fn kdf_label_round_trips_through_the_parser() {
+        let label = kdf_label(KDF_M_COST, KDF_T_COST, KDF_P_COST);
+        assert_eq!(label, "argon2id:m=19456,t=2,p=1");
+        let params = parse_kdf(&label).unwrap();
+        assert_eq!(params.m_cost(), argon2::Params::DEFAULT.m_cost());
+        assert_eq!(params.t_cost(), argon2::Params::DEFAULT.t_cost());
+        assert_eq!(params.p_cost(), argon2::Params::DEFAULT.p_cost());
+    }
+
+    #[test]
+    fn the_parser_reads_other_costs_and_refuses_garbage() {
+        // A file sealed by a FUTURE build with a heavier cost still parses — this
+        // is the whole point of reading the header instead of comparing it.
+        let heavier = parse_kdf("argon2id:m=65536,t=3,p=2").unwrap();
+        assert_eq!((heavier.m_cost(), heavier.t_cost(), heavier.p_cost()), (65536, 3, 2));
+        // Unknown algorithm, unknown key, missing key, non-numeric, out of range.
+        assert!(parse_kdf("scrypt:m=1,t=1,p=1").is_err());
+        assert!(parse_kdf("argon2id:m=1,t=1,p=1,x=9").is_err());
+        assert!(parse_kdf("argon2id:m=1,t=1").is_err());
+        assert!(parse_kdf("argon2id:m=lots,t=1,p=1").is_err());
+        assert!(parse_kdf("argon2id").is_err());
+        assert!(parse_kdf("argon2id:m=1,t=0,p=1").is_err(), "t_cost 0 is out of range");
+    }
+
+    /// FORMAT FREEZE: a file sealed by the first shipped build, byte for byte.
+    ///
+    /// This is the regression that proves the on-disk format (field order, hex
+    /// encodings, Argon2id label, AEAD AAD) did not move: if any of them changes,
+    /// this exact bytes stop opening with the same password and every user's
+    /// existing key material is lost. Seed = 32 × `0x5a`, password `correct
+    /// horse battery staple`.
+    const FROZEN_IDENTITY_JSON: &str = include_str!("../tests/fixtures/freenet-identity-v1.json");
+    const FROZEN_PASSWORD: &str = "correct horse battery staple";
+
+    #[test]
+    fn a_previously_sealed_identity_file_still_opens() {
+        let file: IdentityFile = serde_json::from_str(FROZEN_IDENTITY_JSON).unwrap();
+        assert_eq!(file.header.version, IDENTITY_VERSION);
+        assert_eq!(file.header.kdf, kdf_label(KDF_M_COST, KDF_T_COST, KDF_P_COST));
+        let seed = open_identity(&file, FROZEN_PASSWORD).unwrap();
+        assert_eq!(*seed, [0x5a; SEED_LEN]);
+        // The frozen file's header must still describe the seed it holds.
+        let (author_id, pubkey_hex) = public_identity(&seed).unwrap();
+        assert_eq!(file.header.author_id, author_id);
+        assert_eq!(file.header.pubkey_hex, pubkey_hex);
+        // And the wrong password still fails closed.
+        assert!(open_identity(&file, "wrong password").is_err());
     }
 
     #[test]

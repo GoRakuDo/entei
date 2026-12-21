@@ -34,6 +34,13 @@ import {
   identityRuntimeAvailable,
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
+import { pinIdentityHandle } from '@/features/timeline/freenet-identity-handle';
+import {
+  readLocalProfile,
+  writeLocalProfile,
+  type LocalProfile,
+} from '@/features/player/profile/profile-store';
+import { deriveHandle } from '@/features/timeline/timeline-store';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
@@ -203,14 +210,38 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * and stays on the step. In the browser build and on Android the flow keeps
    * its original mock advance — Android is Tauri too but ① ships desktop only
    * (Rule #2694: Android is decided before `isTauri()`).
+   *
+   * `prepareProfile` runs BEFORE the identity is created, and only for the
+   * account step: the signed timeline handle is fixed to the identity on first
+   * publish (`freenet-identity-handle.ts`), so the profile must already carry
+   * the name the reader chose or that name is silently lost — leaving every
+   * later post attributed to the random placeholder profile name. It returns
+   * that name so the pin below uses exactly what was saved.
    */
-  const submitIdentity = (kind: 'create' | 'unlock') => {
+  const submitIdentity = (
+    kind: 'create' | 'unlock',
+    prepareProfile?: () => string,
+  ) => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
     identityPendingRef.current = true;
     void (async () => {
       try {
-        if (kind === 'create') await createFreenetIdentity(password);
-        else await unlockFreenetIdentity(password);
+        if (kind === 'create') {
+          // The name is resolved ONCE and used for both the profile write and
+          // the handle pin: deriving the pin from a different source than the
+          // saved profile is how the two drift apart.
+          const chosenName = prepareProfile?.() ?? '';
+          const status = await createFreenetIdentity(password);
+          // Pin the identity's signed handle now, from the profile that was just
+          // saved. Until ② (the profile contract) ships this pin is the only
+          // name this identity ever signs with, so it must not wait for the
+          // random placeholder that the first Home paint would otherwise see.
+          if (status.authorId !== null && chosenName.length > 0) {
+            pinIdentityHandle(status.authorId, deriveHandle(chosenName));
+          }
+        } else {
+          await unlockFreenetIdentity(password);
+        }
         clearErrors();
         onNavigate('/');
       } catch {
@@ -226,6 +257,26 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     return true;
   };
 
+  /**
+   * Persist the chosen display name into the local profile.
+   *
+   * Kept next to the identity write on purpose: the timeline handle is derived
+   * from `profile.name` (`deriveHandle`), and the handle is signed into every
+   * post, so a profile that does not hold this name at the moment the identity
+   * is pinned would leave the new identity stuck on a random placeholder name.
+   * Bio and avatar are left as they are — the dashboard owns those.
+   */
+  const persistChosenName = (): string => {
+    // The nickname is the display name; the username is the fallback when it was
+    // left empty, so an identity is never pinned to an empty (or placeholder)
+    // name after the reader typed one.
+    const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
+    if (name.length === 0) return '';
+    const current: LocalProfile = readLocalProfile();
+    writeLocalProfile({ ...current, name });
+    return name;
+  };
+
   const submitAccount = () => {
     if (username.trim().toLowerCase() === TAKEN_USERNAME) {
       setFieldError('username');
@@ -237,7 +288,8 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('short');
       return;
     }
-    if (submitIdentity('create')) return;
+    if (submitIdentity('create', persistChosenName)) return;
+    persistChosenName();
     clearErrors();
     onNavigate('/');
   };

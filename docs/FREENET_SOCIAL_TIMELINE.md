@@ -233,9 +233,9 @@ fdev get-contract-id --code \
 ### 7.2 wire ↔ フィードの変換
 
 - `parseFreenetState` は State（配列）でも delta（単一オブジェクト）でも受け、NUL パディングを除去し、壊れた JSON は `[]`、壊れた要素はその1件だけ捨てる。
-- 各 post はコントラクトと同じバイト上限（`message` 360B / `author` 64B）に `truncateUtf8` で切り詰める。文字単位で切るとサロゲートが壊れ、契約側で U+FFFD に化けるため code point 単位で切る。
-- 公開側（`timelinePostToFreenetPost`）も同じ上限で切り詰める。UI の投稿上限（`TIMELINE_POST_MAX_BYTES`）がコントラクトのバイト上限と同一なので、ここは旧ルールで保存された投稿を救うための保険（通常は何も切られない）。
-- `created_at`（epoch ms）→ `createdAt`。`author` は `authorName` に入れ、`authorHandle` は `deriveHandle`（`@` + 小文字スラッグ）、avatar は同梱の `/avatars/1.webp`。
+- 受信は **fail-closed**（`parseSignedFreenetPost`）。コントラクトと同じ検証を web でも先に行い、次のいずれかに当たる post は**表示せず drop** する: 旧形式（`handle`/`pubkey`/`sig` 欠如）、空フィールド、バイト上限超過（`message` 360B / `handle` 64B / `author` 64B / `pubkey` 128 hex / `sig` 512 hex）、`pubkey`/`sig` が小文字 hex でない。**切り詰めはしない** — 署名済みの本文を切ると「どの署名もカバーしていないテキスト」を表示することになるため。壊れた 1 件が他の post を巻き込むことはない（要素単位で drop）。
+- 送信側は JS で組み立てない。`freenet_timeline_sign_post`（Rust）が正準 id・正準 payload・署名を作り、返ってきた wire post をそのまま publish する（§10.3/§10.4）。
+- `created_at`（epoch ms）→ `createdAt`、`handle` → `authorName`/`authorHandle`（wire の handle は既に `@slug` なのでそのまま使う。`@` が無い場合のみ補う）、`author`（identity id）→ `authorId`、avatar は同梱の `/avatars/1.webp`。
 - リモート投稿は**永続化しない**（ネットワーク自体がストアなので、マウントごとに再取得する）。ローカル投稿は従来どおり localStorage / SQLite が真実源で、Freenet へは**追記のみ**。
 - **マージはローカル優先**（`mergeFeedPosts(local, remote)`）。自分の投稿がネットワークから戻ってくるときは wire のフィールドしか持たない（`author` = 派生ハンドル、アバターは既定）ので、remote 優先にすると60秒再 GET のたびに自分の投稿が `@handle` / `/avatars/1.webp` に書き換わる。remote は「この端末が知らない id」を埋めるためだけに使う。
 - `mergeRemotePosts` の同一 id 競合はコントラクトと同じ全順序 `(created_at, author, message)` で決める（文字列比較は UTF-8 バイト順。JS の `<` は UTF-16 順なので、絵文字と BMP 上位文字の間で Rust と判定がずれ、レプリカが分岐する）。
@@ -464,8 +464,9 @@ payload = u32be len(id)      || id
 
 **オンボーディング接続**:
 
-- `submitAccount`: `isTauri()` なら `freenet_identity_create(password)` を待ってから `onNavigate('/')`。失敗はトースト。ブラウザビルドは現行のモックのまま。
-- `submitRestore`: `freenet_identity_unlock(password)`。
+- `submitAccount`: `identityRuntimeAvailable()`（= `isTauri() && !isAndroid()`）なら、**先にプロフィール（`profile.name` ← 入力されたニックネーム／ユーザー名）を確定保存**してから `freenet_identity_create(password)` を待ち、成功したら署名 handle をその identity に pin して `onNavigate('/')`。失敗はトースト（ステップに留まる）。ブラウザビルドと Android は現行のモックのまま。
+- `submitRestore`: `identityRuntimeAvailable()` なら `freenet_identity_unlock(password)`。
+- **署名 handle は identity に固定する**（`apps/web/src/features/timeline/freenet-identity-handle.ts`、localStorage `entei.freenet.identity-handle.v1`、identity id ごと）。理由: handle は署名対象に含まれるので、投稿ごとに profile から再導出すると「同じ鍵が複数名で署名する」ことになり、§10.5 のプロフィール契約（LWW で名前を更新する）と矛盾する。改名はプロフィール契約の更新（②）で扱い、タイムラインの handle は初回 publish 時に固定する。`signFreenetPost` は pin 済み handle を優先し、pin が無ければ候補（`deriveHandle(profile.name)`）を pin して署名する。
 - 起動時（既存 identity あり・未解錠）: タイムラインの publish は**ローカル保存だけ行いネットワーク書き込みをスキップ**する。trace は `freenet_publish_no_identity`。トーストは出さない。
 
 ### 10.5 プロフィールコントラクト
@@ -513,7 +514,7 @@ payload = u32be len(id)      || id
 
 **切り離し可能か**: 可能。旧キーに残っているのは smoke / e2e のテスト投稿のみ。
 
-**更新が必要な箇所（5 箇所 + テスト）**:
+**更新が必要な箇所（キーを pin しているのは 6 箇所 + テスト）**:
 
 | # | ファイル | 行 | 内容 |
 | --- | --- | --- | --- |
@@ -610,3 +611,15 @@ payload = u32be len(id)      || id
 **テスト**: コントラクト 30 件、`src-tauri` lib 55 件（うち `freenet_identity` 12 件）、web 187 件（`freenet-timeline` 55 / `freenet-identity` 16 / onboarding 系 23 / timeline 系 93）、`astro check` 0 errors。
 
 **既知の注意（リポジトリ設定）**: ルート `.cargo/config.toml` が `target/` を全 crate で共有するため、`src-tauri` のビルド（独自の `Cargo.lock` で別バージョンの推移依存を解決）が直前に走っていると、`cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml` が「別インスタンスの型」で落ちることがある（本変更以前からある共有 target ディレクトリの性質）。その場合は `cargo clean -p entei-freenet-contract` してから実行する。
+
+### 10.10 レビュー反映（commit `ddf3493d` の後・2026-12-21）
+
+| 指摘 | 対応 |
+| --- | --- |
+| HIGH: `submitAccount` がプロフィールを保存せずに identity を作る | 保存を**先**に（`persistChosenName` → `writeLocalProfile`）、`create` 成功後に署名 handle を新 identity に **pin**。handle の意味（固定 vs 再導出）を `freenet-identity-handle.ts` の冒頭コメントに明記。テスト: `onboarding-identity.test.tsx`「saves the chosen name to the profile BEFORE creating the identity」（profile → identity の順と pin 値を固定）、`freenet-identity.test.ts`「pins the handle on first use…」「does not reuse a handle pinned to a different identity」 |
+| HIGH: `derive_key` が `Params::DEFAULT` 固定で `kdf` を読んでいない | `kdf` 文字列を `parse_kdf` で **parse** して `Params::new(m,t,p)` に渡す（`argon2id:m=…,t=…,p=…`）。未知 alg / 未知 key / 欠落 / 非数値 / 範囲外は **エラー**（既定への無言フォールバック禁止）。テスト: ラベルの round-trip、より重い将来コストの parse、不正文字列の拒否、**形式凍結フィクスチャ**（`src-tauri/tests/fixtures/freenet-identity-v1.json`、seed=32×`0x5a`、password=`correct horse battery staple`）が現行コードで復号できる回帰テスト |
+| MED: `mergeFeedPosts` のエコー判定が署名 identity を見ていない | 判定を identity ベースの二段に変更。(1) ローカル行が `authorId` を持つなら `(createdAt, message, authorId)` が一致する remote は echo、(2) `mergeFeedPosts(local, remote, { selfAuthorId })` に**この端末の identity id** を渡すと、その id が署名した remote で `(createdAt, message)` が一致するものも echo（再起動後にローカル行から `authorId` が消えても二重表示しないため）。`TimelinePost.authorId` を追加し `freenetPostToTimelinePost` が `author` から設定、`TimelineFeed` が署名後にローカル行へも設定。テスト: 同一 ms・同一 handle・同一本文の**別人**投稿が消えないこと、再起動（`authorId` 無しのローカル行）でも自分の echo が消えること |
+| docs drift | §7.2 を受信 fail-closed（drop、切り詰めなし）に更新し `timelinePostToFreenetPost` 参照を削除、§10.4 を `identityRuntimeAvailable()` とプロフィール先行保存に合わせ、§10.6 を「6 箇所 + テスト」に、`wasm/README.md` の pin 一覧を 6 箇所に修正 |
+| LOW | `normalizePost`（単なる転送）を削除して `parseSignedFreenetPost` を直接呼ぶ。`lib.rs` のコマンド登録に「capability manifest 追加時は要見直し」コメント |
+
+**表示の副次修正**: `freenetPostToTimelinePost` が `deriveHandle(handle)` していたため wire の `@yosia` が `@@yosia` になっていた。wire の handle をそのまま使い、`@` が無い場合のみ補う。

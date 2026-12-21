@@ -111,6 +111,13 @@ interface LocalAuthor {
   name: string;
   handle: string;
   avatar: string;
+  /**
+   * The Freenet identity id of this device, when it has one. Tagging the local
+   * post with it is what lets `mergeFeedPosts` recognise the network echo of
+   * this very post (see `freenet-timeline.ts`); without it the echo would show
+   * up twice.
+   */
+  authorId?: string;
 }
 
 /** Posts rendered before the user scrolls (the feed grows from here). */
@@ -351,6 +358,16 @@ export default function TimelineFeed() {
 
     let cancelled = false;
     void (async () => {
+      // The identity id is resolved here (one IPC round trip) rather than in the
+      // synchronous read above: it is only needed when publishing, and until it
+      // arrives the author is already complete for composing and rendering.
+      void (async () => {
+        const status = await fetchFreenetIdentityStatus();
+        if (cancelled) return;
+        const authorId = status?.authorId ?? undefined;
+        if (authorId === undefined) return;
+        setAuthor((current) => (current === null ? current : { ...current, authorId }));
+      })();
       await syncFromStorage();
       const state = await loadTimelineState();
       if (cancelled) return;
@@ -430,8 +447,14 @@ export default function TimelineFeed() {
 
   const t = getDictionary(locale).timeline;
   const feed = useMemo(
-    () => mergeFeedPosts(localPosts, remotePosts),
-    [localPosts, remotePosts],
+    // `selfAuthorId` lets an echo of our own post be recognised even when the
+    // local row has no identity tag (it was written before the identity was
+    // pinned, or read back from storage on the next launch).
+    () =>
+      mergeFeedPosts(localPosts, remotePosts, {
+        selfAuthorId: author?.authorId ?? null,
+      }),
+    [localPosts, remotePosts, author?.authorId],
   );
   const canPublish = clampTimelineMessage(draft).length > 0;
   const visiblePosts = useMemo(
@@ -677,8 +700,11 @@ export default function TimelineFeed() {
    *
    * Signing is done in Rust (docs §10.3/§10.4): the JS layer never builds the
    * canonical payload, it hands over the public fields and publishes the wire
-   * post the identity command returns. Without an unlocked identity the post
-   * stays local-only — no toast, just a `freenet_publish_no_identity` trace.
+   * post the identity command returns. The handle is the one PINNED to this
+   * identity (`freenet-identity-handle.ts`), so a later profile rename cannot
+   * make the same key sign under a second name. Without an unlocked identity
+   * the post stays local-only — no toast, just a
+   * `freenet_publish_no_identity` trace.
    */
   const publishToFreenet = useCallback((post: TimelinePost) => {
     const client = freenetRef.current;
@@ -693,11 +719,19 @@ export default function TimelineFeed() {
         created_at: post.createdAt,
         handle: post.authorHandle,
         message: post.message,
+        authorId: status.authorId,
       });
       if (signed === null) {
         trace('home', 'freenet_sign_failed', { postId: post.id });
         return;
       }
+      // Tag the local row with the signing identity so its network echo is
+      // recognised as the same post instead of appearing a second time.
+      setLocalPosts((current) =>
+        current.map((item) =>
+          item.id === post.id ? { ...item, authorId: signed.author } : item,
+        ),
+      );
       const published = await client.publishPost(signed);
       trace('home', 'freenet_publish', { postId: post.id, published });
     })();

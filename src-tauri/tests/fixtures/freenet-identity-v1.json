@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "kdf": "argon2id:m=19456,t=2,p=1",
+  "salt": "3588259005177096ebc0d584a2b7a33c",
+  "nonce": "1f7c6945cac317c3d1055d30b0480eb097556a4c7425ee77",
+  "created_at": 1730000000000,
+  "author_id": "FvqMkhBQKFbBg26F25sAwC7LkXVyDwz8XNu9hy4Knq1P",
+  "pubkey_hex": "000100000020d125c85ab1171d53e0da031c729d75acee07334f3b0efe4258ce71e9551cfddc",
+  "ciphertext": "91c213843420c369f03c6d8bedf60a6684eb02f855719156a88ff0b1a44e02688daced25aa5dea0ae374545fd95543d3"
+}
