@@ -688,7 +688,7 @@ export const en: Dictionary = {
     noComments: 'No replies yet',
   },
   onboarding: {
-    brandCredit: 'by GoRakudo',
+    brandCredit: 'by GoRakuDo',
     discordSignIn: 'Sign in with Discord',
     discordTerms:
       '*By pressing "Sign in" you agree to our terms and conditions, written or otherwise.',

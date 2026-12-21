@@ -685,7 +685,7 @@ export const ja: Dictionary = {
     noComments: 'まだ返信はありません',
   },
   onboarding: {
-    brandCredit: 'GoRakudo 作',
+    brandCredit: 'GoRakuDo 作',
     discordSignIn: 'Discord でサインイン',
     discordTerms:
       '※「サインイン」を押すと、当社の規定に同意したものとみなされます。',

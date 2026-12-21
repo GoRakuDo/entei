@@ -687,7 +687,7 @@ export const id: Dictionary = {
     noComments: 'Belum ada balasan',
   },
   onboarding: {
-    brandCredit: 'oleh GoRakudo',
+    brandCredit: 'oleh GoRakuDo',
     discordSignIn: 'Masuk dengan Discord',
     discordTerms:
       '*Dengan menekan "Sign in" Anda menyetujui ketentuan dan aturan kami secara tertulis maupun tidak tertulis.',

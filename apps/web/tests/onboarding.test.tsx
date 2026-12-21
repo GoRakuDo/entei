@@ -64,7 +64,7 @@ describe('onboarding welcome step', () => {
 
     expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
     expect(screen.getByText('ENTEI')).toBeInTheDocument();
-    expect(screen.getByText('GoRakudo 作')).toBeInTheDocument();
+    expect(screen.getByText('GoRakuDo 作')).toBeInTheDocument();
     expect(screen.getByTestId('onboarding-discord-button')).toBeInTheDocument();
     expect(
       screen.getByText(
@@ -282,7 +282,7 @@ describe('onboarding locale', () => {
     setLocale('en');
     render(<OnboardingApp />);
 
-    expect(screen.getByText('by GoRakudo')).toBeInTheDocument();
+    expect(screen.getByText('by GoRakuDo')).toBeInTheDocument();
     expect(
       screen.getByText(
         '*By pressing "Sign in" you agree to our terms and conditions, written or otherwise.',
@@ -294,7 +294,7 @@ describe('onboarding locale', () => {
     setLocale('id');
     render(<OnboardingApp />);
 
-    expect(screen.getByText('oleh GoRakudo')).toBeInTheDocument();
+    expect(screen.getByText('oleh GoRakuDo')).toBeInTheDocument();
     clickDiscord();
     expect(screen.getByLabelText('Nama Panggilan')).toBeInTheDocument();
     expect(screen.getByLabelText('Nama Pengguna')).toBeInTheDocument();
