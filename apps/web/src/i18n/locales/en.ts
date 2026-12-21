@@ -690,6 +690,7 @@ export const en: Dictionary = {
   onboarding: {
     brandCredit: 'by GoRakuDo',
     discordSignIn: 'Sign in with Discord',
+    discordSignInWaiting: 'Waiting for Discord…',
     discordTerms:
       '*By pressing "Sign in" you agree to our terms and conditions, written or otherwise.',
     avatarPlaceholderAlt: 'Profile picture placeholder',

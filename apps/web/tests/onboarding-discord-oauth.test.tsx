@@ -12,8 +12,11 @@
  *   instead of failing the sign-in
  * - a failed or malformed reply shows the error toast and stays on welcome
  *   (never a silent mock fallback)
- * - the pill is disabled while the flow is open (no double sign-in)
+ * - the pill is disabled while the flow is open (no double sign-in) and its
+ *   label switches to the waiting copy
  * - in a plain browser the mock step advance is untouched and no IPC happens
+ * - on Android (Tauri too) the mock step advance is kept: the native flow
+ *   cannot open a browser there
  * - `?mode=restore` never starts OAuth
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
@@ -63,6 +66,18 @@ function removeTauri() {
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
 }
 
+/** Pretend the webview is the Android one (same signal `isAndroid()` reads). */
+function installAndroidUserAgent() {
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: 'Mozilla/5.0 (Linux; Android 11; Entei) AppleWebKit/537.36',
+  });
+}
+
+function removeAndroidUserAgent() {
+  delete (window.navigator as unknown as Record<string, unknown>).userAgent;
+}
+
 function clickDiscord() {
   const button = screen.getByTestId('onboarding-discord-button');
   fireEvent.click(button);
@@ -82,6 +97,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   removeTauri();
+  removeAndroidUserAgent();
   document.documentElement.lang = '';
 });
 
@@ -172,6 +188,8 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     const button = clickDiscord();
     expect(button).toBeDisabled();
     expect(button).toHaveAttribute('aria-busy', 'true');
+    // The label says what is actually happening, not "sign in" again.
+    expect(button).toHaveTextContent('Discord で確認中…');
 
     fireEvent.click(button);
     expect(calls).toHaveLength(1);
@@ -180,6 +198,20 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
       deferred.resolve(IDENTITY);
     });
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+  });
+
+  it('keeps the mock path on Android, where the native flow cannot run', () => {
+    // Android is ALSO Tauri: without the Android branch first, the pill would
+    // invoke a command that cannot open a browser and dead-end the step.
+    installAndroidUserAgent();
+    const { calls } = installTauri({ discord_oauth_start: () => IDENTITY });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+    expect(calls).toHaveLength(0);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it('never starts OAuth from the restore variant', () => {

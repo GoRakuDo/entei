@@ -768,6 +768,8 @@ export interface Dictionary {
     /** "ENTEI" wordmark credit line under the logo. */
     brandCredit: string;
     discordSignIn: string;
+    /** Pill label while the native OAuth flow waits for the browser. */
+    discordSignInWaiting: string;
     discordTerms: string;
     avatarPlaceholderAlt: string;
     nicknameLabel: string;

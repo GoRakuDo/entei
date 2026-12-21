@@ -27,7 +27,7 @@ import { CircleAlert, Eye, EyeOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
-import { isTauri } from '@/features/player/tauri-bridge';
+import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -142,6 +142,12 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   /** True while the native OAuth flow is open — the pill is disabled, not hidden. */
   const [discordPending, setDiscordPending] = useState(false);
+  /**
+   * Double-start guard for the sign-in. A ref (not the state above): the state
+   * update is asynchronous, so two clicks landing in the same tick would both
+   * see `false` and start two OAuth flows on one port.
+   */
+  const discordSignInRef = useRef(false);
   /** First focusable field of the current step (focus lands here on step change). */
   const firstFieldRef = useRef<HTMLInputElement | null>(null);
 
@@ -219,17 +225,23 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * step advance). Inside Tauri: the real OAuth2 + PKCE flow, and its reply
    * seeds the account step. A failure shows a toast and stays on the welcome
    * step — falling back to the mock would silently pretend a sign-in worked.
+   *
+   * Android is ALSO Tauri, but the native flow opens the system browser through
+   * `open::that` and binds the loopback callback, which that platform does not
+   * support — so Android has to be decided BEFORE `isTauri()` (Rule #2694) and
+   * keeps the mock step advance instead of dead-ending on the welcome step.
    */
   const startDiscordSignIn = () => {
     if (mode === 'restore') {
       goToRestore();
       return;
     }
-    if (!isTauri()) {
+    if (isAndroid() || !isTauri()) {
       goToAccount();
       return;
     }
-    if (discordPending) return;
+    if (discordSignInRef.current) return;
+    discordSignInRef.current = true;
     setDiscordPending(true);
     void (async () => {
       try {
@@ -247,6 +259,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
           icon: <CircleAlert aria-hidden="true" />,
         });
       } finally {
+        discordSignInRef.current = false;
         setDiscordPending(false);
       }
     })();
@@ -297,7 +310,9 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 aria-busy={discordPending}
                 onClick={startDiscordSignIn}
               >
-                <span className="entei-onboarding-discord-text">{t.discordSignIn}</span>
+                <span className="entei-onboarding-discord-text">
+                  {discordPending ? t.discordSignInWaiting : t.discordSignIn}
+                </span>
                 <DiscordIcon />
                 <span className="entei-onboarding-discord-brand">Discord</span>
               </button>

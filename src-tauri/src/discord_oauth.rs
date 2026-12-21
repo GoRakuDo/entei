@@ -234,7 +234,7 @@ async fn save_avatar(
     stem: &str,
     url: &str,
 ) -> Result<PathBuf, String> {
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -260,11 +260,17 @@ async fn save_avatar(
         ensure_avatar_size(usize::try_from(length).unwrap_or(usize::MAX))?;
     }
 
-    let bytes = response
-        .bytes()
+    // Streamed with a running total: a body that never ends (or lies about its
+    // length) is cut at the cap instead of being buffered whole in memory.
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| format!("failed to read the Discord avatar: {error}"))?;
-    ensure_avatar_size(bytes.len())?;
+        .map_err(|error| format!("failed to read the Discord avatar: {error}"))?
+    {
+        bytes.extend_from_slice(&chunk);
+        ensure_avatar_size(bytes.len())?;
+    }
     if !looks_like_image(extension, &bytes) {
         return Err("the Discord avatar is not a valid image".to_string());
     }
@@ -275,10 +281,17 @@ async fn save_avatar(
     let staging = directory.join(format!("{stem}.{extension}.part"));
     std::fs::write(&staging, &bytes)
         .map_err(|error| format!("failed to save the Discord avatar: {error}"))?;
-    std::fs::rename(&staging, &path).map_err(|error| {
-        let _ = std::fs::remove_file(&staging);
-        format!("failed to move the Discord avatar into place: {error}")
-    })?;
+    // Windows `fs::rename` refuses an existing destination, and a second
+    // sign-in (or a leftover file with another extension) can create one
+    // between the lookup and this rename — so drop the old file and retry once.
+    if let Err(first) = std::fs::rename(&staging, &path) {
+        std::fs::remove_file(&path)
+            .map_err(|_| format!("failed to move the Discord avatar into place: {first}"))?;
+        std::fs::rename(&staging, &path).map_err(|error| {
+            let _ = std::fs::remove_file(&staging);
+            format!("failed to move the Discord avatar into place: {error}")
+        })?;
+    }
     Ok(path)
 }
 
@@ -436,8 +449,14 @@ fn write_page(stream: &mut TcpStream, status: &str, page: &str) -> Result<(), St
 
 /// Serve one loopback connection.
 ///
-/// `Ok(Some(code))` — the real callback arrived. `Ok(None)` — an unrelated
-/// request (a favicon fetch, a probe); the listener keeps waiting.
+/// `Ok(Some(code))` — the real callback arrived. `Ok(None)` — a request that
+/// is NOT the user's redirect: a favicon fetch, a probe, a malformed query or a
+/// callback carrying a foreign `state`. It is answered and IGNORED, because the
+/// listener is a public loopback port that any local process or web page can
+/// hit — one stray request must not end the sign-in.
+///
+/// `Err(_)` — the user really refused (`Denied`). That is the only connection
+/// outcome that aborts the wait.
 fn handle_connection(stream: &mut TcpStream, expected_state: &str) -> Result<Option<String>, String> {
     let mut request_line = String::new();
     let read = {
@@ -452,22 +471,27 @@ fn handle_connection(stream: &mut TcpStream, expected_state: &str) -> Result<Opt
     }
 
     let target = request_line.split_whitespace().nth(1).unwrap_or("/");
-    let Some(query) = target.strip_prefix("/callback?") else {
+    // `/callback` (no query) and `/callback?foo=1` both reach the parser, which
+    // rejects them: they are answered with a 400 and ignored like any other
+    // stray request.
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path != "/callback" {
         // Not our redirect (favicon, a probe): answer and keep waiting. A
         // failed write here is a browser that already hung up, which must not
         // end the sign-in.
         let _ = write_page(stream, "404 Not Found", FAILURE_PAGE);
         return Ok(None);
-    };
+    }
 
     // Every failure path still ANSWERS the browser, so the user never sees a
     // connection reset in the middle of a sign-in. Write failures are ignored:
     // the outcome below (not the page delivery) decides the sign-in.
     let outcome = match parse_callback_query(query) {
         Ok(outcome) => outcome,
-        Err(message) => {
+        Err(_) => {
+            // `/callback` or `/callback?foo=1`: not something Discord sent.
             let _ = write_page(stream, "400 Bad Request", FAILURE_PAGE);
-            return Err(message);
+            return Ok(None);
         }
     };
 
@@ -478,15 +502,16 @@ fn handle_connection(stream: &mut TcpStream, expected_state: &str) -> Result<Opt
         }
         CallbackOutcome::Code { code, state } => {
             // Verified BEFORE the success page is written, so a forged callback
-            // never gets a "you are signed in" page.
+            // never gets a "you are signed in" page — and, like any other
+            // non-matching request, it does not end the wait either.
             match verify_state(&state, expected_state) {
                 Ok(()) => {
                     let _ = write_page(stream, "200 OK", SUCCESS_PAGE);
                     Ok(Some(code))
                 }
-                Err(message) => {
+                Err(_) => {
                     let _ = write_page(stream, "400 Bad Request", FAILURE_PAGE);
-                    Err(message)
+                    Ok(None)
                 }
             }
         }
@@ -935,15 +960,53 @@ mod tests {
     }
 
     #[test]
-    fn the_callback_server_rejects_a_foreign_state() {
+    fn the_callback_server_rejects_a_foreign_state_and_keeps_waiting() {
         let (addr, handle) = spawn_callback_server("minted-state");
 
         let response = request(addr, "/callback?code=stolen&state=other-state");
 
         assert!(response.starts_with("HTTP/1.1 400 Bad Request"), "{response}");
         assert!(response.contains("ログインが完了しませんでした"), "{response}");
+
+        // A forged callback must not end the sign-in: the listener is still
+        // there and the user's own redirect after it still completes.
+        let genuine = request(addr, "/callback?code=NhhvTDYsFcdgNLnm&state=minted-state");
+        assert!(genuine.starts_with("HTTP/1.1 200 OK"), "{genuine}");
+        assert_eq!(
+            handle.join().expect("server thread"),
+            Ok("NhhvTDYsFcdgNLnm".to_string())
+        );
+    }
+
+    #[test]
+    fn the_callback_server_ignores_a_malformed_callback() {
+        let (addr, handle) = spawn_callback_server("minted-state");
+
+        // `/callback` (no query) and `/callback?foo=1` are not Discord's
+        // redirect: answered with a 400 and ignored, never fatal.
+        for path in ["/callback", "/callback?foo=1", "/callback?code=&state="] {
+            let response = request(addr, path);
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request"),
+                "{path}: {response}"
+            );
+        }
+
+        let genuine = request(addr, "/callback?code=late&state=minted-state");
+        assert!(genuine.starts_with("HTTP/1.1 200 OK"), "{genuine}");
+        assert_eq!(handle.join().expect("server thread"), Ok("late".to_string()));
+    }
+
+    #[test]
+    fn a_refusal_ends_the_wait() {
+        let (addr, handle) = spawn_callback_server("minted-state");
+
+        let response = request(addr, "/callback?error=access_denied&state=minted-state");
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("ログインが完了しませんでした"), "{response}");
         let outcome = handle.join().expect("server thread");
-        assert!(outcome.is_err(), "a foreign state must not yield a code");
+        assert!(outcome.is_err(), "a refusal must not yield a code");
     }
 
     #[test]
