@@ -22,8 +22,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [lib]
-# `cdylib` is the Freenet contract artifact. `rlib` is added so `tests/` can
-# link the crate as a normal library (integration tests cannot link a cdylib).
+# `rlib` only: a `cdylib` output here would also emit an unhashed
+# `libentei_freenet_profile_contract.rlib` that overwrites the src-tauri build
+# artifacts in the shared target/ dir (mismatched-type errors). The WASM
+# artifact is built explicitly with `cargo rustc --crate-type cdylib`
+# (see wasm/README.md). `rlib` also lets `tests/` link the crate normally.
 crate-type = ["rlib"]
 
 [features]
