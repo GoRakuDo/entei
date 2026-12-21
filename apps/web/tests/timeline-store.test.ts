@@ -7,10 +7,11 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
 import {
   EMPTY_TIMELINE_STATE,
-  TIMELINE_POST_MAX_LENGTH,
+  TIMELINE_POST_MAX_BYTES,
   TIMELINE_SEED_COMMENTS,
   TIMELINE_SEED_POSTS,
   TIMELINE_STORAGE_KEY,
+  clampTimelineDraft,
   clampTimelineMessage,
   countTimelineComments,
   countTimelineLikes,
@@ -27,6 +28,11 @@ import {
 
 const author = { name: 'Kitsune-A9K2', handle: '@kitsune_a9k2', avatar: '/avatars/3.webp' };
 
+/** UTF-8 byte length, the unit the post budget is measured in. */
+function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
 beforeEach(() => {
   localStorage.clear();
 });
@@ -36,13 +42,34 @@ describe('clampTimelineMessage', () => {
     expect(clampTimelineMessage('  hello  ')).toBe('hello');
   });
 
-  it('clamps to the post limit', () => {
-    const long = 'あ'.repeat(TIMELINE_POST_MAX_LENGTH + 50);
-    expect(clampTimelineMessage(long)).toHaveLength(TIMELINE_POST_MAX_LENGTH);
+  it('clamps by UTF-8 bytes, not characters', () => {
+    // 200 kana = 600 bytes, so only 120 of them fit in the 360-byte budget.
+    const long = 'あ'.repeat(200);
+    const clamped = clampTimelineMessage(long);
+    expect(utf8ByteLength(clamped)).toBe(TIMELINE_POST_MAX_BYTES);
+    expect(clamped).toHaveLength(120);
+  });
+
+  it('leaves a post that fits the byte budget untouched', () => {
+    const text = 'あ'.repeat(119);
+    expect(clampTimelineMessage(text)).toBe(text);
   });
 
   it('returns an empty string for whitespace-only drafts', () => {
     expect(clampTimelineMessage('   \n  ')).toBe('');
+  });
+});
+
+describe('clampTimelineDraft', () => {
+  it('keeps the draft as typed (no trim) while it fits', () => {
+    expect(clampTimelineDraft('  hello ')).toBe('  hello ');
+  });
+
+  it('cuts an over-budget paste without splitting a code point', () => {
+    // An emoji is 4 UTF-8 bytes: the cut lands on a whole character.
+    const clamped = clampTimelineDraft('😀'.repeat(100));
+    expect(utf8ByteLength(clamped)).toBe(TIMELINE_POST_MAX_BYTES);
+    expect(clamped).toBe('😀'.repeat(90));
   });
 });
 
@@ -295,15 +322,20 @@ describe('timeline persistence', () => {
     expect(readTimelineState().likedIds).toEqual(['seed-1']);
   });
 
-  it('refuses to persist posts over the character limit', () => {
+  it('clamps a stored post that is over the byte budget instead of dropping it', () => {
+    // The budget used to be counted in characters, so a feed written under the
+    // old rule can hold text that is over budget today. Losing the author's own
+    // post over a limit change is not acceptable: it is clamped on read.
     const post = createTimelinePost('ok', author)!;
     writeTimelineState({
       schemaVersion: 1,
-      posts: [{ ...post, message: 'あ'.repeat(TIMELINE_POST_MAX_LENGTH + 1) }],
+      posts: [{ ...post, message: 'あ'.repeat(200) }],
       likedIds: [],
       comments: [],
     });
-    expect(readTimelineState().posts).toHaveLength(0);
+    const [stored] = readTimelineState().posts;
+    expect(stored?.message).toHaveLength(120);
+    expect(utf8ByteLength(stored?.message ?? '')).toBe(TIMELINE_POST_MAX_BYTES);
   });
 });
 

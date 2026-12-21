@@ -24,6 +24,7 @@ import {
   type DbTimelinePost,
 } from '@/features/player/tauri-bridge';
 import { ensureDatabaseMigrated } from '@/features/database/migration';
+import { FREENET_MAX_MESSAGE_BYTES, truncateUtf8 } from './freenet-limits';
 
 /** localStorage key (versioned, matches the other Entei preference stores). */
 export const TIMELINE_STORAGE_KEY = 'entei.timeline.v1';
@@ -31,8 +32,17 @@ export const TIMELINE_STORAGE_KEY = 'entei.timeline.v1';
 /** Current schema version. Bump when the persisted shape changes. */
 export const TIMELINE_SCHEMA_VERSION = 1;
 
-/** Maximum characters per post (docs/FREENET_SOCIAL_TIMELINE.md §2.2.3). */
-export const TIMELINE_POST_MAX_LENGTH = 360;
+/**
+ * Composer budget for one post or reply, in **UTF-8 bytes**
+ * (docs/FREENET_SOCIAL_TIMELINE.md §2.2.3).
+ *
+ * This is the contract's own `message` cap, not a separate number: a post the
+ * composer accepts is exactly the post every peer stores. The old rule counted
+ * CHARACTERS, so 360 Japanese characters (1,080 bytes) passed the composer and
+ * arrived at the network cut to 120 characters — the author's text silently
+ * lost two thirds of itself while the local feed kept it whole.
+ */
+export const TIMELINE_POST_MAX_BYTES = FREENET_MAX_MESSAGE_BYTES;
 
 /** A post or comment author as rendered in the feed. */
 export interface TimelineAuthor {
@@ -203,7 +213,6 @@ function isTimelinePost(value: unknown): value is TimelinePost {
     typeof post.authorHandle === 'string' &&
     typeof post.avatar === 'string' &&
     typeof post.message === 'string' &&
-    post.message.length <= TIMELINE_POST_MAX_LENGTH &&
     typeof post.createdAt === 'number' &&
     Number.isFinite(post.createdAt)
   );
@@ -230,7 +239,6 @@ function isTimelineComment(value: unknown): value is TimelineComment {
     isTimelineAuthor(comment.author) &&
     typeof comment.text === 'string' &&
     comment.text.length > 0 &&
-    comment.text.length <= TIMELINE_POST_MAX_LENGTH &&
     typeof comment.createdAt === 'number' &&
     Number.isFinite(comment.createdAt)
   );
@@ -243,15 +251,26 @@ function parseTimelineState(value: unknown): TimelineState | null {
   if (!Array.isArray(state.posts) || !Array.isArray(state.likedIds)) {
     return null;
   }
-  // Resilient: a single corrupted post must not discard the whole feed.
-  const posts = state.posts.filter(isTimelinePost);
+  // Resilient: a single corrupted post must not discard the whole feed. Posts
+  // are re-clamped to the byte budget instead of being rejected for size: the
+  // budget used to be counted in characters, so a feed written under the old
+  // rule can hold text that is over budget today — that is a limit change, not
+  // a reason to throw away the user's own post.
+  const posts = state.posts
+    .filter(isTimelinePost)
+    .map((post) => ({ ...post, message: clampTimelineMessage(post.message) }));
   const likedIds = state.likedIds.filter(
     (id): id is string => typeof id === 'string',
   );
   // `comments` joined the schema in phase 1.5; a payload written before it
   // existed is still valid and simply has no replies yet.
   const comments = Array.isArray(state.comments)
-    ? state.comments.filter(isTimelineComment)
+    ? state.comments
+        .filter(isTimelineComment)
+        .map((comment) => ({
+          ...comment,
+          text: clampTimelineComment(comment.text),
+        }))
     : [];
   return {
     schemaVersion: TIMELINE_SCHEMA_VERSION,
@@ -290,9 +309,21 @@ export function writeTimelineState(state: TimelineState): void {
   }
 }
 
-/** Trim and clamp a draft message to the post limit. */
+/** Trim and clamp a draft message to the post byte budget. */
 export function clampTimelineMessage(value: string): string {
-  return value.trim().slice(0, TIMELINE_POST_MAX_LENGTH);
+  return truncateUtf8(value.trim(), TIMELINE_POST_MAX_BYTES);
+}
+
+/**
+ * Clamp a draft as it is being typed: same byte budget, no trim.
+ *
+ * The composer's `maxLength` attribute can only count characters, so a
+ * paste or an IME commit of Japanese text can blow the byte budget while the
+ * character count still looks legal. `truncateUtf8` cuts whole code points, so
+ * this never leaves half a surrogate behind.
+ */
+export function clampTimelineDraft(value: string): string {
+  return truncateUtf8(value, TIMELINE_POST_MAX_BYTES);
 }
 
 /** Trim and clamp a reply draft to the same limit as a post. */

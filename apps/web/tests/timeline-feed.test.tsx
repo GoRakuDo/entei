@@ -21,13 +21,14 @@ import TimelineFeed, {
   timelinePostFromState,
 } from '@/components/home/TimelineFeed';
 import {
-  TIMELINE_POST_MAX_LENGTH,
+  TIMELINE_POST_MAX_BYTES,
   TIMELINE_SEED_COMMENTS,
   TIMELINE_SEED_POSTS,
   TIMELINE_STORAGE_KEY,
   readTimelineState,
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
+import { FreenetTimelineClient } from '@/features/timeline/freenet-timeline';
 import {
   HISTORY_INDEX_KEY,
   historyAvailability,
@@ -450,6 +451,39 @@ describe('TimelineFeed — pull to refresh', () => {
 
     expect(indicator(container).dataset.state).toBe('idle');
     expect(screen.queryByText('引っ張り不足')).toBeNull();
+  });
+
+  it('retries the Freenet node when the feed is pulled', async () => {
+    // The transport is stubbed at the prototype: the gesture is what is under
+    // test here, not the socket.
+    const subscribeSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'subscribe')
+      .mockResolvedValue(false);
+    const refreshSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'refresh')
+      .mockResolvedValue(false);
+    vi.spyOn(
+      FreenetTimelineClient.prototype,
+      'disconnect',
+    ).mockImplementation(() => undefined);
+
+    const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
+    // The mount already started following the contract.
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy).not.toHaveBeenCalled();
+
+    const root = pullSection(container);
+    fireEvent.touchStart(root, { touches: [{ clientY: 0 }] });
+    fireEvent.touchMove(root, {
+      touches: [{ clientY: PULL_REFRESH_THRESHOLD + 10 }],
+    });
+    fireEvent.touchEnd(root);
+
+    // A pull is also "try the node again" — a disconnected client retries now.
+    await waitFor(() => {
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('ignores a pull that starts while the page is already scrolled', async () => {
@@ -1022,10 +1056,10 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     expect(control.getAttribute('aria-label')).toBe(
       'Tulis di sini untuk membuat pos!',
     );
-    expect(control.getAttribute('maxlength')).toBe(
-      String(TIMELINE_POST_MAX_LENGTH),
-    );
-    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_LENGTH}`);
+    // The byte budget cannot be expressed as `maxlength` (that counts
+    // characters), so the control carries no attribute and the handler clamps.
+    expect(control.getAttribute('maxlength')).toBeNull();
+    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_BYTES}`);
     expect(text?.getAttribute('aria-hidden')).toBe('true');
     expect(button?.getAttribute('type')).toBe('submit');
     expect(button?.getAttribute('aria-label')).toBe('Terbitkan pos');
@@ -1041,7 +1075,8 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     );
 
     fireEvent.change(control, { target: { value: 'こんにちは' } });
-    expect(text?.textContent).toBe(`5/${TIMELINE_POST_MAX_LENGTH}`);
+    // 5 kana are 15 UTF-8 bytes, and the counter speaks bytes.
+    expect(text?.textContent).toBe(`15/${TIMELINE_POST_MAX_BYTES}`);
     expect(button?.hasAttribute('disabled')).toBe(false);
 
     fireEvent.click(button as Element);
@@ -1052,9 +1087,27 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     });
     expect(screen.getByText('こんにちは')).toBeTruthy();
     expect(control.value).toBe('');
-    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_LENGTH}`);
+    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_BYTES}`);
     // The box itself survives the re-render (no detached row reappears).
     expectJoinedGroup(container, '.entei-timeline-composer');
+  });
+
+  it('clamps a Japanese paste to the byte budget the network accepts', async () => {
+    const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
+    const { control, text } = expectJoinedGroup(
+      container,
+      '.entei-timeline-composer',
+    );
+
+    // 200 kana = 600 bytes: the old character rule let this through and the
+    // network silently kept only its first 120 characters.
+    fireEvent.change(control, { target: { value: 'あ'.repeat(200) } });
+    expect(control.value).toHaveLength(120);
+    expect(new TextEncoder().encode(control.value)).toHaveLength(
+      TIMELINE_POST_MAX_BYTES,
+    );
+    expect(text?.textContent).toBe(`360/${TIMELINE_POST_MAX_BYTES}`);
   });
 
   it('joins the reply textarea, counter and Balas in one block-end box', async () => {
@@ -1068,7 +1121,7 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     );
     expect(control.getAttribute('placeholder')).toBe('Balas dengan pos');
     expect(control.getAttribute('aria-label')).toBe('Balas dengan pos');
-    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_LENGTH}`);
+    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_BYTES}`);
     expect(button?.getAttribute('aria-label')).toBe('Kirim balasan');
     expect(button?.hasAttribute('disabled')).toBe(true);
   });
@@ -1083,12 +1136,13 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
       '.entei-timeline-reply',
     );
     fireEvent.change(control, { target: { value: '  参考になりました  ' } });
-    expect(text?.textContent).toBe(`12/${TIMELINE_POST_MAX_LENGTH}`);
+    // 2 spaces + 8 kana + 2 spaces = 12 characters, 28 UTF-8 bytes.
+    expect(text?.textContent).toBe(`28/${TIMELINE_POST_MAX_BYTES}`);
 
     fireEvent.click(button as Element);
     expect(await screen.findByText('参考になりました')).toBeTruthy();
     expect(control.value).toBe('');
-    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_LENGTH}`);
+    expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_BYTES}`);
     expect(readTimelineState().comments).toHaveLength(1);
   });
 });

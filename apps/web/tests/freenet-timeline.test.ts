@@ -5,29 +5,59 @@
  * local node covers the transport itself.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   DeltaUpdate,
   UpdateData,
   UpdateDataType,
   StateUpdate,
+  type ResponseHandler,
 } from '@freenetorg/freenet-stdlib';
 import {
   FREENET_MAX_AUTHOR_BYTES,
   FREENET_MAX_MESSAGE_BYTES,
   FREENET_REMOTE_AVATAR,
+  FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
   FREENET_TIMELINE_CONTRACT_ID,
+  FREENET_TIMELINE_RECONNECT_BASE_MS,
+  FREENET_TIMELINE_RECONNECT_MAX_MS,
+  FreenetTimelineClient,
   extractUpdateBytes,
   freenetPostToTimelinePost,
+  freenetReconnectDelay,
   mergeFeedPosts,
   mergeRemotePosts,
   parseFreenetState,
   resolveFreenetTimelineWsUrl,
   timelinePostToFreenetPost,
   truncateUtf8,
+  type FreenetConnection,
+  type FreenetConnectionFactory,
+  type FreenetConnectionStatus,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
-import type { TimelinePost } from '@/features/timeline/timeline-store';
+import {
+  TIMELINE_POST_MAX_BYTES,
+  type TimelinePost,
+} from '@/features/timeline/timeline-store';
+
+/**
+ * Read a `pub const NAME: usize = N;` out of the contract source. The timeline
+ * budget IS the contract's number, so it is checked against the real file
+ * rather than a second hard-coded copy that can drift unnoticed.
+ */
+function rustConstant(name: string): number {
+  const source = readFileSync(
+    new URL('../../../crates/entei-freenet-contract/src/lib.rs', import.meta.url),
+    'utf8',
+  );
+  const match = new RegExp(`pub const ${name}: usize = (\\d+);`).exec(source);
+  if (match === null) {
+    throw new Error(`${name} not found in the contract source`);
+  }
+  return Number(match[1]);
+}
 
 /** Encode a JS string exactly as the node sends contract bytes. */
 function encode(value: string): number[] {
@@ -373,7 +403,378 @@ describe('constants', () => {
     expect(FREENET_MAX_AUTHOR_BYTES).toBe(64);
   });
 
+  it('matches the caps the contract source actually declares', () => {
+    // Read the Rust constant instead of trusting a copied number: the composer
+    // budget IS this cap (`TIMELINE_POST_MAX_BYTES`), so a change on the Rust
+    // side has to break this test rather than silently start truncating posts.
+    expect(FREENET_MAX_MESSAGE_BYTES).toBe(rustConstant('MAX_MESSAGE_BYTES'));
+    expect(FREENET_MAX_AUTHOR_BYTES).toBe(rustConstant('MAX_AUTHOR_BYTES'));
+    expect(TIMELINE_POST_MAX_BYTES).toBe(FREENET_MAX_MESSAGE_BYTES);
+  });
+
   it('points at the local node command endpoint by default', () => {
     expect(resolveFreenetTimelineWsUrl()).toContain('/v1/contract/command');
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Reconnect backoff                                                         */
+/* ------------------------------------------------------------------------ */
+
+describe('freenetReconnectDelay', () => {
+  /** Jitter is a test nuisance here: pin it to zero so the schedule is exact. */
+  const noJitter = () => 0;
+
+  it('doubles from 1 s and stops at the 2 m 30 s ceiling', () => {
+    const delays = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((attempt) =>
+      freenetReconnectDelay(attempt, noJitter),
+    );
+    expect(delays).toEqual([
+      1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 150_000,
+      150_000,
+    ]);
+    expect(FREENET_TIMELINE_RECONNECT_MAX_MS).toBe(150_000);
+  });
+
+  it('never decreases and never leaves the [1 s, 30 s] band', () => {
+    for (const sample of [0, 0.25, 0.5, 0.75, 1]) {
+      const random = () => sample;
+      let previous = 0;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const delay = freenetReconnectDelay(attempt, random);
+        expect(delay).toBeGreaterThanOrEqual(previous);
+        expect(delay).toBeGreaterThanOrEqual(FREENET_TIMELINE_RECONNECT_BASE_MS);
+        expect(delay).toBeLessThanOrEqual(FREENET_TIMELINE_RECONNECT_MAX_MS);
+        previous = delay;
+      }
+    }
+  });
+
+  it('adds jitter upward only, and still respects the ceiling', () => {
+    expect(freenetReconnectDelay(0, () => 1)).toBe(1_200);
+    expect(freenetReconnectDelay(9, () => 1)).toBe(
+      FREENET_TIMELINE_RECONNECT_MAX_MS,
+    );
+  });
+
+  it('treats a nonsense attempt index as the first attempt', () => {
+    expect(freenetReconnectDelay(-3, noJitter)).toBe(1_000);
+    expect(freenetReconnectDelay(Number.NaN, noJitter)).toBe(1_000);
+    expect(freenetReconnectDelay(Number.POSITIVE_INFINITY, noJitter)).toBe(1_000);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Reconnect loop (scripted node, fake timers)                                */
+/* ------------------------------------------------------------------------ */
+
+interface ScriptedSocket {
+  handler: ResponseHandler;
+  getCalls: number;
+  subscribeCalls: number;
+  updateCalls: number;
+  closed: boolean;
+}
+
+/**
+ * A scripted local node. Every connection attempt is a fresh socket, and the
+ * first `failAttempts` of them answer with CLOSE instead of OPEN — exactly what
+ * a node that has not finished starting does (it PUTs the contract before it
+ * listens, which on a cold Android start can outlast the connect timeout).
+ */
+function scriptedNode(options: {
+  failAttempts?: number;
+  posts?: FreenetPost[];
+} = {}) {
+  const sockets: ScriptedSocket[] = [];
+  const posts = options.posts ?? [];
+  const failAttempts = options.failAttempts ?? 0;
+  const factory: FreenetConnectionFactory = (_url, handler) => {
+    const socket: ScriptedSocket = {
+      handler,
+      getCalls: 0,
+      subscribeCalls: 0,
+      updateCalls: 0,
+      closed: false,
+    };
+    sockets.push(socket);
+    // OPEN/CLOSE is delivered right here: the client arms its settle hook
+    // before it builds the socket, so a synchronous answer is legal (and keeps
+    // the test free of an extra timer hop).
+    if (sockets.length > failAttempts) handler.onOpen();
+    else handler.onClose?.(1006, 'node is not listening yet');
+    return {
+      get: async () => {
+        socket.getCalls += 1;
+        return { state: encode(JSON.stringify(posts)) };
+      },
+      subscribe: async () => {
+        socket.subscribeCalls += 1;
+      },
+      update: async () => {
+        socket.updateCalls += 1;
+        return { summary: [] };
+      },
+      disconnect: async () => {
+        socket.closed = true;
+      },
+    } as unknown as FreenetConnection;
+  };
+  return { sockets, factory };
+}
+
+/** Drain the client's microtask chain (open → subscribe → get → emit). */
+async function flush(times = 20): Promise<void> {
+  for (let tick = 0; tick < times; tick += 1) await Promise.resolve();
+}
+
+describe('FreenetTimelineClient — reconnect loop', () => {
+  let clients: FreenetTimelineClient[] = [];
+
+  beforeEach(() => {
+    clients = [];
+    jest.useFakeTimers();
+    // No jitter: the schedule is exactly 1 s → 2 s → 4 s …, so every advance
+    // below is exact rather than probabilistic.
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+  });
+
+  afterEach(() => {
+    for (const client of clients) client.disconnect();
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  function build(options: { failAttempts?: number; posts?: FreenetPost[] } = {}) {
+    const node = scriptedNode(options);
+    const statuses: FreenetConnectionStatus[] = [];
+    const client = new FreenetTimelineClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: node.factory,
+      onStatus: (status) => statuses.push(status),
+    });
+    clients.push(client);
+    return { ...node, client, statuses };
+  }
+
+  it('retries with the backoff until the node answers, then subscribes and catches up', async () => {
+    const remote = post({ id: 'remote-1', author: 'peer', message: 'from node' });
+    const { client, sockets, statuses } = build({
+      failAttempts: 2,
+      posts: [remote],
+    });
+    const received: FreenetPost[][] = [];
+    // First attempt fails: the session is NOT over, `false` only reports it.
+    expect(await client.subscribe((posts) => received.push([...posts]))).toBe(
+      false,
+    );
+    expect(sockets).toHaveLength(1);
+    expect(statuses).toEqual(['offline']);
+
+    // 1 s later the first retry runs, and it fails too.
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS - 1);
+    await flush();
+    expect(sockets).toHaveLength(1);
+    jest.advanceTimersByTime(1);
+    await flush();
+    expect(sockets).toHaveLength(2);
+
+    // The delay doubled to 2 s, and that attempt lands.
+    jest.advanceTimersByTime(2 * FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    expect(sockets).toHaveLength(3);
+    expect(sockets[2]?.subscribeCalls).toBe(1);
+    expect(sockets[2]?.getCalls).toBe(1);
+    expect(received.at(-1)?.map((item) => item.id)).toEqual(['remote-1']);
+    expect(client.isConnected).toBe(true);
+    expect(statuses.at(-1)).toBe('online');
+  });
+
+  it('returns to the backoff path when the node drops the socket', async () => {
+    const { client, sockets } = build({ posts: [post({ id: 'remote-1' })] });
+    const received: FreenetPost[] = [];
+    expect(await client.subscribe((posts) => received.push(...posts))).toBe(true);
+    expect(sockets[0]?.subscribeCalls).toBe(1);
+    expect(received.map((item) => item.id)).toEqual(['remote-1']);
+
+    // WS close: the session is dropped and a retry is armed (not a dead end).
+    sockets[0]?.handler.onClose?.(1006, 'node went away');
+    expect(client.isConnected).toBe(false);
+
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]?.subscribeCalls).toBe(1);
+    expect(client.isConnected).toBe(true);
+  });
+
+  it('refresh retries at once instead of waiting out the backoff', async () => {
+    const { client, sockets } = build({
+      failAttempts: 1,
+      posts: [post({ id: 'remote-1' })],
+    });
+    const received: FreenetPost[] = [];
+    expect(await client.subscribe((posts) => received.push(...posts))).toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // A pull-to-refresh must not sit through the pending 1 s timer.
+    expect(await client.refresh()).toBe(true);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]?.subscribeCalls).toBe(1);
+    expect(received.map((item) => item.id)).toEqual(['remote-1']);
+
+    // The pending retry was cancelled: nothing fires on the old schedule.
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('re-GETs the contract on refresh while connected', async () => {
+    const { client, sockets } = build({ posts: [post({ id: 'remote-1' })] });
+    expect(await client.subscribe(() => {})).toBe(true);
+    expect(sockets[0]?.getCalls).toBe(1);
+    expect(await client.refresh()).toBe(true);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.getCalls).toBe(2);
+    expect(sockets[0]?.subscribeCalls).toBe(1);
+  });
+
+  it('never gives up: the ceiling still produces a retry every 2 m 30 s', async () => {
+    const { client, sockets } = build({ failAttempts: 50 });
+    expect(await client.subscribe(() => {})).toBe(false);
+
+    for (const delay of [
+      1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000,
+    ]) {
+      const before = sockets.length;
+      jest.advanceTimersByTime(delay);
+      await flush();
+      expect(sockets.length).toBe(before + 1);
+    }
+    for (let round = 0; round < 6; round += 1) {
+      const before = sockets.length;
+      jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_MAX_MS - 1);
+      await flush();
+      expect(sockets.length).toBe(before);
+      jest.advanceTimersByTime(1);
+      await flush();
+      expect(sockets.length).toBe(before + 1);
+    }
+  });
+
+  it('stops retrying after disconnect()', async () => {
+    const { client, sockets } = build({ failAttempts: 5 });
+    expect(await client.subscribe(() => {})).toBe(false);
+    client.disconnect();
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_MAX_MS * 3);
+    await flush();
+    expect(sockets).toHaveLength(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('retries at once when the browser reports it is back online', async () => {
+    const listeners = new Map<string, () => void>();
+    const fakeWindow = {
+      addEventListener: (type: string, listener: () => void) => {
+        listeners.set(type, listener);
+      },
+      removeEventListener: (type: string, listener: () => void) => {
+        if (listeners.get(type) === listener) listeners.delete(type);
+      },
+    };
+    const globals = globalThis as { window?: unknown };
+    const original = globals.window;
+    globals.window = fakeWindow;
+    try {
+      const { client, sockets } = build({
+        failAttempts: 1,
+        posts: [post({ id: 'remote-1' })],
+      });
+      expect(await client.subscribe(() => {})).toBe(false);
+      expect(sockets).toHaveLength(1);
+
+      // `online` means "the node may be reachable again": retry now, not in 1 s.
+      listeners.get('online')?.();
+      await flush();
+      expect(sockets).toHaveLength(2);
+      expect(sockets[1]?.subscribeCalls).toBe(1);
+
+      client.disconnect();
+      expect(listeners.has('online')).toBe(false);
+    } finally {
+      globals.window = original;
+    }
+  });
+
+  it('publishes nothing while offline but keeps the retry armed', async () => {
+    const { client, sockets } = build({ failAttempts: 1 });
+    expect(await client.subscribe(() => {})).toBe(false);
+    expect(await client.publishPost(post())).toBe(false);
+    // No duplicate timer: the retry armed by subscribe is the only one.
+    expect(jest.getTimerCount()).toBe(2); // the 60 s refresh interval + 1 retry
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    expect(sockets).toHaveLength(2);
+    expect(await client.publishPost(post())).toBe(true);
+    expect(sockets[1]?.updateCalls).toBe(1);
+  });
+
+  it('reports the offline transition exactly once, however many attempts fail', async () => {
+    // The failure paths overlap by design: a connect timeout, the socket's own
+    // close, the failed subscribe and the retry cycle can all notice the same
+    // outage. The trace must show the TRANSITION, not one line per path.
+    const { client, sockets, statuses } = build({ failAttempts: 4 });
+    expect(await client.subscribe(() => {})).toBe(false);
+    expect(statuses).toEqual(['offline']);
+
+    // Three more failures, one per scheduled attempt.
+    for (const delay of [1_000, 2_000, 4_000]) {
+      jest.advanceTimersByTime(delay);
+      await flush();
+    }
+    expect(sockets.length).toBe(4);
+    expect(statuses).toEqual(['offline']);
+
+    // ... and the single transition that matters still arrives.
+    jest.advanceTimersByTime(8_000);
+    await flush();
+    expect(client.isConnected).toBe(true);
+    expect(statuses).toEqual(['offline', 'online']);
+  });
+
+  it('gives up on an attempt that never opens, within the connect timeout', async () => {
+    // A socket that neither opens nor closes: the attempt must resolve, not hang.
+    const sockets: ScriptedSocket[] = [];
+    const factory: FreenetConnectionFactory = (_url, handler) => {
+      sockets.push({
+        handler,
+        getCalls: 0,
+        subscribeCalls: 0,
+        updateCalls: 0,
+        closed: false,
+      });
+      return {
+        get: async () => ({ state: [] }),
+        subscribe: async () => {},
+        update: async () => ({ summary: [] }),
+        disconnect: async () => {},
+      } as unknown as FreenetConnection;
+    };
+    const client = new FreenetTimelineClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory,
+    });
+    clients.push(client);
+
+    let settled = false;
+    void client.subscribe(() => {}).then(() => {
+      settled = true;
+    });
+    await flush();
+    expect(settled).toBe(false);
+    jest.advanceTimersByTime(FREENET_TIMELINE_CONNECT_TIMEOUT_MS);
+    await flush();
+    expect(settled).toBe(true);
+    expect(sockets).toHaveLength(1);
   });
 });

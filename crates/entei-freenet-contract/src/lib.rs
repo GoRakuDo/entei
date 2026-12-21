@@ -66,14 +66,13 @@ pub const MAX_POSTS: usize = 200;
 /// character limit would let one peer's 360 CJK characters (1 080 bytes) occupy
 /// three times the space of another's 360 ASCII ones.
 ///
-/// `360` matches the UI's per-post character limit
-/// (`TIMELINE_POST_MAX_LENGTH` in `apps/web/src/features/timeline/`). The two
-/// are deliberately the same number and NOT the same unit, so a post at the UI
-/// limit is only rejected when it is also 360 bytes or shorter — i.e. Japanese
-/// text fills the budget sooner than Latin text. The client truncates to this
-/// byte budget before publishing (see `normalizePost`), so a normal post never
-/// reaches the rejection path; the limit exists to bound a hostile or buggy
-/// peer, not to police the composer.
+/// `360` is the client's per-post budget too
+/// (`TIMELINE_POST_MAX_BYTES` in `apps/web/src/features/timeline/`), so the
+/// composer and this contract measure the same thing in the same unit: a post
+/// the author can finish writing is exactly a post the network stores. The
+/// client still truncates to this byte budget before publishing (see
+/// `normalizePost`), so a normal post never reaches the rejection path; the
+/// limit exists to bound a hostile or buggy peer, not to police the composer.
 pub const MAX_MESSAGE_BYTES: usize = 360;
 
 /// Upper bound on an author string, in UTF-8 bytes. A handle is a slug of a

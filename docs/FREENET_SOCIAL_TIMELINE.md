@@ -37,7 +37,7 @@
    - 学習者が作品からAnkiへ採掘したセリフ・表現を共有（他の学習者にとっても有益なi+1例文になる）。
    - 表示要素: ユーザーアバター、ユーザー名、採掘単語、対象セリフ文、作品名、タイムスタンプ、（可能であれば音声プレビュー）。
 3. **学習者ポスト・感想カード (`CommunityPostCard`)**
-   - 作品の感想や学習の気づきを自由に投稿（最大360文字）。
+   - 作品の感想や学習の気づきを自由に投稿（最大360バイト＝`TIMELINE_POST_MAX_BYTES`。日本語なら120文字）。
    - 上部の投稿フォーム（`FeedComposer`）から直接投稿可能。
 
 ### 2.3 UIレイアウト構造（OKLCHデザイン準拠）
@@ -115,7 +115,7 @@
 
 新規投稿フォーム（`entei-timeline-composer`）および詳細ビューの返信フォーム（`entei-timeline-reply-composer`）を、shadcn/ui の `InputGroup`（`block-end` パターン）に準拠した一体型ボックスへ刷新。
 
-- **構造**: 外側の統合コンテナ内に、上部〜中央の `<Textarea>` と下部（block-end）のアクション行（文字数カウンター `0/360` ＋ `Publish` / `Balas` ボタン）がシームレスに収まる。入力枠とボタンが二段に分断される旧レイアウトを撤去。
+- **構造**: 外側の統合コンテナ内に、上部〜中央の `<Textarea>` と下部（block-end）のアクション行（バイト数カウンター `0/360` ＋ `Publish` / `Balas` ボタン）がシームレスに収まる。入力枠とボタンが二段に分断される旧レイアウトを撤去。
 - **フォーカス規約**: DESIGN.md §8.13 準拠。コンテナ全体に 2px の inset outline（`outline: 2px solid var(--entei-focus-ring); outline-offset: -2px`）を適用し、内部のテキストエリアは個別の外側リングを出さない。
 - **ボタンスタイル**: `--entei-btn-color`、ホバー時テキスト金色（`--entei-status-locked`）。
 
@@ -145,7 +145,8 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
   （以前のこの節は「Unix 秒」と書いていたが、クライアントも `TimelinePost.createdAt` も最初からミリ秒だった。実装は変えずドキュメント側の誤記を訂正した。）
 - **サイズ上限**: `message` は **360 UTF-8 バイト**（`MAX_MESSAGE_BYTES`）、`author` は **64 バイト**（`MAX_AUTHOR_BYTES`）。`MAX_POSTS` が「何件」を制限するのに対し、この2つが「1件あたり何バイト」を制限する。
   - バイト上限であって文字数上限ではないのは、守りたいのが各レプリカのメモリと帯域だから（360 文字の CJK は 1,080 バイトになり ASCII の3倍を占める）。
-  - `360` は UI の文字数上限（`TIMELINE_POST_MAX_LENGTH`）と同じ数値だが単位が違うため、日本語は早く埋まる。クライアントは公開前に切り詰める（`truncateUtf8`）ので、通常の投稿が拒否されることはない。この上限は悪意ある／バグったピアを縛るためのもの。
+  - UI の投稿上限もこの **同じバイト数**（`TIMELINE_POST_MAX_BYTES = FREENET_MAX_MESSAGE_BYTES`）で、composer のカウンタもバイト表示。以前は UI 側だけ 360 **文字**だったため、日本語200文字（600バイト）の投稿がローカルには全文残るのにピアには120文字で届いていた（無言の欠落）。「書いたもの＝公開されるもの」を一致させるため、上限判定はバイト基準に統一した。
+  - クライアントは公開前に念のため切り詰める（`truncateUtf8`）。この上限は悪意ある／バグったピアを縛るためのもの。
 
 ### 6.2 収束（convergent merge）
 
@@ -230,7 +231,7 @@ fdev get-contract-id --code \
 
 - `parseFreenetState` は State（配列）でも delta（単一オブジェクト）でも受け、NUL パディングを除去し、壊れた JSON は `[]`、壊れた要素はその1件だけ捨てる。
 - 各 post はコントラクトと同じバイト上限（`message` 360B / `author` 64B）に `truncateUtf8` で切り詰める。文字単位で切るとサロゲートが壊れ、契約側で U+FFFD に化けるため code point 単位で切る。
-- 公開側（`timelinePostToFreenetPost`）も同じ上限で切り詰める。UI の上限は 360 **文字**、コントラクトの上限は 360 **バイト**なので、日本語で 360 文字の投稿はそのままだと契約に拒否され、ローカルにだけ残ってネットワークから消える。
+- 公開側（`timelinePostToFreenetPost`）も同じ上限で切り詰める。UI の投稿上限（`TIMELINE_POST_MAX_BYTES`）がコントラクトのバイト上限と同一なので、ここは旧ルールで保存された投稿を救うための保険（通常は何も切られない）。
 - `created_at`（epoch ms）→ `createdAt`。`author` は `authorName` に入れ、`authorHandle` は `deriveHandle`（`@` + 小文字スラッグ）、avatar は同梱の `/avatars/1.webp`。
 - リモート投稿は**永続化しない**（ネットワーク自体がストアなので、マウントごとに再取得する）。ローカル投稿は従来どおり localStorage / SQLite が真実源で、Freenet へは**追記のみ**。
 - **マージはローカル優先**（`mergeFeedPosts(local, remote)`）。自分の投稿がネットワークから戻ってくるときは wire のフィールドしか持たない（`author` = 派生ハンドル、アバターは既定）ので、remote 優先にすると60秒再 GET のたびに自分の投稿が `@handle` / `/avatars/1.webp` に書き換わる。remote は「この端末が知らない id」を埋めるためだけに使う。
@@ -287,6 +288,38 @@ fdev get-contract-id --code \
 5. ポスト詳細ビューは実装・ユニットテスト完了時点で Chrome 実表示によるビジュアルQAが未実施（開発サーバー未起動のため）。spacing/contrast/モバイルのスティッキーヘッダー重なりは次回表示確認時に検証する。
 6. Freenet 由来の投稿はリモート専用の状態（`remotePosts`）で保持し、いいね・返信・Share は従来のローカル経路のまま。リモート投稿への返信はローカル保存で親 id を参照するが、返信自体は Freenet へは送っていない（返信の wire 形式は未設計）。
 7. `TimelineFeed` の接続状態表示（接続中／オフライン）は今回意図的に未実装。ノード不在時は完全に無音でローカル動作のみになる。
-8. `FreenetTimelineClient.disconnect()` 後の再接続は行わない（ノードが落ちた場合、ページ再マウントで復帰する）。常駐再接続はオフラインブラウザでの無駄な試行を避けるための意図的な設計。
+8. ~~`FreenetTimelineClient.disconnect()` 後の再接続は行わない~~ → **撤回**（§9）。`disconnect()` は明示的な停止のみで、接続失敗・切断は指数バックオフで無限に再試行する。
 9. **コントラクト WASM の同梱は手動**。`crates/entei-freenet-contract/src/lib.rs` を変更してもアプリの同梱 WASM は自動更新されない（§6.5 の手順が必要）。取りこぼしは `cargo test --lib freenet_node`（src-tauri）の「埋め込み WASM のハッシュ == ピン留め id」テストで検出する。
 10. `remotePosts` はメモリのみなので、リモート投稿への Like は再マウントで消える（Like 自体も Freenet へは送っていない）。
+
+## 9. 実装記録（バックオフ付き無限再接続・2026-12-22 追加）
+
+レビュー MED 指摘: `connect()` は5秒待って失敗したらそのセッション中リトライしなかった。内蔵ノードは listen 開始**前**にコントラクト PUT を行うため（§8.2）、Android 冷起動で wasmtime のコンパイルが5秒を超えると「無音オフライン」のまま復帰しない。SNS としてあり得ないので撤回し、常駐再接続にした。
+
+### 9.1 スケジュール
+
+`freenetReconnectDelay(attempt)` が唯一の定義（純関数・テスト済み）:
+
+- 1 s → 2 s → 4 s → 8 s → 16 s → 32 s → 64 s → 128 s → **2分30秒（150 s）で頭打ち**、以降は 150 s 間隔で**無限に**続ける。
+- ジッタは**加算のみ**（最大 +20%）で上限も 150 s に clamp。フルランダムジッタだと単調性が壊れ、新しいクライアントが再試行中のクライアントより長く待つことがあるため。
+- 正常に subscribe できた時点で `attempt` は 0 に戻る（次回障害は 1 s から）。
+
+### 9.2 復帰経路（すべて同じバックオフに入る）
+
+1. 初回 `connect()` 失敗（5 s タイムアウト含む）。
+2. WS close / `onErr`（`handleConnectionLost`）。
+3. subscribe の失敗。
+4. オフライン中の `publishPost` 失敗。
+5. 環境の復帰: `window` の `online` と `document` の `visibilitychange`（可視化時）で**即時リトライ**（バックオフを待たない）。
+
+復帰後は必ず**再 subscribe → `loadState()` で取り直し**（オフライン中の通知は失われているため）。emit は従来どおり id マージ前提。
+
+オフライン報告は**エッジトリガー**（`markOffline` / `markOnline`）で、状態遷移時のみ 1 回。connect タイムアウト・WS close・subscribe 失敗・リトライ周期は同じ障害を別々に検知しうるため、経路ごとに report すると trace が重複する（実測で `['offline','offline']`）。
+
+### 9.3 pull-to-refresh
+
+`FreenetTimelineClient.refresh()` が唯一の入口。未接続なら**バックオフをキャンセルして即リトライ**（`attempt` も 0 に戻す）、接続済みなら `loadState()` の再取得だけ。Home の `triggerRefresh`（pull ジェスチャと共通）がこれを呼び、結果は `freenet_pull_refresh` として trace に残す。
+
+### 9.4 UI とトレース
+
+リトライは UI をブロックしない・トーストを出さない・エラー表示もしない。記録は `freenet_ready` / `freenet_offline` / `freenet_pull_refresh` の trace のみで、`onStatus` は同一状態の連続を抑制する（フラップでログを溢れさせない）。`disconnect()` は明示的な停止で、タイマー・wake リスナー・refresh ループをすべて解除する。

@@ -17,13 +17,20 @@
  * - **Best effort, never fatal.** A missing local node is a normal state: every
  *   method resolves to an empty/false value instead of throwing, so the feed
  *   keeps working exactly as it did offline (no toasts, no error UI).
+ * - **Reconnect forever.** A failed attempt is not the end of the session: the
+ *   client retries with exponential backoff (1 s → 30 s, capped) until
+ *   `disconnect()`, and a reconnect re-subscribes and re-GETs. A node that is
+ *   still starting (the Android cold start compiles the contract before it
+ *   listens) is therefore picked up instead of leaving the feed silently
+ *   offline for the whole session.
  * - **Gets are serialized.** The stdlib carries NO request id: every response on
  *   one socket is matched to the oldest outstanding request, whatever contract it
  *   was for. Two concurrent gets would therefore resolve each other's response
  *   (and a get racing a subscribe could consume its reply). One queue, one
  *   outstanding get.
- * - **Notifications are only an optimisation.** A 60 s re-GET reconciles
- *   anything a dropped update notification missed.
+ * - **Notifications are only an optimisation.** A 60 s re-GET (and the re-GET
+ *   after every reconnect) reconciles anything a dropped update notification
+ *   missed.
  * - Parsing lives in the pure `parseFreenetState` / `mergeRemotePosts`
  *   helpers so the wire format is testable without a socket.
  * ---------------------------------------------------------------------------
@@ -43,6 +50,12 @@ import {
 } from '@freenetorg/freenet-stdlib';
 
 import {
+  FREENET_MAX_AUTHOR_BYTES,
+  FREENET_MAX_MESSAGE_BYTES,
+  truncateUtf8,
+  utf8Length,
+} from './freenet-limits';
+import {
   deriveHandle,
   mergePostsById,
   mergeTimelinePosts,
@@ -54,23 +67,63 @@ export const FREENET_TIMELINE_CONTRACT_ID =
   '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby';
 
 /**
- * Contract-side byte caps (`crates/entei-freenet-contract/src/lib.rs`,
- * `MAX_MESSAGE_BYTES` / `MAX_AUTHOR_BYTES`). A delta that breaks either is
- * rejected fail-closed by every replica, so the client truncates BEFORE it
- * publishes instead of discovering the rejection as a silent no-op.
+ * Contract-side byte caps, re-exported from their single source
+ * (`freenet-limits.ts`, shared with the composer budget in `timeline-store.ts`).
+ * A delta that breaks either is rejected fail-closed by every replica, so the
+ * client truncates BEFORE it publishes instead of discovering the rejection as
+ * a silent no-op.
  */
-export const FREENET_MAX_MESSAGE_BYTES = 360;
-export const FREENET_MAX_AUTHOR_BYTES = 64;
+export {
+  FREENET_MAX_AUTHOR_BYTES,
+  FREENET_MAX_MESSAGE_BYTES,
+  truncateUtf8,
+  utf8Length,
+};
 
 /** Default local-node WebSocket endpoint. */
 export const FREENET_TIMELINE_DEFAULT_WS_URL =
   'ws://127.0.0.1:7509/v1/contract/command';
 
-/** How long `connect()` waits for the socket's OPEN before giving up. */
+/** How long one connection attempt waits for the socket's OPEN. */
 export const FREENET_TIMELINE_CONNECT_TIMEOUT_MS = 5_000;
 
 /** Reconciliation cadence for the re-GET fallback (Raven uses the same idea). */
 export const FREENET_TIMELINE_REFRESH_MS = 60_000;
+
+/** First reconnect delay (1 s), doubling per failed attempt. */
+export const FREENET_TIMELINE_RECONNECT_BASE_MS = 1_000;
+
+/** Reconnect ceiling: past this the loop keeps retrying every 2 m 30 s. */
+export const FREENET_TIMELINE_RECONNECT_MAX_MS = 150_000;
+
+/** Upward-only jitter, so a fleet of tabs does not retry in lockstep. */
+export const FREENET_TIMELINE_RECONNECT_JITTER = 0.2;
+
+/**
+ * Delay before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s, 8 s,
+ * 16 s, 32 s, 64 s, 128 s, then 2 m 30 s for every attempt after that.
+ *
+ * Jitter is ADDITIVE and clamped to the ceiling, which keeps the schedule
+ * monotonic (a later attempt never waits less than an earlier one) — a full
+ * random jitter would break that and let a fresh client out-wait a retried one.
+ */
+export function freenetReconnectDelay(
+  attempt: number,
+  random: () => number = Math.random,
+): number {
+  const index = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+  // The exponent is capped so `2 ** index` cannot reach Infinity.
+  const base = Math.min(
+    FREENET_TIMELINE_RECONNECT_BASE_MS * 2 ** Math.min(index, 16),
+    FREENET_TIMELINE_RECONNECT_MAX_MS,
+  );
+  const sample = random();
+  const noise = Number.isFinite(sample) ? Math.min(Math.max(sample, 0), 1) : 0;
+  return Math.min(
+    Math.round(base * (1 + noise * FREENET_TIMELINE_RECONNECT_JITTER)),
+    FREENET_TIMELINE_RECONNECT_MAX_MS,
+  );
+}
 
 /** Avatar shown for a post that arrived over the network. */
 export const FREENET_REMOTE_AVATAR = '/avatars/1.webp';
@@ -141,29 +194,6 @@ function normalizePost(value: unknown): FreenetPost | null {
 }
 
 /**
- * Cut `value` to at most `maxBytes` UTF-8 bytes without splitting a code point
- * (a broken surrogate would be re-encoded as U+FFFD and change the post).
- */
-export function truncateUtf8(value: string, maxBytes: number): string {
-  if (utf8Length(value) <= maxBytes) return value;
-  let out = '';
-  let bytes = 0;
-  // `for...of` walks code points, so an astral character (surrogate pair in
-  // UTF-16, 4 bytes in UTF-8) is kept or dropped whole.
-  for (const char of value) {
-    const size = utf8Length(char);
-    if (bytes + size > maxBytes) break;
-    out += char;
-    bytes += size;
-  }
-  return out;
-}
-
-function utf8Length(value: string): number {
-  return textEncoder.encode(value).length;
-}
-
-/**
  * Compare two strings by their UTF-8 bytes — the order the CONTRACT compares
  * them in (Rust `String` ordering is byte ordering). JavaScript's `<` compares
  * UTF-16 code units, which disagrees for astral characters versus BMP
@@ -224,11 +254,10 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
 /**
  * Feed post → wire post, so a local write reaches the network unchanged.
  *
- * Truncated to the contract's byte caps: the composer limits the draft by
- * CHARACTERS (`TIMELINE_POST_MAX_LENGTH`), and 360 Japanese characters are over
- * three times the contract's 360-byte budget, so a post that passes the composer
- * would otherwise be rejected by every replica as an invalid delta and vanish
- * from the network while staying in the local feed.
+ * Truncated to the contract's byte caps. The composer already budgets in the
+ * same bytes (`TIMELINE_POST_MAX_BYTES`, the contract's own number), so this is
+ * a guard against a stored post written under an older rule rather than a
+ * routine cut — the point is that what the author saw is what the network gets.
  */
 export function timelinePostToFreenetPost(post: TimelinePost): FreenetPost {
   return {
@@ -346,12 +375,33 @@ export function extractUpdateBytes(
 /* Client                                                                    */
 /* ------------------------------------------------------------------------ */
 
+/** The subset of `FreenetWsApi` this client drives (injectable for tests). */
+export type FreenetConnection = Pick<
+  FreenetWsApi,
+  'get' | 'subscribe' | 'update' | 'disconnect'
+>;
+
+export type FreenetConnectionFactory = (
+  url: string,
+  handler: ResponseHandler,
+) => FreenetConnection;
+
+/** Session status, for trace only — never shown to the reader. */
+export type FreenetConnectionStatus = 'online' | 'offline';
+
 export interface FreenetTimelineClientOptions {
   /** WebSocket endpoint; defaults to `resolveFreenetTimelineWsUrl()`. */
   url?: string;
   /** Contract instance id; defaults to `FREENET_TIMELINE_CONTRACT_ID`. */
   contractId?: string;
+  /** Socket factory; defaults to a real `FreenetWsApi`. */
+  createConnection?: FreenetConnectionFactory;
+  /** Trace sink for the retry loop (`online` / `offline`). */
+  onStatus?: (status: FreenetConnectionStatus) => void;
 }
+
+const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
+  new FreenetWsApi(new URL(url), handler, '');
 
 /** Receives remote posts from the subscription (and the 60 s re-GET). */
 export type FreenetPostsListener = (posts: readonly FreenetPost[]) => void;
@@ -365,20 +415,35 @@ export type FreenetPostsListener = (posts: readonly FreenetPost[]) => void;
 export class FreenetTimelineClient {
   private readonly url: string;
   private readonly contractId: string;
-  private api: FreenetWsApi | null = null;
+  private readonly createConnection: FreenetConnectionFactory;
+  private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
+  private api: FreenetConnection | null = null;
   private key: ContractKey | null = null;
   /** Resolves the pending `connect()` when the socket opens (or fails). */
   private settleOpen: ((opened: boolean) => void) | null = null;
+  /** The in-flight attempt, shared by concurrent callers (never cached). */
   private connectPromise: Promise<boolean> | null = null;
   /** Tail of the serialized get queue (never rejects). */
   private getQueue: Promise<unknown> = Promise.resolve();
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  /** Pending backoff timer; `null` when no retry is scheduled. */
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Bound wake listeners, removed on `disconnect()`. */
+  private wakeListeners: Array<() => void> = [];
+  /** Consecutive failed attempts since the session last went healthy. */
+  private attempt = 0;
+  private subscribed = false;
+  /** Last status handed to `onStatus` (duplicates are suppressed). */
+  private status: FreenetConnectionStatus | null = null;
   private listener: FreenetPostsListener | null = null;
   private disposed = false;
 
   constructor(options: FreenetTimelineClientOptions = {}) {
     this.url = options.url ?? resolveFreenetTimelineWsUrl();
     this.contractId = options.contractId ?? FREENET_TIMELINE_CONTRACT_ID;
+    this.createConnection =
+      options.createConnection ?? defaultConnectionFactory;
+    this.onStatus = options.onStatus ?? null;
   }
 
   /** True once the socket is open and the contract key is built. */
@@ -405,9 +470,9 @@ export class FreenetTimelineClient {
       },
       onClose: () => {
         // The node went away (or the port never accepted us): drop the session
-        // so the next `loadState()` reports "offline" instead of hanging.
-        this.api = null;
-        this.settle(false);
+        // so the next `loadState()` reports "offline" instead of hanging, and
+        // let the retry loop bring it back.
+        this.handleConnectionLost();
       },
       onContractPut: () => {},
       onContractGet: () => {},
@@ -420,7 +485,9 @@ export class FreenetTimelineClient {
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
       onErr: () => {
-        // Best effort: a host error is not surfaced to the reader.
+        // A host-level error means the session is no longer trustworthy: the
+        // same backoff path owns recovery, so the reader sees nothing.
+        this.handleConnectionLost();
       },
     };
   }
@@ -437,14 +504,22 @@ export class FreenetTimelineClient {
   }
 
   /**
-   * Open the socket and wait for OPEN (5 s). Resolves `false` — never rejects —
-   * when no local node answers, which is the ordinary offline case.
+   * One connection attempt, waiting up to 5 s for OPEN. Resolves `false` —
+   * never rejects — when no local node answers, which is the ordinary offline
+   * case. Retrying is the caller's job (`subscribe` / `refresh` / the loop).
    */
   async connect(): Promise<boolean> {
     if (this.api !== null && this.key !== null) return true;
     if (this.connectPromise !== null) return this.connectPromise;
-    this.connectPromise = this.open();
-    return this.connectPromise;
+    const attempt = this.open();
+    this.connectPromise = attempt;
+    try {
+      return await attempt;
+    } finally {
+      // Never cache the result: a resolved `true` would answer the NEXT attempt
+      // after the socket has already closed.
+      if (this.connectPromise === attempt) this.connectPromise = null;
+    }
   }
 
   private async open(): Promise<boolean> {
@@ -453,11 +528,12 @@ export class FreenetTimelineClient {
     if (key === null) return false;
 
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let api: FreenetConnection | null = null;
     try {
       const opened = new Promise<boolean>((resolve) => {
         this.settleOpen = resolve;
       });
-      const api = new FreenetWsApi(new URL(this.url), this.handler(), '');
+      api = this.createConnection(this.url, this.handler());
       const timeout = new Promise<boolean>((resolve) => {
         timer = setTimeout(
           () => resolve(false),
@@ -466,17 +542,22 @@ export class FreenetTimelineClient {
       });
       const ok = await Promise.race([opened, timeout]);
       if (!ok || this.disposed) {
-        // Release the socket we opened: a timed-out connect would otherwise
-        // keep retrying in the background for the whole session.
+        // Release the socket we opened: a timed-out attempt must not keep
+        // half-open sockets piling up while the retry loop runs.
         void api.disconnect(new DisconnectRequest()).catch(() => undefined);
-        this.connectPromise = null;
         return false;
       }
       this.api = api;
       this.key = key;
       return true;
     } catch {
-      this.connectPromise = null;
+      if (api !== null) {
+        try {
+          void api.disconnect(new DisconnectRequest()).catch(() => undefined);
+        } catch {
+          // Already closed.
+        }
+      }
       return false;
     } finally {
       this.settleOpen = null;
@@ -512,26 +593,180 @@ export class FreenetTimelineClient {
    * Follow the contract. `onPosts` receives whatever each update notification
    * (and the 60 s reconciliation) brought in, so the caller merges by id rather
    * than replacing the feed.
+   *
+   * A failed attempt does NOT end the session: the client keeps retrying with
+   * exponential backoff until `disconnect()`, so a node that is still booting
+   * (the Android cold start compiles the contract before it listens) is picked
+   * up the moment it comes up. Resolves `true` only when the subscription is
+   * live on the first attempt.
    */
   async subscribe(onPosts: FreenetPostsListener): Promise<boolean> {
     this.listener = onPosts;
     this.startRefreshLoop();
+    this.attachWakeListeners();
+    if (this.disposed) return false;
+    const connected = await this.connect();
+    if (this.disposed) return false;
+    if (!connected || !(await this.startSubscription())) {
+      this.markOffline();
+      this.scheduleReconnect();
+      return false;
+    }
+    this.emit(await this.loadState());
+    return true;
+  }
+
+  /**
+   * Pull-to-refresh entry point: "try the node again, now".
+   *
+   * Disconnected → cancels the pending backoff and retries immediately, then
+   * re-subscribes and re-GETs so the posts missed while offline come back.
+   * Connected → re-GETs the contract. Resolves whether the session is live; it
+   * never throws and never blocks the UI for longer than one attempt.
+   */
+  async refresh(): Promise<boolean> {
+    if (this.disposed) return false;
+    this.cancelReconnect();
+    // A human asked, so restart the schedule from the shortest delay.
+    this.attempt = 0;
+    const connected = await this.connect();
+    if (this.disposed) return false;
+    if (!connected) {
+      this.markOffline();
+      this.scheduleReconnect();
+      return false;
+    }
+    if (!this.subscribed && !(await this.startSubscription())) {
+      this.markOffline();
+      this.scheduleReconnect();
+      return false;
+    }
+    this.emit(await this.loadState());
+    return true;
+  }
+
+  /** Subscribe on the open socket. `false` means the session is not usable. */
+  private async startSubscription(): Promise<boolean> {
     const api = this.api;
     const key = this.key;
     if (api === null || key === null) return false;
     try {
       await api.subscribe(new SubscribeRequest(key, []));
-      return true;
     } catch {
+      this.subscribed = false;
       return false;
     }
+    this.subscribed = true;
+    // Healthy again: the next failure starts over at 1 s.
+    this.attempt = 0;
+    this.markOnline();
+    return true;
+  }
+
+  /**
+   * The node dropped us (WS close / error). Drop the session and fall back into
+   * the same backoff path; with no listener there is nothing to feed, so a
+   * publish-only client stays quiet.
+   */
+  private handleConnectionLost(): void {
+    this.api = null;
+    this.key = null;
+    this.subscribed = false;
+    this.settle(false);
+    if (this.disposed || this.listener === null) return;
+    this.markOffline();
+    this.scheduleReconnect();
+  }
+
+  /** Arm the next attempt. Repeated calls are coalesced into one timer. */
+  private scheduleReconnect(): void {
+    if (this.disposed || this.retryTimer !== null || this.listener === null) {
+      return;
+    }
+    const delay = freenetReconnectDelay(this.attempt);
+    this.attempt += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (this.disposed) return;
+      void this.reconnect();
+    }, delay);
+  }
+
+  private cancelReconnect(): void {
+    if (this.retryTimer === null) return;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  /** One retry cycle: connect, re-subscribe, then take the missed posts back. */
+  private async reconnect(): Promise<void> {
+    const connected = await this.connect();
+    if (this.disposed) return;
+    if (!connected || !(await this.startSubscription())) {
+      this.markOffline();
+      this.scheduleReconnect();
+      return;
+    }
+    // Resubscribed: the notifications that arrived while offline are gone, so
+    // the whole state is read once (merges by id on the caller's side).
+    this.emit(await this.loadState());
+  }
+
+  /**
+   * Offline transition. THE only place that reports "offline", and it is
+   * edge-triggered: an already-offline client stays silent, so a node that
+   * keeps failing produces ONE trace line instead of one per attempt (the
+   * failure paths below overlap by design — connect, subscribe, close and the
+   * retry cycle can all notice the same outage).
+   */
+  private markOffline(): void {
+    this.subscribed = false;
+    if (this.status === 'offline') return;
+    this.status = 'offline';
+    this.onStatus?.('offline');
+  }
+
+  /** Online transition: emitted once, the moment a subscription goes live. */
+  private markOnline(): void {
+    if (this.status === 'online') return;
+    this.status = 'online';
+    this.onStatus?.('online');
+  }
+
+  /**
+   * Retry the moment the environment says the node may be back: the browser
+   * regained its network, or the tab became visible again after being
+   * backgrounded (a sleeping phone drops the socket without an error).
+   */
+  private attachWakeListeners(): void {
+    if (this.wakeListeners.length > 0) return;
+    if (typeof window === 'undefined') return;
+    const wake = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void this.refresh();
+    };
+    const online = () => {
+      void this.refresh();
+    };
+    window.addEventListener('online', online);
+    document.addEventListener('visibilitychange', wake);
+    this.wakeListeners = [
+      () => window.removeEventListener('online', online),
+      () => document.removeEventListener('visibilitychange', wake),
+    ];
+  }
+
+  private detachWakeListeners(): void {
+    for (const off of this.wakeListeners) off();
+    this.wakeListeners = [];
   }
 
   /**
    * Re-GET on a timer. Notifications can be lost (the node only forwards what
-   * its peers push), so this reconciles the feed. It does **not** reconnect a
-   * closed socket: an offline session stays offline until the page is
-   * remounted, which keeps a node-less browser from retrying forever.
+   * its peers push), so this reconciles the feed while the session is live. A
+   * closed socket is the retry loop's business, not this timer's.
    */
   private startRefreshLoop(): void {
     if (this.refreshTimer !== null) return;
@@ -544,7 +779,11 @@ export class FreenetTimelineClient {
   async publishPost(post: FreenetPost): Promise<boolean> {
     const api = this.api;
     const key = this.key;
-    if (api === null || key === null) return false;
+    if (api === null || key === null) {
+      // Offline: make sure the retry loop is running so a later write can land.
+      this.scheduleReconnect();
+      return false;
+    }
     try {
       const payload = Array.from(
         new TextEncoder().encode(JSON.stringify(post)),
@@ -556,14 +795,21 @@ export class FreenetTimelineClient {
       await api.update(new UpdateRequest(key, update));
       return true;
     } catch {
+      this.scheduleReconnect();
       return false;
     }
   }
 
-  /** Stop the refresh loop and close the socket. Safe to call repeatedly. */
+  /**
+   * Stop the retry loop, the refresh loop and the wake listeners, then close
+   * the socket. Safe to call repeatedly; nothing is retried after it.
+   */
   disconnect(): void {
     this.disposed = true;
     this.listener = null;
+    this.subscribed = false;
+    this.cancelReconnect();
+    this.detachWakeListeners();
     if (this.refreshTimer !== null) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;

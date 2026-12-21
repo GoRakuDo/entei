@@ -63,8 +63,9 @@ import {
 } from '@/features/window/titlebar-history';
 import { HISTORY_CHANGED_EVENT } from '@/features/window/titlebar-binding';
 import {
-  TIMELINE_POST_MAX_LENGTH,
+  TIMELINE_POST_MAX_BYTES,
   clampTimelineComment,
+  clampTimelineDraft,
   clampTimelineMessage,
   countTimelineComments,
   countTimelineLikes,
@@ -92,6 +93,7 @@ import {
   mergeFeedPosts,
   mergeRemotePosts,
   timelinePostToFreenetPost,
+  utf8Length,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
 
@@ -374,38 +376,26 @@ export default function TimelineFeed() {
     setRemotePosts((current) => mergeRemotePosts(current, mapped));
   }, []);
 
-  // Freenet sync. Best effort by design: connect → load → subscribe, and on a
-  // node-less browser every step resolves quietly, so the local feed above is
-  // untouched (no toast, no error UI). `onPosts` is fed by both the update
-  // notifications and the client's 60 s reconciliation GET.
+  // Freenet sync. Best effort by design: the client retries the connection
+  // forever with exponential backoff (1 s → 2 m 30 s, plus a wake-up retry on
+  // `online` / tab-visible), so a node that is still starting — the Android
+  // cold start compiles the contract before it ever listens — is picked up the
+  // moment it comes up instead of leaving the reader silently offline for the
+  // whole session. Nothing here blocks the feed or raises an error: the local
+  // timeline is the fallback at every step, and the only record is the trace.
   useEffect(() => {
-    const client = new FreenetTimelineClient();
-    let cancelled = false;
-    void (async () => {
-      const connected = await client.connect();
-      if (cancelled) {
-        client.disconnect();
-        return;
-      }
-      if (!connected) {
-        trace('home', 'freenet_offline', {});
-        return;
-      }
-      freenetRef.current = client;
-      const posts = await client.loadState();
-      if (cancelled) {
-        client.disconnect();
-        return;
-      }
-      adoptRemotePosts(posts);
-      const subscribed = await client.subscribe(adoptRemotePosts);
-      trace('home', 'freenet_ready', {
-        posts: posts.length,
-        subscribed,
-      });
-    })();
+    const client = new FreenetTimelineClient({
+      onStatus: (status) => {
+        trace(
+          'home',
+          status === 'online' ? 'freenet_ready' : 'freenet_offline',
+          {},
+        );
+      },
+    });
+    freenetRef.current = client;
+    void client.subscribe(adoptRemotePosts);
     return () => {
-      cancelled = true;
       freenetRef.current = null;
       client.disconnect();
     };
@@ -543,6 +533,16 @@ export default function TimelineFeed() {
     refreshingRef.current = true;
     setIsRefreshing(true);
     void syncFromStorage();
+    // A pull is also the reader saying "try the network again": a disconnected
+    // Freenet client retries IMMEDIATELY (the backoff is reset) instead of
+    // waiting out its timer, and a connected one re-GETs the contract. Both
+    // resolve quietly — the feed never waits on them.
+    const client = freenetRef.current;
+    if (client !== null) {
+      void client.refresh().then((connected) => {
+        trace('home', 'freenet_pull_refresh', { connected });
+      });
+    }
     trace('home', 'refresh', { posts: localPostsRef.current.length });
     if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
     settleTimerRef.current = setTimeout(() => {
@@ -1037,10 +1037,11 @@ export default function TimelineFeed() {
                 className="entei-timeline-reply-input"
                 data-slot="input-group-control"
                 value={replyDraft}
-                onChange={(event) => setReplyDraft(event.target.value)}
+                onChange={(event) =>
+                  setReplyDraft(clampTimelineDraft(event.target.value))
+                }
                 placeholder={t.replyPlaceholder}
                 aria-label={t.replyPlaceholder}
-                maxLength={TIMELINE_POST_MAX_LENGTH}
                 rows={1}
               />
               <div
@@ -1053,7 +1054,7 @@ export default function TimelineFeed() {
                   data-slot="input-group-text"
                   aria-hidden="true"
                 >
-                  {replyDraft.length}/{TIMELINE_POST_MAX_LENGTH}
+                  {utf8Length(replyDraft)}/{TIMELINE_POST_MAX_BYTES}
                 </span>
                 <button
                   type="submit"
@@ -1158,10 +1159,11 @@ export default function TimelineFeed() {
                   className="entei-timeline-textarea"
                   data-slot="input-group-control"
                   value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
+                  onChange={(event) =>
+                    setDraft(clampTimelineDraft(event.target.value))
+                  }
                   placeholder={t.composerPlaceholder}
                   aria-label={t.composerPlaceholder}
-                  maxLength={TIMELINE_POST_MAX_LENGTH}
                   rows={1}
                 />
                 <div
@@ -1174,7 +1176,7 @@ export default function TimelineFeed() {
                     data-slot="input-group-text"
                     aria-hidden="true"
                   >
-                    {draft.length}/{TIMELINE_POST_MAX_LENGTH}
+                    {utf8Length(draft)}/{TIMELINE_POST_MAX_BYTES}
                   </span>
                   <button
                     type="submit"
