@@ -156,29 +156,41 @@ export function resolveHexAvatarCut(
  *   loses at most 2 × 40 % of itself) instead of turning into a blob. A single
  *   global clamp, not a per-vertex one, keeps the rounding uniform — the point
  *   of the px-based contour — and makes the shape predictable to test.
+ *
+ * The commands are emitted in the same order as the shipped `objectBoundingBox`
+ * contour (M on the edge leaving the top vertex, then `L`+`Q` per vertex, then
+ * the top vertex again), so the 36 px case can be compared as a STRING and not
+ * only as a set of points.
  */
 export function hexAvatarPath(size: HexAvatarSize, cut: number): string {
   const vertices = hexAvatarVertices(size);
   const count = vertices.length;
   const requested = Number.isFinite(cut) && cut > 0 ? cut : 0;
   const safeCut = Math.min(requested, shortestEdge(size) * MAX_CUT_SHARE_OF_EDGE);
+  const stop = (from: Point, to: Point): Point => towards(from, to, safeCut);
+  const line = (point: Point): string => `L${coord(point.x)} ${coord(point.y)}`;
+  const round = (vertex: Point, to: Point): string => {
+    const leave = stop(vertex, to);
+    return `Q${coord(vertex.x)} ${coord(vertex.y)} ${coord(leave.x)} ${coord(leave.y)}`;
+  };
 
-  const first = vertices[0] as Point;
-  const last = vertices[count - 1] as Point;
-  const start = towards(first, last, safeCut);
+  const top = vertices[0] as Point;
+  const second = vertices[1] as Point;
+  const start = stop(top, second);
   const parts = [`M${coord(start.x)} ${coord(start.y)}`];
 
-  vertices.forEach((vertex, index) => {
+  for (let index = 1; index < count; index += 1) {
+    const vertex = vertices[index] as Point;
+    const previous = vertices[index - 1] as Point;
     const next = vertices[(index + 1) % count] as Point;
-    const stop = towards(vertex, next, safeCut);
-    parts.push(
-      `Q${coord(vertex.x)} ${coord(vertex.y)} ${coord(stop.x)} ${coord(stop.y)}`,
-    );
-    if (index === count - 1) return;
-    const nextStop = towards(next, vertex, safeCut);
-    parts.push(`L${coord(nextStop.x)} ${coord(nextStop.y)}`);
-  });
-  parts.push('Z');
+    parts.push(line(stop(vertex, previous)), round(vertex, next));
+  }
+
+  parts.push(
+    line(stop(top, vertices[count - 1] as Point)),
+    round(top, second),
+    'Z',
+  );
   return parts.join('');
 }
 
@@ -198,6 +210,13 @@ interface HexAvatarProps {
    * of each vertex (`hexAvatarPath`). Omit for the automatic, size-following
    * rounding (0.18 of the shorter side, capped at 10 px). Only takes effect
    * once the box has been measured; before that the fallback contour renders.
+   *
+   * NOTE: this is the escape hatch for a caller that needs a different rounding
+   * from the automatic one. **No production caller uses it today** — every
+   * avatar (Home timeline, thread view, composer, onboarding) runs on the
+   * automatic rounding, and the onboarding box relies on the 10 px cap to stay
+   * a hexagon at 120 × 134. It is pinned by tests only, so it is exercised and
+   * kept honest, but treat it as an unused API rather than a live feature.
    */
   radius?: number;
 }
@@ -224,16 +243,27 @@ export function HexAvatar({ src, alt = '', className, radius }: HexAvatarProps) 
           : { width, height },
       );
     };
-    // `contentRect` is the padding box, and the avatar box carries no padding,
-    // so it is the exact area the clip has to cover.
+    // The measured box is the BORDER box in both paths (`borderBoxSize` here,
+    // `getBoundingClientRect()` below), so a border cannot make the contour
+    // change size between the first read and the first observer tick.
+    const readBorderBox = (entry: ResizeObserverEntry): HexAvatarSize => {
+      const borderBox = entry.borderBoxSize?.[0];
+      return borderBox === undefined
+        ? { width: entry.contentRect.width, height: entry.contentRect.height }
+        : { width: borderBox.inlineSize, height: borderBox.blockSize };
+    };
     const observer = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
       if (entry === undefined) return;
-      apply(entry.contentRect.width, entry.contentRect.height);
+      const box = readBorderBox(entry);
+      apply(box.width, box.height);
     });
     observer.observe(element);
     // The first observer callback lands a frame after mount; reading the box
-    // once here avoids a visible re-shape of every avatar on load.
+    // once here avoids a visible re-shape of every avatar on load. It reads the
+    // BORDER box, the same box `borderBoxSize` reports above, so a box with a
+    // border does not render a different contour before and after the first
+    // observer tick.
     const rect = element.getBoundingClientRect();
     apply(rect.width, rect.height);
     return () => observer.disconnect();
@@ -245,6 +275,9 @@ export function HexAvatar({ src, alt = '', className, radius }: HexAvatarProps) 
       : { units: 'userSpaceOnUse', path: hexAvatarPath(size, resolveHexAvatarCut(size, radius)) };
 
   return (
+    // The clip lives on the span ALONE: it already clips everything inside it,
+    // so a second `clip-path` on the image would only be a second copy of the
+    // same contour to keep in sync.
     <span ref={wrapperRef} className={classes} style={{ clipPath }}>
       <svg
         className="entei-hex-avatar-defs"
@@ -259,7 +292,7 @@ export function HexAvatar({ src, alt = '', className, radius }: HexAvatarProps) 
           </clipPath>
         </defs>
       </svg>
-      {src ? <img src={src} alt={alt} loading="lazy" decoding="async" style={{ clipPath }} /> : null}
+      {src ? <img src={src} alt={alt} loading="lazy" decoding="async" /> : null}
     </span>
   );
 }

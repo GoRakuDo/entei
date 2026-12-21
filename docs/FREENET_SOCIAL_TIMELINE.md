@@ -324,7 +324,7 @@ fdev get-contract-id --code \
 
 - **subscribe は1本だけ**: `subscribe()` と `refresh()` は同じ `connect()` を共有するため、両方の継続が「未購読」を見て `api.subscribe()` を2回送りうる。stdlib のソケットは request id を持たないので2本目の応答が GET の応答を食う。`startSubscription()` を `subscribing` プロミスでメモ化し、失敗時のみ `null` に戻す。
 - **ソケット同一性**: `handler()` は1ソケット専属で、`holder.socket !== this.api` の遅延 `onOpen/onClose/onErr` は無視する（タイムアウトで捨てた旧ソケットの幽霊イベントが新セッションを落とさない）。`handleConnectionLost()` は `api` を null にした後にそのソケットを `disconnect()` する。
-- **60 s interval は接続中だけ**: `startRefreshLoop()` は購読成功時に起動し、セッションが死んだら止める。`handleConnectionLost()`（WS close / error）が `stopRefreshLoop()` を呼ぶので、切断中に interval が残って閉じたソケットへ毎分 `loadState()`（＝失敗する GET）を撃ち続けることはない。復帰は backoff の再接続が担い、購読し直した時点で interval が張り直される。
+- **60 s interval は接続中だけ**: `startRefreshLoop()` は購読成功時に起動し、セッションが死んだら止める。`handleConnectionLost()`（WS close / error）が `stopRefreshLoop()` を呼ぶ。**「切断中に閉じたソケットへ毎分失敗 GET が飛ぶ」わけではない**（`api` を null にした後は `loadState()` が即 `[]` を返すので tick は no-op）。実際の欠陥は **interval がセッションを生き延びる**ことで、再接続時に `startRefreshLoop()` が `refreshTimer !== null` の early return に当たり、新しいセッション用の interval が張り直されない（＝死んだセッションのタイマーが生き続ける）。停止することで「interval は常に現行セッションが所有する」が保たれる。
 - **`disconnect()` は最終**: 以後の `subscribe()` は `disposed` 判定で即 `false` を返し、interval も wake リスナーも作らない。
 
 ### 9.5 UI とトレース

@@ -41,12 +41,20 @@ function coords(path: string): Array<[number, number]> {
   ]);
 }
 
-/** The fallback contour scaled to px, i.e. the shape shipped before measurement. */
+/** Path numbers rounded the way `hexAvatarPath` writes them (3 decimals). */
+function round3(value: number): string {
+  return String(Math.round(value * 1000) / 1000);
+}
+
+/**
+ * The fallback contour scaled to px and written in `hexAvatarPath`'s number
+ * format, i.e. the shape shipped before measurement — as an ordered path.
+ */
 function shippedPathPx(size: HexAvatarSize): string {
   return HEX_AVATAR_FALLBACK_CLIP_PATH.replace(
     /(-?[\d.]+) (-?[\d.]+)/g,
     (_match, x: string, y: string) =>
-      `${Number(x) * size.width} ${Number(y) * size.height}`,
+      `${round3(Number(x) * size.width)} ${round3(Number(y) * size.height)}`,
   );
 }
 
@@ -98,7 +106,7 @@ function stubResizeObserver(): {
 }
 
 describe('HexAvatar', () => {
-  it('gives each instance its own clipPath and points both layers at it', () => {
+  it('clips once, on the wrapper, and gives each instance its own clipPath', () => {
     const { container } = render(
       <>
         <HexAvatar src="/avatars/1.webp" alt="a" className="entei-timeline-avatar" />
@@ -118,7 +126,9 @@ describe('HexAvatar', () => {
       expect(clipUrl(wrapper)).toBe(clipIds[index]!);
       const image = wrapper.querySelector('img');
       expect(image).not.toBeNull();
-      expect(clipUrl(image!)).toBe(clipIds[index]!);
+      // The wrapper already clips everything inside it: the image must NOT
+      // carry a second copy of the contour.
+      expect(clipUrl(image!)).toBeUndefined();
     });
   });
 
@@ -198,17 +208,10 @@ describe('hex-avatar geometry', () => {
     // vertical edges straight), so nothing about the Home feed moves.
     expect(cut).toBeCloseTo(6.48, 6);
 
-    const generated = coords(hexAvatarPath(home, cut));
-    const shipped = coords(shippedPathPx(home));
-    // Same contour, drawn from a different starting vertex.
-    expect(generated).toHaveLength(shipped.length - 1);
-    for (const [x, y] of shipped) {
-      expect(
-        generated.some(
-          ([gx, gy]) => Math.abs(gx - x) < 0.002 && Math.abs(gy - y) < 0.002,
-        ),
-      ).toBe(true);
-    }
+    // Ordered, command-by-command comparison: a reordered `L`/`Q` (same point
+    // set, different outline) or any coordinate drift fails here, which a
+    // set-of-points check could not see.
+    expect(hexAvatarPath(home, cut)).toBe(shippedPathPx(home));
   });
 
   it('caps the automatic rounding on a large box instead of following the ratio', () => {
@@ -245,8 +248,8 @@ describe('hex-avatar geometry', () => {
     expect(rounder).not.toBe(auto);
     expect(sharper).not.toBe(rounder);
     // A bigger radius starts the corner further from the vertex, so the first
-    // stop sits closer to the box edge (the straight run gets shorter).
-    expect(coords(rounder)[0]![0]).toBeLessThan(coords(sharper)[0]![0]);
+    // stop sits closer to the far end of the edge (the straight run shortens).
+    expect(coords(rounder)[0]![0]).toBeGreaterThan(coords(sharper)[0]![0]);
   });
 
   it('keeps the rounding uniform in px on a non-square box', () => {
@@ -257,8 +260,12 @@ describe('hex-avatar geometry', () => {
     expect(cut).toBe(HEX_AVATAR_AUTO_CUT_MAX_PX);
 
     const points = coords(hexAvatarPath(wide, cut));
+    // The path starts and ends on the same top stop, so de-duplicate first.
+    const unique = [
+      ...new Map(points.map((point) => [point.join(','), point])).values(),
+    ];
     for (const vertex of vertices(wide)) {
-      const stops = points.filter((point) => {
+      const stops = unique.filter((point) => {
         const span = distance(point, vertex);
         return span > 0.001 && span < cut * 1.5;
       });

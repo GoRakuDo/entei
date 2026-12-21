@@ -804,18 +804,26 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     sockets[0]?.handler.onClose?.(1006, 'node went away');
     await flush();
     expect(client.isConnected).toBe(false);
-    // Offline: the interval is gone, so only the backoff timer is armed. A
-    // leaked interval would show up as a second timer here.
+    // Offline: the interval is gone, so only the backoff timer is armed. An
+    // interval that outlived its session would show up as a second timer.
     expect(jest.getTimerCount()).toBe(1);
 
-    // A whole reconciliation period passes while the node is away: the dropped
-    // socket must never be GETed again (one rejected GET per minute is exactly
-    // what a leaked interval produced), and the retry loop still recovers.
+    // The retry loop brings the session back on a NEW socket...
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    expect(sockets).toHaveLength(2);
+    expect(client.isConnected).toBe(true);
+    expect(sockets[1]?.getCalls).toBe(1);
+
+    // ...with a reconciliation loop of ITS OWN: one interval period later the
+    // new socket is re-GETed, and the dead one never is again. (A leaked
+    // interval would have made `startRefreshLoop()` early-return on the old
+    // timer, so the new session's phase would never be armed.)
+    expect(jest.getTimerCount()).toBe(1);
     jest.advanceTimersByTime(FREENET_TIMELINE_REFRESH_MS);
     await flush();
+    expect(sockets[1]?.getCalls).toBe(2);
     expect(sockets[0]?.getCalls).toBe(1);
-    expect(sockets.length).toBeGreaterThan(1);
-    expect(client.isConnected).toBe(true);
   });
 
   it('stays inert after disconnect(): no timers, no listeners, no socket', async () => {
