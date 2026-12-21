@@ -335,3 +335,244 @@ fdev get-contract-id --code \
 コンポーザのバイト上限 clamp は **IME 変換中は行わない**（`isComposing` 中は生の値を保持し、`onCompositionEnd` と送信時に clamp）。日本語は1文字3バイトで予算に早く達するため、入力ごとに clamp すると preedit が切れて変換が壊れる。
 
 リトライは UI をブロックしない・トーストを出さない・エラー表示もしない。記録は `freenet_ready` / `freenet_offline` / `freenet_pull_refresh` の trace のみで、`onStatus` は同一状態の連続を抑制する（フラップでログを溢れさせない）。`disconnect()` は明示的な停止で、タイマー・wake リスナー・refresh ループをすべて解除する。
+
+## 10. 本人性とプロフィール（設計・未実装）
+
+> **状態:** 設計のみ（コード変更なし）。§6.6 の「署名・認証は省略している」を埋める設計。
+> **根拠:** すべて実ファイルで確認。行番号は本節追記時点のもの。
+
+### 10.1 現状の穴（再確認）
+
+| 事実 | 根拠 |
+| --- | --- |
+| `EnteiPost` は `id/author/message/created_at` の4フィールドで署名フィールドを持たない | `crates/entei-freenet-contract/src/lib.rs:85-104` |
+| `author` はハンドル文字列で鍵との対応を検証しない（誰でも他人の author で投稿できる） | 同 `:45-58`, `:130-138` |
+| `validate_delta` は不正ポストを1件でも含むと delta 全体を拒否（fail-closed の既存方針） | 同 `:160-171` |
+| 上限は `MAX_POSTS=200` / `MAX_MESSAGE_BYTES=360` / `MAX_AUTHOR_BYTES=64` | 同 `:60`, `:76`, `:81` |
+| コントラクトキーは WASM コードハッシュ＋パラメータ（現在は空） | `freenet-stdlib-0.12.4/src/contract_interface/key.rs:32-52`、`:250-270`（`BLAKE3(code_hash ‖ parameters)`） |
+| 現在のキーは 3 箇所＋テストにピン留め | `src-tauri/src/freenet_node.rs:46` / `:536`、`apps/web/src/features/timeline/freenet-timeline.ts:66-67`、`apps/web/tests/freenet-timeline.test.ts:395-396` |
+| オンボーディングはモック（パスワードは保存されない） | `apps/web/src/components/onboarding/OnboardingApp.tsx:181-212`、`apps/web/src/pages/onboarding/index.astro:4-11` |
+
+### 10.2 鍵ペアの方式（実ファイルで確認した「使える API」）
+
+**結論: `freenet-stdlib 0.12.4` 自体には署名 API が一切ない。** レジストリのソースを全走査して `ed25519|ml-dsa|verify` に該当する暗号 API は無く、同 `Cargo.toml` の依存にも暗号クレートは無い。**検証はコントラクト crate が自前で依存を足して行う。**
+
+Freenet 側の専用クレートは **`freenet-crypto = "=0.1.0"`**（`crates/freenet-core/crates/core/Cargo.toml:212` でピン留め）。アルゴリズム登録表（`freenet-crypto-0.1.0/src/alg.rs`）:
+
+| AlgId | アルゴリズム | 公開鍵 | 署名 |
+| --- | --- | ---: | ---: |
+| `0x0001` `AlgId::ED25519` | Ed25519（`verify_strict`） | 32 | 64 |
+| `0x0002` `AlgId::ML_DSA_65` | ML-DSA-65 (FIPS 204) | 1,952 | 3,309 |
+| `0x0003` `AlgId::ML_DSA_87` | ML-DSA-87 | 2,592 | 4,627 |
+| `0x0004` `AlgId::SLH_DSA_SHA2_128S` | `slh-dsa` feature 必須 | 32 | 7,856 |
+
+**使える API（そのまま書ける名前）** — `freenet_crypto` の公開面（`src/lib.rs` の re-export、実装 `src/sig.rs`）:
+
+- `SigningKeySet::from_seed(seed: &[u8;32], algs: &[AlgId]) -> Result<SigningKeySet, Error>`（`sig.rs:249`）— 32B の master seed から各アルゴリズムの鍵を BLAKE3 `derive_key` で導出。**永続化するのは seed であって鍵ではない**。
+- `SigningKeySet::sign(&self, domain: &[u8], payload: &[u8]) -> Result<SignatureSet, Error>`（`:278`）
+- `SigningKeySet::verifying_keys(&self) -> VerifyingKeySet`（`:271`）
+- `VerifyingKeySet::to_bytes(&self) -> Vec<u8>`（`:314`）/ `VerifyingKeySet::from_bytes(&[u8]) -> Result<VerifyingKeySet, Error>`（`:306`）
+- `VerifyingKeySet::verify(&self, required: &[AlgId], domain: &[u8], payload: &[u8], sigs: &SignatureSet) -> Result<(), Error>`（`:338`）
+- `VerifyingKeySet::verify_exact(...)`（`:370`）— `required` 外の署名エントリも拒否。**符号化 set を state に保存・ハッシュするならこちら**
+- `SignatureSet::to_bytes()`（`:411`）/ `SignatureSet::from_bytes(&[u8])`（`:403`）
+- `key_set_id(domain: &[u8], keys: &VerifyingKeySet) -> Result<[u8;32], Error>`（`:441`）— 32B の鍵セット id。doc に**「contract parameters 用」**と明記
+- `signed_message(domain, alg, payload)`（`:172`）— 署名対象のフレーミング `u32 BE len(domain) ‖ domain ‖ u16 BE alg ‖ payload`
+- 定数: `HYBRID_DEFAULT = &[AlgId::ED25519, AlgId::ML_DSA_65]`（`alg.rs:92`）、`contains_post_quantum`（`:99`）、`MAX_SET_ENTRIES = 16`
+
+**WASM 適合性**: `freenet-crypto` は `#![no_std]` + `alloc`、default features では `getrandom`/`rand` をリンクしないので wasm32-unknown-unknown で動く。MSRV 1.87。
+
+**サイズと計算予算（設計を縛る制約）**:
+
+- コントラクト実行には**壁時計の期限**がある: `RuntimeConfig::default()` は `max_execution_seconds: 5.0`（`crates/freenet-core/crates/core/src/wasm_runtime/runtime.rs:1095-1098`）。期限超過は `WasmError::Timeout` → コントラクト単位の cooldown（`.../contract/executor.rs:683-690`）。つまり **`validate_state` が 200 ポストを検証して 5 秒を超えるとコントラクト自体が隔離される**。
+- hybrid（Ed25519 + ML-DSA-65）の署名は 3,385 B、公開鍵は 1,996 B。200 ポストで state は約 1.1 MB、検証コストも Ed25519 の十数倍。
+- **推奨: v1 は `REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519]` のみ**（署名 70 B、公開鍵 38 B、200 ポストで state 約 150 KB）。wire はタグ付きエンコーディングのまま（hex 文字列）持つので、将来 hybrid に上げるときは定数と上限値の変更＋キーローテーションだけで済む。
+
+### 10.3 投稿の署名
+
+**wire 形式（v2）** — `EnteiPost` に 3 フィールド追加、`author` の意味を変更:
+
+```json
+{
+  "id": "<hex: blake3(author || created_at_be || message)>",
+  "author": "<base58(key_set_id(\"entei identity v1\", keys))>",
+  "handle": "@yosia",
+  "message": "...",
+  "created_at": 1730000000000,
+  "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
+  "sig": "<hex: SignatureSet::to_bytes()>"
+}
+```
+
+- `author` = **公開鍵のハッシュ id**（base58 で 43〜44 文字、`MAX_AUTHOR_BYTES=64` に収まる）。`key_set_id` の 32B をそのまま使う。
+- `handle` は新フィールド（`MAX_HANDLE_BYTES = 64`）。表示用で**署名に含まれる**ので成りすまし不可。
+- 旧 `author`（ハンドル文字列）の役割は `handle` に移る。
+
+**署名対象（canonical payload）** — JSON ではなく長さ前置の決定的バイト列:
+
+```text
+domain  = b"entei timeline post v1"
+payload = u32be len(id)      || id
+        || u64be created_at
+        || u32be len(author)  || author
+        || u32be len(handle)  || handle
+        || u32be len(message) || message
+```
+
+- `pubkey` は payload に直接入れない。`author == key_set_id(b"entei identity v1", &keys)` を契約が再計算して一致を要求し、`author` は payload に含まれるため鍵セットの差し替えは署名を壊す。
+- 署名は `SigningKeySet::sign(domain, &payload)`、検証は `keys.verify_exact(REQUIRED_ALGS, domain, &payload, &sigs)`。
+- **payload 生成関数は 1 実装だけ**にする: `entei_freenet_contract::post_signing_payload(...)` を public にし、契約（検証）と `src-tauri`（署名）の両方がそれを呼ぶ。JS 側に canonical 化を実装させない。
+
+**契約の検証ルール（fail-closed）** — `validate_delta` に追加し、1 つでも落ちれば `Err(ContractError::InvalidDelta)` で delta 全体を拒否:
+
+1. `pubkey` が `VerifyingKeySet::from_bytes` で復号できる（正準エンコード）。
+2. `author == base58(key_set_id(b"entei identity v1", &keys))`。
+3. `sig` が `SignatureSet::from_bytes` で復号でき、`keys.verify_exact(&REQUIRED_ALGS, b"entei timeline post v1", &payload, &sigs)` が通る。
+4. `id == hex(blake3(author ‖ created_at_be ‖ message))`（id を正準化）。
+5. バイト上限: `message <= 360`、`handle <= 64`、`author <= 64`、`pubkey_hex <= 128`、`sig_hex <= 512`。
+6. 既存の `MAX_POSTS` / id 一意性 / 非空チェックはそのまま。
+
+`validate_state` は同じ規則を state 全体に適用する。200 ポスト× Ed25519 検証が 5 秒予算に収まるかは**実測必須**。
+
+**後方互換**: 署名追加はコントラクトキーを回転させるので、**新インスタンスの初期 state は `[]`** で旧ポストは存在しない。旧形式（`pubkey`/`sig` 欠如）が delta に混ざった場合は必須フィールド欠如 → `ContractError::Deser` → delta 拒否。**猶予期間は設けない**。web の `normalizePost`（`freenet-timeline.ts:168`）も同様に欠損を弾く。
+
+**既知の限界（スコープ外）**: 署名は「誰が書いたか」を保証するが、新規鍵をいくらでも作れるので Sybil 投稿による 200 件 window の押し出しは防げない。
+
+### 10.4 鍵の保存と解錠
+
+**秘密は 32 バイトの master seed 1 つ**（`freenet-crypto` の doc「Persist the seed, not the keys」）。鍵ペアは毎回 `SigningKeySet::from_seed(seed, REQUIRED_ALGS)` で導出する。
+
+| 項目 | 決定 | 理由 |
+| --- | --- | --- |
+| 保管場所 | `<app_data_dir>/freenet-identity/identity.json`（平文ヘッダ＋暗号文） | `kv_store` は web 層に CRUD 露出し TEXT のみ。鍵素材は web 到達面に置かない |
+| KDF | Argon2id（`argon2` は `src-tauri/Cargo.lock:216` に既在） | パスワード由来鍵。salt 16B |
+| AEAD | XChaCha20-Poly1305（`chacha20poly1305` 0.10.1、`Cargo.lock:839`） | 24B ランダム nonce。AAD にヘッダ |
+| メモリ | `Zeroizing<[u8;32]>` を Rust の `Mutex` に保持。JS へは**返さない** | `zeroize` 1.9.1（`Cargo.lock:9790`） |
+| 平文ヘッダ | `{ version, kdf, salt, nonce, created_at, author_id, pubkey_hex }` | 解錠前に表示できる情報 |
+
+**新規依存はゼロ**: `argon2` / `chacha20poly1305` / `zeroize` / `blake3` / `freenet-crypto` はすべて `src-tauri/Cargo.lock` に既在。
+
+**IPC コマンド**（`src-tauri/src/freenet_identity.rs`。パスワードを渡す経路は**素の `invoke`**。`tracedInvoke` は引数を trace journal に書くので使わない）:
+
+| コマンド | 役割 |
+| --- | --- |
+| `freenet_identity_status() -> { exists, unlocked, authorId, pubkeyHex, profileContractId }` | 秘密なし。trace 可 |
+| `freenet_identity_create(password) -> status` | seed 生成（OS CSPRNG）→ 暗号化保存 → 解錠。既存なら失敗 |
+| `freenet_identity_unlock(password) -> status` | AEAD タグ失敗＝パスワード誤り |
+| `freenet_identity_lock()` | メモリの seed を zeroize |
+| `freenet_timeline_sign_post({ created_at, handle, message }) -> FreenetPost` | Rust が id と canonical payload を作って署名 |
+| `freenet_profile_sign({ ... }) -> ProfileState` | §10.5 の state を署名付きで返す |
+
+**オンボーディング接続**:
+
+- `submitAccount`: `isTauri()` なら `freenet_identity_create(password)` を待ってから `onNavigate('/')`。失敗はトースト。ブラウザビルドは現行のモックのまま。
+- `submitRestore`: `freenet_identity_unlock(password)`。
+- 起動時（既存 identity あり・未解錠）: タイムラインの publish は**ローカル保存だけ行いネットワーク書き込みをスキップ**する。trace は `freenet_publish_no_identity`。トーストは出さない。
+
+### 10.5 プロフィールコントラクト
+
+**別コントラクトにする**理由: 更新頻度も書き手も別（タイムラインは多書き手の grow-set、プロフィールは単書き手の last-write-wins）。
+
+**crate と WASM**: `crates/entei-freenet-profile-contract`（新規）→ `wasm/entei_profile_contract.wasm`。1 つの WASM は 1 つの契約型しか輸出できないので別ファイル。同梱は §8.2 と同じ経路。
+
+**コントラクトキー（パラメータ）**:
+
+- parameters = **identity id の 32 バイト生値**（`key_set_id(b"entei identity v1", keys)`）。
+- インスタンス id = `base58(BLAKE3(code_hash ‖ parameters))`。**JS SDK にこの導出関数は無い**ので、導出は Rust 側コマンドで行う。**web に blake3 依存を足さない**。
+- 自分のプロフィール契約はノードに PUT しておく必要があるが、**既存の `freenet::local_node::put_contract` は parameters を空に固定している**（`crates/freenet-core/crates/core/src/lib.rs:151-175`）→ submodule に `put_contract_with_params` を追加する。
+
+**state（JSON 1 オブジェクト）**:
+
+```json
+{
+  "version": 3,
+  "handle": "@yosia",
+  "display_name": "Yosia",
+  "bio": "...",
+  "avatar": "<base64 | null>",
+  "avatar_mime": "image/webp",
+  "updated_at": 1730000000000,
+  "pubkey": "<hex VerifyingKeySet::to_bytes()>",
+  "sig": "<hex SignatureSet::to_bytes()>"
+}
+```
+
+- 署名対象: domain `b"entei profile v1"`、payload = 長さ前置で `handle ‖ display_name ‖ bio ‖ avatar_b64 ‖ avatar_mime ‖ version(u64be) ‖ updated_at(u64be)`。
+- **検証（`validate_state`）**: parameters が 32B → `pubkey` 復号 → `key_set_id(b"entei identity v1", &keys) == parameters` → `verify_exact(REQUIRED_ALGS, b"entei profile v1", payload, sigs)` → 上限（`handle <= 64B`, `display_name <= 64B`, `bio <= 360B`, **`avatar` デコード後 `<= 64 KiB`**, `version >= 1`）。
+- **更新（`update_state`）**: `version` が厳密に増えること＋署名検証。**古い state の replay は version 単調性で弾く**。
+- `summarize_state` は version だけ、`get_state_delta` は `current_version > summary_version` なら全 state。
+
+**取得とキャッシュ**:
+
+- 他人のプロフィール = `GET` で instance id を引く。**ローカルモードのノードは ring に参加しない**ので、返るのはこのノードが既に持っている契約だけ。取れない author は「未取得」として扱い、**署名済み `handle` にフォールバック**する。
+- キャッシュ: SQLite に `freenet_profiles (author_id PRIMARY KEY, version, handle, display_name, bio, avatar_mime, avatar BLOB, fetched_at)` を追加。`version` 比較で無効化。
+- GET は直列化する（stdlib は request id を持たないので並列 GET は応答を取り違える）。
+
+### 10.6 移行コスト（コントラクトキーの回転）
+
+署名を入れると **WASM のバイト列が変わる＝コントラクトキーが回転する**（§6.4）。旧キーのデータは新インスタンスからは見えない。
+
+**切り離し可能か**: 可能。旧キーに残っているのは smoke / e2e のテスト投稿のみ。
+
+**更新が必要な箇所（5 箇所 + テスト）**:
+
+| # | ファイル | 行 | 内容 |
+| --- | --- | --- | --- |
+| 1 | `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | — | 再ビルドして差し替え（必ず `--release`） |
+| 2 | `src-tauri/src/freenet_node.rs` | `:46` | `TIMELINE_CONTRACT_ID` |
+| 3 | 同上 | `:536` | テストのピン留め値 |
+| 4 | `apps/web/src/features/timeline/freenet-timeline.ts` | `:66-67` | `FREENET_TIMELINE_CONTRACT_ID` |
+| 5 | `apps/web/tests/freenet-timeline.test.ts` | `:395-396` | 期待値 |
+| 6 | `docs/FREENET_SOCIAL_TIMELINE.md` | §6.4 | キー記載 |
+
+**テストの書き換え**: `crates/entei-freenet-contract/tests/timeline.rs` の全 15 テストは `EnteiPost` を直接構築しているので、固定 seed で署名するヘルパに差し替える。`apps/web/tests/freenet-timeline.test.ts` の fixture も `handle`/`pubkey`/`sig` を追加。
+
+**ビルド依存の増加**: `crates/entei-freenet-contract/Cargo.toml` に `freenet-crypto = "=0.1.0"` を追加。WASM サイズは増える（現行 253 KB）。**`Cargo.lock` をコミットして依存を動かさない**。
+
+### 10.7 段階計画
+
+**① 鍵生成＋署名付き投稿（＋キー回転）**
+
+1. コントラクト: `freenet-crypto` 依存追加、`EnteiPost` に `handle`/`pubkey`/`sig`、`post_signing_payload()` を public 化、`validate_delta`/`validate_state` に §10.3 の 6 ルール。
+2. WASM 再ビルド → キー 6 箇所更新。
+3. `src-tauri/src/freenet_identity.rs`: seed 生成/暗号化保存/解錠/署名コマンド。
+4. web: `OnboardingApp` の create/restore 接続、`freenet-timeline.ts` の `FreenetPost` に `handle`/`pubkey`/`sig`、`publishPost` 前に署名コマンドを呼ぶ経路。
+5. テスト書き換え。
+
+**完了条件（実測）**:
+- コントラクトテスト: 既存 15 件（署名付きに書換）＋新規「改ざんした message/id/author/handle を拒否」「別 seed の鍵で他者の author を名乗る投稿を拒否」「`pubkey`/`sig` 欠如（旧形式）を拒否」「`id` が正準でない投稿を拒否」「上限超過を拒否」。
+- `cargo test --lib freenet_node` 新キーで緑。
+- `bun test apps/web/tests/freenet-timeline.test.ts` 緑。
+- **実ノード E2E**: 署名付き投稿を publish → `loadState()` に現れる。未署名 delta / 別鍵 delta を `update` してもノードが拒否。
+- **実行予算の実測**: 200 ポスト満杯の state で `validate_state` の壁時計時間を計測し 1 秒未満。
+
+**② プロフィールコントラクト（表示名・handle）**
+
+1. `crates/entei-freenet-profile-contract` 新規＋WASM 同梱。
+2. submodule に `put_contract_with_params`。
+3. `freenet_identity_status.profileContractId` / `freenet_profile_contract_id(authorId)`、`freenet_profile_sign`、PUT 呼び出し。
+4. `freenet_profiles` テーブル＋GET＋version キャッシュ、フィードで `handle`/`display_name` を適用。
+
+**完了条件**:
+- profile 契約ユニットテスト: 正しい署名は Valid / 別鍵は Invalid / `key_set_id != parameters` は Invalid / version 同値・後退の update は拒否 / 上限超過は拒否。
+- 実ノード: parameters 付き PUT → GET → version 2 の更新が反映 → version 1 の replay が拒否。
+- 画面: プロフィール保存 → 次回起動で SQLite キャッシュから即表示。未取得作者は署名済み `handle` 表示でトーストなし。
+
+**③ アバター共有**
+
+- profile state の `avatar` に base64（デコード後 **64 KiB 上限**）。ローカルプロフィールの現行上限は 200 KiB / 256px なので、**公開用に WebP 128px 程度へ再エンコードして 64 KiB に収める**。収まらない場合はアバターだけ公開をスキップ。
+- フィードはキャッシュ BLOB を `URL.createObjectURL` で表示。未取得は既定の `/avatars/1.webp`。
+
+**完了条件**:
+- 64 KiB ちょうどは受理、64 KiB + 1 バイトは拒否。
+- 実ノードで avatar 付きプロフィールを PUT → GET → 表示まで通る。
+- 再起動後、キャッシュヒットで再 GET が飛ばない。
+- 200 投稿・200 作者のフィードで、未取得が 200 件あっても描画がブロックされない。
+
+### 10.8 未決・スコープ外
+
+- **解錠 UI**: 起動時に未解錠なら投稿のネットワーク送信をスキップするだけ。パスワード再入力のモーダルは未設計。
+- **パスワード再設定/リカバリ**: seed を失ったら identity は回復不能。バックアップ（seed のフレーズ化）は別設計。
+- **Android の Keystore ラップ**: アプリ専用ディレクトリ + Argon2id 暗号化で v1 とする。
+- **Sybil / レート制限**: §10.3 の既知の限界。
+- **ハンドルの一意性**: `handle` は自己申告。同一性は常に `author` = 鍵 id で判定する。
+- **hybrid（Ed25519 + ML-DSA-65）への移行**: `REQUIRED_ALGS` と上限値の変更＋キー回転。
