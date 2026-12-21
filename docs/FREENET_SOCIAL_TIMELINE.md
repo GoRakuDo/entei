@@ -195,6 +195,9 @@ fdev get-contract-id --code \
    cargo build --target wasm32-unknown-unknown --release \
      --manifest-path crates/entei-freenet-contract/Cargo.toml
    ```
+   反復中だけ速い `--profile wasm-fast`（フル 1 分強）も使えるが、**ビルド設定が変わると
+   WASM のバイト列＝コントラクトキーも変わる**ので、その成果物を同梱用へコピーしてはならない
+   （出荷は必ず `--release`）。
 4. 同梱用に差し替え（このディレクトリが git 追跡対象。`target/` は `.gitignore` されているので直接は同梱できない）:
    ```bash
    cp target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm \

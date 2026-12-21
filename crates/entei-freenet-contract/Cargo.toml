@@ -26,3 +26,13 @@ default = ["freenet-main-contract"]
 contract = ["freenet-stdlib/contract"]
 freenet-main-contract = []
 trace = ["freenet-stdlib/trace"]
+
+# Fast iteration profile for the contract WASM. NOT for shipping: any change in
+# build settings changes the WASM bytes, and the contract key is the hash of
+# those bytes, so a `wasm-fast` build produces a DIFFERENT contract id.
+# The shipped artifact must always be built with `--release`.
+[profile.wasm-fast]
+inherits = "release"
+opt-level = "s"
+lto = false
+codegen-units = 16

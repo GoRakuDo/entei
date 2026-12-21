@@ -39,6 +39,12 @@ cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml
 cargo build --target wasm32-unknown-unknown --release \
   --manifest-path crates/entei-freenet-contract/Cargo.toml
 
+# 2b. 反復中は速いプロファイルでもよい（フル1分強、出荷は --release のまま）
+#     ※ ビルド設定が変わると WASM のバイト列＝コントラクトキーも変わる。
+#     wasm-fast の成果物を wasm/ へコピーしてはいけない（別キーになる）。
+cargo build --profile wasm-fast --target wasm32-unknown-unknown \
+  --manifest-path crates/entei-freenet-contract/Cargo.toml
+
 # 3. 同梱用に差し替え
 cp target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm \
    crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
