@@ -696,6 +696,8 @@ export const en: Dictionary = {
     nicknameLabel: 'Nickname',
     usernameLabel: 'Username',
     passwordLabel: 'Password',
+    passwordHide: 'Hide password',
+    passwordShow: 'Show password',
     continueLabel: 'Continue',
     passwordTooShort: 'Password too short',
     passwordEmpty: 'Password is required',

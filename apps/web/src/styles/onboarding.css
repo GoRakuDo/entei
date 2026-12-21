@@ -261,6 +261,41 @@
   }
 }
 
+.entei-onboarding-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--entei-space-8);
+}
+
+.entei-onboarding-input-row .entei-onboarding-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Password visibility toggle — same look as the API-key reveal button
+   (`settings-shared.css .entei-nadeshiko-search-btn`): filled with the button
+   colour, icon in the text colour, gold only on hover. */
+.entei-onboarding-reveal {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--entei-touch-min);
+  min-height: var(--entei-touch-min);
+  background-color: var(--entei-btn-color);
+  border: 0;
+  border-radius: var(--entei-radius-lg);
+  color: var(--entei-text);
+  cursor: pointer;
+  transition: color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+@media (hover: hover) {
+  .entei-onboarding-reveal:hover {
+    color: var(--entei-status-locked);
+  }
+}
+
 .entei-onboarding-input[aria-invalid='true'] {
   border-color: var(--entei-danger-border);
 }

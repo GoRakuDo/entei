@@ -693,6 +693,8 @@ export const ja: Dictionary = {
     nicknameLabel: 'ニックネーム',
     usernameLabel: 'ユーザー名',
     passwordLabel: 'パスワード',
+    passwordHide: 'パスワードを隠す',
+    passwordShow: 'パスワードを表示',
     continueLabel: '続ける',
     passwordTooShort: 'パスワードが短すぎます',
     passwordEmpty: 'パスワードを入力してください',

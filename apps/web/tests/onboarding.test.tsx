@@ -242,6 +242,25 @@ describe('onboarding restore step', () => {
     expect(document.activeElement).toBe(screen.getByLabelText('パスワード'));
   });
 
+  it('toggles the password between hidden and visible', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    const field = screen.getByLabelText('パスワード') as HTMLInputElement;
+    expect(field.type).toBe('password');
+
+    const toggle = screen.getByTestId('onboarding-password-toggle');
+    expect(toggle).toHaveAttribute('aria-label', 'パスワードを表示');
+
+    fireEvent.click(toggle);
+    expect(field.type).toBe('text');
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(toggle).toHaveAttribute('aria-label', 'パスワードを隠す');
+
+    fireEvent.click(toggle);
+    expect(field.type).toBe('password');
+  });
+
   it('switches between new and restore with the mock toggle', () => {
     render(<OnboardingApp />);
 

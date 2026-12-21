@@ -16,6 +16,7 @@
  * `entei:locale-change` CustomEvent (same contract as TrackerDashboard).
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -81,6 +82,8 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   const [nickname, setNickname] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  /** Mock-only password visibility toggle (mirrors the API-key field pattern). */
+  const [passwordRevealed, setPasswordRevealed] = useState(false);
   const [fieldError, setFieldError] = useState<FieldError>(null);
   const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | null>(null);
   /** First focusable field of the current step (focus lands here on step change). */
@@ -276,18 +279,35 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 >
                   {passwordLabel}
                 </label>
-                <input
-                  id="onboarding-password"
-                  className="entei-onboarding-input"
-                  type="password"
-                  value={password}
-                  autoComplete="new-password"
-                  aria-invalid={passwordInvalid}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (fieldError === 'password') clearErrors();
-                  }}
-                />
+                <div className="entei-onboarding-input-row">
+                  <input
+                    id="onboarding-password"
+                    className="entei-onboarding-input"
+                    type={passwordRevealed ? 'text' : 'password'}
+                    value={password}
+                    autoComplete="new-password"
+                    aria-invalid={passwordInvalid}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (fieldError === 'password') clearErrors();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="entei-onboarding-reveal"
+                    aria-label={passwordRevealed ? t.passwordHide : t.passwordShow}
+                    aria-pressed={passwordRevealed}
+                    title={passwordRevealed ? t.passwordHide : t.passwordShow}
+                    data-testid="onboarding-password-toggle"
+                    onClick={() => setPasswordRevealed((value) => !value)}
+                  >
+                    {passwordRevealed ? (
+                      <EyeOff size={16} aria-hidden="true" />
+                    ) : (
+                      <Eye size={16} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
 
               <button
@@ -339,19 +359,36 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 >
                   {passwordLabel}
                 </label>
-                <input
-                  id="onboarding-password"
-                  ref={firstFieldRef}
-                  className="entei-onboarding-input"
-                  type="password"
-                  value={password}
-                  autoComplete="current-password"
-                  aria-invalid={passwordInvalid}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (fieldError === 'password') clearErrors();
-                  }}
-                />
+                <div className="entei-onboarding-input-row">
+                  <input
+                    id="onboarding-password"
+                    ref={firstFieldRef}
+                    className="entei-onboarding-input"
+                    type={passwordRevealed ? 'text' : 'password'}
+                    value={password}
+                    autoComplete="current-password"
+                    aria-invalid={passwordInvalid}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (fieldError === 'password') clearErrors();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="entei-onboarding-reveal"
+                    aria-label={passwordRevealed ? t.passwordHide : t.passwordShow}
+                    aria-pressed={passwordRevealed}
+                    title={passwordRevealed ? t.passwordHide : t.passwordShow}
+                    data-testid="onboarding-password-toggle"
+                    onClick={() => setPasswordRevealed((value) => !value)}
+                  >
+                    {passwordRevealed ? (
+                      <EyeOff size={16} aria-hidden="true" />
+                    ) : (
+                      <Eye size={16} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
 
               <button

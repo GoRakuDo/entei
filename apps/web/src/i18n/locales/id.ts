@@ -695,6 +695,8 @@ export const id: Dictionary = {
     nicknameLabel: 'Nama Panggilan',
     usernameLabel: 'Nama Pengguna',
     passwordLabel: 'Password',
+    passwordHide: 'Sembunyikan kata sandi',
+    passwordShow: 'Tampilkan kata sandi',
     continueLabel: 'Lanjutkan',
     passwordTooShort: 'Password terlalu pendek',
     passwordEmpty: 'Password wajib diisi',

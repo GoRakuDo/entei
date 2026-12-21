@@ -773,6 +773,10 @@ export interface Dictionary {
     nicknameLabel: string;
     usernameLabel: string;
     passwordLabel: string;
+    /** Accessible name / tooltip for the password visibility toggle (shown = type=text). */
+    passwordHide: string;
+    /** Accessible name / tooltip for the password visibility toggle (hidden = type=password). */
+    passwordShow: string;
     /** Submit button on the account / restore steps ("Lanjutkan"). */
     continueLabel: string;
     /** Field label swapped in red when the password is too short. */
