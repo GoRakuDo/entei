@@ -369,7 +369,8 @@ export function mergeRemotePosts(
  *
  * The echo test is therefore two-sided and identity-based:
  *
- *  1. a local post that carries an `authorId` claims `(createdAt, message, id)`;
+ *  1. a local post that carries an `authorId` claims
+ *     `(createdAt, message, authorId)`;
  *  2. with the device's own identity (`selfAuthorId`, from
  *     `freenet_identity_status`) a remote post signed by that identity whose
  *     `(createdAt, message)` matches a local post is also an echo — this is the

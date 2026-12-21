@@ -35,11 +35,7 @@ import {
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import { pinIdentityHandle } from '@/features/timeline/freenet-identity-handle';
-import {
-  readLocalProfile,
-  writeLocalProfile,
-  type LocalProfile,
-} from '@/features/player/profile/profile-store';
+import { setLocalProfileName } from '@/features/player/profile/profile-store';
 import { deriveHandle } from '@/features/timeline/timeline-store';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -272,8 +268,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     // name after the reader typed one.
     const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
     if (name.length === 0) return '';
-    const current: LocalProfile = readLocalProfile();
-    writeLocalProfile({ ...current, name });
+    setLocalProfileName(name);
     return name;
   };
 

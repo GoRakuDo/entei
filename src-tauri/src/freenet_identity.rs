@@ -108,9 +108,33 @@ fn parse_kdf(label: &str) -> Result<argon2::Params, String> {
     let (Some(m_cost), Some(t_cost), Some(p_cost)) = (m_cost, t_cost, p_cost) else {
         return Err(unsupported());
     };
+    // Sanity caps. The label is plaintext in a file an attacker (or a corrupted
+    // disk) can rewrite, and `Params::new` accepts absurd costs — so without
+    // these a doctored `identity.json` would make unlock try a multi-gigabyte
+    // allocation for an unbounded time. The caps are generous against any real
+    // Argon2id setting (OWASP's strongest listed profile is 19 MiB; 1 GiB with
+    // 16 passes / 16 lanes is far beyond any interactive KDF) while keeping the
+    // worst case bounded.
+    if m_cost > MAX_KDF_M_COST {
+        return Err(format!("kdf m_cost {m_cost} exceeds {MAX_KDF_M_COST}: {label}"));
+    }
+    if t_cost > MAX_KDF_T_COST {
+        return Err(format!("kdf t_cost {t_cost} exceeds {MAX_KDF_T_COST}: {label}"));
+    }
+    if p_cost > MAX_KDF_P_COST {
+        return Err(format!("kdf p_cost {p_cost} exceeds {MAX_KDF_P_COST}: {label}"));
+    }
     argon2::Params::new(m_cost, t_cost, p_cost, None)
         .map_err(|e| format!("invalid kdf {label}: {e}"))
 }
+
+/// Upper bound on the Argon2id memory cost the parser will accept, in KiB
+/// (1 048 576 KiB = 1 GiB). See the comment in [`parse_kdf`].
+const MAX_KDF_M_COST: u32 = 1_048_576;
+/// Upper bound on the Argon2id pass count the parser will accept.
+const MAX_KDF_T_COST: u32 = 16;
+/// Upper bound on the Argon2id lane count the parser will accept.
+const MAX_KDF_P_COST: u32 = 16;
 /// Argon2 salt length.
 const SALT_LEN: usize = 16;
 /// XChaCha20-Poly1305 nonce length.
@@ -670,6 +694,31 @@ mod tests {
         assert!(parse_kdf("argon2id:m=lots,t=1,p=1").is_err());
         assert!(parse_kdf("argon2id").is_err());
         assert!(parse_kdf("argon2id:m=1,t=0,p=1").is_err(), "t_cost 0 is out of range");
+    }
+
+    /// A doctored or corrupted header must not be able to make unlock allocate
+    /// unbounded memory or spin for unbounded time. The caps are enforced before
+    /// `Params::new`, so the failure is a cheap `Err`.
+    #[test]
+    fn the_parser_refuses_absurd_costs_from_a_tampered_header() {
+        // Exactly at the cap: still accepted (the caps are inclusive).
+        let at_cap = parse_kdf(&format!(
+            "argon2id:m={MAX_KDF_M_COST},t={MAX_KDF_T_COST},p={MAX_KDF_P_COST}"
+        ))
+        .unwrap();
+        assert_eq!(at_cap.m_cost(), MAX_KDF_M_COST);
+
+        // One past each cap: refused.
+        for label in [
+            format!("argon2id:m={},t=1,p=1", MAX_KDF_M_COST + 1),
+            format!("argon2id:m=19456,t={},p=1", MAX_KDF_T_COST + 1),
+            format!("argon2id:m=19456,t=2,p={}", MAX_KDF_P_COST + 1),
+            // The shape a tampered file would take: a huge cost in a label that
+            // otherwise parses perfectly.
+            "argon2id:m=4294967295,t=4294967295,p=4294967295".to_string(),
+        ] {
+            assert!(parse_kdf(&label).is_err(), "must refuse {label}");
+        }
     }
 
     /// FORMAT FREEZE: a file sealed by the first shipped build, byte for byte.

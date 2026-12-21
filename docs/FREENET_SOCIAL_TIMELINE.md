@@ -127,7 +127,7 @@
 | --- | --- |
 | `crates/entei-freenet-contract/Cargo.toml` | `cdylib` + `rlib`。`freenet-stdlib = "0.12.4"`（freenet-core workspace と同一バージョン） |
 | `crates/entei-freenet-contract/src/lib.rs` | `#[contract] impl ContractInterface`（state / delta / convergent merge / summary / delta-from-summary） |
-| `crates/entei-freenet-contract/tests/timeline.rs` | dedup・順序非依存・idempotent・window truncate・summary delta・バイト上限のユニットテスト 15 件 |
+| `crates/entei-freenet-contract/tests/timeline.rs` | dedup・順序非依存・idempotent・window truncate・summary delta・バイト上限・署名検証のユニットテスト（署名付き投稿で実行） |
 | `crates/entei-freenet-contract/freenet.toml` / `initial_state.json` | `fdev` 用の contract 設定と初期状態（`[]`） |
 | `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | **同梱用**のビルド済みコントラクト（git 追跡。更新手順は §6.5） |
 
@@ -521,8 +521,8 @@ payload = u32be len(id)      || id
 | 1 | `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | — | 再ビルドして差し替え（必ず `--release`） |
 | 2 | `src-tauri/src/freenet_node.rs` | `:46` | `TIMELINE_CONTRACT_ID` |
 | 3 | 同上 | `:536` | テストのピン留め値 |
-| 4 | `apps/web/src/features/timeline/freenet-timeline.ts` | `:66-67` | `FREENET_TIMELINE_CONTRACT_ID` |
-| 5 | `apps/web/tests/freenet-timeline.test.ts` | `:395-396` | 期待値 |
+| 4 | `apps/web/src/features/timeline/freenet-timeline.ts` | `:77-78` | `FREENET_TIMELINE_CONTRACT_ID` |
+| 5 | `apps/web/tests/freenet-timeline.test.ts` | `:599` | 期待値 |
 | 6 | `docs/FREENET_SOCIAL_TIMELINE.md` | §6.4 | キー記載 |
 
 **テストの書き換え**: `crates/entei-freenet-contract/tests/timeline.rs` の全 15 テストは `EnteiPost` を直接構築しているので、固定 seed で署名するヘルパに差し替える。`apps/web/tests/freenet-timeline.test.ts` の fixture も `handle`/`pubkey`/`sig` を追加。
@@ -608,7 +608,7 @@ payload = u32be len(id)      || id
 4. 別 seed の鍵で他人の `author` を名乗る投稿 → ノードが拒否（`trying to read an invalid delta`）、state は 1 件のまま。
 5. 200 件の署名付き投稿バッチ → 受理・state 200 件、**WS 往復込みで 111.1 ms**（`validate_state` の 5 秒予算に対し 1 秒未満の完了条件を満たす）。
 
-**テスト**: コントラクト 30 件、`src-tauri` lib 55 件（うち `freenet_identity` 12 件）、web 187 件（`freenet-timeline` 55 / `freenet-identity` 16 / onboarding 系 23 / timeline 系 93）、`astro check` 0 errors。
+**テスト**: コントラクトのテスト・`src-tauri` lib テスト・web の timeline/onboarding 系テストがすべて pass し、`astro check` は 0 errors（件数はテスト追加のたびに変わるためここには記載しない — 各サブシステムの実行コマンドは §10.7 の実測手順を参照）。
 
 **既知の注意（リポジトリ設定）**: ルート `.cargo/config.toml` が `target/` を全 crate で共有するため、`src-tauri` のビルド（独自の `Cargo.lock` で別バージョンの推移依存を解決）が直前に走っていると、`cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml` が「別インスタンスの型」で落ちることがある（本変更以前からある共有 target ディレクトリの性質）。その場合は `cargo clean -p entei-freenet-contract` してから実行する。
 
