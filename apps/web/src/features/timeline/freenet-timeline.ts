@@ -386,6 +386,11 @@ export type FreenetConnectionFactory = (
   handler: ResponseHandler,
 ) => FreenetConnection;
 
+/** Mutable slot so a socket's handler can recognise its own socket. */
+interface SocketHolder {
+  socket: FreenetConnection | null;
+}
+
 /** Session status, for trace only — never shown to the reader. */
 export type FreenetConnectionStatus = 'online' | 'offline';
 
@@ -423,6 +428,13 @@ export class FreenetTimelineClient {
   private settleOpen: ((opened: boolean) => void) | null = null;
   /** The in-flight attempt, shared by concurrent callers (never cached). */
   private connectPromise: Promise<boolean> | null = null;
+  /**
+   * The in-flight `api.subscribe()` call. `subscribe()` and `refresh()` share
+   * the same `connect()` (pull spam), so without this both continuations would
+   * send a second subscribe — and the stdlib carries no request id, so the
+   * second reply would be matched to the wrong outstanding request.
+   */
+  private subscribing: Promise<boolean> | null = null;
   /** Tail of the serialized get queue (never rejects). */
   private getQueue: Promise<unknown> = Promise.resolve();
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -463,12 +475,23 @@ export class FreenetTimelineClient {
     }
   }
 
-  private handler(): ResponseHandler {
+  /**
+   * Handler bound to ONE socket. A socket we already dropped (a timed-out
+   * attempt) can still deliver a late OPEN/CLOSE/error; without the identity
+   * check such a ghost event would tear down the NEW session.
+   */
+  private handler(holder: SocketHolder): ResponseHandler {
+    // `holder.socket` is null only while the factory is still running (the
+    // node can answer OPEN synchronously), which can only be this attempt.
+    const isCurrent = (): boolean =>
+      holder.socket === null || holder.socket === this.api;
     return {
       onOpen: () => {
+        if (!isCurrent()) return;
         this.settle(true);
       },
       onClose: () => {
+        if (!isCurrent()) return;
         // The node went away (or the port never accepted us): drop the session
         // so the next `loadState()` reports "offline" instead of hanging, and
         // let the retry loop bring it back.
@@ -478,6 +501,8 @@ export class FreenetTimelineClient {
       onContractGet: () => {},
       onContractUpdate: () => {},
       onContractUpdateNotification: (notification) => {
+        // Content, not session state: a notification from a socket we dropped
+        // is still a real post, and the caller merges by id.
         const extracted = extractUpdateBytes(notification.update);
         if (extracted === null) return;
         this.emit(parseFreenetState(extracted.bytes));
@@ -485,6 +510,7 @@ export class FreenetTimelineClient {
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
       onErr: () => {
+        if (!isCurrent()) return;
         // A host-level error means the session is no longer trustworthy: the
         // same backoff path owns recovery, so the reader sees nothing.
         this.handleConnectionLost();
@@ -533,7 +559,9 @@ export class FreenetTimelineClient {
       const opened = new Promise<boolean>((resolve) => {
         this.settleOpen = resolve;
       });
-      api = this.createConnection(this.url, this.handler());
+      const holder: SocketHolder = { socket: null };
+      api = this.createConnection(this.url, this.handler(holder));
+      holder.socket = api;
       const timeout = new Promise<boolean>((resolve) => {
         timer = setTimeout(
           () => resolve(false),
@@ -601,13 +629,15 @@ export class FreenetTimelineClient {
    * live on the first attempt.
    */
   async subscribe(onPosts: FreenetPostsListener): Promise<boolean> {
-    this.listener = onPosts;
-    this.startRefreshLoop();
-    this.attachWakeListeners();
+    // BEFORE any listener/timer is installed: `disconnect()` is final, and a
+    // subscribe after it must not leave a 60 s interval and wake listeners
+    // behind for the rest of the session.
     if (this.disposed) return false;
+    this.listener = onPosts;
+    this.attachWakeListeners();
     const connected = await this.connect();
     if (this.disposed) return false;
-    if (!connected || !(await this.startSubscription())) {
+    if (!connected || !(await this.ensureSubscribed())) {
       this.markOffline();
       this.scheduleReconnect();
       return false;
@@ -636,7 +666,7 @@ export class FreenetTimelineClient {
       this.scheduleReconnect();
       return false;
     }
-    if (!this.subscribed && !(await this.startSubscription())) {
+    if (!(await this.ensureSubscribed())) {
       this.markOffline();
       this.scheduleReconnect();
       return false;
@@ -645,21 +675,52 @@ export class FreenetTimelineClient {
     return true;
   }
 
-  /** Subscribe on the open socket. `false` means the session is not usable. */
-  private async startSubscription(): Promise<boolean> {
+  /** Subscribe once the socket is open, no matter how many callers ask. */
+  private async ensureSubscribed(): Promise<boolean> {
+    if (this.subscribed) return true;
+    return this.startSubscription();
+  }
+
+  /**
+   * Send the one outstanding subscribe. Memoized: `subscribe()` and
+   * `refresh()` share the same `connect()`, so both continuations see
+   * `subscribed === false` and would otherwise send TWO subscribe requests on a
+   * socket that carries no request id.
+   */
+  private startSubscription(): Promise<boolean> {
+    if (this.subscribing !== null) return this.subscribing;
+    const run = this.sendSubscribe().then(
+      (ok) => {
+        this.subscribing = null;
+        if (!ok) this.subscribed = false;
+        return ok;
+      },
+      () => {
+        this.subscribing = null;
+        this.subscribed = false;
+        return false;
+      },
+    );
+    this.subscribing = run;
+    return run;
+  }
+
+  /** The actual subscribe request. `false` means the session is not usable. */
+  private async sendSubscribe(): Promise<boolean> {
     const api = this.api;
     const key = this.key;
     if (api === null || key === null) return false;
     try {
       await api.subscribe(new SubscribeRequest(key, []));
     } catch {
-      this.subscribed = false;
       return false;
     }
     this.subscribed = true;
     // Healthy again: the next failure starts over at 1 s.
     this.attempt = 0;
     this.markOnline();
+    // Reconciliation is only meaningful while a session exists.
+    this.startRefreshLoop();
     return true;
   }
 
@@ -669,10 +730,21 @@ export class FreenetTimelineClient {
    * publish-only client stays quiet.
    */
   private handleConnectionLost(): void {
+    const dropped = this.api;
     this.api = null;
     this.key = null;
     this.subscribed = false;
     this.settle(false);
+    // `api` is cleared BEFORE closing so the socket's own onClose is recognised
+    // as stale (see `handler`), and a socket that errored without closing is
+    // not left dangling.
+    if (dropped !== null) {
+      try {
+        void dropped.disconnect(new DisconnectRequest()).catch(() => undefined);
+      } catch {
+        // Already closed.
+      }
+    }
     if (this.disposed || this.listener === null) return;
     this.markOffline();
     this.scheduleReconnect();
@@ -702,7 +774,7 @@ export class FreenetTimelineClient {
   private async reconnect(): Promise<void> {
     const connected = await this.connect();
     if (this.disposed) return;
-    if (!connected || !(await this.startSubscription())) {
+    if (!connected || !(await this.ensureSubscribed())) {
       this.markOffline();
       this.scheduleReconnect();
       return;
@@ -780,7 +852,9 @@ export class FreenetTimelineClient {
     const api = this.api;
     const key = this.key;
     if (api === null || key === null) {
-      // Offline: make sure the retry loop is running so a later write can land.
+      // Offline: this write is NOT queued and is lost (the caller keeps it in
+      // the local store). Only the retry loop is restarted, so the NEXT write
+      // has a session to land on.
       this.scheduleReconnect();
       return false;
     }

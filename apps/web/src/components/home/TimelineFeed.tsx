@@ -36,7 +36,14 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react';
 import {
   ArrowLeft,
   MessageSquare,
@@ -202,6 +209,23 @@ function readTimelinePostMarker(): string | null {
  */
 export function threadHistoryAction(state: unknown): 'push' | 'replace' {
   return timelinePostFromState(state) === null ? 'push' : 'replace';
+}
+
+/**
+ * The draft text for the next render.
+ *
+ * Clamping is skipped while an IME conversion is open: the composer budget is
+ * BYTES, so a Japanese preedit is already over it halfway through typing, and
+ * cutting the value mid-composition destroys the conversion. The clamp runs
+ * again on `onCompositionEnd` and once more on send
+ * (`clampTimelineMessage`), so nothing over budget can ever be published.
+ */
+function draftFromChange(event: ChangeEvent<HTMLTextAreaElement>): string {
+  const value = event.target.value;
+  const composing =
+    (event.nativeEvent as Partial<InputEvent> | undefined)?.isComposing ===
+    true;
+  return composing ? value : clampTimelineDraft(value);
 }
 
 /**
@@ -1037,8 +1061,9 @@ export default function TimelineFeed() {
                 className="entei-timeline-reply-input"
                 data-slot="input-group-control"
                 value={replyDraft}
-                onChange={(event) =>
-                  setReplyDraft(clampTimelineDraft(event.target.value))
+                onChange={(event) => setReplyDraft(draftFromChange(event))}
+                onCompositionEnd={(event) =>
+                  setReplyDraft(clampTimelineDraft(event.currentTarget.value))
                 }
                 placeholder={t.replyPlaceholder}
                 aria-label={t.replyPlaceholder}
@@ -1159,8 +1184,9 @@ export default function TimelineFeed() {
                   className="entei-timeline-textarea"
                   data-slot="input-group-control"
                   value={draft}
-                  onChange={(event) =>
-                    setDraft(clampTimelineDraft(event.target.value))
+                  onChange={(event) => setDraft(draftFromChange(event))}
+                  onCompositionEnd={(event) =>
+                    setDraft(clampTimelineDraft(event.currentTarget.value))
                   }
                   placeholder={t.composerPlaceholder}
                   aria-label={t.composerPlaceholder}

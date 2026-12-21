@@ -320,6 +320,15 @@ fdev get-contract-id --code \
 
 `FreenetTimelineClient.refresh()` が唯一の入口。未接続なら**バックオフをキャンセルして即リトライ**（`attempt` も 0 に戻す）、接続済みなら `loadState()` の再取得だけ。Home の `triggerRefresh`（pull ジェスチャと共通）がこれを呼び、結果は `freenet_pull_refresh` として trace に残す。
 
-### 9.4 UI とトレース
+### 9.4 ソケット境界（レビュー対応）
+
+- **subscribe は1本だけ**: `subscribe()` と `refresh()` は同じ `connect()` を共有するため、両方の継続が「未購読」を見て `api.subscribe()` を2回送りうる。stdlib のソケットは request id を持たないので2本目の応答が GET の応答を食う。`startSubscription()` を `subscribing` プロミスでメモ化し、失敗時のみ `null` に戻す。
+- **ソケット同一性**: `handler()` は1ソケット専属で、`holder.socket !== this.api` の遅延 `onOpen/onClose/onErr` は無視する（タイムアウトで捨てた旧ソケットの幽霊イベントが新セッションを落とさない）。`handleConnectionLost()` は `api` を null にした後にそのソケットを `disconnect()` する。
+- **60 s interval は接続中だけ**: `startRefreshLoop()` は購読成功時に起動する（オフラインで回り続けない）。
+- **`disconnect()` は最終**: 以後の `subscribe()` は `disposed` 判定で即 `false` を返し、interval も wake リスナーも作らない。
+
+### 9.5 UI とトレース
+
+コンポーザのバイト上限 clamp は **IME 変換中は行わない**（`isComposing` 中は生の値を保持し、`onCompositionEnd` と送信時に clamp）。日本語は1文字3バイトで予算に早く達するため、入力ごとに clamp すると preedit が切れて変換が壊れる。
 
 リトライは UI をブロックしない・トーストを出さない・エラー表示もしない。記録は `freenet_ready` / `freenet_offline` / `freenet_pull_refresh` の trace のみで、`onStatus` は同一状態の連続を抑制する（フラップでログを溢れさせない）。`disconnect()` は明示的な停止で、タイマー・wake リスナー・refresh ループをすべて解除する。

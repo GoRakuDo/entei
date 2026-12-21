@@ -1110,6 +1110,36 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     expect(text?.textContent).toBe(`360/${TIMELINE_POST_MAX_BYTES}`);
   });
 
+  it('leaves a Japanese IME preedit intact and clamps it when the conversion commits', async () => {
+    const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
+    const { control } = expectJoinedGroup(
+      container,
+      '.entei-timeline-composer',
+    );
+
+    // Mid-conversion the value must survive untouched: the byte budget is
+    // reached long before a Japanese sentence is typed, so clamping every
+    // keystroke would cut the preedit apart and destroy the conversion.
+    // A real composition: the browser writes the preedit into the element and
+    // dispatches `input` with `isComposing` (testing-library's change helper
+    // cannot set that flag, so the event is dispatched by hand).
+    const preedit = 'あ'.repeat(200);
+    act(() => {
+      control.value = preedit;
+      control.dispatchEvent(
+        new InputEvent('input', { bubbles: true, isComposing: true }),
+      );
+    });
+    expect(control.value).toBe(preedit);
+
+    // The conversion commits: now the budget applies.
+    fireEvent.compositionEnd(control);
+    expect(new TextEncoder().encode(control.value)).toHaveLength(
+      TIMELINE_POST_MAX_BYTES,
+    );
+  });
+
   it('joins the reply textarea, counter and Balas in one block-end box', async () => {
     const { container } = renderFeed();
     await screen.findAllByRole('listitem');

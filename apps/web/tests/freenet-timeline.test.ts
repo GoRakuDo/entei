@@ -523,6 +523,25 @@ function scriptedNode(options: {
   return { sockets, factory };
 }
 
+/** A stand-in for `window` so the wake listeners can be observed and fired. */
+function fakeWindowListeners(): {
+  listeners: Map<string, () => void>;
+  restore: () => void;
+} {
+  const listeners = new Map<string, () => void>();
+  const globals = globalThis as { window?: unknown };
+  const original = globals.window;
+  globals.window = {
+    addEventListener: (type: string, listener: () => void) => {
+      listeners.set(type, listener);
+    },
+    removeEventListener: (type: string, listener: () => void) => {
+      if (listeners.get(type) === listener) listeners.delete(type);
+    },
+  };
+  return { listeners, restore: () => { globals.window = original; } };
+}
+
 /** Drain the client's microtask chain (open → subscribe → get → emit). */
 async function flush(times = 20): Promise<void> {
   for (let tick = 0; tick < times; tick += 1) await Promise.resolve();
@@ -673,18 +692,7 @@ describe('FreenetTimelineClient — reconnect loop', () => {
   });
 
   it('retries at once when the browser reports it is back online', async () => {
-    const listeners = new Map<string, () => void>();
-    const fakeWindow = {
-      addEventListener: (type: string, listener: () => void) => {
-        listeners.set(type, listener);
-      },
-      removeEventListener: (type: string, listener: () => void) => {
-        if (listeners.get(type) === listener) listeners.delete(type);
-      },
-    };
-    const globals = globalThis as { window?: unknown };
-    const original = globals.window;
-    globals.window = fakeWindow;
+    const { listeners, restore } = fakeWindowListeners();
     try {
       const { client, sockets } = build({
         failAttempts: 1,
@@ -702,7 +710,7 @@ describe('FreenetTimelineClient — reconnect loop', () => {
       client.disconnect();
       expect(listeners.has('online')).toBe(false);
     } finally {
-      globals.window = original;
+      restore();
     }
   });
 
@@ -710,8 +718,9 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     const { client, sockets } = build({ failAttempts: 1 });
     expect(await client.subscribe(() => {})).toBe(false);
     expect(await client.publishPost(post())).toBe(false);
-    // No duplicate timer: the retry armed by subscribe is the only one.
-    expect(jest.getTimerCount()).toBe(2); // the 60 s refresh interval + 1 retry
+    // No duplicate timer, and no reconciliation interval: it only exists while
+    // a session does.
+    expect(jest.getTimerCount()).toBe(1);
     jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
     await flush();
     expect(sockets).toHaveLength(2);
@@ -740,6 +749,74 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     await flush();
     expect(client.isConnected).toBe(true);
     expect(statuses).toEqual(['offline', 'online']);
+  });
+
+  it('sends exactly one subscribe when a pull races the initial subscribe', async () => {
+    // Both continuations wait on the SAME connect(); the socket carries no
+    // request id, so a second subscribe would eat the first GET's reply.
+    const { client, sockets } = build({ posts: [post({ id: 'remote-1' })] });
+    const first = client.subscribe(() => {});
+    const pull = client.refresh();
+    expect(await first).toBe(true);
+    expect(await pull).toBe(true);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.subscribeCalls).toBe(1);
+    expect(sockets[0]?.getCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it('ignores ghost events from a socket that was already dropped', async () => {
+    const { client, sockets } = build({ posts: [post({ id: 'remote-1' })] });
+    expect(await client.subscribe(() => {})).toBe(true);
+    expect(sockets[0]?.closed).toBe(false);
+
+    // The node closes; the retry loop reconnects on a NEW socket.
+    sockets[0]?.handler.onClose?.(1006, 'gone');
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    expect(sockets).toHaveLength(2);
+    expect(client.isConnected).toBe(true);
+    // The dropped socket is released, not left dangling.
+    expect(sockets[0]?.closed).toBe(true);
+
+    // The old socket speaks again: it must NOT tear the new session down.
+    sockets[0]?.handler.onClose?.(1006, 'late');
+    sockets[0]?.handler.onErr?.({ cause: 'late' });
+    expect(client.isConnected).toBe(true);
+    expect(sockets[1]?.subscribeCalls).toBe(1);
+  });
+
+  it('closes the socket it drops when the node reports an error', async () => {
+    const { client, sockets } = build({ posts: [] });
+    expect(await client.subscribe(() => {})).toBe(true);
+    sockets[0]?.handler.onErr?.({ cause: 'host error' });
+    expect(client.isConnected).toBe(false);
+    expect(sockets[0]?.closed).toBe(true);
+  });
+
+  it('stays inert after disconnect(): no timers, no listeners, no socket', async () => {
+    const { listeners, restore } = fakeWindowListeners();
+    try {
+      const { client, sockets } = build({ failAttempts: 5 });
+      expect(await client.subscribe(() => {})).toBe(false);
+      expect(listeners.has('online')).toBe(true);
+
+      client.disconnect();
+      jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_MAX_MS * 3);
+      await flush();
+      expect(sockets).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+      expect(listeners.size).toBe(0);
+
+      // A subscribe after disconnect installs nothing at all.
+      expect(await client.subscribe(() => {})).toBe(false);
+      expect(jest.getTimerCount()).toBe(0);
+      expect(listeners.size).toBe(0);
+      jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_MAX_MS);
+      await flush();
+      expect(sockets).toHaveLength(1);
+    } finally {
+      restore();
+    }
   });
 
   it('gives up on an attempt that never opens, within the connect timeout', async () => {
