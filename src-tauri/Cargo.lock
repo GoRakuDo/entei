@@ -1989,6 +1989,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "entei-freenet-contract",
+ "entei-freenet-profile-contract",
  "freenet",
  "freenet-crypto",
  "freenet-stdlib",
@@ -2014,6 +2015,16 @@ dependencies = [
 
 [[package]]
 name = "entei-freenet-contract"
+version = "0.1.0"
+dependencies = [
+ "freenet-crypto",
+ "freenet-stdlib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "entei-freenet-profile-contract"
 version = "0.1.0"
 dependencies = [
  "freenet-crypto",
@@ -7452,6 +7463,7 @@ dependencies = [
 name = "tauri-plugin-database"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "rusqlite",
  "serde",
  "serde_json",

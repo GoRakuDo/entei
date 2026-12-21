@@ -159,6 +159,26 @@ async fn db_kv_set(state: State<'_, DbState>, key: String, value: String) -> Res
     with_db!(state, |conn| store::kv_set(conn, &key, &value).map_err(|e| e.to_string()))
 }
 
+// --- Freenet profiles (docs FREENET_SOCIAL_TIMELINE.md §10.5) ---------------
+
+#[tauri::command]
+async fn db_get_freenet_profiles(
+    state: State<'_, DbState>,
+    author_ids: Vec<String>,
+) -> Result<Vec<FreenetProfileRow>, String> {
+    with_db!(state, |conn| store::get_freenet_profiles(conn, &author_ids)
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_upsert_freenet_profile(
+    state: State<'_, DbState>,
+    profile: FreenetProfileInput,
+) -> Result<FreenetProfileRow, String> {
+    with_db!(state, |conn| store::upsert_freenet_profile(conn, profile)
+        .map_err(|e| e.to_string()))
+}
+
 // --- Migration -------------------------------------------------------------
 
 #[tauri::command]
@@ -191,6 +211,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             db_upsert_profile,
             db_kv_get,
             db_kv_set,
+            db_get_freenet_profiles,
+            db_upsert_freenet_profile,
             db_migrate_v1
         ])
         .setup(|app, _api| {

@@ -80,13 +80,24 @@ entei-freenet-contract = { path = "../crates/entei-freenet-contract" }
 # Same version as the `freenet` dependency below, so the signer and the
 # contract verifier share one wire format (`KeySetId`, `VerifyingKeySet`).
 freenet-crypto = "=0.1.0"
+# The profile contract (docs §10.5): its signing payload, caps and instance-id
+# derivation are shared between this crate and the WASM, so a signer can never
+# produce a record the network refuses.
+#
+# `default-features = false` is REQUIRED: the `#[contract]` macro exports four
+# `#[no_mangle]` symbols with fixed names (`validate_state`, `update_state`,
+# `summarize_state`, `get_state_delta`), and `entei-freenet-contract` above
+# exports the same four. Linking both with the ABI enabled fails with `LNK2005`.
+# The app only needs the pure functions; the ABI lives in the WASM artifact.
+entei-freenet-profile-contract = { path = "../crates/entei-freenet-profile-contract", default-features = false }
 
-# Contract/state types for the embedded timeline contract: `freenet_node.rs`
-# needs them to PUT the bundled WASM and to assert (in tests) that the committed
-# artifact still hashes to the contract id the web layer dials. Same version as
-# the `freenet` dependency above (0.12.4), so there is exactly one copy of these
-# types in the build.
-[dev-dependencies]
+# Contract/state types for the embedded contracts: `freenet_node.rs` needs them
+# to PUT the bundled WASM, to derive the profile instance id from the embedded
+# code hash, and to assert (in tests) that a committed artifact still hashes to
+# the contract id the web layer dials. Same version as the `freenet` dependency
+# above (0.12.4), so there is exactly one copy of these types in the build, and
+# no new crate is added to the graph (it was a dev-dependency before ② needed it
+# in `profile_contract_id`).
 freenet-stdlib = "0.12.4"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app

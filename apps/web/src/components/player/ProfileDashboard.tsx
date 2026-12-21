@@ -48,6 +48,7 @@ import {
   truncateProfileBio,
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
+import { publishLocalProfileToFreenet } from '@/features/timeline/freenet-profile-runtime';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -204,8 +205,14 @@ function ProfileHeader({
   const saveProfile = () => {
     const namedProfile = setLocalProfileName(nameDraft);
     const savedProfile = setLocalProfileBio(truncateProfileBio(bioDraft));
-    onProfileChange({ ...savedProfile, avatar: avatarDraft || namedProfile.avatar });
+    const next = { ...savedProfile, avatar: avatarDraft || namedProfile.avatar };
+    onProfileChange(next);
     setIsEditing(false);
+    // Share the saved profile on Freenet (docs §10.5): Rust signs it and the
+    // web layer sends the update. Best effort and silent by design — no identity,
+    // a locked identity or an unreachable node only leaves a trace entry, and
+    // the local save above is already committed.
+    void publishLocalProfileToFreenet(next).catch(() => undefined);
   };
 
   const updateBio = (value: string) => {

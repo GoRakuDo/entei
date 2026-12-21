@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the db_create_timeline_post command without any pre-configured scope."
         },
         {
+          "description": "Enables the db_get_freenet_profiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-get-freenet-profiles",
+          "markdownDescription": "Enables the db_get_freenet_profiles command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_get_freenet_profiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-get-freenet-profiles",
+          "markdownDescription": "Denies the db_get_freenet_profiles command without any pre-configured scope."
+        },
+        {
           "description": "Enables the db_get_mining_archive command without any pre-configured scope.",
           "type": "string",
           "const": "allow-db-get-mining-archive",
@@ -439,6 +451,18 @@
           "markdownDescription": "Denies the db_toggle_like_post command without any pre-configured scope."
         },
         {
+          "description": "Enables the db_upsert_freenet_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-upsert-freenet-profile",
+          "markdownDescription": "Enables the db_upsert_freenet_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_upsert_freenet_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-upsert-freenet-profile",
+          "markdownDescription": "Denies the db_upsert_freenet_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the db_upsert_profile command without any pre-configured scope.",
           "type": "string",
           "const": "allow-db-upsert-profile",
@@ -463,10 +487,10 @@
           "markdownDescription": "Denies the db_upsert_watch_history command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-migrate-v1`",
+          "description": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-get-freenet-profiles`\n- `allow-db-upsert-freenet-profile`\n- `allow-db-migrate-v1`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-migrate-v1`"
+          "markdownDescription": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-get-freenet-profiles`\n- `allow-db-upsert-freenet-profile`\n- `allow-db-migrate-v1`"
         }
       ]
     }

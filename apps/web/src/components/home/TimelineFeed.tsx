@@ -106,6 +106,11 @@ import {
   fetchFreenetIdentityStatus,
   signFreenetPost,
 } from '@/features/timeline/freenet-identity';
+import {
+  postDisplay,
+  type ProfileDisplay,
+} from '@/features/timeline/freenet-profile';
+import { loadFeedProfiles } from '@/features/timeline/freenet-profile-runtime';
 
 interface LocalAuthor {
   name: string;
@@ -307,6 +312,15 @@ export default function TimelineFeed() {
   // Posts that arrived over Freenet. Memory only: the network is the store, so
   // they are re-fetched on every mount instead of being persisted locally.
   const [remotePosts, setRemotePosts] = useState<TimelinePost[]>([]);
+  // Fetched Freenet profiles, keyed by identity id (docs §10.5). Empty until a
+  // profile is resolved, and every post then renders its signed `handle` — the
+  // documented fallback, not an error state.
+  const [profiles, setProfiles] = useState<Map<string, ProfileDisplay>>(
+    () => new Map(),
+  );
+  // Authors already asked for in this session, so a feed that keeps notifying
+  // never re-GETs the same profile.
+  const profileRequestedRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
@@ -413,12 +427,43 @@ export default function TimelineFeed() {
     localPostsRef.current = localPosts;
   }, [localPosts]);
 
+  /**
+   * Resolve display fields for the authors of newly arrived posts.
+   *
+   * Best effort by design (docs §10.5): the cache answers immediately, a stale
+   * or unknown author costs one serialized GET, and anything unresolvable simply
+   * keeps the signed `handle` the post already carries. No toast, no error UI.
+   */
+  const resolveProfiles = useCallback((authorIds: readonly string[]) => {
+    const pending = authorIds.filter(
+      (id) => id.length > 0 && !profileRequestedRef.current.has(id),
+    );
+    if (pending.length === 0) return;
+    for (const id of pending) profileRequestedRef.current.add(id);
+    void (async () => {
+      const resolved = await loadFeedProfiles(pending);
+      // Forget the authors that could NOT be resolved (offline node, unhosted
+      // profile, a still-starting node): the next notification retries them
+      // instead of leaving them on the handle for the whole session.
+      for (const id of pending) {
+        if (!resolved.has(id)) profileRequestedRef.current.delete(id);
+      }
+      if (resolved.size === 0) return;
+      setProfiles((current) => {
+        const next = new Map(current);
+        for (const [authorId, display] of resolved) next.set(authorId, display);
+        return next;
+      });
+    })();
+  }, []);
+
   /** Fold remote wire posts into the rendered feed (id-deduped, newest first). */
   const adoptRemotePosts = useCallback((incoming: readonly FreenetPost[]) => {
     if (incoming.length === 0) return;
     const mapped = incoming.map(freenetPostToTimelinePost);
     setRemotePosts((current) => mergeRemotePosts(current, mapped));
-  }, []);
+    resolveProfiles(incoming.map((post) => post.author));
+  }, [resolveProfiles]);
 
   // Freenet sync. Best effort by design: the client retries the connection
   // forever with exponential backoff (1 s → 2 m 30 s, plus a wake-up retry on
@@ -479,6 +524,11 @@ export default function TimelineFeed() {
         : mergeTimelineComments(comments, selectedPostId),
     [comments, selectedPostId],
   );
+  // The thread header's author block, resolved once per render (the same rule
+  // as a feed row: the fetched profile wins, the signed `handle` is the
+  // fallback).
+  const selectedPostDisplay =
+    selectedPost === null ? null : postDisplay(selectedPost, profiles);
   const canReply = clampTimelineComment(replyDraft).length > 0;
   const isDetail = selectedPost !== null;
   // Computed once for the thread view, exactly like a feed row: the label
@@ -1020,11 +1070,11 @@ export default function TimelineFeed() {
               <div className="entei-timeline-post-main">
                 <span className="entei-timeline-author">
                   <span className="entei-timeline-author-name">
-                    {selectedPost.authorName}
+                    {selectedPostDisplay?.name ?? selectedPost.authorName}
                   </span>
                   <span className="entei-timeline-author-meta">
                     <span className="entei-timeline-author-handle">
-                      {selectedPost.authorHandle}
+                      {selectedPostDisplay?.handle ?? selectedPost.authorHandle}
                     </span>
                     {now !== null && (
                       <>
@@ -1292,6 +1342,9 @@ export default function TimelineFeed() {
           <ul className="entei-timeline-feed" role="list">
             {visiblePosts.map((post) => {
               const liked = likedIds.includes(post.id);
+              // Resolved once per row: the fetched profile wins, the signed
+              // `handle` is the fallback (docs §10.5).
+              const authorDisplay = postDisplay(post, profiles);
               // Computed once per post: the label feeds both the aria-label
               // and the badge below.
               const commentCountLabel = formatMetricCount(
@@ -1328,11 +1381,11 @@ export default function TimelineFeed() {
                     <div className="entei-timeline-post-main">
                       <span className="entei-timeline-author">
                         <span className="entei-timeline-author-name">
-                          {post.authorName}
+                          {authorDisplay.name}
                         </span>
                         <span className="entei-timeline-author-meta">
                           <span className="entei-timeline-author-handle">
-                            {post.authorHandle}
+                            {authorDisplay.handle}
                           </span>
                           {now !== null && (
                             <>

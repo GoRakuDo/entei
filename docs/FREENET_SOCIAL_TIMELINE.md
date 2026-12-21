@@ -338,7 +338,7 @@ fdev get-contract-id --code \
 
 ## 10. 本人性とプロフィール（① 実装済み・②③ 設計のみ）
 
-> **状態:** ①（鍵生成＋署名付き投稿＋キー回転）を実装済み（§10.9 に実装記録）。② プロフィールコントラクトと ③ アバター共有は設計のみ。
+> **状態:** ①（鍵生成＋署名付き投稿＋キー回転）を実装済み（§10.9 に実装記録）。② プロフィールコントラクトも実装済み（§10.11 に実装記録）。③ アバター共有は設計のみ（state とキャッシュに `avatar`/`avatar_mime` と 64 KiB 検証だけを先に入れてある）。
 > **根拠:** すべて実ファイルで確認。行番号は本節追記時点のもの。
 
 ### 10.1 現状の穴（再確認）
@@ -498,6 +498,10 @@ payload = u32be len(id)      || id
 ```
 
 - 署名対象: domain `b"entei profile v1"`、payload = 長さ前置で `handle ‖ display_name ‖ bio ‖ avatar_b64 ‖ avatar_mime ‖ version(u64be) ‖ updated_at(u64be)`。
+- **署名と送信の分担**: Rust の `freenet_profile_publish` が**署名だけ**を行い、署名済み state を返す。
+  **Update の送信は web の WS クライアント**（他人のプロフィールを読むのと同じクライアント）が行う。
+  理由: WS クライアントの実装を 1 つに保つため（Rust 側に 2 つ目の WS クライアントを足さない）。
+  タイムライン投稿（`freenet_timeline_sign_post` → web が publish）と同じ形。
 - **検証（`validate_state`）**: parameters が 32B → `pubkey` 復号 → `key_set_id(b"entei identity v1", &keys) == parameters` → `verify_exact(REQUIRED_ALGS, b"entei profile v1", payload, sigs)` → 上限（`handle <= 64B`, `display_name <= 64B`, `bio <= 360B`, **`avatar` デコード後 `<= 64 KiB`**, `version >= 1`）。
 - **更新（`update_state`）**: `version` が厳密に増えること＋署名検証。**古い state の replay は version 単調性で弾く**。
 - `summarize_state` は version だけ、`get_state_delta` は `current_version > summary_version` なら全 state。
@@ -505,8 +509,10 @@ payload = u32be len(id)      || id
 **取得とキャッシュ**:
 
 - 他人のプロフィール = `GET` で instance id を引く。**ローカルモードのノードは ring に参加しない**ので、返るのはこのノードが既に持っている契約だけ。取れない author は「未取得」として扱い、**署名済み `handle` にフォールバック**する。
-- キャッシュ: SQLite に `freenet_profiles (author_id PRIMARY KEY, version, handle, display_name, bio, avatar_mime, avatar BLOB, fetched_at)` を追加。`version` 比較で無効化。
+- キャッシュ: SQLite に `freenet_profiles (author_id PRIMARY KEY, version, handle, display_name, bio, avatar_mime, avatar BLOB, fetched_at)` を追加。`version` 比較で無効化（同じ・古い version では上書きしない）し、`fetched_at` が TTL（10 分）以内の行は GET せずに使う。`avatar` 列は BLOB（wire の base64 を Rust が復号して格納する）。
 - GET は直列化する（stdlib は request id を持たないので並列 GET は応答を取り違える）。
+- プロフィールの表示はフィードの描画時に適用する（取得前・未取得はそのまま署名済み `handle` で描画。再描画で差し替わるだけなので、描画をブロックしない）。
+- ブラウザビルドは instance id を導出できない（blake3 が無い）ので、常に `handle` 表示になる。
 
 ### 10.6 移行コスト（コントラクトキーの回転）
 
@@ -546,11 +552,11 @@ payload = u32be len(id)      || id
 - **実ノード E2E**: 署名付き投稿を publish → `loadState()` に現れる。未署名 delta / 別鍵 delta を `update` してもノードが拒否。
 - **実行予算の実測**: 200 ポスト満杯の state で `validate_state` の壁時計時間を計測し 1 秒未満。
 
-**② プロフィールコントラクト（表示名・handle）**
+**② プロフィールコントラクト（表示名・handle）** — **実装済み（§10.11）**
 
 1. `crates/entei-freenet-profile-contract` 新規＋WASM 同梱。
 2. submodule に `put_contract_with_params`。
-3. `freenet_identity_status.profileContractId` / `freenet_profile_contract_id(authorId)`、`freenet_profile_sign`、PUT 呼び出し。
+3. `freenet_identity_status.profileContractId` / `freenet_profile_contract_id(authorId)`、`freenet_profile_publish`（**署名のみ**。送信は web の WS クライアント）、PUT 呼び出し。
 4. `freenet_profiles` テーブル＋GET＋version キャッシュ、フィードで `handle`/`display_name` を適用。
 
 **完了条件**:
@@ -623,3 +629,69 @@ payload = u32be len(id)      || id
 | LOW | `normalizePost`（単なる転送）を削除して `parseSignedFreenetPost` を直接呼ぶ。`lib.rs` のコマンド登録に「capability manifest 追加時は要見直し」コメント |
 
 **表示の副次修正**: `freenetPostToTimelinePost` が `deriveHandle(handle)` していたため wire の `@yosia` が `@@yosia` になっていた。wire の handle をそのまま使い、`@` が無い場合のみ補う。
+
+### 10.11 実装記録（② プロフィールコントラクト・2026-12-22）
+
+設計（§10.5〜§10.7 ②）を変更せずに ② を実装した。**③（アバター共有）は未着手**で、state の
+`avatar`/`avatar_mime` フィールド、64 KiB 検証、キャッシュの `avatar BLOB` 列までを先に入れてある。
+
+**層の分担（§10.5 に追記した決定）**: Rust の `freenet_profile_publish` は**署名だけ**を行い、
+**Update の送信は web の WS クライアント**が行う。Rust 側に 2 つ目の WS クライアント
+（`freenet-stdlib` の `net` feature + tokio-tungstenite）を足さず、GET と UPDATE が同じ 1 実装を
+通るため。タイムライン投稿（`freenet_timeline_sign_post` → web が publish）と同じ形。
+
+| 変更ファイル | 内容 |
+| --- | --- |
+| `crates/entei-freenet-profile-contract/`（新規） | `Cargo.toml` / `freenet.toml` / `initial_state.json`（`null`）/ `src/lib.rs` / `tests/profile.rs`（22 テスト）/ `wasm/entei_profile_contract.wasm`（`--release`、約 370 KB）/ `wasm/README.md`。`ProfileState`、`profile_signing_payload`（public）、`profile_fields_are_valid`（署名以外の検証を公開し、署名側と共有）、`profile_is_valid`、`profile_instance_id`（`base58(BLAKE3(code_hash ‖ parameters))`）、`base58_encode/decode`、`base64_encode/decode`、`parse_profile`。`validate_state` は parameters 32B + 鍵束 id 一致 + `verify_exact` + 上限、`update_state` は version の**厳密増加**を要求、`summarize_state` は version 8 バイト、`get_state_delta` は新しい時だけ全 state |
+| `crates/freenet-core`（submodule） | `local_node::put_contract_with_params`（既存 `put_contract` は parameters 空でこれを呼ぶだけにした）、`local_node::get_contract_state`、`local_node::update_contract`。**submodule はコミットも push もしていない**（作業ツリーに差分がある状態） |
+| `src-tauri/build.rs` | 2 つ目の WASM を埋め込む `embed_freenet_contract(file, source, cfg, what)` に共通化（`entei_profile_contract_wasm`） |
+| `src-tauri/src/freenet_node.rs` | `PROFILE_CONTRACT_WASM` / `PROFILE_INITIAL_STATE`（`null`）/ `profile_contract_id(parameters)`（埋め込み WASM の code hash から instance id を導出）、`host_profile_contract`（起動時、identity の平文ヘッダ `author_id` だけで PUT。未解錠でも可能。ホスト済みなら PUT しない）。テスト: ノード自身の導出との一致 + 固定値ピン、**実ノード E2E** |
+| `src-tauri/src/freenet_identity.rs` | `author_id_from_disk`、`profile_contract_id_for_author`、`status.profileContractId` を実値に、`sign_profile_with_seed`、IPC `freenet_profile_contract_id` / `freenet_profile_publish`（**署名のみ**）。テスト: 署名 round-trip・改ざん・64 KiB ちょうど/＋1・上限超過・instance id 導出 |
+| `src-tauri/Cargo.toml` | `entei-freenet-profile-contract`（`default-features = false`）と `freenet-stdlib` を `[dev-dependencies]` から `[dependencies]` へ（lock 内、新規 crate なし） |
+| `plugins/tauri-plugin-database` | `freenet_profiles` テーブル、`FreenetProfileRow`/`FreenetProfileInput`、`get_freenet_profiles`/`upsert_freenet_profile`（base64 → BLOB 復号）、IPC 2 つ + **ACL**（`build.rs` の `COMMANDS` と `permissions/default.toml` に `allow-db-get-freenet-profiles` / `allow-db-upsert-freenet-profile` を追加し、`permissions/autogenerated/`（commands/*.toml・reference.md・schema.json）をビルドで再生成）、テスト 4 件。`base64 = "0.23"`（lock 内） |
+| `apps/web/src/features/player/tauri-bridge.ts` | `DbFreenetProfileRow`/`DbFreenetProfileInput`、`dbGetFreenetProfiles`、`dbUpsertFreenetProfile` |
+| `apps/web/src/features/timeline/freenet-profile.ts`（新規） | wire 型と fail-closed パーサ、`postDisplay`（未取得は署名済み `handle`）、TTL/version キャッシュ規則、`publicAvatarPayload`（64 KiB 超過はアバターだけ落とす）、`FreenetProfileClient`（GET 直列化・UPDATE）、`publishOwnProfile`（**契約の現行 version を先に GET** して version = `max(contract, cache)+1`、未解錠/無 identity/契約なしは trace のみ） |
+| `apps/web/src/features/timeline/freenet-profile-runtime.ts`（新規） | IPC・SQLite・WS を配線。`loadFeedProfiles`（キャッシュ即時 → 不足/古い分だけ直列 GET → 古い version では上書きしない）、`publishLocalProfileToFreenet` |
+| `apps/web/src/components/home/TimelineFeed.tsx` | 受信 author のプロフィール解決（セッション中 1 author 1 回、**失敗した author は次の通知で再試行**）と、フィード/スレッドの author 表示を `postDisplay` 経由に（呼び出しは 1 行につき 1 回） |
+| `apps/web/src/components/player/ProfileDashboard.tsx` | 保存時に `publishLocalProfileToFreenet`（best effort） |
+| `apps/web/tests/freenet-profile.test.ts`（新規） | 35 テスト: パーサ fail-closed、未取得フォールバック、TTL/version キャッシュ、avatar 64 KiB ちょうど/＋1、publish の分岐（published / locked / no-identity / no-contract / sign-failed / publish-failed）、**契約 version を優先した `max(contract, cache)+1`（キャッシュ喪失で v1 に戻らない）**、GET 直列化、再接続 |
+
+**instance id の固定値**: `parameters = 0x00..0x1f`（32 バイト）に対する
+`9Qb5nR9V1QfnZweGmkEUfxZh9KWoUBSVCDyERgQvmthT` を `src-tauri` のテストにピン留め。
+同じテストがノード自身の `ContractInstanceId::from_params_and_code` と一致することも検証する
+（`fdev get-contract-id` は parameters 無しのコード id なのでプロフィールには使えない）。
+
+**実測 E2E（実ノード相当・実 executor）**: `src-tauri` の
+`puts_a_profile_instance_with_parameters_then_updates_it_and_rejects_a_replay` が、
+temp ディレクトリ上の実 local-mode executor + 同梱 WASM + wasmtime で
+① parameters 付き PUT（返った key == アプリが導出した instance id）→ ② GET は `null`（未公開）
+→ ③ version 1 の署名済み publish が受理され GET が version 1 を返す → ④ version 2 で置換され
+GET が version 2（`display_name = "Yosia Renamed"`）→ ⑤ **version 1 の replay は拒否**され、
+state は version 2 のまま、を確認。
+
+**既知の注意（設計どおりの副作用）**:
+
+- `version` が**同じ** update も拒否する（単調性のため）。したがって「ホスト済みの
+  プロフィール契約への再 PUT（同じ state）」はエラーになる。起動時の PUT は
+  `contract_is_hosted` で先に確認するので踏まないが、**同じ state を再送する経路を将来足すと
+  ノードのログに `trying to read an invalid delta` が出る**（state は壊れない）。
+- `#[contract]` マクロは `validate_state`/`update_state`/`summarize_state`/`get_state_delta`
+  という固定名の `#[no_mangle]` を輸出する。コントラクト crate を 2 つ ABI 有効でリンクすると
+  `LNK2005` でリンクできないため、`src-tauri` はプロフィール crate を
+  `default-features = false` で使う（WASM ビルドは既定 feature なので ABI は artifact にだけ入る）。
+- WASM を再ビルドすると `code_hash` が変わり、**全員のプロフィール instance id が変わる**。
+  旧キーのプロフィールは未取得扱いになり、署名済み `handle` 表示へフォールバックする。
+- **共有 target dir の型衝突**（§10.9 と同じ現象がこの crate でも起きる）: ルートの
+  `.cargo/config.toml` が `target/` を全 crate で共有するため、
+  `cargo test --manifest-path crates/entei-freenet-profile-contract/Cargo.toml` を実行した後に
+  `cargo test --manifest-path src-tauri/Cargo.toml --lib` を回すと、サブ crate のロックが解いた
+  `serde` 等でビルドされた古い rlib が残り、`mismatched types` / `ProfileState: Serialize is not
+  satisfied` のような「別インスタンスの型」エラーで落ちることがある。その場合は
+  `cd crates/entei-freenet-profile-contract && cargo clean -p entei-freenet-profile-contract` してから
+  src-tauri を再ビルドする（`cargo clean -p` はルートでは実行できない — 各 crate が独立した
+  workspace のため、crate のディレクトリで実行する）。
+- プロフィールの保存は **契約の現行 version を先に GET してから** `max(contract, cache) + 1` で署名する。
+  SQLite キャッシュだけを根拠にすると、DB リセットで v1 に戻り、以後の更新が単調性で恒久拒否される。
+- `db_get_freenet_profiles` / `db_upsert_freenet_profile` は **capability の ACL 対象**。
+  `plugins/tauri-plugin-database/build.rs` の `COMMANDS` と `permissions/default.toml` の両方に
+  無いと実行時に拒否され、web 側の catch で握り潰されてキャッシュが空のままになる（無音）。

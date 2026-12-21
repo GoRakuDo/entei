@@ -3,8 +3,8 @@
 
 use tauri_plugin_database::store;
 use tauri_plugin_database::{
-    MigrationPayloadV1, MiningArchiveInput, TimelinePostInput, UserProfileInput,
-    WatchHistoryInput, WatchSessionInput, WatchSessionItem,
+    FreenetProfileInput, MigrationPayloadV1, MiningArchiveInput, TimelinePostInput,
+    UserProfileInput, WatchHistoryInput, WatchSessionInput, WatchSessionItem,
 };
 
 fn conn() -> rusqlite::Connection {
@@ -32,6 +32,7 @@ fn schema_creates_all_tables() {
         "mining_archive",
         "user_profile",
         "kv_store",
+        "freenet_profiles",
     ] {
         let n: i64 = c
             .query_row(
@@ -536,4 +537,75 @@ fn migrate_v1_orphaned_sessions_do_not_abort() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].media_id, "never-seen-media");
     assert_eq!(history[0].title, "Orphaned Movie");
+}
+
+// ---------------------------------------------------------------------------
+// Freenet profiles (docs FREENET_SOCIAL_TIMELINE.md §10.5)
+// ---------------------------------------------------------------------------
+
+fn sample_freenet_profile(author_id: &str, version: i64, name: &str) -> FreenetProfileInput {
+    FreenetProfileInput {
+        author_id: author_id.into(),
+        version,
+        handle: "@yosia".into(),
+        display_name: name.into(),
+        bio: "learning Japanese".into(),
+        avatar_mime: "image/webp".into(),
+        // "Man" — the base64 vector the contract's own tests use.
+        avatar_base64: Some("TWFu".into()),
+        fetched_at: 1_730_000_000_000,
+    }
+}
+
+#[test]
+fn freenet_profile_upsert_round_trips_and_decodes_the_avatar_blob() {
+    let c = conn();
+    let stored = store::upsert_freenet_profile(&c, sample_freenet_profile("author-a", 1, "Yosia"))
+        .expect("upsert must succeed");
+    assert_eq!(stored.author_id, "author-a");
+    assert_eq!(stored.version, 1);
+    assert_eq!(stored.display_name, "Yosia");
+    // The wire's base64 is decoded into real bytes in the BLOB column.
+    assert_eq!(stored.avatar.as_deref(), Some(&b"Man"[..]));
+
+    // A newer version replaces the row rather than adding one.
+    let updated = store::upsert_freenet_profile(&c, sample_freenet_profile("author-a", 2, "Renamed"))
+        .expect("upsert must succeed");
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.display_name, "Renamed");
+    assert_eq!(store::get_all_freenet_profiles(&c).unwrap().len(), 1);
+}
+
+#[test]
+fn freenet_profiles_are_read_by_author_id_and_unknown_ids_are_silent() {
+    let c = conn();
+    store::upsert_freenet_profile(&c, sample_freenet_profile("author-a", 3, "A")).unwrap();
+    store::upsert_freenet_profile(&c, sample_freenet_profile("author-b", 1, "B")).unwrap();
+
+    let found = store::get_freenet_profiles(&c, &["author-b".to_string(), "author-x".to_string()])
+        .expect("query must succeed");
+    // Only the known author is returned: an unknown id is simply absent, which
+    // is what makes the web layer fall back to the signed handle.
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].author_id, "author-b");
+
+    // No ids, no query (and no SQL with an empty IN list).
+    assert!(store::get_freenet_profiles(&c, &[]).unwrap().is_empty());
+}
+
+#[test]
+fn a_profile_without_an_avatar_stores_a_null_blob() {
+    let c = conn();
+    let mut input = sample_freenet_profile("author-c", 1, "C");
+    input.avatar_base64 = None;
+    let stored = store::upsert_freenet_profile(&c, input).unwrap();
+    assert!(stored.avatar.is_none());
+}
+
+#[test]
+fn an_avatar_that_is_not_base64_is_refused() {
+    let c = conn();
+    let mut input = sample_freenet_profile("author-d", 1, "D");
+    input.avatar_base64 = Some("not base64!!".into());
+    assert!(store::upsert_freenet_profile(&c, input).is_err());
 }

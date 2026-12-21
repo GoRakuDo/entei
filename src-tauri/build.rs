@@ -1,5 +1,16 @@
 fn main() {
-    embed_freenet_timeline_contract();
+    embed_freenet_contract(
+        "entei_freenet_contract.wasm",
+        "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm",
+        "entei_freenet_contract_wasm",
+        "freenet timeline contract",
+    );
+    embed_freenet_contract(
+        "entei_profile_contract.wasm",
+        "crates/entei-freenet-profile-contract/wasm/entei_profile_contract.wasm",
+        "entei_profile_contract_wasm",
+        "freenet profile contract",
+    );
 
     // Load the Windows application manifest required by
     // tauri-plugin-window-controls: its native caption controls are layered
@@ -30,37 +41,31 @@ fn main() {
     }
 }
 
-/// Copy the built timeline contract WASM into `OUT_DIR` and declare the cfg that
-/// makes `freenet_node.rs` embed it.
+/// Copy a built contract WASM into `OUT_DIR` and declare the cfg that makes
+/// `freenet_node.rs` embed it.
 ///
-/// The app PUTs this contract into its own embedded Freenet node at startup, so
-/// the node always hosts the timeline key the web layer dials (docs
-/// `FREENET_SOCIAL_TIMELINE.md` §8). The artifact is committed at
-/// `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — a contract
-/// key is the hash of these bytes, so the binary and the key in
-/// `apps/web/src/features/timeline/freenet-timeline.ts` must be replaced
-/// together. `README.md` in that directory has the rebuild steps.
+/// The app PUTs these contracts into its own embedded Freenet node at startup,
+/// so the node always hosts the keys the web layer dials (docs
+/// `FREENET_SOCIAL_TIMELINE.md` §8, §10.5). The artifacts are committed under
+/// `crates/<crate>/wasm/` — a contract instance id is the hash of these bytes
+/// (plus parameters), so the binary and every key constant must be replaced
+/// together. `README.md` in each directory has the rebuild steps.
 ///
 /// A missing artifact is NOT a build failure: the app must still build and run
 /// offline (the timeline degrades to its local-only behaviour). The cfg is left
 /// unset and `freenet_node.rs` reports the reason to the trace journal at
 /// startup instead of embedding a contract that is not there.
-fn embed_freenet_timeline_contract() {
+fn embed_freenet_contract(file: &str, source: &str, cfg: &str, what: &str) {
     let manifest_dir = std::path::PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is always set"),
     );
-    let source = manifest_dir
-        .join("..")
-        .join("crates")
-        .join("entei-freenet-contract")
-        .join("wasm")
-        .join("entei_freenet_contract.wasm");
+    let source = manifest_dir.join("..").join(source);
     println!("cargo::rerun-if-changed={}", source.display());
-    println!("cargo::rustc-check-cfg=cfg(entei_freenet_contract_wasm)");
+    println!("cargo::rustc-check-cfg=cfg({cfg})");
 
     if !source.is_file() {
         println!(
-            "cargo::warning=freenet timeline contract WASM not found at {}; the app will run without hosting it",
+            "cargo::warning={what} WASM not found at {}; the app will run without hosting it",
             source.display()
         );
         return;
@@ -69,7 +74,7 @@ fn embed_freenet_timeline_contract() {
     let out_dir = std::path::PathBuf::from(
         std::env::var("OUT_DIR").expect("OUT_DIR is set for build scripts"),
     );
-    let target = out_dir.join("entei_freenet_contract.wasm");
+    let target = out_dir.join(file);
     std::fs::copy(&source, &target).unwrap_or_else(|error| {
         panic!(
             "failed to copy {} to {}: {error}",
@@ -77,5 +82,5 @@ fn embed_freenet_timeline_contract() {
             target.display()
         )
     });
-    println!("cargo::rustc-cfg=entei_freenet_contract_wasm");
+    println!("cargo::rustc-cfg={cfg}");
 }

@@ -1,0 +1,605 @@
+/**
+ * Freenet profiles — the web half of `crates/entei-freenet-profile-contract`.
+ * ---------------------------------------------------------------------------
+ * Docs: `docs/FREENET_SOCIAL_TIMELINE.md` §10.5.
+ *
+ * ## What a profile contract is
+ *
+ * One instance per identity: `parameters` is the owner's 32-byte identity id, so
+ * the instance id is `base58(BLAKE3(code_hash ‖ parameters))` and only that key
+ * can write it. The state is a single last-write-wins record whose `version`
+ * must STRICTLY increase, so an older record can never be replayed over a newer
+ * one.
+ *
+ * ## Who signs, who sends
+ *
+ * Rust signs (`freenet_profile_publish` → a complete signed `ProfileState`), and
+ * THIS layer sends the update over the profile contract's WebSocket client. The
+ * split exists so the app has one WS client implementation: the same one that
+ * reads other people's profiles. Rust never talks to the node's socket, and JS
+ * never builds a signing payload.
+ *
+ * ## What the feed shows
+ *
+ * A fetched profile replaces the signed `handle` in the feed; an author whose
+ * profile is not cached and cannot be fetched keeps the signed `handle` they
+ * put on their posts. That fallback is silent by design (no toast): a missing
+ * profile is an ordinary state in a P2P network, not an error the reader can act
+ * on.
+ *
+ * ## Cache
+ *
+ * `freenet_profiles` (SQLite) holds the last fetched state per author. A cached
+ * row is used without a GET while it is fresh ([`FREENET_PROFILE_CACHE_TTL_MS`]),
+ * and a GET that returns an older version never overwrites a newer row.
+ * ---------------------------------------------------------------------------
+ */
+
+import {
+  ContractKey,
+  DeltaUpdate,
+  DisconnectRequest,
+  FreenetWsApi,
+  GetRequest,
+  UpdateData,
+  UpdateDataType,
+  UpdateRequest,
+  type ResponseHandler,
+} from '@freenetorg/freenet-stdlib';
+
+import {
+  FREENET_MAX_HANDLE_BYTES,
+  FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
+  resolveFreenetTimelineWsUrl,
+  truncateUtf8,
+  utf8Length,
+} from './freenet-timeline';
+
+/** Contract cap for `display_name` (`MAX_DISPLAY_NAME_BYTES`). */
+export const FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES = 64;
+
+/** Contract cap for `bio` (`MAX_BIO_BYTES`). */
+export const FREENET_PROFILE_MAX_BIO_BYTES = 360;
+
+/** Contract cap for the DECODED avatar (`MAX_AVATAR_BYTES`). */
+export const FREENET_PROFILE_MAX_AVATAR_BYTES = 64 * 1024;
+
+/** How long a cached profile is used without asking the node again. */
+export const FREENET_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+/** A profile exactly as the contract stores it. */
+export interface FreenetProfile {
+  /** Monotonic revision: an update is accepted only if this strictly increases. */
+  version: number;
+  /** Signed display handle (`@yosia`). */
+  handle: string;
+  display_name: string;
+  bio: string;
+  /** Base64 of the avatar bytes, or `null` when the profile shares none. */
+  avatar: string | null;
+  avatar_mime: string;
+  updated_at: number;
+  /** Hex `VerifyingKeySet::to_bytes()`. */
+  pubkey: string;
+  /** Hex `SignatureSet::to_bytes()` over the canonical profile payload. */
+  sig: string;
+}
+
+/** One cached profile row, as the feed needs it. */
+export interface CachedFreenetProfile {
+  authorId: string;
+  version: number;
+  handle: string;
+  displayName: string;
+  /** Epoch ms when the row was written. */
+  fetchedAt: number;
+}
+
+/** The two display fields a post shows for its author. */
+export interface ProfileDisplay {
+  name: string;
+  handle: string;
+}
+
+const textDecoder = new TextDecoder();
+
+function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '';
+  const view = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  return textDecoder.decode(view).replace(/\x00/g, '');
+}
+
+function isLowerHex(value: string): boolean {
+  return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
+}
+
+/**
+ * Narrow one wire profile; `null` when a field is missing or out of bounds.
+ *
+ * Fail-closed, like the timeline parser: a record the contract would reject is
+ * dropped rather than displayed, because showing it would attribute a name to an
+ * identity that never signed it.
+ */
+export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const { version, handle, display_name, bio, avatar, avatar_mime, updated_at, pubkey, sig } =
+    record;
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    return null;
+  }
+  if (typeof handle !== 'string' || handle.trim().length === 0) return null;
+  if (utf8Length(handle) > FREENET_MAX_HANDLE_BYTES) return null;
+  if (typeof display_name !== 'string') return null;
+  if (utf8Length(display_name) > FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES) return null;
+  if (typeof bio !== 'string' || utf8Length(bio) > FREENET_PROFILE_MAX_BIO_BYTES) {
+    return null;
+  }
+  if (avatar !== null && avatar !== undefined && typeof avatar !== 'string') return null;
+  if (typeof avatar_mime !== 'string' || utf8Length(avatar_mime) > 64) return null;
+  if (typeof updated_at !== 'number' || !Number.isFinite(updated_at)) return null;
+  if (typeof pubkey !== 'string' || !isLowerHex(pubkey) || pubkey.length > 128) return null;
+  if (typeof sig !== 'string' || !isLowerHex(sig) || sig.length > 512) return null;
+  return {
+    version,
+    handle,
+    display_name,
+    bio,
+    avatar: typeof avatar === 'string' ? avatar : null,
+    avatar_mime,
+    updated_at,
+    pubkey,
+    sig,
+  };
+}
+
+/**
+ * Decode contract state bytes into a profile. Empty bytes and `null` both mean
+ * "this instance has not been published to yet" — not an error.
+ */
+export function parseFreenetProfileState(
+  bytes: number[] | Uint8Array | null | undefined,
+): FreenetProfile | null {
+  const text = decodeBytes(bytes).trim();
+  if (text.length === 0 || text === 'null') return null;
+  try {
+    return parseFreenetProfile(JSON.parse(text) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Display + cache rules (pure)                                             */
+/* ------------------------------------------------------------------------ */
+
+/** The display fields a fetched profile contributes. */
+export function profileDisplayFrom(profile: FreenetProfile): ProfileDisplay {
+  const handle = profile.handle.startsWith('@')
+    ? profile.handle
+    : `@${profile.handle}`;
+  // A profile without a display name falls back to its handle: an empty name
+  // would render as a nameless card.
+  const name = profile.display_name.trim().length > 0 ? profile.display_name : handle;
+  return { name, handle };
+}
+
+/**
+ * What to show for one post: the fetched profile wins, the post's own signed
+ * `handle` is the fallback (docs §10.5 — an unfetched author still renders).
+ */
+export function postDisplay(
+  post: { authorId?: string | null; authorName: string; authorHandle: string },
+  profiles: ReadonlyMap<string, ProfileDisplay>,
+): ProfileDisplay {
+  const authorId = post.authorId;
+  if (typeof authorId === 'string') {
+    const known = profiles.get(authorId);
+    if (known !== undefined) return known;
+  }
+  return { name: post.authorName, handle: post.authorHandle };
+}
+
+/** Whether a cached row is old enough to warrant another GET. */
+export function isCachedProfileStale(
+  row: Pick<CachedFreenetProfile, 'fetchedAt'>,
+  nowMs: number,
+  ttlMs: number = FREENET_PROFILE_CACHE_TTL_MS,
+): boolean {
+  if (!Number.isFinite(row.fetchedAt)) return true;
+  // A future timestamp (a clock that moved backwards) counts as stale rather
+  // than pinning the row forever.
+  const age = nowMs - row.fetchedAt;
+  return age < 0 || age > ttlMs;
+}
+
+/** Whether an author needs a GET: no row, or a stale one. */
+export function shouldFetchProfile(
+  cached: Pick<CachedFreenetProfile, 'fetchedAt'> | null | undefined,
+  nowMs: number,
+  ttlMs: number = FREENET_PROFILE_CACHE_TTL_MS,
+): boolean {
+  if (cached === null || cached === undefined) return true;
+  return isCachedProfileStale(cached, nowMs, ttlMs);
+}
+
+/**
+ * The row to keep when a GET returns `fetched`: the newer version wins, and an
+ * equal or older version changes nothing (the contract refuses those anyway, so
+ * receiving one means the network is behind this cache).
+ */
+export function chooseNewerProfile(
+  cached: CachedFreenetProfile | null,
+  fetched: FreenetProfile,
+  authorId: string,
+  nowMs: number,
+): CachedFreenetProfile | null {
+  if (cached !== null && fetched.version <= cached.version) return null;
+  return {
+    authorId,
+    version: fetched.version,
+    handle: fetched.handle,
+    displayName: profileDisplayFrom(fetched).name,
+    fetchedAt: nowMs,
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Client                                                                   */
+/* ------------------------------------------------------------------------ */
+
+/** The subset of `FreenetWsApi` this client drives (injectable for tests). */
+export type FreenetProfileConnection = Pick<FreenetWsApi, 'get' | 'update' | 'disconnect'>;
+
+export type FreenetProfileConnectionFactory = (
+  url: string,
+  handler: ResponseHandler,
+) => FreenetProfileConnection;
+
+export interface FreenetProfileClientOptions {
+  url?: string;
+  createConnection?: FreenetProfileConnectionFactory;
+}
+
+const defaultConnectionFactory: FreenetProfileConnectionFactory = (url, handler) =>
+  new FreenetWsApi(new URL(url), handler, '');
+
+/**
+ * Read/write client for profile contracts.
+ *
+ * Same transport rules as the timeline client, minus the subscription (profiles
+ * are read on demand and there is nothing to stream):
+ * - every method is fail-safe (`null` / `false`, never a throw);
+ * - GETs are SERIALIZED through one queue, because the stdlib carries no request
+ *   id — two concurrent GETs would resolve each other's response.
+ */
+export class FreenetProfileClient {
+  private readonly url: string;
+  private readonly createConnection: FreenetProfileConnectionFactory;
+  private api: FreenetProfileConnection | null = null;
+  private settleOpen: ((opened: boolean) => void) | null = null;
+  private opening: Promise<FreenetProfileConnection | null> | null = null;
+  /** Tail of the serialized request queue (never rejects). */
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: FreenetProfileClientOptions = {}) {
+    this.url = options.url ?? resolveFreenetTimelineWsUrl();
+    this.createConnection = options.createConnection ?? defaultConnectionFactory;
+  }
+
+  /** True once the socket is open. */
+  get isConnected(): boolean {
+    return this.api !== null;
+  }
+
+  private key(instanceId: string): ContractKey | null {
+    try {
+      const bytes = ContractKey.fromInstanceId(instanceId).bytes();
+      return new ContractKey(bytes, bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  private handler(): ResponseHandler {
+    const isCurrent = () => true;
+    return {
+      onOpen: () => this.settle(true),
+      onClose: () => {
+        if (!isCurrent()) return;
+        this.drop();
+      },
+      onContractPut: () => {},
+      onContractGet: () => {},
+      onContractUpdate: () => {},
+      onContractUpdateNotification: () => {},
+      onContractNotFound: () => {},
+      onDelegateResponse: () => {},
+      onErr: () => {
+        if (!isCurrent()) return;
+        this.drop();
+      },
+    };
+  }
+
+  private settle(opened: boolean): void {
+    const settle = this.settleOpen;
+    this.settleOpen = null;
+    settle?.(opened);
+  }
+
+  /** The node dropped us: the next call reconnects. */
+  private drop(): void {
+    const api = this.api;
+    this.api = null;
+    this.opening = null;
+    if (api === null) return;
+    try {
+      void api.disconnect(new DisconnectRequest()).catch(() => undefined);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  /** One connection attempt, waiting up to the timeline's timeout for OPEN. */
+  private async connect(): Promise<FreenetProfileConnection | null> {
+    if (this.api !== null) return this.api;
+    if (this.opening !== null) return this.opening;
+    const attempt = this.open();
+    this.opening = attempt;
+    try {
+      return await attempt;
+    } finally {
+      if (this.opening === attempt) this.opening = null;
+    }
+  }
+
+  private async open(): Promise<FreenetProfileConnection | null> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let api: FreenetProfileConnection | null = null;
+    try {
+      const opened = new Promise<boolean>((resolve) => {
+        this.settleOpen = resolve;
+      });
+      api = this.createConnection(this.url, this.handler());
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), FREENET_TIMELINE_CONNECT_TIMEOUT_MS);
+      });
+      const ok = await Promise.race([opened, timeout]);
+      if (!ok) {
+        try {
+          void api.disconnect(new DisconnectRequest()).catch(() => undefined);
+        } catch {
+          // Already closed.
+        }
+        return null;
+      }
+      this.api = api;
+      return api;
+    } catch {
+      return null;
+    } finally {
+      this.settleOpen = null;
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Run one request on the serialized queue. The queue stays alive after a
+   * failure so a later request still gets a turn.
+   */
+  private enqueue<T>(run: (api: FreenetProfileConnection) => Promise<T>): Promise<T | null> {
+    const step = this.queue.then(async () => {
+      const api = await this.connect();
+      if (api === null) return null;
+      try {
+        return await run(api);
+      } catch {
+        return null;
+      }
+    });
+    this.queue = step.then(
+      () => undefined,
+      () => undefined,
+    );
+    return step;
+  }
+
+  /** Read one profile; `null` when it is not hosted, unreadable or offline. */
+  async getProfile(instanceId: string): Promise<FreenetProfile | null> {
+    const key = this.key(instanceId);
+    if (key === null) return null;
+    const response = await this.enqueue((api) => api.get(new GetRequest(key, false)));
+    if (response === null) return null;
+    return parseFreenetProfileState(response.state);
+  }
+
+  /** Send one signed profile as a delta. `false` means the write did not land. */
+  async publishProfile(instanceId: string, profile: FreenetProfile): Promise<boolean> {
+    const key = this.key(instanceId);
+    if (key === null) return false;
+    const payload = Array.from(
+      new TextEncoder().encode(JSON.stringify(profile)),
+    );
+    const update = new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
+    const done = await this.enqueue(async (api) => {
+      await api.update(new UpdateRequest(key, update));
+      return true;
+    });
+    return done === true;
+  }
+
+  /** Close the socket (safe to call repeatedly). */
+  disconnect(): void {
+    this.drop();
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Publish flow (own profile)                                               */
+/* ------------------------------------------------------------------------ */
+
+/** Inputs the feed/publisher needs, injected so this module stays testable. */
+export interface PublishOwnProfileDeps {
+  fetchStatus: () => Promise<{
+    unlocked: boolean;
+    authorId: string | null;
+    profileContractId: string | null;
+  } | null>;
+  /** `freenet_profile_publish` — Rust signs, JS only forwards the result. */
+  signProfile: (input: {
+    handle: string;
+    displayName: string;
+    bio: string;
+    avatar: string | null;
+    avatarMime: string;
+    version: number;
+    updatedAt: number;
+  }) => Promise<FreenetProfile | null>;
+  /** `freenet_profile_contract_id` — the instance id for a given author. */
+  contractIdFor: (authorId: string) => Promise<string | null>;
+  /**
+   * The version the CONTRACT currently holds, or `null` when it cannot be read
+   * (unhosted instance, offline node).
+   *
+   * The next version is `max(contract, cache) + 1`: trusting the SQLite cache
+   * alone would let a reset/cleared database publish version 1 again, and the
+   * contract's strict monotonicity would then reject every later update for good.
+   */
+  readContractVersion: (instanceId: string) => Promise<number | null>;
+  publish: (instanceId: string, profile: FreenetProfile) => Promise<boolean>;
+  cachedVersion: (authorId: string) => Promise<number | null>;
+  /** Persist the state that was just published (its avatar included). */
+  storeProfile: (row: CachedFreenetProfile, profile: FreenetProfile) => Promise<void>;
+  /** The handle pinned to this identity (never a freshly derived name). */
+  resolveHandle: (authorId: string | null, candidate: string) => string;
+  trace: (event: string, data?: Record<string, unknown>) => void;
+  now?: () => number;
+}
+
+/** Why a publish attempt ended the way it did (trace + test surface). */
+export type PublishOwnProfileOutcome =
+  | 'published'
+  | 'skipped-no-identity'
+  | 'skipped-locked'
+  | 'skipped-no-contract'
+  | 'sign-failed'
+  | 'publish-failed';
+
+/** The local profile fields a publish needs. */
+export interface PublishOwnProfileInput {
+  name: string;
+  bio: string;
+  /** A bundled `/avatars/N.webp` path or a `data:image/…` URL. */
+  avatar: string;
+  /** The handle candidate (derived from the name). */
+  handle: string;
+}
+
+/**
+ * The public avatar payload for a local avatar.
+ *
+ * The local profile allows a 200 KiB upload; the contract caps the DECODED
+ * avatar at 64 KiB. An avatar that does not fit is simply not shared (docs
+ * §10.7 ③) — the rest of the profile still publishes, because dropping the whole
+ * update over an image would make renaming fail for everyone with a big avatar.
+ * A bundled `/avatars/N.webp` path is a local file, not bytes we hold, so it is
+ * not shared either.
+ */
+export function publicAvatarPayload(avatar: string): {
+  base64: string | null;
+  mime: string;
+} {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(
+    avatar.trim(),
+  );
+  if (match === null) return { base64: null, mime: '' };
+  const mime = match[1] as string;
+  const base64 = match[2] as string;
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  const bytes = Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+  if (bytes <= 0 || bytes > FREENET_PROFILE_MAX_AVATAR_BYTES) {
+    return { base64: null, mime: '' };
+  }
+  return { base64, mime };
+}
+
+/**
+ * Sign and publish this device's profile.
+ *
+ * Skipped silently (trace only, no toast) when there is no identity, when it is
+ * locked, or when the profile contract is not bundled — exactly like a timeline
+ * post that stays local-only.
+ *
+ * The version is `max(contract, cache) + 1`, because the contract refuses an
+ * equal or lower one AND because the cache can be missing the row (a reset
+ * database, a first publish after a key change). Reading the contract first
+ * keeps a lost cache from pinning this identity to version 1 forever.
+ */
+export async function publishOwnProfile(
+  input: PublishOwnProfileInput,
+  deps: PublishOwnProfileDeps,
+): Promise<PublishOwnProfileOutcome> {
+  const now = deps.now ?? Date.now;
+  const status = await deps.fetchStatus();
+  if (status === null || status.authorId === null) {
+    deps.trace('freenet_profile_no_identity');
+    return 'skipped-no-identity';
+  }
+  if (!status.unlocked) {
+    deps.trace('freenet_profile_locked', { authorId: status.authorId });
+    return 'skipped-locked';
+  }
+  const instanceId =
+    status.profileContractId ?? (await deps.contractIdFor(status.authorId));
+  if (instanceId === null) {
+    deps.trace('freenet_profile_no_contract', { authorId: status.authorId });
+    return 'skipped-no-contract';
+  }
+  // Read the contract BEFORE signing: the signed version is the one the
+  // network will compare against, so it must not come from a cache that can
+  // disagree with it.
+  const contractVersion = await deps.readContractVersion(instanceId);
+  const cached = await deps.cachedVersion(status.authorId);
+  const version = Math.max(contractVersion ?? 0, cached ?? 0) + 1;
+  const avatar = publicAvatarPayload(input.avatar);
+  const handle = deps.resolveHandle(status.authorId, input.handle);
+  const signed = await deps.signProfile({
+    handle,
+    displayName: truncateUtf8(input.name, FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES),
+    bio: truncateUtf8(input.bio, FREENET_PROFILE_MAX_BIO_BYTES),
+    avatar: avatar.base64,
+    avatarMime: avatar.mime,
+    version,
+    updatedAt: now(),
+  });
+  if (signed === null) {
+    deps.trace('freenet_profile_sign_failed', { authorId: status.authorId });
+    return 'sign-failed';
+  }
+  const published = await deps.publish(instanceId, signed);
+  if (!published) {
+    deps.trace('freenet_profile_publish_failed', {
+      authorId: status.authorId,
+      contractId: instanceId,
+    });
+    return 'publish-failed';
+  }
+  await deps.storeProfile(
+    {
+      authorId: status.authorId,
+      version: signed.version,
+      handle: signed.handle,
+      displayName: profileDisplayFrom(signed).name,
+      fetchedAt: now(),
+    },
+    signed,
+  );
+  deps.trace('freenet_profile_publish', {
+    authorId: status.authorId,
+    contractId: instanceId,
+    version: signed.version,
+    avatar: signed.avatar !== null,
+  });
+  return 'published';
+}

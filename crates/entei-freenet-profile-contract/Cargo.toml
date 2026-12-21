@@ -1,0 +1,43 @@
+[package]
+name = "entei-freenet-profile-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+description = "Entei Freenet profile contract - one last-write-wins identity record per key"
+license = "Unlicense"
+repository = "https://github.com/GoRakuDo/entei"
+
+[dependencies]
+# Pinned to the version used by freenet-core's workspace (crates/website-contract).
+# Contract instance ids are derived from the code hash + parameters, so any change
+# here rotates every deployed instance key.
+freenet-stdlib = { version = "0.12.4", features = ["contract"] }
+# Signature verification (`key_set_id`, `VerifyingKeySet`, `SignatureSet`).
+# Same pin as `crates/entei-freenet-contract`, so both contracts and the app
+# verify with one wire format. `no_std` with default features, so it builds for
+# wasm32-unknown-unknown with no RNG linked.
+freenet-crypto = "=0.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+# `cdylib` is the Freenet contract artifact. `rlib` is added so `tests/` can
+# link the crate as a normal library (integration tests cannot link a cdylib).
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["freenet-main-contract"]
+contract = ["freenet-stdlib/contract"]
+freenet-main-contract = []
+trace = ["freenet-stdlib/trace"]
+
+# Fast iteration profile for the contract WASM. NOT for shipping: any change in
+# build settings changes the WASM bytes, and the instance id is derived from the
+# hash of those bytes, so a `wasm-fast` build produces a DIFFERENT instance id
+# for every identity. The shipped artifact must always be built with `--release`.
+[profile.wasm-fast]
+inherits = "release"
+opt-level = "s"
+lto = false
+codegen-units = 16

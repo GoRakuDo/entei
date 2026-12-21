@@ -196,6 +196,12 @@ pub fn run() {
             freenet_identity::freenet_identity_unlock,
             freenet_identity::freenet_identity_lock,
             freenet_identity::freenet_timeline_sign_post,
+            // Profile contract (docs §10.5): the instance id for any identity
+            // (JS has no blake3) and the signer for this device's own profile.
+            // `freenet_profile_publish` SIGNS ONLY — the web layer sends the
+            // result over its profile WebSocket client.
+            freenet_identity::freenet_profile_contract_id,
+            freenet_identity::freenet_profile_publish,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).

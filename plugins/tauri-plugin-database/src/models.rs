@@ -161,6 +161,46 @@ pub struct KvEntry {
     pub value: String,
 }
 
+/// One cached Freenet profile (docs `FREENET_SOCIAL_TIMELINE.md` §10.5).
+///
+/// A row is a snapshot of another identity's signed profile contract state:
+/// `version` is the contract's monotonic revision, so a fetch whose version is
+/// not newer than this row changes nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreenetProfileRow {
+    /// Identity id (base58 of the author's key-set id) — the row key.
+    pub author_id: String,
+    /// Contract `version` of the cached state.
+    pub version: i64,
+    /// Signed display handle (`@yosia`).
+    pub handle: String,
+    /// Display name from the profile.
+    pub display_name: String,
+    pub bio: String,
+    /// MIME type of the avatar, empty when there is none.
+    pub avatar_mime: String,
+    /// Decoded avatar bytes (64 KiB cap enforced by the contract).
+    pub avatar: Option<Vec<u8>>,
+    /// When this row was written (epoch ms) — the cache freshness stamp.
+    pub fetched_at: i64,
+}
+
+/// Input for `db_upsert_freenet_profile`: the row plus the avatar as the base64
+/// text the contract carries on the wire (the store decodes it to bytes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreenetProfileInput {
+    pub author_id: String,
+    pub version: i64,
+    pub handle: String,
+    pub display_name: String,
+    pub bio: String,
+    pub avatar_mime: String,
+    pub avatar_base64: Option<String>,
+    pub fetched_at: i64,
+}
+
 /// Batch payload for the one-shot `db_migrate_v1` import.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

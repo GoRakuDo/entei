@@ -21,6 +21,10 @@ thiserror = "2.0"
 # `std::sync::Mutex` moved into `tauri::async_runtime::spawn_blocking`, so no
 # async-aware lock is currently required.
 tokio = { version = "1", features = ["sync"] }
+# Decodes the base64 avatar a profile contract carries on the wire into the
+# `freenet_profiles.avatar` BLOB. Already in this crate's `Cargo.lock` (a
+# transitive dependency of the Tauri stack), so declaring it adds no new crate.
+base64 = "0.23"
 
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }

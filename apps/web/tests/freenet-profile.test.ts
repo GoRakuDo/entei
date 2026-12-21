@@ -1,0 +1,570 @@
+/**
+ * Tests for the Freenet profile layer (docs §10.5).
+ * ---------------------------------------------------------------------------
+ * No Rust process and no node is started: the pure rules are called directly and
+ * the WS client is driven through a scripted connection. What matters here:
+ * - a wire profile that the contract would reject is dropped (fail-closed),
+ * - an author whose profile is not fetched keeps the signed `handle`,
+ * - the cache is invalidated by age and never downgraded by an older version,
+ * - the publish flow signs in Rust and sends from the web layer, skipping
+ *   silently (trace only) when there is no identity or it is locked,
+ * - the avatar is dropped from the public payload when it exceeds 64 KiB,
+ *   instead of blocking the whole update.
+ */
+import { afterEach, describe, expect, it } from 'bun:test';
+import {
+  FREENET_PROFILE_CACHE_TTL_MS,
+  FREENET_PROFILE_MAX_AVATAR_BYTES,
+  FreenetProfileClient,
+  chooseNewerProfile,
+  isCachedProfileStale,
+  parseFreenetProfile,
+  parseFreenetProfileState,
+  postDisplay,
+  profileDisplayFrom,
+  publicAvatarPayload,
+  publishOwnProfile,
+  shouldFetchProfile,
+  type CachedFreenetProfile,
+  type FreenetProfile,
+  type FreenetProfileConnection,
+  type PublishOwnProfileDeps,
+} from '@/features/timeline/freenet-profile';
+
+const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
+/** A valid base58 contract instance id (43–44 chars of the Bitcoin alphabet). */
+const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+const OTHER_AUTHOR = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+
+/** A correctly shaped wire profile (values are arbitrary but in-bounds). */
+function profile(overrides: Partial<FreenetProfile> = {}): FreenetProfile {
+  return {
+    version: 3,
+    handle: '@yosia',
+    display_name: 'Yosia',
+    bio: 'learning Japanese',
+    avatar: null,
+    avatar_mime: '',
+    updated_at: 1_730_000_000_000,
+    pubkey: 'aa'.repeat(38),
+    sig: 'bb'.repeat(70),
+    ...overrides,
+  };
+}
+
+function encode(value: unknown): number[] {
+  return Array.from(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Parsing                                                                  */
+/* ------------------------------------------------------------------------ */
+
+describe('parseFreenetProfile', () => {
+  it('accepts a well-formed profile and a null avatar', () => {
+    const parsed = parseFreenetProfile(profile());
+    expect(parsed).not.toBeNull();
+    expect(parsed?.display_name).toBe('Yosia');
+    expect(parsed?.avatar).toBeNull();
+  });
+
+  it('drops a record with a missing, empty or non-canonical field', () => {
+    expect(parseFreenetProfile(null)).toBeNull();
+    expect(parseFreenetProfile('nope')).toBeNull();
+    expect(parseFreenetProfile(profile({ handle: '' }))).toBeNull();
+    expect(parseFreenetProfile(profile({ version: 0 }))).toBeNull();
+    expect(parseFreenetProfile(profile({ version: 1.5 }))).toBeNull();
+    expect(parseFreenetProfile(profile({ sig: 'zz' }))).toBeNull();
+    expect(parseFreenetProfile(profile({ sig: 'B'.repeat(140) }))).toBeNull();
+    expect(parseFreenetProfile(profile({ pubkey: '' }))).toBeNull();
+    // Over the contract caps.
+    expect(parseFreenetProfile(profile({ handle: `@${'h'.repeat(64)}` }))).toBeNull();
+    expect(parseFreenetProfile(profile({ bio: 'b'.repeat(361) }))).toBeNull();
+    expect(
+      parseFreenetProfile(profile({ display_name: 'n'.repeat(65) })),
+    ).toBeNull();
+  });
+
+  it('reads contract state bytes, treating empty bytes and null as "not published"', () => {
+    expect(parseFreenetProfileState(encode(profile()))?.version).toBe(3);
+    expect(parseFreenetProfileState([])).toBeNull();
+    expect(parseFreenetProfileState(encode(null))).toBeNull();
+    expect(parseFreenetProfileState(encode([profile()]))).toBeNull();
+    expect(parseFreenetProfileState(Array.from(new TextEncoder().encode('{')))).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Display fallback                                                         */
+/* ------------------------------------------------------------------------ */
+
+describe('postDisplay', () => {
+  const post = {
+    authorId: OTHER_AUTHOR,
+    authorName: '@peer',
+    authorHandle: '@peer',
+  };
+
+  it('falls back to the signed handle when the profile is unknown', () => {
+    // This is the documented "not fetched" state: the feed still renders.
+    expect(postDisplay(post, new Map())).toEqual({
+      name: '@peer',
+      handle: '@peer',
+    });
+    expect(postDisplay({ authorName: 'Local', authorHandle: '@local' }, new Map()))
+      .toEqual({ name: 'Local', handle: '@local' });
+  });
+
+  it('uses the fetched profile when there is one', () => {
+    const profiles = new Map([
+      [OTHER_AUTHOR, { name: 'Peer Name', handle: '@peer' }],
+    ]);
+    expect(postDisplay(post, profiles)).toEqual({
+      name: 'Peer Name',
+      handle: '@peer',
+    });
+  });
+
+  it('never applies another author profile', () => {
+    const profiles = new Map([[AUTHOR, { name: 'Someone Else', handle: '@x' }]]);
+    expect(postDisplay(post, profiles).name).toBe('@peer');
+  });
+});
+
+describe('profileDisplayFrom', () => {
+  it('adds the @ to a handle and falls back to it when the name is empty', () => {
+    expect(profileDisplayFrom(profile({ handle: 'yosia' }))).toEqual({
+      name: 'Yosia',
+      handle: '@yosia',
+    });
+    expect(profileDisplayFrom(profile({ handle: '@yosia', display_name: '  ' }))).toEqual({
+      name: '@yosia',
+      handle: '@yosia',
+    });
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Cache invalidation                                                       */
+/* ------------------------------------------------------------------------ */
+
+describe('profile cache', () => {
+  const now = 1_730_000_000_000;
+  const row = (fetchedAt: number): Pick<CachedFreenetProfile, 'fetchedAt'> => ({
+    fetchedAt,
+  });
+
+  it('treats a fresh row as usable and an old one as stale', () => {
+    expect(isCachedProfileStale(row(now - 1_000), now)).toBe(false);
+    expect(isCachedProfileStale(row(now - FREENET_PROFILE_CACHE_TTL_MS - 1), now)).toBe(true);
+    // Exactly at the TTL is still fresh (inclusive bound).
+    expect(isCachedProfileStale(row(now - FREENET_PROFILE_CACHE_TTL_MS), now)).toBe(false);
+    // A row stamped in the future (a clock that went backwards) is stale rather
+    // than pinned forever.
+    expect(isCachedProfileStale(row(now + 60_000), now)).toBe(true);
+  });
+
+  it('fetches only for a missing or stale author', () => {
+    expect(shouldFetchProfile(null, now)).toBe(true);
+    expect(shouldFetchProfile(undefined, now)).toBe(true);
+    expect(shouldFetchProfile(row(now - 1_000), now)).toBe(false);
+    expect(shouldFetchProfile(row(now - FREENET_PROFILE_CACHE_TTL_MS - 1), now)).toBe(true);
+  });
+
+  it('keeps the cached row when the fetched version is not newer', () => {
+    const cached: CachedFreenetProfile = {
+      authorId: AUTHOR,
+      version: 5,
+      handle: '@yosia',
+      displayName: 'Yosia',
+      fetchedAt: now - 1,
+    };
+    // Older and equal versions change nothing: the contract would refuse them,
+    // so seeing one means this cache is ahead of the network.
+    expect(chooseNewerProfile(cached, profile({ version: 4 }), AUTHOR, now)).toBeNull();
+    expect(chooseNewerProfile(cached, profile({ version: 5 }), AUTHOR, now)).toBeNull();
+  });
+
+  it('writes a newer version with the display name the feed will use', () => {
+    const cached: CachedFreenetProfile = {
+      authorId: AUTHOR,
+      version: 1,
+      handle: '@old',
+      displayName: 'Old',
+      fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+    };
+    const next = chooseNewerProfile(
+      cached,
+      profile({ version: 2, handle: '@new', display_name: 'New' }),
+      AUTHOR,
+      now,
+    );
+    expect(next).toEqual({
+      authorId: AUTHOR,
+      version: 2,
+      handle: '@new',
+      displayName: 'New',
+      fetchedAt: now,
+    });
+    // Nothing cached yet: the first fetch is always stored.
+    expect(chooseNewerProfile(null, profile({ version: 1 }), AUTHOR, now)?.version).toBe(1);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Avatar payload                                                           */
+/* ------------------------------------------------------------------------ */
+
+describe('publicAvatarPayload', () => {
+  /** Base64 of `bytes` zero bytes (standard alphabet, padded). */
+  const base64Of = (bytes: number): string => {
+    const raw = new Uint8Array(bytes);
+    let binary = '';
+    for (const byte of raw) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  };
+
+  it('shares a data URL that fits in 64 KiB', () => {
+    const base64 = base64Of(1_024);
+    expect(publicAvatarPayload(`data:image/webp;base64,${base64}`)).toEqual({
+      base64,
+      mime: 'image/webp',
+    });
+  });
+
+  it('shares exactly 64 KiB and refuses one byte more', () => {
+    const atCap = base64Of(FREENET_PROFILE_MAX_AVATAR_BYTES);
+    expect(publicAvatarPayload(`data:image/webp;base64,${atCap}`).base64).toBe(atCap);
+    const over = base64Of(FREENET_PROFILE_MAX_AVATAR_BYTES + 1);
+    // The rest of the profile still publishes; only the avatar is dropped.
+    expect(publicAvatarPayload(`data:image/webp;base64,${over}`)).toEqual({
+      base64: null,
+      mime: '',
+    });
+  });
+
+  it('does not share a bundled avatar path or a non-base64 data URL', () => {
+    expect(publicAvatarPayload('/avatars/3.webp')).toEqual({ base64: null, mime: '' });
+    expect(publicAvatarPayload('data:image/svg+xml,<svg/>')).toEqual({
+      base64: null,
+      mime: '',
+    });
+    expect(publicAvatarPayload('')).toEqual({ base64: null, mime: '' });
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Publish flow                                                             */
+/* ------------------------------------------------------------------------ */
+
+describe('publishOwnProfile', () => {
+  const now = 1_730_000_000_000;
+
+  interface Harness {
+    deps: PublishOwnProfileDeps;
+    traces: string[];
+    published: Array<{ instanceId: string; profile: FreenetProfile }>;
+    stored: CachedFreenetProfile[];
+    signed: Array<Record<string, unknown>>;
+  }
+
+  function harness(
+    options: {
+      unlocked?: boolean;
+      authorId?: string | null;
+      profileContractId?: string | null;
+      signed?: FreenetProfile | null;
+      published?: boolean;
+      cachedVersion?: number | null;
+      contractVersion?: number | null;
+    } = {},
+  ): Harness {
+    const traces: string[] = [];
+    const published: Array<{ instanceId: string; profile: FreenetProfile }> = [];
+    const stored: CachedFreenetProfile[] = [];
+    const signed: Array<Record<string, unknown>> = [];
+    const deps: PublishOwnProfileDeps = {
+      fetchStatus: async () => ({
+        unlocked: options.unlocked ?? true,
+        authorId: options.authorId === undefined ? AUTHOR : options.authorId,
+        profileContractId:
+          options.profileContractId === undefined ? INSTANCE : options.profileContractId,
+      }),
+      signProfile: async (input) => {
+        signed.push(input as unknown as Record<string, unknown>);
+        if (options.signed === null) return null;
+        return options.signed ?? profile({ version: input.version });
+      },
+      contractIdFor: async () => 'instance-derived',
+      readContractVersion: async () => options.contractVersion ?? null,
+      publish: async (instanceId, value) => {
+        published.push({ instanceId, profile: value });
+        return options.published ?? true;
+      },
+      cachedVersion: async () => (options.cachedVersion === undefined ? 2 : options.cachedVersion),
+      storeProfile: async (row) => {
+        stored.push(row);
+      },
+      resolveHandle: (authorId, candidate) => `${candidate}|${authorId}`,
+      trace: (event) => traces.push(event),
+      now: () => now,
+    };
+    return { deps, traces, published, stored, signed };
+  }
+
+  const input = {
+    name: 'Yosia',
+    bio: 'learning Japanese',
+    avatar: '/avatars/1.webp',
+    handle: '@yosia',
+  };
+
+  it('signs in Rust, sends from the web layer and caches the new version', async () => {
+    const h = harness({ cachedVersion: 2 });
+    const outcome = await publishOwnProfile(input, h.deps);
+
+    expect(outcome).toBe('published');
+    expect(h.signed).toHaveLength(1);
+    // Version = cached + 1: the contract refuses an equal or lower one.
+    expect(h.signed[0]?.version).toBe(3);
+    // The handle is the one PINNED to the identity, not the profile's name.
+    expect(h.signed[0]?.handle).toBe('@yosia|' + AUTHOR);
+    // A bundled avatar path is not shared (it is a local file, not bytes).
+    expect(h.signed[0]?.avatar).toBeNull();
+    expect(h.published).toHaveLength(1);
+    expect(h.published[0]?.instanceId).toBe(INSTANCE);
+    expect(h.stored).toHaveLength(1);
+    expect(h.stored[0]?.version).toBe(3);
+    expect(h.traces).toContain('freenet_profile_publish');
+  });
+
+  it('starts at version 1 when nothing is cached and the contract is empty', async () => {
+    const h = harness({ cachedVersion: null, contractVersion: null });
+    expect(await publishOwnProfile(input, h.deps)).toBe('published');
+    expect(h.signed[0]?.version).toBe(1);
+  });
+
+  it('continues from the contract version when the cache lost its row', async () => {
+    // A reset/cleared SQLite cache must not restart the profile at version 1:
+    // the contract would reject every later update (strict monotonicity).
+    const h = harness({ cachedVersion: null, contractVersion: 7 });
+    expect(await publishOwnProfile(input, h.deps)).toBe('published');
+    expect(h.signed[0]?.version).toBe(8);
+  });
+
+  it('uses whichever of contract and cache is newer', async () => {
+    // Cache ahead of the contract (a publish that landed locally but not on the
+    // network): the cache wins, so the retry still increases.
+    const ahead = harness({ cachedVersion: 5, contractVersion: 2 });
+    expect(await publishOwnProfile(input, ahead.deps)).toBe('published');
+    expect(ahead.signed[0]?.version).toBe(6);
+
+    // Contract ahead of the cache: the contract wins.
+    const behind = harness({ cachedVersion: 2, contractVersion: 5 });
+    expect(await publishOwnProfile(input, behind.deps)).toBe('published');
+    expect(behind.signed[0]?.version).toBe(6);
+  });
+
+  it('falls back to the cache when the contract cannot be read', async () => {
+    const h = harness({ cachedVersion: 4, contractVersion: null });
+    expect(await publishOwnProfile(input, h.deps)).toBe('published');
+    expect(h.signed[0]?.version).toBe(5);
+  });
+
+  it('skips silently when the identity is locked', async () => {
+    const h = harness({ unlocked: false });
+    expect(await publishOwnProfile(input, h.deps)).toBe('skipped-locked');
+    expect(h.signed).toHaveLength(0);
+    expect(h.published).toHaveLength(0);
+    expect(h.traces).toEqual(['freenet_profile_locked']);
+  });
+
+  it('skips silently when there is no identity at all', async () => {
+    const h = harness({ authorId: null });
+    expect(await publishOwnProfile(input, h.deps)).toBe('skipped-no-identity');
+    expect(h.published).toHaveLength(0);
+  });
+
+  it('derives the instance id when the status has none', async () => {
+    const h = harness({ profileContractId: null });
+    expect(await publishOwnProfile(input, h.deps)).toBe('published');
+    expect(h.published[0]?.instanceId).toBe('instance-derived');
+  });
+
+  it('skips when the profile contract is not bundled', async () => {
+    const h = harness({ profileContractId: null });
+    // A status without an instance id plus a runtime that cannot derive one.
+    h.deps.contractIdFor = async () => null;
+    expect(await publishOwnProfile(input, h.deps)).toBe('skipped-no-contract');
+    expect(h.published).toHaveLength(0);
+  });
+
+  it('reports a signing failure without touching the network', async () => {
+    const h = harness({ signed: null });
+    expect(await publishOwnProfile(input, h.deps)).toBe('sign-failed');
+    expect(h.published).toHaveLength(0);
+    expect(h.traces).toContain('freenet_profile_sign_failed');
+  });
+
+  it('reports a failed publish and does not cache the version', async () => {
+    const h = harness({ published: false });
+    expect(await publishOwnProfile(input, h.deps)).toBe('publish-failed');
+    expect(h.stored).toHaveLength(0);
+    expect(h.traces).toContain('freenet_profile_publish_failed');
+  });
+
+  it('truncates over-cap name and bio instead of failing the whole update', async () => {
+    const h = harness();
+    await publishOwnProfile(
+      { ...input, name: 'n'.repeat(100), bio: 'b'.repeat(400) },
+      h.deps,
+    );
+    expect((h.signed[0]?.displayName as string).length).toBe(64);
+    expect((h.signed[0]?.bio as string).length).toBe(360);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* WS client                                                                */
+/* ------------------------------------------------------------------------ */
+
+interface ScriptedSocket {
+  getCalls: string[];
+  updateCalls: number;
+  closed: boolean;
+  handler: { onOpen: () => void };
+}
+
+describe('FreenetProfileClient', () => {
+  let clients: FreenetProfileClient[] = [];
+
+  afterEach(() => {
+    for (const client of clients) client.disconnect();
+    clients = [];
+  });
+
+  /** A scripted node that answers GETs with `state` and records updates. */
+  function node(state: unknown, options: { open?: boolean } = {}) {
+    const sockets: ScriptedSocket[] = [];
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      const socket: ScriptedSocket = {
+        getCalls: [],
+        updateCalls: 0,
+        closed: false,
+        handler,
+      };
+      sockets.push(socket);
+      if (options.open !== false) handler.onOpen();
+      return {
+        get: async () => {
+          socket.getCalls.push('get');
+          return { state: encode(state) };
+        },
+        update: async () => {
+          socket.updateCalls += 1;
+          return { summary: [] };
+        },
+        disconnect: async () => {
+          socket.closed = true;
+        },
+      } as unknown as FreenetProfileConnection;
+    };
+    return { sockets, factory };
+  }
+
+  function build(state: unknown, options: { open?: boolean } = {}) {
+    const scripted = node(state, options);
+    const client = new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: scripted.factory as never,
+    });
+    clients.push(client);
+    return { ...scripted, client };
+  }
+
+  it('reads a profile through the contract instance id', async () => {
+    const { client } = build(profile());
+    const read = await client.getProfile(INSTANCE);
+    expect(read?.version).toBe(3);
+    expect(read?.display_name).toBe('Yosia');
+  });
+
+  it('returns null for an unpublished instance', async () => {
+    expect(await build(null).client.getProfile(INSTANCE)).toBeNull();
+  });
+
+  it('returns null when the socket cannot even be created', async () => {
+    // A node that is not listening surfaces as a construction failure; the
+    // client reports "no profile" instead of throwing into the feed. (The
+    // connect TIMEOUT path is the timeline client's, covered by its own suite —
+    // waiting for it here would just make this file 5 s slower.)
+    const factory = () => {
+      throw new Error('connection refused');
+    };
+    const client = new FreenetProfileClient({ createConnection: factory as never });
+    clients.push(client);
+    expect(await client.getProfile(INSTANCE)).toBeNull();
+  });
+
+  it('serializes GETs: a second read does not overtake the first', async () => {
+    const { client, sockets } = build(profile());
+    const [first, second] = await Promise.all([
+      client.getProfile(INSTANCE),
+      client.getProfile(INSTANCE),
+    ]);
+    expect(first?.version).toBe(3);
+    expect(second?.version).toBe(3);
+    // One socket, one GET at a time — the stdlib carries no request id.
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.getCalls).toHaveLength(2);
+  });
+
+  it('sends a signed profile as one delta update', async () => {
+    const { client, sockets } = build(null);
+    expect(await client.publishProfile(INSTANCE, profile())).toBe(true);
+    expect(sockets[0]?.updateCalls).toBe(1);
+  });
+
+  it('reports a publish failure instead of throwing', async () => {
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      handler.onOpen();
+      return {
+        get: async () => ({ state: [] }),
+        update: async () => {
+          throw new Error('node rejected the delta');
+        },
+        disconnect: async () => undefined,
+      } as unknown as FreenetProfileConnection;
+    };
+    const client = new FreenetProfileClient({ createConnection: factory as never });
+    clients.push(client);
+    expect(await client.publishProfile(INSTANCE, profile())).toBe(false);
+  });
+
+  it('reconnects after the node drops the socket', async () => {
+    const { client, sockets } = build(profile());
+    expect(await client.getProfile(INSTANCE)).not.toBeNull();
+    // The node goes away; the next read must open a fresh socket, not hang.
+    (sockets[0] as unknown as { handler: { onClose?: () => void } }).handler.onClose?.();
+    expect(await client.getProfile(INSTANCE)).not.toBeNull();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('refuses a publish when the instance id is not a contract id', async () => {
+    const { client } = build(profile());
+    expect(await client.publishProfile('not a contract id', profile())).toBe(false);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Sanity: the module's own exports stay consistent                         */
+/* ------------------------------------------------------------------------ */
+
+describe('caps', () => {
+  it('mirrors the contract byte caps', () => {
+    // Kept in one place here so a contract change that is not reflected in the
+    // client shows up as a failing test rather than as silent rejections.
+    expect(FREENET_PROFILE_MAX_AVATAR_BYTES).toBe(64 * 1024);
+    expect(FREENET_PROFILE_CACHE_TTL_MS).toBeGreaterThan(0);
+  });
+});

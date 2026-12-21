@@ -39,6 +39,10 @@
 //! - `freenet_timeline_sign_post` builds the id and the canonical payload with
 //!   `entei_freenet_contract`'s own functions, so the signer and the verifier
 //!   can never disagree on what was signed.
+//! - `freenet_profile_publish` builds the profile payload with
+//!   `entei_freenet_profile_contract::profile_signing_payload` for the same
+//!   reason. It SIGNS ONLY: the update travels over the web layer's profile
+//!   WebSocket client (docs §10.5), so the app keeps exactly one WS client.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -53,6 +57,10 @@ use zeroize::Zeroizing;
 use entei_freenet_contract::{
     author_id_for_keys, canonical_post_id, hex_encode, post_signing_payload, EnteiPost,
     MAX_HANDLE_BYTES, MAX_MESSAGE_BYTES, POST_DOMAIN, REQUIRED_ALGS,
+};
+use entei_freenet_profile_contract::{
+    base58_decode, identity_id_for_keys, profile_fields_are_valid, profile_signing_payload,
+    ProfileState, PROFILE_DOMAIN as PROFILE_SIGN_DOMAIN,
 };
 
 /// App-data subdirectory holding the identity file.
@@ -183,8 +191,9 @@ pub struct IdentityStatus {
     /// Hex of `VerifyingKeySet::to_bytes()`; `None` when no readable identity
     /// exists.
     pub pubkey_hex: Option<String>,
-    /// Profile contract instance id — not implemented yet (docs §10.7 ②), so
-    /// this is always `None` for now.
+    /// Profile contract instance id for this identity's 32-byte id, derived in
+    /// `freenet_node::profile_contract_id` (docs §10.5). `None` when there is no
+    /// identity, or when the profile WASM was not bundled at build time.
     pub profile_contract_id: Option<String>,
 }
 
@@ -382,6 +391,30 @@ fn read_header(path: &Path) -> Option<IdentityHeader> {
     read_identity_file(path).ok().map(|file| file.header)
 }
 
+/// The identity id stored in the identity file's plaintext header, without
+/// unlocking anything.
+///
+/// This is what lets the node host the profile contract at startup: `parameters`
+/// is that same 32-byte id, and it needs no password to be read (the header is
+/// the AEAD's AAD, so it cannot be tampered with without breaking decryption).
+pub(crate) fn author_id_from_disk(app: &AppHandle) -> Option<String> {
+    let path = identity_path(app).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    read_header(&path).map(|header| header.author_id)
+}
+
+/// The profile contract instance id for a base58 identity id, or `None` when the
+/// id is not 32 base58-decoded bytes or the profile WASM was not bundled.
+fn profile_contract_id_for_author(author_id: &str) -> Option<String> {
+    let parameters = base58_decode(author_id)?;
+    if parameters.len() != entei_freenet_profile_contract::PARAMETERS_LEN {
+        return None;
+    }
+    crate::freenet_node::profile_contract_id(&parameters)
+}
+
 /// Write the identity file atomically: temp file in the same directory, then
 /// rename over the target.
 fn write_identity_file(dir: &Path, path: &Path, file: &IdentityFile) -> Result<(), String> {
@@ -424,9 +457,11 @@ fn status_for(app: &AppHandle) -> IdentityStatus {
     IdentityStatus {
         exists,
         unlocked,
+        profile_contract_id: header
+            .as_ref()
+            .and_then(|h| profile_contract_id_for_author(&h.author_id)),
         author_id: header.as_ref().map(|h| h.author_id.clone()),
         pubkey_hex: header.as_ref().map(|h| h.pubkey_hex.clone()),
-        profile_contract_id: None,
     }
 }
 
@@ -470,6 +505,60 @@ pub(crate) fn sign_post_with_seed(
         pubkey: pubkey_hex,
         sig: hex_encode(&sig.to_bytes()),
     })
+}
+
+/// Sign one profile state with the currently unlocked seed (docs §10.5).
+///
+/// The payload comes from `entei_freenet_profile_contract::profile_signing_payload`
+/// and the caps are checked with `profile_fields_are_valid` — the same two
+/// functions the contract verifies with, so this signer cannot produce a record
+/// the network will refuse. An over-cap input is an error, never a truncation:
+/// the caller decides what to drop (e.g. skip the avatar), because silently
+/// shrinking a signed field would publish something the user did not write.
+pub(crate) fn sign_profile_with_seed(
+    seed: &[u8; SEED_LEN],
+    version: u64,
+    handle: &str,
+    display_name: &str,
+    bio: &str,
+    avatar: Option<&str>,
+    avatar_mime: &str,
+    updated_at: u64,
+) -> Result<ProfileState, String> {
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let identity_id =
+        identity_id_for_keys(&verifying).ok_or_else(|| "identity id derivation failed".to_string())?;
+    let mut state = ProfileState {
+        version,
+        handle: handle.to_string(),
+        display_name: display_name.to_string(),
+        bio: bio.to_string(),
+        avatar: avatar.map(|value| value.to_string()),
+        avatar_mime: avatar_mime.to_string(),
+        updated_at,
+        pubkey: hex_encode(&verifying.to_bytes()),
+        sig: String::new(),
+    };
+    if !profile_fields_are_valid(&state, &identity_id) {
+        return Err(
+            "profile is out of bounds (see the MAX_* caps in the profile contract)".to_string(),
+        );
+    }
+    let payload = profile_signing_payload(
+        &state.handle,
+        &state.display_name,
+        &state.bio,
+        state.avatar.as_deref(),
+        &state.avatar_mime,
+        state.version,
+        state.updated_at,
+    );
+    let sig = keys
+        .sign(PROFILE_SIGN_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    state.sig = hex_encode(&sig.to_bytes());
+    Ok(state)
 }
 
 /* ------------------------------------------------------------------------ */
@@ -553,6 +642,51 @@ pub fn freenet_timeline_sign_post(
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     sign_post_with_seed(seed, created_at, &handle, &message)
+}
+
+/// The profile contract instance id for an arbitrary base58 identity id.
+///
+/// Exists so the web layer can address SOMEONE ELSE's profile without carrying a
+/// blake3 dependency: the derivation is `base58(BLAKE3(code_hash ‖ parameters))`
+/// and `code_hash` belongs to the WASM this binary embeds.
+#[tauri::command]
+pub fn freenet_profile_contract_id(author_id: String) -> Result<String, String> {
+    profile_contract_id_for_author(&author_id)
+        .ok_or_else(|| "profile contract id unavailable".to_string())
+}
+
+/// Sign the profile this device wants to publish (docs §10.5).
+///
+/// **Signs only.** The signed state is returned to the web layer, which sends it
+/// to the profile contract over its own WebSocket client — the same transport it
+/// uses to READ other profiles. Keeping the write in the web layer means the app
+/// has one WS client implementation instead of two, and it matches how a
+/// timeline post is published (`freenet_timeline_sign_post` → `publishPost`).
+///
+/// A locked identity is an error here: the caller checks
+/// `freenet_identity_status` first and skips publishing when it is not unlocked.
+#[tauri::command]
+pub fn freenet_profile_publish(
+    handle: String,
+    display_name: String,
+    bio: String,
+    avatar: Option<String>,
+    avatar_mime: String,
+    version: u64,
+    updated_at: u64,
+) -> Result<ProfileState, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_profile_with_seed(
+        seed,
+        version,
+        &handle,
+        &display_name,
+        &bio,
+        avatar.as_deref(),
+        &avatar_mime,
+        updated_at,
+    )
 }
 
 /* ------------------------------------------------------------------------ */
@@ -751,5 +885,136 @@ mod tests {
         let mut file = seal_identity(&SEED, "pw", 1).unwrap();
         file.ciphertext = "00".repeat(16);
         assert!(open_identity(&file, "pw").is_err());
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Profile signing (docs §10.5)                                          */
+    /* -------------------------------------------------------------------- */
+
+    /// The identity id this seed owns — the profile contract's `parameters`.
+    fn identity_id() -> [u8; 32] {
+        let keys = keyset_from_seed(&SEED).unwrap();
+        identity_id_for_keys(&keys.verifying_keys()).expect("identity id must derive")
+    }
+
+    #[test]
+    fn a_signed_profile_passes_the_contracts_own_checks() {
+        let state = sign_profile_with_seed(
+            &SEED,
+            3,
+            "@yosia",
+            "Yosia",
+            "learning Japanese",
+            None,
+            "",
+            1_730_000_000_000,
+        )
+        .expect("signing must succeed");
+        assert_eq!(state.version, 3);
+        assert_eq!(state.display_name, "Yosia");
+        assert!(state.avatar.is_none());
+        // The contract's own verifier accepts it — that is the whole point of
+        // sharing `profile_signing_payload` between signer and verifier.
+        assert!(entei_freenet_profile_contract::profile_is_valid(
+            &state,
+            &identity_id()
+        ));
+        // …and it is bound to THIS identity, not to any other.
+        assert!(!entei_freenet_profile_contract::profile_is_valid(
+            &state,
+            &[0x11u8; 32]
+        ));
+    }
+
+    #[test]
+    fn editing_a_signed_profile_breaks_the_signature() {
+        let state =
+            sign_profile_with_seed(&SEED, 1, "@yosia", "Yosia", "bio", None, "", 1).unwrap();
+        let mut tampered = state.clone();
+        tampered.display_name = "Impostor".to_string();
+        assert!(!entei_freenet_profile_contract::profile_is_valid(
+            &tampered,
+            &identity_id()
+        ));
+        // Bumping the version is also a signed field: a replay with a new
+        // number cannot be forged from an old signature.
+        let mut bumped = state;
+        bumped.version = 2;
+        assert!(!entei_freenet_profile_contract::profile_is_valid(
+            &bumped,
+            &identity_id()
+        ));
+    }
+
+    #[test]
+    fn an_avatar_at_the_cap_signs_and_one_byte_more_is_refused() {
+        let at_cap = entei_freenet_profile_contract::base64_encode(&vec![
+            0x42u8;
+            entei_freenet_profile_contract::MAX_AVATAR_BYTES
+        ]);
+        let state = sign_profile_with_seed(
+            &SEED,
+            1,
+            "@yosia",
+            "Yosia",
+            "",
+            Some(&at_cap),
+            "image/webp",
+            1,
+        )
+        .expect("exactly 64 KiB must be accepted");
+        assert!(entei_freenet_profile_contract::profile_is_valid(
+            &state,
+            &identity_id()
+        ));
+
+        let over = entei_freenet_profile_contract::base64_encode(&vec![
+            0x42u8;
+            entei_freenet_profile_contract::MAX_AVATAR_BYTES + 1
+        ]);
+        assert!(
+            sign_profile_with_seed(&SEED, 1, "@yosia", "Yosia", "", Some(&over), "image/webp", 1)
+                .is_err(),
+            "64 KiB + 1 must be refused, never truncated"
+        );
+    }
+
+    #[test]
+    fn an_over_cap_field_is_refused_rather_than_truncated() {
+        // A 361-byte bio is one past `MAX_BIO_BYTES`.
+        assert!(sign_profile_with_seed(
+            &SEED,
+            1,
+            "@yosia",
+            "Yosia",
+            &"b".repeat(entei_freenet_profile_contract::MAX_BIO_BYTES + 1),
+            None,
+            "",
+            1
+        )
+        .is_err());
+        // An empty handle is not a profile.
+        assert!(sign_profile_with_seed(&SEED, 1, "  ", "Yosia", "", None, "", 1).is_err());
+        // version 0 is not a revision.
+        assert!(sign_profile_with_seed(&SEED, 0, "@yosia", "Yosia", "", None, "", 1).is_err());
+    }
+
+    #[test]
+    fn the_profile_contract_id_is_derived_from_the_identity_id() {
+        let author_id = public_identity(&SEED).unwrap().0;
+        // A real identity id is 32 bytes, so the derivation must work for it.
+        // Deliberately NOT `#[cfg(entei_profile_contract_wasm)]`: gating the
+        // positive half would make this test pass vacuously on a build that did
+        // not embed the WASM, which is exactly the failure it exists to catch.
+        // (A build without the artifact fails here LOUDLY instead.)
+        assert!(
+            profile_contract_id_for_author(&author_id).is_some(),
+            "the profile contract WASM must be embedded — see \
+             crates/entei-freenet-profile-contract/wasm/README.md"
+        );
+        // …while a malformed one (not base58, or not 32 bytes) has no instance.
+        assert!(profile_contract_id_for_author("not base58!!").is_none());
+        assert!(profile_contract_id_for_author("1").is_none());
+        assert!(profile_contract_id_for_author("").is_none());
     }
 }

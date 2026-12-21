@@ -56,6 +56,21 @@ const TIMELINE_INITIAL_STATE: &[u8] = b"[]";
 const TIMELINE_CONTRACT_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/entei_freenet_contract.wasm"));
 
+/// The bundled profile contract WASM (docs §10.5). Unlike the timeline, this
+/// contract has ONE INSTANCE PER IDENTITY: `parameters` is the owner's 32-byte
+/// identity id, so the instance id is derived per user rather than pinned.
+#[cfg(entei_profile_contract_wasm)]
+const PROFILE_CONTRACT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entei_profile_contract.wasm"));
+
+/// Initial state of a profile instance: `null` = "this identity has not
+/// published a profile yet", which the contract reads as an empty state (and
+/// therefore accepts as valid).
+const PROFILE_INITIAL_STATE: &[u8] = b"null";
+
+/// The identity id length: `parameters` of a profile instance.
+const IDENTITY_ID_LEN: usize = 32;
+
 /// Directory (under `app_data_dir`) that holds the node's contracts, delegates,
 /// secrets, database and wasmtime compile cache.
 const NODE_DIR_NAME: &str = "freenet-node";
@@ -316,6 +331,10 @@ async fn run(
     // Host the timeline contract BEFORE the client API starts serving, so the
     // app's own UI never observes a node that lacks the contract it dials.
     host_timeline_contract(app, &mut executor).await;
+    // The profile instance belongs to this device's identity, so it can only be
+    // hosted once an identity exists; a fresh install simply skips it and the
+    // next start (or the first profile save) picks it up.
+    host_profile_contract(app, &mut executor).await;
 
     freenet::run_local_node_with_listener(executor, socket, listener).await
 }
@@ -433,6 +452,141 @@ async fn host_timeline_contract_on(executor: &mut freenet::local_node::Executor)
             wasm_bytes: TIMELINE_CONTRACT_WASM.len(),
         },
         Err(error) => HostOutcome::Failed(error),
+    }
+}
+
+/// The profile contract instance id for a set of identity-id parameters, or
+/// `None` when the profile WASM was not bundled at build time.
+///
+/// The instance id is `base58(BLAKE3(code_hash ‖ parameters))` — the derivation
+/// the node performs in `ContractInstanceId::from_params_and_code`. It lives here
+/// (not in the web layer) because JavaScript would need a blake3 dependency to
+/// compute it, and because the code hash comes from the WASM this binary embeds.
+pub(crate) fn profile_contract_id(parameters: &[u8]) -> Option<String> {
+    #[cfg(entei_profile_contract_wasm)]
+    {
+        use freenet_stdlib::prelude::ContractCode;
+        let code = ContractCode::from(PROFILE_CONTRACT_WASM.to_vec());
+        // `CodeHash` derefs to `[u8; 32]`, so this copies the hash itself rather
+        // than re-hashing anything.
+        let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
+        Some(entei_freenet_profile_contract::profile_instance_id(
+            &hash, parameters,
+        ))
+    }
+    #[cfg(not(entei_profile_contract_wasm))]
+    {
+        let _ = parameters;
+        None
+    }
+}
+
+/// PUT this device's profile contract into the node unless it is already hosted.
+///
+/// Unlike the timeline, the profile instance id depends on `parameters` (the
+/// owner's identity id), so it is derived here instead of pinned — and it can
+/// only be derived once an identity file exists. The initial state is `null`
+/// ("nothing published yet"); the first signed update replaces it.
+async fn host_profile_contract(app: &AppHandle, executor: &mut freenet::local_node::Executor) {
+    #[cfg(not(entei_profile_contract_wasm))]
+    {
+        let _ = executor;
+        report(
+            app,
+            "profile_contract_not_bundled",
+            serde_json::json!({
+                "reason": "entei_profile_contract.wasm was absent at build time; see crates/entei-freenet-profile-contract/wasm/README.md",
+            }),
+        );
+    }
+
+    #[cfg(entei_profile_contract_wasm)]
+    {
+        let Some(author_id) = crate::freenet_identity::author_id_from_disk(app) else {
+            // No identity yet (fresh install, or a corrupt/unreadable file):
+            // there is nothing to host, and this is not a failure.
+            report(
+                app,
+                "profile_contract_no_identity",
+                serde_json::json!({}),
+            );
+            return;
+        };
+        let parameters = match entei_freenet_profile_contract::base58_decode(&author_id) {
+            Some(bytes) if bytes.len() == IDENTITY_ID_LEN => bytes,
+            _ => {
+                report(
+                    app,
+                    "profile_contract_author_id_invalid",
+                    serde_json::json!({ "author_id": author_id }),
+                );
+                return;
+            }
+        };
+        let Some(instance_id) = profile_contract_id(&parameters) else {
+            report(
+                app,
+                "profile_contract_not_bundled",
+                serde_json::json!({}),
+            );
+            return;
+        };
+
+        match freenet::local_node::contract_is_hosted(executor, &instance_id).await {
+            Ok(true) => report(
+                app,
+                "profile_contract_present",
+                serde_json::json!({ "contract_id": instance_id }),
+            ),
+            Ok(false) => {
+                match freenet::local_node::put_contract_with_params(
+                    executor,
+                    PROFILE_CONTRACT_WASM.to_vec(),
+                    parameters,
+                    PROFILE_INITIAL_STATE.to_vec(),
+                )
+                .await
+                {
+                    Ok(key) => {
+                        let hosted = key.id().to_string();
+                        report(
+                            app,
+                            "profile_contract_put",
+                            serde_json::json!({
+                                "contract_id": hosted,
+                                "expected": instance_id,
+                                "wasm_bytes": PROFILE_CONTRACT_WASM.len(),
+                            }),
+                        );
+                        if hosted != instance_id {
+                            report(
+                                app,
+                                "profile_contract_key_mismatch",
+                                serde_json::json!({
+                                    "hosted": hosted,
+                                    "expected": instance_id,
+                                    "hint": "rebuild crates/entei-freenet-profile-contract/wasm/entei_profile_contract.wasm",
+                                }),
+                            );
+                        }
+                    }
+                    Err(error) => report(
+                        app,
+                        "profile_contract_put_failed",
+                        serde_json::json!({
+                            "contract_id": instance_id,
+                            "error": error,
+                            "wasm_bytes": PROFILE_CONTRACT_WASM.len(),
+                        }),
+                    ),
+                }
+            }
+            Err(error) => report(
+                app,
+                "profile_contract_probe_failed",
+                serde_json::json!({ "contract_id": instance_id, "error": error }),
+            ),
+        }
     }
 }
 
@@ -583,6 +737,54 @@ mod tests {
         );
     }
 
+    #[cfg(entei_profile_contract_wasm)]
+    #[test]
+    fn the_profile_wasm_is_a_raw_module_too() {
+        assert!(
+            PROFILE_CONTRACT_WASM.starts_with(b"\0asm"),
+            "the bundled profile contract must start with the WASM magic"
+        );
+        // `null` is what the contract reads as "nothing published yet".
+        assert_eq!(PROFILE_INITIAL_STATE, b"null");
+    }
+
+    /// The app derives every identity's profile instance id itself (the web layer
+    /// has no blake3), so this is the one place where that derivation is checked
+    /// against the NODE's own: `ContractInstanceId::from_params_and_code` is what
+    /// `put_contract_with_params` and the client API key off.
+    #[cfg(entei_profile_contract_wasm)]
+    #[test]
+    fn the_profile_instance_id_matches_the_nodes_own_derivation() {
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+
+        let parameters: Vec<u8> = (0u8..32).collect();
+        let derived = profile_contract_id(&parameters).expect("the profile WASM is bundled");
+
+        let code = ContractCode::from(PROFILE_CONTRACT_WASM.to_vec());
+        let expected = ContractInstanceId::from_params_and_code(
+            Parameters::from(parameters.clone()),
+            code,
+        );
+        assert_eq!(
+            derived,
+            expected.to_string(),
+            "the app derives a different profile instance id than the node"
+        );
+        // Frozen value: `base58(BLAKE3(code_hash ‖ parameters))` over the
+        // committed WASM. It changes only when the profile WASM is rebuilt, and
+        // then this pin is the reminder that every profile instance id moved.
+        assert_eq!(derived, "9Qb5nR9V1QfnZweGmkEUfxZh9KWoUBSVCDyERgQvmthT");
+
+        // A different identity is a different instance: that is what makes the
+        // contract single-writer per user.
+        let other = profile_contract_id(&[0x33u8; IDENTITY_ID_LEN]).expect("bundled");
+        assert_ne!(derived, other);
+        // Empty parameters are the TIMELINE's instance shape, never a profile's.
+        let empty = profile_contract_id(&[]).expect("bundled");
+        assert_ne!(derived, empty);
+        assert_ne!(other, empty);
+    }
+
     /// The end-to-end proof for the startup PUT: a REAL local-mode executor over a
     /// temp dir, the same decision the app runs at startup, and the node's own
     /// answer afterwards.
@@ -646,5 +848,167 @@ mod tests {
             "after the PUT the probe must report the contract hosted, got {:?}",
             outcome.1
         );
+    }
+    /// The end-to-end proof for the profile contract (docs §10.5 完了条件):
+    /// parameters 付き PUT → GET → version 2 の更新が反映 → version 1 の replay
+    /// が拒否される。A REAL local-mode executor over a temp dir, the committed
+    /// WASM, and the node's own wasmtime validation — no mocks.
+    #[cfg(entei_profile_contract_wasm)]
+    #[test]
+    fn puts_a_profile_instance_with_parameters_then_updates_it_and_rejects_a_replay() {
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+        use entei_freenet_profile_contract::{identity_id_for_keys, ProfileState};
+
+        const SEED: [u8; 32] = [0x5a; 32];
+        let keys = freenet_crypto::SigningKeySet::from_seed(
+            &SEED,
+            entei_freenet_contract::REQUIRED_ALGS,
+        )
+        .expect("fixed seed must derive a key set");
+        let parameters = identity_id_for_keys(&keys.verifying_keys())
+            .expect("identity id must derive")
+            .to_vec();
+        let instance_id = profile_contract_id(&parameters).expect("the profile WASM is bundled");
+
+        let v1 = crate::freenet_identity::sign_profile_with_seed(
+            &SEED,
+            1,
+            "@yosia",
+            "Yosia",
+            "first",
+            None,
+            "",
+            1_730_000_000_001,
+        )
+        .expect("v1 must sign");
+        let v2 = crate::freenet_identity::sign_profile_with_seed(
+            &SEED,
+            2,
+            "@yosia",
+            "Yosia Renamed",
+            "second",
+            None,
+            "",
+            1_730_000_000_002,
+        )
+        .expect("v2 must sign");
+        let v1_bytes = serde_json::to_vec(&v1).expect("v1 must encode");
+        let v2_bytes = serde_json::to_vec(&v2).expect("v2 must encode");
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-profile-e2e-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            use freenet::local_node::{
+                contract_is_hosted, get_contract_state, put_contract_with_params, update_contract,
+            };
+
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            // 1. PUT with parameters (an empty-parameter PUT would create a
+            //    DIFFERENT instance that no client dials).
+            let put = put_contract_with_params(
+                &mut executor,
+                PROFILE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                PROFILE_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            let hosted = contract_is_hosted(&mut executor, &instance_id).await;
+            let empty = get_contract_state(&mut executor, &instance_id).await;
+
+            // 2. The first signed publish.
+            let first = update_contract(
+                &mut executor,
+                PROFILE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                v1_bytes.clone(),
+            )
+            .await;
+            let after_v1 = get_contract_state(&mut executor, &instance_id).await;
+
+            // 3. A strictly newer version replaces it.
+            let second = update_contract(
+                &mut executor,
+                PROFILE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                v2_bytes,
+            )
+            .await;
+            let after_v2 = get_contract_state(&mut executor, &instance_id).await;
+
+            // 4. Replaying version 1 must be refused and change nothing.
+            let replay = update_contract(
+                &mut executor,
+                PROFILE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                v1_bytes,
+            )
+            .await;
+            let after_replay = get_contract_state(&mut executor, &instance_id).await;
+
+            (put, hosted, empty, first, after_v1, second, after_v2, replay, after_replay)
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (put, hosted, empty, first, after_v1, second, after_v2, replay, after_replay) = outcome;
+
+        let key = put.expect("the parameterised PUT must succeed");
+        // The instance id the app derives IS the key the node derived: this is
+        // the whole reason `put_contract_with_params` exists.
+        assert_eq!(key.id().to_string(), instance_id);
+        assert_eq!(hosted, Ok(true));
+        // An unwritten profile instance holds the `null` initial state, which
+        // the contract reads as "nothing published yet".
+        let empty = empty.expect("GET must succeed");
+        assert_eq!(
+            serde_json::from_slice::<Option<ProfileState>>(&empty).expect("state must decode"),
+            None,
+            "an unpublished profile instance must read back as empty, got {empty:?}"
+        );
+
+        first.expect("the first signed publish must be accepted");
+        let stored_v1: ProfileState =
+            serde_json::from_slice(&after_v1.expect("GET must succeed")).expect("v1 must decode");
+        assert_eq!(stored_v1.version, 1);
+        assert_eq!(stored_v1.display_name, "Yosia");
+
+        second.expect("a newer version must be accepted");
+        let stored_v2: ProfileState =
+            serde_json::from_slice(&after_v2.expect("GET must succeed")).expect("v2 must decode");
+        assert_eq!(stored_v2.version, 2);
+        assert_eq!(stored_v2.display_name, "Yosia Renamed");
+
+        // The replay is rejected by the contract's own monotonicity rule…
+        assert!(
+            replay.is_err(),
+            "a version 1 replay must be refused, got {replay:?}"
+        );
+        // …and the stored state is still version 2.
+        let after_replay: ProfileState =
+            serde_json::from_slice(&after_replay.expect("GET must succeed"))
+                .expect("state must decode");
+        assert_eq!(after_replay, v2);
     }
 }

@@ -2836,6 +2836,36 @@ export interface DbUserProfile {
   updatedAt: number;
 }
 
+/**
+ * One cached Freenet profile (docs `FREENET_SOCIAL_TIMELINE.md` §10.5).
+ *
+ * `version` is the profile contract's monotonic revision, `avatar` the decoded
+ * image bytes of the cached state (unused by ②, kept for avatar sharing), and
+ * `fetchedAt` the freshness stamp the cache uses to decide whether to GET again.
+ */
+export interface DbFreenetProfileRow {
+  authorId: string;
+  version: number;
+  handle: string;
+  displayName: string;
+  bio: string;
+  avatarMime: string;
+  avatar: number[] | null;
+  fetchedAt: number;
+}
+
+/** Input for `dbUpsertFreenetProfile` (the avatar as the wire's base64 text). */
+export interface DbFreenetProfileInput {
+  authorId: string;
+  version: number;
+  handle: string;
+  displayName: string;
+  bio: string;
+  avatarMime: string;
+  avatarBase64: string | null;
+  fetchedAt: number;
+}
+
 /** Input for `dbUpsertProfile`. */
 export type DbUserProfileInput = DbUserProfile;
 
@@ -2962,6 +2992,24 @@ export function dbKvGet(key: string): Promise<string | null> {
 /** Write one key to the generic key/value store. */
 export function dbKvSet(key: string, value: string): Promise<void> {
   return invokeDatabaseCommand<void>('db_kv_set', { key, value });
+}
+
+/** Cached profiles for `authorIds` (unknown ids are simply absent). */
+export function dbGetFreenetProfiles(
+  authorIds: string[],
+): Promise<DbFreenetProfileRow[]> {
+  return invokeDatabaseCommand<DbFreenetProfileRow[]>('db_get_freenet_profiles', {
+    authorIds,
+  });
+}
+
+/** Store one fetched profile (the avatar is decoded to bytes in SQLite). */
+export function dbUpsertFreenetProfile(
+  profile: DbFreenetProfileInput,
+): Promise<DbFreenetProfileRow> {
+  return invokeDatabaseCommand<DbFreenetProfileRow>('db_upsert_freenet_profile', {
+    profile,
+  });
 }
 
 /** One-shot batch import of the browser-exported data (single transaction). */

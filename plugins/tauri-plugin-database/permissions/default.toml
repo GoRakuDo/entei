@@ -16,5 +16,7 @@ permissions = [
   "allow-db-upsert-profile",
   "allow-db-kv-get",
   "allow-db-kv-set",
+  "allow-db-get-freenet-profiles",
+  "allow-db-upsert-freenet-profile",
   "allow-db-migrate-v1",
 ]

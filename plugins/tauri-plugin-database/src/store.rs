@@ -84,6 +84,17 @@ CREATE TABLE IF NOT EXISTS kv_store (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS freenet_profiles (
+    author_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    handle TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    bio TEXT NOT NULL DEFAULT '',
+    avatar_mime TEXT NOT NULL DEFAULT '',
+    avatar BLOB,
+    fetched_at INTEGER NOT NULL
+);
 "#;
 
 /// Open (creating if needed) the on-disk database at `path`, enabling WAL and
@@ -489,6 +500,107 @@ pub fn upsert_profile(conn: &Connection, profile: UserProfileInput) -> rusqlite:
         ],
     )?;
     get_profile(conn)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+// ---------------------------------------------------------------------------
+// Freenet profiles (docs FREENET_SOCIAL_TIMELINE.md §10.5)
+// ---------------------------------------------------------------------------
+
+const FREENET_PROFILE_COLS: &str =
+    "author_id, version, handle, display_name, bio, avatar_mime, avatar, fetched_at";
+
+fn row_to_freenet_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<FreenetProfileRow> {
+    Ok(FreenetProfileRow {
+        author_id: row.get(0)?,
+        version: row.get(1)?,
+        handle: row.get(2)?,
+        display_name: row.get(3)?,
+        bio: row.get(4)?,
+        avatar_mime: row.get(5)?,
+        avatar: row.get(6)?,
+        fetched_at: row.get(7)?,
+    })
+}
+
+/// Cached profiles for `author_ids` (an empty request returns nothing).
+pub fn get_freenet_profiles(
+    conn: &Connection,
+    author_ids: &[String],
+) -> rusqlite::Result<Vec<FreenetProfileRow>> {
+    if author_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One placeholder per id: SQLite has no array parameter, and building the
+    // list here keeps the query a single round trip for a whole feed page.
+    let placeholders = vec!["?"; author_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT {FREENET_PROFILE_COLS} FROM freenet_profiles WHERE author_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(author_ids.iter()), row_to_freenet_profile)?;
+    rows.collect()
+}
+
+/// Every cached profile, newest fetch first (used by tests and diagnostics).
+pub fn get_all_freenet_profiles(conn: &Connection) -> rusqlite::Result<Vec<FreenetProfileRow>> {
+    let sql = format!(
+        "SELECT {FREENET_PROFILE_COLS} FROM freenet_profiles ORDER BY fetched_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], row_to_freenet_profile)?;
+    rows.collect()
+}
+
+/// Store a fetched profile.
+///
+/// The caller only writes what it actually fetched, so this is a plain upsert:
+/// `version` is the contract's monotonic revision, and a stale write is refused
+/// in the web layer by comparing versions before calling this.
+pub fn upsert_freenet_profile(
+    conn: &Connection,
+    profile: FreenetProfileInput,
+) -> rusqlite::Result<FreenetProfileRow> {
+    // The wire carries the avatar as base64; the column is a real BLOB so the
+    // decoded bytes are what a future reader (avatar rendering, ③) needs.
+    let avatar: Option<Vec<u8>> = match profile.avatar_base64.as_deref() {
+        None | Some("") => None,
+        Some(text) => {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("avatar is not base64: {error}"),
+                    )))
+                })?;
+            Some(bytes)
+        }
+    };
+    conn.execute(
+        "INSERT INTO freenet_profiles \
+           (author_id, version, handle, display_name, bio, avatar_mime, avatar, fetched_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(author_id) DO UPDATE SET \
+           version=excluded.version, handle=excluded.handle, \
+           display_name=excluded.display_name, bio=excluded.bio, \
+           avatar_mime=excluded.avatar_mime, avatar=excluded.avatar, \
+           fetched_at=excluded.fetched_at",
+        params![
+            profile.author_id,
+            profile.version,
+            profile.handle,
+            profile.display_name,
+            profile.bio,
+            profile.avatar_mime,
+            avatar,
+            profile.fetched_at
+        ],
+    )?;
+    get_freenet_profiles(conn, std::slice::from_ref(&profile.author_id))?
+        .into_iter()
+        .next()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 // ---------------------------------------------------------------------------
