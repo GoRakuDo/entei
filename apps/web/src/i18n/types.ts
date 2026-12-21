@@ -788,5 +788,7 @@ export interface Dictionary {
     mockToggleLabel: string;
     mockModeNew: string;
     mockModeRestore: string;
+    /** Toast copy when the native Discord sign-in fails (never a mock fallback). */
+    discordAuthFailed: string;
   };
 }

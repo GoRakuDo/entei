@@ -1,11 +1,18 @@
 /**
- * OnboardingApp — first-run onboarding mock (`/onboarding/`).
+ * OnboardingApp — first-run onboarding (`/onboarding/`).
  * ---------------------------------------------------------------------------
- * UI + step flow ONLY. Backend (Discord OAuth, key derivation, encrypted
- * password storage) is intentionally not wired here; a later pass connects
- * the steps. The mock surface is:
+ * UI + step flow. The Discord pill is the ONLY native call: inside Tauri it
+ * runs the real OAuth2 (Authorization Code + PKCE) flow through the
+ * `discord_oauth_start` app command and pre-fills the account step with the
+ * signed-in identity. Everything else (key derivation, encrypted password
+ * storage) is still a later pass. The mock surface is:
  *   - welcome (ENTEI wordmark + Discord pill) → account | welcome-back
  *   - `?mode=restore` opens the "Welcome back" variant with a single password
+ *   - in a plain browser (no Tauri runtime) the pill stays the mock: it just
+ *     advances the step, so the shipped web build and its tests are unchanged
+ *   - the Discord avatar is saved by the native side (`<app_data_dir>/avatars/`)
+ *     and mounted through the asset protocol; the remote CDN URL is never
+ *     handed to the `<img>`
  *   - validation is field-label based (no inline error paragraphs):
  *       · password shorter than 8 chars → red label `passwordTooShort`
  *       · password empty (restore)      → red label `passwordEmpty`
@@ -16,8 +23,12 @@
  * `entei:locale-change` CustomEvent (same contract as TrackerDashboard).
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff } from 'lucide-react';
+import { CircleAlert, Eye, EyeOff } from 'lucide-react';
+import { toast } from 'sonner';
+import { convertFileSrc } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
+import { isTauri } from '@/features/player/tauri-bridge';
+import { tracedInvoke } from '@/features/trace/trace-logger';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
@@ -29,9 +40,50 @@ const MIN_PASSWORD_LENGTH = 8;
 const BRAND_NAME = 'ENTEI';
 /** Mock backend: this username always reports "already taken". */
 const TAKEN_USERNAME = 'yosia';
-// Mock Discord identity (not localized copy — a later pass replaces this with OAuth).
+// Mock Discord identity (browser build only — inside Tauri the real OAuth2
+// identity replaces it; see `discord_oauth_start`).
 const MOCK_DISPLAY_NAME = 'Yosia Kefas';
 const MOCK_HANDLE = '@yosia_id';
+/** Default onboarding portrait, kept when no Discord avatar was fetched. */
+const PLACEHOLDER_AVATAR = '/avatars/1.webp';
+
+/** Identity returned by the native `discord_oauth_start` command (camelCase). */
+interface DiscordIdentity {
+  id: string;
+  username: string;
+  globalName: string | null;
+  /** Local path of the avatar saved by the native side (empty when it failed). */
+  avatarPath: string;
+}
+
+/**
+ * Narrow the IPC reply to a usable identity. `null` means "not what we asked
+ * for" (missing reply, missing fields), which the caller turns into an error —
+ * a half-filled account step would be worse than a clear failure.
+ */
+function parseDiscordIdentity(raw: unknown): DiscordIdentity | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  const { id, username, globalName, avatarPath } = candidate;
+  if (typeof id !== 'string' || typeof username !== 'string' || !username) return null;
+  return {
+    id,
+    username,
+    globalName: typeof globalName === 'string' && globalName ? globalName : null,
+    avatarPath: typeof avatarPath === 'string' ? avatarPath : '',
+  };
+}
+
+/**
+ * The `<img>` source for the locally saved avatar, or `null` when there is none.
+ *
+ * `convertFileSrc` is the app's existing way to mount a native file (PlayerApp
+ * loads local media the same way): the asset protocol serves the path, so the
+ * avatar is read from disk and never from Discord's CDN.
+ */
+function localAvatarSrc(avatarPath: string): string | null {
+  return avatarPath === '' ? null : convertFileSrc(avatarPath);
+}
 
 /** Which field carries the red label, plus which copy it shows. */
 type FieldError = 'password' | 'username' | null;
@@ -86,6 +138,10 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   const [passwordRevealed, setPasswordRevealed] = useState(false);
   const [fieldError, setFieldError] = useState<FieldError>(null);
   const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | null>(null);
+  /** Discord avatar URL fetched by the native sign-in (placeholder until then). */
+  const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
+  /** True while the native OAuth flow is open — the pill is disabled, not hidden. */
+  const [discordPending, setDiscordPending] = useState(false);
   /** First focusable field of the current step (focus lands here on step change). */
   const firstFieldRef = useRef<HTMLInputElement | null>(null);
 
@@ -156,6 +212,46 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     onNavigate('/');
   };
 
+  /**
+   * Discord pill.
+   *
+   * Restore: unchanged (password-only mock). Browser build: unchanged (mock
+   * step advance). Inside Tauri: the real OAuth2 + PKCE flow, and its reply
+   * seeds the account step. A failure shows a toast and stays on the welcome
+   * step — falling back to the mock would silently pretend a sign-in worked.
+   */
+  const startDiscordSignIn = () => {
+    if (mode === 'restore') {
+      goToRestore();
+      return;
+    }
+    if (!isTauri()) {
+      goToAccount();
+      return;
+    }
+    if (discordPending) return;
+    setDiscordPending(true);
+    void (async () => {
+      try {
+        const identity = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
+        if (identity === null) throw new Error('discord_oauth_start returned no identity');
+        setUsername(identity.username);
+        setNickname(identity.globalName ?? identity.username);
+        setAvatarSrc(localAvatarSrc(identity.avatarPath));
+        goToAccount();
+      } catch {
+        // No IPC detail in the toast: the native error already reached the
+        // trace journal (`onboarding/discord_oauth_failed`).
+        toast.error(t.discordAuthFailed, {
+          id: 'onboarding-discord-auth-error',
+          icon: <CircleAlert aria-hidden="true" />,
+        });
+      } finally {
+        setDiscordPending(false);
+      }
+    })();
+  };
+
   const passwordLabel =
     fieldError === 'password' && errorKind === 'short'
       ? t.passwordTooShort
@@ -197,7 +293,9 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                 type="button"
                 className="entei-onboarding-discord"
                 data-testid="onboarding-discord-button"
-                onClick={mode === 'restore' ? goToRestore : goToAccount}
+                disabled={discordPending}
+                aria-busy={discordPending}
+                onClick={startDiscordSignIn}
               >
                 <span className="entei-onboarding-discord-text">{t.discordSignIn}</span>
                 <DiscordIcon />
@@ -218,7 +316,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
               <div className="entei-onboarding-avatar-glow">
                 <HexAvatar
                   className="entei-onboarding-hex"
-                  src="/avatars/1.webp"
+                  src={avatarSrc ?? PLACEHOLDER_AVATAR}
                   alt={t.avatarPlaceholderAlt}
                 />
               </div>

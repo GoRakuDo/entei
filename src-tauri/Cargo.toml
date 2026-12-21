@@ -49,6 +49,23 @@ tauri-plugin-window-controls = "0.2.1"
 freenet = { path = "../crates/freenet-core/crates/core" }
 anyhow = "1"
 
+# Discord OAuth2 (Authorization Code + PKCE) for the onboarding screen. Every
+# crate below is ALREADY in Cargo.lock — the plugins pull `reqwest`/`sha2`/
+# `base64`/`getrandom` today — so declaring them here only pins the versions
+# this crate compiles against and adds no new dependency to the graph.
+# `rustls-tls` keeps the TLS stack away from the platform's OpenSSL, matching
+# the other native plugins of this project.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+] }
+# PKCE S256: `code_challenge = BASE64URL(SHA256(code_verifier))`.
+sha2 = "0.10"
+# Unpadded base64url for the verifier, the challenge and the `state`.
+base64 = "0.22"
+# OS CSPRNG for the verifier/state (no PRNG state to seed or keep).
+getrandom = "0.3"
+
 # Contract/state types for the embedded timeline contract: `freenet_node.rs`
 # needs them to PUT the bundled WASM and to assert (in tests) that the committed
 # artifact still hashes to the contract id the web layer dials. Same version as

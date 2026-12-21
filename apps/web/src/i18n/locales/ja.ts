@@ -702,5 +702,6 @@ export const ja: Dictionary = {
     mockToggleLabel: 'モック切替',
     mockModeNew: '新規',
     mockModeRestore: '復元',
+    discordAuthFailed: 'Discord でのログインに失敗しました。もう一度お試しください。',
   },
 };

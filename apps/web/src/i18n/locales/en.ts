@@ -705,5 +705,6 @@ export const en: Dictionary = {
     mockToggleLabel: 'Mock switch',
     mockModeNew: 'New',
     mockModeRestore: 'Restore',
+    discordAuthFailed: 'Discord sign-in failed. Please try again.',
   },
 };

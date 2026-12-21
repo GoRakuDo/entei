@@ -1,3 +1,4 @@
+mod discord_oauth;
 mod freenet_node;
 mod trace;
 
@@ -172,6 +173,13 @@ pub fn run() {
             trace::trace_dir_path,
             open_external_url,
             set_webview_transparent,
+            // Discord OAuth2 (Authorization Code + PKCE) for onboarding. App
+            // command like the ones above: no capability entry — this crate
+            // declares no app ACL manifest, so `generate_handler!` commands are
+            // callable as-is (`webview/mod.rs` only consults the ACL for
+            // `plugin:` commands, for a remote origin, or when the app HAS a
+            // permission manifest).
+            discord_oauth::discord_oauth_start,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).

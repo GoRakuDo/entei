@@ -1,0 +1,208 @@
+/**
+ * Onboarding — native Discord OAuth2 wiring (`/onboarding/`).
+ * ---------------------------------------------------------------------------
+ * The Discord pill is the only native call of the onboarding flow:
+ * `discord_oauth_start` (Authorization Code + PKCE, see
+ * `src-tauri/src/discord_oauth.rs`). Covers:
+ * - inside Tauri: the reply fills username / nickname / avatar and opens the
+ *   account step; the avatar is mounted from the LOCAL path the native side
+ *   saved (asset protocol), never from a remote CDN URL
+ * - `globalName: null` falls back to the Discord handle as the nickname
+ * - an empty `avatarPath` (the download failed) keeps the bundled placeholder
+ *   instead of failing the sign-in
+ * - a failed or malformed reply shows the error toast and stays on welcome
+ *   (never a silent mock fallback)
+ * - the pill is disabled while the flow is open (no double sign-in)
+ * - in a plain browser the mock step advance is untouched and no IPC happens
+ * - `?mode=restore` never starts OAuth
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
+
+const toast = vi.hoisted(() => ({
+  error: vi.fn(),
+  info: vi.fn(),
+  success: vi.fn(),
+  warning: vi.fn(),
+}));
+vi.mock('sonner', () => ({ toast }));
+
+const AVATAR_PATH =
+  'C:\\Users\\yosia\\AppData\\Roaming\\org.gorakudo.entei\\avatars\\discord-80351110224678912.png';
+const AVATAR_SRC = `asset://localhost/${encodeURIComponent(AVATAR_PATH)}`;
+const IDENTITY = {
+  id: '80351110224678912',
+  username: 'yosia_id',
+  globalName: 'Yosia Kefas',
+  avatarPath: AVATAR_PATH,
+};
+const AUTH_FAILED = 'Discord でのログインに失敗しました。もう一度お試しください。';
+const AVATAR_ALT = 'プロフィール画像のプレースホルダー';
+
+/** Fake Tauri runtime: records every command the page invokes. */
+function installTauri(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
+  const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    const payload = args ?? {};
+    calls.push({ command, args: payload });
+    const handler = handlers[command];
+    if (!handler) throw new Error(`unexpected command ${command}`);
+    return handler(payload);
+  });
+  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+    invoke,
+    // The real runtime always provides this; the asset URL shape is Tauri's
+    // (`asset://localhost/<encoded path>`), so the assertion is meaningful.
+    convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
+  };
+  return { calls, invoke };
+}
+
+function removeTauri() {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+}
+
+function clickDiscord() {
+  const button = screen.getByTestId('onboarding-discord-button');
+  fireEvent.click(button);
+  return button as HTMLButtonElement;
+}
+
+function fieldValue(label: string) {
+  return (screen.getByLabelText(label) as HTMLInputElement).value;
+}
+
+beforeEach(() => {
+  document.documentElement.lang = 'ja';
+  window.history.replaceState({}, '', '/onboarding/');
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  removeTauri();
+  document.documentElement.lang = '';
+});
+
+describe('onboarding Discord OAuth (Tauri runtime)', () => {
+  it('fills the account step from the signed-in Discord identity', async () => {
+    const { calls } = installTauri({ discord_oauth_start: () => IDENTITY });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(calls).toEqual([{ command: 'discord_oauth_start', args: {} }]);
+    expect(fieldValue('ユーザー名')).toBe('yosia_id');
+    expect(fieldValue('ニックネーム')).toBe('Yosia Kefas');
+    expect(screen.getByAltText(AVATAR_ALT)).toHaveAttribute('src', AVATAR_SRC);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps the bundled placeholder when the native avatar download failed', async () => {
+    installTauri({ discord_oauth_start: () => ({ ...IDENTITY, avatarPath: '' }) });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(screen.getByAltText(AVATAR_ALT)).toHaveAttribute('src', '/avatars/1.webp');
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the Discord handle when no display name is set', async () => {
+    installTauri({
+      discord_oauth_start: () => ({ ...IDENTITY, globalName: null }),
+    });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(fieldValue('ニックネーム')).toBe('yosia_id');
+    expect(fieldValue('ユーザー名')).toBe('yosia_id');
+  });
+
+  it('shows the error toast and stays on welcome when the sign-in fails', async () => {
+    installTauri({
+      discord_oauth_start: () => {
+        throw new Error('access_denied');
+      },
+    });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error.mock.calls[0]?.[0]).toBe(AUTH_FAILED);
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+    // No mock fallback: the account fields were never seeded (they do not exist
+    // on the welcome step at all).
+    expect(screen.queryByLabelText('ユーザー名')).not.toBeInTheDocument();
+  });
+
+  it('treats an unusable reply as a failure instead of a half-filled step', async () => {
+    installTauri({ discord_oauth_start: () => null });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+  });
+
+  it('disables the pill while the flow is open so it cannot start twice', async () => {
+    const deferred: { resolve: (value: unknown) => void } = { resolve: () => {} };
+    const { calls } = installTauri({
+      discord_oauth_start: () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    });
+    render(<OnboardingApp />);
+
+    const button = clickDiscord();
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('aria-busy', 'true');
+
+    fireEvent.click(button);
+    expect(calls).toHaveLength(1);
+
+    await act(async () => {
+      deferred.resolve(IDENTITY);
+    });
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+  });
+
+  it('never starts OAuth from the restore variant', () => {
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    const { calls } = installTauri({ discord_oauth_start: () => IDENTITY });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('onboarding Discord mock (plain browser)', () => {
+  it('keeps the mock step advance and calls no IPC', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+    expect(fieldValue('ユーザー名')).toBe('');
+    expect(screen.getByAltText(AVATAR_ALT)).toHaveAttribute('src', '/avatars/1.webp');
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+});

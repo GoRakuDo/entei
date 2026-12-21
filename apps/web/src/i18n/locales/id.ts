@@ -704,5 +704,6 @@ export const id: Dictionary = {
     mockToggleLabel: 'Ganti mode mock',
     mockModeNew: 'Baru',
     mockModeRestore: 'Pulihkan',
+    discordAuthFailed: 'Gagal masuk dengan Discord. Silakan coba lagi.',
   },
 };
