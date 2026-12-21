@@ -74,19 +74,27 @@ function distance(a: [number, number], b: [number, number]): number {
   return Math.hypot(b[0] - a[0], b[1] - a[1]);
 }
 
+/** The one observer entry field the component reads (border box preferred). */
+interface StubEntry {
+  contentRect: HexAvatarSize;
+  borderBoxSize?: Array<{ inlineSize: number; blockSize: number }>;
+}
+
 /**
  * Replace `ResizeObserver` with one whose callback the test fires by hand, so
  * the measured contour can be exercised in jsdom (which reports a 0 × 0 box).
+ * Entries are handed over as given, so both the `borderBoxSize` path and the
+ * `contentRect` fallback can be driven.
  */
 function stubResizeObserver(): {
-  report: (size: HexAvatarSize) => void;
+  report: (entry: StubEntry) => void;
   restore: () => void;
 } {
   const globals = globalThis as unknown as Record<string, unknown>;
   const original = globals.ResizeObserver;
-  const callbacks: Array<(entries: Array<{ contentRect: HexAvatarSize }>) => void> = [];
+  const callbacks: Array<(entries: StubEntry[]) => void> = [];
   globals.ResizeObserver = class {
-    constructor(callback: (entries: Array<{ contentRect: HexAvatarSize }>) => void) {
+    constructor(callback: (entries: StubEntry[]) => void) {
       callbacks.push(callback);
     }
     observe(): void {}
@@ -94,9 +102,9 @@ function stubResizeObserver(): {
     disconnect(): void {}
   };
   return {
-    report: (size) => {
+    report: (entry) => {
       act(() => {
-        for (const callback of callbacks) callback([{ contentRect: size }]);
+        for (const callback of callbacks) callback([entry]);
       });
     },
     restore: () => {
@@ -143,11 +151,11 @@ describe('HexAvatar', () => {
     expect(shape).toContain('Q');
   });
 
-  it('switches to the measured contour once the box has a size', () => {
+  it('switches to the measured contour once the box has a size (contentRect fallback)', () => {
     const stub = stubResizeObserver();
     try {
       const { container } = render(<HexAvatar className="entei-onboarding-hex" />);
-      stub.report({ width: 120, height: 134 });
+      stub.report({ contentRect: { width: 120, height: 134 } });
 
       const clip = container.querySelector('clipPath');
       expect(clip?.getAttribute('clipPathUnits')).toBe('userSpaceOnUse');
@@ -160,12 +168,37 @@ describe('HexAvatar', () => {
     }
   });
 
+  it('measures the border box, so a border cannot shrink the contour', () => {
+    const stub = stubResizeObserver();
+    try {
+      const { container } = render(<HexAvatar className="entei-onboarding-hex" />);
+      // A 5 px border: the border box is 10 px larger than the content box in
+      // each axis, and the border box is what the clip has to cover (it is also
+      // what the first, synchronous `getBoundingClientRect()` read returns).
+      stub.report({
+        contentRect: { width: 120, height: 134 },
+        borderBoxSize: [{ inlineSize: 130, blockSize: 144 }],
+      });
+
+      const borderBox = { width: 130, height: 144 };
+      expect(container.querySelector('path')?.getAttribute('d')).toBe(
+        hexAvatarPath(borderBox, resolveHexAvatarCut(borderBox)),
+      );
+      const contentBox = { width: 120, height: 134 };
+      expect(container.querySelector('path')?.getAttribute('d')).not.toBe(
+        hexAvatarPath(contentBox, resolveHexAvatarCut(contentBox)),
+      );
+    } finally {
+      stub.restore();
+    }
+  });
+
   it('applies an explicit radius in px', () => {
     const stub = stubResizeObserver();
     try {
       const size = { width: 120, height: 134 };
       const { container } = render(<HexAvatar radius={3} />);
-      stub.report(size);
+      stub.report({ contentRect: size });
       const withRadius = container.querySelector('path')?.getAttribute('d');
       expect(withRadius).toBe(hexAvatarPath(size, 3));
       expect(withRadius).not.toBe(hexAvatarPath(size, resolveHexAvatarCut(size)));

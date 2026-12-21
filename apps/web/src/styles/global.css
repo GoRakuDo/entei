@@ -1074,8 +1074,9 @@ html.entei-native-video .entei-status-bar-scrim {
 /* ===== SHARED ROUNDED-HEXAGON AVATAR =====
  * One contour for every avatar in the app (Home feed, thread view, composer,
  * onboarding). The contour itself is an inline `clip-path: url(#…)` that
- * `ui/hex-avatar.tsx` puts on both this span and its image; this block owns the
- * box behaviour only, so no page re-declares the shape. */
+ * `ui/hex-avatar.tsx` puts on the span only — the image inside is clipped with
+ * it and carries no clip of its own; this block owns the box behaviour only, so
+ * no page re-declares the shape. */
 .entei-hex-avatar {
   display: block;
   position: relative;

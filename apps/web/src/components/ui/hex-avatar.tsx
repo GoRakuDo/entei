@@ -2,7 +2,8 @@
  * Shared rounded-hexagon avatar.
  * ---------------------------------------------------------------------------
  * The contour lives in one place — the geometry below, applied inline to this
- * span and its image — so the Home timeline, the thread view, the composer and
+ * span only (the `<img>` inside is clipped with it, and carries no `clip-path`
+ * of its own) — so the Home timeline, the thread view, the composer and
  * the onboarding screens all show the exact same shape instead of each page
  * re-declaring the clipPath. `styles/global.css` only owns the box behaviour
  * (layout, object-fit, empty-box surface). Callers pick the size through their
@@ -243,9 +244,12 @@ export function HexAvatar({ src, alt = '', className, radius }: HexAvatarProps) 
           : { width, height },
       );
     };
-    // The measured box is the BORDER box in both paths (`borderBoxSize` here,
-    // `getBoundingClientRect()` below), so a border cannot make the contour
-    // change size between the first read and the first observer tick.
+    // Both reads use the BORDER box — `borderBoxSize` here and
+    // `getBoundingClientRect()` below — so a border cannot make the contour
+    // change size between the first read and the first observer tick. The
+    // `contentRect` branch is the fallback for hosts that report no
+    // `borderBoxSize` (older engines; jsdom in tests); on a borderless box it
+    // is the same rectangle anyway, and every avatar in the app is borderless.
     const readBorderBox = (entry: ResizeObserverEntry): HexAvatarSize => {
       const borderBox = entry.borderBoxSize?.[0];
       return borderBox === undefined
