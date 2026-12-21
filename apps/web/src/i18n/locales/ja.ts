@@ -704,5 +704,7 @@ export const ja: Dictionary = {
     mockModeNew: '新規',
     mockModeRestore: '復元',
     discordAuthFailed: 'Discord でのログインに失敗しました。もう一度お試しください。',
+    identityCreateFailed: 'Freenet ID の作成に失敗しました。もう一度お試しください。',
+    identityUnlockFailed: 'Freenet ID のロック解除に失敗しました。パスワードを確認してください。',
   },
 };

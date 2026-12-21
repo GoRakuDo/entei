@@ -29,6 +29,11 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
+import {
+  createFreenetIdentity,
+  identityRuntimeAvailable,
+  unlockFreenetIdentity,
+} from '@/features/timeline/freenet-identity';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
@@ -148,6 +153,12 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * see `false` and start two OAuth flows on one port.
    */
   const discordSignInRef = useRef(false);
+  /**
+   * Double-start guard for the identity create/unlock. A ref for the same
+   * reason as the OAuth guard: two submits in one tick would both pass a state
+   * check, and creating twice would fail the second call on the Rust side.
+   */
+  const identityPendingRef = useRef(false);
   /** First focusable field of the current step (focus lands here on step change). */
   const firstFieldRef = useRef<HTMLInputElement | null>(null);
 
@@ -186,6 +197,35 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     setStep('restore');
   };
 
+  /**
+   * Identity submit (docs §10.4): on desktop Tauri the password seals (account)
+   * or unlocks (restore) the local Freenet identity; a failure shows a toast
+   * and stays on the step. In the browser build and on Android the flow keeps
+   * its original mock advance — Android is Tauri too but ① ships desktop only
+   * (Rule #2694: Android is decided before `isTauri()`).
+   */
+  const submitIdentity = (kind: 'create' | 'unlock') => {
+    if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
+    identityPendingRef.current = true;
+    void (async () => {
+      try {
+        if (kind === 'create') await createFreenetIdentity(password);
+        else await unlockFreenetIdentity(password);
+        clearErrors();
+        onNavigate('/');
+      } catch {
+        // No IPC detail in the toast (the password is never part of one).
+        toast.error(
+          kind === 'create' ? t.identityCreateFailed : t.identityUnlockFailed,
+          { id: 'onboarding-identity-error', icon: <CircleAlert aria-hidden="true" /> },
+        );
+      } finally {
+        identityPendingRef.current = false;
+      }
+    })();
+    return true;
+  };
+
   const submitAccount = () => {
     if (username.trim().toLowerCase() === TAKEN_USERNAME) {
       setFieldError('username');
@@ -197,6 +237,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('short');
       return;
     }
+    if (submitIdentity('create')) return;
     clearErrors();
     onNavigate('/');
   };
@@ -214,6 +255,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('empty');
       return;
     }
+    if (submitIdentity('unlock')) return;
     clearErrors();
     onNavigate('/');
   };

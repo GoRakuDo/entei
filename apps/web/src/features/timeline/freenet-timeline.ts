@@ -6,12 +6,21 @@
  * (`ws://127.0.0.1:7509/v1/contract/command`).
  *
  * The contract (`crates/entei-freenet-contract`) stores a bare JSON array of
- * posts, newest first:
+ * posts, newest first (docs §10.3):
  *
- *   [{ "id": string, "author": string, "message": string, "created_at": ms }]
+ *   [{ "id": string, "author": string, "handle": string, "message": string,
+ *      "created_at": ms, "pubkey": string, "sig": string }]
  *
- * and a delta is a single post object (or an array of them). `created_at` is
- * epoch **milliseconds**, matching `TimelinePost.createdAt`.
+ * `author` is the identity id (base58 of the author's key-set id), `handle` is
+ * the signed display name, and `pubkey`/`sig` are the hex-encoded key set and
+ * signature the contract verifies. A delta is a single post object (or an array
+ * of them). `created_at` is epoch **milliseconds**, matching
+ * `TimelinePost.createdAt`.
+ *
+ * **JS never builds or signs a wire post.** The signing command in
+ * `src-tauri/src/freenet_identity.rs` builds the canonical payload through
+ * `entei_freenet_contract::post_signing_payload` and returns the finished
+ * wire post, which is published unchanged (`freenet-identity.ts`).
  *
  * Design rules:
  * - **Best effort, never fatal.** A missing local node is a normal state: every
@@ -51,7 +60,10 @@ import {
 
 import {
   FREENET_MAX_AUTHOR_BYTES,
+  FREENET_MAX_HANDLE_BYTES,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_PUBKEY_HEX_BYTES,
+  FREENET_MAX_SIG_HEX_BYTES,
   truncateUtf8,
   utf8Length,
 } from './freenet-limits';
@@ -64,7 +76,7 @@ import {
 
 /** The published timeline contract instance (see docs §6.4). */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby';
+  '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
 
 /**
  * Contract-side byte caps, re-exported from their single source
@@ -75,7 +87,10 @@ export const FREENET_TIMELINE_CONTRACT_ID =
  */
 export {
   FREENET_MAX_AUTHOR_BYTES,
+  FREENET_MAX_HANDLE_BYTES,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_PUBKEY_HEX_BYTES,
+  FREENET_MAX_SIG_HEX_BYTES,
   truncateUtf8,
   utf8Length,
 };
@@ -130,10 +145,18 @@ export const FREENET_REMOTE_AVATAR = '/avatars/1.webp';
 
 /** A post exactly as the contract stores it (`created_at` is epoch ms). */
 export interface FreenetPost {
+  /** Canonical id: hex of `blake3(author ‖ created_at_be ‖ message)`. */
   id: string;
+  /** Identity id: base58 of the author's key-set id (NOT a display name). */
   author: string;
+  /** Signed display handle (`@yosia`). */
+  handle: string;
   message: string;
   created_at: number;
+  /** Hex `VerifyingKeySet::to_bytes()`. */
+  pubkey: string;
+  /** Hex `SignatureSet::to_bytes()` over the canonical payload. */
+  sig: string;
 }
 
 /**
@@ -164,33 +187,59 @@ function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
   return textDecoder.decode(view).replace(/\x00/g, '');
 }
 
-/** Validate and narrow one wire post; `null` when a required field is wrong. */
-function normalizePost(value: unknown): FreenetPost | null {
+/** Lowercase hex of an even length (the encoding the Rust side emits). */
+function isLowerHex(value: string): boolean {
+  return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
+}
+
+/** Validate and narrow one wire post; `null` when a field is missing or out of
+ * bounds.
+ *
+ * This is fail-closed to mirror the contract (`docs` §10.3): a post from the
+ * pre-signature wire format (no `handle`/`pubkey`/`sig`) is dropped rather
+ * than shown, and an over-cap post is dropped rather than truncated — cutting
+ * a signed message would display text no signature covers. "`pubkey`/`sig`
+ * 欠如（旧形式）を拒否" is exactly this rule.
+ */
+export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as Record<string, unknown>;
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-  // Truncate to the contract's byte caps: an over-long peer post is stored as
-  // its truncated form here rather than poisoning the whole feed, and the caps
-  // are BYTES (Japanese text fills them sooner than Latin), so slicing by
-  // character would not do.
-  const author = truncateUtf8(
-    typeof raw.author === 'string' ? raw.author.trim() : '',
-    FREENET_MAX_AUTHOR_BYTES,
-  );
-  const message = truncateUtf8(
-    typeof raw.message === 'string' ? raw.message : '',
-    FREENET_MAX_MESSAGE_BYTES,
-  );
+  const author = typeof raw.author === 'string' ? raw.author.trim() : '';
+  const handle = typeof raw.handle === 'string' ? raw.handle.trim() : '';
+  // The body keeps its surrounding spaces (they are part of what was signed);
+  // only the blank check below trims, exactly like the contract.
+  const message = typeof raw.message === 'string' ? raw.message : '';
+  const pubkey = typeof raw.pubkey === 'string' ? raw.pubkey.trim() : '';
+  const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
   const createdAt = raw.created_at;
-  // The blank check uses `trim()` (the contract's own rule) while the stored
-  // text keeps its surrounding spaces, exactly as the author wrote it.
-  if (id.length === 0 || author.length === 0 || message.trim().length === 0) {
+  if (id.length === 0) return null;
+  if (author.length === 0 || utf8Length(author) > FREENET_MAX_AUTHOR_BYTES) {
+    return null;
+  }
+  if (handle.length === 0 || utf8Length(handle) > FREENET_MAX_HANDLE_BYTES) {
+    return null;
+  }
+  if (message.trim().length === 0 || utf8Length(message) > FREENET_MAX_MESSAGE_BYTES) {
+    return null;
+  }
+  if (
+    !isLowerHex(pubkey) ||
+    pubkey.length > FREENET_MAX_PUBKEY_HEX_BYTES ||
+    !isLowerHex(sig) ||
+    sig.length > FREENET_MAX_SIG_HEX_BYTES
+  ) {
     return null;
   }
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
     return null;
   }
-  return { id, author, message, created_at: createdAt };
+  return { id, author, handle, message, created_at: createdAt, pubkey, sig };
+}
+
+/** Validate and narrow one wire post; `null` when a required field is wrong. */
+function normalizePost(value: unknown): FreenetPost | null {
+  return parseSignedFreenetPost(value);
 }
 
 /**
@@ -239,32 +288,17 @@ export function parseFreenetState(
   return posts;
 }
 
-/** Wire post → the feed's post shape (handle derived, avatar defaulted). */
+/** Wire post → the feed's post shape (handle displayed, avatar defaulted). */
 export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
   return {
     id: post.id,
-    authorName: post.author,
-    authorHandle: deriveHandle(post.author),
+    // `author` is now the identity id (base58 key-set hash), so the display
+    // name comes from the signed `handle` instead.
+    authorName: post.handle,
+    authorHandle: deriveHandle(post.handle),
     avatar: FREENET_REMOTE_AVATAR,
     message: post.message,
     createdAt: post.created_at,
-  };
-}
-
-/**
- * Feed post → wire post, so a local write reaches the network unchanged.
- *
- * Truncated to the contract's byte caps. The composer already budgets in the
- * same bytes (`TIMELINE_POST_MAX_BYTES`, the contract's own number), so this is
- * a guard against a stored post written under an older rule rather than a
- * routine cut — the point is that what the author saw is what the network gets.
- */
-export function timelinePostToFreenetPost(post: TimelinePost): FreenetPost {
-  return {
-    id: post.id,
-    author: truncateUtf8(post.authorHandle, FREENET_MAX_AUTHOR_BYTES),
-    message: truncateUtf8(post.message, FREENET_MAX_MESSAGE_BYTES),
-    created_at: post.createdAt,
   };
 }
 
@@ -319,17 +353,38 @@ export function mergeRemotePosts(
  * sorted newest first.
  *
  * Local wins deliberately. A post this device wrote comes back over the network
- * carrying only its wire fields — `author` is the derived handle and there is no
- * avatar — so a remote-wins merge would silently rewrite the reader's own post
- * from `Yosia` / their chosen avatar into `@yosia` / `/avatars/1.webp` the moment
- * the 60 s re-GET returned it. The remote copy still supplies every id this
- * device has never seen, which is the only thing it knows that local does not.
+ * carrying only its wire fields — the display name is the derived handle and
+ * there is no avatar — so a remote-wins merge would silently rewrite the
+ * reader's own post from `Yosia` / their chosen avatar into `@yosia` /
+ * `/avatars/1.webp` the moment the 60 s re-GET returned it. The remote copy
+ * still supplies every id this device has never seen, which is the only thing
+ * it knows that local does not.
+ *
+ * A network copy of our OWN post also has a different id than the local row:
+ * the local store's id is assigned by SQLite (or `local-…` in the browser),
+ * while the wire id is the canonical `blake3(author ‖ created_at_be ‖ message)`
+ * the signer computed (docs §10.3). So an id-only union would show every post
+ * twice once it echoes back. A remote post is therefore treated as an echo of
+ * a local post when its `(createdAt, handle, message)` triple matches one —
+ * the content is identical by construction, since the signature covers all
+ * three.
  */
 export function mergeFeedPosts(
   local: readonly TimelinePost[],
   remote: readonly TimelinePost[],
 ): TimelinePost[] {
-  return mergeTimelinePosts(mergePostsById(local, remote));
+  const localKeys = new Set(
+    local.map(
+      (post) => `${post.createdAt}\u0000${post.authorHandle}\u0000${post.message}`,
+    ),
+  );
+  const fresh = remote.filter(
+    (post) =>
+      !localKeys.has(
+        `${post.createdAt}\u0000${post.authorHandle}\u0000${post.message}`,
+      ),
+  );
+  return mergeTimelinePosts(mergePostsById(local, fresh));
 }
 
 /* ------------------------------------------------------------------------ */

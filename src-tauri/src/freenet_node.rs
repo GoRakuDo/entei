@@ -43,7 +43,7 @@ const NODE_PORT: u16 = 7509;
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby";
+const TIMELINE_CONTRACT_ID: &str = "97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C";
 
 /// The contract's initial state: an empty timeline (`[]`), matching
 /// `crates/entei-freenet-contract/initial_state.json`.
@@ -533,7 +533,7 @@ mod tests {
         // empty.
         assert_eq!(
             TIMELINE_CONTRACT_ID,
-            "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby"
+            "97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C"
         );
         // The id must parse as the node's own key type: a typo would otherwise
         // only surface as a probe failure at runtime.

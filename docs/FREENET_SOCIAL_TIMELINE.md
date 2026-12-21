@@ -167,7 +167,7 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。このコントラクトは parameters を使わない（空）ため、タイムラインは単一のインスタンスキーを持つ。
 
-**現在のキー: `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`**
+**現在のキー: `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`**
 
 （以前の `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` は、§6.1 のバイト上限をコントラクトに入れた時点で**廃止**した。旧キーに残っているデータは smoke テストのみだったため、切り離してよい。）
 
@@ -336,9 +336,9 @@ fdev get-contract-id --code \
 
 リトライは UI をブロックしない・トーストを出さない・エラー表示もしない。記録は `freenet_ready` / `freenet_offline` / `freenet_pull_refresh` の trace のみで、`onStatus` は同一状態の連続を抑制する（フラップでログを溢れさせない）。`disconnect()` は明示的な停止で、タイマー・wake リスナー・refresh ループをすべて解除する。
 
-## 10. 本人性とプロフィール（設計・未実装）
+## 10. 本人性とプロフィール（① 実装済み・②③ 設計のみ）
 
-> **状態:** 設計のみ（コード変更なし）。§6.6 の「署名・認証は省略している」を埋める設計。
+> **状態:** ①（鍵生成＋署名付き投稿＋キー回転）を実装済み（§10.9 に実装記録）。② プロフィールコントラクトと ③ アバター共有は設計のみ。
 > **根拠:** すべて実ファイルで確認。行番号は本節追記時点のもの。
 
 ### 10.1 現状の穴（再確認）
@@ -576,3 +576,37 @@ payload = u32be len(id)      || id
 - **Sybil / レート制限**: §10.3 の既知の限界。
 - **ハンドルの一意性**: `handle` は自己申告。同一性は常に `author` = 鍵 id で判定する。
 - **hybrid（Ed25519 + ML-DSA-65）への移行**: `REQUIRED_ALGS` と上限値の変更＋キー回転。
+
+### 10.9 実装記録（① 鍵生成＋署名付き投稿＋キー回転・2026-12-21）
+
+設計（§10.2〜§10.7）を変更せずに ① を実装した。
+
+| 変更ファイル | 内容 |
+| --- | --- |
+| `crates/entei-freenet-contract/Cargo.toml` | `freenet-crypto = "=0.1.0"`（`Cargo.lock` も更新） |
+| `crates/entei-freenet-contract/src/lib.rs` | `EnteiPost` に `handle`/`pubkey`/`sig`、`author` を base58(key_set_id) に意味変更、`REQUIRED_ALGS`/`AUTHOR_DOMAIN`/`POST_DOMAIN`、`post_signing_payload`（public）、`canonical_post_id`、`base58_encode`/`hex_encode`、§10.3 の検証 6 ルールを `post_is_valid` に実装（`validate_delta`/`validate_state` 両方から使用） |
+| `crates/entei-freenet-contract/tests/timeline.rs` | 既存 15 件を固定 seed 署名に書換＋新規 15 件（改ざん message/id/author/handle、別 seed のなりすまし、旧形式欠如、非正準 id、上限超過、不正 hex、`verify_exact` の余剰署名、base58 ベクタ等）＝計 30 件 |
+| `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | `--release` で再ビルドして差し替え（約 420 KB） |
+| `src-tauri/src/freenet_identity.rs`（新規） | 32B seed の Argon2id + XChaCha20-Poly1305 封入保存、解錠 seed の `Zeroizing` Mutex、IPC 5 コマンド |
+| `src-tauri/src/lib.rs` / `src-tauri/Cargo.toml` | モジュール登録・コマンド登録・依存宣言（すべて既存 lock 内） |
+| `src-tauri/src/freenet_node.rs` | `TIMELINE_CONTRACT_ID` とテストのピン値を新キーへ |
+| `apps/web/src/features/timeline/freenet-identity.ts`（新規） | 5 コマンドの IPC ラッパー（パスワード系は素の `invoke`、他は `tracedInvoke`） |
+| `apps/web/src/features/timeline/freenet-timeline.ts` / `freenet-limits.ts` | `FreenetPost` に 3 フィールド、`parseSignedFreenetPost`（fail-closed）、`freenetPostToTimelinePost` は `handle` 表示、キー更新、`mergeFeedPosts` に自己投稿エコー重複除去 |
+| `apps/web/src/components/onboarding/OnboardingApp.tsx` | `submitAccount`→`freenet_identity_create`、`submitRestore`→`freenet_identity_unlock`（デスクトップ Tauri のみ。失敗はトースト） |
+| `apps/web/src/components/home/TimelineFeed.tsx` | 投稿時: status 確認 → 未解錠なら `freenet_publish_no_identity` でスキップ → `freenet_timeline_sign_post` → wire をそのまま publish |
+| `apps/web/src/i18n/**` | `identityCreateFailed` / `identityUnlockFailed`（ja/en/id） |
+
+**キー回転**: 旧 `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` → 新
+**`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`**（WASM・`freenet_node.rs` 2 箇所・`freenet-timeline.ts`・`freenet-timeline.test.ts`・本ドキュメント §6.4・`wasm/README.md`）。
+
+**実測 E2E（実ノード）**: `freenet.exe local` v0.2.178（127.0.0.1:7519、一時ディレクトリ、psmux で起動）に対し、`@freenetorg/freenet-stdlib` の WebSocket クライアントで:
+
+1. 新コントラクトを PUT（空 state `[]`）→ ノードが新キーでホスト（`loadState()` は 0 件）。
+2. 署名済み投稿を `Update` delta で publish → 直後の `GET`（`loadState()`）に 7 フィールド完全一致で 1 件。
+3. 旧形式（`handle`/`pubkey`/`sig` 欠如）delta → ノードが拒否（`de/serialization error: missing field handle`）、state は 1 件のまま。
+4. 別 seed の鍵で他人の `author` を名乗る投稿 → ノードが拒否（`trying to read an invalid delta`）、state は 1 件のまま。
+5. 200 件の署名付き投稿バッチ → 受理・state 200 件、**WS 往復込みで 111.1 ms**（`validate_state` の 5 秒予算に対し 1 秒未満の完了条件を満たす）。
+
+**テスト**: コントラクト 30 件、`src-tauri` lib 55 件（うち `freenet_identity` 12 件）、web 187 件（`freenet-timeline` 55 / `freenet-identity` 16 / onboarding 系 23 / timeline 系 93）、`astro check` 0 errors。
+
+**既知の注意（リポジトリ設定）**: ルート `.cargo/config.toml` が `target/` を全 crate で共有するため、`src-tauri` のビルド（独自の `Cargo.lock` で別バージョンの推移依存を解決）が直前に走っていると、`cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml` が「別インスタンスの型」で落ちることがある（本変更以前からある共有 target ディレクトリの性質）。その場合は `cargo clean -p entei-freenet-contract` してから実行する。

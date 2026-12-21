@@ -1,0 +1,239 @@
+/**
+ * Tests for the Freenet identity IPC wrappers (docs §10.4 / §10.7 ①).
+ * ---------------------------------------------------------------------------
+ * No Rust process is started here: a fake `window.__TAURI_INTERNALS__.invoke`
+ * stands in for the commands. What matters at this layer:
+ * - the password-bearing commands go through the RAW invoke and never reach
+ *   the trace journal (neither the command name nor the password),
+ * - the signing command is called with camelCase args and returns the parsed
+ *   wire post (or `null` when Rust answers with something unusable),
+ * - the status command is traced (it carries no secrets),
+ * - Android (Tauri too) is treated as "no identity runtime" for ①.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import {
+  createFreenetIdentity,
+  fetchFreenetIdentityStatus,
+  identityRuntimeAvailable,
+  lockFreenetIdentity,
+  parseIdentityStatus,
+  signFreenetPost,
+  unlockFreenetIdentity,
+} from '@/features/timeline/freenet-identity';
+import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
+
+const STATUS = {
+  exists: true,
+  unlocked: true,
+  authorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  pubkeyHex: 'aa'.repeat(38),
+  profileContractId: null,
+};
+
+const SIGNED_POST = {
+  id: 'f'.repeat(64),
+  author: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  handle: '@yosia',
+  message: 'こんにちは',
+  created_at: 1_730_000_000_000,
+  pubkey: 'aa'.repeat(38),
+  sig: 'bb'.repeat(70),
+};
+
+interface InvokeCall {
+  command: string;
+  args: Record<string, unknown>;
+}
+
+/** Fake Tauri runtime: records every command and answers from `handlers`. */
+function installTauri(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
+  const calls: InvokeCall[] = [];
+  const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    const payload = args ?? {};
+    calls.push({ command, args: payload });
+    const handler = handlers[command];
+    if (!handler) throw new Error(`unexpected command ${command}`);
+    return handler(payload);
+  });
+  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke };
+  return { calls, invoke };
+}
+
+function removeTauri() {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+}
+
+function installAndroidUserAgent() {
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: 'Mozilla/5.0 (Linux; Android 11; Entei) AppleWebKit/537.36',
+  });
+}
+
+function removeAndroidUserAgent() {
+  delete (window.navigator as unknown as Record<string, unknown>).userAgent;
+}
+
+beforeEach(() => {
+  resetTraceState();
+});
+
+afterEach(() => {
+  removeTauri();
+  removeAndroidUserAgent();
+  vi.clearAllMocks();
+  resetTraceState();
+});
+
+describe('parseIdentityStatus', () => {
+  it('narrows a valid reply', () => {
+    expect(parseIdentityStatus(STATUS)).toEqual(STATUS);
+  });
+
+  it('maps empty optional fields to null', () => {
+    expect(
+      parseIdentityStatus({ exists: false, unlocked: false, authorId: '', pubkeyHex: null }),
+    ).toEqual({
+      exists: false,
+      unlocked: false,
+      authorId: null,
+      pubkeyHex: null,
+      profileContractId: null,
+    });
+  });
+
+  it('rejects replies that are not a status', () => {
+    expect(parseIdentityStatus(null)).toBeNull();
+    expect(parseIdentityStatus('nope')).toBeNull();
+    expect(parseIdentityStatus({ exists: true })).toBeNull();
+    expect(parseIdentityStatus({ exists: 'yes', unlocked: true })).toBeNull();
+  });
+});
+
+describe('identityRuntimeAvailable', () => {
+  it('is false in a plain browser', () => {
+    expect(identityRuntimeAvailable()).toBe(false);
+  });
+
+  it('is true on desktop Tauri', () => {
+    installTauri({});
+    expect(identityRuntimeAvailable()).toBe(true);
+  });
+
+  it('is false on Android, even though Android is Tauri too', () => {
+    installTauri({});
+    installAndroidUserAgent();
+    expect(identityRuntimeAvailable()).toBe(false);
+  });
+});
+
+describe('password-bearing commands (raw invoke, never traced)', () => {
+  it('create sends the password through the raw invoke and leaves no trace', async () => {
+    const { calls } = installTauri({
+      freenet_identity_create: () => STATUS,
+    });
+    const status = await createFreenetIdentity('super-secret-pw');
+    expect(status).toEqual(STATUS);
+    expect(calls).toEqual([
+      { command: 'freenet_identity_create', args: { password: 'super-secret-pw' } },
+    ]);
+    for (const record of getTraceRecent()) {
+      expect(record.data.cmd).not.toBe('freenet_identity_create');
+      expect(JSON.stringify(record)).not.toContain('super-secret-pw');
+    }
+  });
+
+  it('unlock sends the password through the raw invoke and leaves no trace', async () => {
+    const { calls } = installTauri({
+      freenet_identity_unlock: () => STATUS,
+    });
+    await unlockFreenetIdentity('another-secret');
+    expect(calls).toEqual([
+      { command: 'freenet_identity_unlock', args: { password: 'another-secret' } },
+    ]);
+    for (const record of getTraceRecent()) {
+      expect(record.data.cmd).not.toBe('freenet_identity_unlock');
+      expect(JSON.stringify(record)).not.toContain('another-secret');
+    }
+  });
+
+  it('propagates a rejected password (AEAD failure)', async () => {
+    installTauri({
+      freenet_identity_unlock: () => {
+        throw new Error('wrong password');
+      },
+    });
+    await expect(unlockFreenetIdentity('bad')).rejects.toThrow('wrong password');
+  });
+
+  it('rejects an unusable reply instead of pretending it worked', async () => {
+    installTauri({ freenet_identity_create: () => null });
+    await expect(createFreenetIdentity('pw')).rejects.toThrow(
+      'freenet_identity_create returned no status',
+    );
+  });
+});
+
+describe('traced commands (no secrets)', () => {
+  it('reports the status through tracedInvoke', async () => {
+    installTauri({ freenet_identity_status: () => STATUS });
+    expect(await fetchFreenetIdentityStatus()).toEqual(STATUS);
+    expect(
+      getTraceRecent().some(
+        (record) => record.event === 'invoke' && record.data.cmd === 'freenet_identity_status',
+      ),
+    ).toBe(true);
+  });
+
+  it('returns null without a Tauri runtime', async () => {
+    expect(await fetchFreenetIdentityStatus()).toBeNull();
+    expect(await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' })).toBeNull();
+  });
+
+  it('locks through tracedInvoke', async () => {
+    installTauri({ freenet_identity_lock: () => ({ ...STATUS, unlocked: false }) });
+    const status = await lockFreenetIdentity();
+    expect(status?.unlocked).toBe(false);
+  });
+});
+
+describe('signFreenetPost', () => {
+  it('calls the Rust signer with camelCase args and parses the wire post', async () => {
+    const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
+    const signed = await signFreenetPost({
+      created_at: 1_730_000_000_000,
+      handle: '@yosia',
+      message: 'こんにちは',
+    });
+    expect(calls).toEqual([
+      {
+        command: 'freenet_timeline_sign_post',
+        args: { createdAt: 1_730_000_000_000, handle: '@yosia', message: 'こんにちは' },
+      },
+    ]);
+    expect(signed).toEqual(SIGNED_POST);
+  });
+
+  it('returns null when the signed post is incomplete (old wire shape)', async () => {
+    installTauri({
+      freenet_timeline_sign_post: () => {
+        const { sig: _sig, ...unsigned } = SIGNED_POST;
+        return unsigned;
+      },
+    });
+    expect(
+      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
+    ).toBeNull();
+  });
+
+  it('returns null when the identity is locked', async () => {
+    installTauri({
+      freenet_timeline_sign_post: () => {
+        throw new Error('identity locked');
+      },
+    });
+    expect(
+      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
+    ).toBeNull();
+  });
+});

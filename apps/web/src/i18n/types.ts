@@ -792,5 +792,9 @@ export interface Dictionary {
     mockModeRestore: string;
     /** Toast copy when the native Discord sign-in fails (never a mock fallback). */
     discordAuthFailed: string;
+    /** Toast copy when the native Freenet identity creation fails. */
+    identityCreateFailed: string;
+    /** Toast copy when unlocking the native Freenet identity fails. */
+    identityUnlockFailed: string;
   };
 }

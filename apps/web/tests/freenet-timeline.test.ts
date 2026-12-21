@@ -16,7 +16,10 @@ import {
 } from '@freenetorg/freenet-stdlib';
 import {
   FREENET_MAX_AUTHOR_BYTES,
+  FREENET_MAX_HANDLE_BYTES,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_PUBKEY_HEX_BYTES,
+  FREENET_MAX_SIG_HEX_BYTES,
   FREENET_REMOTE_AVATAR,
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
   FREENET_TIMELINE_CONTRACT_ID,
@@ -30,8 +33,8 @@ import {
   mergeFeedPosts,
   mergeRemotePosts,
   parseFreenetState,
+  parseSignedFreenetPost,
   resolveFreenetTimelineWsUrl,
-  timelinePostToFreenetPost,
   truncateUtf8,
   type FreenetConnection,
   type FreenetConnectionFactory,
@@ -67,9 +70,16 @@ function encode(value: string): number[] {
 
 const post = (over: Partial<FreenetPost> = {}): FreenetPost => ({
   id: 'smoke-1',
-  author: 'Yosia',
+  // `author` is the identity id (base58 key-set hash), not a display name.
+  author: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  handle: '@yosia',
   message: 'Freenet実証テスト',
   created_at: 1_766_100_000_000,
+  // Hex `VerifyingKeySet::to_bytes()` (76 chars for Ed25519) and
+  // `SignatureSet::to_bytes()` (140 chars). The JS layer never verifies the
+  // cryptography — it only checks shape and caps, exactly as the contract does.
+  pubkey: 'aa'.repeat(38),
+  sig: 'bb'.repeat(70),
   ...over,
 });
 
@@ -114,34 +124,65 @@ describe('parseFreenetState', () => {
   });
 
   it('drops only the posts with unusable fields', () => {
+    const valid = post({ id: 'ok' });
     const state = [
-      post({ id: 'ok' }),
-      { id: '', author: 'a', message: 'm', created_at: 1 },
-      { id: 'no-author', author: '', message: 'm', created_at: 1 },
-      { id: 'no-message', author: 'a', message: '', created_at: 1 },
-      { id: 'blank-message', author: 'a', message: '   ', created_at: 1 },
-      { id: 'bad-time', author: 'a', message: 'm', created_at: 'nope' },
-      { id: 'null-time', author: 'a', message: 'm', created_at: null },
+      valid,
+      { ...valid, id: '' },
+      { ...valid, id: 'no-author', author: '' },
+      { ...valid, id: 'no-message', message: '' },
+      { ...valid, id: 'blank-message', message: '   ' },
+      { ...valid, id: 'bad-time', created_at: 'nope' },
+      { ...valid, id: 'null-time', created_at: null },
       null,
       'nope',
     ];
-    expect(parseFreenetState(encode(JSON.stringify(state)))).toEqual([
-      post({ id: 'ok' }),
-    ]);
+    expect(parseFreenetState(encode(JSON.stringify(state)))).toEqual([valid]);
   });
 
-  it('truncates a post that exceeds the contract byte caps', () => {
-    // The contract rejects an over-long delta fail-closed, so the client keeps
-    // the post (truncated) rather than letting one peer's oversized post break
-    // the whole feed for everyone.
-    const longMessage = 'あ'.repeat(FREENET_MAX_MESSAGE_BYTES);
-    const parsed = parseFreenetState(
-      encode(JSON.stringify([post({ message: longMessage })])),
-    );
-    expect(parsed).toHaveLength(1);
-    expect(new TextEncoder().encode(parsed[0]?.message ?? '').length).toBeLessThanOrEqual(
-      FREENET_MAX_MESSAGE_BYTES,
-    );
+  it('rejects the pre-signature wire format (missing handle/pubkey/sig)', () => {
+    // The old contract stored `{id, author, message, created_at}`. Those posts
+    // are unverifiable, so the client drops them instead of showing them.
+    const legacy = {
+      id: 'smoke-1',
+      author: '@yosia',
+      message: 'old format',
+      created_at: 1_766_100_000_000,
+    };
+    expect(parseFreenetState(encode(JSON.stringify([legacy])))).toEqual([]);
+    expect(
+      parseFreenetState(encode(JSON.stringify([{ ...post(), sig: '' }]))),
+    ).toEqual([]);
+    expect(
+      parseFreenetState(encode(JSON.stringify([{ ...post(), pubkey: '' }]))),
+    ).toEqual([]);
+    expect(
+      parseFreenetState(encode(JSON.stringify([{ ...post(), handle: '' }]))),
+    ).toEqual([]);
+  });
+
+  it('rejects a post that exceeds the contract byte caps instead of truncating it', () => {
+    // A signed post cannot be truncated client-side: cutting the message would
+    // display text no signature covers. The contract rejects over-cap deltas
+    // fail-closed, so the client drops the post the same way.
+    const overCap = [
+      post({ id: 'long-message', message: 'あ'.repeat(FREENET_MAX_MESSAGE_BYTES / 3 + 1) }),
+      post({ id: 'long-handle', handle: 'a'.repeat(FREENET_MAX_HANDLE_BYTES + 1) }),
+      post({ id: 'long-author', author: 'a'.repeat(FREENET_MAX_AUTHOR_BYTES + 1) }),
+      post({ id: 'long-pubkey', pubkey: 'aa'.repeat(FREENET_MAX_PUBKEY_HEX_BYTES / 2 + 1) }),
+      post({ id: 'long-sig', sig: 'bb'.repeat(FREENET_MAX_SIG_HEX_BYTES / 2 + 1) }),
+    ];
+    expect(parseFreenetState(encode(JSON.stringify(overCap)))).toEqual([]);
+  });
+
+  it('rejects malformed pubkey/sig hex and keeps valid posts', () => {
+    const good = post({ id: 'good' });
+    const state = [
+      good,
+      post({ id: 'odd-hex', sig: 'abc' }),
+      post({ id: 'upper-hex', pubkey: 'AA'.repeat(38) }),
+      post({ id: 'not-hex', pubkey: 'zz'.repeat(38) }),
+    ];
+    expect(parseFreenetState(encode(JSON.stringify(state)))).toEqual([good]);
   });
 });
 
@@ -150,7 +191,8 @@ describe('freenetPostToTimelinePost', () => {
     const converted = freenetPostToTimelinePost(post());
     expect(converted).toEqual({
       id: 'smoke-1',
-      authorName: 'Yosia',
+      // The display name now comes from the signed `handle`, not `author`.
+      authorName: '@yosia',
       authorHandle: '@yosia',
       avatar: FREENET_REMOTE_AVATAR,
       message: 'Freenet実証テスト',
@@ -158,43 +200,35 @@ describe('freenetPostToTimelinePost', () => {
     });
   });
 
+  it('never uses the author id as the display name', () => {
+    const converted = freenetPostToTimelinePost(
+      post({ author: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C', handle: '@kitsune_a9k2' }),
+    );
+    expect(converted.authorName).toBe('@kitsune_a9k2');
+    expect(converted.authorHandle).toBe('@kitsune_a9k2');
+    expect(converted.authorName).not.toBe(post().author);
+  });
+
   it('defaults the avatar to the bundled set', () => {
     expect(freenetPostToTimelinePost(post()).avatar).toBe('/avatars/1.webp');
   });
 });
 
-describe('timelinePostToFreenetPost', () => {
-  it('round-trips a feed post through the wire shape', () => {
-    const feed: TimelinePost = {
-      id: 'local-1',
-      authorName: 'Kitsune-A9K2',
-      authorHandle: '@kitsune_a9k2',
-      avatar: '/avatars/3.webp',
-      message: '  はじめまして！  ',
-      createdAt: 1_700_000_000_000,
-    };
-    expect(timelinePostToFreenetPost(feed)).toEqual({
-      id: 'local-1',
-      author: '@kitsune_a9k2',
-      message: '  はじめまして！  ',
-      created_at: 1_700_000_000_000,
-    });
+describe('parseSignedFreenetPost (the wire post Rust sign command returns)', () => {
+  it('accepts a fully signed post and keeps the message verbatim', () => {
+    const signed = post({ message: '  はじめまして！  ' });
+    expect(parseSignedFreenetPost(signed)).toEqual(signed);
   });
 
-  it('converts back with a derived handle and the default avatar', () => {
-    const feed: TimelinePost = {
-      id: 'local-1',
-      authorName: 'Kitsune-A9K2',
-      authorHandle: '@kitsune_a9k2',
-      avatar: '/avatars/3.webp',
-      message: 'hello',
-      createdAt: 1_700_000_000_000,
-    };
-    const back = freenetPostToTimelinePost(timelinePostToFreenetPost(feed));
-    expect(back.id).toBe('local-1');
-    expect(back.authorHandle).toBe('@kitsune_a9k2');
-    expect(back.message).toBe('hello');
-    expect(back.createdAt).toBe(1_700_000_000_000);
+  it('returns null for anything that is not a complete signed post', () => {
+    expect(parseSignedFreenetPost(null)).toBeNull();
+    expect(parseSignedFreenetPost('nope')).toBeNull();
+    expect(parseSignedFreenetPost({ id: 'x' })).toBeNull();
+    const signed = post();
+    for (const field of ['id', 'author', 'handle', 'message', 'pubkey', 'sig'] as const) {
+      expect(parseSignedFreenetPost({ ...signed, [field]: '' })).toBeNull();
+    }
+    expect(parseSignedFreenetPost({ ...signed, created_at: Number.NaN })).toBeNull();
   });
 });
 
@@ -286,9 +320,9 @@ describe('mergeRemotePosts', () => {
 
 describe('mergeFeedPosts', () => {
   // The bug this pins: a post written HERE comes back over the network as its
-  // wire form (author = derived handle, default avatar). If the remote copy wins
-  // the id clash, the reader's own post is silently rewritten to `@yosia` +
-  // `/avatars/1.webp` the moment the 60 s re-GET returns it.
+  // wire form (display name = derived handle, default avatar). If the remote
+  // copy wins the id clash, the reader's own post is silently rewritten to
+  // `@yosia` + `/avatars/1.webp` the moment the 60 s re-GET returns it.
   it('keeps the local rendering when the same post arrives over the network', () => {
     const local: TimelinePost = {
       id: 'local-1',
@@ -298,7 +332,18 @@ describe('mergeFeedPosts', () => {
       message: 'ローカルの投稿',
       createdAt: Date.now(),
     };
-    const remote = [freenetPostToTimelinePost(timelinePostToFreenetPost(local))];
+    // The wire copy carries the same content under the SAME id here (a
+    // hand-built remote) so this exercises the `local wins` id clash path.
+    const remote = [
+      freenetPostToTimelinePost(
+        post({
+          id: 'local-1',
+          handle: local.authorHandle,
+          message: local.message,
+          created_at: local.createdAt,
+        }),
+      ),
+    ];
     // The wire round-trip really does lose the display name and avatar.
     expect(remote[0]?.authorName).toBe('@yosia');
     expect(remote[0]?.avatar).toBe(FREENET_REMOTE_AVATAR);
@@ -309,14 +354,64 @@ describe('mergeFeedPosts', () => {
     expect(mine?.avatar).toBe('/avatars/4.webp');
   });
 
+  /** The wire id is `blake3(author ‖ created_at_be ‖ message)`, so our own
+   *  post echoing back has a DIFFERENT id than the local SQLite row. */
+  function wireEchoOf(local: TimelinePost): TimelinePost {
+    return freenetPostToTimelinePost(
+      post({
+        id: 'c'.repeat(64),
+        handle: local.authorHandle,
+        message: local.message,
+        created_at: local.createdAt,
+      }),
+    );
+  }
+
+  it('does not duplicate our own post when the network echo has a different id', () => {
+    const local: TimelinePost = {
+      id: 'local-1',
+      authorName: 'Yosia',
+      authorHandle: '@yosia',
+      avatar: '/avatars/4.webp',
+      message: '自分の投稿',
+      createdAt: 1_700_000_000_000,
+    };
+    const merged = mergeFeedPosts([local], [wireEchoOf(local)]);
+    const mine = merged.filter((item) => item.message === '自分の投稿');
+    expect(mine).toHaveLength(1);
+    expect(mine[0]?.id).toBe('local-1');
+  });
+
+  it('still shows another author\u2019s post that shares a timestamp and message', () => {
+    const local: TimelinePost = {
+      id: 'local-1',
+      authorName: 'Yosia',
+      authorHandle: '@yosia',
+      avatar: '/avatars/4.webp',
+      message: '同じ文面',
+      createdAt: 1_700_000_000_000,
+    };
+    const fromSomeoneElse = freenetPostToTimelinePost(
+      post({
+        id: 'd'.repeat(64),
+        handle: '@kitsune_a9k2',
+        message: '同じ文面',
+        created_at: 1_700_000_000_000,
+      }),
+    );
+    const merged = mergeFeedPosts([local], [fromSomeoneElse]);
+    expect(merged.filter((item) => item.message === '同じ文面')).toHaveLength(2);
+  });
+
   it('still shows posts that only exist on the network', () => {
     const remote = [
       freenetPostToTimelinePost(
-        post({ id: 'remote-1', author: 'someone', message: 'from the network' }),
+        post({ id: 'remote-1', handle: '@someone', message: 'from the network' }),
       ),
     ];
     const merged = mergeFeedPosts([], remote);
     expect(merged.map((item) => item.id)).toContain('remote-1');
+    expect(merged.find((item) => item.id === 'remote-1')?.authorName).toBe('@someone');
   });
 
   it('sorts the union newest first', () => {
@@ -389,19 +484,23 @@ describe('extractUpdateBytes', () => {
 
 describe('constants', () => {
   it('pins the published contract instance id', () => {
-    // Rotated when the contract gained its message/author byte caps (a code
-    // change rotates the key — docs §6.4). The old key was
-    // `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` and is retired.
+    // Rotated when the contract gained its signature/identity fields (a code
+    // change rotates the key — docs §6.4, §10.6). The old keys were
+    // `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` and
+    // `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`; both are retired.
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby',
+      '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
     );
   });
 
   it('matches the contract byte caps', () => {
-    // Duplicated in Rust (`MAX_MESSAGE_BYTES` / `MAX_AUTHOR_BYTES`); a drift here
-    // means the client publishes deltas the network rejects.
+    // Duplicated in Rust (`MAX_MESSAGE_BYTES` / `MAX_AUTHOR_BYTES` / ...); a
+    // drift here means the client accepts posts the network rejects.
     expect(FREENET_MAX_MESSAGE_BYTES).toBe(360);
     expect(FREENET_MAX_AUTHOR_BYTES).toBe(64);
+    expect(FREENET_MAX_HANDLE_BYTES).toBe(64);
+    expect(FREENET_MAX_PUBKEY_HEX_BYTES).toBe(128);
+    expect(FREENET_MAX_SIG_HEX_BYTES).toBe(512);
   });
 
   it('matches the caps the contract source actually declares', () => {
@@ -410,6 +509,9 @@ describe('constants', () => {
     // side has to break this test rather than silently start truncating posts.
     expect(FREENET_MAX_MESSAGE_BYTES).toBe(rustConstant('MAX_MESSAGE_BYTES'));
     expect(FREENET_MAX_AUTHOR_BYTES).toBe(rustConstant('MAX_AUTHOR_BYTES'));
+    expect(FREENET_MAX_HANDLE_BYTES).toBe(rustConstant('MAX_HANDLE_BYTES'));
+    expect(FREENET_MAX_PUBKEY_HEX_BYTES).toBe(rustConstant('MAX_PUBKEY_HEX_BYTES'));
+    expect(FREENET_MAX_SIG_HEX_BYTES).toBe(rustConstant('MAX_SIG_HEX_BYTES'));
     expect(TIMELINE_POST_MAX_BYTES).toBe(FREENET_MAX_MESSAGE_BYTES);
   });
 
@@ -578,7 +680,7 @@ describe('FreenetTimelineClient — reconnect loop', () => {
   }
 
   it('retries with the backoff until the node answers, then subscribes and catches up', async () => {
-    const remote = post({ id: 'remote-1', author: 'peer', message: 'from node' });
+    const remote = post({ id: 'remote-1', handle: '@peer', message: 'from node' });
     const { client, sockets, statuses } = build({
       failAttempts: 2,
       posts: [remote],

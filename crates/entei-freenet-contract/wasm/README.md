@@ -20,7 +20,7 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 ## 現在のキー
 
 ```
-2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby
+97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C
 ```
 
 ピン留めしている箇所（**すべて同時に更新する**）:

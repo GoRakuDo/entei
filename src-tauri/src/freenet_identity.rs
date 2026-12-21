@@ -1,0 +1,621 @@
+//! Freenet identity: the local key material used to sign timeline posts.
+//! ---------------------------------------------------------------------------
+//! Design: `docs/FREENET_SOCIAL_TIMELINE.md` §10.4.
+//!
+//! The secret is ONE 32-byte master seed (`freenet-crypto`'s "persist the seed,
+//! not the keys"). Per-algorithm signing keys are derived from it on demand by
+//! `SigningKeySet::from_seed(seed, REQUIRED_ALGS)`, so the seed is the only
+//! thing on disk:
+//!
+//! `<app_data_dir>/freenet-identity/identity.json`
+//! ```json
+//! {
+//!   "version": 1,
+//!   "kdf": "argon2id:m=19456,t=2,p=1",
+//!   "salt": "<hex 16B>",
+//!   "nonce": "<hex 24B>",
+//!   "created_at": 1730000000000,
+//!   "author_id": "<base58 key_set_id>",
+//!   "pubkey_hex": "<hex VerifyingKeySet>",
+//!   "ciphertext": "<hex XChaCha20-Poly1305(seed)>"
+//! }
+//! ```
+//!
+//! - The header fields are plaintext (so the identity can be shown before it is
+//!   unlocked) and are the AEAD's **AAD**: tampering with any of them breaks
+//!   decryption.
+//! - The password is stretched with **Argon2id** (19 MiB, t=2, p=1 — the crate's
+//!   default and OWASP's minimum) into a 32-byte key, and the seed is sealed
+//!   with **XChaCha20-Poly1305** (24-byte random nonce). A wrong password is an
+//!   AEAD tag failure.
+//! - The unlocked seed lives in `Zeroizing<[u8;32]>` inside a Rust `Mutex` and
+//!   is **never** handed to JS. JS only ever sees the public status
+//!   (`authorId` / `pubkeyHex`) and signed posts.
+//!
+//! IPC rules:
+//! - Commands taking a password (`create` / `unlock`) are called by the web
+//!   layer through the RAW `invoke` (not `tracedInvoke`), and this module never
+//!   writes the password into the trace journal either.
+//! - `freenet_timeline_sign_post` builds the id and the canonical payload with
+//!   `entei_freenet_contract`'s own functions, so the signer and the verifier
+//!   can never disagree on what was signed.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use freenet_crypto::SigningKeySet;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+use zeroize::Zeroizing;
+
+use entei_freenet_contract::{
+    author_id_for_keys, canonical_post_id, hex_encode, post_signing_payload, EnteiPost,
+    MAX_HANDLE_BYTES, MAX_MESSAGE_BYTES, POST_DOMAIN, REQUIRED_ALGS,
+};
+
+/// App-data subdirectory holding the identity file.
+const IDENTITY_DIR: &str = "freenet-identity";
+/// Identity file name inside [`IDENTITY_DIR`].
+const IDENTITY_FILE: &str = "identity.json";
+/// File format version (bump = a new on-disk layout).
+const IDENTITY_VERSION: u32 = 1;
+/// Argon2id label recorded in the header. The numbers are the crate defaults
+/// (`Params::DEFAULT`), spelled out so an older file stays readable if the
+/// defaults ever move.
+const KDF_LABEL: &str = "argon2id:m=19456,t=2,p=1";
+/// Argon2 salt length.
+const SALT_LEN: usize = 16;
+/// XChaCha20-Poly1305 nonce length.
+const NONCE_LEN: usize = 24;
+/// Master seed length (the `freenet-crypto` seed size).
+const SEED_LEN: usize = 32;
+/// Derived symmetric key length.
+const KEY_LEN: usize = 32;
+/// Upper bound on a password (Argon2's own input cap is far larger; this only
+/// stops a caller from making one key-derivation take forever).
+const MAX_PASSWORD_LEN: usize = 1024;
+
+/// The plaintext part of the identity file. These exact fields are the AEAD's
+/// associated data, serialized by `serde_json` in declaration order — so the
+/// decrypt side re-serializes the parsed header and must produce the same bytes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct IdentityHeader {
+    version: u32,
+    kdf: String,
+    salt: String,
+    nonce: String,
+    created_at: u64,
+    author_id: String,
+    pubkey_hex: String,
+}
+
+/// The on-disk file: plaintext header + hex ciphertext of the seed.
+#[derive(Serialize, Deserialize)]
+struct IdentityFile {
+    #[serde(flatten)]
+    header: IdentityHeader,
+    ciphertext: String,
+}
+
+/// Public identity status handed to the web layer (never contains the seed).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityStatus {
+    /// Whether an identity file exists on disk.
+    pub exists: bool,
+    /// Whether the seed is currently unlocked in memory.
+    pub unlocked: bool,
+    /// Base58 of `key_set_id(b"entei identity v1", keys)`; `None` when no
+    /// readable identity exists.
+    pub author_id: Option<String>,
+    /// Hex of `VerifyingKeySet::to_bytes()`; `None` when no readable identity
+    /// exists.
+    pub pubkey_hex: Option<String>,
+    /// Profile contract instance id — not implemented yet (docs §10.7 ②), so
+    /// this is always `None` for now.
+    pub profile_contract_id: Option<String>,
+}
+
+/// The unlocked master seed. `Zeroizing` wipes it when the slot is cleared
+/// (`lock`) or replaced (another `unlock`).
+fn unlocked_slot() -> &'static Mutex<Option<Zeroizing<[u8; SEED_LEN]>>> {
+    static SLOT: OnceLock<Mutex<Option<Zeroizing<[u8; SEED_LEN]>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn lock_slot() -> MutexGuard<'static, Option<Zeroizing<[u8; SEED_LEN]>>> {
+    // A poisoned mutex here would only mean another command panicked while
+    // holding it; the slot itself is still a valid Option, so recover.
+    unlocked_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Process-wide slot for the app data directory, so pure helpers can be tested
+/// against a temp directory through the same code path the commands use.
+fn identity_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+    Ok(root.join(IDENTITY_DIR))
+}
+
+fn identity_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(identity_dir(app)?.join(IDENTITY_FILE))
+}
+
+/// OS CSPRNG fill.
+fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(buf).map_err(|e| format!("os random unavailable: {e}"))
+}
+
+/// Derive the signing key set from a master seed (pure, no I/O).
+fn keyset_from_seed(seed: &[u8; SEED_LEN]) -> Result<SigningKeySet, String> {
+    SigningKeySet::from_seed(seed, REQUIRED_ALGS).map_err(|e| format!("key derivation failed: {e}"))
+}
+
+/// Public identity derived from a seed: `(author_id, pubkey_hex)`.
+fn public_identity(seed: &[u8; SEED_LEN]) -> Result<(String, String), String> {
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let author_id =
+        author_id_for_keys(&verifying).ok_or_else(|| "author id derivation failed".to_string())?;
+    Ok((author_id, hex_encode(&verifying.to_bytes())))
+}
+
+/// Argon2id stretch of `password` with `salt` into a 32-byte key.
+///
+/// The parameters are the crate defaults and match [`KDF_LABEL`].
+fn derive_key(password: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err("password too long".to_string());
+    }
+    let params = argon2::Params::DEFAULT;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    argon
+        .hash_password_into(password.as_bytes(), salt, &mut key[..])
+        .map_err(|e| format!("key derivation failed: {e}"))?;
+    Ok(key)
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("invalid hex length".to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| "invalid hex digit".to_string())?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| "invalid hex digit".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Seal `seed` under `password` into a complete [`IdentityFile`].
+///
+/// The header (including salt/nonce/author/public key) is built first, then
+/// serialized as the AEAD's AAD, then the seed is encrypted with a fresh
+/// 24-byte nonce.
+fn seal_identity(
+    seed: &[u8; SEED_LEN],
+    password: &str,
+    created_at: u64,
+) -> Result<IdentityFile, String> {
+    let (author_id, pubkey_hex) = public_identity(seed)?;
+    let mut salt = [0u8; SALT_LEN];
+    random_bytes(&mut salt)?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    random_bytes(&mut nonce_bytes)?;
+
+    let header = IdentityHeader {
+        version: IDENTITY_VERSION,
+        kdf: KDF_LABEL.to_string(),
+        salt: hex_encode(&salt),
+        nonce: hex_encode(&nonce_bytes),
+        created_at,
+        author_id,
+        pubkey_hex,
+    };
+    let aad = serde_json::to_vec(&header).map_err(|e| format!("header encode failed: {e}"))?;
+    let key = derive_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
+        .map_err(|_| "cipher init failed".to_string())?;
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &seed[..],
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "encryption failed".to_string())?;
+    Ok(IdentityFile {
+        header,
+        ciphertext: hex_encode(&ciphertext),
+    })
+}
+
+/// Open an [`IdentityFile`] with `password`. A wrong password (or any tampered
+/// header field) is an AEAD tag failure.
+fn open_identity(file: &IdentityFile, password: &str) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
+    if file.header.version != IDENTITY_VERSION {
+        return Err(format!(
+            "unsupported identity version {}",
+            file.header.version
+        ));
+    }
+    if file.header.kdf != KDF_LABEL {
+        return Err(format!("unsupported kdf {}", file.header.kdf));
+    }
+    let salt_bytes = hex_decode(&file.header.salt)?;
+    let salt: [u8; SALT_LEN] = salt_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid salt length".to_string())?;
+    let nonce_vec = hex_decode(&file.header.nonce)?;
+    let nonce: [u8; NONCE_LEN] = nonce_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid nonce length".to_string())?;
+    let ciphertext = hex_decode(&file.ciphertext)?;
+    let aad = serde_json::to_vec(&file.header).map_err(|e| format!("header encode failed: {e}"))?;
+    let key = derive_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
+        .map_err(|_| "cipher init failed".to_string())?;
+    let plaintext = cipher
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "wrong password".to_string())?;
+    let seed: [u8; SEED_LEN] = plaintext
+        .as_slice()
+        .try_into()
+        .map_err(|_| "corrupt identity payload".to_string())?;
+    // Defense in depth: the header claims an author id; the seed must produce
+    // exactly that identity (a swapped header or swapped ciphertext is caught
+    // here even if both were re-sealed somehow).
+    let (author_id, pubkey_hex) = public_identity(&seed)?;
+    if author_id != file.header.author_id || pubkey_hex != file.header.pubkey_hex {
+        return Err("identity header does not match the decrypted seed".to_string());
+    }
+    Ok(Zeroizing::new(seed))
+}
+
+fn read_identity_file(path: &Path) -> Result<IdentityFile, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("identity file unreadable: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("identity file corrupt: {e}"))
+}
+
+/// Read the plaintext header without unlocking (for `status`).
+fn read_header(path: &Path) -> Option<IdentityHeader> {
+    read_identity_file(path).ok().map(|file| file.header)
+}
+
+/// Write the identity file atomically: temp file in the same directory, then
+/// rename over the target.
+fn write_identity_file(dir: &Path, path: &Path, file: &IdentityFile) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("identity dir not creatable: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("encode failed: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("identity write failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("identity rename failed: {e}"))?;
+    Ok(())
+}
+
+/// Build the status reply from disk + the in-memory slot. Never throws: a
+/// missing or corrupt file simply reads as "no readable author id".
+fn status_for(app: &AppHandle) -> IdentityStatus {
+    let path = match identity_path(app) {
+        Ok(path) => path,
+        Err(_) => {
+            return IdentityStatus {
+                exists: false,
+                unlocked: false,
+                author_id: None,
+                pubkey_hex: None,
+                profile_contract_id: None,
+            }
+        }
+    };
+    let exists = path.is_file();
+    let header = if exists { read_header(&path) } else { None };
+    let unlocked = lock_slot().is_some();
+    IdentityStatus {
+        exists,
+        unlocked,
+        author_id: header.as_ref().map(|h| h.author_id.clone()),
+        pubkey_hex: header.as_ref().map(|h| h.pubkey_hex.clone()),
+        profile_contract_id: None,
+    }
+}
+
+/// Sign one timeline post with the currently unlocked seed.
+///
+/// The id and the canonical payload come from `entei_freenet_contract`, so this
+/// signer and the contract verifier share one definition. Refuses over-cap
+/// inputs rather than truncating: the caller (`freenet-timeline.ts`) already
+/// clamps to the same byte caps, so an over-cap call is a bug worth surfacing.
+pub(crate) fn sign_post_with_seed(
+    seed: &[u8; SEED_LEN],
+    created_at: u64,
+    handle: &str,
+    message: &str,
+) -> Result<EnteiPost, String> {
+    if handle.trim().is_empty() || handle.len() > MAX_HANDLE_BYTES {
+        return Err(format!(
+            "handle must be 1..={MAX_HANDLE_BYTES} UTF-8 bytes"
+        ));
+    }
+    if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
+        return Err(format!(
+            "message must be 1..={MAX_MESSAGE_BYTES} UTF-8 bytes"
+        ));
+    }
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let author = author_id_for_keys(&verifying).ok_or_else(|| "author id derivation failed".to_string())?;
+    let pubkey_hex = hex_encode(&verifying.to_bytes());
+    let id = canonical_post_id(&author, created_at, message);
+    let payload = post_signing_payload(&id, created_at, &author, handle, message);
+    let sig = keys
+        .sign(POST_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    Ok(EnteiPost {
+        id,
+        author,
+        handle: handle.to_string(),
+        message: message.to_string(),
+        created_at,
+        pubkey: pubkey_hex,
+        sig: hex_encode(&sig.to_bytes()),
+    })
+}
+
+/* ------------------------------------------------------------------------ */
+/* IPC commands                                                              */
+/* ------------------------------------------------------------------------ */
+
+/// Public identity status. Contains no secret, so the web layer may journal it.
+#[tauri::command]
+pub fn freenet_identity_status(app: AppHandle) -> IdentityStatus {
+    status_for(&app)
+}
+
+/// Create a new identity: OS-random seed → encrypted file → unlocked in memory.
+/// Fails if an identity file already exists (never overwrites key material).
+///
+/// **Password-bearing command**: call through the raw `invoke`, not
+/// `tracedInvoke`, and never log the argument here.
+#[tauri::command]
+pub fn freenet_identity_create(
+    app: AppHandle,
+    password: String,
+) -> Result<IdentityStatus, String> {
+    if password.is_empty() {
+        return Err("password required".to_string());
+    }
+    let dir = identity_dir(&app)?;
+    let path = dir.join(IDENTITY_FILE);
+    if path.exists() {
+        return Err("identity already exists".to_string());
+    }
+    let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+    random_bytes(&mut seed[..])?;
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let file = seal_identity(&seed, &password, created_at)?;
+    write_identity_file(&dir, &path, &file)?;
+    *lock_slot() = Some(seed);
+    Ok(status_for(&app))
+}
+
+/// Unlock the identity with its password. A wrong password is an AEAD tag
+/// failure (`Err("wrong password")`) and leaves the slot untouched.
+///
+/// **Password-bearing command**: call through the raw `invoke`, not
+/// `tracedInvoke`, and never log the argument here.
+#[tauri::command]
+pub fn freenet_identity_unlock(
+    app: AppHandle,
+    password: String,
+) -> Result<IdentityStatus, String> {
+    if password.is_empty() {
+        return Err("password required".to_string());
+    }
+    let path = identity_path(&app)?;
+    if !path.is_file() {
+        return Err("no identity".to_string());
+    }
+    let file = read_identity_file(&path)?;
+    let seed = open_identity(&file, &password)?;
+    *lock_slot() = Some(seed);
+    Ok(status_for(&app))
+}
+
+/// Lock: wipe the unlocked seed from memory (`Zeroizing` zeroizes on drop).
+#[tauri::command]
+pub fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
+    *lock_slot() = None;
+    status_for(&app)
+}
+
+/// Sign a timeline post with the unlocked identity and return the complete
+/// wire post (`EnteiPost`) the contract will verify.
+#[tauri::command]
+pub fn freenet_timeline_sign_post(
+    created_at: u64,
+    handle: String,
+    message: String,
+) -> Result<EnteiPost, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_post_with_seed(seed, created_at, &handle, &message)
+}
+
+/* ------------------------------------------------------------------------ */
+/* Tests                                                                     */
+/* ------------------------------------------------------------------------ */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entei_freenet_contract::post_is_valid;
+
+    const SEED: [u8; SEED_LEN] = [0x5a; SEED_LEN];
+
+    #[test]
+    fn sealed_identity_round_trips_with_the_right_password() {
+        let file = seal_identity(&SEED, "correct horse battery staple", 1_730_000_000_000).unwrap();
+        assert_eq!(file.header.version, 1);
+        assert_eq!(file.header.kdf, KDF_LABEL);
+        assert_eq!(file.header.created_at, 1_730_000_000_000);
+        // The ciphertext is not the seed in disguise.
+        assert_ne!(hex_decode(&file.ciphertext).unwrap(), SEED.to_vec());
+
+        let opened = open_identity(&file, "correct horse battery staple").unwrap();
+        assert_eq!(&opened[..], &SEED[..]);
+    }
+
+    #[test]
+    fn a_wrong_password_is_rejected() {
+        let file = seal_identity(&SEED, "right-password", 1).unwrap();
+        assert!(open_identity(&file, "wrong-password").is_err());
+    }
+
+    #[test]
+    fn a_tampered_header_is_rejected_by_the_aad() {
+        let mut file = seal_identity(&SEED, "pw", 1).unwrap();
+        // Flip the timestamp: plaintext header changed → AAD mismatch → tag fail.
+        file.header.created_at += 1;
+        assert!(open_identity(&file, "pw").is_err());
+    }
+
+    #[test]
+    fn a_swapped_author_id_is_rejected() {
+        let mut file = seal_identity(&SEED, "pw", 1).unwrap();
+        file.header.author_id = "1".repeat(44);
+        assert!(open_identity(&file, "pw").is_err());
+    }
+
+    #[test]
+    fn the_header_fields_are_plaintext_and_match_the_seed() {
+        let file = seal_identity(&SEED, "pw", 42).unwrap();
+        let (author_id, pubkey_hex) = public_identity(&SEED).unwrap();
+        assert_eq!(file.header.author_id, author_id);
+        assert_eq!(file.header.pubkey_hex, pubkey_hex);
+        // On disk the header is readable without the password.
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("\"author_id\""));
+        assert!(json.contains("\"version\":1"));
+        assert!(!json.contains("correct"));
+        // The JSON round-trips through the struct (the flatten attribute).
+        let parsed: IdentityFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.header, file.header);
+        assert_eq!(parsed.ciphertext, file.ciphertext);
+    }
+
+    #[test]
+    fn two_seals_use_fresh_salt_and_nonce() {
+        let a = seal_identity(&SEED, "pw", 1).unwrap();
+        let b = seal_identity(&SEED, "pw", 1).unwrap();
+        assert_ne!(a.header.salt, b.header.salt);
+        assert_ne!(a.header.nonce, b.header.nonce);
+        assert_ne!(a.ciphertext, b.ciphertext);
+    }
+
+    #[test]
+    fn a_signed_post_satisfies_every_contract_rule() {
+        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは").unwrap();
+        assert!(post_is_valid(&post), "signed post must pass post_is_valid");
+        assert_eq!(post.handle, "@yosia");
+        assert_eq!(post.message, "こんにちは");
+        // Deterministic: the same input signs to the same id and author.
+        let again = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは").unwrap();
+        assert_eq!(post.id, again.id);
+        assert_eq!(post.author, again.author);
+        assert_eq!(post.pubkey, again.pubkey);
+        // Ed25519 is deterministic, so the signature is identical too.
+        assert_eq!(post.sig, again.sig);
+    }
+
+    #[test]
+    fn signing_refuses_over_cap_or_blank_inputs() {
+        assert!(sign_post_with_seed(&SEED, 1, "", "ok").is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "@x", "   ").is_err());
+        assert!(sign_post_with_seed(&SEED, 1, &"a".repeat(MAX_HANDLE_BYTES + 1), "ok").is_err());
+        assert!(
+            sign_post_with_seed(&SEED, 1, "@x", &"a".repeat(MAX_MESSAGE_BYTES + 1)).is_err()
+        );
+    }
+
+    #[test]
+    fn signing_rejects_a_locked_slot() {
+        // The pure signer never reads the slot; the command does. Clear the
+        // slot here and confirm the guard logic (no Tauri runtime needed since
+        // the command only touches the static).
+        *lock_slot() = None;
+        let err = freenet_timeline_sign_post(1, "@x".to_string(), "hi".to_string()).unwrap_err();
+        assert_eq!(err, "identity locked");
+    }
+
+    #[test]
+    fn a_different_seed_produces_a_different_author_and_pubkey() {
+        let a = sign_post_with_seed(&[0x11; SEED_LEN], 1, "@a", "x").unwrap();
+        let b = sign_post_with_seed(&[0x22; SEED_LEN], 1, "@a", "x").unwrap();
+        assert_ne!(a.author, b.author);
+        assert_ne!(a.pubkey, b.pubkey);
+        // The same body from two identities also yields two different ids.
+        assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn kdf_label_matches_the_argon2_defaults() {
+        let params = argon2::Params::DEFAULT;
+        assert_eq!(
+            KDF_LABEL,
+            format!(
+                "argon2id:m={},t={},p={}",
+                params.m_cost(),
+                params.t_cost(),
+                params.p_cost()
+            )
+        );
+    }
+
+    #[test]
+    fn the_identity_file_protects_against_a_corrupt_payload() {
+        let mut file = seal_identity(&SEED, "pw", 1).unwrap();
+        file.ciphertext = "00".repeat(16);
+        assert!(open_identity(&file, "pw").is_err());
+    }
+}

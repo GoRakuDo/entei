@@ -10,7 +10,15 @@
 //! [`MAX_POSTS`] entries:
 //!
 //! ```json
-//! [{"id":"<blake3 hex>","author":"@handle","message":"...","created_at":1730000000000}]
+//! [{
+//!   "id":"<hex: blake3(author || created_at_be || message)>",
+//!   "author":"<base58(key_set_id(\"entei identity v1\", keys))>",
+//!   "handle":"@yosia",
+//!   "message":"...",
+//!   "created_at":1730000000000,
+//!   "pubkey":"<hex: VerifyingKeySet::to_bytes()>",
+//!   "sig":"<hex: SignatureSet::to_bytes()>"
+//! }]
 //! ```
 //!
 //! `created_at` is epoch **milliseconds** (what the client sends and what
@@ -20,12 +28,26 @@
 //! wire. (An earlier revision of this doc said "seconds" while the client sent
 //! milliseconds; the code was always milliseconds and the doc was wrong.)
 //!
+//! ## Identity (docs/FREENET_SOCIAL_TIMELINE.md §10.3)
+//!
+//! Every post carries its author's verifying-key set (`pubkey`, hex) and a
+//! signature over the canonical payload built by [`post_signing_payload`]
+//! (`sig`, hex). `author` is no longer a free-form name: it is the base58 of
+//! [`freenet_crypto::key_set_id`] over the `b"entei identity v1"` domain, so the
+//! contract can recompute it from `pubkey` and reject a mismatch. The display
+//! name lives in the signed `handle` field.
+//!
+//! [`post_signing_payload`] is the ONE canonicalization: the contract verifies
+//! with it and `src-tauri` signs with it, so the two can never disagree (the
+//! JS layer never builds a payload itself).
+//!
 //! ## Delta
 //!
 //! A delta is either a single post object or an array of posts (`parse_posts`
 //! accepts both, so a full-state sync and a one-post delta share one code path).
-//! The client builds the `id` itself — this contract does not compute it, so a
-//! post's identity is whatever the author put in `id`.
+//! A delta that carries a post without the signature fields (the old v1 wire
+//! format) fails to deserialize and is rejected — there is no grace period,
+//! because adding the signature rotates the contract key anyway.
 //!
 //! ## Convergence
 //!
@@ -39,18 +61,8 @@
 //!
 //! Order-independence and idempotence hold because steps 1–3 are all functions
 //! of the merged *set*, not of the sequence it was folded in.
-//!
-//! ## Not implemented (deliberately)
-//!
-//! **Signatures / authorization are omitted** in this minimal contract. There is
-//! no `author` ↔ key binding, so a peer can currently publish a post under any
-//! `author` string, and nobody can stop it. Ordering, sizing and dedup are
-//! protected; *authorship* is not. The follow-up work is to parameterize the
-//! contract (or carry per-post signature bytes into [`EnteiPost`]) and reject any
-//! post whose signature does not verify against its claimed author key. Do that
-//! before the timeline is treated as non-forgeable — it changes the post wire
-//! format and therefore the contract key, so it is a deliberate rotation.
 
+use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,25 +87,60 @@ pub const MAX_POSTS: usize = 200;
 /// limit exists to bound a hostile or buggy peer, not to police the composer.
 pub const MAX_MESSAGE_BYTES: usize = 360;
 
-/// Upper bound on an author string, in UTF-8 bytes. A handle is a slug of a
-/// display name (`@kitsune_a9k2`), so 64 bytes is generous for any real name and
-/// far short of what a peer could otherwise stuff into the state.
+/// Upper bound on an `author` string (the base58 key-set id), in UTF-8 bytes.
+/// `key_set_id` is 32 bytes → 43–44 base58 characters, so 64 is generous.
 pub const MAX_AUTHOR_BYTES: usize = 64;
+
+/// Upper bound on a `handle` (the signed display name), in UTF-8 bytes.
+pub const MAX_HANDLE_BYTES: usize = 64;
+
+/// Upper bound on the hex-encoded verifying-key set (`pubkey`), in bytes.
+/// Ed25519 alone is 38 bytes → 76 hex chars; 128 leaves room for the tagged
+/// encoding's header without letting a peer stuff arbitrary bytes into state.
+pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
+
+/// Upper bound on the hex-encoded signature set (`sig`), in bytes.
+/// Ed25519 alone is 70 bytes → 140 hex chars; 512 leaves headroom for a future
+/// hybrid (Ed25519 + ML-DSA-65 is 3,385 bytes, which a rotation would raise
+/// this cap for along with [`REQUIRED_ALGS`]).
+pub const MAX_SIG_HEX_BYTES: usize = 512;
+
+/// The signature algorithms this contract requires for every post (v1: Ed25519
+/// only). Raising this to a hybrid set is a deliberate wire change that rotates
+/// the contract key (docs §10.2, §10.8).
+pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
+
+/// Domain for the author id (`author = base58(key_set_id(this, keys))`).
+pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
+
+/// Domain for the post signature (see [`post_signing_payload`]).
+pub const POST_DOMAIN: &[u8] = b"entei timeline post v1";
 
 /// One timeline post, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnteiPost {
-    /// Client-chosen identity. The client derives it (blake3 over the author,
-    /// message and timestamp) so the same post from two peers dedups.
+    /// Canonical identity: hex of `blake3(author ‖ created_at_be ‖ message)`.
+    /// Derived by [`canonical_post_id`] — the contract recomputes it and
+    /// rejects anything else, so two peers can never disagree on a post's id.
     pub id: String,
-    /// Author handle / display key, at most [`MAX_AUTHOR_BYTES`] UTF-8 bytes.
-    /// UNAUTHENTICATED — see the module docs.
+    /// Base58 of `key_set_id(b"entei identity v1", keys)`, at most
+    /// [`MAX_AUTHOR_BYTES`] UTF-8 bytes. Authenticated: the contract recomputes
+    /// it from `pubkey` and rejects a mismatch.
     pub author: String,
+    /// Display handle (signed, but self-declared), at most [`MAX_HANDLE_BYTES`]
+    /// UTF-8 bytes.
+    pub handle: String,
     /// Post body, at most [`MAX_MESSAGE_BYTES`] UTF-8 bytes.
     pub message: String,
     /// Unix epoch **milliseconds** (client clock). Used only for ordering, never
     /// for trust.
     pub created_at: u64,
+    /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding), at most
+    /// [`MAX_PUBKEY_HEX_BYTES`] bytes.
+    pub pubkey: String,
+    /// Hex of `SignatureSet::to_bytes()` (canonical encoding) over
+    /// [`post_signing_payload`], at most [`MAX_SIG_HEX_BYTES`] bytes.
+    pub sig: String,
 }
 
 /// The timeline contract. Stateless struct; all data lives in `State`.
@@ -116,25 +163,206 @@ fn post_wins(candidate: &EnteiPost, current: &EnteiPost) -> bool {
         > (current.created_at, &current.author, &current.message)
 }
 
-/// A post is well-formed iff:
+const BASE58_ALPHABET: &[u8; 58] =
+    b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Base58 (Bitcoin alphabet) encode — the same alphabet the Freenet node uses
+/// for contract ids. Self-contained (20 lines) rather than a new dependency:
+/// the contract graph stays exactly what `Cargo.lock` pins.
+pub fn base58_encode(bytes: &[u8]) -> String {
+    let zeros = bytes.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(bytes.len() * 138 / 100 + 1);
+    for &byte in bytes {
+        let mut carry = byte as u32;
+        for digit in digits.iter_mut() {
+            carry += (*digit as u32) << 8;
+            *digit = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(zeros + digits.len());
+    for _ in 0..zeros {
+        out.push('1');
+    }
+    for &digit in digits.iter().rev() {
+        out.push(BASE58_ALPHABET[digit as usize] as char);
+    }
+    out
+}
+
+/// Lowercase hex encode.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Lowercase (or uppercase) hex decode; `None` on odd length or non-hex bytes.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The canonical post id: hex of `blake3(author ‖ created_at_be ‖ message)`.
 ///
-/// - its `id` is non-empty after trimming — this keeps an empty id from
-///   collapsing every future post into one dedup slot;
-/// - its `author` is non-empty after trimming and at most
-///   [`MAX_AUTHOR_BYTES`] bytes;
-/// - its `message` is non-empty after trimming and at most
-///   [`MAX_MESSAGE_BYTES`] bytes.
+/// `created_at` is 8 big-endian bytes. The contract recomputes this for every
+/// post and rejects a mismatch, so a peer cannot pick an id that does not
+/// commit to the author, timestamp, and body.
+pub fn canonical_post_id(author: &str, created_at: u64, message: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(author.as_bytes());
+    hasher.update(&created_at.to_be_bytes());
+    hasher.update(message.as_bytes());
+    hex_encode(hasher.finalize().as_bytes())
+}
+
+/// The canonical signing payload for a post (docs §10.3):
 ///
-/// The byte caps are what stop one peer from making every replica hold an
-/// arbitrarily large state: `MAX_POSTS` bounds the count, these bound the size.
+/// ```text
+/// payload = u32be len(id)      || id
+///         || u64be created_at
+///         || u32be len(author)  || author
+///         || u32be len(handle)  || handle
+///         || u32be len(message) || message
+/// ```
+///
+/// The single source of truth for both sides: `src-tauri` signs exactly these
+/// bytes and the contract verifies exactly these bytes. The JS layer never
+/// builds a payload.
+///
+/// `pubkey` is deliberately not in the payload: the contract recomputes
+/// `author` from the key set, so swapping the key set changes `author` (which
+/// is in the payload) and breaks the signature.
+pub fn post_signing_payload(
+    id: &str,
+    created_at: u64,
+    author: &str,
+    handle: &str,
+    message: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        4 + id.len() + 8 + 4 + author.len() + 4 + handle.len() + 4 + message.len(),
+    );
+    fn push(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    push(&mut out, id.as_bytes());
+    out.extend_from_slice(&created_at.to_be_bytes());
+    push(&mut out, author.as_bytes());
+    push(&mut out, handle.as_bytes());
+    push(&mut out, message.as_bytes());
+    out
+}
+
+/// The `author` id for a verifying-key set: base58 of
+/// `key_set_id(b"entei identity v1", keys)`. `None` only if the domain were
+/// invalid (it never is — this is a constant).
+pub fn author_id_for_keys(keys: &VerifyingKeySet) -> Option<String> {
+    key_set_id(AUTHOR_DOMAIN, keys)
+        .ok()
+        .map(|id| base58_encode(&id))
+}
+
+/// A post is well-formed and authentic iff ALL of these hold (fail-closed):
+///
+/// 1. `pubkey` decodes as a canonical `VerifyingKeySet`;
+/// 2. `author == base58(key_set_id("entei identity v1", keys))`;
+/// 3. `sig` decodes as a canonical `SignatureSet` and
+///    `verify_exact(REQUIRED_ALGS, POST_DOMAIN, payload, sigs)` passes;
+/// 4. `id == canonical_post_id(author, created_at, message)`;
+/// 5. byte caps: `message <= 360`, `handle <= 64`, `author <= 64`,
+///    `pubkey <= 128` hex chars, `sig <= 512` hex chars, all non-empty;
+/// 6. the id is non-empty (implied by 4) and the body/handle are non-empty.
+///
+/// The cheap checks run before any signature verification so a hostile peer
+/// cannot make a replica spend Ed25519 time on a malformed post.
 pub fn post_is_valid(post: &EnteiPost) -> bool {
+    // 5/6 — cheap structural checks first.
+    if post.id.trim().is_empty() {
+        return false;
+    }
     let author = post.author.trim();
+    let handle = post.handle.trim();
     let message = post.message.trim();
-    !post.id.trim().is_empty()
-        && !author.is_empty()
-        && author.len() <= MAX_AUTHOR_BYTES
-        && !message.is_empty()
-        && message.len() <= MAX_MESSAGE_BYTES
+    if author.is_empty() || post.author.len() > MAX_AUTHOR_BYTES {
+        return false;
+    }
+    if handle.is_empty() || post.handle.len() > MAX_HANDLE_BYTES {
+        return false;
+    }
+    if message.is_empty() || post.message.len() > MAX_MESSAGE_BYTES {
+        return false;
+    }
+    if post.pubkey.is_empty() || post.pubkey.len() > MAX_PUBKEY_HEX_BYTES {
+        return false;
+    }
+    if post.sig.is_empty() || post.sig.len() > MAX_SIG_HEX_BYTES {
+        return false;
+    }
+    // 4 — canonical id.
+    if post.id != canonical_post_id(&post.author, post.created_at, &post.message) {
+        return false;
+    }
+    // 1 — pubkey decodes and re-encodes to the same canonical hex.
+    let Some(pubkey_bytes) = hex_decode(&post.pubkey) else {
+        return false;
+    };
+    let Ok(keys) = VerifyingKeySet::from_bytes(&pubkey_bytes) else {
+        return false;
+    };
+    if hex_encode(&keys.to_bytes()) != post.pubkey {
+        return false;
+    }
+    // 2 — author is the key-set id.
+    if author_id_for_keys(&keys).as_deref() != Some(post.author.as_str()) {
+        return false;
+    }
+    // 3 — signature decodes canonically and verifies exactly.
+    let Some(sig_bytes) = hex_decode(&post.sig) else {
+        return false;
+    };
+    let Ok(sigs) = SignatureSet::from_bytes(&sig_bytes) else {
+        return false;
+    };
+    if hex_encode(&sigs.to_bytes()) != post.sig {
+        return false;
+    }
+    let payload = post_signing_payload(
+        &post.id,
+        post.created_at,
+        &post.author,
+        &post.handle,
+        &post.message,
+    );
+    keys.verify_exact(REQUIRED_ALGS, POST_DOMAIN, &payload, &sigs)
+        .is_ok()
 }
 
 fn posts_are_valid(posts: &[EnteiPost]) -> bool {
@@ -144,6 +372,10 @@ fn posts_are_valid(posts: &[EnteiPost]) -> bool {
 /// Decode post bytes. Accepts a JSON array (state / batched delta) or a single
 /// JSON object (the one-post delta the client sends). Empty bytes decode to an
 /// empty set so an uninitialized contract can be updated in place.
+///
+/// A post missing any signature field (the old v1 wire format) fails to
+/// deserialize and therefore rejects the whole delta (`ContractError::Deser`) —
+/// deliberately no grace period: the signature change rotates the contract key.
 pub fn parse_posts(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -157,10 +389,11 @@ pub fn parse_posts(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
 }
 
 /// Validate delta bytes (a post object or a post array) and return the posts.
-/// Same rules as `validate_state`, applied to the incoming side. An oversized or
-/// otherwise invalid post fails the whole delta closed ([`ContractError::InvalidDelta`])
-/// rather than being silently dropped: a peer sending it is misbehaving, and
-/// dropping would make two replicas disagree on what the delta meant.
+/// Same rules as `validate_state`, applied to the incoming side. A single
+/// invalid or forged post fails the whole delta closed
+/// ([`ContractError::InvalidDelta`]) rather than being silently dropped: a peer
+/// sending it is misbehaving, and dropping would make two replicas disagree on
+/// what the delta meant.
 pub fn validate_delta(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
     let posts = parse_posts(bytes)?;
     if !posts_are_valid(&posts) {

@@ -99,10 +99,13 @@ import {
   freenetPostToTimelinePost,
   mergeFeedPosts,
   mergeRemotePosts,
-  timelinePostToFreenetPost,
   utf8Length,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
+import {
+  fetchFreenetIdentityStatus,
+  signFreenetPost,
+} from '@/features/timeline/freenet-identity';
 
 interface LocalAuthor {
   name: string;
@@ -671,15 +674,33 @@ export default function TimelineFeed() {
    * Best-effort mirror of a local post onto the Freenet contract. The local
    * write is already committed by the time this runs, so a failure (no node, a
    * dropped socket) is silently ignored instead of rolling the publish back.
+   *
+   * Signing is done in Rust (docs §10.3/§10.4): the JS layer never builds the
+   * canonical payload, it hands over the public fields and publishes the wire
+   * post the identity command returns. Without an unlocked identity the post
+   * stays local-only — no toast, just a `freenet_publish_no_identity` trace.
    */
   const publishToFreenet = useCallback((post: TimelinePost) => {
     const client = freenetRef.current;
     if (client === null) return;
-    void client
-      .publishPost(timelinePostToFreenetPost(post))
-      .then((published) => {
-        trace('home', 'freenet_publish', { postId: post.id, published });
+    void (async () => {
+      const status = await fetchFreenetIdentityStatus();
+      if (status === null || !status.unlocked) {
+        trace('home', 'freenet_publish_no_identity', { postId: post.id });
+        return;
+      }
+      const signed = await signFreenetPost({
+        created_at: post.createdAt,
+        handle: post.authorHandle,
+        message: post.message,
       });
+      if (signed === null) {
+        trace('home', 'freenet_sign_failed', { postId: post.id });
+        return;
+      }
+      const published = await client.publishPost(signed);
+      trace('home', 'freenet_publish', { postId: post.id, published });
+    })();
   }, []);
 
   const handlePublish = useCallback(

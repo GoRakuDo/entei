@@ -707,5 +707,7 @@ export const en: Dictionary = {
     mockModeNew: 'New',
     mockModeRestore: 'Restore',
     discordAuthFailed: 'Discord sign-in failed. Please try again.',
+    identityCreateFailed: 'Could not create your Freenet identity. Please try again.',
+    identityUnlockFailed: 'Could not unlock your Freenet identity. Check your password.',
   },
 };

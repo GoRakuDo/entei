@@ -23,6 +23,15 @@ export const FREENET_MAX_MESSAGE_BYTES = 360;
 /** Contract cap for `author` (`MAX_AUTHOR_BYTES`). */
 export const FREENET_MAX_AUTHOR_BYTES = 64;
 
+/** Contract cap for `handle` (`MAX_HANDLE_BYTES`) — the signed display name. */
+export const FREENET_MAX_HANDLE_BYTES = 64;
+
+/** Contract cap for the hex `pubkey` (`MAX_PUBKEY_HEX_BYTES`). */
+export const FREENET_MAX_PUBKEY_HEX_BYTES = 128;
+
+/** Contract cap for the hex `sig` (`MAX_SIG_HEX_BYTES`). */
+export const FREENET_MAX_SIG_HEX_BYTES = 512;
+
 const textEncoder = new TextEncoder();
 
 /** UTF-8 byte length of `value`. */

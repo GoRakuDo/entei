@@ -706,5 +706,7 @@ export const id: Dictionary = {
     mockModeNew: 'Baru',
     mockModeRestore: 'Pulihkan',
     discordAuthFailed: 'Gagal masuk dengan Discord. Silakan coba lagi.',
+    identityCreateFailed: 'Gagal membuat identitas Freenet. Silakan coba lagi.',
+    identityUnlockFailed: 'Gagal membuka kunci identitas Freenet. Periksa kata sandi Anda.',
   },
 };

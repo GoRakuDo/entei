@@ -66,6 +66,21 @@ base64 = "0.22"
 # OS CSPRNG for the verifier/state (no PRNG state to seed or keep).
 getrandom = "0.3"
 
+# Freenet identity (src/freenet_identity.rs): Argon2id + XChaCha20-Poly1305
+# sealing of the 32-byte master seed, and the shared signing payload / wire
+# types of the timeline contract. Every crate below is ALREADY in
+# src-tauri/Cargo.lock (`freenet` pulls them today) — declaring them only pins
+# the versions this crate compiles against and adds no new dependency.
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = [
+    "alloc",
+] }
+zeroize = "1.9"
+entei-freenet-contract = { path = "../crates/entei-freenet-contract" }
+# Same version as the `freenet` dependency below, so the signer and the
+# contract verifier share one wire format (`KeySetId`, `VerifyingKeySet`).
+freenet-crypto = "=0.1.0"
+
 # Contract/state types for the embedded timeline contract: `freenet_node.rs`
 # needs them to PUT the bundled WASM and to assert (in tests) that the committed
 # artifact still hashes to the contract id the web layer dials. Same version as

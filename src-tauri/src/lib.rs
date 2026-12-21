@@ -1,4 +1,5 @@
 mod discord_oauth;
+mod freenet_identity;
 mod freenet_node;
 mod trace;
 
@@ -180,6 +181,15 @@ pub fn run() {
             // `plugin:` commands, for a remote origin, or when the app HAS a
             // permission manifest).
             discord_oauth::discord_oauth_start,
+            // Freenet identity (docs/FREENET_SOCIAL_TIMELINE.md §10.4): the
+            // local signing key used by the timeline. `create`/`unlock` take a
+            // password, so the web layer calls them through the RAW `invoke`
+            // (never `tracedInvoke`) and these commands never journal args.
+            freenet_identity::freenet_identity_status,
+            freenet_identity::freenet_identity_create,
+            freenet_identity::freenet_identity_unlock,
+            freenet_identity::freenet_identity_lock,
+            freenet_identity::freenet_timeline_sign_post,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).

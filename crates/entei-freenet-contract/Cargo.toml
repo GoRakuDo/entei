@@ -13,6 +13,11 @@ repository = "https://github.com/GoRakuDo/entei"
 # Contract keys are derived from the code hash, so any change here rotates every
 # deployed contract key.
 freenet-stdlib = { version = "0.12.4", features = ["contract"] }
+# Signature verification (`key_set_id`, `VerifyingKeySet`, `SignatureSet`).
+# Pinned to the version in the `freenet` dependency graph (`crates/freenet-core`)
+# so the app and the contract verify with the same wire format. `no_std` with
+# default features, so it builds for wasm32-unknown-unknown with no RNG linked.
+freenet-crypto = "=0.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
