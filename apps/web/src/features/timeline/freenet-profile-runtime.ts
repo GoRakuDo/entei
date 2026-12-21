@@ -31,11 +31,9 @@ import { resolveIdentityHandle } from './freenet-identity-handle';
 import { deriveHandle } from './timeline-store';
 import {
   FreenetProfileClient,
-  chooseNewerProfile,
   parseFreenetProfile,
-  profileDisplayFrom,
   publishOwnProfile,
-  shouldFetchProfile,
+  resolveFeedProfiles,
   type CachedFreenetProfile,
   type FreenetProfile,
   type ProfileDisplay,
@@ -104,6 +102,15 @@ async function readCachedProfiles(
   return byAuthor;
 }
 
+/**
+ * Persist one fetched/published profile.
+ *
+ * The DISPLAY values come from `row` (already normalized by
+ * `profileDisplayFrom`: an empty `display_name` falls back to the handle, and the
+ * handle reads `@…`), never from the raw signed fields. Writing them raw made a
+ * profile with an empty `display_name` render as a nameless card on every later
+ * launch — and an equal version is never re-fetched, so it could not heal.
+ */
 async function storeProfile(
   row: CachedFreenetProfile,
   profile: FreenetProfile,
@@ -112,9 +119,9 @@ async function storeProfile(
   try {
     await dbUpsertFreenetProfile({
       authorId: row.authorId,
-      version: profile.version,
-      handle: profile.handle,
-      displayName: profile.display_name,
+      version: row.version,
+      handle: row.handle,
+      displayName: row.displayName,
       bio: profile.bio,
       avatarMime: profile.avatar_mime,
       avatarBase64: profile.avatar,
@@ -131,39 +138,23 @@ async function storeProfile(
 }
 
 /**
- * Resolve the display fields for a set of authors.
+ * Resolve the display fields for a set of authors (docs §10.5).
  *
- * Order (docs §10.5): cached rows are used immediately, only missing or stale
- * ones cost a GET, a GET never downgrades a newer cached version, and an author
- * with neither keeps whatever the caller passes to `postDisplay` (the signed
- * `handle`).
+ * The rules live in `resolveFeedProfiles` (pure, tested); this only supplies the
+ * real ports: the SQLite cache, the Rust instance-id derivation and the WS GET.
  */
 export async function loadFeedProfiles(
   authorIds: readonly string[],
   now: number = Date.now(),
 ): Promise<Map<string, ProfileDisplay>> {
-  const display = new Map<string, ProfileDisplay>();
-  if (!profileRuntimeAvailable()) return display;
-  const unique = [...new Set(authorIds.filter((id) => id.length > 0))];
-  if (unique.length === 0) return display;
-
-  const cached = await readCachedProfiles(unique);
-  for (const [authorId, row] of cached) {
-    display.set(authorId, { name: row.displayName, handle: row.handle });
-  }
-
-  for (const authorId of unique) {
-    if (!shouldFetchProfile(cached.get(authorId), now)) continue;
-    const instanceId = await freenetProfileContractId(authorId);
-    if (instanceId === null) continue;
-    const profile = await profileClient().getProfile(instanceId);
-    if (profile === null) continue;
-    const next = chooseNewerProfile(cached.get(authorId) ?? null, profile, authorId, now);
-    if (next === null) continue;
-    display.set(authorId, profileDisplayFrom(profile));
-    void storeProfile(next, profile);
-  }
-  return display;
+  if (!profileRuntimeAvailable()) return new Map();
+  return resolveFeedProfiles(authorIds, {
+    readCache: async (ids) => [...(await readCachedProfiles(ids)).values()],
+    contractIdFor: freenetProfileContractId,
+    getProfile: (instanceId) => profileClient().getProfile(instanceId),
+    storeProfile: (row, profile) => storeProfile(row, profile),
+    now: () => now,
+  });
 }
 
 /** Read one profile's cached version, for the `version + 1` of a publish. */
@@ -173,12 +164,35 @@ async function cachedVersion(authorId: string): Promise<number | null> {
 }
 
 /**
+ * One publish at a time: the version read, the signing and the send are a single
+ * critical section.
+ *
+ * Without it, two saves in a row both read version N and both sign N+1 — the
+ * contract rejects the second (strict monotonicity) while `publishProfile` would
+ * still have reported success, so the UI would claim a publish that never landed.
+ */
+let publishQueue: Promise<unknown> = Promise.resolve();
+
+/**
  * Sign and publish this device's profile after a local save.
  *
  * Called from the profile editor; returns the outcome so a caller (or a test)
  * can tell "published" from the silent skips. Never throws.
  */
-export async function publishLocalProfileToFreenet(profile: {
+export function publishLocalProfileToFreenet(profile: {
+  name: string;
+  bio: string;
+  avatar: string;
+}): Promise<PublishOwnProfileOutcome> {
+  const run = publishQueue.then(() => publishProfileNow(profile));
+  publishQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function publishProfileNow(profile: {
   name: string;
   bio: string;
   avatar: string;

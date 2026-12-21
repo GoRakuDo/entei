@@ -2839,9 +2839,10 @@ export interface DbUserProfile {
 /**
  * One cached Freenet profile (docs `FREENET_SOCIAL_TIMELINE.md` §10.5).
  *
- * `version` is the profile contract's monotonic revision, `avatar` the decoded
- * image bytes of the cached state (unused by ②, kept for avatar sharing), and
- * `fetchedAt` the freshness stamp the cache uses to decide whether to GET again.
+ * `version` is the profile contract's monotonic revision and `fetchedAt` the
+ * freshness stamp the cache uses to decide whether to GET again. The `avatar`
+ * column is written but NOT read (③ is unimplemented): projecting it would ship
+ * a 64 KiB byte array as JSON on every cache lookup.
  */
 export interface DbFreenetProfileRow {
   authorId: string;
@@ -2850,7 +2851,6 @@ export interface DbFreenetProfileRow {
   displayName: string;
   bio: string;
   avatarMime: string;
-  avatar: number[] | null;
   fetchedAt: number;
 }
 

@@ -557,6 +557,18 @@ fn sample_freenet_profile(author_id: &str, version: i64, name: &str) -> FreenetP
     }
 }
 
+/// The avatar BLOB, read straight from the column: it is deliberately NOT part
+/// of `FreenetProfileRow` (the feed does not read it yet, and returning 64 KiB
+/// as a JSON array on every cache lookup would be pure IPC weight).
+fn stored_avatar(c: &rusqlite::Connection, author_id: &str) -> Option<Vec<u8>> {
+    c.query_row(
+        "SELECT avatar FROM freenet_profiles WHERE author_id = ?1",
+        [author_id],
+        |row| row.get(0),
+    )
+    .expect("row must exist")
+}
+
 #[test]
 fn freenet_profile_upsert_round_trips_and_decodes_the_avatar_blob() {
     let c = conn();
@@ -565,8 +577,9 @@ fn freenet_profile_upsert_round_trips_and_decodes_the_avatar_blob() {
     assert_eq!(stored.author_id, "author-a");
     assert_eq!(stored.version, 1);
     assert_eq!(stored.display_name, "Yosia");
-    // The wire's base64 is decoded into real bytes in the BLOB column.
-    assert_eq!(stored.avatar.as_deref(), Some(&b"Man"[..]));
+    // The wire's base64 is decoded into real bytes in the BLOB column (even
+    // though the row projection no longer carries it).
+    assert_eq!(stored_avatar(&c, "author-a").as_deref(), Some(&b"Man"[..]));
 
     // A newer version replaces the row rather than adding one.
     let updated = store::upsert_freenet_profile(&c, sample_freenet_profile("author-a", 2, "Renamed"))
@@ -599,7 +612,8 @@ fn a_profile_without_an_avatar_stores_a_null_blob() {
     let mut input = sample_freenet_profile("author-c", 1, "C");
     input.avatar_base64 = None;
     let stored = store::upsert_freenet_profile(&c, input).unwrap();
-    assert!(stored.avatar.is_none());
+    assert_eq!(stored.author_id, "author-c");
+    assert!(stored_avatar(&c, "author-c").is_none());
 }
 
 #[test]

@@ -227,6 +227,12 @@ export function shouldFetchProfile(
  * The row to keep when a GET returns `fetched`: the newer version wins, and an
  * equal or older version changes nothing (the contract refuses those anyway, so
  * receiving one means the network is behind this cache).
+ *
+ * The row carries the DISPLAY values (docs: an empty `display_name` falls back to
+ * the handle, and the handle always reads `@…`), because the cache is what the
+ * feed shows on the next launch. Normalizing only on the live path would make a
+ * signed-but-empty `display_name` render as a nameless card forever: the row
+ * would be stored raw and an equal version never re-fetches it.
  */
 export function chooseNewerProfile(
   cached: CachedFreenetProfile | null,
@@ -235,13 +241,70 @@ export function chooseNewerProfile(
   nowMs: number,
 ): CachedFreenetProfile | null {
   if (cached !== null && fetched.version <= cached.version) return null;
+  const display = profileDisplayFrom(fetched);
   return {
     authorId,
     version: fetched.version,
-    handle: fetched.handle,
-    displayName: profileDisplayFrom(fetched).name,
+    handle: display.handle,
+    displayName: display.name,
     fetchedAt: nowMs,
   };
+}
+
+/**
+ * Resolve the display fields for a set of authors (docs §10.5).
+ *
+ * Order: cached rows are used immediately, only missing or stale ones cost a
+ * GET, a GET never downgrades a newer cached version, and an author with neither
+ * is simply absent — the caller then keeps the post's signed `handle`
+ * ([`postDisplay`]).
+ *
+ * The ports are injected so this stays testable without a node or a database;
+ * `freenet-profile-runtime.ts` supplies the real ones.
+ */
+export interface FeedProfileDeps {
+  /** Cached rows for these authors (unknown authors are simply absent). */
+  readCache: (authorIds: readonly string[]) => Promise<readonly CachedFreenetProfile[]>;
+  /** `freenet_profile_contract_id` — JS cannot derive the instance id. */
+  contractIdFor: (authorId: string) => Promise<string | null>;
+  /** One serialized GET against the profile contract. */
+  getProfile: (instanceId: string) => Promise<FreenetProfile | null>;
+  /** Persist a fetched row (the display values are already normalized). */
+  storeProfile: (row: CachedFreenetProfile, profile: FreenetProfile) => void | Promise<void>;
+  now?: () => number;
+  ttlMs?: number;
+}
+
+export async function resolveFeedProfiles(
+  authorIds: readonly string[],
+  deps: FeedProfileDeps,
+): Promise<Map<string, ProfileDisplay>> {
+  const now = deps.now ?? Date.now;
+  const nowMs = now();
+  const display = new Map<string, ProfileDisplay>();
+  const unique = [...new Set(authorIds.filter((id) => id.length > 0))];
+  if (unique.length === 0) return display;
+
+  const byAuthor = new Map<string, CachedFreenetProfile>();
+  for (const row of await deps.readCache(unique)) byAuthor.set(row.authorId, row);
+  // A cached row is displayed as stored: the row already holds the normalized
+  // display values (see `chooseNewerProfile`), so both paths agree.
+  for (const [authorId, row] of byAuthor) {
+    display.set(authorId, { name: row.displayName, handle: row.handle });
+  }
+
+  for (const authorId of unique) {
+    if (!shouldFetchProfile(byAuthor.get(authorId), nowMs, deps.ttlMs)) continue;
+    const instanceId = await deps.contractIdFor(authorId);
+    if (instanceId === null) continue;
+    const profile = await deps.getProfile(instanceId);
+    if (profile === null) continue;
+    const next = chooseNewerProfile(byAuthor.get(authorId) ?? null, profile, authorId, nowMs);
+    if (next === null) continue;
+    display.set(authorId, profileDisplayFrom(profile));
+    await deps.storeProfile(next, profile);
+  }
+  return display;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -585,12 +648,13 @@ export async function publishOwnProfile(
     });
     return 'publish-failed';
   }
+  const display = profileDisplayFrom(signed);
   await deps.storeProfile(
     {
       authorId: status.authorId,
       version: signed.version,
-      handle: signed.handle,
-      displayName: profileDisplayFrom(signed).name,
+      handle: display.handle,
+      displayName: display.name,
       fetchedAt: now(),
     },
     signed,

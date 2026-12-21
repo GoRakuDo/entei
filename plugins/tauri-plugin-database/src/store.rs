@@ -506,8 +506,11 @@ pub fn upsert_profile(conn: &Connection, profile: UserProfileInput) -> rusqlite:
 // Freenet profiles (docs FREENET_SOCIAL_TIMELINE.md §10.5)
 // ---------------------------------------------------------------------------
 
+/// Projection used by every read path. `avatar` is intentionally absent: the
+/// feed does not read it yet, and shipping a 64 KiB blob as a JSON array on
+/// every cache lookup is pure IPC weight (the column is still written).
 const FREENET_PROFILE_COLS: &str =
-    "author_id, version, handle, display_name, bio, avatar_mime, avatar, fetched_at";
+    "author_id, version, handle, display_name, bio, avatar_mime, fetched_at";
 
 fn row_to_freenet_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<FreenetProfileRow> {
     Ok(FreenetProfileRow {
@@ -517,8 +520,7 @@ fn row_to_freenet_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<FreenetPr
         display_name: row.get(3)?,
         bio: row.get(4)?,
         avatar_mime: row.get(5)?,
-        avatar: row.get(6)?,
-        fetched_at: row.get(7)?,
+        fetched_at: row.get(6)?,
     })
 }
 

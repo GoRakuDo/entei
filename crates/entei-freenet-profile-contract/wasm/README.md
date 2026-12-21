@@ -41,7 +41,10 @@ identity id なので、**instance id は利用者ごとに違う**。それで�
 cargo test --manifest-path crates/entei-freenet-profile-contract/Cargo.toml
 
 # 2. WASM をビルド（--release 必須。debug WASM はノードの PUT が拒否する）
-cargo build --target wasm32-unknown-unknown --release \
+#    `cargo build` ではなく `cargo rustc --crate-type cdylib` を使う:
+#    crate-type に cdylib を書くと、この crate の rlib がハッシュ無しの名前で
+#    出力され、src-tauri のビルドと衝突する（Cargo.toml の [lib] のコメント参照）。
+cargo rustc --target wasm32-unknown-unknown --release --crate-type cdylib \
   --manifest-path crates/entei-freenet-profile-contract/Cargo.toml
 
 # 3. 同梱用に差し替え

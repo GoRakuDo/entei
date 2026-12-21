@@ -773,7 +773,7 @@ mod tests {
         // Frozen value: `base58(BLAKE3(code_hash ‖ parameters))` over the
         // committed WASM. It changes only when the profile WASM is rebuilt, and
         // then this pin is the reminder that every profile instance id moved.
-        assert_eq!(derived, "9Qb5nR9V1QfnZweGmkEUfxZh9KWoUBSVCDyERgQvmthT");
+        assert_eq!(derived, "9Fv8KMvXZ2QqCNTgny8xqny4Kg4mjRBe7a7ck4Hg7gCf");
 
         // A different identity is a different instance: that is what makes the
         // contract single-writer per user.

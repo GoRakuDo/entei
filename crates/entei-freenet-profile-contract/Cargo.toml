@@ -24,7 +24,7 @@ serde_json = "1"
 [lib]
 # `cdylib` is the Freenet contract artifact. `rlib` is added so `tests/` can
 # link the crate as a normal library (integration tests cannot link a cdylib).
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["freenet-main-contract"]

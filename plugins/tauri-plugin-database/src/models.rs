@@ -166,6 +166,11 @@ pub struct KvEntry {
 /// A row is a snapshot of another identity's signed profile contract state:
 /// `version` is the contract's monotonic revision, so a fetch whose version is
 /// not newer than this row changes nothing.
+///
+/// The `avatar` column is deliberately NOT projected: the feed never reads it
+/// yet (③ is unimplemented), and returning a 64 KiB blob as a JSON array on
+/// every cache read would be pure IPC weight. The column is still written
+/// (see [`FreenetProfileInput::avatar_base64`]) so ③ starts from real data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FreenetProfileRow {
@@ -180,8 +185,6 @@ pub struct FreenetProfileRow {
     pub bio: String,
     /// MIME type of the avatar, empty when there is none.
     pub avatar_mime: String,
-    /// Decoded avatar bytes (64 KiB cap enforced by the contract).
-    pub avatar: Option<Vec<u8>>,
     /// When this row was written (epoch ms) — the cache freshness stamp.
     pub fetched_at: i64,
 }

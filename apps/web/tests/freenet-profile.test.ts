@@ -24,6 +24,7 @@ import {
   profileDisplayFrom,
   publicAvatarPayload,
   publishOwnProfile,
+  resolveFeedProfiles,
   shouldFetchProfile,
   type CachedFreenetProfile,
   type FreenetProfile,
@@ -250,6 +251,149 @@ describe('publicAvatarPayload', () => {
       mime: '',
     });
     expect(publicAvatarPayload('')).toEqual({ base64: null, mime: '' });
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Feed resolution (cache + GET)                                            */
+/* ------------------------------------------------------------------------ */
+
+describe('resolveFeedProfiles', () => {
+  const now = 1_730_000_000_000;
+
+  function harness(options: {
+    rows?: CachedFreenetProfile[];
+    fetched?: FreenetProfile | null;
+    instanceId?: string | null;
+  } = {}) {
+    const stored: CachedFreenetProfile[] = [];
+    const getCalls: string[] = [];
+    const rows = options.rows ?? [];
+    const deps = {
+      readCache: async (authorIds: readonly string[]) =>
+        rows.filter((row) => authorIds.includes(row.authorId)),
+      contractIdFor: async () => (options.instanceId === undefined ? INSTANCE : options.instanceId),
+      getProfile: async (instanceId: string) => {
+        getCalls.push(instanceId);
+        return options.fetched === undefined ? profile() : options.fetched;
+      },
+      storeProfile: (row: CachedFreenetProfile) => {
+        stored.push(row);
+      },
+      now: () => now,
+    };
+    return { deps, stored, getCalls };
+  }
+
+  it('shows a cached row without asking the node', async () => {
+    const h = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 4,
+          handle: '@cached',
+          displayName: 'Cached Name',
+          fetchedAt: now - 1_000,
+        },
+      ],
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'Cached Name', handle: '@cached' });
+    expect(h.getCalls).toHaveLength(0);
+  });
+
+  it('fetches a missing author and stores NORMALIZED display values', async () => {
+    // The regression this exists for: a signed `display_name` that is empty.
+    // Storing it raw made the feed show a nameless card on the next launch, and
+    // an equal version is never re-fetched, so it could not heal.
+    const h = harness({
+      fetched: profile({ version: 3, handle: 'yosia', display_name: '' }),
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(h.getCalls).toEqual([INSTANCE]);
+    expect(resolved.get(AUTHOR)).toEqual({ name: '@yosia', handle: '@yosia' });
+    // What gets cached is the same normalized pair the live path shows.
+    expect(h.stored).toHaveLength(1);
+    expect(h.stored[0]?.displayName).toBe('@yosia');
+    expect(h.stored[0]?.handle).toBe('@yosia');
+    expect(h.stored[0]?.version).toBe(3);
+  });
+
+  it('re-reads the normalized row on the next launch and shows the same name', async () => {
+    // Second pass over the cache only (no GET): the stored row must render
+    // identically, which is what "normalize once, at write time" guarantees.
+    const h = harness({
+      fetched: profile({ version: 3, handle: 'yosia', display_name: '' }),
+    });
+    await resolveFeedProfiles([AUTHOR], h.deps);
+    const cachedRow = h.stored[0] as CachedFreenetProfile;
+
+    const second = harness({ rows: [cachedRow] });
+    const resolved = await resolveFeedProfiles([AUTHOR], second.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: '@yosia', handle: '@yosia' });
+    expect(second.getCalls).toHaveLength(0);
+  });
+
+  it('keeps a cached display name when the profile has one', async () => {
+    const h = harness({ fetched: profile({ version: 2, display_name: 'Yosia' }) });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'Yosia', handle: '@yosia' });
+    expect(h.stored[0]?.displayName).toBe('Yosia');
+  });
+
+  it('refetches a stale row and replaces it with a newer version', async () => {
+    const h = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 1,
+          handle: '@old',
+          displayName: 'Old',
+          fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+        },
+      ],
+      fetched: profile({ version: 2, display_name: 'New' }),
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(h.getCalls).toHaveLength(1);
+    expect(resolved.get(AUTHOR)?.name).toBe('New');
+    expect(h.stored[0]?.version).toBe(2);
+  });
+
+  it('never downgrades: an equal or older fetched version keeps the cache', async () => {
+    for (const fetchedVersion of [3, 2]) {
+      const h = harness({
+        rows: [
+          {
+            authorId: AUTHOR,
+            version: 3,
+            handle: '@new',
+            displayName: 'New',
+            fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+          },
+        ],
+        fetched: profile({ version: fetchedVersion, display_name: 'Stale' }),
+      });
+      const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+      expect(resolved.get(AUTHOR)).toEqual({ name: 'New', handle: '@new' });
+      expect(h.stored).toHaveLength(0);
+    }
+  });
+
+  it('leaves an author without a contract id or a readable profile out', async () => {
+    const noId = harness({ instanceId: null });
+    expect((await resolveFeedProfiles([AUTHOR], noId.deps)).size).toBe(0);
+
+    const offline = harness({ fetched: null });
+    expect((await resolveFeedProfiles([AUTHOR], offline.deps)).size).toBe(0);
+    expect(offline.stored).toHaveLength(0);
+  });
+
+  it('ignores empty ids and resolves each author once', async () => {
+    const h = harness({ rows: [] });
+    const resolved = await resolveFeedProfiles(['', AUTHOR, AUTHOR], h.deps);
+    expect(h.getCalls).toEqual([INSTANCE]);
+    expect(resolved.size).toBe(1);
   });
 });
 
