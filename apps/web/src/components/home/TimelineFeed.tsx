@@ -62,6 +62,7 @@ import {
 } from '@i18n/locale-events';
 import type { Locale } from '@i18n/types';
 import { readLocalProfile } from '@/features/player/profile/profile-store';
+import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-avatar-migration';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace, traceError } from '@/features/trace/trace-logger';
 import {
@@ -442,6 +443,14 @@ export default function TimelineFeed({
     });
 
     let cancelled = false;
+    // One-time startup migration: a profile still on a bundled default adopts
+    // the Discord avatar a previous sign-in already saved on disk. The helper
+    // gates desktop Tauri only, never overwrites a data-URL avatar, and runs at
+    // most once per session — a failure keeps the bundled default silently.
+    void adoptSavedDiscordAvatarOnce().then((avatar) => {
+      if (cancelled || avatar === null) return;
+      setAuthor((current) => (current === null ? current : { ...current, avatar }));
+    });
     void (async () => {
       // The identity id is resolved here (one IPC round trip) rather than in the
       // synchronous read above: it is only needed when publishing, and until it

@@ -91,7 +91,8 @@ export function getProfileAvatarDataUrlBytes(value: string): number {
   }
 }
 
-function isBundledAvatar(value: string): boolean {
+/** True for a bundled `/avatars/N.webp` default avatar (not a data URL). */
+export function isBundledProfileAvatar(value: string): boolean {
   const match = /^\/avatars\/(\d+)\.webp$/.exec(value);
   if (!match) return false;
   const number = Number(match[1]);
@@ -101,7 +102,7 @@ function isBundledAvatar(value: string): boolean {
 /** Validate the current avatar representation, including the upload cap. */
 export function isProfileAvatar(value: unknown): value is LocalProfileAvatar {
   if (typeof value !== 'string') return false;
-  if (isBundledAvatar(value)) return true;
+  if (isBundledProfileAvatar(value)) return true;
   return (
     value.startsWith('data:image/') &&
     getProfileAvatarDataUrlBytes(value) <= PROFILE_AVATAR_MAX_BYTES

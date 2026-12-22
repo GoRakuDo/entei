@@ -185,6 +185,10 @@ pub fn run() {
             // `plugin:` commands, for a remote origin, or when the app HAS a
             // permission manifest).
             discord_oauth::discord_oauth_start,
+            // Latest locally saved Discord avatar (one-time startup migration).
+            // No arguments and no trace entry: the returned local path never
+            // reaches the log file.
+            discord_oauth::discord_latest_avatar_path,
             // Freenet identity (docs/FREENET_SOCIAL_TIMELINE.md §10.4): the
             // local signing key used by the timeline. `create`/`unlock` take a
             // password, so the web layer calls them through the RAW `invoke`

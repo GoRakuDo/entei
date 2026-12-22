@@ -223,6 +223,74 @@ fn find_existing_avatar(directory: &Path, stem: &str) -> Option<PathBuf> {
     })
 }
 
+/// True when `name` is a Discord avatar saved by this module:
+/// `discord-<id>.<png|jpg|jpeg|webp>` with an `[A-Za-z0-9_-]` id.
+///
+/// Staging files (`*.part`), other users' files and anything else in the
+/// directory are rejected. `jpeg` is accepted even though `save_avatar` only
+/// writes `jpg`, because the web layer's avatar reader lists it too.
+fn is_saved_avatar_name(name: &str) -> bool {
+    let Some(stem) = name.strip_prefix("discord-") else {
+        return false;
+    };
+    let Some((id, extension)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp"
+    )
+}
+
+/// The newest locally saved Discord avatar in `directory`, or `None` when the
+/// directory is missing or holds no avatar file.
+///
+/// Used by the one-time startup migration (`discord_latest_avatar_path`): a
+/// profile that still shows a bundled default avatar adopts the avatar a
+/// previous Discord sign-in already saved here. The modification time decides
+/// "newest"; equal times fall back to the lexicographically greater path so the
+/// result is deterministic.
+pub fn latest_discord_avatar(directory: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(directory).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_saved_avatar_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(modified) = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+        else {
+            continue;
+        };
+        let is_better = match &best {
+            None => true,
+            Some((best_modified, best_path)) => {
+                modified > *best_modified || (modified == *best_modified && path > *best_path)
+            }
+        };
+        if is_better {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 /// Download `url` into `directory` as `<stem>.<ext>` and return the path.
 ///
 /// The body is size-capped and signature-checked before anything is written;
@@ -711,6 +779,19 @@ pub async fn discord_oauth_start(app: AppHandle) -> Result<DiscordUser, String> 
     }
 }
 
+/// Absolute path of the newest Discord avatar already saved on disk, or `None`
+/// when there is none.
+///
+/// The web layer's one-time startup migration calls this when the local profile
+/// still shows a bundled default avatar. The returned path is deliberately not
+/// written to the trace journal (a local path never reaches the log file) and
+/// the command takes no arguments, so nothing needs redaction.
+#[tauri::command]
+pub fn discord_latest_avatar_path(app: AppHandle) -> Option<String> {
+    let directory = app.path().app_data_dir().ok()?.join(AVATAR_SUBDIR);
+    latest_discord_avatar(&directory).map(|path| path.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,6 +990,76 @@ mod tests {
         assert_eq!(find_existing_avatar(&directory, "discord-1"), Some(saved));
         // Another user's file is not mistaken for this one.
         assert!(find_existing_avatar(&directory, "discord-2").is_none());
+
+        std::fs::remove_dir_all(&directory).expect("remove the temp avatar directory");
+    }
+
+    #[test]
+    fn saved_avatar_names_are_limited_to_discord_images() {
+        assert!(is_saved_avatar_name("discord-1.png"));
+        assert!(is_saved_avatar_name("discord-1.jpg"));
+        assert!(is_saved_avatar_name("discord-1.jpeg"));
+        assert!(is_saved_avatar_name("discord-1.webp"));
+        assert!(is_saved_avatar_name("discord-123_abc-9.PNG"));
+        assert!(!is_saved_avatar_name("discord-1.part"));
+        assert!(!is_saved_avatar_name("discord-1.gif"));
+        assert!(!is_saved_avatar_name("discord-.png"));
+        assert!(!is_saved_avatar_name("discord-../1.png"));
+        assert!(!is_saved_avatar_name("other-1.png"));
+        assert!(!is_saved_avatar_name("discord-1"));
+    }
+
+    #[test]
+    fn the_latest_saved_discord_avatar_wins() {
+        let directory = std::env::temp_dir().join(format!(
+            "entei-avatar-latest-{}-{}",
+            std::process::id(),
+            random_token(6).expect("random source")
+        ));
+        // A missing directory is simply "no avatar".
+        assert!(latest_discord_avatar(&directory).is_none());
+
+        std::fs::create_dir_all(&directory).expect("create the temp avatar directory");
+        let older = directory.join("discord-1.png");
+        let newer = directory.join("discord-2.webp");
+        std::fs::write(&older, b"old").expect("write the older avatar");
+        std::fs::write(&newer, b"new").expect("write the newer avatar");
+        // Non-avatar files and staging leftovers are ignored.
+        std::fs::write(directory.join("other.png"), b"other").expect("write an other file");
+        std::fs::write(directory.join("discord-3.png.part"), b"part")
+            .expect("write a staging file");
+
+        let now = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .expect("open the older avatar")
+            .set_modified(now - Duration::from_secs(60))
+            .expect("age the older avatar");
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .expect("open the newer avatar")
+            .set_modified(now)
+            .expect("stamp the newer avatar");
+
+        assert_eq!(latest_discord_avatar(&directory), Some(newer.clone()));
+
+        // Flipping the modification times flips the winner.
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .expect("open the older avatar")
+            .set_modified(now)
+            .expect("stamp the older avatar");
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .expect("open the newer avatar")
+            .set_modified(now - Duration::from_secs(60))
+            .expect("age the newer avatar");
+
+        assert_eq!(latest_discord_avatar(&directory), Some(older));
 
         std::fs::remove_dir_all(&directory).expect("remove the temp avatar directory");
     }
