@@ -11,7 +11,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
-import { readLocalProfile } from '@/features/player/profile/profile-store';
+import {
+  PROFILE_STORAGE_KEY,
+  readLocalProfile,
+  setLocalProfileNameAndUsername,
+} from '@/features/player/profile/profile-store';
 import {
   IDENTITY_HANDLE_STORAGE_KEY,
   readIdentityHandle,
@@ -102,6 +106,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
+  localStorage.removeItem(PROFILE_STORAGE_KEY);
   removeTauri();
   removeAndroidUserAgent();
   document.documentElement.lang = '';
@@ -260,7 +265,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it('saves the chosen name to the profile BEFORE creating the identity', async () => {
+  it('saves the chosen name and username to the profile BEFORE creating the identity', async () => {
     const order: string[] = [];
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
@@ -290,10 +295,75 @@ describe('onboarding identity (desktop Tauri)', () => {
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
     expect(order).toEqual(['profile', 'identity']);
-    // The saved profile carries the chosen name, so the handle that gets pinned
-    // to the new identity is `@agen_san` rather than the placeholder profile.
+    // The saved profile carries the chosen name AND username, and the handle
+    // pinned to the new identity is the username (`@agent`), not the
+    // name-derived slug (`@agen_san`).
     expect(readLocalProfile().name).toBe('Agen San');
-    expect(readIdentityHandle(STATUS.authorId)).toBe('@agen_san');
+    expect(readLocalProfile().username).toBe('agent');
+    expect(readIdentityHandle(STATUS.authorId)).toBe('@agent');
+  });
+
+  it('saves the typed username as the handle instead of deriving it from the display name', async () => {
+    const { calls } = installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ニックネーム'), {
+      target: { value: 'Yoshia Kefasu' },
+    });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'yosiakefas' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    const saved = readLocalProfile();
+    expect(saved.name).toBe('Yoshia Kefasu');
+    expect(saved.username).toBe('yosiakefas');
+    expect(readIdentityHandle(STATUS.authorId)).toBe('@yosiakefas');
+    const upsert = calls
+      .filter((call) => call.command === 'plugin:database|db_upsert_profile')
+      .at(-1);
+    expect(upsert?.args.profile).toMatchObject({
+      handle: '@yosiakefas',
+      displayName: 'Yoshia Kefasu',
+    });
+  });
+
+  it('keeps the existing profile username on restore', async () => {
+    setLocalProfileNameAndUsername('Existing Name', 'chosen_handle');
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_unlock: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    const saved = readLocalProfile();
+    expect(saved.name).toBe('Existing Name');
+    expect(saved.username).toBe('chosen_handle');
   });
 
   it('falls back to the username for both the profile and the pinned handle', async () => {

@@ -39,6 +39,7 @@ function storeProfile(avatar: string): void {
     JSON.stringify({
       schemaVersion: 1,
       name: 'Kitsune-AB12',
+      username: 'kitsune_ab12',
       bio: '',
       avatar,
     }),

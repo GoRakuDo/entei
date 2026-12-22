@@ -27,9 +27,38 @@ export type LocalProfileAvatar = string;
 export interface LocalProfile {
   schemaVersion: typeof PROFILE_SCHEMA_VERSION;
   name: string;
+  /**
+   * Handle slug WITHOUT the leading `@` (e.g. `yosiakefas`). Chosen at
+   * onboarding; persisted as `@username` in SQLite `user_profile.handle`.
+   */
+  username: string;
   bio: string;
   /** A bundled `/avatars/N.webp` path or a processed image data URL. */
   avatar: LocalProfileAvatar;
+}
+
+/**
+ * Normalize a reader-typed username into the stored slug (`@` removed):
+ * lowercase, whitespace → `_`, anything outside `[a-z0-9_.]` dropped, leading
+ * and trailing `_`/`.` trimmed. Returns `''` when nothing survives — callers
+ * fall back to the display name (`deriveProfileUsername`).
+ */
+export function normalizeProfileUsername(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9_.]/g, '')
+    .replace(/^[_.]+|[_.]+$/g, '');
+}
+
+/**
+ * Legacy handle derivation from the display name, with the `@` stripped
+ * (`Yoshia Kefasu` → `yoshia_kefasu`). Used whenever no username was stored —
+ * the pre-username profiles keep behaving exactly as they did.
+ */
+export function deriveProfileUsername(name: string): string {
+  return deriveHandle(name).replace(/^@/, '').toLowerCase();
 }
 
 const RANDOM_NAME_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
@@ -51,9 +80,11 @@ function bundledAvatarPath(avatar: number): string {
 }
 
 export function createInitialProfile(): LocalProfile {
+  const name = createRandomProfileName();
   return {
     schemaVersion: PROFILE_SCHEMA_VERSION,
-    name: createRandomProfileName(),
+    name,
+    username: deriveProfileUsername(name),
     bio: '',
     avatar: bundledAvatarPath(randomInt(PROFILE_AVATAR_COUNT) + 1),
   };
@@ -129,15 +160,22 @@ function parseLocalProfile(value: unknown): LocalProfile | null {
   if (
     profile.schemaVersion !== PROFILE_SCHEMA_VERSION ||
     typeof profile.name !== 'string' ||
+    (profile.username !== undefined && typeof profile.username !== 'string') ||
     typeof profile.bio !== 'string' ||
     profile.bio.length > PROFILE_BIO_MAX_LENGTH ||
     avatar === null
   ) {
     return null;
   }
+  // Legacy local cache written before `username` existed: recover the slug
+  // from the display name so those profiles keep loading unchanged.
+  const storedUsername = typeof profile.username === 'string' ? profile.username : '';
+  const username =
+    normalizeProfileUsername(storedUsername) || deriveProfileUsername(profile.name);
   return {
     schemaVersion: PROFILE_SCHEMA_VERSION,
     name: profile.name,
+    username,
     bio: profile.bio,
     avatar,
   };
@@ -145,9 +183,10 @@ function parseLocalProfile(value: unknown): LocalProfile | null {
 
 /** Persist a profile; storage failures are safe for this local-only preference. */
 export function writeLocalProfile(profile: LocalProfile): void {
-  if (parseLocalProfile(profile) === null) return;
+  const parsed = parseLocalProfile(profile);
+  if (parsed === null) return;
   try {
-    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(parsed));
   } catch {
     // Storage may be unavailable or full; keep the in-memory profile usable.
   }
@@ -156,7 +195,7 @@ export function writeLocalProfile(profile: LocalProfile): void {
   // Both are written together so they never diverge on desktop. Profile data is
   // non-secret and non-blocking, so the DB write is fire-and-forget.
   if (isTauri()) {
-    void dbUpsertProfile(profileToDb(profile)).catch(() => {});
+    void dbUpsertProfile(profileToDb(parsed)).catch(() => {});
   }
 }
 
@@ -164,10 +203,10 @@ export function writeLocalProfile(profile: LocalProfile): void {
 /* SQLite mapping (desktop Tauri)                                           */
 /* ------------------------------------------------------------------------ */
 
-/** Local profile → SQLite `user_profile` row. */
-function profileToDb(profile: LocalProfile): DbUserProfileInput {
+/** Local profile → SQLite `user_profile` row (`@username` handle). */
+export function profileToDb(profile: LocalProfile): DbUserProfileInput {
   return {
-    handle: deriveHandle(profile.name),
+    handle: `@${profile.username}`,
     displayName: profile.name,
     bio: profile.bio.length > 0 ? profile.bio : null,
     avatarUrl: profile.avatar,
@@ -175,14 +214,23 @@ function profileToDb(profile: LocalProfile): DbUserProfileInput {
   };
 }
 
-/** SQLite `user_profile` row → local profile (falls back to a bundled avatar). */
-function dbToProfile(row: DbUserProfile): LocalProfile {
+/**
+ * SQLite `user_profile` row → local profile (falls back to a bundled avatar).
+ *
+ * The stored `@handle` is the chosen username; rows written before usernames
+ * existed carry a name-derived handle, which restores to the same slug
+ * (`@yoshia_kefasu` → `yoshia_kefasu`). A missing/blank handle falls back to
+ * `deriveHandle(displayName)` so legacy data can never produce an empty slug.
+ */
+export function dbToProfile(row: DbUserProfile): LocalProfile {
   const avatar = row.avatarUrl !== null && isProfileAvatar(row.avatarUrl)
     ? row.avatarUrl
     : createInitialProfile().avatar;
   return {
     schemaVersion: PROFILE_SCHEMA_VERSION,
     name: row.displayName,
+    username:
+      normalizeProfileUsername(row.handle) || deriveProfileUsername(row.displayName),
     bio: row.bio ?? '',
     avatar,
   };
@@ -243,8 +291,50 @@ export function readLocalProfile(): LocalProfile {
   return initial;
 }
 
+/** The cached profile if one exists and is valid, without creating/writing one. */
+function readCachedProfile(): LocalProfile | null {
+  try {
+    const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
+    return raw === null ? null : parseLocalProfile(JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+}
+
 export function setLocalProfileName(name: string): LocalProfile {
   const next = { ...readLocalProfile(), name };
+  writeLocalProfile(next);
+  return next;
+}
+
+/**
+ * Save the display name AND the chosen username together (onboarding). The
+ * username is normalized to the stored slug; an empty/invalid one falls back to
+ * the name-derived handle so it matches the pre-username behavior.
+ */
+export function setLocalProfileNameAndUsername(
+  name: string,
+  username: string,
+): LocalProfile {
+  // Start from the cached profile when there is one, but never persist a
+  // throwaway placeholder row first: onboarding writes the chosen name and
+  // username in a single store (and single SQLite) write.
+  const current = readCachedProfile() ?? createInitialProfile();
+  const next: LocalProfile = {
+    ...current,
+    name,
+    username: normalizeProfileUsername(username) || deriveProfileUsername(name),
+  };
+  writeLocalProfile(next);
+  return next;
+}
+
+export function setLocalProfileUsername(username: string): LocalProfile {
+  const current = readLocalProfile();
+  const next: LocalProfile = {
+    ...current,
+    username: normalizeProfileUsername(username) || deriveProfileUsername(current.name),
+  };
   writeLocalProfile(next);
   return next;
 }

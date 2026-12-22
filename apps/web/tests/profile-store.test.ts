@@ -4,15 +4,21 @@ import {
   PROFILE_BIO_MAX_LENGTH,
   PROFILE_SCHEMA_VERSION,
   PROFILE_STORAGE_KEY,
+  dbToProfile,
   getProfileAvatarDataUrlBytes,
+  loadLocalProfile,
+  normalizeProfileUsername,
+  profileToDb,
   readLocalProfile,
   setLocalProfileAvatar,
+  setLocalProfileNameAndUsername,
   writeLocalProfile,
 } from '@/features/player/profile/profile-store';
 
 const bundledProfile = {
   schemaVersion: PROFILE_SCHEMA_VERSION,
   name: 'Kitsune-AB12',
+  username: 'kitsune_ab12',
   bio: 'local profile',
   avatar: '/avatars/7.webp',
 } as const;
@@ -37,9 +43,29 @@ describe('local profile store', () => {
 
     expect(profile.schemaVersion).toBe(1);
     expect(profile.name).toMatch(/^Kitsune-[A-Z0-9]{4}$/);
+    expect(profile.username).toBe(profile.name.toLowerCase().replace('-', '_'));
     expect(profile.bio).toBe('');
     expect(profile.avatar).toMatch(/^\/avatars\/([1-9]|1[0-5])\.webp$/);
     expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!)).toEqual(profile);
+  });
+
+  it('restores username from the display name for a legacy cached profile without one', () => {
+    localStorage.setItem(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: PROFILE_SCHEMA_VERSION,
+        name: 'Yoshia Kefasu',
+        bio: 'local profile',
+        avatar: '/avatars/7.webp',
+      }),
+    );
+
+    const profile = readLocalProfile();
+
+    expect(profile.username).toBe('yoshia_kefasu');
+    expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!).username).toBe(
+      'yoshia_kefasu',
+    );
   });
 
   it('returns and preserves a valid persisted profile', () => {
@@ -97,8 +123,84 @@ describe('local profile store', () => {
 
     expect(recovered.schemaVersion).toBe(1);
     expect(recovered.name).toMatch(/^Kitsune-[A-Z0-9]{4}$/);
+    expect(recovered.username).toBe(recovered.name.toLowerCase().replace('-', '_'));
     expect(recovered.bio).toBe('');
     expect(recovered.avatar).toMatch(/^\/avatars\/([1-9]|1[0-5])\.webp$/);
     expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!)).toEqual(recovered);
+  });
+});
+
+describe('profile username', () => {
+  it('normalizes a typed username to the stored slug', () => {
+    expect(normalizeProfileUsername(' Yosia Kefas! ')).toBe('yosia_kefas');
+    expect(normalizeProfileUsername('__Yosia..Kefas__')).toBe('yosia..kefas');
+    expect(normalizeProfileUsername('YOSIA-KEFAS')).toBe('yosiakefas');
+    expect(normalizeProfileUsername('ユウキ')).toBe('');
+  });
+
+  it('saves the chosen username separately from the display name', () => {
+    const saved = setLocalProfileNameAndUsername('Yoshia Kefasu', 'yosiakefas');
+
+    expect(saved.name).toBe('Yoshia Kefasu');
+    expect(saved.username).toBe('yosiakefas');
+    expect(readLocalProfile().username).toBe('yosiakefas');
+    expect(profileToDb(saved).handle).toBe('@yosiakefas');
+  });
+
+  it('falls back to deriveHandle(name) when the username is empty', () => {
+    const saved = setLocalProfileNameAndUsername('Yoshia Kefasu', '   ');
+
+    expect(saved.username).toBe('yoshia_kefasu');
+    expect(profileToDb(saved).handle).toBe('@yoshia_kefasu');
+  });
+
+  it('restores username from an existing DB row handle', () => {
+    const restored = dbToProfile({
+      handle: '@yoshia_kefasu',
+      displayName: 'Yoshia Kefasu',
+      bio: null,
+      avatarUrl: '/avatars/7.webp',
+      updatedAt: 1,
+    });
+
+    expect(restored.name).toBe('Yoshia Kefasu');
+    expect(restored.username).toBe('yoshia_kefasu');
+  });
+
+  it('falls back to deriveHandle(displayName) when the DB handle is blank', () => {
+    const restored = dbToProfile({
+      handle: '',
+      displayName: 'Yoshia Kefasu',
+      bio: null,
+      avatarUrl: null,
+      updatedAt: 1,
+    });
+
+    expect(restored.username).toBe('yoshia_kefasu');
+  });
+
+  it('hydrates the profile from the SQLite row with its restored username', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'plugin:database|db_kv_get') return 'true';
+      if (command === 'plugin:database|db_get_profile') {
+        return {
+          handle: '@yoshia_kefasu',
+          displayName: 'Yoshia Kefasu',
+          bio: null,
+          avatarUrl: '/avatars/7.webp',
+          updatedAt: 1,
+        };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke };
+    try {
+      const profile = await loadLocalProfile();
+
+      expect(profile.username).toBe('yoshia_kefasu');
+      expect(readLocalProfile().username).toBe('yoshia_kefasu');
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
   });
 });

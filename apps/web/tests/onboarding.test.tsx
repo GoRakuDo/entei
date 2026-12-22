@@ -15,6 +15,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
+import {
+  PROFILE_STORAGE_KEY,
+  readLocalProfile,
+} from '@/features/player/profile/profile-store';
 
 const onboardingCss = readFileSync(
   resolve(process.cwd(), 'src/styles/onboarding.css'),
@@ -43,6 +47,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  localStorage.removeItem(PROFILE_STORAGE_KEY);
   document.documentElement.lang = '';
 });
 
@@ -142,6 +147,10 @@ describe('onboarding welcome step', () => {
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).toHaveBeenCalledWith('/');
+    // The typed username is what gets saved (not the display-name slug).
+    const profile = readLocalProfile();
+    expect(profile.name).toBe('Yosia');
+    expect(profile.username).toBe('yosiakefas');
   });
 });
 

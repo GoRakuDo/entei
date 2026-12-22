@@ -340,6 +340,8 @@ let publishQueue: Promise<unknown> = Promise.resolve();
 export function publishLocalProfileToFreenet(
   profile: {
     name: string;
+    /** Stored handle slug without `@`; falls back to `deriveHandle(name)`. */
+    username?: string;
     bio: string;
     avatar: string;
   },
@@ -356,11 +358,13 @@ export function publishLocalProfileToFreenet(
 async function publishProfileNow(
   profile: {
     name: string;
+    username?: string;
     bio: string;
     avatar: string;
   },
   publicAvatar?: string,
 ): Promise<PublishOwnProfileOutcome> {
+  const username = profile.username?.trim() ?? '';
   return publishOwnProfile(
     {
       name: profile.name,
@@ -368,7 +372,7 @@ async function publishProfileNow(
       // An empty string means "publish without a picture": `publicAvatarPayload`
       // then yields no bytes instead of shipping something over the cap.
       avatar: publicAvatar ?? profile.avatar,
-      handle: deriveHandle(profile.name),
+      handle: username.length > 0 ? `@${username}` : deriveHandle(profile.name),
     },
     {
       fetchStatus: fetchFreenetIdentityStatus,

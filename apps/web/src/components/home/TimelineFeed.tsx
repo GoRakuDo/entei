@@ -438,7 +438,7 @@ export default function TimelineFeed({
     const profile = readLocalProfile();
     setAuthor({
       name: profile.name,
-      handle: deriveHandle(profile.name),
+      handle: profile.username.length > 0 ? `@${profile.username}` : deriveHandle(profile.name),
       avatar: profile.avatar,
     });
 

@@ -42,11 +42,11 @@ import {
 } from '@/features/timeline/freenet-identity';
 import { pinIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import {
+  normalizeProfileUsername,
   setLocalProfileAvatar,
-  setLocalProfileName,
+  setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
 import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
-import { deriveHandle } from '@/features/timeline/timeline-store';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
@@ -102,6 +102,9 @@ function parseDiscordIdentity(raw: unknown): DiscordIdentity | null {
 function localAvatarSrc(avatarPath: string): string | null {
   return avatarPath === '' ? null : convertFileSrc(avatarPath);
 }
+
+/** Profile identity committed by the account step (already persisted). */
+type SavedProfileIdentity = { name: string; username: string };
 
 /** Which field carries the red label, plus which copy it shows. */
 type FieldError = 'password' | 'username' | null;
@@ -241,32 +244,37 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * `prepareProfile` runs BEFORE the identity call, for BOTH steps:
    * - account: the signed timeline handle is fixed to the identity on first
    *   publish (`freenet-identity-handle.ts`), so the profile must already carry
-   *   the name the reader chose or that name is silently lost — leaving every
-   *   later post attributed to the random placeholder profile name. It returns
-   *   that name so the pin below uses exactly what was saved.
-   * - restore: only the Discord avatar is saved (the existing profile name is
-   *   kept — the reader is coming back, not naming a new account), and it is
-   *   saved before the unlock so a failed password does not lose it.
+   *   the name AND username the reader chose or they are silently lost — leaving
+   *   every later post attributed to the random placeholder profile name. It
+   *   returns the saved pair so the pin below uses exactly what was saved.
+   * - restore: only the Discord avatar is saved (the existing profile name and
+   *   username are kept — the reader is coming back, not naming a new account),
+   *   and it is saved before the unlock so a failed password does not lose it.
    * Both are awaited because the avatar is read from disk into a data URL.
    */
   const submitIdentity = (
     kind: 'create' | 'unlock',
-    prepareProfile?: () => string | void | Promise<string | void>,
+    prepareProfile?: () =>
+      | SavedProfileIdentity
+      | null
+      | void
+      | Promise<SavedProfileIdentity | null | void>,
   ) => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
     identityPendingRef.current = true;
     void (async () => {
       try {
         const prepared = await prepareProfile?.();
-        const chosenName = typeof prepared === 'string' ? prepared : '';
+        const saved = prepared ?? null;
         if (kind === 'create') {
           const status = await createFreenetIdentity(password);
           // Pin the identity's signed handle now, from the profile that was just
-          // saved. Until ② (the profile contract) ships this pin is the only
-          // name this identity ever signs with, so it must not wait for the
-          // random placeholder that the first Home paint would otherwise see.
-          if (status.authorId !== null && chosenName.length > 0) {
-            pinIdentityHandle(status.authorId, deriveHandle(chosenName));
+          // saved — the reader's chosen username, not a name-derived slug. Until
+          // ② (the profile contract) ships this pin is the only name this
+          // identity ever signs with, so it must not wait for the placeholder
+          // that the first Home paint would otherwise see.
+          if (status.authorId !== null && saved !== null && saved.username.length > 0) {
+            pinIdentityHandle(status.authorId, `@${saved.username}`);
           }
         } else {
           await unlockFreenetIdentity(password);
@@ -287,22 +295,22 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   };
 
   /**
-   * Persist the chosen display name into the local profile.
+   * Persist the chosen display name AND username into the local profile.
    *
-   * Kept next to the identity write on purpose: the timeline handle is derived
-   * from `profile.name` (`deriveHandle`), and the handle is signed into every
-   * post, so a profile that does not hold this name at the moment the identity
-   * is pinned would leave the new identity stuck on a random placeholder name.
-   * Bio is left as it is — the dashboard owns it.
+   * Kept next to the identity write on purpose: the timeline handle is the
+   * chosen username (`@username`), and it is signed into every post, so a
+   * profile that does not hold both at the moment the identity is pinned would
+   * leave the new identity stuck on a random placeholder (or a name-derived
+   * slug) the reader never chose. Bio is left as it is — the dashboard owns it.
    */
-  const persistChosenName = (): string => {
+  const persistChosenName = (): SavedProfileIdentity | null => {
     // The nickname is the display name; the username is the fallback when it was
     // left empty, so an identity is never pinned to an empty (or placeholder)
     // name after the reader typed one.
     const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
-    if (name.length === 0) return '';
-    setLocalProfileName(name);
-    return name;
+    if (name.length === 0) return null;
+    const saved = setLocalProfileNameAndUsername(name, username);
+    return { name: saved.name, username: saved.username };
   };
 
   /**
@@ -319,11 +327,11 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     if (avatar !== null) setLocalProfileAvatar(avatar);
   };
 
-  /** The account step's profile write: chosen name first, then the avatar. */
-  const persistAccountProfile = async (): Promise<string> => {
-    const name = persistChosenName();
+  /** The account step's profile write: chosen name + username first, then the avatar. */
+  const persistAccountProfile = async (): Promise<SavedProfileIdentity | null> => {
+    const saved = persistChosenName();
     await persistDiscordAvatar();
-    return name;
+    return saved;
   };
 
   /**
@@ -345,7 +353,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   };
 
   const submitAccount = () => {
-    if (username.trim().toLowerCase() === TAKEN_USERNAME) {
+    if (normalizeProfileUsername(username) === TAKEN_USERNAME) {
       setFieldError('username');
       setErrorKind('taken');
       return;
@@ -366,8 +374,9 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('empty');
       return;
     }
-    // Restore saves ONLY the Discord avatar: `profile.name` belongs to the
-    // existing profile and is never rewritten by a returning sign-in.
+    // Restore saves ONLY the Discord avatar: `profile.name` and
+    // `profile.username` belong to the existing profile and are never rewritten
+    // by a returning sign-in.
     if (submitIdentity('unlock', persistDiscordAvatar)) return;
     finishMockSubmit();
   };
