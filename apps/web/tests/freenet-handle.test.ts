@@ -53,6 +53,16 @@ function encode(value: unknown): number[] {
 /* ------------------------------------------------------------------------ */
 
 describe('handleIsCanonical', () => {
+  it('pins the contract cap at 24 bytes (the instance key, not a display cap)', () => {
+    expect(FREENET_HANDLE_MAX_BYTES).toBe(24);
+    // The cap is the uniqueness key: 24 exactly is one handle, 25 is none.
+    expect(handleIsCanonical('a'.repeat(24))).toBe(true);
+    expect(handleIsCanonical('a'.repeat(25))).toBe(false);
+    // A realistic 13-byte derived handle fits comfortably inside the cap.
+    expect(handleIsCanonical('yoshia_kefasu')).toBe(true);
+    expect(handleIsCanonical('yosia_kefasu')).toBe(true);
+  });
+
   it('accepts the contract alphabet and refuses the rest', () => {
     for (const ok of ['a', 'yosiakefas', 'y0s1a', 'a_b', 'a.b', 'a'.repeat(FREENET_HANDLE_MAX_BYTES)]) {
       expect(handleIsCanonical(ok)).toBe(true);
@@ -122,7 +132,7 @@ describe('canonicalizeHandle', () => {
   it('truncates over the cap and strips a trailing separator the cut exposed', () => {
     const long = 'a'.repeat(FREENET_HANDLE_MAX_BYTES) + 'zzz';
     expect(canonicalizeHandle(long)).toBe('a'.repeat(FREENET_HANDLE_MAX_BYTES));
-    // 'a' * 63 + '_' + 'b' → cut at 64 exposes the `_`, which must go.
+    // 'a' * 23 + '_' + 'b' → cut at 24 exposes the `_`, which must go.
     const cutOnSeparator = 'a'.repeat(FREENET_HANDLE_MAX_BYTES - 1) + '_b';
     const got = canonicalizeHandle(cutOnSeparator);
     expect(got).toBe('a'.repeat(FREENET_HANDLE_MAX_BYTES - 1));
@@ -136,10 +146,20 @@ describe('canonicalizeHandle', () => {
       const got = canonicalizeHandle('テスト');
       expect(handleIsCanonical(got)).toBe(true);
       expect(got).toMatch(/^entei_[a-z0-9]{4}$/);
+      // `entei_xxxx` is 10 bytes, so the fallback always fits the 24-byte cap.
+      expect(got.length).toBeLessThanOrEqual(FREENET_HANDLE_MAX_BYTES);
     }
     for (const bad of ['', '.', '_', '---', '@yosia', 'Yosiakefas']) {
       expect(handleIsCanonical(canonicalizeHandle(bad))).toBe(true);
     }
+  });
+
+  it('leaves a realistic 13-byte slug from a derived display name untouched', () => {
+    // `deriveProfileUsername('Yoshia Kefasu')` → `yoshia_kefasu` (13 bytes),
+    // which is inside the 24-byte cap, so it must NOT be cut.
+    expect(canonicalizeHandle('yoshia_kefasu')).toBe('yoshia_kefasu');
+    // 25 bytes is over: the cut must land exactly on the cap.
+    expect(canonicalizeHandle('k'.repeat(25))).toBe('k'.repeat(24));
   });
 });
 

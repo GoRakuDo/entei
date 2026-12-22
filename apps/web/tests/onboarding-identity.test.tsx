@@ -20,7 +20,7 @@ import {
   IDENTITY_HANDLE_STORAGE_KEY,
   readIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
-import { handleIsCanonical } from '@/features/timeline/freenet-handle';
+import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
@@ -676,7 +676,7 @@ describe('onboarding identity (desktop Tauri)', () => {
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
     const saved = readLocalProfile();
-    expect(saved.username.length).toBe(64);
+    expect(saved.username.length).toBe(FREENET_HANDLE_MAX_BYTES);
     expect(handleIsCanonical(saved.username)).toBe(true);
     expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith(saved.username);
     expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);

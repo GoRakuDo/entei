@@ -213,6 +213,27 @@ fn canonical_handles_are_accepted_and_the_rest_refused() {
     }
 }
 
+/// The cap is the INSTANCE KEY, not a display limit: a wider cap splits the
+/// namespace (a 25-byte name could never equal a 24-byte one) and a narrower
+/// one strands every claim made at the old size. Pinned literally so a silent
+/// edit of the constant is a failing test, not a network-wide rename.
+#[test]
+fn the_handle_cap_is_twenty_four_bytes() {
+    assert_eq!(MAX_HANDLE_BYTES, 24);
+    assert!(handle_is_canonical(&"a".repeat(24)));
+    assert!(!handle_is_canonical(&"a".repeat(25)));
+    // Realistic slugs on both sides of the line.
+    assert!(handle_is_canonical("yosia_kefasu"));
+    assert!(handle_is_canonical("yoshia_kefasu"));
+    assert!(handle_is_canonical("yosiakefas"));
+    // …and the cap reaches the contract's own entry points, not just the helper.
+    assert_eq!(validate(&claim(SEED_A, "yoshia_kefasu"), "yoshia_kefasu"), ValidateResult::Valid);
+    assert_eq!(
+        validate(&claim(SEED_A, "a".repeat(25).as_str()), "a".repeat(25).as_str()),
+        ValidateResult::Invalid
+    );
+}
+
 #[test]
 fn a_non_canonical_handle_can_never_be_an_instance() {
     let state = claim(SEED_A, "Yosiakefas");

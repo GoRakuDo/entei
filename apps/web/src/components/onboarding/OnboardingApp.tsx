@@ -438,7 +438,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     const handle = canonicalizeHandle(raw);
     if (handle !== raw) {
       // Never skip a claim silently: record WHY the handle was replaced
-      // (non-ASCII-only name → generated fallback, or over the 64-byte cap).
+      // (non-ASCII-only name → generated fallback, or over the 24-byte cap).
       trace('handle', 'onboarding_handle_canonicalized', {
         source: typed.length > 0 ? 'username' : 'display-name',
         raw,

@@ -15,6 +15,7 @@ import {
   readLocalProfile,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
+import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
 import {
   readIdentityHandle,
   updateIdentityHandle,
@@ -108,6 +109,17 @@ afterEach(() => {
 });
 
 describe('profile username editing', () => {
+  it('caps the username field at the 24-byte handle cap', () => {
+    render(<ProfileDashboard />);
+    openEditor();
+
+    expect(FREENET_HANDLE_MAX_BYTES).toBe(24);
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute(
+      'maxLength',
+      String(FREENET_HANDLE_MAX_BYTES),
+    );
+  });
+
   it('saves the normalized username and updates the displayed handle', async () => {
     handleRuntime.fetchHandleOwnership.mockImplementation(async () => ({
       owner: SELF,
@@ -158,15 +170,15 @@ describe('profile username editing', () => {
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
   });
 
-  it('rejects a non-canonical username (over 64 bytes)', async () => {
+  it('rejects a non-canonical username (over 24 bytes)', async () => {
     render(<ProfileDashboard />);
     openEditor();
-    typeUsername('a'.repeat(65));
+    typeUsername('a'.repeat(25));
     clickSave();
 
     await waitFor(() =>
       expect(
-        screen.getByText('ユーザー名は半角英数字・_・.で64文字以内にしてください'),
+        screen.getByText('ユーザー名は半角英数字・_・.で24文字以内にしてください'),
       ).toBeInTheDocument(),
     );
     expect(readLocalProfile().username).toBe('yoshia_kefasu');

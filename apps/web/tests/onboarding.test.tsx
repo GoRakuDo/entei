@@ -19,6 +19,7 @@ import {
   PROFILE_STORAGE_KEY,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
+import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
 
 const onboardingCss = readFileSync(
   resolve(process.cwd(), 'src/styles/onboarding.css'),
@@ -103,6 +104,17 @@ describe('onboarding welcome step', () => {
     expect(screen.getByLabelText('ニックネーム')).toBeInTheDocument();
     expect(screen.getByLabelText('ユーザー名')).toBeInTheDocument();
     expect(screen.getByLabelText('パスワード')).toBeInTheDocument();
+  });
+
+  it('caps the username field at the 24-byte handle cap', () => {
+    render(<OnboardingApp />);
+
+    clickDiscord();
+    expect(FREENET_HANDLE_MAX_BYTES).toBe(24);
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute(
+      'maxLength',
+      String(FREENET_HANDLE_MAX_BYTES),
+    );
   });
 
   it('exposes the wordmark as the page heading', () => {

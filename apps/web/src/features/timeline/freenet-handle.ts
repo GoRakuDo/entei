@@ -58,8 +58,13 @@ import {
   resolveFreenetTimelineWsUrl,
 } from './freenet-timeline';
 
-/** Contract cap on a canonical handle (`MAX_HANDLE_BYTES`), in UTF-8 bytes. */
-export const FREENET_HANDLE_MAX_BYTES = 64;
+/** Contract cap on a canonical handle (`MAX_HANDLE_BYTES`), in UTF-8 bytes.
+ *
+ * **24** — this is the instance key (one handle = one instance), NOT a display
+ * cap, so it is tighter than `FREENET_MAX_HANDLE_BYTES` (64, the signed display
+ * name in posts/profiles). Keep the two distinct.
+ */
+export const FREENET_HANDLE_MAX_BYTES = 24;
 
 /** One handle state exactly as the contract stores it. */
 export interface FreenetHandleState {
@@ -120,11 +125,12 @@ const FALLBACK_HANDLE_PREFIX = 'entei';
  * never happen).
  *
  * - already canonical → returned unchanged
- * - over the 64-byte cap → cut at the cap, stripping any `_`/`.` the cut
+ * - over the 24-byte cap → cut at the cap, stripping any `_`/`.` the cut
  *   exposed (a trailing separator would make it non-canonical again)
  * - nothing canonical survives (a Japanese-only name, punctuation only) → a
  *   generated `entei_<4 base36>` (a fixed fallback would collide with the
- *   next reader who typed no ASCII name)
+ *   next reader who typed no ASCII name; `entei_xxxx` is 10 bytes, so it always
+ *   fits inside the 24-byte cap)
  */
 export function canonicalizeHandle(candidate: string): string {
   const slug = clampHandleSlug(candidate.trim().toLowerCase());

@@ -30,6 +30,10 @@
   現 owner の署名付き release（`released == true`）のみ受理。
 - **release 済み**: 誰でも新規 claim（`released == false`）できる。
   さらなる release は拒否（現 owner がもう存在しないため）。
+- `handle` は **1..=24 バイト**（`MAX_HANDLE_BYTES`、`[a-z0-9_.]`、先頭末尾の `_`/`.` 不可）。
+  この 24 は**インスタンスキー**であって表示用の上限ではない（profile / timeline の
+  表示用 `handle` は 64B のまま）。値を変えると code hash が変わり、**全ハンドルの
+  instance id が回転する**。
 - 署名 domain は `b"entei handle v1"`、Ed25519、`verify_exact`。
   payload は長さ前置（`handle_signing_payload`）で `released` バイトを含むので、
   release 署名を claim として replay することはできない。
@@ -49,7 +53,14 @@
   （`handle_instance_id` の固定値テストは parameters = `yosiakefas` でピン留め）。
 
 **WASM を再ビルドすると全ハンドルの instance id が変わる**（`code_hash` が変わるため）。
-既存の claim は新キーでは読めない。
+既存の claim は新キーでは読めない（未 claim 扱い）。
+
+### 上限変更（64 → 24）
+
+初版は 64 バイトだった。**2026-12-23 に 24 バイトへ変更**した。この変更は WASM の
+code hash を変えるので、**既存の claim はすべて新コントラクトでは未 claim** になる
+（再 claim が必要）。`yosiakefas` のピン値は
+`8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz`。
 
 ## 再ビルド手順（`crates/entei-freenet-handle-contract/src/lib.rs` を変更したら必須）
 

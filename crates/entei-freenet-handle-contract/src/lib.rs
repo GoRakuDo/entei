@@ -83,8 +83,15 @@ pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
 pub const HANDLE_DOMAIN: &[u8] = b"entei handle v1";
 
 /// Upper bound on a normalized handle (also the parameters length cap), in
-/// UTF-8 bytes. Matches `MAX_HANDLE_BYTES` in the profile contract.
-pub const MAX_HANDLE_BYTES: usize = 64;
+/// UTF-8 bytes.
+///
+/// **24 bytes** — deliberately much tighter than the profile/timeline
+/// contracts' 64-byte display-handle cap. This constant is not a display cap:
+/// it is the instance key, so every byte here becomes a distinct handle that
+/// can never be merged back, and a short slug keeps the uniqueness namespace
+/// readable (`@yosia_kefasu`). Changing it changes the contract's code hash, so
+/// every existing claim is reset (see `wasm/README.md`).
+pub const MAX_HANDLE_BYTES: usize = 24;
 
 /// Upper bound on the base58 owner id, in bytes (a 32-byte id is 43–44 chars).
 pub const MAX_OWNER_BYTES: usize = 64;
