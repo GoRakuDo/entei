@@ -15,7 +15,10 @@ import {
   readLocalProfile,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
-import { readIdentityHandle } from '@/features/timeline/freenet-identity-handle';
+import {
+  readIdentityHandle,
+  updateIdentityHandle,
+} from '@/features/timeline/freenet-identity-handle';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
@@ -227,5 +230,19 @@ describe('profile username editing', () => {
     await waitFor(() => expect(readLocalProfile().username).toBe('yoshia_kefasu'));
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
+  });
+
+  it('does not repin the identity handle when the username is unchanged', async () => {
+    // A divergent pin must survive a name/bio/avatar save: only a real rename
+    // may change what the identity signs with.
+    updateIdentityHandle(SELF, '@stale_pin');
+    render(<ProfileDashboard />);
+    openEditor();
+    typeUsername('@Yoshia_Kefasu');
+    clickSave();
+
+    await waitFor(() => expect(readLocalProfile().username).toBe('yoshia_kefasu'));
+    expect(readIdentityHandle(SELF)).toBe('@stale_pin');
+    expect(identity.fetchFreenetIdentityStatus).not.toHaveBeenCalled();
   });
 });

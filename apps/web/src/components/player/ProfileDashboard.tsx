@@ -308,20 +308,23 @@ function ProfileHeader({
       setIsEditing(false);
       // Repin AFTER the claim and the local save: a rename that was refused
       // (taken / invalid) must never move the pin, and the publish below signs
-      // with whatever is pinned, so it has to land first. Fail-soft: no
-      // identity or a failed IPC leaves the old pin and is traced only.
-      try {
-        const status = await fetchFreenetIdentityStatus();
-        if (status !== null && status.authorId !== null) {
-          updateIdentityHandle(status.authorId, `@${next.username}`);
-          trace('profile', 'identity_handle_repinned', {
-            changed: usernameChanged,
+      // with whatever is pinned, so it has to land first. Only a real rename
+      // touches the pin — a name/bio/avatar save must never move it (that would
+      // silently change the signed handle if the pin and the profile had
+      // drifted apart). Fail-soft: no identity or a failed IPC leaves the old
+      // pin and is traced only.
+      if (usernameChanged) {
+        try {
+          const status = await fetchFreenetIdentityStatus();
+          if (status !== null && status.authorId !== null) {
+            updateIdentityHandle(status.authorId, `@${next.username}`);
+            trace('profile', 'identity_handle_repinned', {});
+          }
+        } catch (error) {
+          trace('profile', 'identity_handle_repin_failed', {
+            error: error instanceof Error ? error.message : String(error),
           });
         }
-      } catch (error) {
-        trace('profile', 'identity_handle_repin_failed', {
-          error: error instanceof Error ? error.message : String(error),
-        });
       }
       void shareProfile(next);
     } finally {

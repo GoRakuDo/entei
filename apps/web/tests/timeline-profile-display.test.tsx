@@ -41,7 +41,7 @@ function storePost(overrides: Partial<TimelinePost> = {}): TimelinePost {
     id: 'local-past',
     authorName: 'Yosia Kefasu',
     // The handle that was signed into the post BEFORE the rename.
-    authorHandle: '@yoshia_kefasu',
+    authorHandle: '@old_handle',
     avatar: '/avatars/1.webp',
     message: '過去の投稿',
     createdAt: Date.now(),
