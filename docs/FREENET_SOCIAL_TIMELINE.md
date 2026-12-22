@@ -582,6 +582,9 @@ payload = u32be len(id)      || id
 - **Android の Keystore ラップ**: アプリ専用ディレクトリ + Argon2id 暗号化で v1 とする。
 - **Sybil / レート制限**: §10.3 の既知の限界。
 - **ハンドルの一意性**: `handle` は自己申告。同一性は常に `author` = 鍵 id で判定する。
+  → **§10.13 でハンドル契約を導入し、claim 済みの名前は1人1つに制限した**。
+  ただし投稿に載る `handle` 自体は依然として自己申告なので、表示の同一性判定は
+  従来どおり `author`（= 鍵 id）で行う。
 - **hybrid（Ed25519 + ML-DSA-65）への移行**: `REQUIRED_ALGS` と上限値の変更＋キー回転。
 
 ### 10.9 実装記録（① 鍵生成＋署名付き投稿＋キー回転・2026-12-21）
@@ -777,3 +780,82 @@ tests/timeline-*.test.ts(x) tests/profile*.test.ts* tests/onboarding*.test.tsx` 
   Android 対応は ① の identity 移植と同じターンで扱う。
 - ブラウザ実測（Canvas 再エンコードと `blob:` URL の描画）は未実施のまま。コード側は
   実装済みで、残りは実機 E2E のみ。
+
+### 10.13 実装記録（④ ハンドル契約＝1人1つの名前・2026-12-24）
+
+`username` の一意性を **契約（WASM）で強制**する。profile と同じく
+**Rust は署名・id 導出・同梱 WASM の提供だけ / Web が WS で GET→PUT→UPDATE 送信**
+（§10.5 の「WS クライアントは JS に1実装」を維持。新規依存ゼロ）。
+
+**なぜ別契約か**: profile は「1 identity に 1 レコード」（parameters = identity id）だが、
+ハンドルは逆で **「1ハンドルに 1 owner」**。`parameters` = 正規化済みハンドルのバイト列
+（`yosiakefas`、`@`なし小文字 ASCII）なので、instance id は
+`base58(BLAKE3(code_hash ‖ parameters))` で**ハンドル固有に決まる**。同じ名前の別インスタンス
+は作れない＝パラメータ集合が一意性キーそのもの。
+
+**状態**（`HandleState`）:
+```json
+{ "handle": "yosiakefas", "owner": "<base58 identity id>", "pubkey": "<hex>",
+  "sig": "<hex>", "claimed_at": 1730000000000, "released": false }
+```
+- 署名 domain = `b"entei handle v1"`（Ed25519、`verify_exact`）。payload =
+  `u32be len(handle) ‖ handle ‖ u32be len(owner) ‖ owner ‖ u64be claimed_at ‖ u8 released`。
+  `released` バイトが payload 内にあるので、release の署名を claim として replay できない。
+- `owner == base58(key_set_id(b"entei identity v1", keys))`（タイムラインの `author` /
+  プロフィールの parameters と同じ id）。キーをすり替えれば owner が変わる。
+- 上限: handle ≤ 64B、owner ≤ 64B、pubkey hex ≤ 128B、sig hex ≤ 512B。
+
+**更新ルール**（`handle_update_is_acceptable`、すべて契約 `update_state` が強制）:
+- 未 claim インスタンス → `released: false` の claim で開始（release では開始できない）。
+- claim 済み（`released: false`）→
+  - **別 owner の claim は拒否**（ハンドルは取られている）
+  - 同 owner の再 claim は no-op／冪等（同一 state は保存バイトを返すだけ）
+  - **現 owner 署名付きの release のみ受理**（他人の release は拒否）
+- release 済み（`released: true`）→
+  - **誰でも新規 claim 可能**（先着順）
+  - さらなる release は拒否（現 owner が存在しない）
+- 候補はすべて `handle_is_valid`（正準 handle / parameters 一致 / pubkey→owner 束縛 /
+  署名検証）を通る必要がある。非正準（`@yosiakefas`、`Yosiakefas`、`yosiakefas_` 等）は
+  parameters の時点で拒否。
+
+**層の分担と変更ファイル**
+
+| 変更ファイル | 内容 |
+| --- | --- |
+| `crates/entei-freenet-handle-contract/src/lib.rs`（新規 539行） | `HandleState`、`handle_is_canonical`、`handle_signing_payload`/`handle_state_payload`、`identity_id_for_keys`、`handle_fields_are_valid`、`handle_is_valid`、`handle_update_is_acceptable`、`handle_instance_id`、`#[contract] impl ContractInterface`（validate_state / update_state / summarize_state / get_state_delta）。`crate-type = ["rlib"]`（cdylib は共有 target で型衝突、`cargo rustc --crate-type cdylib` で別途出力） |
+| `crates/entei-freenet-handle-contract/tests/handle.rs`（新規） | **26 テスト**: 正常 claim、別 owner claim 拒否、同一 owner 再 claim、release→別 owner claim 可、他人 release 拒否、release 済み再 release 拒否、未 claim への release 拒否、改ざん各フィールド／claim 署名の release 流用、非正準 handle 拒否、上限超過、payload 形式、summary/delta、instance id の固定値（code_hash=`ab`×32, params=`yosiakefas` → `9UbphY4DXETRLEZt1RUgk9iFAg3wLbVFpTJ11G3ToFYY`） |
+| `crates/entei-freenet-handle-contract/wasm/entei_handle_contract.wasm`（新規） | `--release` ビルドの生 WASM（`\0asm` マジック、376,924 B）＋`wasm/README.md`（再ビルド手順・キー回転の注意） |
+| `src-tauri/build.rs` | `embed_freenet_contract(...)` で `entei_handle_contract.wasm` を `OUT_DIR` へコピー＋ cfg `entei_handle_contract_wasm` |
+| `src-tauri/Cargo.toml` | `entei-freenet-handle-contract`（`default-features = false`：`#[contract]` の `#[no_mangle]` 4 シンボル衝突を回避） |
+| `src-tauri/src/freenet_node.rs` | `HANDLE_CONTRACT_WASM` / `HANDLE_INITIAL_STATE`、`handle_contract_id(handle)`（`handle_instance_id` を埋め込みコードハッシュで呼ぶ。非正準は `None`）、`handle_contract_wasm()`。テスト: 生モジュール・**ノードの `from_params_and_code` と一致**・固定値（`yosiakefas` → `ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1`）、実 executor E2E（PUT→claim(A)→別 owner(B) claim 拒否→A release→再 release 拒否→B claim 可） |
+| `src-tauri/src/freenet_identity.rs` | `sign_handle_with_seed`（claim/release 共通、`handle_is_canonical` + `handle_fields_are_valid` を通してから署名）、`sign_handle_claim_with_seed` / `sign_handle_release_with_seed`、IPC `freenet_handle_instance_id` / `freenet_handle_contract_wasm`（base64）/ `freenet_handle_sign_claim` / `freenet_handle_sign_release`。テスト: 署名が契約の検証を通る、非正準拒否、locked 拒否、instance id 導出、WASM の base64 |
+| `src-tauri/src/lib.rs` | `generate_handler!` に上記 4 コマンドを登録（アプリコマンドは capability エントリ不要。`lib.rs` 176-216 行の注記どおり app ACL manifest を持たないため `COMMANDS`/permissions への追加は**不要**） |
+| `apps/web/src/features/timeline/freenet-handle.ts`（新規） | 純粋ルール（`handleIsCanonical`＝契約と同一、`parseFreenetHandleState`/`parseFreenetHandleStateBytes`（fail-closed、空/`null` は未 claim）、`handleOwnershipOf`）、フロー（`claimHandleWith` / `releaseHandleWith`、注入ポート）、`FreenetHandleClient`（`FreenetProfileClient` と同じ直列化・fail-soft、**PUT を追加**：`putHandleInstance` は code + handle parameters + 初期状態 `null`） |
+| `apps/web/src/features/timeline/freenet-handle-runtime.ts`（新規） | IPC 配線（`freenet_handle_instance_id` / `freenet_handle_contract_wasm` / `freenet_handle_sign_claim` / `freenet_handle_sign_release` / `freenet_identity_status`）＋共有クライアント。`fetchHandleOwnership` / `claimFreenetHandle` / `releaseFreenetHandle`。**fail-soft**（ノード不達・未解錠・WASM 非同梱は `null`/`failed` + trace、throw しない） |
+| `apps/web/src/components/onboarding/OnboardingApp.tsx` | **モック定数 `TAKEN_USERNAME = 'yosia'` を廃止**。`submitAccount` は `normalizeProfileUsername(username)` をハンドルとして `submitIdentity('create', …, handle)` に渡す。`create` 内で①**実 claim 参照の事前チェック** `fetchHandleOwnership(handle)`（他人の `claimed` なら `taken` ラベルで停止＝**identity を作らない**）、② `createFreenetIdentity`、③ `pinIdentityHandle`、④ `claimFreenetHandle(handle)`（`taken` なら同じラベルで停止、それ以外の失敗は fail-soft で先へ）。空 username は claim しない（name 由来ハンドルにフォールバック） |
+| `apps/web/tests/freenet-handle.test.ts`（新規） | **22 テスト**: 正準ルール、パーサ fail-closed、ownership（released は claimed:false）、claim フロー（初回 PUT→publish、既存 state ありは PUT なし、他人 claim 済みは署名せず `taken`、release 済みは誰でも claim 可、update 拒否後の再読で `taken` 判定、locked/WASM 無し/PUT 拒否は failed、非正準は何も触らず拒否）、release フロー（owner は release、他人は署名せず `not-owner`、未 claim/ release 済みは failed）、クライアント（GET/PUT/UPDATE、拒否は false/null、不正 instance id 拒否、GET 直列化） |
+| `apps/web/tests/onboarding-identity.test.tsx` | `freenet-handle-runtime` をモックし、**taken 実 claim で停止（identity 未作成・claim 未実行）**、claim 成功で profile→identity→claim の順に進む、claim 時の race で taken 停止、オフライン（claim failed）は fail-soft で完了、空 username は claim しない、を追加（計 40 pass） |
+| `apps/web/tests/onboarding.test.tsx` | モック taken テストを削除し、「identity runtime が無ければどの username も taken 扱いしない（fail-soft）」に差し替え。live region / 赤ラベル解除のテストはパスワードエラーで代替 |
+
+**テスト結果**: `cargo test --manifest-path crates/entei-freenet-handle-contract/Cargo.toml` **26 pass**、
+`cargo test --manifest-path src-tauri/Cargo.toml --lib` **77 pass**（実 executor E2E 含む）、
+`bun run check` 0 errors、`bun test --isolate tests/freenet-*.test.ts tests/profile*.test.ts*
+tests/onboarding*.test.tsx` **293 pass**。
+
+**既知の限界**:
+
+- **ローカルモードのノードは ring に参加しない**ので、claim/owner の GET・PUT・UPDATE が
+  見るのはこの端末のノードが持つ契約だけ。ネットワーク越しの他者の claim は
+  ring 参加時に初めて競合する（その時点で契約が拒否し、UI 側は `taken` を再表示する）。
+- `freenet_handle_contract_wasm` は WASM 全体（376 KB → base64 約 502 KB）を IPC で返す。
+  claim は初回 PUT のときだけ呼ぶ。将来キャッシュしてもよいが、今は 1 往復のコストとして許容。
+- 事前チェックと claim の間に他人が claim した場合（race）、identity は作成済みで残る。
+  その場合の再 submit は `freenet_identity_create` が `identity already exists` で失敗する
+  （既知のエッジケース。通常は事前チェックで停止するため実害は小さい）。
+- release の UI（プロフィール設定からのハンドル解放）は今回**未実装**。Rust コマンド・
+  Web フロー（`releaseFreenetHandle`）・契約ルール・テストは揃っているので、UI を足すだけで
+  解放→別 owner の再 claim が使える。
+- **実ノード WS 経由の E2E は未実施**。Rust 側は実 executor での E2E（PUT→claim→拒否→release→claim）
+  を実行済みだが、Web 層の `FreenetHandleClient` の PUT/GET/UPDATE はスクリプト接続でのテストのみ
+  （`freenet-handle.test.ts` 22 pass）。実ノードの WS に `putHandleInstance` を通す経路、とくに
+  容器の `codeHash: []`（ノードがコードから再計算する前提）は実機確認が残っている。

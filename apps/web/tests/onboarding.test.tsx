@@ -5,7 +5,7 @@
  * - Welcome → account → home navigation (no completion screen)
  * - `?mode=restore` opens the "Welcome back" variant with a single password
  * - No manual mode toggle: the step is auto-detected after Discord sign-in
- * - Red field-label validation: password < 8 chars, taken username, empty password
+ * - Red field-label validation: password < 8 chars, empty password
  * - Enter submits the form (the submit button lives inside `<form>`)
  * - Focus lands on the step's first field; errors reach screen readers via `role="alert"`
  * - Locale follow-through (`entei:locale-change` / `documentElement.lang`)
@@ -195,15 +195,19 @@ describe('onboarding account validation', () => {
     clickDiscord();
     expect(screen.getByRole('alert').textContent).toBe('');
 
-    fillAccount({ username: 'yosia', password: 'password123' });
+    fillAccount({ username: 'yosiakefas', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     const alert = screen.getByRole('alert');
-    expect(alert).toHaveTextContent('ユーザー名は既に使用されています');
+    expect(alert).toHaveTextContent('パスワードが短すぎます');
     expect(alert).toHaveClass('entei-sr-only');
   });
 
-  it('marks the username label red when the name is taken', () => {
+  it('does not treat any username as taken without a Freenet identity runtime', () => {
+    // The old mock constant (`yosia`) is gone: the taken check reads the real
+    // handle contract, and a plain browser has no node to read it from. The
+    // submit therefore proceeds for ANY username (fail-soft — the contract is
+    // the authority and it is only reachable on desktop Tauri).
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
@@ -211,36 +215,34 @@ describe('onboarding account validation', () => {
     fillAccount({ username: 'yosia', password: 'password123' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    expect(navigate).not.toHaveBeenCalled();
-    expect(labelText('ユーザー名は既に使用されています')).toHaveAttribute(
-      'data-invalid',
-      'true',
-    );
+    expect(navigate).toHaveBeenCalledWith('/');
+    expect(readLocalProfile().username).toBe('yosia');
   });
 
   it('clears the red state as soon as the field changes', () => {
     render(<OnboardingApp />);
 
     clickDiscord();
-    fillAccount({ username: 'yosia', password: 'password123' });
+    fillAccount({ username: 'yosiakefas', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
-    expect(labelText('ユーザー名は既に使用されています')).toBeInTheDocument();
+    expect(labelText('パスワードが短すぎます')).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('ユーザー名は既に使用されています'), {
-      target: { value: 'yosiakefas' },
+    fireEvent.change(screen.getByLabelText('パスワードが短すぎます'), {
+      target: { value: 'password123' },
     });
-    expect(screen.getByLabelText('ユーザー名')).toBeInTheDocument();
+    expect(screen.getByLabelText('パスワード')).toBeInTheDocument();
   });
 
-  it('checks the taken username before the password length', () => {
-    render(<OnboardingApp />);
+  it('checks the password length before anything remote is consulted', () => {
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ username: 'yosia', password: 'x' });
+    fillAccount({ username: 'yosiakefas', password: 'x' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    expect(labelText('ユーザー名は既に使用されています')).toBeInTheDocument();
-    expect(screen.queryByText('パスワードが短すぎます', { selector: 'label' })).not.toBeInTheDocument();
+    expect(labelText('パスワードが短すぎます')).toBeInTheDocument();
+    expect(navigate).not.toHaveBeenCalled();
   });
 });
 

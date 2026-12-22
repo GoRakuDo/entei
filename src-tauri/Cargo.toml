@@ -90,6 +90,14 @@ freenet-crypto = "=0.1.0"
 # exports the same four. Linking both with the ABI enabled fails with `LNK2005`.
 # The app only needs the pure functions; the ABI lives in the WASM artifact.
 entei-freenet-profile-contract = { path = "../crates/entei-freenet-profile-contract", default-features = false }
+# The handle contract (docs §10.13): one signed claim per handle. Same split as
+# the profile — the app signs / derives the instance id here and the web layer
+# sends the update over its one WS client.
+#
+# `default-features = false` for the same reason as the profile contract: the
+# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
+# linking two contracts with the ABI enabled fails with `LNK2005`.
+entei-freenet-handle-contract = { path = "../crates/entei-freenet-handle-contract", default-features = false }
 
 # Contract/state types for the embedded contracts: `freenet_node.rs` needs them
 # to PUT the bundled WASM, to derive the profile instance id from the embedded

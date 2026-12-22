@@ -11,6 +11,12 @@ fn main() {
         "entei_profile_contract_wasm",
         "freenet profile contract",
     );
+    embed_freenet_contract(
+        "entei_handle_contract.wasm",
+        "crates/entei-freenet-handle-contract/wasm/entei_handle_contract.wasm",
+        "entei_handle_contract_wasm",
+        "freenet handle contract",
+    );
 
     // Load the Windows application manifest required by
     // tauri-plugin-window-controls: its native caption controls are layered

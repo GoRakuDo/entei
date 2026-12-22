@@ -68,6 +68,23 @@ const PROFILE_CONTRACT_WASM: &[u8] =
 /// therefore accepts as valid).
 const PROFILE_INITIAL_STATE: &[u8] = b"null";
 
+/// The bundled handle contract WASM (docs §10.13). One instance PER HANDLE:
+/// `parameters` is the canonical handle slug (`yosiakefas`), so the instance id
+/// is `base58(BLAKE3(code_hash ‖ parameters))` and the parameters are the
+/// uniqueness key. The web layer claims/releases through the node's WebSocket
+/// API; this binary only derives the instance id and supplies the code.
+#[cfg(entei_handle_contract_wasm)]
+const HANDLE_CONTRACT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entei_handle_contract.wasm"));
+
+/// Initial state of a handle instance: `null` = "nobody has claimed this
+/// handle yet", which the contract reads as an empty state.
+///
+/// The PUT itself is sent by the web layer (`freenet-handle.ts`), so this
+/// constant is only read by the tests that pin the same value.
+#[cfg(test)]
+const HANDLE_INITIAL_STATE: &[u8] = b"null";
+
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
 
@@ -483,6 +500,52 @@ pub(crate) fn profile_contract_id(parameters: &[u8]) -> Option<String> {
     #[cfg(not(entei_profile_contract_wasm))]
     {
         let _ = parameters;
+        None
+    }
+}
+
+/// The handle contract instance id for a canonical handle slug (`yosiakefas`),
+/// or `None` when the handle WASM was not bundled at build time.
+///
+/// Same derivation as [`profile_contract_id`], but the parameters are the
+/// handle bytes rather than an identity id — that is what makes the handle the
+/// uniqueness key: one handle can only ever have one instance.
+///
+/// A non-canonical handle (`@x`, `Yosi`, `x_`) has no instance id: the contract
+/// refuses those parameters in `validate_state`, so returning `None` keeps the
+/// caller from dialing an instance that can never hold a valid state.
+pub(crate) fn handle_contract_id(handle: &str) -> Option<String> {
+    if !entei_freenet_handle_contract::handle_is_canonical(handle) {
+        return None;
+    }
+    #[cfg(entei_handle_contract_wasm)]
+    {
+        use freenet_stdlib::prelude::ContractCode;
+        let code = ContractCode::from(HANDLE_CONTRACT_WASM.to_vec());
+        let hash: [u8; 32] = **code.hash();
+        Some(entei_freenet_handle_contract::handle_instance_id(
+            &hash,
+            handle.as_bytes(),
+        ))
+    }
+    #[cfg(not(entei_handle_contract_wasm))]
+    {
+        None
+    }
+}
+
+/// The bundled handle contract WASM bytes, or `None` when it was not embedded
+/// at build time.
+///
+/// The web layer needs the code to PUT a fresh handle instance (a PUT carries
+/// the contract code, not just its hash). It never travels as a hash alone.
+pub(crate) fn handle_contract_wasm() -> Option<&'static [u8]> {
+    #[cfg(entei_handle_contract_wasm)]
+    {
+        Some(HANDLE_CONTRACT_WASM)
+    }
+    #[cfg(not(entei_handle_contract_wasm))]
+    {
         None
     }
 }
@@ -1016,5 +1079,253 @@ mod tests {
             serde_json::from_slice(&after_replay.expect("GET must succeed"))
                 .expect("state must decode");
         assert_eq!(after_replay, v2);
+    }
+
+    #[cfg(entei_handle_contract_wasm)]
+    #[test]
+    fn the_handle_wasm_is_a_raw_module_with_a_null_initial_state() {
+        assert!(
+            HANDLE_CONTRACT_WASM.starts_with(b"\0asm"),
+            "the bundled handle contract must start with the WASM magic"
+        );
+        // `null` is what the contract reads as "nobody has claimed this yet".
+        assert_eq!(HANDLE_INITIAL_STATE, b"null");
+    }
+
+    /// The app derives the handle instance id itself (the web layer has no
+    /// blake3), so this checks it against the NODE's own derivation:
+    /// `base58(BLAKE3(code_hash ‖ handle))`. The frozen pin also catches a
+    /// committed WASM that drifted from its source.
+    #[cfg(entei_handle_contract_wasm)]
+    #[test]
+    fn the_handle_instance_id_matches_the_nodes_own_derivation() {
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+
+        let handle = "yosiakefas";
+        let derived = handle_contract_id(handle).expect("the handle WASM is bundled");
+
+        let code = ContractCode::from(HANDLE_CONTRACT_WASM.to_vec());
+        let expected = ContractInstanceId::from_params_and_code(
+            Parameters::from(handle.as_bytes().to_vec()),
+            code,
+        );
+        assert_eq!(
+            derived,
+            expected.to_string(),
+            "the app derives a different handle instance id than the node"
+        );
+        // Frozen value over the committed WASM: it changes only when the handle
+        // WASM is rebuilt, and then every handle's instance id moved.
+        assert_eq!(derived, "ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1");
+
+        // A different handle is a different instance (that is the uniqueness
+        // key), and a non-canonical handle has no instance at all.
+        let other = handle_contract_id("someoneelse").expect("bundled");
+        assert_ne!(derived, other);
+        assert!(handle_contract_id("@yosiakefas").is_none());
+        assert!(handle_contract_id("Yosiakefas").is_none());
+        assert!(handle_contract_id("").is_none());
+    }
+
+    /// End-to-end proof for the handle contract (docs §10.13): a REAL local-mode
+    /// executor over a temp dir, the committed WASM and the contract's own
+    /// wasmtime validation — no mocks.
+    ///
+    /// claim(A) → 別 owner(B) の claim 拒否 → A の release → B が claim 可。
+    /// Uniqueness is enforced by the contract itself, not by any web-layer
+    /// check, which is exactly what this test has to prove.
+    #[cfg(entei_handle_contract_wasm)]
+    #[test]
+    fn puts_a_handle_instance_then_rejects_a_second_owner_and_allows_a_claim_after_release() {
+        use entei_freenet_handle_contract::HandleState;
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        const SEED_A: [u8; 32] = [0x5a; 32];
+        const SEED_B: [u8; 32] = [0x6b; 32];
+        let handle = "yosiakefas";
+        let parameters = handle.as_bytes().to_vec();
+        let instance_id = handle_contract_id(handle).expect("the handle WASM is bundled");
+
+        let claim_a = crate::freenet_identity::sign_handle_claim_with_seed(
+            &SEED_A, handle, 1_730_000_000_001,
+        )
+        .expect("A must sign");
+        let claim_b = crate::freenet_identity::sign_handle_claim_with_seed(
+            &SEED_B, handle, 1_730_000_000_002,
+        )
+        .expect("B must sign");
+        let release_a = crate::freenet_identity::sign_handle_release_with_seed(
+            &SEED_A, handle, 1_730_000_000_003,
+        )
+        .expect("A must sign the release");
+        let claim_b_after = crate::freenet_identity::sign_handle_claim_with_seed(
+            &SEED_B, handle, 1_730_000_000_004,
+        )
+        .expect("B must sign again");
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-handle-e2e-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            use freenet::local_node::{
+                get_contract_state, put_contract_with_params, update_contract,
+            };
+
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            // 1. PUT the handle instance with the handle as parameters.
+            let put = put_contract_with_params(
+                &mut executor,
+                HANDLE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                HANDLE_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            let empty = get_contract_state(&mut executor, &instance_id).await;
+
+            let encode = |state: &HandleState| serde_json::to_vec(state).expect("encodes");
+
+            // 2. The first claim (A).
+            let first = update_contract(
+                &mut executor,
+                HANDLE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&claim_a),
+            )
+            .await;
+            let after_first = get_contract_state(&mut executor, &instance_id).await;
+
+            // 3. Someone else (B) cannot take it.
+            let intruder = update_contract(
+                &mut executor,
+                HANDLE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&claim_b),
+            )
+            .await;
+            let after_intruder = get_contract_state(&mut executor, &instance_id).await;
+
+            // 4. The owner releases it.
+            let released = update_contract(
+                &mut executor,
+                HANDLE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&release_a),
+            )
+            .await;
+            let after_release = get_contract_state(&mut executor, &instance_id).await;
+
+            // 5. A second release (by anyone) is refused: there is no owner.
+            let second_release = update_contract(
+                &mut executor,
+                HANDLE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&release_a),
+            )
+            .await;
+
+            // 6. B may now claim the released handle.
+            let second_claim = update_contract(
+                &mut executor,
+                HANDLE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&claim_b_after),
+            )
+            .await;
+            let after_second_claim = get_contract_state(&mut executor, &instance_id).await;
+
+            (
+                put,
+                empty,
+                first,
+                after_first,
+                intruder,
+                after_intruder,
+                released,
+                after_release,
+                second_release,
+                second_claim,
+                after_second_claim,
+            )
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (
+            put,
+            empty,
+            first,
+            after_first,
+            intruder,
+            after_intruder,
+            released,
+            after_release,
+            second_release,
+            second_claim,
+            after_second_claim,
+        ) = outcome;
+
+        let decode = |bytes: Vec<u8>| -> Option<HandleState> {
+            serde_json::from_slice(&bytes).expect("state must decode")
+        };
+
+        let key = put.expect("the parameterised PUT must succeed");
+        assert_eq!(key.id().to_string(), instance_id);
+        assert_eq!(
+            decode(empty.expect("GET must succeed")),
+            None,
+            "an unclaimed handle instance must read back as empty"
+        );
+
+        first.expect("the first claim must be accepted");
+        assert_eq!(
+            decode(after_first.expect("GET must succeed")),
+            Some(claim_a.clone())
+        );
+
+        assert!(
+            intruder.is_err(),
+            "a different owner must not be able to claim a taken handle"
+        );
+        assert_eq!(
+            decode(after_intruder.expect("GET must succeed")),
+            Some(claim_a.clone()),
+            "the stored owner must be untouched after the refused claim"
+        );
+
+        released.expect("the owner's release must be accepted");
+        let stored = decode(after_release.expect("GET must succeed")).expect("state present");
+        assert!(stored.released);
+        assert_eq!(stored.owner, claim_a.owner);
+
+        assert!(
+            second_release.is_err(),
+            "a released handle must not be releasable again"
+        );
+
+        second_claim.expect("a released handle must be claimable by another identity");
+        let stolen = decode(after_second_claim.expect("GET must succeed")).expect("state");
+        assert_eq!(stolen, claim_b_after);
+        assert_ne!(stolen.owner, claim_a.owner);
     }
 }

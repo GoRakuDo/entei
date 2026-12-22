@@ -210,6 +210,15 @@ pub fn run() {
             // result over its profile WebSocket client.
             freenet_identity::freenet_profile_contract_id,
             freenet_identity::freenet_profile_publish,
+            // Handle contract (docs §10.13): one signed claim per handle. Same
+            // split as the profile — `sign_claim` / `sign_release` SIGN ONLY,
+            // the web layer PUTs/UPDATEs/GETs over its one WebSocket client,
+            // and the instance id + bundled WASM come from this binary because
+            // JavaScript has neither blake3 nor the contract code.
+            freenet_identity::freenet_handle_instance_id,
+            freenet_identity::freenet_handle_contract_wasm,
+            freenet_identity::freenet_handle_sign_claim,
+            freenet_identity::freenet_handle_sign_release,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).

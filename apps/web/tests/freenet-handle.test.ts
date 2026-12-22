@@ -1,0 +1,376 @@
+/**
+ * Tests for the Freenet handle layer (docs §10.13).
+ * ---------------------------------------------------------------------------
+ * No Rust process and no node is started: the pure rules and the claim/release
+ * flows are driven through injected ports, and the WS client through a scripted
+ * connection. What matters here:
+ * - the canonical-slug rule matches the contract (no `@`, lowercase, no edge `_`/`.`),
+ * - a wire state the contract would reject is dropped (fail-closed),
+ * - a handle actively held by another identity is `taken` without signing,
+ * - a released handle reads as unclaimed and can be claimed by anyone,
+ * - only the owner can release (a non-owner gets `not-owner` and no signature),
+ * - an unreachable node / missing WASM / failed PUT never throws.
+ */
+import { afterEach, describe, expect, it } from 'bun:test';
+import {
+  FREENET_HANDLE_MAX_BYTES,
+  FreenetHandleClient,
+  claimHandleWith,
+  handleIsCanonical,
+  handleOwnershipOf,
+  parseFreenetHandleState,
+  parseFreenetHandleStateBytes,
+  releaseHandleWith,
+  type FreenetHandleConnection,
+  type FreenetHandleState,
+  type HandleFlowDeps,
+} from '@/features/timeline/freenet-handle';
+
+const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+const OWNER = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
+const OTHER_OWNER = 'ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1';
+const HANDLE = 'yosiakefas';
+
+function state(overrides: Partial<FreenetHandleState> = {}): FreenetHandleState {
+  return {
+    handle: HANDLE,
+    owner: OWNER,
+    pubkey: 'aa'.repeat(38),
+    sig: 'bb'.repeat(70),
+    claimed_at: 1_730_000_000_000,
+    released: false,
+    ...overrides,
+  };
+}
+
+function encode(value: unknown): number[] {
+  return Array.from(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Pure rules                                                               */
+/* ------------------------------------------------------------------------ */
+
+describe('handleIsCanonical', () => {
+  it('accepts the contract alphabet and refuses the rest', () => {
+    for (const ok of ['a', 'yosiakefas', 'y0s1a', 'a_b', 'a.b', 'a'.repeat(FREENET_HANDLE_MAX_BYTES)]) {
+      expect(handleIsCanonical(ok)).toBe(true);
+    }
+    for (const bad of [
+      '',
+      'Yosiakefas',
+      '@yosiakefas',
+      '_a',
+      '.a',
+      'a_',
+      'a.',
+      'a b',
+      'a-b',
+      'a/b',
+      '日本語',
+      'a'.repeat(FREENET_HANDLE_MAX_BYTES + 1),
+    ]) {
+      expect(handleIsCanonical(bad)).toBe(false);
+    }
+  });
+});
+
+describe('parseFreenetHandleState', () => {
+  it('parses a well-formed wire state', () => {
+    expect(parseFreenetHandleState(state())).toEqual(state());
+  });
+
+  it('drops anything the contract would refuse (fail-closed)', () => {
+    expect(parseFreenetHandleState(null)).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), handle: 'Yosiakefas' })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), handle: '' })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), owner: '' })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), owner: 'x'.repeat(65) })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), pubkey: 'AA'.repeat(38) })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), sig: '' })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), sig: 'zz' })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), claimed_at: 'now' })).toBeNull();
+    expect(parseFreenetHandleState({ ...state(), released: 'no' })).toBeNull();
+  });
+
+  it('reads empty bytes and null as "never claimed"', () => {
+    expect(parseFreenetHandleStateBytes([])).toBeNull();
+    expect(parseFreenetHandleStateBytes(encode(null))).toBeNull();
+    expect(parseFreenetHandleStateBytes(encode(state()))).toEqual(state());
+  });
+});
+
+describe('handleOwnershipOf', () => {
+  it('reports an active claim as claimed and a release as free', () => {
+    expect(handleOwnershipOf(null)).toBeNull();
+    expect(handleOwnershipOf(state())).toEqual({ owner: OWNER, claimed: true });
+    expect(handleOwnershipOf(state({ released: true }))).toEqual({
+      owner: OWNER,
+      claimed: false,
+    });
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Claim / release flows                                                    */
+/* ------------------------------------------------------------------------ */
+
+interface Harness {
+  deps: HandleFlowDeps;
+  calls: string[];
+  signed: Array<{ kind: 'claim' | 'release'; handle: string }>;
+  published: FreenetHandleState[];
+  putCalls: Array<{ instanceId: string; parameters: number[] }>;
+}
+
+function harness(overrides: Partial<HandleFlowDeps> = {}): Harness {
+  const calls: string[] = [];
+  const signed: Array<{ kind: 'claim' | 'release'; handle: string }> = [];
+  const published: FreenetHandleState[] = [];
+  const putCalls: Array<{ instanceId: string; parameters: number[] }> = [];
+  const deps: HandleFlowDeps = {
+    instanceIdFor: async () => INSTANCE,
+    ownOwnerId: async () => OWNER,
+    signClaim: async (handle) => {
+      signed.push({ kind: 'claim', handle });
+      return state({ handle, owner: OWNER });
+    },
+    signRelease: async (handle) => {
+      signed.push({ kind: 'release', handle });
+      return state({ handle, owner: OWNER, released: true });
+    },
+    contractWasm: async () => [0x00, 0x61, 0x73, 0x6d],
+    getState: async () => null,
+    putInstance: async (instanceId, _wasm, parameters) => {
+      putCalls.push({ instanceId, parameters });
+      calls.push('put');
+      return true;
+    },
+    publishState: async (_instanceId, next) => {
+      published.push(next);
+      calls.push('publish');
+      return true;
+    },
+    trace: () => {},
+    now: () => 1_730_000_000_000,
+    ...overrides,
+  };
+  return { deps, calls, signed, published, putCalls };
+}
+
+describe('claimHandleWith', () => {
+  it('hosts an unseen instance, signs and publishes the claim', async () => {
+    const h = harness();
+    const outcome = await claimHandleWith(HANDLE, h.deps);
+    expect(outcome.status).toBe('claimed');
+    expect(h.calls).toEqual(['put', 'publish']);
+    // The PUT carried the HANDLE as parameters (the uniqueness key).
+    expect(new TextDecoder().decode(Uint8Array.from(h.putCalls[0]!.parameters))).toBe(HANDLE);
+    expect(h.signed).toEqual([{ kind: 'claim', handle: HANDLE }]);
+    expect(h.published[0]?.owner).toBe(OWNER);
+    expect(h.published[0]?.released).toBe(false);
+  });
+
+  it('does not PUT again when the instance already holds a state', async () => {
+    // e.g. re-claiming your own handle after an offline failure.
+    const h = harness({
+      getState: async () => state({ owner: OWNER }),
+    });
+    const outcome = await claimHandleWith(HANDLE, h.deps);
+    expect(outcome.status).toBe('claimed');
+    expect(h.calls).toEqual(['publish']);
+  });
+
+  it('reports a handle held by another identity as taken without signing', async () => {
+    const h = harness({
+      getState: async () => state({ owner: OTHER_OWNER }),
+    });
+    const outcome = await claimHandleWith(HANDLE, h.deps);
+    expect(outcome).toEqual({ status: 'taken', owner: OTHER_OWNER });
+    expect(h.signed).toHaveLength(0);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it('lets anyone claim a released handle', async () => {
+    const h = harness({
+      // The stored state belongs to someone else, but it was released.
+      getState: async () => state({ owner: OTHER_OWNER, released: true }),
+    });
+    const outcome = await claimHandleWith(HANDLE, h.deps);
+    expect(outcome.status).toBe('claimed');
+    expect(h.published[0]?.owner).toBe(OWNER);
+  });
+
+  it('reports taken when the update is refused because someone else won the race', async () => {
+    let reads = 0;
+    const h = harness({
+      getState: async () => {
+        reads += 1;
+        // 1st read: free; after the refused update: held by someone else.
+        return reads === 1 ? null : state({ owner: OTHER_OWNER });
+      },
+      publishState: async () => false,
+    });
+    const outcome = await claimHandleWith(HANDLE, h.deps);
+    expect(outcome).toEqual({ status: 'taken', owner: OTHER_OWNER });
+  });
+
+  it('fails soft when the identity is locked, the WASM missing or the PUT refused', async () => {
+    expect(
+      (await claimHandleWith(HANDLE, harness({ signClaim: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await claimHandleWith(HANDLE, harness({ contractWasm: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await claimHandleWith(HANDLE, harness({ putInstance: async () => false }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await claimHandleWith(HANDLE, harness({ publishState: async () => false }).deps)).status,
+    ).toBe('failed');
+  });
+
+  it('refuses a non-canonical handle without touching anything', async () => {
+    const h = harness();
+    expect(await claimHandleWith('@Yosiakefas', h.deps)).toEqual({
+      status: 'failed',
+      reason: 'non-canonical',
+    });
+    expect(h.calls).toHaveLength(0);
+    expect(h.signed).toHaveLength(0);
+  });
+});
+
+describe('releaseHandleWith', () => {
+  it('publishes a signed release for the current owner', async () => {
+    const h = harness({ getState: async () => state({ owner: OWNER }) });
+    const outcome = await releaseHandleWith(HANDLE, h.deps);
+    expect(outcome).toEqual({ status: 'released' });
+    expect(h.signed).toEqual([{ kind: 'release', handle: HANDLE }]);
+    expect(h.published[0]?.released).toBe(true);
+    expect(h.published[0]?.owner).toBe(OWNER);
+  });
+
+  it('refuses to release someone else\'s handle without signing', async () => {
+    const h = harness({ getState: async () => state({ owner: OTHER_OWNER }) });
+    const outcome = await releaseHandleWith(HANDLE, h.deps);
+    expect(outcome).toEqual({ status: 'not-owner', owner: OTHER_OWNER });
+    expect(h.signed).toHaveLength(0);
+    expect(h.published).toHaveLength(0);
+  });
+
+  it('refuses to release a handle nobody holds (released or unclaimed)', async () => {
+    const released = harness({
+      getState: async () => state({ owner: OWNER, released: true }),
+    });
+    expect((await releaseHandleWith(HANDLE, released.deps)).status).toBe('failed');
+    const unclaimed = harness();
+    expect((await releaseHandleWith(HANDLE, unclaimed.deps)).status).toBe('failed');
+    expect(released.signed).toHaveLength(0);
+    expect(unclaimed.signed).toHaveLength(0);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* WS client                                                                */
+/* ------------------------------------------------------------------------ */
+
+describe('FreenetHandleClient', () => {
+  let clients: FreenetHandleClient[] = [];
+
+  afterEach(() => {
+    for (const c of clients) c.disconnect();
+    clients = [];
+  });
+
+  function build(
+    stateValue: unknown,
+    options: { open?: boolean; putOk?: boolean; updateOk?: boolean } = {},
+  ) {
+    const gets: string[] = [];
+    let puts = 0;
+    let updates = 0;
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      if (options.open !== false) handler.onOpen();
+      return {
+        get: async () => {
+          gets.push('get');
+          return { state: encode(stateValue) };
+        },
+        put: async () => {
+          puts += 1;
+          if (options.putOk === false) throw new Error('put refused');
+          return {};
+        },
+        update: async () => {
+          updates += 1;
+          if (options.updateOk === false) throw new Error('update refused');
+          return { summary: [] };
+        },
+        disconnect: async () => undefined,
+      } as unknown as FreenetHandleConnection;
+    };
+    const client = new FreenetHandleClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory as never,
+    });
+    clients.push(client);
+    return { client, gets, puts: () => puts, updates: () => updates };
+  }
+
+  it('reads a stored handle state', async () => {
+    const { client } = build(state());
+    expect(await client.getHandleState(INSTANCE)).toEqual(state());
+  });
+
+  it('returns null for an unclaimed or unreachable instance', async () => {
+    expect(await build(null).client.getHandleState(INSTANCE)).toBeNull();
+    const broken = new FreenetHandleClient({
+      createConnection: (() => {
+        throw new Error('connection refused');
+      }) as never,
+    });
+    clients.push(broken);
+    expect(await broken.getHandleState(INSTANCE)).toBeNull();
+  });
+
+  it('hosts an instance with a PUT carrying the parameters', async () => {
+    const { client, puts } = build(null);
+    const parameters = Array.from(new TextEncoder().encode(HANDLE));
+    expect(await client.putHandleInstance(INSTANCE, [0, 97, 115, 109], parameters)).toBe(true);
+    expect(puts()).toBe(1);
+  });
+
+  it('publishes a signed state as one delta update', async () => {
+    const { client, updates } = build(null);
+    expect(await client.publishHandleState(INSTANCE, state())).toBe(true);
+    expect(updates()).toBe(1);
+  });
+
+  it('reports a refused PUT/UPDATE instead of throwing', async () => {
+    expect(
+      await build(null, { putOk: false }).client.putHandleInstance(INSTANCE, [0], [65]),
+    ).toBe(false);
+    expect(
+      await build(null, { updateOk: false }).client.publishHandleState(INSTANCE, state()),
+    ).toBe(false);
+  });
+
+  it('refuses a request whose instance id is not a contract id', async () => {
+    const { client } = build(null);
+    expect(await client.getHandleState('not a contract id')).toBeNull();
+    expect(await client.putHandleInstance('not a contract id', [0], [65])).toBe(false);
+    expect(await client.publishHandleState('not a contract id', state())).toBe(false);
+  });
+
+  it('serializes GETs on one socket', async () => {
+    const { client, gets } = build(state());
+    const [a, b] = await Promise.all([
+      client.getHandleState(INSTANCE),
+      client.getHandleState(INSTANCE),
+    ]);
+    expect(a).toEqual(state());
+    expect(b).toEqual(state());
+    expect(gets).toHaveLength(2);
+  });
+});

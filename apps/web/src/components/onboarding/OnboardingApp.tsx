@@ -21,7 +21,10 @@
  *   - validation is field-label based (no inline error paragraphs):
  *       · password shorter than 8 chars → red label `passwordTooShort`
  *       · password empty (restore)      → red label `passwordEmpty`
- *       · username `yosia` (mock) taken → red label `usernameTaken`
+ *       · username held by another identity → red label `usernameTaken`
+ *       · the taken check is a REAL claim read (`fetchHandleOwnership`), not a
+ *         mock constant; a node that cannot be reached is fail-soft (allowed
+ *         through) and the contract itself refuses the claim on submit
  *   - a valid submit navigates straight to `/` (there is no completion screen)
  *
  * Follows the app language via `document.documentElement.lang` and the
@@ -42,6 +45,10 @@ import {
 } from '@/features/timeline/freenet-identity';
 import { pinIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import {
+  claimFreenetHandle,
+  fetchHandleOwnership,
+} from '@/features/timeline/freenet-handle-runtime';
+import {
   normalizeProfileUsername,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
@@ -56,8 +63,6 @@ type Step = 'welcome' | 'account' | 'restore';
 
 const MIN_PASSWORD_LENGTH = 8;
 const BRAND_NAME = 'ENTEI';
-/** Mock backend: this username always reports "already taken". */
-const TAKEN_USERNAME = 'yosia';
 // Mock Discord identity (browser build only — inside Tauri the real OAuth2
 // identity replaces it; see `discord_oauth_start`).
 const MOCK_DISPLAY_NAME = 'Yosia Kefas';
@@ -251,6 +256,17 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    *   username are kept — the reader is coming back, not naming a new account),
    *   and it is saved before the unlock so a failed password does not lose it.
    * Both are awaited because the avatar is read from disk into a data URL.
+   *
+   * `handleToClaim` is the normalized username of a new account (empty when the
+   * reader typed none). On `create` it is checked against the REAL handle
+   * contract twice:
+   *   1. a pre-check before any key material is written — a handle held by
+   *      another identity stops here with the `taken` label, so nothing is left
+   *      behind on disk;
+   *   2. the claim itself, after the identity exists (signing needs the seed).
+   * A pre-check that cannot reach the node is fail-soft (it proceeds); the
+   * contract refuses a conflicting claim either way, and an unreachable node
+   * must not trap the reader in onboarding.
    */
   const submitIdentity = (
     kind: 'create' | 'unlock',
@@ -259,6 +275,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       | null
       | void
       | Promise<SavedProfileIdentity | null | void>,
+    handleToClaim?: string,
   ) => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
     identityPendingRef.current = true;
@@ -267,6 +284,18 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
         const prepared = await prepareProfile?.();
         const saved = prepared ?? null;
         if (kind === 'create') {
+          const handle = handleToClaim ?? '';
+          if (handle.length > 0) {
+            // Pre-check against the real claim. `null` (node unreachable, not
+            // hosted, unclaimed) is "unknown / free" and falls through.
+            const holder = await fetchHandleOwnership(handle);
+            const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
+            if (holder !== null && holder.claimed && holder.owner !== self) {
+              setFieldError('username');
+              setErrorKind('taken');
+              return;
+            }
+          }
           const status = await createFreenetIdentity(password);
           // Pin the identity's signed handle now, from the profile that was just
           // saved — the reader's chosen username, not a name-derived slug. Until
@@ -275,6 +304,18 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
           // that the first Home paint would otherwise see.
           if (status.authorId !== null && saved !== null && saved.username.length > 0) {
             pinIdentityHandle(status.authorId, `@${saved.username}`);
+          }
+          if (status.authorId !== null && handle.length > 0) {
+            // Sign + host + claim. `taken` (a race: someone claimed between the
+            // pre-check and here) blocks the reader with the same label; any
+            // other failure (offline, locked, no bundled WASM) is fail-soft and
+            // traced, never a dead end.
+            const outcome = await claimFreenetHandle(handle);
+            if (outcome.status === 'taken') {
+              setFieldError('username');
+              setErrorKind('taken');
+              return;
+            }
           }
         } else {
           await unlockFreenetIdentity(password);
@@ -353,17 +394,17 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   };
 
   const submitAccount = () => {
-    if (normalizeProfileUsername(username) === TAKEN_USERNAME) {
-      setFieldError('username');
-      setErrorKind('taken');
-      return;
-    }
     if (password.length < MIN_PASSWORD_LENGTH) {
       setFieldError('password');
       setErrorKind('short');
       return;
     }
-    if (submitIdentity('create', persistAccountProfile)) return;
+    // The handle is the normalized username (no `@`, lowercase). An empty one
+    // is not claimed: the name-derived handle stays the fallback.
+    const handle = normalizeProfileUsername(username);
+    if (submitIdentity('create', persistAccountProfile, handle)) return;
+    // No identity runtime (browser / Android mock): no identity, no handle
+    // claim — the mock advance is unchanged.
     persistChosenName();
     finishMockSubmit();
   };

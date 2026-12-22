@@ -1,0 +1,160 @@
+/**
+ * Freenet handles — runtime wiring (IPC + the WS client).
+ * ---------------------------------------------------------------------------
+ * Docs: `docs/FREENET_SOCIAL_TIMELINE.md` §10.13.
+ *
+ * `freenet-handle.ts` holds the pure rules and the claim/release flows
+ * (`claimHandleWith` / `releaseHandleWith`) plus the WS client; this module is
+ * the thin glue that supplies them with the real ports:
+ *
+ * - instance ids come from Rust (`freenet_handle_instance_id`) because the
+ *   derivation needs blake3 over the embedded WASM's code hash;
+ * - the signed state comes from Rust (`freenet_handle_sign_claim` /
+ *   `freenet_handle_sign_release`) — JS never builds a payload;
+ * - the contract code for a PUT comes from Rust (`freenet_handle_contract_wasm`,
+ *   base64 of the bundled WASM);
+ * - every GET / PUT / UPDATE goes through this app's one WebSocket transport
+ *   (`FreenetHandleClient`, same wire protocol as `FreenetProfileClient`).
+ *
+ * **Fail-soft on purpose.** No node, a locked identity or an unbundled WASM is
+ * reported as `null` / `failed` with a trace entry, never a throw: onboarding
+ * must keep working on a machine where the local node is not up. The one
+ * outcome onboarding ACTS on is `taken` — a handle held by another identity
+ * whose claim is still active — because that is the only one the reader can fix
+ * (pick another name).
+ * ---------------------------------------------------------------------------
+ */
+
+import { tracedInvoke, trace } from '@/features/trace/trace-logger';
+import { fetchFreenetIdentityStatus, identityRuntimeAvailable } from './freenet-identity';
+import {
+  FreenetHandleClient,
+  claimHandleWith,
+  handleIsCanonical,
+  handleOwnershipOf,
+  releaseHandleWith,
+  type FreenetHandleState,
+  type HandleClaimOutcome,
+  type HandleFlowDeps,
+  type HandleOwnership,
+  type HandleReleaseOutcome,
+} from './freenet-handle';
+
+/** One client for the whole session (it reconnects on demand). */
+let client: FreenetHandleClient | null = null;
+
+function handleClient(): FreenetHandleClient {
+  if (client === null) client = new FreenetHandleClient();
+  return client;
+}
+
+/** Whether handles can be resolved at all in this runtime (desktop Tauri). */
+export function handleRuntimeAvailable(): boolean {
+  return identityRuntimeAvailable();
+}
+
+/**
+ * `freenet_handle_instance_id` — the contract instance id for one handle.
+ *
+ * `null` when the runtime/handle is unavailable: a non-canonical handle has no
+ * instance at all (the contract refuses those parameters), so the caller must
+ * normalize first with `normalizeProfileUsername`.
+ */
+export async function freenetHandleInstanceId(handle: string): Promise<string | null> {
+  if (!handleRuntimeAvailable() || !handleIsCanonical(handle)) return null;
+  try {
+    const raw = await tracedInvoke('freenet_handle_instance_id', { handle });
+    return typeof raw === 'string' && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The bundled handle contract WASM bytes, or `null` when it was not embedded. */
+async function handleContractWasm(): Promise<number[] | null> {
+  try {
+    const raw = await tracedInvoke('freenet_handle_contract_wasm');
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    const binary = atob(raw);
+    const bytes = new Array<number>(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+/** The current identity id (`freenet_identity_status`), or `null`. */
+async function ownOwnerId(): Promise<string | null> {
+  const status = await fetchFreenetIdentityStatus();
+  return status?.authorId ?? null;
+}
+
+/** Sign through Rust; `null` on any IPC failure (traced by the flow). */
+async function signViaIpc(
+  command: 'freenet_handle_sign_claim' | 'freenet_handle_sign_release',
+  handle: string,
+  claimedAt: number,
+): Promise<FreenetHandleState | null> {
+  try {
+    const raw = await tracedInvoke(command, { handle, claimedAt });
+    return raw !== null && typeof raw === 'object' ? (raw as FreenetHandleState) : null;
+  } catch {
+    return null;
+  }
+}
+
+function realDeps(): HandleFlowDeps {
+  const c = handleClient();
+  return {
+    instanceIdFor: freenetHandleInstanceId,
+    ownOwnerId,
+    signClaim: (handle, claimedAt) =>
+      signViaIpc('freenet_handle_sign_claim', handle, claimedAt),
+    signRelease: (handle, claimedAt) =>
+      signViaIpc('freenet_handle_sign_release', handle, claimedAt),
+    contractWasm: handleContractWasm,
+    getState: (instanceId) => c.getHandleState(instanceId),
+    putInstance: (instanceId, wasm, parameters) =>
+      c.putHandleInstance(instanceId, wasm, parameters),
+    publishState: (instanceId, state) => c.publishHandleState(instanceId, state),
+    trace: (event, data) => trace('profile', event, data ?? {}),
+  };
+}
+
+/**
+ * Who currently holds `handle`, from a real GET on the handle contract.
+ *
+ * `null` means "could not be read" (no node, instance not hosted here, offline):
+ * callers must treat that as UNKNOWN, not as "free". A released handle reads as
+ * `{ owner, claimed: false }`; an unclaimed one (no state) reads as `null` too,
+ * which is exactly the "free" answer onboarding needs.
+ */
+export async function fetchHandleOwnership(
+  handle: string,
+): Promise<HandleOwnership | null> {
+  if (!handleRuntimeAvailable()) return null;
+  const instanceId = await freenetHandleInstanceId(handle);
+  if (instanceId === null) return null;
+  const state = await handleClient().getHandleState(instanceId);
+  return handleOwnershipOf(state);
+}
+
+/**
+ * Claim `handle` for the unlocked identity (see `claimHandleWith`).
+ *
+ * Fail-soft: unavailable runtime, a non-canonical handle, a locked identity or
+ * an unreachable node all come back as `failed`, never as a throw.
+ */
+export async function claimFreenetHandle(handle: string): Promise<HandleClaimOutcome> {
+  if (!handleRuntimeAvailable()) return { status: 'failed', reason: 'unavailable' };
+  return claimHandleWith(handle, realDeps());
+}
+
+/**
+ * Release `handle` so another identity can claim it (see `releaseHandleWith`).
+ */
+export async function releaseFreenetHandle(handle: string): Promise<HandleReleaseOutcome> {
+  if (!handleRuntimeAvailable()) return { status: 'failed', reason: 'unavailable' };
+  return releaseHandleWith(handle, realDeps());
+}

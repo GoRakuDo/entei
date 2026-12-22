@@ -29,6 +29,24 @@ const toast = vi.hoisted(() => ({
 }));
 vi.mock('sonner', () => ({ toast }));
 
+/**
+ * The handle contract is reached through the handle runtime (`freenet-handle`
+ * + the node WS client). Here it is scripted so the onboarding decisions can be
+ * tested without a node: `fetchHandleOwnership` is the real taken check and
+ * `claimFreenetHandle` the submit-time claim.
+ */
+const handleRuntime = vi.hoisted(() => ({
+  fetchHandleOwnership: vi.fn(async (_handle: string) => null as
+    | { owner: string; claimed: boolean }
+    | null),
+  claimFreenetHandle: vi.fn(async (handle: string) =>
+    ({ status: 'claimed' as const, owner: 'OWNER', state: { handle } as never })),
+}));
+vi.mock('@/features/timeline/freenet-handle-runtime', () => ({
+  fetchHandleOwnership: handleRuntime.fetchHandleOwnership,
+  claimFreenetHandle: handleRuntime.claimFreenetHandle,
+}));
+
 const STATUS = {
   exists: true,
   unlocked: true,
@@ -100,11 +118,20 @@ function submitAccountForm(password: string, username = 'agent') {
 beforeEach(() => {
   document.documentElement.lang = 'ja';
   window.history.replaceState({}, '', '/onboarding/');
+  // Default handle runtime: nothing claimed anywhere, claim succeeds.
+  handleRuntime.fetchHandleOwnership.mockImplementation(async () => null);
+  handleRuntime.claimFreenetHandle.mockImplementation(async (handle: string) => ({
+    status: 'claimed' as const,
+    owner: 'OWNER',
+    state: { handle } as never,
+  }));
 });
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  handleRuntime.fetchHandleOwnership.mockReset();
+  handleRuntime.claimFreenetHandle.mockReset();
   localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
   localStorage.removeItem(PROFILE_STORAGE_KEY);
   removeTauri();
@@ -393,5 +420,170 @@ describe('onboarding identity (desktop Tauri)', () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
     expect(readLocalProfile().name).toBe('Kitsune X');
     expect(readIdentityHandle(STATUS.authorId)).toBe('@kitsune_x');
+  });
+
+  /* -------------------------------------------------------------------- */
+  /* Handle claim (docs §10.13)                                            */
+  /* -------------------------------------------------------------------- */
+
+  it('blocks a username that a real claim says is taken, before any identity is written', async () => {
+    const { calls } = installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      freenet_identity_create: () => STATUS,
+    });
+    // Another identity actively holds `yosiakefas`.
+    handleRuntime.fetchHandleOwnership.mockImplementation(async () => ({
+      owner: 'SOMEONE_ELSE',
+      claimed: true,
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ユーザー名'), {
+      target: { value: 'Yosiakefas' },
+    });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('ユーザー名は既に使用されています')).toBeInTheDocument(),
+    );
+    // The check used the NORMALIZED handle (lowercase, no `@`).
+    expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('yosiakefas');
+    // Nothing was written and nobody moved on: no identity file, no claim.
+    expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
+    expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('claims the username after creating the identity and then navigates', async () => {
+    const order: string[] = [];
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => {
+        order.push('profile');
+        return null;
+      },
+      freenet_identity_create: () => {
+        order.push('identity');
+        return STATUS;
+      },
+    });
+    handleRuntime.claimFreenetHandle.mockImplementation(async (handle: string) => {
+      order.push(`claim:${handle}`);
+      return { status: 'claimed' as const, owner: 'OWNER', state: { handle } as never };
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'agent' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    // profile → identity → claim: the claim needs the seed the identity just made.
+    expect(order).toEqual(['profile', 'identity', 'claim:agent']);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('blocks the reader when the claim race is lost (taken reported at claim time)', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    // The pre-check saw it free; someone claimed it before our update landed.
+    handleRuntime.claimFreenetHandle.mockImplementation(async () => ({
+      status: 'taken' as const,
+      owner: 'SOMEONE_ELSE',
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'agent' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('ユーザー名は既に使用されています')).toBeInTheDocument(),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+  });
+
+  it('fails soft when the node cannot be reached: the submit still completes', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    // Offline node: the taken read returns null and the claim cannot land.
+    handleRuntime.claimFreenetHandle.mockImplementation(async () => ({
+      status: 'failed' as const,
+      reason: 'put-failed',
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'agent' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('skips the claim when no username was typed (name-derived handle fallback)', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'Kitsune' } });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: '   ' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
+    expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
 });

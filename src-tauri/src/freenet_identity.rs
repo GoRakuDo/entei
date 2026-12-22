@@ -62,6 +62,10 @@ use entei_freenet_profile_contract::{
     base58_decode, identity_id_for_keys, profile_fields_are_valid, profile_signing_payload,
     ProfileState, PROFILE_DOMAIN as PROFILE_SIGN_DOMAIN,
 };
+use entei_freenet_handle_contract::{
+    handle_fields_are_valid, handle_is_canonical, handle_state_payload, HandleState,
+    HANDLE_DOMAIN as HANDLE_SIGN_DOMAIN,
+};
 
 /// App-data subdirectory holding the identity file.
 const IDENTITY_DIR: &str = "freenet-identity";
@@ -562,6 +566,72 @@ pub(crate) fn sign_profile_with_seed(
 }
 
 /* ------------------------------------------------------------------------ */
+/* Handle contract signing (docs §10.13)                                    */
+/* ------------------------------------------------------------------------ */
+
+/// Sign one handle state (claim when `released == false`, release when `true`)
+/// with this device's unlocked seed.
+///
+/// The payload comes from `entei_freenet_handle_contract::handle_state_payload`
+/// and the caps/binding are checked with `handle_fields_are_valid` — the same
+/// two functions the contract verifies with, so this signer cannot produce a
+/// record the network refuses. A non-canonical handle (uppercase, leading `@`,
+/// trailing `_`…) is an error, never silently normalized: the caller normalizes
+/// with `normalizeProfileUsername` first.
+pub(crate) fn sign_handle_with_seed(
+    seed: &[u8; SEED_LEN],
+    handle: &str,
+    claimed_at: u64,
+    released: bool,
+) -> Result<HandleState, String> {
+    if !handle_is_canonical(handle) {
+        return Err(
+            "handle is not canonical ([a-z0-9_.], no leading/trailing _ or .)".to_string(),
+        );
+    }
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let identity_id =
+        identity_id_for_keys(&verifying).ok_or_else(|| "identity id derivation failed".to_string())?;
+    let mut state = HandleState {
+        handle: handle.to_string(),
+        owner: entei_freenet_handle_contract::base58_encode(&identity_id),
+        pubkey: hex_encode(&verifying.to_bytes()),
+        sig: String::new(),
+        claimed_at,
+        released,
+    };
+    if !handle_fields_are_valid(&state, handle.as_bytes()) {
+        return Err("handle state is out of bounds".to_string());
+    }
+    let payload = handle_state_payload(&state);
+    let sig = keys
+        .sign(HANDLE_SIGN_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    state.sig = hex_encode(&sig.to_bytes());
+    Ok(state)
+}
+
+/// A signed claim for `handle` by `seed`'s identity. Thin wrapper so tests and
+/// the command share one definition.
+pub(crate) fn sign_handle_claim_with_seed(
+    seed: &[u8; SEED_LEN],
+    handle: &str,
+    claimed_at: u64,
+) -> Result<HandleState, String> {
+    sign_handle_with_seed(seed, handle, claimed_at, false)
+}
+
+/// A signed release for `handle` by `seed`'s identity.
+pub(crate) fn sign_handle_release_with_seed(
+    seed: &[u8; SEED_LEN],
+    handle: &str,
+    claimed_at: u64,
+) -> Result<HandleState, String> {
+    sign_handle_with_seed(seed, handle, claimed_at, true)
+}
+
+/* ------------------------------------------------------------------------ */
 /* IPC commands                                                              */
 /* ------------------------------------------------------------------------ */
 
@@ -687,6 +757,69 @@ pub fn freenet_profile_publish(
         &avatar_mime,
         updated_at,
     )
+}
+
+/* ------------------------------------------------------------------------ */
+/* Handle contract IPC (docs §10.13)                                         */
+/* ------------------------------------------------------------------------ */
+
+/// The handle contract instance id for a canonical handle slug.
+///
+/// Exists for the same reason as `freenet_profile_contract_id`: the derivation
+/// is `base58(BLAKE3(code_hash ‖ parameters))` and the code hash belongs to the
+/// WASM this binary embeds, which JavaScript cannot compute.
+#[tauri::command]
+pub fn freenet_handle_instance_id(handle: String) -> Result<String, String> {
+    crate::freenet_node::handle_contract_id(&handle)
+        .ok_or_else(|| "handle contract id unavailable".to_string())
+}
+
+/// The bundled handle contract WASM as base64 (standard alphabet).
+///
+/// A PUT carries the contract CODE, not just its hash, so the web layer needs
+/// these bytes to host a fresh handle instance before claiming it. Base64 keeps
+/// it one JSON string over IPC.
+#[tauri::command]
+pub fn freenet_handle_contract_wasm() -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    crate::freenet_node::handle_contract_wasm()
+        .map(|wasm| STANDARD.encode(wasm))
+        .ok_or_else(|| {
+            "handle contract WASM was not bundled (see crates/entei-freenet-handle-contract/wasm/README.md)"
+                .to_string()
+        })
+}
+
+/// Sign a handle CLAIM with the unlocked identity.
+///
+/// **Signs only.** The web layer sends the signed state to the handle contract
+/// over its own WebSocket client — the same split the profile uses
+/// (`freenet_profile_publish`), so the app keeps one WS client implementation.
+/// A locked identity is an error.
+#[tauri::command]
+pub fn freenet_handle_sign_claim(
+    handle: String,
+    claimed_at: u64,
+) -> Result<HandleState, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_handle_claim_with_seed(seed, &handle, claimed_at)
+}
+
+/// Sign a handle RELEASE with the unlocked identity.
+///
+/// The signature carries `released = true`; the contract accepts it only from
+/// the current owner, so calling this for someone else's handle produces a state
+/// the node refuses (the web layer checks the owner first, too).
+#[tauri::command]
+pub fn freenet_handle_sign_release(
+    handle: String,
+    claimed_at: u64,
+) -> Result<HandleState, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_handle_release_with_seed(seed, &handle, claimed_at)
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1016,5 +1149,116 @@ mod tests {
         assert!(profile_contract_id_for_author("not base58!!").is_none());
         assert!(profile_contract_id_for_author("1").is_none());
         assert!(profile_contract_id_for_author("").is_none());
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Handle signing (docs §10.13)                                          */
+    /* -------------------------------------------------------------------- */
+
+    fn handle_owner() -> String {
+        let keys = keyset_from_seed(&SEED).unwrap();
+        let id = identity_id_for_keys(&keys.verifying_keys()).expect("identity id must derive");
+        entei_freenet_handle_contract::base58_encode(&id)
+    }
+
+    #[test]
+    fn a_signed_handle_claim_passes_the_contracts_own_checks() {
+        let state = sign_handle_claim_with_seed(&SEED, "yosiakefas", 1_730_000_000_000)
+            .expect("claim must sign");
+        assert_eq!(state.handle, "yosiakefas");
+        assert_eq!(state.owner, handle_owner());
+        assert!(!state.released);
+        assert!(state.sig.len() > 0);
+        // The contract's own verifier accepts it — the whole point of sharing
+        // `handle_state_payload` between signer and verifier.
+        assert!(entei_freenet_handle_contract::handle_is_valid(
+            &state,
+            b"yosiakefas"
+        ));
+        // …and it is bound to THIS identity and THIS handle.
+        let mut foreign = state.clone();
+        foreign.owner = "1".repeat(43);
+        assert!(!entei_freenet_handle_contract::handle_is_valid(
+            &foreign,
+            b"yosiakefas"
+        ));
+        assert!(!entei_freenet_handle_contract::handle_is_valid(
+            &state,
+            b"someoneelse"
+        ));
+    }
+
+    #[test]
+    fn a_signed_handle_release_differs_from_its_claim_only_in_released() {
+        let claim = sign_handle_claim_with_seed(&SEED, "yosiakefas", 1).unwrap();
+        let release = sign_handle_release_with_seed(&SEED, "yosiakefas", 2).unwrap();
+        assert!(release.released);
+        assert_eq!(release.owner, claim.owner);
+        assert!(entei_freenet_handle_contract::handle_is_valid(
+            &release,
+            b"yosiakefas"
+        ));
+        // Flipping `released` on a claim signature is refused by the contract.
+        let mut flipped = claim;
+        flipped.released = true;
+        assert!(!entei_freenet_handle_contract::handle_is_valid(
+            &flipped,
+            b"yosiakefas"
+        ));
+    }
+
+    #[test]
+    fn signing_a_non_canonical_handle_is_refused() {
+        for bad in ["", "@yosia", "Yosia", "yosia_", "_yosia", "yo sia", "a-b"] {
+            assert!(
+                sign_handle_claim_with_seed(&SEED, bad, 1).is_err(),
+                "{bad:?} must be refused"
+            );
+            assert!(sign_handle_release_with_seed(&SEED, bad, 1).is_err());
+        }
+        // Exactly at the cap is fine; one more byte is not.
+        let at_cap = "a".repeat(entei_freenet_handle_contract::MAX_HANDLE_BYTES);
+        assert!(sign_handle_claim_with_seed(&SEED, &at_cap, 1).is_ok());
+        let over = "a".repeat(entei_freenet_handle_contract::MAX_HANDLE_BYTES + 1);
+        assert!(sign_handle_claim_with_seed(&SEED, &over, 1).is_err());
+    }
+
+    #[test]
+    fn handle_commands_refuse_a_locked_identity() {
+        *lock_slot() = None;
+        assert_eq!(
+            freenet_handle_sign_claim("yosiakefas".to_string(), 1).unwrap_err(),
+            "identity locked"
+        );
+        assert_eq!(
+            freenet_handle_sign_release("yosiakefas".to_string(), 1).unwrap_err(),
+            "identity locked"
+        );
+    }
+
+    #[test]
+    fn the_handle_instance_id_is_derived_from_the_handle_bytes() {
+        let id = freenet_handle_instance_id("yosiakefas".to_string())
+            .expect("the handle contract WASM must be embedded");
+        // 32 bytes → 43–44 base58 characters, the same shape as an identity id.
+        assert!((43..=44).contains(&id.len()));
+        // One handle = one instance: a different handle is a different id.
+        assert_ne!(
+            id,
+            freenet_handle_instance_id("someoneelse".to_string()).unwrap()
+        );
+        // Non-canonical handles have no instance at all.
+        for bad in ["", "@yosia", "Yosia", "yosia_"] {
+            assert!(freenet_handle_instance_id(bad.to_string()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_bundled_handle_wasm_is_served_as_base64() {
+        let encoded = freenet_handle_contract_wasm().expect("the handle WASM is bundled");
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        let bytes = STANDARD.decode(&encoded).expect("valid base64");
+        assert!(bytes.starts_with(b"\0asm"), "must be a raw WASM module");
     }
 }
