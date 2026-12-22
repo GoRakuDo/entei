@@ -793,9 +793,6 @@ export interface Dictionary {
     passwordEmpty: string;
     /** Field label swapped in red when the username is already taken. */
     usernameTaken: string;
-    mockToggleLabel: string;
-    mockModeNew: string;
-    mockModeRestore: string;
     /** Toast copy when the native Discord sign-in fails (never a mock fallback). */
     discordAuthFailed: string;
     /** Toast copy when the native Freenet identity creation fails. */

@@ -4,7 +4,7 @@
  * Covers:
  * - Welcome → account → home navigation (no completion screen)
  * - `?mode=restore` opens the "Welcome back" variant with a single password
- * - Mock toggle switches between the new-account and restore variants
+ * - No manual mode toggle: the step is auto-detected after Discord sign-in
  * - Red field-label validation: password < 8 chars, taken username, empty password
  * - Enter submits the form (the submit button lives inside `<form>`)
  * - Focus lands on the step's first field; errors reach screen readers via `role="alert"`
@@ -281,19 +281,35 @@ describe('onboarding restore step', () => {
     expect(field.type).toBe('password');
   });
 
-  it('switches between new and restore with the mock toggle', () => {
+  it('renders no manual mode toggle on any step', () => {
+    render(<OnboardingApp />);
+
+    expect(screen.queryByTestId('onboarding-mock-toggle')).toBeNull();
+
+    clickDiscord();
+    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-mock-toggle')).toBeNull();
+    // The step is not user-switchable: only the step's own controls exist.
+    expect(screen.queryByRole('button', { name: '復元' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '新規' })).toBeNull();
+  });
+
+  it('focuses the first field without a toggle stealing tab order', () => {
     render(<OnboardingApp />);
 
     clickDiscord();
-    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+    const fields = screen.getAllByRole('textbox');
+    expect(document.activeElement).toBe(fields[0]);
+  });
 
-    fireEvent.click(screen.getByRole('button', { name: '復元' }));
+  it('opens the restore step from ?mode=restore without any toggle', () => {
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    render(<OnboardingApp />);
+
+    expect(screen.queryByTestId('onboarding-mock-toggle')).toBeNull();
     clickDiscord();
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '新規' }));
-    clickDiscord();
-    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-mock-toggle')).toBeNull();
   });
 });
 

@@ -85,6 +85,9 @@ const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
     </script>
   </head>
   <body>
+    <!-- Frameless window: the top strip is the only place to grab the window,
+         same affordance the TitleBar provides on every other surface. -->
+    <div class="entei-onboarding-drag" data-tauri-drag-region aria-hidden="true"></div>
     <OnboardingFieldBackground />
     <main id="entei-main" class="entei-onboarding-main" tabindex="-1">
       <slot />
@@ -111,6 +114,20 @@ const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
 </html>
 
 <style>
+  /* Drag strip over the first `--entei-titlebar-height` rows. The native
+     window-controls overlay (if present) sits above the webview and keeps
+     receiving its own clicks. */
+  .entei-onboarding-drag {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--entei-titlebar-height);
+    z-index: 50;
+    pointer-events: auto;
+    -webkit-app-region: drag;
+  }
+
   .entei-onboarding-main {
     position: relative;
     z-index: 1;

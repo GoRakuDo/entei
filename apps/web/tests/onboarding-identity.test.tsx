@@ -33,6 +33,18 @@ const STATUS = {
   profileContractId: null,
 };
 
+/** No identity on disk yet: the sign-in auto-detects the new-account step. */
+const MISSING = {
+  exists: false,
+  unlocked: false,
+  authorId: null,
+  pubkeyHex: null,
+  profileContractId: null,
+};
+
+/** An identity on disk: the sign-in auto-detects the restore (password) step. */
+const EXISTS = { ...STATUS, unlocked: false };
+
 const CREATE_FAILED = 'Freenet ID の作成に失敗しました。もう一度お試しください。';
 const UNLOCK_FAILED =
   'Freenet ID のロック解除に失敗しました。パスワードを確認してください。';
@@ -99,6 +111,7 @@ describe('onboarding identity (desktop Tauri)', () => {
   it('creates the identity before navigating home', async () => {
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
       freenet_identity_create: () => STATUS,
     });
     const navigate = vi.fn();
@@ -122,6 +135,7 @@ describe('onboarding identity (desktop Tauri)', () => {
   it('shows a toast and stays on the step when creation fails', async () => {
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
       freenet_identity_create: () => {
         throw new Error('identity already exists');
       },
@@ -139,6 +153,37 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(toast.error.mock.calls[0]?.[0]).toBe(CREATE_FAILED);
     expect(navigate).not.toHaveBeenCalled();
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
+  });
+
+  it('auto-opens the restore step and unlocks the identity after Discord sign-in', async () => {
+    // No `?mode=restore`: the existing identity on disk is what routes the
+    // signed-in reader to the password-only "Welcome back" step.
+    const { calls } = installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      freenet_identity_unlock: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(calls).toContainEqual({
+      command: 'freenet_identity_unlock',
+      args: { password: 'my password' },
+    });
+    expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it('unlocks the existing identity on restore', async () => {
@@ -194,6 +239,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     installAndroidUserAgent();
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
       freenet_identity_create: () => STATUS,
     });
     const navigate = vi.fn();
@@ -218,6 +264,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     const order: string[] = [];
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
       'plugin:database|db_upsert_profile': () => {
         order.push('profile');
         return null;
@@ -254,6 +301,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     // resolved name, or the identity is pinned to a name the profile never had.
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
       'plugin:database|db_upsert_profile': () => null,
       freenet_identity_create: () => STATUS,
     });

@@ -5,8 +5,11 @@
  * runs the real OAuth2 (Authorization Code + PKCE) flow through the
  * `discord_oauth_start` app command and pre-fills the account step with the
  * signed-in identity. Everything else (key derivation, encrypted password
- * storage) is still a later pass. The mock surface is:
+ * The flow is:
  *   - welcome (ENTEI wordmark + Discord pill) → account | welcome-back
+ *   - after the native Discord sign-in the step is auto-detected: an identity
+ *     already on disk opens "Welcome back" (password only), none opens the
+ *     new-account form
  *   - `?mode=restore` opens the "Welcome back" variant with a single password
  *   - in a plain browser (no Tauri runtime) the pill stays the mock: it just
  *     advances the step, so the shipped web build and its tests are unchanged
@@ -31,6 +34,7 @@ import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
 import {
   createFreenetIdentity,
+  fetchFreenetIdentityStatus,
   identityRuntimeAvailable,
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
@@ -188,17 +192,31 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     setErrorKind(null);
   };
 
-  const goToAccount = () => {
+  /**
+   * Enter the step that matches the local identity state: an existing identity
+   * asks for the password (restore / "Welcome back"), a missing one creates a
+   * new account. The signed-in Discord profile seeds both variants so the
+   * restore step never shows someone else's name. `null` keeps the mock
+   * placeholders (`?mode=restore` deep link, browser and Android mock paths).
+   */
+  const enterAccountStep = (
+    profile: DiscordIdentity | null,
+    next: 'new' | 'restore',
+  ) => {
     clearErrors();
     setPassword('');
-    setStep('account');
+    if (profile !== null) {
+      setUsername(profile.username);
+      setNickname(profile.globalName ?? profile.username);
+      setAvatarSrc(localAvatarSrc(profile.avatarPath));
+    }
+    setMode(next);
+    setStep(next === 'restore' ? 'restore' : 'account');
   };
 
-  const goToRestore = () => {
-    clearErrors();
-    setPassword('');
-    setStep('restore');
-  };
+  const goToAccount = () => enterAccountStep(null, 'new');
+
+  const goToRestore = () => enterAccountStep(null, 'restore');
 
   /**
    * Identity submit (docs §10.4): on desktop Tauri the password seals (account)
@@ -289,13 +307,6 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     onNavigate('/');
   };
 
-  const selectMode = (next: 'new' | 'restore') => {
-    setMode(next);
-    setStep('welcome');
-    setPassword('');
-    clearErrors();
-  };
-
   const submitRestore = () => {
     if (password.length === 0) {
       setFieldError('password');
@@ -334,12 +345,13 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     setDiscordPending(true);
     void (async () => {
       try {
-        const identity = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
-        if (identity === null) throw new Error('discord_oauth_start returned no identity');
-        setUsername(identity.username);
-        setNickname(identity.globalName ?? identity.username);
-        setAvatarSrc(localAvatarSrc(identity.avatarPath));
-        goToAccount();
+        const profile = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
+        if (profile === null) throw new Error('discord_oauth_start returned no identity');
+        // Auto-detect after sign-in: an identity on disk means the reader is
+        // coming back and only needs the password; none means a fresh account.
+        // A failed status probe falls back to `new` (fail-soft).
+        const status = await fetchFreenetIdentityStatus();
+        enterAccountStep(profile, status?.exists ? 'restore' : 'new');
       } catch {
         // No IPC detail in the toast: the native error already reached the
         // trace journal (`onboarding/discord_oauth_failed`).
@@ -533,14 +545,16 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
               <div className="entei-onboarding-avatar-glow">
                 <HexAvatar
                   className="entei-onboarding-hex"
-                  src="/avatars/1.webp"
+                  src={avatarSrc ?? PLACEHOLDER_AVATAR}
                   alt={t.avatarPlaceholderAlt}
                 />
               </div>
               <span className="entei-onboarding-display-name" data-testid="onboarding-display-name">
-                {MOCK_DISPLAY_NAME}
+                {nickname.trim().length > 0 ? nickname : MOCK_DISPLAY_NAME}
               </span>
-              <span className="entei-onboarding-handle">{MOCK_HANDLE}</span>
+              <span className="entei-onboarding-handle">
+                {username.trim().length > 0 ? `@${username}` : MOCK_HANDLE}
+              </span>
             </div>
 
             <form
@@ -603,30 +617,6 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
             </form>
           </section>
         )}
-      </div>
-
-      <div
-        className="entei-onboarding-mock"
-        role="group"
-        aria-label={t.mockToggleLabel}
-        data-testid="onboarding-mock-toggle"
-      >
-        <button
-          type="button"
-          className="entei-onboarding-mock-btn"
-          aria-pressed={mode === 'new'}
-          onClick={() => selectMode('new')}
-        >
-          {t.mockModeNew}
-        </button>
-        <button
-          type="button"
-          className="entei-onboarding-mock-btn"
-          aria-pressed={mode === 'restore'}
-          onClick={() => selectMode('restore')}
-        >
-          {t.mockModeRestore}
-        </button>
       </div>
     </div>
   );

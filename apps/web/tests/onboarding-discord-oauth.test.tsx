@@ -101,9 +101,28 @@ afterEach(() => {
   document.documentElement.lang = '';
 });
 
+const IDENTITY_MISSING = {
+  exists: false,
+  unlocked: false,
+  authorId: null,
+  pubkeyHex: null,
+  profileContractId: null,
+};
+
+const IDENTITY_EXISTS = {
+  exists: true,
+  unlocked: false,
+  authorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  pubkeyHex: 'aa'.repeat(38),
+  profileContractId: null,
+};
+
 describe('onboarding Discord OAuth (Tauri runtime)', () => {
   it('fills the account step from the signed-in Discord identity', async () => {
-    const { calls } = installTauri({ discord_oauth_start: () => IDENTITY });
+    const { calls } = installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
     render(<OnboardingApp />);
 
     clickDiscord();
@@ -111,15 +130,75 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
-    expect(calls).toEqual([{ command: 'discord_oauth_start', args: {} }]);
+    expect(calls).toEqual([
+      { command: 'discord_oauth_start', args: {} },
+      { command: 'freenet_identity_status', args: {} },
+    ]);
     expect(fieldValue('ユーザー名')).toBe('yosia_id');
     expect(fieldValue('ニックネーム')).toBe('Yosia Kefas');
     expect(screen.getByAltText(AVATAR_ALT)).toHaveAttribute('src', AVATAR_SRC);
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  it('opens the restore step when an identity already exists on disk', async () => {
+    installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_EXISTS,
+    });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    // The signed-in Discord profile seeds the Welcome back header instead of
+    // the browser mock placeholder — and no account fields are offered.
+    expect(screen.getByTestId('onboarding-display-name')).toHaveTextContent('Yosia Kefas');
+    expect(screen.getByText('@yosia_id')).toBeInTheDocument();
+    expect(screen.queryByLabelText('ニックネーム')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-mock-toggle')).not.toBeInTheDocument();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('opens the new-account step when no identity exists yet', async () => {
+    installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+  });
+
+  it('falls back to the new-account step when the identity probe fails', async () => {
+    installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => {
+        throw new Error('ipc down');
+      },
+    });
+    render(<OnboardingApp />);
+
+    clickDiscord();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
   it('keeps the bundled placeholder when the native avatar download failed', async () => {
-    installTauri({ discord_oauth_start: () => ({ ...IDENTITY, avatarPath: '' }) });
+    installTauri({
+      discord_oauth_start: () => ({ ...IDENTITY, avatarPath: '' }),
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
     render(<OnboardingApp />);
 
     clickDiscord();
@@ -134,6 +213,7 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
   it('falls back to the Discord handle when no display name is set', async () => {
     installTauri({
       discord_oauth_start: () => ({ ...IDENTITY, globalName: null }),
+      freenet_identity_status: () => IDENTITY_MISSING,
     });
     render(<OnboardingApp />);
 
@@ -182,6 +262,7 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
         new Promise((resolve) => {
           deferred.resolve = resolve;
         }),
+      freenet_identity_status: () => IDENTITY_MISSING,
     });
     render(<OnboardingApp />);
 

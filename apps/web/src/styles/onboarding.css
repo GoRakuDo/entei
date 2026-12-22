@@ -335,49 +335,6 @@
   transform: scale(0.99);
 }
 
-/* ===== Mock mode toggle (placeholder for the later OAuth pass) ===== */
-
-.entei-onboarding-mock {
-  position: fixed;
-  left: var(--entei-space-12);
-  top: calc(var(--entei-space-12) + var(--entei-safe-top));
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--entei-space-2);
-  padding: var(--entei-space-2);
-  background-color: color-mix(in oklch, var(--entei-bg) 70%, transparent);
-  border: 1px solid color-mix(in oklch, var(--entei-text-secondary) 12%, transparent);
-  border-radius: var(--entei-radius-pill);
-  opacity: 0.42;
-  transition: opacity var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-@media (hover: hover) {
-  .entei-onboarding-mock:hover {
-    opacity: 1;
-  }
-}
-
-.entei-onboarding-mock-btn {
-  min-height: 1.75rem;
-  padding: var(--entei-space-2) var(--entei-space-12);
-  border-radius: var(--entei-radius-pill);
-  font-family: var(--entei-font-body);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  color: color-mix(in oklch, var(--entei-text-secondary) 62%, transparent);
-  cursor: pointer;
-  transition:
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-.entei-onboarding-mock-btn[aria-pressed='true'] {
-  background-color: color-mix(in oklch, var(--entei-accent-primary) 32%, transparent);
-  color: var(--entei-text-secondary);
-}
-
 /* ===== Desktop: keep the column narrow, give the scrim a card edge ===== */
 
 @media (min-width: 768px) {
@@ -411,9 +368,7 @@
   .entei-onboarding-discord,
   .entei-onboarding-label,
   .entei-onboarding-input,
-  .entei-onboarding-submit,
-  .entei-onboarding-mock,
-  .entei-onboarding-mock-btn {
+  .entei-onboarding-submit {
     transition: none;
   }
 }
