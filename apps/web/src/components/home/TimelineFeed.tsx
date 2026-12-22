@@ -110,7 +110,7 @@ import {
   postDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
-import { loadFeedProfiles } from '@/features/timeline/freenet-profile-runtime';
+import { loadFeedProfileAvatars, loadFeedProfiles } from '@/features/timeline/freenet-profile-runtime';
 
 interface LocalAuthor {
   name: string;
@@ -321,6 +321,16 @@ export default function TimelineFeed() {
   // Authors already asked for in this session, so a feed that keeps notifying
   // never re-GETs the same profile.
   const profileRequestedRef = useRef<Set<string>>(new Set());
+  // Fetched avatars (docs §10.7 ③), keyed by identity id and holding a `blob:`
+  // URL that the avatar cache owns (one per author, revoked when replaced). An
+  // author whose avatar is not cached, oversized or undecodable is simply
+  // absent, and the row keeps the default picture — the same fallback an
+  // unfetched profile gets, with no toast.
+  const [avatars, setAvatars] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+  // Avatars asked for in this session (one DB read per author per mount).
+  const avatarRequestedRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
@@ -457,13 +467,74 @@ export default function TimelineFeed() {
     })();
   }, []);
 
+  /**
+   * Load the cached avatars for the authors of newly arrived posts
+   * (docs §10.7 ③).
+   *
+   * The bytes come from the SQLite cache, so this never waits on the network and
+   * never blocks the render: the rows paint with the default picture first and
+   * swap in when a URL arrives. An author with no shared avatar, an oversized
+   * one or an undecodable one is absent from the result, which leaves the
+   * default picture in place — no toast, exactly like an unfetched profile.
+   */
+  const resolveAvatars = useCallback((authorIds: readonly string[]) => {
+    const pending = authorIds.filter(
+      (id) => id.length > 0 && !avatarRequestedRef.current.has(id),
+    );
+    if (pending.length === 0) return;
+    for (const id of pending) avatarRequestedRef.current.add(id);
+    void (async () => {
+      const resolved = await loadFeedProfileAvatars(pending);
+      // Retry only when the cache read FAILED. An author who completed the read
+      // without an avatar shares none, and re-reading them on every
+      // notification would be one IPC per feed update, forever.
+      if (resolved.failed) {
+        for (const id of pending) avatarRequestedRef.current.delete(id);
+        return;
+      }
+      if (resolved.urls.size === 0) return;
+      setAvatars((current) => {
+        const next = new Map(current);
+        for (const [authorId, url] of resolved.urls) next.set(authorId, url);
+        return next;
+      });
+    })();
+  }, []);
+
+  /**
+   * The picture to show for one post: the fetched avatar when there is one,
+   * otherwise the post's own `avatar` (the default picture for a remote post).
+   *
+   * Our OWN posts always keep the local picture: it is the full 256 px / 200 KiB
+   * image, while the published one is the re-encoded ≤ 64 KiB copy (docs §10.7 ③).
+   * Downgrading the reader's own avatar in their own feed would be a visible
+   * quality regression for no benefit — every other reader still sees the small
+   * one, which is the point of the cap.
+   */
+  const avatarFor = useCallback(
+    (post: { authorId?: string | null; avatar: string }): string => {
+      const authorId = post.authorId;
+      if (typeof authorId === 'string' && authorId !== author?.authorId) {
+        const known = avatars.get(authorId);
+        if (known !== undefined) return known;
+      }
+      return post.avatar;
+    },
+    [avatars, author?.authorId],
+  );
+
   /** Fold remote wire posts into the rendered feed (id-deduped, newest first). */
-  const adoptRemotePosts = useCallback((incoming: readonly FreenetPost[]) => {
-    if (incoming.length === 0) return;
-    const mapped = incoming.map(freenetPostToTimelinePost);
-    setRemotePosts((current) => mergeRemotePosts(current, mapped));
-    resolveProfiles(incoming.map((post) => post.author));
-  }, [resolveProfiles]);
+  const adoptRemotePosts = useCallback(
+    (incoming: readonly FreenetPost[]) => {
+      if (incoming.length === 0) return;
+      const mapped = incoming.map(freenetPostToTimelinePost);
+      setRemotePosts((current) => mergeRemotePosts(current, mapped));
+      const authorIds = incoming.map((post) => post.author);
+      resolveProfiles(authorIds);
+      resolveAvatars(authorIds);
+    },
+    [resolveProfiles, resolveAvatars],
+  );
 
   // Freenet sync. Best effort by design: the client retries the connection
   // forever with exponential backoff (1 s → 2 m 30 s, plus a wake-up retry on
@@ -1066,7 +1137,7 @@ export default function TimelineFeed() {
               no role/tabIndex/onClick here. */}
           <article className="entei-timeline-detail-post">
             <div className="entei-timeline-post-open">
-              <HexAvatar className="entei-timeline-avatar" src={selectedPost.avatar} />
+              <HexAvatar className="entei-timeline-avatar" src={avatarFor(selectedPost)} />
               <div className="entei-timeline-post-main">
                 <span className="entei-timeline-author">
                   <span className="entei-timeline-author-name">
@@ -1204,6 +1275,10 @@ export default function TimelineFeed() {
             <ul className="entei-timeline-comments" role="list">
               {thread.map((comment) => (
                 <li className="entei-timeline-comment" key={comment.id}>
+                  {/* A reply carries no identity id: replies are written on this
+                      device (the network has posts only), so the stored avatar —
+                      the local profile's — is already the right picture and there
+                      is nothing to resolve (docs §10.7 ③). */}
                   <HexAvatar
                     className="entei-timeline-avatar"
                     src={comment.author.avatar}
@@ -1377,7 +1452,7 @@ export default function TimelineFeed() {
                       openPost(post.id);
                     }}
                   >
-                    <HexAvatar className="entei-timeline-avatar" src={post.avatar} />
+                    <HexAvatar className="entei-timeline-avatar" src={avatarFor(post)} />
                     <div className="entei-timeline-post-main">
                       <span className="entei-timeline-author">
                         <span className="entei-timeline-author-name">

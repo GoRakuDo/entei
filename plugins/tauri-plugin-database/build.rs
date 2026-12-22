@@ -14,6 +14,7 @@ const COMMANDS: &[&str] = &[
     "db_kv_set",
     "db_get_freenet_profiles",
     "db_upsert_freenet_profile",
+    "db_get_freenet_profile_avatars",
     "db_migrate_v1",
 ];
 

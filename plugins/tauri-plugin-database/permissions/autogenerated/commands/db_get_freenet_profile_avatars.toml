@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-get-freenet-profile-avatars"
+description = "Enables the db_get_freenet_profile_avatars command without any pre-configured scope."
+commands.allow = ["db_get_freenet_profile_avatars"]
+
+[[permission]]
+identifier = "deny-db-get-freenet-profile-avatars"
+description = "Denies the db_get_freenet_profile_avatars command without any pre-configured scope."
+commands.deny = ["db_get_freenet_profile_avatars"]

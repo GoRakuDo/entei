@@ -2841,8 +2841,9 @@ export interface DbUserProfile {
  *
  * `version` is the profile contract's monotonic revision and `fetchedAt` the
  * freshness stamp the cache uses to decide whether to GET again. The `avatar`
- * column is written but NOT read (③ is unimplemented): projecting it would ship
- * a 64 KiB byte array as JSON on every cache lookup.
+ * column is written but NOT read here: projecting it would ship a 64 KiB byte
+ * array as JSON on every cache lookup, so the renderer asks for it separately
+ * through [`DbFreenetProfileAvatarRow`].
  */
 export interface DbFreenetProfileRow {
   authorId: string;
@@ -2852,6 +2853,22 @@ export interface DbFreenetProfileRow {
   bio: string;
   avatarMime: string;
   fetchedAt: number;
+}
+
+/**
+ * One cached avatar (docs §10.7 ③).
+ *
+ * A separate projection from [`DbFreenetProfileRow`] on purpose: this is the
+ * only field that is expensive to ship, so only the renderer that draws
+ * avatars pays for it. `version` is the contract revision the bytes belong to
+ * — the renderer's object-URL cache key.
+ */
+export interface DbFreenetProfileAvatarRow {
+  authorId: string;
+  version: number;
+  avatarMime: string;
+  /** The stored bytes, re-encoded as the wire's base64 form. */
+  avatarBase64: string;
 }
 
 /** Input for `dbUpsertFreenetProfile` (the avatar as the wire's base64 text). */
@@ -3010,6 +3027,21 @@ export function dbUpsertFreenetProfile(
   return invokeDatabaseCommand<DbFreenetProfileRow>('db_upsert_freenet_profile', {
     profile,
   });
+}
+
+/**
+ * Cached avatars for `authorIds` (docs §10.7 ③).
+ *
+ * Authors without a shared avatar are absent rather than empty, which the
+ * renderer shows as the default picture.
+ */
+export function dbGetFreenetProfileAvatars(
+  authorIds: string[],
+): Promise<DbFreenetProfileAvatarRow[]> {
+  return invokeDatabaseCommand<DbFreenetProfileAvatarRow[]>(
+    'db_get_freenet_profile_avatars',
+    { authorIds },
+  );
 }
 
 /** One-shot batch import of the browser-exported data (single transaction). */

@@ -48,6 +48,7 @@ import {
 } from '@freenetorg/freenet-stdlib';
 
 import {
+  FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
   resolveFreenetTimelineWsUrl,
@@ -62,7 +63,7 @@ export const FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES = 64;
 export const FREENET_PROFILE_MAX_BIO_BYTES = 360;
 
 /** Contract cap for the DECODED avatar (`MAX_AVATAR_BYTES`). */
-export const FREENET_PROFILE_MAX_AVATAR_BYTES = 64 * 1024;
+export const FREENET_PROFILE_MAX_AVATAR_BYTES = FREENET_MAX_AVATAR_BYTES;
 
 /** How long a cached profile is used without asking the node again. */
 export const FREENET_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;

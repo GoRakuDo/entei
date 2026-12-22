@@ -558,8 +558,9 @@ fn sample_freenet_profile(author_id: &str, version: i64, name: &str) -> FreenetP
 }
 
 /// The avatar BLOB, read straight from the column: it is deliberately NOT part
-/// of `FreenetProfileRow` (the feed does not read it yet, and returning 64 KiB
-/// as a JSON array on every cache lookup would be pure IPC weight).
+/// of `FreenetProfileRow` (returning 64 KiB as a JSON array on every cache
+/// lookup would be pure IPC weight) — the renderer reads it through its own
+/// projection, `get_freenet_profile_avatars` (docs §10.7 ③).
 fn stored_avatar(c: &rusqlite::Connection, author_id: &str) -> Option<Vec<u8>> {
     c.query_row(
         "SELECT avatar FROM freenet_profiles WHERE author_id = ?1",
@@ -622,4 +623,30 @@ fn an_avatar_that_is_not_base64_is_refused() {
     let mut input = sample_freenet_profile("author-d", 1, "D");
     input.avatar_base64 = Some("not base64!!".into());
     assert!(store::upsert_freenet_profile(&c, input).is_err());
+}
+
+#[test]
+fn freenet_profile_avatars_are_read_only_for_authors_that_have_one() {
+    let c = conn();
+    store::upsert_freenet_profile(&c, sample_freenet_profile("author-a", 4, "A")).unwrap();
+    let mut without = sample_freenet_profile("author-b", 1, "B");
+    without.avatar_base64 = None;
+    store::upsert_freenet_profile(&c, without).unwrap();
+
+    let avatars = store::get_freenet_profile_avatars(
+        &c,
+        &["author-a".into(), "author-b".into(), "author-x".into()],
+    )
+    .expect("query must succeed");
+    // The author without an avatar is absent rather than empty: the renderer
+    // keeps the default picture instead of trying to decode nothing.
+    assert_eq!(avatars.len(), 1);
+    assert_eq!(avatars[0].author_id, "author-a");
+    assert_eq!(avatars[0].version, 4);
+    assert_eq!(avatars[0].avatar_mime, "image/webp");
+    // The BLOB goes back in the wire's base64 form, which is what the web layer
+    // decodes into a `Blob` for the avatar URL.
+    assert_eq!(avatars[0].avatar_base64, "TWFu");
+
+    assert!(store::get_freenet_profile_avatars(&c, &[]).unwrap().is_empty());
 }

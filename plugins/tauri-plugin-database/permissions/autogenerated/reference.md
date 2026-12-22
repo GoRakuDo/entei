@@ -19,6 +19,7 @@ Default permissions for the database plugin: embedded SQLite persistence for tim
 - `allow-db-kv-set`
 - `allow-db-get-freenet-profiles`
 - `allow-db-upsert-freenet-profile`
+- `allow-db-get-freenet-profile-avatars`
 - `allow-db-migrate-v1`
 
 ## Permission Table
@@ -52,6 +53,32 @@ Enables the db_create_timeline_post command without any pre-configured scope.
 <td>
 
 Denies the db_create_timeline_post command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-get-freenet-profile-avatars`
+
+</td>
+<td>
+
+Enables the db_get_freenet_profile_avatars command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-get-freenet-profile-avatars`
+
+</td>
+<td>
+
+Denies the db_get_freenet_profile_avatars command without any pre-configured scope.
 
 </td>
 </tr>

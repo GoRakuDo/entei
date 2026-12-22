@@ -543,6 +543,40 @@ pub fn get_freenet_profiles(
     rows.collect()
 }
 
+/// Cached avatars for `author_ids` (docs §10.7 ③).
+///
+/// Only rows that actually carry bytes: an author without a shared avatar is
+/// simply absent, which the renderer shows as the default picture — the same
+/// state as "profile not fetched yet". The bytes go back as base64 because that
+/// is what the contract carries on the wire and what the web layer decodes into
+/// a `Blob`; the column itself stays a real BLOB so SQLite holds the image, not
+/// an 87 KB string.
+pub fn get_freenet_profile_avatars(
+    conn: &Connection,
+    author_ids: &[String],
+) -> rusqlite::Result<Vec<FreenetProfileAvatarRow>> {
+    if author_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    use base64::Engine;
+    let placeholders = vec!["?"; author_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT author_id, version, avatar_mime, avatar FROM freenet_profiles \
+         WHERE avatar IS NOT NULL AND length(avatar) > 0 AND author_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(author_ids.iter()), |row| {
+        let bytes: Vec<u8> = row.get(3)?;
+        Ok(FreenetProfileAvatarRow {
+            author_id: row.get(0)?,
+            version: row.get(1)?,
+            avatar_mime: row.get(2)?,
+            avatar_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    })?;
+    rows.collect()
+}
+
 /// Every cached profile, newest fetch first (used by tests and diagnostics).
 pub fn get_all_freenet_profiles(conn: &Connection) -> rusqlite::Result<Vec<FreenetProfileRow>> {
     let sql = format!(

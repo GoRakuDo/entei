@@ -559,6 +559,8 @@ export const id: Dictionary = {
     avatarAlt: 'Gambar profil',
     avatarUploadTooLarge: 'Gambar terlalu besar. Pilih gambar yang lebih kecil (maksimal 200 KB).',
     avatarUploadError: 'Gambar tidak dapat diproses. Pilih gambar lain.',
+    avatarShareFailed:
+      'Gambar tidak dapat disiapkan untuk dibagikan. Profil dipublikasikan tanpa gambar.',
     contentHistoryEmptyTitle: 'Belum ada riwayat konten',
     contentHistoryEmptyDesc:
       'Judul dan episode akan muncul setelah pemutaran berlangsung cukup lama untuk dicatat.',

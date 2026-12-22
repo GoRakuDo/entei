@@ -32,6 +32,14 @@ export const FREENET_MAX_PUBKEY_HEX_BYTES = 128;
 /** Contract cap for the hex `sig` (`MAX_SIG_HEX_BYTES`). */
 export const FREENET_MAX_SIG_HEX_BYTES = 512;
 
+/**
+ * Contract cap for the DECODED avatar (`MAX_AVATAR_BYTES`) of a profile state.
+ *
+ * Lives here rather than in `freenet-profile.ts` so the avatar encoder
+ * (`freenet-avatar.ts`) can use it without importing the transport module.
+ */
+export const FREENET_MAX_AVATAR_BYTES = 64 * 1024;
+
 const textEncoder = new TextEncoder();
 
 /** UTF-8 byte length of `value`. */

@@ -21,6 +21,7 @@
  */
 
 import {
+  dbGetFreenetProfileAvatars,
   dbGetFreenetProfiles,
   dbUpsertFreenetProfile,
   isTauri,
@@ -28,6 +29,7 @@ import {
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import { fetchFreenetIdentityStatus, identityRuntimeAvailable } from './freenet-identity';
 import { resolveIdentityHandle } from './freenet-identity-handle';
+import { applyCachedAvatars, FreenetAvatarUrls } from './freenet-avatar';
 import { deriveHandle } from './timeline-store';
 import {
   FreenetProfileClient,
@@ -157,6 +159,75 @@ export async function loadFeedProfiles(
   });
 }
 
+/**
+ * authorId → `blob:` URL of that author's shared avatar (docs §10.7 ③).
+ *
+ * One cache for the whole session, keyed by author and versioned: the feed
+ * re-renders on every notification, and creating a URL per render would leak
+ * one blob per paint. A newer profile version replaces (and revokes) the old
+ * URL. It is deliberately NOT cleared when the feed unmounts: the next mount
+ * would then see `has() === true` for a revoked URL and render a broken image.
+ * The bytes are small and bounded by the number of authors on screen.
+ */
+const avatarUrls = new FreenetAvatarUrls();
+
+/** What [`loadFeedProfileAvatars`] found for the authors it was asked about. */
+export interface FeedProfileAvatars {
+  /** authorId → `blob:` URL, for the authors that have a displayable avatar. */
+  urls: Map<string, string>;
+  /**
+   * Whether the cache read itself failed, as opposed to completing and finding
+   * no avatar. The difference decides whether the caller retries: a FAILED read
+   * must be retried (the database may still be opening), while an author who
+   * simply shares no picture is a final answer — retrying would mean one IPC
+   * per notification for every such author, forever.
+   */
+  failed: boolean;
+}
+
+/**
+ * Load the cached avatars for a set of authors (docs §10.7 ③).
+ *
+ * Two properties matter here:
+ * - **No GET.** The bytes come from the SQLite cache (`freenet_profiles.avatar`,
+ *   written when the profile was fetched), so a relaunch shows avatars without
+ *   touching the network.
+ * - **Fail-closed.** An avatar whose decoded size exceeds 64 KiB, or whose MIME
+ *   is not an image, is refused by `decodeSharedAvatar`; the author then keeps
+ *   the default picture, which is the same state as an unfetched profile.
+ *
+ * Authors that already have a URL are skipped, so the returned map holds only
+ * what changed (the caller merges it into what it already renders).
+ */
+export async function loadFeedProfileAvatars(
+  authorIds: readonly string[],
+): Promise<FeedProfileAvatars> {
+  const resolved: FeedProfileAvatars = { urls: new Map(), failed: false };
+  if (!profileRuntimeAvailable() || !isTauri()) return resolved;
+  const pending = [
+    ...new Set(authorIds.filter((id) => id.length > 0 && !avatarUrls.has(id))),
+  ];
+  if (pending.length === 0) return resolved;
+  try {
+    const rows = await dbGetFreenetProfileAvatars(pending);
+    applyCachedAvatars(avatarUrls, rows);
+  } catch (error) {
+    // Best effort: no avatar is an ordinary state, but the failure IS traced
+    // because a rejected command (a missing ACL entry in the database plugin)
+    // is otherwise indistinguishable from "this author shares no picture".
+    resolved.failed = true;
+    trace('profile', 'freenet_avatar_cache_read_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return resolved;
+  }
+  for (const authorId of pending) {
+    const url = avatarUrls.get(authorId);
+    if (url !== null) resolved.urls.set(authorId, url);
+  }
+  return resolved;
+}
+
 /** Read one profile's cached version, for the `version + 1` of a publish. */
 async function cachedVersion(authorId: string): Promise<number | null> {
   const cached = await readCachedProfiles([authorId]);
@@ -176,15 +247,23 @@ let publishQueue: Promise<unknown> = Promise.resolve();
 /**
  * Sign and publish this device's profile after a local save.
  *
+ * `publicAvatar` is the local avatar ALREADY re-encoded into the contract's
+ * 64 KiB budget (`freenet-avatar.ts` → `shareLocalAvatar`). The local profile
+ * keeps its own 200 KiB / 256 px image: this argument only changes what goes on
+ * the wire, so a failed re-encode never costs the user their local picture.
+ *
  * Called from the profile editor; returns the outcome so a caller (or a test)
  * can tell "published" from the silent skips. Never throws.
  */
-export function publishLocalProfileToFreenet(profile: {
-  name: string;
-  bio: string;
-  avatar: string;
-}): Promise<PublishOwnProfileOutcome> {
-  const run = publishQueue.then(() => publishProfileNow(profile));
+export function publishLocalProfileToFreenet(
+  profile: {
+    name: string;
+    bio: string;
+    avatar: string;
+  },
+  publicAvatar?: string,
+): Promise<PublishOwnProfileOutcome> {
+  const run = publishQueue.then(() => publishProfileNow(profile, publicAvatar));
   publishQueue = run.then(
     () => undefined,
     () => undefined,
@@ -192,16 +271,21 @@ export function publishLocalProfileToFreenet(profile: {
   return run;
 }
 
-async function publishProfileNow(profile: {
-  name: string;
-  bio: string;
-  avatar: string;
-}): Promise<PublishOwnProfileOutcome> {
+async function publishProfileNow(
+  profile: {
+    name: string;
+    bio: string;
+    avatar: string;
+  },
+  publicAvatar?: string,
+): Promise<PublishOwnProfileOutcome> {
   return publishOwnProfile(
     {
       name: profile.name,
       bio: profile.bio,
-      avatar: profile.avatar,
+      // An empty string means "publish without a picture": `publicAvatarPayload`
+      // then yields no bytes instead of shipping something over the cap.
+      avatar: publicAvatar ?? profile.avatar,
       handle: deriveHandle(profile.name),
     },
     {

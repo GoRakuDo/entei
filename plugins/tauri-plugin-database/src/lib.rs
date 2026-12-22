@@ -179,6 +179,18 @@ async fn db_upsert_freenet_profile(
         .map_err(|e| e.to_string()))
 }
 
+/// Avatar-only read (docs §10.7 ③): the feed needs the picture, the profile
+/// resolution does not. Kept separate so a cache lookup stays cheap — this
+/// command ships real bytes as base64, and only for authors that have one.
+#[tauri::command]
+async fn db_get_freenet_profile_avatars(
+    state: State<'_, DbState>,
+    author_ids: Vec<String>,
+) -> Result<Vec<FreenetProfileAvatarRow>, String> {
+    with_db!(state, |conn| store::get_freenet_profile_avatars(conn, &author_ids)
+        .map_err(|e| e.to_string()))
+}
+
 // --- Migration -------------------------------------------------------------
 
 #[tauri::command]
@@ -213,6 +225,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             db_kv_set,
             db_get_freenet_profiles,
             db_upsert_freenet_profile,
+            db_get_freenet_profile_avatars,
             db_migrate_v1
         ])
         .setup(|app, _api| {

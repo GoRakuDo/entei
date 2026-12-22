@@ -557,6 +557,8 @@ export const ja: Dictionary = {
     avatarAlt: 'プロフィール画像',
     avatarUploadTooLarge: '画像が大きすぎます。小さい画像を選んでください（最大200KB）。',
     avatarUploadError: '画像を処理できませんでした。別の画像を選んでください。',
+    avatarShareFailed:
+      '画像を共有用に変換できませんでした。プロフィールは画像なしで公開されます。',
     contentHistoryEmptyTitle: 'コンテンツ履歴はまだありません',
     contentHistoryEmptyDesc:
       '再生が一定時間進むと、作品とエピソードの履歴がここに表示されます。',

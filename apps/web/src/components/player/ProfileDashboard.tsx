@@ -49,6 +49,7 @@ import {
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
 import { publishLocalProfileToFreenet } from '@/features/timeline/freenet-profile-runtime';
+import { shareLocalAvatar } from '@/features/timeline/freenet-avatar';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -208,11 +209,37 @@ function ProfileHeader({
     const next = { ...savedProfile, avatar: avatarDraft || namedProfile.avatar };
     onProfileChange(next);
     setIsEditing(false);
-    // Share the saved profile on Freenet (docs §10.5): Rust signs it and the
-    // web layer sends the update. Best effort and silent by design — no identity,
-    // a locked identity or an unreachable node only leaves a trace entry, and
-    // the local save above is already committed.
-    void publishLocalProfileToFreenet(next).catch(() => undefined);
+    void shareProfile(next);
+  };
+
+  /**
+   * Share the saved profile on Freenet (docs §10.5 + §10.7 ③).
+   *
+   * The picture is re-encoded into the contract's 64 KiB budget first
+   * (`shareLocalAvatar`), because the local profile allows 200 KiB. A picture
+   * that cannot be fitted is dropped from the PUBLISHED profile and reported in
+   * a toast — the local profile keeps its image either way, so a failed share
+   * never costs the user their avatar. Rust signs and the web layer sends;
+   * every other outcome (no identity, locked identity, unreachable node) is a
+   * silent trace entry, exactly like a timeline post that stays local.
+   */
+  const shareProfile = async (next: LocalProfile) => {
+    let publicAvatar = next.avatar;
+    const shared = await shareLocalAvatar(next.avatar);
+    if (shared.kind === 'shared') {
+      publicAvatar = shared.dataUrl;
+    } else if (shared.kind === 'failed') {
+      publicAvatar = '';
+    }
+    trace('profile', 'freenet_avatar_share', {
+      kind: shared.kind,
+      ...(shared.kind === 'shared' ? { edge: shared.edge, bytes: shared.bytes } : {}),
+    });
+    if (shared.kind === 'failed') {
+      setAvatarError(t.avatarShareFailed);
+      toast.error(t.avatarShareFailed);
+    }
+    await publishLocalProfileToFreenet(next, publicAvatar).catch(() => undefined);
   };
 
   const updateBio = (value: string) => {

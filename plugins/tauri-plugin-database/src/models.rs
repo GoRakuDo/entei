@@ -167,10 +167,12 @@ pub struct KvEntry {
 /// `version` is the contract's monotonic revision, so a fetch whose version is
 /// not newer than this row changes nothing.
 ///
-/// The `avatar` column is deliberately NOT projected: the feed never reads it
-/// yet (③ is unimplemented), and returning a 64 KiB blob as a JSON array on
-/// every cache read would be pure IPC weight. The column is still written
-/// (see [`FreenetProfileInput::avatar_base64`]) so ③ starts from real data.
+/// The `avatar` column is deliberately NOT projected: the renderer reads it
+/// through its own command ([`FreenetProfileAvatarRow`], docs §10.7 ③), because
+/// returning a 64 KiB blob as a JSON array on every cache read would be pure
+/// IPC weight. The column is still written (see
+/// [`FreenetProfileInput::avatar_base64`]) so the avatar read starts from real
+/// data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FreenetProfileRow {
@@ -187,6 +189,25 @@ pub struct FreenetProfileRow {
     pub avatar_mime: String,
     /// When this row was written (epoch ms) — the cache freshness stamp.
     pub fetched_at: i64,
+}
+
+/// One cached avatar, for `db_get_freenet_profile_avatars` (docs §10.7 ③).
+///
+/// A separate projection from [`FreenetProfileRow`] on purpose: the picture is
+/// the one field that is expensive to ship (64 KiB as JSON), so the ordinary
+/// profile resolution never pays for it and only the renderer that actually
+/// draws avatars asks for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreenetProfileAvatarRow {
+    /// Identity id (the row key).
+    pub author_id: String,
+    /// Contract `version` the bytes belong to — the renderer's cache key.
+    pub version: i64,
+    /// MIME type of the bytes.
+    pub avatar_mime: String,
+    /// The stored bytes, re-encoded as base64 (the wire form).
+    pub avatar_base64: String,
 }
 
 /// Input for `db_upsert_freenet_profile`: the row plus the avatar as the base64

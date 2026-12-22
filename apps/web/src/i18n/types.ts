@@ -633,6 +633,12 @@ export interface Dictionary {
     avatarAlt: string;
     avatarUploadTooLarge: string;
     avatarUploadError: string;
+    /**
+     * The chosen image could not be re-encoded into the 64 KiB budget the
+     * Freenet profile contract allows, so the profile is published without a
+     * picture (the LOCAL avatar is still saved, docs §10.7 ③).
+     */
+    avatarShareFailed: string;
     contentHistoryEmptyTitle: string;
     contentHistoryEmptyDesc: string;
     contentHistoryLoading: string;

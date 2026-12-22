@@ -560,6 +560,8 @@ export const en: Dictionary = {
     avatarAlt: 'Profile image',
     avatarUploadTooLarge: 'That image is too large. Choose a smaller image (200 KB maximum).',
     avatarUploadError: 'That image could not be processed. Choose another image.',
+    avatarShareFailed:
+      'That image could not be prepared for sharing. Your profile is published without it.',
     contentHistoryEmptyTitle: 'No content history yet',
     contentHistoryEmptyDesc:
       'Titles and episodes appear here after playback progresses far enough to count.',
