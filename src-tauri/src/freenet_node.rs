@@ -1116,7 +1116,7 @@ mod tests {
         );
         // Frozen value over the committed WASM: it changes only when the handle
         // WASM is rebuilt, and then every handle's instance id moved.
-        assert_eq!(derived, "ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1");
+        assert_eq!(derived, "8b48MYPs5a5DBr73VXHo818ccV8L7UQpW4BL8hyQigA2");
 
         // A different handle is a different instance (that is the uniqueness
         // key), and a non-canonical handle has no instance at all.

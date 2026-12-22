@@ -118,7 +118,7 @@ function realDeps(): HandleFlowDeps {
     putInstance: (instanceId, wasm, parameters) =>
       c.putHandleInstance(instanceId, wasm, parameters),
     publishState: (instanceId, state) => c.publishHandleState(instanceId, state),
-    trace: (event, data) => trace('profile', event, data ?? {}),
+    trace: (event, data) => trace('handle', event, data ?? {}),
   };
 }
 

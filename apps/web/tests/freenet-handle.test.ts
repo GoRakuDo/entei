@@ -171,14 +171,19 @@ describe('claimHandleWith', () => {
     expect(h.published[0]?.released).toBe(false);
   });
 
-  it('does not PUT again when the instance already holds a state', async () => {
-    // e.g. re-claiming your own handle after an offline failure.
+  it('reports already-own active claim as claimed without signing or writing', async () => {
+    // Re-claiming your own handle (e.g. after an offline failure) must be a
+    // pure no-op: the contract refuses a re-claim with a new claimed_at, so
+    // sending one would look like a failure.
+    const own = state({ owner: OWNER });
     const h = harness({
-      getState: async () => state({ owner: OWNER }),
+      getState: async () => own,
     });
     const outcome = await claimHandleWith(HANDLE, h.deps);
-    expect(outcome.status).toBe('claimed');
-    expect(h.calls).toEqual(['publish']);
+    expect(outcome).toEqual({ status: 'claimed', owner: OWNER, state: own });
+    expect(h.calls).toEqual([]);
+    expect(h.signed).toHaveLength(0);
+    expect(h.published).toHaveLength(0);
   });
 
   it('reports a handle held by another identity as taken without signing', async () => {

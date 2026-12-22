@@ -38,6 +38,8 @@ export type TraceArea =
   | 'app'
   | 'home'
   | 'profile'
+  /** Handle names (claim/release/ownership on the handle contract). */
+  | 'handle'
   | 'modules'
   /**
    * Emitted BY a module about itself (`data.module` names which one), as

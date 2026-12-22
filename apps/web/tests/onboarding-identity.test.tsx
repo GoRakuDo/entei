@@ -426,7 +426,7 @@ describe('onboarding identity (desktop Tauri)', () => {
   /* Handle claim (docs §10.13)                                            */
   /* -------------------------------------------------------------------- */
 
-  it('blocks a username that a real claim says is taken, before any identity is written', async () => {
+  it('blocks a username that a real claim says is taken, before anything is written', async () => {
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => MISSING,
@@ -444,6 +444,11 @@ describe('onboarding identity (desktop Tauri)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
+    const before = readLocalProfile();
+    const writesBefore = calls.filter((call) =>
+      call.command.includes('db_upsert_profile'),
+    ).length;
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'Taken Name' } });
     fireEvent.change(screen.getByLabelText('ユーザー名'), {
       target: { value: 'Yosiakefas' },
     });
@@ -457,7 +462,12 @@ describe('onboarding identity (desktop Tauri)', () => {
     );
     // The check used the NORMALIZED handle (lowercase, no `@`).
     expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('yosiakefas');
-    // Nothing was written and nobody moved on: no identity file, no claim.
+    // Nothing at all was written and nobody moved on: no profile row, no
+    // avatar write, no identity file, no claim. The pre-check runs BEFORE the
+    // profile write on purpose.
+    const writesAfter = calls.filter((call) => call.command.includes('db_upsert_profile')).length;
+    expect(writesAfter).toBe(writesBefore);
+    expect(readLocalProfile()).toEqual(before);
     expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
@@ -561,7 +571,10 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it('skips the claim when no username was typed (name-derived handle fallback)', async () => {
+  it('claims the name-derived handle when the username field is left empty', async () => {
+    // A reader who types no username still posts under a derived `@handle`, so
+    // THAT handle must be claimed — otherwise it would stay unclaimed for
+    // anyone else to take first (one handle per person would be broken).
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => MISSING,
@@ -583,7 +596,10 @@ describe('onboarding identity (desktop Tauri)', () => {
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
-    expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
-    expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
+    // The saved/pinned handle and the claimed handle are the same value.
+    expect(readLocalProfile().username).toBe('kitsune');
+    expect(readIdentityHandle(STATUS.authorId)).toBe('@kitsune');
+    expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('kitsune');
+    expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('kitsune');
   });
 });

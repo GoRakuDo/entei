@@ -295,18 +295,32 @@ fn a_different_owner_cannot_claim_a_handle_that_is_taken() {
 }
 
 #[test]
-fn the_same_owner_may_re_claim_identically_or_with_a_new_timestamp() {
+fn the_same_owner_may_re_send_the_identical_claim_but_not_move_claimed_at() {
     let first = claim(SEED_A, HANDLE);
     // Identical resend is a no-op that keeps the stored bytes.
     let out = update(Some(&first), HANDLE, vec![delta_of(&first)]).expect("idempotent re-claim");
     let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
     assert_eq!(parsed, first);
+    assert!(handle_update_is_acceptable(Some(&first), &first));
 
-    // Same owner, newer claimed_at: still their handle, so accepted.
+    // Same owner, NEWER claimed_at: refused. A claim is one event, so the
+    // timestamp may not move while the claim stands (the summary would churn).
     let later = sign_with(SEED_A, unsigned(SEED_A, HANDLE, 1_730_000_000_999, false));
-    let out = update(Some(&first), HANDLE, vec![delta_of(&later)]).expect("re-claim by owner");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
-    assert_eq!(parsed, later);
+    assert!(
+        !handle_update_is_acceptable(Some(&first), &later),
+        "a re-claim with a new claimed_at must not be acceptable"
+    );
+    assert!(
+        update(Some(&first), HANDLE, vec![delta_of(&later)]).is_err(),
+        "a re-claim with a new claimed_at must be refused"
+    );
+    // The stored state did not move.
+    let after = handle_update_is_acceptable(Some(&first), &first);
+    assert!(after);
+
+    // The owner can still release (that is the one allowed change).
+    let freed = release(SEED_A, HANDLE, 1_730_000_001_000);
+    assert!(handle_update_is_acceptable(Some(&first), &freed));
 }
 
 #[test]

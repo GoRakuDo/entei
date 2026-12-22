@@ -55,7 +55,9 @@
 //! - **first claim** (no stored state): accepted if `released == false`
 //! - **active claim exists** (`released == false`):
 //!   - a different owner's claim is rejected — the handle is taken
-//!   - the SAME owner may re-claim (no-op / idempotent)
+//!   - the SAME owner may re-send the identical claim (no-op / idempotent); a
+//!     re-claim with a new `claimed_at` is refused, so the timestamp never moves
+//!     while the claim stands
 //!   - a release (`released == true`) is accepted ONLY from the current owner
 //! - **released state** (`released == true`):
 //!   - a new claim (`released == false`) by ANY owner is accepted (first come)
@@ -346,9 +348,11 @@ pub fn handle_is_valid(state: &HandleState, parameters: &[u8]) -> bool {
 ///
 /// The whole uniqueness rule in one pure function:
 /// - no state yet → only a live claim (`released == false`) may start it
-/// - an active claim → only the same owner may claim/re-claim; a release is
-///   accepted only from that owner (so another identity can neither take it nor
-///   release it)
+/// - an active claim → only the same owner may change it, and only to RELEASE
+///   it; a re-claim by that owner is accepted only as the byte-identical
+///   state (a no-op), so `claimed_at` never moves while the claim stands (a
+///   claim is one event, and a moving timestamp would churn the state summary
+///   on every re-submit)
 /// - a released state → any live claim is accepted (first come); another
 ///   release is rejected because there is no current owner
 pub fn handle_update_is_acceptable(
@@ -361,7 +365,10 @@ pub fn handle_update_is_acceptable(
     if current.released {
         return !candidate.released;
     }
-    candidate.owner == current.owner
+    if candidate.owner != current.owner {
+        return false;
+    }
+    candidate.released || candidate == current
 }
 
 /// The contract instance id for a set of parameters (the handle bytes):

@@ -198,7 +198,8 @@ export interface HandleFlowDeps {
  * Claim `handle` for the unlocked identity.
  *
  * Order matters: read the contract FIRST, so an active claim by someone else is
- * reported as `taken` without ever signing. Otherwise sign (Rust), host the
+ * reported as `taken` without ever signing, and an active claim of OUR OWN is
+ * reported as `claimed` with no write at all. Otherwise sign (Rust), host the
  * instance if this node has never seen it (PUT), then send the signed claim
  * (UPDATE). A PUT with `null` state on an already-claimed instance is a no-op
  * (`update_state` sees no candidate), so this is safe to re-run after a failure.
@@ -219,8 +220,13 @@ export async function claimHandleWith(
   // 1. Read what the contract currently holds.
   const current = await deps.getState(instanceId);
   const holder = handleOwnershipOf(current);
-  if (holder !== null && holder.claimed && holder.owner !== owner) {
-    return { status: 'taken', owner: holder.owner };
+  if (current !== null && holder !== null && holder.claimed) {
+    if (holder.owner !== owner) return { status: 'taken', owner: holder.owner };
+    // Already ours and still active: the contract keeps an active claim
+    // immutable (a re-claim must be byte-identical, so a fresh `claimed_at`
+    // would be refused). Nothing to sign or write — the state we read IS the
+    // claim, and this keeps the flow idempotent after an offline failure.
+    return { status: 'claimed', owner, state: current };
   }
 
   // 2. Sign the claim with the unlocked seed (Rust owns the payload).

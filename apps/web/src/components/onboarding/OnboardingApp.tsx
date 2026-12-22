@@ -49,10 +49,12 @@ import {
   fetchHandleOwnership,
 } from '@/features/timeline/freenet-handle-runtime';
 import {
+  deriveProfileUsername,
   normalizeProfileUsername,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
+import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
 import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -257,13 +259,22 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    *   and it is saved before the unlock so a failed password does not lose it.
    * Both are awaited because the avatar is read from disk into a data URL.
    *
-   * `handleToClaim` is the normalized username of a new account (empty when the
-   * reader typed none). On `create` it is checked against the REAL handle
-   * contract twice:
-   *   1. a pre-check before any key material is written — a handle held by
-   *      another identity stops here with the `taken` label, so nothing is left
-   *      behind on disk;
-   *   2. the claim itself, after the identity exists (signing needs the seed).
+   * Order on `create` (a new account):
+   *   1. **taken pre-check** (`fetchHandleOwnership`) — BEFORE any disk write:
+   *      a handle held by another identity stops here with the `taken` label, so
+   *      neither the profile row nor the avatar is touched and no key material
+   *      exists yet;
+   *   2. `prepareProfile()` — the chosen display name AND username are saved so
+   *      the pin below writes exactly what the reader sees;
+   *   3. `createFreenetIdentity` + `pinIdentityHandle`;
+   *   4. **claim** (`claimFreenetHandle`) of the handle that was just saved and
+   *      pinned — signing needs the seed that step 3 created.
+   * Both 1 and 4 use the SAME value: the handle the profile will actually hold
+   * (`saved.username`, or the name-derived slug when the username field is
+   * empty). A reader who types no username therefore still claims their
+   * `@handle` — otherwise the name they post under would stay unclaimed for
+   * anyone else to take first.
+   *
    * A pre-check that cannot reach the node is fail-soft (it proceeds); the
    * contract refuses a conflicting claim either way, and an unreachable node
    * must not trap the reader in onboarding.
@@ -281,21 +292,23 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     identityPendingRef.current = true;
     void (async () => {
       try {
+        const precheckHandle = handleToClaim ?? '';
+        if (kind === 'create' && precheckHandle.length > 0) {
+          // 1. Pre-check BEFORE the profile write. `null` (node unreachable,
+          //    not hosted, unclaimed) is "unknown / free" and falls through.
+          const holder = await fetchHandleOwnership(precheckHandle);
+          const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
+          if (holder !== null && holder.claimed && holder.owner !== self) {
+            setFieldError('username');
+            setErrorKind('taken');
+            return;
+          }
+        }
+        // 2. Only now does anything touch the disk.
         const prepared = await prepareProfile?.();
         const saved = prepared ?? null;
         if (kind === 'create') {
-          const handle = handleToClaim ?? '';
-          if (handle.length > 0) {
-            // Pre-check against the real claim. `null` (node unreachable, not
-            // hosted, unclaimed) is "unknown / free" and falls through.
-            const holder = await fetchHandleOwnership(handle);
-            const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
-            if (holder !== null && holder.claimed && holder.owner !== self) {
-              setFieldError('username');
-              setErrorKind('taken');
-              return;
-            }
-          }
+          // 3. Key material, then the signed handle pin from what was saved.
           const status = await createFreenetIdentity(password);
           // Pin the identity's signed handle now, from the profile that was just
           // saved — the reader's chosen username, not a name-derived slug. Until
@@ -305,12 +318,15 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
           if (status.authorId !== null && saved !== null && saved.username.length > 0) {
             pinIdentityHandle(status.authorId, `@${saved.username}`);
           }
-          if (status.authorId !== null && handle.length > 0) {
+          // 4. Claim exactly the handle that was saved/pinned.
+          const claimHandle =
+            saved !== null && saved.username.length > 0 ? saved.username : precheckHandle;
+          if (status.authorId !== null && claimHandle.length > 0) {
             // Sign + host + claim. `taken` (a race: someone claimed between the
             // pre-check and here) blocks the reader with the same label; any
             // other failure (offline, locked, no bundled WASM) is fail-soft and
             // traced, never a dead end.
-            const outcome = await claimFreenetHandle(handle);
+            const outcome = await claimFreenetHandle(claimHandle);
             if (outcome.status === 'taken') {
               setFieldError('username');
               setErrorKind('taken');
@@ -393,15 +409,31 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     });
   };
 
+  /**
+   * The handle a new account will actually hold: exactly what
+   * `setLocalProfileNameAndUsername` stores — the typed username, else a slug
+   * derived from the display name (the same fallback `persistChosenName`
+   * writes). Claiming THIS value (not the raw input) is what keeps "one
+   * handle per person" true when the reader leaves the username field empty:
+   * otherwise the `@handle` they post under would stay unclaimed for anyone
+   * else to take first.
+   */
+  const effectiveAccountHandle = (): string => {
+    const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
+    if (name.length === 0) return '';
+    return normalizeProfileUsername(username) || deriveProfileUsername(name);
+  };
+
   const submitAccount = () => {
     if (password.length < MIN_PASSWORD_LENGTH) {
       setFieldError('password');
       setErrorKind('short');
       return;
     }
-    // The handle is the normalized username (no `@`, lowercase). An empty one
-    // is not claimed: the name-derived handle stays the fallback.
-    const handle = normalizeProfileUsername(username);
+    // The handle is the effective account handle (typed username, else the
+    // name-derived slug). It is checked against the real claim BEFORE the
+    // profile write and claimed right after the identity exists.
+    const handle = effectiveAccountHandle();
     if (submitIdentity('create', persistAccountProfile, handle)) return;
     // No identity runtime (browser / Android mock): no identity, no handle
     // claim — the mock advance is unchanged.
@@ -580,6 +612,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
                   className="entei-onboarding-input"
                   type="text"
                   value={username}
+                  maxLength={FREENET_HANDLE_MAX_BYTES}
                   autoComplete="username"
                   aria-invalid={usernameInvalid}
                   onChange={(e) => {
