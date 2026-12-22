@@ -48,8 +48,12 @@ import {
   truncateProfileBio,
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
-import { publishLocalProfileToFreenet } from '@/features/timeline/freenet-profile-runtime';
-import { shareLocalAvatar } from '@/features/timeline/freenet-avatar';
+import { publishLocalProfileToFreenet, readOwnSharedAvatar } from '@/features/timeline/freenet-profile-runtime';
+import {
+  shareLocalAvatar,
+  sharedAvatarForPublish,
+  type AvatarShareResult,
+} from '@/features/timeline/freenet-avatar';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -179,7 +183,9 @@ function ProfileHeader({
   const [nameDraft, setNameDraft] = useState(profile.name);
   const [bioDraft, setBioDraft] = useState(profile.bio);
   const [avatarDraft, setAvatarDraft] = useState(profile.avatar);
-  const [avatarError, setAvatarError] = useState<string | null>(null);
+  // The data URL this session last shared successfully, so a later failed
+  // re-encode can publish it back instead of deleting the picture (review Q1).
+  const sharedAvatarRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isEditing) {
@@ -193,12 +199,10 @@ function ProfileHeader({
     setNameDraft(profile.name);
     setBioDraft(profile.bio);
     setAvatarDraft(profile.avatar);
-    setAvatarError(null);
     setIsEditing(true);
   };
 
   const closeEditing = () => {
-    setAvatarError(null);
     setIsEditing(false);
     onProfileChange(readLocalProfile());
   };
@@ -216,30 +220,56 @@ function ProfileHeader({
    * Share the saved profile on Freenet (docs §10.5 + §10.7 ③).
    *
    * The picture is re-encoded into the contract's 64 KiB budget first
-   * (`shareLocalAvatar`), because the local profile allows 200 KiB. A picture
-   * that cannot be fitted is dropped from the PUBLISHED profile and reported in
-   * a toast — the local profile keeps its image either way, so a failed share
-   * never costs the user their avatar. Rust signs and the web layer sends;
-   * every other outcome (no identity, locked identity, unreachable node) is a
-   * silent trace entry, exactly like a timeline post that stays local.
+   * (`shareLocalAvatar`), because the local profile allows 200 KiB. Three
+   * outcomes, and none of them can lose the user's local picture:
+   *
+   * - **shared** → publish the re-encoded data URL.
+   * - **failed** → publish the picture that was shared BEFORE, and tell the user
+   *   in a toast. A failed re-encode is not a request to delete the avatar, and
+   *   the contract is last-write-wins: publishing an empty avatar would destroy
+   *   the old one everywhere with no way back (review Q1).
+   * - **bundled** → publish without a picture (a bundled `/avatars/N.webp` path
+   *   holds no bytes) and stay silent: nothing failed (review Q2).
+   *
+   * Every failure is contained here: `shareLocalAvatar` runs the browser's own
+   * canvas encoder, and a rejected `toBlob` / detached bitmap / `drawImage`
+   * failure must cost the PICTURE, never the profile save (review MED 1).
+   *
+   * Rust signs and the web layer sends; every other outcome (no identity, locked
+   * identity, unreachable node) is a silent trace entry, exactly like a timeline
+   * post that stays local.
    */
   const shareProfile = async (next: LocalProfile) => {
-    let publicAvatar = next.avatar;
-    const shared = await shareLocalAvatar(next.avatar);
-    if (shared.kind === 'shared') {
-      publicAvatar = shared.dataUrl;
-    } else if (shared.kind === 'failed') {
-      publicAvatar = '';
+    let shared: AvatarShareResult;
+    try {
+      shared = await shareLocalAvatar(next.avatar);
+    } catch (error) {
+      trace('profile', 'freenet_avatar_share_threw', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      shared = { kind: 'failed', reason: 'decode' };
     }
+    // The previously shared picture, so `failed` keeps it instead of wiping it.
+    // In-session the ref already knows it; otherwise it is read back from the
+    // cache row this identity published (one IPC, on the failure path only).
+    const previous =
+      shared.kind === 'failed'
+        ? (sharedAvatarRef.current ?? (await readOwnSharedAvatar()))
+        : null;
+    const plan = sharedAvatarForPublish(shared, previous);
+    if (shared.kind === 'shared') sharedAvatarRef.current = shared.dataUrl;
     trace('profile', 'freenet_avatar_share', {
       kind: shared.kind,
       ...(shared.kind === 'shared' ? { edge: shared.edge, bytes: shared.bytes } : {}),
+      ...(shared.kind === 'failed' ? { kept: plan.publish.length > 0 } : {}),
     });
-    if (shared.kind === 'failed') {
-      setAvatarError(t.avatarShareFailed);
-      toast.error(t.avatarShareFailed);
+    // Toast only (rule #2445: a dialog carries no inline error text).
+    if (plan.report) toast.error(t.avatarShareFailed);
+    try {
+      await publishLocalProfileToFreenet(next, plan.publish);
+    } catch {
+      // Publishing is best effort; `publishLocalProfileToFreenet` traces.
     }
-    await publishLocalProfileToFreenet(next, publicAvatar).catch(() => undefined);
   };
 
   const updateBio = (value: string) => {
@@ -255,13 +285,12 @@ function ProfileHeader({
       const next = setLocalProfileAvatar(dataUrl);
       setAvatarDraft(next.avatar);
       onProfileChange(next);
-      setAvatarError(null);
     } catch (error) {
       const message =
         error instanceof Error && error.message === 'avatar-too-large'
           ? t.avatarUploadTooLarge
           : t.avatarUploadError;
-      setAvatarError(message);
+      // Toast only: a page-level inline error would duplicate it (rule #2445).
       toast.error(message);
     }
   };
@@ -310,11 +339,6 @@ function ProfileHeader({
                   </ButtonGroup>
                 </div>
               </div>
-              {avatarError !== null && (
-                <p className="entei-profile-avatar-error" role="alert">
-                  {avatarError}
-                </p>
-              )}
             </>
           ) : (
             <div className="entei-profile-view">
@@ -332,11 +356,6 @@ function ProfileHeader({
                   {t.editProfileShort}
                 </Button>
               </div>
-              {avatarError !== null && (
-                <p className="entei-profile-avatar-error" role="alert">
-                  {avatarError}
-                </p>
-              )}
             </div>
           )}
         </div>

@@ -66,6 +66,20 @@ export interface AvatarAttempt {
 /** The format every attempt asks the browser for. */
 export const FREENET_AVATAR_MIME = 'image/webp';
 
+/**
+ * The MIME types a RECEIVED avatar may declare.
+ *
+ * `image/webp` is what this device publishes; PNG and JPEG are accepted because
+ * an older row (or a peer on a browser whose encoder fell back) is still a real
+ * raster image. Anything else — notably `image/svg+xml`, which is a scriptable
+ * document — is refused before it reaches an `<img>` tag.
+ */
+export const FREENET_AVATAR_MIMES: readonly string[] = [
+  'image/webp',
+  'image/png',
+  'image/jpeg',
+];
+
 /** One successfully encoded avatar. */
 export interface FittedAvatar {
   bytes: Uint8Array;
@@ -85,9 +99,11 @@ export type AvatarEncoder = (attempt: AvatarAttempt) => Promise<Uint8Array | nul
  * Walk `attempts` and return the first encoding that fits `maxBytes`.
  *
  * `<=` is deliberate: the contract accepts 64 KiB exactly and rejects one byte
- * more, and the boundary is pinned by tests on both sides. An attempt that
- * yields nothing is skipped (not a failure) so one bad rung cannot abort the
- * ladder.
+ * more, and the boundary is pinned by tests on both sides. A rung that yields
+ * nothing OR throws is skipped (not a failure), so one bad rung cannot abort the
+ * ladder: `drawImage` on a detached bitmap, a `toBlob` that rejects and an
+ * `arrayBuffer()` failure all look like "this rung is unusable" and the next one
+ * still gets its chance.
  */
 export async function fitAvatarToBudget(
   encode: AvatarEncoder,
@@ -95,7 +111,15 @@ export async function fitAvatarToBudget(
   attempts: readonly AvatarAttempt[] = FREENET_AVATAR_ATTEMPTS,
 ): Promise<FittedAvatar | null> {
   for (const attempt of attempts) {
-    const bytes = await encode(attempt);
+    let bytes: Uint8Array | null;
+    try {
+      bytes = await encode(attempt);
+    } catch {
+      // The encoder threw (a detached bitmap, a rejected `toBlob`, an
+      // `arrayBuffer()` that failed). That is this RUNG being unusable, not the
+      // whole image: keep walking the ladder.
+      continue;
+    }
     if (bytes === null || bytes.length === 0) continue;
     if (bytes.length <= maxBytes) {
       return { bytes, mime: FREENET_AVATAR_MIME, edge: attempt.maxEdge };
@@ -112,8 +136,10 @@ const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** Standard base64 of `bytes` (the contract's wire form). */
 export function bytesToBase64(bytes: Uint8Array): string {
-  // Built in chunks: `String.fromCharCode(...bytes)` blows the argument limit
-  // at 64 KiB.
+  // One character at a time: `String.fromCharCode(...bytes)` spreads the array
+  // into arguments and throws "too many arguments" well below 64 KiB. A string
+  // concatenation loop has no such limit (and a 64 KiB avatar is 87 KB of
+  // base64, far too little to make the loop measurable).
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
@@ -201,7 +227,10 @@ export function decodeSharedAvatar(
 ): DecodedAvatar | null {
   if (typeof base64 !== 'string' || typeof mime !== 'string') return null;
   const type = mime.trim().toLowerCase();
-  if (!type.startsWith('image/')) return null;
+  // Allowlist, not `image/*`: this device only ever publishes WebP, and a peer
+  // could otherwise hand us `image/svg+xml` — a document format that can carry
+  // script — into an `<img>` tag.
+  if (!FREENET_AVATAR_MIMES.includes(type)) return null;
   const bytes = base64ToBytes(base64);
   if (bytes === null || bytes.length === 0 || bytes.length > maxBytes) return null;
   return { bytes, mime: type };
@@ -442,5 +471,69 @@ export async function shareLocalAvatar(
     };
   } finally {
     bitmap.close();
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Rules the components use (pure)                                          */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * The picture to show for one post (docs §10.7 ③).
+ *
+ * - Another author WITH a shared avatar → the shared one.
+ * - Another author without one, a reply, or a post with no author → the post's
+ *   own `avatar` (the default picture for a remote post).
+ * - **Our own post → always the local picture.** It is the full 256 px /
+ *   200 KiB image while the published one is the re-encoded ≤ 64 KiB copy, so
+ *   substituting it would only downgrade the reader's own avatar in their own
+ *   feed.
+ * - **`selfAuthorId === null` (the local profile has not loaded yet) → the local
+ *   picture**, because at that moment we cannot tell whether the post is ours.
+ *   Substituting for one render would flash the smaller image and swap it back.
+ */
+export function resolvePostAvatar(
+  post: { authorId?: string | null; avatar: string },
+  avatars: ReadonlyMap<string, string>,
+  selfAuthorId: string | null,
+): string {
+  const authorId = post.authorId;
+  if (typeof authorId !== 'string' || authorId.length === 0) return post.avatar;
+  if (selfAuthorId === null || authorId === selfAuthorId) return post.avatar;
+  return avatars.get(authorId) ?? post.avatar;
+}
+
+/** What the editor publishes, and whether it has to tell the user anything. */
+export interface ProfileSharePlan {
+  /** The `avatar` to publish: a data URL, or `''` for "without a picture". */
+  publish: string;
+  /** Whether the editor shows the "this picture could not be shared" toast. */
+  report: boolean;
+}
+
+/**
+ * Decide what a save publishes (docs §10.7 ③, review Q1).
+ *
+ * - `shared` → the re-encoded data URL.
+ * - `failed` → **keep `previous`**, the picture that was shared before. A failed
+ *   re-encode is not the user asking to remove their avatar, and the contract is
+ *   last-write-wins: publishing `''` would destroy the old picture everywhere
+ *   with no way back. The user is told (`report`), so a profile that silently
+ *   keeps the old picture is never mistaken for a successful update.
+ * - `bundled` → `''`: a bundled `/avatars/N.webp` path holds no bytes to share,
+ *   and the user deliberately picked a different picture, so the old shared one
+ *   must not survive. Silent — nothing failed.
+ */
+export function sharedAvatarForPublish(
+  result: AvatarShareResult,
+  previous: string | null,
+): ProfileSharePlan {
+  switch (result.kind) {
+    case 'shared':
+      return { publish: result.dataUrl, report: false };
+    case 'failed':
+      return { publish: previous ?? '', report: true };
+    case 'bundled':
+      return { publish: '', report: false };
   }
 }

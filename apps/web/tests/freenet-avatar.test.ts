@@ -23,7 +23,9 @@ import {
   bytesToBase64,
   decodeSharedAvatar,
   fitAvatarToBudget,
+  resolvePostAvatar,
   shareLocalAvatar,
+  sharedAvatarForPublish,
   type AvatarAttempt,
   type AvatarUrlSink,
   type CachedAvatarRow,
@@ -92,6 +94,15 @@ describe('decodeSharedAvatar (the 64 KiB cap)', () => {
     expect(decodeSharedAvatar(base64OfSize(16), null)).toBeNull();
   });
 
+  it('refuses an image type outside the raster allowlist', () => {
+    // `image/svg+xml` is a scriptable document, not a picture: it must never
+    // reach an `<img>` tag through the shared-avatar path.
+    expect(decodeSharedAvatar(base64OfSize(16), 'image/svg+xml')).toBeNull();
+    expect(decodeSharedAvatar(base64OfSize(16), 'image/gif')).toBeNull();
+    expect(decodeSharedAvatar(base64OfSize(16), 'image/png')).not.toBeNull();
+    expect(decodeSharedAvatar(base64OfSize(16), 'image/jpeg')).not.toBeNull();
+  });
+
   it('normalizes the MIME it accepts', () => {
     expect(decodeSharedAvatar(base64OfSize(16), ' Image/WebP ')).toEqual({
       bytes: new Uint8Array(16),
@@ -148,6 +159,26 @@ describe('fitAvatarToBudget (the encode ladder)', () => {
     expect(fitted?.bytes.length).toBe(1_000);
     expect(seen).toHaveLength(2);
     expect(fitted?.edge).toBe(FREENET_AVATAR_ATTEMPTS[1]?.maxEdge);
+  });
+
+  it('survives a rung that THROWS (review MED 1)', async () => {
+    const seen: AvatarAttempt[] = [];
+    const fitted = await fitAvatarToBudget((attempt) => {
+      seen.push(attempt);
+      // A detached bitmap, a rejected `toBlob` or a failing `arrayBuffer()`
+      // rejects instead of returning null: that must cost the rung, not the
+      // whole ladder.
+      if (seen.length === 1) return Promise.reject(new Error('drawImage failed'));
+      return Promise.resolve(new Uint8Array(2_000));
+    });
+    expect(fitted?.bytes.length).toBe(2_000);
+    expect(seen).toHaveLength(2);
+  });
+
+  it('gives up only when every rung throws', async () => {
+    expect(
+      await fitAvatarToBudget(() => Promise.reject(new Error('boom'))),
+    ).toBeNull();
   });
 });
 
@@ -431,5 +462,85 @@ describe('shareLocalAvatar (own avatar → 64 KiB)', () => {
     await shareLocalAvatar(dataUrl);
     // The first rung asks for 256 px but the source is 64 px.
     expect(host.attempts()[0]?.maxEdge).toBe(64);
+  });
+});
+
+describe('resolvePostAvatar (the display rule)', () => {
+  const avatars = new Map([['author-b', 'blob:entei/b']]);
+
+  it('uses the shared avatar for another author who has one', () => {
+    expect(
+      resolvePostAvatar({ authorId: 'author-b', avatar: '/avatars/3.webp' }, avatars, 'self'),
+    ).toBe('blob:entei/b');
+  });
+
+  it('keeps the post default when the other author shares nothing', () => {
+    expect(
+      resolvePostAvatar({ authorId: 'author-c', avatar: '/avatars/7.webp' }, avatars, 'self'),
+    ).toBe('/avatars/7.webp');
+  });
+
+  it('never downgrades our own picture to the published copy', () => {
+    // Our own post renders the full local image even when a shared (smaller)
+    // one is cached for this identity.
+    const own = new Map([['self', 'blob:entei/self']]);
+    expect(
+      resolvePostAvatar({ authorId: 'self', avatar: 'data:image/webp;base64,TWFu' }, own, 'self'),
+    ).toBe('data:image/webp;base64,TWFu');
+  });
+
+  it('holds the decision while the local profile is unknown (LOW)', () => {
+    // `selfAuthorId === null`: we cannot tell whether the post is ours, so the
+    // local picture stays instead of flashing the smaller one.
+    expect(
+      resolvePostAvatar({ authorId: 'self', avatar: '/avatars/3.webp' }, avatars, null),
+    ).toBe('/avatars/3.webp');
+  });
+
+  it('falls back for a reply or a post with no author id', () => {
+    expect(resolvePostAvatar({ avatar: '/avatars/1.webp' }, avatars, 'self')).toBe(
+      '/avatars/1.webp',
+    );
+    expect(resolvePostAvatar({ authorId: null, avatar: '/avatars/2.webp' }, avatars, 'self')).toBe(
+      '/avatars/2.webp',
+    );
+  });
+});
+
+describe('sharedAvatarForPublish (review Q1)', () => {
+  const shared = {
+    kind: 'shared' as const,
+    dataUrl: 'data:image/webp;base64,TWFu',
+    mime: 'image/webp',
+    edge: 256,
+    bytes: 3,
+  };
+
+  it('publishes the re-encoded picture and says nothing', () => {
+    expect(sharedAvatarForPublish(shared, null)).toEqual({
+      publish: shared.dataUrl,
+      report: false,
+    });
+  });
+
+  it('keeps the previously shared picture when the re-encode fails', () => {
+    // Last-write-wins: publishing '' would destroy the old picture everywhere.
+    expect(
+      sharedAvatarForPublish({ kind: 'failed', reason: 'over-budget' }, 'data:image/webp;base64,OLD'),
+    ).toEqual({ publish: 'data:image/webp;base64,OLD', report: true });
+  });
+
+  it('publishes without a picture when there is nothing to keep', () => {
+    expect(sharedAvatarForPublish({ kind: 'failed', reason: 'decode' }, null)).toEqual({
+      publish: '',
+      report: true,
+    });
+  });
+
+  it('drops the old picture for a bundled avatar, silently', () => {
+    expect(sharedAvatarForPublish({ kind: 'bundled' }, 'data:image/webp;base64,OLD')).toEqual({
+      publish: '',
+      report: false,
+    });
   });
 });

@@ -230,12 +230,6 @@
   box-shadow: none;
 }
 
-.entei-profile-avatar-error {
-  color: var(--entei-gold-base);
-  font-size: 0.8125rem;
-  line-height: 1.4;
-}
-
 .entei-profile-tabs {
   width: 100%;
   min-width: 0;

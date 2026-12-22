@@ -110,6 +110,7 @@ import {
   postDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
+import { resolvePostAvatar } from '@/features/timeline/freenet-avatar';
 import { loadFeedProfileAvatars, loadFeedProfiles } from '@/features/timeline/freenet-profile-runtime';
 
 interface LocalAuthor {
@@ -329,8 +330,6 @@ export default function TimelineFeed() {
   const [avatars, setAvatars] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
   );
-  // Avatars asked for in this session (one DB read per author per mount).
-  const avatarRequestedRef = useRef<Set<string>>(new Set());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
@@ -443,14 +442,18 @@ export default function TimelineFeed() {
    * Best effort by design (docs §10.5): the cache answers immediately, a stale
    * or unknown author costs one serialized GET, and anything unresolvable simply
    * keeps the signed `handle` the post already carries. No toast, no error UI.
+   *
+   * Returns a promise so the caller can chain the avatar refresh behind it: a
+   * profile **version rise** replaces the author's picture in the URL cache, and
+   * the avatars must be re-read only AFTER that has been discovered.
    */
-  const resolveProfiles = useCallback((authorIds: readonly string[]) => {
-    const pending = authorIds.filter(
-      (id) => id.length > 0 && !profileRequestedRef.current.has(id),
-    );
-    if (pending.length === 0) return;
-    for (const id of pending) profileRequestedRef.current.add(id);
-    void (async () => {
+  const resolveProfiles = useCallback(
+    async (authorIds: readonly string[]): Promise<void> => {
+      const pending = authorIds.filter(
+        (id) => id.length > 0 && !profileRequestedRef.current.has(id),
+      );
+      if (pending.length === 0) return;
+      for (const id of pending) profileRequestedRef.current.add(id);
       const resolved = await loadFeedProfiles(pending);
       // Forget the authors that could NOT be resolved (offline node, unhosted
       // profile, a still-starting node): the next notification retries them
@@ -464,8 +467,9 @@ export default function TimelineFeed() {
         for (const [authorId, display] of resolved) next.set(authorId, display);
         return next;
       });
-    })();
-  }, []);
+    },
+    [],
+  );
 
   /**
    * Load the cached avatars for the authors of newly arrived posts
@@ -474,52 +478,45 @@ export default function TimelineFeed() {
    * The bytes come from the SQLite cache, so this never waits on the network and
    * never blocks the render: the rows paint with the default picture first and
    * swap in when a URL arrives. An author with no shared avatar, an oversized
-   * one or an undecodable one is absent from the result, which leaves the
-   * default picture in place — no toast, exactly like an unfetched profile.
+   * one or an undecodable one gets `null`, which leaves the default picture in
+   * place — no toast, exactly like an unfetched profile.
+   *
+   * The "already read" gate lives in the runtime (`avatarAttempted`), NOT here:
+   * a profile version rise has to be able to clear it in the same place that
+   * discovers the rise, otherwise a changed picture would never be picked up
+   * during a session (review MED 2).
    */
   const resolveAvatars = useCallback((authorIds: readonly string[]) => {
-    const pending = authorIds.filter(
-      (id) => id.length > 0 && !avatarRequestedRef.current.has(id),
-    );
-    if (pending.length === 0) return;
-    for (const id of pending) avatarRequestedRef.current.add(id);
+    const ids = [...new Set(authorIds.filter((id) => id.length > 0))];
+    if (ids.length === 0) return;
     void (async () => {
-      const resolved = await loadFeedProfileAvatars(pending);
-      // Retry only when the cache read FAILED. An author who completed the read
-      // without an avatar shares none, and re-reading them on every
-      // notification would be one IPC per feed update, forever.
-      if (resolved.failed) {
-        for (const id of pending) avatarRequestedRef.current.delete(id);
-        return;
-      }
+      const resolved = await loadFeedProfileAvatars(ids);
       if (resolved.urls.size === 0) return;
       setAvatars((current) => {
+        let changed = false;
         const next = new Map(current);
-        for (const [authorId, url] of resolved.urls) next.set(authorId, url);
-        return next;
+        for (const [authorId, url] of resolved.urls) {
+          if (url === null) {
+            if (next.delete(authorId)) changed = true;
+          } else if (next.get(authorId) !== url) {
+            next.set(authorId, url);
+            changed = true;
+          }
+        }
+        // Returning `current` unchanged skips a pointless re-render of the whole
+        // feed on every notification.
+        return changed ? next : current;
       });
     })();
   }, []);
 
   /**
-   * The picture to show for one post: the fetched avatar when there is one,
-   * otherwise the post's own `avatar` (the default picture for a remote post).
-   *
-   * Our OWN posts always keep the local picture: it is the full 256 px / 200 KiB
-   * image, while the published one is the re-encoded ≤ 64 KiB copy (docs §10.7 ③).
-   * Downgrading the reader's own avatar in their own feed would be a visible
-   * quality regression for no benefit — every other reader still sees the small
-   * one, which is the point of the cap.
+   * The picture to show for one post (docs §10.7 ③). The rule itself is pure
+   * and tested in `freenet-avatar.ts` → `resolvePostAvatar`.
    */
   const avatarFor = useCallback(
-    (post: { authorId?: string | null; avatar: string }): string => {
-      const authorId = post.authorId;
-      if (typeof authorId === 'string' && authorId !== author?.authorId) {
-        const known = avatars.get(authorId);
-        if (known !== undefined) return known;
-      }
-      return post.avatar;
-    },
+    (post: { authorId?: string | null; avatar: string }): string =>
+      resolvePostAvatar(post, avatars, author?.authorId ?? null),
     [avatars, author?.authorId],
   );
 
@@ -530,8 +527,10 @@ export default function TimelineFeed() {
       const mapped = incoming.map(freenetPostToTimelinePost);
       setRemotePosts((current) => mergeRemotePosts(current, mapped));
       const authorIds = incoming.map((post) => post.author);
-      resolveProfiles(authorIds);
-      resolveAvatars(authorIds);
+      // Profiles FIRST, then avatars: a version rise replaces the cached picture
+      // inside the profile read, so the avatar read has to follow it to see the
+      // new bytes (review MED 2).
+      void resolveProfiles(authorIds).then(() => resolveAvatars(authorIds));
     },
     [resolveProfiles, resolveAvatars],
   );

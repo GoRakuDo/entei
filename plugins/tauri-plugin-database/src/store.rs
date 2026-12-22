@@ -543,6 +543,19 @@ pub fn get_freenet_profiles(
     rows.collect()
 }
 
+/// The contract's decoded-avatar cap (`MAX_AVATAR_BYTES`).
+///
+/// A cached blob above this is either corrupt or was written before the cap
+/// existed; either way it must never reach the IPC.
+const MAX_AVATAR_BYTES: i64 = 65_536;
+
+/// How many author ids one avatar query may bind.
+///
+/// SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` is 999, so a long feed page
+/// would fail to PREPARE the statement — and the caller would retry the same
+/// failing query on every notification.
+const AVATAR_QUERY_CHUNK: usize = 100;
+
 /// Cached avatars for `author_ids` (docs §10.7 ③).
 ///
 /// Only rows that actually carry bytes: an author without a shared avatar is
@@ -551,6 +564,14 @@ pub fn get_freenet_profiles(
 /// is what the contract carries on the wire and what the web layer decodes into
 /// a `Blob`; the column itself stays a real BLOB so SQLite holds the image, not
 /// an 87 KB string.
+///
+/// Fail-closed twice:
+/// - a row whose blob is larger than the contract's decoded cap is SKIPPED, not
+///   shipped — a corrupt or pre-cap row would otherwise put megabytes of base64
+///   on the IPC (and the web layer would reject it anyway);
+/// - `author_ids` is queried in chunks, because SQLite binds at most 999
+///   parameters by default and a long feed page would fail to prepare the
+///   statement — which looks like "no avatars at all", on every retry.
 pub fn get_freenet_profile_avatars(
     conn: &Connection,
     author_ids: &[String],
@@ -559,22 +580,34 @@ pub fn get_freenet_profile_avatars(
         return Ok(Vec::new());
     }
     use base64::Engine;
-    let placeholders = vec!["?"; author_ids.len()].join(", ");
-    let sql = format!(
-        "SELECT author_id, version, avatar_mime, avatar FROM freenet_profiles \
-         WHERE avatar IS NOT NULL AND length(avatar) > 0 AND author_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(author_ids.iter()), |row| {
-        let bytes: Vec<u8> = row.get(3)?;
-        Ok(FreenetProfileAvatarRow {
-            author_id: row.get(0)?,
-            version: row.get(1)?,
-            avatar_mime: row.get(2)?,
-            avatar_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        })
-    })?;
-    rows.collect()
+    let mut rows = Vec::new();
+    for chunk in author_ids.chunks(AVATAR_QUERY_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT author_id, version, avatar_mime, avatar FROM freenet_profiles \
+             WHERE avatar IS NOT NULL AND length(avatar) > 0 \
+             AND length(avatar) <= {max} \
+             AND author_id IN ({placeholders})",
+            max = MAX_AVATAR_BYTES
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mapped = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|id| id as &dyn rusqlite::ToSql)),
+            |row| {
+                let bytes: Vec<u8> = row.get(3)?;
+                Ok(FreenetProfileAvatarRow {
+                    author_id: row.get(0)?,
+                    version: row.get(1)?,
+                    avatar_mime: row.get(2)?,
+                    avatar_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+            },
+        )?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
 }
 
 /// Every cached profile, newest fetch first (used by tests and diagnostics).

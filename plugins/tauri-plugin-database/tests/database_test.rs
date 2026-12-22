@@ -650,3 +650,47 @@ fn freenet_profile_avatars_are_read_only_for_authors_that_have_one() {
 
     assert!(store::get_freenet_profile_avatars(&c, &[]).unwrap().is_empty());
 }
+
+#[test]
+fn an_avatar_over_the_cap_is_never_shipped() {
+    use base64::Engine;
+    let c = conn();
+    store::upsert_freenet_profile(&c, sample_freenet_profile("author-a", 1, "A")).unwrap();
+
+    // A row written before the cap existed (or corrupted in place): 64 KiB + 1
+    // decoded byte is over the contract's limit, so it must not be base64'd onto
+    // the IPC at all.
+    let mut over = sample_freenet_profile("author-big", 1, "BIG");
+    over.avatar_base64 = Some(base64::engine::general_purpose::STANDARD.encode(vec![0u8; 65_537]));
+    store::upsert_freenet_profile(&c, over).unwrap();
+
+    let avatars = store::get_freenet_profile_avatars(&c, &["author-a".into(), "author-big".into()])
+        .expect("query must succeed");
+    assert_eq!(avatars.len(), 1);
+    assert_eq!(avatars[0].author_id, "author-a");
+
+    // Exactly at the cap is a real avatar: the boundary is inclusive, the same
+    // way the contract accepts 64 KiB and rejects 64 KiB + 1.
+    let mut exact = sample_freenet_profile("author-exact", 1, "EXACT");
+    exact.avatar_base64 = Some(base64::engine::general_purpose::STANDARD.encode(vec![7u8; 65_536]));
+    store::upsert_freenet_profile(&c, exact).unwrap();
+    let avatars = store::get_freenet_profile_avatars(&c, &["author-exact".into()]).unwrap();
+    assert_eq!(avatars.len(), 1);
+}
+
+#[test]
+fn more_author_ids_than_one_statement_can_bind_are_chunked() {
+    let c = conn();
+    let mut ids = Vec::new();
+    // 250 ids is well past one chunk (100) and would exceed SQLite's 999 bind
+    // parameters only for much larger pages, so this pins the chunking itself.
+    for index in 0..250 {
+        let id = format!("author-{index}");
+        let mut input = sample_freenet_profile(&id, 1, "A");
+        input.avatar_base64 = Some("TWFu".into());
+        store::upsert_freenet_profile(&c, input).unwrap();
+        ids.push(id);
+    }
+    let avatars = store::get_freenet_profile_avatars(&c, &ids).expect("chunked query must succeed");
+    assert_eq!(avatars.len(), 250);
+}

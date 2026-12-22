@@ -29,7 +29,12 @@ import {
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import { fetchFreenetIdentityStatus, identityRuntimeAvailable } from './freenet-identity';
 import { resolveIdentityHandle } from './freenet-identity-handle';
-import { applyCachedAvatars, FreenetAvatarUrls } from './freenet-avatar';
+import {
+  applyCachedAvatars,
+  avatarDataUrl,
+  decodeSharedAvatar,
+  FreenetAvatarUrls,
+} from './freenet-avatar';
 import { deriveHandle } from './timeline-store';
 import {
   FreenetProfileClient,
@@ -112,6 +117,13 @@ async function readCachedProfiles(
  * handle reads `@…`), never from the raw signed fields. Writing them raw made a
  * profile with an empty `display_name` render as a nameless card on every later
  * launch — and an equal version is never re-fetched, so it could not heal.
+ *
+ * This is also where a **newer profile version** is discovered (it is the only
+ * path that writes a row), so it is where the cached avatar must be invalidated:
+ * the next `loadFeedProfileAvatars` then reads the row that was just written and
+ * swaps the picture in. Without it the version-replacement path of the URL cache
+ * was unreachable, and an author who changed their picture kept the old one until
+ * relaunch (review MED 2).
  */
 async function storeProfile(
   row: CachedFreenetProfile,
@@ -129,6 +141,9 @@ async function storeProfile(
       avatarBase64: profile.avatar,
       fetchedAt: row.fetchedAt,
     });
+    // Only after the write landed: invalidating on a failed write would just
+    // rebuild the SAME (old) bytes and lose the version check.
+    invalidateFeedProfileAvatars([row.authorId]);
   } catch (error) {
     // Best effort: a cache write failure must not affect what is displayed,
     // but it IS traced (a rejected command is otherwise indistinguishable from
@@ -171,10 +186,26 @@ export async function loadFeedProfiles(
  */
 const avatarUrls = new FreenetAvatarUrls();
 
+/**
+ * Authors whose avatar read has COMPLETED (with or without a picture).
+ *
+ * This is the only "don't read again" gate, and it lives here rather than in
+ * the feed so that a profile **version rise** can clear it in the same place
+ * that discovers the rise. Two gates (one here, one in the component) made the
+ * version-replacement path of `FreenetAvatarUrls.set` unreachable: the component
+ * never asked again, so an author who changed their picture kept the old one for
+ * the rest of the session.
+ */
+const avatarAttempted = new Set<string>();
+
 /** What [`loadFeedProfileAvatars`] found for the authors it was asked about. */
 export interface FeedProfileAvatars {
-  /** authorId → `blob:` URL, for the authors that have a displayable avatar. */
-  urls: Map<string, string>;
+  /**
+   * authorId → `blob:` URL for every requested author whose state is KNOWN:
+   * a URL when the author shares a displayable picture, `null` when they share
+   * none (so the caller can drop a URL that was just revoked).
+   */
+  urls: Map<string, string | null>;
   /**
    * Whether the cache read itself failed, as opposed to completing and finding
    * no avatar. The difference decides whether the caller retries: a FAILED read
@@ -188,44 +219,95 @@ export interface FeedProfileAvatars {
 /**
  * Load the cached avatars for a set of authors (docs §10.7 ③).
  *
- * Two properties matter here:
+ * Three properties matter here:
  * - **No GET.** The bytes come from the SQLite cache (`freenet_profiles.avatar`,
  *   written when the profile was fetched), so a relaunch shows avatars without
  *   touching the network.
  * - **Fail-closed.** An avatar whose decoded size exceeds 64 KiB, or whose MIME
- *   is not an image, is refused by `decodeSharedAvatar`; the author then keeps
- *   the default picture, which is the same state as an unfetched profile.
+ *   is not an accepted raster type, is refused by `decodeSharedAvatar`; the
+ *   author then keeps the default picture, the same state as an unfetched
+ *   profile.
+ * - **Cheap on repeat.** Authors already read in this session are answered from
+ *   the in-memory cache with no IPC at all; the returned map is the current
+ *   state of every requested author, so the caller can merge it blindly.
  *
- * Authors that already have a URL are skipped, so the returned map holds only
- * what changed (the caller merges it into what it already renders).
+ * Returns the current state even when nothing was read: a version rise detected
+ * by the profile path ([`invalidateFeedProfileAvatars`] / `storeProfile`) has
+ * already put the new bytes in `avatarUrls`, and this is how the feed learns
+ * about it.
  */
 export async function loadFeedProfileAvatars(
   authorIds: readonly string[],
 ): Promise<FeedProfileAvatars> {
   const resolved: FeedProfileAvatars = { urls: new Map(), failed: false };
   if (!profileRuntimeAvailable() || !isTauri()) return resolved;
-  const pending = [
-    ...new Set(authorIds.filter((id) => id.length > 0 && !avatarUrls.has(id))),
-  ];
-  if (pending.length === 0) return resolved;
-  try {
-    const rows = await dbGetFreenetProfileAvatars(pending);
-    applyCachedAvatars(avatarUrls, rows);
-  } catch (error) {
-    // Best effort: no avatar is an ordinary state, but the failure IS traced
-    // because a rejected command (a missing ACL entry in the database plugin)
-    // is otherwise indistinguishable from "this author shares no picture".
-    resolved.failed = true;
-    trace('profile', 'freenet_avatar_cache_read_failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return resolved;
+  const known = [...new Set(authorIds.filter((id) => id.length > 0))];
+  if (known.length === 0) return resolved;
+  const pending = known.filter((id) => !avatarAttempted.has(id));
+  if (pending.length > 0) {
+    try {
+      const rows = await dbGetFreenetProfileAvatars(pending);
+      applyCachedAvatars(avatarUrls, rows);
+      // Only a COMPLETED read marks the authors: a rejected command (a missing
+      // ACL entry in the database plugin) must be retried, otherwise every
+      // author stays on the default picture for the whole session.
+      for (const authorId of pending) avatarAttempted.add(authorId);
+    } catch (error) {
+      // Best effort: no avatar is an ordinary state, but the failure IS traced
+      // because a rejected command is otherwise indistinguishable from "this
+      // author shares no picture".
+      resolved.failed = true;
+      trace('profile', 'freenet_avatar_cache_read_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
-  for (const authorId of pending) {
-    const url = avatarUrls.get(authorId);
-    if (url !== null) resolved.urls.set(authorId, url);
+  for (const authorId of known) {
+    if (avatarAttempted.has(authorId)) resolved.urls.set(authorId, avatarUrls.get(authorId));
   }
   return resolved;
+}
+
+/**
+ * Forget the cached avatar of these authors so the next read re-fetches it.
+ *
+ * The URL is revoked here (its bytes are still alive until it is), and the
+ * "already read" mark is dropped. Called when a profile **version rise** makes
+ * the cached bytes stale — see `storeProfile`.
+ */
+export function invalidateFeedProfileAvatars(authorIds: readonly string[]): void {
+  for (const authorId of authorIds) {
+    avatarUrls.delete(authorId);
+    avatarAttempted.delete(authorId);
+  }
+}
+
+/**
+ * The avatar this identity has already PUBLISHED, as a data URL (review Q1).
+ *
+ * Used by the profile editor when a re-encode fails: publishing an empty avatar
+ * would delete the old picture everywhere (the contract is last-write-wins), so
+ * the editor republishes this value instead. The source is the cache row our own
+ * publish wrote — one IPC, and only on the failure path.
+ */
+export async function readOwnSharedAvatar(): Promise<string | null> {
+  if (!profileRuntimeAvailable() || !isTauri()) return null;
+  try {
+    const status = await fetchFreenetIdentityStatus();
+    if (status === null || status.authorId === null) return null;
+    const rows = await dbGetFreenetProfileAvatars([status.authorId]);
+    const row = rows[0];
+    if (row === undefined) return null;
+    if (decodeSharedAvatar(row.avatarBase64, row.avatarMime) === null) return null;
+    return avatarDataUrl(row.avatarMime.trim().toLowerCase(), row.avatarBase64);
+  } catch (error) {
+    // Best effort: with no readable previous picture the editor publishes an
+    // empty avatar, which is the same outcome as before this helper existed.
+    trace('profile', 'freenet_avatar_previous_read_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
 }
 
 /** Read one profile's cached version, for the `version + 1` of a publish. */
