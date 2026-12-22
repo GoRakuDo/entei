@@ -500,6 +500,9 @@
   align-items: center;
   justify-content: space-evenly;
   gap: var(--entei-space-4);
+  /* Breathing room below the post body; without it the pills sat flush
+     against the last text line in the feed card and thread post. */
+  margin-top: var(--entei-space-12);
 }
 
 .entei-timeline-post-actions > .entei-timeline-action {
