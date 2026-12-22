@@ -4,7 +4,7 @@
  * order, relative-time formatting, and the defensive localStorage round trip.
  */
 
-import { beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import {
   EMPTY_TIMELINE_STATE,
   TIMELINE_POST_MAX_BYTES,
@@ -23,6 +23,7 @@ import {
   mergeTimelineComments,
   mergeTimelinePosts,
   readTimelineState,
+  timelineSeedsEnabled,
   writeTimelineState,
 } from '@/features/timeline/timeline-store';
 
@@ -35,6 +36,33 @@ function utf8ByteLength(value: string): number {
 
 beforeEach(() => {
   localStorage.clear();
+});
+
+/** Fake Tauri runtime (just enough for `isTauri()`). */
+function installTauri() {
+  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+    invoke: async () => null,
+  };
+}
+
+function removeTauri() {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+}
+
+function installAndroidUserAgent() {
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: 'Mozilla/5.0 (Linux; Android 11; Entei) AppleWebKit/537.36',
+  });
+}
+
+function removeAndroidUserAgent() {
+  delete (window.navigator as unknown as Record<string, unknown>).userAgent;
+}
+
+afterEach(() => {
+  removeTauri();
+  removeAndroidUserAgent();
 });
 
 describe('clampTimelineMessage', () => {
@@ -367,5 +395,42 @@ describe('metric labels', () => {
     expect(countTimelineComments([local], 'seed-4')).toBe(
       countTimelineComments([], 'seed-4'),
     );
+  });
+});
+
+describe('dev-only seeds', () => {
+  it('keeps the seeds in the browser build', () => {
+    expect(timelineSeedsEnabled()).toBe(true);
+    expect(mergeTimelinePosts([])).toHaveLength(TIMELINE_SEED_POSTS.length);
+    expect(mergeTimelineComments([], 'seed-1').length).toBeGreaterThan(0);
+    expect(countTimelineLikes('seed-3', false)).toBe(42);
+  });
+
+  it('keeps the seeds on Android (Tauri, but no shipped Freenet desktop feed)', () => {
+    installTauri();
+    installAndroidUserAgent();
+    expect(timelineSeedsEnabled()).toBe(true);
+    expect(mergeTimelinePosts([])).toHaveLength(TIMELINE_SEED_POSTS.length);
+  });
+
+  it('hides the seed posts in the shipped desktop app', () => {
+    installTauri();
+    expect(timelineSeedsEnabled()).toBe(false);
+    expect(mergeTimelinePosts([])).toEqual([]);
+
+    const local = createTimelinePost('only mine', author, Date.now())!;
+    expect(mergeTimelinePosts([local])).toEqual([local]);
+  });
+
+  it('hides the seed likes and replies in the shipped desktop app', () => {
+    installTauri();
+    expect(countTimelineLikes('seed-3', false)).toBe(0);
+    expect(countTimelineLikes('seed-3', true)).toBe(1);
+    expect(countTimelineLikes('local-abc', false)).toBe(0);
+    expect(mergeTimelineComments([], 'seed-1')).toEqual([]);
+    expect(countTimelineComments([], 'seed-1')).toBe(0);
+
+    const localReply = createTimelineComment('seed-1', 'mine only', author)!;
+    expect(mergeTimelineComments([localReply], 'seed-1')).toEqual([localReply]);
   });
 });

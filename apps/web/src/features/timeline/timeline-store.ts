@@ -16,6 +16,7 @@
  */
 
 import {
+  isAndroid,
   isTauri,
   dbGetTimelinePosts,
   dbCreateTimelinePost,
@@ -97,6 +98,21 @@ const DAY = 24 * HOUR;
 
 /** Timestamp base for the seeded feed, captured once per page load. */
 const SEED_BASE = Date.now();
+
+/**
+ * Seed posts / seed likes / seed replies are DEVELOPMENT DATA ONLY.
+ *
+ * They keep the browser dev feed alive; the shipped desktop Tauri app runs on
+ * the real Freenet network and never shows them. `timelineSeedsEnabled()` is
+ * the single switch every seed-aware helper consults.
+ *
+ * True outside the shipped desktop app (browser dev + Android, which has no
+ * identity runtime yet). `isAndroid()` is checked BEFORE `isTauri()` (Rule
+ * #2694): Android is Tauri too, but its dev feed keeps the seeds.
+ */
+export function timelineSeedsEnabled(): boolean {
+  return !isTauri() || isAndroid();
+}
 
 /**
  * Seeded community posts so the feed is alive on first load. Timestamps are
@@ -371,7 +387,8 @@ export function mergeTimelineComments(
   localComments: readonly TimelineComment[],
   postId: string,
 ): TimelineComment[] {
-  return [...localComments, ...TIMELINE_SEED_COMMENTS]
+  const seeds = timelineSeedsEnabled() ? TIMELINE_SEED_COMMENTS : [];
+  return [...localComments, ...seeds]
     .filter((comment) => comment.postId === postId)
     .sort((a, b) => a.createdAt - b.createdAt);
 }
@@ -390,7 +407,9 @@ export function countTimelineComments(
  * `likedIds` stays the single source of truth for the pressed state.
  */
 export function countTimelineLikes(postId: string, liked: boolean): number {
-  const base = TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0;
+  const base = timelineSeedsEnabled()
+    ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
+    : 0;
   return base + (liked ? 1 : 0);
 }
 
@@ -467,7 +486,8 @@ export function deriveHandle(name: string): string {
 export function mergeTimelinePosts(
   localPosts: readonly TimelinePost[],
 ): TimelinePost[] {
-  return [...localPosts, ...TIMELINE_SEED_POSTS].sort(
+  const seeds = timelineSeedsEnabled() ? TIMELINE_SEED_POSTS : [];
+  return [...localPosts, ...seeds].sort(
     (a, b) => b.createdAt - a.createdAt,
   );
 }
@@ -520,9 +540,10 @@ export function formatRelativeTime(
  * - the set of liked post ids lives in the key/value store under
  *   `timeline:likedIds` (a single JSON array), because likes also cover the
  *   code-resident seed posts which have no row to hang a per-post flag on;
- * - seed posts and seed replies stay in code (see the constants above) and are
- *   merged into the feed at render, exactly as they always were, so their
- *   relative "time ago" labels keep refreshing on every page load.
+ * - seed posts and seed replies stay in code (see the constants above, dev-only
+ *   via `timelineSeedsEnabled()`) and are merged into the feed at render, so
+ *   their relative "time ago" labels keep refreshing on every page load. The
+ *   shipped desktop app hides them (it runs on the real Freenet network).
  *
  * The browser build (no Tauri runtime) keeps the localStorage path unchanged.
  */

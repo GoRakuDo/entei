@@ -104,8 +104,13 @@ import {
 } from '@/features/timeline/freenet-timeline';
 import {
   fetchFreenetIdentityStatus,
+  identityRuntimeAvailable,
   signFreenetPost,
 } from '@/features/timeline/freenet-identity';
+import {
+  ONBOARDING_PATH,
+  resolveOnboardingRedirect,
+} from '@/features/onboarding/first-run';
 import {
   postDisplay,
   type ProfileDisplay,
@@ -291,7 +296,39 @@ function timelineHistoryState(
   );
 }
 
-export default function TimelineFeed() {
+/**
+ * First-run gate state: 'checking' while the identity probe is in flight,
+ * 'redirecting' once `/onboarding/` has been requested, 'show' for the feed.
+ */
+type OnboardingGate = 'checking' | 'show' | 'redirecting';
+
+/**
+ * Initial gate state. The feed is prerendered (browser/SSR) so the SSR pass and
+ * every non-desktop runtime start on 'show'; the shipped desktop app starts on
+ * 'checking' so the feed never paints before the identity probe resolves.
+ */
+function initialOnboardingGate(): OnboardingGate {
+  if (typeof window === 'undefined') return 'show';
+  return identityRuntimeAvailable() ? 'checking' : 'show';
+}
+
+/** Default redirect: replace (not push) so Back from onboarding cannot bounce. */
+function defaultOnboardingRedirect(path: string): void {
+  window.location.replace(path);
+}
+
+export interface TimelineFeedProps {
+  /** Redirect hook (defaults to `location.replace`); tests inject a spy. */
+  onRedirectToOnboarding?: (path: string) => void;
+}
+
+export default function TimelineFeed({
+  onRedirectToOnboarding = defaultOnboardingRedirect,
+}: TimelineFeedProps = {}) {
+  // First-run gate: desktop Tauri with no identity cannot stay on Home (there
+  // is no skip and no first-run flag — the on-disk identity is the state).
+  const [onboardingGate, setOnboardingGate] =
+    useState<OnboardingGate>(initialOnboardingGate);
   // The Home page is prerendered, so the initial locale must match the server
   // HTML. Reading `document.documentElement.lang` here would hydrate a
   // different locale than the prerendered markup; the mount effect below
@@ -360,6 +397,32 @@ export default function TimelineFeed() {
     setNow(Date.now());
     setVisibleCount(INITIAL_VISIBLE_POSTS);
   }, []);
+
+  // First-run gate (desktop Tauri only): probe the on-disk identity once per
+  // mount before the feed can paint. `resolveOnboardingRedirect` is false in
+  // the browser and on Android without any IPC, so `onboardingGate` already
+  // starts on 'show' there and this effect is a no-op.
+  const onboardingProbeRef = useRef<Promise<boolean> | null>(null);
+  useEffect(() => {
+    if (onboardingGate !== 'checking') return;
+    // Reuse the in-flight probe if an effect re-invokes (StrictMode), so one
+    // mount still runs exactly one status IPC and dispatches the redirect once.
+    onboardingProbeRef.current ??= resolveOnboardingRedirect();
+    let active = true;
+    void onboardingProbeRef.current.then((redirect) => {
+      if (!active) return;
+      if (redirect) {
+        setOnboardingGate('redirecting');
+        trace('home', 'onboarding_redirect', {});
+        onRedirectToOnboarding(ONBOARDING_PATH);
+        return;
+      }
+      setOnboardingGate('show');
+    });
+    return () => {
+      active = false;
+    };
+  }, [onboardingGate, onRedirectToOnboarding]);
 
   // Browser-only state: profile, persisted posts, likes, and the clock used by
   // the relative-time labels.
@@ -1094,6 +1157,11 @@ export default function TimelineFeed() {
     : pullDistance >= PULL_REFRESH_THRESHOLD
       ? 'ready'
       : 'idle';
+
+  // Never paint the feed (or the Home chrome inside it) while the first-run
+  // probe is in flight or a redirect is underway: no flash of Home before
+  // onboarding.
+  if (onboardingGate !== 'show') return null;
 
   return (
     <section

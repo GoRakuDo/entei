@@ -1,0 +1,228 @@
+/**
+ * First-run onboarding gate — desktop Tauri only.
+ * ---------------------------------------------------------------------------
+ * A desktop launch with no Freenet identity cannot stay on Home: the feed is
+ * never painted and `/onboarding/` is requested. There is no skip button and no
+ * first-run flag — the on-disk identity is the only state, so an incomplete
+ * onboarding always lands on onboarding again and a completed one never does.
+ * Browsers and Android (Tauri without an identity runtime) are untouched.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import TimelineFeed from '@/components/home/TimelineFeed';
+import {
+  ONBOARDING_PATH,
+  resolveOnboardingRedirect,
+  shouldRedirectToOnboarding,
+} from '@/features/onboarding/first-run';
+import {
+  TIMELINE_SEED_POSTS,
+  TIMELINE_STORAGE_KEY,
+} from '@/features/timeline/timeline-store';
+
+const EXISTS = {
+  exists: true,
+  unlocked: true,
+  authorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  pubkeyHex: 'aa'.repeat(38),
+  profileContractId: null,
+};
+
+const MISSING = {
+  exists: false,
+  unlocked: false,
+  authorId: null,
+  pubkeyHex: null,
+  profileContractId: null,
+};
+
+/** Fake Tauri runtime: records every command and answers from `handlers`. */
+function installTauri(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
+  const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    const payload = args ?? {};
+    calls.push({ command, args: payload });
+    const handler = handlers[command];
+    if (!handler) throw new Error(`unexpected command ${command}`);
+    return handler(payload);
+  });
+  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke };
+  return { calls, invoke };
+}
+
+function removeTauri() {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+}
+
+function installAndroidUserAgent() {
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: 'Mozilla/5.0 (Linux; Android 11; Entei) AppleWebKit/537.36',
+  });
+}
+
+function removeAndroidUserAgent() {
+  delete (window.navigator as unknown as Record<string, unknown>).userAgent;
+}
+
+function storeLocalPost() {
+  localStorage.setItem(
+    TIMELINE_STORAGE_KEY,
+    JSON.stringify({
+      schemaVersion: 1,
+      posts: [
+        {
+          id: 'local-1',
+          authorName: 'Yosia',
+          authorHandle: '@yosia',
+          avatar: '/avatars/1.webp',
+          message: 'ローカル投稿',
+          createdAt: Date.now(),
+        },
+      ],
+      likedIds: [],
+      comments: [],
+    }),
+  );
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  document.documentElement.lang = 'id';
+  window.history.replaceState({ index: 0 }, '');
+});
+
+afterEach(() => {
+  cleanup();
+  removeTauri();
+  removeAndroidUserAgent();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+describe('shouldRedirectToOnboarding (pure)', () => {
+  it('redirects when the runtime applies and the identity is missing', () => {
+    expect(
+      shouldRedirectToOnboarding({ runtimeAvailable: true, status: { exists: false } }),
+    ).toBe(true);
+  });
+
+  it('stays on Home when an identity already exists', () => {
+    expect(
+      shouldRedirectToOnboarding({ runtimeAvailable: true, status: { exists: true } }),
+    ).toBe(false);
+  });
+
+  it('never redirects outside the desktop runtime', () => {
+    expect(
+      shouldRedirectToOnboarding({ runtimeAvailable: false, status: { exists: false } }),
+    ).toBe(false);
+  });
+
+  it('fails open when the status probe could not be read', () => {
+    expect(shouldRedirectToOnboarding({ runtimeAvailable: true, status: null })).toBe(false);
+  });
+});
+
+describe('resolveOnboardingRedirect', () => {
+  it('redirects on desktop Tauri when the identity does not exist', async () => {
+    const { calls } = installTauri({ freenet_identity_status: () => MISSING });
+    expect(await resolveOnboardingRedirect()).toBe(true);
+    expect(calls.some((call) => call.command === 'freenet_identity_status')).toBe(true);
+  });
+
+  it('keeps Home on desktop Tauri when the identity exists', async () => {
+    installTauri({ freenet_identity_status: () => EXISTS });
+    expect(await resolveOnboardingRedirect()).toBe(false);
+  });
+
+  it('fails open when the status IPC rejects', async () => {
+    installTauri({
+      freenet_identity_status: () => {
+        throw new Error('ipc down');
+      },
+    });
+    expect(await resolveOnboardingRedirect()).toBe(false);
+  });
+
+  it('never runs on a plain browser (no IPC, no redirect)', async () => {
+    expect(await resolveOnboardingRedirect()).toBe(false);
+  });
+
+  it('never runs on Android, even though Android is Tauri too', async () => {
+    installTauri({ freenet_identity_status: () => MISSING });
+    installAndroidUserAgent();
+    expect(await resolveOnboardingRedirect()).toBe(false);
+  });
+});
+
+describe('TimelineFeed — first-run gate (desktop Tauri)', () => {
+  it('redirects to /onboarding/ before the feed paints when the identity is missing', async () => {
+    installTauri({ freenet_identity_status: () => MISSING });
+    // Even a stored home post must not be glimpsed: unfinished onboarding
+    // cannot stay on Home.
+    storeLocalPost();
+    const redirect = vi.fn();
+    const { container } = render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    await waitFor(() => expect(redirect).toHaveBeenCalledTimes(1));
+    expect(redirect).toHaveBeenCalledWith(ONBOARDING_PATH);
+    expect(container.querySelector('.entei-timeline-root')).toBeNull();
+    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
+    expect(screen.queryByPlaceholderText('Tulis di sini untuk membuat pos!')).toBeNull();
+  });
+
+  it('shows Home (and hides dev seeds) once the identity exists', async () => {
+    installTauri({ freenet_identity_status: () => EXISTS });
+    const redirect = vi.fn();
+    render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    expect(
+      await screen.findByPlaceholderText('Tulis di sini untuk membuat pos!'),
+    ).toBeTruthy();
+    expect(redirect).not.toHaveBeenCalled();
+    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
+    for (const seed of TIMELINE_SEED_POSTS) {
+      expect(screen.queryByText(seed.message)).toBeNull();
+    }
+  });
+
+  it('keeps the desktop feed usable after onboarding completed', async () => {
+    installTauri({ freenet_identity_status: () => EXISTS });
+    storeLocalPost();
+    const redirect = vi.fn();
+    render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    // Desktop reads SQLite (unavailable in the fake runtime → fail-soft to the
+    // localStorage store), so the local post still renders.
+    expect(await screen.findByText('ローカル投稿')).toBeTruthy();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('TimelineFeed — first-run gate does not apply elsewhere', () => {
+  it('shows the browser dev feed with seeds and never redirects', async () => {
+    const redirect = vi.fn();
+    render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    expect(await screen.findAllByRole('listitem')).toHaveLength(
+      TIMELINE_SEED_POSTS.length,
+    );
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('shows Home on Android even when no identity exists', async () => {
+    const { calls } = installTauri({ freenet_identity_status: () => MISSING });
+    installAndroidUserAgent();
+    const redirect = vi.fn();
+    render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    expect(await screen.findAllByRole('listitem')).toHaveLength(
+      TIMELINE_SEED_POSTS.length,
+    );
+    expect(redirect).not.toHaveBeenCalled();
+    expect(
+      calls.filter((call) => call.command === 'freenet_identity_status'),
+    ).toHaveLength(0);
+  });
+});

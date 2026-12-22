@@ -96,6 +96,26 @@ describe('onboarding welcome step', () => {
     expect(document.activeElement).toBe(screen.getByLabelText('ニックネーム'));
   });
 
+  it('offers no skip control: onboarding must be completed to leave it', () => {
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    // There is no "skip / later" escape: the only way out is completing the
+    // account or restore flow (which creates/unlocks the Freenet identity).
+    expect(
+      screen.queryByRole('button', { name: /スキップ|あとで|skip|later/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/スキップ|あとで/)).not.toBeInTheDocument();
+    expect(navigate).not.toHaveBeenCalled();
+
+    // Advancing to the account step still offers no skip either; an invalid
+    // submit stays on the step.
+    clickDiscord();
+    expect(
+      screen.queryByRole('button', { name: /スキップ|あとで|skip|later/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it('navigates home once the account form is valid', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
