@@ -1,3 +1,7 @@
+// The MSVC linker prints "Creating library … .dll.lib and … .dll.exp" for the
+// cdylib contract dependencies; Rust surfaces stdout as a warning by default.
+#![allow(linker_messages)]
+
 mod discord_oauth;
 mod freenet_identity;
 mod freenet_node;

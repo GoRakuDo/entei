@@ -62,6 +62,10 @@
 //! Order-independence and idempotence hold because steps 1–3 are all functions
 //! of the merged *set*, not of the sequence it was folded in.
 
+// MSVC prints "Creating library … .dll.lib / .dll.exp" for the cdylib
+// artifact; Rust surfaces that stdout as a warning. Informational only.
+#![allow(linker_messages)]
+
 use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
