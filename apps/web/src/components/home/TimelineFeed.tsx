@@ -104,7 +104,6 @@ import {
 } from '@/features/timeline/freenet-timeline';
 import {
   fetchFreenetIdentityStatus,
-  identityRuntimeAvailable,
   signFreenetPost,
 } from '@/features/timeline/freenet-identity';
 import {
@@ -303,14 +302,14 @@ function timelineHistoryState(
 type OnboardingGate = 'checking' | 'show' | 'redirecting';
 
 /**
- * Initial gate state. The feed is prerendered (browser/SSR) so the SSR pass and
- * every non-desktop runtime start on 'show'; the shipped desktop app starts on
- * 'checking' so the feed never paints before the identity probe resolves.
+ * Every render — SSR and the first client render — starts on 'checking', so
+ * the prerendered `dist/index.html` and the hydrated tree are byte-identical
+ * (empty). The feed is prerendered statically, and baking the dev seed feed
+ * into that HTML made the shipped desktop app show seeds before the identity
+ * probe settled. In the browser the probe resolves to `false` without any IPC
+ * in a microtask, so the feed appears right after hydration.
  */
-function initialOnboardingGate(): OnboardingGate {
-  if (typeof window === 'undefined') return 'show';
-  return identityRuntimeAvailable() ? 'checking' : 'show';
-}
+const INITIAL_ONBOARDING_GATE: OnboardingGate = 'checking';
 
 /** Default redirect: replace (not push) so Back from onboarding cannot bounce. */
 function defaultOnboardingRedirect(path: string): void {
@@ -328,7 +327,7 @@ export default function TimelineFeed({
   // First-run gate: desktop Tauri with no identity cannot stay on Home (there
   // is no skip and no first-run flag — the on-disk identity is the state).
   const [onboardingGate, setOnboardingGate] =
-    useState<OnboardingGate>(initialOnboardingGate);
+    useState<OnboardingGate>(INITIAL_ONBOARDING_GATE);
   // The Home page is prerendered, so the initial locale must match the server
   // HTML. Reading `document.documentElement.lang` here would hydrate a
   // different locale than the prerendered markup; the mount effect below
@@ -398,10 +397,10 @@ export default function TimelineFeed({
     setVisibleCount(INITIAL_VISIBLE_POSTS);
   }, []);
 
-  // First-run gate (desktop Tauri only): probe the on-disk identity once per
-  // mount before the feed can paint. `resolveOnboardingRedirect` is false in
-  // the browser and on Android without any IPC, so `onboardingGate` already
-  // starts on 'show' there and this effect is a no-op.
+  // First-run gate (desktop Tauri only): resolve the gate once per mount before
+  // the feed can paint. `resolveOnboardingRedirect` returns `false` without any
+  // IPC in the browser and on Android, so the feed appears immediately there;
+  // on desktop it costs one status round trip and a missing identity redirects.
   const onboardingProbeRef = useRef<Promise<boolean> | null>(null);
   useEffect(() => {
     if (onboardingGate !== 'checking') return;
@@ -842,7 +841,10 @@ export default function TimelineFeed({
       node.removeEventListener('touchend', handleEnd);
       node.removeEventListener('touchcancel', handleEnd);
     };
-  }, [triggerRefresh, isDetail]);
+  // `onboardingGate` belongs in the deps: while the gate is checking the
+  // component renders nothing, so `rootRef.current` is null on the first run
+  // and the listeners must re-attach when the feed actually mounts.
+  }, [triggerRefresh, isDetail, onboardingGate]);
 
   // Infinite scroll: watch the sentinel that trails the last rendered post and
   // append the next (older) page when it comes into view.
@@ -862,7 +864,9 @@ export default function TimelineFeed({
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [hasMore, visibleCount]);
+  // Same gate dependency as pull-to-refresh: the sentinel only exists once the
+  // feed renders.
+  }, [hasMore, visibleCount, onboardingGate]);
 
   const persist = useCallback(
     (posts: TimelinePost[], likes: string[], replies: TimelineComment[]) => {

@@ -132,16 +132,19 @@ afterEach(() => {
 describe('TimelineFeed', () => {
   it('renders the composer placeholder and the seeded posts', async () => {
     renderFeed();
+    // The feed paints only after the first-run gate resolves (a microtask in
+    // the browser), so the composer is awaited rather than read synchronously.
     expect(
-      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
+      await screen.findByPlaceholderText('Tulis di sini untuk membuat pos!'),
     ).toBeTruthy();
     const items = await screen.findAllByRole('listitem');
     expect(items).toHaveLength(TIMELINE_SEED_POSTS.length);
     expect(screen.getByText(TIMELINE_SEED_POSTS[0]!.message)).toBeTruthy();
   });
 
-  it('exposes exactly one h1 and points the avatars at the rounded hexagon clip', () => {
+  it('exposes exactly one h1 and points the avatars at the rounded hexagon clip', async () => {
     const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
     const headings = container.querySelectorAll('h1');
     expect(headings).toHaveLength(1);
     expect(headings[0]!.getAttribute('id')).toBe('entei-timeline-heading');
@@ -166,11 +169,11 @@ describe('TimelineFeed', () => {
     }
   });
 
-  it('keeps Publish disabled until the draft has content', () => {
+  it('keeps Publish disabled until the draft has content', async () => {
     renderFeed();
-    const publish = screen.getByRole('button', { name: 'Terbitkan pos' });
+    const publish = await screen.findByRole('button', { name: 'Terbitkan pos' });
     expect(publish.hasAttribute('disabled')).toBe(true);
-    fireEvent.change(screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'), {
+    fireEvent.change(await screen.findByPlaceholderText('Tulis di sini untuk membuat pos!'), {
       target: { value: 'こんにちは' },
     });
     expect(publish.hasAttribute('disabled')).toBe(false);
@@ -818,7 +821,9 @@ describe('TimelineFeed — post detail', () => {
   });
 
   it('consumes the pushed history entry when closing the thread', async () => {
-    const back = vi.spyOn(window.history, 'back');
+    // mockImplementation: a call-through spy makes jsdom queue a REAL async
+    // traversal that would move the history cursor during the next test.
+    const back = vi.spyOn(window.history, 'back').mockImplementation(() => {});
     renderFeed();
     await screen.findAllByRole('listitem');
     fireEvent.click(screen.getByText(seedPost.message));
@@ -1043,8 +1048,9 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     return { control: control as HTMLTextAreaElement, text, button };
   }
 
-  it('joins the composer textarea, counter and Publish in one block-end box', () => {
+  it('joins the composer textarea, counter and Publish in one block-end box', async () => {
     const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
     const { control, text, button } = expectJoinedGroup(
       container,
       '.entei-timeline-composer',

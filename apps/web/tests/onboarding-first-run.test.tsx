@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { renderToString } from 'react-dom/server';
 import TimelineFeed from '@/components/home/TimelineFeed';
 import {
   ONBOARDING_PATH,
@@ -196,6 +197,38 @@ describe('TimelineFeed — first-run gate (desktop Tauri)', () => {
     // Desktop reads SQLite (unavailable in the fake runtime → fail-soft to the
     // localStorage store), so the local post still renders.
     expect(await screen.findByText('ローカル投稿')).toBeTruthy();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('TimelineFeed — SSR / first client render parity', () => {
+  it('bakes no seed feed into the prerendered HTML', () => {
+    const html = renderToString(<TimelineFeed />);
+    expect(html).not.toContain('entei-timeline-root');
+    for (const seed of TIMELINE_SEED_POSTS) {
+      expect(html).not.toContain(seed.authorName);
+      expect(html).not.toContain(seed.message);
+    }
+  });
+
+  it('starts the client render with the same empty markup as SSR', async () => {
+    // Hold the identity probe open so the FIRST client render can be observed
+    // before the gate resolves — it must equal the prerendered output.
+    let release: (value: typeof EXISTS) => void = () => {};
+    const pending = new Promise<typeof EXISTS>((resolve) => {
+      release = resolve;
+    });
+    installTauri({ freenet_identity_status: () => pending });
+    const redirect = vi.fn();
+    const ssrHtml = renderToString(<TimelineFeed />);
+    const { container } = render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    expect(container.innerHTML).toBe(ssrHtml);
+
+    release(EXISTS);
+    expect(
+      await screen.findByPlaceholderText('Tulis di sini untuk membuat pos!'),
+    ).toBeTruthy();
     expect(redirect).not.toHaveBeenCalled();
   });
 });
