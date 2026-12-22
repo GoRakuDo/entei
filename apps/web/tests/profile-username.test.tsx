@@ -178,7 +178,7 @@ describe('profile username editing', () => {
 
     await waitFor(() =>
       expect(
-        screen.getByText('ユーザー名は半角英数字・_・.で24文字以内にしてください'),
+        screen.getByText('ユーザー名は半角英数字・_・.で24バイト以内にしてください'),
       ).toBeInTheDocument(),
     );
     expect(readLocalProfile().username).toBe('yoshia_kefasu');

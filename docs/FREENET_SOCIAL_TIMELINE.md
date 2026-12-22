@@ -864,3 +864,27 @@ tests/onboarding*.test.tsx tests/timeline-*.test.ts*` **408 pass**。
   を実行済みだが、Web 層の `FreenetHandleClient` の PUT/GET/UPDATE はスクリプト接続でのテストのみ
   （`freenet-handle.test.ts` 22 pass）。実ノードの WS に `putHandleInstance` を通す経路、とくに
   容器の `codeHash: []`（ノードがコードから再計算する前提）は実機確認が残っている。
+
+### 10.13.1 起動時の再 claim（回転した claim の修復・2026-12-24）
+
+上限 24B への変更で instance id が回転すると、既存ユーザーの claim は新コントラクトでは
+**未 claim** に戻る。しかも再 claim する経路が無かった（claim は onboarding 作成時と
+プロフィール rename 時だけ、しかも username 未変更の rename はスキップ）。Home の起動時に
+一度だけ修復する:
+
+- `apps/web/src/features/player/profile/handle-reclaim.ts`（新規）: `reclaimProfileHandle` /
+  `reclaimProfileHandleOnce`。**解錠済みの identity があるときだけ**、保存済み
+  `profile.username` の ownership を 1 回 GET し、未 claim（`null` = 未保存 or 読めず、
+  または `claimed: false` = release 済み）なら `claimFreenetHandle` を実行する。
+  **他人が claimed なら claim せず `handle_taken_on_startup` を trace するだけ**（トーストなし、
+  既存の表示はそのまま）。未解錠／runtime 無し／非正準 handle は `handle_reclaim_skipped`、
+  claim 失敗・IPC 例外は `handle_reclaim_failed`（throw しない）。1 セッション 1 回・
+  in-flight 共有（`adoptSavedDiscordAvatarOnce` と同じ流儀）。**skip は記憶しない**ので、
+  セッション途中で解錠すればリロード無しに再試行される。
+- `apps/web/src/components/home/TimelineFeed.tsx`: 既存の avatar 移行の隣で
+  `void reclaimProfileHandleOnce()`。
+- `apps/web/tests/profile-handle-reclaim.test.ts`（新規・**11 pass**）: 未 claim／release 済みは
+  claim、他人 claim は trace のみ、自 claim は書込なし、locked／offline は何もしない、
+  throw は `failed`、1 セッション 1 回、skip 後の再試行。
+- i18n（ja/en/id）: ハンドル上限の文言を「24文字」→「**24バイト**」（正準は ASCII のみなので
+  実体はバイト上限）。
