@@ -624,6 +624,11 @@ export interface Dictionary {
     immersionStats: string;
     contentHistory: string;
     nameLabel: string;
+    usernameLabel: string;
+    usernameHelp: string;
+    usernameErrorEmpty: string;
+    usernameErrorInvalid: string;
+    usernameErrorTaken: string;
     saveProfile: string;
     closeEdit: string;
     editProfileShort: string;

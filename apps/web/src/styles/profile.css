@@ -204,6 +204,51 @@
   flex-shrink: 0;
 }
 
+.entei-profile-label {
+  color: var(--entei-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.entei-profile-username-row {
+  display: flex;
+  align-items: center;
+  gap: var(--entei-space-8);
+  min-width: 0;
+}
+
+.entei-profile-username-prefix {
+  color: var(--entei-text-muted);
+  font-size: 0.9375rem;
+  line-height: 1;
+}
+
+.entei-profile-username-row input {
+  min-width: 0;
+  min-height: var(--entei-touch-min);
+  flex: 1;
+}
+
+.entei-profile-help {
+  color: var(--entei-text-muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.entei-profile-field-error {
+  margin: 0;
+  color: var(--entei-danger-text);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.entei-profile-handle {
+  overflow-wrap: anywhere;
+  color: var(--entei-text-muted);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+}
+
 .entei-profile-counter {
   color: var(--entei-text-muted);
   font-size: 0.75rem;

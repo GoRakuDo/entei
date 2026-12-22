@@ -41,14 +41,18 @@ import {
   PROFILE_BIO_MAX_LENGTH,
   getProfileAvatarDataUrlBytes,
   loadLocalProfile,
+  normalizeProfileUsername,
   readLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileBio,
-  setLocalProfileName,
+  setLocalProfileNameAndUsername,
   truncateProfileBio,
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
 import { publishLocalProfileToFreenet, readOwnSharedAvatar } from '@/features/timeline/freenet-profile-runtime';
+import { claimFreenetHandle, fetchHandleOwnership } from '@/features/timeline/freenet-handle-runtime';
+import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
+import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
 import {
   shareLocalAvatar,
   sharedAvatarForPublish,
@@ -181,6 +185,11 @@ function ProfileHeader({
 }) {
   const [isEditing, setIsEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(profile.name);
+  const [usernameDraft, setUsernameDraft] = useState(profile.username);
+  const [usernameError, setUsernameError] = useState<
+    'empty' | 'invalid' | 'taken' | null
+  >(null);
+  const [saving, setSaving] = useState(false);
   const [bioDraft, setBioDraft] = useState(profile.bio);
   const [avatarDraft, setAvatarDraft] = useState(profile.avatar);
   // The data URL this session last shared successfully, so a later failed
@@ -190,6 +199,8 @@ function ProfileHeader({
   useEffect(() => {
     if (!isEditing) {
       setNameDraft(profile.name);
+      setUsernameDraft(profile.username);
+      setUsernameError(null);
       setBioDraft(profile.bio);
       setAvatarDraft(profile.avatar);
     }
@@ -197,6 +208,8 @@ function ProfileHeader({
 
   const startEditing = () => {
     setNameDraft(profile.name);
+    setUsernameDraft(profile.username);
+    setUsernameError(null);
     setBioDraft(profile.bio);
     setAvatarDraft(profile.avatar);
     setIsEditing(true);
@@ -207,13 +220,86 @@ function ProfileHeader({
     onProfileChange(readLocalProfile());
   };
 
-  const saveProfile = () => {
-    const namedProfile = setLocalProfileName(nameDraft);
-    const savedProfile = setLocalProfileBio(truncateProfileBio(bioDraft));
-    const next = { ...savedProfile, avatar: avatarDraft || namedProfile.avatar };
-    onProfileChange(next);
-    setIsEditing(false);
-    void shareProfile(next);
+  /**
+   * Save the profile, including the `@username` handle.
+   *
+   * The username follows the same canonical handle rules as onboarding
+   * (`normalizeProfileUsername` + `handleIsCanonical`): empty or non-canonical
+   * input is an inline error and saves nothing. Before any local write the
+   * handle contract is checked (`fetchHandleOwnership`) so a handle held by
+   * another identity stops the save with the `taken` error. The handle claimed
+   * on success is ONLY the new one — the previous handle is intentionally not
+   * released (releasing would let someone else take the old name and would
+   * make reverting impossible; a separate explicit action would be needed).
+   * Offline / locked identity / IPC failures are fail-soft: the local profile is
+   * still saved and only a trace entry records the skipped claim (no toast).
+   *
+   * Note: posts that were already signed carry the handle that was current when
+   * they were posted; their displayed author handle stays the old one and is
+   * not rewritten. New posts use the new handle from here on.
+   */
+  const saveProfile = async () => {
+    if (saving) return;
+    const normalizedUsername = normalizeProfileUsername(usernameDraft);
+    if (normalizedUsername.length === 0) {
+      setUsernameError('empty');
+      return;
+    }
+    if (!handleIsCanonical(normalizedUsername)) {
+      setUsernameError('invalid');
+      return;
+    }
+    setUsernameError(null);
+    setSaving(true);
+    try {
+      try {
+        const holder = await fetchHandleOwnership(normalizedUsername);
+        if (holder !== null && holder.claimed) {
+          const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
+          if (holder.owner !== self) {
+            setUsernameError('taken');
+            return;
+          }
+        }
+      } catch (error) {
+        // Fail-soft: an unreachable node or failed IPC is "unknown / free".
+        trace('profile', 'username_ownership_check_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      try {
+        const outcome = await claimFreenetHandle(normalizedUsername);
+        if (outcome.status === 'taken') {
+          setUsernameError('taken');
+          return;
+        }
+        if (outcome.status === 'failed') {
+          trace('profile', 'username_claim_failed', { reason: outcome.reason });
+        } else {
+          trace('profile', 'username_claimed', {});
+        }
+      } catch (error) {
+        trace('profile', 'username_claim_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const namedProfile = setLocalProfileNameAndUsername(
+        nameDraft,
+        normalizedUsername,
+      );
+      const savedProfile = setLocalProfileBio(truncateProfileBio(bioDraft));
+      const next = {
+        ...savedProfile,
+        name: namedProfile.name,
+        username: namedProfile.username,
+        avatar: avatarDraft || namedProfile.avatar,
+      };
+      onProfileChange(next);
+      setIsEditing(false);
+      void shareProfile(next);
+    } finally {
+      setSaving(false);
+    }
   };
 
   /**
@@ -322,6 +408,8 @@ function ProfileHeader({
                       variant="secondary"
                       className="entei-profile-solid-btn"
                       onClick={saveProfile}
+                      disabled={saving}
+                      aria-busy={saving}
                     >
                       <Save aria-hidden="true" />
                       {t.saveProfile}
@@ -331,6 +419,7 @@ function ProfileHeader({
                       variant="destructive"
                       size="icon"
                       onClick={closeEditing}
+                      disabled={saving}
                       aria-label={t.closeEdit}
                       title={t.closeEdit}
                     >
@@ -338,6 +427,40 @@ function ProfileHeader({
                     </Button>
                   </ButtonGroup>
                 </div>
+              </div>
+              <div className="entei-profile-field">
+                <label className="entei-profile-label" htmlFor="profile-username">
+                  {t.usernameLabel}
+                </label>
+                <div className="entei-profile-username-row">
+                  <span className="entei-profile-username-prefix" aria-hidden="true">
+                    @
+                  </span>
+                  <Input
+                    id="profile-username"
+                    value={usernameDraft}
+                    maxLength={FREENET_HANDLE_MAX_BYTES}
+                    autoComplete="username"
+                    aria-invalid={usernameError !== null}
+                    aria-describedby="profile-username-help"
+                    onChange={(event) => {
+                      setUsernameDraft(event.target.value);
+                      if (usernameError !== null) setUsernameError(null);
+                    }}
+                  />
+                </div>
+                <span id="profile-username-help" className="entei-profile-help">
+                  {t.usernameHelp}
+                </span>
+                {usernameError !== null && (
+                  <p className="entei-profile-field-error" role="alert">
+                    {usernameError === 'empty'
+                      ? t.usernameErrorEmpty
+                      : usernameError === 'invalid'
+                        ? t.usernameErrorInvalid
+                        : t.usernameErrorTaken}
+                  </p>
+                )}
               </div>
             </>
           ) : (
@@ -356,6 +479,7 @@ function ProfileHeader({
                   {t.editProfileShort}
                 </Button>
               </div>
+              <p className="entei-profile-handle">@{profile.username}</p>
             </div>
           )}
         </div>
