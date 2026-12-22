@@ -15,7 +15,9 @@
  *     advances the step, so the shipped web build and its tests are unchanged
  *   - the Discord avatar is saved by the native side (`<app_data_dir>/avatars/`)
  *     and mounted through the asset protocol; the remote CDN URL is never
- *     handed to the `<img>`
+ *     handed to the `<img>`. On account creation the same file is read back
+ *     into a data URL and stored on the local profile (`setLocalProfileAvatar`)
+ *     so `/profile/` and the Home composer show it instead of the default
  *   - validation is field-label based (no inline error paragraphs):
  *       · password shorter than 8 chars → red label `passwordTooShort`
  *       · password empty (restore)      → red label `passwordEmpty`
@@ -39,7 +41,11 @@ import {
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import { pinIdentityHandle } from '@/features/timeline/freenet-identity-handle';
-import { setLocalProfileName } from '@/features/player/profile/profile-store';
+import {
+  setLocalProfileAvatar,
+  setLocalProfileName,
+} from '@/features/player/profile/profile-store';
+import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import { deriveHandle } from '@/features/timeline/timeline-store';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -152,6 +158,12 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | null>(null);
   /** Discord avatar URL fetched by the native sign-in (placeholder until then). */
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
+  /**
+   * Local path of the avatar the native sign-in saved (`''` when there is
+   * none — browser, Android and the `?mode=restore` deep link). Read back into
+   * the local profile on account creation.
+   */
+  const [discordAvatarPath, setDiscordAvatarPath] = useState('');
   /** True while the native OAuth flow is open — the pill is disabled, not hidden. */
   const [discordPending, setDiscordPending] = useState(false);
   /**
@@ -209,6 +221,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setUsername(profile.username);
       setNickname(profile.globalName ?? profile.username);
       setAvatarSrc(localAvatarSrc(profile.avatarPath));
+      setDiscordAvatarPath(profile.avatarPath);
     }
     setMode(next);
     setStep(next === 'restore' ? 'restore' : 'account');
@@ -230,11 +243,12 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * publish (`freenet-identity-handle.ts`), so the profile must already carry
    * the name the reader chose or that name is silently lost — leaving every
    * later post attributed to the random placeholder profile name. It returns
-   * that name so the pin below uses exactly what was saved.
+   * that name so the pin below uses exactly what was saved. It is awaited
+   * because the Discord avatar is read from disk and saved in the same step.
    */
   const submitIdentity = (
     kind: 'create' | 'unlock',
-    prepareProfile?: () => string,
+    prepareProfile?: () => string | Promise<string>,
   ) => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
     identityPendingRef.current = true;
@@ -244,7 +258,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
           // The name is resolved ONCE and used for both the profile write and
           // the handle pin: deriving the pin from a different source than the
           // saved profile is how the two drift apart.
-          const chosenName = prepareProfile?.() ?? '';
+          const chosenName = (await prepareProfile?.()) ?? '';
           const status = await createFreenetIdentity(password);
           // Pin the identity's signed handle now, from the profile that was just
           // saved. Until ② (the profile contract) ships this pin is the only
@@ -278,7 +292,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * from `profile.name` (`deriveHandle`), and the handle is signed into every
    * post, so a profile that does not hold this name at the moment the identity
    * is pinned would leave the new identity stuck on a random placeholder name.
-   * Bio and avatar are left as they are — the dashboard owns those.
+   * Bio is left as it is — the dashboard owns it.
    */
   const persistChosenName = (): string => {
     // The nickname is the display name; the username is the fallback when it was
@@ -287,6 +301,27 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
     if (name.length === 0) return '';
     setLocalProfileName(name);
+    return name;
+  };
+
+  /**
+   * Save the Discord avatar the native sign-in downloaded into the local
+   * profile (the dashboard and the Home composer read `profile.avatar`).
+   *
+   * Fail-soft on purpose: an unreadable file, an unexpected format or an image
+   * that cannot fit the profile cap just leaves the default avatar in place —
+   * the sign-in succeeded, so no toast. Only desktop has a native avatar at
+   * all: the browser and Android mocks leave `discordAvatarPath` empty.
+   */
+  const persistDiscordAvatar = async (): Promise<void> => {
+    const avatar = await readAvatarFileDataUrl(discordAvatarPath);
+    if (avatar !== null) setLocalProfileAvatar(avatar);
+  };
+
+  /** The account step's profile write: chosen name first, then the avatar. */
+  const persistAccountProfile = async (): Promise<string> => {
+    const name = persistChosenName();
+    await persistDiscordAvatar();
     return name;
   };
 
@@ -301,7 +336,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('short');
       return;
     }
-    if (submitIdentity('create', persistChosenName)) return;
+    if (submitIdentity('create', persistAccountProfile)) return;
     persistChosenName();
     clearErrors();
     onNavigate('/');

@@ -246,6 +246,15 @@
     color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
+/* WebView2 / Chromium renders its own password reveal eye (`::-ms-reveal`)
+   and clear button (`::-ms-clear`) inside a password field — next to our own
+   `.entei-onboarding-reveal` button that made two eyes appear. Hide the
+   native controls on the onboarding inputs only (other pages keep them). */
+.entei-onboarding-input::-ms-reveal,
+.entei-onboarding-input::-ms-clear {
+  display: none;
+}
+
 /* Onboarding-only override: the global `input:is(:hover, :focus, :focus-visible)`
    rule (global.css) turns typed text gold the moment the field is focused. On
    this screen the text stays off-white and goes gold only on hover, so the

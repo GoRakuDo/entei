@@ -11,8 +11,25 @@
  * - Locale follow-through (`entei:locale-change` / `documentElement.lang`)
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
+
+const onboardingCss = readFileSync(
+  resolve(process.cwd(), 'src/styles/onboarding.css'),
+  'utf8',
+);
+
+/** Declaration body of the rule whose selector list starts with `selector`. */
+function cssBlock(css: string, selector: string): string {
+  const start = css.indexOf(selector);
+  expect(start, `rule starting at ${selector}`).toBeGreaterThanOrEqual(0);
+  const open = css.indexOf('{', start);
+  const close = css.indexOf('}', open);
+  expect(close, `closing brace for ${selector}`).toBeGreaterThan(open);
+  return css.slice(open + 1, close).trim().replace(/;$/, '');
+}
 
 function setLocale(locale: 'ja' | 'en' | 'id') {
   document.documentElement.lang = locale;
@@ -310,6 +327,37 @@ describe('onboarding restore step', () => {
     clickDiscord();
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
     expect(screen.queryByTestId('onboarding-mock-toggle')).toBeNull();
+  });
+});
+
+describe('onboarding password reveal (no double eye)', () => {
+  it('hides the WebView2 native reveal and clear controls on onboarding inputs', () => {
+    const declarations = cssBlock(onboardingCss, '.entei-onboarding-input::-ms-reveal');
+    expect(declarations).toBe('display: none');
+  });
+
+  it('scopes the native-control hide to the onboarding inputs only', () => {
+    // Every `::-ms-reveal` / `::-ms-clear` selector in the stylesheet must be
+    // the onboarding input: a bare `input::-ms-reveal` would strip the native
+    // eye from the whole app. Comments are stripped first — the rule's own
+    // comment names both pseudo-elements.
+    const withoutComments = onboardingCss.replace(/\/\*[\s\S]*?\*\//g, '');
+    const selectorsWithNativeControls = withoutComments
+      .split('\n')
+      .filter((line) => /::-ms-(reveal|clear)/.test(line))
+      .map((line) => line.trim().replace(/[{},]\s*$/, '').trim());
+    expect(selectorsWithNativeControls).toEqual([
+      '.entei-onboarding-input::-ms-reveal',
+      '.entei-onboarding-input::-ms-clear',
+    ]);
+  });
+
+  it('keeps our own reveal button alongside the password field', () => {
+    render(<OnboardingApp />);
+    clickDiscord();
+    const toggle = screen.getByTestId('onboarding-password-toggle');
+    expect(toggle).toHaveClass('entei-onboarding-reveal');
+    expect(toggle).toHaveAttribute('type', 'button');
   });
 });
 
