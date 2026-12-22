@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import {
   FREENET_HANDLE_MAX_BYTES,
   FreenetHandleClient,
+  canonicalizeHandle,
   claimHandleWith,
   handleIsCanonical,
   handleOwnershipOf,
@@ -111,6 +112,37 @@ describe('handleOwnershipOf', () => {
   });
 });
 
+describe('canonicalizeHandle', () => {
+  it('leaves an already canonical slug unchanged', () => {
+    for (const ok of ['yosiakefas', 'kitsune', 'a_b.c', 'a'.repeat(FREENET_HANDLE_MAX_BYTES)]) {
+      expect(canonicalizeHandle(ok)).toBe(ok);
+    }
+  });
+
+  it('truncates over the cap and strips a trailing separator the cut exposed', () => {
+    const long = 'a'.repeat(FREENET_HANDLE_MAX_BYTES) + 'zzz';
+    expect(canonicalizeHandle(long)).toBe('a'.repeat(FREENET_HANDLE_MAX_BYTES));
+    // 'a' * 63 + '_' + 'b' → cut at 64 exposes the `_`, which must go.
+    const cutOnSeparator = 'a'.repeat(FREENET_HANDLE_MAX_BYTES - 1) + '_b';
+    const got = canonicalizeHandle(cutOnSeparator);
+    expect(got).toBe('a'.repeat(FREENET_HANDLE_MAX_BYTES - 1));
+    expect(handleIsCanonical(got)).toBe(true);
+  });
+
+  it('generates a canonical fallback when nothing ASCII survives (Japanese name)', () => {
+    // `deriveProfileUsername('テスト')` keeps \p{L}: it is NOT canonical, so
+    // the claim would silently never happen. The fallback must be canonical.
+    for (let i = 0; i < 20; i += 1) {
+      const got = canonicalizeHandle('テスト');
+      expect(handleIsCanonical(got)).toBe(true);
+      expect(got).toMatch(/^entei_[a-z0-9]{4}$/);
+    }
+    for (const bad of ['', '.', '_', '---', '@yosia', 'Yosiakefas']) {
+      expect(handleIsCanonical(canonicalizeHandle(bad))).toBe(true);
+    }
+  });
+});
+
 /* ------------------------------------------------------------------------ */
 /* Claim / release flows                                                    */
 /* ------------------------------------------------------------------------ */
@@ -121,6 +153,7 @@ interface Harness {
   signed: Array<{ kind: 'claim' | 'release'; handle: string }>;
   published: FreenetHandleState[];
   putCalls: Array<{ instanceId: string; parameters: number[] }>;
+  traces: Array<{ event: string; data?: Record<string, unknown> }>;
 }
 
 function harness(overrides: Partial<HandleFlowDeps> = {}): Harness {
@@ -128,6 +161,7 @@ function harness(overrides: Partial<HandleFlowDeps> = {}): Harness {
   const signed: Array<{ kind: 'claim' | 'release'; handle: string }> = [];
   const published: FreenetHandleState[] = [];
   const putCalls: Array<{ instanceId: string; parameters: number[] }> = [];
+  const traces: Array<{ event: string; data?: Record<string, unknown> }> = [];
   const deps: HandleFlowDeps = {
     instanceIdFor: async () => INSTANCE,
     ownOwnerId: async () => OWNER,
@@ -151,11 +185,13 @@ function harness(overrides: Partial<HandleFlowDeps> = {}): Harness {
       calls.push('publish');
       return true;
     },
-    trace: () => {},
+    trace: (event, data) => {
+      traces.push({ event, data });
+    },
     now: () => 1_730_000_000_000,
     ...overrides,
   };
-  return { deps, calls, signed, published, putCalls };
+  return { deps, calls, signed, published, putCalls, traces };
 }
 
 describe('claimHandleWith', () => {
@@ -181,7 +217,9 @@ describe('claimHandleWith', () => {
     });
     const outcome = await claimHandleWith(HANDLE, h.deps);
     expect(outcome).toEqual({ status: 'claimed', owner: OWNER, state: own });
+    // No put/publish, and the no-op is traced rather than silent.
     expect(h.calls).toEqual([]);
+    expect(h.traces.map((t) => t.event)).toEqual(['freenet_handle_already_owned']);
     expect(h.signed).toHaveLength(0);
     expect(h.published).toHaveLength(0);
   });
@@ -235,13 +273,15 @@ describe('claimHandleWith', () => {
     ).toBe('failed');
   });
 
-  it('refuses a non-canonical handle without touching anything', async () => {
+  it('refuses a non-canonical handle without touching anything, and traces the skip', async () => {
     const h = harness();
     expect(await claimHandleWith('@Yosiakefas', h.deps)).toEqual({
       status: 'failed',
       reason: 'non-canonical',
     });
-    expect(h.calls).toHaveLength(0);
+    // Only the skip trace fired: nothing was signed, read or written.
+    expect(h.calls).toEqual([]);
+    expect(h.traces.map((t) => t.event)).toEqual(['freenet_handle_claim_skipped']);
     expect(h.signed).toHaveLength(0);
   });
 });

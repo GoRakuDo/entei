@@ -20,6 +20,8 @@ import {
   IDENTITY_HANDLE_STORAGE_KEY,
   readIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
+import { handleIsCanonical } from '@/features/timeline/freenet-handle';
+import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
   error: vi.fn(),
@@ -134,6 +136,7 @@ afterEach(() => {
   handleRuntime.claimFreenetHandle.mockReset();
   localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
   localStorage.removeItem(PROFILE_STORAGE_KEY);
+  resetTraceState();
   removeTauri();
   removeAndroidUserAgent();
   document.documentElement.lang = '';
@@ -601,5 +604,85 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(readIdentityHandle(STATUS.authorId)).toBe('@kitsune');
     expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('kitsune');
     expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('kitsune');
+  });
+
+  it('canonicalises a Japanese-only display name so the claim still happens', async () => {
+    // `deriveProfileUsername` keeps `\p{L}`: a Japanese nickname derives
+    // `テスト`, which is NOT a canonical handle (ASCII only). Claiming that
+    // would have been refused silently (`failed/non-canonical`), leaving the
+    // handle they post under unclaimed. The fallback must be canonical and the
+    // SAME value must be saved, pinned and claimed.
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'テスト' } });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    const saved = readLocalProfile();
+    expect(saved.name).toBe('テスト');
+    // A canonical handle that the contract will accept, not `テスト`.
+    expect(handleIsCanonical(saved.username)).toBe(true);
+    expect(saved.username).toMatch(/^entei_[a-z0-9]{4}$/);
+    // Saved, pinned, pre-checked and claimed are all the same value.
+    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
+    expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith(saved.username);
+    expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith(saved.username);
+    // The canonicalisation is traced, never silent.
+    const entry = getTraceRecent().find(
+      (record) => record.event === 'onboarding_handle_canonicalized',
+    );
+    expect(entry?.area).toBe('handle');
+    expect(entry?.data?.raw).toBe('テスト');
+    expect(entry?.data?.handle).toBe(saved.username);
+  });
+
+  it('truncates an over-long display-name handle to the contract cap', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ニックネーム'), {
+      target: { value: 'K'.repeat(80) },
+    });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    const saved = readLocalProfile();
+    expect(saved.username.length).toBe(64);
+    expect(handleIsCanonical(saved.username)).toBe(true);
+    expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith(saved.username);
+    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
+    const entry = getTraceRecent().find(
+      (record) => record.event === 'onboarding_handle_canonicalized',
+    );
+    expect(entry?.data?.truncated).toBe(true);
   });
 });

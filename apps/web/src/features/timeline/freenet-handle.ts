@@ -110,6 +110,38 @@ export function handleIsCanonical(handle: string): boolean {
   return !/^[_.]|[_.]$/.test(handle);
 }
 
+/** Prefix of the generated handle when nothing canonical survives a name. */
+const FALLBACK_HANDLE_PREFIX = 'entei';
+
+/**
+ * The canonical slug for any candidate, guaranteed to pass
+ * [`handleIsCanonical`] — so a name can never make a claim silently
+ * impossible (the contract would refuse the parameters and the claim would
+ * never happen).
+ *
+ * - already canonical → returned unchanged
+ * - over the 64-byte cap → cut at the cap, stripping any `_`/`.` the cut
+ *   exposed (a trailing separator would make it non-canonical again)
+ * - nothing canonical survives (a Japanese-only name, punctuation only) → a
+ *   generated `entei_<4 base36>` (a fixed fallback would collide with the
+ *   next reader who typed no ASCII name)
+ */
+export function canonicalizeHandle(candidate: string): string {
+  const slug = clampHandleSlug(candidate.trim().toLowerCase());
+  if (handleIsCanonical(slug)) return slug;
+  return generateFallbackHandle();
+}
+
+function clampHandleSlug(slug: string): string {
+  if (slug.length <= FREENET_HANDLE_MAX_BYTES) return slug;
+  return slug.slice(0, FREENET_HANDLE_MAX_BYTES).replace(/[_.]+$/g, '');
+}
+
+function generateFallbackHandle(): string {
+  const suffix = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 4);
+  return `${FALLBACK_HANDLE_PREFIX}_${suffix.padEnd(4, '0')}`;
+}
+
 /**
  * Narrow one wire handle state; `null` when a field is missing or out of
  * bounds. Fail-closed, like the profile parser: a record the contract would
@@ -211,7 +243,13 @@ export async function claimHandleWith(
   handle: string,
   deps: HandleFlowDeps,
 ): Promise<HandleClaimOutcome> {
-  if (!handleIsCanonical(handle)) return { status: 'failed', reason: 'non-canonical' };
+  if (!handleIsCanonical(handle)) {
+    // A handle the contract would refuse has no instance at all, so nothing is
+    // sent — but the skip is traced rather than swallowed (a silent skip is
+    // indistinguishable from a claim that worked).
+    deps.trace('freenet_handle_claim_skipped', { handle, reason: 'non-canonical' });
+    return { status: 'failed', reason: 'non-canonical' };
+  }
   const instanceId = await deps.instanceIdFor(handle);
   if (instanceId === null) return { status: 'failed', reason: 'no-contract' };
   const owner = await deps.ownOwnerId();
@@ -226,6 +264,7 @@ export async function claimHandleWith(
     // immutable (a re-claim must be byte-identical, so a fresh `claimed_at`
     // would be refused). Nothing to sign or write — the state we read IS the
     // claim, and this keeps the flow idempotent after an offline failure.
+    deps.trace('freenet_handle_already_owned', { handle, instanceId });
     return { status: 'claimed', owner, state: current };
   }
 
@@ -279,7 +318,10 @@ export async function releaseHandleWith(
   handle: string,
   deps: HandleFlowDeps,
 ): Promise<HandleReleaseOutcome> {
-  if (!handleIsCanonical(handle)) return { status: 'failed', reason: 'non-canonical' };
+  if (!handleIsCanonical(handle)) {
+    deps.trace('freenet_handle_release_skipped', { handle, reason: 'non-canonical' });
+    return { status: 'failed', reason: 'non-canonical' };
+  }
   const instanceId = await deps.instanceIdFor(handle);
   if (instanceId === null) return { status: 'failed', reason: 'no-contract' };
   const owner = await deps.ownOwnerId();

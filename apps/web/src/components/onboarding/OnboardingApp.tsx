@@ -36,7 +36,7 @@ import { toast } from 'sonner';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
-import { tracedInvoke } from '@/features/trace/trace-logger';
+import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import {
   createFreenetIdentity,
   fetchFreenetIdentityStatus,
@@ -54,7 +54,10 @@ import {
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
-import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
+import {
+  FREENET_HANDLE_MAX_BYTES,
+  canonicalizeHandle,
+} from '@/features/timeline/freenet-handle';
 import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -269,9 +272,10 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    *   3. `createFreenetIdentity` + `pinIdentityHandle`;
    *   4. **claim** (`claimFreenetHandle`) of the handle that was just saved and
    *      pinned — signing needs the seed that step 3 created.
-   * Both 1 and 4 use the SAME value: the handle the profile will actually hold
-   * (`saved.username`, or the name-derived slug when the username field is
-   * empty). A reader who types no username therefore still claims their
+   * Both 1 and 4 use the SAME value: the canonical handle the profile will
+   * actually hold (`handleToClaim`, already canonicalised by the caller and
+   * written as `saved.username`; `saved.username` is preferred at step 4 when
+   * present). A reader who types no username therefore still claims their
    * `@handle` — otherwise the name they post under would stay unclaimed for
    * anyone else to take first.
    *
@@ -360,13 +364,16 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * leave the new identity stuck on a random placeholder (or a name-derived
    * slug) the reader never chose. Bio is left as it is — the dashboard owns it.
    */
-  const persistChosenName = (): SavedProfileIdentity | null => {
+  const persistChosenName = (handle = ''): SavedProfileIdentity | null => {
     // The nickname is the display name; the username is the fallback when it was
     // left empty, so an identity is never pinned to an empty (or placeholder)
-    // name after the reader typed one.
+    // name after the reader typed one. `handle` is the canonical slug we are
+    // about to claim — passing it here makes the profile store EXACTLY the
+    // claimed value (a Japanese-only display name would otherwise be saved as a
+    // non-canonical slug while a canonical fallback was what got claimed).
     const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
     if (name.length === 0) return null;
-    const saved = setLocalProfileNameAndUsername(name, username);
+    const saved = setLocalProfileNameAndUsername(name, handle.length > 0 ? handle : username);
     return { name: saved.name, username: saved.username };
   };
 
@@ -385,8 +392,10 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   };
 
   /** The account step's profile write: chosen name + username first, then the avatar. */
-  const persistAccountProfile = async (): Promise<SavedProfileIdentity | null> => {
-    const saved = persistChosenName();
+  const persistAccountProfile = async (
+    handle = '',
+  ): Promise<SavedProfileIdentity | null> => {
+    const saved = persistChosenName(handle);
     await persistDiscordAvatar();
     return saved;
   };
@@ -410,18 +419,34 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   };
 
   /**
-   * The handle a new account will actually hold: exactly what
-   * `setLocalProfileNameAndUsername` stores — the typed username, else a slug
-   * derived from the display name (the same fallback `persistChosenName`
-   * writes). Claiming THIS value (not the raw input) is what keeps "one
-   * handle per person" true when the reader leaves the username field empty:
-   * otherwise the `@handle` they post under would stay unclaimed for anyone
-   * else to take first.
+   * The handle a new account will actually hold: the typed username, else a
+   * slug derived from the display name — run through `canonicalizeHandle` so it
+   * is always a handle the contract accepts. Claiming THIS value (not the raw
+   * input) is what keeps "one handle per person" true when the reader leaves
+   * the username field empty; canonicalising it is what keeps the claim from
+   * silently never happening for a Japanese-only (or over-long) display name
+   * (`deriveProfileUsername` keeps `\p{L}`, which is not a canonical handle).
+   *
+   * `persistChosenName(handle)` writes the same value, so the profile's
+   * `@username` and the claimed handle cannot disagree.
    */
   const effectiveAccountHandle = (): string => {
     const name = nickname.trim().length > 0 ? nickname.trim() : username.trim();
     if (name.length === 0) return '';
-    return normalizeProfileUsername(username) || deriveProfileUsername(name);
+    const typed = normalizeProfileUsername(username);
+    const raw = typed.length > 0 ? typed : deriveProfileUsername(name);
+    const handle = canonicalizeHandle(raw);
+    if (handle !== raw) {
+      // Never skip a claim silently: record WHY the handle was replaced
+      // (non-ASCII-only name → generated fallback, or over the 64-byte cap).
+      trace('handle', 'onboarding_handle_canonicalized', {
+        source: typed.length > 0 ? 'username' : 'display-name',
+        raw,
+        handle,
+        truncated: raw.length > FREENET_HANDLE_MAX_BYTES,
+      });
+    }
+    return handle;
   };
 
   const submitAccount = () => {
@@ -430,14 +455,14 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('short');
       return;
     }
-    // The handle is the effective account handle (typed username, else the
-    // name-derived slug). It is checked against the real claim BEFORE the
-    // profile write and claimed right after the identity exists.
+    // The handle is the effective (canonical) account handle. It is checked
+    // against the real claim BEFORE the profile write and claimed right after
+    // the identity exists; the profile saves the same value.
     const handle = effectiveAccountHandle();
-    if (submitIdentity('create', persistAccountProfile, handle)) return;
+    if (submitIdentity('create', () => persistAccountProfile(handle), handle)) return;
     // No identity runtime (browser / Android mock): no identity, no handle
     // claim — the mock advance is unchanged.
-    persistChosenName();
+    persistChosenName(handle);
     finishMockSubmit();
   };
 
