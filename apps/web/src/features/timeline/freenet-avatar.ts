@@ -481,25 +481,27 @@ export async function shareLocalAvatar(
 /**
  * The picture to show for one post (docs §10.7 ③).
  *
+ * - **Our own post → the LOCAL profile picture** (`selfAvatar`): it is the
+ *   picture the reader currently has, so changing it updates every past row
+ *   immediately. The stored `post.avatar` is only a fallback for a render where
+ *   the local profile has not loaded yet.
  * - Another author WITH a shared avatar → the shared one.
  * - Another author without one, a reply, or a post with no author → the post's
  *   own `avatar` (the default picture for a remote post).
- * - **Our own post → always the local picture.** It is the full 256 px /
- *   200 KiB image while the published one is the re-encoded ≤ 64 KiB copy, so
- *   substituting it would only downgrade the reader's own avatar in their own
- *   feed.
- * - **`selfAuthorId === null` (the local profile has not loaded yet) → the local
- *   picture**, because at that moment we cannot tell whether the post is ours.
- *   Substituting for one render would flash the smaller image and swap it back.
+ * - **`selfAuthorId === null` (the local profile has not loaded yet) → the post's
+ *   own picture**, because at that moment we cannot tell whether the post is
+ *   ours; substituting our picture for someone else's row would be wrong.
  */
 export function resolvePostAvatar(
   post: { authorId?: string | null; avatar: string },
   avatars: ReadonlyMap<string, string>,
   selfAuthorId: string | null,
+  selfAvatar?: string,
 ): string {
   const authorId = post.authorId;
   if (typeof authorId !== 'string' || authorId.length === 0) return post.avatar;
-  if (selfAuthorId === null || authorId === selfAuthorId) return post.avatar;
+  if (selfAuthorId === null) return post.avatar;
+  if (authorId === selfAuthorId) return selfAvatar ?? post.avatar;
   return avatars.get(authorId) ?? post.avatar;
 }
 

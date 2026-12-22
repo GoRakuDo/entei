@@ -61,7 +61,10 @@ import {
   type LocaleChangeDetail,
 } from '@i18n/locale-events';
 import type { Locale } from '@i18n/types';
-import { readLocalProfile } from '@/features/player/profile/profile-store';
+import {
+  PROFILE_CHANGED_EVENT,
+  readLocalProfile,
+} from '@/features/player/profile/profile-store';
 import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-avatar-migration';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace, traceError } from '@/features/trace/trace-logger';
@@ -113,6 +116,7 @@ import {
 } from '@/features/onboarding/first-run';
 import {
   postDisplay,
+  type OwnProfileDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
 import { resolvePostAvatar } from '@/features/timeline/freenet-avatar';
@@ -501,6 +505,36 @@ export default function TimelineFeed({
     return () => window.removeEventListener(LOCALE_CHANGE_EVENT, handler);
   }, []);
 
+  /**
+   * Follow local profile edits (name / `@username` / avatar) without a remount.
+   *
+   * `writeLocalProfile` announces every save, so the composer author and every
+   * row authored by this device (handle AND avatar) update immediately. The
+   * signed `handle` inside past posts is never rewritten — only the display is
+   * resolved from the current profile (docs §10.5).
+   */
+  useEffect(() => {
+    const onProfileChanged = () => {
+      const profile = readLocalProfile();
+      setAuthor((current) =>
+        current === null
+          ? current
+          : {
+              ...current,
+              name: profile.name,
+              handle:
+                profile.username.length > 0
+                  ? `@${profile.username}`
+                  : deriveHandle(profile.name),
+              avatar: profile.avatar,
+            },
+      );
+    };
+    window.addEventListener(PROFILE_CHANGED_EVENT, onProfileChanged);
+    return () =>
+      window.removeEventListener(PROFILE_CHANGED_EVENT, onProfileChanged);
+  }, []);
+
   // Mirror the rendered posts so the polling callback can diff without being
   // re-created on every publish.
   useEffect(() => {
@@ -587,8 +621,16 @@ export default function TimelineFeed({
    */
   const avatarFor = useCallback(
     (post: { authorId?: string | null; avatar: string }): string =>
-      resolvePostAvatar(post, avatars, author?.authorId ?? null),
-    [avatars, author?.authorId],
+      resolvePostAvatar(
+        post,
+        avatars,
+        author?.authorId ?? null,
+        // Our own rows follow the LOCAL picture, so changing it in the profile
+        // editor updates every past post immediately (the stored `avatar` is
+        // only the picture at the time of writing).
+        author?.avatar,
+      ),
+    [avatars, author?.authorId, author?.avatar],
   );
 
   /** Fold remote wire posts into the rendered feed (id-deduped, newest first). */
@@ -632,14 +674,38 @@ export default function TimelineFeed({
   }, [adoptRemotePosts]);
 
   const t = getDictionary(locale).timeline;
+  // Our own display values, resolved from the local profile. Signed posts keep
+  // their immutable `handle`/name (the contract verifies them), so the DISPLAY
+  // rule reads the current profile instead (docs §10.5).
+  const ownDisplay = useMemo<OwnProfileDisplay | null>(
+    () =>
+      author === null
+        ? null
+        : {
+            authorId: author.authorId ?? null,
+            display: { name: author.name, handle: author.handle },
+          },
+    [author],
+  );
   const feed = useMemo(
     // `selfAuthorId` lets an echo of our own post be recognised even when the
     // local row has no identity tag (it was written before the identity was
-    // pinned, or read back from storage on the next launch).
-    () =>
-      mergeFeedPosts(localPosts, remotePosts, {
-        selfAuthorId: author?.authorId ?? null,
-      }),
+    // pinned, or read back from storage on the next launch). Tagging the local
+    // rows with it is also what makes a past post resolve to the CURRENT
+    // profile: every row in the local store was written on this device, while
+    // the bundled seeds come from `mergeTimelinePosts` (never from the store).
+    () => {
+      const selfAuthorId = author?.authorId ?? null;
+      const local =
+        selfAuthorId === null
+          ? localPosts
+          : localPosts.map((post) =>
+              post.authorId === undefined
+                ? { ...post, authorId: selfAuthorId }
+                : post,
+            );
+      return mergeFeedPosts(local, remotePosts, { selfAuthorId });
+    },
     [localPosts, remotePosts, author?.authorId],
   );
   const canPublish = clampTimelineMessage(draft).length > 0;
@@ -665,11 +731,20 @@ export default function TimelineFeed({
         : mergeTimelineComments(comments, selectedPostId),
     [comments, selectedPostId],
   );
+  // Replies written on this device live in the local store; the bundled seeds
+  // do not. Only the local ones follow the current profile (a seeded reply
+  // belongs to another author and must keep its own name).
+  const localCommentIds = useMemo(
+    () => new Set(comments.map((comment) => comment.id)),
+    [comments],
+  );
   // The thread header's author block, resolved once per render (the same rule
   // as a feed row: the fetched profile wins, the signed `handle` is the
   // fallback).
   const selectedPostDisplay =
-    selectedPost === null ? null : postDisplay(selectedPost, profiles);
+    selectedPost === null
+      ? null
+      : postDisplay(selectedPost, profiles, ownDisplay);
   const canReply = clampTimelineComment(replyDraft).length > 0;
   const isDetail = selectedPost !== null;
   // Computed once for the thread view, exactly like a feed row: the label
@@ -1353,55 +1428,64 @@ export default function TimelineFeed({
 
           {thread.length > 0 ? (
             <ul className="entei-timeline-comments" role="list">
-              {thread.map((comment) => (
-                <li className="entei-timeline-comment" key={comment.id}>
-                  {/* A reply carries no identity id: replies are written on this
-                      device (the network has posts only), so the stored avatar —
-                      the local profile's — is already the right picture and there
-                      is nothing to resolve (docs §10.7 ③). */}
-                  <HexAvatar
-                    className="entei-timeline-avatar"
-                    src={comment.author.avatar}
-                  />
-                  <div className="entei-timeline-comment-main">
-                    <span className="entei-timeline-author">
-                      <span className="entei-timeline-author-name">
-                        {comment.author.name}
-                      </span>
-                      <span className="entei-timeline-author-meta">
-                        <span className="entei-timeline-author-handle">
-                          {comment.author.handle}
+              {thread.map((comment) => {
+                // A reply carries no identity id, so "ours" is decided by where
+                // it lives: the local store holds only this device's replies.
+                const own =
+                  author !== null && localCommentIds.has(comment.id)
+                    ? author
+                    : null;
+                return (
+                  <li className="entei-timeline-comment" key={comment.id}>
+                    {/* Replies are written on this device (the network has
+                        posts only), so a reply that is in the local store
+                        follows the CURRENT local profile — its stored name,
+                        handle and picture are only what it looked like when it
+                        was written. A bundled seed reply keeps its own author. */}
+                    <HexAvatar
+                      className="entei-timeline-avatar"
+                      src={own?.avatar ?? comment.author.avatar}
+                    />
+                    <div className="entei-timeline-comment-main">
+                      <span className="entei-timeline-author">
+                        <span className="entei-timeline-author-name">
+                          {own?.name ?? comment.author.name}
                         </span>
-                        {now !== null && (
-                          <>
-                            <span
-                              className="entei-timeline-author-dot"
-                              aria-hidden="true"
-                            >
-                              ·
-                            </span>
-                            <time
-                              className="entei-timeline-time"
-                              dateTime={new Date(
-                                comment.createdAt,
-                              ).toISOString()}
-                            >
-                              {formatRelativeTime(
-                                comment.createdAt,
-                                now,
-                                locale,
-                              )}
-                            </time>
-                          </>
-                        )}
+                        <span className="entei-timeline-author-meta">
+                          <span className="entei-timeline-author-handle">
+                            {own?.handle ?? comment.author.handle}
+                          </span>
+                          {now !== null && (
+                            <>
+                              <span
+                                className="entei-timeline-author-dot"
+                                aria-hidden="true"
+                              >
+                                ·
+                              </span>
+                              <time
+                                className="entei-timeline-time"
+                                dateTime={new Date(
+                                  comment.createdAt,
+                                ).toISOString()}
+                              >
+                                {formatRelativeTime(
+                                  comment.createdAt,
+                                  now,
+                                  locale,
+                                )}
+                              </time>
+                            </>
+                          )}
+                        </span>
                       </span>
-                    </span>
-                    <p className="entei-timeline-comment-body">
-                      {comment.text}
-                    </p>
-                  </div>
-                </li>
-              ))}
+                      <p className="entei-timeline-comment-body">
+                        {comment.text}
+                      </p>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p className="entei-timeline-comments-empty">{t.noComments}</p>
@@ -1497,9 +1581,10 @@ export default function TimelineFeed({
           <ul className="entei-timeline-feed" role="list">
             {visiblePosts.map((post) => {
               const liked = likedIds.includes(post.id);
-              // Resolved once per row: the fetched profile wins, the signed
-              // `handle` is the fallback (docs §10.5).
-              const authorDisplay = postDisplay(post, profiles);
+              // Resolved once per row: the current profile wins (our own local
+              // profile first, then the fetched/cached one), the signed `handle`
+              // is the fallback (docs §10.5).
+              const authorDisplay = postDisplay(post, profiles, ownDisplay);
               // Computed once per post: the label feeds both the aria-label
               // and the badge below.
               const commentCountLabel = formatMetricCount(

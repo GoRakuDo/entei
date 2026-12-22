@@ -121,10 +121,11 @@ export async function lockFreenetIdentity(): Promise<FreenetIdentityStatus | nul
 export interface SignTimelinePostInput {
   created_at: number;
   /**
-   * The handle the post should carry. It is a CANDIDATE: the handle pinned to
-   * this identity wins (see `freenet-identity-handle.ts` for why a signed
-   * handle is fixed rather than re-derived from the profile), so a profile
-   * rename never changes what a signed post claims.
+   * The handle the post should carry. It is a CANDIDATE: the handle currently
+   * pinned to this identity wins (see `freenet-identity-handle.ts` for why a
+   * signed handle is fixed rather than re-derived from the profile). A profile
+   * rename repins it, so a post signed AFTER the rename claims the new name,
+   * while posts signed before keep theirs.
    */
   handle: string;
   message: string;

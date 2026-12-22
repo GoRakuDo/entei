@@ -27,6 +27,7 @@ import {
   IDENTITY_HANDLE_STORAGE_KEY,
   pinIdentityHandle,
   readIdentityHandle,
+  updateIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
 
 const STATUS = {
@@ -264,6 +265,26 @@ describe('signFreenetPost', () => {
     });
     expect(calls[0]?.args.handle).toBe('@mine');
     expect(readIdentityHandle(AUTHOR_ID)).toBe('@mine');
+  });
+
+  it('signs the repinned handle after a profile rename', async () => {
+    // Onboarding pins the chosen username; the profile editor REPINS on a
+    // rename, so the next post signs the new name instead of the first one.
+    pinIdentityHandle(AUTHOR_ID, '@first_name');
+    updateIdentityHandle(AUTHOR_ID, '@renamed');
+    expect(readIdentityHandle(AUTHOR_ID)).toBe('@renamed');
+
+    const { calls } = installTauri({
+      freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }),
+    });
+    const signed = await signFreenetPost({
+      created_at: 2,
+      handle: '@first_name',
+      message: 'b',
+      authorId: AUTHOR_ID,
+    });
+    expect(calls[0]?.args.handle).toBe('@renamed');
+    expect(signed?.handle).toBe('@renamed');
   });
 
   it('returns null when the signed post is incomplete (old wire shape)', async () => {

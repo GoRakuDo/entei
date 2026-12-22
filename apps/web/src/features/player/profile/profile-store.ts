@@ -17,6 +17,15 @@ import { deriveHandle } from '@/features/timeline/timeline-store';
 import { ensureDatabaseMigrated } from '@/features/database/migration';
 
 export const PROFILE_STORAGE_KEY = 'entei.profile.v1';
+/**
+ * Announced after every local profile save (name / `@username` / avatar).
+ *
+ * Signed posts carry an immutable handle, so a rename can only reach the screen
+ * through a DISPLAY re-resolution: the Home timeline listens for this event and
+ * re-reads the profile instead of waiting for a remount (or for a navigation
+ * back to Home from `/profile/`).
+ */
+export const PROFILE_CHANGED_EVENT = 'entei:profile-changed';
 export const PROFILE_SCHEMA_VERSION = 1 as const;
 export const PROFILE_BIO_MAX_LENGTH = 360;
 export const PROFILE_AVATAR_COUNT = 15;
@@ -196,6 +205,11 @@ export function writeLocalProfile(profile: LocalProfile): void {
   // non-secret and non-blocking, so the DB write is fire-and-forget.
   if (isTauri()) {
     void dbUpsertProfile(profileToDb(parsed)).catch(() => {});
+  }
+  // Tell every mounted reader (the Home feed) to re-read the profile, so a
+  // rename or a new picture reaches already-rendered rows immediately.
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(PROFILE_CHANGED_EVENT));
   }
 }
 

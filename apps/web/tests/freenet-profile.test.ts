@@ -31,6 +31,12 @@ import {
   type FreenetProfileConnection,
   type PublishOwnProfileDeps,
 } from '@/features/timeline/freenet-profile';
+import {
+  IDENTITY_HANDLE_STORAGE_KEY,
+  pinIdentityHandle,
+  resolveIdentityHandle,
+  updateIdentityHandle,
+} from '@/features/timeline/freenet-identity-handle';
 
 const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
 /** A valid base58 contract instance id (43–44 chars of the Bitcoin alphabet). */
@@ -129,6 +135,50 @@ describe('postDisplay', () => {
   it('never applies another author profile', () => {
     const profiles = new Map([[AUTHOR, { name: 'Someone Else', handle: '@x' }]]);
     expect(postDisplay(post, profiles).name).toBe('@peer');
+  });
+
+  it('shows our own current profile for a post signed with an old handle', () => {
+    // The signed handle is immutable; the display resolves the local profile.
+    const own = {
+      authorId: AUTHOR,
+      display: { name: 'Yosia', handle: '@new_handle' },
+    };
+    const mine = {
+      authorId: AUTHOR,
+      authorName: 'Yosia',
+      authorHandle: '@old_handle',
+    };
+    expect(postDisplay(mine, new Map(), own)).toEqual({
+      name: 'Yosia',
+      handle: '@new_handle',
+    });
+  });
+
+  it('never applies our profile to another author', () => {
+    const own = {
+      authorId: AUTHOR,
+      display: { name: 'Yosia', handle: '@new_handle' },
+    };
+    // A different identity keeps the fetched profile / the signed fallback.
+    expect(postDisplay(post, new Map(), own)).toEqual({
+      name: '@peer',
+      handle: '@peer',
+    });
+    expect(
+      postDisplay(post, new Map([[OTHER_AUTHOR, { name: 'Peer', handle: '@peer' }]]), own),
+    ).toEqual({ name: 'Peer', handle: '@peer' });
+  });
+
+  it('keeps the signed fallback while the own identity is unknown', () => {
+    // `own.authorId === null` (the status has not loaded): no row is ours yet.
+    const own = { authorId: null, display: { name: 'Yosia', handle: '@new_handle' } };
+    expect(
+      postDisplay(
+        { authorId: AUTHOR, authorName: 'Yosia', authorHandle: '@old_handle' },
+        new Map(),
+        own,
+      ),
+    ).toEqual({ name: 'Yosia', handle: '@old_handle' });
   });
 });
 
@@ -480,6 +530,31 @@ describe('publishOwnProfile', () => {
     expect(h.stored).toHaveLength(1);
     expect(h.stored[0]?.version).toBe(3);
     expect(h.traces).toContain('freenet_profile_publish');
+  });
+
+  it('publishes the handle currently pinned to the identity (a rename repins it)', async () => {
+    // Onboarding pins `@old`; the profile editor repins `@new` on a rename, so
+    // the published profile must carry the new name (not the orphaned claim).
+    try {
+      pinIdentityHandle(AUTHOR, '@old');
+      updateIdentityHandle(AUTHOR, '@new');
+      const h = harness();
+      h.deps.resolveHandle = (authorId, candidate) =>
+        resolveIdentityHandle(authorId, candidate);
+      const signedInputs: Array<{ handle: string }> = [];
+      h.deps.signProfile = async (input) => {
+        signedInputs.push({ handle: input.handle });
+        return profile({ version: input.version, handle: input.handle });
+      };
+
+      expect(await publishOwnProfile({ ...input, handle: '@old' }, h.deps)).toBe(
+        'published',
+      );
+      expect(signedInputs[0]?.handle).toBe('@new');
+      expect(h.published[0]?.profile.handle).toBe('@new');
+    } finally {
+      localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
+    }
   });
 
   it('starts at version 1 when nothing is cached and the contract is empty', async () => {

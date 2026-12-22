@@ -15,6 +15,7 @@ import {
   readLocalProfile,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
+import { readIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
@@ -202,5 +203,29 @@ describe('profile username editing', () => {
 
     await waitFor(() => expect(readLocalProfile().username).toBe('yosiakefas'));
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('repins the identity handle so new posts sign the new username', async () => {
+    // Onboarding pinned `@yoshia_kefasu`; without a repin every later post and
+    // the published profile would keep the old name (the claim would be orphaned).
+    render(<ProfileDashboard />);
+    openEditor();
+    typeUsername('yosiakefas');
+    clickSave();
+
+    await waitFor(() => expect(readLocalProfile().username).toBe('yosiakefas'));
+    await waitFor(() => expect(readIdentityHandle(SELF)).toBe('@yosiakefas'));
+  });
+
+  it('skips the ownership GET and the claim when the username is unchanged', async () => {
+    // A name/bio/avatar edit must not cost two network round trips.
+    render(<ProfileDashboard />);
+    openEditor();
+    typeUsername('@Yoshia_Kefasu');
+    clickSave();
+
+    await waitFor(() => expect(readLocalProfile().username).toBe('yoshia_kefasu'));
+    expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
+    expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
 });

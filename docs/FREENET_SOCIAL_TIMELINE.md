@@ -466,7 +466,7 @@ payload = u32be len(id)      || id
 
 - `submitAccount`: `identityRuntimeAvailable()`（= `isTauri() && !isAndroid()`）なら、**先にプロフィール（`profile.name` ← 入力されたニックネーム／ユーザー名）を確定保存**してから `freenet_identity_create(password)` を待ち、成功したら署名 handle をその identity に pin して `onNavigate('/')`。失敗はトースト（ステップに留まる）。ブラウザビルドと Android は現行のモックのまま。
 - `submitRestore`: `identityRuntimeAvailable()` なら `freenet_identity_unlock(password)`。
-- **署名 handle は identity に固定する**（`apps/web/src/features/timeline/freenet-identity-handle.ts`、localStorage `entei.freenet.identity-handle.v1`、identity id ごと）。理由: handle は署名対象に含まれるので、投稿ごとに profile から再導出すると「同じ鍵が複数名で署名する」ことになり、§10.5 のプロフィール契約（LWW で名前を更新する）と矛盾する。改名はプロフィール契約の更新（②）で扱い、タイムラインの handle は初回 publish 時に固定する。`signFreenetPost` は pin 済み handle を優先し、pin が無ければ候補（`deriveHandle(profile.name)`）を pin して署名する。
+- **署名 handle は identity に pin する**（`apps/web/src/features/timeline/freenet-identity-handle.ts`、localStorage `entei.freenet.identity-handle.v1`、identity id ごと）。理由: handle は署名対象に含まれるので、投稿ごとに profile から再導出すると「同じ鍵が複数名で署名する」ことになり、§10.5 のプロフィール契約（LWW で名前を更新する）と矛盾する。`signFreenetPost` は pin 済み handle を優先し、pin が無ければ候補（`deriveHandle(profile.name)`）を pin して署名する。**プロフィール編集で `@username` を変えた場合は、claim 成功・ローカル保存のあとに pin を新しい値へ上書きする**（`updateIdentityHandle`）。これをしないと新規投稿と公開プロフィールが旧ハンドルのまま署名され、claim した新ハンドルが孤立する。**署名済みの過去投稿は不変**で、表示は §10.5 の「現在のプロフィール優先」で解決する。
 - 起動時（既存 identity あり・未解錠）: タイムラインの publish は**ローカル保存だけ行いネットワーク書き込みをスキップ**する。trace は `freenet_publish_no_identity`。トーストは出さない。
 
 ### 10.5 プロフィールコントラクト
@@ -511,7 +511,7 @@ payload = u32be len(id)      || id
 - 他人のプロフィール = `GET` で instance id を引く。**ローカルモードのノードは ring に参加しない**ので、返るのはこのノードが既に持っている契約だけ。取れない author は「未取得」として扱い、**署名済み `handle` にフォールバック**する。
 - キャッシュ: SQLite に `freenet_profiles (author_id PRIMARY KEY, version, handle, display_name, bio, avatar_mime, avatar BLOB, fetched_at)` を追加。`version` 比較で無効化（同じ・古い version では上書きしない）し、`fetched_at` が TTL（10 分）以内の行は GET せずに使う。`avatar` 列は BLOB（wire の base64 を Rust が復号して格納する）。
 - GET は直列化する（stdlib は request id を持たないので並列 GET は応答を取り違える）。
-- プロフィールの表示はフィードの描画時に適用する（取得前・未取得はそのまま署名済み `handle` で描画。再描画で差し替わるだけなので、描画をブロックしない）。
+- プロフィールの表示はフィードの描画時に適用する（取得前・未取得はそのまま署名済み `handle` で描画。再描画で差し替わるだけなので、描画をブロックしない）。**自分の投稿は常にローカルプロフィール**（`@username` と `avatar`）を優先し、他人の投稿は取得済みプロフィール、取れなければ署名済み `handle`／保存時のアバターへフォールバックする。`writeLocalProfile` は `entei:profile-changed` を発行し、マウント中のフィードがプロフィールを読み直すので、改名・アバター変更は既存行に即時反映される。
 - ブラウザビルドは instance id を導出できない（blake3 が無い）ので、常に `handle` 表示になる。
 
 ### 10.6 移行コスト（コントラクトキーの回転）

@@ -489,6 +489,38 @@ describe('resolvePostAvatar (the display rule)', () => {
     ).toBe('data:image/webp;base64,TWFu');
   });
 
+  it('shows our CURRENT local picture for every own post', () => {
+    // A past post keeps the picture it was written with; the display follows
+    // the profile, so changing it updates every row.
+    expect(
+      resolvePostAvatar(
+        { authorId: 'self', avatar: '/avatars/1.webp' },
+        new Map(),
+        'self',
+        '/avatars/9.webp',
+      ),
+    ).toBe('/avatars/9.webp');
+  });
+
+  it('never substitutes our picture for another author', () => {
+    expect(
+      resolvePostAvatar(
+        { authorId: 'author-b', avatar: '/avatars/3.webp' },
+        avatars,
+        'self',
+        '/avatars/9.webp',
+      ),
+    ).toBe('blob:entei/b');
+    expect(
+      resolvePostAvatar(
+        { authorId: 'author-c', avatar: '/avatars/7.webp' },
+        avatars,
+        'self',
+        '/avatars/9.webp',
+      ),
+    ).toBe('/avatars/7.webp');
+  });
+
   it('holds the decision while the local profile is unknown (LOW)', () => {
     // `selfAuthorId === null`: we cannot tell whether the post is ours, so the
     // local picture stays instead of flashing the smaller one.

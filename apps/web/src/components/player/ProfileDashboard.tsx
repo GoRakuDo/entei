@@ -52,6 +52,7 @@ import {
 import { publishLocalProfileToFreenet, readOwnSharedAvatar } from '@/features/timeline/freenet-profile-runtime';
 import { claimFreenetHandle, fetchHandleOwnership } from '@/features/timeline/freenet-handle-runtime';
 import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
+import { updateIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
 import {
   shareLocalAvatar,
@@ -235,8 +236,11 @@ function ProfileHeader({
    * still saved and only a trace entry records the skipped claim (no toast).
    *
    * Note: posts that were already signed carry the handle that was current when
-   * they were posted; their displayed author handle stays the old one and is
-   * not rewritten. New posts use the new handle from here on.
+   * they were posted, and that signed value is never rewritten (the contract
+   * verifies it). The DISPLAY now resolves each author's current profile, so a
+   * rename updates every past post on screen; and the identity's pinned handle
+   * is updated here too, so new posts and the published profile sign the new
+   * handle instead of leaving the claimed one orphaned.
    */
   const saveProfile = async () => {
     if (saving) return;
@@ -251,37 +255,43 @@ function ProfileHeader({
     }
     setUsernameError(null);
     setSaving(true);
+    // An unchanged username needs neither the ownership GET nor the claim: the
+    // handle is already this identity's (a name/bio/avatar edit must not cost
+    // two network round trips).
+    const usernameChanged = normalizedUsername !== profile.username;
     try {
-      try {
-        const holder = await fetchHandleOwnership(normalizedUsername);
-        if (holder !== null && holder.claimed) {
-          const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
-          if (holder.owner !== self) {
+      if (usernameChanged) {
+        try {
+          const holder = await fetchHandleOwnership(normalizedUsername);
+          if (holder !== null && holder.claimed) {
+            const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
+            if (holder.owner !== self) {
+              setUsernameError('taken');
+              return;
+            }
+          }
+        } catch (error) {
+          // Fail-soft: an unreachable node or failed IPC is "unknown / free".
+          trace('profile', 'username_ownership_check_failed', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        try {
+          const outcome = await claimFreenetHandle(normalizedUsername);
+          if (outcome.status === 'taken') {
             setUsernameError('taken');
             return;
           }
+          if (outcome.status === 'failed') {
+            trace('profile', 'username_claim_failed', { reason: outcome.reason });
+          } else {
+            trace('profile', 'username_claimed', {});
+          }
+        } catch (error) {
+          trace('profile', 'username_claim_failed', {
+            error: error instanceof Error ? error.message : String(error),
+          });
         }
-      } catch (error) {
-        // Fail-soft: an unreachable node or failed IPC is "unknown / free".
-        trace('profile', 'username_ownership_check_failed', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      try {
-        const outcome = await claimFreenetHandle(normalizedUsername);
-        if (outcome.status === 'taken') {
-          setUsernameError('taken');
-          return;
-        }
-        if (outcome.status === 'failed') {
-          trace('profile', 'username_claim_failed', { reason: outcome.reason });
-        } else {
-          trace('profile', 'username_claimed', {});
-        }
-      } catch (error) {
-        trace('profile', 'username_claim_failed', {
-          error: error instanceof Error ? error.message : String(error),
-        });
       }
       const namedProfile = setLocalProfileNameAndUsername(
         nameDraft,
@@ -296,6 +306,23 @@ function ProfileHeader({
       };
       onProfileChange(next);
       setIsEditing(false);
+      // Repin AFTER the claim and the local save: a rename that was refused
+      // (taken / invalid) must never move the pin, and the publish below signs
+      // with whatever is pinned, so it has to land first. Fail-soft: no
+      // identity or a failed IPC leaves the old pin and is traced only.
+      try {
+        const status = await fetchFreenetIdentityStatus();
+        if (status !== null && status.authorId !== null) {
+          updateIdentityHandle(status.authorId, `@${next.username}`);
+          trace('profile', 'identity_handle_repinned', {
+            changed: usernameChanged,
+          });
+        }
+      } catch (error) {
+        trace('profile', 'identity_handle_repin_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       void shareProfile(next);
     } finally {
       setSaving(false);
@@ -442,7 +469,11 @@ function ProfileHeader({
                     maxLength={FREENET_HANDLE_MAX_BYTES}
                     autoComplete="username"
                     aria-invalid={usernameError !== null}
-                    aria-describedby="profile-username-help"
+                    aria-describedby={
+                      usernameError === null
+                        ? 'profile-username-help'
+                        : 'profile-username-help profile-username-error'
+                    }
                     onChange={(event) => {
                       setUsernameDraft(event.target.value);
                       if (usernameError !== null) setUsernameError(null);
@@ -453,7 +484,11 @@ function ProfileHeader({
                   {t.usernameHelp}
                 </span>
                 {usernameError !== null && (
-                  <p className="entei-profile-field-error" role="alert">
+                  <p
+                    id="profile-username-error"
+                    className="entei-profile-field-error"
+                    role="alert"
+                  >
                     {usernameError === 'empty'
                       ? t.usernameErrorEmpty
                       : usernameError === 'invalid'
