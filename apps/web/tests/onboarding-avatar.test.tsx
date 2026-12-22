@@ -16,7 +16,9 @@
  *   `freenet_identity_create` and keeps the chosen name
  * - a failing avatar read is fail-soft: the default avatar is kept, the name
  *   is still saved, no toast and the flow still navigates home
- * - the restore (existing identity) path never overwrites the local avatar
+ * - the restore (existing identity) path saves the Discord avatar too, without
+ *   touching `profile.name`, and does so before the unlock so a wrong password
+ *   does not lose it
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -25,6 +27,7 @@ import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import {
   isProfileAvatar,
   readLocalProfile,
+  setLocalProfileName,
 } from '@/features/player/profile/profile-store';
 import { bytesToBase64 } from '@/features/timeline/freenet-avatar';
 import { IDENTITY_HANDLE_STORAGE_KEY } from '@/features/timeline/freenet-identity-handle';
@@ -245,12 +248,15 @@ describe('onboarding Discord avatar (Tauri runtime)', () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it('never overwrites the local avatar on the restore path', async () => {
+  it('saves the Discord avatar on the restore path without changing the existing name', async () => {
     installTauri({
       discord_oauth_start: () => IDENTITY,
       freenet_identity_status: () => EXISTS,
+      'plugin:database|db_upsert_profile': () => null,
       freenet_identity_unlock: () => CREATED,
     });
+    // The device already has a profile with its own name and bundled avatar.
+    setLocalProfileName('Existing Name');
     const fetchSpy = stubFetch(() => fakeResponse(AVATAR_BYTES));
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
@@ -259,13 +265,46 @@ describe('onboarding Discord avatar (Tauri runtime)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
     );
-    const before = readLocalProfile().avatar;
     fireEvent.change(screen.getByLabelText('パスワード'), { target: { value: 'my password' } });
     fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
-    expect(readLocalProfile().avatar).toBe(before);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const saved = readLocalProfile();
+    // The Discord avatar lands on the local profile...
+    expect(saved.avatar).toBe(AVATAR_DATA_URL);
+    // ...while the returning reader's name is respected, not overwritten by
+    // the Discord global name.
+    expect(saved.name).toBe('Existing Name');
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('saves the avatar before unlocking so a wrong password does not lose it', async () => {
+    installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_unlock: () => {
+        throw new Error('wrong password');
+      },
+    });
+    setLocalProfileName('Existing Name');
+    stubFetch(() => fakeResponse(AVATAR_BYTES));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    clickDiscord();
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), { target: { value: 'wrong password' } });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(navigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+    const saved = readLocalProfile();
+    expect(saved.avatar).toBe(AVATAR_DATA_URL);
+    expect(saved.name).toBe('Existing Name');
   });
 });

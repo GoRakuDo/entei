@@ -238,27 +238,28 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    * its original mock advance — Android is Tauri too but ① ships desktop only
    * (Rule #2694: Android is decided before `isTauri()`).
    *
-   * `prepareProfile` runs BEFORE the identity is created, and only for the
-   * account step: the signed timeline handle is fixed to the identity on first
-   * publish (`freenet-identity-handle.ts`), so the profile must already carry
-   * the name the reader chose or that name is silently lost — leaving every
-   * later post attributed to the random placeholder profile name. It returns
-   * that name so the pin below uses exactly what was saved. It is awaited
-   * because the Discord avatar is read from disk and saved in the same step.
+   * `prepareProfile` runs BEFORE the identity call, for BOTH steps:
+   * - account: the signed timeline handle is fixed to the identity on first
+   *   publish (`freenet-identity-handle.ts`), so the profile must already carry
+   *   the name the reader chose or that name is silently lost — leaving every
+   *   later post attributed to the random placeholder profile name. It returns
+   *   that name so the pin below uses exactly what was saved.
+   * - restore: only the Discord avatar is saved (the existing profile name is
+   *   kept — the reader is coming back, not naming a new account), and it is
+   *   saved before the unlock so a failed password does not lose it.
+   * Both are awaited because the avatar is read from disk into a data URL.
    */
   const submitIdentity = (
     kind: 'create' | 'unlock',
-    prepareProfile?: () => string | Promise<string>,
+    prepareProfile?: () => string | void | Promise<string | void>,
   ) => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
     identityPendingRef.current = true;
     void (async () => {
       try {
+        const prepared = await prepareProfile?.();
+        const chosenName = typeof prepared === 'string' ? prepared : '';
         if (kind === 'create') {
-          // The name is resolved ONCE and used for both the profile write and
-          // the handle pin: deriving the pin from a different source than the
-          // saved profile is how the two drift apart.
-          const chosenName = (await prepareProfile?.()) ?? '';
           const status = await createFreenetIdentity(password);
           // Pin the identity's signed handle now, from the profile that was just
           // saved. Until ② (the profile contract) ships this pin is the only
@@ -325,6 +326,24 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     return name;
   };
 
+  /**
+   * The no-identity-runtime path (browser / Android mock): keep the mock
+   * advance. Those paths never carry a native avatar (`discordAvatarPath` is
+   * empty), but when one IS present the read has to finish while the document
+   * is still alive — navigating first would unload the page mid-fetch.
+   */
+  const finishMockSubmit = () => {
+    if (discordAvatarPath === '') {
+      clearErrors();
+      onNavigate('/');
+      return;
+    }
+    void persistDiscordAvatar().finally(() => {
+      clearErrors();
+      onNavigate('/');
+    });
+  };
+
   const submitAccount = () => {
     if (username.trim().toLowerCase() === TAKEN_USERNAME) {
       setFieldError('username');
@@ -338,8 +357,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
     }
     if (submitIdentity('create', persistAccountProfile)) return;
     persistChosenName();
-    clearErrors();
-    onNavigate('/');
+    finishMockSubmit();
   };
 
   const submitRestore = () => {
@@ -348,9 +366,10 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
       setErrorKind('empty');
       return;
     }
-    if (submitIdentity('unlock')) return;
-    clearErrors();
-    onNavigate('/');
+    // Restore saves ONLY the Discord avatar: `profile.name` belongs to the
+    // existing profile and is never rewritten by a returning sign-in.
+    if (submitIdentity('unlock', persistDiscordAvatar)) return;
+    finishMockSubmit();
   };
 
   /**
