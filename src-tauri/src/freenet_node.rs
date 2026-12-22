@@ -312,6 +312,12 @@ async fn run(
     // no-ops after the first call) and it PANICS on failure, so the call is
     // caught here — a logging problem must not take the node down with it.
     let log_dir = dirs.log.clone();
+    // The node defaults to DEBUG in debug builds, which writes thousands of
+    // tower_http lines per minute. Warn-and-above keeps freenet.log useful
+    // without the disk churn; an explicit RUST_LOG from the operator wins.
+    if std::env::var_os("RUST_LOG").is_none() {
+        std::env::set_var("RUST_LOG", "warn");
+    }
     let logging = std::panic::catch_unwind(move || {
         freenet::config::set_logger(None, None, Some(log_dir.as_path()));
     });
