@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import {
+  BOOT_APP_READY_ATTR,
   BOOT_COMPLETE_EVENT,
   BOOT_COVER_FADE_MS,
   BOOT_COVER_LEAVE_CLASS,
@@ -33,11 +34,13 @@ beforeEach(() => {
   vi.useFakeTimers();
   document.body.innerHTML = '';
   document.documentElement.classList.remove(BOOT_DONE_CLASS);
+  document.documentElement.removeAttribute(BOOT_APP_READY_ATTR);
 });
 
 afterEach(() => {
   document.body.innerHTML = '';
   document.documentElement.classList.remove(BOOT_DONE_CLASS);
+  document.documentElement.removeAttribute(BOOT_APP_READY_ATTR);
   delete (document as unknown as { fonts?: unknown }).fonts;
   vi.useRealTimers();
 });
@@ -149,6 +152,42 @@ describe('startBootCover (SPA leftover)', () => {
     expect(cover.isConnected).toBe(false);
     expect(cover.classList.contains(BOOT_COVER_LEAVE_CLASS)).toBe(false);
   });
+
+  it('removes a leftover cover on the next astro:page-load once boot is done', () => {
+    document.documentElement.classList.add(BOOT_DONE_CLASS);
+    const cover = mountCover(false);
+    document.dispatchEvent(new Event('astro:page-load'));
+    expect(cover.isConnected).toBe(false);
+    expect(document.querySelector('[data-entei-boot]')).toBeNull();
+  });
+
+  it('does not start a second controller for the same cover', () => {
+    const cover = mountCover(true);
+    startBootCover();
+    const secondCleanup = startBootCover();
+    secondCleanup();
+    // The first controller is still alive: ready + min + fade releases it.
+    dispatchAppReady();
+    vi.advanceTimersByTime(BOOT_COVER_MIN_MS + BOOT_COVER_FADE_MS);
+    expect(cover.isConnected).toBe(false);
+  });
+});
+
+describe('app-ready before the cover controller registers', () => {
+  it('treats an already-set data-entei-app-ready as ready (no 3s wait)', () => {
+    const cover = mountCover(true);
+    document.documentElement.setAttribute(BOOT_APP_READY_ATTR, '1');
+    startBootCover();
+
+    // Ready immediately, but still held by the minimum display time.
+    vi.advanceTimersByTime(BOOT_COVER_MIN_MS - 1);
+    expect(cover.classList.contains(BOOT_COVER_LEAVE_CLASS)).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    expect(cover.classList.contains(BOOT_COVER_LEAVE_CLASS)).toBe(true);
+    vi.advanceTimersByTime(BOOT_COVER_FADE_MS);
+    expect(cover.isConnected).toBe(false);
+  });
 });
 
 describe('dispatchAppReady', () => {
@@ -157,5 +196,10 @@ describe('dispatchAppReady', () => {
     window.addEventListener(BOOT_READY_EVENT, listener, { once: true });
     dispatchAppReady();
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('records readiness on <html> so a late listener still sees it', () => {
+    dispatchAppReady();
+    expect(document.documentElement.getAttribute(BOOT_APP_READY_ATTR)).toBe('1');
   });
 });

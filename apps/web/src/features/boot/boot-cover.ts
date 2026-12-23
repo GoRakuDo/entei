@@ -13,10 +13,15 @@
  * A safety timeout always releases the cover (never stuck), and the fade-out
  * is a short class-driven opacity transition (CSS) before the node is removed.
  * After removal `<html>` carries `entei-boot-done`, so a cover swapped in by
- * ClientRouter on a later SPA navigation is hidden/removed immediately.
+ * ClientRouter on a later SPA navigation is hidden/removed immediately. The
+ * module also installs ONE `astro:page-load` listener so those leftover covers
+ * are actually removed (Astro does not re-run module scripts on SPA swaps).
  */
 
 export const BOOT_READY_EVENT = 'entei:app-ready';
+/** `<html data-entei-app-ready="1">`: survives the case where app-ready fired
+ *  before `startBootCover` registered its listener. */
+export const BOOT_APP_READY_ATTR = 'data-entei-app-ready';
 export const BOOT_COMPLETE_EVENT = 'entei:boot-complete';
 export const BOOT_DONE_CLASS = 'entei-boot-done';
 export const BOOT_COVER_LEAVE_CLASS = 'entei-boot-cover--leave';
@@ -30,6 +35,7 @@ export const BOOT_COVER_FADE_MS = 200;
 
 /** Signal that the page's first render (and its initial data) is ready. */
 export function dispatchAppReady(win: Window = window): void {
+  win.document.documentElement.setAttribute(BOOT_APP_READY_ATTR, '1');
   win.dispatchEvent(new CustomEvent(BOOT_READY_EVENT));
 }
 
@@ -67,10 +73,16 @@ export function startBootCover(options: StartBootCoverOptions = {}): () => void 
     return () => {};
   }
 
+  // `astro:page-load` fires on the FIRST load too; never start a second
+  // controller for a cover that already has one.
+  if (cover.dataset.enteiBootStarted === '1') return () => {};
+  cover.dataset.enteiBootStarted = '1';
+
   const waitForAppReady =
     options.waitForAppReady ?? cover.dataset.waitForAppReady === 'true';
 
-  let pageReady = false;
+  // app-ready may have fired before this controller registered its listener.
+  let pageReady = root.getAttribute(BOOT_APP_READY_ATTR) === '1';
   let fontsReady = false;
   let minElapsed = false;
   let released = false;
@@ -140,7 +152,7 @@ export function startBootCover(options: StartBootCoverOptions = {}): () => void 
 
   // Page readiness.
   let removeReadyListener: () => void = () => {};
-  if (waitForAppReady) {
+  if (waitForAppReady && !pageReady) {
     const onAppReady = (): void => {
       pageReady = true;
       maybeRelease();
@@ -171,4 +183,13 @@ export function startBootCover(options: StartBootCoverOptions = {}): () => void 
     clearTimers();
     removeReadyListener();
   };
+}
+
+// Astro's ClientRouter swaps the body without re-running module scripts, so the
+// cover from the next page would otherwise pile up as hidden leftovers.
+// `startBootCover` removes it immediately when the boot is already done.
+if (typeof document !== 'undefined') {
+  document.addEventListener('astro:page-load', () => {
+    startBootCover();
+  });
 }

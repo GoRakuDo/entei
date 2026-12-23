@@ -19,8 +19,9 @@
  * - `prefers-reduced-motion: reduce` paints one static frame; `document.hidden`
  *   suspends the loop; the canvas follows the viewport.
  * - Lifecycle: `stop()` + every listener are torn down on `astro:before-swap` /
- *   `pagehide`, and the field re-inits on `astro:page-load`, so a ClientRouter
- *   round trip never leaves a second rAF loop running.
+ *   `pagehide`, a detached canvas stops its own loop + listeners from `tick`,
+ *   and the field re-inits on `astro:page-load`, so a ClientRouter round trip
+ *   never leaves a second rAF loop running.
  * - Canvas2D fallback consumes the same instance array when WebGL2 is absent.
  */
 /** Optional element id. Two instances can coexist (a page's own field plus the
@@ -52,6 +53,12 @@ const { id = 'entei-onboarding-field' } = Astro.props;
 </style>
 
 <script>
+  import {
+    selectBootFieldCanvases,
+    selectPageFieldCanvases,
+    shouldKeepFieldLoop,
+  } from './field-canvas';
+
   type Rgb = [number, number, number];
 
   const MAX_DEVICE_PIXEL_RATIO = 2;
@@ -728,6 +735,12 @@ void main() {
 
     const tick = (now: number): void => {
       if (!running) return;
+      // The canvas left the document (boot cover removed / node swapped out):
+      // stop the loop AND its listeners instead of animating a detached node.
+      if (!shouldKeepFieldLoop(activeCanvas)) {
+        teardown();
+        return;
+      }
       decay(now);
       activeHandle.render(now / 1000, pointerX, energy);
       frames += 1;
@@ -799,13 +812,10 @@ void main() {
     document.addEventListener('visibilitychange', onVisibility);
     reduceQuery?.addEventListener('change', onMotionPreference);
 
-    if (document.hidden) paintOnce();
-    else start();
-
     // Full teardown: the loop AND every listener. A second init on the same
     // document would otherwise leave the old handlers pointing at a canvas
     // that is no longer in the DOM.
-    return () => {
+    const teardown = (): void => {
       stop();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('pointermove', onPointerMove);
@@ -813,6 +823,11 @@ void main() {
       document.removeEventListener('visibilitychange', onVisibility);
       reduceQuery?.removeEventListener('change', onMotionPreference);
     };
+
+    if (document.hidden) paintOnce();
+    else start();
+
+    return teardown;
   }
 
   // ---------------------------------------------------------------------------
@@ -834,11 +849,13 @@ void main() {
   function initField(): void {
     // Double-loop guard: always stop the previous generation first.
     stopField();
-    const canvases = Array.from(
-      document.querySelectorAll<HTMLCanvasElement>(`canvas.entei-onboarding-field`),
-    );
-    if (canvases.length === 0) return;
-    const stops = canvases.map((canvas) => startField(canvas));
+    // Page canvases exclude the boot cover (it owns its own canvas) and any
+    // hidden canvas, so a leftover cover never keeps a rAF loop alive.
+    const stops: (() => void)[] = [
+      ...selectPageFieldCanvases(document).map((canvas) => startField(canvas)),
+      ...selectBootFieldCanvases(document).map((canvas) => startField(canvas)),
+    ];
+    if (stops.length === 0) return;
     (window as unknown as StopStore)[STOP_KEY] = () => {
       for (const stop of stops) stop();
     };
