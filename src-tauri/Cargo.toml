@@ -122,10 +122,17 @@ entei-freenet-identity-backup-contract = { path = "../crates/entei-freenet-ident
 # to PUT the bundled WASM, to derive the profile instance id from the embedded
 # code hash, and to assert (in tests) that a committed artifact still hashes to
 # the contract id the web layer dials. Same version as the `freenet` dependency
-# above (0.12.4), so there is exactly one copy of these types in the build, and
-# no new crate is added to the graph (it was a dev-dependency before ② needed it
-# in `profile_contract_id`).
-freenet-stdlib = "0.12.4"
+# above (0.12.4), so there is exactly one copy of these types in the build.
+# `net` enables the native WebSocket client (`WebApi`), used to read the
+# network node's connected-peer count over the loopback API.
+freenet-stdlib = { version = "0.12.4", features = ["net"] }
+
+# Loopback peer-count probe: the native client API's transport (0.27.0 is the
+# exact version `freenet-stdlib`'s `net` feature pulls, already in Cargo.lock)
+# and its timers/`spawn` (also already in the graph via `freenet`/Tauri).
+# Declaring them here only pins the versions this crate compiles against.
+tokio = { version = "1", features = ["time"] }
+tokio-tungstenite = "0.27.0"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app
 # and its plugins emit) to logcat, so `adb logcat -s EnteiTrace` shows the

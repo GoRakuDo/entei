@@ -20,8 +20,16 @@
 //!   (a) an already-running node — e.g. a developer's own `freenet local` — is
 //!   detected and left alone rather than fought over, and (b) nothing can take
 //!   the port between the check and the serve.
-//! - **Local mode only.** The node never joins the ring: no transport, no
-//!   gateways, no peers. It is a local contract store + client API.
+//! - **Network mode.** The node joins the Freenet ring so contracts it hosts
+//!   (timeline, profile, handle, identity backup) are reachable from other
+//!   machines and contracts published elsewhere can be fetched here. No single
+//!   peer is pinned: the node loads the public gateway index and falls back to
+//!   the compiled-in gateways, so any one gateway (e.g. kasou) going down does
+//!   not cut this node off. The WebSocket API stays loopback-only.
+//! - **Local data kept.** Local mode stored its contracts under
+//!   `<store>/local`; network mode uses `<store>` itself. The stores are moved
+//!   into the network layout before the node opens them, so contracts this
+//!   device already holds survive the switch.
 //! - **Quietly self-healing.** A start or run failure restarts the node with
 //!   exponential backoff, for as long as the app lives (see
 //!   [`backoff_secs`] and [`supervise`]). Nothing reaches the UI: the only
@@ -40,6 +48,21 @@ use tauri::{AppHandle, Manager};
 /// Port the web layer dials. Kept as one constant so it cannot drift from
 /// `FREENET_TIMELINE_DEFAULT_WS_URL` (which hard-codes 7509).
 const NODE_PORT: u16 = 7509;
+
+/// How often the peer-count probe runs (seconds). The trace records the count
+/// only when it changes, so an idle node writes nothing after the first one.
+const PEER_POLL_SECS: u64 = 30;
+
+/// Upper bound on one peer-count round trip (connect + query + answer).
+const PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The store directories whose path is mode-split inside the node's data dir.
+///
+/// `ConfigPaths::{contracts,delegates,secrets,db}_dir` append `/local` in
+/// Local mode and use the store root itself in Network mode. Everything the
+/// app hosted in Local mode therefore sits under `<store>/local` and must be
+/// moved up before a Network-mode node opens the same data dir.
+const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"];
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
@@ -165,6 +188,104 @@ impl NodeDirs {
             log: root.join("logs"),
         }
     }
+}
+
+/// Move every entry of `from` into `to`, leaving existing destinations alone.
+///
+/// Returns how many entries were moved. Entries already present in `to` are
+/// left untouched in `from` (a network-mode store that already has data wins),
+/// and `from` is only removed when it ended up empty, so this can never delete
+/// a contract. Running it again moves nothing.
+fn move_dir_contents(from: &Path, to: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return 0;
+    };
+    if std::fs::create_dir_all(to).is_err() {
+        return 0;
+    }
+    let mut moved = 0;
+    for entry in entries.flatten() {
+        let target = to.join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        if std::fs::rename(entry.path(), &target).is_ok() {
+            moved += 1;
+        }
+    }
+    // `remove_dir` only succeeds on an empty directory, so any entry that was
+    // skipped above keeps the directory (and its data) alive.
+    let _ = std::fs::remove_dir(from);
+    moved
+}
+
+/// Move the Local-mode store subdirectories into the Network-mode layout.
+///
+/// Local mode keeps contracts/delegates/secrets/db under `<store>/local` while
+/// network mode uses `<store>` itself (see [`MODE_SPLIT_STORES`]). Without this
+/// a network node would open empty stores and the timeline/profile/handle/
+/// identity-backup contracts this device already holds would disappear.
+///
+/// The config directory is deliberately not moved: everything the app passes to
+/// the node is set explicitly on each start (WS address, budgets, paths), and a
+/// stale `config/local/config.toml` cannot affect a network start.
+///
+/// Returns the number of entries moved.
+fn migrate_local_stores(dirs: &NodeDirs) -> usize {
+    MODE_SPLIT_STORES
+        .iter()
+        .map(|store| {
+            let root = dirs.data.join(store);
+            move_dir_contents(&root.join("local"), &root)
+        })
+        .sum()
+}
+
+/// Build the `ConfigArgs` for a Network-mode node.
+///
+/// Kept free of `AppHandle` and of async so the shape is unit-testable. The
+/// caller still runs `args.build()` inside the node's runtime.
+fn network_config_args(
+    dirs: &NodeDirs,
+    share_pct: f64,
+    hosting_budget: u64,
+) -> freenet::config::ConfigArgs {
+    use freenet::config::ConfigArgs;
+    use freenet::local_node::OperationMode;
+
+    // `ConfigArgs::default()` is the "operator said nothing" state used by
+    // `freenet local`: mode Network, but `skip_load_from_network = true`, which
+    // is the isolated/test-network switch. A network peer must clear it so the
+    // node loads the public gateway index (`https://freenet.org/keys/
+    // gateways.toml`) and, when that is unreachable, the compiled-in fallback
+    // gateways (gw1/gw2/gw3). Their public keys are fetched/cached by the node
+    // into the secrets dir itself; no gateway is pinned here, so any one going
+    // down does not cut this node off from the ring.
+    let mut args = ConfigArgs::default();
+    args.mode = Some(OperationMode::Network);
+    args.network_api.skip_load_from_network = false;
+    args.network_api.is_gateway = false;
+    // Loopback only, and no companion `::1` listener: the pre-bound listener
+    // makes freenet skip the companion bind, which is what we want — the web
+    // layer dials the literal `127.0.0.1` and a busy `::1:7509` must not be able
+    // to fail the whole node.
+    args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    args.ws_api.ws_api_port = Some(NODE_PORT);
+    args.config_paths.config_dir = Some(dirs.config.clone());
+    args.config_paths.data_dir = Some(dirs.data.clone());
+    args.config_paths.log_dir = Some(dirs.log.clone());
+    // Freenet share size (% of free storage): the Settings page saves it in the
+    // KV store; turn it into the node's disk-budget knobs. `max_hosting_disk`
+    // caps contract state + WASM code + compile cache together, and
+    // `hosting_disk_pct` is the node's own fraction of reachable disk — passing
+    // both makes the budget exactly `share_pct` % of the free space measured
+    // here. They are passed explicitly on every start so a stale value persisted
+    // in config.toml from an earlier run cannot pin an old budget.
+    if hosting_budget > 0 {
+        args.hosting_disk_pct = Some(clamp_share_pct(share_pct) / 100.0);
+        args.max_hosting_disk = Some(hosting_budget);
+    }
+    args
 }
 
 /// Clamp a raw share percentage into [`SHARE_PCT_MIN`]..=[`SHARE_PCT_MAX`].
@@ -454,7 +575,11 @@ fn attempt(app: &AppHandle, root: &Path) -> Attempt {
     report(
         app,
         "node_starting",
-        serde_json::json!({ "port": NODE_PORT, "data_dir": dirs.data.display().to_string() }),
+        serde_json::json!({
+            "port": NODE_PORT,
+            "mode": "network",
+            "data_dir": dirs.data.display().to_string(),
+        }),
     );
 
     // The node owns a tokio runtime for its whole life, so it is driven to
@@ -465,22 +590,13 @@ fn attempt(app: &AppHandle, root: &Path) -> Attempt {
     }
 }
 
-/// Build the local-mode config and serve the client API until the node stops.
+/// Build the network-mode config, host the bundled contracts into its stores,
+/// and serve the node until it stops.
 async fn run(
     app: &AppHandle,
     listener: std::net::TcpListener,
     dirs: NodeDirs,
 ) -> anyhow::Result<()> {
-    use freenet::config::ConfigArgs;
-    use freenet::local_node::OperationMode;
-
-    // Freenet share size (% of free storage): the Settings page saves it in the
-    // KV store; turn it into the node's disk-budget knobs. `max_hosting_disk`
-    // caps contract state + WASM code + compile cache together, and
-    // `hosting_disk_pct` is the node's own fraction of reachable disk — passing
-    // both makes the budget exactly `share_pct` % of the free space measured
-    // here. They are passed explicitly on every start so a stale value persisted
-    // in config.toml from an earlier run cannot pin an old budget.
     let share_pct = read_share_pct(app);
     let available_bytes = available_disk_bytes(&dirs.data);
     let hosting_budget = hosting_budget_bytes(available_bytes, share_pct);
@@ -494,24 +610,19 @@ async fn run(
         }),
     );
 
-    // `ConfigArgs::default()` is the "operator said nothing" state; everything
-    // below is what `freenet local --config-dir … --data-dir …` resolves to.
-    let mut args = ConfigArgs::default();
-    args.mode = Some(OperationMode::Local);
-    // Loopback only, and no companion `::1` listener: the pre-bound listener
-    // makes freenet skip the companion bind, which is what we want — the web
-    // layer dials the literal `127.0.0.1` and a busy `::1:7509` must not be able
-    // to fail the whole node.
-    args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-    args.ws_api.ws_api_port = Some(NODE_PORT);
-    args.config_paths.config_dir = Some(dirs.config);
-    args.config_paths.data_dir = Some(dirs.data);
-    args.config_paths.log_dir = Some(dirs.log.clone());
-    if hosting_budget > 0 {
-        args.hosting_disk_pct = Some(clamp_share_pct(share_pct) / 100.0);
-        args.max_hosting_disk = Some(hosting_budget);
+    // Local-mode stores live under `<store>/local`; a network node opens
+    // `<store>` itself. Move what is there before anything opens the stores so
+    // the contracts this device already hosted are not lost.
+    let migrated = migrate_local_stores(&dirs);
+    if migrated > 0 {
+        report(
+            app,
+            "node_store_migrated",
+            serde_json::json!({ "entries": migrated }),
+        );
     }
 
+    let args = network_config_args(&dirs, share_pct, hosting_budget);
     let config = args.build().await?;
     let socket = config.ws_api.clone();
 
@@ -548,20 +659,102 @@ async fn run(
         );
     }
 
-    let mut executor =
-        freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
-            .await
-            .map_err(|error| anyhow::anyhow!("node executor: {error}"))?;
+    // Seed the contracts this app hosts into the store the network node is
+    // about to open. `Executor::from_config_local` only sets the executor's own
+    // operation mode (local handling, no ring); its stores are resolved from
+    // `config.mode` (Network), so this GET/PUT lands in the network-mode
+    // contracts dir and redb that `NodeConfig::build` opens next. Doing it
+    // before the node starts preserves the old invariant: no client ever sees
+    // a node that lacks the timeline contract it dials.
+    {
+        let mut executor =
+            freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config.clone()))
+                .await
+                .map_err(|error| anyhow::anyhow!("node executor: {error}"))?;
 
-    // Host the timeline contract BEFORE the client API starts serving, so the
-    // app's own UI never observes a node that lacks the contract it dials.
-    host_timeline_contract(app, &mut executor).await;
-    // The profile instance belongs to this device's identity, so it can only be
-    // hosted once an identity exists; a fresh install simply skips it and the
-    // next start (or the first profile save) picks it up.
-    host_profile_contract(app, &mut executor).await;
+        // Host the timeline contract before the client API starts serving.
+        host_timeline_contract(app, &mut executor).await;
+        // The profile instance belongs to this device's identity, so it can only be
+        // hosted once an identity exists; a fresh install simply skips it and the
+        // next start (or the first profile save) picks it up.
+        host_profile_contract(app, &mut executor).await;
+    }
 
-    freenet::run_local_node_with_listener(executor, socket, listener).await
+    // Serve the loopback client API on the pre-bound listener (same order as
+    // `freenet network`: the API exists before the node consumes from it).
+    let clients = freenet::server::serve_client_api_with_listener(socket, listener).await?;
+
+    let node_config = freenet::local_node::NodeConfig::new(config)
+        .await
+        .map_err(|error| anyhow::anyhow!("node config: {error}"))?;
+    let node = node_config
+        .build(clients)
+        .await
+        .map_err(|error| anyhow::anyhow!("node build: {error}"))?;
+
+    report(
+        app,
+        "node_started",
+        serde_json::json!({ "port": NODE_PORT, "mode": "network" }),
+    );
+
+    // Peer count is only observable through the node's own client API (the
+    // library exposes no status getter), so poll it over loopback and record
+    // it when it changes.
+    let peers = tokio::spawn(peer_telemetry(app.clone()));
+    let result = freenet::run_network_node(node).await;
+    peers.abort();
+    result
+}
+
+/// URL of the node's loopback client API — the same endpoint the web layer dials.
+fn node_ws_url() -> String {
+    format!("ws://127.0.0.1:{NODE_PORT}/v1/contract/command")
+}
+
+/// Report the node's connected-peer count whenever it changes.
+///
+/// Runs only while the node is alive (the caller aborts it when the node
+/// stops); a failed probe is silent and simply retried on the next tick.
+async fn peer_telemetry(app: AppHandle) {
+    let url = node_ws_url();
+    let mut last: Option<usize> = None;
+    loop {
+        if let Some(peers) = query_peer_count(&url).await {
+            if last != Some(peers) {
+                report(&app, "node_peers", serde_json::json!({ "peers": peers }));
+                last = Some(peers);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(PEER_POLL_SECS)).await;
+    }
+}
+
+/// Ask the client API for the connected peer count; `None` when the node is
+/// not accepting connections or does not answer in time.
+async fn query_peer_count(url: &str) -> Option<usize> {
+    use freenet_stdlib::client_api::{
+        ClientRequest, HostResponse, NodeQuery, QueryResponse, WebApi,
+    };
+
+    let connect = tokio_tungstenite::connect_async(url);
+    let Ok(Ok((stream, _))) = tokio::time::timeout(PEER_QUERY_TIMEOUT, connect).await else {
+        return None;
+    };
+    let mut api = WebApi::start(stream);
+    if api
+        .send(ClientRequest::NodeQueries(NodeQuery::ConnectedPeers))
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    match tokio::time::timeout(PEER_QUERY_TIMEOUT, api.recv()).await {
+        Ok(Ok(HostResponse::QueryResponse(QueryResponse::ConnectedPeers { peers }))) => {
+            Some(peers.len())
+        }
+        _ => None,
+    }
 }
 
 /// PUT the bundled timeline contract into the node unless it is already hosted.
@@ -975,6 +1168,88 @@ mod tests {
         // port in `FREENET_TIMELINE_DEFAULT_WS_URL`; a change here without one
         // there silently disconnects the Home feed.
         assert_eq!(NODE_PORT, 7509);
+        assert_eq!(
+            node_ws_url(),
+            "ws://127.0.0.1:7509/v1/contract/command"
+        );
+    }
+
+    #[test]
+    fn network_args_join_the_ring_with_a_loopback_api_and_the_hosting_budget() {
+        use freenet::local_node::OperationMode;
+
+        let root = Path::new("app-data").join("freenet-node");
+        let dirs = NodeDirs::under(&root);
+        let args = network_config_args(&dirs, 0.5, 1_000);
+
+        // Network mode, and NOT the isolated `ConfigArgs::default()` switch:
+        // clearing `skip_load_from_network` is what makes freenet load the
+        // public gateway index (and its compiled-in fallback gateways).
+        assert_eq!(args.mode, Some(OperationMode::Network));
+        assert!(!args.network_api.skip_load_from_network);
+        assert!(!args.network_api.is_gateway);
+
+        // The client API stays loopback-only on the port the web layer dials.
+        assert_eq!(
+            args.ws_api.address,
+            Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(args.ws_api.ws_api_port, Some(NODE_PORT));
+
+        // All three node dirs stay under the app-owned root.
+        assert_eq!(args.config_paths.config_dir, Some(dirs.config.clone()));
+        assert_eq!(args.config_paths.data_dir, Some(dirs.data.clone()));
+        assert_eq!(args.config_paths.log_dir, Some(dirs.log.clone()));
+
+        // Freenet share size still bounds the node's disk budget.
+        assert_eq!(args.hosting_disk_pct, Some(0.005));
+        assert_eq!(args.max_hosting_disk, Some(1_000));
+
+        // A zero budget leaves the node on its own defaults (as before).
+        let unbounded = network_config_args(&dirs, 0.25, 0);
+        assert_eq!(unbounded.hosting_disk_pct, None);
+        assert_eq!(unbounded.max_hosting_disk, None);
+    }
+
+    #[test]
+    fn migrating_local_stores_moves_them_into_the_network_layout_without_overwriting() {
+        let root = std::env::temp_dir().join(format!(
+            "entei-freenet-migrate-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+
+        // Local-mode layout: contracts/db/secrets under `<store>/local`.
+        let contracts_local = dirs.data.join("contracts").join("local");
+        let db_local = dirs.data.join("db").join("local");
+        std::fs::create_dir_all(&contracts_local).unwrap();
+        std::fs::create_dir_all(&db_local).unwrap();
+        std::fs::write(contracts_local.join("timeline.wasm"), b"wasm").unwrap();
+        std::fs::write(db_local.join("db"), b"redb").unwrap();
+        // A network-mode store that already holds an entry: its file must win
+        // and the colliding local file must stay where it is.
+        let contracts_root = dirs.data.join("contracts");
+        std::fs::write(contracts_root.join("existing.wasm"), b"keep").unwrap();
+        std::fs::write(contracts_local.join("existing.wasm"), b"local").unwrap();
+
+        let moved = migrate_local_stores(&dirs);
+        assert_eq!(moved, 2);
+        // Moved entries are in the network-mode root.
+        assert_eq!(std::fs::read(contracts_root.join("timeline.wasm")).unwrap(), b"wasm");
+        assert_eq!(std::fs::read(dirs.data.join("db").join("db")).unwrap(), b"redb");
+        // Existing destination was not overwritten; the colliding source stays.
+        assert_eq!(std::fs::read(contracts_root.join("existing.wasm")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(contracts_local.join("existing.wasm")).unwrap(), b"local");
+        // The emptied db/local dir is gone; contracts/local kept its skipped file.
+        assert!(!db_local.exists());
+        assert!(contracts_local.exists());
+
+        // Idempotent: a second run finds nothing new to move.
+        assert_eq!(migrate_local_stores(&dirs), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

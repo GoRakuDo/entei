@@ -2044,6 +2044,8 @@ dependencies = [
  "tauri-plugin-mpv",
  "tauri-plugin-subtitles",
  "tauri-plugin-window-controls",
+ "tokio",
+ "tokio-tungstenite 0.27.0",
  "zeroize",
 ]
 
