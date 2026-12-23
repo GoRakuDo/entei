@@ -58,10 +58,10 @@ function profileClient(): FreenetProfileClient {
 /**
  * Whether profiles can be resolved at all in this runtime.
  *
- * Both halves need the desktop runtime: the instance id comes from a Rust
- * command (JS has no blake3) and the cache is SQLite. The browser build shows
- * the signed `handle` for every author, which is the same fallback an unfetched
- * author gets.
+ * Both halves need the Tauri runtime (desktop and Android): the instance id
+ * comes from a Rust command (JS has no blake3) and the cache is SQLite. The
+ * browser build shows the signed `handle` for every author, which is the same
+ * fallback an unfetched author gets.
  */
 export function profileRuntimeAvailable(): boolean {
   return identityRuntimeAvailable();

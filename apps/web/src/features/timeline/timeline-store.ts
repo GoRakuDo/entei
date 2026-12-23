@@ -16,7 +16,6 @@
  */
 
 import {
-  isAndroid,
   isTauri,
   dbGetTimelinePosts,
   dbCreateTimelinePost,
@@ -102,16 +101,16 @@ const SEED_BASE = Date.now();
 /**
  * Seed posts / seed likes / seed replies are DEVELOPMENT DATA ONLY.
  *
- * They keep the browser dev feed alive; the shipped desktop Tauri app runs on
- * the real Freenet network and never shows them. `timelineSeedsEnabled()` is
- * the single switch every seed-aware helper consults.
+ * They keep the browser dev feed alive; the shipped Tauri app (desktop AND
+ * Android) runs on the real Freenet network and never shows them.
+ * `timelineSeedsEnabled()` is the single switch every seed-aware helper
+ * consults.
  *
- * True outside the shipped desktop app (browser dev + Android, which has no
- * identity runtime yet). `isAndroid()` is checked BEFORE `isTauri()` (Rule
- * #2694): Android is Tauri too, but its dev feed keeps the seeds.
+ * True only outside Tauri (plain browser dev). Android is Tauri too (Rule
+ * #2694) and shares the desktop Freenet runtime, so it gets the real feed.
  */
 export function timelineSeedsEnabled(): boolean {
-  return !isTauri() || isAndroid();
+  return !isTauri();
 }
 
 /**

@@ -184,7 +184,8 @@ export function OnboardingApp({
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   /**
    * Local path of the avatar the native sign-in saved (`''` when there is
-   * none — browser, Android and the `?mode=restore` deep link). Read back into
+   * none — browser, Android (which keeps the mock Discord advance) and the
+   * `?mode=restore` deep link). Read back into
    * the local profile on account creation.
    */
   const [discordAvatarPath, setDiscordAvatarPath] = useState('');
@@ -253,7 +254,8 @@ export function OnboardingApp({
    * asks for the password (restore / "Welcome back"), a missing one creates a
    * new account. The signed-in Discord profile seeds both variants so the
    * restore step never shows someone else's name. `null` keeps the mock
-   * placeholders (`?mode=restore` deep link, browser and Android mock paths).
+   * placeholders (`?mode=restore` deep link, browser, and Android where the
+   * native Discord flow does not run).
    */
   const enterAccountStep = (
     profile: DiscordIdentity | null,
@@ -276,11 +278,10 @@ export function OnboardingApp({
   const goToRestore = () => enterAccountStep(null, 'restore');
 
   /**
-   * Identity submit (docs §10.4): on desktop Tauri the password seals (account)
-   * or unlocks (restore) the local Freenet identity; a failure shows a toast
-   * and stays on the step. In the browser build and on Android the flow keeps
-   * its original mock advance — Android is Tauri too but ① ships desktop only
-   * (Rule #2694: Android is decided before `isTauri()`).
+   * Identity submit (docs §10.4): on Tauri — desktop AND Android — the
+   * password seals (account) or unlocks (restore) the local Freenet identity;
+   * a failure shows a toast and stays on the step. Only a plain browser keeps
+   * the original mock advance (no identity runtime there).
    *
    * `prepareProfile` runs BEFORE the identity call, for BOTH steps:
    * - account: the signed timeline handle is fixed to the identity on first
@@ -415,7 +416,8 @@ export function OnboardingApp({
    * Fail-soft on purpose: an unreadable file, an unexpected format or an image
    * that cannot fit the profile cap just leaves the default avatar in place —
    * the sign-in succeeded, so no toast. Only desktop has a native avatar at
-   * all: the browser and Android mocks leave `discordAvatarPath` empty.
+   * all: the browser and Android (no native Discord flow) leave
+   * `discordAvatarPath` empty.
    */
   const persistDiscordAvatar = async (): Promise<void> => {
     const avatar = await readAvatarFileDataUrl(discordAvatarPath);
@@ -433,9 +435,9 @@ export function OnboardingApp({
 
   /**
    * Leave onboarding for Home once the identity is ready. On desktop Tauri the
-   * dictionary autodownload step sits between the password and Home; in the
-   * browser / Android mock paths it is skipped synchronously, so those flows
-   * keep their original immediate navigation.
+   * dictionary autodownload step sits between the password and Home; on
+   * Android and in the browser `dictionaryClient.supported()` is false, so it
+   * is skipped synchronously and navigation is immediate.
    */
   const finishOnboarding = () => {
     clearErrors();
@@ -447,8 +449,7 @@ export function OnboardingApp({
   };
 
   /**
-   * The no-identity-runtime path (browser / Android mock): keep the mock
-   * advance. Those paths never carry a native avatar (`discordAvatarPath` is
+   * The no-identity-runtime path (plain browser): keep the mock advance. Those paths never carry a native avatar (`discordAvatarPath` is
    * empty), but when one IS present the read has to finish while the document
    * is still alive — navigating first would unload the page mid-fetch.
    */
@@ -505,8 +506,8 @@ export function OnboardingApp({
     // the identity exists; the profile saves the same value.
     const handle = effectiveAccountHandle();
     if (submitIdentity('create', () => persistAccountProfile(handle), handle)) return;
-    // No identity runtime (browser / Android mock): no identity, no handle
-    // claim — the mock advance is unchanged.
+    // No identity runtime (plain browser): no identity, no handle claim —
+    // the mock advance is unchanged.
     persistChosenName(handle);
     finishMockSubmit();
   };
@@ -532,10 +533,12 @@ export function OnboardingApp({
    * seeds the account step. A failure shows a toast and stays on the welcome
    * step — falling back to the mock would silently pretend a sign-in worked.
    *
-   * Android is ALSO Tauri, but the native flow opens the system browser through
-   * `open::that` and binds the loopback callback, which that platform does not
-   * support — so Android has to be decided BEFORE `isTauri()` (Rule #2694) and
-   * keeps the mock step advance instead of dead-ending on the welcome step.
+   * Android is ALSO Tauri, but the native Discord flow opens the system browser
+   * through `open::that` and binds the loopback callback, which that platform
+   * does not support — so Android has to be decided BEFORE `isTauri()` (Rule
+   * #2694) and keeps the mock step advance instead of dead-ending on the
+   * welcome step. Only Discord OAuth is skipped there; the Freenet identity
+   * create/unlock itself runs on Android like on desktop.
    */
   const startDiscordSignIn = () => {
     if (mode === 'restore') {

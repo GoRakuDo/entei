@@ -289,13 +289,18 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     // Android is ALSO Tauri: without the Android branch first, the pill would
     // invoke a command that cannot open a browser and dead-end the step.
     installAndroidUserAgent();
-    const { calls } = installTauri({ discord_oauth_start: () => IDENTITY });
+    const { calls } = installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
     render(<OnboardingApp />);
 
     clickDiscord();
 
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
-    expect(calls).toHaveLength(0);
+    // Only the mount-time boot-cover status probe runs on Android (the identity
+    // runtime is shared with desktop); OAuth itself never starts.
+    expect(calls.filter((call) => call.command === 'discord_oauth_start')).toHaveLength(0);
     expect(toast.error).not.toHaveBeenCalled();
   });
 

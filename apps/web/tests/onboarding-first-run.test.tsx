@@ -1,11 +1,12 @@
 /**
- * First-run onboarding gate — desktop Tauri only.
+ * First-run onboarding gate — Tauri (desktop and Android).
  * ---------------------------------------------------------------------------
- * A desktop launch with no Freenet identity cannot stay on Home: the feed is
+ * A Tauri launch with no Freenet identity cannot stay on Home: the feed is
  * never painted and `/onboarding/` is requested. There is no skip button and no
  * first-run flag — the on-disk identity is the only state, so an incomplete
  * onboarding always lands on onboarding again and a completed one never does.
- * Browsers and Android (Tauri without an identity runtime) are untouched.
+ * Android is Tauri too and shares the identity runtime (Rule #2694), so the
+ * gate applies there; only plain browsers are untouched.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
@@ -150,10 +151,10 @@ describe('resolveOnboardingRedirect', () => {
     expect(await resolveOnboardingRedirect()).toBe(false);
   });
 
-  it('never runs on Android, even though Android is Tauri too', async () => {
+  it('redirects on Android too, which shares the desktop identity runtime', async () => {
     installTauri({ freenet_identity_status: () => MISSING });
     installAndroidUserAgent();
-    expect(await resolveOnboardingRedirect()).toBe(false);
+    expect(await resolveOnboardingRedirect()).toBe(true);
   });
 });
 
@@ -244,18 +245,32 @@ describe('TimelineFeed — first-run gate does not apply elsewhere', () => {
     expect(redirect).not.toHaveBeenCalled();
   });
 
-  it('shows Home on Android even when no identity exists', async () => {
+  it('redirects to onboarding on Android when no identity exists', async () => {
     const { calls } = installTauri({ freenet_identity_status: () => MISSING });
     installAndroidUserAgent();
     const redirect = vi.fn();
     render(<TimelineFeed onRedirectToOnboarding={redirect} />);
 
-    expect(await screen.findAllByRole('listitem')).toHaveLength(
-      TIMELINE_SEED_POSTS.length,
-    );
-    expect(redirect).not.toHaveBeenCalled();
+    await waitFor(() => expect(redirect).toHaveBeenCalledTimes(1));
+    expect(redirect).toHaveBeenCalledWith(ONBOARDING_PATH);
+    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
+    // The gate probe itself always runs; the profile/handle runtimes also start
+    // probing on Android now, so only "at least the gate probe" is pinned here.
     expect(
-      calls.filter((call) => call.command === 'freenet_identity_status'),
-    ).toHaveLength(0);
+      calls.filter((call) => call.command === 'freenet_identity_status').length,
+    ).toBeGreaterThanOrEqual(1);
+  });
+
+  it('shows the real (seedless) feed on Android once the identity exists', async () => {
+    installTauri({ freenet_identity_status: () => EXISTS });
+    installAndroidUserAgent();
+    const redirect = vi.fn();
+    render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    expect(
+      await screen.findByPlaceholderText('Tulis di sini untuk membuat pos!'),
+    ).toBeTruthy();
+    expect(redirect).not.toHaveBeenCalled();
+    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
   });
 });

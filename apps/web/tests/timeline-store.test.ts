@@ -406,11 +406,11 @@ describe('dev-only seeds', () => {
     expect(countTimelineLikes('seed-3', false)).toBe(42);
   });
 
-  it('keeps the seeds on Android (Tauri, but no shipped Freenet desktop feed)', () => {
+  it('hides the seeds on Android, which shares the desktop Freenet feed', () => {
     installTauri();
     installAndroidUserAgent();
-    expect(timelineSeedsEnabled()).toBe(true);
-    expect(mergeTimelinePosts([])).toHaveLength(TIMELINE_SEED_POSTS.length);
+    expect(timelineSeedsEnabled()).toBe(false);
+    expect(mergeTimelinePosts([])).toEqual([]);
   });
 
   it('hides the seed posts in the shipped desktop app', () => {

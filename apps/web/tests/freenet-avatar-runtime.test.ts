@@ -177,17 +177,21 @@ describe('loadFeedProfileAvatars', () => {
     expect(state.reads[1]).toEqual(['author-b']);
   });
 
-  it('reads nothing outside a desktop Tauri runtime', async () => {
+  it('reads nothing in a plain browser (no Tauri runtime)', async () => {
     state.tauri = false;
     const web = await loadFeedProfileAvatars(['author-a']);
     expect(web.failed).toBe(false);
     expect(web.urls.size).toBe(0);
+    expect(state.reads).toHaveLength(0);
+  });
 
+  it('reads avatars on Android, which shares the desktop Tauri runtime', async () => {
     state.tauri = true;
     state.android = true;
+    state.rows = [row('author-a', 1)];
     const android = await loadFeedProfileAvatars(['author-a']);
-    expect(android.urls.size).toBe(0);
-    expect(state.reads).toHaveLength(0);
+    expect(android.urls.get('author-a')?.startsWith('blob:')).toBe(true);
+    expect(state.reads).toHaveLength(1);
   });
 });
 

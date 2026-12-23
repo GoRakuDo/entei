@@ -48,7 +48,7 @@ function handleClient(): FreenetHandleClient {
   return client;
 }
 
-/** Whether handles can be resolved at all in this runtime (desktop Tauri). */
+/** Whether handles can be resolved at all in this runtime (Tauri: desktop + Android). */
 export function handleRuntimeAvailable(): boolean {
   return identityRuntimeAvailable();
 }

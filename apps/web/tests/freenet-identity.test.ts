@@ -10,7 +10,7 @@
  * - the handle it sends is the one PINNED to the identity, so a profile rename
  *   cannot make one key sign under two names,
  * - the status command is traced (it carries no secrets),
- * - Android (Tauri too) is treated as "no identity runtime" for ①.
+ * - Android (Tauri too) runs the SAME identity runtime as desktop.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import {
@@ -131,10 +131,10 @@ describe('identityRuntimeAvailable', () => {
     expect(identityRuntimeAvailable()).toBe(true);
   });
 
-  it('is false on Android, even though Android is Tauri too', () => {
+  it('is true on Android, which shares the desktop identity runtime', () => {
     installTauri({});
     installAndroidUserAgent();
-    expect(identityRuntimeAvailable()).toBe(false);
+    expect(identityRuntimeAvailable()).toBe(true);
   });
 });
 

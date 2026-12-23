@@ -22,7 +22,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
+import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
 import { parseSignedFreenetPost, type FreenetPost } from './freenet-timeline';
 import { resolveIdentityHandle } from './freenet-identity-handle';
@@ -64,11 +64,12 @@ export function parseIdentityStatus(raw: unknown): FreenetIdentityStatus | null 
 /**
  * Whether this runtime can own a Freenet identity.
  *
- * Android is checked BEFORE `isTauri()` (Rule #2694): it is Tauri too, but ①
- * ships the desktop identity path only.
+ * Desktop and Android both run the same in-process Freenet node and the same
+ * Rust identity commands (Rule #2694: Android is Tauri too, so `isTauri()` is
+ * the whole condition — no platform split).
  */
 export function identityRuntimeAvailable(): boolean {
-  return isTauri() && !isAndroid();
+  return isTauri();
 }
 
 /** `freenet_identity_status` — public data only, safe to trace. */

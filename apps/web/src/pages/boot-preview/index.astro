@@ -1,0 +1,32 @@
+---
+/**
+ * Boot preview — 起動カバーのアニメーションだけをブラウザで確認するためのページ。
+ * 本番の BootCover をそのまま使い、解除されたら自動でリロードして繰り返し見られるようにする。
+ */
+import BootCover from '@components/BootCover.astro';
+---
+
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Boot preview</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #000;
+      }
+    </style>
+  </head>
+  <body>
+    <BootCover waitForAppReady />
+    <script>
+      // 解除されたらリロードして繰り返し見せる（プレビュー専用）
+      new MutationObserver(() => {
+        if (!document.querySelector('[data-entei-boot]')) location.reload();
+      }).observe(document.body, { childList: true, subtree: true });
+    </script>
+  </body>
+</html>

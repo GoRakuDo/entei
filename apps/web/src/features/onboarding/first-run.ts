@@ -1,5 +1,5 @@
 /**
- * First-run onboarding gate (desktop Tauri only).
+ * First-run onboarding gate (Tauri: desktop and Android).
  * ---------------------------------------------------------------------------
  * A desktop launch with no Freenet identity has nothing to show on Home: the
  * timeline is a Freenet social surface, so the reader is sent to `/onboarding/`
@@ -8,8 +8,9 @@
  * lands on onboarding again. There is no skip, no first-run flag, and no
  * storage involved: the identity file on disk IS the completion state.
  *
- * Android is Tauri too, but ① has no identity runtime there (Rule #2694), so
- * the gate stays off; plain browsers keep their dev feed untouched.
+ * Android is Tauri too (Rule #2694) and runs the same Freenet identity
+ * runtime, so the gate applies there as well; plain browsers keep their dev
+ * feed untouched.
  */
 import {
   fetchFreenetIdentityStatus,
@@ -20,7 +21,7 @@ import {
 export const ONBOARDING_PATH = '/onboarding/';
 
 export interface OnboardingGateInput {
-  /** Whether this runtime can own an identity (desktop Tauri only). */
+  /** Whether this runtime can own an identity (Tauri: desktop and Android). */
   runtimeAvailable: boolean;
   /** The `freenet_identity_status()` reply, or `null` when it could not be read. */
   status: Pick<FreenetIdentityStatus, 'exists'> | null;

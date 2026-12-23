@@ -405,10 +405,11 @@ export default function TimelineFeed({
     setVisibleCount(INITIAL_VISIBLE_POSTS);
   }, []);
 
-  // First-run gate (desktop Tauri only): resolve the gate once per mount before
-  // the feed can paint. `resolveOnboardingRedirect` returns `false` without any
-  // IPC in the browser and on Android, so the feed appears immediately there;
-  // on desktop it costs one status round trip and a missing identity redirects.
+  // First-run gate (Tauri: desktop and Android): resolve the gate once per
+  // mount before the feed can paint. `resolveOnboardingRedirect` returns `false`
+  // without any IPC in a plain browser, so the dev feed appears immediately
+  // there; on Tauri it costs one status round trip and a missing identity
+  // redirects.
   const onboardingProbeRef = useRef<Promise<boolean> | null>(null);
   useEffect(() => {
     if (onboardingGate !== 'checking') return;

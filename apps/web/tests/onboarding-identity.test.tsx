@@ -5,8 +5,9 @@
  * Freenet identity before navigating: `freenet_identity_create` on a new
  * account and `freenet_identity_unlock` on restore, both through the RAW
  * invoke (the password never reaches the trace journal). A failure shows a
- * toast and stays on the step. Plain browsers and Android keep the original
- * mock advance — Android is Tauri too but ① ships desktop only.
+ * toast and stays on the step. Android is Tauri too and runs the same native
+ * identity wiring (only the Discord OAuth pill keeps its mock advance there);
+ * plain browsers keep the original mock advance entirely.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -270,7 +271,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
   });
 
-  it('keeps the mock path on Android, where ① has no identity runtime', async () => {
+  it('creates the identity on Android too, same as desktop', async () => {
     installAndroidUserAgent();
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
@@ -280,18 +281,21 @@ describe('onboarding identity (desktop Tauri)', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
+    // The Discord pill keeps its mock advance on Android (no native OAuth),
+    // but the identity submit right after is the real native command.
     fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     submitAccountForm('correct horse battery');
 
-    expect(navigate).toHaveBeenCalledWith('/');
-    // No identity command: Android has no identity runtime in ①. (The profile
-    // upsert is not an identity call — the chosen name is saved on every
-    // platform, see `persistChosenName`.)
-    expect(calls.filter((call) => call.command.startsWith('freenet_identity'))).toHaveLength(0);
-    expect(calls.filter((call) => call.command === 'freenet_timeline_sign_post')).toHaveLength(0);
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(calls).toContainEqual({
+      command: 'freenet_identity_create',
+      args: { password: 'correct horse battery' },
+    });
+    // No Discord OAuth started on Android.
+    expect(calls.filter((call) => call.command === 'discord_oauth_start')).toHaveLength(0);
     expect(toast.error).not.toHaveBeenCalled();
   });
 
