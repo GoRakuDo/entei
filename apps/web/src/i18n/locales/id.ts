@@ -697,6 +697,7 @@ export const id: Dictionary = {
     brandCredit: 'oleh GoRakuDo',
     discordSignIn: 'Masuk dengan Discord',
     discordSignInWaiting: 'Menunggu Discord…',
+    accountProcessing: 'Memproses akun...',
     discordTerms:
       '*Dengan menekan "Sign in" Anda menyetujui ketentuan dan aturan kami secara tertulis maupun tidak tertulis.',
     avatarPlaceholderAlt: 'Placeholder foto profil',

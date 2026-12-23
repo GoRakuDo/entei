@@ -81,12 +81,12 @@ type Step = 'welcome' | 'account' | 'restore' | 'dictionary';
 
 const MIN_PASSWORD_LENGTH = 8;
 /**
- * Cap on the fresh-device backup probe (parallel to the new-account step). The
- * WS client already settles immediately when the socket is refused or closed;
- * this only bounds a node that accepts the socket and then goes silent, so the
- * step can still flip to "Welcome back" without holding anything back.
+ * Delay before the welcome pill is swapped for the processing indicator while
+ * the fresh-device backup probe runs. A probe that settles faster than this
+ * never shows the indicator at all (no flash); a slower one (e.g. 3G) shows it
+ * until the probe settles, with no screen-side deadline.
  */
-const FREENET_IDENTITY_BACKUP_PROBE_TIMEOUT_MS = 1500;
+const BACKUP_PROBE_INDICATOR_DELAY_MS = 1000;
 const BRAND_NAME = 'ENTEI';
 // Mock Discord identity (browser build only — inside Tauri the real OAuth2
 // identity replaces it; see `discord_oauth_start`).
@@ -211,6 +211,12 @@ export function OnboardingApp({
   /** True while the native OAuth flow is open — the pill is disabled, not hidden. */
   const [discordPending, setDiscordPending] = useState(false);
   /**
+   * True while the Discord-keyed identity backup probe runs on a fresh device:
+   * the welcome Discord pill is swapped in place for the spinner + processing
+   * copy so the new-account form never flashes in before a backup is found.
+   */
+  const [accountProcessing, setAccountProcessing] = useState(false);
+  /**
    * Double-start guard for the sign-in. A ref (not the state above): the state
    * update is asynchronous, so two clicks landing in the same tick would both
    * see `false` and start two OAuth flows on one port.
@@ -226,7 +232,7 @@ export function OnboardingApp({
   const firstFieldRef = useRef<HTMLInputElement | null>(null);
   /** Boot cover release signal: sent once the identity probe settled. */
   const appReadySentRef = useRef(false);
-  /** Bumped per fresh-device backup probe so a stale answer never flips the step. */
+  /** Bumped per fresh-device backup probe so a stale answer never owns the step. */
   const backupProbeRef = useRef(0);
   /** Set once onboarding has left for Home (a late probe must not touch the step). */
   const finishedRef = useRef(false);
@@ -286,6 +292,7 @@ export function OnboardingApp({
   ) => {
     clearErrors();
     setPassword('');
+    setAccountProcessing(false);
     setCloudRestore(fromBackup);
     if (profile !== null) {
       setUsername(profile.username);
@@ -307,10 +314,15 @@ export function OnboardingApp({
    * failed status probe falls back to `new` (fail-soft).
    *
    * A fresh device may also have this Discord account's encrypted identity
-   * backed up on Freenet. That probe is NOT awaited: the new-account form shows
-   * immediately and the backup runs in parallel — only a backup that arrives
-   * within the short cap flips the step to the "Welcome back" restore variant,
-   * so an unreachable node never holds the step back.
+   * backed up on Freenet. That probe is AWAITED on the welcome step with NO
+   * screen-side deadline: the step flips the moment the probe settles (backup
+   * → "Welcome back" restore variant; none, failure or an unreachable node →
+   * new-account form), so the new-account form never flashes in first. The
+   * processing indicator only takes over the Discord pill once the probe has
+   * run for a full second (a fast answer shows nothing), and then stays until
+   * the probe settles. The probe's own connection timeout
+   * (`FREENET_TIMELINE_CONNECT_TIMEOUT_MS`) bounds a dead node; a slow link
+   * simply waits.
    */
   const enterByIdentityStatus = async (profile: DiscordIdentity | null) => {
     const status = await fetchFreenetIdentityStatus();
@@ -318,31 +330,30 @@ export function OnboardingApp({
       enterAccountStep(profile, 'restore');
       return;
     }
-    enterAccountStep(profile, 'new');
     const discordUserId = readDiscordUserId();
-    if (discordUserId === null) return;
+    if (discordUserId === null) {
+      enterAccountStep(profile, 'new');
+      return;
+    }
+    setAccountProcessing(false);
     const token = ++backupProbeRef.current;
-    void (async () => {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const timedOut = new Promise<null>((resolve) => {
-          timer = setTimeout(
-            () => resolve(null),
-            FREENET_IDENTITY_BACKUP_PROBE_TIMEOUT_MS,
-          );
-        });
-        const backup = await Promise.race([
-          fetchIdentityBackup(discordUserId).catch(() => null),
-          timedOut,
-        ]);
-        if (backup === null) return;
-        if (token !== backupProbeRef.current) return;
-        if (finishedRef.current || identityPendingRef.current) return;
-        enterAccountStep(profile, 'restore', true);
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
-    })();
+    let indicatorTimer: ReturnType<typeof setTimeout> | null = null;
+    indicatorTimer = setTimeout(() => {
+      if (token !== backupProbeRef.current) return;
+      setAccountProcessing(true);
+    }, BACKUP_PROBE_INDICATOR_DELAY_MS);
+    try {
+      // Fail-soft: an unreachable node or a throwing client reads as "no backup".
+      const backup = await fetchIdentityBackup(discordUserId).catch(() => null);
+      // A newer sign-in owns the step now; leave its indicator alone.
+      if (token !== backupProbeRef.current) return;
+      if (indicatorTimer !== null) clearTimeout(indicatorTimer);
+      setAccountProcessing(false);
+      if (finishedRef.current || identityPendingRef.current) return;
+      enterAccountStep(profile, backup === null ? 'new' : 'restore', backup !== null);
+    } finally {
+      if (indicatorTimer !== null) clearTimeout(indicatorTimer);
+    }
   };
 
   /**
@@ -689,6 +700,7 @@ export function OnboardingApp({
       } finally {
         discordSignInRef.current = false;
         setDiscordPending(false);
+        setAccountProcessing(false);
       }
     })();
   };
@@ -730,20 +742,33 @@ export function OnboardingApp({
             </div>
 
             <div className="entei-onboarding-welcome-body">
-              <button
-                type="button"
-                className="entei-onboarding-discord"
-                data-testid="onboarding-discord-button"
-                disabled={discordPending}
-                aria-busy={discordPending}
-                onClick={startDiscordSignIn}
-              >
-                <span className="entei-onboarding-discord-text">
-                  {discordPending ? t.discordSignInWaiting : t.discordSignIn}
-                </span>
-                <DiscordIcon />
-                <span className="entei-onboarding-discord-brand">Discord</span>
-              </button>
+              {accountProcessing ? (
+                <div
+                  className="entei-onboarding-discord entei-onboarding-discord-processing"
+                  data-testid="onboarding-account-processing"
+                  role="status"
+                  aria-live="polite"
+                  aria-busy="true"
+                >
+                  <span className="entei-onboarding-spinner" aria-hidden="true" />
+                  <span className="entei-onboarding-discord-text">{t.accountProcessing}</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="entei-onboarding-discord"
+                  data-testid="onboarding-discord-button"
+                  disabled={discordPending}
+                  aria-busy={discordPending}
+                  onClick={startDiscordSignIn}
+                >
+                  <span className="entei-onboarding-discord-text">
+                    {discordPending ? t.discordSignInWaiting : t.discordSignIn}
+                  </span>
+                  <DiscordIcon />
+                  <span className="entei-onboarding-discord-brand">Discord</span>
+                </button>
+              )}
               <p className="entei-onboarding-terms">{t.discordTerms}</p>
             </div>
           </section>

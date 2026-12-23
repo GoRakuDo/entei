@@ -695,6 +695,7 @@ export const ja: Dictionary = {
     brandCredit: 'GoRakuDo 作',
     discordSignIn: 'Discord でサインイン',
     discordSignInWaiting: 'Discord で確認中…',
+    accountProcessing: 'アカウント処理中…',
     discordTerms:
       '※「サインイン」を押すと、当社の規定に同意したものとみなされます。',
     avatarPlaceholderAlt: 'プロフィール画像のプレースホルダー',

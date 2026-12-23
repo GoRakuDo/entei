@@ -10,7 +10,7 @@
  * same native OAuth flow); plain browsers keep the original mock advance entirely.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
 import {
   PROFILE_STORAGE_KEY,
@@ -813,30 +813,159 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(backupRuntime.publishStoredIdentityBackup).toHaveBeenCalledTimes(1);
   });
 
-  it('shows the new-account form without waiting on a hanging backup probe', async () => {
+  it('stays on the processing indicator while the backup probe is pending (no fixed deadline)', async () => {
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => MISSING,
-      'plugin:database|db_upsert_profile': () => null,
-      freenet_identity_create: () => STATUS,
     });
-    // A silent node: the fresh-device backup lookup never answers.
+    // A slow link: the fresh-device backup lookup has not answered yet.
     backupRuntime.fetchIdentityBackup.mockImplementation(
       () => new Promise(() => {}) as never,
     );
-    const navigate = vi.fn();
-    render(<OnboardingApp onNavigate={navigate} />);
+    render(<OnboardingApp onNavigate={vi.fn()} />);
 
-    const startedAt = Date.now();
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    // Before a full second the pill is unchanged (no flash for a fast probe).
+    await waitFor(() => expect(backupRuntime.fetchIdentityBackup).toHaveBeenCalled());
+    expect(screen.queryByTestId('onboarding-account-processing')).not.toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+
+    // Past the 1 s delay the pill is replaced for as long as the probe runs.
+    const processing = await screen.findByTestId(
+      'onboarding-account-processing',
+      {},
+      { timeout: 2000 },
+    );
+    expect(processing).toHaveTextContent('アカウント処理中…');
+    expect(processing).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+
+    // No screen-side timeout: a stuck probe keeps waiting instead of falling
+    // back to the new-account form after some fixed number of seconds.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(screen.getByTestId('onboarding-account-processing')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+  });
+
+  it('shows no processing indicator when the backup probe settles inside one second', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+    });
+    backupRuntime.fetchIdentityBackup.mockImplementation(async () => ({
+      owner: 'OWNER',
+      blob: 'aGVsbG8=',
+      version: 1,
+    }));
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    expect(await screen.findByTestId('onboarding-step-restore')).toBeInTheDocument();
+    // The 1 s indicator timer was cancelled by the fast answer: even after it
+    // would have fired, the indicator never appears.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+    });
+    expect(screen.queryByTestId('onboarding-account-processing')).not.toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+  });
+
+  it('opens the new-account form as soon as the backup probe reports no backup', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+    });
+    let resolveBackup: (value: null) => void = () => {};
+    backupRuntime.fetchIdentityBackup.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveBackup = resolve;
+        }) as never,
+    );
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() => expect(backupRuntime.fetchIdentityBackup).toHaveBeenCalled());
+    await act(async () => {
+      resolveBackup(null);
+    });
+
+    expect(await screen.findByTestId('onboarding-step-account')).toBeInTheDocument();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+    });
+    expect(screen.queryByTestId('onboarding-account-processing')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+  });
+
+  it('falls back to the new-account form when the backup probe fails (fail-soft)', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+    });
+    backupRuntime.fetchIdentityBackup.mockImplementation(async () => {
+      throw new Error('node unreachable');
+    });
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    expect(await screen.findByTestId('onboarding-step-account')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-account-processing')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+  });
+
+  it('shows the processing indicator once the probe passes one second, then flips to restore when a backup arrives', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+    });
+    let resolveBackup: (value: { owner: string; blob: string; version: number } | null) => void =
+      () => {};
+    backupRuntime.fetchIdentityBackup.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveBackup = resolve;
+        }) as never,
+    );
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    const processing = await screen.findByTestId(
+      'onboarding-account-processing',
+      {},
+      { timeout: 2000 },
+    );
+    expect(processing).toHaveTextContent('アカウント処理中…');
+    expect(processing).toHaveAttribute('aria-busy', 'true');
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveBackup({ owner: 'OWNER', blob: 'aGVsbG8=', version: 1 });
+    });
+
+    expect(await screen.findByTestId('onboarding-step-restore')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-account-processing')).not.toBeInTheDocument();
+  });
+
+  it('skips the processing indicator when an identity already exists on the device', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+    });
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
     fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     await waitFor(() =>
-      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
     );
-    expect(Date.now() - startedAt).toBeLessThan(500);
-    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
-    // The form still works while the probe is pending.
-    submitAccountForm('correct horse battery');
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(screen.queryByTestId('onboarding-account-processing')).not.toBeInTheDocument();
+    expect(backupRuntime.fetchIdentityBackup).not.toHaveBeenCalled();
   });
 
   it('opens the password step from a Discord-keyed backup on a fresh device and restores it', async () => {

@@ -698,6 +698,7 @@ export const en: Dictionary = {
     brandCredit: 'by GoRakuDo',
     discordSignIn: 'Sign in with Discord',
     discordSignInWaiting: 'Waiting for Discord…',
+    accountProcessing: 'Processing account...',
     discordTerms:
       '*By pressing "Sign in" you agree to our terms and conditions, written or otherwise.',
     avatarPlaceholderAlt: 'Profile picture placeholder',

@@ -781,6 +781,8 @@ export interface Dictionary {
     discordSignIn: string;
     /** Pill label while the native OAuth flow waits for the browser. */
     discordSignInWaiting: string;
+    /** Pill replacement copy while the Discord-keyed identity backup probe runs (fresh device). */
+    accountProcessing: string;
     discordTerms: string;
     avatarPlaceholderAlt: string;
     nicknameLabel: string;

@@ -144,6 +144,31 @@
   transform: scale(0.98);
 }
 
+/* Processing indicator that takes the Discord pill's place while the
+   Discord-keyed identity backup probe runs on a fresh device. Keeps the pill
+   box (padding / min-height / radius from the rule above) so the welcome
+   layout does not move. Non-interactive: no pointer events, no hover. */
+.entei-onboarding-discord-processing {
+  cursor: default;
+  pointer-events: none;
+}
+
+.entei-onboarding-spinner {
+  flex-shrink: 0;
+  width: var(--entei-space-16);
+  height: var(--entei-space-16);
+  border: 2px solid color-mix(in oklch, currentColor 32%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: entei-onboarding-spin 0.8s linear infinite;
+}
+
+@keyframes entei-onboarding-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
 .entei-onboarding-terms {
   max-width: 24rem;
   margin: 0;
@@ -442,6 +467,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .entei-onboarding-section {
+    animation: none;
+  }
+
+  .entei-onboarding-spinner {
     animation: none;
   }
 
