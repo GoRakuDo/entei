@@ -22,7 +22,7 @@ export const BOOT_DONE_CLASS = 'entei-boot-done';
 export const BOOT_COVER_LEAVE_CLASS = 'entei-boot-cover--leave';
 
 /** Minimum on-screen time so a fast load does not flash the cover. */
-export const BOOT_COVER_MIN_MS = 400;
+export const BOOT_COVER_MIN_MS = 1000;
 /** Safety cap: the cover always leaves, even if a page never signals ready. */
 export const BOOT_COVER_TIMEOUT_MS = 3000;
 /** Opacity fade defined in BootCover.astro; must match its transition. */
