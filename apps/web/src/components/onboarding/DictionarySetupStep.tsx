@@ -7,7 +7,9 @@
  *   done    → success heading, 100% / Selesai, Lanjutkan at the bottom
  *   error   → failure heading (Lanjutkan still goes home — never a blocker)
  * While the link probe runs nothing is rendered: an invalid link or an offline
- * node resolves to `false` and the step silently finishes to Home.
+ * node resolves to `available: false` and the step silently finishes to Home.
+ * When the probe reports `hasDictionary: true` (the DB already holds a dictionary
+ * or a previous download finished) the confirm screen is skipped entirely.
  */
 import { useEffect, useRef, useState } from 'react';
 import { Progress, ProgressLabel, ProgressValue } from '@/components/ui/progress';
@@ -37,9 +39,16 @@ export function DictionarySetupStep({ copy, client, onFinish }: DictionarySetupS
   useEffect(() => {
     mountedRef.current = true;
     void (async () => {
-      const available = await client.probe().catch(() => false);
+      const result = await client
+        .probe()
+        .catch(() => ({ available: false, hasDictionary: false }));
       if (!mountedRef.current) return;
-      if (available) setState('confirm');
+      if (result.hasDictionary) {
+        // Already installed: never offer the setup (or the confirm screen).
+        onFinish();
+        return;
+      }
+      if (result.available) setState('confirm');
       else onFinish();
     })();
     return () => {
@@ -58,7 +67,10 @@ export function DictionarySetupStep({ copy, client, onFinish }: DictionarySetupS
     unsubscribeRef.current = client.subscribe((next) => {
       if (!mountedRef.current) return;
       setProgress(next);
-      if (next.phase === 'done' || next.percent >= 100) setState('done');
+      // Only the explicit `done` phase completes the step. The native side also
+      // emits 100% when `downloading` finishes (before extract/import run), so
+      // percent >= 100 must never flip the UI to Sukses early.
+      if (next.phase === 'done') setState('done');
     });
     void client.start().catch(() => {
       if (mountedRef.current) setState('error');

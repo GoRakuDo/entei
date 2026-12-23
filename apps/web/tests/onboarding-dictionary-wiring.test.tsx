@@ -117,7 +117,10 @@ describe('dictionaryAutodownloadClient — runtime support', () => {
     delete internals().__TAURI_INTERNALS__;
 
     expect(dictionaryAutodownloadClient.supported()).toBe(false);
-    expect(await dictionaryAutodownloadClient.probe()).toBe(false);
+    expect(await dictionaryAutodownloadClient.probe()).toEqual({
+      available: false,
+      hasDictionary: false,
+    });
     await expect(dictionaryAutodownloadClient.start()).rejects.toThrow();
   });
 });
@@ -127,14 +130,33 @@ describe('dictionaryAutodownloadClient — probe wiring', () => {
     const { calls } = installRuntime({ probe: { ok: true, contentLength: 42 } });
 
     expect(dictionaryAutodownloadClient.supported()).toBe(true);
-    expect(await dictionaryAutodownloadClient.probe()).toBe(true);
+    expect(await dictionaryAutodownloadClient.probe()).toEqual({
+      available: true,
+      hasDictionary: false,
+    });
 
     const probe = calls.find((c) => c.command === DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND);
     expect(probe?.args).toBeUndefined();
     expect(calls.filter((c) => c.command === DICTIONARY_AUTODOWNLOAD_INSTALL_COMMAND)).toHaveLength(0);
   });
 
+  it('carries hasDictionary from the probe reply and treats it fail-closed', async () => {
+    installRuntime({ probe: { ok: false, hasDictionary: true } });
+    expect(await dictionaryAutodownloadClient.probe()).toEqual({
+      available: false,
+      hasDictionary: true,
+    });
+
+    delete internals().__TAURI_INTERNALS__;
+    installRuntime({ probe: { ok: true, hasDictionary: 'true' } });
+    expect(await dictionaryAutodownloadClient.probe()).toEqual({
+      available: true,
+      hasDictionary: false,
+    });
+  });
+
   it('is fail-closed for ok:false, malformed replies and rejected probes', async () => {
+    const unavailable = { available: false, hasDictionary: false };
     for (const reply of [
       { ok: false },
       null,
@@ -144,12 +166,12 @@ describe('dictionaryAutodownloadClient — probe wiring', () => {
       { available: true },
     ]) {
       installRuntime({ probe: reply });
-      expect(await dictionaryAutodownloadClient.probe()).toBe(false);
+      expect(await dictionaryAutodownloadClient.probe()).toEqual(unavailable);
       delete internals().__TAURI_INTERNALS__;
     }
 
     installRuntime({ rejectProbe: true });
-    expect(await dictionaryAutodownloadClient.probe()).toBe(false);
+    expect(await dictionaryAutodownloadClient.probe()).toEqual(unavailable);
   });
 });
 
@@ -255,6 +277,18 @@ describe('dictionary step — real client exits', () => {
     expect(container).toBeEmptyDOMElement();
     expect(calls.some((c) => c.command === DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND)).toBe(true);
     expect(calls.some((c) => c.command === DICTIONARY_AUTODOWNLOAD_INSTALL_COMMAND)).toBe(false);
+  });
+
+  it('passes through silently when a dictionary already exists (hasDictionary:true)', async () => {
+    installRuntime({ probe: { ok: false, hasDictionary: true } });
+    const onFinish = vi.fn();
+    const { container } = render(
+      <DictionarySetupStep copy={idCopy} client={dictionaryAutodownloadClient} onFinish={onFinish} />,
+    );
+
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByText('Mau Import Kamus Yomitan untuk Pemula?')).not.toBeInTheDocument();
   });
 
   it('shows the error screen with Lanjutkan when the real install answers ok:false', async () => {

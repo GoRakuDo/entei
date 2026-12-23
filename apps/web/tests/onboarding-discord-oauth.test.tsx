@@ -130,7 +130,10 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
+    // The mount-time boot-cover identity probe runs first (fail-soft), then
+    // the sign-in flow: OAuth, then the auto-detect status probe.
     expect(calls).toEqual([
+      { command: 'freenet_identity_status', args: {} },
       { command: 'discord_oauth_start', args: {} },
       { command: 'freenet_identity_status', args: {} },
     ]);
@@ -273,7 +276,8 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     expect(button).toHaveTextContent('Discord で確認中…');
 
     fireEvent.click(button);
-    expect(calls).toHaveLength(1);
+    // 1 = the mount-time boot-cover status probe, 1 = this click's OAuth start.
+    expect(calls).toHaveLength(2);
 
     await act(async () => {
       deferred.resolve(IDENTITY);
@@ -303,7 +307,8 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     clickDiscord();
 
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
-    expect(calls).toHaveLength(0);
+    // Only the mount-time boot-cover status probe ran — no OAuth start.
+    expect(calls.filter((call) => call.command !== 'freenet_identity_status')).toHaveLength(0);
   });
 });
 

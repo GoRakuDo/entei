@@ -5,7 +5,10 @@
  * `plugins/tauri-plugin-modules`:
  *
  *   - command `plugin:modules|yomitan_autodownload_probe`
- *       → { ok: boolean, contentLength?, filename? } (never rejects natively)
+ *       → { ok: boolean, hasDictionary: boolean, contentLength?, filename? }
+ *         (never rejects natively). `hasDictionary` is true when the dictionary
+ *         DB already holds a dictionary or a previous autodownload finished;
+ *         the step then leaves to Home without showing the confirm screen.
  *   - command `plugin:modules|yomitan_autodownload_install`
  *       → { ok?: boolean, skipped?: boolean, error?: string, ... }
  *         (never rejects natively; every outcome is carried in the value)
@@ -13,8 +16,9 @@
  *       phase: 'downloading' | 'extracting' | 'importing'
  *
  * The probe is fail-closed on purpose: a missing command, an offline node, a
- * timeout or an unconfigured dictionary link all resolve to `false`, and the
- * onboarding flow silently proceeds home instead of showing an error screen.
+ * timeout or an unconfigured dictionary link all resolve to
+ * `{ available: false, hasDictionary: false }`, and the onboarding flow
+ * silently proceeds home instead of showing an error screen.
  * The install is fail-closed too: `{ ok: false }` (or a rejected/missing
  * command) rejects `start()`, so the UI swaps to its failure state and
  * Lanjutkan still exits home.
@@ -36,11 +40,19 @@ export interface DictionarySetupProgress {
   percent: number;
 }
 
+/** `yomitan_autodownload_probe` outcome (already fail-closed). */
+export interface DictionaryProbeResult {
+  /** True when the runtime can reach the fixed dictionary bundle link. */
+  available: boolean;
+  /** True when the dictionary DB already holds a dictionary or a download finished. */
+  hasDictionary: boolean;
+}
+
 export interface DictionaryAutodownloadClient {
   /** True when this runtime can serve the autodownload (desktop Tauri only). */
   supported(): boolean;
   /** Probe whether a dictionary link is configured and reachable. */
-  probe(): Promise<boolean>;
+  probe(): Promise<DictionaryProbeResult>;
   /** Start the install; rejects when the pipeline fails to start. */
   start(): Promise<void>;
   /** Subscribe to progress events; returns the unsubscribe function. */
@@ -73,12 +85,16 @@ function parseProgress(raw: unknown): DictionarySetupProgress | null {
   };
 }
 
-/** `yomitan_autodownload_probe` reply → fail-closed boolean. */
-function parseProbeResult(raw: unknown): boolean {
+/** `yomitan_autodownload_probe` reply → fail-closed outcome. */
+function parseProbeResult(raw: unknown): DictionaryProbeResult {
   if (raw !== null && typeof raw === 'object') {
-    return (raw as Record<string, unknown>).ok === true;
+    const record = raw as Record<string, unknown>;
+    return {
+      available: record.ok === true,
+      hasDictionary: record.hasDictionary === true,
+    };
   }
-  return false;
+  return { available: false, hasDictionary: false };
 }
 
 interface InstallOutcome {
@@ -126,12 +142,14 @@ export const dictionaryAutodownloadClient: DictionaryAutodownloadClient = {
   supported: () => isTauri() && !isAndroid(),
 
   probe: async () => {
-    if (!dictionaryAutodownloadClient.supported()) return false;
+    if (!dictionaryAutodownloadClient.supported()) {
+      return { available: false, hasDictionary: false };
+    }
     try {
       return parseProbeResult(await tracedInvoke(DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND));
     } catch {
       // Missing command / offline / timeout / unconfigured link: proceed home silently.
-      return false;
+      return { available: false, hasDictionary: false };
     }
   },
 

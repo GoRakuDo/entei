@@ -754,9 +754,24 @@ async fn yomitan_import_dictionary_dexie<R: Runtime>(
 
 /// Onboarding: check whether the fixed Yomitan dictionary bundle URL answers,
 /// without throwing. Offline, 4xx, 5xx and timeouts answer `{ ok: false }`.
+/// When a dictionary already exists (DB row or done marker), the network probe
+/// is skipped and the reply carries `hasDictionary: true` so the UI can leave
+/// the step. Never throws.
 #[tauri::command]
-async fn yomitan_autodownload_probe() -> yomitan_autodownload::AutodownloadProbe {
-    yomitan_autodownload::probe().await
+async fn yomitan_autodownload_probe<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, YomitanDbState>,
+) -> Result<yomitan_autodownload::AutodownloadProbe, String> {
+    let done_marker_present = resolve_dictionary_db_dir(&app)
+        .map(|dir| yomitan_autodownload::is_done_marker_present(&dir))
+        .unwrap_or(false);
+    let has_dictionaries_in_db = with_yomitan_db!(state, |conn| {
+        yomitan::list_dictionaries(conn).map(|list| !list.is_empty())
+    })
+    .unwrap_or(false);
+    let has_existing =
+        yomitan_autodownload::has_existing_dictionary(has_dictionaries_in_db, done_marker_present);
+    Ok(yomitan_autodownload::probe_for_onboarding(has_existing).await)
 }
 
 /// Emit one autodownload progress report on both routes (broadcast and the
@@ -807,7 +822,10 @@ async fn yomitan_autodownload_install_inner<R: Runtime>(
         Ok(list) => list,
         Err(err) => return Ok(ad::AutodownloadResult::failed(err)),
     };
-    if !existing.is_empty() || ad::is_done_marker_present(&data_dir) {
+    if ad::has_existing_dictionary(
+        !existing.is_empty(),
+        ad::is_done_marker_present(&data_dir),
+    ) {
         return Ok(ad::AutodownloadResult::skipped());
     }
 

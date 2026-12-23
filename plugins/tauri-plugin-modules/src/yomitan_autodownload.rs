@@ -66,6 +66,19 @@ const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// reads through this size).
 const EXTRACT_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Hard cap on the downloaded archive (200 MiB). A swapped or corrupted bundle
+/// must not fill the disk: exceeding it aborts the download and removes the
+/// partial file.
+pub const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Hard cap on the extracted dictionary JSON (2 GiB), enforced against both the
+/// archive entry's declared size and the bytes actually written.
+pub const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Preferred file-name prefix of the bundled Yomitan export JSON
+/// (`yomitan-dictionaries-<timestamp>.json`).
+const DICTIONARY_JSON_PREFIX: &str = "yomitan-dictionaries-";
+
 /// Result of `yomitan_autodownload_probe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +88,9 @@ pub struct AutodownloadProbe {
     pub content_length: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    /// True when the dictionary DB already holds a dictionary or a previous
+    /// autodownload wrote its done marker; onboarding then skips this step.
+    pub has_dictionary: bool,
 }
 
 impl AutodownloadProbe {
@@ -83,6 +99,7 @@ impl AutodownloadProbe {
             ok: false,
             content_length: None,
             filename: None,
+            has_dictionary: false,
         }
     }
 }
@@ -210,10 +227,32 @@ impl Drop for TempWorkspace {
     }
 }
 
+/// True when onboarding must skip the dictionary setup step: the dictionary DB
+/// already holds a dictionary, or a previous autodownload completed (done
+/// marker present).
+pub fn has_existing_dictionary(has_dictionaries_in_db: bool, done_marker_present: bool) -> bool {
+    has_dictionaries_in_db || done_marker_present
+}
+
 /// Check whether the fixed bundle URL answers, without throwing. Offline, 4xx,
 /// 5xx and timeouts all answer `{ ok: false }`.
 pub async fn probe() -> AutodownloadProbe {
     probe_url(AUTODOWNLOAD_URL, PROBE_TIMEOUT).await
+}
+
+/// Onboarding probe that short-circuits when a dictionary already exists: no
+/// network round trip, and `has_dictionary: true` tells the UI to skip the
+/// setup step entirely (the `ok: false` value is meaningless in that case).
+pub async fn probe_for_onboarding(has_existing_dictionary: bool) -> AutodownloadProbe {
+    if has_existing_dictionary {
+        return AutodownloadProbe {
+            ok: false,
+            content_length: None,
+            filename: None,
+            has_dictionary: true,
+        };
+    }
+    probe().await
 }
 
 /// Probe `url` with HEAD, falling back to a 1-byte Range GET only when the
@@ -231,6 +270,7 @@ pub async fn probe_url(url: &str, timeout: Duration) -> AutodownloadProbe {
                 ok: true,
                 content_length: response.content_length(),
                 filename: filename_from_headers(response.headers()),
+                has_dictionary: false,
             };
         }
         if !matches!(status, StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED) {
@@ -250,6 +290,7 @@ pub async fn probe_url(url: &str, timeout: Duration) -> AutodownloadProbe {
                 ok: true,
                 content_length: total.or_else(|| response.content_length()),
                 filename: filename_from_headers(response.headers()),
+                has_dictionary: false,
             };
         }
     }
@@ -295,10 +336,35 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
 }
 
 /// Stream `url` into `dest` (async, chunk by chunk), reporting whole-percent
-/// progress. `dest`'s parent directory is created if missing.
+/// progress. `dest`'s parent directory is created if missing. The transfer is
+/// capped at [`MAX_DOWNLOAD_BYTES`].
 pub async fn download_to_file<F: FnMut(u32)>(
     url: &str,
     dest: &Path,
+    on_progress: &mut F,
+) -> Result<(), String> {
+    download_to_file_with_limit(url, dest, MAX_DOWNLOAD_BYTES, on_progress).await
+}
+
+/// [`download_to_file`] with an explicit byte ceiling; any failure (limit
+/// exceeded, truncated body, transport error) removes the partial `dest`.
+pub async fn download_to_file_with_limit<F: FnMut(u32)>(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    on_progress: &mut F,
+) -> Result<(), String> {
+    let result = download_to_file_inner(url, dest, max_bytes, on_progress).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    result
+}
+
+async fn download_to_file_inner<F: FnMut(u32)>(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
     on_progress: &mut F,
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
@@ -316,6 +382,13 @@ pub async fn download_to_file<F: FnMut(u32)>(
         return Err(format!("http status {status}"));
     }
     let total = response.content_length();
+    if let Some(total) = total {
+        if total > max_bytes {
+            return Err(format!(
+                "the download exceeds the size limit ({total} > {max_bytes} bytes)"
+            ));
+        }
+    }
 
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -337,10 +410,15 @@ pub async fn download_to_file<F: FnMut(u32)>(
         .await
         .map_err(|e| format!("failed to read body: {e}"))?
     {
+        received += chunk.len() as u64;
+        if received > max_bytes {
+            return Err(format!(
+                "the download exceeded the size limit ({max_bytes} bytes)"
+            ));
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
-        received += chunk.len() as u64;
         let percent = percent_of(received, total.unwrap_or(0));
         if last_percent != Some(percent) {
             last_percent = Some(percent);
@@ -367,32 +445,116 @@ pub async fn download_to_file<F: FnMut(u32)>(
     Ok(())
 }
 
+/// File-name part of a 7z entry name (which may use `/` or `\` separators).
+fn entry_file_name(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
 /// Whether a 7z entry name is the Yomitan JSON backup we extract. macOS
-/// metadata (`__MACOSX/`) and directories are skipped.
+/// metadata (`__MACOSX/`) and hidden files are skipped.
 fn is_dictionary_json_entry(name: &str) -> bool {
     if name.starts_with("__MACOSX/") {
         return false;
     }
-    let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let file_name = entry_file_name(name);
     if file_name.starts_with('.') {
         return false;
     }
     file_name.to_ascii_lowercase().ends_with(".json")
 }
 
-/// Stream the first Yomitan JSON entry of a `.7z` archive into `dest`.
+/// Select the dictionary JSON entry among `(name, declared_size)` candidates.
+///
+/// An archive may carry several `.json` files; the Yomitan export named
+/// `yomitan-dictionaries-*.json` wins, otherwise the largest `.json` is taken.
+/// Returns the entry name and its declared uncompressed size, or `None` when
+/// the archive holds no candidate.
+pub fn select_dictionary_json_entry<'a, I>(entries: I) -> Option<(String, u64)>
+where
+    I: IntoIterator<Item = (&'a str, u64)>,
+{
+    let mut preferred: Option<(&'a str, u64)> = None;
+    let mut largest: Option<(&'a str, u64)> = None;
+    for (name, size) in entries {
+        if !is_dictionary_json_entry(name) {
+            continue;
+        }
+        let file_name = entry_file_name(name).to_ascii_lowercase();
+        if file_name.starts_with(DICTIONARY_JSON_PREFIX) {
+            if preferred.is_none_or(|(_, best)| size > best) {
+                preferred = Some((name, size));
+            }
+        }
+        if largest.is_none_or(|(_, best)| size > best) {
+            largest = Some((name, size));
+        }
+    }
+    preferred
+        .or(largest)
+        .map(|(name, size)| (name.to_string(), size))
+}
+
+/// Stream the selected Yomitan JSON entry of a `.7z` archive into `dest`.
 ///
 /// Pure Rust (`sevenz-rust`); the archive is never buffered whole. Progress is
 /// the extracted byte count against the entry's declared uncompressed size.
-/// Returns the extracted path, or an error when no JSON entry exists.
+/// The extracted JSON is capped at [`MAX_EXTRACT_BYTES`]; any failure removes
+/// the partial `dest`. Returns the extracted path, or an error when no JSON
+/// entry exists.
 pub fn extract_dictionary_json(
     archive: &Path,
     dest: &Path,
     on_progress: &mut dyn FnMut(u32),
 ) -> Result<PathBuf, String> {
+    extract_dictionary_json_with_limit(archive, dest, MAX_EXTRACT_BYTES, on_progress)
+}
+
+/// [`extract_dictionary_json`] with an explicit byte ceiling, enforced against
+/// both the entry's declared size and the bytes actually written.
+pub fn extract_dictionary_json_with_limit(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    on_progress: &mut dyn FnMut(u32),
+) -> Result<PathBuf, String> {
+    match extract_dictionary_json_inner(archive, dest, max_bytes, on_progress) {
+        Ok(()) => Ok(dest.to_path_buf()),
+        Err(error) => {
+            let _ = std::fs::remove_file(dest);
+            Err(error)
+        }
+    }
+}
+
+fn extract_dictionary_json_inner(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    on_progress: &mut dyn FnMut(u32),
+) -> Result<(), String> {
     let mut reader =
         sevenz_rust::SevenZReader::open(archive, sevenz_rust::Password::empty())
             .map_err(|e| format!("failed to open 7z archive {}: {e}", archive.display()))?;
+
+    // Pick the target from the archive's file table before decoding any stream.
+    let candidates: Vec<(String, u64)> = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|entry| !entry.is_directory())
+        .map(|entry| (entry.name().to_string(), entry.size()))
+        .collect();
+    let (target_name, declared_size) =
+        select_dictionary_json_entry(candidates.iter().map(|(name, size)| (name.as_str(), *size)))
+            .ok_or_else(|| {
+                "the 7z archive did not contain a JSON dictionary file".to_string()
+            })?;
+    if declared_size > max_bytes {
+        return Err(format!(
+            "the extracted dictionary exceeds the size limit ({declared_size} > {max_bytes} bytes)"
+        ));
+    }
+
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -402,11 +564,9 @@ pub fn extract_dictionary_json(
 
     let mut extracted = false;
     let mut last_percent: Option<u32> = None;
+    let target_name = target_name.as_str();
     let result = reader.for_each_entries(|entry, reader| {
-        if entry.is_directory() {
-            return Ok(true);
-        }
-        if !is_dictionary_json_entry(entry.name()) {
+        if entry.is_directory() || entry.name() != target_name {
             // Drain skipped entries so a solid archive's decoder stays aligned.
             std::io::copy(reader, &mut std::io::sink())?;
             return Ok(true);
@@ -421,8 +581,13 @@ pub fn extract_dictionary_json(
             if read == 0 {
                 break;
             }
-            out.write_all(&buffer[..read])?;
             written += read as u64;
+            if written > max_bytes {
+                return Err(sevenz_rust::Error::other(format!(
+                    "the extracted dictionary exceeded the size limit ({max_bytes} bytes)"
+                )));
+            }
+            out.write_all(&buffer[..read])?;
             let percent = percent_of(written, total);
             if last_percent != Some(percent) {
                 last_percent = Some(percent);
@@ -447,7 +612,7 @@ pub fn extract_dictionary_json(
     if last_percent != Some(100) {
         on_progress(100);
     }
-    Ok(dest.to_path_buf())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -601,6 +766,174 @@ mod tests {
         let error = extract_dictionary_json(&archive, &dest, &mut |_| {}).unwrap_err();
         assert!(error.contains("failed to open 7z archive"), "got: {error}");
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_serialises_has_dictionary() {
+        let probe = AutodownloadProbe::unavailable();
+        assert_eq!(
+            serde_json::to_value(&probe).unwrap(),
+            serde_json::json!({ "ok": false, "hasDictionary": false })
+        );
+    }
+
+    #[test]
+    fn has_existing_dictionary_needs_db_entry_or_done_marker() {
+        assert!(!has_existing_dictionary(false, false));
+        assert!(has_existing_dictionary(true, false));
+        assert!(has_existing_dictionary(false, true));
+        assert!(has_existing_dictionary(true, true));
+    }
+
+    #[tokio::test]
+    async fn onboarding_probe_short_circuits_when_a_dictionary_exists() {
+        // No network: the fixed URL is irrelevant once a dictionary exists.
+        let probe = probe_for_onboarding(true).await;
+        assert!(!probe.ok);
+        assert!(probe.has_dictionary);
+        assert_eq!(probe.content_length, None);
+        assert_eq!(probe.filename, None);
+    }
+
+    #[test]
+    fn json_entry_selection_prefers_yomitan_dictionaries_and_then_largest() {
+        let pick = |entries: &[(&str, u64)]| select_dictionary_json_entry(entries.iter().copied());
+
+        // Preferred export wins even when another JSON is larger.
+        assert_eq!(
+            pick(&[
+                ("meta.json", 999),
+                ("yomitan-dictionaries-2026-12-23.json", 10),
+            ]),
+            Some(("yomitan-dictionaries-2026-12-23.json".to_string(), 10))
+        );
+        // Nested path still matches by file name.
+        assert_eq!(
+            pick(&[("bundle/yomitan-dictionaries-1.json", 5)]),
+            Some(("bundle/yomitan-dictionaries-1.json".to_string(), 5))
+        );
+        // No preferred name: the largest JSON wins (order independent).
+        assert_eq!(
+            pick(&[("small.json", 3), ("big.json", 50), ("mid.json", 20)]),
+            Some(("big.json".to_string(), 50))
+        );
+        // macOS metadata, hidden files and non-JSON entries are ignored.
+        assert_eq!(
+            pick(&[
+                ("__MACOSX/yomitan-dictionaries-9.json", 500),
+                (".hidden.json", 400),
+                ("readme.txt", 300),
+                ("real.json", 2),
+            ]),
+            Some(("real.json".to_string(), 2))
+        );
+        assert_eq!(pick(&[("readme.txt", 3)]), None);
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn extraction_rejects_a_json_over_the_size_limit_and_removes_partial() {
+        let base = std::env::temp_dir().join(format!(
+            "entei-autodownload-limit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let source_dir = base.join("src");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let json_body = format!("{{\"data\":\"{}\"}}", "x".repeat(1024));
+        std::fs::write(
+            source_dir.join("yomitan-dictionaries-2026-12-23.json"),
+            &json_body,
+        )
+        .unwrap();
+        let archive = base.join(ARCHIVE_FILE_NAME);
+        sevenz_rust::compress_to_path(&source_dir, &archive).unwrap();
+
+        let dest = base.join(EXTRACTED_FILE_NAME);
+        // Declared size exceeds the limit: fail before writing, leave no file.
+        let error = extract_dictionary_json_with_limit(&archive, &dest, 100, &mut |_| {})
+            .unwrap_err();
+        assert!(error.contains("size limit"), "got: {error}");
+        assert!(!dest.exists(), "partial extract must be removed");
+
+        // The same archive succeeds when the limit covers the entry.
+        let path =
+            extract_dictionary_json_with_limit(&archive, &dest, json_body.len() as u64, &mut |_| {})
+                .unwrap();
+        assert_eq!(path, dest);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), json_body);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_a_declared_size_over_the_limit_without_writing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            use tokio::io::AsyncReadExt;
+            let _ = socket.read(&mut buf).await;
+            use tokio::io::AsyncWriteExt;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+                .await;
+            let _ = socket.write_all(&[b'a'; 10]).await;
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "entei-autodownload-dl-declared-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join(ARCHIVE_FILE_NAME);
+        std::fs::write(&dest, b"stale").unwrap();
+
+        let error = download_to_file_with_limit(&format!("http://{addr}/x"), &dest, 100, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("size limit"), "got: {error}");
+        assert!(!dest.exists(), "partial download must be removed");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_a_streamed_body_over_the_limit_and_removes_partial() {
+        // No Content-Length: the server streams 500 bytes, limit is 100.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            use tokio::io::AsyncReadExt;
+            let _ = socket.read(&mut buf).await;
+            use tokio::io::AsyncWriteExt;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = socket.write_all(&[b'a'; 500]).await;
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "entei-autodownload-dl-stream-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join(ARCHIVE_FILE_NAME);
+
+        let error = download_to_file_with_limit(&format!("http://{addr}/x"), &dest, 100, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("size limit"), "got: {error}");
+        assert!(!dest.exists(), "partial download must be removed");
+        server.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 

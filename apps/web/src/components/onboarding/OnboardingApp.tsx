@@ -37,6 +37,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
+import { dispatchAppReady } from '@/features/boot/boot-cover';
 import {
   createFreenetIdentity,
   fetchFreenetIdentityStatus,
@@ -203,6 +204,8 @@ export function OnboardingApp({
   const identityPendingRef = useRef(false);
   /** First focusable field of the current step (focus lands here on step change). */
   const firstFieldRef = useRef<HTMLInputElement | null>(null);
+  /** Boot cover release signal: sent once the identity probe settled. */
+  const appReadySentRef = useRef(false);
 
   useEffect(() => {
     // The step change replaces the button that was pressed, so focus would fall
@@ -217,6 +220,24 @@ export function OnboardingApp({
     };
     window.addEventListener(LOCALE_CHANGE_EVENT, handler);
     return () => window.removeEventListener(LOCALE_CHANGE_EVENT, handler);
+  }, []);
+
+  // Boot cover: wait for the identity judgement (desktop status probe, fail-soft
+  // and side-effect free) before releasing the cover. Outside the identity
+  // runtime this resolves without any IPC.
+  useEffect(() => {
+    let active = true;
+    const probe = identityRuntimeAvailable()
+      ? fetchFreenetIdentityStatus()
+      : Promise.resolve(null);
+    void probe.then(() => {
+      if (!active || appReadySentRef.current) return;
+      appReadySentRef.current = true;
+      dispatchAppReady();
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const dict = useMemo<Dictionary>(() => getDictionary(locale), [locale]);

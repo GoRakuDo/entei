@@ -1,0 +1,180 @@
+---
+/**
+ * BootCover — full-screen boot animation displayed on a full page load.
+ * ---------------------------------------------------------------------------
+ * Markup + critical inline CSS render with the initial HTML (before the CSS
+ * bundle and fonts load) so the app never shows partially-painted UI. The
+ * background is the shared onboarding wave field (`OnboardingFieldBackground`,
+ * one canvas per component instance) over the dark `--entei-bg` colour; the
+ * centre stack is the ENTEI wordmark (pixel font), the GoRakuDo credit and a
+ * typewriter `LOADING....` line. The release logic lives in
+ * `src/features/boot/boot-cover.ts`.
+ *
+ * `waitForAppReady`: true for pages that prepare data before showing (Home's
+ * identity gate + first feed paint, onboarding's identity probe); they dispatch
+ * `entei:app-ready`. Other pages release after load + first paint.
+ */
+import OnboardingFieldBackground from '@components/onboarding/OnboardingFieldBackground.astro';
+
+interface Props {
+  /** Wait for `entei:app-ready` instead of releasing after load + paint. */
+  waitForAppReady?: boolean;
+}
+
+const { waitForAppReady = false } = Astro.props;
+---
+
+<style is:inline>
+  /* Critical boot styles — literal token values because the CSS bundle has
+     not loaded yet (same approach as the layouts' head <style>). */
+  html.entei-boot-done [data-entei-boot] {
+    display: none;
+  }
+
+  .entei-boot-cover {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    /* Paints over the page even while html.entei-hydrating hides body. */
+    visibility: visible;
+    background-color: oklch(5% 0.005 270deg);
+    color: oklch(85.99% 0.071 282.16deg);
+    opacity: 1;
+    transition: opacity 200ms ease;
+  }
+
+  .entei-boot-cover--leave {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .entei-boot-cover canvas {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  .entei-boot-cover__content {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 48px;
+    padding: 24px;
+    text-align: center;
+  }
+
+  .entei-boot-cover__brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .entei-boot-cover__wordmark {
+    font-family: var(--entei-font-system, 'Pixelify Sans', 'Gen Interface JP', monospace);
+    font-size: clamp(3.25rem, 13vw, 5.5rem);
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.06em;
+    color: oklch(85.99% 0.071 282.16deg);
+  }
+
+  .entei-boot-cover__credit {
+    font-family: var(--entei-font-system, 'Pixelify Sans', 'Gen Interface JP', monospace);
+    font-size: clamp(1rem, 4vw, 1.5rem);
+    font-weight: 400;
+    line-height: 1.2;
+    color: oklch(85.99% 0.071 282.16deg);
+    opacity: 0.92;
+  }
+
+  .entei-boot-cover__loading {
+    margin: 0;
+    font-family: var(--entei-font-system, 'Pixelify Sans', 'Gen Interface JP', monospace);
+    font-size: clamp(1.5rem, 6vw, 2.5rem);
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.04em;
+    color: oklch(85.99% 0.071 282.16deg);
+  }
+
+  .entei-boot-cover__dot {
+    display: inline-block;
+    opacity: 1;
+    animation: entei-boot-dot 1.4s steps(1, end) infinite;
+  }
+
+  .entei-boot-cover__dot:nth-child(2) {
+    animation-delay: 0.15s;
+  }
+
+  .entei-boot-cover__dot:nth-child(3) {
+    animation-delay: 0.3s;
+  }
+
+  .entei-boot-cover__dot:nth-child(4) {
+    animation-delay: 0.45s;
+  }
+
+  @keyframes entei-boot-dot {
+    0%,
+    20% {
+      opacity: 0;
+    }
+    25%,
+    80% {
+      opacity: 1;
+    }
+    85%,
+    100% {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .entei-boot-cover {
+      transition: none;
+    }
+
+    .entei-boot-cover__dot {
+      animation: none;
+      opacity: 1;
+    }
+  }
+</style>
+
+<div
+  class="entei-boot-cover"
+  data-entei-boot
+  data-wait-for-app-ready={waitForAppReady ? 'true' : undefined}
+  aria-hidden="true"
+>
+  <OnboardingFieldBackground id="entei-boot-field" />
+  <div class="entei-boot-cover__content">
+    <div class="entei-boot-cover__brand">
+      <span class="entei-boot-cover__wordmark">ENTEI</span>
+      <span class="entei-boot-cover__credit">oleh GoRakuDo</span>
+    </div>
+    <p class="entei-boot-cover__loading">
+      <span>LOADING</span><span class="entei-boot-cover__dot">.</span><span
+        class="entei-boot-cover__dot">.</span
+      ><span class="entei-boot-cover__dot">.</span><span class="entei-boot-cover__dot">.</span>
+    </p>
+  </div>
+</div>
+
+<script>
+  import { startBootCover } from '@/features/boot/boot-cover';
+
+  startBootCover();
+</script>

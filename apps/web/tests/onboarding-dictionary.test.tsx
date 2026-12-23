@@ -20,7 +20,9 @@ import type {
 } from '@/features/onboarding/dictionary-autodownload';
 import { PROFILE_STORAGE_KEY } from '@/features/player/profile/profile-store';
 
-function makeClient(options: { available?: boolean; failStart?: boolean } = {}) {
+function makeClient(
+  options: { available?: boolean; hasDictionary?: boolean; failStart?: boolean } = {},
+) {
   let listener: ((progress: DictionarySetupProgress) => void) | null = null;
   const client: DictionaryAutodownloadClient & {
     emit: (progress: DictionarySetupProgress) => void;
@@ -28,7 +30,10 @@ function makeClient(options: { available?: boolean; failStart?: boolean } = {}) 
     probe: ReturnType<typeof vi.fn>;
   } = {
     supported: () => true,
-    probe: vi.fn(async () => options.available ?? true),
+    probe: vi.fn(async () => ({
+      available: options.available ?? true,
+      hasDictionary: options.hasDictionary ?? false,
+    })),
     start: vi.fn(async () => {
       if (options.failStart) throw new Error('download failed');
     }),
@@ -101,6 +106,47 @@ describe('dictionary setup step', () => {
     expect(onFinish).toHaveBeenCalledTimes(1);
   });
 
+  it('stays running on phase-local 100% and completes only on the done phase', async () => {
+    const client = makeClient();
+    const onFinish = vi.fn();
+    render(<DictionarySetupStep copy={idCopy} client={client} onFinish={onFinish} />);
+    fireEvent.click(await screen.findByTestId('onboarding-dictionary-yes'));
+
+    // Native emits 100% when each phase finishes; only `done` means finished.
+    act(() => client.emit({ phase: 'downloading', percent: 100 }));
+    expect(screen.getByText('Setup Kamus Yomitan Sedang di-proses...')).toBeInTheDocument();
+    expect(screen.queryByText('Setup Kamus Yomitan Sukses...!')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-dictionary-continue')).not.toBeInTheDocument();
+
+    act(() => client.emit({ phase: 'extracting', percent: 100 }));
+    expect(screen.getByText('Setup Kamus Yomitan Sedang di-proses...')).toBeInTheDocument();
+    expect(screen.queryByText('Setup Kamus Yomitan Sukses...!')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-dictionary-continue')).not.toBeInTheDocument();
+
+    act(() => client.emit({ phase: 'importing', percent: 100 }));
+    expect(screen.getByText('Setup Kamus Yomitan Sedang di-proses...')).toBeInTheDocument();
+    expect(screen.queryByText('Setup Kamus Yomitan Sukses...!')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-dictionary-continue')).not.toBeInTheDocument();
+
+    act(() => client.emit({ phase: 'done', percent: 100 }));
+    expect(await screen.findByText('Setup Kamus Yomitan Sukses...!')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-dictionary-continue')).toBeInTheDocument();
+    expect(onFinish).not.toHaveBeenCalled();
+  });
+
+  it('skips the confirm screen and finishes home when a dictionary already exists', async () => {
+    const client = makeClient({ hasDictionary: true });
+    const onFinish = vi.fn();
+    const { container } = render(
+      <DictionarySetupStep copy={idCopy} client={client} onFinish={onFinish} />,
+    );
+
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByText('Mau Import Kamus Yomitan untuk Pemula?')).not.toBeInTheDocument();
+    expect(client.start).not.toHaveBeenCalled();
+  });
+
   it('skips the install and leaves when Skip is pressed', async () => {
     const client = makeClient();
     const onFinish = vi.fn();
@@ -153,6 +199,21 @@ describe('onboarding flow with the dictionary step', () => {
 
     fireEvent.click(screen.getByTestId('onboarding-dictionary-skip'));
     expect(navigate).toHaveBeenCalledWith('/');
+  });
+
+  it('goes straight home from the password step when a dictionary already exists', async () => {
+    const client = makeClient({ hasDictionary: true });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} dictionaryClient={client} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    fireEvent.change(screen.getByLabelText('Nama Pengguna'), { target: { value: 'agent' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(screen.queryByText('Mau Import Kamus Yomitan untuk Pemula?')).not.toBeInTheDocument();
+    expect(client.start).not.toHaveBeenCalled();
   });
 
   it('goes straight home from the password step when the link probe is false', async () => {

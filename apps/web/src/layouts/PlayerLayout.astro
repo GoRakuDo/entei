@@ -28,6 +28,7 @@ import '@styles/settings.css';
 import '@styles/modules.css';
 import SeoHead from '@components/SeoHead.astro';
 import TopBar from '@components/home/TopBar.astro';
+import BootCover from '@components/BootCover.astro';
 import TitleBar from '@components/layout/TitleBar.astro';
 import { EnteiToaster } from '@components/EizouToaster';
 import { EnteiModuleOverlays } from '@/features/modules/module-overlays';
@@ -118,6 +119,7 @@ const dictionary: Dictionary = getDictionary(locale);
     </script>
   </head>
   <body>
+    <BootCover />
     <TitleBar
       dictionary={dictionary}
       showSettingsToggle={Astro.url.pathname.startsWith('/settings')}

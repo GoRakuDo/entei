@@ -68,6 +68,7 @@ import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-a
 import { reclaimProfileHandleOnce } from '@/features/player/profile/handle-reclaim';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
+import { dispatchAppReady } from '@/features/boot/boot-cover';
 import {
   readHistoryIndex,
   withHistoryIndex,
@@ -389,6 +390,8 @@ export default function TimelineFeed({
   const pullDistanceRef = useRef(0);
   const refreshingRef = useRef(false);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Boot cover release signal: sent once after identity + first feed paint. */
+  const appReadySentRef = useRef(false);
 
   /** Re-sync the feed from storage and reset the clock behind the time labels. */
   const syncFromStorage = useCallback(async () => {
@@ -501,6 +504,15 @@ export default function TimelineFeed({
       cancelled = true;
     };
   }, [syncFromStorage]);
+
+  // Boot cover: release only after the identity gate settled on 'show' AND the
+  // initial feed state has been read (`now` is set by syncFromStorage together
+  // with the first posts). A redirect keeps the cover up through navigation.
+  useEffect(() => {
+    if (onboardingGate !== 'show' || now === null || appReadySentRef.current) return;
+    appReadySentRef.current = true;
+    dispatchAppReady();
+  }, [onboardingGate, now]);
 
   useEffect(() => {
     const handler = (event: Event) => {

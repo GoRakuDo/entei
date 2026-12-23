@@ -23,10 +23,17 @@
  *   round trip never leaves a second rAF loop running.
  * - Canvas2D fallback consumes the same instance array when WebGL2 is absent.
  */
+/** Optional element id. Two instances can coexist (a page's own field plus the
+ *  boot cover's); the script drives every `canvas.entei-onboarding-field`. */
+interface Props {
+  id?: string;
+}
+
+const { id = 'entei-onboarding-field' } = Astro.props;
 ---
 
 <canvas
-  id="entei-onboarding-field"
+  id={id}
   class="entei-onboarding-field"
   aria-hidden="true"
   data-entei-field-mode="pending"
@@ -47,7 +54,6 @@
 <script>
   type Rgb = [number, number, number];
 
-  const CANVAS_ID = 'entei-onboarding-field';
   const MAX_DEVICE_PIXEL_RATIO = 2;
   const TAU = 6.283185307179586;
 
@@ -810,11 +816,11 @@ void main() {
   }
 
   // ---------------------------------------------------------------------------
-  // Boot / teardown (one loop per document, ClientRouter-safe)
+  // Boot / teardown (one loop per canvas, ClientRouter-safe)
   // ---------------------------------------------------------------------------
 
-  /** Holds the teardown of the live loop. On `window` (not a module binding) so
-   *  a second execution of this script still sees — and stops — the first. */
+  /** Holds the teardown of every live loop. On `window` (not a module binding)
+   *  so a second execution of this script still sees — and stops — the first. */
   const STOP_KEY = '__enteiOnboardingFieldStop';
   type StopStore = Record<string, (() => void) | undefined>;
 
@@ -828,9 +834,14 @@ void main() {
   function initField(): void {
     // Double-loop guard: always stop the previous generation first.
     stopField();
-    const canvas = document.getElementById(CANVAS_ID);
-    if (!(canvas instanceof HTMLCanvasElement)) return;
-    (window as unknown as StopStore)[STOP_KEY] = startField(canvas);
+    const canvases = Array.from(
+      document.querySelectorAll<HTMLCanvasElement>(`canvas.entei-onboarding-field`),
+    );
+    if (canvases.length === 0) return;
+    const stops = canvases.map((canvas) => startField(canvas));
+    (window as unknown as StopStore)[STOP_KEY] = () => {
+      for (const stop of stops) stop();
+    };
   }
 
   // ClientRouter: stop BEFORE the old DOM is swapped out, then re-init on the
