@@ -402,8 +402,10 @@ export class FreenetIdentityBackupClient {
     settle?.(opened);
   }
 
-  /** The node dropped us: the next call reconnects. */
+  /** The node dropped us (or the connect failed): wake any open() waiter
+   *  immediately with `false` instead of letting it wait out the timeout. */
   private drop(): void {
+    this.settle(false);
     const api = this.api;
     this.api = null;
     this.opening = null;

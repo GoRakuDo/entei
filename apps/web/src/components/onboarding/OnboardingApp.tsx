@@ -80,6 +80,13 @@ import '@styles/onboarding.css';
 type Step = 'welcome' | 'account' | 'restore' | 'dictionary';
 
 const MIN_PASSWORD_LENGTH = 8;
+/**
+ * Cap on the fresh-device backup probe (parallel to the new-account step). The
+ * WS client already settles immediately when the socket is refused or closed;
+ * this only bounds a node that accepts the socket and then goes silent, so the
+ * step can still flip to "Welcome back" without holding anything back.
+ */
+const FREENET_IDENTITY_BACKUP_PROBE_TIMEOUT_MS = 1500;
 const BRAND_NAME = 'ENTEI';
 // Mock Discord identity (browser build only — inside Tauri the real OAuth2
 // identity replaces it; see `discord_oauth_start`).
@@ -219,6 +226,10 @@ export function OnboardingApp({
   const firstFieldRef = useRef<HTMLInputElement | null>(null);
   /** Boot cover release signal: sent once the identity probe settled. */
   const appReadySentRef = useRef(false);
+  /** Bumped per fresh-device backup probe so a stale answer never flips the step. */
+  const backupProbeRef = useRef(0);
+  /** Set once onboarding has left for Home (a late probe must not touch the step). */
+  const finishedRef = useRef(false);
 
   useEffect(() => {
     // The step change replaces the button that was pressed, so focus would fall
@@ -294,6 +305,12 @@ export function OnboardingApp({
    * Auto-detect after sign-in/continue: an identity on disk means the reader is
    * coming back and only needs the password; none means a fresh account. A
    * failed status probe falls back to `new` (fail-soft).
+   *
+   * A fresh device may also have this Discord account's encrypted identity
+   * backed up on Freenet. That probe is NOT awaited: the new-account form shows
+   * immediately and the backup runs in parallel — only a backup that arrives
+   * within the short cap flips the step to the "Welcome back" restore variant,
+   * so an unreachable node never holds the step back.
    */
   const enterByIdentityStatus = async (profile: DiscordIdentity | null) => {
     const status = await fetchFreenetIdentityStatus();
@@ -301,13 +318,31 @@ export function OnboardingApp({
       enterAccountStep(profile, 'restore');
       return;
     }
-    // No local identity: a fresh device (Android) may still have this Discord
-    // account's encrypted identity backed up on Freenet. A reachable backup
-    // opens the "Welcome back" password step; otherwise the new-account form.
+    enterAccountStep(profile, 'new');
     const discordUserId = readDiscordUserId();
-    const backup =
-      discordUserId !== null ? await fetchIdentityBackup(discordUserId) : null;
-    enterAccountStep(profile, backup !== null ? 'restore' : 'new', backup !== null);
+    if (discordUserId === null) return;
+    const token = ++backupProbeRef.current;
+    void (async () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const timedOut = new Promise<null>((resolve) => {
+          timer = setTimeout(
+            () => resolve(null),
+            FREENET_IDENTITY_BACKUP_PROBE_TIMEOUT_MS,
+          );
+        });
+        const backup = await Promise.race([
+          fetchIdentityBackup(discordUserId).catch(() => null),
+          timedOut,
+        ]);
+        if (backup === null) return;
+        if (token !== backupProbeRef.current) return;
+        if (finishedRef.current || identityPendingRef.current) return;
+        enterAccountStep(profile, 'restore', true);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    })();
   };
 
   /**
@@ -406,9 +441,10 @@ export function OnboardingApp({
           await unlockFreenetIdentity(password);
         }
         // Discord-linked: publish the encrypted identity to the backup contract
-        // (once — an unchanged backup is skipped). Fail-soft: the runtime never
-        // throws, and onboarding never waits on a missing node to finish.
-        await publishStoredIdentityBackup().catch(() => undefined);
+        // (once — an unchanged backup is skipped). Fail-soft and detached: the
+        // runtime never throws, and onboarding never waits on a missing node
+        // to finish.
+        void publishStoredIdentityBackup().catch(() => undefined);
         clearErrors();
         finishOnboarding();
       } catch {
@@ -477,6 +513,7 @@ export function OnboardingApp({
    * is skipped synchronously and navigation is immediate.
    */
   const finishOnboarding = () => {
+    finishedRef.current = true;
     clearErrors();
     if (dictionaryClient.supported()) {
       setStep('dictionary');

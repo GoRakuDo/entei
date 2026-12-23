@@ -419,4 +419,32 @@ describe('FreenetIdentityBackupClient', () => {
     const updateRefused = build(null, { updateOk: false });
     expect(await updateRefused.client.publishBackupState(INSTANCE, backupState())).toBe(false);
   });
+
+  it('settles the connect wait immediately on onErr / onClose (never waits out the timeout)', async () => {
+    const silentNode = (fail: 'onErr' | 'onClose') => {
+      const factory = (_url: string, handler: { onErr: () => void; onClose: () => void }) => {
+        // The node refuses the connect right after the socket is created.
+        setTimeout(() => (fail === 'onErr' ? handler.onErr() : handler.onClose()), 0);
+        return {
+          get: async () => ({ state: encode(null) }),
+          put: async () => ({}),
+          update: async () => ({ summary: [] }),
+          disconnect: async () => undefined,
+        } as unknown as FreenetIdentityBackupConnection;
+      };
+      const c = new FreenetIdentityBackupClient({
+        url: 'ws://127.0.0.1:7509/v1/contract/command',
+        createConnection: factory as never,
+      });
+      clients.push(c);
+      return c;
+    };
+
+    for (const fail of ['onErr', 'onClose'] as const) {
+      const startedAt = Date.now();
+      expect(await silentNode(fail).getBackupState(INSTANCE)).toBeNull();
+      // Well under FREENET_TIMELINE_CONNECT_TIMEOUT_MS (5s).
+      expect(Date.now() - startedAt).toBeLessThan(500);
+    }
+  });
 });

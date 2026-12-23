@@ -785,6 +785,60 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(backupRuntime.publishStoredIdentityBackup).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves for Home without waiting on a backup publish that never answers', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      freenet_identity_unlock: () => STATUS,
+    });
+    // A node that accepts the publish and never answers it.
+    backupRuntime.publishStoredIdentityBackup.mockImplementation(
+      () => new Promise(() => {}) as never,
+    );
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    const startedAt = Date.now();
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(backupRuntime.publishStoredIdentityBackup).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the new-account form without waiting on a hanging backup probe', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    // A silent node: the fresh-device backup lookup never answers.
+    backupRuntime.fetchIdentityBackup.mockImplementation(
+      () => new Promise(() => {}) as never,
+    );
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    const startedAt = Date.now();
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+    // The form still works while the probe is pending.
+    submitAccountForm('correct horse battery');
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+  });
+
   it('opens the password step from a Discord-keyed backup on a fresh device and restores it', async () => {
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
