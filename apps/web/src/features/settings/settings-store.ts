@@ -52,6 +52,7 @@ export const SETTINGS_STORAGE_KEYS: readonly string[] = [
   'entei.preferences.v1', // UI language (i18n/preferences.ts PREFERENCES_KEY)
   'entei.settings.moduleExpanded', // /settings/ Modules accordion (SettingsApp.tsx)
   'entei.settings.sidebarCollapsed', // /settings/ desktop sidebar rail (SettingsApp.tsx)
+  'entei.freenet.share-pct.v1', // Settings > Umum Freenet share size (freenet-share-prefs.ts)
 ] as const;
 
 function dbKey(localStorageKey: string): string {

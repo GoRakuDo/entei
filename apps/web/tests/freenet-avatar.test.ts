@@ -15,6 +15,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import {
   FREENET_AVATAR_ATTEMPTS,
+  FREENET_AVATAR_MAX_EDGE,
   FREENET_AVATAR_MIME,
   FreenetAvatarUrls,
   applyCachedAvatars,
@@ -135,10 +136,11 @@ describe('fitAvatarToBudget (the encode ladder)', () => {
     expect(seen).toEqual([...FREENET_AVATAR_ATTEMPTS]);
   });
 
-  it('drops the edge before the quality, and returns the rung that fit', async () => {
+  it('drops quality at the ceiling first, and returns the rung that fit', async () => {
     const seen: AvatarAttempt[] = [];
     // The first rung is over the cap, the second one fits: the result must name
-    // the SECOND rung, not the first.
+    // the SECOND rung, not the first — at 1024 px the second rung is the same
+    // edge with a lower quality.
     const fitted = await fitAvatarToBudget((attempt) => {
       seen.push(attempt);
       const index = seen.length - 1;
@@ -146,7 +148,8 @@ describe('fitAvatarToBudget (the encode ladder)', () => {
     });
     expect(fitted?.edge).toBe(FREENET_AVATAR_ATTEMPTS[1]?.maxEdge);
     expect(seen).toHaveLength(2);
-    expect(seen[1]?.maxEdge).toBeLessThan(seen[0]?.maxEdge ?? 0);
+    expect(seen[1]?.maxEdge).toBe(seen[0]?.maxEdge);
+    expect(seen[1]?.quality).toBeLessThan(seen[0]?.quality ?? 1);
   });
 
   it('skips a rung the encoder cannot produce instead of aborting', async () => {
@@ -179,6 +182,27 @@ describe('fitAvatarToBudget (the encode ladder)', () => {
     expect(
       await fitAvatarToBudget(() => Promise.reject(new Error('boom'))),
     ).toBeNull();
+  });
+
+  it('starts at the 1024 px ceiling and drops quality before the edge', () => {
+    // Every rung stays within the 1024 px ceiling.
+    expect(FREENET_AVATAR_MAX_EDGE).toBe(1024);
+    for (const attempt of FREENET_AVATAR_ATTEMPTS) {
+      expect(attempt.maxEdge).toBeLessThanOrEqual(1024);
+    }
+    // The first rung is the full 1024 px ceiling at high quality.
+    expect(FREENET_AVATAR_ATTEMPTS[0]).toEqual({ maxEdge: 1024, quality: 0.9 });
+    // While the edge stays 1024, quality only ever drops (compression first).
+    const fullSize = FREENET_AVATAR_ATTEMPTS.filter((a) => a.maxEdge === 1024);
+    expect(fullSize.length).toBeGreaterThan(1);
+    for (let i = 1; i < fullSize.length; i += 1) {
+      expect(fullSize[i]!.quality).toBeLessThan(fullSize[i - 1]!.quality);
+    }
+    // Edge never increases down the ladder once it starts shrinking.
+    const edges = FREENET_AVATAR_ATTEMPTS.map((a) => a.maxEdge);
+    for (let i = 1; i < edges.length; i += 1) {
+      expect(edges[i]!).toBeLessThanOrEqual(edges[i - 1]!);
+    }
   });
 });
 
@@ -415,6 +439,7 @@ describe('shareLocalAvatar (own avatar → 64 KiB)', () => {
 
   it('shrinks until it fits, and stops at the first rung that does', async () => {
     host = installFakeHost({
+      edge: 4096,
       // 70 KB until the edge drops to 128 px, then 30 KB.
       encode: (canvas) => ({ bytes: new Uint8Array(canvas.width > 128 ? 70_000 : 30_000) }),
     });
@@ -423,8 +448,26 @@ describe('shareLocalAvatar (own avatar → 64 KiB)', () => {
     if (result.kind !== 'shared') throw new Error('expected a shared avatar');
     expect(result.edge).toBe(128);
     expect(result.bytes).toBe(30_000);
-    // 256, 192, then 128 — the ladder stepped down twice and stopped.
-    expect(host.attempts().map((attempt) => attempt.maxEdge)).toEqual([256, 192, 128]);
+    // The ladder walked down to the first 128 px rung and stopped there.
+    const firstFit = FREENET_AVATAR_ATTEMPTS.findIndex((attempt) => attempt.maxEdge <= 128);
+    expect(host.attempts().map((attempt) => attempt.maxEdge)).toEqual(
+      FREENET_AVATAR_ATTEMPTS.slice(0, firstFit + 1).map((attempt) => attempt.maxEdge),
+    );
+  });
+
+  it('caps a 4096 px source at 1024 px and keeps the shared bytes under 64 KiB', async () => {
+    host = installFakeHost({
+      edge: 4096,
+      encode: () => ({ bytes: new Uint8Array(40_000) }),
+    });
+    const result = await shareLocalAvatar(dataUrl);
+    expect(result.kind).toBe('shared');
+    if (result.kind !== 'shared') throw new Error('expected a shared avatar');
+    // The first attempt never asks for more than 1024 px, and a 4096 px source
+    // is scaled to fit the ceiling rather than kept at full size.
+    expect(host.attempts()[0]?.maxEdge).toBe(1024);
+    expect(result.edge).toBeLessThanOrEqual(1024);
+    expect(result.bytes).toBeLessThanOrEqual(FREENET_MAX_AVATAR_BYTES);
   });
 
   it('reports a picture that cannot be fitted instead of publishing it', async () => {
@@ -460,7 +503,7 @@ describe('shareLocalAvatar (own avatar → 64 KiB)', () => {
       encode: () => ({ bytes: new Uint8Array(4_000) }),
     });
     await shareLocalAvatar(dataUrl);
-    // The first rung asks for 256 px but the source is 64 px.
+    // The first rung asks for 1024 px but the source is 64 px.
     expect(host.attempts()[0]?.maxEdge).toBe(64);
   });
 });

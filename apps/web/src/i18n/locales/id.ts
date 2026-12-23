@@ -506,6 +506,12 @@ export const id: Dictionary = {
     selectLabel: 'Bahasa',
     comboboxLabel: 'Pilih bahasa',
   },
+  freenetShare: {
+    title: 'Berbagi Freenet',
+    sizeLabel: 'Ukuran berbagi Freenet',
+    sizeDescription:
+      'Persentase ruang penyimpanan kosong yang dibagikan ke Freenet. Minimal 0,1%, bawaan 0,25%. Berlaku saat node Freenet dimulai berikutnya.',
+  },
   playerPage: {
     title: 'Player — Tahap berikutnya',
     lead: 'Ruang Player hadir pada Phase 1. Saat ini tidak ada media yang diputar di sini.',

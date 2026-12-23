@@ -106,6 +106,24 @@ const IDENTITY_ID_LEN: usize = 32;
 /// secrets, database and wasmtime compile cache.
 const NODE_DIR_NAME: &str = "freenet-node";
 
+/// KV key holding the Freenet share size (percent of free storage).
+///
+/// The web Settings page writes localStorage key `entei.freenet.share-pct.v1`
+/// and the hybrid settings store mirrors it to SQLite as `settings:<key>` —
+/// this constant is the exact key the node reads at startup.
+const SHARE_PCT_KV_KEY: &str = "settings:entei.freenet.share-pct.v1";
+
+/// Default share of free storage, in percent (matches
+/// `FREENET_SHARE_PCT_DEFAULT` in `freenet-share-prefs.ts`).
+const SHARE_PCT_DEFAULT: f64 = 0.25;
+
+/// Lowest allowed share; values below clamp up so Freenet is never locked out
+/// of storage entirely.
+const SHARE_PCT_MIN: f64 = 0.1;
+
+/// Highest allowed share, in percent.
+const SHARE_PCT_MAX: f64 = 100.0;
+
 /// First retry delay; doubles per consecutive failure (1, 2, 4, 8, …).
 const BASE_BACKOFF_SECS: u64 = 1;
 
@@ -147,6 +165,152 @@ impl NodeDirs {
             log: root.join("logs"),
         }
     }
+}
+
+/// Clamp a raw share percentage into [`SHARE_PCT_MIN`]..=[`SHARE_PCT_MAX`].
+///
+/// Non-finite input falls back to the default, matching the web store.
+fn clamp_share_pct(value: f64) -> f64 {
+    if !value.is_finite() {
+        return SHARE_PCT_DEFAULT;
+    }
+    value.clamp(SHARE_PCT_MIN, SHARE_PCT_MAX)
+}
+
+/// Parse the stored percentage string (the web stores a plain number).
+///
+/// Absent / empty / unparseable values fall back to the default and
+/// out-of-range values clamp, so a stale or hand-edited KV row can never
+/// produce a negative or zero budget.
+fn parse_share_pct(raw: Option<&str>) -> f64 {
+    match raw {
+        Some(text) => match text.trim().parse::<f64>() {
+            Ok(parsed) => clamp_share_pct(parsed),
+            Err(_) => SHARE_PCT_DEFAULT,
+        },
+        None => SHARE_PCT_DEFAULT,
+    }
+}
+
+/// Bytes of the free space on `available_bytes` that are handed to Freenet.
+///
+/// `0` means "could not measure / no budget": the caller then leaves the node
+/// on its own defaults rather than pinning a zero cap.
+fn hosting_budget_bytes(available_bytes: u64, share_pct: f64) -> u64 {
+    if available_bytes == 0 {
+        return 0;
+    }
+    let pct = clamp_share_pct(share_pct);
+    let raw = available_bytes as f64 * (pct / 100.0);
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    if raw >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        raw as u64
+    }
+}
+
+/// Read the saved share percentage from the embedded KV store.
+///
+/// The database plugin's state is registered before the app setup runs; if it
+/// is missing (a host without the plugin, or a read failure) the default
+/// applies — the node must never fail to start over a setting.
+fn read_share_pct(app: &AppHandle) -> f64 {
+    let Some(state) = app.try_state::<tauri_plugin_database::DbState>() else {
+        return SHARE_PCT_DEFAULT;
+    };
+    match state.kv_get(SHARE_PCT_KV_KEY) {
+        Ok(raw) => parse_share_pct(raw.as_deref()),
+        Err(error) => {
+            report(
+                app,
+                "share_pct_unreadable",
+                serde_json::json!({ "error": error }),
+            );
+            SHARE_PCT_DEFAULT
+        }
+    }
+}
+
+/// Bytes the volume holding `path` still has available, or 0 when the platform
+/// cannot be asked.
+///
+/// `std` has no stable free-space call, so each platform's own one is used (a
+/// few lines of FFI rather than a crate for one number). Same implementation
+/// as the dictionary storage meter in `tauri-plugin-modules/src/yomitan.rs`.
+fn available_disk_bytes(path: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        windows_available_bytes(path)
+    }
+    #[cfg(unix)]
+    {
+        unix_available_bytes(path).unwrap_or(0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        0
+    }
+}
+
+/// `GetDiskFreeSpaceExW`'s caller-available byte count for `path`.
+#[cfg(windows)]
+fn windows_available_bytes(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut available: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the first out
+    // pointer writes a real `u64`, and the two this function does not need are
+    // documented as optional (null is allowed).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        available
+    }
+}
+
+/// `statvfs`'s caller-available byte count for `path` (Linux, Android, macOS).
+#[cfg(unix)]
+fn unix_available_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is NUL-terminated, and `statvfs` only writes into the
+    // zeroed struct this function owns.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    let block = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    };
+    Some(u64::from(stats.f_bavail) * u64::from(block))
 }
 
 /// Delay before the next start attempt after `failures` consecutive failures.
@@ -310,6 +474,26 @@ async fn run(
     use freenet::config::ConfigArgs;
     use freenet::local_node::OperationMode;
 
+    // Freenet share size (% of free storage): the Settings page saves it in the
+    // KV store; turn it into the node's disk-budget knobs. `max_hosting_disk`
+    // caps contract state + WASM code + compile cache together, and
+    // `hosting_disk_pct` is the node's own fraction of reachable disk — passing
+    // both makes the budget exactly `share_pct` % of the free space measured
+    // here. They are passed explicitly on every start so a stale value persisted
+    // in config.toml from an earlier run cannot pin an old budget.
+    let share_pct = read_share_pct(app);
+    let available_bytes = available_disk_bytes(&dirs.data);
+    let hosting_budget = hosting_budget_bytes(available_bytes, share_pct);
+    report(
+        app,
+        "node_hosting_budget",
+        serde_json::json!({
+            "share_pct": share_pct,
+            "available_bytes": available_bytes,
+            "hosting_budget_bytes": hosting_budget,
+        }),
+    );
+
     // `ConfigArgs::default()` is the "operator said nothing" state; everything
     // below is what `freenet local --config-dir … --data-dir …` resolves to.
     let mut args = ConfigArgs::default();
@@ -323,6 +507,10 @@ async fn run(
     args.config_paths.config_dir = Some(dirs.config);
     args.config_paths.data_dir = Some(dirs.data);
     args.config_paths.log_dir = Some(dirs.log.clone());
+    if hosting_budget > 0 {
+        args.hosting_disk_pct = Some(clamp_share_pct(share_pct) / 100.0);
+        args.max_hosting_disk = Some(hosting_budget);
+    }
 
     let config = args.build().await?;
     let socket = config.ws_api.clone();
@@ -726,6 +914,49 @@ fn report(app: &AppHandle, event: &str, data: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_pct_defaults_to_a_quarter_percent() {
+        assert_eq!(SHARE_PCT_DEFAULT, 0.25);
+        assert_eq!(SHARE_PCT_MIN, 0.1);
+        assert_eq!(parse_share_pct(None), 0.25);
+        assert_eq!(parse_share_pct(Some("")), 0.25);
+        assert_eq!(parse_share_pct(Some("not-a-number")), 0.25);
+        assert_eq!(parse_share_pct(Some("0.25")), 0.25);
+    }
+
+    #[test]
+    fn share_pct_below_the_minimum_clamps_up_and_above_the_max_clamps_down() {
+        assert_eq!(clamp_share_pct(0.1), 0.1);
+        assert_eq!(clamp_share_pct(0.09), 0.1);
+        assert_eq!(clamp_share_pct(0.0), 0.1);
+        assert_eq!(clamp_share_pct(-5.0), 0.1);
+        assert_eq!(clamp_share_pct(100.0), 100.0);
+        assert_eq!(clamp_share_pct(250.0), 100.0);
+        assert_eq!(clamp_share_pct(f64::NAN), SHARE_PCT_DEFAULT);
+        assert_eq!(clamp_share_pct(f64::INFINITY), SHARE_PCT_DEFAULT);
+        // A stored value below the floor reads back at the floor, not the default.
+        assert_eq!(parse_share_pct(Some("0.05")), 0.1);
+        assert_eq!(parse_share_pct(Some("0.5")), 0.5);
+    }
+
+    #[test]
+    fn hosting_budget_is_the_share_of_free_space() {
+        // 1 TB free at the default 0.25 % = 2.5 GB.
+        assert_eq!(hosting_budget_bytes(1_000_000_000_000, 0.25), 2_500_000_000);
+        // The 0.1 % floor also binds the computed budget.
+        assert_eq!(hosting_budget_bytes(1_000_000_000_000, 0.01), 1_000_000_000);
+        // An unreadable free-space probe leaves the node on its own defaults.
+        assert_eq!(hosting_budget_bytes(0, 0.25), 0);
+    }
+
+    #[test]
+    fn share_pct_kv_key_matches_the_web_store() {
+        // `apps/web/src/features/settings/freenet-share-prefs.ts` writes
+        // localStorage `entei.freenet.share-pct.v1`; settings-store mirrors it
+        // to SQLite with the `settings:` prefix.
+        assert_eq!(SHARE_PCT_KV_KEY, "settings:entei.freenet.share-pct.v1");
+    }
 
     #[test]
     fn node_dirs_all_live_under_the_app_owned_root() {

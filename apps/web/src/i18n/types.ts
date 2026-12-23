@@ -580,6 +580,11 @@ export interface Dictionary {
     /** Label for the desktop Language Combobox trigger */
     comboboxLabel: string;
   };
+  freenetShare: {
+    title: string;
+    sizeLabel: string;
+    sizeDescription: string;
+  };
   playerPage: {
     title: string;
     lead: string;

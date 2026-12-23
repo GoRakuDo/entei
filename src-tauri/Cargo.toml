@@ -124,6 +124,12 @@ freenet-stdlib = "0.12.4"
 android_logger = { version = "0.15", default-features = false }
 log = "0.4"
 
+# Free-space query behind the Freenet share-size setting (`statvfs`). Windows
+# asks kernel32 directly and needs nothing here; libc is already in the graph
+# on every Unix-shaped build (Android/Linux/macOS).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 strip = true
 lto = "thin"

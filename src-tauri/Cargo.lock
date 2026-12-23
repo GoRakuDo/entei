@@ -2026,6 +2026,7 @@ dependencies = [
  "freenet-crypto",
  "freenet-stdlib",
  "getrandom 0.3.4",
+ "libc",
  "log",
  "open",
  "reqwest 0.12.28",

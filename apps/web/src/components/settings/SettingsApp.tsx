@@ -38,6 +38,7 @@ import { AnkiCardManagementsCard } from '@/components/settings/AnkiCardManagemen
 import { AnkiDenChouInstallerCard } from '@/components/settings/AnkiDenChouInstallerCard';
 import { AnkiFieldProfilesCard } from '@/components/settings/AnkiFieldProfilesCard';
 import { AnkiMiscellaneousCard } from '@/components/settings/AnkiMiscellaneousCard';
+import { FreenetShareCard } from '@/components/settings/FreenetShareCard';
 import {
   ArrowLeft,
   Blocks,
@@ -862,6 +863,9 @@ export function SettingsApp({
                 selectLabel={dict.language.selectLabel}
               />
             </section>
+
+            {/* Freenet share size (% of free storage) */}
+            <FreenetShareCard dict={dict.freenetShare} />
 
             {/* Keyboard shortcuts reference */}
             <section className="entei-settings-section-card">

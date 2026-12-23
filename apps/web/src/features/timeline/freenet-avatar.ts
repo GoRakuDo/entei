@@ -3,19 +3,22 @@
  * ---------------------------------------------------------------------------
  * A profile state carries its avatar as base64 with a **64 KiB decoded** cap
  * (`MAX_AVATAR_BYTES` in `crates/entei-freenet-profile-contract/src/lib.rs`).
- * The local profile allows a 200 KiB / 256 px upload, so the two budgets differ
- * and the image has to be re-encoded before it is published — this module owns
- * that re-encode and the reverse trip (cached bytes → a URL the DOM can show).
+ * The local profile allows a 200 KiB upload, so the two budgets differ and the
+ * image has to be re-encoded before it is published — this module owns that
+ * re-encode and the reverse trip (cached bytes → a URL the DOM can show).
  *
  * ## Two halves, one cap
  *
  * - **Out** ([`fitAvatarToBudget`] + [`shareLocalAvatar`]): decode the chosen
- *   image, then walk a ladder of (longest edge, quality) attempts, largest and
- *   highest quality first, and keep the FIRST encoding that fits the cap. The
- *   ladder exists because the size of a WebP is not predictable from the pixel
- *   count: a photo and a flat colour at the same 128 px differ by an order of
- *   magnitude, so guessing one fixed setting would either waste the budget or
- *   silently fail for half the images.
+ *   image, clamp it to the 1024 px ceiling, then walk a ladder of (longest
+ *   edge, quality) attempts, largest and highest quality first, and keep the
+ *   FIRST encoding that fits the cap. The ladder exists because the size of a
+ *   WebP is not predictable from the pixel count: a photo and a flat colour at
+ *   the same edge differ by an order of magnitude, so guessing one fixed
+ *   setting would either waste the budget or silently fail for half the
+ *   images. A 1024 px source is squeezed by dropping quality first and only
+ *   then by lowering the edge, so a detailed picture stays as sharp as 64 KiB
+ *   allows instead of being crushed to a thumbnail before quality is touched.
  * - **In** ([`decodeSharedAvatar`] + [`FreenetAvatarUrls`]): a received base64
  *   string becomes bytes (fail-closed at the cap) and then one object URL per
  *   author. The URL is cached because the feed re-renders constantly: creating a
@@ -24,7 +27,7 @@
  * ## Why no dependency
  *
  * `createImageBitmap` + a 2D canvas + `canvas.toBlob` are the browser's own
- * decoder and encoder; adding an image library to resize one 256 px thumbnail
+ * decoder and encoder; adding an image library to resize one avatar
  * would be a whole dependency for a call the platform already makes.
  *
  * Everything that touches the DOM is behind a `typeof` guard, so importing this
@@ -36,17 +39,36 @@
 import { FREENET_MAX_AVATAR_BYTES } from './freenet-limits';
 
 /**
+ * The longest edge any attempt may request, in px. A larger source is scaled
+ * down to this ceiling first (never upscaled), then compressed by the ladder
+ * below until it fits `FREENET_MAX_AVATAR_BYTES`.
+ */
+export const FREENET_AVATAR_MAX_EDGE = 1024;
+
+/**
  * The encode ladder, tried in order until one attempt fits the cap.
  *
- * The first attempt is the design's "WebP 128 px 程度" budget with room to
- * spare (256 px at high quality fits most portraits under 64 KiB), and each
- * later step drops either the edge or the quality — never both at once, so the
- * result stays as sharp as the budget allows. Seven attempts is a few hundred
- * milliseconds in the worst case and stops a 4K source from being re-encoded
- * forever.
+ * The first rungs keep the full 1024 px ceiling and drop QUALITY first (0.9 →
+ * 0.35), so a detailed source is compressed rather than crushed to a tiny
+ * thumbnail; only when even a low-quality 1024 px encode is over budget does
+ * the edge step down (768 → 512 → 384), then the earlier 256 → 64 px rungs
+ * remain as the last resort for stubborn images. The total is 18 attempts — a
+ * few hundred milliseconds in the worst case — and stops a 4K source from
+ * being re-encoded forever.
  */
 export const FREENET_AVATAR_ATTEMPTS: readonly AvatarAttempt[] = [
+  { maxEdge: 1024, quality: 0.9 },
+  { maxEdge: 1024, quality: 0.8 },
+  { maxEdge: 1024, quality: 0.65 },
+  { maxEdge: 1024, quality: 0.5 },
+  { maxEdge: 1024, quality: 0.35 },
+  { maxEdge: 768, quality: 0.7 },
+  { maxEdge: 768, quality: 0.5 },
+  { maxEdge: 512, quality: 0.75 },
+  { maxEdge: 512, quality: 0.55 },
+  { maxEdge: 384, quality: 0.75 },
   { maxEdge: 256, quality: 0.8 },
+  { maxEdge: 256, quality: 0.6 },
   { maxEdge: 192, quality: 0.8 },
   { maxEdge: 128, quality: 0.8 },
   { maxEdge: 128, quality: 0.6 },
@@ -390,8 +412,8 @@ function canvasToBlob(
  * Re-encode one rung of the ladder from a decoded bitmap.
  *
  * The image is centre-cropped to a square first (the hexagon clip wants a
- * square source, exactly like the local 256 px avatar) and never upscaled: a
- * 40 px source at "256 px" would only cost bytes for no visible detail.
+ * square source, exactly like the local avatar) and never upscaled: a 40 px
+ * source at "1024 px" would only cost bytes for no visible detail.
  */
 async function encodeBitmapAttempt(
   bitmap: ImageBitmap,

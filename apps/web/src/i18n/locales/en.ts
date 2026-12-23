@@ -507,6 +507,12 @@ export const en: Dictionary = {
     selectLabel: 'Language',
     comboboxLabel: 'Select language',
   },
+  freenetShare: {
+    title: 'Freenet sharing',
+    sizeLabel: 'Freenet share size',
+    sizeDescription:
+      'Percentage of free storage shared with Freenet. Minimum 0.1%, default 0.25%. Takes effect the next time the Freenet node starts.',
+  },
   playerPage: {
     title: 'Player — Next phase',
     lead: 'The Player arrives in Phase 1. No media plays here yet.',

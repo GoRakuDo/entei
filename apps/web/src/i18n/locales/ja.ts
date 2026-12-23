@@ -504,6 +504,12 @@ export const ja: Dictionary = {
     selectLabel: '言語',
     comboboxLabel: '言語を選択',
   },
+  freenetShare: {
+    title: 'Freenet 共有',
+    sizeLabel: 'Freenet 共有サイズ',
+    sizeDescription:
+      'ストレージの空き容量のうち Freenet と共有する割合（%）。最小 0.1%、デフォルト 0.25%。次回の Freenet ノード起動時に反映されます。',
+  },
   playerPage: {
     title: 'Player — 次のPhase',
     lead: 'PlayerはPhase 1で追加します。今はここでメディアは再生できません。',

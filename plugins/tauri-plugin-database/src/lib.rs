@@ -33,6 +33,18 @@ impl DbState {
         let conn = store::open(path).map_err(|e| e.to_string())?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
+
+    /// Read one value from the generic KV store under the same lock the Tauri
+    /// commands use.
+    ///
+    /// Synchronous by design: the app's Rust-side settings readers (the
+    /// Freenet node supervisor, which runs on its own OS thread) need a value
+    /// at startup before any web IPC exists. Callers must not hold the lock
+    /// across await points — the guard is returned before this function does.
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.0.lock().map_err(|e| e.to_string())?;
+        store::kv_get(&conn, key).map_err(|e| e.to_string())
+    }
 }
 
 /// Run a closure against the locked connection on the blocking pool.
