@@ -25,6 +25,12 @@ export const BOOT_APP_READY_ATTR = 'data-entei-app-ready';
 export const BOOT_COMPLETE_EVENT = 'entei:boot-complete';
 export const BOOT_DONE_CLASS = 'entei-boot-done';
 export const BOOT_COVER_LEAVE_CLASS = 'entei-boot-cover--leave';
+/** sessionStorage key: set once the cover has actually been shown and released
+ *  in this window session. Every later full page load (e.g. /player/) skips
+ *  the cover entirely. Closing the window clears it, so the next launch shows
+ *  the cover again. BootCover.astro's inline script reads the same literal
+ *  before paint to hide the cover markup. */
+export const BOOT_SHOWN_STORAGE_KEY = 'entei.boot.shown';
 
 /** Minimum on-screen time so a fast load does not flash the cover. */
 export const BOOT_COVER_MIN_MS = 1000;
@@ -32,6 +38,25 @@ export const BOOT_COVER_MIN_MS = 1000;
 export const BOOT_COVER_TIMEOUT_MS = 3000;
 /** Opacity fade defined in BootCover.astro; must match its transition. */
 export const BOOT_COVER_FADE_MS = 200;
+
+/** True when this session already showed the boot cover. */
+export function isBootCoverShown(win: Window = window): boolean {
+  try {
+    return win.sessionStorage.getItem(BOOT_SHOWN_STORAGE_KEY) === '1';
+  } catch {
+    /* sessionStorage blocked — behave like a first load */
+    return false;
+  }
+}
+
+/** Record that this session showed the boot cover. */
+export function markBootCoverShown(win: Window = window): void {
+  try {
+    win.sessionStorage.setItem(BOOT_SHOWN_STORAGE_KEY, '1');
+  } catch {
+    /* sessionStorage blocked — nothing to persist */
+  }
+}
 
 /** Signal that the page's first render (and its initial data) is ready. */
 export function dispatchAppReady(win: Window = window): void {
@@ -66,9 +91,11 @@ export function startBootCover(options: StartBootCoverOptions = {}): () => void 
   if (!cover) return () => {};
   const root = doc.documentElement;
 
-  // ClientRouter swapped in the next page's body after the app already booted:
-  // this cover is a leftover, drop it without animating.
-  if (root.classList.contains(BOOT_DONE_CLASS)) {
+  // ClientRouter swapped in the next page's body after the app already booted,
+  // or this session already showed the cover on an earlier full load:
+  // this cover must never be seen, drop it without animating.
+  if (root.classList.contains(BOOT_DONE_CLASS) || isBootCoverShown(win)) {
+    root.classList.add(BOOT_DONE_CLASS);
     cover.remove();
     return () => {};
   }
@@ -106,6 +133,7 @@ export function startBootCover(options: StartBootCoverOptions = {}): () => void 
     removed = true;
     cover.remove();
     root.classList.add(BOOT_DONE_CLASS);
+    markBootCoverShown(win);
     win.dispatchEvent(new CustomEvent(BOOT_COMPLETE_EVENT));
   };
 

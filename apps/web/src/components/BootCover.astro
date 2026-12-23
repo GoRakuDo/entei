@@ -152,6 +152,25 @@ const { waitForAppReady = false } = Astro.props;
   }
 </style>
 
+{
+  /* Pre-paint guard: the cover markup below must never paint when this session
+     already showed it (every full load after the first, e.g. /player/). Same
+     contract as `BOOT_DONE_CLASS` / `BOOT_SHOWN_STORAGE_KEY` in
+     src/features/boot/boot-cover.ts; `html.entei-boot-done [data-entei-boot]`
+     above hides it immediately. */
+}
+<script is:inline>
+  (function () {
+    try {
+      if (sessionStorage.getItem('entei.boot.shown') === '1') {
+        document.documentElement.classList.add('entei-boot-done');
+      }
+    } catch (e) {
+      /* sessionStorage unavailable — show the cover as on a first load */
+    }
+  })();
+</script>
+
 <div
   class="entei-boot-cover"
   data-entei-boot
@@ -174,6 +193,8 @@ const { waitForAppReady = false } = Astro.props;
 
 <script>
   import { startBootCover } from '@/features/boot/boot-cover';
+  import { initBootPrefetch } from '@/features/boot/boot-prefetch';
 
   startBootCover();
+  initBootPrefetch();
 </script>

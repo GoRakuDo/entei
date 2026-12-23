@@ -14,6 +14,7 @@ import {
   BOOT_COVER_TIMEOUT_MS,
   BOOT_DONE_CLASS,
   BOOT_READY_EVENT,
+  BOOT_SHOWN_STORAGE_KEY,
   dispatchAppReady,
   startBootCover,
 } from '@/features/boot/boot-cover';
@@ -33,12 +34,14 @@ const flushMicrotasks = async (): Promise<void> => {
 beforeEach(() => {
   vi.useFakeTimers();
   document.body.innerHTML = '';
+  sessionStorage.clear();
   document.documentElement.classList.remove(BOOT_DONE_CLASS);
   document.documentElement.removeAttribute(BOOT_APP_READY_ATTR);
 });
 
 afterEach(() => {
   document.body.innerHTML = '';
+  sessionStorage.clear();
   document.documentElement.classList.remove(BOOT_DONE_CLASS);
   document.documentElement.removeAttribute(BOOT_APP_READY_ATTR);
   delete (document as unknown as { fonts?: unknown }).fonts;
@@ -187,6 +190,33 @@ describe('app-ready before the cover controller registers', () => {
     expect(cover.classList.contains(BOOT_COVER_LEAVE_CLASS)).toBe(true);
     vi.advanceTimersByTime(BOOT_COVER_FADE_MS);
     expect(cover.isConnected).toBe(false);
+  });
+});
+
+describe('boot cover shows once per session', () => {
+  it('records the session mark once the cover is shown and removed', () => {
+    const cover = mountCover(true);
+    startBootCover();
+    expect(sessionStorage.getItem(BOOT_SHOWN_STORAGE_KEY)).toBeNull();
+    dispatchAppReady();
+    vi.advanceTimersByTime(BOOT_COVER_MIN_MS + BOOT_COVER_FADE_MS);
+    expect(cover.isConnected).toBe(false);
+    expect(sessionStorage.getItem(BOOT_SHOWN_STORAGE_KEY)).toBe('1');
+  });
+
+  it('hides the cover immediately on a later full load in the same session', () => {
+    sessionStorage.setItem(BOOT_SHOWN_STORAGE_KEY, '1');
+    const cover = mountCover(true);
+    startBootCover();
+    // No animation, no waiting for app-ready / min duration / safety timeout.
+    expect(cover.isConnected).toBe(false);
+    expect(cover.classList.contains(BOOT_COVER_LEAVE_CLASS)).toBe(false);
+    expect(document.documentElement.classList.contains(BOOT_DONE_CLASS)).toBe(true);
+
+    // Even a cover swapped in afterwards stays hidden.
+    const next = mountCover(false);
+    startBootCover();
+    expect(next.isConnected).toBe(false);
   });
 });
 
