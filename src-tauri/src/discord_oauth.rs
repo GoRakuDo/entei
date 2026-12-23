@@ -726,6 +726,26 @@ async fn complete_sign_in(
     })
 }
 
+/// Open the authorize URL in the user's system browser.
+///
+/// Desktop uses `open` (the platform URL launcher). On Android that fails
+/// inside an app process, so the URL crosses the modules plugin's Kotlin
+/// `open_external_url` command instead, which starts an `ACTION_VIEW` intent.
+async fn open_authorize_url(app: &AppHandle, url: &str) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        tauri_plugin_modules::ankidroid::open_external_url(app, url.to_string())
+            .await
+            .map_err(|error| format!("failed to open the Discord sign-in page: {error}"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        open::that(url)
+            .map_err(|error| format!("failed to open the Discord sign-in page: {error}"))
+    }
+}
+
 /// Run the whole sign-in, logging the failure (never the secrets) to the trace
 /// journal so a broken redirect URI or a missing browser is diagnosable.
 async fn run(app: &AppHandle) -> Result<DiscordUser, String> {
@@ -735,14 +755,16 @@ async fn run(app: &AppHandle) -> Result<DiscordUser, String> {
     let url = authorize_url(&challenge, &state);
     let expected_state = state.clone();
 
-    // The blocking half (bind → open browser → serve the redirect) runs on the
-    // blocking pool: a 180 s accept loop must never occupy an async worker.
+    // Bind the redirect listener BEFORE opening the browser so the callback can
+    // never race the listener (the same order on desktop and Android).
+    let listener = TcpListener::bind(CALLBACK_BIND).map_err(|error| {
+        format!("failed to bind the Discord callback listener on {CALLBACK_BIND}: {error}")
+    })?;
+    open_authorize_url(app, &url).await?;
+
+    // The blocking half (serve the redirect) runs on the blocking pool: a 180 s
+    // accept loop must never occupy an async worker.
     let code = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let listener = TcpListener::bind(CALLBACK_BIND).map_err(|error| {
-            format!("failed to bind the Discord callback listener on {CALLBACK_BIND}: {error}")
-        })?;
-        open::that(&url)
-            .map_err(|error| format!("failed to open the Discord sign-in page: {error}"))?;
         wait_for_callback(listener, &expected_state)
     })
     .await

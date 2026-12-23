@@ -2,7 +2,9 @@ package org.gorakudo.entei.modules.ankidroid
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.view.View
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
@@ -476,6 +478,37 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
             )
         }
         if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Open an http(s) URL in the user's system browser.
+     *
+     * Args: `url: String`. Rust's `open::that` cannot launch a browser from an
+     * Android app process, so the Discord OAuth authorize page (and any other
+     * native external link) goes through an `ACTION_VIEW` intent here. Only
+     * http/https is accepted: this is a browser hand-off, never an arbitrary
+     * intent sender.
+     *
+     * Runs on the UI thread Tauri called it on (an `Intent` starts from there)
+     * and answers in the same envelope as every other command.
+     */
+    @Command
+    fun open_external_url(invoke: Invoke) {
+        try {
+            val url = invoke.getArgs().optString("url", "")
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                throw Exception("invalid url scheme")
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                // The module is not an activity: without this the launch throws.
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            invoke.resolve(successEnvelope(true))
+        } catch (error: Throwable) {
+            invoke.resolve(errorEnvelope(error.message ?: error.toString()))
+        }
     }
 
     /** Probe AnkiDroid and build the status the web layer validates. */

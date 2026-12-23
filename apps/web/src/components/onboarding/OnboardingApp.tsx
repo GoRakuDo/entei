@@ -6,8 +6,8 @@
  * `discord_oauth_start` app command and pre-fills the account step with the
  * signed-in identity. Everything else (key derivation, encrypted password
  * The flow is:
- *   - welcome (ENTEI wordmark + Discord pill; on Android a plain continue
- *     button instead — no Discord there) → account | welcome-back
+ *   - welcome (ENTEI wordmark + Discord pill; the same on desktop and Android)
+ *     → account | welcome-back
  *   - after the native Discord sign-in the step is auto-detected: an identity
  *     already on disk opens "Welcome back" (password only), none opens the
  *     new-account form
@@ -36,7 +36,7 @@ import { CircleAlert, Eye, EyeOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
-import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
+import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import { dispatchAppReady } from '@/features/boot/boot-cover';
 import {
@@ -185,9 +185,8 @@ export function OnboardingApp({
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   /**
    * Local path of the avatar the native sign-in saved (`''` when there is
-   * none — browser, Android (which keeps the mock Discord advance) and the
-   * `?mode=restore` deep link). Read back into
-   * the local profile on account creation.
+   * none — browser and the `?mode=restore` deep link). Read back into the
+   * local profile on account creation.
    */
   const [discordAvatarPath, setDiscordAvatarPath] = useState('');
   /** True while the native OAuth flow is open — the pill is disabled, not hidden. */
@@ -255,8 +254,7 @@ export function OnboardingApp({
    * asks for the password (restore / "Welcome back"), a missing one creates a
    * new account. The signed-in Discord profile seeds both variants so the
    * restore step never shows someone else's name. `null` keeps the mock
-   * placeholders (`?mode=restore` deep link, browser, and Android where the
-   * native Discord flow does not run).
+   * placeholders (`?mode=restore` deep link and the plain browser).
    */
   const enterAccountStep = (
     profile: DiscordIdentity | null,
@@ -544,17 +542,16 @@ export function OnboardingApp({
    * seeds the account step. A failure shows a toast and stays on the welcome
    * step — falling back to the mock would silently pretend a sign-in worked.
    *
-   * Android hides the Discord pill entirely and shows a plain continue button
-   * instead (see `startAndroidContinue`); this handler is not reachable there.
-   * The `isAndroid()` guard stays as defence so a stray click can never
-   * invoke a native command that cannot open a browser on that platform.
+   * Android runs the same native flow as desktop: the Rust command opens the
+   * authorize URL in the system browser (Intent on Android, `open::that` on
+   * desktop), so the web layer makes no platform split here.
    */
   const startDiscordSignIn = () => {
     if (mode === 'restore') {
       goToRestore();
       return;
     }
-    if (isAndroid() || !isTauri()) {
+    if (!isTauri()) {
       goToAccount();
       return;
     }
@@ -579,21 +576,6 @@ export function OnboardingApp({
       }
     })();
   };
-
-  /**
-   * Android welcome continue: the native Discord flow cannot run there, so the
-   * pill and its terms are hidden and the reader proceeds straight to the
-   * identity step, where the existing identity decides new vs restore.
-   */
-  const startAndroidContinue = () => {
-    if (mode === 'restore') {
-      goToRestore();
-      return;
-    }
-    void enterByIdentityStatus(null);
-  };
-
-  const android = isAndroid();
 
   const passwordLabel =
     fieldError === 'password' && errorKind === 'short'
@@ -632,34 +614,21 @@ export function OnboardingApp({
             </div>
 
             <div className="entei-onboarding-welcome-body">
-              {android ? (
-                <button
-                  type="button"
-                  className="entei-onboarding-continue"
-                  data-testid="onboarding-continue-button"
-                  onClick={startAndroidContinue}
-                >
-                  {t.continueLabel}
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="entei-onboarding-discord"
-                    data-testid="onboarding-discord-button"
-                    disabled={discordPending}
-                    aria-busy={discordPending}
-                    onClick={startDiscordSignIn}
-                  >
-                    <span className="entei-onboarding-discord-text">
-                      {discordPending ? t.discordSignInWaiting : t.discordSignIn}
-                    </span>
-                    <DiscordIcon />
-                    <span className="entei-onboarding-discord-brand">Discord</span>
-                  </button>
-                  <p className="entei-onboarding-terms">{t.discordTerms}</p>
-                </>
-              )}
+              <button
+                type="button"
+                className="entei-onboarding-discord"
+                data-testid="onboarding-discord-button"
+                disabled={discordPending}
+                aria-busy={discordPending}
+                onClick={startDiscordSignIn}
+              >
+                <span className="entei-onboarding-discord-text">
+                  {discordPending ? t.discordSignInWaiting : t.discordSignIn}
+                </span>
+                <DiscordIcon />
+                <span className="entei-onboarding-discord-brand">Discord</span>
+              </button>
+              <p className="entei-onboarding-terms">{t.discordTerms}</p>
             </div>
           </section>
         )}

@@ -84,6 +84,13 @@ pub const SERVE_CONTENT_URI_COMMAND: &str = "serve_content_uri";
 /// as a `content://` URI instead.
 pub const OPEN_APKG_COMMAND: &str = "open_apkg";
 
+/// Open an http(s) URL in the Android system browser (`open_external_url` in
+/// `AnkiDroidModule.kt`).
+///
+/// Android has no `open::that` equivalent from an app process, so native
+/// external links (the Discord OAuth authorize page) cross this bridge instead.
+pub const OPEN_EXTERNAL_URL_COMMAND: &str = "open_external_url";
+
 /// What both commands answer on a target with no AnkiDroid ContentProvider.
 pub const UNSUPPORTED_PLATFORM: &str = "the ankidroid module is only available on Android";
 
@@ -131,6 +138,30 @@ pub fn init_android<R: Runtime, C: serde::de::DeserializeOwned>(
     _api: &tauri::plugin::PluginApi<R, C>,
 ) -> tauri::Result<()> {
     Ok(())
+}
+
+/// Open an http(s) URL in the Android system browser.
+///
+/// Thin Rust side of the Kotlin `open_external_url` command: the envelope
+/// failure becomes `Err(String)` so the caller shows the existing toast.
+#[cfg(target_os = "android")]
+pub async fn open_external_url<R: Runtime>(
+    app: &AppHandle<R>,
+    url: String,
+) -> Result<(), String> {
+    use tauri::Manager;
+    use super::envelope_error;
+
+    let handle = app.state::<AnkiDroidHandle<R>>();
+    let reply = handle
+        .0
+        .run_mobile_plugin_async(OPEN_EXTERNAL_URL_COMMAND, serde_json::json!({ "url": url }))
+        .await
+        .map_err(|err| err.to_string())?;
+    match envelope_error(&reply) {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
 }
 
 /// Forward one AnkiConnect action to AnkiDroid.
@@ -386,7 +417,12 @@ mod tests {
     #[test]
     fn both_mobile_commands_exist_as_kotlin_methods() {
         let source = kotlin_source();
-        for command in [REQUEST_COMMAND, CHECK_CONNECTION_COMMAND, OPEN_APKG_COMMAND] {
+        for command in [
+            REQUEST_COMMAND,
+            CHECK_CONNECTION_COMMAND,
+            OPEN_APKG_COMMAND,
+            OPEN_EXTERNAL_URL_COMMAND,
+        ] {
             assert!(
                 source.contains(&format!("fun {command}(invoke: Invoke)")),
                 "AnkiDroidModule.kt must declare `fun {command}(invoke: Invoke)`"

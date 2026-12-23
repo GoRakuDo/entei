@@ -153,40 +153,6 @@
   color: color-mix(in oklch, var(--entei-text-secondary) 78%, transparent);
 }
 
-/* Android has no Discord OAuth: a plain continue button replaces the pill. */
-.entei-onboarding-continue {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  max-width: 100%;
-  min-height: var(--entei-touch-min);
-  padding: var(--entei-space-12) clamp(var(--entei-space-16), 7vw, var(--entei-space-24));
-  background-color: var(--entei-btn-color);
-  border: 0;
-  border-radius: var(--entei-radius-pill);
-  font-family: var(--entei-font-body);
-  font-size: clamp(0.875rem, 3.6vw, 1rem);
-  font-weight: 600;
-  line-height: 1.2;
-  white-space: nowrap;
-  color: var(--entei-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive),
-    transform var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-@media (hover: hover) {
-  .entei-onboarding-continue:hover {
-    color: var(--entei-status-locked);
-  }
-}
-
-.entei-onboarding-continue:active {
-  transform: scale(0.98);
-}
-
 /* ===== Account / restore ===== */
 
 .entei-onboarding-form-step {
@@ -480,7 +446,6 @@
   }
 
   .entei-onboarding-discord,
-  .entei-onboarding-continue,
   .entei-onboarding-label,
   .entei-onboarding-input,
   .entei-onboarding-submit,

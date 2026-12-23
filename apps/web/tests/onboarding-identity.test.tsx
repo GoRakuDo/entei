@@ -6,8 +6,8 @@
  * account and `freenet_identity_unlock` on restore, both through the RAW
  * invoke (the password never reaches the trace journal). A failure shows a
  * toast and stays on the step. Android is Tauri too and runs the same native
- * identity wiring (only the Discord OAuth pill is replaced by the Android
- * continue button there); plain browsers keep the original mock advance entirely.
+ * identity wiring (the Android welcome shows the same Discord pill and runs the
+ * same native OAuth flow); plain browsers keep the original mock advance entirely.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -281,9 +281,9 @@ describe('onboarding identity (desktop Tauri)', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
-    // Android hides the Discord pill and shows a plain continue button
-    // (no native OAuth); the identity submit right after is the real command.
-    fireEvent.click(screen.getByTestId('onboarding-continue-button'));
+    // Android shows the same Discord pill and runs the same native OAuth flow;
+    // the identity submit right after is the real command.
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
@@ -294,8 +294,8 @@ describe('onboarding identity (desktop Tauri)', () => {
       command: 'freenet_identity_create',
       args: { password: 'correct horse battery' },
     });
-    // No Discord OAuth started on Android.
-    expect(calls.filter((call) => call.command === 'discord_oauth_start')).toHaveLength(0);
+    // The same Discord OAuth command runs on Android.
+    expect(calls.filter((call) => call.command === 'discord_oauth_start')).toHaveLength(1);
     expect(toast.error).not.toHaveBeenCalled();
   });
 
