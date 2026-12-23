@@ -52,6 +52,8 @@ import {
   WasmContractV1,
   type ResponseHandler,
 } from '@freenetorg/freenet-stdlib';
+import { ContractCodeT } from '@freenetorg/freenet-stdlib/common';
+import { RelatedContractsT } from '@freenetorg/freenet-stdlib/client-request';
 
 import {
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
@@ -540,20 +542,23 @@ export class FreenetHandleClient {
     try {
       container = new ContractContainer(
         ContractType.WasmContractV1,
-        // Note: `codeHash` is left empty on purpose — the node hashes the
-        // contract code itself (`ContractCode::from(bytes)` on the Rust side),
-        // so the JS container only carries the bytes and the parameters.
-        new WasmContractV1(
-          { data: wasmBytes, codeHash: [] } as never,
-          parameters,
-          key,
-        ),
+        // The WASM bytes must be a real `ContractCodeT` (it owns `pack()`);
+        // `codeHash` is left empty because the node hashes the code itself.
+        // `RelatedContracts` is a REQUIRED FlatBuffers field, so an empty
+        // `RelatedContractsT` must be passed (a `null` makes `pack()` throw).
+        new WasmContractV1(new ContractCodeT(wasmBytes, []), parameters, key),
       );
     } catch {
       return false;
     }
     const initial = Array.from(new TextEncoder().encode('null'));
-    const request = new PutRequest(container, initial, undefined, false, false);
+    const request = new PutRequest(
+      container,
+      initial,
+      new RelatedContractsT([]),
+      false,
+      false,
+    );
     const done = await this.enqueue(async (api) => {
       await api.put(request);
       return true;

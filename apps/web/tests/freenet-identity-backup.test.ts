@@ -5,6 +5,14 @@
  * through a scripted connection.
  */
 import { afterEach, describe, expect, it } from 'bun:test';
+import * as flatbuffers from 'flatbuffers';
+import {
+  ClientRequest,
+  ClientRequestT,
+  ClientRequestType,
+  ContractRequestT,
+  ContractRequestType,
+} from '@freenetorg/freenet-stdlib/client-request';
 import {
   FREENET_DISCORD_ID_MAX_BYTES,
   FREENET_IDENTITY_BACKUP_MAX_BLOB_B64_BYTES,
@@ -31,6 +39,21 @@ const DISCORD = '80351110224678912';
 const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
 const OWNER = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
 const OTHER_OWNER = 'ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1';
+
+/**
+ * Encode a request the way `FreenetWsApi.sendRequest` does: throws on an
+ * unserializable request (missing `pack()`, unset required FlatBuffers field).
+ */
+function packPutRequest(request: unknown): Uint8Array {
+  const message = new ClientRequestT(
+    ClientRequestType.ContractRequest,
+    new ContractRequestT(ContractRequestType.Put, request as never),
+  );
+  const builder = new flatbuffers.Builder(1024);
+  const offset = message.pack(builder);
+  ClientRequest.finishClientRequestBuffer(builder, offset);
+  return builder.asUint8Array();
+}
 
 /** A fake encrypted identity blob whose header names `author_id`. */
 function blobFor(authorId: string = OWNER): string {
@@ -409,6 +432,37 @@ describe('FreenetIdentityBackupClient', () => {
     expect(puts()).toBe(1);
     expect(await client.publishBackupState(INSTANCE, backupState())).toBe(true);
     expect(updates()).toBe(1);
+  });
+
+  it('hands the node a PutRequest the FlatBuffers serializer can encode', async () => {
+    // Regression: `container.contract.data` must be a real `ContractCodeT` (a
+    // plain `{ data, codeHash }` has no `pack()`), and `relatedContracts` is a
+    // REQUIRED FlatBuffers field (`null` makes `endPut` throw). Either defect
+    // made `FreenetWsApi.put` throw before a byte reached the node, which is
+    // what surfaced as `freenet_identity_backup_put_failed`.
+    const captured: unknown[] = [];
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      handler.onOpen();
+      return {
+        get: async () => ({ state: encode(null) }),
+        put: async (request: unknown) => {
+          captured.push(request);
+          return {};
+        },
+        update: async () => ({ summary: [] }),
+        disconnect: async () => undefined,
+      } as unknown as FreenetIdentityBackupConnection;
+    };
+    const client = new FreenetIdentityBackupClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory as never,
+    });
+    clients.push(client);
+    const wasm = [0x00, 0x61, 0x73, 0x6d];
+    const parameters = Array.from(new TextEncoder().encode(DISCORD));
+    expect(await client.putBackupInstance(INSTANCE, wasm, parameters)).toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(packPutRequest(captured[0]).byteLength).toBeGreaterThan(wasm.length);
   });
 
   it('reports refused PUT/UPDATE as false instead of throwing', async () => {

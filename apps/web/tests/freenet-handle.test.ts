@@ -12,6 +12,14 @@
  * - an unreachable node / missing WASM / failed PUT never throws.
  */
 import { afterEach, describe, expect, it } from 'bun:test';
+import * as flatbuffers from 'flatbuffers';
+import {
+  ClientRequest,
+  ClientRequestT,
+  ClientRequestType,
+  ContractRequestT,
+  ContractRequestType,
+} from '@freenetorg/freenet-stdlib/client-request';
 import {
   FREENET_HANDLE_MAX_BYTES,
   FreenetHandleClient,
@@ -31,6 +39,21 @@ const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
 const OWNER = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
 const OTHER_OWNER = 'ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1';
 const HANDLE = 'yosiakefas';
+
+/**
+ * Encode a request the way `FreenetWsApi.sendRequest` does: throws on an
+ * unserializable request (missing `pack()`, unset required FlatBuffers field).
+ */
+function packPutRequest(request: unknown): Uint8Array {
+  const message = new ClientRequestT(
+    ClientRequestType.ContractRequest,
+    new ContractRequestT(ContractRequestType.Put, request as never),
+  );
+  const builder = new flatbuffers.Builder(1024);
+  const offset = message.pack(builder);
+  ClientRequest.finishClientRequestBuffer(builder, offset);
+  return builder.asUint8Array();
+}
 
 function state(overrides: Partial<FreenetHandleState> = {}): FreenetHandleState {
   return {
@@ -404,6 +427,35 @@ describe('FreenetHandleClient', () => {
     const parameters = Array.from(new TextEncoder().encode(HANDLE));
     expect(await client.putHandleInstance(INSTANCE, [0, 97, 115, 109], parameters)).toBe(true);
     expect(puts()).toBe(1);
+  });
+
+  it('hands the node a PutRequest the FlatBuffers serializer can encode', async () => {
+    // Regression: the container's `data` must be a real `ContractCodeT` and
+    // `relatedContracts` must be a `RelatedContractsT`; otherwise
+    // `FreenetWsApi.put` throws while packing the request and never sends it.
+    const captured: unknown[] = [];
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      handler.onOpen();
+      return {
+        get: async () => ({ state: encode(null) }),
+        put: async (request: unknown) => {
+          captured.push(request);
+          return {};
+        },
+        update: async () => ({ summary: [] }),
+        disconnect: async () => undefined,
+      } as unknown as FreenetHandleConnection;
+    };
+    const client = new FreenetHandleClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory as never,
+    });
+    clients.push(client);
+    const wasm = [0x00, 0x61, 0x73, 0x6d];
+    const parameters = Array.from(new TextEncoder().encode(HANDLE));
+    expect(await client.putHandleInstance(INSTANCE, wasm, parameters)).toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(packPutRequest(captured[0]).byteLength).toBeGreaterThan(wasm.length);
   });
 
   it('publishes a signed state as one delta update', async () => {
