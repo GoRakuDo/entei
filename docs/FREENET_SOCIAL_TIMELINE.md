@@ -956,3 +956,108 @@ E2E 含む）、`cargo test --manifest-path plugins/tauri-plugin-modules/Cargo.t
 - バックアップは **identity（鍵）だけ**。表示名・bio・avatar・handle の復元は profile / handle
   契約側の役割で、今回の onboarding では復元しない。
 - `identity.json` の `created_at` は Windows 作成時のまま保持される（blob をそのまま運ぶため）。
+
+## 11. 合言葉ゲート（フォーク `entei-freenet` ・設計・2026-12-24 追加）
+
+**目的**: 自前ゲートウェイ（kasou）を外（インターネット）に開く必要が出たとき、
+**Entei アプリを持つ端末だけを参加させ、無関係な Freenet ノードを締め出す**。
+Freenet のプロトコルにはアプリ識別が無いため、フォーク側に「合言葉（join passphrase）」の
+検証を足す。純正クライアントは合言葉を出せないので、つながり次第「違うなら帰れ」で切断する。
+
+**方針（ユーザー指示 2026-12-24）**: 安定リリースごとに**新しい合言葉を追加**し、
+**古い順からサポートを手放す**（ゲートウェイは複数世代を同時に受け付け、猶予後に古いものを削除）。
+
+### 11.1 現状のハンドシェイク（コードの事実）
+
+| 場所 | 内容 |
+| --- | --- |
+| `crates/core/src/transport/connection_handler.rs` | UDP ハンドシェイク。`pub(crate) mod native_version` が**このビルドの 8 バイト版数 `OWN`** を定義し、`check()` / `rejected_by()` で相手の版数を判定。互換でなければ `VERSION_INCOMPATIBLE`（理由=相手の8バイト）で閉じる。`rejection_signals_mismatch()` が「ゲートウェイの拒否だけ」を版不整合シグナルに数える |
+| `crates/core/src/transport/quic.rs` | QUIC 版（#5940）。`EndpointCore` / `QuicSettings` が `hello_version: [u8; 8]` を持ち、未設定なら `native_version::OWN` に落ちる |
+| `crates/core/src/node/network_bridge/handshake.rs` | `HandshakeHandler::new(..., _is_gateway: bool, ...)` と `GatewayJoinPolicy::of(&connection_manager)`。受信の期待登録と突き合わせ（`ExpectedInbound` / `EXPECTED_INBOUND_WINDOW`）を行う |
+| `crates/core/src/transport/join_versions.rs` | **ゲートウェイ参加の成功は「ハンドシェイク完了時」に数える**（intro 受信では数えない＝詐称可能だから） |
+| `crates/core/src/config.rs` | `is_gateway` / `skip_load_from_network`。`skip_load_from_network=true` のゲートウェイは**孤立モード**（`config.rs:1696` 付近）で他ゲートウェイに繋がらない。CLI `--gateway` は `skip_load_from_network` 下で厳格モード（on-disk の `gateways.toml` を無視） |
+
+→ 版数（8 バイト）は**すでにハンドシェイクで売り合い、不一致なら切断する**仕組みが存在する。
+合言葉は**この仕組みの隣に並べる**のが最小変更。
+
+### 11.2 合言葉の表現と検証位置（提案）
+
+- **合言葉 = 32 バイトの固定鍵 `G_i`**（世代 `i` は単調増加の u16）。Entei のバイナリに同梱
+  （Rust 側の crate。Web には渡さない）。
+- **所持証明はチャレンジ応答**: セッション鍵が確立したあと（QUIC ハンドシェイク完了後、
+  UDP では intro 交換で鍵ができたあと）に、joiner が
+
+  ```
+  GateProof { generation: u16, tag: [u8; 32] }
+  tag = HMAC-SHA256(G_i, "entei-join-gate-v1" ‖ transcript_hash ‖ gateway_static_pubkey)
+  ```
+
+  を送る。`transcript_hash` はそのセッションのハンドシェイク transcript（エフェメラル鍵を含む）。
+  **送信でなく HMAC** なので盗聴されても合言葉そのものは出ない。transcript に束縛するので
+  **リプレイは通らない**（別セッションでは transcript が違う）。
+- **ゲートウェイ側**: `generation` が許可世代のどれかで、`tag` が一致すれば参加を継続。
+  一致しなければ **`JOIN_REFUSED`（専用の切断理由）で即切断**し、trace/metric に 1 行残す
+  （版不整合のカウンタと混ぜない）。
+- **置き場所**: `join_versions.rs` のコメントにある通り、参加の成否は**ハンドシェイク完了の
+  地点**で確定するのが自然なので、検証は「ハンドシェイク完了直後・リング登録の前」に挟む。
+  `HandshakeHandler::new` は既に `_is_gateway` を受けているので、ここからゲート設定を渡す。
+
+### 11.3 世代とローテーション
+
+- ゲートウェイの設定（`config.toml` か専用ファイル）:
+  ```toml
+  join-gate = ["v3:<base64 32B>", "v2:<base64 32B>"]   # 先頭が現行、後ろが猶予中の旧世代
+  ```
+- **Entei のリリース**: `entei-freenet` の定数 `JOIN_GATE_GENERATION` / `JOIN_GATE_KEY` を
+  上げて同梱。**安定版リリース単位**で世代を進める。
+- **運用手順**:
+  1. 新リリースで新しい世代の鍵を追加（Entei 側の定数を差し替え、ゲートウェイ設定の先頭へ）
+  2. 猶予（例: 旧版が一定期間残る想定の 2〜4 週間）のあと、旧世代を設定から削除
+  3. 旧 Entei はゲートウェイに拒否される → 更新を促す（版不整合の既存の更新通知経路に乗せられる）
+- **世代はハンドシェイクで送る**ので、ゲートウェイ側のログに「どの世代のクライアントが何台」
+  が見える（旧世代の残存確認に使う）。
+
+### 11.4 互換性
+
+| クライアント | ゲートウェイ（gate 有効） |
+| --- | --- |
+| Entei（同世代 or 許可世代） | 参加可 |
+| Entei（拒否された旧世代） | `JOIN_REFUSED`（更新を促す） |
+| 純正 Freenet / 無関係なノード | `JOIN_REFUSED` |
+
+- ゲート設定が空なら**従来どおり誰でも参加可**（開発・LAN 内テスト用の逃げ道）。
+- Entei 同士は同じ版数なら通る。ゲートのない旧 Entei は拒否されるので、**ゲート導入は
+  互換性を切る変更**になる（安定版で一度だけ入れる）。
+
+### 11.5 攻撃面
+
+- **アプリからの鍵抽出**: バイナリから `G_i` を抜かれたら終わる（難読化は抑止でしかない）→
+  **世代を進めて旧を捨てる**ことで、漏れた世代の寿命を短くする。
+- **リプレイ / 盗聴**: transcript 束縛の HMAC なので通らない（11.2）。
+- **ダウングレード**: 旧世代を許す猶予中は旧世代の持ち主が入れる（＝漏れた鍵の寿命）。
+- **DoS**: 検証はセッション鍵確立後なので、接続自体は張られる。拒否は 1 フレームで切る。
+  既存の intro レート制限（`GwIntroEvent::*`）が上流にあるので影響は小さい。
+- **ゲートウェイの秘密**: `G_i` は「合言葉」なので秘密扱い（`config.toml` は 600、リポジトリに
+  置かない。Entei 側に同梱するのは**アプリが自分で使う公開クライアント側の鍵**という位置づけで、
+  漏れ前提の設計）。
+
+### 11.6 実装計画（フォーク側と Entei 側）
+
+| 場所 | 変更 |
+| --- | --- |
+| `crates/freenet-core/crates/core/src/transport/connection_handler.rs` | ゲート定数/世代の受け渡し、`GateProof` フレーム、検証、`JOIN_REFUSED` の切断理由 |
+| `crates/freenet-core/crates/core/src/transport/quic.rs` | QUIC 経路にも同じ proof（`EndpointCore` に gate 設定） |
+| `crates/freenet-core/crates/core/src/node/network_bridge/handshake.rs` | `HandshakeHandler::new` にゲート設定を渡す、完了直後の検証 |
+| `crates/freenet-core/crates/core/src/config.rs` | `join-gate` 設定の読み込み（世代つき配列） |
+| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で拒否 / 無関係ノードで拒否 / transcript 不一致でリプレイ不可 |
+| `src-tauri/src/freenet_node.rs` | `GATEWAY_ADDRESS` / `GATEWAY_PUBLIC_KEY` の隣に `JOIN_GATE_*` 定数（1箇所）、joiner として proof を提示 |
+| `docs/` | この節、運用手順、`kasou` の設定例 |
+
+**完了条件**: 実测で (1) Entei 同士は参加できる、(2) ゲートを持たない接続が `JOIN_REFUSED` で
+切られる、(3) 旧世代を許可した状態では旧 Entei も入れる、(4) kasou のログに世代が残る。
+
+### 11.7 未決・スコープ外
+
+- ゲートウェイ以外のノード（端末同士のピア接続）にも同じゲートを要求するか（**案: しない**。
+  参加の入口だけ締めれば、ネットワーク内は信頼できる端末のみになる）
+- 世代の自動配布（サーバから新鍵を取る仕組み）は今回のスコープ外（リリース同梱で進める）
