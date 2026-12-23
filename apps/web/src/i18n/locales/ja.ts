@@ -713,6 +713,7 @@ export const ja: Dictionary = {
     continueLabel: '続ける',
     passwordTooShort: 'パスワードが短すぎます',
     passwordEmpty: 'パスワードを入力してください',
+    passwordWrong: 'パスワードが違います',
     usernameTaken: 'ユーザー名は既に使用されています',
     discordAuthFailed: 'Discord でのログインに失敗しました。もう一度お試しください。',
     identityCreateFailed: 'Freenet ID の作成に失敗しました。もう一度お試しください。',

@@ -310,6 +310,66 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
   });
 
+  it('turns the password label red when the unlock fails', async () => {
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    installTauri({
+      freenet_identity_unlock: () => {
+        throw new Error('wrong password');
+      },
+    });
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'wrong password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('パスワードが違います')).toBeInTheDocument(),
+    );
+  });
+
+  it('a second press while unlocking is in flight does not navigate home', async () => {
+    window.history.replaceState({}, '', '/onboarding/?mode=restore');
+    const gate: { release?: () => void } = {};
+    const { calls } = installTauri({
+      freenet_identity_unlock: () =>
+        new Promise((resolve) => {
+          gate.release = () => resolve(STATUS);
+        }),
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+    await waitFor(() =>
+      expect(
+        calls.filter((call) => call.command === 'freenet_identity_unlock'),
+      ).toHaveLength(1),
+    );
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    // The duplicate press must not fall through to the mock finish.
+    expect(navigate).not.toHaveBeenCalled();
+    expect(
+      calls.filter((call) => call.command === 'freenet_identity_unlock'),
+    ).toHaveLength(1);
+
+    gate.release?.();
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+  });
+
   it('creates the identity on Android too, same as desktop', async () => {
     installAndroidUserAgent();
     const { calls } = installTauri({

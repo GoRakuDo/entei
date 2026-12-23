@@ -715,6 +715,7 @@ export const id: Dictionary = {
     continueLabel: 'Lanjutkan',
     passwordTooShort: 'Password terlalu pendek',
     passwordEmpty: 'Password wajib diisi',
+    passwordWrong: 'Kata sandi salah',
     usernameTaken: 'Nama Pengguna telah digunakan',
     discordAuthFailed: 'Gagal masuk dengan Discord. Silakan coba lagi.',
     identityCreateFailed: 'Gagal membuat identitas Freenet. Silakan coba lagi.',

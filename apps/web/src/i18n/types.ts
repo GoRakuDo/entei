@@ -803,6 +803,7 @@ export interface Dictionary {
     passwordTooShort: string;
     /** Field label swapped in red when the password is empty (restore step). */
     passwordEmpty: string;
+    passwordWrong: string;
     /** Field label swapped in red when the username is already taken. */
     usernameTaken: string;
     /** Toast copy when the native Discord sign-in fails (never a mock fallback). */

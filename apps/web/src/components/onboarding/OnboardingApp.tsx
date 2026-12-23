@@ -199,7 +199,7 @@ export function OnboardingApp({
   /** Mock-only password visibility toggle (mirrors the API-key field pattern). */
   const [passwordRevealed, setPasswordRevealed] = useState(false);
   const [fieldError, setFieldError] = useState<FieldError>(null);
-  const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | null>(null);
+  const [errorKind, setErrorKind] = useState<'short' | 'empty' | 'taken' | 'wrong' | null>(null);
   /** Discord avatar URL fetched by the native sign-in (placeholder until then). */
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   /**
@@ -403,7 +403,12 @@ export function OnboardingApp({
       | Promise<SavedProfileIdentity | null | void>,
     handleToClaim?: string,
   ) => {
-    if (!identityRuntimeAvailable() || identityPendingRef.current) return false;
+    if (!identityRuntimeAvailable()) return false;
+    // A second press while the first is still in flight is a duplicate submit,
+    // NOT the browser mock path: returning false here would fall through to
+    // `finishMockSubmit()` and navigate Home without unlocking (Home then
+    // bounces straight back to onboarding).
+    if (identityPendingRef.current) return true;
     identityPendingRef.current = true;
     void (async () => {
       try {
@@ -460,6 +465,12 @@ export function OnboardingApp({
         finishOnboarding();
       } catch {
         // No IPC detail in the toast (the password is never part of one).
+        if (kind === 'unlock') {
+          // A wrong password must turn the label red (the toast alone was too
+          // easy to miss and the reader pressed again).
+          setFieldError('password');
+          setErrorKind('wrong');
+        }
         toast.error(
           kind === 'create' ? t.identityCreateFailed : t.identityUnlockFailed,
           { id: 'onboarding-identity-error', icon: <CircleAlert aria-hidden="true" /> },
@@ -630,6 +641,8 @@ export function OnboardingApp({
         clearErrors();
         finishOnboarding();
       } catch {
+        setFieldError('password');
+        setErrorKind('wrong');
         toast.error(t.identityUnlockFailed, {
           id: 'onboarding-identity-error',
           icon: <CircleAlert aria-hidden="true" />,
@@ -710,7 +723,9 @@ export function OnboardingApp({
       ? t.passwordTooShort
       : fieldError === 'password' && errorKind === 'empty'
         ? t.passwordEmpty
-        : t.passwordLabel;
+        : fieldError === 'password' && errorKind === 'wrong'
+          ? t.passwordWrong
+          : t.passwordLabel;
 
   const usernameLabel =
     fieldError === 'username' && errorKind === 'taken' ? t.usernameTaken : t.usernameLabel;

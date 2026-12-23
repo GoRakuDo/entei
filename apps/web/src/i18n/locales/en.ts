@@ -716,6 +716,7 @@ export const en: Dictionary = {
     continueLabel: 'Continue',
     passwordTooShort: 'Password too short',
     passwordEmpty: 'Password is required',
+    passwordWrong: 'Wrong password',
     usernameTaken: 'Username already taken',
     discordAuthFailed: 'Discord sign-in failed. Please try again.',
     identityCreateFailed: 'Could not create your Freenet identity. Please try again.',
