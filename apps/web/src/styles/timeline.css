@@ -544,8 +544,13 @@
   }
 }
 
-.entei-timeline-action:active {
+.entei-timeline-action:active:not(:disabled) {
   color: var(--entei-accent-light);
+}
+
+.entei-timeline-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .entei-timeline-action[aria-pressed='true'] {

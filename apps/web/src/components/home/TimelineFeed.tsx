@@ -52,7 +52,6 @@ import {
   Share2,
   Sparkles,
 } from 'lucide-react';
-import { toast } from 'sonner';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 
 import { getDictionary } from '@i18n/index';
@@ -68,7 +67,7 @@ import {
 import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-avatar-migration';
 import { reclaimProfileHandleOnce } from '@/features/player/profile/handle-reclaim';
 import { isTauri } from '@/features/player/tauri-bridge';
-import { trace, traceError } from '@/features/trace/trace-logger';
+import { trace } from '@/features/trace/trace-logger';
 import {
   readHistoryIndex,
   withHistoryIndex,
@@ -1232,20 +1231,6 @@ export default function TimelineFeed({
     [author, selectedPostId, replyDraft, comments, localPosts, likedIds, persist],
   );
 
-  const sharePost = useCallback(
-    async (post: TimelinePost) => {
-      try {
-        await navigator.clipboard.writeText(post.message);
-        toast.success(t.shareCopied);
-        trace('home', 'share', { postId: post.id, ok: true });
-      } catch (error) {
-        toast.error(t.shareFailed);
-        traceError('home', 'share', error, { postId: post.id, ok: false });
-      }
-    },
-    [t.shareCopied, t.shareFailed],
-  );
-
   const indicatorHeight = isRefreshing ? 44 : pullDistance;
   const pullState = isRefreshing
     ? 'refreshing'
@@ -1372,12 +1357,11 @@ export default function TimelineFeed({
                     </span>
                   )}
                 </button>
+                {/* Sharing has no link mechanism yet — inert until it does. */}
                 <button
                   type="button"
                   className="entei-timeline-action"
-                  onClick={() => {
-                    void sharePost(selectedPost);
-                  }}
+                  disabled
                 >
                   <Share2 size={14} aria-hidden="true" />
                   <span>{t.actionShare}</span>
@@ -1701,13 +1685,11 @@ export default function TimelineFeed({
                         </span>
                       )}
                     </button>
+                    {/* Sharing has no link mechanism yet — inert until it does. */}
                     <button
                       type="button"
                       className="entei-timeline-action"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void sharePost(post);
-                      }}
+                      disabled
                     >
                       <Share2 size={14} aria-hidden="true" />
                       <span>{t.actionShare}</span>

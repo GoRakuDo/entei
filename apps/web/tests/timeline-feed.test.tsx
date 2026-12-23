@@ -299,6 +299,31 @@ describe('TimelineFeed', () => {
     );
   });
 
+  it('keeps every Bagikan button disabled and never writes to the clipboard', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    renderFeed();
+    await screen.findAllByRole('listitem');
+
+    const shareButtons = screen.getAllByRole('button', { name: 'Bagikan' });
+    expect(shareButtons.length).toBeGreaterThan(0);
+    for (const button of shareButtons) {
+      expect(button.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(writeText).not.toHaveBeenCalled();
+
+    // The thread's own Bagikan is inert too.
+    fireEvent.click(screen.getByText(TIMELINE_SEED_POSTS[0]!.message));
+    const detailShare = screen.getByRole('button', { name: 'Bagikan' });
+    expect(detailShare.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(detailShare);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
   it('toggles the like state and persists it', async () => {
     renderFeed();
     const likeButtons = await screen.findAllByRole('button', { name: /^Suka/ });
