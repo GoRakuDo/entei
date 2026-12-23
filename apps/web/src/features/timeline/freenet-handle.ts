@@ -560,8 +560,21 @@ export class FreenetHandleClient {
       false,
     );
     const done = await this.enqueue(async (api) => {
-      await api.put(request);
-      return true;
+      try {
+        await api.put(request);
+        return true;
+      } catch {
+        // The node stores the contract, but its PutResponse can land after the
+        // stdlib's 30 s request timeout (measured: the WASM is on disk and the
+        // contract is hosted, yet the promise rejects). Verify by GET: a hosted
+        // instance answers (even with the initial `null` state).
+        try {
+          await api.get(new GetRequest(key, false));
+          return true;
+        } catch {
+          return false;
+        }
+      }
     });
     return done === true;
   }

@@ -373,7 +373,7 @@ describe('FreenetHandleClient', () => {
 
   function build(
     stateValue: unknown,
-    options: { open?: boolean; putOk?: boolean; updateOk?: boolean } = {},
+    options: { open?: boolean; putOk?: boolean; getOk?: boolean; updateOk?: boolean } = {},
   ) {
     const gets: string[] = [];
     let puts = 0;
@@ -383,6 +383,7 @@ describe('FreenetHandleClient', () => {
       return {
         get: async () => {
           gets.push('get');
+          if (options.getOk === false) throw new Error('get refused');
           return { state: encode(stateValue) };
         },
         put: async () => {
@@ -465,8 +466,18 @@ describe('FreenetHandleClient', () => {
   });
 
   it('reports a refused PUT/UPDATE instead of throwing', async () => {
+    // A PUT whose response never arrives is verified by GET: a hosted instance
+    // answers, so a slow PutResponse still counts as hosted.
     expect(
       await build(null, { putOk: false }).client.putHandleInstance(INSTANCE, [0], [65]),
+    ).toBe(true);
+    // Only when the follow-up GET also fails is the PUT reported as failed.
+    expect(
+      await build(null, { putOk: false, getOk: false }).client.putHandleInstance(
+        INSTANCE,
+        [0],
+        [65],
+      ),
     ).toBe(false);
     expect(
       await build(null, { updateOk: false }).client.publishHandleState(INSTANCE, state()),

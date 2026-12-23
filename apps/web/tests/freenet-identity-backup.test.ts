@@ -374,7 +374,7 @@ describe('FreenetIdentityBackupClient', () => {
 
   function build(
     stateValue: unknown,
-    options: { open?: boolean; putOk?: boolean; updateOk?: boolean } = {},
+    options: { open?: boolean; putOk?: boolean; getOk?: boolean; updateOk?: boolean } = {},
   ) {
     const gets: number[] = [];
     let puts = 0;
@@ -384,6 +384,7 @@ describe('FreenetIdentityBackupClient', () => {
       return {
         get: async () => {
           gets.push(1);
+          if (options.getOk === false) throw new Error('get refused');
           return { state: encode(stateValue) };
         },
         put: async () => {
@@ -466,7 +467,14 @@ describe('FreenetIdentityBackupClient', () => {
   });
 
   it('reports refused PUT/UPDATE as false instead of throwing', async () => {
-    const putRefused = build(null, { putOk: false });
+    // A PUT whose response never arrives is verified by GET: a hosted instance
+    // answers, so a slow PutResponse still counts as hosted.
+    const putSlow = build(null, { putOk: false });
+    expect(
+      await putSlow.client.putBackupInstance(INSTANCE, [0, 97, 115, 109], [1]),
+    ).toBe(true);
+    // Only when the follow-up GET also fails is the PUT reported as failed.
+    const putRefused = build(null, { putOk: false, getOk: false });
     expect(
       await putRefused.client.putBackupInstance(INSTANCE, [0, 97, 115, 109], [1]),
     ).toBe(false);
