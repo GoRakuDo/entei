@@ -40,6 +40,8 @@ export type TraceArea =
   | 'profile'
   /** Handle names (claim/release/ownership on the handle contract). */
   | 'handle'
+  /** Freenet identity backup (encrypted identity blob on the backup contract). */
+  | 'identity'
   | 'modules'
   /**
    * Emitted BY a module about itself (`data.module` names which one), as

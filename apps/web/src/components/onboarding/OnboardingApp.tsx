@@ -45,6 +45,12 @@ import {
   identityRuntimeAvailable,
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
+import { readDiscordUserId, saveDiscordUserId } from '@/features/onboarding/discord-user-id';
+import {
+  fetchIdentityBackup,
+  publishStoredIdentityBackup,
+  restoreIdentityFromBackup,
+} from '@/features/timeline/freenet-identity-backup-runtime';
 import { pinIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import {
   claimFreenetHandle,
@@ -174,6 +180,12 @@ export function OnboardingApp({
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [step, setStep] = useState<Step>('welcome');
   const [mode, setMode] = useState<'new' | 'restore'>(getInitialMode);
+  /**
+   * True when the "Welcome back" step was opened because a Discord-keyed
+   * identity backup exists on Freenet (fresh device): the password then unlocks
+   * the BACKUP and saves it locally instead of unlocking a local file.
+   */
+  const [cloudRestore, setCloudRestore] = useState(false);
   const [nickname, setNickname] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -259,9 +271,11 @@ export function OnboardingApp({
   const enterAccountStep = (
     profile: DiscordIdentity | null,
     next: 'new' | 'restore',
+    fromBackup = false,
   ) => {
     clearErrors();
     setPassword('');
+    setCloudRestore(fromBackup);
     if (profile !== null) {
       setUsername(profile.username);
       setNickname(profile.globalName ?? profile.username);
@@ -283,7 +297,17 @@ export function OnboardingApp({
    */
   const enterByIdentityStatus = async (profile: DiscordIdentity | null) => {
     const status = await fetchFreenetIdentityStatus();
-    enterAccountStep(profile, status?.exists ? 'restore' : 'new');
+    if (status?.exists) {
+      enterAccountStep(profile, 'restore');
+      return;
+    }
+    // No local identity: a fresh device (Android) may still have this Discord
+    // account's encrypted identity backed up on Freenet. A reachable backup
+    // opens the "Welcome back" password step; otherwise the new-account form.
+    const discordUserId = readDiscordUserId();
+    const backup =
+      discordUserId !== null ? await fetchIdentityBackup(discordUserId) : null;
+    enterAccountStep(profile, backup !== null ? 'restore' : 'new', backup !== null);
   };
 
   /**
@@ -381,6 +405,10 @@ export function OnboardingApp({
         } else {
           await unlockFreenetIdentity(password);
         }
+        // Discord-linked: publish the encrypted identity to the backup contract
+        // (once — an unchanged backup is skipped). Fail-soft: the runtime never
+        // throws, and onboarding never waits on a missing node to finish.
+        await publishStoredIdentityBackup().catch(() => undefined);
         clearErrors();
         finishOnboarding();
       } catch {
@@ -521,10 +549,57 @@ export function OnboardingApp({
     finishMockSubmit();
   };
 
+  /**
+   * Cloud restore submit: unlock the Discord-keyed backup blob with the
+   * password, save it as this device's identity and unlock it. A wrong password
+   * shows the same unlock-failed toast as a local unlock. If the backup
+   * vanished between the pre-check and submit, fall back to the new-account
+   * form (same Discord profile, same password field).
+   */
+  const submitCloudRestore = () => {
+    if (!identityRuntimeAvailable() || identityPendingRef.current) return;
+    const discordUserId = readDiscordUserId();
+    if (discordUserId === null) {
+      setCloudRestore(false);
+      setMode('new');
+      setStep('account');
+      return;
+    }
+    identityPendingRef.current = true;
+    void (async () => {
+      try {
+        const outcome = await restoreIdentityFromBackup(discordUserId, password);
+        if (outcome.status === 'missing') {
+          clearErrors();
+          setCloudRestore(false);
+          setMode('new');
+          setPassword('');
+          setStep('account');
+          return;
+        }
+        if (outcome.status !== 'restored') throw new Error('identity backup restore failed');
+        await persistDiscordAvatar();
+        clearErrors();
+        finishOnboarding();
+      } catch {
+        toast.error(t.identityUnlockFailed, {
+          id: 'onboarding-identity-error',
+          icon: <CircleAlert aria-hidden="true" />,
+        });
+      } finally {
+        identityPendingRef.current = false;
+      }
+    })();
+  };
+
   const submitRestore = () => {
     if (password.length === 0) {
       setFieldError('password');
       setErrorKind('empty');
+      return;
+    }
+    if (cloudRestore) {
+      submitCloudRestore();
       return;
     }
     // Restore saves ONLY the Discord avatar: `profile.name` and
@@ -562,6 +637,10 @@ export function OnboardingApp({
       try {
         const profile = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
         if (profile === null) throw new Error('discord_oauth_start returned no identity');
+        // Remember which Discord account this device is linked to: it is the
+        // identity backup key (publish after create/unlock, look up on a fresh
+        // device after the same Discord sign-in).
+        saveDiscordUserId(profile.id);
         await enterByIdentityStatus(profile);
       } catch {
         // No IPC detail in the toast: the native error already reached the

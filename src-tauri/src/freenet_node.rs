@@ -85,6 +85,20 @@ const HANDLE_CONTRACT_WASM: &[u8] =
 #[cfg(test)]
 const HANDLE_INITIAL_STATE: &[u8] = b"null";
 
+/// The bundled identity backup contract WASM. One instance PER DISCORD USER ID:
+/// `parameters` is the normalized Discord user id (ASCII digits), so the
+/// instance id is `base58(BLAKE3(code_hash ‖ parameters))` and the parameters
+/// are the lookup key. The web layer publishes/fetches through the node's
+/// WebSocket API; this binary only derives the instance id and supplies the code.
+#[cfg(entei_identity_backup_contract_wasm)]
+const IDENTITY_BACKUP_CONTRACT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entei_identity_backup_contract.wasm"));
+
+/// Initial state of an identity backup instance: `null` = "no backup has been
+/// published yet", which the contract reads as an empty state.
+#[cfg(test)]
+const IDENTITY_BACKUP_INITIAL_STATE: &[u8] = b"null";
+
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
 
@@ -545,6 +559,47 @@ pub(crate) fn handle_contract_wasm() -> Option<&'static [u8]> {
         Some(HANDLE_CONTRACT_WASM)
     }
     #[cfg(not(entei_handle_contract_wasm))]
+    {
+        None
+    }
+}
+
+/// The identity backup contract instance id for a normalized Discord user id,
+/// or `None` when the backup WASM was not bundled at build time.
+///
+/// Same derivation as [`handle_contract_id`], but the parameters are the Discord
+/// id bytes: one Discord account = one backup instance. A non-canonical id
+/// (empty, leading zero, non-digits, over 32 bytes) has no instance id — the
+/// contract refuses those parameters in `validate_state`.
+pub(crate) fn identity_backup_contract_id(discord_id: &str) -> Option<String> {
+    if !entei_freenet_identity_backup_contract::discord_id_is_canonical(discord_id) {
+        return None;
+    }
+    #[cfg(entei_identity_backup_contract_wasm)]
+    {
+        use freenet_stdlib::prelude::ContractCode;
+        let code = ContractCode::from(IDENTITY_BACKUP_CONTRACT_WASM.to_vec());
+        let hash: [u8; 32] = **code.hash();
+        Some(entei_freenet_identity_backup_contract::identity_backup_instance_id(
+            &hash,
+            discord_id.as_bytes(),
+        ))
+    }
+    #[cfg(not(entei_identity_backup_contract_wasm))]
+    {
+        None
+    }
+}
+
+/// The bundled identity backup contract WASM bytes, or `None` when it was not
+/// embedded at build time. The web layer needs the code to PUT a fresh backup
+/// instance.
+pub(crate) fn identity_backup_contract_wasm() -> Option<&'static [u8]> {
+    #[cfg(entei_identity_backup_contract_wasm)]
+    {
+        Some(IDENTITY_BACKUP_CONTRACT_WASM)
+    }
+    #[cfg(not(entei_identity_backup_contract_wasm))]
     {
         None
     }
@@ -1327,5 +1382,241 @@ mod tests {
         let stolen = decode(after_second_claim.expect("GET must succeed")).expect("state");
         assert_eq!(stolen, claim_b_after);
         assert_ne!(stolen.owner, claim_a.owner);
+    }
+
+    #[cfg(entei_identity_backup_contract_wasm)]
+    #[test]
+    fn the_identity_backup_wasm_is_a_raw_module_with_a_null_initial_state() {
+        assert!(
+            IDENTITY_BACKUP_CONTRACT_WASM.starts_with(b"\0asm"),
+            "the bundled identity backup contract must start with the WASM magic"
+        );
+        // `null` is what the contract reads as "no backup published yet".
+        assert_eq!(IDENTITY_BACKUP_INITIAL_STATE, b"null");
+    }
+
+    /// The app derives the identity backup instance id itself (the web layer has
+    /// no blake3), so this checks it against the NODE's own derivation:
+    /// `base58(BLAKE3(code_hash ‖ discord_id))`. The frozen pin also catches a
+    /// committed WASM that drifted from its source.
+    #[cfg(entei_identity_backup_contract_wasm)]
+    #[test]
+    fn the_identity_backup_instance_id_matches_the_nodes_own_derivation() {
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+
+        let discord_id = "80351110224678912";
+        let derived =
+            identity_backup_contract_id(discord_id).expect("the backup WASM is bundled");
+
+        let code = ContractCode::from(IDENTITY_BACKUP_CONTRACT_WASM.to_vec());
+        let expected = ContractInstanceId::from_params_and_code(
+            Parameters::from(discord_id.as_bytes().to_vec()),
+            code,
+        );
+        assert_eq!(
+            derived,
+            expected.to_string(),
+            "the app derives a different identity backup instance id than the node"
+        );
+        // Frozen value over the committed WASM: it changes only when the backup
+        // WASM is rebuilt, and then every Discord id's instance id moved.
+        assert_eq!(derived, "7gUuPBuiXD5nhAR9L1m7akU2LfAtFK7p7Xfa6Lmg4Vnp");
+
+        // A different Discord id is a different instance, and a non-canonical
+        // one has no instance at all.
+        let other = identity_backup_contract_id("80351110224678913").expect("bundled");
+        assert_ne!(derived, other);
+        assert!(identity_backup_contract_id("080351110224678912").is_none());
+        assert!(identity_backup_contract_id("").is_none());
+        assert!(identity_backup_contract_id("not-a-snowflake").is_none());
+    }
+
+    /// End-to-end proof for the identity backup contract: a REAL local-mode
+    /// executor over a temp dir, the committed WASM and the contract's own
+    /// wasmtime validation — no mocks.
+    ///
+    /// publish(A) → 別 owner(B) の上書き拒否 → A の version 2 更新 → A の version 1
+    /// replay 拒否。Overwrite protection is enforced by the contract itself.
+    #[cfg(entei_identity_backup_contract_wasm)]
+    #[test]
+    fn puts_an_identity_backup_instance_then_rejects_a_foreign_owner_and_a_replay() {
+        use entei_freenet_identity_backup_contract::IdentityBackupState;
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        const SEED_A: [u8; 32] = [0x5a; 32];
+        const SEED_B: [u8; 32] = [0x6b; 32];
+        const DISCORD: &str = "80351110224678912";
+        const BLOB_V1: &str = "aGVsbG8gd29ybGQ=";
+        const BLOB_V2: &str = "c2Vjb25kIGJsb2I=";
+        let parameters = DISCORD.as_bytes().to_vec();
+        let instance_id =
+            identity_backup_contract_id(DISCORD).expect("the backup WASM is bundled");
+
+        let v1_a = crate::freenet_identity::sign_identity_backup_with_seed(
+            &SEED_A, DISCORD, BLOB_V1, 1, 1_730_000_000_001,
+        )
+        .expect("A must sign v1");
+        let v2_a = crate::freenet_identity::sign_identity_backup_with_seed(
+            &SEED_A, DISCORD, BLOB_V2, 2, 1_730_000_000_002,
+        )
+        .expect("A must sign v2");
+        let v2_b = crate::freenet_identity::sign_identity_backup_with_seed(
+            &SEED_B, DISCORD, BLOB_V2, 2, 1_730_000_000_003,
+        )
+        .expect("B must sign");
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-backup-e2e-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            use freenet::local_node::{
+                get_contract_state, put_contract_with_params, update_contract,
+            };
+
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            let put = put_contract_with_params(
+                &mut executor,
+                IDENTITY_BACKUP_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                IDENTITY_BACKUP_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            let empty = get_contract_state(&mut executor, &instance_id).await;
+
+            let encode =
+                |state: &IdentityBackupState| serde_json::to_vec(state).expect("encodes");
+
+            let first = update_contract(
+                &mut executor,
+                IDENTITY_BACKUP_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&v1_a),
+            )
+            .await;
+            let after_first = get_contract_state(&mut executor, &instance_id).await;
+
+            // Another identity cannot overwrite the backup.
+            let intruder = update_contract(
+                &mut executor,
+                IDENTITY_BACKUP_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&v2_b),
+            )
+            .await;
+            let after_intruder = get_contract_state(&mut executor, &instance_id).await;
+
+            // The owner updates to version 2.
+            let second = update_contract(
+                &mut executor,
+                IDENTITY_BACKUP_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&v2_a),
+            )
+            .await;
+            let after_second = get_contract_state(&mut executor, &instance_id).await;
+
+            // A version 1 replay is refused.
+            let replay = update_contract(
+                &mut executor,
+                IDENTITY_BACKUP_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                encode(&v1_a),
+            )
+            .await;
+            let after_replay = get_contract_state(&mut executor, &instance_id).await;
+
+            (
+                put,
+                empty,
+                first,
+                after_first,
+                intruder,
+                after_intruder,
+                second,
+                after_second,
+                replay,
+                after_replay,
+            )
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (
+            put,
+            empty,
+            first,
+            after_first,
+            intruder,
+            after_intruder,
+            second,
+            after_second,
+            replay,
+            after_replay,
+        ) = outcome;
+
+        let decode = |bytes: Vec<u8>| -> Option<IdentityBackupState> {
+            serde_json::from_slice(&bytes).expect("state must decode")
+        };
+
+        let key = put.expect("the parameterised PUT must succeed");
+        assert_eq!(key.id().to_string(), instance_id);
+        assert_eq!(
+            decode(empty.expect("GET must succeed")),
+            None,
+            "an unpublished backup instance must read back as empty"
+        );
+
+        first.expect("the first publish must be accepted");
+        assert_eq!(
+            decode(after_first.expect("GET must succeed")),
+            Some(v1_a.clone())
+        );
+
+        assert!(
+            intruder.is_err(),
+            "a different owner must not be able to overwrite a backup"
+        );
+        assert_eq!(
+            decode(after_intruder.expect("GET must succeed")),
+            Some(v1_a.clone()),
+            "the stored backup must be untouched after the refused overwrite"
+        );
+
+        second.expect("the owner's newer version must be accepted");
+        assert_eq!(
+            decode(after_second.expect("GET must succeed")),
+            Some(v2_a.clone())
+        );
+
+        assert!(
+            replay.is_err(),
+            "a version 1 replay must be refused, got {replay:?}"
+        );
+        assert_eq!(
+            decode(after_replay.expect("GET must succeed")),
+            Some(v2_a),
+            "the stored backup must stay at version 2"
+        );
     }
 }

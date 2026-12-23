@@ -1,0 +1,422 @@
+/**
+ * Tests for the Freenet identity backup layer (Discord-keyed encrypted identity
+ * blob). No Rust process and no node is started: the pure rules and the
+ * publish/restore flows are driven through injected ports, and the WS client
+ * through a scripted connection.
+ */
+import { afterEach, describe, expect, it } from 'bun:test';
+import {
+  FREENET_DISCORD_ID_MAX_BYTES,
+  FREENET_IDENTITY_BACKUP_MAX_BLOB_B64_BYTES,
+  FreenetIdentityBackupClient,
+  discordIdIsCanonical,
+  identityBlobAuthorId,
+  parseFreenetIdentityBackupState,
+  parseFreenetIdentityBackupStateBytes,
+  publishIdentityBackupWith,
+  restoreIdentityBackupWith,
+  type FreenetIdentityBackupConnection,
+  type FreenetIdentityBackupState,
+  type IdentityBackupFlowDeps,
+  type IdentityBackupRestoreDeps,
+} from '@/features/timeline/freenet-identity-backup';
+import {
+  DISCORD_USER_ID_STORAGE_KEY,
+  normalizeDiscordUserId,
+  readDiscordUserId,
+  saveDiscordUserId,
+} from '@/features/onboarding/discord-user-id';
+
+const DISCORD = '80351110224678912';
+const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+const OWNER = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
+const OTHER_OWNER = 'ETCxYCQ85bbyYfVXtMfqnyg9YcLKky8SeCAJBJvNj2t1';
+
+/** A fake encrypted identity blob whose header names `author_id`. */
+function blobFor(authorId: string = OWNER): string {
+  return btoa(JSON.stringify({ version: 1, author_id: authorId, ciphertext: '00' }));
+}
+
+function backupState(
+  overrides: Partial<FreenetIdentityBackupState> = {},
+): FreenetIdentityBackupState {
+  return {
+    owner: OWNER,
+    pubkey: 'aa'.repeat(38),
+    sig: 'bb'.repeat(70),
+    blob: blobFor(),
+    version: 1,
+    updated_at: 1_730_000_000_000,
+    ...overrides,
+  };
+}
+
+function encode(value: unknown): number[] {
+  return Array.from(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Pure rules                                                               */
+/* ------------------------------------------------------------------------ */
+
+describe('discordIdIsCanonical', () => {
+  it('pins the contract cap at 32 bytes and requires digits with no leading zero', () => {
+    expect(FREENET_DISCORD_ID_MAX_BYTES).toBe(32);
+    expect(discordIdIsCanonical('1')).toBe(true);
+    expect(discordIdIsCanonical(DISCORD)).toBe(true);
+    expect(discordIdIsCanonical('9'.repeat(32))).toBe(true);
+    expect(discordIdIsCanonical('9'.repeat(33))).toBe(false);
+    for (const bad of ['', '0', '080351110224678912', '8035abc', ' 8035', '8035-1110', '日本語']) {
+      expect(discordIdIsCanonical(bad)).toBe(false);
+    }
+  });
+});
+
+describe('discord user id storage', () => {
+  afterEach(() => localStorage.removeItem(DISCORD_USER_ID_STORAGE_KEY));
+
+  it('normalizes, stores and reads back the linked Discord id', () => {
+    expect(normalizeDiscordUserId(' 8035-1110 2246 78912 ')).toBe('80351110224678912');
+    expect(normalizeDiscordUserId('00080351110224678912')).toBe('80351110224678912');
+    expect(saveDiscordUserId(' 80351110224678912 ')).toBe(DISCORD);
+    expect(localStorage.getItem(DISCORD_USER_ID_STORAGE_KEY)).toBe(DISCORD);
+    expect(readDiscordUserId()).toBe(DISCORD);
+  });
+
+  it('refuses to store a non-canonical id and reads corrupt values as null', () => {
+    expect(saveDiscordUserId('not-a-snowflake')).toBeNull();
+    expect(localStorage.getItem(DISCORD_USER_ID_STORAGE_KEY)).toBeNull();
+    localStorage.setItem(DISCORD_USER_ID_STORAGE_KEY, 'abc');
+    expect(readDiscordUserId()).toBeNull();
+    // A stored value is normalized on read too (digits only, no leading zeros).
+    localStorage.setItem(DISCORD_USER_ID_STORAGE_KEY, '080351110224678912');
+    expect(readDiscordUserId()).toBe(DISCORD);
+  });
+});
+
+describe('parseFreenetIdentityBackupState', () => {
+  it('parses a well-formed wire state', () => {
+    expect(parseFreenetIdentityBackupState(backupState())).toEqual(backupState());
+  });
+
+  it('drops anything the contract would refuse (fail-closed)', () => {
+    expect(parseFreenetIdentityBackupState(null)).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), owner: '' })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), owner: 'x'.repeat(65) })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), pubkey: 'AA'.repeat(38) })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), sig: '' })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), blob: '' })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), blob: 'not base64!!' })).toBeNull();
+    expect(
+      parseFreenetIdentityBackupState({
+        ...backupState(),
+        blob: 'A'.repeat(FREENET_IDENTITY_BACKUP_MAX_BLOB_B64_BYTES + 4),
+      }),
+    ).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), version: 0 })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), version: 1.5 })).toBeNull();
+    expect(parseFreenetIdentityBackupState({ ...backupState(), updated_at: 'now' })).toBeNull();
+  });
+
+  it('reads empty bytes and null as "no backup yet"', () => {
+    expect(parseFreenetIdentityBackupStateBytes([])).toBeNull();
+    expect(parseFreenetIdentityBackupStateBytes(encode(null))).toBeNull();
+    expect(parseFreenetIdentityBackupStateBytes(encode(backupState()))).toEqual(backupState());
+  });
+});
+
+describe('identityBlobAuthorId', () => {
+  it('reads author_id from the encrypted identity header', () => {
+    expect(identityBlobAuthorId(blobFor(OWNER))).toBe(OWNER);
+  });
+
+  it('returns null for non-base64 or non-identity JSON', () => {
+    expect(identityBlobAuthorId('not base64!!')).toBeNull();
+    expect(identityBlobAuthorId(btoa('not json'))).toBeNull();
+    expect(identityBlobAuthorId(btoa(JSON.stringify({ version: 1 })))).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Publish flow                                                             */
+/* ------------------------------------------------------------------------ */
+
+interface PublishHarness {
+  deps: IdentityBackupFlowDeps;
+  calls: string[];
+  signed: Array<{ discordId: string; blob: string; version: number; updatedAt: number }>;
+}
+
+function publishDeps(
+  current: FreenetIdentityBackupState | null,
+  overrides: Partial<IdentityBackupFlowDeps> = {},
+): PublishHarness {
+  const calls: string[] = [];
+  const signed: PublishHarness['signed'] = [];
+  const deps: IdentityBackupFlowDeps = {
+    instanceIdFor: async () => {
+      calls.push('instanceId');
+      return INSTANCE;
+    },
+    ownOwnerId: async () => {
+      calls.push('owner');
+      return OWNER;
+    },
+    exportBlob: async () => {
+      calls.push('export');
+      return blobFor();
+    },
+    signBackup: async (discordId, blob, version, updatedAt) => {
+      calls.push(`sign:${version}`);
+      signed.push({ discordId, blob, version, updatedAt });
+      return backupState({ blob, version, updated_at: updatedAt });
+    },
+    contractWasm: async () => {
+      calls.push('wasm');
+      return [0, 97, 115, 109];
+    },
+    getState: async () => {
+      calls.push('get');
+      return current;
+    },
+    putInstance: async () => {
+      calls.push('put');
+      return true;
+    },
+    publishState: async () => {
+      calls.push('publish');
+      return true;
+    },
+    trace: () => {},
+    now: () => 1_730_000_000_123,
+    ...overrides,
+  };
+  return { deps, calls, signed };
+}
+
+describe('publishIdentityBackupWith', () => {
+  it('publishes a fresh backup: GET → PUT (wasm) → sign v1 → UPDATE', async () => {
+    const { deps, calls, signed } = publishDeps(null);
+    const outcome = await publishIdentityBackupWith(DISCORD, deps);
+    expect(outcome).toEqual({ status: 'published', owner: OWNER, version: 1 });
+    expect(calls).toEqual(['instanceId', 'owner', 'export', 'get', 'sign:1', 'wasm', 'put', 'publish']);
+    expect(signed[0]).toEqual({
+      discordId: DISCORD,
+      blob: blobFor(),
+      version: 1,
+      updatedAt: 1_730_000_000_123,
+    });
+  });
+
+  it('skips when the stored backup already holds our identical blob', async () => {
+    const { deps, calls, signed } = publishDeps(backupState());
+    const outcome = await publishIdentityBackupWith(DISCORD, deps);
+    expect(outcome).toEqual({ status: 'unchanged', owner: OWNER, version: 1 });
+    expect(signed).toHaveLength(0);
+    expect(calls).not.toContain('publish');
+    expect(calls).not.toContain('put');
+  });
+
+  it('publishes version + 1 when our blob changed, without a PUT', async () => {
+    const { deps, calls, signed } = publishDeps(
+      backupState({ blob: blobFor(), version: 3 }),
+    );
+    // Force the exported blob to differ from the stored one.
+    const original = deps.exportBlob;
+    deps.exportBlob = async () => {
+      void original;
+      return btoa(JSON.stringify({ version: 1, author_id: OWNER, ciphertext: 'ff' }));
+    };
+    const outcome = await publishIdentityBackupWith(DISCORD, deps);
+    expect(outcome).toEqual({ status: 'published', owner: OWNER, version: 4 });
+    expect(signed[0]?.version).toBe(4);
+    expect(calls).not.toContain('put');
+    expect(calls).toContain('publish');
+  });
+
+  it('never overwrites a backup held by another identity', async () => {
+    const { deps, calls, signed } = publishDeps(
+      backupState({ owner: OTHER_OWNER }),
+    );
+    const outcome = await publishIdentityBackupWith(DISCORD, deps);
+    expect(outcome).toEqual({ status: 'foreign-owner', owner: OTHER_OWNER });
+    expect(signed).toHaveLength(0);
+    expect(calls).not.toContain('publish');
+  });
+
+  it('fails soft on a non-canonical id, missing identity, blob, wasm, put or update', async () => {
+    expect((await publishIdentityBackupWith('', publishDeps(null).deps)).status).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { instanceIdFor: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { ownOwnerId: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { exportBlob: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { signBackup: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { contractWasm: async () => null }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { putInstance: async () => false }).deps)).status,
+    ).toBe('failed');
+    expect(
+      (await publishIdentityBackupWith(DISCORD, publishDeps(null, { publishState: async () => false }).deps)).status,
+    ).toBe('failed');
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Restore flow                                                             */
+/* ------------------------------------------------------------------------ */
+
+function restoreDeps(
+  current: FreenetIdentityBackupState | null,
+  overrides: Partial<IdentityBackupRestoreDeps> = {},
+): IdentityBackupRestoreDeps & { imported: Array<{ blob: string; password: string }> } {
+  const imported: Array<{ blob: string; password: string }> = [];
+  return {
+    instanceIdFor: async () => INSTANCE,
+    getState: async () => current,
+    importBlob: async (blob, password) => {
+      imported.push({ blob, password });
+      return true;
+    },
+    trace: () => {},
+    imported,
+    ...overrides,
+  };
+}
+
+describe('restoreIdentityBackupWith', () => {
+  it('imports the stored blob with the password', async () => {
+    const deps = restoreDeps(backupState());
+    const outcome = await restoreIdentityBackupWith(DISCORD, 'pw', deps);
+    expect(outcome).toEqual({ status: 'restored', owner: OWNER });
+    expect(deps.imported).toEqual([{ blob: blobFor(), password: 'pw' }]);
+  });
+
+  it('returns missing when the Discord id has no backup', async () => {
+    const deps = restoreDeps(null);
+    expect(await restoreIdentityBackupWith(DISCORD, 'pw', deps)).toEqual({ status: 'missing' });
+    expect(deps.imported).toHaveLength(0);
+  });
+
+  it('refuses a blob whose header author does not match the signed owner', async () => {
+    const deps = restoreDeps(backupState({ blob: blobFor(OTHER_OWNER) }));
+    const outcome = await restoreIdentityBackupWith(DISCORD, 'pw', deps);
+    expect(outcome).toEqual({ status: 'failed', reason: 'blob-mismatch' });
+    expect(deps.imported).toHaveLength(0);
+  });
+
+  it('fails soft when the password does not open the blob', async () => {
+    const deps = restoreDeps(backupState(), {
+      importBlob: async () => {
+        throw new Error('wrong password');
+      },
+    });
+    const outcome = await restoreIdentityBackupWith(DISCORD, 'wrong', deps);
+    expect(outcome).toEqual({ status: 'failed', reason: 'import-failed' });
+  });
+
+  it('fails soft on a non-canonical id or a missing instance id', async () => {
+    expect((await restoreIdentityBackupWith('', 'pw', restoreDeps(backupState()))).status).toBe('failed');
+    expect(
+      (
+        await restoreIdentityBackupWith(
+          DISCORD,
+          'pw',
+          restoreDeps(backupState(), { instanceIdFor: async () => null }),
+        )
+      ).status,
+    ).toBe('failed');
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Client                                                                   */
+/* ------------------------------------------------------------------------ */
+
+describe('FreenetIdentityBackupClient', () => {
+  let clients: FreenetIdentityBackupClient[] = [];
+
+  afterEach(() => {
+    for (const c of clients) c.disconnect();
+    clients = [];
+  });
+
+  function build(
+    stateValue: unknown,
+    options: { open?: boolean; putOk?: boolean; updateOk?: boolean } = {},
+  ) {
+    const gets: number[] = [];
+    let puts = 0;
+    let updates = 0;
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      if (options.open !== false) handler.onOpen();
+      return {
+        get: async () => {
+          gets.push(1);
+          return { state: encode(stateValue) };
+        },
+        put: async () => {
+          puts += 1;
+          if (options.putOk === false) throw new Error('put refused');
+          return {};
+        },
+        update: async () => {
+          updates += 1;
+          if (options.updateOk === false) throw new Error('update refused');
+          return { summary: [] };
+        },
+        disconnect: async () => undefined,
+      } as unknown as FreenetIdentityBackupConnection;
+    };
+    const client = new FreenetIdentityBackupClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory as never,
+    });
+    clients.push(client);
+    return { client, gets, puts: () => puts, updates: () => updates };
+  }
+
+  it('reads a stored backup state', async () => {
+    const { client } = build(backupState());
+    expect(await client.getBackupState(INSTANCE)).toEqual(backupState());
+  });
+
+  it('returns null for an unpublished or unreachable instance', async () => {
+    expect(await build(null).client.getBackupState(INSTANCE)).toBeNull();
+    const broken = new FreenetIdentityBackupClient({
+      createConnection: (() => {
+        throw new Error('connection refused');
+      }) as never,
+    });
+    clients.push(broken);
+    expect(await broken.getBackupState(INSTANCE)).toBeNull();
+    // An invalid instance id is refused before any connection attempt.
+    expect(await build(backupState()).client.getBackupState('not a contract id')).toBeNull();
+  });
+
+  it('PUTs the instance with parameters and publishes a signed state', async () => {
+    const { client, puts, updates } = build(null);
+    const parameters = Array.from(new TextEncoder().encode(DISCORD));
+    expect(await client.putBackupInstance(INSTANCE, [0, 97, 115, 109], parameters)).toBe(true);
+    expect(puts()).toBe(1);
+    expect(await client.publishBackupState(INSTANCE, backupState())).toBe(true);
+    expect(updates()).toBe(1);
+  });
+
+  it('reports refused PUT/UPDATE as false instead of throwing', async () => {
+    const putRefused = build(null, { putOk: false });
+    expect(
+      await putRefused.client.putBackupInstance(INSTANCE, [0, 97, 115, 109], [1]),
+    ).toBe(false);
+    const updateRefused = build(null, { updateOk: false });
+    expect(await updateRefused.client.publishBackupState(INSTANCE, backupState())).toBe(false);
+  });
+});

@@ -219,6 +219,17 @@ pub fn run() {
             freenet_identity::freenet_handle_contract_wasm,
             freenet_identity::freenet_handle_sign_claim,
             freenet_identity::freenet_handle_sign_release,
+            // Identity backup contract (Discord-keyed encrypted identity blob):
+            // same split — instance id + bundled WASM + signer here, the web
+            // layer GETs/PUTs/UPDATEs over its one WebSocket client.
+            // `freenet_identity_export_backup` / `freenet_identity_import_backup`
+            // carry the encrypted identity file; `import` takes the password and
+            // is therefore called through the RAW `invoke` (never traced).
+            freenet_identity::freenet_identity_backup_instance_id,
+            freenet_identity::freenet_identity_backup_contract_wasm,
+            freenet_identity::freenet_identity_backup_sign,
+            freenet_identity::freenet_identity_export_backup,
+            freenet_identity::freenet_identity_import_backup,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).

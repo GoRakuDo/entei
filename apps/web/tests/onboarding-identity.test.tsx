@@ -22,6 +22,7 @@ import {
   readIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
 import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
+import { DISCORD_USER_ID_STORAGE_KEY } from '@/features/onboarding/discord-user-id';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
@@ -49,6 +50,29 @@ vi.mock('@/features/timeline/freenet-handle-runtime', () => ({
   fetchHandleOwnership: handleRuntime.fetchHandleOwnership,
   claimFreenetHandle: handleRuntime.claimFreenetHandle,
 }));
+
+/**
+ * The identity backup runtime (Discord-keyed encrypted identity blob on
+ * Freenet). Scripted here so onboarding's publish / restore decisions can be
+ * tested without a node: `fetchIdentityBackup` decides "Welcome back from the
+ * backup" vs "new account", `restoreIdentityFromBackup` is the cloud unlock,
+ * and `publishStoredIdentityBackup` is the after-create/unlock backup push.
+ */
+const backupRuntime = vi.hoisted(() => ({
+  fetchIdentityBackup: vi.fn(async (_discordId: string) => null as
+    | { owner: string; blob: string; version: number }
+    | null),
+  publishStoredIdentityBackup: vi.fn(async () => ({
+    status: 'published' as const,
+    owner: 'OWNER',
+    version: 1,
+  })),
+  restoreIdentityFromBackup: vi.fn(async (_discordId: string, _password: string) => ({
+    status: 'restored' as const,
+    owner: 'OWNER',
+  })),
+}));
+vi.mock('@/features/timeline/freenet-identity-backup-runtime', () => backupRuntime);
 
 const STATUS = {
   exists: true,
@@ -128,6 +152,17 @@ beforeEach(() => {
     owner: 'OWNER',
     state: { handle } as never,
   }));
+  // Default backup runtime: no backup stored, publish reports published.
+  backupRuntime.fetchIdentityBackup.mockImplementation(async () => null);
+  backupRuntime.publishStoredIdentityBackup.mockImplementation(async () => ({
+    status: 'published' as const,
+    owner: 'OWNER',
+    version: 1,
+  }));
+  backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => ({
+    status: 'restored' as const,
+    owner: 'OWNER',
+  }));
 });
 
 afterEach(() => {
@@ -135,8 +170,12 @@ afterEach(() => {
   vi.clearAllMocks();
   handleRuntime.fetchHandleOwnership.mockReset();
   handleRuntime.claimFreenetHandle.mockReset();
+  backupRuntime.fetchIdentityBackup.mockReset();
+  backupRuntime.publishStoredIdentityBackup.mockReset();
+  backupRuntime.restoreIdentityFromBackup.mockReset();
   localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
   localStorage.removeItem(PROFILE_STORAGE_KEY);
+  localStorage.removeItem(DISCORD_USER_ID_STORAGE_KEY);
   resetTraceState();
   removeTauri();
   removeAndroidUserAgent();
@@ -688,5 +727,184 @@ describe('onboarding identity (desktop Tauri)', () => {
       (record) => record.event === 'onboarding_handle_canonicalized',
     );
     expect(entry?.data?.truncated).toBe(true);
+  });
+
+  /* -------------------------------------------------------------------- */
+  /* Identity backup (Discord-keyed encrypted identity blob)               */
+  /* -------------------------------------------------------------------- */
+
+  it('remembers the Discord id and publishes the backup after creating the identity', async () => {
+    const order: string[] = [];
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => {
+        order.push('identity');
+        return STATUS;
+      },
+    });
+    backupRuntime.publishStoredIdentityBackup.mockImplementation(async () => {
+      order.push('publish');
+      return { status: 'published' as const, owner: 'OWNER', version: 1 };
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    submitAccountForm('correct horse battery');
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(localStorage.getItem(DISCORD_USER_ID_STORAGE_KEY)).toBe(DISCORD_IDENTITY.id);
+    expect(order).toEqual(['identity', 'publish']);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('publishes the backup after unlocking an existing local identity', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      freenet_identity_unlock: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(backupRuntime.publishStoredIdentityBackup).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the password step from a Discord-keyed backup on a fresh device and restores it', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+    });
+    backupRuntime.fetchIdentityBackup.mockImplementation(async () => ({
+      owner: 'OWNER',
+      blob: 'aGVsbG8=',
+      version: 1,
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    expect(backupRuntime.fetchIdentityBackup).toHaveBeenCalledWith(DISCORD_IDENTITY.id);
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledWith(
+      DISCORD_IDENTITY.id,
+      'my password',
+    );
+    // The cloud restore does not try to unlock a local file (there is none).
+    expect(backupRuntime.publishStoredIdentityBackup).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps the new-account form when no backup exists for the Discord id', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(backupRuntime.fetchIdentityBackup).toHaveBeenCalledWith(DISCORD_IDENTITY.id);
+    expect(screen.queryByTestId('onboarding-step-restore')).not.toBeInTheDocument();
+    submitAccountForm('correct horse battery');
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+  });
+
+  it('shows the unlock toast and stays on the step when the backup password is wrong', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+    });
+    backupRuntime.fetchIdentityBackup.mockImplementation(async () => ({
+      owner: 'OWNER',
+      blob: 'aGVsbG8=',
+      version: 1,
+    }));
+    backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => ({
+      status: 'failed' as const,
+      reason: 'import-failed',
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'wrong password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error.mock.calls[0]?.[0]).toBe(UNLOCK_FAILED);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+  });
+
+  it('falls back to the new-account form when the backup disappears before submit', async () => {
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => STATUS,
+    });
+    backupRuntime.fetchIdentityBackup.mockImplementation(async () => ({
+      owner: 'OWNER',
+      blob: 'aGVsbG8=',
+      version: 1,
+    }));
+    backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => ({
+      status: 'missing' as const,
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    // The same Discord profile seeds the account form.
+    expect(screen.getByLabelText('ニックネーム')).toHaveValue('Agent');
   });
 });

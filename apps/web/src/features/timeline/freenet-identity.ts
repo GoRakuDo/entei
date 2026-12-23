@@ -108,6 +108,43 @@ export async function unlockFreenetIdentity(
   return status;
 }
 
+/**
+ * `freenet_identity_export_backup` — the encrypted `identity.json` as base64.
+ *
+ * Raw `invoke`: the reply is key-material ciphertext (already Argon2id +
+ * XChaCha20-Poly1305 on disk), so it is not written to the trace journal. The
+ * Rust command requires the identity to be unlocked; `null` on any failure.
+ */
+export async function exportFreenetIdentityBackup(): Promise<string | null> {
+  if (!identityRuntimeAvailable()) return null;
+  try {
+    const raw = await invoke<unknown>('freenet_identity_export_backup');
+    return typeof raw === 'string' && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `freenet_identity_import_backup` — open a backup blob with `password`, save
+ * it as this device's identity, and unlock it. A wrong password rejects (AEAD
+ * tag failure) and writes nothing.
+ *
+ * Raw `invoke`: the password must not reach the trace journal.
+ */
+export async function importFreenetIdentityBackup(
+  blob: string,
+  password: string,
+): Promise<FreenetIdentityStatus> {
+  const raw = await invoke<unknown>('freenet_identity_import_backup', {
+    blob,
+    password,
+  });
+  const status = parseIdentityStatus(raw);
+  if (status === null) throw new Error('freenet_identity_import_backup returned no status');
+  return status;
+}
+
 /** `freenet_identity_lock` — zeroizes the in-memory seed. */
 export async function lockFreenetIdentity(): Promise<FreenetIdentityStatus | null> {
   if (!identityRuntimeAvailable()) return null;

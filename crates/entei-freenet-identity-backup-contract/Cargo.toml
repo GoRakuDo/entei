@@ -1,0 +1,47 @@
+[package]
+name = "entei-freenet-identity-backup-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+description = "Entei Freenet identity backup contract - one encrypted identity blob per Discord user id, first-come-first-served with owner-only overwrite"
+license = "Unlicense"
+repository = "https://github.com/GoRakuDo/entei"
+
+[dependencies]
+# Pinned to the version used by freenet-core's workspace (crates/website-contract).
+# Contract instance ids are derived from the code hash + parameters, so any change
+# here rotates every deployed instance key.
+freenet-stdlib = { version = "0.12.4", features = ["contract"] }
+# Signature verification (`key_set_id`, `VerifyingKeySet`, `SignatureSet`).
+# Same pin as the timeline/profile/handle contracts, so every contract and the
+# app verify with one wire format. `no_std` with default features, so it builds
+# for wasm32-unknown-unknown with no RNG linked.
+freenet-crypto = "=0.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+# `rlib` only: a `cdylib` output here would also emit an unhashed
+# `libentei_freenet_identity_backup_contract.rlib` that overwrites the src-tauri
+# build artifacts in the shared target/ dir (mismatched-type errors). The WASM
+# artifact is built explicitly with `cargo rustc --crate-type cdylib`
+# (see wasm/README.md). `rlib` also lets `tests/` link the crate normally.
+crate-type = ["rlib"]
+
+[features]
+default = ["freenet-main-contract"]
+contract = ["freenet-stdlib/contract"]
+freenet-main-contract = []
+trace = ["freenet-stdlib/trace"]
+
+# Fast iteration profile for the contract WASM. NOT for shipping: any change in
+# build settings changes the WASM bytes, and the instance id is derived from the
+# hash of those bytes, so a `wasm-fast` build produces a DIFFERENT instance id
+# for every Discord user id. The shipped artifact must always be built with
+# `--release`.
+[profile.wasm-fast]
+inherits = "release"
+opt-level = "s"
+lto = false
+codegen-units = 16

@@ -66,6 +66,11 @@ use entei_freenet_handle_contract::{
     handle_fields_are_valid, handle_is_canonical, handle_state_payload, HandleState,
     HANDLE_DOMAIN as HANDLE_SIGN_DOMAIN,
 };
+use entei_freenet_identity_backup_contract::{
+    discord_id_is_canonical, identity_backup_fields_are_valid,
+    identity_backup_state_payload, IdentityBackupState,
+    IDENTITY_BACKUP_DOMAIN as IDENTITY_BACKUP_SIGN_DOMAIN,
+};
 
 /// App-data subdirectory holding the identity file.
 const IDENTITY_DIR: &str = "freenet-identity";
@@ -422,15 +427,22 @@ fn profile_contract_id_for_author(author_id: &str) -> Option<String> {
 /// Write the identity file atomically: temp file in the same directory, then
 /// rename over the target.
 fn write_identity_file(dir: &Path, path: &Path, file: &IdentityFile) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("encode failed: {e}"))?;
+    write_identity_bytes(dir, path, &bytes)
+}
+
+/// Write raw identity-file bytes atomically (temp file in the same directory,
+/// then rename over the target). Used both by `seal_identity` writes and by
+/// backup restore, which must preserve the imported blob byte for byte.
+fn write_identity_bytes(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("identity dir not creatable: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("encode failed: {e}"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("identity write failed: {e}"))?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("identity write failed: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -438,6 +450,65 @@ fn write_identity_file(dir: &Path, path: &Path, file: &IdentityFile) -> Result<(
     }
     std::fs::rename(&tmp, path).map_err(|e| format!("identity rename failed: {e}"))?;
     Ok(())
+}
+
+/// Base64-encode the raw on-disk `identity.json` bytes for the identity backup
+/// contract's `blob` field.
+///
+/// The file is ALREADY encrypted (Argon2id + XChaCha20-Poly1305); this helper
+/// never unlocks it and never exposes the seed. Reading the exact bytes keeps
+/// the backup byte-identical to what the device would have written itself.
+pub(crate) fn export_identity_blob(path: &Path) -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    let bytes = std::fs::read(path).map_err(|e| format!("identity file unreadable: {e}"))?;
+    // Refuse to export something that is not a readable identity file: a corrupt
+    // file must not become a backup nobody can ever restore.
+    let _: IdentityFile =
+        serde_json::from_slice(&bytes).map_err(|e| format!("identity file corrupt: {e}"))?;
+    Ok(STANDARD.encode(&bytes))
+}
+
+/// Decode a backup `blob` (base64 of `identity.json`), verify it opens with
+/// `password`, and return the seed plus the raw bytes to write.
+///
+/// Pure so the round-trip is testable without an `AppHandle`: the command
+/// writes the returned bytes to the local identity path and stores the seed.
+pub(crate) fn decode_identity_backup(
+    blob: &str,
+    password: &str,
+) -> Result<(Zeroizing<[u8; SEED_LEN]>, Vec<u8>), String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    if password.is_empty() {
+        return Err("password required".to_string());
+    }
+    let bytes = STANDARD
+        .decode(blob)
+        .map_err(|_| "backup blob is not valid base64".to_string())?;
+    let file: IdentityFile = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("backup blob is not an identity file: {e}"))?;
+    let seed = open_identity(&file, password)?;
+    Ok((seed, bytes))
+}
+
+/// Restore a local identity from a backup blob: decode + open with `password`,
+/// write the raw bytes to `path` (atomically), and return the unlocked seed.
+///
+/// Refuses to overwrite an existing identity file — restoring over key material
+/// that is already on disk would silently destroy it.
+pub(crate) fn import_identity_blob(
+    dir: &Path,
+    path: &Path,
+    blob: &str,
+    password: &str,
+) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
+    if path.exists() {
+        return Err("identity already exists".to_string());
+    }
+    let (seed, bytes) = decode_identity_backup(blob, password)?;
+    write_identity_bytes(dir, path, &bytes)?;
+    Ok(seed)
 }
 
 /// Build the status reply from disk + the in-memory slot. Never throws: a
@@ -632,6 +703,55 @@ pub(crate) fn sign_handle_release_with_seed(
 }
 
 /* ------------------------------------------------------------------------ */
+/* Identity backup contract signing                                         */
+/* ------------------------------------------------------------------------ */
+
+/// Sign one identity backup state with the unlocked seed.
+///
+/// `blob` is the base64 of the encrypted `identity.json` (see
+/// [`export_identity_blob`]). The payload comes from
+/// `entei_freenet_identity_backup_contract::identity_backup_state_payload` and
+/// the caps/binding are checked with `identity_backup_fields_are_valid` — the
+/// same two functions the contract verifies with, so this signer cannot produce
+/// a record the network refuses. `parameters` is the normalized Discord user
+/// id (the contract's instance key); a non-canonical one is an error.
+pub(crate) fn sign_identity_backup_with_seed(
+    seed: &[u8; SEED_LEN],
+    discord_id: &str,
+    blob: &str,
+    version: u64,
+    updated_at: u64,
+) -> Result<IdentityBackupState, String> {
+    if !discord_id_is_canonical(discord_id) {
+        return Err(
+            "discord id is not canonical (ASCII digits, no leading zero, at most 32 bytes)"
+                .to_string(),
+        );
+    }
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let identity_id =
+        identity_id_for_keys(&verifying).ok_or_else(|| "identity id derivation failed".to_string())?;
+    let mut state = IdentityBackupState {
+        owner: entei_freenet_identity_backup_contract::base58_encode(&identity_id),
+        pubkey: hex_encode(&verifying.to_bytes()),
+        sig: String::new(),
+        blob: blob.to_string(),
+        version,
+        updated_at,
+    };
+    if !identity_backup_fields_are_valid(&state, discord_id.as_bytes()) {
+        return Err("identity backup state is out of bounds".to_string());
+    }
+    let payload = identity_backup_state_payload(&state);
+    let sig = keys
+        .sign(IDENTITY_BACKUP_SIGN_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    state.sig = hex_encode(&sig.to_bytes());
+    Ok(state)
+}
+
+/* ------------------------------------------------------------------------ */
 /* IPC commands                                                              */
 /* ------------------------------------------------------------------------ */
 
@@ -820,6 +940,93 @@ pub fn freenet_handle_sign_release(
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     sign_handle_release_with_seed(seed, &handle, claimed_at)
+}
+
+/* ------------------------------------------------------------------------ */
+/* Identity backup contract IPC                                              */
+/* ------------------------------------------------------------------------ */
+
+/// The identity backup contract instance id for a normalized Discord user id.
+///
+/// Same reason as `freenet_handle_instance_id`: the derivation is
+/// `base58(BLAKE3(code_hash ‖ parameters))` and the code hash belongs to the
+/// WASM this binary embeds, which JavaScript cannot compute.
+#[tauri::command]
+pub fn freenet_identity_backup_instance_id(discord_id: String) -> Result<String, String> {
+    crate::freenet_node::identity_backup_contract_id(&discord_id)
+        .ok_or_else(|| "identity backup contract id unavailable".to_string())
+}
+
+/// The bundled identity backup contract WASM as base64 (standard alphabet).
+/// A PUT carries the contract CODE, so the web layer needs these bytes to host
+/// a fresh backup instance.
+#[tauri::command]
+pub fn freenet_identity_backup_contract_wasm() -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    crate::freenet_node::identity_backup_contract_wasm()
+        .map(|wasm| STANDARD.encode(wasm))
+        .ok_or_else(|| {
+            "identity backup contract WASM was not bundled (see crates/entei-freenet-identity-backup-contract/wasm/README.md)"
+                .to_string()
+        })
+}
+
+/// Export the encrypted identity file as a base64 blob for the backup contract.
+///
+/// Requires the identity to be UNLOCKED: backing up key material is an action
+/// the reader has just authenticated for (create/unlock). The bytes are already
+/// encrypted on disk, so this never exposes the seed.
+#[tauri::command]
+pub fn freenet_identity_export_backup(app: AppHandle) -> Result<String, String> {
+    if lock_slot().is_none() {
+        return Err("identity locked".to_string());
+    }
+    let path = identity_path(&app)?;
+    if !path.is_file() {
+        return Err("no identity".to_string());
+    }
+    export_identity_blob(&path)
+}
+
+/// Restore a local identity from a backup blob fetched from Freenet.
+///
+/// Decodes the blob, opens it with `password` (a wrong password is an AEAD tag
+/// failure and writes nothing), then saves it as this device's identity and
+/// unlocks it. Refuses to overwrite an existing identity file.
+///
+/// **Password-bearing command**: call through the raw `invoke`, not
+/// `tracedInvoke`, and never log the argument here.
+#[tauri::command]
+pub fn freenet_identity_import_backup(
+    app: AppHandle,
+    blob: String,
+    password: String,
+) -> Result<IdentityStatus, String> {
+    if password.is_empty() {
+        return Err("password required".to_string());
+    }
+    let dir = identity_dir(&app)?;
+    let path = dir.join(IDENTITY_FILE);
+    let seed = import_identity_blob(&dir, &path, &blob, &password)?;
+    *lock_slot() = Some(seed);
+    Ok(status_for(&app))
+}
+
+/// Sign an identity backup state with the unlocked identity.
+///
+/// **Signs only.** The web layer sends the signed state to the backup contract
+/// over its own WebSocket client — the same split as profile/handle.
+#[tauri::command]
+pub fn freenet_identity_backup_sign(
+    discord_id: String,
+    blob: String,
+    version: u64,
+    updated_at: u64,
+) -> Result<IdentityBackupState, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_identity_backup_with_seed(seed, &discord_id, &blob, version, updated_at)
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1260,5 +1467,161 @@ mod tests {
         use base64::Engine as _;
         let bytes = STANDARD.decode(&encoded).expect("valid base64");
         assert!(bytes.starts_with(b"\0asm"), "must be a raw WASM module");
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Identity backup (Discord-keyed encrypted identity blob)              */
+    /* -------------------------------------------------------------------- */
+
+    const DISCORD_ID: &str = "80351110224678912";
+    /// Valid standard base64 of a non-empty blob ("hello").
+    const BACKUP_BLOB: &str = "aGVsbG8=";
+
+    #[test]
+    fn a_signed_identity_backup_passes_the_contracts_own_checks() {
+        let state =
+            sign_identity_backup_with_seed(&SEED, DISCORD_ID, BACKUP_BLOB, 1, 1_730_000_000_000)
+                .expect("backup must sign");
+        assert_eq!(state.owner, handle_owner());
+        assert_eq!(state.blob, BACKUP_BLOB);
+        assert_eq!(state.version, 1);
+        assert_eq!(state.updated_at, 1_730_000_000_000);
+        assert!(!state.sig.is_empty());
+        // The contract's own verifier accepts it — the whole point of sharing
+        // `identity_backup_state_payload` between signer and verifier.
+        assert!(entei_freenet_identity_backup_contract::identity_backup_is_valid(
+            &state,
+            DISCORD_ID.as_bytes()
+        ));
+        // Tampering breaks the signature.
+        let mut tampered = state.clone();
+        tampered.blob = "c2Vjb25k".to_string();
+        assert!(!entei_freenet_identity_backup_contract::identity_backup_is_valid(
+            &tampered,
+            DISCORD_ID.as_bytes()
+        ));
+        let mut bumped = state;
+        bumped.version = 2;
+        assert!(!entei_freenet_identity_backup_contract::identity_backup_is_valid(
+            &bumped,
+            DISCORD_ID.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn signing_an_identity_backup_refuses_a_non_canonical_discord_id() {
+        for bad in ["", "080351110224678912", "abc", " 8035", "8035-1110"] {
+            assert!(
+                sign_identity_backup_with_seed(&SEED, bad, BACKUP_BLOB, 1, 1).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        // version 0 is not a revision; an empty/invalid blob is refused too.
+        assert!(sign_identity_backup_with_seed(&SEED, DISCORD_ID, BACKUP_BLOB, 0, 1).is_err());
+        assert!(sign_identity_backup_with_seed(&SEED, DISCORD_ID, "", 1, 1).is_err());
+        assert!(sign_identity_backup_with_seed(&SEED, DISCORD_ID, "not base64!!", 1, 1).is_err());
+    }
+
+    #[test]
+    fn identity_backup_commands_refuse_a_locked_identity() {
+        *lock_slot() = None;
+        assert_eq!(
+            freenet_identity_backup_sign(
+                DISCORD_ID.to_string(),
+                BACKUP_BLOB.to_string(),
+                1,
+                1
+            )
+            .unwrap_err(),
+            "identity locked"
+        );
+    }
+
+    #[test]
+    fn the_identity_backup_instance_id_is_derived_from_the_discord_id() {
+        let id = freenet_identity_backup_instance_id(DISCORD_ID.to_string())
+            .expect("the identity backup contract WASM must be embedded");
+        assert!((43..=44).contains(&id.len()));
+        assert_ne!(
+            id,
+            freenet_identity_backup_instance_id("80351110224678913".to_string()).unwrap()
+        );
+        for bad in ["", "080351110224678912", "abc"] {
+            assert!(
+                freenet_identity_backup_instance_id(bad.to_string()).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bundled_identity_backup_wasm_is_served_as_base64() {
+        let encoded =
+            freenet_identity_backup_contract_wasm().expect("the backup WASM is bundled");
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        let bytes = STANDARD.decode(&encoded).expect("valid base64");
+        assert!(bytes.starts_with(b"\0asm"), "must be a raw WASM module");
+    }
+
+    #[test]
+    fn an_exported_identity_blob_round_trips_through_import() {
+        let root = std::env::temp_dir().join(format!(
+            "entei-backup-roundtrip-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let source_dir = root.join("source");
+        let source_path = source_dir.join(IDENTITY_FILE);
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let file = seal_identity(&SEED, "correct horse battery staple", 42).unwrap();
+        let original = serde_json::to_vec_pretty(&file).unwrap();
+        std::fs::write(&source_path, &original).unwrap();
+
+        // Export: base64 of the exact encrypted bytes.
+        let blob = export_identity_blob(&source_path).expect("export must work");
+        let decoded = {
+            use base64::engine::general_purpose::STANDARD;
+            use base64::Engine as _;
+            STANDARD.decode(&blob).unwrap()
+        };
+        assert_eq!(decoded, original);
+
+        // Import into a fresh device: writes the raw bytes and unlocks the seed.
+        let target_dir = root.join("target");
+        let target_path = target_dir.join(IDENTITY_FILE);
+        let seed = import_identity_blob(
+            &target_dir,
+            &target_path,
+            &blob,
+            "correct horse battery staple",
+        )
+        .expect("import must work");
+        assert_eq!(&seed[..], &SEED[..]);
+        assert_eq!(std::fs::read(&target_path).unwrap(), original);
+        // The imported file opens through the normal unlock path too.
+        let reopened = read_identity_file(&target_path).unwrap();
+        assert_eq!(*open_identity(&reopened, "correct horse battery staple").unwrap(), SEED);
+
+        // A wrong password is refused and writes nothing.
+        let other_dir = root.join("other");
+        let other_path = other_dir.join(IDENTITY_FILE);
+        assert!(import_identity_blob(&other_dir, &other_path, &blob, "wrong password").is_err());
+        assert!(!other_path.exists());
+
+        // Import refuses to overwrite an existing identity file.
+        assert!(import_identity_blob(
+            &target_dir,
+            &target_path,
+            &blob,
+            "correct horse battery staple"
+        )
+        .is_err());
+
+        // Garbage base64 is refused.
+        assert!(decode_identity_backup("not base64!!", "pw").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

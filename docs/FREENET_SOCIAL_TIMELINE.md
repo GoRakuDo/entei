@@ -888,3 +888,71 @@ tests/onboarding*.test.tsx tests/timeline-*.test.ts*` **408 pass**。
   throw は `failed`、1 セッション 1 回、skip 後の再試行。
 - i18n（ja/en/id）: ハンドル上限の文言を「24文字」→「**24バイト**」（正準は ASCII のみなので
   実体はバイト上限）。
+
+### 10.14 実装記録（⑤ identity バックアップ＝Discord キーの暗号化 identity・2026-12-24）
+
+Windows で作った Freenet identity を Android 等の別端末で引き継ぐ（従来は「新規作成」に
+なっていた）。**暗号化済み `identity.json` を Discord ユーザーID に紐づけて Freenet に預け、
+別端末で同じ Discord アカウントでサインイン → 取得 → パスワードで解錠 → 同じ identity に**
+する。profile / handle と同じ分担（**Rust は署名・id 導出・同梱 WASM・blob の export/import
+だけ / Web が WS で GET→PUT→UPDATE 送信**）。
+
+**なぜ別契約か**: profile は parameters = identity id、handle は parameters = handle slug。
+backup は **parameters = 正規化した Discord ユーザーID**（ASCII 数字のみ・先頭 0 なし・
+≤ 32B）。instance id = `base58(BLAKE3(code_hash ‖ parameters))` なので **Discord アカウント1つに
+つきインスタンスは1つ**。
+
+**状態**（`IdentityBackupState`）:
+```json
+{ "owner": "<base58 identity id>", "pubkey": "<hex>", "sig": "<hex>",
+  "blob": "<base64: 暗号化済み identity.json>", "version": 1, "updated_at": 1730000000000 }
+```
+- `blob` は既存の `<app_data_dir>/freenet-identity/identity.json` の生バイトを標準 base64 にした
+  もの（Argon2id + XChaCha20-Poly1305 の暗号文そのまま。パスワードもシードもコントラクトには
+  渡さない）。上限 8 KiB（`MAX_BLOB_B64_BYTES`）。
+- 署名 domain = `b"entei identity backup v1"`（Ed25519、`verify_exact`）。payload =
+  `u32be len(owner) ‖ owner ‖ u32be len(blob) ‖ blob ‖ u64be version ‖ u64be updated_at`。
+- `owner == base58(key_set_id(b"entei identity v1", keys))`。上限: discord id ≤ 32B、
+  owner ≤ 64B、pubkey hex ≤ 128B、sig hex ≤ 512B、`version >= 1`。
+- **更新ルール**: 初回は先着（誰でも有効な署名付き state を publish できる）。既存バックアップは
+  **同一 owner のみ**、かつ `version` が厳密に増加する時だけ上書き可。同一 state の再送は
+  no-op。別 owner の上書き・同一 version で内容が違う state・古い version の replay は拒否。
+- `parameters`（Discord id）は state に含めない（owner は pubkey から自己証明され、インスタンスは
+  先着で決まる。同じ署名済み state を別 Discord id に置いても同じ暗号文を指すだけで、他人の
+  identity は開けない）。
+
+**層の分担と変更ファイル**
+
+| 変更ファイル | 内容 |
+| --- | --- |
+| `crates/entei-freenet-identity-backup-contract/`（新規） | `Cargo.toml` / `freenet.toml` / `initial_state.json`（`null`）/ `src/lib.rs`（`IdentityBackupState`、`discord_id_is_canonical`、`identity_backup_signing_payload` / `identity_backup_state_payload`、`identity_backup_fields_are_valid`、`identity_backup_is_valid`、`identity_backup_update_is_acceptable`、`identity_backup_instance_id`、`#[contract] ContractInterface`）/ `tests/identity_backup.rs`（**24 pass**）/ `wasm/entei_identity_backup_contract.wasm`（`--release`、`\0asm`、375,682 B）/ `wasm/README.md` |
+| `src-tauri/build.rs` | `embed_freenet_contract("entei_identity_backup_contract.wasm", …, "entei_identity_backup_contract_wasm", …)` |
+| `src-tauri/Cargo.toml` | `entei-freenet-identity-backup-contract`（`default-features = false`） |
+| `src-tauri/src/freenet_node.rs` | `IDENTITY_BACKUP_CONTRACT_WASM` / `IDENTITY_BACKUP_INITIAL_STATE`、`identity_backup_contract_id(discord_id)`（非正準は `None`）、`identity_backup_contract_wasm()`。テスト: 生モジュール、ノードの `from_params_and_code` と一致、固定値 `80351110224678912` → **`7gUuPBuiXD5nhAR9L1m7akU2LfAtFK7p7Xfa6Lmg4Vnp`**、実 executor E2E（PUT→publish(A v1)→B 上書き拒否→A v2→v1 replay 拒否） |
+| `src-tauri/src/freenet_identity.rs` | `write_identity_bytes`（既存 `write_identity_file` を共有）、`export_identity_blob`（暗号化済み `identity.json` の生バイトを base64）、`decode_identity_backup` / `import_identity_blob`（base64→identity file→`open_identity`、既存ファイルがあれば上書き拒否）、`sign_identity_backup_with_seed`。IPC: `freenet_identity_backup_instance_id` / `freenet_identity_backup_contract_wasm` (base64) / `freenet_identity_backup_sign` / `freenet_identity_export_backup`（解錠済みのみ） / `freenet_identity_import_backup`（**パスワード付き → raw invoke**、既存ファイル上書き拒否、成功でローカル保存＋解錠）。テスト: 署名が契約検証を通る、非正準 discord id 拒否、locked 拒否、instance id / WASM、export→import 往復（正パスワードで開く・誤パスワード拒否・既存ファイル拒否） |
+| `src-tauri/src/lib.rs` | 上記 5 コマンドを `generate_handler!` に登録（app ACL manifest が無いので capability 追加は不要） |
+| `apps/web/src/features/onboarding/discord-user-id.ts`（新規） | `entei.discord.user-id.v1`（localStorage）。`discordIdIsCanonical`（契約と同一）、`normalizeDiscordUserId`（trim・数字のみ・先頭 0 除去）、`saveDiscordUserId` / `readDiscordUserId` / `clearDiscordUserId` |
+| `apps/web/src/features/timeline/freenet-identity.ts` | `exportFreenetIdentityBackup`（raw invoke）、`importFreenetIdentityBackup`（raw invoke、パスワード） |
+| `apps/web/src/features/timeline/freenet-identity-backup.ts`（新規） | 純粋ルール（`parseFreenetIdentityBackupState` fail-closed、`identityBlobAuthorId`）、`publishIdentityBackupWith`（GET→別 owner なら `foreign-owner`／同一 blob なら `unchanged`／version+1 署名→初回は PUT→UPDATE）、`restoreIdentityBackupWith`（GET→blob の `author_id` と `owner` 一致確認→`import`）、`FreenetIdentityBackupClient`（`FreenetHandleClient` と同じ直列化・fail-soft、GET/PUT/UPDATE） |
+| `apps/web/src/features/timeline/freenet-identity-backup-runtime.ts`（新規） | IPC 配線（`freenet_identity_backup_instance_id` / `_contract_wasm` / `_sign` / export / import / `freenet_identity_status`）。`fetchIdentityBackup` / `publishStoredIdentityBackup` / `restoreIdentityFromBackup`。trace area は新設の **`identity`**。**fail-soft**（throw しない） |
+| `apps/web/src/components/onboarding/OnboardingApp.tsx` | Discord サインイン成功で `saveDiscordUserId(profile.id)`。`enterByIdentityStatus`: ローカル identity 無し＋Discord キーのバックアップあり → 「おかえり」パスワードステップ（`cloudRestore`）へ。submit は `restoreIdentityFromBackup` で解錠・保存（誤パスワードは既存の unlock トースト、バックアップ消滅時は新規作成フォームへフォールバック）。create/unlock 成功後は `publishStoredIdentityBackup()` を fail-soft で 1 回実行 |
+| `apps/web/src/features/trace/trace-logger.ts` | `TraceArea` に `identity` を追加 |
+| `apps/web/tests/freenet-identity-backup.test.ts`（新規・**22 pass**） | discord id 正準／保存、state パーサ fail-closed、`identityBlobAuthorId`、publish フロー（初回 PUT+publish、同一 blob skip、version+1、別 owner 拒否、各 fail-soft）、restore フロー（成功／missing／blob owner 不一致／誤パスワード／非正準）、クライアント GET/PUT/UPDATE・拒否は false/null |
+| `apps/web/tests/onboarding-identity.test.tsx` | backup runtime をモックし、**create 後 publish＋Discord id 保存**、unlock 後 publish、**fresh device でバックアップあり→restore step→restore 呼び出し**、バックアップ無し→account step、誤パスワード→トーストで停滞、submit 時に消滅→account step へ、を追加（計 **24 pass**） |
+| `apps/web/tests/onboarding-discord-oauth.test.tsx` | identity 無しのサインインで backup lookup が 1 回走る（fail-soft）ことを期待呼び出しに反映 |
+
+**テスト結果**: `cargo test --manifest-path crates/entei-freenet-identity-backup-contract/Cargo.toml`
+**24 pass**、`cargo test --manifest-path src-tauri/Cargo.toml --lib` **86 pass**（実 executor
+E2E 含む）、`cargo test --manifest-path plugins/tauri-plugin-modules/Cargo.toml` 既存 pass、
+`bun run check` 0 errors、`bun test --isolate tests/onboarding*.test.tsx tests/freenet-*.test.ts`
+**336 pass**。
+
+**既知の限界**:
+
+- **ローカルモードのノードは ring に参加しない**ので、backup の GET/PUT/UPDATE が見るのは
+  この端末のノードが持つ契約だけ。端末をまたぐ実取得は ring 参加時に初めて成立する。
+- 実機ビルド・インストール・実ノード WS 経由の E2E は未実施（Rust 側は実 executor E2E 済み、
+  Web 層はスクリプト接続のテストのみ）。
+- バックアップは **identity（鍵）だけ**。表示名・bio・avatar・handle の復元は profile / handle
+  契約側の役割で、今回の onboarding では復元しない。
+- `identity.json` の `created_at` は Windows 作成時のまま保持される（blob をそのまま運ぶため）。

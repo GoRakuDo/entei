@@ -133,11 +133,14 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     // The mount-time boot-cover identity probe runs first (fail-soft), then
-    // the sign-in flow: OAuth, then the auto-detect status probe.
+    // the sign-in flow: OAuth, the auto-detect status probe, and — with no
+    // local identity — the Discord-keyed identity backup lookup (fail-soft
+    // here: the fake answers no such command, which reads as "no backup").
     expect(calls).toEqual([
       { command: 'freenet_identity_status', args: {} },
       { command: 'discord_oauth_start', args: {} },
       { command: 'freenet_identity_status', args: {} },
+      { command: 'freenet_identity_backup_instance_id', args: { discordId: IDENTITY.id } },
     ]);
     expect(fieldValue('ユーザー名')).toBe('yosia_id');
     expect(fieldValue('ニックネーム')).toBe('Yosia Kefas');

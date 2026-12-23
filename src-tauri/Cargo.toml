@@ -98,6 +98,15 @@ entei-freenet-profile-contract = { path = "../crates/entei-freenet-profile-contr
 # `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
 # linking two contracts with the ABI enabled fails with `LNK2005`.
 entei-freenet-handle-contract = { path = "../crates/entei-freenet-handle-contract", default-features = false }
+# The identity backup contract: one encrypted identity blob per Discord user id,
+# first-come-first-served with owner-only overwrite. Same split as the handle —
+# the app signs / derives the instance id here and the web layer sends the
+# update over its one WS client.
+#
+# `default-features = false` for the same reason as the other contracts: the
+# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
+# linking two contracts with the ABI enabled fails with `LNK2005`.
+entei-freenet-identity-backup-contract = { path = "../crates/entei-freenet-identity-backup-contract", default-features = false }
 
 # Contract/state types for the embedded contracts: `freenet_node.rs` needs them
 # to PUT the bundled WASM, to derive the profile instance id from the embedded
