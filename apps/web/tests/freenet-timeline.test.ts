@@ -1096,4 +1096,28 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     expect(settled).toBe(true);
     expect(sockets).toHaveLength(1);
   });
+  it('accepts an OPEN delivered asynchronously after the factory returns (the real stdlib behaviour)', async () => {
+    const posts = [post({ id: 'remote-1', handle: '@peer', message: 'from node' })];
+    const factory: FreenetConnectionFactory = (_url, handler) => {
+      // The real FreenetWsApi fires `open` on a later task, when `this.api` is
+      // still null — a synchronous-only fake hid that and the client sat offline.
+      setTimeout(() => handler.onOpen(), 0);
+      return {
+        get: async () => ({ state: encode(JSON.stringify(posts)) }),
+        subscribe: async () => {},
+        update: async () => ({ summary: [] }),
+        disconnect: async () => {},
+      } as unknown as FreenetConnection;
+    };
+    const client = new FreenetTimelineClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory,
+    });
+    clients.push(client);
+
+    const promise = client.subscribe(() => {});
+    await jest.advanceTimersByTimeAsync(0);
+    await expect(promise).resolves.toBe(true);
+    expect(client.isConnected).toBe(true);
+  });
 });

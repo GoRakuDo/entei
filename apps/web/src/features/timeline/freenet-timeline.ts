@@ -509,6 +509,13 @@ export class FreenetTimelineClient {
   private readonly createConnection: FreenetConnectionFactory;
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
   private api: FreenetConnection | null = null;
+  /**
+   * The socket of an in-flight `open()`. The stdlib fires `open` asynchronously,
+   * i.e. AFTER `this.api` is still null — without this the handler's
+   * `isCurrent()` check rejected our own OPEN event, the attempt timed out after
+   * 5 s and the client stayed offline forever.
+   */
+  private pendingSocket: FreenetConnection | null = null;
   private key: ContractKey | null = null;
   /** Resolves the pending `connect()` when the socket opens (or fails). */
   private settleOpen: ((opened: boolean) => void) | null = null;
@@ -570,7 +577,9 @@ export class FreenetTimelineClient {
     // `holder.socket` is null only while the factory is still running (the
     // node can answer OPEN synchronously), which can only be this attempt.
     const isCurrent = (): boolean =>
-      holder.socket === null || holder.socket === this.api;
+      holder.socket === null ||
+      holder.socket === this.api ||
+      holder.socket === this.pendingSocket;
     return {
       onOpen: () => {
         if (!isCurrent()) return;
@@ -648,6 +657,7 @@ export class FreenetTimelineClient {
       const holder: SocketHolder = { socket: null };
       api = this.createConnection(this.url, this.handler(holder));
       holder.socket = api;
+      this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {
         timer = setTimeout(
           () => resolve(false),
@@ -674,6 +684,7 @@ export class FreenetTimelineClient {
       }
       return false;
     } finally {
+      if (api !== null && this.pendingSocket === api) this.pendingSocket = null;
       this.settleOpen = null;
       if (timer !== null) clearTimeout(timer);
     }
