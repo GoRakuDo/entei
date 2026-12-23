@@ -492,7 +492,11 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      * Discord authorize URLs (`discord.com` / `discordapp.com`) prefer the
      * installed Discord app when it can handle the URL; without the app (or if
      * the launch fails) they fall back to the default browser like any other
-     * link. `<queries><package android:name="com.discord" /></queries>` in the
+     * link. Discord's app only registers `https://discord.com/connect/authorize`
+     * (the `/oauth2/authorize` path belongs to the `discord:` scheme), so the
+     * OAuth authorize path is rewritten for the app hand-off while the query
+     * string stays untouched; the browser fallback keeps the original URL.
+     * `<queries><package android:name="com.discord" /></queries>` in the
      * manifest is what makes `getLaunchIntentForPackage` answer under Android
      * 11+ package visibility.
      *
@@ -534,7 +538,7 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
             if (context.packageManager.getLaunchIntentForPackage(DISCORD_PACKAGE) == null) {
                 return false
             }
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(discordAppUrl(url))).apply {
                 setPackage(DISCORD_PACKAGE)
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -544,6 +548,21 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         } catch (error: Throwable) {
             false
         }
+    }
+
+    /**
+     * The URL the Discord app can handle: `https://discord.com/oauth2/authorize`
+     * becomes `https://discord.com/connect/authorize` (query untouched) because
+     * the app's https intent-filter only declares `/connect/authorize`. Every
+     * other Discord URL is returned as-is.
+     */
+    private fun discordAppUrl(url: String): String {
+        val uri = Uri.parse(url)
+        val host = uri.host?.lowercase() ?: return url
+        if (host != "discord.com" && host != "www.discord.com") return url
+        val path = uri.path?.trimEnd('/') ?: return url
+        if (path != OAUTH_AUTHORIZE_PATH) return url
+        return uri.buildUpon().encodedPath(CONNECT_AUTHORIZE_PATH).build().toString()
     }
 
     /** True for http(s) URLs whose host is discord.com or discordapp.com (any subdomain). */
@@ -714,6 +733,12 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
 
         /** Discord app package for the OAuth hand-off preference. */
         const val DISCORD_PACKAGE = "com.discord"
+
+        /** Authorize path the Discord web page uses (opens the browser, not the app). */
+        const val OAUTH_AUTHORIZE_PATH = "/oauth2/authorize"
+
+        /** Authorize path the Discord app's https intent-filter registers. */
+        const val CONNECT_AUTHORIZE_PATH = "/connect/authorize"
     }
 }
 
