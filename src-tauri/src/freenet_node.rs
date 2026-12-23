@@ -20,12 +20,12 @@
 //!   (a) an already-running node — e.g. a developer's own `freenet local` — is
 //!   detected and left alone rather than fought over, and (b) nothing can take
 //!   the port between the check and the serve.
-//! - **Network mode.** The node joins the Freenet ring so contracts it hosts
-//!   (timeline, profile, handle, identity backup) are reachable from other
-//!   machines and contracts published elsewhere can be fetched here. No single
-//!   peer is pinned: the node loads the public gateway index and falls back to
-//!   the compiled-in gateways, so any one gateway (e.g. kasou) going down does
-//!   not cut this node off. The WebSocket API stays loopback-only.
+//! - **Network mode, GoRakuDo-only ring.** The node joins only GoRakuDo's own
+//!   gateway (kasou) and never loads the public Freenet gateway index or its
+//!   compiled-in public fallbacks, so no unrelated third-party contract comes
+//!   in. The gateway address and public key live in one place each
+//!   ([`GATEWAY_ADDRESS`], [`GATEWAY_PUBLIC_KEY`]); the secret key stays on
+//!   kasou. The WebSocket API stays loopback-only.
 //! - **Local data kept.** Local mode stored its contracts under
 //!   `<store>/local`; network mode uses `<store>` itself. The stores are moved
 //!   into the network layout before the node opens them, so contracts this
@@ -48,6 +48,22 @@ use tauri::{AppHandle, Manager};
 /// Port the web layer dials. Kept as one constant so it cannot drift from
 /// `FREENET_TIMELINE_DEFAULT_WS_URL` (which hard-codes 7509).
 const NODE_PORT: u16 = 7509;
+
+/// The ONLY gateway this node connects to: GoRakuDo's own gateway on kasou
+/// (LAN address:port of its P2P listener). Change this one constant to move
+/// the ring to another address (e.g. a WAN-forwarded host).
+const GATEWAY_ADDRESS: &str = "192.168.100.46:33702";
+
+/// kasou's X25519 transport **public** key (64 hex chars), the identity peers
+/// verify it by. The matching secret stays in kasou's `secrets/transport_keypair`
+/// and must never be committed here.
+const GATEWAY_PUBLIC_KEY: &str =
+    "389fba7964891209af885e0cf4a12de10a6119052b81a85c1a3a7de18c97c75d";
+
+/// `--gateway` entry in freenet's `ip:port,pubkey` format.
+fn gateway_entry() -> String {
+    format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
+}
 
 /// How often the peer-count probe runs (seconds). The trace records the count
 /// only when it changes, so an idle node writes nothing after the first one.
@@ -253,18 +269,17 @@ fn network_config_args(
     use freenet::config::ConfigArgs;
     use freenet::local_node::OperationMode;
 
-    // `ConfigArgs::default()` is the "operator said nothing" state used by
-    // `freenet local`: mode Network, but `skip_load_from_network = true`, which
-    // is the isolated/test-network switch. A network peer must clear it so the
-    // node loads the public gateway index (`https://freenet.org/keys/
-    // gateways.toml`) and, when that is unreachable, the compiled-in fallback
-    // gateways (gw1/gw2/gw3). Their public keys are fetched/cached by the node
-    // into the secrets dir itself; no gateway is pinned here, so any one going
-    // down does not cut this node off from the ring.
+    // Isolated to GoRakuDo's own ring: `skip_load_from_network = true` stops
+    // the node fetching the public gateway index (and its compiled-in public
+    // fallbacks), and an explicit `gateway` entry ignores any on-disk
+    // gateways.toml cache (freenet's #3980 strict additive `--gateway` rule).
+    // The bus therefore carries only our own gateway (kasou) and the devices
+    // paired to it — no third-party contracts.
     let mut args = ConfigArgs::default();
     args.mode = Some(OperationMode::Network);
-    args.network_api.skip_load_from_network = false;
+    args.network_api.skip_load_from_network = true;
     args.network_api.is_gateway = false;
+    args.network_api.gateway = Some(vec![gateway_entry()]);
     // Loopback only, and no companion `::1` listener: the pre-bound listener
     // makes freenet skip the companion bind, which is what we want — the web
     // layer dials the literal `127.0.0.1` and a busy `::1:7509` must not be able
@@ -579,6 +594,8 @@ fn attempt(app: &AppHandle, root: &Path) -> Attempt {
             "port": NODE_PORT,
             "mode": "network",
             "data_dir": dirs.data.display().to_string(),
+            "skip_load_from_network": true,
+            "gateway": GATEWAY_ADDRESS,
         }),
     );
 
@@ -1182,12 +1199,16 @@ mod tests {
         let dirs = NodeDirs::under(&root);
         let args = network_config_args(&dirs, 0.5, 1_000);
 
-        // Network mode, and NOT the isolated `ConfigArgs::default()` switch:
-        // clearing `skip_load_from_network` is what makes freenet load the
-        // public gateway index (and its compiled-in fallback gateways).
+        // Network mode, isolated to our own gateway: the public gateway index
+        // is never loaded and kasou is the only gateway dialed.
         assert_eq!(args.mode, Some(OperationMode::Network));
-        assert!(!args.network_api.skip_load_from_network);
+        assert!(args.network_api.skip_load_from_network);
         assert!(!args.network_api.is_gateway);
+        assert_eq!(args.network_api.gateway, Some(vec![gateway_entry()]));
+        assert_eq!(
+            args.network_api.gateway.as_ref().unwrap()[0],
+            format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
+        );
 
         // The client API stays loopback-only on the port the web layer dials.
         assert_eq!(
