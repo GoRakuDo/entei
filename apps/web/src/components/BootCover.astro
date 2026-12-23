@@ -4,8 +4,8 @@
  * ---------------------------------------------------------------------------
  * Markup + critical inline CSS render with the initial HTML (before the CSS
  * bundle and fonts load) so the app never shows partially-painted UI. The
- * background is the shared onboarding wave field (`OnboardingFieldBackground`,
- * one canvas per component instance) over the dark `--entei-bg` colour; the
+ * background is the shared onboarding wave backdrop (`OnboardingBackdrop`,
+ * base colour + ink/accent context + one canvas per instance); the
  * centre stack is the ENTEI wordmark (pixel font), the GoRakuDo credit and a
  * typewriter `LOADING....` line. The release logic lives in
  * `src/features/boot/boot-cover.ts`.
@@ -14,7 +14,7 @@
  * identity gate + first feed paint, onboarding's identity probe); they dispatch
  * `entei:app-ready`. Other pages release after load + first paint.
  */
-import OnboardingFieldBackground from '@components/onboarding/OnboardingFieldBackground.astro';
+import OnboardingBackdrop from '@components/onboarding/OnboardingBackdrop.astro';
 
 interface Props {
   /** Wait for `entei:app-ready` instead of releasing after load + paint. */
@@ -41,7 +41,6 @@ const { waitForAppReady = false } = Astro.props;
     overflow: hidden;
     /* Paints over the page even while html.entei-hydrating hides body. */
     visibility: visible;
-    background-color: oklch(5% 0.005 270deg);
     color: oklch(85.99% 0.071 282.16deg);
     opacity: 1;
     transition: opacity 200ms ease;
@@ -159,17 +158,17 @@ const { waitForAppReady = false } = Astro.props;
   data-wait-for-app-ready={waitForAppReady ? 'true' : undefined}
   aria-hidden="true"
 >
-  <OnboardingFieldBackground id="entei-boot-field" />
+  <OnboardingBackdrop id="entei-boot-field" />
   <div class="entei-boot-cover__content">
-    <div class="entei-boot-cover__brand">
-      <span class="entei-boot-cover__wordmark">ENTEI</span>
-      <span class="entei-boot-cover__credit">oleh GoRakuDo</span>
-    </div>
     <p class="entei-boot-cover__loading">
       <span>LOADING</span><span class="entei-boot-cover__dot">.</span><span
         class="entei-boot-cover__dot">.</span
       ><span class="entei-boot-cover__dot">.</span><span class="entei-boot-cover__dot">.</span>
     </p>
+    <div class="entei-boot-cover__brand">
+      <span class="entei-boot-cover__wordmark">ENTEI</span>
+      <span class="entei-boot-cover__credit">oleh GoRakuDo</span>
+    </div>
   </div>
 </div>
 

@@ -9,7 +9,7 @@
  * - FOUC-prevention locale pre-paint script + locale-switcher module
  * - Android status-bar inset bridge
  * - Tauri desktop reveal-window handshake (window starts hidden)
- * - the onboarding flow-field background (`OnboardingFieldBackground`)
+ * - the onboarding flow-field background (`OnboardingBackdrop`)
  * - the boot cover (`BootCover`), which releases on the OnboardingApp ready event
  *
  * Page-specific copy lives in the React island (`OnboardingApp`), which
@@ -18,7 +18,7 @@
 import '@styles/global.css';
 import SeoHead from '@components/SeoHead.astro';
 import BootCover from '@components/BootCover.astro';
-import OnboardingFieldBackground from '@components/onboarding/OnboardingFieldBackground.astro';
+import OnboardingBackdrop from '@components/onboarding/OnboardingBackdrop.astro';
 import type { Locale } from '@i18n/types';
 
 interface Props {
@@ -91,7 +91,7 @@ const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
     <!-- Frameless window: the top strip is the only place to grab the window,
          same affordance the TitleBar provides on every other surface. -->
     <div class="entei-onboarding-drag" data-tauri-drag-region aria-hidden="true"></div>
-    <OnboardingFieldBackground />
+    <OnboardingBackdrop />
     <main id="entei-main" class="entei-onboarding-main" tabindex="-1">
       <slot />
     </main>

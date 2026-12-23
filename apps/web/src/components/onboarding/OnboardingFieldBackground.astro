@@ -15,7 +15,8 @@
  * - Pointer motion only adds `energy` (decays exp(-dt*1.6)); the crest gauss
  *   term is negated so the waves are pushed DOWN, as requested.
  * - Colours: ink = canvas CSS `color` (fallback `--entei-text-secondary`),
- *   accent = `--entei-accent-primary`.
+ *   accent = inherited `--entei-accent-primary` on the canvas (its backdrop
+ *   wrapper), falling back to the document root, then the literal token.
  * - `prefers-reduced-motion: reduce` paints one static frame; `document.hidden`
  *   suspends the loop; the canvas follows the viewport.
  * - Lifecycle: `stop()` + every listener are torn down on `astro:before-swap` /
@@ -458,12 +459,19 @@ void main() {
     return [data[0]! / 255, data[1]! / 255, data[2]! / 255];
   }
 
-  function readCssColor(varName: string, fallback: Rgb): Rgb {
+  function readCssColor(
+    varName: string,
+    fallback: Rgb,
+    element: Element = document.documentElement,
+  ): Rgb {
     let raw = '';
     try {
-      raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+      raw = getComputedStyle(element).getPropertyValue(varName).trim();
     } catch {
       raw = '';
+    }
+    if (!raw && element !== document.documentElement) {
+      return readCssColor(varName, fallback);
     }
     if (!raw) return fallback;
     return parseCssColor(raw) ?? fallback;
@@ -480,8 +488,11 @@ void main() {
     return readCssColor(INK_VAR, [0.86, 0.86, 0.9]);
   }
 
-  const readAccentColor = (): Rgb =>
-    readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85]);
+  /** Accent resolves from the canvas's own inherited custom property first, so
+   *  a backdrop that declares its colour context is authoritative even on pages
+   *  without `tokens.css` (e.g. `/boot-preview/`). */
+  const readAccentColor = (canvas: HTMLCanvasElement): Rgb =>
+    readCssColor(ACCENT_VAR, [0.45, 0.36, 0.85], canvas);
 
   const luminance = (rgb: Rgb): number =>
     0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
@@ -557,7 +568,7 @@ void main() {
 
     const refreshPalette = (): void => {
       ink = readInkColor(canvas);
-      accent = readAccentColor();
+      accent = readAccentColor(canvas);
       gl.uniform3f(uInk, ink[0], ink[1], ink[2]);
       gl.uniform3f(uAccent, accent[0], accent[1], accent[2]);
       gl.uniform1f(uGlow, luminance(ink) > 0.5 ? 0.42 : 0.22);
@@ -624,7 +635,7 @@ void main() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       sampler.resize(width, height);
       ink = readInkColor(canvas);
-      accent = readAccentColor();
+      accent = readAccentColor(canvas);
     };
 
     const render = (timeSec: number, pointerX: number, energy: number): void => {

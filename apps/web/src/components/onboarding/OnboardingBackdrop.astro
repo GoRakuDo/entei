@@ -1,0 +1,44 @@
+---
+/**
+ * OnboardingBackdrop — the single source of truth for the onboarding wave
+ * background: base colour + colour context (ink/accent) + the field canvas.
+ * ---------------------------------------------------------------------------
+ * Both `OnboardingLayout` and `BootCover` render this component so the field
+ * cannot drift between surfaces. The canvas resolves its ink from its own
+ * computed `color` and its accent from its inherited `--entei-accent-primary`,
+ * so this wrapper is the colour context both pages share — including pages
+ * that do not load `tokens.css` (e.g. `/boot-preview/`).
+ *
+ * The base rules are inline critical CSS (literal token values) so the
+ * background paints before the stylesheet bundle arrives, matching BootCover's
+ * critical-paint requirement.
+ */
+import OnboardingFieldBackground from './OnboardingFieldBackground.astro';
+
+interface Props {
+  /** Canvas element id (page field vs boot-cover field). */
+  id?: string;
+}
+
+const { id = 'entei-onboarding-field' } = Astro.props;
+---
+
+<style is:inline>
+  .entei-onboarding-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    /* --entei-bg */
+    background-color: oklch(5% 0.005 270deg);
+    /* --entei-text-secondary (canvas ink) */
+    color: oklch(85.99% 0.071 282.16deg);
+    /* --entei-accent-primary (field accent) */
+    --entei-accent-primary: oklch(68% 0.21 273.85deg);
+  }
+</style>
+
+<div class="entei-onboarding-backdrop" data-entei-backdrop>
+  <OnboardingFieldBackground id={id} />
+</div>
