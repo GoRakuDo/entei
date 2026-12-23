@@ -344,6 +344,77 @@
   transform: scale(0.99);
 }
 
+/* ===== Dictionary auto-install ===== */
+
+.entei-onboarding-dictionary {
+  gap: var(--entei-space-16);
+}
+
+.entei-onboarding-dictionary-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: var(--entei-space-32);
+  text-align: center;
+}
+
+.entei-onboarding-dictionary-title {
+  max-width: 17rem;
+  margin: 0;
+  font-family: var(--entei-font-body);
+  font-size: clamp(1.375rem, 5.5vw, 1.75rem);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--entei-text-secondary);
+  text-wrap: balance;
+}
+
+.entei-onboarding-dictionary-progress {
+  max-width: 100%;
+}
+
+.entei-onboarding-dictionary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--entei-space-12);
+  width: 100%;
+}
+
+.entei-onboarding-outline-button {
+  width: 100%;
+  min-height: var(--entei-touch-min);
+  padding: var(--entei-space-12) var(--entei-space-16);
+  background-color: transparent;
+  border: 1.5px solid color-mix(in oklch, var(--entei-text-secondary) 42%, transparent);
+  border-radius: var(--entei-radius-lg);
+  font-family: var(--entei-font-body);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--entei-text-secondary);
+  cursor: pointer;
+  transition:
+    border-color var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive),
+    transform var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+@media (hover: hover) {
+  .entei-onboarding-outline-button:hover {
+    border-color: var(--entei-status-locked);
+    color: var(--entei-status-locked);
+  }
+}
+
+.entei-onboarding-outline-button:active {
+  transform: scale(0.99);
+}
+
+.entei-onboarding-dictionary-continue {
+  margin-top: auto;
+}
+
 /* ===== Desktop: keep the column narrow, give the scrim a card edge ===== */
 
 @media (min-width: 768px) {
@@ -377,7 +448,8 @@
   .entei-onboarding-discord,
   .entei-onboarding-label,
   .entei-onboarding-input,
-  .entei-onboarding-submit {
+  .entei-onboarding-submit,
+  .entei-onboarding-outline-button {
     transition: none;
   }
 }

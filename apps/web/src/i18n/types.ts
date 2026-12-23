@@ -804,5 +804,20 @@ export interface Dictionary {
     identityCreateFailed: string;
     /** Toast copy when unlocking the native Freenet identity fails. */
     identityUnlockFailed: string;
+    /** Yomitan dictionary autodownload — confirmation heading. */
+    dictionaryConfirmTitle: string;
+    dictionaryConfirmYes: string;
+    dictionaryConfirmSkip: string;
+    /** Yomitan dictionary autodownload — running heading. */
+    dictionarySetupTitle: string;
+    /** Yomitan dictionary autodownload — success heading. */
+    dictionarySetupDoneTitle: string;
+    /** Yomitan dictionary autodownload — failure heading (Lanjutkan still exits). */
+    dictionarySetupFailedTitle: string;
+    /** Yomitan dictionary autodownload — progress phase labels. */
+    dictionaryPhaseDownloading: string;
+    dictionaryPhaseExtracting: string;
+    dictionaryPhaseImporting: string;
+    dictionaryPhaseDone: string;
   };
 }

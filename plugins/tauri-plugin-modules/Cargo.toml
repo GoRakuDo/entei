@@ -26,6 +26,13 @@ zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
 # which fails to compile. Selecting the pure-Rust backend here (Cargo unifies
 # features) keeps the build free of a C zlib / libz-ng toolchain on every target.
 flate2 = { version = "1", features = ["rust_backend"] }
+# Onboarding auto-install: the Yomitan dictionary bundle ships as a `.7z`
+# holding one JSON export. Pure-Rust decompression keeps the install in-process
+# on every platform (Windows, Android/Termux) with no external `7z` binary.
+# `default-features = false` drops the LZMA encoder (`compress`); only the
+# decoder (LZMA/LZMA2/COPY) is needed. The `compress` feature is enabled by the
+# dev-dependency below so tests can build a real archive fixture.
+sevenz-rust = { version = "0.6", default-features = false }
 # Dictionary storage: a dedicated `yomitan-dictionaries.db`, fully separate from
 # the user database. `bundled` compiles SQLite from source (no system
 # libsqlite3), so the same crate builds for Windows and Android/Termux.
@@ -127,6 +134,9 @@ jni = { version = "0.21", default-features = false }
 ndk-context = "0.1"
 
 [dev-dependencies]
+# `compress` lets the autodownload extraction test build a real 7z fixture;
+# production builds keep the decoder-only configuration above.
+sevenz-rust = { version = "0.6", features = ["compress"] }
 # `test-util` gates `tokio::time::pause` / `advance`, used by the shield's async
 # watchdog tests to prove task lifecycle without sleeping in real time.
 tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "time", "test-util"] }

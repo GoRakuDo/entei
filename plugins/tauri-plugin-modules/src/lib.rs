@@ -28,6 +28,7 @@ pub mod jimaku;
 pub mod nadeshiko;
 pub mod torrent;
 pub mod yomitan;
+pub mod yomitan_autodownload;
 pub mod ytdlp;
 
 use std::path::{Path, PathBuf};
@@ -751,6 +752,124 @@ async fn yomitan_import_dictionary_dexie<R: Runtime>(
     ))
 }
 
+/// Onboarding: check whether the fixed Yomitan dictionary bundle URL answers,
+/// without throwing. Offline, 4xx, 5xx and timeouts answer `{ ok: false }`.
+#[tauri::command]
+async fn yomitan_autodownload_probe() -> yomitan_autodownload::AutodownloadProbe {
+    yomitan_autodownload::probe().await
+}
+
+/// Emit one autodownload progress report on both routes (broadcast and the
+/// main window), mirroring the Yomitan import/export progress events. Neither
+/// route may fail the install (a closed renderer makes both fail).
+fn emit_autodownload_progress<R: Runtime>(app: &AppHandle<R>, phase: &str, percent: u32) {
+    let payload = yomitan_autodownload::AutodownloadProgress::new(phase, percent);
+    let _ = app.emit(yomitan_autodownload::PROGRESS_EVENT, payload.clone());
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, yomitan_autodownload::PROGRESS_EVENT, payload);
+}
+
+/// Onboarding: download, extract and import the fixed Yomitan dictionary bundle.
+///
+/// Never throws: every outcome is a [`yomitan_autodownload::AutodownloadResult`]
+/// (`{ ok: true, dictionaries }`, `{ skipped: true }` or `{ ok: false, error }`).
+/// A serialising lock makes a double-start wait for the first run instead of
+/// downloading twice; the waiter then sees the marker/dictionaries and skips.
+#[tauri::command]
+async fn yomitan_autodownload_install<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, YomitanDbState>,
+) -> Result<yomitan_autodownload::AutodownloadResult, String> {
+    // Tauri requires `Result` from an async command that borrows `State`; the
+    // failure shape is still carried INSIDE the value (`{ ok: false, error }`),
+    // so this command never rejects.
+    Ok(match yomitan_autodownload_install_inner(app, state).await {
+        Ok(result) => result,
+        Err(err) => yomitan_autodownload::AutodownloadResult::failed(err),
+    })
+}
+
+async fn yomitan_autodownload_install_inner<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, YomitanDbState>,
+) -> Result<yomitan_autodownload::AutodownloadResult, String> {
+    use yomitan_autodownload as ad;
+
+    let _guard = ad::install_lock().lock().await;
+
+    let data_dir = match resolve_dictionary_db_dir(&app) {
+        Ok(dir) => dir,
+        Err(err) => return Ok(ad::AutodownloadResult::failed(err)),
+    };
+
+    // Already imported (any dictionary present) or a previous autodownload ran:
+    // skip without touching the network.
+    let existing = match with_yomitan_db!(state, |conn| yomitan::list_dictionaries(conn)) {
+        Ok(list) => list,
+        Err(err) => return Ok(ad::AutodownloadResult::failed(err)),
+    };
+    if !existing.is_empty() || ad::is_done_marker_present(&data_dir) {
+        return Ok(ad::AutodownloadResult::skipped());
+    }
+
+    // Dropping this workspace removes the archive and JSON on every exit path.
+    let workspace = match ad::TempWorkspace::create(&data_dir) {
+        Ok(workspace) => workspace,
+        Err(err) => return Ok(ad::AutodownloadResult::failed(err)),
+    };
+    let archive_path = workspace.path().join(ad::ARCHIVE_FILE_NAME);
+    let json_path = workspace.path().join(ad::EXTRACTED_FILE_NAME);
+
+    emit_autodownload_progress(&app, ad::PHASE_DOWNLOADING, 0);
+    if let Err(err) = ad::download_to_file(ad::AUTODOWNLOAD_URL, &archive_path, &mut |percent| {
+        emit_autodownload_progress(&app, ad::PHASE_DOWNLOADING, percent);
+    })
+    .await
+    {
+        return Ok(ad::AutodownloadResult::failed(format!("download failed: {err}")));
+    }
+
+    emit_autodownload_progress(&app, ad::PHASE_EXTRACTING, 0);
+    let extract_archive = archive_path.clone();
+    let extract_dest = json_path.clone();
+    let extract_app = app.clone();
+    let extracted = tauri::async_runtime::spawn_blocking(move || {
+        ad::extract_dictionary_json(&extract_archive, &extract_dest, &mut |percent| {
+            emit_autodownload_progress(&extract_app, ad::PHASE_EXTRACTING, percent);
+        })
+    })
+    .await;
+    match extracted {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => return Ok(ad::AutodownloadResult::failed(err)),
+        Err(err) => {
+            return Ok(ad::AutodownloadResult::failed(format!("extract task failed: {err}")))
+        }
+    }
+
+    emit_autodownload_progress(&app, ad::PHASE_IMPORTING, 0);
+    let import_json = json_path.clone();
+    let import_app = app.clone();
+    let imported = with_yomitan_db!(state, |conn| yomitan::import_dictionary_from_dexie_json(
+        conn,
+        &import_json,
+        &mut |report: ImportProgress| {
+            emit_autodownload_progress(&import_app, ad::PHASE_IMPORTING, report.percent);
+        },
+    ));
+    let dictionaries = match imported {
+        Ok(dictionaries) => dictionaries,
+        Err(err) => return Ok(ad::AutodownloadResult::failed(format!("import failed: {err}"))),
+    };
+
+    // The marker only guards a later run; the dictionary is already in the DB,
+    // so a marker write failure is logged, not reported as an install failure.
+    if let Err(err) = ad::write_done_marker(&data_dir) {
+        log::warn!("yomitan autodownload marker write failed: {err}");
+    }
+
+    Ok(ad::AutodownloadResult::installed(dictionaries))
+}
+
 #[tauri::command]
 async fn yomitan_list_dictionaries(
     state: State<'_, YomitanDbState>,
@@ -1040,6 +1159,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             modules_open_apkg,
             yomitan_import_dictionary,
             yomitan_import_dictionary_dexie,
+            yomitan_autodownload_probe,
+            yomitan_autodownload_install,
             yomitan_export_dictionary_dexie,
             yomitan_list_dictionaries,
             yomitan_toggle_dictionary,

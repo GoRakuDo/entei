@@ -62,9 +62,14 @@ import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
 import { LOCALE_CHANGE_EVENT, type LocaleChangeDetail } from '@i18n/locale-events';
+import { DictionarySetupStep } from '@/components/onboarding/DictionarySetupStep';
+import {
+  dictionaryAutodownloadClient,
+  type DictionaryAutodownloadClient,
+} from '@/features/onboarding/dictionary-autodownload';
 import '@styles/onboarding.css';
 
-type Step = 'welcome' | 'account' | 'restore';
+type Step = 'welcome' | 'account' | 'restore' | 'dictionary';
 
 const MIN_PASSWORD_LENGTH = 8;
 const BRAND_NAME = 'ENTEI';
@@ -122,6 +127,8 @@ type FieldError = 'password' | 'username' | null;
 export interface OnboardingAppProps {
   /** Navigation hook (defaults to a real same-tab navigation). Tests inject a spy. */
   onNavigate?: (path: string) => void;
+  /** Yomitan dictionary autodownload client (defaults to the native placeholder). */
+  dictionaryClient?: DictionaryAutodownloadClient;
 }
 
 function getInitialLocale(): Locale {
@@ -158,7 +165,10 @@ function DiscordIcon() {
   );
 }
 
-export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppProps) {
+export function OnboardingApp({
+  onNavigate = defaultNavigate,
+  dictionaryClient = dictionaryAutodownloadClient,
+}: OnboardingAppProps) {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [step, setStep] = useState<Step>('welcome');
   const [mode, setMode] = useState<'new' | 'restore'>(getInitialMode);
@@ -341,7 +351,7 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
           await unlockFreenetIdentity(password);
         }
         clearErrors();
-        onNavigate('/');
+        finishOnboarding();
       } catch {
         // No IPC detail in the toast (the password is never part of one).
         toast.error(
@@ -401,6 +411,21 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
   };
 
   /**
+   * Leave onboarding for Home once the identity is ready. On desktop Tauri the
+   * dictionary autodownload step sits between the password and Home; in the
+   * browser / Android mock paths it is skipped synchronously, so those flows
+   * keep their original immediate navigation.
+   */
+  const finishOnboarding = () => {
+    clearErrors();
+    if (dictionaryClient.supported()) {
+      setStep('dictionary');
+      return;
+    }
+    onNavigate('/');
+  };
+
+  /**
    * The no-identity-runtime path (browser / Android mock): keep the mock
    * advance. Those paths never carry a native avatar (`discordAvatarPath` is
    * empty), but when one IS present the read has to finish while the document
@@ -408,15 +433,14 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
    */
   const finishMockSubmit = () => {
     if (discordAvatarPath === '') {
-      clearErrors();
-      onNavigate('/');
+      finishOnboarding();
       return;
     }
     void persistDiscordAvatar().finally(() => {
-      clearErrors();
-      onNavigate('/');
+      finishOnboarding();
     });
   };
+
 
   /**
    * The handle a new account will actually hold: the typed username, else a
@@ -695,6 +719,14 @@ export function OnboardingApp({ onNavigate = defaultNavigate }: OnboardingAppPro
               </button>
             </form>
           </section>
+        )}
+
+        {step === 'dictionary' && (
+          <DictionarySetupStep
+            copy={t}
+            client={dictionaryClient}
+            onFinish={() => onNavigate('/')}
+          />
         )}
 
         {step === 'restore' && (

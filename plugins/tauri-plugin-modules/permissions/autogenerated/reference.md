@@ -18,6 +18,8 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-modules-open-apkg`
 - `allow-yomitan-import-dictionary`
 - `allow-yomitan-import-dictionary-dexie`
+- `allow-yomitan-autodownload-probe`
+- `allow-yomitan-autodownload-install`
 - `allow-yomitan-export-dictionary-dexie`
 - `allow-yomitan-list-dictionaries`
 - `allow-yomitan-toggle-dictionary`
@@ -968,6 +970,58 @@ Enables the warmup_torrent_file command without any pre-configured scope.
 <td>
 
 Denies the warmup_torrent_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-yomitan-autodownload-install`
+
+</td>
+<td>
+
+Enables the yomitan_autodownload_install command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-yomitan-autodownload-install`
+
+</td>
+<td>
+
+Denies the yomitan_autodownload_install command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-yomitan-autodownload-probe`
+
+</td>
+<td>
+
+Enables the yomitan_autodownload_probe command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-yomitan-autodownload-probe`
+
+</td>
+<td>
+
+Denies the yomitan_autodownload_probe command without any pre-configured scope.
 
 </td>
 </tr>

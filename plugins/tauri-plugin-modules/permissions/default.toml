@@ -17,6 +17,8 @@ permissions = [
   "allow-modules-open-apkg",
   "allow-yomitan-import-dictionary",
   "allow-yomitan-import-dictionary-dexie",
+  "allow-yomitan-autodownload-probe",
+  "allow-yomitan-autodownload-install",
   "allow-yomitan-export-dictionary-dexie",
   "allow-yomitan-list-dictionaries",
   "allow-yomitan-toggle-dictionary",
