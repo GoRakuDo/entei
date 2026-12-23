@@ -122,6 +122,7 @@ import {
 } from '@/features/timeline/freenet-profile';
 import { resolvePostAvatar } from '@/features/timeline/freenet-avatar';
 import { loadFeedProfileAvatars, loadFeedProfiles } from '@/features/timeline/freenet-profile-runtime';
+import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identity-backup-runtime';
 
 interface LocalAuthor {
   name: string;
@@ -465,6 +466,21 @@ export default function TimelineFeed({
     // touches a handle another identity still holds, and runs at most once per
     // session (no toast: everything it learns is traced).
     void reclaimProfileHandleOnce();
+    // Publish this device's Discord-keyed identity backup from Home.
+    // Onboarding fires the publish and navigates away at once (a full page
+    // load), so that detached request dies with the document — the backup was
+    // never written and another device then fell back to "create an account".
+    // Home stays alive, so retry here (bounded backoff, stops on success).
+    void (async () => {
+      const delays = [0, 4000, 12000, 30000];
+      for (const delay of delays) {
+        if (cancelled) return;
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (cancelled) return;
+        const outcome = await publishStoredIdentityBackup();
+        if (outcome.status === 'published' || outcome.status === 'unchanged') return;
+      }
+    })();
     void (async () => {
       // The identity id is resolved here (one IPC round trip) rather than in the
       // synchronous read above: it is only needed when publishing, and until it
