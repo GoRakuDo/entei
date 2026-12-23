@@ -105,19 +105,31 @@ afterEach(() => {
 describe('shouldRedirectToOnboarding (pure)', () => {
   it('redirects when the runtime applies and the identity is missing', () => {
     expect(
-      shouldRedirectToOnboarding({ runtimeAvailable: true, status: { exists: false } }),
+      shouldRedirectToOnboarding({ runtimeAvailable: true, status: { exists: false, unlocked: false } }),
     ).toBe(true);
   });
 
-  it('stays on Home when an identity already exists', () => {
+  it('stays on Home when an identity already exists and is unlocked', () => {
     expect(
-      shouldRedirectToOnboarding({ runtimeAvailable: true, status: { exists: true } }),
+      shouldRedirectToOnboarding({
+        runtimeAvailable: true,
+        status: { exists: true, unlocked: true },
+      }),
     ).toBe(false);
+  });
+
+  it('redirects to unlock when an identity exists but is locked', () => {
+    expect(
+      shouldRedirectToOnboarding({
+        runtimeAvailable: true,
+        status: { exists: true, unlocked: false },
+      }),
+    ).toBe(true);
   });
 
   it('never redirects outside the desktop runtime', () => {
     expect(
-      shouldRedirectToOnboarding({ runtimeAvailable: false, status: { exists: false } }),
+      shouldRedirectToOnboarding({ runtimeAvailable: false, status: { exists: false, unlocked: false } }),
     ).toBe(false);
   });
 

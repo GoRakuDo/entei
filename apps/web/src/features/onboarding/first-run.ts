@@ -24,18 +24,21 @@ export interface OnboardingGateInput {
   /** Whether this runtime can own an identity (Tauri: desktop and Android). */
   runtimeAvailable: boolean;
   /** The `freenet_identity_status()` reply, or `null` when it could not be read. */
-  status: Pick<FreenetIdentityStatus, 'exists'> | null;
+  status: Pick<FreenetIdentityStatus, 'exists' | 'unlocked'> | null;
 }
 
 /**
- * Pure gate: redirect only when the runtime applies and the identity is
- * CONFIRMED absent. A failed probe (`null`) fails open — a broken IPC call
- * must not trap the reader in a redirect loop.
+ * Pure gate: redirect when the runtime applies and either the identity is
+ * CONFIRMED absent, or an identity exists but is LOCKED (it must be unlocked
+ * once so the password can be saved in the OS secure store; after that the
+ * startup auto-unlock keeps it unlocked and Home opens directly).
+ * A failed probe (`null`) fails open — a broken IPC call must not trap the
+ * reader in a redirect loop.
  */
 export function shouldRedirectToOnboarding(input: OnboardingGateInput): boolean {
   if (!input.runtimeAvailable) return false;
   if (input.status === null) return false;
-  return input.status.exists === false;
+  return input.status.exists === false || input.status.unlocked === false;
 }
 
 /** Resolve the gate for this Home mount (one status IPC round trip). */
