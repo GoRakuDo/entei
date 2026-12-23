@@ -6,7 +6,8 @@
  * `discord_oauth_start` app command and pre-fills the account step with the
  * signed-in identity. Everything else (key derivation, encrypted password
  * The flow is:
- *   - welcome (ENTEI wordmark + Discord pill) → account | welcome-back
+ *   - welcome (ENTEI wordmark + Discord pill; on Android a plain continue
+ *     button instead — no Discord there) → account | welcome-back
  *   - after the native Discord sign-in the step is auto-detected: an identity
  *     already on disk opens "Welcome back" (password only), none opens the
  *     new-account form
@@ -278,6 +279,16 @@ export function OnboardingApp({
   const goToRestore = () => enterAccountStep(null, 'restore');
 
   /**
+   * Auto-detect after sign-in/continue: an identity on disk means the reader is
+   * coming back and only needs the password; none means a fresh account. A
+   * failed status probe falls back to `new` (fail-soft).
+   */
+  const enterByIdentityStatus = async (profile: DiscordIdentity | null) => {
+    const status = await fetchFreenetIdentityStatus();
+    enterAccountStep(profile, status?.exists ? 'restore' : 'new');
+  };
+
+  /**
    * Identity submit (docs §10.4): on Tauri — desktop AND Android — the
    * password seals (account) or unlocks (restore) the local Freenet identity;
    * a failure shows a toast and stays on the step. Only a plain browser keeps
@@ -533,12 +544,10 @@ export function OnboardingApp({
    * seeds the account step. A failure shows a toast and stays on the welcome
    * step — falling back to the mock would silently pretend a sign-in worked.
    *
-   * Android is ALSO Tauri, but the native Discord flow opens the system browser
-   * through `open::that` and binds the loopback callback, which that platform
-   * does not support — so Android has to be decided BEFORE `isTauri()` (Rule
-   * #2694) and keeps the mock step advance instead of dead-ending on the
-   * welcome step. Only Discord OAuth is skipped there; the Freenet identity
-   * create/unlock itself runs on Android like on desktop.
+   * Android hides the Discord pill entirely and shows a plain continue button
+   * instead (see `startAndroidContinue`); this handler is not reachable there.
+   * The `isAndroid()` guard stays as defence so a stray click can never
+   * invoke a native command that cannot open a browser on that platform.
    */
   const startDiscordSignIn = () => {
     if (mode === 'restore') {
@@ -556,11 +565,7 @@ export function OnboardingApp({
       try {
         const profile = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
         if (profile === null) throw new Error('discord_oauth_start returned no identity');
-        // Auto-detect after sign-in: an identity on disk means the reader is
-        // coming back and only needs the password; none means a fresh account.
-        // A failed status probe falls back to `new` (fail-soft).
-        const status = await fetchFreenetIdentityStatus();
-        enterAccountStep(profile, status?.exists ? 'restore' : 'new');
+        await enterByIdentityStatus(profile);
       } catch {
         // No IPC detail in the toast: the native error already reached the
         // trace journal (`onboarding/discord_oauth_failed`).
@@ -574,6 +579,21 @@ export function OnboardingApp({
       }
     })();
   };
+
+  /**
+   * Android welcome continue: the native Discord flow cannot run there, so the
+   * pill and its terms are hidden and the reader proceeds straight to the
+   * identity step, where the existing identity decides new vs restore.
+   */
+  const startAndroidContinue = () => {
+    if (mode === 'restore') {
+      goToRestore();
+      return;
+    }
+    void enterByIdentityStatus(null);
+  };
+
+  const android = isAndroid();
 
   const passwordLabel =
     fieldError === 'password' && errorKind === 'short'
@@ -612,21 +632,34 @@ export function OnboardingApp({
             </div>
 
             <div className="entei-onboarding-welcome-body">
-              <button
-                type="button"
-                className="entei-onboarding-discord"
-                data-testid="onboarding-discord-button"
-                disabled={discordPending}
-                aria-busy={discordPending}
-                onClick={startDiscordSignIn}
-              >
-                <span className="entei-onboarding-discord-text">
-                  {discordPending ? t.discordSignInWaiting : t.discordSignIn}
-                </span>
-                <DiscordIcon />
-                <span className="entei-onboarding-discord-brand">Discord</span>
-              </button>
-              <p className="entei-onboarding-terms">{t.discordTerms}</p>
+              {android ? (
+                <button
+                  type="button"
+                  className="entei-onboarding-continue"
+                  data-testid="onboarding-continue-button"
+                  onClick={startAndroidContinue}
+                >
+                  {t.continueLabel}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="entei-onboarding-discord"
+                    data-testid="onboarding-discord-button"
+                    disabled={discordPending}
+                    aria-busy={discordPending}
+                    onClick={startDiscordSignIn}
+                  >
+                    <span className="entei-onboarding-discord-text">
+                      {discordPending ? t.discordSignInWaiting : t.discordSignIn}
+                    </span>
+                    <DiscordIcon />
+                    <span className="entei-onboarding-discord-brand">Discord</span>
+                  </button>
+                  <p className="entei-onboarding-terms">{t.discordTerms}</p>
+                </>
+              )}
             </div>
           </section>
         )}

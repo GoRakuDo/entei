@@ -6,8 +6,8 @@
  * account and `freenet_identity_unlock` on restore, both through the RAW
  * invoke (the password never reaches the trace journal). A failure shows a
  * toast and stays on the step. Android is Tauri too and runs the same native
- * identity wiring (only the Discord OAuth pill keeps its mock advance there);
- * plain browsers keep the original mock advance entirely.
+ * identity wiring (only the Discord OAuth pill is replaced by the Android
+ * continue button there); plain browsers keep the original mock advance entirely.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -281,9 +281,9 @@ describe('onboarding identity (desktop Tauri)', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
-    // The Discord pill keeps its mock advance on Android (no native OAuth),
-    // but the identity submit right after is the real native command.
-    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    // Android hides the Discord pill and shows a plain continue button
+    // (no native OAuth); the identity submit right after is the real command.
+    fireEvent.click(screen.getByTestId('onboarding-continue-button'));
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );

@@ -15,8 +15,9 @@
  * - the pill is disabled while the flow is open (no double sign-in) and its
  *   label switches to the waiting copy
  * - in a plain browser the mock step advance is untouched and no IPC happens
- * - on Android (Tauri too) the mock step advance is kept: the native flow
- *   cannot open a browser there
+ * - on Android (Tauri too) the Discord pill is hidden: a plain continue button
+ *   is shown instead and auto-detects new vs restore from the local identity
+ *   (the native flow cannot open a browser there)
  * - `?mode=restore` never starts OAuth
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
@@ -285,9 +286,9 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
   });
 
-  it('keeps the mock path on Android, where the native flow cannot run', () => {
-    // Android is ALSO Tauri: without the Android branch first, the pill would
-    // invoke a command that cannot open a browser and dead-end the step.
+  it('hides the Discord pill on Android and reaches account via continue', async () => {
+    // Android is ALSO Tauri: the native Discord flow cannot open a browser
+    // there, so the pill is hidden and a plain continue button takes over.
     installAndroidUserAgent();
     const { calls } = installTauri({
       discord_oauth_start: () => IDENTITY,
@@ -295,13 +296,39 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     });
     render(<OnboardingApp />);
 
-    clickDiscord();
+    expect(screen.queryByTestId('onboarding-discord-button')).not.toBeInTheDocument();
+    expect(screen.queryByText(/同意したものとみなされます/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('onboarding-continue-button'));
 
-    expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
-    // Only the mount-time boot-cover status probe runs on Android (the identity
-    // runtime is shared with desktop); OAuth itself never starts.
+    expect(await screen.findByTestId('onboarding-step-account')).toBeInTheDocument();
+    // Only the mount-time and click-time status probes run on Android; OAuth
+    // itself never starts.
     expect(calls.filter((call) => call.command === 'discord_oauth_start')).toHaveLength(0);
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('opens the restore step on Android when an identity already exists', async () => {
+    installAndroidUserAgent();
+    installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_EXISTS,
+    });
+    render(<OnboardingApp />);
+
+    fireEvent.click(screen.getByTestId('onboarding-continue-button'));
+
+    expect(await screen.findByTestId('onboarding-step-restore')).toBeInTheDocument();
+  });
+
+  it('keeps the Discord pill on desktop with no Android continue button', () => {
+    installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    render(<OnboardingApp />);
+
+    expect(screen.getByTestId('onboarding-discord-button')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-continue-button')).not.toBeInTheDocument();
   });
 
   it('never starts OAuth from the restore variant', () => {
