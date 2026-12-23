@@ -299,6 +299,77 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
+     * Store one secret in the Android Keystore-backed store ([SecureStore]).
+     *
+     * Args: `key: String`, `value: String`. The desktop counterpart is the
+     * `keyring` crate (Windows Credential Manager); Rust reaches this through
+     * `tauri_plugin_modules::ankidroid::secure_store_set`.
+     */
+    @Command
+    fun secure_store_set(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val args = invoke.getArgs()
+                    val key = args.optString("key", "")
+                    val value = args.optString("value", "")
+                    if (key.isEmpty()) throw Exception("a secure store key is required")
+                    SecureStore.put(context, key, value)
+                    successEnvelope(true)
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Read one secret from the Android Keystore-backed store.
+     *
+     * Args: `key: String`. Answers the string, or `null` when nothing is stored
+     * (or the entry can no longer be decrypted).
+     */
+    @Command
+    fun secure_store_get(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val key = invoke.getArgs().optString("key", "")
+                    if (key.isEmpty()) throw Exception("a secure store key is required")
+                    successEnvelope(SecureStore.get(context, key))
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
+     * Delete one secret from the Android Keystore-backed store.
+     *
+     * Args: `key: String`. Called on explicit identity lock so the next launch
+     * asks for the password again.
+     */
+    @Command
+    fun secure_store_delete(invoke: Invoke) {
+        val answered = submit {
+            invoke.resolve(
+                try {
+                    val key = invoke.getArgs().optString("key", "")
+                    if (key.isEmpty()) throw Exception("a secure store key is required")
+                    SecureStore.delete(context, key)
+                    successEnvelope(true)
+                } catch (error: Throwable) {
+                    errorEnvelope(error.message ?: error.toString())
+                }
+            )
+        }
+        if (!answered) invoke.resolve(errorEnvelope(SHUTTING_DOWN_MESSAGE))
+    }
+
+    /**
      * Stage a picked `content://` file (dictionary ZIP / Dexie JSON) into the
      * app cache and answer the copy's absolute path.
      *

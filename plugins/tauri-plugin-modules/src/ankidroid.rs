@@ -140,6 +140,20 @@ pub fn init_android<R: Runtime, C: serde::de::DeserializeOwned>(
     Ok(())
 }
 
+/// Android Keystore-backed credential store commands (`SecureStore`).
+///
+/// Desktop parity: the identity password lives in the OS credential store
+/// (Windows Credential Manager / macOS Keychain via the `keyring` crate) so a
+/// restart can unlock silently. keyring has no Android backend, so Android
+/// crosses this bridge instead — the value is AES/GCM-encrypted under a
+/// non-exportable AndroidKeyStore key and the ciphertext sits in the app's
+/// private SharedPreferences.
+///
+/// Names match the Kotlin `@Command` methods in `AnkiDroidModule.kt`.
+pub const SECURE_STORE_SET_COMMAND: &str = "secure_store_set";
+pub const SECURE_STORE_GET_COMMAND: &str = "secure_store_get";
+pub const SECURE_STORE_DELETE_COMMAND: &str = "secure_store_delete";
+
 /// Open an http(s) URL in the Android system browser.
 ///
 /// Thin Rust side of the Kotlin `open_external_url` command: the envelope
@@ -162,6 +176,54 @@ pub async fn open_external_url<R: Runtime>(
         Some(message) => Err(message),
         None => Ok(()),
     }
+}
+
+/// Store one secret in the Android Keystore-backed store (best-effort at the
+/// caller; errors surface as `Err(String)`).
+pub async fn secure_store_set<R: Runtime>(
+    app: &AppHandle<R>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    saf_bridge_command(
+        app,
+        SECURE_STORE_SET_COMMAND,
+        serde_json::json!({ "key": key, "value": value }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Read one secret from the Android Keystore-backed store. A missing entry
+/// answers `Ok(None)` (the same shape as "no stored password").
+pub async fn secure_store_get<R: Runtime>(
+    app: &AppHandle<R>,
+    key: String,
+) -> Result<Option<String>, String> {
+    let reply = saf_bridge_command(
+        app,
+        SECURE_STORE_GET_COMMAND,
+        serde_json::json!({ "key": key }),
+    )
+    .await?;
+    Ok(match reply {
+        serde_json::Value::String(value) => Some(value),
+        _ => None,
+    })
+}
+
+/// Delete one secret from the Android Keystore-backed store.
+pub async fn secure_store_delete<R: Runtime>(
+    app: &AppHandle<R>,
+    key: String,
+) -> Result<(), String> {
+    saf_bridge_command(
+        app,
+        SECURE_STORE_DELETE_COMMAND,
+        serde_json::json!({ "key": key }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Forward one AnkiConnect action to AnkiDroid.
@@ -481,6 +543,55 @@ mod tests {
                 "params": { "query": "nid:1" },
                 "key": "secret",
             })
+        );
+    }
+
+    /// The Android Keystore-backed credential store Kotlin source.
+    fn secure_store_source() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "android/src/main/java/org/gorakudo/entei/modules/ankidroid/SecureStore.kt",
+        );
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()))
+    }
+
+    #[test]
+    fn every_secure_store_command_exists_as_a_kotlin_method() {
+        let module = kotlin_source();
+        for command in [
+            SECURE_STORE_SET_COMMAND,
+            SECURE_STORE_GET_COMMAND,
+            SECURE_STORE_DELETE_COMMAND,
+        ] {
+            assert!(
+                module.contains(&format!("fun {command}(invoke: Invoke)")),
+                "AnkiDroidModule.kt must declare `fun {command}(invoke: Invoke)`"
+            );
+        }
+    }
+
+    /// The stored identity password must be encrypted at rest by a
+    /// non-exportable AndroidKeyStore key (AES/GCM), never plaintext prefs.
+    #[test]
+    fn the_secure_store_is_android_keystore_backed() {
+        let source = secure_store_source();
+        for needle in [
+            "AndroidKeyStore",
+            "AES/GCM/NoPadding",
+            "KeyGenParameterSpec",
+            "PURPOSE_ENCRYPT",
+            "PURPOSE_DECRYPT",
+            "putString(key, encoded)",
+        ] {
+            assert!(
+                source.contains(needle),
+                "SecureStore.kt must contain `{needle}`"
+            );
+        }
+        // No plaintext prefs write: the only stored value is the encrypted blob.
+        assert!(
+            !source.contains("putString(key, value)"),
+            "SecureStore.kt must never write the plaintext secret to SharedPreferences"
         );
     }
 

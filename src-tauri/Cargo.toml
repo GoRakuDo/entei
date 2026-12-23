@@ -76,6 +76,16 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = [
     "alloc",
 ] }
 zeroize = "1.9"
+# OS credential store for silent identity auto-unlock after a restart:
+# Windows Credential Manager / macOS Keychain. Android is bridged through
+# `tauri-plugin-modules`' Kotlin AndroidKeyStore store instead (the keyring
+# crate has no Android backend and falls back to an in-memory mock there).
+# Same version/features as the `freenet` dependency, so no new crates enter
+# the graph.
+keyring = { version = "3.6", default-features = false, features = [
+    "apple-native",
+    "windows-native",
+] }
 entei-freenet-contract = { path = "../crates/entei-freenet-contract" }
 # Same version as the `freenet` dependency below, so the signer and the
 # contract verifier share one wire format (`KeySetId`, `VerifyingKeySet`).

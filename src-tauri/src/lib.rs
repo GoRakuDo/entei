@@ -240,6 +240,14 @@ pub fn run() {
         .setup(|app| {
             trace::purge_on_startup(app.handle());
 
+            // Silent auto-unlock from the OS secure store (Windows Credential
+            // Manager / Android Keystore): a restart keeps the reader signed
+            // in without asking for the password. No stored value or an
+            // inaccessible store leaves the identity locked (fallback to the
+            // password screen), and it runs before the window is built so
+            // the first status probe already sees `unlocked: true`.
+            freenet_identity::auto_unlock(app.handle());
+
             // The Freenet local node runs for the whole app lifetime: the Home
             // timeline's P2P half dials its WebSocket API. Started here (not
             // lazily from a command) so the socket is up before the first

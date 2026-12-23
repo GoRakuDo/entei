@@ -164,6 +164,18 @@ const KEY_LEN: usize = 32;
 /// stops a caller from making one key-derivation take forever).
 const MAX_PASSWORD_LEN: usize = 1024;
 
+/// Service / account pair for the OS credential store (Windows Credential
+/// Manager, macOS Keychain). Kept constant so the account name cannot drift
+/// between `create`, `unlock`, `lock` and startup auto-unlock.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const KEYRING_SERVICE: &str = "org.gorakudo.entei";
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const KEYRING_ACCOUNT: &str = "freenet-identity-password";
+/// Key inside the Android Keystore-backed store (`tauri-plugin-modules` /
+/// `SecureStore.kt`).
+#[cfg(target_os = "android")]
+const ANDROID_SECURE_STORE_KEY: &str = "freenet-identity-password";
+
 /// The plaintext part of the identity file. These exact fields are the AEAD's
 /// associated data, serialized by `serde_json` in declaration order — so the
 /// decrypt side re-serializes the parsed header and must produce the same bytes.
@@ -511,6 +523,144 @@ pub(crate) fn import_identity_blob(
     Ok(seed)
 }
 
+/// Persist the identity password in the OS secure store, best-effort.
+///
+/// Windows/macOS go through the `keyring` crate (Credential Manager / Keychain);
+/// Android goes through `tauri-plugin-modules`' Kotlin `SecureStore` (Android
+/// Keystore AES/GCM + private SharedPreferences). Other targets keep no
+/// persistent store, so the identity stays locked after a restart and the
+/// reader is asked for the password (fallback, never a hard failure).
+///
+/// Never logs the password and never writes it to a file on disk.
+fn store_identity_password(app: &AppHandle, password: &str) {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let _ = app;
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+            let _ = entry.set_password(password);
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = tauri::async_runtime::block_on(
+            tauri_plugin_modules::ankidroid::secure_store_set(
+                app,
+                ANDROID_SECURE_STORE_KEY.to_string(),
+                password.to_string(),
+            ),
+        );
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
+    {
+        let _ = (app, password);
+    }
+}
+
+/// Read the stored identity password from the OS secure store, or `None` when
+/// the store is unavailable or has no entry (the caller stays locked).
+fn load_identity_password(app: &AppHandle) -> Option<String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let _ = app;
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).ok()?;
+        match entry.get_password() {
+            Ok(password) if !password.is_empty() => Some(password),
+            _ => None,
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::block_on(
+            tauri_plugin_modules::ankidroid::secure_store_get(
+                app,
+                ANDROID_SECURE_STORE_KEY.to_string(),
+            ),
+        )
+        .ok()
+        .flatten()
+        .filter(|password| !password.is_empty())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Remove the stored identity password from the OS secure store (explicit lock).
+fn clear_identity_password(app: &AppHandle) {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let _ = app;
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+            let _ = entry.delete_credential();
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = tauri::async_runtime::block_on(
+            tauri_plugin_modules::ankidroid::secure_store_delete(
+                app,
+                ANDROID_SECURE_STORE_KEY.to_string(),
+            ),
+        );
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
+    {
+        let _ = app;
+    }
+}
+
+/// Open the identity at `path` with a password read from the OS secure store.
+///
+/// Pure so the auto-unlock decision is testable without a real credential
+/// store: `Some(correct)` unlocks, `None` or a stale/wrong value fails closed
+/// (the identity stays locked and the reader falls back to entering the
+/// password).
+fn unlock_with_stored_password(
+    path: &Path,
+    stored: Option<&str>,
+) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
+    let password = stored
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "no stored password".to_string())?;
+    if !path.is_file() {
+        return Err("no identity".to_string());
+    }
+    let file = read_identity_file(path)?;
+    open_identity(&file, password)
+}
+
+/// Silent startup auto-unlock from the OS secure store.
+///
+/// Returns `true` when the seed is unlocked in memory afterwards (already
+/// unlocked counts). Any failure (no stored password, inaccessible store,
+/// corrupt file, stale password) is fail-soft: the slot stays locked and the
+/// reader falls back to the password screen. A stored value that no longer
+/// opens the file is cleared so it cannot keep failing on every start.
+pub fn auto_unlock(app: &AppHandle) -> bool {
+    if lock_slot().is_some() {
+        return true;
+    }
+    let path = match identity_path(app) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let stored = load_identity_password(app).map(Zeroizing::new);
+    match unlock_with_stored_password(&path, stored.as_ref().map(|value| value.as_str())) {
+        Ok(seed) => {
+            *lock_slot() = Some(seed);
+            true
+        }
+        Err(_) => {
+            if stored.is_some() {
+                clear_identity_password(app);
+            }
+            false
+        }
+    }
+}
+
 /// Build the status reply from disk + the in-memory slot. Never throws: a
 /// missing or corrupt file simply reads as "no readable author id".
 fn status_for(app: &AppHandle) -> IdentityStatus {
@@ -788,6 +938,7 @@ pub fn freenet_identity_create(
     let file = seal_identity(&seed, &password, created_at)?;
     write_identity_file(&dir, &path, &file)?;
     *lock_slot() = Some(seed);
+    store_identity_password(&app, &password);
     Ok(status_for(&app))
 }
 
@@ -811,12 +962,15 @@ pub fn freenet_identity_unlock(
     let file = read_identity_file(&path)?;
     let seed = open_identity(&file, &password)?;
     *lock_slot() = Some(seed);
+    store_identity_password(&app, &password);
     Ok(status_for(&app))
 }
 
-/// Lock: wipe the unlocked seed from memory (`Zeroizing` zeroizes on drop).
+/// Lock: wipe the unlocked seed from memory (`Zeroizing` zeroizes on drop) and
+/// remove the stored password so the next launch asks for it again.
 #[tauri::command]
 pub fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
+    clear_identity_password(&app);
     *lock_slot() = None;
     status_for(&app)
 }
@@ -1010,6 +1164,7 @@ pub fn freenet_identity_import_backup(
     let path = dir.join(IDENTITY_FILE);
     let seed = import_identity_blob(&dir, &path, &blob, &password)?;
     *lock_slot() = Some(seed);
+    store_identity_password(&app, &password);
     Ok(status_for(&app))
 }
 
@@ -1621,6 +1776,41 @@ mod tests {
 
         // Garbage base64 is refused.
         assert!(decode_identity_backup("not base64!!", "pw").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Silent startup auto-unlock, pinned through the pure helper: a stored
+    /// password that opens the file unlocks the seed; no stored value (or a
+    /// stale/wrong one) fails closed so the reader is asked for the password.
+    #[test]
+    fn stored_password_unlocks_and_missing_or_wrong_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "entei-auto-unlock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(IDENTITY_FILE);
+        let file = seal_identity(&SEED, "correct horse battery staple", 42).unwrap();
+        write_identity_file(&root, &path, &file).unwrap();
+
+        // Stored password present and correct → unlocked seed.
+        let seed = unlock_with_stored_password(&path, Some("correct horse battery staple"))
+            .expect("the stored password must unlock the identity");
+        assert_eq!(&seed[..], &SEED[..]);
+
+        // No stored password (keyring unavailable / no entry) → stays locked.
+        assert!(unlock_with_stored_password(&path, None).is_err());
+        assert!(unlock_with_stored_password(&path, Some("")).is_err());
+
+        // Stale or wrong stored password → stays locked (fallback prompt).
+        assert!(unlock_with_stored_password(&path, Some("wrong password")).is_err());
+
+        // No identity file → stays locked.
+        let missing = root.join("absent").join(IDENTITY_FILE);
+        assert!(unlock_with_stored_password(&missing, Some("correct horse battery staple")).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
