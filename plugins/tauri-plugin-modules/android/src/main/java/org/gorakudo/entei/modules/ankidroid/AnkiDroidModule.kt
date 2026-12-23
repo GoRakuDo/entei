@@ -489,6 +489,13 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      * http/https is accepted: this is a browser hand-off, never an arbitrary
      * intent sender.
      *
+     * Discord authorize URLs (`discord.com` / `discordapp.com`) prefer the
+     * installed Discord app when it can handle the URL; without the app (or if
+     * the launch fails) they fall back to the default browser like any other
+     * link. `<queries><package android:name="com.discord" /></queries>` in the
+     * manifest is what makes `getLaunchIntentForPackage` answer under Android
+     * 11+ package visibility.
+     *
      * Runs on the UI thread Tauri called it on (an `Intent` starts from there)
      * and answers in the same envelope as every other command.
      */
@@ -499,16 +506,51 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
                 throw Exception("invalid url scheme")
             }
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                addCategory(Intent.CATEGORY_BROWSABLE)
-                // The module is not an activity: without this the launch throws.
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (!openInDiscordIfPreferred(url)) {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    // The module is not an activity: without this the launch throws.
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
             }
-            context.startActivity(intent)
             invoke.resolve(successEnvelope(true))
         } catch (error: Throwable) {
             invoke.resolve(errorEnvelope(error.message ?: error.toString()))
         }
+    }
+
+    /**
+     * Try to hand a Discord link to the Discord app instead of the browser.
+     *
+     * @return true when the Discord app launched (or was the intended target), so
+     *   the caller must not also open the browser; false when the URL is not a
+     *   Discord link, the app is absent, or the launch failed (ActivityNotFound
+     *   or SecurityException), in which case the default browser fallback runs.
+     */
+    private fun openInDiscordIfPreferred(url: String): Boolean {
+        if (!isDiscordUrl(url)) return false
+        return try {
+            if (context.packageManager.getLaunchIntentForPackage(DISCORD_PACKAGE) == null) {
+                return false
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage(DISCORD_PACKAGE)
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (error: Throwable) {
+            false
+        }
+    }
+
+    /** True for http(s) URLs whose host is discord.com or discordapp.com (any subdomain). */
+    private fun isDiscordUrl(url: String): Boolean {
+        val host = Uri.parse(url).host?.lowercase() ?: return false
+        return host == "discord.com" || host.endsWith(".discord.com") ||
+            host == "discordapp.com" || host.endsWith(".discordapp.com")
     }
 
     /** Probe AnkiDroid and build the status the web layer validates. */
@@ -669,6 +711,9 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
 
         /** Name of the worker thread, so it is identifiable in a thread dump. */
         const val WORKER_NAME = "entei-ankidroid"
+
+        /** Discord app package for the OAuth hand-off preference. */
+        const val DISCORD_PACKAGE = "com.discord"
     }
 }
 

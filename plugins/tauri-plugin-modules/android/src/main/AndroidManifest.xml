@@ -8,6 +8,9 @@
          looks uninstalled. -->
     <queries>
         <package android:name="com.ichi2.anki" />
+        <!-- Discord app lookup for the OAuth authorize link preference
+             (discord.com URLs open in the app when it is installed). -->
+        <package android:name="com.discord" />
     </queries>
 
     <application>
