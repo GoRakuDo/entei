@@ -1,37 +1,56 @@
 // Entei gateway directory Worker.
 //
-// Two jobs, both deliberately tiny (Fetch + KV only, no dependencies):
-//   1. `POST /announce` — an Entei app node declares itself. A node that is
-//      reachable from the outside (`reachable: true`) also publishes the
-//      `addr` + `pubkeyHex` other devices can dial as an entry point. A NAT'd
-//      device announces `reachable: false`, which is liveness only and never
-//      appears in the gateway list.
-//   2. `GET /gateways` — the entry-point list for app nodes: only
-//      `reachable: true` records within the TTL window (10 min), newest
+// Two jobs, both deliberately tiny (Fetch + KV + WebCrypto only, no deps):
+//   1. `POST /announce` — an Entei app node declares itself with an Ed25519
+//      signature. Only `reachable: true` records are stored: a publicly
+//      reachable node publishes `addr` + `pubkeyHex` other devices can dial
+//      as an entry point. `reachable: false` is liveness only: it is
+//      validated and acknowledged, never written to KV (no storage cost and
+//      no key bloat).
+//   2. `GET /gateways` — the entry-point list for app nodes: only stored
+//      `gw:<pubkeyHex>` records within the TTL window (10 min), newest
 //      `lastSeen` first, at most `MAX_GATEWAYS`.
 //
+// Identity binding: `nodeId` MUST equal `pubkeyHex`, the node's raw 32-byte
+// Ed25519 public key (64 lowercase hex). `sig` is the 64-byte Ed25519
+// signature by that key over the canonical announcement message
+// `announceMessageBytes(nodeId, addr, ts)` — the same framing freenet-crypto's
+// `SigningKeySet::sign("entei-gateway-directory:v1", payload)` signs, so the
+// Rust client's signature verifies here (see `freenet_identity.rs`). Nobody
+// can overwrite another node's entry because the KV key is derived from the
+// verified key itself.
+//
 // The join-gate credential (docs/FREENET_SOCIAL_TIMELINE.md §11) is NEVER
-// part of this protocol: the Worker only sees public data (node id, addr,
-// transport public key). A forged entry is harmless because the join gate is
-// checked in the peer handshake — a fake addr simply gets refused.
+// part of this protocol: the Worker only sees public data (public key, addr,
+// timestamp, signature).
 //
 // Rate limiting is a best-effort KV counter per client IP (fail-open: a KV
-// failure must not block announcements). `wrangler.toml` documents the manual
-// deploy steps and the KV binding name (`ENTEI_GW_KV`).
+// failure must not block announcements). It is a read-modify-write on KV and
+// therefore not atomic under concurrency — it slows simple floods only; the
+// real protection is the Cloudflare edge in front of it. `wrangler.toml`
+// documents the manual deploy steps, the KV binding name (`ENTEI_GW_KV`) and
+// the KV free-tier write budget.
 
 export const TTL_SECONDS = 600;
-export const MAX_GATEWAYS = 100;
+export const MAX_GATEWAYS = 16;
 export const MAX_BODY_BYTES = 2048;
 export const RATE_LIMIT_PER_MINUTE = 30;
+export const ANNOUNCE_DOMAIN = "entei-gateway-directory:v1";
 
-const GATEWAY_PREFIX = "gateway:";
+/** KV key prefix for the entry-point list (`reachable: true` only). */
+export const GATEWAY_PREFIX = "gw:";
 const RATE_PREFIX = "rl:";
 
+/** Upper bound on KV list pages / keys scanned per `GET /gateways`. */
+export const MAX_LIST_PAGES = 10;
+export const MAX_LIST_KEYS = 500;
+/** How many KV `get`s are issued concurrently while building the list. */
+export const GET_CONCURRENCY = 16;
+
 const HEX64 = /^[0-9a-fA-F]{64}$/;
-const NODE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const HEX128 = /^[0-9a-fA-F]{128}$/;
 const PORT = /^[0-9]{1,5}$/;
 const HOST_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-const SIG = /^[0-9a-fA-F]{0,256}$/;
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -39,10 +58,14 @@ const CORS_HEADERS = {
   "access-control-allow-headers": "content-type",
 };
 
-function json(body, status = 200) {
+function json(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", ...CORS_HEADERS },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
   });
 }
 
@@ -72,7 +95,35 @@ export function isValidPubkeyHex(pubkeyHex) {
 }
 
 /**
- * Validate an announce body. Returns `{ ok: true, record }` or
+ * The exact bytes an announce signature covers.
+ *
+ * Framing matches freenet-crypto's `signed_message(domain, AlgId::ED25519,
+ * payload)`: `u32be(domain.len) || domain || u16be(0x0001) || payload`, with
+ * `payload = "<nodeId>|<addr or empty>|<ts>"`.
+ */
+export function announceMessageBytes(nodeId, addr, ts) {
+  const domain = new TextEncoder().encode(ANNOUNCE_DOMAIN);
+  const payload = new TextEncoder().encode(`${nodeId}|${addr ?? ""}|${ts}`);
+  const out = new Uint8Array(4 + domain.length + 2 + payload.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, domain.length, false);
+  out.set(domain, 4);
+  view.setUint16(4 + domain.length, 0x0001, false);
+  out.set(payload, 4 + domain.length + 2);
+  return out;
+}
+
+export function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Validate an announce body (shape only; the signature is verified async in
+ * `verifyAnnounceSignature`). Returns `{ ok: true, record }` or
  * `{ ok: false, error }`.
  */
 export function validateAnnounce(body) {
@@ -80,39 +131,63 @@ export function validateAnnounce(body) {
     return { ok: false, error: "body must be a JSON object" };
   }
   const { nodeId, addr, pubkeyHex, reachable, ts, sig } = body;
-  if (typeof nodeId !== "string" || !NODE_ID.test(nodeId)) {
-    return { ok: false, error: "nodeId must match [A-Za-z0-9_-]{1,128}" };
-  }
   if (typeof reachable !== "boolean") {
     return { ok: false, error: "reachable must be a boolean" };
+  }
+  if (typeof pubkeyHex !== "string" || !isValidPubkeyHex(pubkeyHex)) {
+    return { ok: false, error: "pubkeyHex must be 64 hex chars" };
+  }
+  if (typeof nodeId !== "string" || !isValidPubkeyHex(nodeId)) {
+    return { ok: false, error: "nodeId must be 64 hex chars (the node's public key)" };
+  }
+  const normalizedPubkey = pubkeyHex.toLowerCase();
+  if (nodeId.toLowerCase() !== normalizedPubkey) {
+    return { ok: false, error: "nodeId must equal pubkeyHex" };
+  }
+  if (typeof sig !== "string" || !HEX128.test(sig)) {
+    return { ok: false, error: "sig must be 128 hex chars (Ed25519)" };
   }
   if (addr !== null && addr !== undefined && !isValidAddr(addr)) {
     return { ok: false, error: "addr must be host:port" };
   }
-  if (pubkeyHex !== null && pubkeyHex !== undefined && !isValidPubkeyHex(pubkeyHex)) {
-    return { ok: false, error: "pubkeyHex must be 64 hex chars" };
-  }
   if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) {
     return { ok: false, error: "ts must be a non-negative number" };
   }
-  if (sig !== null && sig !== undefined && (typeof sig !== "string" || !SIG.test(sig))) {
-    return { ok: false, error: "sig must be hex (or null)" };
-  }
-  // A reachable entry without both an address and a public key cannot be dialed.
-  if (reachable && (!addr || !pubkeyHex)) {
-    return { ok: false, error: "reachable=true requires addr and pubkeyHex" };
+  if (reachable && !addr) {
+    return { ok: false, error: "reachable=true requires addr" };
   }
   return {
     ok: true,
     record: {
-      nodeId,
+      nodeId: normalizedPubkey,
       addr: reachable ? addr : null,
-      pubkeyHex: reachable ? pubkeyHex.toLowerCase() : null,
+      pubkeyHex: normalizedPubkey,
       reachable,
       ts,
-      sig: typeof sig === "string" ? sig : null,
+      sig: sig.toLowerCase(),
     },
   };
+}
+
+/** Verify the Ed25519 signature over `announceMessageBytes`. */
+export async function verifyAnnounceSignature(record) {
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      hexToBytes(record.pubkeyHex),
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    );
+    return await crypto.subtle.verify(
+      { name: "Ed25519" },
+      key,
+      hexToBytes(record.sig),
+      announceMessageBytes(record.nodeId, record.addr, record.ts),
+    );
+  } catch {
+    return false;
+  }
 }
 
 async function readKvJson(kv, key) {
@@ -125,6 +200,41 @@ async function readKvJson(kv, key) {
     }
   }
   return raw;
+}
+
+/**
+ * Read at most `maxBytes` of the request body as UTF-8 text. Returns `null`
+ * when the body exceeds the limit (from `Content-Length` up front, or while
+ * streaming when the header is absent/lying).
+ */
+async function readBoundedText(request, maxBytes) {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // cancel failure is irrelevant: the budget is already exceeded
+      }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(out);
 }
 
 /** Best-effort per-IP counter; fail-open on any KV problem. */
@@ -145,8 +255,8 @@ async function allowRequest(env, request) {
 }
 
 async function handleAnnounce(request, env, nowMs) {
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+  const text = await readBoundedText(request, MAX_BODY_BYTES);
+  if (text === null) {
     return json({ ok: false, error: "body too large" }, 413);
   }
   let body;
@@ -158,11 +268,26 @@ async function handleAnnounce(request, env, nowMs) {
   const checked = validateAnnounce(body);
   if (!checked.ok) return json({ ok: false, error: checked.error }, 400);
 
+  const record = checked.record;
+  // Replay window: a signature older (or newer) than the TTL is refused
+  // outright, so a captured announce cannot be replayed later.
+  if (Math.abs(nowMs - record.ts) > TTL_SECONDS * 1000) {
+    return json({ ok: false, error: "ts outside the freshness window" }, 400);
+  }
+  if (!(await verifyAnnounceSignature(record))) {
+    return json({ ok: false, error: "invalid signature" }, 400);
+  }
+
+  // Liveness only: acknowledged, never stored (keeps KV writes low).
+  if (!record.reachable) {
+    return json({ ok: true, stored: false });
+  }
+
   const kv = env?.ENTEI_GW_KV;
   if (!kv) return json({ ok: false, error: "storage unavailable" }, 503);
   try {
-    const record = { ...checked.record, lastSeen: nowMs };
-    await kv.put(GATEWAY_PREFIX + record.nodeId, JSON.stringify(record), {
+    const stored = { ...record, lastSeen: nowMs };
+    await kv.put(GATEWAY_PREFIX + stored.nodeId, JSON.stringify(stored), {
       expirationTtl: TTL_SECONDS,
     });
     return json({ ok: true, stored: true });
@@ -171,32 +296,52 @@ async function handleAnnounce(request, env, nowMs) {
   }
 }
 
+async function listGatewayKeys(kv) {
+  const names = [];
+  let cursor;
+  for (let page = 0; page < MAX_LIST_PAGES && names.length < MAX_LIST_KEYS; page++) {
+    const listed = await kv.list({ prefix: GATEWAY_PREFIX, cursor });
+    for (const entry of listed?.keys ?? []) {
+      names.push(entry.name);
+      if (names.length >= MAX_LIST_KEYS) break;
+    }
+    if (listed?.list_complete !== false || !listed?.cursor) break;
+    cursor = listed.cursor;
+  }
+  return names;
+}
+
 async function handleGateways(env, nowMs) {
+  const headers = { "cache-control": "public, max-age=30" };
   const kv = env?.ENTEI_GW_KV;
-  if (!kv) return json({ gateways: [], updatedAt: nowMs });
+  if (!kv) return json({ gateways: [], updatedAt: nowMs }, 200, headers);
   const gateways = [];
   try {
-    const listed = await kv.list({ prefix: GATEWAY_PREFIX });
-    const keys = listed?.keys ?? [];
-    for (const entry of keys) {
-      const record = await readKvJson(kv, entry.name);
-      if (!record || record.reachable !== true) continue;
-      if (!isValidAddr(record.addr) || !isValidPubkeyHex(record.pubkeyHex)) continue;
-      if (typeof record.lastSeen !== "number") continue;
-      // Belt-and-braces TTL check: real KV expires on its own, but the fake
-      // KV in tests (and a KV entry whose TTL just elapsed) is filtered here.
-      if (nowMs - record.lastSeen > TTL_SECONDS * 1000) continue;
-      gateways.push({
-        addr: record.addr,
-        pubkeyHex: record.pubkeyHex.toLowerCase(),
-        lastSeen: record.lastSeen,
-      });
+    const names = await listGatewayKeys(kv);
+    for (let i = 0; i < names.length; i += GET_CONCURRENCY) {
+      const batch = names.slice(i, i + GET_CONCURRENCY);
+      const records = await Promise.all(
+        batch.map((name) => readKvJson(kv, name).catch(() => null)),
+      );
+      for (const record of records) {
+        if (!record || record.reachable !== true) continue;
+        if (!isValidAddr(record.addr) || !isValidPubkeyHex(record.pubkeyHex)) continue;
+        if (typeof record.lastSeen !== "number") continue;
+        // Belt-and-braces TTL check: real KV expires on its own, but the fake
+        // KV in tests (and a KV entry whose TTL just elapsed) is filtered here.
+        if (nowMs - record.lastSeen > TTL_SECONDS * 1000) continue;
+        gateways.push({
+          addr: record.addr,
+          pubkeyHex: record.pubkeyHex.toLowerCase(),
+          lastSeen: record.lastSeen,
+        });
+      }
     }
   } catch {
-    return json({ gateways: [], updatedAt: nowMs });
+    return json({ gateways: [], updatedAt: nowMs }, 200, headers);
   }
   gateways.sort((a, b) => b.lastSeen - a.lastSeen);
-  return json({ gateways: gateways.slice(0, MAX_GATEWAYS), updatedAt: nowMs });
+  return json({ gateways: gateways.slice(0, MAX_GATEWAYS), updatedAt: nowMs }, 200, headers);
 }
 
 /**

@@ -49,7 +49,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use freenet_crypto::SigningKeySet;
+use freenet_crypto::{AlgId, SigningKeySet};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
@@ -424,6 +424,60 @@ pub(crate) fn author_id_from_disk(app: &AppHandle) -> Option<String> {
         return None;
     }
     read_header(&path).map(|header| header.author_id)
+}
+
+/// Raw Ed25519 public key hex (64 chars) from the identity header, without
+/// unlocking. The header's `pubkey_hex` is the tagged `VerifyingKeySet`
+/// (`u16be alg | u32be len | bytes`); this returns the ED25519 body.
+pub(crate) fn ed25519_pubkey_hex_from_disk(app: &AppHandle) -> Option<String> {
+    let path = identity_path(app).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    let header = read_header(&path)?;
+    let bytes = hex_decode(&header.pubkey_hex).ok()?;
+    if bytes.len() != 6 + 32 {
+        return None;
+    }
+    if u16::from_be_bytes([bytes[0], bytes[1]]) != AlgId::ED25519.0 {
+        return None;
+    }
+    if u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) != 32 {
+        return None;
+    }
+    Some(hex_encode(&bytes[6..]))
+}
+
+/// Domain string the gateway directory Worker pins (`ANNOUNCE_DOMAIN` in
+/// `workers/entei-gateway-directory/src/index.js`).
+pub(crate) const GATEWAY_ANNOUNCE_DOMAIN: &str = "entei-gateway-directory:v1";
+
+/// Sign a gateway-directory announcement `payload` with the identity's
+/// Ed25519 key (pure, no I/O). Returns `(raw Ed25519 pubkey hex, Ed25519
+/// signature hex)` — the untagged 32-byte key and 64-byte signature the Worker
+/// verifies with WebCrypto. freenet-crypto frames the message as
+/// `u32be(domain.len) || domain || u16be(0x0001) || payload`; the Worker's
+/// `announceMessageBytes` rebuilds exactly those bytes.
+pub(crate) fn sign_gateway_announcement_with_seed(
+    seed: &[u8; SEED_LEN],
+    payload: &[u8],
+) -> Option<(String, String)> {
+    let keys = keyset_from_seed(seed).ok()?;
+    let sigs = keys
+        .sign(GATEWAY_ANNOUNCE_DOMAIN.as_bytes(), payload)
+        .ok()?;
+    let sig = sigs.get(AlgId::ED25519)?;
+    let verifying = keys.verifying_keys();
+    let vk = verifying.get(AlgId::ED25519)?;
+    Some((hex_encode(vk.body()), hex_encode(sig.body())))
+}
+
+/// Sign a gateway-directory announcement with the currently unlocked seed.
+/// `None` when the identity is locked (nothing to sign with).
+pub(crate) fn sign_gateway_announcement(payload: &[u8]) -> Option<(String, String)> {
+    let guard = lock_slot();
+    let seed = guard.as_ref()?;
+    sign_gateway_announcement_with_seed(seed, payload)
 }
 
 /// The profile contract instance id for a base58 identity id, or `None` when the

@@ -1,5 +1,18 @@
 # Entei gateway directory Worker — manual deploy config.
 #
+# Scope: ONLY this Worker (`entei-gateway-directory`), its KV namespace
+# `ENTEI_GW_KV` and its custom domain `entei-fnaddress.gorakudo.org`.
+# Never touch other Workers / KV namespaces / domains in this account.
+#
+# KV budget: the Workers KV free tier allows 1,000 writes/day. This Worker
+# writes KV ONLY on a signed `reachable: true` announce (one key `gw:<pubkey>`
+# with a 600 s TTL, refreshed by each announcing gateway) plus the per-IP
+# rate-limit counter (`rl:<ip>`, 60 s TTL) on `POST /announce`. Liveness
+# (`reachable: false`) heartbeats are validated and acknowledged WITHOUT any
+# KV write. With many app nodes announcing every 5 minutes, the rate-limit
+# counter alone can exceed 1,000 writes/day, so either keep the announce
+# traffic small or move this namespace to a paid Workers plan.
+#
 # Deploy (manual, by the operator):
 #   1. Create the KV namespace once and paste its id below:
 #        wrangler kv namespace create ENTEI_GW_KV
@@ -10,7 +23,8 @@
 #   3. The route expects DNS for `entei-fnaddress.gorakudo.org` (gorakudo.org is on
 #      Cloudflare). The app's default Worker URL in
 #      src-tauri/src/freenet_node.rs (`GATEWAY_DIRECTORY_URL`) points here;
-#      override with the `ENTEI_GATEWAY_DIRECTORY_URL` env var for testing.
+#      override with the `ENTEI_GATEWAY_DIRECTORY_URL` env var for testing,
+#      or set it to `off` (or empty) to disable the directory entirely.
 
 name = "entei-gateway-directory"
 main = "src/index.js"

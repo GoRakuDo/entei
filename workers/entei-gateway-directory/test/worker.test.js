@@ -1,20 +1,48 @@
 import { describe, expect, test } from "bun:test";
 import {
+  announceMessageBytes,
+  GATEWAY_PREFIX,
   handleRequest,
+  hexToBytes,
   isValidAddr,
   MAX_GATEWAYS,
+  MAX_LIST_PAGES,
   RATE_LIMIT_PER_MINUTE,
   TTL_SECONDS,
   validateAnnounce,
+  verifyAnnounceSignature,
 } from "../src/index.js";
 
-const PUBKEY = "389fba7964891209af885e0cf4a12de10a6119052b81a85c1a3a7de18c97c75d";
-const PUBKEY2 = "a".repeat(64);
+const encoder = new TextEncoder();
+
+function toHex(bytes) {
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Deterministic-ish Ed25519 test identity created per test run. */
+async function makeIdentity() {
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const raw = await crypto.subtle.exportKey("raw", kp.publicKey);
+  const pubkeyHex = toHex(raw);
+  return {
+    pubkeyHex,
+    async sign(addr, ts) {
+      const msg = announceMessageBytes(pubkeyHex, addr, ts);
+      const sig = await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, msg);
+      return toHex(sig);
+    },
+  };
+}
 
 /** Minimal in-memory KV matching the Worker binding surface used by the code. */
-function fakeKv() {
+function fakeKv({ pageSize = Infinity } = {}) {
   const store = new Map();
+  let listCalls = 0;
   return {
+    store,
+    get listCalls() {
+      return listCalls;
+    },
     // Expiry is intentionally NOT simulated here: the handler does its own
     // TTL filtering against the injected clock, and that is what these tests pin.
     async get(key) {
@@ -27,12 +55,14 @@ function fakeKv() {
     async delete(key) {
       store.delete(key);
     },
-    async list({ prefix = "" } = {}) {
-      return {
-        keys: [...store.keys()]
-          .filter((k) => k.startsWith(prefix))
-          .map((name) => ({ name })),
-      };
+    async list({ prefix = "", cursor } = {}) {
+      listCalls++;
+      const all = [...store.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name }));
+      const start = cursor ? Number(cursor) : 0;
+      const end = Number.isFinite(pageSize) ? Math.min(all.length, start + pageSize) : all.length;
+      const keys = all.slice(start, end);
+      const list_complete = end >= all.length;
+      return list_complete ? { keys, list_complete: true } : { keys, list_complete: false, cursor: String(end) };
     },
   };
 }
@@ -51,14 +81,18 @@ function getGateways() {
 
 const NOW = 1_730_000_000_000;
 
-function validBody(overrides = {}) {
+async function signedBody(identity, overrides = {}) {
+  const addr = "192.168.100.46:33702";
+  const ts = overrides.ts ?? NOW;
+  const finalAddr = "addr" in overrides ? overrides.addr : addr;
+  const sig = overrides.sig ?? (await identity.sign(finalAddr, ts));
   return {
-    nodeId: "node-kasou-1",
-    addr: "192.168.100.46:33702",
-    pubkeyHex: PUBKEY,
+    nodeId: identity.pubkeyHex,
+    addr,
+    pubkeyHex: identity.pubkeyHex,
     reachable: true,
-    ts: NOW,
-    sig: null,
+    ts,
+    sig,
     ...overrides,
   };
 }
@@ -91,77 +125,154 @@ describe("validation", () => {
     }
   });
 
-  test("reachable=true requires addr and pubkeyHex", () => {
-    expect(validateAnnounce(validBody({ addr: null })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ pubkeyHex: null })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ pubkeyHex: "abc" })).ok).toBe(false);
-  });
+  test("rejects bad nodeId/pubkey/sig/ts and non-object bodies", async () => {
+    const id = await makeIdentity();
+    const base = await signedBody(id);
+    const ok = validateAnnounce(base);
+    expect(ok.ok).toBe(true);
+    expect(ok.record.nodeId).toBe(id.pubkeyHex);
+    expect(ok.record.pubkeyHex).toBe(id.pubkeyHex);
 
-  test("reachable=false is liveness only and needs no addr", () => {
-    const result = validateAnnounce(
-      validBody({ reachable: false, addr: null, pubkeyHex: null }),
-    );
-    expect(result.ok).toBe(true);
-    expect(result.record.addr).toBeNull();
-    expect(result.record.pubkeyHex).toBeNull();
-  });
-
-  test("rejects bad nodeId, ts, sig and non-object bodies", () => {
+    // nodeId must be the 64-hex pubkey and equal pubkeyHex.
+    expect(validateAnnounce({ ...base, nodeId: "node-kasou-1" }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, nodeId: "" }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, nodeId: "x".repeat(129) }).ok).toBe(false);
+    expect(
+      validateAnnounce({ ...base, nodeId: "a".repeat(64), pubkeyHex: "b".repeat(64) }).ok,
+    ).toBe(false);
+    expect(validateAnnounce({ ...base, pubkeyHex: null }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, pubkeyHex: "abc" }).ok).toBe(false);
+    // sig is required and must be 128 hex chars.
+    expect(validateAnnounce({ ...base, sig: null }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, sig: "zz" }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, sig: "ab".repeat(64) }).ok).toBe(true);
+    // reachable=true requires addr.
+    expect(validateAnnounce({ ...base, addr: null }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, addr: "bad addr" }).ok).toBe(false);
+    // ts and reachable types.
+    expect(validateAnnounce({ ...base, ts: "now" }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, ts: -1 }).ok).toBe(false);
+    expect(validateAnnounce({ ...base, reachable: "yes" }).ok).toBe(false);
     expect(validateAnnounce(null).ok).toBe(false);
     expect(validateAnnounce([]).ok).toBe(false);
-    expect(validateAnnounce(validBody({ nodeId: "" })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ nodeId: "a b" })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ nodeId: "x".repeat(129) })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ ts: "now" })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ ts: -1 })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ sig: "zz" })).ok).toBe(false);
-    expect(validateAnnounce(validBody({ reachable: "yes" })).ok).toBe(false);
+  });
+
+  test("reachable=false liveness is accepted (signed) and needs no addr", async () => {
+    const id = await makeIdentity();
+    const body = await signedBody(id, { reachable: false, addr: null });
+    const result = validateAnnounce(body);
+    expect(result.ok).toBe(true);
+    expect(result.record.addr).toBeNull();
+    expect(result.record.reachable).toBe(false);
+  });
+});
+
+describe("signature verification", () => {
+  test("verifies the exact vector signed by the Rust client (freenet-crypto framing)", async () => {
+    // Same seed/payload as the Rust test `gateway_announce_signature_is_deterministic_and_verifiable`
+    // in src-tauri/src/freenet_node.rs: seed [7u8; 32], payload "x|10.0.0.2:33702|1730000000000".
+    const record = {
+      nodeId: "x",
+      addr: "10.0.0.2:33702",
+      ts: 1_730_000_000_000,
+      pubkeyHex: "50682ea921df075e8d392a6d5a7197ca8cfcde639da2ac4d20969e8bd45fa1e4",
+      sig: "e1b574142af5d933af90071783b2709546414ee60e25282927e9a4b2f036e7822e483c69ea0dc44ecdcdca1fd9e0bd2c59f1bf41fde45f537404223664312400",
+    };
+    expect(await verifyAnnounceSignature(record)).toBe(true);
+    // Any tampering with the signed fields fails.
+    expect(await verifyAnnounceSignature({ ...record, addr: "10.0.0.9:33702" })).toBe(false);
+    expect(await verifyAnnounceSignature({ ...record, ts: record.ts + 1 })).toBe(false);
+    expect(await verifyAnnounceSignature({ ...record, nodeId: "y" })).toBe(false);
+    expect(await verifyAnnounceSignature({ ...record, sig: "00".repeat(64) })).toBe(false);
+    expect(hexToBytes(record.pubkeyHex).length).toBe(32);
   });
 });
 
 describe("announce → gateways", () => {
-  test("reachable announce shows up in /gateways", async () => {
-    const env = { ENTEI_GW_KV: fakeKv() };
-    const res = await handleRequest(announceRequest(validBody()), env, NOW);
+  test("signed reachable announce shows up in /gateways under gw:<pubkey>", async () => {
+    const id = await makeIdentity();
+    const kv = fakeKv();
+    const env = { ENTEI_GW_KV: kv };
+    const res = await handleRequest(announceRequest(await signedBody(id)), env, NOW);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, stored: true });
+    // Stored under `gw:` only (listing prefix), not `gateway:`.
+    expect([...kv.store.keys()]).toContain(GATEWAY_PREFIX + id.pubkeyHex);
 
     const listRes = await handleRequest(getGateways(), env, NOW + 1000);
+    expect(listRes.headers.get("cache-control")).toBe("public, max-age=30");
     const body = await listRes.json();
     expect(body.gateways).toEqual([
-      { addr: "192.168.100.46:33702", pubkeyHex: PUBKEY, lastSeen: NOW },
+      { addr: "192.168.100.46:33702", pubkeyHex: id.pubkeyHex, lastSeen: NOW },
     ]);
     expect(body.updatedAt).toBe(NOW + 1000);
     expect(listRes.headers.get("access-control-allow-origin")).toBe("*");
   });
 
-  test("reachable=false is stored as liveness only and never listed", async () => {
-    const env = { ENTEI_GW_KV: fakeKv() };
+  test("reachable=false is acknowledged as liveness only and never written to KV", async () => {
+    const id = await makeIdentity();
+    const kv = fakeKv();
+    const env = { ENTEI_GW_KV: kv };
     const res = await handleRequest(
-      announceRequest(validBody({ reachable: false, addr: null, pubkeyHex: null })),
+      announceRequest(await signedBody(id, { reachable: false, addr: null })),
       env,
       NOW,
     );
     expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, stored: false });
+    // Only the rate-limit counter is written (and only for the IP-keyed rl:),
+    // never a `gw:` entry.
+    expect([...kv.store.keys()].filter((k) => k.startsWith(GATEWAY_PREFIX))).toEqual([]);
     const body = await (await handleRequest(getGateways(), env, NOW)).json();
     expect(body.gateways).toEqual([]);
   });
 
-  test("a node that stops being reachable disappears from the list", async () => {
+  test("an unsigned or forged entry is rejected and cannot overwrite another node", async () => {
+    const victim = await makeIdentity();
+    const attacker = await makeIdentity();
+    const kv = fakeKv();
+    const env = { ENTEI_GW_KV: kv };
+
+    // Victim registers.
+    expect(
+      (await handleRequest(announceRequest(await signedBody(victim)), env, NOW)).status,
+    ).toBe(200);
+
+    // Attacker announces the victim's nodeId with the victim's pubkey but
+    // their own address and a signature made with the attacker's key.
+    const forged = await signedBody(attacker, {
+      nodeId: victim.pubkeyHex,
+      pubkeyHex: victim.pubkeyHex,
+    });
+    forged.sig = await attacker.sign("192.168.100.46:33702", NOW);
+    const forgedRes = await handleRequest(announceRequest(forged), env, NOW + 1);
+    expect(forgedRes.status).toBe(400);
+    expect((await forgedRes.json()).error).toBe("invalid signature");
+
+    // Attacker swaps their own pubkey but keeps victim's nodeId → nodeId mismatch.
+    const mismatch = await signedBody(attacker, { nodeId: victim.pubkeyHex });
+    expect((await handleRequest(announceRequest(mismatch), env, NOW + 2)).status).toBe(400);
+
+    // Victim's entry is untouched.
+    const body = await (await handleRequest(getGateways(), env, NOW + 3)).json();
+    expect(body.gateways).toEqual([
+      { addr: "192.168.100.46:33702", pubkeyHex: victim.pubkeyHex, lastSeen: NOW },
+    ]);
+  });
+
+  test("a signature outside the TTL freshness window is refused (no replay)", async () => {
+    const id = await makeIdentity();
     const env = { ENTEI_GW_KV: fakeKv() };
-    await handleRequest(announceRequest(validBody()), env, NOW);
-    await handleRequest(
-      announceRequest(validBody({ reachable: false, addr: null, pubkeyHex: null })),
-      env,
-      NOW + 1,
-    );
-    const body = await (await handleRequest(getGateways(), env, NOW + 2)).json();
-    expect(body.gateways).toEqual([]);
+    const stale = await signedBody(id, { ts: NOW - TTL_SECONDS * 1000 - 1 });
+    const res = await handleRequest(announceRequest(stale), env, NOW);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toContain("freshness");
   });
 
   test("entries older than the TTL are dropped", async () => {
+    const id = await makeIdentity();
     const env = { ENTEI_GW_KV: fakeKv() };
-    await handleRequest(announceRequest(validBody()), env, NOW);
+    await handleRequest(announceRequest(await signedBody(id)), env, NOW);
     const before = await (
       await handleRequest(getGateways(), env, NOW + TTL_SECONDS * 1000)
     ).json();
@@ -174,13 +285,13 @@ describe("announce → gateways", () => {
 
   test("sorts by lastSeen descending and caps at MAX_GATEWAYS", async () => {
     const env = { ENTEI_GW_KV: fakeKv() };
-    for (let i = 0; i < MAX_GATEWAYS + 5; i++) {
+    const total = MAX_GATEWAYS + 5;
+    for (let i = 0; i < total; i++) {
+      const id = await makeIdentity();
       await handleRequest(
         announceRequest(
-          validBody({
-            nodeId: `node-${i}`,
+          await signedBody(id, {
             addr: `10.0.0.${i + 1}:33702`,
-            pubkeyHex: PUBKEY2,
             ts: NOW + i,
           }),
           // Distinct IPs so the per-IP rate limit does not cap the fill here.
@@ -192,14 +303,50 @@ describe("announce → gateways", () => {
     }
     const body = await (await handleRequest(getGateways(), env, NOW + 100)).json();
     expect(body.gateways).toHaveLength(MAX_GATEWAYS);
-    expect(body.gateways[0].lastSeen).toBe(NOW + MAX_GATEWAYS + 4);
-    expect(body.gateways[0].addr).toBe(`10.0.0.${MAX_GATEWAYS + 5}:33702`);
+    expect(body.gateways[0].lastSeen).toBe(NOW + total - 1);
+    expect(body.gateways[0].addr).toBe(`10.0.0.${total}:33702`);
     for (let i = 1; i < body.gateways.length; i++) {
       expect(body.gateways[i - 1].lastSeen).toBeGreaterThanOrEqual(body.gateways[i].lastSeen);
     }
   });
 
+  test("GET /gateways pages through KV list cursors and stops at MAX_LIST_PAGES", async () => {
+    const kv = fakeKv({ pageSize: 2 });
+    const env = { ENTEI_GW_KV: kv };
+    // 5 entries → 3 pages of 2/2/1.
+    for (let i = 0; i < 5; i++) {
+      const id = await makeIdentity();
+      await handleRequest(
+        announceRequest(
+          await signedBody(id, { addr: `10.1.0.${i + 1}:33702`, ts: NOW + i }),
+          { "cf-connecting-ip": `198.51.101.${i + 1}` },
+        ),
+        env,
+        NOW + i,
+      );
+    }
+    const before = kv.listCalls;
+    const body = await (await handleRequest(getGateways(), env, NOW + 10)).json();
+    expect(body.gateways).toHaveLength(5);
+    expect(kv.listCalls - before).toBe(3);
+
+    // A KV that never completes keeps going for at most MAX_LIST_PAGES pages.
+    let calls = 0;
+    const endless = {
+      async list() {
+        calls++;
+        return { keys: [], list_complete: false, cursor: `c${calls}` };
+      },
+    };
+    const limited = await (
+      await handleRequest(getGateways(), { ENTEI_GW_KV: endless }, NOW)
+    ).json();
+    expect(limited.gateways).toEqual([]);
+    expect(calls).toBe(MAX_LIST_PAGES);
+  });
+
   test("malformed JSON, oversized body and invalid fields return 4xx", async () => {
+    const id = await makeIdentity();
     const env = { ENTEI_GW_KV: fakeKv() };
     const badJson = new Request("https://entei-fnaddress.gorakudo.org/announce", {
       method: "POST",
@@ -207,26 +354,50 @@ describe("announce → gateways", () => {
     });
     expect((await handleRequest(badJson, env, NOW)).status).toBe(400);
 
-    const huge = announceRequest(validBody({ nodeId: "x".repeat(3000) }));
-    expect((await handleRequest(huge, env, NOW)).status).toBe(413);
+    // Declared Content-Length over the limit → 413 without reading the body.
+    const huge = await signedBody(id);
+    huge.padding = "x".repeat(3000);
+    expect((await handleRequest(announceRequest(huge), env, NOW)).status).toBe(413);
+
+    // No Content-Length (streamed body) over the limit → 413 while reading.
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode("x".repeat(4096)));
+        controller.close();
+      },
+    });
+    const streamed = new Request("https://entei-fnaddress.gorakudo.org/announce", {
+      method: "POST",
+      body: stream,
+      duplex: "half",
+    });
+    expect((await handleRequest(streamed, env, NOW)).status).toBe(413);
 
     expect(
-      (await handleRequest(announceRequest(validBody({ addr: "bad addr" })), env, NOW)).status,
+      (
+        await handleRequest(
+          announceRequest(await signedBody(id, { addr: "bad addr" })),
+          env,
+          NOW,
+        )
+      ).status,
     ).toBe(400);
   });
 
   test("rate limit returns 429 after RATE_LIMIT_PER_MINUTE requests", async () => {
+    const id = await makeIdentity();
     const env = { ENTEI_GW_KV: fakeKv() };
     const headers = { "cf-connecting-ip": "203.0.113.9" };
+    const body = await signedBody(id);
     for (let i = 0; i < RATE_LIMIT_PER_MINUTE; i++) {
-      const res = await handleRequest(announceRequest(validBody(), headers), env, NOW);
+      const res = await handleRequest(announceRequest(body, headers), env, NOW);
       expect(res.status).toBe(200);
     }
-    const limited = await handleRequest(announceRequest(validBody(), headers), env, NOW);
+    const limited = await handleRequest(announceRequest(body, headers), env, NOW);
     expect(limited.status).toBe(429);
     // A different IP is unaffected.
     const other = await handleRequest(
-      announceRequest(validBody(), { "cf-connecting-ip": "203.0.113.10" }),
+      announceRequest(body, { "cf-connecting-ip": "203.0.113.10" }),
       env,
       NOW,
     );
@@ -269,7 +440,8 @@ describe("other routes", () => {
     expect(
       (await (await handleRequest(getGateways(), {}, NOW)).json()).gateways,
     ).toEqual([]);
-    const res = await handleRequest(announceRequest(validBody()), {}, NOW);
+    const id = await makeIdentity();
+    const res = await handleRequest(announceRequest(await signedBody(id)), {}, NOW);
     expect(res.status).toBe(503);
   });
 });

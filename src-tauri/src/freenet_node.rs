@@ -39,7 +39,10 @@
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -78,25 +81,48 @@ const GATEWAY_DIRECTORY_URL_ENV: &str = "ENTEI_GATEWAY_DIRECTORY_URL";
 /// Upper bound on one directory round trip (discovery or announce). The node
 /// startup must not wait long on a directory Worker that is down or slow; on
 /// timeout/failure the node starts with kasou alone.
-const GATEWAY_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
+const GATEWAY_DIRECTORY_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Maximum number of gateways passed to freenet's `gateway` list, kasou
-/// included. Kasou is always last as the fallback; the rest come from the
-/// directory (the Worker returns at most 100, so the merged list holds up to
-/// 99 directory entries + kasou).
-const GATEWAY_LIST_MAX: usize = 100;
+/// included. Kept well below freenet's `MAX_TRACKED_GATEWAYS` (64) so the
+/// list stays small and every entry is a real candidate. The directory list
+/// is fetched once per process, so a retry loop never grows it.
+const GATEWAY_LIST_MAX: usize = 16;
+
+/// How many directory entries are placed BEFORE kasou. freenet's
+/// `maintenance_gateway_bootstrap` connects to at most
+/// `BASE_CONCURRENT_CONNECTIONS` (3) gateways per round and
+/// `select_bootstrap_gateway` picks the first non-excluded entry, so kasou
+/// must always sit within the first three slots.
+const GATEWAY_SLOTS_BEFORE_KASOU: usize = 2;
+
+/// Upper bound on the `GET /gateways` response body (64 KiB).
+const GATEWAY_LIST_MAX_BYTES: usize = 64 * 1024;
 
 /// Interval between online-status heartbeats (`POST /announce`).
 const HEARTBEAT_SECS: u64 = 300;
 
-/// The directory base URL, honouring [`GATEWAY_DIRECTORY_URL_ENV`] when it is
-/// set to a non-empty value (trailing slashes trimmed so `{base}/path` never
-/// doubles up).
-fn gateway_directory_base_url() -> String {
-    match std::env::var(GATEWAY_DIRECTORY_URL_ENV) {
-        Ok(value) if !value.trim().is_empty() => value.trim().trim_end_matches('/').to_string(),
-        _ => GATEWAY_DIRECTORY_URL.to_string(),
+/// Resolve the directory base URL from an optional env value:
+/// absent → the built-in Worker, `off`/empty → disabled (`None`), anything
+/// else → that URL with trailing slashes trimmed.
+fn parse_directory_url(value: Option<&str>) -> Option<String> {
+    match value {
+        None => Some(GATEWAY_DIRECTORY_URL.to_string()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(trimmed.trim_end_matches('/').to_string())
+            }
+        }
     }
+}
+
+/// The directory base URL, honouring [`GATEWAY_DIRECTORY_URL_ENV`]. `None`
+/// disables the directory (no heartbeat, no discovery; kasou only).
+fn gateway_directory_base_url() -> Option<String> {
+    parse_directory_url(std::env::var(GATEWAY_DIRECTORY_URL_ENV).ok().as_deref())
 }
 
 /// `host:port` with an IPv4 or DNS hostname and a port in 1..=65535.
@@ -147,26 +173,24 @@ fn valid_gateway_pubkey_hex(pubkey: &str) -> bool {
     pubkey.len() == 64 && pubkey.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Merge discovered gateways with the built-in kasou gateway (last resort).
+/// Merge discovered gateways with the built-in kasou gateway.
 ///
-/// Rules: discovered entries come first in order, kasou is appended last, a
-/// discovered entry with kasou's address is dropped in favour of kasou,
-/// duplicates by address are removed, invalid entries are skipped, and the
-/// result is capped at [`GATEWAY_LIST_MAX`] (kasou included).
-/// Entries are `host:port,pubkeyHex` (freenet's `--gateway` format).
+/// Layout: up to [`GATEWAY_SLOTS_BEFORE_KASOU`] discovered entries, then
+/// kasou (always within freenet's first three bootstrap slots), then the
+/// remaining discovered entries. A discovered entry with kasou's address is
+/// dropped in favour of kasou, duplicates by address are removed, invalid
+/// entries are skipped, and the result is capped at [`GATEWAY_LIST_MAX`]
+/// (kasou included). Entries are `host:port,pubkeyHex` (freenet's `--gateway`
+/// format).
 fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut entries: Vec<String> = Vec::new();
+    let mut valid: Vec<String> = Vec::new();
 
-    // Reserve kasou's address so the directory cannot shadow it and one slot
-    // in the list for kasou itself.
+    // Reserve kasou's address so the directory cannot shadow it.
     if let Some((addr, _)) = primary.split_once(',') {
         seen.insert(addr.trim().to_ascii_lowercase());
     }
     for (addr, pubkey) in discovered {
-        if entries.len() + 1 >= GATEWAY_LIST_MAX {
-            break;
-        }
         if !valid_gateway_addr(addr) || !valid_gateway_pubkey_hex(pubkey) {
             continue;
         }
@@ -174,9 +198,21 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
         if !seen.insert(key) {
             continue;
         }
-        entries.push(format!("{},{}", addr.trim(), pubkey.to_ascii_lowercase()));
+        valid.push(format!("{},{}", addr.trim(), pubkey.to_ascii_lowercase()));
     }
+
+    let mut entries: Vec<String> = valid
+        .iter()
+        .take(GATEWAY_SLOTS_BEFORE_KASOU)
+        .cloned()
+        .collect();
     entries.push(primary.to_string());
+    for entry in valid.iter().skip(GATEWAY_SLOTS_BEFORE_KASOU) {
+        if entries.len() >= GATEWAY_LIST_MAX {
+            break;
+        }
+        entries.push(entry.clone());
+    }
     entries
 }
 
@@ -202,14 +238,26 @@ fn parse_gateway_list(body: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Fetch the gateway directory once, bounded by [`GATEWAY_DIRECTORY_TIMEOUT`].
+/// Shared HTTP client for directory calls (one connection pool for the
+/// process instead of a fresh client per heartbeat/attempt).
+fn directory_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(GATEWAY_DIRECTORY_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Fetch the gateway directory once, bounded by [`GATEWAY_DIRECTORY_TIMEOUT`]
+/// and [`GATEWAY_LIST_MAX_BYTES`].
 async fn fetch_discovered_gateways(base_url: &str) -> Result<Vec<(String, String)>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(GATEWAY_DIRECTORY_TIMEOUT)
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = directory_client().ok_or_else(|| "http client unavailable".to_string())?;
     let url = format!("{base_url}/gateways");
-    let response = client
+    let mut response = client
         .get(&url)
         .send()
         .await
@@ -217,46 +265,122 @@ async fn fetch_discovered_gateways(base_url: &str) -> Result<Vec<(String, String
     if !response.status().is_success() {
         return Err(format!("directory returned {}", response.status()));
     }
-    let body = response.text().await.map_err(|error| error.to_string())?;
+    if let Some(len) = response.content_length() {
+        if len as usize > GATEWAY_LIST_MAX_BYTES {
+            return Err(format!("directory response too large ({len} bytes)"));
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if body.len() + chunk.len() > GATEWAY_LIST_MAX_BYTES {
+            return Err("directory response too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&body);
     Ok(parse_gateway_list(&body))
+}
+
+/// Directory list fetched once per process: the node supervisor retries `run`
+/// on failure, and a retry must not pay the directory timeout again (it reuses
+/// the first result, or kasou alone when that first fetch failed).
+static DISCOVERED_GATEWAYS: OnceLock<Mutex<Option<Vec<(String, String)>>>> = OnceLock::new();
+
+async fn discovered_gateways_once(app: &AppHandle) -> Vec<(String, String)> {
+    let cache = DISCOVERED_GATEWAYS.get_or_init(|| Mutex::new(None));
+    if let Some(cached) = cache.lock().ok().and_then(|slot| slot.clone()) {
+        return cached;
+    }
+    let list = match gateway_directory_base_url() {
+        None => Vec::new(),
+        Some(base_url) => match fetch_discovered_gateways(&base_url).await {
+            Ok(list) => {
+                if !list.is_empty() {
+                    report(
+                        app,
+                        "gateway_directory_fetched",
+                        serde_json::json!({ "count": list.len() }),
+                    );
+                }
+                list
+            }
+            Err(error) => {
+                report(
+                    app,
+                    "gateway_directory_failed",
+                    serde_json::json!({ "error": error }),
+                );
+                Vec::new()
+            }
+        },
+    };
+    if let Ok(mut slot) = cache.lock() {
+        *slot = Some(list.clone());
+    }
+    list
+}
+
+/// The canonical string an announce signature covers:
+/// `"<nodeId>|<addr or empty>|<ts>"` (`addr` is empty for liveness).
+fn announce_payload(node_id: &str, addr: Option<&str>, ts_ms: u64) -> String {
+    format!("{node_id}|{}|{ts_ms}", addr.unwrap_or(""))
 }
 
 /// Body of the online-status heartbeat (`POST /announce`).
 ///
-/// Only public data: this device's identity id and a liveness flag. The
-/// join-gate credential is NEVER part of this payload. A NAT'd app node is not
-/// dialable, so `reachable` stays `false` and `addr`/`pubkeyHex` stay `null`
-/// (a publicly reachable node such as kasou can flip them later).
-fn announce_body(node_id: &str, ts_ms: u64) -> serde_json::Value {
+/// Only public data: this device's identity Ed25519 public key (as `nodeId`
+/// and `pubkeyHex`), a liveness flag, a timestamp and the Ed25519 signature
+/// over [`announce_payload`]. The join-gate credential is NEVER part of this
+/// payload. A NAT'd app node is not dialable, so `reachable` stays `false`
+/// and `addr` stays `null`.
+fn announce_body(node_id: &str, ts_ms: u64, sig: &str) -> serde_json::Value {
     serde_json::json!({
         "nodeId": node_id,
         "addr": serde_json::Value::Null,
-        "pubkeyHex": serde_json::Value::Null,
+        "pubkeyHex": node_id,
         "reachable": false,
         "ts": ts_ms,
-        "sig": serde_json::Value::Null,
+        "sig": sig,
     })
 }
 
-/// Send one heartbeat; failures are silent (a single trace line, never UI).
+/// Last reported announce outcome (0 = none yet, 1 = ok, 2 = failed). The
+/// trace journal records transitions only, not one line every 5 minutes.
+static ANNOUNCE_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Send one heartbeat; failures are silent (a trace line on state change,
+/// never UI). Skipped while the directory is disabled (`off`/empty) or the
+/// identity is absent or locked (no signing key in memory).
 async fn announce_once(app: &AppHandle) {
-    let Some(node_id) = crate::freenet_identity::author_id_from_disk(app) else {
+    let Some(base_url) = gateway_directory_base_url() else {
+        return;
+    };
+    let Some(node_id) = crate::freenet_identity::ed25519_pubkey_hex_from_disk(app) else {
         // No identity yet: nothing to announce, and creating one is the web
         // layer's job. The next tick picks it up.
         return;
     };
-    let url = format!("{}/announce", gateway_directory_base_url());
+    let Some(client) = directory_client() else {
+        return;
+    };
+    let url = format!("{base_url}/announce");
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let body = announce_body(&node_id, ts_ms);
+    let payload = announce_payload(&node_id, None, ts_ms);
+    let Some((pubkey_hex, sig)) =
+        crate::freenet_identity::sign_gateway_announcement(payload.as_bytes())
+    else {
+        // Identity locked: nothing to sign with, so skip this tick.
+        return;
+    };
+    if pubkey_hex != node_id {
+        return;
+    }
+    let body = announce_body(&node_id, ts_ms, &sig);
 
     let result: Result<(), String> = async {
-        let client = reqwest::Client::builder()
-            .timeout(GATEWAY_DIRECTORY_TIMEOUT)
-            .build()
-            .map_err(|error| error.to_string())?;
         let response = client
             .post(&url)
             .json(&body)
@@ -270,6 +394,11 @@ async fn announce_once(app: &AppHandle) {
     }
     .await;
 
+    let state = if result.is_ok() { 1u8 } else { 2u8 };
+    let previous = ANNOUNCE_STATE.swap(state, Ordering::SeqCst);
+    if previous == state {
+        return;
+    }
     match result {
         Ok(()) => report(app, "gateway_announce_ok", serde_json::json!({ "reachable": false })),
         Err(error) => report(
@@ -545,7 +674,7 @@ fn network_config_args(
     args.mode = Some(OperationMode::Network);
     args.network_api.skip_load_from_network = true;
     args.network_api.is_gateway = false;
-    // kasou is last (from `merge_gateway_entries`, after the directory list);
+    // kasou sits in the first three slots (from `merge_gateway_entries`);
     // an empty list means discovery never ran (e.g. in tests) and falls back to
     // kasou alone.
     args.network_api.gateway = Some(if gateways.is_empty() {
@@ -928,28 +1057,10 @@ async fn run(
     }
 
     // Entry-point discovery: ask the directory Worker for other reachable
-    // gateways. Bounded by GATEWAY_DIRECTORY_TIMEOUT; a down/slow Worker just
-    // leaves kasou as the only gateway (the app never waits on it beyond 2s).
-    let discovered = match fetch_discovered_gateways(&gateway_directory_base_url()).await {
-        Ok(list) => {
-            if !list.is_empty() {
-                report(
-                    app,
-                    "gateway_directory_fetched",
-                    serde_json::json!({ "count": list.len() }),
-                );
-            }
-            list
-        }
-        Err(error) => {
-            report(
-                app,
-                "gateway_directory_failed",
-                serde_json::json!({ "error": error }),
-            );
-            Vec::new()
-        }
-    };
+    // gateways. Fetched once per process (bounded by GATEWAY_DIRECTORY_TIMEOUT,
+    // 800 ms) so a supervisor retry never waits on the Worker again; a
+    // down/slow Worker just leaves kasou as the only gateway.
+    let discovered = discovered_gateways_once(app).await;
     let gateways = merge_gateway_entries(&gateway_entry(), &discovered);
 
     let args = network_config_args(&dirs, share_pct, hosting_budget, &gateways);
@@ -1558,14 +1669,36 @@ mod tests {
     }
 
     #[test]
-    fn gateway_list_is_directory_first_kasou_last_deduplicated_validated_and_capped() {
+    fn gateway_list_puts_kasou_within_the_first_three_bootstrap_slots() {
         let kasou = gateway_entry();
         let pubkey = "a".repeat(64);
 
         // No discovered gateways → kasou alone (the Worker-down fallback).
         assert_eq!(merge_gateway_entries(&kasou, &[]), vec![kasou.clone()]);
 
-        // Worker-failure path produces exactly the kasou-only list.
+        // Three valid directory gateways: two come first, kasou is THIRD so
+        // freenet's 3-way parallel bootstrap always tries kasou too.
+        let three: Vec<(String, String)> = (0..3)
+            .map(|i| (format!("10.0.0.{}:33702", i + 2), pubkey.clone()))
+            .collect();
+        let merged = merge_gateway_entries(&kasou, &three);
+        assert_eq!(
+            merged,
+            vec![
+                format!("10.0.0.2:33702,{pubkey}"),
+                format!("10.0.0.3:33702,{pubkey}"),
+                kasou.clone(),
+                format!("10.0.0.4:33702,{pubkey}"),
+            ]
+        );
+        assert!(merged.iter().position(|e| e == &kasou).unwrap() < 3);
+    }
+
+    #[test]
+    fn gateway_list_is_deduplicated_validated_and_capped() {
+        let kasou = gateway_entry();
+        let pubkey = "a".repeat(64);
+
         let discovered: Vec<(String, String)> = vec![
             // Duplicate of kasou by address is dropped in favour of kasou.
             (GATEWAY_ADDRESS.to_string(), "b".repeat(64)),
@@ -1590,17 +1723,17 @@ mod tests {
             ]
         );
 
-        // Cap: GATEWAY_LIST_MAX-1 discovered entries + kasou last.
+        // Cap: 2 before kasou + kasou + the rest, total GATEWAY_LIST_MAX.
         let many: Vec<(String, String)> = (0..150)
             .map(|i| (format!("10.{}.{}.{}:33702", i / 250, i % 250, (i % 250) + 1), pubkey.clone()))
             .collect();
         let capped = merge_gateway_entries(&kasou, &many);
         assert_eq!(capped.len(), GATEWAY_LIST_MAX);
-        assert_eq!(capped.last(), Some(&kasou));
+        assert_eq!(capped[2], kasou);
     }
 
     #[test]
-    fn configured_gateway_list_reaches_network_args_with_kasou_last() {
+    fn configured_gateway_list_reaches_network_args_with_kasou_in_front() {
         let root = Path::new("app-data").join("freenet-node");
         let dirs = NodeDirs::under(&root);
         let discovered = vec![(
@@ -1638,12 +1771,13 @@ mod tests {
     #[test]
     fn announce_body_carries_only_public_data_and_never_the_join_gate_secret() {
         let node_id = "5aSeededAuthorId";
-        let body = announce_body(node_id, 1_730_000_000_000);
+        let sig = "ab".repeat(64);
+        let body = announce_body(node_id, 1_730_000_000_000, &sig);
         assert_eq!(body["nodeId"], node_id);
         assert_eq!(body["reachable"], false);
         assert!(body["addr"].is_null());
-        assert!(body["pubkeyHex"].is_null());
-        assert!(body["sig"].is_null());
+        assert_eq!(body["pubkeyHex"], node_id);
+        assert_eq!(body["sig"], sig);
         assert_eq!(body["ts"], 1_730_000_000_000u64);
 
         let serialized = body.to_string();
@@ -1652,6 +1786,51 @@ mod tests {
         // The raw 32-byte key hex must not appear either.
         let key_hex: String = JOIN_GATE.1.iter().map(|b| format!("{b:02x}")).collect();
         assert!(!serialized.to_lowercase().contains(&key_hex));
+    }
+
+    #[test]
+    fn announce_payload_is_node_id_pipe_addr_pipe_ts() {
+        assert_eq!(
+            announce_payload("abc", None, 1_730_000_000_000),
+            "abc||1730000000000"
+        );
+        assert_eq!(
+            announce_payload("abc", Some("1.2.3.4:80"), 7),
+            "abc|1.2.3.4:80|7"
+        );
+    }
+
+    #[test]
+    fn directory_url_can_be_disabled_and_defaults_when_unset() {
+        assert_eq!(parse_directory_url(None).as_deref(), Some(GATEWAY_DIRECTORY_URL));
+        assert_eq!(parse_directory_url(Some("")), None);
+        assert_eq!(parse_directory_url(Some("  ")), None);
+        assert_eq!(parse_directory_url(Some("off")), None);
+        assert_eq!(parse_directory_url(Some("OFF")), None);
+        assert_eq!(
+            parse_directory_url(Some(" http://127.0.0.1:8787/ ")).as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+    }
+
+    #[test]
+    fn gateway_announce_signature_is_deterministic_and_verifiable() {
+        // Vector pinned by the Worker test (`worker.test.js`) using WebCrypto
+        // Ed25519 verify over the same framed message: if freenet-crypto's
+        // framing or the domain ever drifts, both suites fail.
+        let seed = [7u8; 32];
+        let payload = announce_payload("x", Some("10.0.0.2:33702"), 1_730_000_000_000);
+        let (pubkey_hex, sig_hex) =
+            crate::freenet_identity::sign_gateway_announcement_with_seed(&seed, payload.as_bytes())
+                .expect("ed25519 signing works");
+        assert_eq!(
+            pubkey_hex,
+            "50682ea921df075e8d392a6d5a7197ca8cfcde639da2ac4d20969e8bd45fa1e4"
+        );
+        assert_eq!(
+            sig_hex,
+            "e1b574142af5d933af90071783b2709546414ee60e25282927e9a4b2f036e7822e483c69ea0dc44ecdcdca1fd9e0bd2c59f1bf41fde45f537404223664312400"
+        );
     }
 
     #[test]
