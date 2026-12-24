@@ -76,10 +76,13 @@ fn gateway_entry() -> String {
 ///
 /// The key is the *client's* copy, which every Entei install carries (and
 /// which is treated as leakable by design, §11.5: rotating the generation is
-/// the remedy). The allow lists live only in kasou's `config.toml` and in
-/// each app node's start-up config, never committed here. Generation 1 is set
-/// for the current test setup. The pair is kept in one constant so the
-/// generation and its key cannot drift apart.
+/// the remedy). The same value is also set as this node's own `join-gate`
+/// allow list at start-up (see `network_config_args`), and freenet rewrites
+/// that list into the node's `config.toml`; kasou's gateway config carries
+/// its own copy. The value is committed here because every Entei build must
+/// present and accept it; the allow lists are not a separate secret.
+/// Generation 1 is set for the current test setup. The pair is kept in one
+/// constant so the generation and its key cannot drift apart.
 const JOIN_GATE: (u16, [u8; 32]) = (
     1,
     [
@@ -320,7 +323,10 @@ fn network_config_args(
     // app nodes alike) only lets in connections that prove possession of an
     // allowed generation, and presents its own credential to whatever peer it
     // connects to (docs/FREENET_SOCIAL_TIMELINE.md §11). Passed on every
-    // start; the fork never persists it.
+    // start. `join-gate-credential` is `serde(skip)` in the fork and is never
+    // persisted; `join-gate` (the allow list) is NOT skipped, so freenet's
+    // config persistence rewrites it into this node's `config.toml` (the file
+    // is treated as user-private; 0600 on Unix).
     let gate_credential = join_gate_credential();
     args.network_api.join_gate = Some(vec![gate_credential.clone()]);
     args.network_api.join_gate_credential = Some(gate_credential);
