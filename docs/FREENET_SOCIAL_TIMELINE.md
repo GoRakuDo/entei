@@ -985,22 +985,28 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 - **合言葉 = 32 バイトの固定鍵 `G_i`**（世代 `i` は単調増加の u16）。Entei のバイナリに同梱
   （Rust 側の crate。Web には渡さない）。
 - **所持証明はチャレンジ応答**: セッション鍵が確立したあと（QUIC ハンドシェイク完了後、
-  UDP では intro 交換で鍵ができたあと）に、joiner が
+  UDP では intro 交換で鍵ができたあと）に、接続する側（joiner）が
 
   ```
   GateProof { generation: u16, tag: [u8; 32] }
-  tag = HMAC-SHA256(G_i, "entei-join-gate-v1" ‖ transcript_hash ‖ gateway_static_pubkey)
+  tag = HMAC-SHA256(G_i, "entei-join-gate-v1" ‖ transcript_hash ‖ peer_static_pubkey)
   ```
 
   を送る。`transcript_hash` はそのセッションのハンドシェイク transcript（エフェメラル鍵を含む）。
   **送信でなく HMAC** なので盗聴されても合言葉そのものは出ない。transcript に束縛するので
   **リプレイは通らない**（別セッションでは transcript が違う）。
-- **ゲートウェイ側**: `generation` が許可世代のどれかで、`tag` が一致すれば参加を継続。
-  一致しなければ **`JOIN_REFUSED`（専用の切断理由）で即切断**し、trace/metric に 1 行残す
-  （版不整合のカウンタと混ぜない）。
-- **置き場所**: `join_versions.rs` のコメントにある通り、参加の成否は**ハンドシェイク完了の
-  地点**で確定するのが自然なので、検証は「ハンドシェイク完了直後・リング登録の前」に挟む。
-  `HandshakeHandler::new` は既に `_is_gateway` を受けているので、ここからゲート設定を渡す。
+- **検証する側（受け入れ）**: ゲートウェイだけでなく**通常ノードも**同じ `join-gate`（許可世代
+  リスト）設定を持ち、inbound / accept 側のハンドシェイクで proof を検証する
+  （QUIC: `accept_native` と `establish_gateway_join`、UDP: `gateway_connection` と
+  `traverse_nat` の `RemoteInbound` 腕）。`generation` が許可世代のどれかで `tag` が一致すれば
+  継続、一致しなければ **`JOIN_REFUSED`（専用の切断理由）で即切断**し、trace/metric に 1 行残す
+  （版不整合のカウンタと混ぜない）。UDP には close 理由が無いので、検証側は接続を成立させず、
+  joiner 側は 11.4 の既知制約どおり。
+- **提示する側（接続する側）**: joiner は**接続相手がゲートウェイでも通常ノードでも** proof を
+  提示する（QUIC: Hello の TLV、UDP: 完了パケット）。gate-accept バイトも相手の種類を問わず
+  待つ。
+- **置き場所**: 検証はハンドシェイク（Hello 交換 / 完了パケット）が済んだ地点で行う。
+  `join-gate` が空・未設定のノードは従来どおり誰でも受け入れる。
 
 ### 11.3 世代とローテーション
 
@@ -1037,8 +1043,13 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   使うので、純正ゲートウェイ相手では join がタイムアウトする。互換は狙わない。 |
 
 - ゲート設定が空なら**従来どおり誰でも参加可**（開発・LAN 内テスト用の逃げ道）。
-- Entei 同士は同じ版数なら通る。ゲートのない旧 Entei は拒否されるので、**ゲート導入は
-  互換性を切る変更**になる（安定版で一度だけ入れる）。
+- **互換性は切る**: 旧 Entei（ゲートを知らない版）は、ゲート設定済みのゲートウェイにも
+  通常ノードにも proof を提示できず `JOIN_REFUSED`（UDP は接続不成立）になる。
+  **全端末の更新が必要**。ゲートを知る版同士は同じ版数なら通る。
+- **ノード間（ゲートウェイ以外の通常ピア接続）も同じゲートを要求する**。ノード自身の
+  `join-gate` と credential は Entei が起動時に必ず設定する（§11.6）ので、ゲートウェイを
+  経ない端末同士の接続（QUIC native の accept_native、UDP の RemoteInbound 腕）でも
+  合言葉の一致が必須。ノードの `join-gate` が未設定なら従来どおり開放。
 - **既知制約: UDP 経路の joiner 側拒否通知** — UDP の join は、joiner が完了パケット
   （`JoinGateProof`）を送った時点で joiner 側のハンドシェイクが `Ok` で完了する。
   このプロトコルには完了パケットへの返信が無いため、ゲートウェイが proof を拒否して
@@ -1076,12 +1087,12 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 | 場所 | 変更 |
 | --- | --- |
 | `crates/freenet-core/crates/core/src/transport/join_gate.rs` | proof の表現・HMAC・検証・世代重複/不正 entry の fail-closed・鍵を伏せた `Debug`・拒否ログのレート制限 |
-| `crates/freenet-core/crates/core/src/transport/connection_handler.rs` | UDP 経路の `GateProof` フレーム、検証、拒否時の接続不成立（joiner 側通知は 11.4 の既知制約） |
-| `crates/freenet-core/crates/core/src/transport/quic/native/setup.rs` | QUIC joiner が Hello TLV に proof を載せ、gate-accept バイトを待つ |
-| `crates/freenet-core/crates/core/src/transport/quic/upgrade/driver.rs` | QUIC ゲートウェイの検証、`JOIN_REFUSED` close、gate-accept バイト送信 |
+| `crates/freenet-core/crates/core/src/transport/connection_handler.rs` | UDP 経路の `GateProof` フレーム、ゲートウェイ受け入れ（`gateway_connection`）とノード間 `RemoteInbound` 腕での検証、接続する側は相手の種類を問わず proof を提示、拒否時の接続不成立（joiner 側通知は 11.4 の既知制約） |
+| `crates/freenet-core/crates/core/src/transport/quic/native/setup.rs` | QUIC joiner（`connect_native` / `join_native`）が Hello TLV に proof を載せ、gate-accept バイトを待つ。受け入れ側（`accept_native`）が `verify_join_gate` で検証し、ゲートの有無を問わず gate-accept バイトを送る（共通ヘルパー `verify_join_gate` / `send_gate_accepted` は gateway 経路と共有） |
+| `crates/freenet-core/crates/core/src/transport/quic/upgrade/driver.rs` | QUIC ゲートウェイの join（`establish_gateway_join`）が共通ヘルパーで検証・`JOIN_REFUSED` close・gate-accept バイト送信 |
 | `crates/freenet-core/crates/core/src/config.rs` | `join-gate` 設定の読み込み（世代つき配列）、`join-gate-credential` は `serde(skip)`、鍵を伏せる `Debug` |
-| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で参加可 / 未知世代・誤鍵・proof 無しで `JOIN_REFUSED` / 旧セッション proof の新セッション Hello リプレイで `JOIN_REFUSED` / transcript 不一致 / Hello が窓終端付近でも gate-accept を読める / 設定 fail-closed / entry エラーに鍵が現れない |
-| `src-tauri/src/freenet_node.rs` | `JOIN_GATE: (u16, [u8; 32])` 定数（1箇所）、joiner として proof を提示 |
+| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で参加可 / 未知世代・誤鍵・proof 無しで `JOIN_REFUSED` / 旧セッション proof の新セッション Hello リプレイで `JOIN_REFUSED` / transcript 不一致 / Hello が窓終端付近でも gate-accept を読める / 設定 fail-closed / entry エラーに鍵が現れない / **ノード間（非ゲートウェイ）の QUIC native: proof 無し・誤鍵で `JOIN_REFUSED`、正しい proof で接続成功、未設定なら誰でも可** / **ノード間 UDP: proof 無し・誤鍵で不成立、正しい proof で接続成功、未設定なら誰でも可** |
+| `src-tauri/src/freenet_node.rs` | `JOIN_GATE: (u16, [u8; 32])` 定数（1箇所）、joiner として proof を提示し、ノード自身の `join-gate`（許可世代リスト）にも同じ値を設定（全受信接続を検証） |
 | `docs/` | この節、運用手順、`kasou` の設定例 |
 
 **完了条件**: 実测で (1) Entei 同士は参加できる、(2) ゲートを持たない接続が `JOIN_REFUSED` で
@@ -1089,6 +1100,9 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 
 ### 11.7 未決・スコープ外
 
-- ゲートウェイ以外のノード（端末同士のピア接続）にも同じゲートを要求するか（**案: しない**。
-  参加の入口だけ締めれば、ネットワーク内は信頼できる端末のみになる）
+- ~~ゲートウェイ以外のノード（端末同士のピア接続）にも同じゲートを要求するか~~ →
+  **全ノードで要求する**（2026-12 決定・実装済み）。ゲートウェイ参加時だけでなく、
+  通常ノード同士の接続（QUIC native / UDP）でも inbound 側が proof を検証し、
+  接続する側は相手の種類を問わず proof を提示する。これにより P2P ネットワークには
+  Entei 端末（合言葉を知る版）以外は一切入れない。旧 Entei は更新が必要（§11.4）。
 - 世代の自動配布（サーバから新鍵を取る仕組み）は今回のスコープ外（リリース同梱で進める）

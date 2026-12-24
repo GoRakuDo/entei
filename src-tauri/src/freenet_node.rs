@@ -65,20 +65,21 @@ fn gateway_entry() -> String {
     format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
 }
 
-/// Join gate generation and passphrase this build presents to the gateway
+/// Join gate generation and passphrase this build presents to its peers
 /// (`crates/freenet-core` fork, `docs/FREENET_SOCIAL_TIMELINE.md` §11).
 ///
-/// The generation is bumped per stable release together with kasou's
-/// `join-gate` list: the new generation goes first there, the old one stays
-/// for the grace period and is then dropped. A client whose generation was
-/// dropped is refused with `JOIN_REFUSED`.
+/// The generation is bumped per stable release together with the allow lists
+/// (kasou's `join-gate` and every app node's own `join-gate`): the new
+/// generation goes first there, the old one stays for the grace period and
+/// is then dropped. A client whose generation was dropped is refused with
+/// `JOIN_REFUSED`.
 ///
 /// The key is the *client's* copy, which every Entei install carries (and
 /// which is treated as leakable by design, §11.5: rotating the generation is
-/// the remedy). The gateway's own list lives only in kasou's `config.toml`
-/// and is never committed here. Generation 1 is set for the current test
-/// setup. The pair is kept in one constant so the generation and its key
-/// cannot drift apart.
+/// the remedy). The allow lists live only in kasou's `config.toml` and in
+/// each app node's start-up config, never committed here. Generation 1 is set
+/// for the current test setup. The pair is kept in one constant so the
+/// generation and its key cannot drift apart.
 const JOIN_GATE: (u16, [u8; 32]) = (
     1,
     [
@@ -315,10 +316,14 @@ fn network_config_args(
     args.network_api.skip_load_from_network = true;
     args.network_api.is_gateway = false;
     args.network_api.gateway = Some(vec![gateway_entry()]);
-    // The join gate passphrase: kasou only lets in Entei nodes that prove
-    // possession of an allowed generation (docs/FREENET_SOCIAL_TIMELINE.md
-    // §11). Passed on every start; the fork never persists it.
-    args.network_api.join_gate_credential = Some(join_gate_credential());
+    // The join gate passphrase: every Entei node (kasou's gateway and the
+    // app nodes alike) only lets in connections that prove possession of an
+    // allowed generation, and presents its own credential to whatever peer it
+    // connects to (docs/FREENET_SOCIAL_TIMELINE.md §11). Passed on every
+    // start; the fork never persists it.
+    let gate_credential = join_gate_credential();
+    args.network_api.join_gate = Some(vec![gate_credential.clone()]);
+    args.network_api.join_gate_credential = Some(gate_credential);
     // Loopback only, and no companion `::1` listener: the pre-bound listener
     // makes freenet skip the companion bind, which is what we want — the web
     // layer dials the literal `127.0.0.1` and a busy `::1:7509` must not be able
@@ -1248,8 +1253,14 @@ mod tests {
             args.network_api.gateway.as_ref().unwrap()[0],
             format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
         );
-        // The join gate passphrase rides along as a joiner credential, in the
-        // fork's `vN:<base64>` form.
+        // The join gate passphrase rides along both as this node's allowed
+        // list (it verifies every inbound connection, not only the gateway)
+        // and as the joiner credential it presents, in the fork's `vN:<base64>`
+        // form.
+        assert_eq!(
+            args.network_api.join_gate,
+            Some(vec![join_gate_credential()])
+        );
         assert_eq!(
             args.network_api.join_gate_credential.as_deref(),
             Some(join_gate_credential().as_str())
