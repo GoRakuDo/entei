@@ -7,7 +7,8 @@ import {
   isValidAddr,
   MAX_GATEWAYS,
   MAX_LIST_PAGES,
-  RATE_LIMIT_PER_MINUTE,
+  RATE_LIMIT_PER_WINDOW,
+  RATE_WINDOW_SECONDS,
   TTL_SECONDS,
   validateAnnounce,
   verifyAnnounceSignature,
@@ -157,6 +158,29 @@ describe("validation", () => {
     expect(validateAnnounce([]).ok).toBe(false);
   });
 
+  test("uppercase hex is rejected up front with a named field (not 'invalid signature')", () => {
+    const id = "AB".repeat(32);
+    const base = {
+      nodeId: id,
+      addr: "192.168.100.46:33702",
+      pubkeyHex: id,
+      reachable: true,
+      ts: NOW,
+      sig: "CD".repeat(64),
+    };
+    const upperPubkey = validateAnnounce(base);
+    expect(upperPubkey.ok).toBe(false);
+    expect(upperPubkey.error).toContain("lowercase");
+    const lower = id.toLowerCase();
+    const upperNodeId = validateAnnounce({ ...base, nodeId: id, pubkeyHex: lower });
+    expect(upperNodeId.ok).toBe(false);
+    expect(upperNodeId.error).toContain("lowercase");
+    const upperSig = validateAnnounce({ ...base, nodeId: lower, pubkeyHex: lower });
+    expect(upperSig.ok).toBe(false);
+    expect(upperSig.error).toContain("lowercase");
+    expect(isValidAddr("192.168.100.46:33702")).toBe(true);
+  });
+
   test("reachable=false liveness is accepted (signed) and needs no addr", async () => {
     const id = await makeIdentity();
     const body = await signedBody(id, { reachable: false, addr: null });
@@ -225,6 +249,38 @@ describe("announce → gateways", () => {
     expect([...kv.store.keys()].filter((k) => k.startsWith(GATEWAY_PREFIX))).toEqual([]);
     const body = await (await handleRequest(getGateways(), env, NOW)).json();
     expect(body.gateways).toEqual([]);
+  });
+
+  test("forged or stale announces write no KV keys at all (no rl: counter, no gw:)", async () => {
+    const victim = await makeIdentity();
+    const attacker = await makeIdentity();
+    const kv = fakeKv();
+    const env = { ENTEI_GW_KV: kv };
+
+    // Wrong key for the claimed nodeId → invalid signature.
+    const forged = await signedBody(attacker, {
+      nodeId: victim.pubkeyHex,
+      pubkeyHex: victim.pubkeyHex,
+    });
+    forged.sig = await attacker.sign("192.168.100.46:33702", NOW);
+    const forgedRes = await handleRequest(announceRequest(forged), env, NOW);
+    expect(forgedRes.status).toBe(400);
+    expect((await forgedRes.json()).error).toBe("invalid signature");
+
+    // Stale signature outside the freshness window.
+    const stale = await signedBody(victim, { ts: NOW - TTL_SECONDS * 1000 - 1 });
+    const staleRes = await handleRequest(announceRequest(stale), env, NOW);
+    expect(staleRes.status).toBe(400);
+
+    // Malformed body.
+    const badJson = new Request("https://entei-fnaddress.gorakudo.org/announce", {
+      method: "POST",
+      body: "{not json",
+    });
+    expect((await handleRequest(badJson, env, NOW)).status).toBe(400);
+
+    // A forged flood never touches KV: no rl:<ip> counter, no gw: entry.
+    expect([...kv.store.keys()]).toEqual([]);
   });
 
   test("an unsigned or forged entry is rejected and cannot overwrite another node", async () => {
@@ -384,17 +440,27 @@ describe("announce → gateways", () => {
     ).toBe(400);
   });
 
-  test("rate limit returns 429 after RATE_LIMIT_PER_MINUTE requests", async () => {
+  test("rate limit returns 429 after RATE_LIMIT_PER_WINDOW verified requests", async () => {
     const id = await makeIdentity();
-    const env = { ENTEI_GW_KV: fakeKv() };
+    const kv = fakeKv();
+    const env = { ENTEI_GW_KV: kv };
     const headers = { "cf-connecting-ip": "203.0.113.9" };
     const body = await signedBody(id);
-    for (let i = 0; i < RATE_LIMIT_PER_MINUTE; i++) {
+    // The counter uses the 5-minute window TTL.
+    const puts = [];
+    const origPut = kv.put.bind(kv);
+    kv.put = async (key, value) => {
+      if (key.startsWith("rl:")) puts.push(key);
+      return origPut(key, value);
+    };
+    for (let i = 0; i < RATE_LIMIT_PER_WINDOW; i++) {
       const res = await handleRequest(announceRequest(body, headers), env, NOW);
       expect(res.status).toBe(200);
     }
     const limited = await handleRequest(announceRequest(body, headers), env, NOW);
     expect(limited.status).toBe(429);
+    expect(puts.length).toBe(RATE_LIMIT_PER_WINDOW);
+    expect([...kv.store.keys()]).toContain("rl:203.0.113.9");
     // A different IP is unaffected.
     const other = await handleRequest(
       announceRequest(body, { "cf-connecting-ip": "203.0.113.10" }),
@@ -402,6 +468,7 @@ describe("announce → gateways", () => {
       NOW,
     );
     expect(other.status).toBe(200);
+    expect(RATE_WINDOW_SECONDS).toBe(300);
   });
 });
 

@@ -1124,26 +1124,26 @@ Cloudflare Worker に集めて配る。Worker はリポジトリ内
 
 | メソッド・パス | 内容 |
 | --- | --- |
-| `POST /announce` | body JSON `{ nodeId, addr, pubkeyHex, reachable, ts, sig }`。`nodeId` は **64 hex で `pubkeyHex` と一致必須**（ノードの素の Ed25519 公開鍵）、`pubkeyHex` は 64 hex、`addr` は `host:port`（IPv4/ホスト名、port 1-65535、`reachable: true` のとき必須）、`reachable` は boolean、`ts` は非負数、`sig` は 128 hex（Ed25519 64 バイト署名）。 |
+| `POST /announce` | body JSON `{ nodeId, addr, pubkeyHex, reachable, ts, sig }`。`nodeId` は **64 lowercase hex で `pubkeyHex` と一致必須**（ノードの素の Ed25519 公開鍵）、`pubkeyHex` は 64 lowercase hex、`addr` は `host:port`（IPv4/ホスト名、port 1-65535、`reachable: true` のとき必須）、`reachable` は boolean、`ts` は非負数、`sig` は 128 lowercase hex（Ed25519 64 バイト署名）。16 進は **小文字のみ受付**（大文字は署名検証前に 400 でフィールド名付き拒否）。 |
 | `GET /gateways` | `{ "gateways": [{ addr, pubkeyHex, lastSeen }], "updatedAt": now }`。TTL 内の `reachable: true` のみ、`lastSeen` 降順、最大 **16 件**、`Cache-Control: public, max-age=30`。 |
 | `GET /health` | `{ ok: true }` |
 | `OPTIONS *` | CORS プリフライト（`Access-Control-Allow-Origin: *`） |
 
-- **署名検証（Ed25519、WebCrypto）**: `sig` は `nodeId`（= `pubkeyHex`）の Ed25519 秘密鍵で、`"<nodeId>|<addr または空>|<ts>"` をドメイン `entei-gateway-directory:v1` で署名したもの。フレーミングは freenet-crypto の `SigningKeySet::sign(domain, payload)` と同一（`u32be(domain.len) || domain || u16be(0x0001) || payload`）で、Rust 側 `freenet_identity::sign_gateway_announcement` が作る署名をそのまま検証する（Worker テストが Rust の固定ベクタを検証してパリティを固定）。`ts` は TTL（10 分）の鮮度窓の外なら 400（リプレイ防止）。
+- **署名検証（Ed25519、WebCrypto）**: `sig` は `nodeId`（= `pubkeyHex`）の Ed25519 秘密鍵で、`"<nodeId>|<addr または空>|<ts>"` をドメイン `entei-gateway-directory:v1` で署名したもの。フレーミングは freenet-crypto の `SigningKeySet::sign(domain, payload)` と同一（`u32be(domain.len) || domain || u16be(0x0001) || payload`）で、Rust 側 `freenet_identity::sign_gateway_announcement` が作る署名をそのまま検証する（Worker テストが Rust の固定ベクタを検証してパリティを固定）。`ts` は TTL（10 分）の鮮度窓の外なら 400（リプレイ防止）。16 進は小文字固定で、大文字表記は署名検証の前に 400（`* must be 64/128 lowercase hex chars`）で弾く（正規化しないので他実装でも理由が明確）。
 - **他人の nodeId は上書き不可**: `nodeId` は `pubkeyHex` と一致必須で、KV キーもその公開鍵から導く（`gw:<pubkey>`）。攻撃者が被害者の nodeId を騙っても署名検証で 400 になる。
 - **KV**: binding `ENTEI_GW_KV`。キーは `gw:<pubkey>` のみ（`expirationTtl = 600`）。一覧は `gw:` プレフィクスのみを cursor ページング（最大 10 ページ・500 キー）で読み、値取得は 16 件並列で行う。
 - **`reachable=false` は生存通知（liveness）のみ**: 署名検証までは行うが検証して返すだけで、**KV には一切書かない**（`{ ok: true, stored: false }`）。したがって「落ちた入口が即座に消える」ことはなく、最大 TTL 10 分で自然消滅する。
 - 入力上限: body 2048 バイト（`Content-Length` の先読みと上限付きストリーム読みで 413）。応答の取得上限は 64 KiB。KV 未設定・障害時は読み取りを空リスト（フェイルオープン）、書き込みは 503。
-- **レート制限**: 同一 IP 1 分 30 回（KV カウンタ `rl:<ip>`、60 秒 TTL、フェイルオープン）。KV の read-modify-write なので並行アクセスでは非原子・ベストエフォート（本防御は Cloudflare エッジ側）。
-- **KV 無料枠**: Workers KV の無料枠は 1,000 writes/日。書込みは署名付き `reachable: true` の登録とレート制限カウンタ（announce ごと）のみだが、多数のアプリ端末が 5 分ごとに announce すると `rl:<ip>` だけで枠に届き得る。それを超える規模では有料プランが必要（`wrangler.toml` のコメントにも明記）。
+- **レート制限**: 同一 IP 5 分（300 秒）窓で 30 回（KV カウンタ `rl:<ip>`、300 秒 TTL、フェイルオープン）。カウンタは **形状・鮮度・Ed25519 署名検証を通った announce だけで進める** ため、不正 POST・期限切れ・改ざんは KV 書込みゼロ（`rl:` も `gw:` も書かれない）。KV の read-modify-write なので並行アクセスでは非原子・ベストエフォート（本防御は Cloudflare エッジ側）。
+- **KV 無料枠**: Workers KV の無料枠は 1,000 writes/日。書込みは署名検証済み announce の `reachable: true` 登録と、検証済み announce だけが進めるレート制限カウンタのみ（不正 POST は 0 writes）だが、多数のアプリ端末が 5 分ごとに announce すると `rl:<ip>` だけで枠に届き得る。それを超える規模では有料プランが必要（`wrangler.toml` のコメントにも明記）。
 - **デプロイは手動**: `wrangler.toml` に KV namespace id を入れて `wrangler deploy`（runbook は同ファイルのコメント）。
 
 #### アプリ側（`src-tauri/src/freenet_node.rs`）
 
 - Worker URL は定数 `GATEWAY_DIRECTORY_URL` の 1 箇所。`ENTEI_GATEWAY_DIRECTORY_URL` で上書き可、**`off` または空で完全に無効化**（ハートビートも入口取得も一切行わず kasou のみ）。
 - **ハートビート（既定 ON）**: 起動時＋5 分ごと（`HEARTBEAT_SECS = 300`）に `POST /announce`。identity の Ed25519 公開鍵を `nodeId`/`pubkeyHex` にし、`reachable: false`、`ts`、その Ed25519 署名を送る。`addr` は null。**合言葉・秘密鍵・マスタシードは送らない**。identity が無い端末はスキップし、identity がロックされている（署名鍵がメモリに無い）ティックもスキップする。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
-- **入口リスト取得**: ノード起動試行時に `GET /gateways` を **800ms タイムアウト**で取得（内容 64 KiB 上限、HTTP クライアントはプロセスで共有）。取得結果は**プロセスに 1 回だけキャッシュ**し、supervisor の再試行では再取得も再待機もしない（失敗していれば kasou のみのまま）。
+- **入口リスト取得**: ノード起動試行時に `GET /gateways` を **800ms タイムアウト**で取得（内容 64 KiB 上限、HTTP クライアントはプロセスで共有）。取得結果は**成功した時だけプロセス寿命でキャッシュ**し、supervisor の再試行では再取得も再待機もしない。**失敗（一過性タイムアウト等）はキャッシュしない**ので、次の再試行で再取得する（起動直後の失敗で discovery が再起動まで死なない）。同時呼び出しは単一飛行（in-flight を共有し `GET /gateways` は 1 回だけ）。
 - **並び順（実挙動に合わせた）**: freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため `merge_gateway_entries` は **住所録の上位 2 件 → kasou（3 番目）→ 残りの住所録**の順に並べ、kasou が必ず先頭 3 枠に入るようにする（＝死んだ偽入口が 2 件先頭にあっても kasou は並列に試される）。住所録の同一 addr は kasou に一本化し、重複は除去、addr/pubkey の形状検証をし、合計最大 **16 件**（freenet の `MAX_TRACKED_GATEWAYS = 64` 未満）に収める。Worker 失敗・タイムアウト・リスト空の時は kasou のみで従来どおり起動する。
 - **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
-- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、接続元 IP、タイムスタンプ、署名が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、60 秒 TTL）にのみ使用。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する。
+- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、接続元 IP、タイムスタンプ、署名が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、300 秒 TTL）にのみ使用。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する。
 - **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言する kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。

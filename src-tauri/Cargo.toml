@@ -131,7 +131,8 @@ freenet-stdlib = { version = "0.12.4", features = ["net"] }
 # exact version `freenet-stdlib`'s `net` feature pulls, already in Cargo.lock)
 # and its timers/`spawn` (also already in the graph via `freenet`/Tauri).
 # Declaring them here only pins the versions this crate compiles against.
-tokio = { version = "1", features = ["time"] }
+# `sync` backs the gateway-directory single-flight cache (`tokio::sync::OnceCell`).
+tokio = { version = "1", features = ["time", "sync"] }
 tokio-tungstenite = "0.27.0"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app

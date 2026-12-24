@@ -25,16 +25,21 @@
 // timestamp, signature).
 //
 // Rate limiting is a best-effort KV counter per client IP (fail-open: a KV
-// failure must not block announcements). It is a read-modify-write on KV and
-// therefore not atomic under concurrency — it slows simple floods only; the
-// real protection is the Cloudflare edge in front of it. `wrangler.toml`
-// documents the manual deploy steps, the KV binding name (`ENTEI_GW_KV`) and
-// the KV free-tier write budget.
+// failure must not block announcements). The counter is only advanced AFTER
+// the announce passes shape, freshness and Ed25519 signature checks, so a
+// forged POST costs zero KV writes and cannot drain the free-tier write
+// budget. It is a read-modify-write on KV and therefore not atomic under
+// concurrency — it slows simple floods only; the real protection is the
+// Cloudflare edge in front of it. `wrangler.toml` documents the manual deploy
+// steps, the KV binding name (`ENTEI_GW_KV`) and the KV free-tier write
+// budget.
 
 export const TTL_SECONDS = 600;
 export const MAX_GATEWAYS = 16;
 export const MAX_BODY_BYTES = 2048;
-export const RATE_LIMIT_PER_MINUTE = 30;
+/** Rate-limit window (5 min) and per-IP cap within it. */
+export const RATE_WINDOW_SECONDS = 300;
+export const RATE_LIMIT_PER_WINDOW = 30;
 export const ANNOUNCE_DOMAIN = "entei-gateway-directory:v1";
 
 /** KV key prefix for the entry-point list (`reachable: true` only). */
@@ -47,8 +52,11 @@ export const MAX_LIST_KEYS = 500;
 /** How many KV `get`s are issued concurrently while building the list. */
 export const GET_CONCURRENCY = 16;
 
-const HEX64 = /^[0-9a-fA-F]{64}$/;
-const HEX128 = /^[0-9a-fA-F]{128}$/;
+// Hex fields are accepted in lowercase only: the hex string is signed and
+// stored verbatim, so an uppercase spelling would fail signature verification
+// with a misleading "invalid signature". Rejecting it up front names the field.
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX128 = /^[0-9a-f]{128}$/;
 const PORT = /^[0-9]{1,5}$/;
 const HOST_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
@@ -135,17 +143,16 @@ export function validateAnnounce(body) {
     return { ok: false, error: "reachable must be a boolean" };
   }
   if (typeof pubkeyHex !== "string" || !isValidPubkeyHex(pubkeyHex)) {
-    return { ok: false, error: "pubkeyHex must be 64 hex chars" };
+    return { ok: false, error: "pubkeyHex must be 64 lowercase hex chars" };
   }
   if (typeof nodeId !== "string" || !isValidPubkeyHex(nodeId)) {
-    return { ok: false, error: "nodeId must be 64 hex chars (the node's public key)" };
+    return { ok: false, error: "nodeId must be 64 lowercase hex chars (the node's public key)" };
   }
-  const normalizedPubkey = pubkeyHex.toLowerCase();
-  if (nodeId.toLowerCase() !== normalizedPubkey) {
+  if (nodeId !== pubkeyHex) {
     return { ok: false, error: "nodeId must equal pubkeyHex" };
   }
   if (typeof sig !== "string" || !HEX128.test(sig)) {
-    return { ok: false, error: "sig must be 128 hex chars (Ed25519)" };
+    return { ok: false, error: "sig must be 128 lowercase hex chars (Ed25519)" };
   }
   if (addr !== null && addr !== undefined && !isValidAddr(addr)) {
     return { ok: false, error: "addr must be host:port" };
@@ -159,12 +166,12 @@ export function validateAnnounce(body) {
   return {
     ok: true,
     record: {
-      nodeId: normalizedPubkey,
+      nodeId: pubkeyHex,
       addr: reachable ? addr : null,
-      pubkeyHex: normalizedPubkey,
+      pubkeyHex,
       reachable,
       ts,
-      sig: sig.toLowerCase(),
+      sig,
     },
   };
 }
@@ -246,8 +253,8 @@ async function allowRequest(env, request) {
   try {
     const raw = await kv.get(key);
     const count = raw ? Number(raw) || 0 : 0;
-    if (count >= RATE_LIMIT_PER_MINUTE) return false;
-    await kv.put(key, String(count + 1), { expirationTtl: 60 });
+    if (count >= RATE_LIMIT_PER_WINDOW) return false;
+    await kv.put(key, String(count + 1), { expirationTtl: RATE_WINDOW_SECONDS });
     return true;
   } catch {
     return true;
@@ -276,6 +283,13 @@ async function handleAnnounce(request, env, nowMs) {
   }
   if (!(await verifyAnnounceSignature(record))) {
     return json({ ok: false, error: "invalid signature" }, 400);
+  }
+
+  // Rate-limit AFTER verification: a forged POST must not advance the counter
+  // (that would be a free KV write per request and could exhaust the free
+  // tier). Only a valid, fresh announce spends KV writes.
+  if (!(await allowRequest(env, request))) {
+    return json({ ok: false, error: "rate limited" }, 429);
   }
 
   // Liveness only: acknowledged, never stored (keeps KV writes low).
@@ -360,9 +374,6 @@ export async function handleRequest(request, env, nowMs = Date.now()) {
     return handleGateways(env, nowMs);
   }
   if (request.method === "POST" && url.pathname === "/announce") {
-    if (!(await allowRequest(env, request))) {
-      return json({ ok: false, error: "rate limited" }, 429);
-    }
     return handleAnnounce(request, env, nowMs);
   }
   return json({ ok: false, error: "not found" }, 404);
