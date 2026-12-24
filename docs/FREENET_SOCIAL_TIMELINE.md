@@ -1058,7 +1058,8 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 - **ダウングレード**: 旧世代を許す猶予中は旧世代の持ち主が入れる（＝漏れた鍵の寿命）。
 - **DoS**: 検証はセッション鍵確立後なので、接続自体は張られる。拒否は 1 フレームで切る。
   既存の intro レート制限（`GwIntroEvent::*`）が上流にあるので影響は小さい。
-  拒否ログは `info` が最初の `REFUSAL_INFO_LIMIT`（10）件のみで、以降は `debug` に落ちる。
+  拒否ログは `REFUSAL_INFO_WINDOW`（60 秒）ごとに最初の `REFUSAL_INFO_LIMIT`（10）件を `info`、以降は `debug` に落ちる（窓が替わった最初の拒否で、前窓で抑えた件数を `info` で 1 行サマる）。受け入れログは毎回 `debug`。
+  join の窓は `MIN_GATE_ACCEPT_WINDOW`（500ms）だけ延長され、Hello 交換が窓終端付近に終わっても gate-accept バイトまで間に合う。
 - **ログへの漏洩**: `join_gate` の設定エラーは entry の位置（`#index`）だけを出し、鍵は含めない。
   `JoinGateCredential` / `JoinGate` / `GateSettings` / `QuicSettings` および
   `NetworkApiConfig` / `NetworkArgs` の `Debug` は鍵を `<redacted>` に置き換える。
@@ -1079,7 +1080,7 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 | `crates/freenet-core/crates/core/src/transport/quic/native/setup.rs` | QUIC joiner が Hello TLV に proof を載せ、gate-accept バイトを待つ |
 | `crates/freenet-core/crates/core/src/transport/quic/upgrade/driver.rs` | QUIC ゲートウェイの検証、`JOIN_REFUSED` close、gate-accept バイト送信 |
 | `crates/freenet-core/crates/core/src/config.rs` | `join-gate` 設定の読み込み（世代つき配列）、`join-gate-credential` は `serde(skip)`、鍵を伏せる `Debug` |
-| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で参加可 / 未知世代・誤鍵・proof 無しで `JOIN_REFUSED` / 旧セッション proof の新セッション Hello リプレイで `JOIN_REFUSED` / transcript 不一致 / 設定 fail-closed / entry エラーに鍵が現れない |
+| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で参加可 / 未知世代・誤鍵・proof 無しで `JOIN_REFUSED` / 旧セッション proof の新セッション Hello リプレイで `JOIN_REFUSED` / transcript 不一致 / Hello が窓終端付近でも gate-accept を読める / 設定 fail-closed / entry エラーに鍵が現れない |
 | `src-tauri/src/freenet_node.rs` | `JOIN_GATE: (u16, [u8; 32])` 定数（1箇所）、joiner として proof を提示 |
 | `docs/` | この節、運用手順、`kasou` の設定例 |
 
