@@ -65,25 +65,28 @@ fn gateway_entry() -> String {
     format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
 }
 
-/// Join gate generation this build presents to the gateway
+/// Join gate generation and passphrase this build presents to the gateway
 /// (`crates/freenet-core` fork, `docs/FREENET_SOCIAL_TIMELINE.md` §11).
 ///
-/// Bumped per stable release together with kasou's `join-gate` list: the new
-/// generation goes first there, the old one stays for the grace period and is
-/// then dropped. A client whose generation was dropped is refused with
-/// `JOIN_REFUSED`.
-const JOIN_GATE_GENERATION: u16 = 1;
-
-/// The 32-byte join gate passphrase for [`JOIN_GATE_GENERATION`].
+/// The generation is bumped per stable release together with kasou's
+/// `join-gate` list: the new generation goes first there, the old one stays
+/// for the grace period and is then dropped. A client whose generation was
+/// dropped is refused with `JOIN_REFUSED`.
 ///
-/// This is the *client's* copy, which every Entei install carries (and which
-/// is treated as leakable by design, §11.5: rotating the generation is the
-/// remedy). The gateway's own list lives only in kasou's `config.toml` and is
-/// never committed here. Generation 1 is set for the current test setup.
-const JOIN_GATE_KEY: [u8; 32] = [
-    0x80, 0xbf, 0x0a, 0xb4, 0x64, 0x6b, 0x00, 0xe7, 0x63, 0xfa, 0x19, 0xc3, 0xb7, 0x0a, 0x9a, 0x92,
-    0xc3, 0x06, 0xe8, 0xfc, 0x34, 0xc2, 0xac, 0x44, 0x81, 0xa5, 0xda, 0x64, 0xa6, 0xd2, 0x90, 0xe4,
-];
+/// The key is the *client's* copy, which every Entei install carries (and
+/// which is treated as leakable by design, §11.5: rotating the generation is
+/// the remedy). The gateway's own list lives only in kasou's `config.toml`
+/// and is never committed here. Generation 1 is set for the current test
+/// setup. The pair is kept in one constant so the generation and its key
+/// cannot drift apart.
+const JOIN_GATE: (u16, [u8; 32]) = (
+    1,
+    [
+        0x80, 0xbf, 0x0a, 0xb4, 0x64, 0x6b, 0x00, 0xe7, 0x63, 0xfa, 0x19, 0xc3, 0xb7, 0x0a,
+        0x9a, 0x92, 0xc3, 0x06, 0xe8, 0xfc, 0x34, 0xc2, 0xac, 0x44, 0x81, 0xa5, 0xda, 0x64,
+        0xa6, 0xd2, 0x90, 0xe4,
+    ],
+);
 
 /// The `join-gate-credential` value the node presents to its gateway:
 /// `"v<generation>:<base64 of the 32-byte key>"` (the format the fork's
@@ -91,8 +94,9 @@ const JOIN_GATE_KEY: [u8; 32] = [
 fn join_gate_credential() -> String {
     use base64::Engine as _;
     format!(
-        "v{JOIN_GATE_GENERATION}:{}",
-        base64::engine::general_purpose::STANDARD.encode(JOIN_GATE_KEY)
+        "v{}:{}",
+        JOIN_GATE.0,
+        base64::engine::general_purpose::STANDARD.encode(JOIN_GATE.1)
     )
 }
 
@@ -1276,15 +1280,19 @@ mod tests {
     #[test]
     fn the_join_gate_credential_is_vn_base64_of_a_32_byte_key() {
         let credential = join_gate_credential();
+        assert!(
+            credential.starts_with(&format!("v{}:", JOIN_GATE.0)),
+            "the credential must carry the generation from JOIN_GATE: {credential}"
+        );
         let (generation, encoded) = credential.split_once(':').expect("vN:<base64>");
-        assert_eq!(generation, format!("v{JOIN_GATE_GENERATION}"));
+        // 世代を上げたときはここも更新する（テストの固定値は意図的なピン）。
         assert_eq!(generation, "v1");
         use base64::Engine as _;
         let key = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .expect("standard base64");
         assert_eq!(key.len(), 32);
-        assert_eq!(key.as_slice(), &JOIN_GATE_KEY[..]);
+        assert_eq!(key.as_slice(), &JOIN_GATE.1[..]);
     }
 
     #[test]

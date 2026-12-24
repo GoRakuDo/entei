@@ -1008,8 +1008,13 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   ```toml
   join-gate = ["v3:<base64 32B>", "v2:<base64 32B>"]   # 先頭が現行、後ろが猶予中の旧世代
   ```
-- **Entei のリリース**: `entei-freenet` の定数 `JOIN_GATE_GENERATION` / `JOIN_GATE_KEY` を
-  上げて同梱。**安定版リリース単位**で世代を進める。
+- **Entei のリリース**: `entei-freenet` の定数 `JOIN_GATE: (u16, [u8; 32])`
+  （世代, 32 バイト鍵のペア1箇所）を上げて同梱。**安定版リリース単位**で世代を進める。
+  世代と鍵が別定数だと片方だけ更新する事故が起きるため、1つのタプルに束ねている。
+- **鍵の受け渡し**: Entei は `ConfigArgs`（ライブラリ内プロセス）経由で
+  `join-gate-credential` を渡すので、コマンドラインや `ps` には現れない。
+  ただしフォークの CLI `--join-gate-credential <vN:BASE64>` は手動テスト用の入口で、
+  シェルから使うと `ps` で引数が見える（§11.5）。
 - **運用手順**:
   1. 新リリースで新しい世代の鍵を追加（Entei 側の定数を差し替え、ゲートウェイ設定の先頭へ）
   2. 猶予（例: 旧版が一定期間残る想定の 2〜4 週間）のあと、旧世代を設定から削除
@@ -1019,24 +1024,48 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 
 ### 11.4 互換性
 
-| クライアント | ゲートウェイ（gate 有効） |
+| クライアント | ゲートウェイ（gate 有効・当社フォーク） |
 | --- | --- |
-| Entei（同世代 or 許可世代） | 参加可 |
-| Entei（拒否された旧世代） | `JOIN_REFUSED`（更新を促す） |
-| 純正 Freenet / 無関係なノード | `JOIN_REFUSED` |
+| Entei（同世代 or 許可世代） | 参加可（QUIC は gate-accept バイトで確認、UDP も完了） |
+| Entei（拒否された旧世代） | QUIC: `JOIN_REFUSED`（更新を促す）。UDP: 下記の既知制約 |
+| 純正 Freenet / 無関係なノード | QUIC: `JOIN_REFUSED`。UDP: ゲートウェイが接続を完了しない（下記） |
+
+| クライアント | 純正ゲートウェイ（gate 無し） |
+| --- | --- |
+| フォーク joiner | **不可（当社フォークの 804 ゲートウェイのみ）**。フォーク joiner は
+  ゲートウェイの gate-accept バイト（1 バイトの uni ストリーム）を待って接続を
+  使うので、純正ゲートウェイ相手では join がタイムアウトする。互換は狙わない。 |
 
 - ゲート設定が空なら**従来どおり誰でも参加可**（開発・LAN 内テスト用の逃げ道）。
 - Entei 同士は同じ版数なら通る。ゲートのない旧 Entei は拒否されるので、**ゲート導入は
   互換性を切る変更**になる（安定版で一度だけ入れる）。
+- **既知制約: UDP 経路の joiner 側拒否通知** — UDP の join は、joiner が完了パケット
+  （`JoinGateProof`）を送った時点で joiner 側のハンドシェイクが `Ok` で完了する。
+  このプロトコルには完了パケットへの返信が無いため、ゲートウェイが proof を拒否して
+  接続を確立しなくても、joiner は拒否を即座には知らない（最初のデータパケットが
+  無応答になって初めて失敗する）。QUIC 経路は `JOIN_REFUSED` の close が joiner に
+  届くので即座に失敗する。UDP 側の拒否通知は既知の制約として残し、
+  `connection_handler/tests/udp_join_gate.rs` が現状（joiner は Ok、gateway は
+  handed=false）を固定している。
 
 ### 11.5 攻撃面
 
 - **アプリからの鍵抽出**: バイナリから `G_i` を抜かれたら終わる（難読化は抑止でしかない）→
   **世代を進めて旧を捨てる**ことで、漏れた世代の寿命を短くする。
-- **リプレイ / 盗聴**: transcript 束縛の HMAC なので通らない（11.2）。
+- **リプレイ / 盗聴**: transcript 束縛の HMAC なので通らない（11.2）。旧セッションの proof を
+  新セッションの Hello TLV に載せても `JOIN_REFUSED` になる
+  （`quic/tests.rs` の `a_quic_join_gate_refuses_a_proof_replayed_from_an_earlier_session`）。
 - **ダウングレード**: 旧世代を許す猶予中は旧世代の持ち主が入れる（＝漏れた鍵の寿命）。
 - **DoS**: 検証はセッション鍵確立後なので、接続自体は張られる。拒否は 1 フレームで切る。
   既存の intro レート制限（`GwIntroEvent::*`）が上流にあるので影響は小さい。
+  拒否ログは `info` が最初の `REFUSAL_INFO_LIMIT`（10）件のみで、以降は `debug` に落ちる。
+- **ログへの漏洩**: `join_gate` の設定エラーは entry の位置（`#index`）だけを出し、鍵は含めない。
+  `JoinGateCredential` / `JoinGate` / `GateSettings` / `QuicSettings` および
+  `NetworkApiConfig` / `NetworkArgs` の `Debug` は鍵を `<redacted>` に置き換える。
+- **`ps` からの見え方**: CLI 引数 `--join-gate-credential` は `ps` / `/proc/*/cmdline` で
+  見える。Entei は `ConfigArgs` に直接渡す（プロセス起動引数には出ない）ので通常運用では
+  露出しない。CLI で手動起動する場合のみ前提として `ps` 可視を許容する（鍵自体が
+  漏れ前提のクライアント側合言葉であることは変わらない）。
 - **ゲートウェイの秘密**: `G_i` は「合言葉」なので秘密扱い（`config.toml` は 600、リポジトリに
   置かない。Entei 側に同梱するのは**アプリが自分で使う公開クライアント側の鍵**という位置づけで、
   漏れ前提の設計）。
@@ -1045,12 +1074,13 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 
 | 場所 | 変更 |
 | --- | --- |
-| `crates/freenet-core/crates/core/src/transport/connection_handler.rs` | ゲート定数/世代の受け渡し、`GateProof` フレーム、検証、`JOIN_REFUSED` の切断理由 |
-| `crates/freenet-core/crates/core/src/transport/quic.rs` | QUIC 経路にも同じ proof（`EndpointCore` に gate 設定） |
-| `crates/freenet-core/crates/core/src/node/network_bridge/handshake.rs` | `HandshakeHandler::new` にゲート設定を渡す、完了直後の検証 |
-| `crates/freenet-core/crates/core/src/config.rs` | `join-gate` 設定の読み込み（世代つき配列） |
-| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で拒否 / 無関係ノードで拒否 / transcript 不一致でリプレイ不可 |
-| `src-tauri/src/freenet_node.rs` | `GATEWAY_ADDRESS` / `GATEWAY_PUBLIC_KEY` の隣に `JOIN_GATE_*` 定数（1箇所）、joiner として proof を提示 |
+| `crates/freenet-core/crates/core/src/transport/join_gate.rs` | proof の表現・HMAC・検証・世代重複/不正 entry の fail-closed・鍵を伏せた `Debug`・拒否ログのレート制限 |
+| `crates/freenet-core/crates/core/src/transport/connection_handler.rs` | UDP 経路の `GateProof` フレーム、検証、拒否時の接続不成立（joiner 側通知は 11.4 の既知制約） |
+| `crates/freenet-core/crates/core/src/transport/quic/native/setup.rs` | QUIC joiner が Hello TLV に proof を載せ、gate-accept バイトを待つ |
+| `crates/freenet-core/crates/core/src/transport/quic/upgrade/driver.rs` | QUIC ゲートウェイの検証、`JOIN_REFUSED` close、gate-accept バイト送信 |
+| `crates/freenet-core/crates/core/src/config.rs` | `join-gate` 設定の読み込み（世代つき配列）、`join-gate-credential` は `serde(skip)`、鍵を伏せる `Debug` |
+| `crates/freenet-core`（submodule） | テスト: 同世代で参加可 / 旧世代で参加可 / 未知世代・誤鍵・proof 無しで `JOIN_REFUSED` / 旧セッション proof の新セッション Hello リプレイで `JOIN_REFUSED` / transcript 不一致 / 設定 fail-closed / entry エラーに鍵が現れない |
+| `src-tauri/src/freenet_node.rs` | `JOIN_GATE: (u16, [u8; 32])` 定数（1箇所）、joiner として proof を提示 |
 | `docs/` | この節、運用手順、`kasou` の設定例 |
 
 **完了条件**: 実测で (1) Entei 同士は参加できる、(2) ゲートを持たない接続が `JOIN_REFUSED` で
