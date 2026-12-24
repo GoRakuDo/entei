@@ -1133,6 +1133,7 @@ Cloudflare Worker に集めて配る。Worker はリポジトリ内
 - **他人の nodeId は上書き不可**: `nodeId` は `pubkeyHex` と一致必須で、KV キーもその公開鍵から導く（`gw:<pubkey>`）。攻撃者が被害者の nodeId を騙っても署名検証で 400 になる。
 - **KV**: binding `ENTEI_GW_KV`。キーは `gw:<pubkey>` のみ（`expirationTtl = 600`）。一覧は `gw:` プレフィクスのみを cursor ページング（最大 10 ページ・500 キー）で読み、値取得は 16 件並列で行う。
 - **`reachable=false` は生存通知（liveness）のみ**: 署名検証までは行うが検証して返すだけで、**`gw:` レコードは書かない**（検証済み announce としてレート制限カウンタ `rl:<ip>` のみ進む）（`{ ok: true, stored: false }`）。したがって「落ちた入口が即座に消える」ことはなく、最大 TTL 10 分で自然消滅する。
+- **クライアント IP の返却**: `POST /announce` の成功応答は `{ ok: true, stored: boolean, ip }` を返す。`ip` は Cloudflare が見た接続元（`cf-connecting-ip`、ヘッダ欠落・不正形式なら `null`）。NAT 内の端末が「Worker が見た自分」＋ノードの待受ポートから `addr` を組み立てるためのもの（下記アプリ側参照）。
 - 入力上限: body 2048 バイト（`Content-Length` の先読みと上限付きストリーム読みで 413）。応答の取得上限は 64 KiB。KV 未設定・障害時は読み取りを空リスト（フェイルオープン）、書き込みは 503。
 - **レート制限**: 同一 IP 5 分（300 秒）窓で 30 回（KV カウンタ `rl:<ip>`、300 秒 TTL、フェイルオープン）。カウンタは **形状・鮮度・Ed25519 署名検証を通った announce だけで進める** ため、不正 POST・期限切れ・改ざんは KV 書込みゼロ（`rl:` も `gw:` も書かれない）。KV の read-modify-write なので並行アクセスでは非原子・ベストエフォート（本防御は Cloudflare エッジ側）。
 - **KV 無料枠**: Workers KV の無料枠は 1,000 writes/日。書込みは署名検証済み announce の `reachable: true` 登録と、検証済み announce だけが進めるレート制限カウンタのみ（不正 POST は 0 writes）だが、多数のアプリ端末が 5 分ごとに announce すると `rl:<ip>` だけで枠に届き得る。それを超える規模では有料プランが必要（`wrangler.toml` のコメントにも明記）。
@@ -1141,9 +1142,19 @@ Cloudflare Worker に集めて配る。Worker はリポジトリ内
 #### アプリ側（`src-tauri/src/freenet_node.rs`）
 
 - Worker URL は定数 `GATEWAY_DIRECTORY_URL` の 1 箇所。`ENTEI_GATEWAY_DIRECTORY_URL` で上書き可、**`off` または空で完全に無効化**（ハートビートも入口取得も一切行わず kasou のみ）。
-- **ハートビート（既定 ON）**: 起動時＋5 分ごと（`HEARTBEAT_SECS = 300`）に `POST /announce`。identity の Ed25519 公開鍵を `nodeId`/`pubkeyHex` にし、`reachable: false`、`ts`、その Ed25519 署名を送る。`addr` は null。**合言葉・秘密鍵・マスタシードは送らない**。identity が無い端末はスキップし、identity がロックされている（署名鍵がメモリに無い）ティックもスキップする。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
+- **ハートビート（既定 ON・オンライン時のみ）**: オンライン = ノードが loopback API に応答し、接続ピアが 1 以上（リングに参加済み）。オンラインの間は 5 分ごと（`HEARTBEAT_SECS = 300`）に `POST /announce` で **`reachable: true` の入口として自分を宣言**する。オフライン（ノード未起動／ピア 0）、identity 無し、identity がロックされている（署名鍵がメモリに無い）間は送信せず、15 秒ごとにローカルで再確認してオンラインになったらすぐ宣言する（`HEARTBEAT_OFFLINE_RETRY_SECS`）。identity の Ed25519 公開鍵を `nodeId`/`pubkeyHex` にし、`ts` と署名を送る。**合言葉・秘密鍵・マスタシードは送らない**。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
+- **`addr` の決め方（届くか不明でも常に宣言）**: (1) ノードが ObservedAddress で自分の公開 IPv4 を学習済みなら、その IPv4＋観測ポート（`NodeDiagnostics` の `listening_address`）、(2) 未学習なら Worker が応答 `ip` で返すクライアント IPv4 ＋ノードの待受ポート（`listening_address` のポート）。どちらも得られない（IPv6 のみ等）ときはそのティックを送らない。NAT 越しで実際には届かない `addr` でも「オンラインなら常に宣言」し、接続はハンドシェイク・合言葉ゲート（§11.2）で検証される。Worker が見た IP が前回と違えば、記憶を更新して新しい `addr` でもう一度宣言する（追加は最大 1 回）。
 - **入口リスト取得**: ノード起動試行時に `GET /gateways` を **800ms タイムアウト**で取得（内容 64 KiB 上限、HTTP クライアントはプロセスで共有）。取得結果は**成功した時だけプロセス寿命でキャッシュ**し、supervisor の再試行では再取得も再待機もしない。**失敗（一過性タイムアウト等）はキャッシュしない**ので、次の再試行で再取得する（起動直後の失敗で discovery が再起動まで死なない）。同時呼び出しは単一飛行（in-flight を共有し `GET /gateways` は 1 回だけ）。
-- **並び順（実挙動に合わせた）**: freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため `merge_gateway_entries` は **住所録の上位 2 件 → kasou（3 番目）→ 残りの住所録**の順に並べ、kasou が必ず先頭 3 枠に入るようにする（＝死んだ偽入口が 2 件先頭にあっても kasou は並列に試される）。住所録の同一 addr は kasou に一本化し、重複は除去、addr/pubkey の形状検証をし、合計最大 **16 件**（freenet の `MAX_TRACKED_GATEWAYS = 64` 未満）に収める。Worker 失敗・タイムアウト・リスト空の時は kasou のみで従来どおり起動する。
+- **並び順（住所録優先・kasou は最後尾）**: `merge_gateway_entries` は **住所録のエントリ（最大 15 件）→ 最後尾に kasou** の順に並べる（kasou と同一 addr の住所録エントリは kasou に一本化、重複・不正エントリは除去、合計最大 **16 件**）。freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため **住所録に 3 件以上あると kasou はそのラウンドでは試されない** — 「アプリはオンラインなら常に自分を入口として宣言し、kasou は最後の助け役」という意図どおりの挙動。Worker 失敗・タイムアウト・リスト空の時は kasou のみで従来どおり起動する。
 - **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
-- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、接続元 IP、タイムスタンプ、署名が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、300 秒 TTL）にのみ使用。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する。
-- **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言する kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。
+- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、`addr`、接続元 IP、タイムスタンプ、署名が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、300 秒 TTL）と、応答 `ip` での返却にのみ使用。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する。
+- **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言するオンライン端末や kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。
+
+#### kasou の入口自己申告（announcer）
+
+- 小さな Rust バイナリ `entei-gateway-announcer`（`crates/entei-gateway-announcer/`）。kasou 上ではビルドせず、Windows で `cargo zigbuild --release --target x86_64-unknown-linux-musl` して `~/.local/bin/entei-gateway-announcer` に置く。
+- **鍵**: `~/.config/entei-gateway-announcer/key.hex`（32 バイト Ed25519 seed の 64 文字小文字 hex。無ければ初回に生成し、ディレクトリ 0700・ファイル 0600、値はログに出さない）。住所録用の Ed25519 鍵であり、合言葉（§11）の鍵とは無関係。公開鍵 hex がそのまま `nodeId`。
+- **addr**: 既定 `entei-fnaddress.gorakudo.org:33702`（DNS 名で告知。Cloudflare A レコード → router の 33702 転送 → 192.168.100.46）。`--addr` / `--key` / `--url` で上書き可。
+- **実行**: systemd user timer `entei-gateway-announcer.timer`（`OnBootSec=30s`、`OnUnitActiveSec=5min`）＋ oneshot service `entei-gateway-announcer.service`（lingering 有効）。1 回の署名付き `POST /announce`（`reachable:true`）で、成功/失敗を stderr に 1 行、終了コードで成否。
+- **TTL**: Worker の KV `expirationTtl = 600` 秒。5 分間隔で更新するため 10 分 TTL 内で維持される。
+- **役割**: kasou は住所録の**最後尾**に載る最後の助け役の入口。通常はオンラインなアプリ端末どうしが住所録の上位で先に選ばれる。

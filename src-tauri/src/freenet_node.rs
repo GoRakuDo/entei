@@ -37,7 +37,7 @@
 //! ---------------------------------------------------------------------------
 
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -89,18 +89,16 @@ const GATEWAY_DIRECTORY_TIMEOUT: Duration = Duration::from_millis(800);
 /// is fetched once per process, so a retry loop never grows it.
 const GATEWAY_LIST_MAX: usize = 16;
 
-/// How many directory entries are placed BEFORE kasou. freenet's
-/// `maintenance_gateway_bootstrap` connects to at most
-/// `BASE_CONCURRENT_CONNECTIONS` (3) gateways per round and
-/// `select_bootstrap_gateway` picks the first non-excluded entry, so kasou
-/// must always sit within the first three slots.
-const GATEWAY_SLOTS_BEFORE_KASOU: usize = 2;
-
 /// Upper bound on the `GET /gateways` response body (64 KiB).
 const GATEWAY_LIST_MAX_BYTES: usize = 64 * 1024;
 
 /// Interval between online-status heartbeats (`POST /announce`).
 const HEARTBEAT_SECS: u64 = 300;
+
+/// While the node is not online yet (no peers), how often the heartbeat
+/// retries the online check instead of waiting [`HEARTBEAT_SECS`]. Local-only
+/// probe: no directory request is made while offline.
+const HEARTBEAT_OFFLINE_RETRY_SECS: u64 = 15;
 
 /// Resolve the directory base URL from an optional env value:
 /// absent → the built-in Worker, `off`/empty → disabled (`None`), anything
@@ -175,13 +173,19 @@ fn valid_gateway_pubkey_hex(pubkey: &str) -> bool {
 
 /// Merge discovered gateways with the built-in kasou gateway.
 ///
-/// Layout: up to [`GATEWAY_SLOTS_BEFORE_KASOU`] discovered entries, then
-/// kasou (always within freenet's first three bootstrap slots), then the
-/// remaining discovered entries. A discovered entry with kasou's address is
-/// dropped in favour of kasou, duplicates by address are removed, invalid
-/// entries are skipped, and the result is capped at [`GATEWAY_LIST_MAX`]
-/// (kasou included). Entries are `host:port,pubkeyHex` (freenet's `--gateway`
-/// format).
+/// Layout: every discovered entry first, then kasou **last** — the directory
+/// is the primary entry-point list (online app nodes declare themselves
+/// reachable) and kasou is only the last-resort fallback. freenet's
+/// `maintenance_gateway_bootstrap` connects to at most
+/// `BASE_CONCURRENT_CONNECTIONS` (3) gateways per round from the front of
+/// this list, so with 3+ directory entries kasou is not tried in that round
+/// — the intended "kasou is the last help" behaviour (see
+/// docs/FREENET_SOCIAL_TIMELINE.md §11.8). A discovered entry with kasou's
+/// address is dropped in favour of kasou, duplicates by address are removed,
+/// invalid entries are skipped, and the result is capped at
+/// [`GATEWAY_LIST_MAX`] (kasou included, so at most `MAX - 1` discovered
+/// entries are kept). Entries are `host:port,pubkeyHex` (freenet's
+/// `--gateway` format).
 fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut valid: Vec<String> = Vec::new();
@@ -201,19 +205,9 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
         valid.push(format!("{},{}", addr.trim(), pubkey.to_ascii_lowercase()));
     }
 
-    let mut entries: Vec<String> = valid
-        .iter()
-        .take(GATEWAY_SLOTS_BEFORE_KASOU)
-        .cloned()
-        .collect();
-    entries.push(primary.to_string());
-    for entry in valid.iter().skip(GATEWAY_SLOTS_BEFORE_KASOU) {
-        if entries.len() >= GATEWAY_LIST_MAX {
-            break;
-        }
-        entries.push(entry.clone());
-    }
-    entries
+    valid.truncate(GATEWAY_LIST_MAX.saturating_sub(1));
+    valid.push(primary.to_string());
+    valid
 }
 
 /// Extract the usable `(addr, pubkeyHex)` pairs from a `GET /gateways` JSON
@@ -385,93 +379,297 @@ fn announce_payload(node_id: &str, addr: Option<&str>, ts_ms: u64) -> String {
 /// Body of the online-status heartbeat (`POST /announce`).
 ///
 /// Only public data: this device's identity Ed25519 public key (as `nodeId`
-/// and `pubkeyHex`), a liveness flag, a timestamp and the Ed25519 signature
-/// over [`announce_payload`]. The join-gate credential is NEVER part of this
-/// payload. A NAT'd app node is not dialable, so `reachable` stays `false`
-/// and `addr` stays `null`.
-fn announce_body(node_id: &str, ts_ms: u64, sig: &str) -> serde_json::Value {
+/// and `pubkeyHex`), the dialable `addr` (when known and the node is online),
+/// `reachable` (= `addr` present), a timestamp and the Ed25519 signature over
+/// [`announce_payload`]. The join-gate credential is NEVER part of this
+/// payload.
+fn announce_body(node_id: &str, addr: Option<&str>, ts_ms: u64, sig: &str) -> serde_json::Value {
     serde_json::json!({
         "nodeId": node_id,
-        "addr": serde_json::Value::Null,
+        "addr": addr,
         "pubkeyHex": node_id,
-        "reachable": false,
+        "reachable": addr.is_some(),
         "ts": ts_ms,
         "sig": sig,
     })
+}
+
+/// A publicly dialable IPv4 address: not loopback, private (RFC 1918),
+/// CGNAT (100.64.0.0/10), link-local, unspecified, broadcast or multicast.
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || cgnat
+        || octets[0] == 0)
+}
+
+/// The `addr` this node announces as an entry point ("always declare while
+/// online"):
+///
+/// 1. If the node learned its own externally observed IPv4 address (the
+///    runtime's observed address, surfaced as `listening_address` in node
+///    diagnostics), that exact `ip:port` — it already carries the NAT-mapped
+///    port.
+/// 2. Otherwise, the caller IPv4 the Worker saw (`ip` in an announce
+///    response) plus the node's transport listen port from diagnostics.
+/// 3. `None` when neither yields a public IPv4 (e.g. only a private or IPv6
+///    client IP, which the directory's `host:port` shape cannot carry).
+fn announce_addr(listening: Option<SocketAddr>, worker_ip: Option<&str>) -> Option<String> {
+    let listening = listening?;
+    let port = listening.port();
+    if let std::net::IpAddr::V4(ip) = listening.ip() {
+        if is_public_ipv4(ip) {
+            return Some(format!("{ip}:{port}"));
+        }
+    }
+    let ip: Ipv4Addr = worker_ip?.trim().parse().ok()?;
+    if !is_public_ipv4(ip) {
+        return None;
+    }
+    Some(format!("{ip}:{port}"))
+}
+
+/// Parse an `/announce` response: `Ok(Some(ip))` with the Worker-seen public
+/// IPv4 (`ip` field) when present, `Err` when the body is not `{ok:true}`.
+fn parse_announce_response(body: &str) -> Result<Option<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "unexpected directory response".to_string())?;
+    if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("directory refused announce".to_string());
+    }
+    Ok(value
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .and_then(|text| text.trim().parse::<Ipv4Addr>().ok())
+        .filter(|ip| is_public_ipv4(*ip))
+        .map(|ip| ip.to_string()))
+}
+
+/// What the local node reports over its loopback client API.
+struct NodeStatus {
+    peers: usize,
+    listening: Option<SocketAddr>,
+}
+
+/// Ask the client API for node diagnostics (node_info + network_info):
+/// connected peer count and the address the node currently advertises for
+/// itself (observed external address once learned, else the listener
+/// fallback with the real listen port). `None` when the node is not serving
+/// or does not answer in time.
+async fn query_node_status(url: &str) -> Option<NodeStatus> {
+    use freenet_stdlib::client_api::{
+        ClientRequest, HostResponse, NodeDiagnosticsConfig, NodeQuery, QueryResponse, WebApi,
+    };
+
+    let connect = tokio_tungstenite::connect_async(url);
+    let Ok(Ok((stream, _))) = tokio::time::timeout(PEER_QUERY_TIMEOUT, connect).await else {
+        return None;
+    };
+    let mut api = WebApi::start(stream);
+    let config = NodeDiagnosticsConfig {
+        include_node_info: true,
+        include_network_info: true,
+        include_subscriptions: false,
+        contract_keys: Vec::new(),
+        include_system_metrics: false,
+        include_detailed_peer_info: false,
+        include_subscriber_peer_ids: false,
+    };
+    if api
+        .send(ClientRequest::NodeQueries(NodeQuery::NodeDiagnostics { config }))
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    match tokio::time::timeout(PEER_QUERY_TIMEOUT, api.recv()).await {
+        Ok(Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(diag)))) => {
+            let peers = diag
+                .network_info
+                .as_ref()
+                .map(|info| info.active_connections)
+                .unwrap_or(0);
+            let listening = diag
+                .node_info
+                .as_ref()
+                .and_then(|info| info.listening_address.as_deref())
+                .and_then(|text| text.parse::<SocketAddr>().ok());
+            Some(NodeStatus { peers, listening })
+        }
+        _ => None,
+    }
 }
 
 /// Last reported announce outcome (0 = none yet, 1 = ok, 2 = failed). The
 /// trace journal records transitions only, not one line every 5 minutes.
 static ANNOUNCE_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Send one heartbeat; failures are silent (a trace line on state change,
-/// never UI). Skipped while the directory is disabled (`off`/empty) or the
-/// identity is absent or locked (no signing key in memory).
-async fn announce_once(app: &AppHandle) {
-    let Some(base_url) = gateway_directory_base_url() else {
-        return;
-    };
-    let Some(node_id) = crate::freenet_identity::ed25519_pubkey_hex_from_disk(app) else {
-        // No identity yet: nothing to announce, and creating one is the web
-        // layer's job. The next tick picks it up.
-        return;
-    };
-    let Some(client) = directory_client() else {
-        return;
-    };
+/// Last public IPv4 the Worker reported for this device (an announce
+/// response's `ip`). Memory only: used to build `addr` from the node's
+/// listening port when the node has not observed a public address itself.
+static OBSERVED_CLIENT_IP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn cached_client_ip() -> Option<String> {
+    OBSERVED_CLIENT_IP.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn set_cached_client_ip(ip: &str) {
+    if let Ok(mut guard) = OBSERVED_CLIENT_IP.lock() {
+        *guard = Some(ip.to_string());
+    }
+}
+
+/// Result of one heartbeat tick.
+enum AnnounceTick {
+    /// A `reachable: true` announce was sent and accepted.
+    Announced,
+    /// Nothing was sent: directory disabled, no identity, or the node is not
+    /// online (not serving, or no connected peers).
+    Skipped,
+    /// The announce could not be made.
+    Failed,
+}
+
+/// POST one signed announce. `addr: None` is a liveness probe (`reachable:
+/// false`, never stored) whose response still echoes the caller IPv4.
+async fn post_announce(
+    client: &reqwest::Client,
+    base_url: &str,
+    node_id: &str,
+    addr: Option<&str>,
+) -> Result<Option<String>, String> {
     let url = format!("{base_url}/announce");
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let payload = announce_payload(&node_id, None, ts_ms);
+    let payload = announce_payload(node_id, addr, ts_ms);
     let Some((pubkey_hex, sig)) =
         crate::freenet_identity::sign_gateway_announcement(payload.as_bytes())
     else {
-        // Identity locked: nothing to sign with, so skip this tick.
-        return;
+        return Err("identity locked".to_string());
     };
     if pubkey_hex != node_id {
-        return;
+        return Err("identity mismatch".to_string());
     }
-    let body = announce_body(&node_id, ts_ms, &sig);
+    let body = announce_body(node_id, addr, ts_ms, &sig);
+    let response = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("directory returned {}", response.status()));
+    }
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    parse_announce_response(&text)
+}
 
-    let result: Result<(), String> = async {
-        let response = client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("directory returned {}", response.status()));
+/// Send one heartbeat while the node is online.
+///
+/// "Always declare while online": every online app node announces itself as
+/// a `reachable: true` entry point (docs/FREENET_SOCIAL_TIMELINE.md §11.8).
+/// Offline (node not serving, or no connected peers yet) or without an
+/// identity, nothing is sent. Failures are silent (a trace line on state
+/// change, never UI).
+async fn announce_once(app: &AppHandle) -> AnnounceTick {
+    let Some(base_url) = gateway_directory_base_url() else {
+        return AnnounceTick::Skipped;
+    };
+    let Some(node_id) = crate::freenet_identity::ed25519_pubkey_hex_from_disk(app) else {
+        // No identity yet: nothing to announce, and creating one is the web
+        // layer's job. The next tick picks it up.
+        return AnnounceTick::Skipped;
+    };
+    let Some(client) = directory_client() else {
+        return AnnounceTick::Failed;
+    };
+    // Identity locked (signing key not in memory): skip this tick silently,
+    // like the unlocked-identity case above.
+    if crate::freenet_identity::sign_gateway_announcement(b"").is_none() {
+        return AnnounceTick::Skipped;
+    }
+    // Online = the node answers on its loopback API and has at least one peer
+    // (joined the ring). Not serving yet / not joined: skip this tick.
+    let Some(status) = query_node_status(&node_ws_url()).await else {
+        return AnnounceTick::Skipped;
+    };
+    if status.peers == 0 {
+        return AnnounceTick::Skipped;
+    }
+
+    let result: Result<String, String> = async {
+        let mut worker_ip = cached_client_ip();
+        // No observed public address and no Worker IP known yet: a liveness
+        // probe (never stored) teaches us the caller IPv4.
+        if announce_addr(status.listening, worker_ip.as_deref()).is_none() && worker_ip.is_none() {
+            if let Some(ip) = post_announce(&client, &base_url, &node_id, None).await? {
+                set_cached_client_ip(&ip);
+                worker_ip = Some(ip);
+            }
         }
-        Ok(())
+        let mut addr = announce_addr(status.listening, worker_ip.as_deref())
+            .ok_or_else(|| "no public IPv4 address to announce".to_string())?;
+        let reply_ip = post_announce(&client, &base_url, &node_id, Some(&addr)).await?;
+        // The Worker saw a different public IP than we used (roaming / DHCP
+        // change): remember it and announce once more with the fresh address.
+        if let Some(ip) = reply_ip {
+            if Some(&ip) != worker_ip.as_ref() {
+                set_cached_client_ip(&ip);
+                if let Some(fresh) = announce_addr(status.listening, Some(&ip)) {
+                    if fresh != addr {
+                        addr = fresh;
+                        post_announce(&client, &base_url, &node_id, Some(&addr)).await?;
+                    }
+                }
+            }
+        }
+        Ok(addr)
     }
     .await;
 
     let state = if result.is_ok() { 1u8 } else { 2u8 };
     let previous = ANNOUNCE_STATE.swap(state, Ordering::SeqCst);
-    if previous == state {
-        return;
+    if previous != state {
+        match &result {
+            Ok(addr) => report(
+                app,
+                "gateway_announce_ok",
+                serde_json::json!({ "reachable": true, "addr": addr }),
+            ),
+            Err(error) => report(
+                app,
+                "gateway_announce_failed",
+                serde_json::json!({ "error": error }),
+            ),
+        }
     }
-    match result {
-        Ok(()) => report(app, "gateway_announce_ok", serde_json::json!({ "reachable": false })),
-        Err(error) => report(
-            app,
-            "gateway_announce_failed",
-            serde_json::json!({ "error": error }),
-        ),
+    if result.is_ok() {
+        AnnounceTick::Announced
+    } else {
+        AnnounceTick::Failed
     }
 }
 
-/// Start the heartbeat task: announce right away, then every
-/// [`HEARTBEAT_SECS`]. Lives for the whole app; failures never surface.
+/// Start the heartbeat task: announce right away while online, then every
+/// [`HEARTBEAT_SECS`]; while offline (node not up / no peers) re-check on
+/// [`HEARTBEAT_OFFLINE_RETRY_SECS`] so the first announce lands soon after
+/// the node joins. Lives for the whole app; failures never surface.
 fn spawn_heartbeat(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            announce_once(&app).await;
-            tokio::time::sleep(Duration::from_secs(HEARTBEAT_SECS)).await;
+            let delay_secs = match announce_once(&app).await {
+                AnnounceTick::Skipped => HEARTBEAT_OFFLINE_RETRY_SECS,
+                AnnounceTick::Announced | AnnounceTick::Failed => HEARTBEAT_SECS,
+            };
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
         }
     });
 }
@@ -730,7 +928,7 @@ fn network_config_args(
     args.mode = Some(OperationMode::Network);
     args.network_api.skip_load_from_network = true;
     args.network_api.is_gateway = false;
-    // kasou sits in the first three slots (from `merge_gateway_entries`);
+    // Directory entries first, kasou last (from `merge_gateway_entries`);
     // an empty list means discovery never ran (e.g. in tests) and falls back to
     // kasou alone.
     args.network_api.gateway = Some(if gateways.is_empty() {
@@ -1232,28 +1430,7 @@ async fn peer_telemetry(app: AppHandle) {
 /// Ask the client API for the connected peer count; `None` when the node is
 /// not accepting connections or does not answer in time.
 async fn query_peer_count(url: &str) -> Option<usize> {
-    use freenet_stdlib::client_api::{
-        ClientRequest, HostResponse, NodeQuery, QueryResponse, WebApi,
-    };
-
-    let connect = tokio_tungstenite::connect_async(url);
-    let Ok(Ok((stream, _))) = tokio::time::timeout(PEER_QUERY_TIMEOUT, connect).await else {
-        return None;
-    };
-    let mut api = WebApi::start(stream);
-    if api
-        .send(ClientRequest::NodeQueries(NodeQuery::ConnectedPeers))
-        .await
-        .is_err()
-    {
-        return None;
-    }
-    match tokio::time::timeout(PEER_QUERY_TIMEOUT, api.recv()).await {
-        Ok(Ok(HostResponse::QueryResponse(QueryResponse::ConnectedPeers { peers }))) => {
-            Some(peers.len())
-        }
-        _ => None,
-    }
+    query_node_status(url).await.map(|status| status.peers)
 }
 
 /// PUT the bundled timeline contract into the node unless it is already hosted.
@@ -1727,15 +1904,15 @@ mod tests {
     }
 
     #[test]
-    fn gateway_list_puts_kasou_within_the_first_three_bootstrap_slots() {
+    fn gateway_list_puts_directory_entries_first_and_kasou_last() {
         let kasou = gateway_entry();
         let pubkey = "a".repeat(64);
 
         // No discovered gateways → kasou alone (the Worker-down fallback).
         assert_eq!(merge_gateway_entries(&kasou, &[]), vec![kasou.clone()]);
 
-        // Three valid directory gateways: two come first, kasou is THIRD so
-        // freenet's 3-way parallel bootstrap always tries kasou too.
+        // Discovered entries keep their order and kasou is LAST: the directory
+        // is the primary entry list, kasou is the last-resort fallback.
         let three: Vec<(String, String)> = (0..3)
             .map(|i| (format!("10.0.0.{}:33702", i + 2), pubkey.clone()))
             .collect();
@@ -1745,11 +1922,11 @@ mod tests {
             vec![
                 format!("10.0.0.2:33702,{pubkey}"),
                 format!("10.0.0.3:33702,{pubkey}"),
-                kasou.clone(),
                 format!("10.0.0.4:33702,{pubkey}"),
+                kasou.clone(),
             ]
         );
-        assert!(merged.iter().position(|e| e == &kasou).unwrap() < 3);
+        assert_eq!(merged.last().unwrap(), &kasou);
     }
 
     #[test]
@@ -1781,17 +1958,18 @@ mod tests {
             ]
         );
 
-        // Cap: 2 before kasou + kasou + the rest, total GATEWAY_LIST_MAX.
+        // Cap: MAX - 1 discovered entries + kasou last = GATEWAY_LIST_MAX.
         let many: Vec<(String, String)> = (0..150)
             .map(|i| (format!("10.{}.{}.{}:33702", i / 250, i % 250, (i % 250) + 1), pubkey.clone()))
             .collect();
         let capped = merge_gateway_entries(&kasou, &many);
         assert_eq!(capped.len(), GATEWAY_LIST_MAX);
-        assert_eq!(capped[2], kasou);
+        assert_eq!(capped.last().unwrap(), &kasou);
+        assert_eq!(capped[GATEWAY_LIST_MAX - 2], format!("10.0.14.15:33702,{pubkey}"));
     }
 
     #[test]
-    fn configured_gateway_list_reaches_network_args_with_kasou_in_front() {
+    fn configured_gateway_list_reaches_network_args_with_kasou_last() {
         let root = Path::new("app-data").join("freenet-node");
         let dirs = NodeDirs::under(&root);
         let discovered = vec![(
@@ -1830,20 +2008,88 @@ mod tests {
     fn announce_body_carries_only_public_data_and_never_the_join_gate_secret() {
         let node_id = "5aSeededAuthorId";
         let sig = "ab".repeat(64);
-        let body = announce_body(node_id, 1_730_000_000_000, &sig);
+        // Liveness (no addr): reachable false, addr null.
+        let liveness = announce_body(node_id, None, 1_730_000_000_000, &sig);
+        assert_eq!(liveness["nodeId"], node_id);
+        assert_eq!(liveness["reachable"], false);
+        assert!(liveness["addr"].is_null());
+        assert_eq!(liveness["pubkeyHex"], node_id);
+        assert_eq!(liveness["sig"], sig);
+        assert_eq!(liveness["ts"], 1_730_000_000_000u64);
+
+        // Reachable (with addr): reachable true, addr carried.
+        let body = announce_body(node_id, Some("203.0.113.9:33702"), 1_730_000_000_000, &sig);
+        assert_eq!(body["reachable"], true);
+        assert_eq!(body["addr"], "203.0.113.9:33702");
         assert_eq!(body["nodeId"], node_id);
-        assert_eq!(body["reachable"], false);
-        assert!(body["addr"].is_null());
         assert_eq!(body["pubkeyHex"], node_id);
         assert_eq!(body["sig"], sig);
-        assert_eq!(body["ts"], 1_730_000_000_000u64);
 
-        let serialized = body.to_string();
+        let serialized = format!("{liveness} {body}");
         assert!(!serialized.contains(&join_gate_credential()));
         assert!(!serialized.contains(&format!("v{}:", JOIN_GATE.0)));
         // The raw 32-byte key hex must not appear either.
         let key_hex: String = JOIN_GATE.1.iter().map(|b| format!("{b:02x}")).collect();
         assert!(!serialized.to_lowercase().contains(&key_hex));
+    }
+
+    #[test]
+    fn announce_addr_prefers_observed_public_ipv4_else_worker_ip_plus_listen_port() {
+        // Observed public address (with its NAT-mapped port) wins over the Worker IP.
+        let observed: SocketAddr = "203.0.113.9:51234".parse().unwrap();
+        assert_eq!(
+            announce_addr(Some(observed), Some("198.51.100.7")).as_deref(),
+            Some("203.0.113.9:51234")
+        );
+        // Listener fallback (loopback / unspecified / private): Worker IPv4 + listen port.
+        let fallback: SocketAddr = "127.0.0.1:31337".parse().unwrap();
+        assert_eq!(
+            announce_addr(Some(fallback), Some("198.51.100.7")).as_deref(),
+            Some("198.51.100.7:31337")
+        );
+        assert_eq!(
+            announce_addr(Some("[::1]:31337".parse().unwrap()), Some("198.51.100.7")).as_deref(),
+            Some("198.51.100.7:31337")
+        );
+        // No public source at all: None (nothing to declare).
+        assert_eq!(announce_addr(Some(fallback), None), None);
+        assert_eq!(announce_addr(Some(fallback), Some("192.168.1.5")), None);
+        assert_eq!(announce_addr(Some(fallback), Some("100.64.1.2")), None);
+        assert_eq!(announce_addr(Some(fallback), Some("not-an-ip")), None);
+        assert_eq!(announce_addr(None, Some("198.51.100.7")), None);
+        // IPv6 observed address falls back to Worker IPv4 + listen port.
+        let observed_v6: SocketAddr = "[2001:db8::1]:51234".parse().unwrap();
+        assert_eq!(
+            announce_addr(Some(observed_v6), Some("198.51.100.7")).as_deref(),
+            Some("198.51.100.7:51234")
+        );
+    }
+
+    #[test]
+    fn public_ipv4_filter_and_announce_response_ip_parsing() {
+        assert!(is_public_ipv4("203.0.113.9".parse().unwrap()));
+        for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1"] {
+            assert!(!is_public_ipv4(private.parse().unwrap()), "{private}");
+        }
+        assert_eq!(
+            parse_announce_response(r#"{"ok":true,"stored":true,"ip":"198.51.100.7"}"#).unwrap(),
+            Some("198.51.100.7".to_string())
+        );
+        assert_eq!(
+            parse_announce_response(r#"{"ok":true,"stored":false,"ip":null}"#).unwrap(),
+            None
+        );
+        // Private / IPv6 / garbage are never used as an announce addr.
+        assert_eq!(
+            parse_announce_response(r#"{"ok":true,"ip":"192.168.1.9"}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_announce_response(r#"{"ok":true,"ip":"2001:db8::1"}"#).unwrap(),
+            None
+        );
+        assert!(parse_announce_response(r#"{"ok":false}"#).is_err());
+        assert!(parse_announce_response("not json").is_err());
     }
 
     #[test]

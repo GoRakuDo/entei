@@ -7,7 +7,10 @@
 //      as an entry point. `reachable: false` is liveness only: it is
 //      validated and acknowledged without writing a `gw:` record (no key
 //      bloat; only the `rl:<ip>` rate-limit counter advances, like any
-//      verified announce).
+//      verified announce). A successful response echoes the caller's IPv4
+//      as seen by Cloudflare (`ip`, from `cf-connecting-ip`; null when the
+//      header is absent) so a device behind NAT can build its own `addr`
+//      from that IP plus its node's listening port.
 //   2. `GET /gateways` — the entry-point list for app nodes: only stored
 //      `gw:<pubkeyHex>` records within the TTL window (10 min), newest
 //      `lastSeen` first, at most `MAX_GATEWAYS`.
@@ -262,6 +265,16 @@ async function allowRequest(env, request) {
   }
 }
 
+const IP_TEXT = /^[0-9A-Fa-f:.]{3,45}$/;
+
+/** The caller's IP as Cloudflare reports it, or null when absent/invalid. */
+export function clientIpOf(request) {
+  const raw = request.headers.get("cf-connecting-ip");
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return IP_TEXT.test(trimmed) ? trimmed : null;
+}
+
 async function handleAnnounce(request, env, nowMs) {
   const text = await readBoundedText(request, MAX_BODY_BYTES);
   if (text === null) {
@@ -293,9 +306,11 @@ async function handleAnnounce(request, env, nowMs) {
     return json({ ok: false, error: "rate limited" }, 429);
   }
 
+  const ip = clientIpOf(request);
+
   // Liveness only: acknowledged, never stored (keeps KV writes low).
   if (!record.reachable) {
-    return json({ ok: true, stored: false });
+    return json({ ok: true, stored: false, ip });
   }
 
   const kv = env?.ENTEI_GW_KV;
@@ -305,7 +320,7 @@ async function handleAnnounce(request, env, nowMs) {
     await kv.put(GATEWAY_PREFIX + stored.nodeId, JSON.stringify(stored), {
       expirationTtl: TTL_SECONDS,
     });
-    return json({ ok: true, stored: true });
+    return json({ ok: true, stored: true, ip });
   } catch {
     return json({ ok: false, error: "storage unavailable" }, 503);
   }

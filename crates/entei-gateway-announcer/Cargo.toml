@@ -1,0 +1,29 @@
+[package]
+name = "entei-gateway-announcer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+description = "Announces a publicly reachable Entei entry node to the gateway directory Worker"
+license = "Unlicense"
+repository = "https://github.com/GoRakuDo/entei"
+
+[dependencies]
+# Same pin as the contracts / src-tauri, so the signature framing
+# (`u32be(domain.len) || domain || u16be(0x0001) || payload`) matches the
+# Worker's `announceMessageBytes` byte-for-byte.
+freenet-crypto = "=0.1.0"
+# Version and TLS stack identical to src-tauri (rustls + webpki roots, so the
+# Linux musl cross-build needs no system OpenSSL).
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
+getrandom = "0.3"
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

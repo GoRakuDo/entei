@@ -219,7 +219,7 @@ describe("announce → gateways", () => {
     const env = { ENTEI_GW_KV: kv };
     const res = await handleRequest(announceRequest(await signedBody(id)), env, NOW);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, stored: true });
+    expect(await res.json()).toEqual({ ok: true, stored: true, ip: null });
     // Stored under `gw:` only (listing prefix), not `gateway:`.
     expect([...kv.store.keys()]).toContain(GATEWAY_PREFIX + id.pubkeyHex);
 
@@ -243,12 +243,46 @@ describe("announce → gateways", () => {
       NOW,
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, stored: false });
+    expect(await res.json()).toEqual({ ok: true, stored: false, ip: null });
     // Only the rate-limit counter is written (and only for the IP-keyed rl:),
     // never a `gw:` entry.
     expect([...kv.store.keys()].filter((k) => k.startsWith(GATEWAY_PREFIX))).toEqual([]);
     const body = await (await handleRequest(getGateways(), env, NOW)).json();
     expect(body.gateways).toEqual([]);
+  });
+
+  test("successful announce echoes the caller IP from cf-connecting-ip", async () => {
+    const id = await makeIdentity();
+    const env = { ENTEI_GW_KV: fakeKv() };
+    const liveness = await handleRequest(
+      announceRequest(await signedBody(id, { reachable: false, addr: null }), {
+        "cf-connecting-ip": "198.51.100.7",
+      }),
+      env,
+      NOW,
+    );
+    expect(await liveness.json()).toEqual({
+      ok: true,
+      stored: false,
+      ip: "198.51.100.7",
+    });
+    const stored = await handleRequest(
+      announceRequest(await signedBody(id), { "cf-connecting-ip": "198.51.100.7" }),
+      env,
+      NOW,
+    );
+    expect(await stored.json()).toEqual({
+      ok: true,
+      stored: true,
+      ip: "198.51.100.7",
+    });
+    // A malformed header value is never echoed back.
+    const junk = await handleRequest(
+      announceRequest(await signedBody(id), { "cf-connecting-ip": "not an ip; <script>" }),
+      env,
+      NOW,
+    );
+    expect((await junk.json()).ip).toBeNull();
   });
 
   test("forged or stale announces write no KV keys at all (no rl: counter, no gw:)", async () => {
