@@ -257,7 +257,10 @@ describe("announce → gateways", () => {
     const kv = fakeKv();
     const env = { ENTEI_GW_KV: kv };
 
-    // Wrong key for the claimed nodeId → invalid signature.
+    // `sig` is made by the attacker's key over a payload naming the attacker
+    // as nodeId, while the body claims the victim's nodeId/pubkeyHex — the
+    // signature neither verifies under the victim's key nor matches the
+    // claimed nodeId/payload → invalid signature.
     const forged = await signedBody(attacker, {
       nodeId: victim.pubkeyHex,
       pubkeyHex: victim.pubkeyHex,

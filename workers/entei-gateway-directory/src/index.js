@@ -5,8 +5,9 @@
 //      signature. Only `reachable: true` records are stored: a publicly
 //      reachable node publishes `addr` + `pubkeyHex` other devices can dial
 //      as an entry point. `reachable: false` is liveness only: it is
-//      validated and acknowledged, never written to KV (no storage cost and
-//      no key bloat).
+//      validated and acknowledged without writing a `gw:` record (no key
+//      bloat; only the `rl:<ip>` rate-limit counter advances, like any
+//      verified announce).
 //   2. `GET /gateways` — the entry-point list for app nodes: only stored
 //      `gw:<pubkeyHex>` records within the TTL window (10 min), newest
 //      `lastSeen` first, at most `MAX_GATEWAYS`.

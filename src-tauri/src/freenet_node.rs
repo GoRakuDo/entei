@@ -310,6 +310,31 @@ impl DiscoveryOnce {
     }
 }
 
+/// One discovery attempt under the cache policy.
+///
+/// - No base URL (`off`/empty): a stable configuration, return `Ok(vec![])`
+///   so the disabled state is cached and we never try again.
+/// - Base URL present but the fetch failed, or returned no usable entries
+///   (empty list / unparseable body): return `Err` so the transient failure
+///   is NOT cached and the next supervisor retry fetches again.
+async fn fetch_for_discovery<F, Fut>(
+    base_url: Option<String>,
+    fetch: F,
+) -> Result<Vec<(String, String)>, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<(String, String)>, String>>,
+{
+    let Some(base_url) = base_url else {
+        return Ok(Vec::new());
+    };
+    let list = fetch(base_url).await?;
+    if list.is_empty() {
+        return Err("directory returned no gateways".to_string());
+    }
+    Ok(list)
+}
+
 /// Directory list fetched at most once per process after the first success:
 /// the node supervisor retries `run` on failure, and a retry must not pay the
 /// directory timeout again once it worked (a failed first fetch is retried on
@@ -318,24 +343,24 @@ static DISCOVERED_GATEWAYS: OnceLock<DiscoveryOnce> = OnceLock::new();
 
 async fn discovered_gateways_once(app: &AppHandle) -> Vec<(String, String)> {
     let cache = DISCOVERED_GATEWAYS.get_or_init(DiscoveryOnce::new);
+    let base_url = gateway_directory_base_url();
     let app_for_fetch = app.clone();
     cache
         .get_or_fetch(|| async move {
-            let Some(base_url) = gateway_directory_base_url() else {
-                // Disabled (`off`/empty): a stable configuration, cache the
-                // empty list so we never even try.
-                return Ok(Vec::new());
-            };
-            match fetch_discovered_gateways(&base_url).await {
-                Ok(list) => {
-                    if !list.is_empty() {
-                        report(
-                            &app_for_fetch,
-                            "gateway_directory_fetched",
-                            serde_json::json!({ "count": list.len() }),
-                        );
-                    }
-                    Ok(list)
+            let result = fetch_for_discovery(base_url, |url| async move {
+                fetch_discovered_gateways(&url).await
+            })
+            .await;
+            match &result {
+                Ok(list) if !list.is_empty() => {
+                    report(
+                        &app_for_fetch,
+                        "gateway_directory_fetched",
+                        serde_json::json!({ "count": list.len() }),
+                    );
+                }
+                Ok(_) => {
+                    // Disabled (`off`/empty): nothing was fetched, no report.
                 }
                 Err(error) => {
                     report(
@@ -343,9 +368,9 @@ async fn discovered_gateways_once(app: &AppHandle) -> Vec<(String, String)> {
                         "gateway_directory_failed",
                         serde_json::json!({ "error": error }),
                     );
-                    Err(error)
                 }
             }
+            result
         })
         .await
         .unwrap_or_default()
@@ -1906,33 +1931,81 @@ mod tests {
 
     #[test]
     fn concurrent_gateway_discovery_calls_share_one_in_flight_fetch() {
-        use std::sync::{atomic::AtomicUsize, Arc};
-        let cache = Arc::new(DiscoveryOnce::new());
-        let attempts = Arc::new(AtomicUsize::new(0));
+        use std::sync::atomic::AtomicUsize;
+        let cache = DiscoveryOnce::new();
+        let attempts = AtomicUsize::new(0);
         let listed = vec![("10.0.0.2:33702".to_string(), "b".repeat(64))];
 
-        let (first, second, count) = tauri::async_runtime::block_on(async {
-            let make = |cache: Arc<DiscoveryOnce>,
-                        attempts: Arc<AtomicUsize>,
-                        listed: Vec<(String, String)>| {
-                tokio::spawn(async move {
-                    cache
-                        .get_or_fetch(|| async {
-                            attempts.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            Ok::<_, String>(listed)
-                        })
-                        .await
-                })
-            };
-            let a = make(cache.clone(), attempts.clone(), listed.clone());
-            let b = make(cache.clone(), attempts.clone(), listed.clone());
-            let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
-            (ra, rb, attempts.load(Ordering::SeqCst))
+        // Poll both futures concurrently inside one `join!` (no spawn, no
+        // sleep): the first suspends on `yield_now`, the second joins the
+        // in-flight `OnceCell` init, so the fetch count is deterministic
+        // even on a single-threaded runtime.
+        let (first, second) = tauri::async_runtime::block_on(async {
+            let a = cache.get_or_fetch(|| async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok::<_, String>(listed.clone())
+            });
+            let b = cache.get_or_fetch(|| async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok::<_, String>(listed.clone())
+            });
+            tokio::join!(a, b)
         });
         assert_eq!(first.unwrap(), listed);
         assert_eq!(second.unwrap(), listed);
-        assert_eq!(count, 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn empty_directory_list_is_an_err_and_not_cached_but_disabled_is_cached() {
+        use std::sync::atomic::AtomicUsize;
+        let listed = vec![("10.0.0.2:33702".to_string(), "c".repeat(64))];
+
+        // Base URL present + empty list (e.g. Worker KV outage returning
+        // 200 + {"gateways":[]}) ⇒ treated as a failure and NOT cached.
+        let cache = DiscoveryOnce::new();
+        let attempts = AtomicUsize::new(0);
+        let first: Result<Vec<(String, String)>, String> =
+            tauri::async_runtime::block_on(cache.get_or_fetch(|| async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                fetch_for_discovery(Some("https://dir.example".to_string()), |_| async {
+                    Ok(Vec::new())
+                })
+                .await
+            }));
+        assert!(first.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // The next attempt fetches again and succeeds; success is then cached.
+        let second: Result<Vec<(String, String)>, String> =
+            tauri::async_runtime::block_on(cache.get_or_fetch(|| async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                fetch_for_discovery(Some("https://dir.example".to_string()), |_| {
+                    let listed = listed.clone();
+                    async move { Ok(listed) }
+                })
+                .await
+            }));
+        assert_eq!(second.unwrap(), listed);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Disabled (`off`/empty): `None` base URL caches an empty list once.
+        let disabled = DiscoveryOnce::new();
+        let disabled_attempts = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let result: Result<Vec<(String, String)>, String> =
+                tauri::async_runtime::block_on(disabled.get_or_fetch(|| async {
+                    disabled_attempts.fetch_add(1, Ordering::SeqCst);
+                    fetch_for_discovery(None, |_| async {
+                        Err("fetch must not run when disabled".to_string())
+                    })
+                    .await
+                }));
+            assert!(result.unwrap().is_empty());
+        }
+        assert_eq!(disabled_attempts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
