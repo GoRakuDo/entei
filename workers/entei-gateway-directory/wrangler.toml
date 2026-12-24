@@ -1,0 +1,25 @@
+# Entei gateway directory Worker — manual deploy config.
+#
+# Deploy (manual, by the operator):
+#   1. Create the KV namespace once and paste its id below:
+#        wrangler kv namespace create ENTEI_GW_KV
+#      (or bind an existing namespace from the Cloudflare dashboard; the
+#      binding name must stay `ENTEI_GW_KV` — src/index.js reads exactly that).
+#   2. Deploy from this directory:
+#        wrangler deploy
+#   3. The route expects DNS for `entei-gw.gorakudo.org` (gorakudo.org is on
+#      Cloudflare). The app's default Worker URL in
+#      src-tauri/src/freenet_node.rs (`GATEWAY_DIRECTORY_URL`) points here;
+#      override with the `ENTEI_GATEWAY_DIRECTORY_URL` env var for testing.
+
+name = "entei-gateway-directory"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+routes = [
+  { pattern = "entei-gw.gorakudo.org/*", zone_name = "gorakudo.org" },
+]
+
+[[kv_namespaces]]
+binding = "ENTEI_GW_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"

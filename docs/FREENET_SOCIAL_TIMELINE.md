@@ -1112,3 +1112,34 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   接続する側は相手の種類を問わず proof を提示する。これにより P2P ネットワークには
   Entei 端末（合言葉を知る版）以外は一切入れない。旧 Entei は更新が必要（§11.4）。
 - 世代の自動配布（サーバから新鍵を取る仕組み）は今回のスコープ外（リリース同梱で進める）
+
+### 11.8 入口リスト配布（Worker）・ハートビート（2026-12 追加）
+
+**目的**: ゲートウェイが kasou 1 台だけだと、kasou が落ちたときに新規端末が
+参加できない。端末自身がオンラインを宣言し、公開可能な入口（addr + 公開鍵）を
+Cloudflare Worker に集めて配る。Worker はリポジトリ内
+`workers/entei-gateway-directory/`（Fetch + KV のみ、依存なし）。
+
+#### エンドポイント（`https://entei-gw.gorakudo.org`）
+
+| メソッド・パス | 内容 |
+| --- | --- |
+| `POST /announce` | body JSON `{ nodeId, addr, pubkeyHex, reachable, ts, sig }`。`nodeId` は `[A-Za-z0-9_-]{1,128}`、`addr` は `host:port`（IPv4/ホスト名、port 1-65535）、`pubkeyHex` は 64 hex、`reachable` は boolean、`ts` は非負数、`sig` は hex または null。 |
+| `GET /gateways` | `{ "gateways": [{ addr, pubkeyHex, lastSeen }], "updatedAt": now }`。TTL 内の `reachable: true` のみ、`lastSeen` 降順、最大 **100 件**。 |
+| `GET /health` | `{ ok: true }` |
+| `OPTIONS *` | CORS プリフライト（`Access-Control-Allow-Origin: *`） |
+
+- **KV**: binding `ENTEI_GW_KV`、キー `gateway:<nodeId>`、`expirationTtl = 600`（10 分）。
+- `reachable=false` は liveness のみで入口リストには出ない（同じ nodeId の既存登録は上書き）。`reachable=true` の登録は `addr` と `pubkeyHex` の両方が必須。
+- **署名検証は v1 では未実施**: 偽の入口を登録されても、実接続時に合言葉ゲート（§11.2）のハンドシェイクで拒否されるだけ。DoS は簡易レート制限（同一 IP 1 分 30 回、KV カウンタ、フェイルオープン）で軽減。
+- 入力上限: body 2048 バイト。KV 未設定・障害時は読み取りを空リスト（フェイルオープン）、書き込みは 503。
+- **デプロイは手動**: `wrangler.toml` に KV namespace id を入れて `wrangler deploy`（runbook は同ファイルのコメント）。
+
+#### アプリ側（`src-tauri/src/freenet_node.rs`）
+
+- Worker URL は定数 `GATEWAY_DIRECTORY_URL` の 1 箇所（`ENTEI_GATEWAY_DIRECTORY_URL` 環境変数で上書き可）。
+- **ハートビート**: 起動時＋5 分ごと（`HEARTBEAT_SECS = 300`）に `POST /announce`。送るのは `nodeId`（identity の author_id、ディスクの平文ヘッダから読む）、`reachable: false`、`ts`。`addr` / `pubkeyHex` / `sig` は null。**合言葉・秘密鍵は送らない**。identity が無い端末はスキップし、失敗は trace に 1 行（`gateway_announce_failed`）だけ。UI には出ない。
+- **入口リスト取得**: ノード起動試行ごとに `GET /gateways` を 2 秒タイムアウトで取得。`merge_gateway_entries` が **kasou を先頭固定**、アドレス重複除去、addr/pubkey の形状検証、合計最大 100 件（kasou + 最大 99）にまとめ、`network_api.gateway` へ渡す。Worker 失敗・タイムアウト時は kasou のみで従来どおり起動する。
+- **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
+- **プライバシー**: `nodeId`（公開の identity id）と接続元 IP が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、60 秒 TTL）にのみ使用。
+- **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言する kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。
