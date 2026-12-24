@@ -70,7 +70,7 @@ fn gateway_entry() -> String {
 /// heartbeat posts `POST /announce` here and gateway discovery reads
 /// `GET /gateways`. Overridable per-process with `ENTEI_GATEWAY_DIRECTORY_URL`
 /// for testing against a local Worker.
-const GATEWAY_DIRECTORY_URL: &str = "https://entei-gw.gorakudo.org";
+const GATEWAY_DIRECTORY_URL: &str = "https://entei-fnaddress.gorakudo.org";
 
 /// Environment variable that overrides [`GATEWAY_DIRECTORY_URL`].
 const GATEWAY_DIRECTORY_URL_ENV: &str = "ENTEI_GATEWAY_DIRECTORY_URL";

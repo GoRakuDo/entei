@@ -1120,7 +1120,7 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 Cloudflare Worker に集めて配る。Worker はリポジトリ内
 `workers/entei-gateway-directory/`（Fetch + KV のみ、依存なし）。
 
-#### エンドポイント（`https://entei-gw.gorakudo.org`）
+#### エンドポイント（`https://entei-fnaddress.gorakudo.org`）
 
 | メソッド・パス | 内容 |
 | --- | --- |

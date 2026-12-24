@@ -7,7 +7,7 @@
 #      binding name must stay `ENTEI_GW_KV` — src/index.js reads exactly that).
 #   2. Deploy from this directory:
 #        wrangler deploy
-#   3. The route expects DNS for `entei-gw.gorakudo.org` (gorakudo.org is on
+#   3. The route expects DNS for `entei-fnaddress.gorakudo.org` (gorakudo.org is on
 #      Cloudflare). The app's default Worker URL in
 #      src-tauri/src/freenet_node.rs (`GATEWAY_DIRECTORY_URL`) points here;
 #      override with the `ENTEI_GATEWAY_DIRECTORY_URL` env var for testing.
@@ -17,9 +17,9 @@ main = "src/index.js"
 compatibility_date = "2025-01-01"
 
 routes = [
-  { pattern = "entei-gw.gorakudo.org/*", zone_name = "gorakudo.org" },
+  { pattern = "entei-fnaddress.gorakudo.org", custom_domain = true },
 ]
 
 [[kv_namespaces]]
 binding = "ENTEI_GW_KV"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "1bd675f00356470a82fb6537750f8c26"

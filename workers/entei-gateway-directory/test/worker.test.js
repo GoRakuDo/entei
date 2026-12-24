@@ -38,7 +38,7 @@ function fakeKv() {
 }
 
 function announceRequest(body, headers = {}) {
-  return new Request("https://entei-gw.gorakudo.org/announce", {
+  return new Request("https://entei-fnaddress.gorakudo.org/announce", {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
@@ -46,7 +46,7 @@ function announceRequest(body, headers = {}) {
 }
 
 function getGateways() {
-  return new Request("https://entei-gw.gorakudo.org/gateways");
+  return new Request("https://entei-fnaddress.gorakudo.org/gateways");
 }
 
 const NOW = 1_730_000_000_000;
@@ -201,7 +201,7 @@ describe("announce → gateways", () => {
 
   test("malformed JSON, oversized body and invalid fields return 4xx", async () => {
     const env = { ENTEI_GW_KV: fakeKv() };
-    const badJson = new Request("https://entei-gw.gorakudo.org/announce", {
+    const badJson = new Request("https://entei-fnaddress.gorakudo.org/announce", {
       method: "POST",
       body: "{not json",
     });
@@ -237,7 +237,7 @@ describe("announce → gateways", () => {
 describe("other routes", () => {
   test("GET /health", async () => {
     const res = await handleRequest(
-      new Request("https://entei-gw.gorakudo.org/health"),
+      new Request("https://entei-fnaddress.gorakudo.org/health"),
       {},
       NOW,
     );
@@ -247,7 +247,7 @@ describe("other routes", () => {
 
   test("OPTIONS carries CORS headers", async () => {
     const res = await handleRequest(
-      new Request("https://entei-gw.gorakudo.org/announce", { method: "OPTIONS" }),
+      new Request("https://entei-fnaddress.gorakudo.org/announce", { method: "OPTIONS" }),
       {},
       NOW,
     );
@@ -258,7 +258,7 @@ describe("other routes", () => {
 
   test("unknown route returns 404", async () => {
     const res = await handleRequest(
-      new Request("https://entei-gw.gorakudo.org/nope"),
+      new Request("https://entei-fnaddress.gorakudo.org/nope"),
       {},
       NOW,
     );
