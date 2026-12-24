@@ -1139,7 +1139,7 @@ Cloudflare Worker に集めて配る。Worker はリポジトリ内
 
 - Worker URL は定数 `GATEWAY_DIRECTORY_URL` の 1 箇所（`ENTEI_GATEWAY_DIRECTORY_URL` 環境変数で上書き可）。
 - **ハートビート**: 起動時＋5 分ごと（`HEARTBEAT_SECS = 300`）に `POST /announce`。送るのは `nodeId`（identity の author_id、ディスクの平文ヘッダから読む）、`reachable: false`、`ts`。`addr` / `pubkeyHex` / `sig` は null。**合言葉・秘密鍵は送らない**。identity が無い端末はスキップし、失敗は trace に 1 行（`gateway_announce_failed`）だけ。UI には出ない。
-- **入口リスト取得**: ノード起動試行ごとに `GET /gateways` を 2 秒タイムアウトで取得。`merge_gateway_entries` が **kasou を先頭固定**、アドレス重複除去、addr/pubkey の形状検証、合計最大 100 件（kasou + 最大 99）にまとめ、`network_api.gateway` へ渡す。Worker 失敗・タイムアウト時は kasou のみで従来どおり起動する。
+- **入口リスト取得**: ノード起動試行ごとに `GET /gateways` を 2 秒タイムアウトで取得。`merge_gateway_entries` が **住所録（Worker）のリストを先頭に並べ、kasou は最後尾（他の入口が誰も居ない時の助け）** に置き、アドレス重複除去（kasou と同じ addr の住所録エントリは kasou 1 件にまとめる）、addr/pubkey の形状検証、合計最大 100 件（住所録最大 99 + kasou）にまとめ、`network_api.gateway` へ渡す。Worker 失敗・タイムアウト・リスト空の時は kasou のみで従来どおり起動する。
 - **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
 - **プライバシー**: `nodeId`（公開の identity id）と接続元 IP が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、60 秒 TTL）にのみ使用。
 - **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言する kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。

@@ -81,8 +81,9 @@ const GATEWAY_DIRECTORY_URL_ENV: &str = "ENTEI_GATEWAY_DIRECTORY_URL";
 const GATEWAY_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum number of gateways passed to freenet's `gateway` list, kasou
-/// included. kasou is always first; the rest come from the directory (the
-/// Worker returns at most 100, so the merged list holds kasou + up to 99).
+/// included. Kasou is always last as the fallback; the rest come from the
+/// directory (the Worker returns at most 100, so the merged list holds up to
+/// 99 directory entries + kasou).
 const GATEWAY_LIST_MAX: usize = 100;
 
 /// Interval between online-status heartbeats (`POST /announce`).
@@ -146,22 +147,24 @@ fn valid_gateway_pubkey_hex(pubkey: &str) -> bool {
     pubkey.len() == 64 && pubkey.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Merge the built-in gateway (kasou, always first) with discovered entries.
+/// Merge discovered gateways with the built-in kasou gateway (last resort).
 ///
-/// Rules: kasou stays at index 0, duplicates by address are removed, invalid
-/// entries are skipped, and the result is capped at [`GATEWAY_LIST_MAX`].
+/// Rules: discovered entries come first in order, kasou is appended last, a
+/// discovered entry with kasou's address is dropped in favour of kasou,
+/// duplicates by address are removed, invalid entries are skipped, and the
+/// result is capped at [`GATEWAY_LIST_MAX`] (kasou included).
 /// Entries are `host:port,pubkeyHex` (freenet's `--gateway` format).
 fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut entries: Vec<String> = Vec::new();
 
+    // Reserve kasou's address so the directory cannot shadow it and one slot
+    // in the list for kasou itself.
     if let Some((addr, _)) = primary.split_once(',') {
         seen.insert(addr.trim().to_ascii_lowercase());
     }
-    entries.push(primary.to_string());
-
     for (addr, pubkey) in discovered {
-        if entries.len() >= GATEWAY_LIST_MAX {
+        if entries.len() + 1 >= GATEWAY_LIST_MAX {
             break;
         }
         if !valid_gateway_addr(addr) || !valid_gateway_pubkey_hex(pubkey) {
@@ -173,6 +176,7 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
         }
         entries.push(format!("{},{}", addr.trim(), pubkey.to_ascii_lowercase()));
     }
+    entries.push(primary.to_string());
     entries
 }
 
@@ -541,8 +545,9 @@ fn network_config_args(
     args.mode = Some(OperationMode::Network);
     args.network_api.skip_load_from_network = true;
     args.network_api.is_gateway = false;
-    // kasou is always first (from `merge_gateway_entries`); an empty list
-    // means discovery never ran (e.g. in tests) and falls back to kasou alone.
+    // kasou is last (from `merge_gateway_entries`, after the directory list);
+    // an empty list means discovery never ran (e.g. in tests) and falls back to
+    // kasou alone.
     args.network_api.gateway = Some(if gateways.is_empty() {
         vec![gateway_entry()]
     } else {
@@ -1553,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_list_is_kasou_first_deduplicated_validated_and_capped() {
+    fn gateway_list_is_directory_first_kasou_last_deduplicated_validated_and_capped() {
         let kasou = gateway_entry();
         let pubkey = "a".repeat(64);
 
@@ -1562,9 +1567,9 @@ mod tests {
 
         // Worker-failure path produces exactly the kasou-only list.
         let discovered: Vec<(String, String)> = vec![
-            // Duplicate of kasou by address (different pubkey casing) is dropped.
+            // Duplicate of kasou by address is dropped in favour of kasou.
             (GATEWAY_ADDRESS.to_string(), "b".repeat(64)),
-            // Valid second gateway.
+            // Valid directory gateway.
             ("entei-fn2.gorakudo.org:33702".to_string(), pubkey.clone()),
             // Duplicate by address (host case differs) is dropped.
             ("ENTEI-FN2.gorakudo.org:33702".to_string(), "c".repeat(64)),
@@ -1579,23 +1584,23 @@ mod tests {
         assert_eq!(
             merged,
             vec![
-                kasou.clone(),
                 format!("entei-fn2.gorakudo.org:33702,{pubkey}"),
                 format!("10.0.0.3:33702,{pubkey}"),
+                kasou.clone(),
             ]
         );
 
-        // Cap: kasou + GATEWAY_LIST_MAX-1 discovered entries.
+        // Cap: GATEWAY_LIST_MAX-1 discovered entries + kasou last.
         let many: Vec<(String, String)> = (0..150)
             .map(|i| (format!("10.{}.{}.{}:33702", i / 250, i % 250, (i % 250) + 1), pubkey.clone()))
             .collect();
         let capped = merge_gateway_entries(&kasou, &many);
         assert_eq!(capped.len(), GATEWAY_LIST_MAX);
-        assert_eq!(capped[0], kasou);
+        assert_eq!(capped.last(), Some(&kasou));
     }
 
     #[test]
-    fn configured_gateway_list_reaches_network_args_with_kasou_first() {
+    fn configured_gateway_list_reaches_network_args_with_kasou_last() {
         let root = Path::new("app-data").join("freenet-node");
         let dirs = NodeDirs::under(&root);
         let discovered = vec![(
@@ -1605,8 +1610,9 @@ mod tests {
         let gateways = merge_gateway_entries(&gateway_entry(), &discovered);
         let args = network_config_args(&dirs, 0.25, 0, &gateways);
         let configured = args.network_api.gateway.expect("gateway list must be set");
-        assert_eq!(configured[0], gateway_entry());
         assert_eq!(configured.len(), 2);
+        assert_eq!(configured[0], format!("entei-fn2.gorakudo.org:33702,{}", "a".repeat(64)));
+        assert_eq!(configured[1], gateway_entry());
     }
 
     #[test]
