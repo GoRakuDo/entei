@@ -91,9 +91,29 @@ const SUPABASE_GATEWAYS_COLLECTION: &str = "gateways";
 /// key resolves to UPDATE, and no representation is returned.
 const SUPABASE_ANNOUNCE_PREFER: &str = "resolution=merge-duplicates,return=minimal";
 
-/// How many rows the directory fetch asks Supabase for (`limit=4`). With
-/// kasou appended last the `--gateway` list stays at most 5 entries.
+/// How many rows the directory fetch asks Supabase for (`limit=50`). Every
+/// row is verified client-side (signature, fresh `ts`, `last_seen` matching
+/// `ts`) and only the first [`DIRECTORY_FETCH_LIMIT`] survivors are adopted,
+/// so attacker-written rows cannot fill the four slots just by being newest.
+const SUPABASE_FETCH_LIMIT: usize = 50;
+
+/// Verified directory entries adopted per fetch. With kasou appended last
+/// the `--gateway` list stays at most [`GATEWAY_LIST_MAX`] entries.
 const DIRECTORY_FETCH_LIMIT: usize = 4;
+
+/// Maximum age of a directory row's signed `ts` (24h): older rows are stale
+/// screenshots/replays and are dropped.
+const GATEWAY_TS_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Allowed future skew for a row's signed `ts` (5 min), so a slightly fast
+/// announcer clock still verifies while a far-future timestamp is rejected.
+const GATEWAY_TS_MAX_FUTURE_MS: u64 = 5 * 60 * 1000;
+
+/// Allowed difference between a row's `ts` and its `last_seen` (2s). The
+/// announce writes `last_seen` from the same millisecond as `ts`, so a row
+/// whose `last_seen` was pushed away from `ts` (e.g. by an anon UPDATE to
+/// bury someone else's entry) is rejected.
+const GATEWAY_LAST_SEEN_TOLERANCE_MS: u64 = 2_000;
 
 /// Name of the L0 gateway-directory cache file under `app_data_dir`.
 const GATEWAY_CACHE_FILE: &str = "freenet-gateway-cache.json";
@@ -193,9 +213,55 @@ fn valid_gateway_addr(addr: &str) -> bool {
     })
 }
 
-/// A 32-byte transport public key as 64 hex chars.
+/// A 32-byte transport public key as 64 lowercase hex chars (same rule as
+/// the Supabase row parser and the Worker: uppercase hex is rejected, not
+/// normalised).
 fn valid_gateway_pubkey_hex(pubkey: &str) -> bool {
-    pubkey.len() == 64 && pubkey.bytes().all(|b| b.is_ascii_hexdigit())
+    is_lowercase_hex(pubkey, 64)
+}
+
+/// One verified directory entry: `addr`, the gateway's raw Ed25519 public
+/// key (`pubkeyHex`), the announce timestamp (epoch ms) and the Ed25519
+/// signature over `pubkey|addr|ts`.
+///
+/// Worker responses that predate the `ts`/`sig` fields yield entries with
+/// `ts = 0` / empty `sig`: usable for the current run (the Worker verified
+/// them server-side) but never persisted to or served from the signature-
+/// verified cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GatewayEntry {
+    addr: String,
+    #[serde(rename = "pubkeyHex")]
+    pubkey_hex: String,
+    #[serde(default)]
+    ts: u64,
+    #[serde(default)]
+    sig: String,
+}
+
+impl GatewayEntry {
+    /// Shape + Ed25519 signature over `pubkey|addr|ts`. Cache entries must
+    /// pass this on read, so a tampered local cache file is discarded.
+    fn is_verified(&self) -> bool {
+        valid_gateway_addr(&self.addr)
+            && is_lowercase_hex(&self.pubkey_hex, 64)
+            && is_lowercase_hex(&self.sig, 128)
+            && self.ts > 0
+            && crate::freenet_identity::verify_gateway_announcement(
+                &self.pubkey_hex,
+                announce_payload(&self.pubkey_hex, Some(&self.addr), self.ts).as_bytes(),
+                &self.sig,
+            )
+    }
+}
+
+/// `ts` is within [now - 24h, now + 5min].
+fn gateway_ts_is_fresh(ts: u64, now_ms: u64) -> bool {
+    if ts > now_ms {
+        ts - now_ms <= GATEWAY_TS_MAX_FUTURE_MS
+    } else {
+        now_ms - ts <= GATEWAY_TS_MAX_AGE_MS
+    }
 }
 
 /// Merge discovered gateways with the built-in kasou gateway.
@@ -229,7 +295,7 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
         if !seen.insert(key) {
             continue;
         }
-        valid.push(format!("{},{}", addr.trim(), pubkey.to_ascii_lowercase()));
+        valid.push(format!("{},{}", addr.trim(), pubkey));
     }
 
     valid.truncate(GATEWAY_LIST_MAX.saturating_sub(1));
@@ -237,9 +303,14 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
     valid
 }
 
-/// Extract the usable `(addr, pubkeyHex)` pairs from a `GET /gateways` JSON
-/// response. Invalid entries are dropped rather than failing the whole list.
-fn parse_gateway_list(body: &str) -> Vec<(String, String)> {
+/// Extract the usable entries from a `GET /gateways` JSON response. Invalid
+/// entries are dropped rather than failing the whole list.
+///
+/// A Worker that includes the signed `ts`/`sig` (the KV record already
+/// carries both) is verified client-side exactly like a Supabase row. Older
+/// Worker responses omit them: the entry is kept shape-only for this run
+/// (`ts = 0`, empty `sig`) and simply cannot be cached as verified.
+fn parse_gateway_list(body: &str, now_ms: u64) -> Vec<GatewayEntry> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
@@ -250,10 +321,31 @@ fn parse_gateway_list(body: &str) -> Vec<(String, String)> {
         .filter_map(|entry| {
             let addr = entry.get("addr")?.as_str()?;
             let pubkey = entry.get("pubkeyHex")?.as_str()?;
-            if valid_gateway_addr(addr) && valid_gateway_pubkey_hex(pubkey) {
-                Some((addr.to_string(), pubkey.to_string()))
-            } else {
-                None
+            if !valid_gateway_addr(addr) || !valid_gateway_pubkey_hex(pubkey) {
+                return None;
+            }
+            match (
+                entry.get("ts").and_then(|v| v.as_u64()),
+                entry.get("sig").and_then(|v| v.as_str()),
+            ) {
+                (Some(ts), Some(sig)) => {
+                    if !is_lowercase_hex(sig, 128) || !gateway_ts_is_fresh(ts, now_ms) {
+                        return None;
+                    }
+                    let candidate = GatewayEntry {
+                        addr: addr.to_string(),
+                        pubkey_hex: pubkey.to_string(),
+                        ts,
+                        sig: sig.to_string(),
+                    };
+                    candidate.is_verified().then_some(candidate)
+                }
+                _ => Some(GatewayEntry {
+                    addr: addr.to_string(),
+                    pubkey_hex: pubkey.to_string(),
+                    ts: 0,
+                    sig: String::new(),
+                }),
             }
         })
         .collect()
@@ -298,6 +390,97 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// `(year, month, day)` to days since 1970-01-01 (inverse of
+/// [`civil_from_days`]).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parse an RFC 3339 timestamp (`2024-10-27T03:33:20.123Z` or the PostgREST
+/// `timestamptz` form `2024-10-27T03:33:20.123+00:00`) into Unix epoch ms.
+/// Returns `None` on any shape it does not recognise.
+fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let number = |start: usize, end: usize| -> Option<i64> {
+        let slice = text.get(start..end)?;
+        if !slice.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        slice.parse::<i64>().ok()
+    };
+    let year = number(0, 4)?;
+    let month = number(5, 7)? as u32;
+    let day = number(8, 10)? as u32;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut index = 19;
+    let mut millis = 0i64;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let fraction = &text[start..index];
+        if fraction.is_empty() || fraction.len() > 9 {
+            return None;
+        }
+        let mut ms_text: String = fraction.chars().take(3).collect();
+        while ms_text.len() < 3 {
+            ms_text.push('0');
+        }
+        millis = ms_text.parse::<i64>().ok()?;
+    }
+    let offset_secs: i64 = match bytes.get(index) {
+        Some(&b'Z') | Some(&b'z') => {
+            index += 1;
+            0
+        }
+        Some(&b'+') | Some(&b'-') => {
+            let sign = if bytes[index] == b'+' { 1 } else { -1 };
+            index += 1;
+            let offset_hour = number(index, index + 2)?;
+            if bytes.get(index + 2) != Some(&b':') {
+                return None;
+            }
+            let offset_minute = number(index + 3, index + 5)?;
+            index += 5;
+            sign * (offset_hour * 3600 + offset_minute * 60)
+        }
+        _ => return None,
+    };
+    if index != bytes.len() {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some(secs * 1000 + millis)
+}
+
 fn supabase_rest_base_url() -> String {
     format!("{SUPABASE_URL}/rest/v1")
 }
@@ -306,10 +489,10 @@ fn supabase_gateways_collection_url(rest_base: &str) -> String {
     format!("{rest_base}/{SUPABASE_GATEWAYS_COLLECTION}")
 }
 
-/// `GET {rest_base}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=4`.
+/// `GET {rest_base}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=50`.
 fn supabase_gateways_url(rest_base: &str) -> String {
     format!(
-        "{}?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit={DIRECTORY_FETCH_LIMIT}",
+        "{}?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit={SUPABASE_FETCH_LIMIT}",
         supabase_gateways_collection_url(rest_base)
     )
 }
@@ -357,12 +540,15 @@ fn is_lowercase_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Parse a PostgREST `GET /gateways` JSON array, keeping only entries whose
-/// Ed25519 signature verifies over `pubkey|addr|ts` under the directory
-/// domain. Supabase accepts writes with a public anon key and does not verify
+/// Parse a PostgREST `GET /gateways` JSON array, keeping only entries that
+/// pass the client-side trust boundary: lowercase hex shape, `ts` within the
+/// 24h freshness window (5 min future skew), `last_seen` consistent with `ts`
+/// (2s tolerance) and an Ed25519 signature verifying over `pubkey|addr|ts`.
+/// Supabase accepts writes with a public anon key and does not verify
 /// signatures server-side, so the client is the trust boundary: unsigned,
-/// forged or tampered rows are skipped.
-fn parse_supabase_gateway_list(body: &str) -> Vec<(String, String)> {
+/// stale, forged or tampered rows are skipped. Only the first
+/// [`DIRECTORY_FETCH_LIMIT`] survivors are adopted.
+fn parse_supabase_gateway_list(body: &str, now_ms: u64) -> Vec<GatewayEntry> {
     let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(body)
     else {
         return Vec::new();
@@ -374,10 +560,16 @@ fn parse_supabase_gateway_list(body: &str) -> Vec<(String, String)> {
             let addr = entry.get("addr")?.as_str()?;
             let ts = entry.get("ts")?.as_u64()?;
             let sig = entry.get("sig")?.as_str()?;
+            let last_seen = entry.get("last_seen")?.as_str()?;
             if !valid_gateway_addr(addr)
                 || !is_lowercase_hex(pubkey, 64)
                 || !is_lowercase_hex(sig, 128)
+                || !gateway_ts_is_fresh(ts, now_ms)
             {
+                return None;
+            }
+            let last_seen_ms = parse_rfc3339_ms(last_seen)?;
+            if (last_seen_ms - ts as i64).unsigned_abs() > GATEWAY_LAST_SEEN_TOLERANCE_MS {
                 return None;
             }
             let payload = announce_payload(pubkey, Some(addr), ts);
@@ -388,8 +580,14 @@ fn parse_supabase_gateway_list(body: &str) -> Vec<(String, String)> {
             ) {
                 return None;
             }
-            Some((addr.to_string(), pubkey.to_string()))
+            Some(GatewayEntry {
+                addr: addr.to_string(),
+                pubkey_hex: pubkey.to_string(),
+                ts,
+                sig: sig.to_string(),
+            })
         })
+        .take(DIRECTORY_FETCH_LIMIT)
         .collect()
 }
 
@@ -409,7 +607,7 @@ fn directory_client() -> Option<&'static reqwest::Client> {
 
 /// Fetch the fallback Worker directory once, bounded by
 /// [`GATEWAY_DIRECTORY_TIMEOUT`] and [`GATEWAY_LIST_MAX_BYTES`].
-async fn fetch_discovered_gateways(base_url: &str) -> Result<Vec<(String, String)>, String> {
+async fn fetch_discovered_gateways(base_url: &str) -> Result<Vec<GatewayEntry>, String> {
     let client = directory_client().ok_or_else(|| "http client unavailable".to_string())?;
     let url = format!("{base_url}/gateways");
     let response = client
@@ -422,7 +620,7 @@ async fn fetch_discovered_gateways(base_url: &str) -> Result<Vec<(String, String
         return Err(format!("directory returned {}", response.status()));
     }
     let body = read_bounded_body(response, GATEWAY_LIST_MAX_BYTES).await?;
-    Ok(parse_gateway_list(&body))
+    Ok(parse_gateway_list(&body, now_unix_ms()))
 }
 
 /// Read a response body with a hard byte cap. With reqwest's `gzip` feature
@@ -451,7 +649,7 @@ async fn read_bounded_body(
 /// [`GATEWAY_DIRECTORY_TIMEOUT`] and [`GATEWAY_LIST_MAX_BYTES`]. Rows that
 /// fail client-side signature verification are dropped by
 /// [`parse_supabase_gateway_list`].
-async fn fetch_supabase_gateways(rest_base: &str) -> Result<Vec<(String, String)>, String> {
+async fn fetch_supabase_gateways(rest_base: &str) -> Result<Vec<GatewayEntry>, String> {
     let client = directory_client().ok_or_else(|| "http client unavailable".to_string())?;
     let url = supabase_gateways_url(rest_base);
     let response = client
@@ -464,33 +662,23 @@ async fn fetch_supabase_gateways(rest_base: &str) -> Result<Vec<(String, String)
         return Err(format!("supabase returned {}", response.status()));
     }
     let body = read_bounded_body(response, GATEWAY_LIST_MAX_BYTES).await?;
-    Ok(parse_supabase_gateway_list(&body))
+    Ok(parse_supabase_gateway_list(&body, now_unix_ms()))
 }
 
-/// One directory entry cached on disk/in memory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct CachedGateway {
-    addr: String,
-    #[serde(rename = "pubkeyHex")]
-    pubkey_hex: String,
-}
-
-/// L0 local cache of the last successful directory fetch (24h TTL).
+/// L0 local cache of the last successful directory fetch (24h TTL). Entries
+/// carry `ts`/`sig` so every read re-verifies the Ed25519 signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GatewayCache {
     /// Unix ms when the fetch that produced this list succeeded.
     fetched_at: u64,
-    gateways: Vec<CachedGateway>,
+    gateways: Vec<GatewayEntry>,
 }
 
 impl GatewayCache {
-    fn new(fetched_at: u64, gateways: Vec<(String, String)>) -> Self {
+    fn new(fetched_at: u64, gateways: Vec<GatewayEntry>) -> Self {
         Self {
             fetched_at,
-            gateways: gateways
-                .into_iter()
-                .map(|(addr, pubkey_hex)| CachedGateway { addr, pubkey_hex })
-                .collect(),
+            gateways,
         }
     }
 
@@ -502,8 +690,11 @@ impl GatewayCache {
     }
 }
 
+/// Fresh means `0 <= now - fetched_at < TTL`. A clock that moved backwards
+/// (`now < fetched_at`) is NOT fresh, so the stale cache cannot pin an old
+/// list forever after a rollback.
 fn gateway_cache_is_fresh(fetched_at: u64, now_ms: u64) -> bool {
-    now_ms.saturating_sub(fetched_at) < GATEWAY_CACHE_TTL_MS
+    now_ms >= fetched_at && now_ms - fetched_at < GATEWAY_CACHE_TTL_MS
 }
 
 fn gateway_cache_path(app: &AppHandle) -> Option<PathBuf> {
@@ -513,15 +704,14 @@ fn gateway_cache_path(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join(GATEWAY_CACHE_FILE))
 }
 
-/// Read the persisted cache. Corrupt/unreadable files and entries that no
-/// longer have a valid `host:port` / pubkey shape are ignored (equivalent to
-/// "no cache", so the next fetch runs).
+/// Read the persisted cache. Corrupt/unreadable files and entries whose
+/// `host:port` / pubkey shape OR Ed25519 signature (`ts`/`sig`) does not
+/// verify are dropped (a tampered cache file is equivalent to "no cache", so
+/// the next fetch runs).
 fn read_gateway_cache(path: &Path) -> Option<GatewayCache> {
     let bytes = std::fs::read(path).ok()?;
     let mut cache: GatewayCache = serde_json::from_slice(&bytes).ok()?;
-    cache
-        .gateways
-        .retain(|gateway| valid_gateway_addr(&gateway.addr) && valid_gateway_pubkey_hex(&gateway.pubkey_hex));
+    cache.gateways.retain(|gateway| gateway.is_verified());
     if cache.gateways.is_empty() {
         return None;
     }
@@ -529,12 +719,19 @@ fn read_gateway_cache(path: &Path) -> Option<GatewayCache> {
 }
 
 /// Write the cache atomically (temp file in the same directory, then rename)
-/// so a crash mid-write cannot leave a truncated JSON file.
+/// so a crash mid-write cannot leave a truncated JSON file. Only entries that
+/// pass signature verification are persisted; when none qualify (legacy
+/// unsigned Worker response) no cache file is written.
 fn write_gateway_cache(path: &Path, cache: &GatewayCache) -> Result<(), String> {
+    let mut persisted = cache.clone();
+    persisted.gateways.retain(|gateway| gateway.is_verified());
+    if persisted.gateways.is_empty() {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let bytes = serde_json::to_vec_pretty(cache).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&persisted).map_err(|error| error.to_string())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
     std::fs::rename(&tmp, path).map_err(|error| error.to_string())?;
@@ -581,9 +778,9 @@ async fn resolve_gateways<FS, FutS, FW, FutW>(
 ) -> ResolvedGateways
 where
     FS: FnOnce() -> FutS,
-    FutS: std::future::Future<Output = Result<Vec<(String, String)>, String>>,
+    FutS: std::future::Future<Output = Result<Vec<GatewayEntry>, String>>,
     FW: FnOnce() -> FutW,
-    FutW: std::future::Future<Output = Result<Vec<(String, String)>, String>>,
+    FutW: std::future::Future<Output = Result<Vec<GatewayEntry>, String>>,
 {
     if let Some(cache) = &cached {
         if gateway_cache_is_fresh(cache.fetched_at, now_ms) {
@@ -2382,7 +2579,9 @@ mod tests {
             ("10.0.0.2:33702".to_string(), "abc".to_string()),
             ("300.0.0.1:33702".to_string(), pubkey.clone()),
             // A valid IPv4 entry is kept.
-            ("10.0.0.3:33702".to_string(), pubkey.to_uppercase()),
+            ("10.0.0.3:33702".to_string(), pubkey.clone()),
+            // Uppercase hex pubkey is invalid (lowercase-only rule).
+            ("10.0.0.4:33702".to_string(), pubkey.to_uppercase()),
         ];
         let merged = merge_gateway_entries(&kasou, &discovered);
         assert_eq!(
@@ -2434,11 +2633,46 @@ mod tests {
             "updatedAt": 5
         })
         .to_string();
-        let parsed = parse_gateway_list(&body);
-        assert_eq!(parsed, vec![("10.0.0.2:33702".to_string(), pubkey)]);
+        let parsed = parse_gateway_list(&body, 1_000_000);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].addr, "10.0.0.2:33702");
+        assert_eq!(parsed[0].pubkey_hex, pubkey);
+        // Legacy Worker entry has no ts/sig: usable now, not cache-verified.
+        assert_eq!(parsed[0].ts, 0);
+        assert!(parsed[0].sig.is_empty());
+        assert!(!parsed[0].is_verified());
         // Garbage JSON never panics; it yields no gateways.
-        assert!(parse_gateway_list("not json").is_empty());
-        assert!(parse_gateway_list("{}").is_empty());
+        assert!(parse_gateway_list("not json", 1_000_000).is_empty());
+        assert!(parse_gateway_list("{}", 1_000_000).is_empty());
+    }
+
+    #[test]
+    fn gateway_directory_response_verifies_ts_and_sig_when_present() {
+        let seed = [13u8; 32];
+        let (pubkey, row) = signed_supabase_row(&seed, "10.0.0.2:33702", 1_730_000_000_000);
+        let now_ms = 1_730_000_000_000 + 1_000;
+        let proven = serde_json::json!({
+            "gateways": [{
+                "addr": row["addr"], "pubkeyHex": row["pubkey"],
+                "lastSeen": row["ts"], "ts": row["ts"], "sig": row["sig"]
+            }]
+        })
+        .to_string();
+        let parsed = parse_gateway_list(&proven, now_ms);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].is_verified());
+
+        // Tampered sig, stale ts and far-future ts are dropped.
+        let mut bad_sig = serde_json::from_str::<serde_json::Value>(&proven).unwrap();
+        bad_sig["gateways"][0]["sig"] = serde_json::json!("00".repeat(64));
+        assert!(parse_gateway_list(&bad_sig.to_string(), now_ms).is_empty());
+        assert!(parse_gateway_list(
+            &proven,
+            1_730_000_000_000 + GATEWAY_TS_MAX_AGE_MS + 1
+        )
+        .is_empty());
+        assert!(parse_gateway_list(&proven, 1_730_000_000_000 - GATEWAY_TS_MAX_FUTURE_MS - 1).is_empty());
+        let _ = pubkey;
     }
 
     #[test]
@@ -2597,6 +2831,23 @@ mod tests {
         )
     }
 
+    /// Build an unsigned entry for flow tests (resolve/plan/merge): those
+    /// paths do not verify signatures (only parse/fetch and cache read do).
+    fn test_gateway(addr: &str, pubkey: &str) -> GatewayEntry {
+        GatewayEntry {
+            addr: addr.to_string(),
+            pubkey_hex: pubkey.to_string(),
+            ts: 0,
+            sig: String::new(),
+        }
+    }
+
+    fn tuples(list: &[GatewayEntry]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|gateway| (gateway.addr.clone(), gateway.pubkey_hex.clone()))
+            .collect()
+    }
+
     struct TempFileGuard(PathBuf);
 
     impl Drop for TempFileGuard {
@@ -2660,7 +2911,7 @@ mod tests {
     }
 
     #[test]
-    fn supabase_get_url_limits_four_recent_rows_and_sends_headers() {
+    fn supabase_get_url_asks_for_fifty_recent_rows_and_sends_headers() {
         let rest_base = supabase_rest_base_url();
         assert_eq!(rest_base, format!("{SUPABASE_URL}/rest/v1"));
         let request = reqwest::Client::new()
@@ -2671,7 +2922,7 @@ mod tests {
         assert_eq!(request.method(), reqwest::Method::GET);
         assert_eq!(
             request.url().as_str(),
-            "https://ushjtekmysswkumzqvwn.supabase.co/rest/v1/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=4"
+            "https://ushjtekmysswkumzqvwn.supabase.co/rest/v1/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=50"
         );
         assert_eq!(request.headers().get("apikey").unwrap(), SUPABASE_ANON_KEY);
         assert_eq!(
@@ -2747,13 +2998,96 @@ mod tests {
             short_sig,
         ])
         .to_string();
-        assert_eq!(
-            parse_supabase_gateway_list(&body),
-            vec![(addr.to_string(), pubkey.clone())]
-        );
+        let now_ms = ts + 1_000;
+        let parsed = parse_supabase_gateway_list(&body, now_ms);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].addr, addr);
+        assert_eq!(parsed[0].pubkey_hex, pubkey);
+        assert_eq!(parsed[0].ts, ts);
+        assert!(parsed[0].is_verified());
         // Garbage / error objects never panic and yield nothing.
-        assert!(parse_supabase_gateway_list("not json").is_empty());
-        assert!(parse_supabase_gateway_list("{\"message\":\"boom\"}").is_empty());
+        assert!(parse_supabase_gateway_list("not json", now_ms).is_empty());
+        assert!(parse_supabase_gateway_list("{\"message\":\"boom\"}", now_ms).is_empty());
+    }
+
+    #[test]
+    fn supabase_gateway_list_rejects_stale_mismatched_last_seen_and_caps_at_four() {
+        let seed = [9u8; 32];
+        let addr = "203.0.113.9:33702";
+        let ts = 1_730_000_000_000u64;
+        let (_, valid) = signed_supabase_row(&seed, addr, ts);
+        let now_ms = ts + 1_000;
+
+        // last_seen pushed away from ts (anon UPDATE burying the row): dropped.
+        let mut shifted_last_seen = valid.clone();
+        shifted_last_seen["last_seen"] = serde_json::json!(format_rfc3339_ms(
+            ts + GATEWAY_LAST_SEEN_TOLERANCE_MS + 1
+        ));
+        let mut missing_last_seen = valid.clone();
+        missing_last_seen["last_seen"] = serde_json::json!("yesterday");
+        let body = serde_json::Value::Array(vec![shifted_last_seen, missing_last_seen]).to_string();
+        assert!(parse_supabase_gateway_list(&body, now_ms).is_empty());
+
+        // ts freshness window: 24h old (or older) and >5min in the future are dropped.
+        let stale_ts = ts - GATEWAY_TS_MAX_AGE_MS - 1;
+        assert!(
+            parse_supabase_gateway_list(
+                &serde_json::Value::Array(vec![signed_supabase_row(&seed, addr, stale_ts).1])
+                    .to_string(),
+                ts,
+            )
+            .is_empty()
+        );
+        assert!(parse_supabase_gateway_list(
+            &serde_json::Value::Array(vec![valid.clone()]).to_string(),
+            ts + GATEWAY_TS_MAX_AGE_MS + 1,
+        )
+        .is_empty());
+        let future_ts = ts + GATEWAY_TS_MAX_FUTURE_MS + 1;
+        assert!(
+            parse_supabase_gateway_list(
+                &serde_json::Value::Array(vec![signed_supabase_row(&seed, addr, future_ts).1])
+                    .to_string(),
+                ts,
+            )
+            .is_empty()
+        );
+
+        // A flood of attacker rows ahead of the genuine ones cannot fill the
+        // four slots: the genuine row still survives within the first four
+        // verified entries and the adopted list is capped at 4.
+        let mut rows: Vec<serde_json::Value> = (0..8)
+            .map(|i| {
+                let fake = signed_supabase_row(
+                    &[9u8; 32],
+                    &format!("203.0.113.{}:33702", 20 + i),
+                    ts,
+                )
+                .1;
+                let mut garbage = fake;
+                garbage["sig"] = serde_json::json!("00".repeat(64));
+                garbage
+            })
+            .collect();
+        rows.push(valid.clone());
+        let parsed = parse_supabase_gateway_list(
+            &serde_json::Value::Array(rows).to_string(),
+            now_ms,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].addr, addr);
+
+        // Six verified rows → only the first four are adopted.
+        let verified: Vec<serde_json::Value> = (0..6)
+            .map(|i| signed_supabase_row(&seed, &format!("203.0.113.{}:33702", i + 1), ts).1)
+            .collect();
+        let parsed = parse_supabase_gateway_list(
+            &serde_json::Value::Array(verified).to_string(),
+            now_ms,
+        );
+        assert_eq!(parsed.len(), DIRECTORY_FETCH_LIMIT);
+        assert_eq!(parsed[0].addr, "203.0.113.1:33702");
+        assert_eq!(parsed[3].addr, "203.0.113.4:33702");
     }
 
     #[test]
@@ -2764,17 +3098,62 @@ mod tests {
             now_unix_ms()
         ));
         let _guard = TempFileGuard(path.clone());
-        let listed = vec![("10.0.0.2:33702".to_string(), "a".repeat(64))];
+        let seed = [9u8; 32];
+        let addr = "10.0.0.2:33702";
+        let ts = 1_730_000_000_000u64;
+        let (pubkey, row) = signed_supabase_row(&seed, addr, ts);
+        let entry = GatewayEntry {
+            addr: addr.to_string(),
+            pubkey_hex: pubkey.clone(),
+            ts,
+            sig: row["sig"].as_str().unwrap().to_string(),
+        };
+        let listed = vec![entry.clone()];
         let cache = GatewayCache::new(1_000, listed.clone());
         write_gateway_cache(&path, &cache).unwrap();
         let read = read_gateway_cache(&path).expect("cache file reads back");
         assert_eq!(read.fetched_at, 1_000);
-        assert_eq!(read.entries(), listed);
+        assert_eq!(read.entries(), tuples(&listed));
+
+        // A tampered cache file (addr, sig or ts changed after write) is rejected.
+        let mut tampered_addr = entry.clone();
+        tampered_addr.addr = "10.0.0.9:33702".to_string();
+        let mut tampered_sig = entry.clone();
+        tampered_sig.sig = "00".repeat(64);
+        let mut tampered_ts = entry.clone();
+        tampered_ts.ts = ts + 1;
+        let unsigned = test_gateway("10.0.0.2:33702", &pubkey);
+        let dirty_cache = GatewayCache::new(
+            1_000,
+            vec![tampered_addr, tampered_sig, tampered_ts, unsigned],
+        );
+        // write_gateway_cache refuses to persist unsigned entries at all.
+        std::fs::remove_file(&path).unwrap();
+        write_gateway_cache(&path, &dirty_cache).unwrap();
+        assert!(read_gateway_cache(&path).is_none());
+        // Even a hand-edited file containing a bad entry fails verification.
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&GatewayCache::new(
+                1_000,
+                vec![GatewayEntry {
+                    addr: "10.0.0.2:33702".to_string(),
+                    pubkey_hex: pubkey.clone(),
+                    ts,
+                    sig: "00".repeat(64),
+                }],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(read_gateway_cache(&path).is_none());
 
         // Fresh until just under 24h; at exactly 24h it is expired.
         assert!(gateway_cache_is_fresh(1_000, 1_000 + GATEWAY_CACHE_TTL_MS - 1));
         assert!(!gateway_cache_is_fresh(1_000, 1_000 + GATEWAY_CACHE_TTL_MS));
         assert!(!gateway_cache_is_fresh(1_000, 1_000 + GATEWAY_CACHE_TTL_MS + 1));
+        // A clock that moved backwards is not fresh (no pinned stale cache).
+        assert!(!gateway_cache_is_fresh(1_000, 999));
 
         // Corrupt JSON is equivalent to no cache (next fetch runs).
         std::fs::write(&path, "not json").unwrap();
@@ -2795,20 +3174,20 @@ mod tests {
             "fetched_at": 1_000,
             "gateways": [
                 { "addr": "not a host", "pubkeyHex": "a".repeat(64) },
-                { "addr": "10.0.0.2:33702", "pubkeyHex": "a".repeat(64) }
+                entry
             ]
         });
         std::fs::write(&path, mixed.to_string()).unwrap();
         let read = read_gateway_cache(&path).expect("valid entry survives");
-        assert_eq!(read.entries(), listed);
+        assert_eq!(read.entries(), vec![(addr.to_string(), pubkey)]);
     }
 
     #[test]
     fn fresh_cache_within_24h_skips_fetch_and_expired_cache_fetches() {
         use std::sync::atomic::AtomicUsize;
         let now_ms = 10_000_000_000u64;
-        let cached_list = vec![("10.0.0.2:33702".to_string(), "a".repeat(64))];
-        let fresh_list = vec![("10.0.0.9:33702".to_string(), "b".repeat(64))];
+        let cached_list = vec![test_gateway("10.0.0.2:33702", &"a".repeat(64))];
+        let fresh_list = vec![test_gateway("10.0.0.9:33702", &"b".repeat(64))];
 
         // Fresh cache: neither L1 nor L2 runs.
         let supabase_calls = AtomicUsize::new(0);
@@ -2827,7 +3206,9 @@ mod tests {
             },
         ));
         match resolved {
-            ResolvedGateways::FreshCache(cache) => assert_eq!(cache.entries(), cached_list),
+            ResolvedGateways::FreshCache(cache) => {
+                assert_eq!(cache.entries(), tuples(&cached_list))
+            }
             _ => panic!("a fresh cache must not fetch"),
         }
         assert_eq!(supabase_calls.load(Ordering::SeqCst), 0);
@@ -2853,7 +3234,7 @@ mod tests {
             ResolvedGateways::Fetched { cache, source } => {
                 assert_eq!(source, "supabase");
                 assert_eq!(cache.fetched_at, now_ms);
-                assert_eq!(cache.entries(), fresh_list);
+                assert_eq!(cache.entries(), tuples(&fresh_list));
             }
             _ => panic!("an expired cache must fetch"),
         }
@@ -2865,22 +3246,22 @@ mod tests {
     fn supabase_failure_falls_back_to_worker_then_stale_cache_then_kasou() {
         use std::sync::atomic::AtomicUsize;
         let now_ms = 10_000_000_000u64;
-        let supabase_list = vec![("10.0.0.2:33702".to_string(), "a".repeat(64))];
-        let worker_list = vec![("10.0.0.3:33702".to_string(), "b".repeat(64))];
-        let stale_list = vec![("10.0.0.4:33702".to_string(), "c".repeat(64))];
+        let supabase_list = vec![test_gateway("10.0.0.2:33702", &"a".repeat(64))];
+        let worker_list = vec![test_gateway("10.0.0.3:33702", &"b".repeat(64))];
+        let stale_list = vec![test_gateway("10.0.0.4:33702", &"c".repeat(64))];
         let stale = GatewayCache::new(now_ms - GATEWAY_CACHE_TTL_MS - 1, stale_list.clone());
 
         // Supabase error → Worker succeeds.
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             None,
-            || async { Err::<Vec<(String, String)>, String>("supabase timeout".to_string()) },
+            || async { Err::<Vec<GatewayEntry>, String>("supabase timeout".to_string()) },
             || async { Ok::<_, String>(worker_list.clone()) },
         ));
         match resolved {
             ResolvedGateways::Fetched { cache, source } => {
                 assert_eq!(source, "worker");
-                assert_eq!(cache.entries(), worker_list);
+                assert_eq!(cache.entries(), tuples(&worker_list));
             }
             _ => panic!("worker must be the fallback after a Supabase failure"),
         }
@@ -2899,7 +3280,7 @@ mod tests {
         match resolved {
             ResolvedGateways::Fetched { cache, source } => {
                 assert_eq!(source, "supabase");
-                assert_eq!(cache.entries(), supabase_list);
+                assert_eq!(cache.entries(), tuples(&supabase_list));
             }
             _ => panic!("Supabase success must win"),
         }
@@ -2910,13 +3291,13 @@ mod tests {
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             None,
-            || async { Ok::<Vec<(String, String)>, String>(Vec::new()) },
+            || async { Ok::<Vec<GatewayEntry>, String>(Vec::new()) },
             || async { Ok::<_, String>(worker_list.clone()) },
         ));
         match resolved {
             ResolvedGateways::Fetched { cache, source } => {
                 assert_eq!(source, "worker");
-                assert_eq!(cache.entries(), worker_list);
+                assert_eq!(cache.entries(), tuples(&worker_list));
             }
             _ => panic!("an empty Supabase list must fall back to the Worker"),
         }
@@ -2925,11 +3306,13 @@ mod tests {
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             Some(stale.clone()),
-            || async { Err::<Vec<(String, String)>, String>("supabase down".to_string()) },
-            || async { Err::<Vec<(String, String)>, String>("worker down".to_string()) },
+            || async { Err::<Vec<GatewayEntry>, String>("supabase down".to_string()) },
+            || async { Err::<Vec<GatewayEntry>, String>("worker down".to_string()) },
         ));
         match resolved {
-            ResolvedGateways::StaleCache(cache) => assert_eq!(cache.entries(), stale_list),
+            ResolvedGateways::StaleCache(cache) => {
+                assert_eq!(cache.entries(), tuples(&stale_list))
+            }
             _ => panic!("both failures must fall back to the stale cache"),
         }
 
@@ -2938,15 +3321,15 @@ mod tests {
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             None,
-            || async { Err::<Vec<(String, String)>, String>("supabase down".to_string()) },
-            || async { Err::<Vec<(String, String)>, String>("worker down".to_string()) },
+            || async { Err::<Vec<GatewayEntry>, String>("supabase down".to_string()) },
+            || async { Err::<Vec<GatewayEntry>, String>("worker down".to_string()) },
         ));
         assert!(matches!(resolved, ResolvedGateways::Failed(_)));
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             None,
             || async { Ok::<_, String>(supabase_list.clone()) },
-            || async { Err::<Vec<(String, String)>, String>("worker down".to_string()) },
+            || async { Err::<Vec<GatewayEntry>, String>("worker down".to_string()) },
         ));
         assert!(matches!(resolved, ResolvedGateways::Fetched { .. }));
     }
@@ -2954,28 +3337,29 @@ mod tests {
     #[test]
     fn plan_startup_gateways_prefers_fresh_cache_and_never_blocks_on_network() {
         let now_ms = 10_000_000_000u64;
-        let list = vec![("10.0.0.2:33702".to_string(), "a".repeat(64))];
+        let list = vec![test_gateway("10.0.0.2:33702", &"a".repeat(64))];
+        let expected = tuples(&list);
         let fresh = GatewayCache::new(now_ms - 1_000, list.clone());
         let stale = GatewayCache::new(now_ms - GATEWAY_CACHE_TTL_MS - 1, list.clone());
 
         // Fresh memory cache wins outright: Ready, no background refresh.
         match plan_startup_gateways(now_ms, Some(fresh.clone()), None) {
-            StartupGatewayPlan::Fresh(cache) => assert_eq!(cache.entries(), list),
+            StartupGatewayPlan::Fresh(cache) => assert_eq!(cache.entries(), expected),
             _ => panic!("fresh memory cache must be served immediately"),
         }
         // Fresh disk cache (memory absent/expired) is also Ready.
         match plan_startup_gateways(now_ms, None, Some(fresh.clone())) {
-            StartupGatewayPlan::Fresh(cache) => assert_eq!(cache.entries(), list),
+            StartupGatewayPlan::Fresh(cache) => assert_eq!(cache.entries(), expected),
             _ => panic!("fresh disk cache must be served immediately"),
         }
         match plan_startup_gateways(now_ms, Some(stale.clone()), Some(fresh)) {
-            StartupGatewayPlan::Fresh(cache) => assert_eq!(cache.entries(), list),
+            StartupGatewayPlan::Fresh(cache) => assert_eq!(cache.entries(), expected),
             _ => panic!("fresh disk cache must beat an expired memory cache"),
         }
         // Expired cache: the stale list is served for this start while a
         // background refresh is requested (the caller never awaits it).
         match plan_startup_gateways(now_ms, None, Some(stale.clone())) {
-            StartupGatewayPlan::Refresh { fallback } => assert_eq!(fallback, list),
+            StartupGatewayPlan::Refresh { fallback } => assert_eq!(fallback, expected),
             _ => panic!("expired cache must refresh in the background"),
         }
         // No cache at all: kasou only for this start, refresh in background.
@@ -2994,9 +3378,12 @@ mod tests {
             .map(|i| signed_supabase_row(&seed, &format!("203.0.113.{}:33702", i + 1), ts).1)
             .collect();
         let body = serde_json::Value::Array(rows).to_string();
-        let discovered = parse_supabase_gateway_list(&body);
-        assert_eq!(discovered.len(), 6);
-        let merged = merge_gateway_entries(&gateway_entry(), &discovered);
+        let discovered = parse_supabase_gateway_list(&body, ts + 1_000);
+        // Only the first 4 verified rows are adopted; the merge then caps the
+        // discovered list at 4 + kasou = 5.
+        assert_eq!(discovered.len(), DIRECTORY_FETCH_LIMIT);
+        let discovered_tuples = tuples(&discovered);
+        let merged = merge_gateway_entries(&gateway_entry(), &discovered_tuples);
         assert_eq!(merged.len(), 5);
         assert_eq!(merged.last().unwrap(), &gateway_entry());
         let expected_first: Vec<String> = (0..4)

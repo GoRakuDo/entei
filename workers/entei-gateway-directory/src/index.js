@@ -364,6 +364,10 @@ async function handleGateways(env, nowMs) {
           addr: record.addr,
           pubkeyHex: record.pubkeyHex.toLowerCase(),
           lastSeen: record.lastSeen,
+          // The signed payload is returned too so clients can re-verify an
+          // entry (including a cached one) instead of trusting the Worker.
+          ts: record.ts,
+          sig: record.sig,
         });
       }
     }

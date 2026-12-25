@@ -1124,11 +1124,18 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 #### Supabase 住所録（メイン）
 
 - Project URL `https://ushjtekmysswkumzqvwn.supabase.co`、REST base は `{URL}/rest/v1`。
-  認証は publishable anon key（公開可・コード埋め込み前提）。RLS は anon に
-  SELECT / INSERT / UPDATE を許可し **DELETE は不許可**。
+  認証は publishable anon key（公開可・コード埋め込み前提）。RLS は anon/authenticated に
+  SELECT / INSERT / UPDATE を許可し **DELETE は不許可**（GRANT も select/insert/update のみ）。
+  テーブル・RLS・GRANT・インデックス・トリガーの DDL は
+  `supabase/migrations/20261225000000_gateways.sql` に固定（2026-12 に本番へ適用済み）。
 - テーブル `public.gateways`：`pubkey text PK`（小文字 hex64＝ノードの生 Ed25519 公開鍵）、
   `addr text`、`ts bigint`（epoch ms）、`sig text`（hex128）、
   `last_seen timestamptz`（default now()、インデックスあり）。
+- **サーバー側ガード（`gateways_guard` トリガー）**: INSERT/UPDATE 時に
+  `pubkey` 64 小文字 hex / `sig` 128 小文字 hex / `addr` 3..300 文字 / `ts > 0` を検査し、
+  `last_seen` を常に `to_timestamp(ts/1000)` で上書きする（`last_seen` だけを偽装した並び替え不可）。
+  UPDATE で `ts` を過去へ戻すことも拒否（anon が他人の行を沈めて `ORDER BY last_seen` から
+  追い出せない）し、`ts` が現在より 5 分超未来も拒否する。
 - **announce（upsert）**: `POST {REST}/gateways`、
   headers `apikey: <anon>` / `Authorization: Bearer <anon>` /
   `content-type: application/json` / `Accept-Encoding: gzip` /
@@ -1136,21 +1143,28 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   body は `{ pubkey, addr, ts, sig, last_seen }`（`last_seen` は `ts` の RFC 3339 UTC 表記）。
   署名は Worker と同じ `entei-gateway-directory:v1` ドメインの
   `"<pubkey>|<addr>|<ts>"`（freenet-crypto フレーミング）。
-- **取得**: `GET {REST}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=4`。
+- **取得**: `GET {REST}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=50`。
   headers は同じ（`apikey` / `Authorization` / `Accept-Encoding: gzip`）。
+  50 行取得し、検証を通った先頭 **4 件**だけを採用する（攻撃者の行で 4 枠が埋まらない）。
 - **クライアント側署名検証が信頼境界**: Supabase は anon 書込みをサーバー検証しないため、
-  取得した各行の `sig` を Ed25519 で検証し（`freenet_identity::verify_gateway_announcement`）、
-  通った行だけを採用する。不正な署名・改ざん・小文字 hex 以外の行はスキップ。
+  取得した各行について (1) `pubkey` 64 小文字 hex・`sig` 128 小文字 hex・`addr` 形状、
+  (2) **`ts` 鮮度窓**（`now - 24h <= ts <= now + 5min`、古い行は棄却）、
+  (3) **`last_seen` と `ts` の整合**（RFC 3339 を ms に直して差 2 秒以内。announce は同じ ms から
+  `last_seen` を書く）、(4) Ed25519 署名検証（`freenet_identity::verify_gateway_announcement`）を
+  すべて通した行だけを採用する。不正な署名・鮮度外・`last_seen` 不一致・小文字 hex 以外はスキップ。
 - **24h ローカルキャッシュ**: 取得結果を `app_data_dir/freenet-gateway-cache.json` に
   永続化し（プロセス内メモリコピーも併用）、24h 以内はキャッシュを優先する
-  （L0 キャッシュ）。期限切れ・キャッシュ無し・失敗時に再取得。失敗はキャッシュしない。
+  （L0 キャッシュ）。キャッシュの各エントリには `ts` / `sig` も保存し、**読み出し時にも
+  形状と Ed25519 署名を再検証**して改ざんキャッシュを弾く（未署名の旧 Worker 応答は
+  キャッシュに永続化されない）。期限切れ・キャッシュ無し・失敗時に再取得。失敗はキャッシュしない。
+  TTL 判定は `0 <= now - fetched_at < 24h`（時計巻き戻しは fresh 扱いしない）。
 
 #### Worker エンドポイント（保険フォールバック: `https://entei-fnaddress.gorakudo.org`）
 
 | メソッド・パス | 内容 |
 | --- | --- |
 | `POST /announce` | body JSON `{ nodeId, addr, pubkeyHex, reachable, ts, sig }`。`nodeId` は **64 lowercase hex で `pubkeyHex` と一致必須**（ノードの素の Ed25519 公開鍵）、`pubkeyHex` は 64 lowercase hex、`addr` は `host:port`（IPv4/ホスト名、port 1-65535、`reachable: true` のとき必須）、`reachable` は boolean、`ts` は非負数、`sig` は 128 lowercase hex（Ed25519 64 バイト署名）。16 進は **小文字のみ受付**（大文字は署名検証前に 400 でフィールド名付き拒否）。 |
-| `GET /gateways` | `{ "gateways": [{ addr, pubkeyHex, lastSeen }], "updatedAt": now }`。TTL 内の `reachable: true` のみ、`lastSeen` 降順、最大 **16 件**、`Cache-Control: public, max-age=30`。 |
+| `GET /gateways` | `{ "gateways": [{ addr, pubkeyHex, lastSeen, ts, sig }], "updatedAt": now }`。TTL 内の `reachable: true` のみ、`lastSeen` 降順、最大 **16 件**、`Cache-Control: public, max-age=30`。`ts`/`sig` は announce 署名の再検証用（クライアントは Worker 応答も Supabase と同じ基準で検証し、キャッシュにも `ts`/`sig` を保存する）。 |
 | `GET /health` | `{ ok: true }` |
 | `OPTIONS *` | CORS プリフライト（`Access-Control-Allow-Origin: *`） |
 

@@ -217,7 +217,8 @@ describe("announce → gateways", () => {
     const id = await makeIdentity();
     const kv = fakeKv();
     const env = { ENTEI_GW_KV: kv };
-    const res = await handleRequest(announceRequest(await signedBody(id)), env, NOW);
+    const signed = await signedBody(id);
+    const res = await handleRequest(announceRequest(signed), env, NOW);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, stored: true, ip: null });
     // Stored under `gw:` only (listing prefix), not `gateway:`.
@@ -227,7 +228,13 @@ describe("announce → gateways", () => {
     expect(listRes.headers.get("cache-control")).toBe("public, max-age=30");
     const body = await listRes.json();
     expect(body.gateways).toEqual([
-      { addr: "192.168.100.46:33702", pubkeyHex: id.pubkeyHex, lastSeen: NOW },
+      {
+        addr: "192.168.100.46:33702",
+        pubkeyHex: id.pubkeyHex,
+        lastSeen: NOW,
+        ts: signed.ts,
+        sig: signed.sig,
+      },
     ]);
     expect(body.updatedAt).toBe(NOW + 1000);
     expect(listRes.headers.get("access-control-allow-origin")).toBe("*");
@@ -327,8 +334,9 @@ describe("announce → gateways", () => {
     const env = { ENTEI_GW_KV: kv };
 
     // Victim registers.
+    const victimSigned = await signedBody(victim);
     expect(
-      (await handleRequest(announceRequest(await signedBody(victim)), env, NOW)).status,
+      (await handleRequest(announceRequest(victimSigned), env, NOW)).status,
     ).toBe(200);
 
     // Attacker announces the victim's nodeId with the victim's pubkey but
@@ -349,7 +357,13 @@ describe("announce → gateways", () => {
     // Victim's entry is untouched.
     const body = await (await handleRequest(getGateways(), env, NOW + 3)).json();
     expect(body.gateways).toEqual([
-      { addr: "192.168.100.46:33702", pubkeyHex: victim.pubkeyHex, lastSeen: NOW },
+      {
+        addr: "192.168.100.46:33702",
+        pubkeyHex: victim.pubkeyHex,
+        lastSeen: NOW,
+        ts: victimSigned.ts,
+        sig: victimSigned.sig,
+      },
     ]);
   });
 
