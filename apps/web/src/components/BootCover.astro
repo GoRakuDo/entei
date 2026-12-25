@@ -107,6 +107,13 @@ const { waitForAppReady = false } = Astro.props;
     color: oklch(85.99% 0.071 282.16deg);
   }
 
+  /* Desktop only: the loading caption is toned down; mobile keeps its size. */
+  @media (min-width: 768px) {
+    .entei-boot-cover__loading {
+      font-size: 1.125rem;
+    }
+  }
+
   .entei-boot-cover__dot {
     display: inline-block;
     opacity: 1;
