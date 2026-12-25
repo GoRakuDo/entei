@@ -20,8 +20,12 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 ## 現在のキー
 
 ```
-97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C
+CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi
 ```
+
+（v2: `POST_DOMAIN` を `entei timeline post v2` に上げてキー回転。v1 の
+`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` は grow-set に混入した
+デバッグ用プローブ投稿を削除できないため廃止した。）
 
 ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
 

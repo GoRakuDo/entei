@@ -167,9 +167,9 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。このコントラクトは parameters を使わない（空）ため、タイムラインは単一のインスタンスキーを持つ。
 
-**現在のキー: `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`**
+**現在のキー: `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`**（v2: `POST_DOMAIN` を `entei timeline post v2` に上げたキー回転）
 
-（以前の `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` は、§6.1 のバイト上限をコントラクトに入れた時点で**廃止**した。旧キーに残っているデータは smoke テストのみだったため、切り離してよい。）
+（以前の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` は grow-set のタイムラインに混入したデバッグ用プローブ投稿（`@yosia` / `post 99`）を契約上削除できないため廃止した。旧インスタンスはどのアプリも読まない。同じ理由でそれ以前の `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も廃止済み。）
 
 ```bash
 # WASM をビルドしてキーを確認する
@@ -410,7 +410,7 @@ Freenet 側の専用クレートは **`freenet-crypto = "=0.1.0"`**（`crates/fr
 **署名対象（canonical payload）** — JSON ではなく長さ前置の決定的バイト列:
 
 ```text
-domain  = b"entei timeline post v1"
+domain  = b"entei timeline post v2"
 payload = u32be len(id)      || id
         || u64be created_at
         || u32be len(author)  || author
@@ -426,7 +426,7 @@ payload = u32be len(id)      || id
 
 1. `pubkey` が `VerifyingKeySet::from_bytes` で復号できる（正準エンコード）。
 2. `author == base58(key_set_id(b"entei identity v1", &keys))`。
-3. `sig` が `SignatureSet::from_bytes` で復号でき、`keys.verify_exact(&REQUIRED_ALGS, b"entei timeline post v1", &payload, &sigs)` が通る。
+3. `sig` が `SignatureSet::from_bytes` で復号でき、`keys.verify_exact(&REQUIRED_ALGS, b"entei timeline post v2", &payload, &sigs)` が通る。
 4. `id == hex(blake3(author ‖ created_at_be ‖ message))`（id を正準化）。
 5. バイト上限: `message <= 360`、`handle <= 64`、`author <= 64`、`pubkey_hex <= 128`、`sig_hex <= 512`。
 6. 既存の `MAX_POSTS` / id 一意性 / 非空チェックはそのまま。
@@ -606,8 +606,8 @@ payload = u32be len(id)      || id
 | `apps/web/src/components/home/TimelineFeed.tsx` | 投稿時: status 確認 → 未解錠なら `freenet_publish_no_identity` でスキップ → `freenet_timeline_sign_post` → wire をそのまま publish |
 | `apps/web/src/i18n/**` | `identityCreateFailed` / `identityUnlockFailed`（ja/en/id） |
 
-**キー回転**: 旧 `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` → 新
-**`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`**（WASM・`freenet_node.rs` 2 箇所・`freenet-timeline.ts`・`freenet-timeline.test.ts`・本ドキュメント §6.4・`wasm/README.md`）。
+**キー回転**: 旧 `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` → `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` → v2
+**`CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`**（WASM・`freenet_node.rs` 2 箇所・`freenet-timeline.ts`・`freenet-timeline.test.ts`・本ドキュメント §6.4・`wasm/README.md`）。v2 では `POST_DOMAIN` を `entei timeline post v2` に上げ、正当なローカル投稿は新契約へ再署名して移行する。
 
 **実測 E2E（実ノード）**: `freenet.exe local` v0.2.178（127.0.0.1:7519、一時ディレクトリ、psmux で起動）に対し、`@freenetorg/freenet-stdlib` の WebSocket クライアントで:
 

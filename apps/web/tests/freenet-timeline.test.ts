@@ -600,12 +600,13 @@ describe('extractUpdateBytes', () => {
 
 describe('constants', () => {
   it('pins the published contract instance id', () => {
-    // Rotated when the contract gained its signature/identity fields (a code
-    // change rotates the key — docs §6.4, §10.6). The old keys were
-    // `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` and
-    // `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`; both are retired.
+    // Rotated with the v2 contract (POST_DOMAIN v1 → v2): a code change rotates
+    // the key (docs §6.4, §10.6). The old keys were
+    // `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`,
+    // `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` and
+    // `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`; all are retired.
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+      'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi',
     );
   });
 
@@ -704,12 +705,14 @@ interface ScriptedSocket {
 function scriptedNode(options: {
   failAttempts?: number;
   failUpdates?: number;
+  failSubscribes?: number;
   posts?: FreenetPost[];
 } = {}) {
   const sockets: ScriptedSocket[] = [];
   const posts = [...(options.posts ?? [])];
   const failAttempts = options.failAttempts ?? 0;
   let updatesToFail = options.failUpdates ?? 0;
+  let subscribesToFail = options.failSubscribes ?? 0;
   const factory: FreenetConnectionFactory = (_url, handler) => {
     const socket: ScriptedSocket = {
       handler,
@@ -731,6 +734,10 @@ function scriptedNode(options: {
       },
       subscribe: async () => {
         socket.subscribeCalls += 1;
+        if (subscribesToFail > 0) {
+          subscribesToFail -= 1;
+          throw new Error('contract CLjr not found after exhaustive search');
+        }
       },
       update: async (request: unknown) => {
         socket.updateCalls += 1;
@@ -801,7 +808,12 @@ describe('FreenetTimelineClient — reconnect loop', () => {
   });
 
   function build(
-    options: { failAttempts?: number; failUpdates?: number; posts?: FreenetPost[] } = {},
+    options: {
+      failAttempts?: number;
+      failUpdates?: number;
+      failSubscribes?: number;
+      posts?: FreenetPost[];
+    } = {},
   ) {
     const node = scriptedNode(options);
     const statuses: FreenetConnectionStatus[] = [];
@@ -1025,6 +1037,51 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     expect(stored).toEqual([]);
   });
 
+  it('treats a locally hosted contract as online when the network subscribe finds no peer', async () => {
+    const { client, sockets, statuses, posts } = build({
+      failSubscribes: 1,
+      posts: [post({ id: 'remote-before-rotation' })],
+    });
+    const received: FreenetPost[] = [];
+    // Subscribe's NETWORK op rejects (no peer hosts the new contract yet), but
+    // the local GET answers: the session is usable and the feed goes online.
+    expect(await client.subscribe((items) => received.push(...items))).toBe(true);
+    expect(client.isConnected).toBe(true);
+    expect(statuses).toEqual(['online']);
+    expect(received.map((item) => item.id)).toEqual(['remote-before-rotation']);
+    // Publishing works immediately (this is what propagates the contract).
+    expect(await client.publishPost(post({ id: 'local-after-rotation' }))).toBe(true);
+    expect(sockets[0]?.updateCalls).toBe(1);
+    expect(posts.map((item) => item.id)).toContain('local-after-rotation');
+  });
+
+  it('stays offline when both the subscribe and the local fallback GET fail', async () => {
+    const factory: FreenetConnectionFactory = (_url, handler) => {
+      handler.onOpen();
+      return {
+        get: async () => {
+          throw new Error('contract not hosted locally');
+        },
+        subscribe: async () => {
+          throw new Error('contract CLjr not found after exhaustive search');
+        },
+        update: async () => ({ summary: [] }),
+        disconnect: async () => {},
+      } as unknown as FreenetConnection;
+    };
+    const statuses: FreenetConnectionStatus[] = [];
+    const client = new FreenetTimelineClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: factory,
+      onStatus: (status) => statuses.push(status),
+    });
+    clients.push(client);
+    expect(await client.subscribe(() => {})).toBe(false);
+    expect(statuses).toEqual(['offline']);
+    // The backoff retry is still armed.
+    expect(jest.getTimerCount()).toBe(1);
+  });
+
   it('records publish success and failure (with reason) in the trace journal', async () => {
     resetTraceState();
     const { client } = build({ failAttempts: 1 });
@@ -1106,12 +1163,17 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     expect(sockets[1]?.subscribeCalls).toBe(1);
   });
 
-  it('closes the socket it drops when the node reports an error', async () => {
+  it('treats a host error frame as request-level and keeps the session alive', async () => {
     const { client, sockets } = build({ posts: [] });
     expect(await client.subscribe(() => {})).toBe(true);
     sockets[0]?.handler.onErr?.({ cause: 'host error' });
+    // The socket stays open and connected: a failed request does not kill the
+    // session (the transport close is the only session-loss signal).
+    expect(client.isConnected).toBe(true);
+    expect(sockets[0]?.closed).toBe(false);
+    // A later transport close still drops the session and re-arms the retry.
+    sockets[0]?.handler.onClose?.(1006, 'node went away');
     expect(client.isConnected).toBe(false);
-    expect(sockets[0]?.closed).toBe(true);
   });
 
   it('stops the 60 s reconciliation loop when the node drops the socket', async () => {

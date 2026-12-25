@@ -100,6 +100,7 @@ import {
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
 import {
+  FREENET_TIMELINE_CONTRACT_ID,
   FreenetTimelineClient,
   createLocalStoragePendingStore,
   freenetPostToTimelinePost,
@@ -108,6 +109,10 @@ import {
   utf8Length,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
+import {
+  createLocalStorageMigrationStore,
+  migrateLocalPostsToContract,
+} from '@/features/timeline/freenet-migration';
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
   fetchFreenetIdentityStatus,
@@ -379,6 +384,9 @@ export default function TimelineFeed({
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
   const freenetRef = useRef<FreenetTimelineClient | null>(null);
+  // One migration attempt per mount; the persisted marker makes a second
+  // launch a no-op for the posts already carried over.
+  const migrationStartedRef = useRef(false);
   const rootRef = useRef<HTMLElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   // Posts the reader has not accepted yet. The snapshot is the parked payload;
@@ -693,6 +701,28 @@ export default function TimelineFeed({
   // whole session. Nothing here blocks the feed or raises an error: the local
   // timeline is the fallback at every step, and the only record is the trace.
   useEffect(() => {
+    /**
+     * Carry this device's local posts into the CURRENT timeline contract once
+     * the session is live. The contract is a grow-set, so a version rotation
+     * (v1 → v2) needs the user's own posts re-signed and republished; the
+     * persisted marker per contract id makes this a no-op after the first
+     * successful hand-off.
+     */
+    const startLocalPostMigration = () => {
+      if (migrationStartedRef.current) return;
+      migrationStartedRef.current = true;
+      void migrateLocalPostsToContract({
+        contractId: FREENET_TIMELINE_CONTRACT_ID,
+        readLocalPosts: async () => (await loadTimelineState()).posts,
+        fetchStatus: fetchFreenetIdentityStatus,
+        signPost: signFreenetPost,
+        publishPost: (signed) =>
+          freenetRef.current?.publishPost(signed) ?? Promise.resolve(false),
+        markerStore: createLocalStorageMigrationStore(),
+      }).then((result) => {
+        trace('home', 'freenet_migrate_local_posts', { ...result });
+      });
+    };
     const client = new FreenetTimelineClient({
       onStatus: (status) => {
         trace(
@@ -700,6 +730,7 @@ export default function TimelineFeed({
           status === 'online' ? 'freenet_ready' : 'freenet_offline',
           {},
         );
+        if (status === 'online') startLocalPostMigration();
       },
       // Durable queue: a post made while the timeline client is offline (or
       // the node has not joined the ring yet) is signed already and survives

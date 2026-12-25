@@ -118,7 +118,12 @@ pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
 pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
 
 /// Domain for the post signature (see [`post_signing_payload`]).
-pub const POST_DOMAIN: &[u8] = b"entei timeline post v1";
+///
+/// v2 rotates the contract key (BLAKE3(code_hash) is baked into the instance
+/// id): the v1 timeline accumulated a debug probe post, and a grow-set contract
+/// has no delete operation, so v2 is a fresh, empty timeline that accepts only
+/// re-signed posts.
+pub const POST_DOMAIN: &[u8] = b"entei timeline post v2";
 
 /// One timeline post, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

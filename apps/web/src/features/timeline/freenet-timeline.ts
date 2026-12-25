@@ -77,7 +77,7 @@ import { trace } from '@/features/trace/trace-logger';
 
 /** The published timeline contract instance (see docs §6.4). */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+  'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi';
 
 /**
  * Contract-side byte caps, re-exported from their single source
@@ -768,11 +768,13 @@ export class FreenetTimelineClient {
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
       onErr: (response) => {
+        // A host-level ERROR frame is per-request (contract not found, a
+        // rejected delta, a rate limit): the socket is still open and usable,
+        // e.g. the subscribe network op rejects while the local node continues
+        // to serve the contract. Only `onClose` ends the session; tearing down
+        // here also dropped the very socket the local-GET fallback needs.
         holder.error = `host error: ${freenetErrorReason(response)}`;
-        if (!isCurrent()) return;
-        // A host-level error means the session is no longer trustworthy: the
-        // same backoff path owns recovery, so the reader sees nothing.
-        this.handleConnectionLost(holder.error);
+        trace('home', 'freenet_ws_host_error', { reason: holder.error });
       },
     };
   }
@@ -1008,18 +1010,45 @@ export class FreenetTimelineClient {
     const startedAt = Date.now();
     try {
       await api.subscribe(new SubscribeRequest(key, []));
+      trace('home', 'freenet_ws_subscribe', {
+        ok: true,
+        ms: Date.now() - startedAt,
+      });
     } catch (error) {
       trace('home', 'freenet_ws_subscribe', {
         ok: false,
         ms: Date.now() - startedAt,
         reason: freenetErrorReason(error),
       });
-      return false;
+      // The stdlib `subscribe` promise rejects when the NETWORK subscribe op
+      // cannot find a peer hosting the contract — but the local node still
+      // hosts it and already registered our listener before starting that
+      // network op. This is the ordinary state right after a contract rotation
+      // (no peer has the new instance yet) and used to pin the feed offline
+      // for the whole session, blocking the very publish that would propagate
+      // the contract. A local GET is the decisive check: if the node answers
+      // with a state, the session is usable (publish/migrate now, reconcile
+      // with the 60 s re-GET).
+      const fallbackStartedAt = Date.now();
+      try {
+        const response = await this.enqueueGet();
+        const posts = parseFreenetState(response.state);
+        trace('home', 'freenet_ws_subscribe', {
+          ok: true,
+          ms: Date.now() - fallbackStartedAt,
+          fallback: 'local-get',
+          localPosts: posts.length,
+        });
+      } catch (fallbackError) {
+        trace('home', 'freenet_ws_subscribe', {
+          ok: false,
+          ms: Date.now() - fallbackStartedAt,
+          fallback: 'local-get',
+          reason: freenetErrorReason(fallbackError),
+        });
+        return false;
+      }
     }
-    trace('home', 'freenet_ws_subscribe', {
-      ok: true,
-      ms: Date.now() - startedAt,
-    });
     this.subscribed = true;
     // Healthy again: the next failure starts over at 1 s.
     this.attempt = 0;

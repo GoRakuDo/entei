@@ -1160,7 +1160,15 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C";
+const TIMELINE_CONTRACT_ID: &str = "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi";
+
+/// Retired timeline contract instances purged from the local node store at
+/// startup. The timeline is a grow-set (state can only be unioned), so the v1
+/// instance that collected a debug probe post (`@yosia` / `post 99`) cannot be
+/// cleaned by an update; the contract was rotated to v2 and this old instance's
+/// state, index row and WASM blob are deleted so no old-key data remains.
+const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] =
+    &["97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C"];
 
 /// The contract's initial state: an empty timeline (`[]`), matching
 /// `crates/entei-freenet-contract/initial_state.json`.
@@ -1800,6 +1808,11 @@ async fn run(
                 .await
                 .map_err(|error| anyhow::anyhow!("node executor: {error}"))?;
 
+        // Purge retired timeline instances first: their grow-set state cannot
+        // delete an old probe post, so the old instance's state, index row and
+        // WASM blob are removed from this node's store. Idempotent (no-op on a
+        // clean store).
+        purge_retired_contracts(app, &mut executor).await;
         // Host the timeline contract before the client API starts serving.
         host_timeline_contract(app, &mut executor).await;
         // The profile instance belongs to this device's identity, so it can only be
@@ -1975,6 +1988,26 @@ async fn host_timeline_contract(app: &AppHandle, executor: &mut freenet::local_n
                 app,
                 "contract_id_invalid",
                 serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID, "error": error }),
+            ),
+        }
+    }
+}
+
+/// Remove retired contract instances from the local node store. A grow-set
+/// contract has no delete operation, so rotation + local purge is how the old
+/// instance (and the debug probe post it contained) leaves no trace.
+async fn purge_retired_contracts(app: &AppHandle, executor: &mut freenet::local_node::Executor) {
+    for contract_id in RETIRED_TIMELINE_CONTRACT_IDS {
+        match freenet::local_node::remove_retired_contract(executor, contract_id).await {
+            Ok(removed) => report(
+                app,
+                "retired_contract_purged",
+                serde_json::json!({ "contract_id": contract_id, "removed": removed }),
+            ),
+            Err(error) => report(
+                app,
+                "retired_contract_purge_failed",
+                serde_json::json!({ "contract_id": contract_id, "error": error }),
             ),
         }
     }
@@ -3228,7 +3261,7 @@ mod tests {
         // empty.
         assert_eq!(
             TIMELINE_CONTRACT_ID,
-            "97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C"
+            "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi"
         );
         // The id must parse as the node's own key type: a typo would otherwise
         // only surface as a probe failure at runtime.
@@ -3388,6 +3421,100 @@ mod tests {
             matches!(outcome.1, HostOutcome::AlreadyHosted),
             "after the PUT the probe must report the contract hosted, got {:?}",
             outcome.1
+        );
+    }
+
+    /// A retired timeline instance is purged from a real local-node store:
+    /// state, params, hosting metadata, index row and its WASM blob are gone,
+    /// and a second purge is a no-op. This is how the v1 contract (which held
+    /// the debug probe post) leaves no trace after the v2 rotation.
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn retired_contract_is_purged_from_a_real_local_node_store() {
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-freenet-retire-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let (hosted_after_put, removed_first, removed_second, hosted_after_purge) =
+            tauri::async_runtime::block_on(async {
+                let mut args = ConfigArgs::default();
+                args.mode = Some(OperationMode::Local);
+                args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+                args.ws_api.ws_api_port = Some(NODE_PORT);
+                args.config_paths.config_dir = Some(dirs.config.clone());
+                args.config_paths.data_dir = Some(dirs.data.clone());
+                args.config_paths.log_dir = Some(dirs.log.clone());
+                let config = args
+                    .build()
+                    .await
+                    .expect("local config must build offline");
+                let mut executor =
+                    freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                        .await
+                        .expect("local executor must build");
+
+                let put = host_timeline_contract_on(&mut executor).await;
+                let hosted_after_put = matches!(put, HostOutcome::Put { .. });
+                let removed_first = freenet::local_node::remove_retired_contract(
+                    &mut executor,
+                    TIMELINE_CONTRACT_ID,
+                )
+                .await
+                .expect("purge must not error");
+                let removed_second = freenet::local_node::remove_retired_contract(
+                    &mut executor,
+                    TIMELINE_CONTRACT_ID,
+                )
+                .await
+                .expect("a second purge must be a no-op");
+                let hosted_after_purge = freenet::local_node::contract_is_hosted(
+                    &mut executor,
+                    TIMELINE_CONTRACT_ID,
+                )
+                .await
+                .expect("hosted probe must answer");
+                (
+                    hosted_after_put,
+                    removed_first,
+                    removed_second,
+                    hosted_after_purge,
+                )
+            });
+
+        // No old-key data is left behind: the state row is gone, so the wasm
+        // blob cannot still be referenced from the store.
+        let contracts_dir = dirs.data.join("contracts");
+        let leftover_blobs: Vec<String> = std::fs::read_dir(&contracts_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().to_string())
+                    .filter(|name| name.ends_with(".wasm"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(hosted_after_put, "a cold node must be PUT to");
+        assert!(removed_first, "the hosted instance must be purged");
+        assert!(!removed_second, "a second purge must be idempotent (no-op)");
+        assert!(
+            !hosted_after_purge,
+            "the contract must no longer be hosted after the purge"
+        );
+        assert!(
+            leftover_blobs.is_empty(),
+            "the retired instance's WASM blob must be removed, found {leftover_blobs:?}"
         );
     }
     /// The end-to-end proof for the profile contract (docs §10.5 完了条件):
