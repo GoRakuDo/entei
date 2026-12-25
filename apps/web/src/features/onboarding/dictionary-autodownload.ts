@@ -24,7 +24,7 @@
  * Lanjutkan still exits home.
  */
 import { listen } from '@tauri-apps/api/event';
-import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
+import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
 
 export const DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND =
@@ -139,7 +139,7 @@ function emitDone(): void {
 }
 
 export const dictionaryAutodownloadClient: DictionaryAutodownloadClient = {
-  supported: () => isTauri() && !isAndroid(),
+  supported: () => isTauri(),
 
   probe: async () => {
     if (!dictionaryAutodownloadClient.supported()) {
