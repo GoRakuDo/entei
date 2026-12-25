@@ -645,3 +645,14 @@ fn author_id_is_base58_of_key_set_id() {
     assert!(author.len() >= 43 && author.len() <= 44);
     assert!(author.len() <= MAX_AUTHOR_BYTES);
 }
+
+#[test]
+fn print_new_instance_id() {
+    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+    let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
+    let code = ContractCode::from(wasm);
+    for params in [b"".as_slice(), b"entei-timeline-v2".as_slice()] {
+        let id = ContractInstanceId::from_params_and_code(Parameters::from(params.to_vec()), code.clone());
+        println!("PARAMS={:?} ID={}", core::str::from_utf8(params).unwrap(), id);
+    }
+}

@@ -584,6 +584,14 @@ export interface Dictionary {
     title: string;
     sizeLabel: string;
     sizeDescription: string;
+    statusTitle: string;
+    statusOnline: string;
+    statusOffline: string;
+    statusPeers: string;
+    statusPending: string;
+    statusLastPublish: string;
+    statusNever: string;
+    statusFailed: string;
   };
   playerPage: {
     title: string;

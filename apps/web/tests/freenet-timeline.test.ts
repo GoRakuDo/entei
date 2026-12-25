@@ -27,13 +27,16 @@ import {
   FREENET_TIMELINE_RECONNECT_MAX_MS,
   FREENET_TIMELINE_REFRESH_MS,
   FreenetTimelineClient,
+  createLocalStoragePendingStore,
   extractUpdateBytes,
+  freenetErrorReason,
   freenetPostToTimelinePost,
   freenetReconnectDelay,
   mergeFeedPosts,
   mergeRemotePosts,
   parseFreenetState,
   parseSignedFreenetPost,
+  readPendingFreenetPublishes,
   resolveFreenetTimelineWsUrl,
   truncateUtf8,
   type FreenetConnection,
@@ -41,6 +44,12 @@ import {
   type FreenetConnectionStatus,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
+import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
+import {
+  applyFreenetPublishOutcome,
+  clearFreenetTransportStatus,
+  readFreenetTransportStatus,
+} from '@/features/timeline/freenet-transport-status';
 import {
   TIMELINE_POST_MAX_BYTES,
   type TimelinePost,
@@ -694,11 +703,13 @@ interface ScriptedSocket {
  */
 function scriptedNode(options: {
   failAttempts?: number;
+  failUpdates?: number;
   posts?: FreenetPost[];
 } = {}) {
   const sockets: ScriptedSocket[] = [];
-  const posts = options.posts ?? [];
+  const posts = [...(options.posts ?? [])];
   const failAttempts = options.failAttempts ?? 0;
+  let updatesToFail = options.failUpdates ?? 0;
   const factory: FreenetConnectionFactory = (_url, handler) => {
     const socket: ScriptedSocket = {
       handler,
@@ -721,8 +732,23 @@ function scriptedNode(options: {
       subscribe: async () => {
         socket.subscribeCalls += 1;
       },
-      update: async () => {
+      update: async (request: unknown) => {
         socket.updateCalls += 1;
+        if (updatesToFail > 0) {
+          updatesToFail -= 1;
+          throw new Error('contract rejected delta');
+        }
+        // Mirror the contract: a delta is a bare post object, merged by id.
+        // `UpdateT` stores the UpdateData in `data` (`update` is not a field).
+        const delta = (
+          request as { data?: { updateData?: { delta?: number[] } } }
+        ).data?.updateData?.delta;
+        if (Array.isArray(delta)) {
+          const post = JSON.parse(
+            new TextDecoder().decode(Uint8Array.from(delta)),
+          ) as FreenetPost;
+          if (!posts.some((item) => item.id === post.id)) posts.push(post);
+        }
         return { summary: [] };
       },
       disconnect: async () => {
@@ -730,7 +756,7 @@ function scriptedNode(options: {
       },
     } as unknown as FreenetConnection;
   };
-  return { sockets, factory };
+  return { sockets, posts, factory };
 }
 
 /** A stand-in for `window` so the wake listeners can be observed and fired. */
@@ -774,7 +800,9 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     jest.restoreAllMocks();
   });
 
-  function build(options: { failAttempts?: number; posts?: FreenetPost[] } = {}) {
+  function build(
+    options: { failAttempts?: number; failUpdates?: number; posts?: FreenetPost[] } = {},
+  ) {
     const node = scriptedNode(options);
     const statuses: FreenetConnectionStatus[] = [];
     const client = new FreenetTimelineClient({
@@ -924,18 +952,101 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     }
   });
 
-  it('publishes nothing while offline but keeps the retry armed', async () => {
-    const { client, sockets } = build({ failAttempts: 1 });
+  it('queues a post published while offline and flushes it on reconnect', async () => {
+    const { client, sockets, posts } = build({ failAttempts: 1 });
     expect(await client.subscribe(() => {})).toBe(false);
-    expect(await client.publishPost(post())).toBe(false);
+    const queued = post({ id: 'offline-1', message: 'written while offline' });
+    expect(await client.publishPost(queued)).toBe(false);
+    expect(client.pendingPublishCount).toBe(1);
     // No duplicate timer, and no reconciliation interval: it only exists while
     // a session does.
     expect(jest.getTimerCount()).toBe(1);
     jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
     await flush();
     expect(sockets).toHaveLength(2);
-    expect(await client.publishPost(post())).toBe(true);
+    // The queued post was sent during the reconnect (before the catch-up GET).
     expect(sockets[1]?.updateCalls).toBe(1);
+    expect(posts.map((item) => item.id)).toContain('offline-1');
+    expect(client.pendingPublishCount).toBe(0);
+    // A fresh publish now goes straight out and is verified by GET.
+    expect(await client.publishPost(post({ id: 'online-1' }))).toBe(true);
+    expect(sockets[1]?.updateCalls).toBe(2);
+  });
+
+  it('queues a post whose update the node rejected, and flushes it after reconnect', async () => {
+    const { client, sockets, posts } = build({ failUpdates: 1 });
+    expect(await client.subscribe(() => {})).toBe(true);
+    const rejected = post({ id: 'rejected-1', message: 'first try fails' });
+    expect(await client.publishPost(rejected)).toBe(false);
+    expect(client.pendingPublishCount).toBe(1);
+    // The socket is still up, but the retry is armed and the queue retries on
+    // the next reconnect/subscribe cycle.
+    expect(await client.refresh()).toBe(true);
+    expect(sockets.at(-1)?.updateCalls).toBeGreaterThanOrEqual(1);
+    expect(posts.map((item) => item.id)).toContain('rejected-1');
+    expect(client.pendingPublishCount).toBe(0);
+  });
+
+  it('persists the queue through a pendingStore and flushes it on the next launch', async () => {
+    const stored: FreenetPost[] = [];
+    const pendingStore = {
+      load: () => [...stored],
+      save: (entries: readonly FreenetPost[]) => {
+        stored.length = 0;
+        stored.push(...entries);
+      },
+    };
+    const first = scriptedNode({ failAttempts: 1 });
+    const firstClient = new FreenetTimelineClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: first.factory,
+      pendingStore,
+    });
+    clients.push(firstClient);
+    expect(await firstClient.subscribe(() => {})).toBe(false);
+    const postId = 'persisted-1';
+    expect(
+      await firstClient.publishPost(post({ id: postId, message: 'survives restart' })),
+    ).toBe(false);
+    expect(stored.map((item) => item.id)).toEqual([postId]);
+    firstClient.disconnect();
+
+    // A new client (next launch) loads the persisted queue and sends it on open.
+    const second = scriptedNode({ posts: [] });
+    const secondClient = new FreenetTimelineClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: second.factory,
+      pendingStore,
+    });
+    clients.push(secondClient);
+    expect(await secondClient.subscribe(() => {})).toBe(true);
+    expect(second.sockets[0]?.updateCalls).toBe(1);
+    expect(second.posts.map((item) => item.id)).toEqual([postId]);
+    expect(stored).toEqual([]);
+  });
+
+  it('records publish success and failure (with reason) in the trace journal', async () => {
+    resetTraceState();
+    const { client } = build({ failAttempts: 1 });
+    expect(await client.subscribe(() => {})).toBe(false);
+    const offline = post({ id: 'trace-offline', message: 'no node yet' });
+    expect(await client.publishPost(offline)).toBe(false);
+    const offlineEvent = getTraceRecent()
+      .filter((entry) => entry.event === 'freenet_ws_publish')
+      .at(-1);
+    expect(offlineEvent?.data.ok).toBe(false);
+    expect(offlineEvent?.data.queued).toBe(true);
+    expect(offlineEvent?.data.reason).toBe('offline');
+    expect(typeof offlineEvent?.data.ms).toBe('number');
+
+    jest.advanceTimersByTime(FREENET_TIMELINE_RECONNECT_BASE_MS);
+    await flush();
+    const flushedEvent = getTraceRecent()
+      .filter((entry) => entry.event === 'freenet_ws_publish')
+      .at(-1);
+    expect(flushedEvent?.data.postId).toBe('trace-offline');
+    expect(flushedEvent?.data.ok).toBe(true);
+    expect(flushedEvent?.data.flushed).toBe(true);
   });
 
   it('reports the offline transition exactly once, however many attempts fail', async () => {
@@ -1119,5 +1230,83 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     await jest.advanceTimersByTimeAsync(0);
     await expect(promise).resolves.toBe(true);
     expect(client.isConnected).toBe(true);
+  });
+});
+
+describe('pending publish store and error reasons', () => {
+  it('round-trips valid posts and drops unreadable entries (fail-closed)', () => {
+    const memory = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, value);
+      },
+    };
+    const store = createLocalStoragePendingStore(storage);
+    expect(store).not.toBeNull();
+    const valid = post({ id: 'pending-1' });
+    store?.save([valid]);
+    expect(store?.load().map((item) => item.id)).toEqual(['pending-1']);
+    expect(readPendingFreenetPublishes(store).map((item) => item.id)).toEqual([
+      'pending-1',
+    ]);
+
+    // A corrupt payload and an unsigned legacy post are both ignored.
+    memory.set(
+      'entei.freenet.pending-publishes.v1',
+      JSON.stringify([
+        { id: 'legacy', author: '@x', message: 'old', created_at: 1 },
+        valid,
+      ]),
+    );
+    expect(store?.load().map((item) => item.id)).toEqual(['pending-1']);
+    memory.set('entei.freenet.pending-publishes.v1', '{not json');
+    expect(store?.load()).toEqual([]);
+  });
+
+  it('returns null when no storage is available (memory-only queue)', () => {
+    expect(createLocalStoragePendingStore(null)).toBeNull();
+    expect(
+      readPendingFreenetPublishes(createLocalStoragePendingStore(null)),
+    ).toEqual([]);
+  });
+
+  it('describes Error / host-cause / string failures for the trace', () => {
+    expect(freenetErrorReason(new Error('request timeout'))).toBe(
+      'request timeout',
+    );
+    expect(freenetErrorReason({ cause: 'host refused' })).toBe('host refused');
+    expect(freenetErrorReason('raw string')).toBe('raw string');
+    expect(freenetErrorReason(new Error('x'.repeat(400))).length).toBeLessThanOrEqual(201);
+  });
+
+  it('records the last publish outcome for the settings status row', () => {
+    const failed = applyFreenetPublishOutcome(
+      {
+        postId: 'p-1',
+        ok: false,
+        queued: true,
+        flushed: false,
+        ms: 12,
+        reason: 'offline',
+      },
+      1_700_000_000_000,
+    );
+    expect(failed.lastPublishOk).toBe(false);
+    expect(failed.lastPublishError).toBe('offline');
+    expect(failed.lastPublishPostId).toBe('p-1');
+    expect(failed.lastPublishAt).toBe(1_700_000_000_000);
+
+    const succeeded = applyFreenetPublishOutcome(
+      { postId: 'p-2', ok: true, queued: false, flushed: true, ms: 8 },
+      1_700_000_001_000,
+    );
+    expect(succeeded.lastPublishOk).toBe(true);
+    expect(succeeded.lastPublishError).toBeNull();
+    // Never throws when storage is unavailable; always returns the shape.
+    expect(typeof readFreenetTransportStatus().lastPublishAt).toBe(
+      'number',
+    );
+    clearFreenetTransportStatus();
   });
 });

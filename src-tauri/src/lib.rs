@@ -230,6 +230,9 @@ pub fn run() {
             freenet_identity::freenet_identity_backup_sign,
             freenet_identity::freenet_identity_export_backup,
             freenet_identity::freenet_identity_import_backup,
+            // Local node diagnostics for the settings status row: online, peer
+            // count, listening address, uptime (native-encoding probe).
+            freenet_node::freenet_node_status,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).

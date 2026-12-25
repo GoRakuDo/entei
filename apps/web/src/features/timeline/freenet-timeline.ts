@@ -73,6 +73,7 @@ import {
   mergeTimelinePosts,
   type TimelinePost,
 } from './timeline-store';
+import { trace } from '@/features/trace/trace-logger';
 
 /** The published timeline contract instance (see docs §6.4). */
 export const FREENET_TIMELINE_CONTRACT_ID =
@@ -191,6 +192,28 @@ function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
 /** Lowercase hex of an even length (the encoding the Rust side emits). */
 function isLowerHex(value: string): boolean {
   return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
+}
+
+/**
+ * Human-readable failure reason for the trace journal: the message of an
+ * Error / a host `{ cause }` object / a string, clipped so a giant payload
+ * cannot bloat the log. Never throws (tracing is best-effort).
+ */
+export function freenetErrorReason(error: unknown): string {
+  let text = '';
+  try {
+    if (error instanceof Error) text = error.message;
+    else if (typeof error === 'string') text = error;
+    else if (error !== null && typeof error === 'object' && 'cause' in error) {
+      const cause = (error as { cause?: unknown }).cause;
+      text = typeof cause === 'string' ? cause : String(cause);
+    } else {
+      text = String(error);
+    }
+  } catch {
+    text = 'unknown error';
+  }
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
 /** Validate and narrow one wire post; `null` when a field is missing or out of
@@ -475,10 +498,99 @@ export type FreenetConnectionFactory = (
 /** Mutable slot so a socket's handler can recognise its own socket. */
 interface SocketHolder {
   socket: FreenetConnection | null;
+  /** Last transport reason (close code/reason or host error), for the trace. */
+  error?: string;
 }
 
 /** Session status, for trace only — never shown to the reader. */
 export type FreenetConnectionStatus = 'online' | 'offline';
+
+/**
+ * Outcome of one publish attempt, handed to `onPublish` so the caller (and
+ * the settings debug row) can show what happened without parsing the trace.
+ */
+export interface FreenetPublishOutcome {
+  postId: string;
+  /** The node accepted and stored the delta. */
+  ok: boolean;
+  /** The post is in the retry queue (it was offline or the update failed). */
+  queued: boolean;
+  /** True when this send came from the queue flush, not a direct publish. */
+  flushed: boolean;
+  ms: number;
+  /** Failure reason when `ok` is false. */
+  reason?: string;
+  /** Post-publish GET confirmation (null when the verify GET failed). */
+  saved?: boolean | null;
+}
+
+/** Key for the durable publish queue in localStorage. */
+export const FREENET_PENDING_PUBLISHES_KEY = 'entei.freenet.pending-publishes.v1';
+
+/** Minimal storage surface so tests can supply a fake without DOM globals. */
+export interface FreenetKeyValueStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/** Persistence port for the pending-publish queue. */
+export interface FreenetPendingStore {
+  load(): FreenetPost[];
+  save(posts: readonly FreenetPost[]): void;
+}
+
+/**
+ * localStorage-backed pending-publish queue (fail-closed: a broken/unreadable
+ * store yields an empty queue rather than throwing into the transport).
+ * Returns `null` outside a browser (or when the caller passes `null` explicitly),
+ * in which case the client keeps the queue in memory only.
+ */
+export function createLocalStoragePendingStore(
+  storage?: FreenetKeyValueStorage | null,
+): FreenetPendingStore | null {
+  const resolved =
+    storage !== undefined
+      ? storage
+      : typeof localStorage !== 'undefined'
+        ? localStorage
+        : null;
+  if (resolved === null) return null;
+  return {
+    load() {
+      try {
+        const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
+        if (raw === null) return [];
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        const posts: FreenetPost[] = [];
+        for (const item of parsed) {
+          const post = parseSignedFreenetPost(item);
+          if (post !== null) posts.push(post);
+        }
+        return posts;
+      } catch {
+        return [];
+      }
+    },
+    save(posts) {
+      try {
+        resolved.setItem(
+          FREENET_PENDING_PUBLISHES_KEY,
+          JSON.stringify(posts),
+        );
+      } catch {
+        // Storage unavailable/full: the queue stays in memory for this session.
+      }
+    },
+  };
+}
+
+/** Posts still waiting to be published, as persisted by the queue. */
+export function readPendingFreenetPublishes(
+  store: FreenetPendingStore | null = createLocalStoragePendingStore(),
+): FreenetPost[] {
+  return store === null ? [] : store.load();
+}
 
 export interface FreenetTimelineClientOptions {
   /** WebSocket endpoint; defaults to `resolveFreenetTimelineWsUrl()`. */
@@ -489,6 +601,14 @@ export interface FreenetTimelineClientOptions {
   createConnection?: FreenetConnectionFactory;
   /** Trace sink for the retry loop (`online` / `offline`). */
   onStatus?: (status: FreenetConnectionStatus) => void;
+  /**
+   * Durable queue for posts published while offline. Omitted/null = memory
+   * only (tests); the app passes a localStorage-backed store so a post made
+   * before the node joined the ring still publishes on the next launch.
+   */
+  pendingStore?: FreenetPendingStore | null;
+  /** Receives every publish outcome (direct or flushed), for the trace/UI. */
+  onPublish?: (outcome: FreenetPublishOutcome) => void;
 }
 
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
@@ -508,6 +628,10 @@ export class FreenetTimelineClient {
   private readonly contractId: string;
   private readonly createConnection: FreenetConnectionFactory;
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
+  private readonly pendingStore: FreenetPendingStore | null;
+  private readonly onPublish: ((outcome: FreenetPublishOutcome) => void) | null;
+  /** Signed posts waiting for a live session (survives reconnects). */
+  private pendingPublishes: FreenetPost[] = [];
   private api: FreenetConnection | null = null;
   /**
    * The socket of an in-flight `open()`. The stdlib fires `open` asynchronously,
@@ -549,6 +673,43 @@ export class FreenetTimelineClient {
     this.createConnection =
       options.createConnection ?? defaultConnectionFactory;
     this.onStatus = options.onStatus ?? null;
+    this.pendingStore = options.pendingStore ?? null;
+    this.onPublish = options.onPublish ?? null;
+    this.pendingPublishes = this.dedupePending(
+      this.pendingStore?.load() ?? [],
+    );
+  }
+
+  /** Deduplicate queued posts by id, keeping insertion order. */
+  private dedupePending(posts: readonly FreenetPost[]): FreenetPost[] {
+    const seen = new Set<string>();
+    const out: FreenetPost[] = [];
+    for (const post of posts) {
+      if (seen.has(post.id)) continue;
+      seen.add(post.id);
+      out.push(post);
+    }
+    return out;
+  }
+
+  /** Remember a signed post and persist it, unless it is already queued. */
+  private rememberPending(post: FreenetPost): void {
+    if (this.pendingPublishes.some((item) => item.id === post.id)) return;
+    this.pendingPublishes = [...this.pendingPublishes, post];
+    this.pendingStore?.save(this.pendingPublishes);
+  }
+
+  /** Drop a post from the queue (sent successfully) and persist. */
+  private forgetPending(postId: string): void {
+    const next = this.pendingPublishes.filter((item) => item.id !== postId);
+    if (next.length === this.pendingPublishes.length) return;
+    this.pendingPublishes = next;
+    this.pendingStore?.save(this.pendingPublishes);
+  }
+
+  /** Number of posts waiting for a live session (for the debug row). */
+  get pendingPublishCount(): number {
+    return this.pendingPublishes.length;
   }
 
   /** True once the socket is open and the contract key is built. */
@@ -582,15 +743,17 @@ export class FreenetTimelineClient {
       holder.socket === this.pendingSocket;
     return {
       onOpen: () => {
+        holder.error = undefined;
         if (!isCurrent()) return;
         this.settle(true);
       },
-      onClose: () => {
+      onClose: (code: number, reason: string) => {
+        holder.error = `close ${code}${reason ? `: ${reason}` : ''}`;
         if (!isCurrent()) return;
         // The node went away (or the port never accepted us): drop the session
         // so the next `loadState()` reports "offline" instead of hanging, and
         // let the retry loop bring it back.
-        this.handleConnectionLost();
+        this.handleConnectionLost(holder.error);
       },
       onContractPut: () => {},
       onContractGet: () => {},
@@ -604,11 +767,12 @@ export class FreenetTimelineClient {
       },
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
-      onErr: () => {
+      onErr: (response) => {
+        holder.error = `host error: ${freenetErrorReason(response)}`;
         if (!isCurrent()) return;
         // A host-level error means the session is no longer trustworthy: the
         // same backoff path owns recovery, so the reader sees nothing.
-        this.handleConnectionLost();
+        this.handleConnectionLost(holder.error);
       },
     };
   }
@@ -648,13 +812,15 @@ export class FreenetTimelineClient {
     const key = this.buildKey();
     if (key === null) return false;
 
+    const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetConnection | null = null;
+    let holder: SocketHolder | null = null;
     try {
       const opened = new Promise<boolean>((resolve) => {
         this.settleOpen = resolve;
       });
-      const holder: SocketHolder = { socket: null };
+      holder = { socket: null };
       api = this.createConnection(this.url, this.handler(holder));
       holder.socket = api;
       this.pendingSocket = api;
@@ -666,15 +832,26 @@ export class FreenetTimelineClient {
       });
       const ok = await Promise.race([opened, timeout]);
       if (!ok || this.disposed) {
+        const reason =
+          holder.error ?? (this.disposed ? 'disposed' : 'connect timeout');
         // Release the socket we opened: a timed-out attempt must not keep
         // half-open sockets piling up while the retry loop runs.
         void api.disconnect(new DisconnectRequest()).catch(() => undefined);
+        trace('home', 'freenet_ws_connect', {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason,
+        });
         return false;
       }
       this.api = api;
       this.key = key;
+      trace('home', 'freenet_ws_connect', {
+        ok: true,
+        ms: Date.now() - startedAt,
+      });
       return true;
-    } catch {
+    } catch (error) {
       if (api !== null) {
         try {
           void api.disconnect(new DisconnectRequest()).catch(() => undefined);
@@ -682,6 +859,11 @@ export class FreenetTimelineClient {
           // Already closed.
         }
       }
+      trace('home', 'freenet_ws_connect', {
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
       return false;
     } finally {
       if (api !== null && this.pendingSocket === api) this.pendingSocket = null;
@@ -706,10 +888,22 @@ export class FreenetTimelineClient {
   /** Current contract state as posts; `[]` when offline or unreadable. */
   async loadState(): Promise<FreenetPost[]> {
     if (!this.isConnected) return [];
+    const startedAt = Date.now();
     try {
       const response = await this.enqueueGet();
-      return parseFreenetState(response.state);
-    } catch {
+      const posts = parseFreenetState(response.state);
+      trace('home', 'freenet_ws_get', {
+        ok: true,
+        ms: Date.now() - startedAt,
+        posts: posts.length,
+      });
+      return posts;
+    } catch (error) {
+      trace('home', 'freenet_ws_get', {
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
       return [];
     }
   }
@@ -739,6 +933,8 @@ export class FreenetTimelineClient {
       this.scheduleReconnect();
       return false;
     }
+    await this.flushPending();
+    if (this.disposed) return false;
     this.emit(await this.loadState());
     return true;
   }
@@ -768,6 +964,8 @@ export class FreenetTimelineClient {
       this.scheduleReconnect();
       return false;
     }
+    await this.flushPending();
+    if (this.disposed) return false;
     this.emit(await this.loadState());
     return true;
   }
@@ -807,11 +1005,21 @@ export class FreenetTimelineClient {
     const api = this.api;
     const key = this.key;
     if (api === null || key === null) return false;
+    const startedAt = Date.now();
     try {
       await api.subscribe(new SubscribeRequest(key, []));
-    } catch {
+    } catch (error) {
+      trace('home', 'freenet_ws_subscribe', {
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
       return false;
     }
+    trace('home', 'freenet_ws_subscribe', {
+      ok: true,
+      ms: Date.now() - startedAt,
+    });
     this.subscribed = true;
     // Healthy again: the next failure starts over at 1 s.
     this.attempt = 0;
@@ -826,7 +1034,7 @@ export class FreenetTimelineClient {
    * the same backoff path; with no listener there is nothing to feed, so a
    * publish-only client stays quiet.
    */
-  private handleConnectionLost(): void {
+  private handleConnectionLost(reason?: string): void {
     const dropped = this.api;
     this.api = null;
     this.key = null;
@@ -844,6 +1052,9 @@ export class FreenetTimelineClient {
     // as stale (see `handler`), and a socket that errored without closing is
     // not left dangling.
     if (dropped !== null) {
+      trace('home', 'freenet_ws_disconnected', {
+        reason: reason ?? 'connection lost',
+      });
       try {
         void dropped.disconnect(new DisconnectRequest()).catch(() => undefined);
       } catch {
@@ -886,6 +1097,8 @@ export class FreenetTimelineClient {
     }
     // Resubscribed: the notifications that arrived while offline are gone, so
     // the whole state is read once (merges by id on the caller's side).
+    await this.flushPending();
+    if (this.disposed) return;
     this.emit(await this.loadState());
   }
 
@@ -928,10 +1141,16 @@ export class FreenetTimelineClient {
       void this.refresh();
     };
     window.addEventListener('online', online);
-    document.addEventListener('visibilitychange', wake);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', wake);
+    }
     this.wakeListeners = [
       () => window.removeEventListener('online', online),
-      () => document.removeEventListener('visibilitychange', wake),
+      () => {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', wake);
+        }
+      },
     ];
   }
 
@@ -961,30 +1180,154 @@ export class FreenetTimelineClient {
     this.refreshTimer = null;
   }
 
-  /** Publish one post as a delta. `false` means the write did not happen. */
+  /** Encode one signed post as the delta the contract accepts. */
+  private deltaFor(post: FreenetPost): UpdateData {
+    const payload = Array.from(
+      new TextEncoder().encode(JSON.stringify(post)),
+    );
+    return new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
+  }
+
+  /** Report one publish outcome to both the trace journal and the caller. */
+  private reportPublish(outcome: FreenetPublishOutcome): void {
+    trace('home', 'freenet_ws_publish', { ...outcome });
+    this.onPublish?.(outcome);
+  }
+
+  /**
+   * Confirm the post is in the contract state the node now serves. `null` means
+   * the verification GET itself failed (the update was still acknowledged).
+   */
+  private async verifySaved(postId: string): Promise<boolean | null> {
+    try {
+      const response = await this.enqueueGet();
+      return parseFreenetState(response.state).some((post) => post.id === postId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Publish one post as a delta. `false` means the write did not happen NOW —
+   * the signed post is queued and sent as soon as the session is live.
+   *
+   * The queue is what makes a post published while the node is not joined (or
+   * the socket is down) survive: previously the write was simply dropped and
+   * the author's post never reached the P2P timeline.
+   */
   async publishPost(post: FreenetPost): Promise<boolean> {
+    const startedAt = Date.now();
     const api = this.api;
     const key = this.key;
     if (api === null || key === null) {
-      // Offline: this write is NOT queued and is lost (the caller keeps it in
-      // the local store). Only the retry loop is restarted, so the NEXT write
-      // has a session to land on.
+      this.rememberPending(post);
       this.scheduleReconnect();
+      this.reportPublish({
+        postId: post.id,
+        ok: false,
+        queued: true,
+        flushed: false,
+        ms: Date.now() - startedAt,
+        reason: 'offline',
+      });
       return false;
     }
     try {
-      const payload = Array.from(
-        new TextEncoder().encode(JSON.stringify(post)),
-      );
-      const update = new UpdateData(
-        UpdateDataType.DeltaUpdate,
-        new DeltaUpdate(payload),
-      );
-      await api.update(new UpdateRequest(key, update));
-      return true;
-    } catch {
+      await api.update(new UpdateRequest(key, this.deltaFor(post)));
+    } catch (error) {
+      const reason = freenetErrorReason(error);
+      this.rememberPending(post);
       this.scheduleReconnect();
+      this.reportPublish({
+        postId: post.id,
+        ok: false,
+        queued: true,
+        flushed: false,
+        ms: Date.now() - startedAt,
+        reason,
+      });
       return false;
+    }
+    const saved = await this.verifySaved(post.id);
+    if (saved === false) {
+      // The node acknowledged the delta but its state does not contain the
+      // post: keep it queued rather than pretending the publish landed.
+      this.rememberPending(post);
+      this.scheduleReconnect();
+      this.reportPublish({
+        postId: post.id,
+        ok: false,
+        queued: true,
+        flushed: false,
+        ms: Date.now() - startedAt,
+        reason: 'not persisted',
+        saved: false,
+      });
+      return false;
+    }
+    this.forgetPending(post.id);
+    this.reportPublish({
+      postId: post.id,
+      ok: true,
+      queued: false,
+      flushed: false,
+      ms: Date.now() - startedAt,
+      saved,
+    });
+    return true;
+  }
+
+  /**
+   * Send every queued post on a live session, in order. Stops at the first
+   * failure (the rest stay queued and the retry loop is re-armed).
+   */
+  private async flushPending(): Promise<void> {
+    if (this.disposed || this.pendingPublishes.length === 0) return;
+    const api = this.api;
+    const key = this.key;
+    if (api === null || key === null) return;
+    while (this.pendingPublishes.length > 0) {
+      const post = this.pendingPublishes[0];
+      if (post === undefined) break;
+      const startedAt = Date.now();
+      try {
+        await api.update(new UpdateRequest(key, this.deltaFor(post)));
+      } catch (error) {
+        this.reportPublish({
+          postId: post.id,
+          ok: false,
+          queued: true,
+          flushed: true,
+          ms: Date.now() - startedAt,
+          reason: freenetErrorReason(error),
+        });
+        this.scheduleReconnect();
+        return;
+      }
+      this.forgetPending(post.id);
+      const saved = await this.verifySaved(post.id);
+      if (saved === false) {
+        this.rememberPending(post);
+        this.reportPublish({
+          postId: post.id,
+          ok: false,
+          queued: true,
+          flushed: true,
+          ms: Date.now() - startedAt,
+          reason: 'not persisted',
+          saved: false,
+        });
+        this.scheduleReconnect();
+        return;
+      }
+      this.reportPublish({
+        postId: post.id,
+        ok: true,
+        queued: false,
+        flushed: true,
+        ms: Date.now() - startedAt,
+        saved,
+      });
     }
   }
 

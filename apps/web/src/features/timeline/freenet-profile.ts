@@ -51,10 +51,12 @@ import {
   FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
+  freenetErrorReason,
   resolveFreenetTimelineWsUrl,
   truncateUtf8,
   utf8Length,
 } from './freenet-timeline';
+import { trace } from '@/features/trace/trace-logger';
 
 /** Contract cap for `display_name` (`MAX_DISPLAY_NAME_BYTES`). */
 export const FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES = 64;
@@ -371,6 +373,7 @@ export class FreenetProfileClient {
   private readonly url: string;
   private readonly createConnection: FreenetProfileConnectionFactory;
   private api: FreenetProfileConnection | null = null;
+  private pendingSocket: FreenetProfileConnection | null = null;
   private settleOpen: ((opened: boolean) => void) | null = null;
   private opening: Promise<FreenetProfileConnection | null> | null = null;
   /** Tail of the serialized request queue (never rejects). */
@@ -395,13 +398,26 @@ export class FreenetProfileClient {
     }
   }
 
-  private handler(): ResponseHandler {
-    const isCurrent = () => true;
+  private handler(holder: {
+    socket: FreenetProfileConnection | null;
+    error?: string;
+  }): ResponseHandler {
+    // Ghost events from a socket that was already dropped must not tear down a
+    // newer session (same identity rule as the timeline client).
+    const isCurrent = (): boolean =>
+      holder.socket === null ||
+      holder.socket === this.api ||
+      holder.socket === this.pendingSocket;
     return {
-      onOpen: () => this.settle(true),
-      onClose: () => {
+      onOpen: () => {
+        holder.error = undefined;
         if (!isCurrent()) return;
-        this.drop();
+        this.settle(true);
+      },
+      onClose: (code: number, reason: string) => {
+        holder.error = `close ${code}${reason ? `: ${reason}` : ''}`;
+        if (!isCurrent()) return;
+        this.drop(holder.error);
       },
       onContractPut: () => {},
       onContractGet: () => {},
@@ -409,9 +425,10 @@ export class FreenetProfileClient {
       onContractUpdateNotification: () => {},
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
-      onErr: () => {
+      onErr: (response) => {
+        holder.error = `host error: ${freenetErrorReason(response)}`;
         if (!isCurrent()) return;
-        this.drop();
+        this.drop(holder.error);
       },
     };
   }
@@ -423,11 +440,15 @@ export class FreenetProfileClient {
   }
 
   /** The node dropped us: the next call reconnects. */
-  private drop(): void {
+  private drop(reason?: string): void {
+    this.settle(false);
     const api = this.api;
     this.api = null;
     this.opening = null;
     if (api === null) return;
+    trace('profile', 'freenet_ws_disconnected', {
+      reason: reason ?? 'disconnected',
+    });
     try {
       void api.disconnect(new DisconnectRequest()).catch(() => undefined);
     } catch {
@@ -449,30 +470,51 @@ export class FreenetProfileClient {
   }
 
   private async open(): Promise<FreenetProfileConnection | null> {
+    const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetProfileConnection | null = null;
+    let holder: { socket: FreenetProfileConnection | null; error?: string } | null = null;
     try {
       const opened = new Promise<boolean>((resolve) => {
         this.settleOpen = resolve;
       });
-      api = this.createConnection(this.url, this.handler());
+      holder = { socket: null };
+      api = this.createConnection(this.url, this.handler(holder));
+      holder.socket = api;
+      this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), FREENET_TIMELINE_CONNECT_TIMEOUT_MS);
       });
       const ok = await Promise.race([opened, timeout]);
       if (!ok) {
+        const reason = holder.error ?? 'connect timeout';
         try {
           void api.disconnect(new DisconnectRequest()).catch(() => undefined);
         } catch {
           // Already closed.
         }
+        trace('profile', 'freenet_ws_connect', {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason,
+        });
         return null;
       }
       this.api = api;
+      trace('profile', 'freenet_ws_connect', {
+        ok: true,
+        ms: Date.now() - startedAt,
+      });
       return api;
-    } catch {
+    } catch (error) {
+      trace('profile', 'freenet_ws_connect', {
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
       return null;
     } finally {
+      if (api !== null && this.pendingSocket === api) this.pendingSocket = null;
       this.settleOpen = null;
       if (timer !== null) clearTimeout(timer);
     }
@@ -480,15 +522,37 @@ export class FreenetProfileClient {
 
   /**
    * Run one request on the serialized queue. The queue stays alive after a
-   * failure so a later request still gets a turn.
+   * failure so a later request still gets a turn. Every request is traced
+   * (ok / ms / failure reason) so a silently swallowed failure stays visible.
    */
-  private enqueue<T>(run: (api: FreenetProfileConnection) => Promise<T>): Promise<T | null> {
+  private enqueue<T>(
+    op: 'get' | 'update' | 'put',
+    run: (api: FreenetProfileConnection) => Promise<T>,
+  ): Promise<T | null> {
+    const startedAt = Date.now();
     const step = this.queue.then(async () => {
       const api = await this.connect();
-      if (api === null) return null;
+      if (api === null) {
+        trace('profile', `freenet_ws_${op}`, {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason: 'offline',
+        });
+        return null;
+      }
       try {
-        return await run(api);
-      } catch {
+        const value = await run(api);
+        trace('profile', `freenet_ws_${op}`, {
+          ok: true,
+          ms: Date.now() - startedAt,
+        });
+        return value;
+      } catch (error) {
+        trace('profile', `freenet_ws_${op}`, {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason: freenetErrorReason(error),
+        });
         return null;
       }
     });
@@ -503,7 +567,9 @@ export class FreenetProfileClient {
   async getProfile(instanceId: string): Promise<FreenetProfile | null> {
     const key = this.key(instanceId);
     if (key === null) return null;
-    const response = await this.enqueue((api) => api.get(new GetRequest(key, false)));
+    const response = await this.enqueue('get', (api) =>
+      api.get(new GetRequest(key, false)),
+    );
     if (response === null) return null;
     return parseFreenetProfileState(response.state);
   }
@@ -516,7 +582,7 @@ export class FreenetProfileClient {
       new TextEncoder().encode(JSON.stringify(profile)),
     );
     const update = new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
-    const done = await this.enqueue(async (api) => {
+    const done = await this.enqueue('update', async (api) => {
       await api.update(new UpdateRequest(key, update));
       return true;
     });

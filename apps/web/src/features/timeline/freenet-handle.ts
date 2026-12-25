@@ -57,8 +57,10 @@ import { RelatedContractsT } from '@freenetorg/freenet-stdlib/client-request';
 
 import {
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
+  freenetErrorReason,
   resolveFreenetTimelineWsUrl,
 } from './freenet-timeline';
+import { trace } from '@/features/trace/trace-logger';
 
 /** Contract cap on a canonical handle (`MAX_HANDLE_BYTES`), in UTF-8 bytes.
  *
@@ -395,6 +397,7 @@ export class FreenetHandleClient {
   private readonly url: string;
   private readonly createConnection: FreenetHandleConnectionFactory;
   private api: FreenetHandleConnection | null = null;
+  private pendingSocket: FreenetHandleConnection | null = null;
   private settleOpen: ((opened: boolean) => void) | null = null;
   private opening: Promise<FreenetHandleConnection | null> | null = null;
   /** Tail of the serialized request queue (never rejects). */
@@ -419,17 +422,38 @@ export class FreenetHandleClient {
     }
   }
 
-  private handler(): ResponseHandler {
+  private handler(holder: {
+    socket: FreenetHandleConnection | null;
+    error?: string;
+  }): ResponseHandler {
+    // Ghost events from a socket that was already dropped must not tear down a
+    // newer session.
+    const isCurrent = (): boolean =>
+      holder.socket === null ||
+      holder.socket === this.api ||
+      holder.socket === this.pendingSocket;
     return {
-      onOpen: () => this.settle(true),
-      onClose: () => this.drop(),
+      onOpen: () => {
+        holder.error = undefined;
+        if (!isCurrent()) return;
+        this.settle(true);
+      },
+      onClose: (code: number, reason: string) => {
+        holder.error = `close ${code}${reason ? `: ${reason}` : ''}`;
+        if (!isCurrent()) return;
+        this.drop(holder.error);
+      },
       onContractPut: () => {},
       onContractGet: () => {},
       onContractUpdate: () => {},
       onContractUpdateNotification: () => {},
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
-      onErr: () => this.drop(),
+      onErr: (response) => {
+        holder.error = `host error: ${freenetErrorReason(response)}`;
+        if (!isCurrent()) return;
+        this.drop(holder.error);
+      },
     };
   }
 
@@ -440,11 +464,15 @@ export class FreenetHandleClient {
   }
 
   /** The node dropped us: the next call reconnects. */
-  private drop(): void {
+  private drop(reason?: string): void {
+    this.settle(false);
     const api = this.api;
     this.api = null;
     this.opening = null;
     if (api === null) return;
+    trace('handle', 'freenet_ws_disconnected', {
+      reason: reason ?? 'disconnected',
+    });
     try {
       void api.disconnect(new DisconnectRequest()).catch(() => undefined);
     } catch {
@@ -465,44 +493,84 @@ export class FreenetHandleClient {
   }
 
   private async open(): Promise<FreenetHandleConnection | null> {
+    const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetHandleConnection | null = null;
+    let holder: { socket: FreenetHandleConnection | null; error?: string } | null = null;
     try {
       const opened = new Promise<boolean>((resolve) => {
         this.settleOpen = resolve;
       });
-      api = this.createConnection(this.url, this.handler());
+      holder = { socket: null };
+      api = this.createConnection(this.url, this.handler(holder));
+      holder.socket = api;
+      this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), FREENET_TIMELINE_CONNECT_TIMEOUT_MS);
       });
       const ok = await Promise.race([opened, timeout]);
       if (!ok) {
+        const reason = holder.error ?? 'connect timeout';
         try {
           void api.disconnect(new DisconnectRequest()).catch(() => undefined);
         } catch {
           // Already closed.
         }
+        trace('handle', 'freenet_ws_connect', {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason,
+        });
         return null;
       }
       this.api = api;
+      trace('handle', 'freenet_ws_connect', {
+        ok: true,
+        ms: Date.now() - startedAt,
+      });
       return api;
-    } catch {
+    } catch (error) {
+      trace('handle', 'freenet_ws_connect', {
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
       return null;
     } finally {
+      if (api !== null && this.pendingSocket === api) this.pendingSocket = null;
       this.settleOpen = null;
       if (timer !== null) clearTimeout(timer);
     }
   }
 
   private enqueue<T>(
+    op: 'get' | 'update' | 'put',
     run: (api: FreenetHandleConnection) => Promise<T>,
   ): Promise<T | null> {
+    const startedAt = Date.now();
     const step = this.queue.then(async () => {
       const api = await this.connect();
-      if (api === null) return null;
+      if (api === null) {
+        trace('handle', `freenet_ws_${op}`, {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason: 'offline',
+        });
+        return null;
+      }
       try {
-        return await run(api);
-      } catch {
+        const value = await run(api);
+        trace('handle', `freenet_ws_${op}`, {
+          ok: true,
+          ms: Date.now() - startedAt,
+        });
+        return value;
+      } catch (error) {
+        trace('handle', `freenet_ws_${op}`, {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason: freenetErrorReason(error),
+        });
         return null;
       }
     });
@@ -520,7 +588,9 @@ export class FreenetHandleClient {
   async getHandleState(instanceId: string): Promise<FreenetHandleState | null> {
     const key = this.key(instanceId);
     if (key === null) return null;
-    const response = await this.enqueue((api) => api.get(new GetRequest(key, false)));
+    const response = await this.enqueue('get', (api) =>
+      api.get(new GetRequest(key, false)),
+    );
     if (response === null) return null;
     return parseFreenetHandleStateBytes(response.state);
   }
@@ -559,7 +629,7 @@ export class FreenetHandleClient {
       false,
       false,
     );
-    const done = await this.enqueue(async (api) => {
+    const done = await this.enqueue('put', async (api) => {
       try {
         await api.put(request);
         return true;
@@ -588,7 +658,7 @@ export class FreenetHandleClient {
     if (key === null) return false;
     const payload = Array.from(new TextEncoder().encode(JSON.stringify(state)));
     const update = new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
-    const done = await this.enqueue(async (api) => {
+    const done = await this.enqueue('update', async (api) => {
       await api.update(new UpdateRequest(key, update));
       return true;
     });

@@ -26,11 +26,59 @@ import {
   readFreenetSharePct,
   writeFreenetSharePct,
 } from '@/features/settings/freenet-share-prefs';
+import { isTauri } from '@/features/player/tauri-bridge';
+import { tracedInvoke } from '@/features/trace/trace-logger';
+import { readPendingFreenetPublishes } from '@/features/timeline/freenet-timeline';
+import {
+  readFreenetTransportStatus,
+  type FreenetTransportStatus,
+} from '@/features/timeline/freenet-transport-status';
 
 export interface FreenetShareCopy {
   title: string;
   sizeLabel: string;
   sizeDescription: string;
+  statusTitle: string;
+  statusOnline: string;
+  statusOffline: string;
+  statusPeers: string;
+  statusPending: string;
+  statusLastPublish: string;
+  statusNever: string;
+  statusFailed: string;
+}
+
+/** Result of `freenet_node_status` (native-encoding node diagnostics probe). */
+interface NodeStatusView {
+  online: boolean;
+  peers: number;
+  error: string | null;
+}
+
+function parseNodeStatus(raw: unknown): NodeStatusView | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.online !== 'boolean' || typeof record.peers !== 'number') {
+    return null;
+  }
+  return {
+    online: record.online,
+    peers: record.peers,
+    error: typeof record.error === 'string' ? record.error : null,
+  };
+}
+
+function formatLastPublish(
+  status: FreenetTransportStatus,
+  dict: FreenetShareCopy,
+): string {
+  if (status.lastPublishAt === null) return dict.statusNever;
+  const time = new Date(status.lastPublishAt).toLocaleTimeString();
+  if (status.lastPublishOk === true) return time;
+  const reason = (status.lastPublishError ?? '').slice(0, 80);
+  return reason.length > 0
+    ? `${time} (${dict.statusFailed}: ${reason})`
+    : `${time} (${dict.statusFailed})`;
 }
 
 export function FreenetShareCard({ dict }: { dict: FreenetShareCopy }) {
@@ -38,12 +86,54 @@ export function FreenetShareCard({ dict }: { dict: FreenetShareCopy }) {
   const hintId = `${inputId}-hint`;
   const [value, setValue] = useState<number>(FREENET_SHARE_PCT_DEFAULT);
   const [draft, setDraft] = useState<string>(String(FREENET_SHARE_PCT_DEFAULT));
+  const [nodeStatus, setNodeStatus] = useState<NodeStatusView | null>(null);
+  const [transport, setTransport] = useState<FreenetTransportStatus>(() =>
+    readFreenetTransportStatus(),
+  );
+  const [pendingCount, setPendingCount] = useState<number>(0);
 
   /* Seed the persisted value on mount (web cache / desktop DB-seeded cache). */
   useEffect(() => {
     const saved = readFreenetSharePct();
     setValue(saved);
     setDraft(String(saved));
+  }, []);
+
+  /*
+   * Small debug row: node online / peers (Rust diagnostics probe), pending
+   * publish queue and the last publish outcome (localStorage). Polls while the
+   * settings page is open so a join/publish failure is visible here instead of
+   * only in the trace file.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    const refreshLocal = () => {
+      setTransport(readFreenetTransportStatus());
+      let pending = 0;
+      try {
+        pending = readPendingFreenetPublishes().length;
+      } catch {
+        pending = 0;
+      }
+      setPendingCount(pending);
+    };
+    refreshLocal();
+    if (!isTauri()) return;
+    const poll = async () => {
+      try {
+        const raw = await tracedInvoke('freenet_node_status');
+        if (!cancelled) setNodeStatus(parseNodeStatus(raw));
+      } catch {
+        if (!cancelled) setNodeStatus(null);
+      }
+      if (!cancelled) refreshLocal();
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 15_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, []);
 
   /**
@@ -113,6 +203,25 @@ export function FreenetShareCard({ dict }: { dict: FreenetShareCopy }) {
               if (event.key === 'Enter') commit(event.currentTarget.value);
             }}
           />
+        </div>
+      </div>
+
+      <div className="entei-module-field">
+        <div className="entei-module-field-text">
+          <span className="entei-module-field-label">{dict.statusTitle}</span>
+          <p className="entei-module-field-description">
+            {nodeStatus === null
+              ? '—'
+              : nodeStatus.online
+                ? dict.statusOnline
+                : dict.statusOffline}
+            {' · '}
+            {dict.statusPeers} {nodeStatus?.peers ?? 0}
+            {' · '}
+            {dict.statusPending} {pendingCount}
+            {' · '}
+            {dict.statusLastPublish} {formatLastPublish(transport, dict)}
+          </p>
         </div>
       </div>
     </section>

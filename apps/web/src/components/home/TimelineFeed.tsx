@@ -101,12 +101,14 @@ import {
 } from '@/features/timeline/timeline-store';
 import {
   FreenetTimelineClient,
+  createLocalStoragePendingStore,
   freenetPostToTimelinePost,
   mergeFeedPosts,
   mergeRemotePosts,
   utf8Length,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
+import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
   fetchFreenetIdentityStatus,
   signFreenetPost,
@@ -698,6 +700,13 @@ export default function TimelineFeed({
           status === 'online' ? 'freenet_ready' : 'freenet_offline',
           {},
         );
+      },
+      // Durable queue: a post made while the timeline client is offline (or
+      // the node has not joined the ring yet) is signed already and survives
+      // a restart, then goes out as soon as a session is live.
+      pendingStore: createLocalStoragePendingStore(),
+      onPublish: (outcome) => {
+        applyFreenetPublishOutcome(outcome);
       },
     });
     freenetRef.current = client;

@@ -511,6 +511,14 @@ export const id: Dictionary = {
     sizeLabel: 'Ukuran berbagi Freenet',
     sizeDescription:
       'Persentase ruang penyimpanan kosong yang dibagikan ke Freenet. Minimal 0,1%, bawaan 0,25%. Berlaku saat node Freenet dimulai berikutnya.',
+    statusTitle: 'Status jaringan',
+    statusOnline: 'Online',
+    statusOffline: 'Offline',
+    statusPeers: 'Peer',
+    statusPending: 'Post tertunda',
+    statusLastPublish: 'Publikasi terakhir',
+    statusNever: 'belum',
+    statusFailed: 'gagal',
   },
   playerPage: {
     title: 'Player — Tahap berikutnya',

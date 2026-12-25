@@ -892,6 +892,7 @@ fn announce_addr(listening: Option<SocketAddr>) -> Option<String> {
 struct NodeStatus {
     peers: usize,
     listening: Option<SocketAddr>,
+    uptime_seconds: Option<u64>,
 }
 
 /// Ask the client API for node diagnostics (node_info + network_info):
@@ -923,9 +924,16 @@ async fn query_node_status(url: &str) -> Option<NodeStatus> {
         .await
         .is_err()
     {
+        close_web_api(&mut api).await;
         return None;
     }
-    match tokio::time::timeout(PEER_QUERY_TIMEOUT, api.recv()).await {
+    let response = tokio::time::timeout(PEER_QUERY_TIMEOUT, api.recv()).await;
+    // Always send the graceful `Disconnect` before dropping the socket.
+    // Dropping `WebApi` alone closes the TCP connection without a WebSocket
+    // close frame, which the node logs as "Connection reset without closing
+    // handshake" on every probe (the 15 s / 30 s log storm).
+    close_web_api(&mut api).await;
+    match response {
         Ok(Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(diag)))) => {
             let peers = diag
                 .network_info
@@ -937,10 +945,26 @@ async fn query_node_status(url: &str) -> Option<NodeStatus> {
                 .as_ref()
                 .and_then(|info| info.listening_address.as_deref())
                 .and_then(|text| text.parse::<SocketAddr>().ok());
-            Some(NodeStatus { peers, listening })
+            let uptime_seconds = diag.node_info.as_ref().map(|info| info.uptime_seconds);
+            Some(NodeStatus {
+                peers,
+                listening,
+                uptime_seconds,
+            })
         }
         _ => None,
     }
+}
+
+/// Send `ClientRequest::Disconnect` so the node closes the WebSocket with a
+/// close frame (graceful) instead of logging a protocol reset.
+async fn close_web_api(api: &mut freenet_stdlib::client_api::WebApi) {
+    use freenet_stdlib::client_api::ClientRequest;
+    let _ = tokio::time::timeout(
+        PEER_QUERY_TIMEOUT,
+        api.send(ClientRequest::Disconnect { cause: None }),
+    )
+    .await;
 }
 
 /// Last reported announce outcome (0 = none yet, 1 = ok, 2 = failed). The
@@ -1025,7 +1049,7 @@ async fn announce_once(app: &AppHandle) -> AnnounceTick {
     }
     // Online = the node answers on its loopback API and has at least one peer
     // (joined the ring). Not serving yet / not joined: skip this tick.
-    let Some(status) = query_node_status(&node_ws_url()).await else {
+    let Some(status) = query_node_status(&node_ws_native_url()).await else {
         return AnnounceTick::Skipped;
     };
     if status.peers == 0 {
@@ -1816,15 +1840,36 @@ fn node_ws_url() -> String {
     format!("ws://127.0.0.1:{NODE_PORT}/v1/contract/command")
 }
 
+/// Loopback client API URL for the Rust `WebApi`, which speaks `native`
+/// (bincode). The node defaults to `flatbuffers` when the query parameter is
+/// absent, so a probe without it sends bytes the server cannot decode: the
+/// request gets no answer, times out after 5 s, and the dropped socket is
+/// logged as `Connection reset without closing handshake`. That is why peer
+/// telemetry never reported and the gateway heartbeat retried every 15 s
+/// forever (missing `node_peers` trace + 15 s/30 s WS reset storm).
+fn node_ws_native_url() -> String {
+    format!("{}?encodingProtocol=native", node_ws_url())
+}
+
 /// Report the node's connected-peer count whenever it changes.
 ///
 /// Runs only while the node is alive (the caller aborts it when the node
-/// stops); a failed probe is silent and simply retried on the next tick.
+/// stops). Probe failures are reported once per transition so a broken query
+/// is visible in the trace journal instead of being silently retried.
 async fn peer_telemetry(app: AppHandle) {
-    let url = node_ws_url();
+    let url = node_ws_native_url();
     let mut last: Option<usize> = None;
+    let mut probe_ok: Option<bool> = None;
     loop {
-        if let Some(peers) = query_peer_count(&url).await {
+        let status = query_node_status(&url).await;
+        let ok = status.is_some();
+        if probe_ok != Some(ok) {
+            if !ok {
+                report(&app, "node_probe_failed", serde_json::json!({}));
+            }
+            probe_ok = Some(ok);
+        }
+        if let Some(peers) = status.map(|value| value.peers) {
             if last != Some(peers) {
                 report(&app, "node_peers", serde_json::json!({ "peers": peers }));
                 last = Some(peers);
@@ -1834,10 +1879,29 @@ async fn peer_telemetry(app: AppHandle) {
     }
 }
 
-/// Ask the client API for the connected peer count; `None` when the node is
-/// not accepting connections or does not answer in time.
-async fn query_peer_count(url: &str) -> Option<usize> {
-    query_node_status(url).await.map(|status| status.peers)
+/// Settings/debug view of the local node: online (joined the ring = has at
+/// least one peer), peer count, listening address and uptime. Uses the same
+/// native-encoding query the telemetry uses, so it reports the truth instead
+/// of the flatbuffers timeout. Never throws: a probe failure is returned as
+/// `online: false` with `error` set.
+#[tauri::command]
+pub async fn freenet_node_status() -> serde_json::Value {
+    match query_node_status(&node_ws_native_url()).await {
+        Some(status) => serde_json::json!({
+            "online": status.peers > 0,
+            "peers": status.peers,
+            "listening": status.listening.map(|addr| addr.to_string()),
+            "uptime_seconds": status.uptime_seconds,
+            "error": serde_json::Value::Null,
+        }),
+        None => serde_json::json!({
+            "online": false,
+            "peers": 0,
+            "listening": serde_json::Value::Null,
+            "uptime_seconds": serde_json::Value::Null,
+            "error": "node did not answer diagnostics",
+        }),
+    }
 }
 
 /// PUT the bundled timeline contract into the node unless it is already hosted.
@@ -2255,6 +2319,21 @@ mod tests {
             node_ws_url(),
             "ws://127.0.0.1:7509/v1/contract/command"
         );
+    }
+
+    #[test]
+    fn rust_node_probes_use_the_native_encoding_protocol() {
+        // `freenet_stdlib::client_api::WebApi` serializes with bincode (native).
+        // The node defaults to flatbuffers when `encodingProtocol` is absent, so
+        // every probe used to time out after 5 s and drop the socket (the 15 s /
+        // 30 s "Connection reset without closing handshake" storm).
+        assert_eq!(
+            node_ws_native_url(),
+            "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
+        );
+        // The web layer keeps the default flatbuffers URL: only the Rust
+        // WebApi probe appends the parameter.
+        assert!(!node_ws_url().contains("encodingProtocol"));
     }
 
     #[test]
