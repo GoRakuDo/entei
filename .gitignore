@@ -84,3 +84,8 @@ __pycache__/
 .release-build.ps1
 .release-build.log
 
+
+# local-only
+src-tauri/tests/pw_check.rs
+supabase/.temp/
+.pi/
