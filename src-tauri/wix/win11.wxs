@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- Entei desktop requires Windows 11 (build 22000 or later). -->
+  <Fragment>
+    <Condition Message="Entei requires Windows 11 or later.">
+      Installed OR (WindowsBuild &gt;= 22000)
+    </Condition>
+  </Fragment>
+</Wix>
