@@ -69,13 +69,6 @@ fn gateway_entry() -> String {
     format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
 }
 
-/// Base URL of the fallback entry-point directory Worker (Cloudflare, source
-/// lives in `workers/entei-gateway-directory`). The primary directory is
-/// Supabase ([`SUPABASE_URL`]); the Worker is kept as the fallback for
-/// discovery and announce. Overridable per-process with
-/// `ENTEI_GATEWAY_DIRECTORY_URL` for testing against a local Worker.
-const GATEWAY_DIRECTORY_URL: &str = "https://entei-fnaddress.gorakudo.org";
-
 /// Supabase project URL.
 const SUPABASE_URL: &str = "https://ushjtekmysswkumzqvwn.supabase.co";
 
@@ -122,11 +115,12 @@ const GATEWAY_CACHE_FILE: &str = "freenet-gateway-cache.json";
 /// without touching the network (24h).
 const GATEWAY_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Environment variable that overrides [`GATEWAY_DIRECTORY_URL`].
-const GATEWAY_DIRECTORY_URL_ENV: &str = "ENTEI_GATEWAY_DIRECTORY_URL";
+/// Environment variable that disables the gateway directory when set to
+/// `off` or empty (privacy: kasou only, no fetched/announced directory).
+const GATEWAY_DIRECTORY_ENABLED_ENV: &str = "ENTEI_GATEWAY_DIRECTORY";
 
 /// Upper bound on one directory round trip (discovery or announce). The node
-/// startup must not wait long on a directory Worker that is down or slow; on
+/// startup must not wait long on a directory that is down or slow; on
 /// timeout/failure the node starts with kasou alone.
 const GATEWAY_DIRECTORY_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -147,33 +141,28 @@ const HEARTBEAT_SECS: u64 = 300;
 /// probe: no directory request is made while offline.
 const HEARTBEAT_OFFLINE_RETRY_SECS: u64 = 15;
 
-/// Resolve the directory base URL from an optional env value:
-/// absent → the built-in Worker, `off`/empty → disabled (`None`), anything
-/// else → that URL with trailing slashes trimmed.
-fn parse_directory_url(value: Option<&str>) -> Option<String> {
+/// Whether the gateway directory (discovery + announce) is enabled: absent →
+/// enabled, `off`/empty → disabled (kasou only).
+fn parse_directory_enabled(value: Option<&str>) -> bool {
     match value {
-        None => Some(GATEWAY_DIRECTORY_URL.to_string()),
+        None => true,
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
-                None
-            } else {
-                Some(trimmed.trim_end_matches('/').to_string())
-            }
+            !(trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off"))
         }
     }
 }
 
-/// The directory base URL, honouring [`GATEWAY_DIRECTORY_URL_ENV`]. `None`
-/// disables the directory (no heartbeat, no discovery; kasou only).
-fn gateway_directory_base_url() -> Option<String> {
-    parse_directory_url(std::env::var(GATEWAY_DIRECTORY_URL_ENV).ok().as_deref())
+/// Whether the gateway directory (discovery + announce) is enabled, honouring
+/// [`GATEWAY_DIRECTORY_ENABLED_ENV`].
+fn gateway_directory_enabled() -> bool {
+    parse_directory_enabled(std::env::var(GATEWAY_DIRECTORY_ENABLED_ENV).ok().as_deref())
 }
 
 /// `host:port` with an IPv4 or DNS hostname and a port in 1..=65535.
 ///
-/// Mirrors the Worker's `isValidAddr` validation so a directory response can
-/// never inject an entry that freenet's `--gateway` parser would reject.
+/// A directory response can never inject an entry that freenet's `--gateway`
+/// parser would reject.
 fn valid_gateway_addr(addr: &str) -> bool {
     if addr.len() < 3 || addr.len() > 300 {
         return false;
@@ -214,8 +203,7 @@ fn valid_gateway_addr(addr: &str) -> bool {
 }
 
 /// A 32-byte transport public key as 64 lowercase hex chars (same rule as
-/// the Supabase row parser and the Worker: uppercase hex is rejected, not
-/// normalised).
+/// the Supabase row parser: uppercase hex is rejected, not normalised).
 fn valid_gateway_pubkey_hex(pubkey: &str) -> bool {
     is_lowercase_hex(pubkey, 64)
 }
@@ -223,11 +211,6 @@ fn valid_gateway_pubkey_hex(pubkey: &str) -> bool {
 /// One verified directory entry: `addr`, the gateway's raw Ed25519 public
 /// key (`pubkeyHex`), the announce timestamp (epoch ms) and the Ed25519
 /// signature over `pubkey|addr|ts`.
-///
-/// Worker responses that predate the `ts`/`sig` fields yield entries with
-/// `ts = 0` / empty `sig`: usable for the current run (the Worker verified
-/// them server-side) but never persisted to or served from the signature-
-/// verified cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GatewayEntry {
     addr: String,
@@ -301,54 +284,6 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
     valid.truncate(GATEWAY_LIST_MAX.saturating_sub(1));
     valid.push(primary.to_string());
     valid
-}
-
-/// Extract the usable entries from a `GET /gateways` JSON response. Invalid
-/// entries are dropped rather than failing the whole list.
-///
-/// A Worker that includes the signed `ts`/`sig` (the KV record already
-/// carries both) is verified client-side exactly like a Supabase row. Older
-/// Worker responses omit them: the entry is kept shape-only for this run
-/// (`ts = 0`, empty `sig`) and simply cannot be cached as verified.
-fn parse_gateway_list(body: &str, now_ms: u64) -> Vec<GatewayEntry> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
-    };
-    let Some(list) = value.get("gateways").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|entry| {
-            let addr = entry.get("addr")?.as_str()?;
-            let pubkey = entry.get("pubkeyHex")?.as_str()?;
-            if !valid_gateway_addr(addr) || !valid_gateway_pubkey_hex(pubkey) {
-                return None;
-            }
-            match (
-                entry.get("ts").and_then(|v| v.as_u64()),
-                entry.get("sig").and_then(|v| v.as_str()),
-            ) {
-                (Some(ts), Some(sig)) => {
-                    if !is_lowercase_hex(sig, 128) || !gateway_ts_is_fresh(ts, now_ms) {
-                        return None;
-                    }
-                    let candidate = GatewayEntry {
-                        addr: addr.to_string(),
-                        pubkey_hex: pubkey.to_string(),
-                        ts,
-                        sig: sig.to_string(),
-                    };
-                    candidate.is_verified().then_some(candidate)
-                }
-                _ => Some(GatewayEntry {
-                    addr: addr.to_string(),
-                    pubkey_hex: pubkey.to_string(),
-                    ts: 0,
-                    sig: String::new(),
-                }),
-            }
-        })
-        .collect()
 }
 
 /// Unix epoch milliseconds now.
@@ -605,24 +540,6 @@ fn directory_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-/// Fetch the fallback Worker directory once, bounded by
-/// [`GATEWAY_DIRECTORY_TIMEOUT`] and [`GATEWAY_LIST_MAX_BYTES`].
-async fn fetch_discovered_gateways(base_url: &str) -> Result<Vec<GatewayEntry>, String> {
-    let client = directory_client().ok_or_else(|| "http client unavailable".to_string())?;
-    let url = format!("{base_url}/gateways");
-    let response = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("directory returned {}", response.status()));
-    }
-    let body = read_bounded_body(response, GATEWAY_LIST_MAX_BYTES).await?;
-    Ok(parse_gateway_list(&body, now_unix_ms()))
-}
-
 /// Read a response body with a hard byte cap. With reqwest's `gzip` feature
 /// the response is already decompressed, so the cap applies to the decoded
 /// bytes.
@@ -720,8 +637,8 @@ fn read_gateway_cache(path: &Path) -> Option<GatewayCache> {
 
 /// Write the cache atomically (temp file in the same directory, then rename)
 /// so a crash mid-write cannot leave a truncated JSON file. Only entries that
-/// pass signature verification are persisted; when none qualify (legacy
-/// unsigned Worker response) no cache file is written.
+/// pass signature verification are persisted; when none qualify no cache file
+/// is written.
 fn write_gateway_cache(path: &Path, cache: &GatewayCache) -> Result<(), String> {
     let mut persisted = cache.clone();
     persisted.gateways.retain(|gateway| gateway.is_verified());
@@ -753,7 +670,7 @@ fn store_memory_gateways(cache: &GatewayCache) {
     }
 }
 
-/// Outcome of the L0 → L1 → L2 → stale-cache resolution.
+/// Outcome of the L0 → L1 → stale-cache resolution.
 enum ResolvedGateways {
     Fetched {
         cache: GatewayCache,
@@ -761,57 +678,43 @@ enum ResolvedGateways {
     },
     /// The persisted cache was still within its 24h TTL: no network call.
     FreshCache(GatewayCache),
-    /// Both directories failed; the stale cache is the last resort before kasou.
+    /// Supabase failed; the stale cache is the last resort before kasou.
     StaleCache(GatewayCache),
-    /// Both directories failed and there is no cache: kasou only, and the
-    /// failure is NOT cached so the next retry fetches again.
+    /// Supabase failed and there is no cache: kasou only, and the failure is
+    /// NOT cached so the next retry fetches again.
     Failed(String),
 }
 
-/// Resolution order: L0 fresh cache (no fetch) → L1 Supabase → L2 Worker →
-/// stale cache → failure (kasou only).
-async fn resolve_gateways<FS, FutS, FW, FutW>(
+/// Resolution order: L0 fresh cache (no fetch) → L1 Supabase → stale cache →
+/// failure (kasou only).
+async fn resolve_gateways<FS, FutS>(
     now_ms: u64,
     cached: Option<GatewayCache>,
     fetch_supabase: FS,
-    fetch_worker: FW,
 ) -> ResolvedGateways
 where
     FS: FnOnce() -> FutS,
     FutS: std::future::Future<Output = Result<Vec<GatewayEntry>, String>>,
-    FW: FnOnce() -> FutW,
-    FutW: std::future::Future<Output = Result<Vec<GatewayEntry>, String>>,
 {
     if let Some(cache) = &cached {
         if gateway_cache_is_fresh(cache.fetched_at, now_ms) {
             return ResolvedGateways::FreshCache(cache.clone());
         }
     }
-    let mut errors: Vec<String> = Vec::new();
-    match fetch_supabase().await {
+    let error = match fetch_supabase().await {
         Ok(list) if !list.is_empty() => {
             return ResolvedGateways::Fetched {
                 cache: GatewayCache::new(now_ms, list),
                 source: "supabase",
             };
         }
-        Ok(_) => errors.push("supabase returned no gateways".to_string()),
-        Err(error) => errors.push(format!("supabase: {error}")),
-    }
-    match fetch_worker().await {
-        Ok(list) if !list.is_empty() => {
-            return ResolvedGateways::Fetched {
-                cache: GatewayCache::new(now_ms, list),
-                source: "worker",
-            };
-        }
-        Ok(_) => errors.push("worker returned no gateways".to_string()),
-        Err(error) => errors.push(format!("worker: {error}")),
-    }
+        Ok(_) => "supabase returned no gateways".to_string(),
+        Err(error) => format!("supabase: {error}"),
+    };
     if let Some(cache) = cached {
         return ResolvedGateways::StaleCache(cache);
     }
-    ResolvedGateways::Failed(errors.join("; "))
+    ResolvedGateways::Failed(error)
 }
 
 /// Outcome of the synchronous L0 lookup that runs on the node start path.
@@ -863,15 +766,15 @@ impl Drop for GatewayRefreshGuard {
 ///
 /// - Fresh cache (memory or disk, < 24h): return immediately, no network.
 /// - Missing/expired cache: return the stale cache (if any) for this start
-///   and spawn one background refresh (L1 Supabase 800ms → L2 Worker 800ms →
-///   persist to disk). The refreshed list is used from the next connection,
-///   so a slow or down directory can never delay node startup.
-/// `ENTEI_GATEWAY_DIRECTORY_URL=off` disables the directory entirely
-/// (Supabase included): no fetch, kasou only.
+///   and spawn one background refresh (L1 Supabase 800ms → persist to disk).
+///   The refreshed list is used from the next connection, so a slow or down
+///   directory can never delay node startup.
+/// `ENTEI_GATEWAY_DIRECTORY=off` disables the directory entirely: no fetch,
+/// kasou only.
 fn startup_discovered_gateways(app: &AppHandle) -> Vec<(String, String)> {
-    let Some(worker_base) = gateway_directory_base_url() else {
+    if !gateway_directory_enabled() {
         return Vec::new();
-    };
+    }
     let now_ms = now_unix_ms();
     let cache_path = gateway_cache_path(app);
     let memory = cached_memory_gateways();
@@ -888,17 +791,16 @@ fn startup_discovered_gateways(app: &AppHandle) -> Vec<(String, String)> {
             cache.entries()
         }
         StartupGatewayPlan::Refresh { fallback } => {
-            spawn_gateway_directory_refresh(app.clone(), worker_base, cache_path, now_ms);
+            spawn_gateway_directory_refresh(app.clone(), cache_path, now_ms);
             fallback
         }
     }
 }
 
-/// Background refresh: L1 Supabase → L2 Worker → stale cache → failure.
+/// Background refresh: L1 Supabase → stale cache → failure.
 /// Writes the result to the L0 disk/memory cache for the next connection.
 fn spawn_gateway_directory_refresh(
     app: AppHandle,
-    worker_base: String,
     cache_path: Option<PathBuf>,
     now_ms: u64,
 ) {
@@ -909,13 +811,7 @@ fn spawn_gateway_directory_refresh(
         let _guard = GatewayRefreshGuard;
         let disk_cache = cache_path.as_deref().and_then(read_gateway_cache);
         let rest_base = supabase_rest_base_url();
-        let resolved = resolve_gateways(
-            now_ms,
-            disk_cache,
-            || fetch_supabase_gateways(&rest_base),
-            || fetch_discovered_gateways(&worker_base),
-        )
-        .await;
+        let resolved = resolve_gateways(now_ms, disk_cache, || fetch_supabase_gateways(&rest_base)).await;
         match resolved {
             ResolvedGateways::Fetched { cache, source } => {
                 if let Some(path) = &cache_path {
@@ -962,24 +858,6 @@ fn announce_payload(node_id: &str, addr: Option<&str>, ts_ms: u64) -> String {
     format!("{node_id}|{}|{ts_ms}", addr.unwrap_or(""))
 }
 
-/// Body of the online-status heartbeat (`POST /announce`).
-///
-/// Only public data: this device's identity Ed25519 public key (as `nodeId`
-/// and `pubkeyHex`), the dialable `addr` (when known and the node is online),
-/// `reachable` (= `addr` present), a timestamp and the Ed25519 signature over
-/// [`announce_payload`]. The join-gate credential is NEVER part of this
-/// payload.
-fn announce_body(node_id: &str, addr: Option<&str>, ts_ms: u64, sig: &str) -> serde_json::Value {
-    serde_json::json!({
-        "nodeId": node_id,
-        "addr": addr,
-        "pubkeyHex": node_id,
-        "reachable": addr.is_some(),
-        "ts": ts_ms,
-        "sig": sig,
-    })
-}
-
 /// A publicly dialable IPv4 address: not loopback, private (RFC 1918),
 /// CGNAT (100.64.0.0/10), link-local, unspecified, broadcast or multicast.
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -996,45 +874,18 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 /// The `addr` this node announces as an entry point ("always declare while
-/// online"):
-///
-/// 1. If the node learned its own externally observed IPv4 address (the
-///    runtime's observed address, surfaced as `listening_address` in node
-///    diagnostics), that exact `ip:port` — it already carries the NAT-mapped
-///    port.
-/// 2. Otherwise, the caller IPv4 the Worker saw (`ip` in an announce
-///    response) plus the node's transport listen port from diagnostics.
-/// 3. `None` when neither yields a public IPv4 (e.g. only a private or IPv6
-///    client IP, which the directory's `host:port` shape cannot carry).
-fn announce_addr(listening: Option<SocketAddr>, worker_ip: Option<&str>) -> Option<String> {
+/// online"): if the node learned its own externally observed IPv4 address
+/// (the runtime's observed address, surfaced as `listening_address` in node
+/// diagnostics), that exact `ip:port` — it already carries the NAT-mapped
+/// port. `None` when it is not a public IPv4 (private, loopback, IPv6):
+/// nothing is announced that tick.
+fn announce_addr(listening: Option<SocketAddr>) -> Option<String> {
     let listening = listening?;
     let port = listening.port();
-    if let std::net::IpAddr::V4(ip) = listening.ip() {
-        if is_public_ipv4(ip) {
-            return Some(format!("{ip}:{port}"));
-        }
+    match listening.ip() {
+        std::net::IpAddr::V4(ip) if is_public_ipv4(ip) => Some(format!("{ip}:{port}")),
+        _ => None,
     }
-    let ip: Ipv4Addr = worker_ip?.trim().parse().ok()?;
-    if !is_public_ipv4(ip) {
-        return None;
-    }
-    Some(format!("{ip}:{port}"))
-}
-
-/// Parse an `/announce` response: `Ok(Some(ip))` with the Worker-seen public
-/// IPv4 (`ip` field) when present, `Err` when the body is not `{ok:true}`.
-fn parse_announce_response(body: &str) -> Result<Option<String>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| "unexpected directory response".to_string())?;
-    if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("directory refused announce".to_string());
-    }
-    Ok(value
-        .get("ip")
-        .and_then(|v| v.as_str())
-        .and_then(|text| text.trim().parse::<Ipv4Addr>().ok())
-        .filter(|ip| is_public_ipv4(*ip))
-        .map(|ip| ip.to_string()))
 }
 
 /// What the local node reports over its loopback client API.
@@ -1096,21 +947,6 @@ async fn query_node_status(url: &str) -> Option<NodeStatus> {
 /// trace journal records transitions only, not one line every 5 minutes.
 static ANNOUNCE_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Last public IPv4 the Worker reported for this device (an announce
-/// response's `ip`). Memory only: used to build `addr` from the node's
-/// listening port when the node has not observed a public address itself.
-static OBSERVED_CLIENT_IP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-fn cached_client_ip() -> Option<String> {
-    OBSERVED_CLIENT_IP.lock().ok().and_then(|guard| guard.clone())
-}
-
-fn set_cached_client_ip(ip: &str) {
-    if let Ok(mut guard) = OBSERVED_CLIENT_IP.lock() {
-        *guard = Some(ip.to_string());
-    }
-}
-
 /// Result of one heartbeat tick.
 enum AnnounceTick {
     /// A `reachable: true` announce was sent and accepted.
@@ -1137,11 +973,9 @@ fn sign_announcement(node_id: &str, addr: Option<&str>, ts_ms: u64) -> Result<St
     Ok(sig)
 }
 
-/// POST one signed announce to the Supabase directory (primary): upsert into
+/// POST one signed announce to the Supabase directory: upsert into
 /// `public.gateways` keyed by the `pubkey` primary key (`Prefer:
-/// resolution=merge-duplicates,return=minimal`). Only reachable entries are
-/// posted here; liveness probes (caller-IP discovery) stay on the Worker,
-/// whose response echoes the observed IP.
+/// resolution=merge-duplicates,return=minimal`).
 async fn post_supabase_announce(
     client: &reqwest::Client,
     rest_base: &str,
@@ -1165,33 +999,6 @@ async fn post_supabase_announce(
     Ok(())
 }
 
-/// POST one signed announce to the Worker: the fallback directory for
-/// reachable announces, and the only place for a liveness probe (`addr: None`,
-/// `reachable: false`, never stored) whose response echoes the caller IPv4.
-async fn post_worker_announce(
-    client: &reqwest::Client,
-    base_url: &str,
-    node_id: &str,
-    addr: Option<&str>,
-) -> Result<Option<String>, String> {
-    let ts_ms = now_unix_ms();
-    let sig = sign_announcement(node_id, addr, ts_ms)?;
-    let url = format!("{base_url}/announce");
-    let body = announce_body(node_id, addr, ts_ms, &sig);
-    let response = client
-        .post(&url)
-        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("directory returned {}", response.status()));
-    }
-    let text = response.text().await.map_err(|error| error.to_string())?;
-    parse_announce_response(&text)
-}
-
 /// Send one heartbeat while the node is online.
 ///
 /// "Always declare while online": every online app node announces itself as
@@ -1200,9 +1007,9 @@ async fn post_worker_announce(
 /// identity, nothing is sent. Failures are silent (a trace line on state
 /// change, never UI).
 async fn announce_once(app: &AppHandle) -> AnnounceTick {
-    let Some(base_url) = gateway_directory_base_url() else {
+    if !gateway_directory_enabled() {
         return AnnounceTick::Skipped;
-    };
+    }
     let Some(node_id) = crate::freenet_identity::ed25519_pubkey_hex_from_disk(app) else {
         // No identity yet: nothing to announce, and creating one is the web
         // layer's job. The next tick picks it up.
@@ -1227,42 +1034,9 @@ async fn announce_once(app: &AppHandle) -> AnnounceTick {
 
     let rest_base = supabase_rest_base_url();
     let result: Result<String, String> = async {
-        let mut worker_ip = cached_client_ip();
-        // No observed public address and no Worker IP known yet: a liveness
-        // probe (never stored) teaches us the caller IPv4 via the Worker.
-        if announce_addr(status.listening, worker_ip.as_deref()).is_none() && worker_ip.is_none() {
-            if let Some(ip) = post_worker_announce(&client, &base_url, &node_id, None).await? {
-                set_cached_client_ip(&ip);
-                worker_ip = Some(ip);
-            }
-        }
-        let mut addr = announce_addr(status.listening, worker_ip.as_deref())
+        let addr = announce_addr(status.listening)
             .ok_or_else(|| "no public IPv4 address to announce".to_string())?;
-        // Primary: Supabase upsert. Fallback: the Worker (whose response also
-        // reports the caller IPv4).
-        let reply_ip = match post_supabase_announce(&client, &rest_base, &node_id, &addr).await {
-            Ok(()) => None,
-            Err(_) => post_worker_announce(&client, &base_url, &node_id, Some(&addr)).await?,
-        };
-        // The Worker saw a different public IP than we used (roaming / DHCP
-        // change): remember it and announce once more with the fresh address.
-        if let Some(ip) = reply_ip {
-            if Some(&ip) != worker_ip.as_ref() {
-                set_cached_client_ip(&ip);
-                if let Some(fresh) = announce_addr(status.listening, Some(&ip)) {
-                    if fresh != addr {
-                        addr = fresh;
-                        if post_supabase_announce(&client, &rest_base, &node_id, &addr)
-                            .await
-                            .is_err()
-                        {
-                            post_worker_announce(&client, &base_url, &node_id, Some(&addr))
-                                .await?;
-                        }
-                    }
-                }
-            }
-        }
+        post_supabase_announce(&client, &rest_base, &node_id, &addr).await?;
         Ok(addr)
     }
     .await;
@@ -1945,9 +1719,9 @@ async fn run(
     // Entry-point discovery (L0 local cache first, non-blocking): a fresh
     // (< 24h) memory/disk cache is used immediately; otherwise the stale cache
     // (if any) is used for this start and one background refresh runs L1
-    // Supabase (800 ms) → L2 Worker (800 ms) → persist, so a slow or down
-    // directory never delays node startup and its result is picked up on the
-    // next connection. Failures are never cached (next start fetches again).
+    // Supabase (800 ms) → persist, so a slow or down directory never delays
+    // node startup and its result is picked up on the next connection.
+    // Failures are never cached (next start fetches again).
     // With no cache at all, kasou is the only gateway for this attempt.
     let discovered = startup_discovered_gateways(app);
     let gateways = merge_gateway_entries(&gateway_entry(), &discovered);
@@ -2541,7 +2315,7 @@ mod tests {
         let kasou = gateway_entry();
         let pubkey = "a".repeat(64);
 
-        // No discovered gateways → kasou alone (the Worker-down fallback).
+        // No discovered gateways → kasou alone.
         assert_eq!(merge_gateway_entries(&kasou, &[]), vec![kasou.clone()]);
 
         // Discovered entries keep their order and kasou is LAST: the directory
@@ -2621,146 +2395,30 @@ mod tests {
     }
 
     #[test]
-    fn gateway_directory_response_parsing_drops_invalid_entries() {
-        let pubkey = "b".repeat(64);
-        let body = serde_json::json!({
-            "gateways": [
-                { "addr": "10.0.0.2:33702", "pubkeyHex": pubkey, "lastSeen": 1 },
-                { "addr": "bad addr", "pubkeyHex": pubkey, "lastSeen": 2 },
-                { "addr": "10.0.0.3:33702", "pubkeyHex": "short", "lastSeen": 3 },
-                { "addr": "10.0.0.4:33702", "lastSeen": 4 }
-            ],
-            "updatedAt": 5
-        })
-        .to_string();
-        let parsed = parse_gateway_list(&body, 1_000_000);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].addr, "10.0.0.2:33702");
-        assert_eq!(parsed[0].pubkey_hex, pubkey);
-        // Legacy Worker entry has no ts/sig: usable now, not cache-verified.
-        assert_eq!(parsed[0].ts, 0);
-        assert!(parsed[0].sig.is_empty());
-        assert!(!parsed[0].is_verified());
-        // Garbage JSON never panics; it yields no gateways.
-        assert!(parse_gateway_list("not json", 1_000_000).is_empty());
-        assert!(parse_gateway_list("{}", 1_000_000).is_empty());
-    }
-
-    #[test]
-    fn gateway_directory_response_verifies_ts_and_sig_when_present() {
-        let seed = [13u8; 32];
-        let (pubkey, row) = signed_supabase_row(&seed, "10.0.0.2:33702", 1_730_000_000_000);
-        let now_ms = 1_730_000_000_000 + 1_000;
-        let proven = serde_json::json!({
-            "gateways": [{
-                "addr": row["addr"], "pubkeyHex": row["pubkey"],
-                "lastSeen": row["ts"], "ts": row["ts"], "sig": row["sig"]
-            }]
-        })
-        .to_string();
-        let parsed = parse_gateway_list(&proven, now_ms);
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].is_verified());
-
-        // Tampered sig, stale ts and far-future ts are dropped.
-        let mut bad_sig = serde_json::from_str::<serde_json::Value>(&proven).unwrap();
-        bad_sig["gateways"][0]["sig"] = serde_json::json!("00".repeat(64));
-        assert!(parse_gateway_list(&bad_sig.to_string(), now_ms).is_empty());
-        assert!(parse_gateway_list(
-            &proven,
-            1_730_000_000_000 + GATEWAY_TS_MAX_AGE_MS + 1
-        )
-        .is_empty());
-        assert!(parse_gateway_list(&proven, 1_730_000_000_000 - GATEWAY_TS_MAX_FUTURE_MS - 1).is_empty());
-        let _ = pubkey;
-    }
-
-    #[test]
-    fn announce_body_carries_only_public_data_and_never_the_join_gate_secret() {
-        let node_id = "5aSeededAuthorId";
-        let sig = "ab".repeat(64);
-        // Liveness (no addr): reachable false, addr null.
-        let liveness = announce_body(node_id, None, 1_730_000_000_000, &sig);
-        assert_eq!(liveness["nodeId"], node_id);
-        assert_eq!(liveness["reachable"], false);
-        assert!(liveness["addr"].is_null());
-        assert_eq!(liveness["pubkeyHex"], node_id);
-        assert_eq!(liveness["sig"], sig);
-        assert_eq!(liveness["ts"], 1_730_000_000_000u64);
-
-        // Reachable (with addr): reachable true, addr carried.
-        let body = announce_body(node_id, Some("203.0.113.9:33702"), 1_730_000_000_000, &sig);
-        assert_eq!(body["reachable"], true);
-        assert_eq!(body["addr"], "203.0.113.9:33702");
-        assert_eq!(body["nodeId"], node_id);
-        assert_eq!(body["pubkeyHex"], node_id);
-        assert_eq!(body["sig"], sig);
-
-        let serialized = format!("{liveness} {body}");
-        assert!(!serialized.contains(&join_gate_credential()));
-        assert!(!serialized.contains(&format!("v{}:", JOIN_GATE.0)));
-        // The raw 32-byte key hex must not appear either.
-        let key_hex: String = JOIN_GATE.1.iter().map(|b| format!("{b:02x}")).collect();
-        assert!(!serialized.to_lowercase().contains(&key_hex));
-    }
-
-    #[test]
-    fn announce_addr_prefers_observed_public_ipv4_else_worker_ip_plus_listen_port() {
-        // Observed public address (with its NAT-mapped port) wins over the Worker IP.
+    fn announce_addr_uses_only_observed_public_ipv4_plus_listen_port() {
         let observed: SocketAddr = "203.0.113.9:51234".parse().unwrap();
         assert_eq!(
-            announce_addr(Some(observed), Some("198.51.100.7")).as_deref(),
+            announce_addr(Some(observed)).as_deref(),
             Some("203.0.113.9:51234")
         );
-        // Listener fallback (loopback / unspecified / private): Worker IPv4 + listen port.
-        let fallback: SocketAddr = "127.0.0.1:31337".parse().unwrap();
+        // Non-public observed addresses (loopback / private / IPv6) yield None:
+        // nothing is announced that tick (kasou remains the entry point).
+        assert_eq!(announce_addr(Some("127.0.0.1:31337".parse().unwrap())), None);
+        assert_eq!(announce_addr(Some("10.1.2.3:31337".parse().unwrap())), None);
+        assert_eq!(announce_addr(Some("[::1]:31337".parse().unwrap())), None);
         assert_eq!(
-            announce_addr(Some(fallback), Some("198.51.100.7")).as_deref(),
-            Some("198.51.100.7:31337")
+            announce_addr(Some("[2001:db8::1]:51234".parse().unwrap())),
+            None
         );
-        assert_eq!(
-            announce_addr(Some("[::1]:31337".parse().unwrap()), Some("198.51.100.7")).as_deref(),
-            Some("198.51.100.7:31337")
-        );
-        // No public source at all: None (nothing to declare).
-        assert_eq!(announce_addr(Some(fallback), None), None);
-        assert_eq!(announce_addr(Some(fallback), Some("192.168.1.5")), None);
-        assert_eq!(announce_addr(Some(fallback), Some("100.64.1.2")), None);
-        assert_eq!(announce_addr(Some(fallback), Some("not-an-ip")), None);
-        assert_eq!(announce_addr(None, Some("198.51.100.7")), None);
-        // IPv6 observed address falls back to Worker IPv4 + listen port.
-        let observed_v6: SocketAddr = "[2001:db8::1]:51234".parse().unwrap();
-        assert_eq!(
-            announce_addr(Some(observed_v6), Some("198.51.100.7")).as_deref(),
-            Some("198.51.100.7:51234")
-        );
+        assert_eq!(announce_addr(None), None);
     }
 
     #[test]
-    fn public_ipv4_filter_and_announce_response_ip_parsing() {
+    fn public_ipv4_filter_rejects_private_and_special_ranges() {
         assert!(is_public_ipv4("203.0.113.9".parse().unwrap()));
         for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1"] {
             assert!(!is_public_ipv4(private.parse().unwrap()), "{private}");
         }
-        assert_eq!(
-            parse_announce_response(r#"{"ok":true,"stored":true,"ip":"198.51.100.7"}"#).unwrap(),
-            Some("198.51.100.7".to_string())
-        );
-        assert_eq!(
-            parse_announce_response(r#"{"ok":true,"stored":false,"ip":null}"#).unwrap(),
-            None
-        );
-        // Private / IPv6 / garbage are never used as an announce addr.
-        assert_eq!(
-            parse_announce_response(r#"{"ok":true,"ip":"192.168.1.9"}"#).unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_announce_response(r#"{"ok":true,"ip":"2001:db8::1"}"#).unwrap(),
-            None
-        );
-        assert!(parse_announce_response(r#"{"ok":false}"#).is_err());
-        assert!(parse_announce_response("not json").is_err());
     }
 
     #[test]
@@ -2776,23 +2434,20 @@ mod tests {
     }
 
     #[test]
-    fn directory_url_can_be_disabled_and_defaults_when_unset() {
-        assert_eq!(parse_directory_url(None).as_deref(), Some(GATEWAY_DIRECTORY_URL));
-        assert_eq!(parse_directory_url(Some("")), None);
-        assert_eq!(parse_directory_url(Some("  ")), None);
-        assert_eq!(parse_directory_url(Some("off")), None);
-        assert_eq!(parse_directory_url(Some("OFF")), None);
-        assert_eq!(
-            parse_directory_url(Some(" http://127.0.0.1:8787/ ")).as_deref(),
-            Some("http://127.0.0.1:8787")
-        );
+    fn directory_enabled_defaults_on_and_can_be_disabled() {
+        assert!(parse_directory_enabled(None));
+        assert!(parse_directory_enabled(Some("on")));
+        assert!(!parse_directory_enabled(Some("")));
+        assert!(!parse_directory_enabled(Some("  ")));
+        assert!(!parse_directory_enabled(Some("off")));
+        assert!(!parse_directory_enabled(Some("OFF")));
     }
 
     #[test]
     fn gateway_announce_signature_is_deterministic_and_verifiable() {
-        // Vector pinned by the Worker test (`worker.test.js`) using WebCrypto
-        // Ed25519 verify over the same framed message: if freenet-crypto's
-        // framing or the domain ever drifts, both suites fail.
+        // Pinned Ed25519 vector for the announce payload framing
+        // `pubkey|addr|ts` under the `entei-gateway-directory:v1` domain: if
+        // freenet-crypto's framing or the domain ever drifts, this fails.
         let seed = [7u8; 32];
         let payload = announce_payload("x", Some("10.0.0.2:33702"), 1_730_000_000_000);
         let (pubkey_hex, sig_hex) =
@@ -3189,19 +2844,14 @@ mod tests {
         let cached_list = vec![test_gateway("10.0.0.2:33702", &"a".repeat(64))];
         let fresh_list = vec![test_gateway("10.0.0.9:33702", &"b".repeat(64))];
 
-        // Fresh cache: neither L1 nor L2 runs.
+        // Fresh cache: L1 Supabase does not run.
         let supabase_calls = AtomicUsize::new(0);
-        let worker_calls = AtomicUsize::new(0);
         let fresh = GatewayCache::new(now_ms - GATEWAY_CACHE_TTL_MS + 1, cached_list.clone());
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             Some(fresh),
             || async {
                 supabase_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
-            || async {
-                worker_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(Vec::new())
             },
         ));
@@ -3212,22 +2862,16 @@ mod tests {
             _ => panic!("a fresh cache must not fetch"),
         }
         assert_eq!(supabase_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(worker_calls.load(Ordering::SeqCst), 0);
 
-        // Exactly 24h old: expired, so L1 Supabase is fetched and L2 is skipped.
+        // Exactly 24h old: expired, so L1 Supabase is fetched.
         let expired = GatewayCache::new(now_ms - GATEWAY_CACHE_TTL_MS, cached_list.clone());
         let supabase_calls = AtomicUsize::new(0);
-        let worker_calls = AtomicUsize::new(0);
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             Some(expired),
             || async {
                 supabase_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(fresh_list.clone())
-            },
-            || async {
-                worker_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
             },
         ));
         match resolved {
@@ -3239,43 +2883,20 @@ mod tests {
             _ => panic!("an expired cache must fetch"),
         }
         assert_eq!(supabase_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(worker_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn supabase_failure_falls_back_to_worker_then_stale_cache_then_kasou() {
-        use std::sync::atomic::AtomicUsize;
+    fn supabase_failure_falls_back_to_stale_cache_then_kasou() {
         let now_ms = 10_000_000_000u64;
         let supabase_list = vec![test_gateway("10.0.0.2:33702", &"a".repeat(64))];
-        let worker_list = vec![test_gateway("10.0.0.3:33702", &"b".repeat(64))];
         let stale_list = vec![test_gateway("10.0.0.4:33702", &"c".repeat(64))];
         let stale = GatewayCache::new(now_ms - GATEWAY_CACHE_TTL_MS - 1, stale_list.clone());
 
-        // Supabase error → Worker succeeds.
-        let resolved = tauri::async_runtime::block_on(resolve_gateways(
-            now_ms,
-            None,
-            || async { Err::<Vec<GatewayEntry>, String>("supabase timeout".to_string()) },
-            || async { Ok::<_, String>(worker_list.clone()) },
-        ));
-        match resolved {
-            ResolvedGateways::Fetched { cache, source } => {
-                assert_eq!(source, "worker");
-                assert_eq!(cache.entries(), tuples(&worker_list));
-            }
-            _ => panic!("worker must be the fallback after a Supabase failure"),
-        }
-
-        // Supabase success means the Worker is never called.
-        let worker_calls = AtomicUsize::new(0);
+        // Supabase success replaces the stale cache.
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             Some(stale.clone()),
             || async { Ok::<_, String>(supabase_list.clone()) },
-            || async {
-                worker_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
         ));
         match resolved {
             ResolvedGateways::Fetched { cache, source } => {
@@ -3284,52 +2905,46 @@ mod tests {
             }
             _ => panic!("Supabase success must win"),
         }
-        assert_eq!(worker_calls.load(Ordering::SeqCst), 0);
 
-        // Supabase returned an empty list (e.g. every row failed
-        // verification) → treated as failure, Worker tried next.
-        let resolved = tauri::async_runtime::block_on(resolve_gateways(
-            now_ms,
-            None,
-            || async { Ok::<Vec<GatewayEntry>, String>(Vec::new()) },
-            || async { Ok::<_, String>(worker_list.clone()) },
-        ));
-        match resolved {
-            ResolvedGateways::Fetched { cache, source } => {
-                assert_eq!(source, "worker");
-                assert_eq!(cache.entries(), tuples(&worker_list));
-            }
-            _ => panic!("an empty Supabase list must fall back to the Worker"),
-        }
-
-        // Both fail → stale cache before kasou.
+        // Supabase returned an empty list (every row failed verification) →
+        // treated as failure, so the stale cache is served.
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             Some(stale.clone()),
-            || async { Err::<Vec<GatewayEntry>, String>("supabase down".to_string()) },
-            || async { Err::<Vec<GatewayEntry>, String>("worker down".to_string()) },
+            || async { Ok::<Vec<GatewayEntry>, String>(Vec::new()) },
         ));
         match resolved {
             ResolvedGateways::StaleCache(cache) => {
                 assert_eq!(cache.entries(), tuples(&stale_list))
             }
-            _ => panic!("both failures must fall back to the stale cache"),
+            _ => panic!("an empty Supabase list must fall back to the stale cache"),
         }
 
-        // Both fail and no cache → Failed (kasou only), and the failure is not
-        // cached: the next attempt fetches again and can succeed.
+        // Supabase error → stale cache before kasou.
+        let resolved = tauri::async_runtime::block_on(resolve_gateways(
+            now_ms,
+            Some(stale.clone()),
+            || async { Err::<Vec<GatewayEntry>, String>("supabase down".to_string()) },
+        ));
+        match resolved {
+            ResolvedGateways::StaleCache(cache) => {
+                assert_eq!(cache.entries(), tuples(&stale_list))
+            }
+            _ => panic!("a Supabase failure must fall back to the stale cache"),
+        }
+
+        // Supabase fails and no cache → Failed (kasou only), and the failure is
+        // not cached: the next attempt fetches again and can succeed.
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             None,
             || async { Err::<Vec<GatewayEntry>, String>("supabase down".to_string()) },
-            || async { Err::<Vec<GatewayEntry>, String>("worker down".to_string()) },
         ));
         assert!(matches!(resolved, ResolvedGateways::Failed(_)));
         let resolved = tauri::async_runtime::block_on(resolve_gateways(
             now_ms,
             None,
             || async { Ok::<_, String>(supabase_list.clone()) },
-            || async { Err::<Vec<GatewayEntry>, String>("worker down".to_string()) },
         ));
         assert!(matches!(resolved, ResolvedGateways::Fetched { .. }));
     }
@@ -3397,9 +3012,9 @@ mod tests {
     }
 
     #[test]
-    fn directory_fetch_failure_is_an_err_so_the_caller_falls_back_to_kasou_alone() {
+    fn supabase_fetch_failure_is_an_err_so_the_caller_falls_back_to_kasou_alone() {
         // Port 1 on loopback refuses immediately — no external network, no 2s wait.
-        let result = tauri::async_runtime::block_on(fetch_discovered_gateways(
+        let result = tauri::async_runtime::block_on(fetch_supabase_gateways(
             "http://127.0.0.1:1",
         ));
         assert!(result.is_err());

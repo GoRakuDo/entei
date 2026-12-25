@@ -9,9 +9,11 @@
 --   * SELECT / INSERT / UPDATE only (never DELETE).
 --   * A BEFORE INSERT OR UPDATE trigger enforces the column shapes, stamps
 --     `last_seen` from `ts` (so it cannot be forged independently to reorder
---     the list) and rejects a `ts` that moves backwards on UPDATE (so an
---     anon attacker cannot bury someone else's row by lowering its ts) or a
---     `ts` far in the future.
+--     the list), keeps `pubkey` immutable on UPDATE, and rejects a `ts` that
+--     moves backwards while the old row is still fresh (24h) — so an anon
+--     attacker cannot bury someone else's fresh row by lowering its ts, while
+--     a legitimate announcer whose clock rolled back can still upsert once the
+--     old row has aged out — or a `ts` far in the future.
 
 create table if not exists public.gateways (
   pubkey text primary key,
@@ -49,6 +51,7 @@ create policy gateways_update on public.gateways
 -- this keeps `last_seen` honest and stops an anon UPDATE from burying rows.
 create or replace function public.gateways_guard() returns trigger
 language plpgsql
+set search_path = pg_catalog
 as $$
 declare
   now_ms bigint := (extract(epoch from now()) * 1000)::bigint;
@@ -68,8 +71,11 @@ begin
   if new.ts > now_ms + 300000 then
     raise exception 'gateways: ts is too far in the future';
   end if;
-  if tg_op = 'UPDATE' and new.ts < old.ts then
-    raise exception 'gateways: ts cannot move backwards';
+  if tg_op = 'UPDATE' and new.pubkey <> old.pubkey then
+    raise exception 'gateways: pubkey cannot change on update';
+  end if;
+  if tg_op = 'UPDATE' and new.ts < old.ts and old.ts >= now_ms - 86400000 then
+    raise exception 'gateways: ts cannot move backwards while old ts is fresh';
   end if;
   new.last_seen := to_timestamp(new.ts / 1000.0);
   return new;

@@ -1113,13 +1113,14 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   Entei 端末（合言葉を知る版）以外は一切入れない。旧 Entei は更新が必要（§11.4）。
 - 世代の自動配布（サーバから新鍵を取る仕組み）は今回のスコープ外（リリース同梱で進める）
 
-### 11.8 入口リスト配布（Supabase メイン・Worker 保険）・ハートビート（2026-12 追加）
+### 11.8 入口リスト配布（Supabase → kasou）・ハートビート（2026-12 追加）
 
 **目的**: ゲートウェイが kasou 1 台だけだと、kasou が落ちたときに新規端末が
 参加できない。端末自身がオンラインを宣言し、公開可能な入口（addr + 公開鍵）を
-住所録に集めて配る。**メインの住所録は Supabase（PostgREST 直接、`public.gateways`）**、
+住所録に集めて配る。**住所録は Supabase（PostgREST 直接、`public.gateways`）のみ**。
+取得・announce の層は **L0 キャッシュ → L1 Supabase → stale キャッシュ → kasou**。
 既存の Cloudflare Worker（`https://entei-fnaddress.gorakudo.org`、リポジトリ内
-`workers/entei-gateway-directory/`）は**保険のフォールバック**として残す。
+`workers/entei-gateway-directory/`）は**当面不使用**（リソースは残すがアプリの配線からは外す）。
 
 #### Supabase 住所録（メイン）
 
@@ -1134,15 +1135,16 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 - **サーバー側ガード（`gateways_guard` トリガー）**: INSERT/UPDATE 時に
   `pubkey` 64 小文字 hex / `sig` 128 小文字 hex / `addr` 3..300 文字 / `ts > 0` を検査し、
   `last_seen` を常に `to_timestamp(ts/1000)` で上書きする（`last_seen` だけを偽装した並び替え不可）。
-  UPDATE で `ts` を過去へ戻すことも拒否（anon が他人の行を沈めて `ORDER BY last_seen` から
-  追い出せない）し、`ts` が現在より 5 分超未来も拒否する。
+  UPDATE で `pubkey` の変更を拒否し、`ts` の巻き戻しは old が鮮度内（24h 以内）の時だけ拒否する
+  （鮮度内の行を anon が沈めるのは不可、時計巻き戻し後の正規 upsert は old が古くなれば通る）。
+  `ts` が現在より 5 分超未来も拒否する。関数は `set search_path = pg_catalog` で固定する。
 - **announce（upsert）**: `POST {REST}/gateways`、
   headers `apikey: <anon>` / `Authorization: Bearer <anon>` /
   `content-type: application/json` / `Accept-Encoding: gzip` /
   `Prefer: resolution=merge-duplicates,return=minimal`。
   body は `{ pubkey, addr, ts, sig, last_seen }`（`last_seen` は `ts` の RFC 3339 UTC 表記）。
-  署名は Worker と同じ `entei-gateway-directory:v1` ドメインの
-  `"<pubkey>|<addr>|<ts>"`（freenet-crypto フレーミング）。
+  署名はドメイン `entei-gateway-directory:v1` の `"<pubkey>|<addr>|<ts>"`
+  （freenet-crypto フレーミング）。
 - **取得**: `GET {REST}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=50`。
   headers は同じ（`apikey` / `Authorization` / `Accept-Encoding: gzip`）。
   50 行取得し、検証を通った先頭 **4 件**だけを採用する（攻撃者の行で 4 枠が埋まらない）。
@@ -1155,38 +1157,25 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 - **24h ローカルキャッシュ**: 取得結果を `app_data_dir/freenet-gateway-cache.json` に
   永続化し（プロセス内メモリコピーも併用）、24h 以内はキャッシュを優先する
   （L0 キャッシュ）。キャッシュの各エントリには `ts` / `sig` も保存し、**読み出し時にも
-  形状と Ed25519 署名を再検証**して改ざんキャッシュを弾く（未署名の旧 Worker 応答は
-  キャッシュに永続化されない）。期限切れ・キャッシュ無し・失敗時に再取得。失敗はキャッシュしない。
+  形状と Ed25519 署名を再検証**して改ざんキャッシュを弾く。期限切れ・キャッシュ無し・
+  失敗時に再取得。失敗はキャッシュしない。
   TTL 判定は `0 <= now - fetched_at < 24h`（時計巻き戻しは fresh 扱いしない）。
 
-#### Worker エンドポイント（保険フォールバック: `https://entei-fnaddress.gorakudo.org`）
+#### Cloudflare Worker（当面不使用）
 
-| メソッド・パス | 内容 |
-| --- | --- |
-| `POST /announce` | body JSON `{ nodeId, addr, pubkeyHex, reachable, ts, sig }`。`nodeId` は **64 lowercase hex で `pubkeyHex` と一致必須**（ノードの素の Ed25519 公開鍵）、`pubkeyHex` は 64 lowercase hex、`addr` は `host:port`（IPv4/ホスト名、port 1-65535、`reachable: true` のとき必須）、`reachable` は boolean、`ts` は非負数、`sig` は 128 lowercase hex（Ed25519 64 バイト署名）。16 進は **小文字のみ受付**（大文字は署名検証前に 400 でフィールド名付き拒否）。 |
-| `GET /gateways` | `{ "gateways": [{ addr, pubkeyHex, lastSeen, ts, sig }], "updatedAt": now }`。TTL 内の `reachable: true` のみ、`lastSeen` 降順、最大 **16 件**、`Cache-Control: public, max-age=30`。`ts`/`sig` は announce 署名の再検証用（クライアントは Worker 応答も Supabase と同じ基準で検証し、キャッシュにも `ts`/`sig` を保存する）。 |
-| `GET /health` | `{ ok: true }` |
-| `OPTIONS *` | CORS プリフライト（`Access-Control-Allow-Origin: *`） |
-
-- **署名検証（Ed25519、WebCrypto）**: `sig` は `nodeId`（= `pubkeyHex`）の Ed25519 秘密鍵で、`"<nodeId>|<addr または空>|<ts>"` をドメイン `entei-gateway-directory:v1` で署名したもの。フレーミングは freenet-crypto の `SigningKeySet::sign(domain, payload)` と同一（`u32be(domain.len) || domain || u16be(0x0001) || payload`）で、Rust 側 `freenet_identity::sign_gateway_announcement` が作る署名をそのまま検証する（Worker テストが Rust の固定ベクタを検証してパリティを固定）。`ts` は TTL（10 分）の鮮度窓の外なら 400（リプレイ防止）。16 進は小文字固定で、大文字表記は署名検証の前に 400（`* must be 64/128 lowercase hex chars`）で弾く（正規化しないので他実装でも理由が明確）。
-- **他人の nodeId は上書き不可**: `nodeId` は `pubkeyHex` と一致必須で、KV キーもその公開鍵から導く（`gw:<pubkey>`）。攻撃者が被害者の nodeId を騙っても署名検証で 400 になる。
-- **KV**: binding `ENTEI_GW_KV`。キーは `gw:<pubkey>` のみ（`expirationTtl = 600`）。一覧は `gw:` プレフィクスのみを cursor ページング（最大 10 ページ・500 キー）で読み、値取得は 16 件並列で行う。
-- **`reachable=false` は生存通知（liveness）のみ**: 署名検証までは行うが検証して返すだけで、**`gw:` レコードは書かない**（検証済み announce としてレート制限カウンタ `rl:<ip>` のみ進む）（`{ ok: true, stored: false }`）。したがって「落ちた入口が即座に消える」ことはなく、最大 TTL 10 分で自然消滅する。
-- **クライアント IP の返却**: `POST /announce` の成功応答は `{ ok: true, stored: boolean, ip }` を返す。`ip` は Cloudflare が見た接続元（`cf-connecting-ip`、ヘッダ欠落・不正形式なら `null`）。NAT 内の端末が「Worker が見た自分」＋ノードの待受ポートから `addr` を組み立てるためのもの（下記アプリ側参照）。
-- 入力上限: body 2048 バイト（`Content-Length` の先読みと上限付きストリーム読みで 413）。応答の取得上限は 64 KiB。KV 未設定・障害時は読み取りを空リスト（フェイルオープン）、書き込みは 503。
-- **レート制限**: 同一 IP 5 分（300 秒）窓で 30 回（KV カウンタ `rl:<ip>`、300 秒 TTL、フェイルオープン）。カウンタは **形状・鮮度・Ed25519 署名検証を通った announce だけで進める** ため、不正 POST・期限切れ・改ざんは KV 書込みゼロ（`rl:` も `gw:` も書かれない）。KV の read-modify-write なので並行アクセスでは非原子・ベストエフォート（本防御は Cloudflare エッジ側）。
-- **KV 無料枠**: Workers KV の無料枠は 1,000 writes/日。書込みは署名検証済み announce の `reachable: true` 登録と、検証済み announce だけが進めるレート制限カウンタのみ（不正 POST は 0 writes）だが、多数のアプリ端末が 5 分ごとに announce すると `rl:<ip>` だけで枠に届き得る。それを超える規模では有料プランが必要（`wrangler.toml` のコメントにも明記）。
-- **デプロイは手動**: `wrangler.toml` に KV namespace id を入れて `wrangler deploy`（runbook は同ファイルのコメント）。
+`workers/entei-gateway-directory/` と `https://entei-fnaddress.gorakudo.org` は当面使わない。
+アプリの取得・announce は Supabase のみで、Worker へのフォールバックは行わない
+（ディレクトリ・DNS・設定のリソース自体は削除せず残す）。
 
 #### アプリ側（`src-tauri/src/freenet_node.rs`）
 
-- **住所録の優先順位（L0 → L1 → L2 → L3）**: **L0 ローカルキャッシュ（メモリ→ディスク、24h TTL）をまず同期で即参照**し、期限内ならネットワークを一切叩かない。無い/期限切れなら **L1 Supabase（800ms タイムアウト）**、失敗または検証後 0 件なら **L2 Worker（800ms タイムアウト、`ENTEI_GATEWAY_DIRECTORY_URL` で上書き可）**、それも失敗なら **L3 stale キャッシュ**、キャッシュも無ければ **kasou のみ**。**失敗はキャッシュしない**（次の機会に再取得）。HTTP クライアントはプロセス共有で `Accept-Encoding: gzip` を常時送信（reqwest の `gzip` feature で自動展開）、応答は 64 KiB 上限。
-- **起動をブロックしない取得**: ノード起動時は L0 キャッシュだけを同期で見て即座にゲートウェイ一覧を確定する。キャッシュ無し/期限切れなら stale キャッシュ（無ければ kasou のみ）で今回の起動を進め、**バックグラウンドで 1 回だけ** L1→L2 の更新を走らせて L0 キャッシュへ永続化する。更新結果は次回接続（次回のノード起動試行）から使う。最悪でも L1+L2 で 1.6 秒前後に収まり、ユーザーを待たせない。
+- **住所録の優先順位（L0 → L1 → stale → kasou）**: **L0 ローカルキャッシュ（メモリ→ディスク、24h TTL）をまず同期で即参照**し、期限内ならネットワークを一切叩かない。無い/期限切れなら **L1 Supabase（800ms タイムアウト）**、失敗または検証後 0 件なら **stale キャッシュ**、キャッシュも無ければ **kasou のみ**。**失敗はキャッシュしない**（次の機会に再取得）。HTTP クライアントはプロセス共有で `Accept-Encoding: gzip` を常時送信（reqwest の `gzip` feature で自動展開）、応答は 64 KiB 上限。
+- **起動をブロックしない取得**: ノード起動時は L0 キャッシュだけを同期で見て即座にゲートウェイ一覧を確定する。キャッシュ無し/期限切れなら stale キャッシュ（無ければ kasou のみ）で今回の起動を進め、**バックグラウンドで 1 回だけ** L1 Supabase の更新を走らせて L0 キャッシュへ永続化する。更新結果は次回接続（次回のノード起動試行）から使う。ユーザーを待たせない。
 - **順序（kasou は最後尾）**: `merge_gateway_entries` は **住所録のエントリ（最大 4 件）→ 最後尾に kasou** の順に並べる（kasou と同一 addr の住所録エントリは kasou に一本化、重複・不正エントリは除去、合計最大 **5 件**）。freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため **住所録に 3 件以上あると kasou はそのラウンドでは試されない** — 「アプリはオンラインなら常に自分を入口として宣言し、kasou は最後の助け役」という意図どおりの挙動。住所録が全滅なら kasou のみで従来どおり起動する。
-- **ハートビート（既定 ON・オンライン時のみ・5 分間隔維持）**: オンライン = ノードが loopback API に応答し、接続ピアが 1 以上（リングに参加済み）。オンラインの間は 5 分ごと（`HEARTBEAT_SECS = 300`）に **Supabase へ upsert**（`POST {REST}/gateways`）で **`reachable: true` の入口として自分を宣言**する（Supabase 失敗時は Worker `POST /announce` にフォールバック）。オフライン（ノード未起動／ピア 0）、identity 無し、identity がロックされている（署名鍵がメモリに無い）間は送信せず、15 秒ごとにローカルで再確認してオンラインになったらすぐ宣言する（`HEARTBEAT_OFFLINE_RETRY_SECS`）。identity の Ed25519 公開鍵を `pubkey`/`nodeId` にし、`ts` と署名を送る。**合言葉・秘密鍵・マスタシードは送らない**。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
-- **`addr` の決め方（届くか不明でも常に宣言）**: (1) ノードが ObservedAddress で自分の公開 IPv4 を学習済みなら、その IPv4＋観測ポート（`NodeDiagnostics` の `listening_address`）、(2) 未学習なら Worker が応答 `ip` で返すクライアント IPv4 ＋ノードの待受ポート（`listening_address` のポート）。どちらも得られない（IPv6 のみ等）ときはそのティックを送らない。NAT 越しで実際には届かない `addr` でも「オンラインなら常に宣言」し、接続はハンドシェイク・合言葉ゲート（§11.2）で検証される。Worker が見た IP が前回と違えば、記憶を更新して新しい `addr` でもう一度宣言する（追加は最大 1 回）。
+- **ハートビート（既定 ON・オンライン時のみ・5 分間隔維持）**: オンライン = ノードが loopback API に応答し、接続ピアが 1 以上（リングに参加済み）。オンラインの間は 5 分ごと（`HEARTBEAT_SECS = 300`）に **Supabase へ upsert**（`POST {REST}/gateways`）で **`reachable: true` の入口として自分を宣言**する（Worker フォールバックはしない：失敗は記録のみ）。オフライン（ノード未起動／ピア 0）、identity 無し、identity がロックされている（署名鍵がメモリに無い）間は送信せず、15 秒ごとにローカルで再確認してオンラインになったらすぐ宣言する（`HEARTBEAT_OFFLINE_RETRY_SECS`）。identity の Ed25519 公開鍵を `pubkey` にし、`ts` と署名を送る。**合言葉・秘密鍵・マスタシードは送らない**。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
+- **`addr` の決め方（届くか不明でも常に宣言）**: ノードが ObservedAddress で自分の公開 IPv4 を学習済みなら、その IPv4＋観測ポート（`NodeDiagnostics` の `listening_address`）。公開 IPv4 が得られない（プライベート／ループバック／IPv6 等）ときはそのティックを送らない。NAT 越しで実際には届かない `addr` でも「オンラインなら常に宣言」し、接続はハンドシェイク・合言葉ゲート（§11.2）で検証される。
 - **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
-- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、`addr`、タイムスタンプ、署名が Supabase（メイン）と Worker（保険・接続元 IP の観測時）に渡る。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する（Supabase を含め住所録機能を完全に無効化し kasou のみ）。
+- **プライバシー**: 既定で ON。`pubkey`（= identity の Ed25519 公開鍵）、`addr`、タイムスタンプ、署名が Supabase に渡る。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY=off`（または空）を設定する（住所録機能を完全に無効化し kasou のみ）。
 - **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言するオンライン端末や kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。
 
 #### kasou の入口自己申告（announcer）
@@ -1195,5 +1184,5 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 - **鍵**: `~/.config/entei-gateway-announcer/key.hex`（32 バイト Ed25519 seed の 64 文字小文字 hex。無ければ初回に生成し、ディレクトリ 0700・ファイル 0600、値はログに出さない）。住所録用の Ed25519 鍵であり、合言葉（§11）の鍵とは無関係。公開鍵 hex がそのまま `nodeId`。
 - **addr**: 既定 `entei-fnaddress.gorakudo.org:33702`（DNS 名で告知。Cloudflare A レコード → router の 33702 転送 → 192.168.100.46）。`--addr` / `--key` / `--url` で上書き可。
 - **実行**: systemd user timer `entei-gateway-announcer.timer`（`OnBootSec=30s`、`OnUnitActiveSec=5min`）＋ oneshot service `entei-gateway-announcer.service`（lingering 有効）。1 回の署名付き `POST /announce`（`reachable:true`）で、成功/失敗を stderr に 1 行、終了コードで成否。
-- **TTL**: Worker の KV `expirationTtl = 600` 秒。5 分間隔で更新するため 10 分 TTL 内で維持される。
+- **TTL**: Supabase 住所録のクライアント採用は `ts` 鮮度窓 24h。5 分間隔で更新するため鮮度内に維持される。
 - **役割**: kasou は住所録の**最後尾**に載る最後の助け役の入口。通常はオンラインなアプリ端末どうしが住所録の上位で先に選ばれる。
