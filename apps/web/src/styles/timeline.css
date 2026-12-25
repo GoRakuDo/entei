@@ -748,6 +748,23 @@
   .entei-desktop-sidebar {
     display: none;
   }
+
+  /* Mobile: the three action pills must fit the narrow row without clipping
+     ("Komentar" is the widest label). Tighten padding/gap/font a touch so all
+     three keep equal widths and even spacing. */
+  .entei-timeline-post-actions {
+    gap: var(--entei-space-4);
+  }
+
+  .entei-timeline-post-actions > .entei-timeline-action {
+    min-width: 0;
+    padding: 0 var(--entei-space-4);
+    gap: var(--entei-space-4);
+  }
+
+  .entei-timeline-post-actions > .entei-timeline-action {
+    font-size: 0.8125rem;
+  }
 }
 
 @media (min-width: 768px) {
