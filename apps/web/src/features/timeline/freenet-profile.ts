@@ -51,6 +51,7 @@ import {
   FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
+  ensureFreenetNodeToken,
   freenetErrorReason,
   resolveFreenetTimelineWsUrl,
   truncateUtf8,
@@ -380,7 +381,7 @@ export class FreenetProfileClient {
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: FreenetProfileClientOptions = {}) {
-    this.url = options.url ?? resolveFreenetTimelineWsUrl();
+    this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
   }
 
@@ -471,6 +472,8 @@ export class FreenetProfileClient {
 
   private async open(): Promise<FreenetProfileConnection | null> {
     const startedAt = Date.now();
+    await ensureFreenetNodeToken();
+    const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetProfileConnection | null = null;
     let holder: { socket: FreenetProfileConnection | null; error?: string } | null = null;
@@ -479,7 +482,7 @@ export class FreenetProfileClient {
         this.settleOpen = resolve;
       });
       holder = { socket: null };
-      api = this.createConnection(this.url, this.handler(holder));
+      api = this.createConnection(url, this.handler(holder));
       holder.socket = api;
       this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {

@@ -73,6 +73,8 @@ import {
   mergeTimelinePosts,
   type TimelinePost,
 } from './timeline-store';
+import { invoke } from '@tauri-apps/api/core';
+import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
 
 /** The published timeline contract instance (see docs §6.4). */
@@ -162,18 +164,50 @@ export interface FreenetPost {
 }
 
 /**
+ * Local client-API token for this app process. The in-process node refuses any
+ * client-API WebSocket that does not present it as `?nodeToken=`, so other
+ * local processes cannot update/put/subscribe. Fetched once through the raw
+ * `invoke` (never traced), kept in memory, never logged.
+ */
+let freenetNodeToken = '';
+let freenetNodeTokenRequest: Promise<void> | null = null;
+
+export async function ensureFreenetNodeToken(): Promise<void> {
+  if (freenetNodeToken.length > 0 || !isTauri()) return;
+  if (freenetNodeTokenRequest === null) {
+    freenetNodeTokenRequest = invoke<string>('freenet_node_ws_token')
+      .then((token) => {
+        if (typeof token === 'string' && token.length > 0) {
+          freenetNodeToken = token;
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        freenetNodeTokenRequest = null;
+      });
+  }
+  await freenetNodeTokenRequest;
+}
+
+/**
  * The node endpoint, overridable for a non-default local port
  * (`VITE_FREENET_TIMELINE_WS_URL`). Read lazily so a test can change the
- * environment before the first client is built.
+ * environment before the first client is built. Appends the process's
+ * `nodeToken` once fetched (the app's own node requires it).
  */
 export function resolveFreenetTimelineWsUrl(): string {
   const env = (
     import.meta as ImportMeta & { env?: Record<string, string | undefined> }
   ).env;
   const override = env?.VITE_FREENET_TIMELINE_WS_URL;
-  return typeof override === 'string' && override.length > 0
-    ? override
-    : FREENET_TIMELINE_DEFAULT_WS_URL;
+  const base =
+    typeof override === 'string' && override.length > 0
+      ? override
+      : FREENET_TIMELINE_DEFAULT_WS_URL;
+  if (freenetNodeToken.length === 0) return base;
+  const url = new URL(base);
+  url.searchParams.set('nodeToken', freenetNodeToken);
+  return url.toString();
 }
 
 const textDecoder = new TextDecoder();
@@ -668,7 +702,7 @@ export class FreenetTimelineClient {
   private disposed = false;
 
   constructor(options: FreenetTimelineClientOptions = {}) {
-    this.url = options.url ?? resolveFreenetTimelineWsUrl();
+    this.url = options.url ?? '';
     this.contractId = options.contractId ?? FREENET_TIMELINE_CONTRACT_ID;
     this.createConnection =
       options.createConnection ?? defaultConnectionFactory;
@@ -813,6 +847,8 @@ export class FreenetTimelineClient {
     if (this.disposed) return false;
     const key = this.buildKey();
     if (key === null) return false;
+    await ensureFreenetNodeToken();
+    const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
 
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -823,7 +859,7 @@ export class FreenetTimelineClient {
         this.settleOpen = resolve;
       });
       holder = { socket: null };
-      api = this.createConnection(this.url, this.handler(holder));
+      api = this.createConnection(url, this.handler(holder));
       holder.socket = api;
       this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {

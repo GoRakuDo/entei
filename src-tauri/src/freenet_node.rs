@@ -1275,6 +1275,28 @@ const HEALTHY_RUN: Duration = Duration::from_secs(60);
 /// guard makes that a property of this module rather than of the caller).
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Local client-API token for this process: 32 random bytes from the OS RNG as
+/// 64 lowercase hex chars, generated once and kept in memory only. The node
+/// refuses any client-API WebSocket that does not present it as `nodeToken`, so
+/// other local processes cannot drive the node's write/subscribe API. Never
+/// logged, traced, or written to disk.
+static NODE_AUTH_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+
+fn node_auth_token() -> Option<&'static str> {
+    NODE_AUTH_TOKEN
+        .get_or_init(|| {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).ok()?;
+            let mut token = String::with_capacity(64);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(token, "{byte:02x}");
+            }
+            Some(token)
+        })
+        .as_deref()
+}
+
 /// The three paths the node needs, all under one app-owned root.
 struct NodeDirs {
     config: PathBuf,
@@ -1821,9 +1843,20 @@ async fn run(
         host_profile_contract(app, &mut executor).await;
     }
 
+    let Some(node_token) = node_auth_token() else {
+        anyhow::bail!("os random unavailable for the node auth token");
+    };
+
     // Serve the loopback client API on the pre-bound listener (same order as
     // `freenet network`: the API exists before the node consumes from it).
-    let clients = freenet::server::serve_client_api_with_listener(socket, listener).await?;
+    // The local token gates every client-API WebSocket: only this app (which
+    // knows the token) can update/put/subscribe.
+    let clients = freenet::server::serve_client_api_with_listener_and_token(
+        socket,
+        listener,
+        node_token.to_string(),
+    )
+    .await?;
 
     let node_config = freenet::local_node::NodeConfig::new(config)
         .await
@@ -1860,8 +1893,15 @@ fn node_ws_url() -> String {
 /// logged as `Connection reset without closing handshake`. That is why peer
 /// telemetry never reported and the gateway heartbeat retried every 15 s
 /// forever (missing `node_peers` trace + 15 s/30 s WS reset storm).
+///
+/// It also carries the process's `nodeToken`: every Rust-side probe is the
+/// same app and must pass the same gate the web layer does.
 fn node_ws_native_url() -> String {
-    format!("{}?encodingProtocol=native", node_ws_url())
+    let base = format!("{}?encodingProtocol=native", node_ws_url());
+    match node_auth_token() {
+        Some(token) => format!("{base}&nodeToken={token}"),
+        None => base,
+    }
 }
 
 /// Report the node's connected-peer count whenever it changes.
@@ -1915,6 +1955,17 @@ pub async fn freenet_node_status() -> serde_json::Value {
             "error": "node did not answer diagnostics",
         }),
     }
+}
+
+/// The local client-API token the web layer appends to its node WebSocket URLs
+/// (`nodeToken=<token>`). Called through the raw `invoke`, never
+/// `tracedInvoke`: the token is a credential and must not reach the trace
+/// journal.
+#[tauri::command]
+pub fn freenet_node_ws_token() -> Result<String, String> {
+    node_auth_token()
+        .map(str::to_string)
+        .ok_or_else(|| "node auth token unavailable".to_string())
 }
 
 /// PUT the bundled timeline contract into the node unless it is already hosted.
@@ -2359,14 +2410,25 @@ mod tests {
         // `freenet_stdlib::client_api::WebApi` serializes with bincode (native).
         // The node defaults to flatbuffers when `encodingProtocol` is absent, so
         // every probe used to time out after 5 s and drop the socket (the 15 s /
-        // 30 s "Connection reset without closing handshake" storm).
-        assert_eq!(
-            node_ws_native_url(),
-            "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
+        // 30 s "Connection reset without closing handshake" storm). The probe
+        // also carries the process's nodeToken, since the node refuses any
+        // client-API WebSocket that does not present it.
+        let url = node_ws_native_url();
+        let prefix =
+            "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native&nodeToken=";
+        assert!(
+            url.starts_with(prefix),
+            "probe URL keeps native encoding and carries the node token"
         );
-        // The web layer keeps the default flatbuffers URL: only the Rust
-        // WebApi probe appends the parameter.
+        let token = node_auth_token().expect("node auth token");
+        assert_eq!(url.len(), prefix.len() + token.len());
+        assert!(
+            token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+            "node token is 64 hex chars"
+        );
+        // The web layer resolves its own URL without these parameters.
         assert!(!node_ws_url().contains("encodingProtocol"));
+        assert!(!node_ws_url().contains("nodeToken"));
     }
 
     #[test]

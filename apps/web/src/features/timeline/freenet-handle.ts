@@ -57,6 +57,7 @@ import { RelatedContractsT } from '@freenetorg/freenet-stdlib/client-request';
 
 import {
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
+  ensureFreenetNodeToken,
   freenetErrorReason,
   resolveFreenetTimelineWsUrl,
 } from './freenet-timeline';
@@ -404,7 +405,7 @@ export class FreenetHandleClient {
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: FreenetHandleClientOptions = {}) {
-    this.url = options.url ?? resolveFreenetTimelineWsUrl();
+    this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
   }
 
@@ -494,6 +495,8 @@ export class FreenetHandleClient {
 
   private async open(): Promise<FreenetHandleConnection | null> {
     const startedAt = Date.now();
+    await ensureFreenetNodeToken();
+    const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetHandleConnection | null = null;
     let holder: { socket: FreenetHandleConnection | null; error?: string } | null = null;
@@ -502,7 +505,7 @@ export class FreenetHandleClient {
         this.settleOpen = resolve;
       });
       holder = { socket: null };
-      api = this.createConnection(this.url, this.handler(holder));
+      api = this.createConnection(url, this.handler(holder));
       holder.socket = api;
       this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {

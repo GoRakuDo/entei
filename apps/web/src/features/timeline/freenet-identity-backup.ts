@@ -52,6 +52,7 @@ import { RelatedContractsT } from '@freenetorg/freenet-stdlib/client-request';
 
 import {
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
+  ensureFreenetNodeToken,
   freenetErrorReason,
   resolveFreenetTimelineWsUrl,
 } from './freenet-timeline';
@@ -369,7 +370,7 @@ export class FreenetIdentityBackupClient {
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: FreenetIdentityBackupClientOptions = {}) {
-    this.url = options.url ?? resolveFreenetTimelineWsUrl();
+    this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
   }
 
@@ -460,6 +461,8 @@ export class FreenetIdentityBackupClient {
 
   private async open(): Promise<FreenetIdentityBackupConnection | null> {
     const startedAt = Date.now();
+    await ensureFreenetNodeToken();
+    const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetIdentityBackupConnection | null = null;
     let holder: { socket: FreenetIdentityBackupConnection | null; error?: string } | null =
@@ -469,7 +472,7 @@ export class FreenetIdentityBackupClient {
         this.settleOpen = resolve;
       });
       holder = { socket: null };
-      api = this.createConnection(this.url, this.handler(holder));
+      api = this.createConnection(url, this.handler(holder));
       holder.socket = api;
       this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {

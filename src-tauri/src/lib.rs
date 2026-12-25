@@ -233,6 +233,9 @@ pub fn run() {
             // Local node diagnostics for the settings status row: online, peer
             // count, listening address, uptime (native-encoding probe).
             freenet_node::freenet_node_status,
+            // Local client-API token for the web layer's node WebSocket URLs.
+            // Raw `invoke` only: the token must never reach the trace journal.
+            freenet_node::freenet_node_ws_token,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).
