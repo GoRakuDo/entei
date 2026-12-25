@@ -1113,14 +1113,39 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   Entei 端末（合言葉を知る版）以外は一切入れない。旧 Entei は更新が必要（§11.4）。
 - 世代の自動配布（サーバから新鍵を取る仕組み）は今回のスコープ外（リリース同梱で進める）
 
-### 11.8 入口リスト配布（Worker）・ハートビート（2026-12 追加）
+### 11.8 入口リスト配布（Supabase メイン・Worker 保険）・ハートビート（2026-12 追加）
 
 **目的**: ゲートウェイが kasou 1 台だけだと、kasou が落ちたときに新規端末が
 参加できない。端末自身がオンラインを宣言し、公開可能な入口（addr + 公開鍵）を
-Cloudflare Worker に集めて配る。Worker はリポジトリ内
-`workers/entei-gateway-directory/`（Fetch + KV のみ、依存なし）。
+住所録に集めて配る。**メインの住所録は Supabase（PostgREST 直接、`public.gateways`）**、
+既存の Cloudflare Worker（`https://entei-fnaddress.gorakudo.org`、リポジトリ内
+`workers/entei-gateway-directory/`）は**保険のフォールバック**として残す。
 
-#### エンドポイント（`https://entei-fnaddress.gorakudo.org`）
+#### Supabase 住所録（メイン）
+
+- Project URL `https://ushjtekmysswkumzqvwn.supabase.co`、REST base は `{URL}/rest/v1`。
+  認証は publishable anon key（公開可・コード埋め込み前提）。RLS は anon に
+  SELECT / INSERT / UPDATE を許可し **DELETE は不許可**。
+- テーブル `public.gateways`：`pubkey text PK`（小文字 hex64＝ノードの生 Ed25519 公開鍵）、
+  `addr text`、`ts bigint`（epoch ms）、`sig text`（hex128）、
+  `last_seen timestamptz`（default now()、インデックスあり）。
+- **announce（upsert）**: `POST {REST}/gateways`、
+  headers `apikey: <anon>` / `Authorization: Bearer <anon>` /
+  `content-type: application/json` / `Accept-Encoding: gzip` /
+  `Prefer: resolution=merge-duplicates,return=minimal`。
+  body は `{ pubkey, addr, ts, sig, last_seen }`（`last_seen` は `ts` の RFC 3339 UTC 表記）。
+  署名は Worker と同じ `entei-gateway-directory:v1` ドメインの
+  `"<pubkey>|<addr>|<ts>"`（freenet-crypto フレーミング）。
+- **取得**: `GET {REST}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=4`。
+  headers は同じ（`apikey` / `Authorization` / `Accept-Encoding: gzip`）。
+- **クライアント側署名検証が信頼境界**: Supabase は anon 書込みをサーバー検証しないため、
+  取得した各行の `sig` を Ed25519 で検証し（`freenet_identity::verify_gateway_announcement`）、
+  通った行だけを採用する。不正な署名・改ざん・小文字 hex 以外の行はスキップ。
+- **24h ローカルキャッシュ**: 取得結果を `app_data_dir/freenet-gateway-cache.json` に
+  永続化し（プロセス内メモリコピーも併用）、24h 以内はキャッシュを優先する
+  （L0 キャッシュ）。期限切れ・キャッシュ無し・失敗時に再取得。失敗はキャッシュしない。
+
+#### Worker エンドポイント（保険フォールバック: `https://entei-fnaddress.gorakudo.org`）
 
 | メソッド・パス | 内容 |
 | --- | --- |
@@ -1141,13 +1166,13 @@ Cloudflare Worker に集めて配る。Worker はリポジトリ内
 
 #### アプリ側（`src-tauri/src/freenet_node.rs`）
 
-- Worker URL は定数 `GATEWAY_DIRECTORY_URL` の 1 箇所。`ENTEI_GATEWAY_DIRECTORY_URL` で上書き可、**`off` または空で完全に無効化**（ハートビートも入口取得も一切行わず kasou のみ）。
-- **ハートビート（既定 ON・オンライン時のみ）**: オンライン = ノードが loopback API に応答し、接続ピアが 1 以上（リングに参加済み）。オンラインの間は 5 分ごと（`HEARTBEAT_SECS = 300`）に `POST /announce` で **`reachable: true` の入口として自分を宣言**する。オフライン（ノード未起動／ピア 0）、identity 無し、identity がロックされている（署名鍵がメモリに無い）間は送信せず、15 秒ごとにローカルで再確認してオンラインになったらすぐ宣言する（`HEARTBEAT_OFFLINE_RETRY_SECS`）。identity の Ed25519 公開鍵を `nodeId`/`pubkeyHex` にし、`ts` と署名を送る。**合言葉・秘密鍵・マスタシードは送らない**。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
+- **住所録の優先順位（L0 → L1 → L2 → L3）**: **L0 ローカルキャッシュ（メモリ→ディスク、24h TTL）をまず同期で即参照**し、期限内ならネットワークを一切叩かない。無い/期限切れなら **L1 Supabase（800ms タイムアウト）**、失敗または検証後 0 件なら **L2 Worker（800ms タイムアウト、`ENTEI_GATEWAY_DIRECTORY_URL` で上書き可）**、それも失敗なら **L3 stale キャッシュ**、キャッシュも無ければ **kasou のみ**。**失敗はキャッシュしない**（次の機会に再取得）。HTTP クライアントはプロセス共有で `Accept-Encoding: gzip` を常時送信（reqwest の `gzip` feature で自動展開）、応答は 64 KiB 上限。
+- **起動をブロックしない取得**: ノード起動時は L0 キャッシュだけを同期で見て即座にゲートウェイ一覧を確定する。キャッシュ無し/期限切れなら stale キャッシュ（無ければ kasou のみ）で今回の起動を進め、**バックグラウンドで 1 回だけ** L1→L2 の更新を走らせて L0 キャッシュへ永続化する。更新結果は次回接続（次回のノード起動試行）から使う。最悪でも L1+L2 で 1.6 秒前後に収まり、ユーザーを待たせない。
+- **順序（kasou は最後尾）**: `merge_gateway_entries` は **住所録のエントリ（最大 4 件）→ 最後尾に kasou** の順に並べる（kasou と同一 addr の住所録エントリは kasou に一本化、重複・不正エントリは除去、合計最大 **5 件**）。freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため **住所録に 3 件以上あると kasou はそのラウンドでは試されない** — 「アプリはオンラインなら常に自分を入口として宣言し、kasou は最後の助け役」という意図どおりの挙動。住所録が全滅なら kasou のみで従来どおり起動する。
+- **ハートビート（既定 ON・オンライン時のみ・5 分間隔維持）**: オンライン = ノードが loopback API に応答し、接続ピアが 1 以上（リングに参加済み）。オンラインの間は 5 分ごと（`HEARTBEAT_SECS = 300`）に **Supabase へ upsert**（`POST {REST}/gateways`）で **`reachable: true` の入口として自分を宣言**する（Supabase 失敗時は Worker `POST /announce` にフォールバック）。オフライン（ノード未起動／ピア 0）、identity 無し、identity がロックされている（署名鍵がメモリに無い）間は送信せず、15 秒ごとにローカルで再確認してオンラインになったらすぐ宣言する（`HEARTBEAT_OFFLINE_RETRY_SECS`）。identity の Ed25519 公開鍵を `pubkey`/`nodeId` にし、`ts` と署名を送る。**合言葉・秘密鍵・マスタシードは送らない**。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
 - **`addr` の決め方（届くか不明でも常に宣言）**: (1) ノードが ObservedAddress で自分の公開 IPv4 を学習済みなら、その IPv4＋観測ポート（`NodeDiagnostics` の `listening_address`）、(2) 未学習なら Worker が応答 `ip` で返すクライアント IPv4 ＋ノードの待受ポート（`listening_address` のポート）。どちらも得られない（IPv6 のみ等）ときはそのティックを送らない。NAT 越しで実際には届かない `addr` でも「オンラインなら常に宣言」し、接続はハンドシェイク・合言葉ゲート（§11.2）で検証される。Worker が見た IP が前回と違えば、記憶を更新して新しい `addr` でもう一度宣言する（追加は最大 1 回）。
-- **入口リスト取得**: ノード起動試行時に `GET /gateways` を **800ms タイムアウト**で取得（内容 64 KiB 上限、HTTP クライアントはプロセスで共有）。取得結果は**成功した時だけプロセス寿命でキャッシュ**し、supervisor の再試行では再取得も再待機もしない。**失敗（一過性タイムアウト等）はキャッシュしない**ので、次の再試行で再取得する（起動直後の失敗で discovery が再起動まで死なない）。同時呼び出しは単一飛行（in-flight を共有し `GET /gateways` は 1 回だけ）。
-- **並び順（住所録優先・kasou は最後尾）**: `merge_gateway_entries` は **住所録のエントリ（最大 15 件）→ 最後尾に kasou** の順に並べる（kasou と同一 addr の住所録エントリは kasou に一本化、重複・不正エントリは除去、合計最大 **16 件**）。freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため **住所録に 3 件以上あると kasou はそのラウンドでは試されない** — 「アプリはオンラインなら常に自分を入口として宣言し、kasou は最後の助け役」という意図どおりの挙動。Worker 失敗・タイムアウト・リスト空の時は kasou のみで従来どおり起動する。
 - **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
-- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、`addr`、接続元 IP、タイムスタンプ、署名が Worker（Cloudflare）に渡る。IP は標準の Cloudflare ログ／レート制限カウンタ（`rl:<ip>`、300 秒 TTL）と、応答 `ip` での返却にのみ使用。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する。
+- **プライバシー**: 既定で ON。`nodeId`（= identity の Ed25519 公開鍵）、`addr`、タイムスタンプ、署名が Supabase（メイン）と Worker（保険・接続元 IP の観測時）に渡る。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY_URL=off`（または空）を設定する（Supabase を含め住所録機能を完全に無効化し kasou のみ）。
 - **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言するオンライン端末や kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。
 
 #### kasou の入口自己申告（announcer）

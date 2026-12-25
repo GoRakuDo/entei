@@ -49,7 +49,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use freenet_crypto::{AlgId, SigningKeySet};
+use freenet_crypto::{AlgId, Signature, SignatureSet, SigningKeySet, VerifyingKey, VerifyingKeySet};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
@@ -478,6 +478,48 @@ pub(crate) fn sign_gateway_announcement(payload: &[u8]) -> Option<(String, Strin
     let guard = lock_slot();
     let seed = guard.as_ref()?;
     sign_gateway_announcement_with_seed(seed, payload)
+}
+
+/// Verify a gateway-directory announcement signature: `pubkey_hex` is the raw
+/// 32-byte Ed25519 public key (64 hex chars), `sig_hex` the 64-byte signature
+/// (128 hex chars), and `payload` the canonical `nodeId|addr|ts` string.
+///
+/// The Supabase directory stores rows written with the public anon key and no
+/// server-side signature check, so the client verifies every entry itself
+/// before it can become a `--gateway` candidate. Pure, no I/O.
+pub(crate) fn verify_gateway_announcement(
+    pubkey_hex: &str,
+    payload: &[u8],
+    sig_hex: &str,
+) -> bool {
+    let Ok(pubkey_bytes) = hex_decode(pubkey_hex) else {
+        return false;
+    };
+    let Ok(sig_bytes) = hex_decode(sig_hex) else {
+        return false;
+    };
+    if pubkey_bytes.len() != 32 || sig_bytes.len() != 64 {
+        return false;
+    }
+    let Ok(verifying_key) = VerifyingKey::new(AlgId::ED25519, pubkey_bytes) else {
+        return false;
+    };
+    let Ok(signature) = Signature::new(AlgId::ED25519, sig_bytes) else {
+        return false;
+    };
+    let Ok(keys) = VerifyingKeySet::new(vec![verifying_key]) else {
+        return false;
+    };
+    let Ok(sigs) = SignatureSet::new(vec![signature]) else {
+        return false;
+    };
+    keys.verify(
+        &[AlgId::ED25519],
+        GATEWAY_ANNOUNCE_DOMAIN.as_bytes(),
+        payload,
+        &sigs,
+    )
+    .is_ok()
 }
 
 /// The profile contract instance id for a base58 identity id, or `None` when the
