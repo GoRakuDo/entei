@@ -530,11 +530,11 @@ describe('FreenetTimelineClient — sharded reads and writes', () => {
     expect(node.updateOrder).toEqual([SHARD0_ID]);
   });
 
-  it('failovers on the real InvalidState wording and only marks full on capacity', async () => {
+  it('failovers on the real InvalidState wording and marks full only after another shard accepts the delta', async () => {
     const node = build({
       [DEFAULT_ID]: {
         posts: postsRange(3, 'default'),
-        updateError: 'trying to read an invalid state',
+        updateError: 'ContractError::InvalidState',
       },
       [SHARD0_ID]: { posts: [], likes: [] },
     });
@@ -546,15 +546,36 @@ describe('FreenetTimelineClient — sharded reads and writes', () => {
     expect(await node.client.publishPostNow(first)).toBe(true);
     expect(node.updateOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
 
-    // …but the default shard was NOT marked permanently full: the next write
-    // still tries the default shard first.
+    // …the next shard ACCEPTED the same delta, so the rejecting shard is now
+    // marked full for this session and skipped on the next write.
     node.updateOrder.length = 0;
     const second = makePost({ id: 'second-post', message: 'second' });
     expect(await node.client.publishPostNow(second)).toBe(true);
-    expect(node.updateOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
+    expect(node.updateOrder).toEqual([SHARD0_ID]);
   });
 
-  it('marks the shard permanently full only on a capacity rejection', async () => {
+  it('does NOT mark full when the InvalidState rejection never failovers', async () => {
+    const node = build({
+      [DEFAULT_ID]: {
+        posts: postsRange(3, 'default'),
+        updateError: 'ContractError::InvalidState',
+      },
+    });
+    expect(await node.client.subscribe(() => {})).toBe(true);
+    await flush();
+    node.updateOrder.length = 0;
+    expect(
+      await node.client.publishPostNow(makePost({ id: 'no-failover', message: 'x' })),
+    ).toBe(false);
+    // Nothing accepted the delta → the shard stays usable for the next try.
+    node.updateOrder.length = 0;
+    expect(
+      await node.client.publishPostNow(makePost({ id: 'retry', message: 'y' })),
+    ).toBe(false);
+    expect(node.updateOrder[0]).toBe(DEFAULT_ID);
+  });
+
+  it('marks the shard full when the rejection message itself confirms capacity', async () => {
     const node = build({
       [DEFAULT_ID]: {
         posts: postsRange(3, 'default'),
@@ -566,13 +587,12 @@ describe('FreenetTimelineClient — sharded reads and writes', () => {
     await flush();
     node.updateOrder.length = 0;
     expect(
-      await node.client.publishPostNow(makePost({ id: 'cap-1', message: 'a' })),
+      await node.client.publishPostNow(makePost({ id: 'msg-1', message: 'a' })),
     ).toBe(true);
     expect(node.updateOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
-    // Capacity confirmed → the default shard is skipped on the next write.
     node.updateOrder.length = 0;
     expect(
-      await node.client.publishPostNow(makePost({ id: 'cap-2', message: 'b' })),
+      await node.client.publishPostNow(makePost({ id: 'msg-2', message: 'b' })),
     ).toBe(true);
     expect(node.updateOrder).toEqual([SHARD0_ID]);
   });

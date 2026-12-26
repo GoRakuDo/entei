@@ -196,6 +196,8 @@ describe('FreenetPresenceClient', () => {
     });
     expect(await failedClient.fetchAuthorLastActive(AUTHOR)).toBeNull();
     expect(failedClient.lastActiveMap().has(AUTHOR)).toBe(false);
+    // A failed GET is NOT cached as visited: a later load retries it.
+    expect(failedClient.hasVisited(AUTHOR)).toBe(false);
     expect(
       filterDormantAuthors([{ id: 'post', authorId: AUTHOR }], failedClient.lastActiveMap(), NOW),
     ).toHaveLength(1);

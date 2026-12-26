@@ -66,6 +66,34 @@ describe('directory state parsing', () => {
     expect(parseDirectoryState(withoutVersion)).toBeNull();
     expect(parseDirectoryState(directoryState({ schema_version: 2 }))).toBeNull();
     expect(parseDirectoryState(directoryState({ schema_version: 1 }))).not.toBeNull();
+    // Contract caps are fail-closed (never truncated): >8 admins, >64 shards.
+    expect(
+      parseDirectoryState(
+        directoryState({ admins: Array.from({ length: 9 }, (_, i) => `admin-${i}`) }),
+      ),
+    ).toBeNull();
+    expect(
+      parseDirectoryState(
+        directoryState({
+          timeline: {
+            default: 'dir',
+            shards: Array.from({ length: 65 }, (_, i) => `shard-${i}`),
+            retired: [],
+          },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseDirectoryState(
+        directoryState({
+          timeline: {
+            default: 'dir',
+            shards: [],
+            retired: Array.from({ length: 65 }, (_, i) => `retired-${i}`),
+          },
+        }),
+      ),
+    ).toBeNull();
 
     const reply = parseDirectoryReply({
       contract_id: 'dir-contract',

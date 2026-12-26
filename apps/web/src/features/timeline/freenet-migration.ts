@@ -289,6 +289,9 @@ export async function migrateLocalPostsToContract(
           message: item.message,
           ...(item.parent !== null ? { parent: item.parent } : {}),
           authorId: status.authorId,
+          ...(status.authorId !== null
+            ? { expectedAuthorId: status.authorId }
+            : {}),
         });
       } catch {
         signed = null;

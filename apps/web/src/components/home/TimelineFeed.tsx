@@ -1079,6 +1079,16 @@ export default function TimelineFeed({
     };
   }, []);
 
+  // A startup publish attempted while the local node was still booting fails
+  // (fail-soft, not latched). Re-attempt when the timeline session transitions
+  // online so presence is declared once the node can actually accept it.
+  useEffect(() => {
+    if (!freenetOnline || !isTauri()) return;
+    const client = presenceRef.current;
+    if (client === null) return;
+    void publishOwnPresenceOnStartup(client).catch(() => undefined);
+  }, [freenetOnline]);
+
   const t = getDictionary(locale).timeline;
   // Replies are thread entries, not top-level feed posts: `parent`-carrying
   // wire posts are excluded from the feed and shown under their parent.
@@ -1224,6 +1234,14 @@ export default function TimelineFeed({
     void client
       .loadLastActive(batch)
       .then((map) => {
+        // Authors that could not be fetched stay Active; release them from the
+        // requested set so a later pass can retry them.
+        for (const authorId of batch) {
+          if (!map.has(authorId)) {
+            presenceRequestedRef.current.delete(authorId);
+            client.forgetVisited(authorId);
+          }
+        }
         if (map.size === 0) return;
         setPresenceLastActive((current) => {
           const next = new Map(current);
@@ -1546,6 +1564,9 @@ export default function TimelineFeed({
           parent: null,
           authorId: status.authorId,
           commentsEnabled: post.commentsEnabled === true,
+          ...(status.authorId !== null
+            ? { expectedAuthorId: status.authorId }
+            : {}),
         });
         if (signed === null) {
           trace('home', 'freenet_sign_failed', { postId: post.id });
@@ -2554,6 +2575,11 @@ export default function TimelineFeed({
                   aria-description={
                     selectedCommentsOpen ? undefined : t.commentsClosedNotice
                   }
+                  aria-describedby={
+                    selectedCommentsOpen
+                      ? undefined
+                      : 'entei-timeline-comments-closed-detail'
+                  }
                   disabled
                 >
                   <MessageSquare size={14} aria-hidden="true" />
@@ -2646,7 +2672,11 @@ export default function TimelineFeed({
               </div>
             </form>
           ) : (
-            <p className="entei-timeline-comments-closed" role="status">
+            <p
+              id="entei-timeline-comments-closed-detail"
+              className="entei-timeline-comments-closed"
+              role="status"
+            >
               {t.commentsClosedNotice}
             </p>
           )}

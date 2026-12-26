@@ -286,10 +286,12 @@ export class FreenetPresenceClient {
       const instanceId = await this.instanceIdFor(authorId);
       if (instanceId === null) return null;
       const read: FreenetContractStateRead = await this.transport.getState(instanceId);
-      // The round trip completed: remember the visit even when the author has
-      // no published record yet (unknown = Active).
+      // A FAILED read (offline / unreadable instance) is NOT cached as visited,
+      // so a later load retries it. A readable answer (even "never published")
+      // is final enough to skip re-fetching this session.
+      if (!read.ok) return null;
       this.visited.add(authorId);
-      if (!read.ok || read.state === null) return null;
+      if (read.state === null) return null;
       const parsed = parseFreenetPresenceState(read.state);
       if (parsed === null || parsed.author !== authorId) return null;
       const current = this.records.get(authorId);
@@ -314,6 +316,11 @@ export class FreenetPresenceClient {
   /** Whether an author was already fetched this session. */
   hasVisited(authorId: string): boolean {
     return this.visited.has(authorId);
+  }
+
+  /** Forget a visited author so the next load fetches it again. */
+  forgetVisited(authorId: string): void {
+    this.visited.delete(authorId);
   }
 
   /**

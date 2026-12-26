@@ -2360,6 +2360,9 @@ export class FreenetTimelineClient {
       //    node could not answer): NEVER settle — the next reconnect retries.
       this.exactShardLayout = false;
       this.resolvedContractId = null;
+      // Drop any previously-resolved shard map so a stale directory layout is
+      // never reused after falling back to the pinned constants.
+      this.shardIds = null;
       if (!isTauri()) {
         // Plain browser: pinned fallback map is final.
         this.shardIdsResolved = true;
@@ -2415,6 +2418,20 @@ export class FreenetTimelineClient {
       posts: counts.posts.length,
       likes: counts.likes.length,
     });
+  }
+
+  /**
+   * Whether the LAST OBSERVED occupancy of a shard is already at the cap for
+   * the collection. Used with an `InvalidState` rejection (the contract's
+   * wording carries no reason) to confirm a real capacity overflow before
+   * marking the shard full for the session.
+   */
+  private shardAtCapacity(
+    candidate: TimelineShardOccupancy,
+    kind: TimelineShardKind,
+  ): boolean {
+    const limit = timelineShardLimit(kind);
+    return kind === 'post' ? candidate.posts >= limit : candidate.likes >= limit;
   }
 
   /** Mark a shard full for one collection after an InvalidState rejection. */
@@ -3234,6 +3251,7 @@ export class FreenetTimelineClient {
     | { ok: true; shard: TimelineShardOccupancy; saved: boolean | null }
     | { ok: false; reason: string }
   > {
+    const rejectedInvalidState: string[] = [];
     for (const candidate of this.writeCandidates('post')) {
       const key = this.buildKeyFor(candidate.contractId);
       if (key === null) continue;
@@ -3241,11 +3259,18 @@ export class FreenetTimelineClient {
         await api.update(new UpdateRequest(key, this.deltaFor(post)));
       } catch (error) {
         if (isShardFullError(error)) {
-          // Generic InvalidState still failovers to the next candidate for
-          // THIS write, but only a confirmed capacity overflow marks the shard
-          // permanently full (a malformed delta must not skip it forever).
-          if (isShardCapacityError(error)) {
+          // The contract's InvalidState carries no reason. Mark the shard full
+          // immediately only when capacity is confirmed (capacity message or
+          // known occupancy at the cap); otherwise failover to the next
+          // candidate and confirm AFTER another shard actually accepts the
+          // same delta (below). A rejection that never failovers marks nothing.
+          if (
+            isShardCapacityError(error) ||
+            this.shardAtCapacity(candidate, 'post')
+          ) {
             this.markShardFull(candidate.label, 'post');
+          } else {
+            rejectedInvalidState.push(candidate.label);
           }
           continue;
         }
@@ -3257,6 +3282,11 @@ export class FreenetTimelineClient {
         requestTimelineContractPut(candidate.label);
       }
       const saved = await this.verifySaved(post, candidate);
+      if (saved !== false) {
+        for (const label of rejectedInvalidState) {
+          this.markShardFull(label, 'post');
+        }
+      }
       return { ok: true, shard: candidate, saved };
     }
     return { ok: false, reason: 'shards-full' };
@@ -3270,6 +3300,7 @@ export class FreenetTimelineClient {
     | { ok: true; shard: TimelineShardOccupancy; saved: boolean | null }
     | { ok: false; reason: string }
   > {
+    const rejectedInvalidState: string[] = [];
     for (const candidate of this.writeCandidates('like')) {
       const key = this.buildKeyFor(candidate.contractId);
       if (key === null) continue;
@@ -3277,8 +3308,13 @@ export class FreenetTimelineClient {
         await api.update(new UpdateRequest(key, this.likeSetDeltaFor(likeSet)));
       } catch (error) {
         if (isShardFullError(error)) {
-          if (isShardCapacityError(error)) {
+          if (
+            isShardCapacityError(error) ||
+            this.shardAtCapacity(candidate, 'like')
+          ) {
             this.markShardFull(candidate.label, 'like');
+          } else {
+            rejectedInvalidState.push(candidate.label);
           }
           continue;
         }
@@ -3288,6 +3324,11 @@ export class FreenetTimelineClient {
         requestTimelineContractPut(candidate.label);
       }
       const saved = await this.verifyLikeSetSaved(likeSet, candidate);
+      if (saved !== false) {
+        for (const label of rejectedInvalidState) {
+          this.markShardFull(label, 'like');
+        }
+      }
       return { ok: true, shard: candidate, saved };
     }
     return { ok: false, reason: 'shards-full' };

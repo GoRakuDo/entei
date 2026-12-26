@@ -148,14 +148,20 @@ export function parseDirectoryState(value: unknown): FreenetDirectoryState | nul
     typeof raw.updated_at === 'number' && Number.isFinite(raw.updated_at)
       ? raw.updated_at
       : 0;
+  const admins = stringList(raw.admins);
+  const shards = stringList(timeline.shards);
+  const retired = stringList(timeline.retired);
+  // Contract caps (MAX_ADMINS / MAX_TIMELINE_IDS): fail-closed, never truncate.
+  if (admins.length > 8) return null;
+  if (shards.length > 64 || retired.length > 64) return null;
   return {
     schema_version: schemaVersion,
     version,
-    admins: stringList(raw.admins),
+    admins,
     timeline: {
       default: timelineDefault,
-      shards: stringList(timeline.shards),
-      retired: stringList(timeline.retired),
+      shards,
+      retired,
     },
     presence: {
       code: nonEmptyString(presence.code) ?? '',
