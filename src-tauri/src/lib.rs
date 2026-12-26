@@ -7,6 +7,11 @@ mod freenet_identity;
 mod freenet_node;
 mod trace;
 
+/// Canonical signing payload for a directory (案内板) state, shared with the
+/// directory contract. Re-exported for an EXTERNAL signing tool — the app holds
+/// no directory signing key and deliberately exposes no signing command.
+pub use freenet_node::directory_signing_payload;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// True once the main window has actually been put on screen — because a
@@ -237,6 +242,24 @@ pub fn run() {
             // signed state over its one WebSocket client.
             freenet_identity::freenet_person_instance_id,
             freenet_identity::freenet_person_sign_bundle,
+            // Presence contract (docs FREENET_ACTIVITY_AND_DECAY.md §2): one
+            // last-write-wins presence record per identity. `freenet_presence_sign`
+            // signs with the unlocked identity (author = own identity id) and
+            // re-verifies with the contract's own `presence_is_valid`;
+            // `freenet_presence_instance_id` derives the per-author instance id
+            // (JS has no blake3) and `freenet_node::freenet_presence_contract_put`
+            // hosts it over the running node's loopback API (idempotent).
+            freenet_identity::freenet_presence_sign,
+            freenet_identity::freenet_presence_instance_id,
+            freenet_node::freenet_presence_contract_put,
+            // Directory (案内板) contract (docs FREENET_ACTIVITY_AND_DECAY.md §0):
+            // one fixed-key bulletin board. `freenet_directory_get` returns its
+            // state ONLY after `directory_is_valid` accepts it (JS never
+            // validates); `freenet_directory_contract_put` is the idempotent
+            // network PUT. The app holds NO directory signing key — there is
+            // deliberately no signing command.
+            freenet_node::freenet_directory_get,
+            freenet_node::freenet_directory_contract_put,
             // Network PUT of the timeline contract over the running node's
             // loopback client API. Startup seeding only PUTs into the local
             // store, so publishes hit BROADCAST_NO_TARGETS and other devices

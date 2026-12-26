@@ -2019,9 +2019,11 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "entei-freenet-contract",
+ "entei-freenet-directory-contract",
  "entei-freenet-handle-contract",
  "entei-freenet-identity-backup-contract",
  "entei-freenet-person-contract",
+ "entei-freenet-presence-contract",
  "entei-freenet-profile-contract",
  "freenet",
  "freenet-crypto",
@@ -2061,6 +2063,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "entei-freenet-directory-contract"
+version = "0.1.0"
+dependencies = [
+ "freenet-crypto",
+ "freenet-stdlib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "entei-freenet-handle-contract"
 version = "0.1.0"
 dependencies = [
@@ -2082,6 +2094,16 @@ dependencies = [
 
 [[package]]
 name = "entei-freenet-person-contract"
+version = "0.1.0"
+dependencies = [
+ "freenet-crypto",
+ "freenet-stdlib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "entei-freenet-presence-contract"
 version = "0.1.0"
 dependencies = [
  "freenet-crypto",

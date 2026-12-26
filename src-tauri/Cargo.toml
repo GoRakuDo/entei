@@ -128,6 +128,24 @@ entei-freenet-identity-backup-contract = { path = "../crates/entei-freenet-ident
 # `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
 # linking two contracts with the ABI enabled fails with `LNK2005`.
 entei-freenet-person-contract = { path = "../crates/entei-freenet-person-contract", default-features = false }
+# The presence contract (docs FREENET_ACTIVITY_AND_DECAY.md §2): one last-write-wins
+# presence record per identity (parameters = the author's 32-byte identity id).
+# Same split as the other contracts — the app signs / derives the instance id
+# here and PUTs/updates through its node.
+#
+# `default-features = false` for the same reason as the other contracts: the
+# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
+# linking two contracts with the ABI enabled fails with `LNK2005`.
+entei-freenet-presence-contract = { path = "../crates/entei-freenet-presence-contract", default-features = false }
+# The directory contract (docs FREENET_ACTIVITY_AND_DECAY.md §0): one fixed-key
+# bulletin board pointing at the timeline shards and the presence code hash.
+# Same split as the other contracts — the app hosts/reads it; it holds NO
+# signing key (an external tool signs directory updates with an admin key).
+#
+# `default-features = false` for the same reason as the other contracts: the
+# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
+# linking two contracts with the ABI enabled fails with `LNK2005`.
+entei-freenet-directory-contract = { path = "../crates/entei-freenet-directory-contract", default-features = false }
 
 # Contract/state types for the embedded contracts: `freenet_node.rs` needs them
 # to PUT the bundled WASM, to derive the profile instance id from the embedded

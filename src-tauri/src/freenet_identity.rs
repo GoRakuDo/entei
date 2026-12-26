@@ -78,6 +78,11 @@ use entei_freenet_person_contract::{
     identity_id_for_keys, BundlePost, PersonBundleState, PersonLikes, PersonProfile,
     BUNDLE_DOMAIN as PERSON_BUNDLE_DOMAIN,
 };
+use entei_freenet_presence_contract::{
+    presence_fields_are_valid as presence_fields_valid, presence_is_valid, presence_signing_payload,
+    PresenceState, PRESENCE_DOMAIN as PRESENCE_SIGN_DOMAIN,
+    SCHEMA_VERSION as PRESENCE_SCHEMA_VERSION,
+};
 
 /// App-data subdirectory holding the identity file.
 const IDENTITY_DIR: &str = "freenet-identity";
@@ -552,6 +557,19 @@ fn person_contract_id_for_author(author_id: &str) -> Option<String> {
     crate::freenet_node::person_contract_id(&parameters)
 }
 
+/// The presence contract instance id for a base58 identity id, or `None` when
+/// the id is not 32 base58-decoded bytes or the presence WASM was not bundled.
+///
+/// Same per-identity derivation as [`profile_contract_id_for_author`]: the
+/// parameters are the author's 32-byte identity id.
+fn presence_contract_id_for_author(author_id: &str) -> Option<String> {
+    let parameters = base58_decode(author_id)?;
+    if parameters.len() != entei_freenet_presence_contract::PARAMETERS_LEN {
+        return None;
+    }
+    crate::freenet_node::presence_contract_id(&parameters)
+}
+
 /// Write the identity file atomically: temp file in the same directory, then
 /// rename over the target.
 fn write_identity_file(dir: &Path, path: &Path, file: &IdentityFile) -> Result<(), String> {
@@ -822,6 +840,7 @@ pub(crate) fn sign_post_with_seed(
     handle: &str,
     message: &str,
     parent: Option<&str>,
+    comments_enabled: bool,
 ) -> Result<EnteiPost, String> {
     if handle.trim().is_empty() || handle.len() > MAX_HANDLE_BYTES {
         return Err(format!(
@@ -836,6 +855,11 @@ pub(crate) fn sign_post_with_seed(
     let parent_text = parent.unwrap_or("");
     if !parent_text.is_empty() && !is_canonical_post_id_hex(parent_text) {
         return Err("parent must be a 64-char lowercase hex post id".to_string());
+    }
+    // Replies never carry the comment opt-in (docs §3); the contract rejects a
+    // reply with `comments_enabled == true`, so refuse it before signing.
+    if !parent_text.is_empty() && comments_enabled {
+        return Err("replies cannot enable comments".to_string());
     }
     let keys = keyset_from_seed(seed)?;
     let verifying = keys.verifying_keys();
@@ -857,6 +881,7 @@ pub(crate) fn sign_post_with_seed(
         } else {
             Some(parent_text.to_string())
         },
+        comments_enabled,
         pubkey: pubkey_hex,
         sig: hex_encode(&sig.to_bytes()),
     })
@@ -1143,6 +1168,52 @@ pub(crate) fn sign_person_bundle_with_seed(
 }
 
 /* ------------------------------------------------------------------------ */
+/* Presence contract signing (docs FREENET_ACTIVITY_AND_DECAY.md §2)        */
+/* ------------------------------------------------------------------------ */
+
+/// Sign one presence record (`version`, `at`) with the currently unlocked seed.
+///
+/// The payload comes from `entei_freenet_presence_contract::presence_signing_payload`
+/// and the result is re-checked with `presence_is_valid` — the same function the
+/// contract verifies with, so this signer cannot produce a record the network
+/// refuses. `parameters` is the author's raw 32-byte identity id, so the author
+/// field is `base58(identity id)`.
+pub(crate) fn sign_presence_with_seed(
+    seed: &[u8; SEED_LEN],
+    version: u64,
+    at: u64,
+) -> Result<PresenceState, String> {
+    if version == 0 {
+        return Err("presence version must be at least 1".to_string());
+    }
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let identity_id = entei_freenet_presence_contract::identity_id_for_keys(&verifying)
+        .ok_or_else(|| "identity id derivation failed".to_string())?;
+    let author = entei_freenet_presence_contract::base58_encode(&identity_id);
+    let mut state = PresenceState {
+        schema_version: PRESENCE_SCHEMA_VERSION,
+        author,
+        version,
+        at,
+        pubkey: hex_encode(&verifying.to_bytes()),
+        sig: String::new(),
+    };
+    if !presence_fields_valid(&state, &identity_id) {
+        return Err("presence state is out of bounds".to_string());
+    }
+    let payload = presence_signing_payload(&state.author, state.version, state.at);
+    let sig = keys
+        .sign(PRESENCE_SIGN_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    state.sig = hex_encode(&sig.to_bytes());
+    if !presence_is_valid(&state, &identity_id) {
+        return Err("signed presence failed contract validation".to_string());
+    }
+    Ok(state)
+}
+
+/* ------------------------------------------------------------------------ */
 /* IPC commands                                                              */
 /* ------------------------------------------------------------------------ */
 
@@ -1227,6 +1298,7 @@ pub fn freenet_timeline_sign_post(
     handle: String,
     message: String,
     parent: Option<String>,
+    comments_enabled: Option<bool>,
 ) -> Result<EnteiPost, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
@@ -1236,6 +1308,7 @@ pub fn freenet_timeline_sign_post(
         &handle,
         &message,
         parent.as_deref(),
+        comments_enabled.unwrap_or(false),
     )
 }
 
@@ -1509,6 +1582,33 @@ pub fn freenet_person_sign_bundle(
 }
 
 /* ------------------------------------------------------------------------ */
+/* Presence contract IPC (docs FREENET_ACTIVITY_AND_DECAY.md §2)             */
+/* ------------------------------------------------------------------------ */
+
+/// Sign a presence record (`version`, `at`) with the unlocked identity.
+///
+/// The author is always this device's identity id, and the signed state is
+/// re-verified with the contract's own `presence_is_valid` before it is
+/// returned. A locked identity is an error here.
+#[tauri::command]
+pub fn freenet_presence_sign(version: u64, at: u64) -> Result<PresenceState, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_presence_with_seed(seed, version, at)
+}
+
+/// The presence contract instance id for an arbitrary base58 identity id.
+///
+/// Exists for the same reason as `freenet_person_instance_id`: the derivation
+/// is `base58(BLAKE3(code_hash ‖ identity_id))` and the code hash belongs to
+/// the WASM this binary embeds, which JavaScript cannot compute.
+#[tauri::command]
+pub fn freenet_presence_instance_id(author_id: String) -> Result<String, String> {
+    presence_contract_id_for_author(&author_id)
+        .ok_or_else(|| "presence contract id unavailable".to_string())
+}
+
+/* ------------------------------------------------------------------------ */
 /* Tests                                                                     */
 /* ------------------------------------------------------------------------ */
 
@@ -1581,13 +1681,18 @@ mod tests {
 
     #[test]
     fn a_signed_post_satisfies_every_contract_rule() {
-        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは", None).unwrap();
+        let post =
+            sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは", None, false)
+                .unwrap();
         assert!(post_is_valid(&post), "signed post must pass post_is_valid");
         assert_eq!(post.handle, "@yosia");
         assert_eq!(post.message, "こんにちは");
         assert_eq!(post.parent, None);
+        assert!(!post.comments_enabled);
         // Deterministic: the same input signs to the same id and author.
-        let again = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは", None).unwrap();
+        let again =
+            sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは", None, false)
+                .unwrap();
         assert_eq!(post.id, again.id);
         assert_eq!(post.author, again.author);
         assert_eq!(post.pubkey, again.pubkey);
@@ -1596,37 +1701,89 @@ mod tests {
     }
 
     #[test]
+    fn comments_can_only_be_enabled_on_top_level_posts() {
+        // Top-level: the opt-in flag travels in the wire post and still verifies.
+        let open =
+            sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "comments", None, true)
+                .unwrap();
+        assert!(open.comments_enabled);
+        assert!(post_is_valid(&open), "a top-level post may enable comments");
+        // Replies never carry the opt-in; refused before signing.
+        let parent = open.id.clone();
+        let err = sign_post_with_seed(
+            &SEED,
+            1_730_000_000_001,
+            "@yosia",
+            "reply",
+            Some(&parent),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("replies cannot enable comments"));
+        let reply = sign_post_with_seed(
+            &SEED,
+            1_730_000_000_001,
+            "@yosia",
+            "reply",
+            Some(&parent),
+            false,
+        )
+        .unwrap();
+        assert!(!reply.comments_enabled);
+        assert!(post_is_valid(&reply));
+    }
+
+    #[test]
     fn signing_a_reply_commits_to_its_parent() {
-        let parent = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "parent", None)
-            .unwrap()
-            .id;
+        let parent =
+            sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "parent", None, false)
+                .unwrap()
+                .id;
         let reply = sign_post_with_seed(
             &SEED,
             1_730_000_000_001,
             "@yosia",
             "こんにちは",
             Some(&parent),
+            false,
         )
         .unwrap();
         assert!(post_is_valid(&reply), "signed reply must pass post_is_valid");
         assert_eq!(reply.parent.as_deref(), Some(parent.as_str()));
         // The same body without the parent is a different post id.
-        let top = sign_post_with_seed(&SEED, 1_730_000_000_001, "@yosia", "こんにちは", None)
-            .unwrap();
+        let top = sign_post_with_seed(
+            &SEED,
+            1_730_000_000_001,
+            "@yosia",
+            "こんにちは",
+            None,
+            false,
+        )
+        .unwrap();
         assert_ne!(reply.id, top.id);
         // An empty parent is the top level, not a reply.
-        let empty = sign_post_with_seed(&SEED, 1_730_000_000_001, "@yosia", "こんにちは", Some(""))
-            .unwrap();
+        let empty = sign_post_with_seed(
+            &SEED,
+            1_730_000_000_001,
+            "@yosia",
+            "こんにちは",
+            Some(""),
+            false,
+        )
+        .unwrap();
         assert_eq!(empty.parent, None);
         assert_eq!(empty.id, top.id);
         // A malformed parent is refused before signing.
-        assert!(sign_post_with_seed(&SEED, 1, "@x", "m", Some("nope")).is_err());
-        assert!(sign_post_with_seed(&SEED, 1, "@x", "m", Some(&"A".repeat(64))).is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "@x", "m", Some("nope"), false).is_err());
+        assert!(
+            sign_post_with_seed(&SEED, 1, "@x", "m", Some(&"A".repeat(64)), false).is_err()
+        );
     }
 
     #[test]
     fn a_signed_like_set_satisfies_the_contract_and_canonicalizes_ids() {
-        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "p", None).unwrap();
+        let post =
+            sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "p", None, false).unwrap();
         let other = format!("{:064x}", 42);
         let like_set = sign_like_set_with_seed(
             &SEED,
@@ -1667,12 +1824,21 @@ mod tests {
 
     #[test]
     fn signing_refuses_over_cap_or_blank_inputs() {
-        assert!(sign_post_with_seed(&SEED, 1, "", "ok", None).is_err());
-        assert!(sign_post_with_seed(&SEED, 1, "@x", "   ", None).is_err());
-        assert!(sign_post_with_seed(&SEED, 1, &"a".repeat(MAX_HANDLE_BYTES + 1), "ok", None).is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "", "ok", None, false).is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "@x", "   ", None, false).is_err());
         assert!(
-            sign_post_with_seed(&SEED, 1, "@x", &"a".repeat(MAX_MESSAGE_BYTES + 1), None).is_err()
+            sign_post_with_seed(&SEED, 1, &"a".repeat(MAX_HANDLE_BYTES + 1), "ok", None, false)
+                .is_err()
         );
+        assert!(sign_post_with_seed(
+            &SEED,
+            1,
+            "@x",
+            &"a".repeat(MAX_MESSAGE_BYTES + 1),
+            None,
+            false
+        )
+        .is_err());
     }
 
     #[test]
@@ -1681,21 +1847,87 @@ mod tests {
         // slot here and confirm the guard logic (no Tauri runtime needed since
         // the command only touches the static).
         *lock_slot() = None;
-        let err = freenet_timeline_sign_post(1, "@x".to_string(), "hi".to_string(), None)
-            .unwrap_err();
+        let err =
+            freenet_timeline_sign_post(1, "@x".to_string(), "hi".to_string(), None, None)
+                .unwrap_err();
         assert_eq!(err, "identity locked");
         let err = freenet_timeline_sign_like_set(vec![], 1, 1).unwrap_err();
+        assert_eq!(err, "identity locked");
+        let err = freenet_presence_sign(1, 1_730_000_000_000).unwrap_err();
         assert_eq!(err, "identity locked");
     }
 
     #[test]
     fn a_different_seed_produces_a_different_author_and_pubkey() {
-        let a = sign_post_with_seed(&[0x11; SEED_LEN], 1, "@a", "x", None).unwrap();
-        let b = sign_post_with_seed(&[0x22; SEED_LEN], 1, "@a", "x", None).unwrap();
+        let a = sign_post_with_seed(&[0x11; SEED_LEN], 1, "@a", "x", None, false).unwrap();
+        let b = sign_post_with_seed(&[0x22; SEED_LEN], 1, "@a", "x", None, false).unwrap();
         assert_ne!(a.author, b.author);
         assert_ne!(a.pubkey, b.pubkey);
         // The same body from two identities also yields two different ids.
         assert_ne!(a.id, b.id);
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Presence signing (docs FREENET_ACTIVITY_AND_DECAY.md §2)              */
+    /* -------------------------------------------------------------------- */
+
+    /// The test author seed `[0x11; 32]` pinned across contract READMEs.
+    const PRESENCE_TEST_SEED: [u8; SEED_LEN] = [0x11; SEED_LEN];
+    const PRESENCE_TEST_AUTHOR_ID: &str = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
+    const PRESENCE_TEST_INSTANCE_ID: &str = "ALUpLw7ZrttvXn8bhiwsvtcrobp65G7G8HLEHdRvMiTn";
+
+    #[test]
+    fn a_signed_presence_passes_the_contracts_own_checks() {
+        let identity_id = entei_freenet_presence_contract::identity_id_for_keys(
+            &keyset_from_seed(&PRESENCE_TEST_SEED).unwrap().verifying_keys(),
+        )
+        .unwrap();
+        assert_eq!(
+            entei_freenet_presence_contract::base58_encode(&identity_id),
+            PRESENCE_TEST_AUTHOR_ID
+        );
+        let state = sign_presence_with_seed(&PRESENCE_TEST_SEED, 3, 1_730_000_000_000)
+            .expect("presence must sign");
+        assert_eq!(state.schema_version, PRESENCE_SCHEMA_VERSION);
+        assert_eq!(state.author, PRESENCE_TEST_AUTHOR_ID);
+        assert_eq!(state.version, 3);
+        assert_eq!(state.at, 1_730_000_000_000);
+        assert!(!state.sig.is_empty());
+        // The contract's own verifier accepts what the signer produced.
+        assert!(presence_is_valid(&state, &identity_id));
+        // The payload is the shared canonicalization, not a local copy.
+        let payload = presence_signing_payload(state.author.as_str(), state.version, state.at);
+        let sigs = freenet_crypto::SignatureSet::from_bytes(&hex_decode(&state.sig).unwrap()).unwrap();
+        let keys = VerifyingKeySet::from_bytes(&hex_decode(&state.pubkey).unwrap()).unwrap();
+        assert!(keys
+            .verify_exact(
+                entei_freenet_presence_contract::REQUIRED_ALGS,
+                PRESENCE_SIGN_DOMAIN,
+                &payload,
+                &sigs
+            )
+            .is_ok());
+        // Ed25519 is deterministic: same input → identical signature.
+        let again = sign_presence_with_seed(&PRESENCE_TEST_SEED, 3, 1_730_000_000_000).unwrap();
+        assert_eq!(again.sig, state.sig);
+        // Tampering with `at` breaks verification.
+        let mut tampered = state.clone();
+        tampered.at += 1;
+        assert!(!presence_is_valid(&tampered, &identity_id));
+        // Version 0 is refused before signing (the contract rejects it too).
+        assert!(sign_presence_with_seed(&PRESENCE_TEST_SEED, 0, 1).is_err());
+    }
+
+    #[cfg(entei_presence_contract_wasm)]
+    #[test]
+    fn presence_instance_id_command_matches_the_pinned_wasm_key() {
+        assert_eq!(
+            freenet_presence_instance_id(PRESENCE_TEST_AUTHOR_ID.to_string()).unwrap(),
+            PRESENCE_TEST_INSTANCE_ID
+        );
+        for bad in ["", "1", "not base58!!", &entei_freenet_presence_contract::base58_encode(&[0x11u8; 31])] {
+            assert!(freenet_presence_instance_id(bad.to_string()).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -2205,11 +2437,18 @@ mod tests {
     }
 
     fn person_posts() -> Vec<BundlePost> {
-        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "hello box", None)
-            .expect("post must sign");
-        let reply =
-            sign_post_with_seed(&SEED, 1_730_000_000_001, "@yosia", "reply", Some(&post.id))
-                .expect("reply must sign");
+        let post =
+            sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "hello box", None, false)
+                .expect("post must sign");
+        let reply = sign_post_with_seed(
+            &SEED,
+            1_730_000_000_001,
+            "@yosia",
+            "reply",
+            Some(&post.id),
+            false,
+        )
+        .expect("reply must sign");
         vec![bundle_post_from(&post), bundle_post_from(&reply)]
     }
 

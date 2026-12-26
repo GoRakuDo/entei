@@ -29,6 +29,18 @@ fn main() {
         "entei_person_contract_wasm",
         "freenet person contract",
     );
+    embed_freenet_contract(
+        "entei_presence_contract.wasm",
+        "crates/entei-freenet-presence-contract/wasm/entei_presence_contract.wasm",
+        "entei_presence_contract_wasm",
+        "freenet presence contract",
+    );
+    embed_freenet_contract(
+        "entei_directory_contract.wasm",
+        "crates/entei-freenet-directory-contract/wasm/entei_directory_contract.wasm",
+        "entei_directory_contract_wasm",
+        "freenet directory contract",
+    );
 
     // Load the Windows application manifest required by
     // tauri-plugin-window-controls: its native caption controls are layered
