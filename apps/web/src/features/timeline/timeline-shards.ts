@@ -13,9 +13,9 @@
  * instance ids below are pinned from
  * `crates/entei-freenet-contract/wasm/README.md`:
  *
- *   parameters `""`  (default) → AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6
- *   parameters `"0"`           → 7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM
- *   parameters `"1"`           → 5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX
+ *   parameters `""`  (default) → GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j
+ *   parameters `"0"`           → 35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC
+ *   parameters `"1"`           → HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1
  *
  * The map below is the pinned fallback. At runtime the client resolves each
  * shard's instance id through `freenet_timeline_shard_id` (Tauri command,
@@ -34,9 +34,9 @@ export const FREENET_TIMELINE_SHARD_CAPACITY = 200;
 
 /** Known shard label → contract instance id (see module docs). */
 export const FREENET_TIMELINE_SHARD_IDS: Readonly<Record<string, string>> = {
-  '': 'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
-  '0': '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
-  '1': '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
+  '': 'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j',
+  '0': '35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC',
+  '1': 'HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1',
 };
 
 /**
@@ -49,8 +49,8 @@ export const FREENET_TIMELINE_SHARD_IDS: Readonly<Record<string, string>> = {
  * Includes every retired key rotation:
  * - v2/v1: `CLjr…`, `97mr…`, `2CPE…`, `E9wb…`
  * - v3: `E6Zh…`
- * - v3 + comments_enabled (previous rotations): `DYJf…`/`GT7n…`/`2cwE…` and
- *   `CW7m…`/`2FxSf…`/`Eype2…`
+ * - v3 + comments_enabled (previous rotations): `DYJf…`/`GT7n…`/`2cwE…`,
+ *   `CW7m…`/`2FxSf…`/`Eype2…` and `AA18…`/`7f5j…`/`5kK1…`
  */
 export const FREENET_RETIRED_TIMELINE_CONTRACT_IDS: readonly string[] = [
   'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
@@ -64,6 +64,9 @@ export const FREENET_RETIRED_TIMELINE_CONTRACT_IDS: readonly string[] = [
   'CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo',
   '2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH',
   'Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U',
+  'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+  '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
+  '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
 ];
 
 /** Shard labels in read/write order (default first, then "0", "1"). */

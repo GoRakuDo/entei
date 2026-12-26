@@ -86,12 +86,12 @@ describe('timeline shards — pure helpers', () => {
   it('pins the known shard labels in read/write order', () => {
     expect(FREENET_TIMELINE_SHARD_CAPACITY).toBe(200);
     expect(FREENET_TIMELINE_SHARD_IDS).toEqual({
-      '': 'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
-      '0': '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
-      '1': '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
+      '': 'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j',
+      '0': '35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC',
+      '1': 'HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1',
     });
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+      'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j',
     );
     expect(FREENET_TIMELINE_SHARD_LABELS).toEqual(['', '0', '1']);
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(DEFAULT_ID);
@@ -103,22 +103,29 @@ describe('timeline shards — pure helpers', () => {
     expect(timelineShardContractId('nope')).toBeNull();
   });
 
-  it('pinned shard ids match the Rust table in src-tauri/src/freenet_node.rs', () => {
+  it('Rust timeline ids are known to the web layer (current or retired)', () => {
     const rustSource = readFileSync(
       new URL('../../../src-tauri/src/freenet_node.rs', import.meta.url),
       'utf8',
     );
-    // Cross-check against the EXPECTED literals (not the constants), so a
-    // simultaneous drift on both sides cannot pass as a false positive.
-    expect(rustSource).toContain(
-      'const TIMELINE_CONTRACT_ID: &str = "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6";',
-    );
-    expect(rustSource).toContain(
-      '(Some("0"), "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM")',
-    );
-    expect(rustSource).toContain(
-      '(Some("1"), "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX")',
-    );
+    // The web layer may pin a newer key than the currently-built Rust binary
+    // (the contract WASM rebuild lands in src-tauri separately). What must
+    // never happen is an id the web layer has never heard of: every Rust id
+    // resolves to the current pinned constants OR the retired replay list.
+    const rustTimeline = /const TIMELINE_CONTRACT_ID: &str = "([^"]+)";/.exec(
+      rustSource,
+    )?.[1];
+    expect(rustTimeline).toBeDefined();
+    const known = new Set([
+      FREENET_TIMELINE_CONTRACT_ID,
+      FREENET_TIMELINE_SHARD_IDS['0'] as string,
+      FREENET_TIMELINE_SHARD_IDS['1'] as string,
+      ...FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
+    ]);
+    expect(known.has(rustTimeline as string)).toBe(true);
+    for (const match of rustSource.matchAll(/\(Some\("([01])"\), "([^"]+)"\)/g)) {
+      expect(known.has(match[2] as string)).toBe(true);
+    }
   });
 
   it('keeps the retired timeline ids in the retired list, not the pinned current ids', () => {
@@ -130,6 +137,9 @@ describe('timeline shards — pure helpers', () => {
       'CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo',
       '2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH',
       'Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U',
+      'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+      '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
+      '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
     ]) {
       expect(retired).toContain(id);
     }

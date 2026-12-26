@@ -167,9 +167,9 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。タイムラインは parameters をシャード番号（空 = デフォルトシャード、`"0"`, `"1"` …）として使い、同じ WASM のまま複数インスタンス（シャード）に分散できる（`timeline-shards.ts` / §10.15）。
 
-**現在のキー（デフォルトシャード、parameters 空）: `AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6`（shards: `0` = `7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM`, `1` = `5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX`。旧 `DYJf…`/`GT7n…`/`2cwE…` と `CW7m…`/`2FxSf…`/`Eype2…` は retired。）**
+**現在のキー（デフォルトシャード、parameters 空）: `GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j`（shards: `0` = `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC`, `1` = `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`。旧 `DYJf…`/`GT7n…`/`2cwE…`、`CW7m…`/`2FxSf…`/`Eype2…`、`AA18…`/`7f5j…`/`5kK1…` は retired。）**
 
-シャード例: parameters `"0"` → `7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM`、`"1"` → `5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
+シャード例: parameters `"0"` → `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC`、`"1"` → `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
 
 （v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて廃止済みだが、起動時には削除せず移行元の読み取り専用データとしてローカルノードストアに残す。削除は web が移行成功後に `freenet_retired_contract_purge` で明示的に要求したものだけを次回起動時に適用する。直前 v3 の `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` は移行元だが `RETIRED_TIMELINE_CONTRACT_IDS` には未登録で、現状もノードに残置されている。）
 

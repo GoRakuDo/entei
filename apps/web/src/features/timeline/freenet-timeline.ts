@@ -169,7 +169,7 @@ function requestTimelineContractPut(shardLabel = ''): void {
  * see docs §6.4 / §10.15 and `timeline-shards.ts` for the shard keys).
  */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6';
+  'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j';
 
 /**
  * Timeline shard layout helpers (`resolveWriteShard`, shard keys). Re-exported

@@ -794,7 +794,7 @@ describe('constants', () => {
     // `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi` and
     // `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ`; all are retired.
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+      'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j',
     );
   });
 
