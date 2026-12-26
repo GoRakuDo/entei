@@ -123,7 +123,9 @@ describe('UTC day + chunk label helpers', () => {
     expect(initialChunkLabel('2026-12-26')).toBe('2026-12-26 00:00:00.000');
     expect(isValidDayLabel('2024-02-29')).toBe(true);
     expect(isValidDayLabel('2023-02-29')).toBe(false);
+    // Contract v2 requires the space-separated 23-char label (no `T`).
     expect(isValidChunkLabel('2026-12-26 23:59:59.999')).toBe(true);
+    expect(isValidChunkLabel('2026-12-26T23:59:59.999')).toBe(false);
     expect(isValidChunkLabel('2026-12-26 24:00:00.000')).toBe(false);
   });
 
@@ -156,6 +158,12 @@ describe('record parsing', () => {
     expect(parseFreenetTimelineRecord(record())?.kind).toBe('post');
     expect(parseFreenetTimelineRecord(replyRecord())?.reply_to_copy?.id).toBe(ID('a'));
     expect(parseFreenetTimelineRecord(likeRecord())?.message).toBe('like');
+    // v2: reply_to_copy.id must equal the reply's parent id.
+    const wrongCopy = replyRecord();
+    if (wrongCopy.reply_to_copy) {
+      wrongCopy.reply_to_copy = { ...wrongCopy.reply_to_copy, id: ID('z') };
+    }
+    expect(parseFreenetTimelineRecord(wrongCopy)).toBeNull();
 
     // post must not carry parent or copy
     expect(parseFreenetTimelineRecord(record({ parent: ID('a') }))).toBeNull();

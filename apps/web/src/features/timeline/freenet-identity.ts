@@ -192,7 +192,7 @@ export interface SignTimelineRecordInput {
 
 /**
  * `freenet_timeline_sign_post` (new daily-record spec) — Rust derives the
- * canonical id, signs the record with `entei timeline record v1` and returns a
+ * canonical id, signs the record with `entei timeline record v2` and returns a
  * record re-validated by the contract's own `record_is_valid`.
  *
  * Args mirror `src-tauri/src/freenet_identity.rs` (Tauri camelCase → snake_case):

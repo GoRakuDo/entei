@@ -5,7 +5,7 @@
  * The retired timeline contracts stored one flat `{posts, likes}` (v3) or bare
  * `[post]` (v2) array under a single contract id, signed with the old
  * `entei timeline post v1` domain. The current contract stores signed records
- * (`entei timeline record v1`) in per-UTC-day chunks indexed by a daily Board.
+ * (`entei timeline record v2`) in per-UTC-day chunks indexed by a daily Board.
  *
  * - Every post is routed to the UTC day of its `created_at`:
  *   `utcDayLabel(post.created_at)`.

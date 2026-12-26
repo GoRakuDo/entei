@@ -469,7 +469,10 @@ export function parseFreenetTimelineRecord(
   if (kind === 'post') {
     if (parent !== null || replyToCopy !== null) return null;
   } else if (kind === 'reply') {
-    if (parent === null || replyToCopy === null) return null;
+    // Contract v2: reply_to_copy.id must equal the signed parent id.
+    if (parent === null || replyToCopy === null || replyToCopy.id !== parent) {
+      return null;
+    }
   } else {
     if (parent === null || replyToCopy !== null || message !== 'like') return null;
   }
@@ -1383,6 +1386,9 @@ export async function publishTimelineReply(
   deps: PublishTimelineReplyDeps,
 ): Promise<PublishTimelineReplyResult> {
   if (!isCanonicalIdHex(input.parentCanonicalId)) {
+    return { signed: null, published: false, reason: 'invalid-parent' };
+  }
+  if (input.replyToCopy.id !== input.parentCanonicalId) {
     return { signed: null, published: false, reason: 'invalid-parent' };
   }
   const message = input.message.trim();
