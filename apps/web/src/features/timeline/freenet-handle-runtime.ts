@@ -26,7 +26,11 @@
  */
 
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
-import { fetchFreenetIdentityStatus, identityRuntimeAvailable } from './freenet-identity';
+import {
+  fetchFreenetIdentityStatus,
+  identityRuntimeAvailable,
+  isUnknownExpectedAuthorArg,
+} from './freenet-identity';
 import {
   FreenetHandleClient,
   claimHandleWith,
@@ -95,9 +99,25 @@ async function signViaIpc(
   command: 'freenet_handle_sign_claim' | 'freenet_handle_sign_release',
   handle: string,
   claimedAt: number,
+  expectedAuthorId: string | null,
 ): Promise<FreenetHandleState | null> {
+  const baseArgs = { handle, claimedAt };
+  if (expectedAuthorId !== null && expectedAuthorId.length > 0) {
+    try {
+      const raw = await tracedInvoke(command, {
+        ...baseArgs,
+        expectedAuthorId,
+      });
+      return raw !== null && typeof raw === 'object'
+        ? (raw as FreenetHandleState)
+        : null;
+    } catch (error) {
+      // Only an older command that does not accept the argument falls back.
+      if (!isUnknownExpectedAuthorArg(error)) return null;
+    }
+  }
   try {
-    const raw = await tracedInvoke(command, { handle, claimedAt });
+    const raw = await tracedInvoke(command, baseArgs);
     return raw !== null && typeof raw === 'object' ? (raw as FreenetHandleState) : null;
   } catch {
     return null;
@@ -109,10 +129,20 @@ function realDeps(): HandleFlowDeps {
   return {
     instanceIdFor: freenetHandleInstanceId,
     ownOwnerId,
-    signClaim: (handle, claimedAt) =>
-      signViaIpc('freenet_handle_sign_claim', handle, claimedAt),
-    signRelease: (handle, claimedAt) =>
-      signViaIpc('freenet_handle_sign_release', handle, claimedAt),
+    signClaim: async (handle, claimedAt) =>
+      signViaIpc(
+        'freenet_handle_sign_claim',
+        handle,
+        claimedAt,
+        await ownOwnerId(),
+      ),
+    signRelease: async (handle, claimedAt) =>
+      signViaIpc(
+        'freenet_handle_sign_release',
+        handle,
+        claimedAt,
+        await ownOwnerId(),
+      ),
     contractWasm: handleContractWasm,
     getState: (instanceId) => c.getHandleState(instanceId),
     putInstance: (instanceId, wasm, parameters) =>

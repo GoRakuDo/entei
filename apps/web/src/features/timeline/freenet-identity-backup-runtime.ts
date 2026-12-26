@@ -27,6 +27,7 @@ import {
   fetchFreenetIdentityStatus,
   identityRuntimeAvailable,
   importFreenetIdentityBackup,
+  isUnknownExpectedAuthorArg,
 } from './freenet-identity';
 import { readDiscordUserId } from '@/features/onboarding/discord-user-id';
 import {
@@ -96,13 +97,23 @@ function realDeps(): IdentityBackupFlowDeps & {
     ownOwnerId,
     exportBlob: exportFreenetIdentityBackup,
     signBackup: async (discordId, blob, version, updatedAt) => {
+      const baseArgs = { discordId, blob, version, updatedAt };
+      const expectedAuthorId = await ownOwnerId();
+      if (expectedAuthorId !== null && expectedAuthorId.length > 0) {
+        try {
+          const raw = await tracedInvoke('freenet_identity_backup_sign', {
+            ...baseArgs,
+            expectedAuthorId,
+          });
+          return raw !== null && typeof raw === 'object'
+            ? (raw as FreenetIdentityBackupState)
+            : null;
+        } catch (error) {
+          if (!isUnknownExpectedAuthorArg(error)) return null;
+        }
+      }
       try {
-        const raw = await tracedInvoke('freenet_identity_backup_sign', {
-          discordId,
-          blob,
-          version,
-          updatedAt,
-        });
+        const raw = await tracedInvoke('freenet_identity_backup_sign', baseArgs);
         return raw !== null && typeof raw === 'object'
           ? (raw as FreenetIdentityBackupState)
           : null;

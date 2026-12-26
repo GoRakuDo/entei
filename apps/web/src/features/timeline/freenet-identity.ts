@@ -156,6 +156,26 @@ export async function lockFreenetIdentity(): Promise<FreenetIdentityStatus | nul
   }
 }
 
+/**
+ * Whether an IPC rejection means the installed command is an OLDER build that
+ * does not accept the `expectedAuthorId` argument (extra/unknown field), as
+ * opposed to a genuine refusal (identity mismatch / locked identity). Only
+ * this class of error may fall back to the legacy call without the argument.
+ */
+export function isUnknownExpectedAuthorArg(error: unknown): boolean {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : error !== null && typeof error === 'object' && 'cause' in error
+          ? String((error as { cause?: unknown }).cause)
+          : String(error);
+  return /expectedAuthorId|expected_author_id|unknown (?:field|argument)|unexpected argument|invalid args/i.test(
+    text,
+  );
+}
+
 /** Inputs for one signed post (all public — the message is about to be public). */
 export interface SignTimelinePostInput {
   created_at: number;
@@ -233,19 +253,7 @@ export async function signFreenetPost(
     } catch (error) {
       // ONLY an older command that does not know the argument falls back; a
       // genuine refusal (identity mismatch) stays a failure.
-      const text =
-        error instanceof Error
-          ? error.message
-          : typeof error === 'string'
-            ? error
-            : String(error);
-      if (
-        !/expectedAuthorId|expected_author_id|unknown (?:field|argument)|unexpected argument|invalid args/i.test(
-          text,
-        )
-      ) {
-        return null;
-      }
+      if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {
@@ -302,19 +310,7 @@ export async function signFreenetLikeSet(
       // ONLY an older command that does not know the `expectedAuthorId`
       // argument falls back to the legacy call. A genuine refusal (e.g. an
       // identity mismatch) must stay a failure, not be retried unguarded.
-      const text =
-        error instanceof Error
-          ? error.message
-          : typeof error === 'string'
-            ? error
-            : String(error);
-      if (
-        !/expectedAuthorId|unknown (?:field|argument)|unexpected argument|invalid args/i.test(
-          text,
-        )
-      ) {
-        return null;
-      }
+      if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {

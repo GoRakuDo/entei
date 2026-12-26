@@ -32,7 +32,10 @@ import {
   FreenetProfileClient,
   type FreenetContractStateRead,
 } from './freenet-profile';
-import { fetchFreenetIdentityStatus } from './freenet-identity';
+import {
+  fetchFreenetIdentityStatus,
+  isUnknownExpectedAuthorArg,
+} from './freenet-identity';
 import { trace } from '@/features/trace/trace-logger';
 
 /** Future `at` values are clamped to `now + this` (5 minutes). */
@@ -385,10 +388,20 @@ export class FreenetPresenceClient {
           // Fall back to version 1 (fail-soft).
         }
       }
-      const signedRaw = await this.invokeCommand('freenet_presence_sign', {
-        version,
-        at: nowMs,
-      });
+      let signedRaw: unknown;
+      try {
+        signedRaw = await this.invokeCommand('freenet_presence_sign', {
+          version,
+          at: nowMs,
+          expectedAuthorId: authorId,
+        });
+      } catch (error) {
+        if (!isUnknownExpectedAuthorArg(error)) return false;
+        signedRaw = await this.invokeCommand('freenet_presence_sign', {
+          version,
+          at: nowMs,
+        });
+      }
       const signed = parseFreenetPresence(signedRaw);
       if (signed === null || signed.author !== authorId) return false;
       // Host the per-author instance (idempotent). Its reply carries the

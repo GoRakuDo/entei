@@ -26,6 +26,7 @@ import {
   exportFreenetIdentityBackup,
   fetchFreenetIdentityStatus,
   identityRuntimeAvailable,
+  isUnknownExpectedAuthorArg,
 } from './freenet-identity';
 import { readIdentityHandle, updateIdentityHandle } from './freenet-identity-handle';
 import { readDiscordUserId } from '@/features/onboarding/discord-user-id';
@@ -98,12 +99,10 @@ export async function freenetPersonInstanceId(
  */
 async function signPersonBundle(
   input: PersonBundleSignInput,
+  expectedAuthorId?: string,
 ): Promise<PersonBundleState | null> {
-  try {
-    const raw = await invoke<unknown>(
-      'freenet_person_sign_bundle',
-      input as unknown as Record<string, unknown>,
-    );
+  const baseArgs = input as unknown as Record<string, unknown>;
+  const recordResult = (raw: unknown): PersonBundleState | null => {
     const parsed = parsePersonBundle(raw);
     trace('profile', 'person_bundle_sign', {
       ok: parsed !== null,
@@ -113,6 +112,28 @@ async function signPersonBundle(
       hasBackup: input.identityBackup !== null,
     });
     return parsed;
+  };
+  if (typeof expectedAuthorId === 'string' && expectedAuthorId.length > 0) {
+    try {
+      const raw = await invoke<unknown>('freenet_person_sign_bundle', {
+        ...baseArgs,
+        expectedAuthorId,
+      });
+      return recordResult(raw);
+    } catch (error) {
+      // Only an older command that does not accept the argument falls back.
+      if (!isUnknownExpectedAuthorArg(error)) {
+        trace('profile', 'person_bundle_sign_failed', {
+          bundleVersion: input.bundleVersion,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
+    }
+  }
+  try {
+    const raw = await invoke<unknown>('freenet_person_sign_bundle', baseArgs);
+    return recordResult(raw);
   } catch (error) {
     trace('profile', 'person_bundle_sign_failed', {
       bundleVersion: input.bundleVersion,

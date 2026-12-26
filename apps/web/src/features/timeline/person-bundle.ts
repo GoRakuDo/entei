@@ -868,7 +868,10 @@ export interface PersonBundlePublishDeps {
   instanceIdFor: (authorId: string) => Promise<string | null>;
   getState: (instanceId: string) => Promise<FreenetContractStateRead>;
   publishState: (instanceId: string, payloadText: string) => Promise<boolean>;
-  signBundle: (input: PersonBundleSignInput) => Promise<PersonBundleState | null>;
+  signBundle: (
+    input: PersonBundleSignInput,
+    expectedAuthorId?: string,
+  ) => Promise<PersonBundleState | null>;
   collect: (authorId: string) => Promise<PersonBundleLocalSnapshot>;
   localVersion: (instanceId: string) => number | null;
   recordVersion: (instanceId: string, version: number) => void;
@@ -962,7 +965,7 @@ export async function publishOwnPersonBundleWith(
   const input = buildPersonBundleSignInput(mergedSnapshot, version, now());
   let signed: PersonBundleState | null = null;
   try {
-    signed = await deps.signBundle(input);
+    signed = await deps.signBundle(input, status.authorId);
   } catch {
     signed = null;
   }

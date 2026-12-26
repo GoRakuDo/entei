@@ -274,6 +274,7 @@ describe('FreenetPresenceClient', () => {
     });
     expect(await publishOwnPresenceOnStartup(client)).toBe(true);
     expect(calls.find((c) => c.command === 'freenet_presence_sign')?.args.version).toBe(5);
+    expect(calls.find((c) => c.command === 'freenet_presence_sign')?.args.expectedAuthorId).toBe(AUTHOR);
     expect(calls.find((c) => c.command === 'freenet_presence_contract_put')?.args.authorId).toBe(AUTHOR);
     expect(published).toHaveLength(1);
     expect(published[0]?.instanceId).toBe('presence-instance');
