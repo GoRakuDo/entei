@@ -104,7 +104,6 @@ import {
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
 import {
-  FREENET_TIMELINE_CONTRACT_ID,
   FreenetTimelineClient,
   createLocalStoragePendingStore,
   canonicalLegacyLikeIds,
@@ -135,6 +134,7 @@ import {
   migrateLegacyContractsToCurrent,
   migrateLocalPostsToContract,
 } from '@/features/timeline/freenet-migration';
+import { resolveTimelineTargets } from '@/features/timeline/freenet-directory';
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
   fetchFreenetIdentityStatus,
@@ -163,6 +163,16 @@ import {
 } from '@/features/timeline/person-bundle-runtime';
 import type { BundleLikesView } from '@/features/timeline/person-bundle';
 import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identity-backup-runtime';
+import {
+  FreenetPresenceClient,
+  filterDormantAuthors,
+  publishOwnPresenceOnStartup,
+} from '@/features/timeline/freenet-presence';
+import {
+  recordTimelineReactionDb,
+  recordTimelineViewDb,
+  recordWireIdMapDb,
+} from '@/features/timeline/freenet-activity';
 
 interface LocalAuthor {
   name: string;
@@ -225,6 +235,36 @@ function actionLabel(label: string, countLabel: string): string {
 /** Fill the `{count}` placeholder in the "show new posts" label. */
 export function formatNewPostsLabel(template: string, count: number): string {
   return template.replace('{count}', String(count));
+}
+
+/**
+ * Apply the 30-day dormancy rule to thread replies (docs
+ * `FREENET_ACTIVITY_AND_DECAY.md` §2). Only REMOTE replies are passed here:
+ * local comments never enter the filter, replies without an authorId (local
+ * rows) and this device's own signed replies are always kept, and an author
+ * whose presence could not be fetched stays Active (`filterDormantAuthors`).
+ */
+export function filterThreadCommentsForDecay(
+  remoteReplies: readonly TimelineComment[],
+  lastActiveByAuthor: ReadonlyMap<string, number>,
+  nowMs: number,
+  selfAuthorId: string | null = null,
+): TimelineComment[] {
+  const kept: TimelineComment[] = [];
+  const candidates: TimelineComment[] = [];
+  for (const comment of remoteReplies) {
+    const authorId = comment.authorId;
+    if (
+      typeof authorId !== 'string' ||
+      authorId.length === 0 ||
+      authorId === selfAuthorId
+    ) {
+      kept.push(comment);
+    } else {
+      candidates.push(comment);
+    }
+  }
+  return [...kept, ...filterDormantAuthors(candidates, lastActiveByAuthor, nowMs)];
 }
 
 /** Union two like-id lists (post ids are unique, so order is not meaningful). */
@@ -420,6 +460,17 @@ export default function TimelineFeed({
     () => readCanonicalIdMap(),
   );
   const canonicalIdsRef = useRef<Record<string, string>>(canonicalIds);
+  // Presence client (created once, Tauri only) and the lastActiveAt map
+  // resolved for remote reply authors (docs §2). Unknown authors are absent =
+  // Active, so the decay filter never hides un-fetchable comments.
+  const presenceRef = useRef<FreenetPresenceClient | null>(null);
+  const presenceRequestedRef = useRef<Set<string>>(new Set());
+  const [presenceLastActive, setPresenceLastActive] = useState<
+    ReadonlyMap<string, number>
+  >(() => new Map());
+  // Reaction observations already recorded this session, so a re-render does
+  // not re-send the same local activity record repeatedly.
+  const recordedReactionRef = useRef<Set<string>>(new Set());
   const [freenetOnline, setFreenetOnline] = useState(false);
   const legacyLikeMigratingRef = useRef(false);
   const pendingLikeFlushingRef = useRef(false);
@@ -433,6 +484,10 @@ export default function TimelineFeed({
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const [draft, setDraft] = useState('');
+  // Per-post comment opt-in while composing (docs FREENET_ACTIVITY_AND_DECAY
+  // §3.1). Default OFF and never persisted: every post starts closed. The
+  // toggle resets to OFF after the post is sent.
+  const [commentsOptIn, setCommentsOptIn] = useState(false);
   const [now, setNow] = useState<number | null>(null);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_POSTS);
   const [pullDistance, setPullDistance] = useState(0);
@@ -745,6 +800,8 @@ export default function TimelineFeed({
       canonicalIdsRef.current = next;
       setCanonicalIds(next);
       rememberCanonicalId(localId, canonicalId);
+      // Mirror the learned pairing into the local DB wire-id map (fail-soft).
+      void recordWireIdMapDb(localId, canonicalId, authorIdRef.current ?? null);
     },
     [],
   );
@@ -930,49 +987,58 @@ export default function TimelineFeed({
     const startLocalPostMigration = () => {
       if (migrationStartedRef.current) return;
       migrationStartedRef.current = true;
-      void migrateLocalPostsToContract({
-        contractId: FREENET_TIMELINE_CONTRACT_ID,
-        readLocalPosts: async () => (await loadTimelineState()).posts,
-        // Local replies are re-signed too when their parent's canonical id is
-        // known (parent-signed v3 reply); unresolved parents stay for later.
-        readLocalReplies: async () => (await loadTimelineState()).comments,
-        canonicalIds: { ...canonicalIdsRef.current },
-        fetchStatus: fetchFreenetIdentityStatus,
-        signPost: signFreenetPost,
-        publishPost: (signed) =>
-          freenetRef.current?.publishPost(signed) ?? Promise.resolve(false),
-        markerStore: createLocalStorageMigrationStore(),
-      }).then((result) => {
-        trace('home', 'freenet_migrate_local_posts', { ...result });
-        const live = freenetRef.current;
-        if (live === null) return undefined;
-        return migrateLegacyContractsToCurrent({
-          contractId: FREENET_TIMELINE_CONTRACT_ID,
-          readContractBytes: (id) => live.getContractStateBytes(id),
-          readExistingState: async () => {
-            const current = await live.loadFullStateDetailed();
-            if (current.kind === 'ok' || current.kind === 'empty') {
-              return {
-                posts: current.state.posts,
-                likes: current.state.likes,
-              };
-            }
-            // `invalid` / `error`: unreadable is NOT empty — migration aborts
-            // without marking and retries on the next launch.
-            return null;
-          },
-          publishPost: (post) => live.publishPostNow(post),
-          publishLikeSet: (likeSet) => live.publishLikeSet(likeSet),
+      void (async () => {
+        // Resolve the directory (案内板) targets once and hand the SAME
+        // contract id / retired list to both migration steps, so a directory
+        // rotation moves local posts and retired shards to the current
+        // destination instead of the pinned constant.
+        const targets = await resolveTimelineTargets();
+        const contractId = targets.defaultContractId;
+        await migrateLocalPostsToContract({
+          contractId,
+          readLocalPosts: async () => (await loadTimelineState()).posts,
+          // Local replies are re-signed too when their parent's canonical id is
+          // known (parent-signed v3 reply); unresolved parents stay for later.
+          readLocalReplies: async () => (await loadTimelineState()).comments,
+          canonicalIds: { ...canonicalIdsRef.current },
           fetchStatus: fetchFreenetIdentityStatus,
           signPost: signFreenetPost,
-          markerStore: createLocalStorageMigrationStore(
-            undefined,
-            FREENET_LEGACY_MIGRATION_KEY,
-          ),
-        }).then((legacy) => {
-          trace('home', 'freenet_migrate_legacy_done', { ...legacy });
+          publishPost: (signed) =>
+            freenetRef.current?.publishPost(signed) ?? Promise.resolve(false),
+          markerStore: createLocalStorageMigrationStore(),
+        }).then((result) => {
+          trace('home', 'freenet_migrate_local_posts', { ...result });
+          const live = freenetRef.current;
+          if (live === null) return undefined;
+          return migrateLegacyContractsToCurrent({
+            contractId,
+            legacyContractIds: targets.retiredContractIds,
+            readContractBytes: (id) => live.getContractStateBytes(id),
+            readExistingState: async () => {
+              const current = await live.loadFullStateDetailed();
+              if (current.kind === 'ok' || current.kind === 'empty') {
+                return {
+                  posts: current.state.posts,
+                  likes: current.state.likes,
+                };
+              }
+              // `invalid` / `error`: unreadable is NOT empty — migration aborts
+              // without marking and retries on the next launch.
+              return null;
+            },
+            publishPost: (post) => live.publishPostNow(post),
+            publishLikeSet: (likeSet) => live.publishLikeSet(likeSet),
+            fetchStatus: fetchFreenetIdentityStatus,
+            signPost: signFreenetPost,
+            markerStore: createLocalStorageMigrationStore(
+              undefined,
+              FREENET_LEGACY_MIGRATION_KEY,
+            ),
+          }).then((legacy) => {
+            trace('home', 'freenet_migrate_legacy_done', { ...legacy });
+          });
         });
-      });
+      })();
     };
     const client = new FreenetTimelineClient({
       onStatus: (status) => {
@@ -999,6 +1065,19 @@ export default function TimelineFeed({
       client.disconnect();
     };
   }, [adoptRemotePosts]);
+
+  // Presence (docs FREENET_ACTIVITY_AND_DECAY §2.2): create the client once on
+  // startup and declare this device Active (one signed record, fail-soft).
+  useEffect(() => {
+    if (!isTauri()) return;
+    const client = new FreenetPresenceClient();
+    presenceRef.current = client;
+    void publishOwnPresenceOnStartup(client).catch(() => undefined);
+    return () => {
+      if (presenceRef.current === client) presenceRef.current = null;
+      client.disconnect();
+    };
+  }, []);
 
   const t = getDictionary(locale).timeline;
   // Replies are thread entries, not top-level feed posts: `parent`-carrying
@@ -1087,9 +1166,19 @@ export default function TimelineFeed({
         ...comment,
         postId: post.id,
       }));
+      // 30-day dormancy (docs §2/§3.3) applies to OTHER authors' remote replies
+      // only. Local comments, bundled seeds and this device's own replies never
+      // pass through the filter, and authors whose presence could not be
+      // fetched stay Active.
+      const visibleRemote = filterThreadCommentsForDecay(
+        rehomed,
+        presenceLastActive,
+        now ?? Date.now(),
+        author?.authorId ?? null,
+      );
       const merged = mergeThreadComments(
         localCommentsByPost.get(post.id) ?? [],
-        rehomed,
+        visibleRemote,
         {
           postId: post.id,
           selfAuthorId: author?.authorId ?? null,
@@ -1104,8 +1193,48 @@ export default function TimelineFeed({
       localCommentsByPost,
       seedCommentsByPost,
       author?.authorId,
+      presenceLastActive,
+      now,
     ],
   );
+  // Fetch presence for remote reply authors we have not asked about yet; only
+  // fetched records enter the map (a failed GET leaves the author Active).
+  useEffect(() => {
+    if (!isTauri()) return;
+    const client = presenceRef.current;
+    if (client === null) return;
+    const selfAuthorId = author?.authorId ?? null;
+    const batch: string[] = [];
+    for (const replies of remoteRepliesByParent.values()) {
+      for (const reply of replies) {
+        const authorId = reply.authorId;
+        if (
+          typeof authorId !== 'string' ||
+          authorId.length === 0 ||
+          authorId === selfAuthorId ||
+          presenceRequestedRef.current.has(authorId)
+        ) {
+          continue;
+        }
+        presenceRequestedRef.current.add(authorId);
+        batch.push(authorId);
+      }
+    }
+    if (batch.length === 0) return;
+    void client
+      .loadLastActive(batch)
+      .then((map) => {
+        if (map.size === 0) return;
+        setPresenceLastActive((current) => {
+          const next = new Map(current);
+          for (const [authorId, at] of map) next.set(authorId, at);
+          return next;
+        });
+      })
+      .catch(() => {
+        for (const authorId of batch) presenceRequestedRef.current.delete(authorId);
+      });
+  }, [remoteRepliesByParent, author?.authorId]);
   const thread = useMemo(
     () => (selectedPost === null ? [] : threadCommentsFor(selectedPost)),
     [selectedPost, threadCommentsFor],
@@ -1171,6 +1300,9 @@ export default function TimelineFeed({
     selectedPost === null ? null : postDisplay(selectedPost, profiles);
   const canReply = clampTimelineComment(replyDraft).length > 0;
   const isDetail = selectedPost !== null;
+  // Per-post comment opt-in (docs §3): a post without `commentsEnabled: true`
+  // (old posts, wire omissions, local defaults) is closed for new replies.
+  const selectedCommentsOpen = selectedPost?.commentsEnabled === true;
   // Computed once for the thread view, exactly like a feed row: the label
   // feeds both the aria-label and the badge, and an empty label hides the
   // badge so the pill never shows a dangling "0".
@@ -1413,6 +1545,7 @@ export default function TimelineFeed({
           message: post.message,
           parent: null,
           authorId: status.authorId,
+          commentsEnabled: post.commentsEnabled === true,
         });
         if (signed === null) {
           trace('home', 'freenet_sign_failed', { postId: post.id });
@@ -1528,26 +1661,35 @@ export default function TimelineFeed({
         // the detail view stay keyed to the persisted row. No cross-tab merge
         // is needed (a single desktop window has no second tab writing).
         void (async () => {
-          const post = await createPostDb(draft, postAuthor);
-          if (post === null) return;
+          const created = await createPostDb(draft, postAuthor);
+          if (created === null) return;
+          // Carried in-memory onto the row and into the signature: the SQLite
+          // post table has no comments_enabled column, so the local row holds
+          // the flag while this session lives and the wire post carries it.
+          const post: TimelinePost =
+            commentsOptIn === true ? { ...created, commentsEnabled: true } : created;
           setLocalPosts((current) => mergePostsById([post], current));
           pendingSnapshotRef.current = null;
           pendingLikesRef.current = [];
           setPendingCount(0);
           setDraft('');
+          setCommentsOptIn(false);
           setVisibleCount((count) => count + 1);
           trace('home', 'post_publish', {
             postId: post.id,
             length: post.message.length,
             author: post.authorName,
+            commentsEnabled: post.commentsEnabled === true,
             totalPosts: localPostsRef.current.length + 1,
           });
           publishToFreenet(post);
         })();
         return;
       }
-      const post = createTimelinePost(draft, postAuthor);
-      if (post === null) return;
+      const created = createTimelinePost(draft, postAuthor);
+      if (created === null) return;
+      const post: TimelinePost =
+        commentsOptIn === true ? { ...created, commentsEnabled: true } : created;
       // Fold in whatever the store holds (a cross-tab write parked behind the
       // pill, a like from another tab) so publishing never clobbers it.
       const state = readTimelineState();
@@ -1564,6 +1706,7 @@ export default function TimelineFeed({
       pendingLikesRef.current = [];
       setPendingCount(0);
       setDraft('');
+      setCommentsOptIn(false);
       // Keep every already-visible post on screen: the new one adds a row at
       // the top of the page window.
       setVisibleCount((count) => count + 1);
@@ -1571,11 +1714,12 @@ export default function TimelineFeed({
         postId: post.id,
         length: post.message.length,
         author: post.authorName,
+        commentsEnabled: post.commentsEnabled === true,
         totalPosts: next.length,
       });
       publishToFreenet(post);
     },
-    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet],
+    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet, commentsOptIn],
   );
 
   /**
@@ -1670,6 +1814,30 @@ export default function TimelineFeed({
     });
   }, []);
 
+  /** Record one reaction observation once per session (fail-soft, Tauri only). */
+  const recordReactionOnce = useCallback(
+    (
+      targetWireId: string,
+      kind: 'like' | 'comment',
+      direction: 'given' | 'received',
+      authorId?: string | null,
+      createdAt?: number,
+    ) => {
+      if (targetWireId.length === 0) return;
+      const key = `${kind}:${direction}:${targetWireId}:${authorId ?? ''}`;
+      if (recordedReactionRef.current.has(key)) return;
+      recordedReactionRef.current.add(key);
+      void recordTimelineReactionDb({
+        targetWireId,
+        kind,
+        direction,
+        authorId: authorId ?? null,
+        ...(createdAt !== undefined ? { createdAt } : {}),
+      });
+    },
+    [],
+  );
+
   const toggleLike = useCallback(
     (postId: string) => {
       // A click while the same post's LikeSet publish is in flight is ignored
@@ -1677,6 +1845,8 @@ export default function TimelineFeed({
       if (likeBusyRef.current.has(postId)) return;
       const canonicalId = canonicalIdFor(postId);
       const selfAuthorId = author?.authorId ?? null;
+      const targetAuthorId =
+        feed.find((post) => post.id === postId)?.authorId ?? null;
       if (
         canonicalId !== null &&
         selfAuthorId !== null &&
@@ -1687,6 +1857,15 @@ export default function TimelineFeed({
         const displayed =
           likeDesiredRef.current[postId] ?? likeOverride[postId] ?? derived.liked;
         const nextLiked = !displayed;
+        if (nextLiked) {
+          recordReactionOnce(
+            canonicalId,
+            'like',
+            'given',
+            targetAuthorId,
+            Date.now(),
+          );
+        }
         likeDesiredRef.current[postId] = nextLiked;
         setLikeOverride((current) => ({ ...current, [postId]: nextLiked }));
         markLikeBusy(postId, true);
@@ -1797,6 +1976,15 @@ export default function TimelineFeed({
       const state = isTauri() ? null : readTimelineState();
       const merged = mergeLikedIds(likedIdsRef.current, state?.likedIds ?? []);
       const nextLiked = !merged.includes(postId);
+      if (nextLiked) {
+        recordReactionOnce(
+          canonicalId ?? postId,
+          'like',
+          'given',
+          targetAuthorId,
+          Date.now(),
+        );
+      }
       // A like on a canonical post that cannot go through the v3 path now
       // (no client / offline) still enters the durable desired-state queue,
       // scoped to the pressing identity.
@@ -1817,9 +2005,11 @@ export default function TimelineFeed({
       derivedLikeState,
       adoptLikeSets,
       applyLikedIds,
+      feed,
       likeOverride,
       markLikeBusy,
       ownLikedPostIds,
+      recordReactionOnce,
       toggleFallbackLike,
     ],
   );
@@ -1836,6 +2026,8 @@ export default function TimelineFeed({
       if (selectedPostId !== null) return;
       setReplyDraft('');
       setSelectedPostId(postId);
+      // Local activity record: the detail view was opened (fail-soft).
+      void recordTimelineViewDb(canonicalIdFor(postId) ?? postId);
       trace('home', 'post_open', { postId });
       // Give the browser's Back button AND the title bar's ← the same meaning as
       // the header control: the entry carries the title-bar cursor too.
@@ -1855,7 +2047,7 @@ export default function TimelineFeed({
       // that is the only exit). Announce the change so it re-reads the entry.
       window.dispatchEvent(new CustomEvent(HISTORY_CHANGED_EVENT));
     },
-    [selectedPostId],
+    [selectedPostId, canonicalIdFor],
   );
 
   const closePost = useCallback(() => {
@@ -1898,7 +2090,12 @@ export default function TimelineFeed({
   const handleReply = useCallback(
     (event: React.SyntheticEvent<HTMLFormElement>) => {
       event.preventDefault();
-      if (author === null || selectedPostId === null) return;
+      if (author === null || selectedPostId === null || selectedPost === null) {
+        return;
+      }
+      // Comments are per-post opt-in (docs §3): a closed post must not accept a
+      // reply through any path, not just the hidden form.
+      if (selectedPost.commentsEnabled !== true) return;
       const replyAuthor = storableAuthor(author);
       const parentCanonicalId = canonicalIdFor(selectedPostId);
       if (isTauri()) {
@@ -1923,6 +2120,13 @@ export default function TimelineFeed({
           setComments((current) => mergeCommentsById(current, [], comment));
           setReplyDraft('');
           setNow(Date.now());
+          recordReactionOnce(
+            parentCanonicalId ?? selectedPostId,
+            'comment',
+            'given',
+            selectedPost.authorId ?? null,
+            comment.createdAt,
+          );
           trace('home', 'comment_publish', {
             postId: selectedPostId,
             commentId: comment.id,
@@ -1943,6 +2147,13 @@ export default function TimelineFeed({
       setReplyDraft('');
       persist(mergePostsById(localPosts, state.posts), mergeLikedIds(likedIds, state.likedIds), next);
       setNow(Date.now());
+      recordReactionOnce(
+        parentCanonicalId ?? selectedPostId,
+        'comment',
+        'given',
+        selectedPost.authorId ?? null,
+        comment.createdAt,
+      );
       trace('home', 'comment_publish', {
         postId: selectedPostId,
         commentId: comment.id,
@@ -1954,6 +2165,7 @@ export default function TimelineFeed({
     [
       author,
       selectedPostId,
+      selectedPost,
       replyDraft,
       comments,
       localPosts,
@@ -1961,8 +2173,42 @@ export default function TimelineFeed({
       persist,
       canonicalIdFor,
       publishReplyToFreenet,
+      recordReactionOnce,
     ],
   );
+
+  // Local activity record (§2.3): comments and likes RECEIVED from other
+  // authors. Each observation is sent at most once per session and the helper
+  // fails silently outside Tauri or when the DB command is unavailable.
+  useEffect(() => {
+    const selfAuthorId = author?.authorId ?? null;
+    if (selfAuthorId === null) return;
+    for (const [postId, replies] of remoteRepliesByParent) {
+      for (const reply of replies) {
+        const actor = reply.authorId;
+        if (typeof actor !== 'string' || actor.length === 0 || actor === selfAuthorId) {
+          continue;
+        }
+        recordReactionOnce(postId, 'comment', 'received', actor, reply.createdAt);
+      }
+    }
+  }, [remoteRepliesByParent, author?.authorId, recordReactionOnce]);
+
+  useEffect(() => {
+    const selfAuthorId = author?.authorId ?? null;
+    if (selfAuthorId === null) return;
+    const feedCanonicalIds = new Set<string>();
+    for (const post of feed) {
+      feedCanonicalIds.add(canonicalIdFor(post.id) ?? post.id);
+    }
+    for (const set of winningLikeSets) {
+      if (set.author === selfAuthorId) continue;
+      for (const likedId of set.liked_post_ids) {
+        if (!feedCanonicalIds.has(likedId)) continue;
+        recordReactionOnce(likedId, 'like', 'received', set.author, set.updated_at);
+      }
+    }
+  }, [winningLikeSets, feed, canonicalIdFor, author?.authorId, recordReactionOnce]);
 
   // Learn local-row → canonical-id mappings from the network echo of our own
   // posts (covers posts migrated or published in an earlier session).
@@ -2304,6 +2550,10 @@ export default function TimelineFeed({
                     t.actionComment,
                     formatMetricCount(thread.length),
                   )}
+                  title={selectedCommentsOpen ? undefined : t.commentsClosedNotice}
+                  aria-description={
+                    selectedCommentsOpen ? undefined : t.commentsClosedNotice
+                  }
                   disabled
                 >
                   <MessageSquare size={14} aria-hidden="true" />
@@ -2347,51 +2597,59 @@ export default function TimelineFeed({
 
           {/* Reply composer: shadcn InputGroup with a block-end addon. The
               control comes first in the DOM so focus moves from the textarea
-              into the footer actions (official InputGroupAddon contract). */}
-          <form className="entei-timeline-reply" onSubmit={handleReply}>
-            <HexAvatar
-              className="entei-timeline-avatar"
-              src={author?.avatar}
-              alt={t.avatarAlt}
-            />
-            <div className="entei-timeline-input-group" data-slot="input-group">
-              <textarea
-                className="entei-timeline-reply-input"
-                data-slot="input-group-control"
-                value={replyDraft}
-                onChange={(event) => setReplyDraft(draftFromChange(event))}
-                onCompositionEnd={(event) =>
-                  setReplyDraft(clampTimelineDraft(event.currentTarget.value))
-                }
-                placeholder={t.replyPlaceholder}
-                aria-label={t.replyPlaceholder}
-                rows={1}
+              into the footer actions (official InputGroupAddon contract).
+              A closed post hides the composer entirely and shows the closed
+              notice — existing comments stay listed read-only above. */}
+          {selectedCommentsOpen ? (
+            <form className="entei-timeline-reply" onSubmit={handleReply}>
+              <HexAvatar
+                className="entei-timeline-avatar"
+                src={author?.avatar}
+                alt={t.avatarAlt}
               />
-              <div
-                className="entei-timeline-input-group-addon"
-                data-slot="input-group-addon"
-                data-align="block-end"
-              >
-                <span
-                  className="entei-timeline-input-group-text"
-                  data-slot="input-group-text"
-                  aria-hidden="true"
+              <div className="entei-timeline-input-group" data-slot="input-group">
+                <textarea
+                  className="entei-timeline-reply-input"
+                  data-slot="input-group-control"
+                  value={replyDraft}
+                  onChange={(event) => setReplyDraft(draftFromChange(event))}
+                  onCompositionEnd={(event) =>
+                    setReplyDraft(clampTimelineDraft(event.currentTarget.value))
+                  }
+                  placeholder={t.replyPlaceholder}
+                  aria-label={t.replyPlaceholder}
+                  rows={1}
+                />
+                <div
+                  className="entei-timeline-input-group-addon"
+                  data-slot="input-group-addon"
+                  data-align="block-end"
                 >
-                  {utf8Length(replyDraft)}/{TIMELINE_POST_MAX_BYTES}
-                </span>
-                <button
-                  type="submit"
-                  className="entei-timeline-reply-submit"
-                  data-slot="input-group-button"
-                  aria-label={t.replySubmitAriaLabel}
-                  disabled={!canReply}
-                >
-                  <Send size={15} aria-hidden="true" />
-                  <span>{t.replySubmit}</span>
-                </button>
+                  <span
+                    className="entei-timeline-input-group-text"
+                    data-slot="input-group-text"
+                    aria-hidden="true"
+                  >
+                    {utf8Length(replyDraft)}/{TIMELINE_POST_MAX_BYTES}
+                  </span>
+                  <button
+                    type="submit"
+                    className="entei-timeline-reply-submit"
+                    data-slot="input-group-button"
+                    aria-label={t.replySubmitAriaLabel}
+                    disabled={!canReply}
+                  >
+                    <Send size={15} aria-hidden="true" />
+                    <span>{t.replySubmit}</span>
+                  </button>
+                </div>
               </div>
-            </div>
-          </form>
+            </form>
+          ) : (
+            <p className="entei-timeline-comments-closed" role="status">
+              {t.commentsClosedNotice}
+            </p>
+          )}
 
           {thread.length > 0 ? (
             <ul className="entei-timeline-comments" role="list">
@@ -2549,6 +2807,20 @@ export default function TimelineFeed({
                 </div>
               </div>
             </div>
+            {/* Comment opt-in group (docs §3.1): default OFF, resets to OFF
+                after sending, and is never persisted. */}
+            <div className="entei-timeline-composer-options">
+              <button
+                type="button"
+                className="entei-timeline-comment-toggle"
+                aria-pressed={commentsOptIn}
+                aria-label={commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff}
+                onClick={() => setCommentsOptIn((value) => !value)}
+              >
+                <MessageSquare size={14} aria-hidden="true" />
+                <span>{commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff}</span>
+              </button>
+            </div>
           </form>
 
           {/* Desktop "new posts" pill: appears when the poll found posts that
@@ -2580,6 +2852,10 @@ export default function TimelineFeed({
                 replyCountByPost.get(post.id) ?? 0,
               );
               const likeCountLabel = formatMetricCount(likeCount);
+              // Per-post comment opt-in: closed posts still open the read-only
+              // thread and keep their existing comment count, with a hint that
+              // new comments are off (docs §3).
+              const commentsClosed = post.commentsEnabled !== true;
               return (
                 <li
                   className="entei-timeline-post"
@@ -2647,6 +2923,10 @@ export default function TimelineFeed({
                         t.actionComment,
                         commentCountLabel,
                       )}
+                      title={commentsClosed ? t.commentsClosedNotice : undefined}
+                      aria-description={
+                        commentsClosed ? t.commentsClosedNotice : undefined
+                      }
                       onClick={(event) => {
                         event.stopPropagation();
                         openPost(post.id);

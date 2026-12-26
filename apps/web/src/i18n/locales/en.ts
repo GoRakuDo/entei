@@ -708,6 +708,9 @@ export const en: Dictionary = {
     replySubmit: 'Reply',
     replySubmitAriaLabel: 'Post reply',
     noComments: 'No replies yet',
+    commentsOptInOn: 'Comments open (please comment!)',
+    commentsOptInOff: 'Comments closed',
+    commentsClosedNotice: 'Comments are closed',
   },
   onboarding: {
     brandCredit: 'by GoRakuDo',

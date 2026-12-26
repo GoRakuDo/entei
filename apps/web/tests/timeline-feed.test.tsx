@@ -762,7 +762,12 @@ describe('TimelineFeed — post detail', () => {
     renderFeed();
     await screen.findAllByRole('listitem');
 
-    fireEvent.click(screen.getAllByRole('button', { name: /^Komentar/ })[0]!);
+    // Scope to the feed card actions: the composer's comment opt-in toggle
+    // also starts with "Komentar" in this locale.
+    const firstCard = screen.getAllByRole('listitem')[0]!;
+    fireEvent.click(
+      within(firstCard).getAllByRole('button', { name: /^Komentar/ })[0]!,
+    );
 
     expect(screen.getByRole('heading', { name: 'Komentar' })).toBeTruthy();
   });
@@ -1301,5 +1306,151 @@ describe('TimelineFeed — v3 LikeSets and remote replies', () => {
       name: 'Komentar 1',
     });
     expect(commentButton).toBeTruthy();
+  });
+});
+
+describe('TimelineFeed — comment opt-in (docs FREENET_ACTIVITY_AND_DECAY §3)', () => {
+  it('defaults OFF, toggles ON, sends commentsEnabled and resets to OFF', async () => {
+    renderFeed();
+    await screen.findAllByRole('listitem');
+
+    const toggle = screen.getByRole('button', { name: 'Komentar ditutup' });
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(toggle);
+    const open = screen.getByRole('button', {
+      name: 'Komentar dibuka (silakan berkomentar!)',
+    });
+    expect(open.getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.change(
+      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
+      { target: { value: 'コメント歓迎の投稿' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Terbitkan pos' }));
+
+    await waitFor(() => {
+      expect(readTimelineState().posts).toHaveLength(1);
+    });
+    expect(readTimelineState().posts[0]!.commentsEnabled).toBe(true);
+    // The toggle resets to OFF after sending (never persisted).
+    expect(
+      screen.getByRole('button', { name: 'Komentar ditutup' }).getAttribute(
+        'aria-pressed',
+      ),
+    ).toBe('false');
+  });
+
+  it('records commentsEnabled=false (closed) when the toggle is left OFF', async () => {
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    fireEvent.change(
+      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
+      { target: { value: '閉じたままの投稿' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Terbitkan pos' }));
+    await waitFor(() => {
+      expect(readTimelineState().posts).toHaveLength(1);
+    });
+    expect(readTimelineState().posts[0]!.commentsEnabled).toBeUndefined();
+  });
+
+  it('hides the reply composer on a closed post but keeps existing comments read-only', async () => {
+    localStorage.setItem(
+      TIMELINE_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        posts: [
+          {
+            id: 'closed-1',
+            authorName: 'Kitsune-A9K2',
+            authorHandle: '@kitsune_a9k2',
+            avatar: '/avatars/3.webp',
+            message: '閉じた投稿',
+            createdAt: Date.now(),
+            commentsEnabled: false,
+          },
+        ],
+        likedIds: [],
+        comments: [
+          {
+            id: 'closed-c1',
+            postId: 'closed-1',
+            author: { name: 'Yuki-H2M8', handle: '@yuki_h2m8', avatar: '/avatars/7.webp' },
+            text: '既存のコメント',
+            createdAt: Date.now(),
+          },
+        ],
+      }),
+    );
+    renderFeed();
+    fireEvent.click(await screen.findByText('閉じた投稿'));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Komentar' })).toBeTruthy();
+    });
+
+    expect(screen.queryByPlaceholderText('Balas dengan pos')).toBeNull();
+    expect(screen.getByRole('status').textContent).toContain('Komentar ditutup');
+    expect(screen.getByText('既存のコメント')).toBeTruthy();
+  });
+
+  it('keeps the decay filter conservative: local/self/unknown kept, dormant dropped', async () => {
+    const { filterThreadCommentsForDecay } = await import(
+      '@/components/home/TimelineFeed'
+    );
+    const NOW = 1_800_000_000_000;
+    const comments = [
+      {
+        id: 'local',
+        postId: 'p',
+        author: { name: 'A', handle: '@a', avatar: '/avatars/3.webp' },
+        text: 'local',
+        createdAt: NOW,
+      },
+      {
+        id: 'unknown',
+        postId: 'p',
+        author: { name: 'B', handle: '@b', avatar: '/avatars/3.webp' },
+        text: 'unknown',
+        createdAt: NOW,
+        authorId: 'never-fetched',
+      },
+      {
+        id: 'self',
+        postId: 'p',
+        author: { name: 'C', handle: '@c', avatar: '/avatars/3.webp' },
+        text: 'self',
+        createdAt: NOW,
+        authorId: 'me',
+      },
+      {
+        id: 'dormant',
+        postId: 'p',
+        author: { name: 'D', handle: '@d', avatar: '/avatars/3.webp' },
+        text: 'dormant',
+        createdAt: NOW,
+        authorId: 'sleepy',
+      },
+      {
+        id: 'active',
+        postId: 'p',
+        author: { name: 'E', handle: '@e', avatar: '/avatars/3.webp' },
+        text: 'active',
+        createdAt: NOW,
+        authorId: 'awake',
+      },
+    ];
+    const lastActive = new Map<string, number>([
+      ['me', NOW - 1],
+      ['sleepy', NOW - 31 * 24 * 60 * 60 * 1000],
+      ['awake', NOW - 1_000],
+    ]);
+    const kept = filterThreadCommentsForDecay(comments, lastActive, NOW, 'me');
+    expect(kept.map((comment) => comment.id)).toEqual([
+      'local',
+      'self',
+      'unknown',
+      'active',
+    ]);
   });
 });

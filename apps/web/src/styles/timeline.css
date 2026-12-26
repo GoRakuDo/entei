@@ -88,6 +88,57 @@
   align-items: start;
 }
 
+/* Comment opt-in group button under the composer input (docs §3.1): aligned to
+   the content column (avatar + row gap), pill style identical to the action
+   pills so OFF/ON read as the same control family. */
+.entei-timeline-composer-options {
+  display: flex;
+  align-items: center;
+  margin-top: var(--entei-space-12);
+  padding-inline-start: calc(
+    var(--entei-timeline-avatar-column) + var(--entei-timeline-row-gap)
+  );
+}
+
+.entei-timeline-comment-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--entei-space-8);
+  min-height: 2.25rem;
+  padding: 0 var(--entei-space-12);
+  border: none;
+  border-radius: var(--entei-radius-pill);
+  background-color: transparent;
+  color: var(--entei-text-muted);
+  font-size: 0.875rem;
+  line-height: 1.25;
+  transition:
+    background-color var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-timeline-comment-toggle svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex-shrink: 0;
+}
+
+@media (hover: hover) and (min-width: 768px) {
+  .entei-timeline-comment-toggle:hover {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
+}
+
+.entei-timeline-comment-toggle:active {
+  color: var(--entei-accent-light);
+}
+
+.entei-timeline-comment-toggle[aria-pressed='true'] {
+  color: var(--entei-accent-light);
+}
+
 /* Rounded-hexagon avatar frame (pointy-top, per approved mockup). The avatar is
    always exactly one grid track wide; the contour itself (inline clipPath + img
    cover) comes from the shared `ui/hex-avatar` / `.entei-hex-avatar` in
@@ -684,6 +735,16 @@
   text-align: center;
   color: var(--entei-text-muted);
   font-size: 0.8125rem;
+}
+
+/* Closed-for-comments notice shown in place of the reply composer. */
+.entei-timeline-comments-closed {
+  margin: 0;
+  padding-block: var(--entei-space-24);
+  text-align: center;
+  color: var(--entei-text-muted);
+  font-size: 0.8125rem;
+  border-bottom: none;
 }
 
 /* ===== DESKTOP (>= 768px) =====

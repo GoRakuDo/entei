@@ -181,6 +181,8 @@ export const TIMELINE_SEED_POSTS: readonly TimelinePost[] = [
     message:
       '「葬送のフリーレン」1話を字幕なしで通しで観た。まだ7割くらいしか拾えないけど、先週より確実に聞こえる単語が増えてる気がする。',
     createdAt: SEED_BASE - 4 * MINUTE,
+    // Bundled demo posts accept replies (old wire posts default to closed).
+    commentsEnabled: true,
   },
   {
     id: 'seed-2',
@@ -190,6 +192,7 @@ export const TIMELINE_SEED_POSTS: readonly TimelinePost[] = [
     message:
       '今日の採掘：たった今 Anki に放り込んだ「手を焼く」が、次のエピソードで早速出てきた。こういう瞬間が一番うれしい。',
     createdAt: SEED_BASE - 38 * MINUTE,
+    commentsEnabled: true,
   },
   {
     id: 'seed-3',
@@ -199,6 +202,7 @@ export const TIMELINE_SEED_POSTS: readonly TimelinePost[] = [
     message:
       '通勤中の音声イマージョン、30分だけでも1か月続けたら耳が変わる。地味だけど一番コスパがいい学習法だと思う。',
     createdAt: SEED_BASE - 3 * HOUR,
+    commentsEnabled: true,
   },
   {
     id: 'seed-4',
@@ -208,6 +212,7 @@ export const TIMELINE_SEED_POSTS: readonly TimelinePost[] = [
     message:
       'Nadeshiko で例文を探すと、自分では絶対に選ばない言い回しに出会える。i+1 の幅が広がる感じがして好き。',
     createdAt: SEED_BASE - 2 * DAY,
+    commentsEnabled: true,
   },
 ];
 

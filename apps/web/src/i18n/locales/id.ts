@@ -707,6 +707,9 @@ export const id: Dictionary = {
     replySubmit: 'Balas',
     replySubmitAriaLabel: 'Kirim balasan',
     noComments: 'Belum ada balasan',
+    commentsOptInOn: 'Komentar dibuka (silakan berkomentar!)',
+    commentsOptInOff: 'Komentar ditutup',
+    commentsClosedNotice: 'Komentar ditutup',
   },
   onboarding: {
     brandCredit: 'oleh GoRakuDo',
