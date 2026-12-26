@@ -1287,11 +1287,35 @@ pub fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
     status_for(&app)
 }
 
+/// Guard against a GET→sign TOCTOU on the identity: when the caller passes the
+/// author id it expects to be signing as, the currently unlocked seed's author
+/// id MUST match it. `None` skips the check (older callers). The comparison
+/// closes the race inside the same IPC call that signs.
+pub(crate) fn ensure_expected_author(
+    seed: &[u8; SEED_LEN],
+    expected_author_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = expected_author_id else {
+        return Ok(());
+    };
+    let keys = keyset_from_seed(seed)?;
+    let author = author_id_for_keys(&keys.verifying_keys())
+        .ok_or_else(|| "author id derivation failed".to_string())?;
+    if author != expected {
+        return Err(format!(
+            "identity mismatch: unlocked author is {author}, expected {expected}"
+        ));
+    }
+    Ok(())
+}
+
 /// Sign a timeline post or reply with the unlocked identity and return the
 /// complete wire post (`EnteiPost`) the contract will verify.
 ///
 /// `parent` is the parent post's canonical id for a reply; `null` (or omitted)
-/// means a top-level post (v3, docs §10.15).
+/// means a top-level post (v3, docs §10.15). `expected_author_id` (when given)
+/// must equal the unlocked identity's author id, otherwise this returns `Err`
+/// before signing.
 #[tauri::command]
 pub fn freenet_timeline_sign_post(
     created_at: u64,
@@ -1299,9 +1323,11 @@ pub fn freenet_timeline_sign_post(
     message: String,
     parent: Option<String>,
     comments_enabled: Option<bool>,
+    expected_author_id: Option<String>,
 ) -> Result<EnteiPost, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_post_with_seed(
         seed,
         created_at,
@@ -1316,15 +1342,18 @@ pub fn freenet_timeline_sign_post(
 /// identity. `liked_post_ids` is the caller's UPDATED list (the full set after
 /// the like/unlike toggle); Rust canonicalizes and signs it and returns the
 /// complete wire record. **Signs only** — the web layer sends it over the same
-/// WebSocket client as posts.
+/// WebSocket client as posts. `expected_author_id` (when given) must equal the
+/// unlocked identity's author id, otherwise this returns `Err` before signing.
 #[tauri::command]
 pub fn freenet_timeline_sign_like_set(
     liked_post_ids: Vec<String>,
     updated_at: u64,
     version: u64,
+    expected_author_id: Option<String>,
 ) -> Result<LikeSet, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_like_set_with_seed(seed, liked_post_ids, updated_at, version)
 }
 
@@ -1847,11 +1876,17 @@ mod tests {
         // slot here and confirm the guard logic (no Tauri runtime needed since
         // the command only touches the static).
         *lock_slot() = None;
-        let err =
-            freenet_timeline_sign_post(1, "@x".to_string(), "hi".to_string(), None, None)
-                .unwrap_err();
+        let err = freenet_timeline_sign_post(
+            1,
+            "@x".to_string(),
+            "hi".to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err, "identity locked");
-        let err = freenet_timeline_sign_like_set(vec![], 1, 1).unwrap_err();
+        let err = freenet_timeline_sign_like_set(vec![], 1, 1, None).unwrap_err();
         assert_eq!(err, "identity locked");
         let err = freenet_presence_sign(1, 1_730_000_000_000).unwrap_err();
         assert_eq!(err, "identity locked");
@@ -1865,6 +1900,24 @@ mod tests {
         assert_ne!(a.pubkey, b.pubkey);
         // The same body from two identities also yields two different ids.
         assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn expected_author_id_must_match_the_unlocked_identity() {
+        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "hi", None, false)
+            .unwrap();
+        let author = post.author.clone();
+        // Omitted → no check (older callers keep working).
+        assert!(ensure_expected_author(&SEED, None).is_ok());
+        // Matching author id → accepted.
+        assert!(ensure_expected_author(&SEED, Some(&author)).is_ok());
+        // A different identity (the TOCTOU case) → refused before signing.
+        let other = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
+        assert_ne!(author, other);
+        let err = ensure_expected_author(&SEED, Some(other)).unwrap_err();
+        assert!(err.contains("identity mismatch"), "{err}");
+        // Empty expected id is never the unlocked author.
+        assert!(ensure_expected_author(&SEED, Some("")).is_err());
     }
 
     /* -------------------------------------------------------------------- */

@@ -140,10 +140,26 @@ fn resolve_gateway_ipv4(host_port: &str) -> Vec<SocketAddr> {
     addrs
 }
 
+/// Resolve the public gateway host on the blocking pool (bounded by
+/// [`GATEWAY_DNS_TIMEOUT`]) so the async node-start path never performs a
+/// blocking DNS lookup on a runtime worker. Empty on timeout/failure so the
+/// LAN fallback still works.
+async fn resolve_gateway_ipv4_async(host_port: &str) -> Vec<SocketAddr> {
+    let host = host_port.to_string();
+    let task = tokio::task::spawn_blocking(move || resolve_gateway_ipv4(&host));
+    match tokio::time::timeout(GATEWAY_DNS_TIMEOUT, task).await {
+        Ok(Ok(addrs)) => addrs,
+        _ => Vec::new(),
+    }
+}
+
+/// Bound on the public-gateway DNS lookup at node start.
+const GATEWAY_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Built-in kasou gateway entries for a node start: public DNS name resolved
 /// first, LAN fallback last.
-fn gateway_entries() -> Vec<String> {
-    gateway_entries_from(&resolve_gateway_ipv4(GATEWAY_ADDRESS))
+async fn gateway_entries() -> Vec<String> {
+    gateway_entries_from(&resolve_gateway_ipv4_async(GATEWAY_ADDRESS).await)
 }
 
 /// Supabase project URL.
@@ -367,8 +383,13 @@ fn merge_gateway_entries(primary: &[String], discovered: &[(String, String)]) ->
         valid.push(format!("{},{}", addr.trim(), pubkey));
     }
 
-    valid.truncate(GATEWAY_LIST_MAX.saturating_sub(primary.len()));
-    valid.extend(primary.iter().cloned());
+    // Cap the TOTAL at [`GATEWAY_LIST_MAX`], even when `primary` alone exceeds
+    // it: discovered entries take only what primary leaves, and primary itself
+    // is trimmed from the tail when it is over the cap (never left unbounded).
+    let primary_kept = primary.len().min(GATEWAY_LIST_MAX);
+    valid.truncate(GATEWAY_LIST_MAX.saturating_sub(primary_kept));
+    let room = GATEWAY_LIST_MAX.saturating_sub(valid.len());
+    valid.extend(primary.iter().take(room).cloned());
     valid
 }
 
@@ -1261,7 +1282,7 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo";
+const TIMELINE_CONTRACT_ID: &str = "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6";
 
 /// Retired timeline contract instances KEPT (read-only) in the local node
 /// store as migration sources. The timeline is a grow-set (state can only be
@@ -1272,8 +1293,9 @@ const TIMELINE_CONTRACT_ID: &str = "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo
 /// migration removes one (applied on the next node start, when the store is
 /// free). Every retired key stays here: the v0/pre-signature ids (`E9wbp…`,
 /// `2CPEv…`), v1 (`97mr…`, debug probe post), v2 (`CLjr…`, pre-reply /
-/// pre-like wire format) and the pre-`comments_enabled` v3 generation
-/// (`DYJf…` default + `GT7n…` shard "0" + `2cwE…` shard "1"). `E6Zh…` (v3) is
+/// pre-like wire format), the pre-`comments_enabled` v3 generation
+/// (`DYJf…` / `GT7n…` / `2cwE…`) and the intermediate `CW7m…` / `2FxS…` /
+/// `Eype…` build all stay here as read-only migration sources. `E6Zh…` (v3) is
 /// a migration source too but is not listed here (unchanged).
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
@@ -1284,6 +1306,10 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk",
     "GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG",
     "2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ",
+    // Intermediate `comments_enabled` generation: default, shard "0", shard "1".
+    "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo",
+    "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH",
+    "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U",
 ];
 
 /// The contract's initial state: an empty timeline (no posts, no like sets),
@@ -1365,7 +1391,7 @@ const PRESENCE_INITIAL_STATE: &[u8] = b"null";
 
 /// The directory (案内板) contract instance this app hosts. ONE fixed instance
 /// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
-const DIRECTORY_CONTRACT_ID: &str = "FLtKm2HFtY5aMnwHcKmwLAAayn1DFNKpcqPHeEogNwSW";
+const DIRECTORY_CONTRACT_ID: &str = "AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp";
 
 /// The bundled directory contract WASM.
 #[cfg(entei_directory_contract_wasm)]
@@ -1940,7 +1966,7 @@ async fn run(
     // Failures are never cached (next start fetches again).
     // With no cache at all, kasou is the only gateway for this attempt.
     let discovered = startup_discovered_gateways(app);
-    let gateways = merge_gateway_entries(&gateway_entries(), &discovered);
+    let gateways = merge_gateway_entries(&gateway_entries().await, &discovered);
 
     let args = network_config_args(&dirs, share_pct, hosting_budget, &gateways);
     let config = args.build().await?;
@@ -2340,33 +2366,50 @@ fn pending_purge_path(dirs: &NodeDirs) -> PathBuf {
     dirs.config.join(PENDING_RETIRED_PURGE_FILE)
 }
 
-/// The queued purge requests: a JSON array of contract ids. A missing or
-/// unreadable file means "nothing queued" — nothing is ever purged by default.
-fn read_pending_purges(dirs: &NodeDirs) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(pending_purge_path(dirs)) else {
-        return Vec::new();
+/// The queued purge requests: a JSON array of contract ids.
+///
+/// A MISSING file is `Ok(vec![])` (nothing queued). A present but unreadable or
+/// unparseable file is an `Err` — callers report it to the trace journal instead
+/// of silently treating a corrupt queue as empty.
+fn read_pending_purges(dirs: &NodeDirs) -> Result<Vec<String>, String> {
+    let path = pending_purge_path(dirs);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read pending purge file: {error}")),
     };
-    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+    serde_json::from_str::<Vec<String>>(&raw).map_err(|error| format!("parse pending purge file: {error}"))
 }
 
-/// Replace the queued list; an empty list removes the marker file.
+/// Replace the queued list atomically: write a temp file in the same directory,
+/// then rename it over the target (rename is atomic on the same volume, so a
+/// crash never leaves a half-written queue). An empty list removes the file.
 fn write_pending_purges(dirs: &NodeDirs, pending: &[String]) -> Result<(), String> {
+    let path = pending_purge_path(dirs);
     if pending.is_empty() {
-        let path = pending_purge_path(dirs);
         if path.exists() {
-            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
         }
         return Ok(());
     }
     std::fs::create_dir_all(&dirs.config).map_err(|error| error.to_string())?;
     let encoded = serde_json::to_string(pending).map_err(|error| error.to_string())?;
-    std::fs::write(pending_purge_path(dirs), encoded).map_err(|error| error.to_string())
+    let tmp = dirs.config.join(format!(
+        "{PENDING_RETIRED_PURGE_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, encoded).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 /// Queue an explicit purge request (deduplicated) so the next node start
 /// applies it while the local store is closed.
 fn queue_pending_purge(dirs: &NodeDirs, contract_id: &str) -> Result<Vec<String>, String> {
-    let mut pending = read_pending_purges(dirs);
+    let mut pending = read_pending_purges(dirs)?;
     if !pending.iter().any(|id| id == contract_id) {
         pending.push(contract_id.to_string());
     }
@@ -2426,7 +2469,19 @@ async fn retire_contracts_at_startup(
     executor: &mut freenet::local_node::Executor,
     dirs: &NodeDirs,
 ) {
-    let pending = read_pending_purges(dirs);
+    let pending = match read_pending_purges(dirs) {
+        Ok(pending) => pending,
+        Err(error) => {
+            // Never silently treat an unreadable queue as empty: report it and
+            // purge nothing this start.
+            report(
+                app,
+                "retired_contract_purge_read_failed",
+                serde_json::json!({ "error": error }),
+            );
+            Vec::new()
+        }
+    };
     let outcome =
         apply_retired_contracts_at_startup_on(executor, &pending, RETIRED_TIMELINE_CONTRACT_IDS)
             .await;
@@ -2476,11 +2531,7 @@ pub fn freenet_retired_contract_purge(
     app: AppHandle,
     contract_id: String,
 ) -> Result<serde_json::Value, String> {
-    if !RETIRED_TIMELINE_CONTRACT_IDS.contains(&contract_id.as_str()) {
-        return Err(format!(
-            "contract {contract_id} is not a retired timeline contract"
-        ));
-    }
+    ensure_retireable_contract(&contract_id)?;
     let root = app
         .path()
         .app_data_dir()
@@ -2499,6 +2550,19 @@ pub fn freenet_retired_contract_purge(
         "contract_id": contract_id,
         "pending": pending,
     }))
+}
+
+/// Command-level guard for `freenet_retired_contract_purge`: accepts only ids
+/// in [`RETIRED_TIMELINE_CONTRACT_IDS`], refusing the current contract and any
+/// unknown id before anything is written.
+fn ensure_retireable_contract(contract_id: &str) -> Result<(), String> {
+    if RETIRED_TIMELINE_CONTRACT_IDS.contains(&contract_id) {
+        Ok(())
+    } else {
+        Err(format!(
+            "contract {contract_id} is not a retired timeline contract"
+        ))
+    }
 }
 
 /// What [`host_timeline_contract_on`] / [`host_directory_contract_on`] did,
@@ -2542,13 +2606,11 @@ async fn host_timeline_contract_on(executor: &mut freenet::local_node::Executor)
     }
 }
 
-/// What [`freenet_timeline_contract_put`] did, kept free of `AppHandle` so
-/// the decision (skip when the ring already serves the contract) is testable.
+/// What [`freenet_timeline_contract_put`] did, kept free of `AppHandle` so it
+/// is testable.
 #[cfg(entei_freenet_contract_wasm)]
 #[derive(Debug, PartialEq, Eq)]
 enum TimelineNetworkPutOutcome {
-    /// The probe answered: the ring already serves the contract, so no PUT.
-    AlreadyHosted,
     /// The network PUT ran over the loopback client API.
     Put {
         contract_id: String,
@@ -2567,18 +2629,38 @@ enum TimelineNetworkPutOutcome {
 /// ring and — with `subscribe: true` — registers a node-level subscription so
 /// later publishes have targets.
 ///
-/// Idempotent: a GET that succeeds (the ring already serves the contract) skips
-/// the PUT. Never throws: a failure is logged to the trace journal and returned
-/// in the reply's `error` field so the UI is never blocked.
+/// ALWAYS sends a `subscribe: true` PUT (never skipped on a local GET):
+/// startup seeding leaves the contract in the node's own store, so a GET says
+/// "hosted" even when the ring has no copy and no node-level subscription
+/// exists. The PUT is idempotent on the contract state and re-registers the
+/// subscription after every restart. Never throws: a failure is logged to the
+/// trace journal and returned in the reply's `error` field so the UI is never
+/// blocked.
 #[tauri::command]
 pub async fn freenet_timeline_contract_put(
     app: AppHandle,
     label: Option<String>,
 ) -> serde_json::Value {
     // `label` is the shard label: None / empty = the default shard (empty
-    // parameters, the pinned `TIMELINE_CONTRACT_ID`), else the UTF-8 label
+    // parameters, the pinned `TIMELINE_CONTRACT_ID`), else the ASCII label
     // bytes go on the wire as the contract `parameters`.
-    let parameters = timeline_shard_parameters(label.as_deref());
+    let parameters = match timeline_shard_parameters(label.as_deref()) {
+        Ok(parameters) => parameters,
+        Err(error) => {
+            report(
+                &app,
+                "timeline_contract_put_invalid_label",
+                serde_json::json!({ "error": error }),
+            );
+            return serde_json::json!({
+                "ok": false,
+                "skipped": false,
+                "contract_id": serde_json::Value::Null,
+                "wasm_bytes": 0,
+                "error": error,
+            });
+        }
+    };
     #[cfg(not(entei_freenet_contract_wasm))]
     {
         let _ = parameters;
@@ -2605,20 +2687,6 @@ pub async fn freenet_timeline_contract_put(
             TIMELINE_CONTRACT_ID.to_string()
         });
         match timeline_contract_put_over_ws(parameters, &contract_id).await {
-            Ok(TimelineNetworkPutOutcome::AlreadyHosted) => {
-                report(
-                    &app,
-                    "timeline_contract_already_in_ring",
-                    serde_json::json!({ "contract_id": contract_id }),
-                );
-                serde_json::json!({
-                    "ok": true,
-                    "skipped": true,
-                    "contract_id": contract_id,
-                    "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
-                    "error": serde_json::Value::Null,
-                })
-            }
             Ok(TimelineNetworkPutOutcome::Put {
                 contract_id,
                 wasm_bytes,
@@ -2771,8 +2839,15 @@ async fn get_contract_state_over_ws(instance_id: &str) -> Result<Option<Vec<u8>>
 }
 
 /// Read the directory contract's state through the local node and return it
-/// ONLY after `directory_is_valid` accepts it. `state: None` = valid empty
-/// (never published); validation/transport failure is an `Err`.
+/// ONLY after `directory_is_valid` accepts it.
+///
+/// The two "no state" cases are kept distinct on purpose:
+/// - `Ok(DirectoryGetReply { state: None })` = the contract answered with a
+///   VALID empty state (`null`/empty bytes: never published yet);
+/// - `Err` = the node answered `NotFound` (the contract itself is unknown to
+///   the node), a transport/protocol failure, or a state that failed
+///   `directory_is_valid`. Callers never mistake an unverified record for an
+///   unpublished directory.
 #[tauri::command]
 pub async fn freenet_directory_get() -> Result<DirectoryGetReply, String> {
     let bytes = match get_contract_state_over_ws(DIRECTORY_CONTRACT_ID).await? {
@@ -2788,7 +2863,8 @@ pub async fn freenet_directory_get() -> Result<DirectoryGetReply, String> {
 
 /// PUT the bundled directory contract into the RUNNING node over its loopback
 /// client API (network PUT, same shape as `freenet_timeline_contract_put`).
-/// Idempotent: a hosted instance is skipped. Fixed key, empty parameters.
+/// ALWAYS sends a `subscribe: true` PUT (never skipped on a local GET — see
+/// `freenet_timeline_contract_put`). Fixed key, empty parameters.
 #[tauri::command]
 pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value {
     #[cfg(not(entei_directory_contract_wasm))]
@@ -2810,29 +2886,23 @@ pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value
 
     #[cfg(entei_directory_contract_wasm)]
     {
-        let outcome = put_unless_hosted(node_instance_is_hosted(DIRECTORY_CONTRACT_ID), || {
-            put_contract_over_ws(
-                DIRECTORY_CONTRACT_WASM.to_vec(),
-                Vec::new(),
-                DIRECTORY_INITIAL_STATE.to_vec(),
-                DIRECTORY_CONTRACT_ID,
-            )
-        })
+        let outcome = put_contract_over_ws(
+            DIRECTORY_CONTRACT_WASM.to_vec(),
+            Vec::new(),
+            DIRECTORY_INITIAL_STATE.to_vec(),
+            DIRECTORY_CONTRACT_ID,
+        )
         .await;
         match outcome {
-            Ok(skipped) => {
+            Ok(()) => {
                 report(
                     &app,
-                    if skipped {
-                        "directory_contract_already_in_ring"
-                    } else {
-                        "directory_contract_network_put"
-                    },
+                    "directory_contract_network_put",
                     serde_json::json!({ "contract_id": DIRECTORY_CONTRACT_ID }),
                 );
                 serde_json::json!({
                     "ok": true,
-                    "skipped": skipped,
+                    "skipped": false,
                     "contract_id": DIRECTORY_CONTRACT_ID,
                     "wasm_bytes": DIRECTORY_CONTRACT_WASM.len(),
                     "error": serde_json::Value::Null,
@@ -2860,12 +2930,27 @@ pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value
     }
 }
 
+/// Max length of a timeline shard label, in bytes.
+const TIMELINE_SHARD_LABEL_MAX_BYTES: usize = 16;
+
 /// The contract `parameters` for a shard label: `None` or `""` is the default
-/// shard (empty parameters), any other label is its UTF-8 bytes.
-fn timeline_shard_parameters(label: Option<&str>) -> Vec<u8> {
+/// shard (empty parameters), any other label is its printable-ASCII bytes,
+/// capped at [`TIMELINE_SHARD_LABEL_MAX_BYTES`]. Non-ASCII or over-cap labels
+/// are refused with `Err` rather than silently truncated.
+fn timeline_shard_parameters(label: Option<&str>) -> Result<Vec<u8>, String> {
     match label {
-        None | Some("") => Vec::new(),
-        Some(label) => label.as_bytes().to_vec(),
+        None | Some("") => Ok(Vec::new()),
+        Some(label) => {
+            if label.len() > TIMELINE_SHARD_LABEL_MAX_BYTES {
+                return Err(format!(
+                    "shard label must be at most {TIMELINE_SHARD_LABEL_MAX_BYTES} bytes"
+                ));
+            }
+            if !label.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err("shard label must be printable ASCII".to_string());
+            }
+            Ok(label.as_bytes().to_vec())
+        }
     }
 }
 
@@ -2894,61 +2979,35 @@ pub(crate) fn timeline_contract_id(parameters: &[u8]) -> Option<String> {
 ///
 /// Exists so the web layer can address shards beyond the pinned known map
 /// (`""` / `"0"` / `"1"`): JavaScript has no BLAKE3 nor the code hash of the
-/// WASM this binary embeds. `None` / empty label is the default shard. Returns
-/// an empty string only when the timeline WASM was not bundled at build time.
+/// WASM this binary embeds. `None` / empty label is the default shard.
+/// Invalid labels (non-ASCII / over-cap) and a missing WASM artifact are `Err`.
 #[tauri::command]
-pub fn freenet_timeline_shard_id(label: Option<String>) -> String {
-    let parameters = timeline_shard_parameters(label.as_deref());
-    timeline_contract_id(&parameters).unwrap_or_default()
+pub fn freenet_timeline_shard_id(label: Option<String>) -> Result<String, String> {
+    let parameters = timeline_shard_parameters(label.as_deref())?;
+    timeline_contract_id(&parameters)
+        .ok_or_else(|| "timeline contract WASM was absent at build time".to_string())
 }
 
-/// The hosting decision for the timeline contract over the loopback client API.
+/// The network PUT for the timeline contract over the loopback client API.
+/// ALWAYS PUTs with `subscribe: true` (no local-GET skip: a locally seeded
+/// contract still needs the ring distribution + node-level subscription).
 #[cfg(entei_freenet_contract_wasm)]
 async fn timeline_contract_put_over_ws(
     parameters: Vec<u8>,
     contract_id: &str,
 ) -> Result<TimelineNetworkPutOutcome, String> {
     let wasm_bytes = TIMELINE_CONTRACT_WASM.len();
-    let put_parameters = parameters.clone();
-    let skipped = put_unless_hosted(node_instance_is_hosted(contract_id), || {
-        put_contract_over_ws(
-            TIMELINE_CONTRACT_WASM.to_vec(),
-            put_parameters,
-            TIMELINE_INITIAL_STATE.to_vec(),
-            contract_id,
-        )
-    })
+    put_contract_over_ws(
+        TIMELINE_CONTRACT_WASM.to_vec(),
+        parameters,
+        TIMELINE_INITIAL_STATE.to_vec(),
+        contract_id,
+    )
     .await?;
-    if skipped {
-        Ok(TimelineNetworkPutOutcome::AlreadyHosted)
-    } else {
-        Ok(TimelineNetworkPutOutcome::Put {
-            contract_id: contract_id.to_string(),
-            wasm_bytes,
-        })
-    }
-}
-
-/// Run `put` only when the probe did not answer "hosted". Returns `Ok(true)`
-/// when the PUT was skipped, `Ok(false)` when it ran.
-///
-/// A probe that erred (node unreachable, timing out) is NOT treated as hosted:
-/// the PUT is the authoritative attempt, and its own error is reported instead
-/// of the probe's. `put` is a closure so a skipped call never copies the WASM.
-async fn put_unless_hosted<ProbeFut, PutFn, PutFut>(
-    probe: ProbeFut,
-    put: PutFn,
-) -> Result<bool, String>
-where
-    ProbeFut: std::future::Future<Output = Result<bool, String>>,
-    PutFn: FnOnce() -> PutFut,
-    PutFut: std::future::Future<Output = Result<(), String>>,
-{
-    if matches!(probe.await, Ok(true)) {
-        return Ok(true);
-    }
-    put().await?;
-    Ok(false)
+    Ok(TimelineNetworkPutOutcome::Put {
+        contract_id: contract_id.to_string(),
+        wasm_bytes,
+    })
 }
 
 /// Build the container + initial state for a contract PUT, refusing a key that
@@ -3098,22 +3157,22 @@ pub struct PresenceContractPutReply {
 /// RUNNING node over its loopback client API.
 ///
 /// Presence instances are per-author (`parameters` = the author's 32-byte
-/// identity id), so this is called after an identity exists. Idempotent: a GET
-/// probe that reports the instance hosted skips the PUT entirely.
+/// identity id), so this is called after an identity exists. ALWAYS sends a
+/// `subscribe: true` PUT (never skipped on a local GET — see
+/// `freenet_timeline_contract_put`); the PUT is idempotent on the contract
+/// state and re-registers the node-level subscription.
 async fn presence_contract_put_on(
     parameters: Vec<u8>,
     contract_id: &str,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     #[cfg(entei_presence_contract_wasm)]
     {
-        put_unless_hosted(node_instance_is_hosted(contract_id), || {
-            put_contract_over_ws(
-                PRESENCE_CONTRACT_WASM.to_vec(),
-                parameters,
-                PRESENCE_INITIAL_STATE.to_vec(),
-                contract_id,
-            )
-        })
+        put_contract_over_ws(
+            PRESENCE_CONTRACT_WASM.to_vec(),
+            parameters,
+            PRESENCE_INITIAL_STATE.to_vec(),
+            contract_id,
+        )
         .await
     }
     #[cfg(not(entei_presence_contract_wasm))]
@@ -3127,9 +3186,8 @@ async fn presence_contract_put_on(
 }
 
 /// Host the presence contract instance of `author_id` in the RUNNING local node
-/// (network PUT over the loopback client API). Idempotent and fail-soft: a
-/// hosted instance is skipped, and a failure is reported in the trace journal
-/// and returned as `Err`.
+/// (network PUT over the loopback client API). Always PUTs with `subscribe:
+/// true`; a failure is reported in the trace journal and returned as `Err`.
 #[tauri::command]
 pub async fn freenet_presence_contract_put(
     app: AppHandle,
@@ -3140,19 +3198,15 @@ pub async fn freenet_presence_contract_put(
         "presence contract id unavailable (WASM was absent at build time)".to_string()
     })?;
     match presence_contract_put_on(parameters, &contract_id).await {
-        Ok(skipped) => {
+        Ok(()) => {
             report(
                 &app,
-                if skipped {
-                    "presence_contract_already_in_ring"
-                } else {
-                    "presence_contract_network_put"
-                },
+                "presence_contract_network_put",
                 serde_json::json!({ "contract_id": contract_id }),
             );
             Ok(PresenceContractPutReply {
                 contract_id,
-                skipped,
+                skipped: false,
                 wasm_bytes: presence_contract_wasm_len(),
             })
         }
@@ -3658,17 +3712,15 @@ pub async fn freenet_identity_host_contracts(
         person_hosted: false,
     };
     for item in plan {
-        let hosted = match put_unless_hosted(node_instance_is_hosted(&item.instance_id), || {
-            put_instance_over_ws(
-                item.wasm.to_vec(),
-                item.parameters.clone(),
-                item.initial_state.to_vec(),
-                &item.instance_id,
-            )
-        })
+        let hosted = match put_instance_over_ws(
+            item.wasm.to_vec(),
+            item.parameters.clone(),
+            item.initial_state.to_vec(),
+            &item.instance_id,
+        )
         .await
         {
-            Ok(_) => true,
+            Ok(()) => true,
             Err(error) => {
                 report(
                     &app,
@@ -4876,7 +4928,7 @@ mod tests {
         // empty.
         assert_eq!(
             TIMELINE_CONTRACT_ID,
-            "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo"
+            "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"
         );
         // The id must parse as the node's own key type: a typo would otherwise
         // only surface as a probe failure at runtime.
@@ -5080,23 +5132,37 @@ mod tests {
 
         // None and "" are the default shard (empty parameters).
         for label in [None, Some("")] {
-            assert!(timeline_shard_parameters(label).is_empty());
+            assert!(timeline_shard_parameters(label).unwrap().is_empty());
         }
-        assert_eq!(timeline_shard_parameters(Some("0")), b"0");
-        assert_eq!(timeline_shard_parameters(Some("1")), b"1");
+        assert_eq!(timeline_shard_parameters(Some("0")).unwrap(), b"0");
+        assert_eq!(timeline_shard_parameters(Some("1")).unwrap(), b"1");
+
+        // Label validation: printable ASCII only, capped at the byte limit.
+        assert!(timeline_shard_parameters(Some("日本語")).is_err());
+        assert!(timeline_shard_parameters(Some("a\nb")).is_err());
+        assert!(timeline_shard_parameters(Some(&"x".repeat(17))).is_err());
+        assert_eq!(
+            timeline_shard_parameters(Some(&"x".repeat(16))).unwrap(),
+            "x".repeat(16).into_bytes()
+        );
+        assert!(freenet_timeline_shard_id(Some("日本語".to_string())).is_err());
+        assert!(freenet_timeline_shard_id(Some("x".repeat(17))).is_err());
 
         let expected = [
-            (None, "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo"),
-            (Some(""), "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo"),
-            (Some("0"), "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH"),
-            (Some("1"), "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U"),
+            (None, "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"),
+            (Some(""), "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"),
+            (Some("0"), "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM"),
+            (Some("1"), "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX"),
         ];
         for (label, pinned) in expected {
-            let parameters = timeline_shard_parameters(label);
+            let parameters = timeline_shard_parameters(label).unwrap();
             let derived = timeline_contract_id(&parameters).expect("bundled");
             assert_eq!(derived, pinned, "label {label:?}");
             // The command returns the exact same id the web layer will dial.
-            assert_eq!(freenet_timeline_shard_id(label.map(str::to_string)), pinned);
+            assert_eq!(
+                freenet_timeline_shard_id(label.map(str::to_string)).unwrap(),
+                pinned
+            );
             // Cross-check against the node's own key derivation.
             let code = ContractCode::from(TIMELINE_CONTRACT_WASM.to_vec());
             let node_id = ContractInstanceId::from_params_and_code(
@@ -5107,10 +5173,17 @@ mod tests {
         }
 
         // A label outside the pinned known map still derives a distinct id.
-        let next = timeline_contract_id(&timeline_shard_parameters(Some("2"))).unwrap();
+        let next =
+            timeline_contract_id(&timeline_shard_parameters(Some("2")).unwrap()).unwrap();
         assert_ne!(next, TIMELINE_CONTRACT_ID);
-        assert_eq!(freenet_timeline_shard_id(Some("2".to_string())), next);
-        assert_ne!(next, freenet_timeline_shard_id(Some("0".to_string())));
+        assert_eq!(
+            freenet_timeline_shard_id(Some("2".to_string())).unwrap(),
+            next
+        );
+        assert_ne!(
+            next,
+            freenet_timeline_shard_id(Some("0".to_string())).unwrap()
+        );
     }
 
     /// A shard PUT carries the label bytes as `parameters`, derives the pinned
@@ -5120,9 +5193,9 @@ mod tests {
     fn the_timeline_shard_put_carries_the_label_parameters_and_pinned_id() {
         use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 
-        let parameters = timeline_shard_parameters(Some("0"));
+        let parameters = timeline_shard_parameters(Some("0")).unwrap();
         let shard_id = timeline_contract_id(&parameters).expect("bundled");
-        assert_eq!(shard_id, "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH");
+        assert_eq!(shard_id, "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM");
 
         let (container, state) = contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
@@ -5227,40 +5300,69 @@ mod tests {
         }
     }
 
-    /// Idempotency: a probe that reports the contract hosted skips the PUT
-    /// entirely (and never copies the WASM into a request); a probe that says
-    /// NOT hosted — or one that failed — runs it exactly once.
+    /// The pre-fix bug: a local GET reported a locally seeded contract as
+    /// "hosted", so the network PUT was skipped and the ring never got the
+    /// contract or the node-level subscription. The network PUT paths now
+    /// ALWAYS issue a `subscribe: true` PUT; this pins the request shape for
+    /// every hosted contract kind (presence / directory / identity).
     #[test]
-    fn a_put_is_skipped_only_when_the_probe_reports_the_contract_hosted() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn network_put_requests_always_subscribe_and_never_block() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 
-        let run = |probe: Result<bool, String>, put: Result<(), String>| {
-            let puts = AtomicUsize::new(0);
-            let outcome = tauri::async_runtime::block_on(put_unless_hosted(
-                async move { probe },
-                || async {
-                    puts.fetch_add(1, Ordering::SeqCst);
-                    put
-                },
-            ));
-            (outcome, puts.load(Ordering::SeqCst))
+        let check = |container: freenet_stdlib::prelude::ContractContainer,
+                     state: freenet_stdlib::prelude::WrappedState,
+                     expected_id: &str| match contract_put_request(container, state) {
+            ClientRequest::ContractOp(ContractRequest::Put {
+                subscribe,
+                blocking_subscribe,
+                ..
+            }) => {
+                assert!(subscribe, "{expected_id} PUT must subscribe");
+                assert!(
+                    !blocking_subscribe,
+                    "{expected_id} PUT reply must not wait on the subscription op"
+                );
+            }
+            other => panic!("expected a Put request, got {other:?}"),
         };
 
-        // Hosted → skip, the PUT closure never runs.
-        assert_eq!(run(Ok(true), Ok(())), (Ok(true), 0));
-        // Not hosted → PUT once.
-        assert_eq!(run(Ok(false), Ok(())), (Ok(false), 1));
-        // Probe failure is not "hosted": the PUT is the authoritative attempt.
-        assert_eq!(run(Err("node did not answer".into()), Ok(())), (Ok(false), 1));
-        // A failing PUT surfaces its own error (not the probe's).
-        assert_eq!(
-            run(Ok(false), Err("put refused".into())),
-            (Err("put refused".into()), 1)
-        );
-        assert_eq!(
-            run(Err("probe".into()), Err("put refused".into())),
-            (Err("put refused".into()), 1)
-        );
+        #[cfg(entei_presence_contract_wasm)]
+        {
+            let parameters = presence_test_parameters();
+            let id = presence_contract_id(&parameters).expect("bundled");
+            let (container, state) = contract_put_parts(
+                PRESENCE_CONTRACT_WASM.to_vec(),
+                parameters,
+                PRESENCE_INITIAL_STATE.to_vec(),
+                &id,
+            )
+            .expect("presence parts");
+            check(container, state, &id);
+        }
+        #[cfg(entei_directory_contract_wasm)]
+        {
+            let (container, state) = contract_put_parts(
+                DIRECTORY_CONTRACT_WASM.to_vec(),
+                Vec::new(),
+                DIRECTORY_INITIAL_STATE.to_vec(),
+                DIRECTORY_CONTRACT_ID,
+            )
+            .expect("directory parts");
+            check(container, state, DIRECTORY_CONTRACT_ID);
+        }
+        #[cfg(entei_person_contract_wasm)]
+        {
+            let parameters = presence_test_parameters();
+            let id = person_contract_id(&parameters).expect("bundled");
+            let (container, state) = contract_put_parts(
+                PERSON_CONTRACT_WASM.to_vec(),
+                parameters,
+                PERSON_INITIAL_STATE.to_vec(),
+                &id,
+            )
+            .expect("person parts");
+            check(container, state, &id);
+        }
     }
 
     /// A retired timeline instance is purged from a real local-node store:
@@ -5481,15 +5583,26 @@ mod tests {
         }
 
         // Queue file: absent = empty; queued twice = one entry; cleared = file gone.
-        assert!(read_pending_purges(&dirs).is_empty());
+        assert!(read_pending_purges(&dirs).unwrap().is_empty());
         let queued = queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
             .expect("queueing must write the marker file");
         let queued_again = queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
             .expect("queueing twice must be idempotent");
         assert_eq!(queued, queued_again);
-        assert_eq!(read_pending_purges(&dirs).len(), 1);
+        assert_eq!(read_pending_purges(&dirs).unwrap().len(), 1);
+        // No temp file is left behind by the atomic write.
+        assert!(!dirs
+            .config
+            .join(format!("{PENDING_RETIRED_PURGE_FILE}.{}.tmp", std::process::id()))
+            .exists());
         write_pending_purges(&dirs, &[]).expect("clearing must succeed");
         assert!(!pending_purge_path(&dirs).exists());
+
+        // A corrupt queue file is reported as an error, never silently empty.
+        std::fs::write(pending_purge_path(&dirs), b"not json").expect("write corrupt queue");
+        assert!(read_pending_purges(&dirs).is_err());
+        assert!(queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi").is_err());
+        write_pending_purges(&dirs, &[]).expect("clearing must succeed");
 
         // Real executor: a queued purge (test-injected allow list containing the
         // hosted timeline id) removes the instance; a non-allowed id is rejected.
@@ -6490,10 +6603,44 @@ mod tests {
             "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk",
             "GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG",
             "2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ",
+            "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo",
+            "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH",
+            "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U",
         ] {
             assert!(RETIRED_TIMELINE_CONTRACT_IDS.contains(&id), "{id}");
             assert_ne!(id, TIMELINE_CONTRACT_ID);
         }
+    }
+
+    /// Command-level purge guard: only retired ids are accepted; the current
+    /// contract and unknown ids are refused before any queue file is written.
+    #[test]
+    fn ensure_retireable_contract_refuses_current_and_unknown_ids() {
+        assert!(ensure_retireable_contract(TIMELINE_CONTRACT_ID).is_err());
+        assert!(ensure_retireable_contract("").is_err());
+        assert!(ensure_retireable_contract("not-a-retired-id").is_err());
+        assert!(ensure_retireable_contract("E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu").is_ok());
+        for id in RETIRED_TIMELINE_CONTRACT_IDS {
+            assert!(ensure_retireable_contract(id).is_ok(), "{id}");
+            assert_ne!(*id, TIMELINE_CONTRACT_ID);
+        }
+    }
+
+    /// `merge_gateway_entries` caps the TOTAL at [`GATEWAY_LIST_MAX`] even when
+    /// the primary list alone exceeds it (the old code let primary overflow the
+    /// cap).
+    #[test]
+    fn merge_gateway_entries_caps_the_total_even_when_primary_is_over_the_cap() {
+        let primary: Vec<String> = (0..8)
+            .map(|i| format!("192.0.2.{}:33702,{}", i + 1, GATEWAY_PUBLIC_KEY))
+            .collect();
+        let discovered = vec![(
+            "203.0.113.10:33702".to_string(),
+            GATEWAY_PUBLIC_KEY.to_string(),
+        )];
+        let merged = merge_gateway_entries(&primary, &discovered);
+        assert_eq!(merged.len(), GATEWAY_LIST_MAX);
+        assert_eq!(merged, primary[..GATEWAY_LIST_MAX].to_vec());
     }
 
     /* -------------------------------------------------------------------- */
@@ -6547,35 +6694,38 @@ mod tests {
         }
     }
 
-    /// Idempotent PUT: a hosted presence instance skips the PUT; a cold one
-    /// sends exactly one request carrying the author's parameters.
+    /// The network PUT for presence is ALWAYS sent (never skipped on a local
+    /// GET) with the author's 32-byte parameters and `subscribe: true`.
     #[cfg(entei_presence_contract_wasm)]
     #[test]
-    fn the_presence_put_is_idempotent_and_carries_the_author_parameters() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn the_presence_put_always_sends_the_author_parameters_with_subscribe() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 
         let parameters = presence_test_parameters();
         let id = presence_contract_id(&parameters).expect("bundled");
-        let run = |probe: bool| {
-            let puts = AtomicUsize::new(0);
-            let outcome = tauri::async_runtime::block_on(put_unless_hosted(
-                async move { Ok::<bool, String>(probe) },
-                || async {
-                    puts.fetch_add(1, Ordering::SeqCst);
-                    let (container, _) = contract_put_parts(
-                        PRESENCE_CONTRACT_WASM.to_vec(),
-                        parameters.clone(),
-                        PRESENCE_INITIAL_STATE.to_vec(),
-                        &id,
-                    )?;
-                    assert_eq!(container.key().id().to_string(), id);
-                    Ok::<(), String>(())
-                },
-            ));
-            (outcome, puts.load(Ordering::SeqCst))
-        };
-        assert_eq!(run(true), (Ok(true), 0));
-        assert_eq!(run(false), (Ok(false), 1));
+        let (container, state) = contract_put_parts(
+            PRESENCE_CONTRACT_WASM.to_vec(),
+            parameters.clone(),
+            PRESENCE_INITIAL_STATE.to_vec(),
+            &id,
+        )
+        .expect("presence parts");
+        assert_eq!(container.key().id().to_string(), id);
+        assert_eq!(container.params().as_ref(), parameters.as_slice());
+        match contract_put_request(container, state) {
+            ClientRequest::ContractOp(ContractRequest::Put {
+                contract,
+                subscribe,
+                blocking_subscribe,
+                ..
+            }) => {
+                assert_eq!(contract.key().id().to_string(), id);
+                assert_eq!(contract.params().as_ref(), parameters.as_slice());
+                assert!(subscribe);
+                assert!(!blocking_subscribe);
+            }
+            other => panic!("expected a Put request, got {other:?}"),
+        }
     }
 
     /// End-to-end presence proof against a REAL local-mode executor and the
@@ -6722,7 +6872,8 @@ mod tests {
     fn signed_directory_state() -> entei_freenet_directory_contract::DirectoryState {
         use entei_freenet_directory_contract::{
             directory_state_payload, hex_encode, identity_id_for_keys, DirectoryPresence,
-            DirectoryState, DirectoryTimeline, DIRECTORY_DOMAIN, REQUIRED_ALGS, SCHEMA_VERSION,
+            DirectoryState, DirectoryTimeline, DIRECTORY_DOMAIN, REQUIRED_ALGS, ROOT_ADMIN_ID,
+            SCHEMA_VERSION,
         };
         use freenet_crypto::SigningKeySet;
         let keys = SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS).unwrap();
@@ -6732,14 +6883,16 @@ mod tests {
         let mut state = DirectoryState {
             schema_version: SCHEMA_VERSION,
             version: 1,
-            admins: vec![admin],
+            // ROOT_ADMIN_ID is mandatory in every valid directory state; the
+            // test identity signs as an ordinary co-admin (never the root key).
+            admins: vec![ROOT_ADMIN_ID.to_string(), admin],
             timeline: DirectoryTimeline {
                 default: TIMELINE_CONTRACT_ID.to_string(),
                 shards: vec![
-                    "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH".to_string(),
-                    "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U".to_string(),
+                    "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM".to_string(),
+                    "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX".to_string(),
                 ],
-                retired: vec!["DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk".to_string()],
+                retired: vec!["CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo".to_string()],
             },
             presence: DirectoryPresence {
                 code: "Bz7At2r6CrKNUwEmVrnd3eVeBzFxwuR8n9DHvAv9nUGH".to_string(),
@@ -6762,11 +6915,11 @@ mod tests {
         let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
         assert_eq!(
             entei_freenet_directory_contract::base58_encode(&hash),
-            "EaG8hsfscmpSnxehmRiFnkNshfeeAXFzirTiivAvP5PU"
+            "HiaBeuVVUUR12m6AnwzpuD5SavRn66GNrambzVkkbvUL"
         );
         assert_eq!(
             DIRECTORY_CONTRACT_ID,
-            "FLtKm2HFtY5aMnwHcKmwLAAayn1DFNKpcqPHeEogNwSW"
+            "AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp"
         );
         assert_eq!(
             directory_contract_id().as_deref(),
@@ -6816,41 +6969,48 @@ mod tests {
         assert!(validate_directory_state(&bytes).is_err());
 
         // A structurally broken or undecodable record is an error too.
-        let mut empty_admins = valid;
-        empty_admins.admins.clear();
-        let bytes = serde_json::to_vec(&empty_admins).expect("encodes");
-        assert!(validate_directory_state(&bytes).is_err());
+        let mut no_root = valid;
+        no_root.admins.retain(|id| {
+            id != entei_freenet_directory_contract::ROOT_ADMIN_ID
+        });
+        let bytes = serde_json::to_vec(&no_root).expect("encodes");
+        assert!(
+            validate_directory_state(&bytes).is_err(),
+            "a state without ROOT_ADMIN_ID must be rejected"
+        );
         assert!(validate_directory_state(b"not json").is_err());
     }
 
-    /// Idempotent directory PUT: a hosted instance skips the PUT; a cold one
-    /// sends exactly one request for the fixed key with empty parameters.
+    /// The network PUT for the directory is ALWAYS sent (never skipped on a
+    /// local GET) for the fixed key with empty parameters and `subscribe: true`.
     #[cfg(entei_directory_contract_wasm)]
     #[test]
-    fn the_directory_put_is_idempotent_with_empty_parameters() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn the_directory_put_always_sends_empty_parameters_with_subscribe() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 
-        let run = |probe: bool| {
-            let puts = AtomicUsize::new(0);
-            let outcome = tauri::async_runtime::block_on(put_unless_hosted(
-                async move { Ok::<bool, String>(probe) },
-                || async {
-                    puts.fetch_add(1, Ordering::SeqCst);
-                    let (container, _) = contract_put_parts(
-                        DIRECTORY_CONTRACT_WASM.to_vec(),
-                        Vec::new(),
-                        DIRECTORY_INITIAL_STATE.to_vec(),
-                        DIRECTORY_CONTRACT_ID,
-                    )?;
-                    assert_eq!(container.key().id().to_string(), DIRECTORY_CONTRACT_ID);
-                    assert!(container.params().as_ref().is_empty());
-                    Ok::<(), String>(())
-                },
-            ));
-            (outcome, puts.load(Ordering::SeqCst))
-        };
-        assert_eq!(run(true), (Ok(true), 0));
-        assert_eq!(run(false), (Ok(false), 1));
+        let (container, state) = contract_put_parts(
+            DIRECTORY_CONTRACT_WASM.to_vec(),
+            Vec::new(),
+            DIRECTORY_INITIAL_STATE.to_vec(),
+            DIRECTORY_CONTRACT_ID,
+        )
+        .expect("directory parts");
+        assert_eq!(container.key().id().to_string(), DIRECTORY_CONTRACT_ID);
+        assert!(container.params().as_ref().is_empty());
+        match contract_put_request(container, state) {
+            ClientRequest::ContractOp(ContractRequest::Put {
+                contract,
+                subscribe,
+                blocking_subscribe,
+                ..
+            }) => {
+                assert_eq!(contract.key().id().to_string(), DIRECTORY_CONTRACT_ID);
+                assert!(contract.params().as_ref().is_empty());
+                assert!(subscribe);
+                assert!(!blocking_subscribe);
+            }
+            other => panic!("expected a Put request, got {other:?}"),
+        }
     }
 
     /// End-to-end directory proof against a REAL local-mode executor: the
@@ -6923,12 +7083,18 @@ mod tests {
             matches!(host_outcome, HostOutcome::AlreadyHosted),
             "the fixed directory instance must be reported hosted after the PUT, got {host_outcome:?}"
         );
-        update.expect("the signed directory state must be accepted");
+        update.expect_err("a non-root first publish must be refused");
         let stored = stored.expect("GET must succeed");
         assert_eq!(
             validate_directory_state(&stored).unwrap(),
-            Some(valid),
-            "the stored directory state must pass directory_is_valid"
+            None,
+            "the directory must stay unpublished after the refused non-root publish"
+        );
+        // The signed state itself is valid for readers (admins contains ROOT).
+        assert!(entei_freenet_directory_contract::directory_is_valid(&valid));
+        assert_eq!(
+            validate_directory_state(&serde_json::to_vec(&valid).unwrap()).unwrap(),
+            Some(valid)
         );
     }
 }
