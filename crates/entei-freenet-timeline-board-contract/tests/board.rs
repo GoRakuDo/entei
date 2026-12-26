@@ -1,0 +1,388 @@
+//! Unit tests for the daily timeline board contract: parameters validation,
+//! label format and date match, monotonic ordering, append-only updates, the
+//! whole-state 10 MiB cap, summary/delta, and the pinned WASM instance id.
+
+use entei_freenet_timeline_board_contract::{
+    base58_encode, board_instance_id, board_is_valid, chunks_extend, date_is_valid, label_is_valid,
+    parameters_are_valid, parse_board, BoardState, EnteiTimelineBoardContract, LABEL_LEN,
+    MAX_STATE_BYTES, PARAMETERS_LEN,
+};
+use freenet_stdlib::prelude::{
+    CodeHash, ContractInterface, Parameters, RelatedContracts, State, StateDelta, StateSummary,
+    UpdateData, ValidateResult,
+};
+
+const DAY: &str = "2026-12-26";
+
+fn parameters(bytes: &str) -> Parameters<'static> {
+    Parameters::from(bytes.as_bytes().to_vec())
+}
+
+fn state_of(board: &BoardState) -> State<'static> {
+    State::from(serde_json::to_vec(board).expect("board must encode"))
+}
+
+fn board(labels: &[&str]) -> BoardState {
+    BoardState {
+        chunks: labels.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn delta_of(board: &BoardState) -> UpdateData<'static> {
+    UpdateData::Delta(StateDelta::from(
+        serde_json::to_vec(board).expect("board must encode"),
+    ))
+}
+
+fn validate(day: &str, state: State<'static>) -> ValidateResult {
+    EnteiTimelineBoardContract::validate_state(
+        parameters(day),
+        state,
+        RelatedContracts::new(),
+    )
+    .expect("validate_state must not error")
+}
+
+fn update_bytes(day: &str, state: State<'static>, data: Vec<UpdateData<'static>>) -> Result<Vec<u8>, freenet_stdlib::prelude::ContractError> {
+    let modified =
+        EnteiTimelineBoardContract::update_state(parameters(day), state, data)?;
+    Ok(match modified.new_state {
+        Some(s) => s.as_ref().to_vec(),
+        None => panic!("an update must produce a state, not a related-contract request"),
+    })
+}
+
+// ---------------------------------------------------------------- parameters
+
+#[test]
+fn parameters_must_be_a_real_utc_date() {
+    assert!(parameters_are_valid(b"2026-12-26"));
+    assert!(date_is_valid(b"2026-12-26"));
+    assert!(!date_is_valid(b"2026-12-26 ".as_ref()));
+    assert!(parameters_are_valid(b"2024-02-29"), "leap day is real");
+    assert!(parameters_are_valid(b"2000-02-29"), "400-divisible year is leap");
+    assert_eq!(PARAMETERS_LEN, 10);
+
+    for bad in [
+        "",
+        "2026-12-2",
+        "2026-12-266",
+        "2026-12-26 ",
+        "2026-13-01",
+        "2026-00-01",
+        "2026-12-00",
+        "2026-12-32",
+        "2026-02-29", // not a leap year
+        "1900-02-29", // 100-divisible, not leap
+        "2026-04-31",
+        "2026/12/26",
+        "20261226",
+        "0000-01-01",
+        "2026-12-2a",
+        "2026-1-26 ",
+    ] {
+        assert!(!parameters_are_valid(bad.as_bytes()), "must reject {bad:?}");
+    }
+    assert!(!parameters_are_valid("２０２６-12-26".as_bytes()));
+
+    // Invalid parameters are rejected outright by both entry points.
+    assert!(matches!(validate("2026-13-01", State::from(vec![])), ValidateResult::Invalid));
+    assert!(EnteiTimelineBoardContract::update_state(
+        parameters("2026-02-30"),
+        State::from(vec![]),
+        vec![delta_of(&board(&["2026-02-28 00:00:00.000"]))],
+    )
+    .is_err());
+}
+
+// --------------------------------------------------------------- label format
+
+#[test]
+fn labels_require_exact_format_and_matching_date() {
+    assert_eq!(LABEL_LEN, 23);
+    assert!(label_is_valid("2026-12-26 00:00:00.000", DAY.as_bytes()));
+    assert!(label_is_valid("2026-12-26 13:45:01.123", DAY.as_bytes()));
+    assert!(label_is_valid("2026-12-26 23:59:59.999", DAY.as_bytes()));
+
+    for bad in [
+        "2026-12-26 24:00:00.000",
+        "2026-12-26 23:60:00.000",
+        "2026-12-26 23:59:60.000",
+        "2026-12-26 1:45:01.123",
+        "2026-12-26 13:45:01.1",
+        "2026-12-26 13:45:01.1234",
+        "2026-12-26T13:45:01.123",
+        "2026-12-26 13:45:01123",
+        "2026-12-26 13-45-01.123",
+        "2026-12-26 13:45:01,123",
+        "2026-12-26 13:45:0a.123",
+        "2026-12-27 00:00:00.000", // wrong date
+        "2026-12-25 23:59:59.999", // wrong date
+        " 2026-12-26 00:00:00.000",
+        "2026-12-26 00:00:00.000 ",
+        "",
+    ] {
+        assert!(
+            !label_is_valid(bad, DAY.as_bytes()),
+            "must reject {bad:?}"
+        );
+    }
+
+    // Whitespace-only difference is still a different date prefix.
+    assert!(!label_is_valid("2026-12-26 00:00:00.000", b"2026-12-2 "));
+}
+
+// ------------------------------------------------------- state validity rules
+
+#[test]
+fn empty_and_null_states_are_unpublished_valid() {
+    assert!(matches!(validate(DAY, State::from(vec![])), ValidateResult::Valid));
+    assert!(matches!(validate(DAY, State::from(b"null".to_vec())), ValidateResult::Valid));
+    assert_eq!(parse_board(&[]).unwrap(), None);
+    assert_eq!(parse_board(b"null").unwrap(), None);
+}
+
+#[test]
+fn board_accepts_strictly_increasing_labels_of_the_day() {
+    let b = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 23:59:59.999",
+    ]);
+    assert!(board_is_valid(&b, DAY.as_bytes()));
+    assert!(matches!(validate(DAY, state_of(&b)), ValidateResult::Valid));
+    // Chunks of a *different* day are rejected.
+    assert!(!board_is_valid(&b, b"2026-12-27"));
+}
+
+#[test]
+fn board_rejects_non_monotonic_and_duplicate_labels() {
+    let backwards = board(&["2026-12-26 00:00:01.000", "2026-12-26 00:00:00.999"]);
+    assert!(!board_is_valid(&backwards, DAY.as_bytes()));
+    assert!(matches!(validate(DAY, state_of(&backwards)), ValidateResult::Invalid));
+
+    let duplicate = board(&["2026-12-26 00:00:00.000", "2026-12-26 00:00:00.000"]);
+    assert!(!board_is_valid(&duplicate, DAY.as_bytes()));
+
+    let bad_label = board(&["2026-12-26 00:00:00.000", "2026-12-27 00:00:00.000"]);
+    assert!(!board_is_valid(&bad_label, DAY.as_bytes()));
+}
+
+// ---------------------------------------------------------- append-only rule
+
+#[test]
+fn update_accepts_appending_a_new_label() {
+    let first = board(&["2026-12-26 00:00:00.000"]);
+    let out = update_bytes(DAY, state_of(&first), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+    ]))])
+    .expect("prefix extension must be accepted");
+    let parsed = parse_board(&out).unwrap().unwrap();
+    assert_eq!(
+        parsed.chunks,
+        vec![
+            "2026-12-26 00:00:00.000".to_string(),
+            "2026-12-26 13:45:01.123".to_string()
+        ]
+    );
+
+    // First publish from an empty/unpublished state.
+    let out = update_bytes(DAY, State::from(vec![]), vec![delta_of(&first)])
+        .expect("first publish must be accepted");
+    assert_eq!(parse_board(&out).unwrap().unwrap(), first);
+}
+
+#[test]
+fn update_rejects_deletion_reorder_rewrite_and_duplicates() {
+    let current = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+    ]);
+    // Deletion (shorter).
+    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000"
+    ]))])
+    .is_err());
+    // Reorder.
+    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 00:00:00.000"
+    ]))])
+    .is_err());
+    // Rewrite of an existing label.
+    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.124"
+    ]))])
+    .is_err());
+    // Duplicate appended label.
+    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 13:45:01.123"
+    ]))])
+    .is_err());
+    // Appending an out-of-order (older) label.
+    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 01:00:00.000"
+    ]))])
+    .is_err());
+    // Label of another day.
+    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-27 00:00:00.000"
+    ]))])
+    .is_err());
+
+    assert!(chunks_extend(&current.chunks, &current.chunks));
+    assert!(!chunks_extend(
+        &current.chunks,
+        &board(&["2026-12-26 13:45:01.123"]).chunks
+    ));
+}
+
+#[test]
+fn identical_replay_is_a_noop_returning_the_stored_bytes() {
+    let current = board(&["2026-12-26 00:00:00.000"]);
+    let stored = state_of(&current);
+    let out = update_bytes(DAY, stored.clone(), vec![delta_of(&current)])
+        .expect("replay must be accepted as a no-op");
+    assert_eq!(out, stored.as_ref());
+}
+
+#[test]
+fn empty_update_payload_is_a_noop() {
+    let current = board(&["2026-12-26 00:00:00.000"]);
+    let stored = state_of(&current);
+    let out = update_bytes(DAY, stored.clone(), vec![UpdateData::Delta(StateDelta::from(vec![]))])
+        .expect("empty delta must be a no-op");
+    assert_eq!(out, stored.as_ref());
+}
+
+// ------------------------------------------------------------- 10 MiB cap
+
+#[test]
+fn states_over_10_mib_are_rejected_fail_closed() {
+    assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
+
+    // Raw bytes over the cap are rejected BEFORE parsing.
+    let too_big_raw = State::from(vec![b' '; MAX_STATE_BYTES + 1]);
+    assert!(matches!(validate(DAY, too_big_raw.clone()), ValidateResult::Invalid));
+    assert!(update_bytes(DAY, too_big_raw, vec![]).is_err());
+
+    // A structurally valid board whose JSON exceeds the cap is Invalid, and an
+    // update producing it is rejected rather than pruned.
+    let mut labels = Vec::with_capacity(450_000);
+    let mut total_ms: u32 = 0;
+    while labels.len() < 450_000 {
+        let h = total_ms / 3_600_000;
+        let m = total_ms / 60_000 % 60;
+        let s = total_ms / 1000 % 60;
+        let ms = total_ms % 1000;
+        labels.push(format!("2026-12-26 {h:02}:{m:02}:{s:02}.{ms:03}"));
+        total_ms += 1;
+    }
+    let big = BoardState { chunks: labels };
+    let encoded_len = serde_json::to_vec(&big).unwrap().len();
+    assert!(encoded_len > MAX_STATE_BYTES, "fixture must exceed the cap");
+    assert!(!board_is_valid(&big, DAY.as_bytes()));
+    let out = update_bytes(DAY, State::from(vec![]), vec![delta_of(&big)]);
+    assert!(matches!(out, Err(_)), "over-cap update must fail closed");
+    // A just-under-cap state is still valid (no entry-count cap).
+    let small = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 23:59:59.999",
+    ]);
+    assert!(board_is_valid(&small, DAY.as_bytes()));
+}
+
+// ------------------------------------------------------- summary and delta
+
+#[test]
+fn summary_and_delta_track_the_append_only_chunk_count() {
+    let unpublished = State::from(vec![]);
+    let summary = EnteiTimelineBoardContract::summarize_state(parameters(DAY), unpublished.clone())
+        .expect("summary must compute");
+    assert_eq!(summary.as_ref(), &0u64.to_be_bytes());
+
+    let current = board(&["2026-12-26 00:00:00.000"]);
+    let state = state_of(&current);
+    let summary = EnteiTimelineBoardContract::summarize_state(parameters(DAY), state.clone())
+        .expect("summary must compute");
+    let known = u64::from_be_bytes(summary.as_ref().try_into().unwrap());
+    assert_eq!(known, 2);
+
+    // Older knowledge (0 / 1) receives the whole board.
+    for old in [0u64, 1] {
+        let delta = EnteiTimelineBoardContract::get_state_delta(
+            parameters(DAY),
+            state.clone(),
+            StateSummary::from(old.to_be_bytes().to_vec()),
+        )
+        .expect("delta must compute");
+        assert_eq!(
+            parse_board(delta.as_ref()).unwrap().unwrap(),
+            current
+        );
+    }
+    // Converged knowledge receives an empty delta.
+    let delta = EnteiTimelineBoardContract::get_state_delta(
+        parameters(DAY),
+        state.clone(),
+        StateSummary::from(known.to_be_bytes().to_vec()),
+    )
+    .expect("delta must compute");
+    assert!(delta.as_ref().is_empty());
+
+    // Unpublished state yields an empty delta.
+    let delta = EnteiTimelineBoardContract::get_state_delta(
+        parameters(DAY),
+        unpublished,
+        StateSummary::from(vec![]),
+    )
+    .expect("delta must compute");
+    assert!(delta.as_ref().is_empty());
+}
+
+// ------------------------------------------------------------------- WASM pin
+
+#[test]
+fn the_instance_id_is_blake3_of_code_hash_and_parameters_in_base58() {
+    let code_hash = [0xab; 32];
+    let id = board_instance_id(&code_hash, DAY.as_bytes());
+    assert_eq!(id, board_instance_id(&code_hash, DAY.as_bytes()));
+    assert_ne!(id, board_instance_id(&code_hash, b"2026-12-27"));
+    assert_ne!(id, board_instance_id(&[0xcd; 32], DAY.as_bytes()));
+    assert_ne!(id, board_instance_id(&code_hash, &[]));
+}
+
+#[test]
+fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_day() {
+    // Pinned so a WASM rebuild that is not reflected in wasm/README.md fails
+    // loudly.
+    let bytes = include_bytes!("../wasm/entei_timeline_board_contract.wasm");
+    assert_eq!(
+        &bytes[..4],
+        b"\0asm",
+        "must be a raw WASM module, not fdev output"
+    );
+    let code_hash = CodeHash::from_code(bytes);
+    assert_eq!(
+        code_hash[..]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "840ad5a2e42420e91df19b793aec575950c30c393d16dfd956ab516cf0eba19b"
+    );
+    assert_eq!(
+        base58_encode(&code_hash[..]),
+        "9tSQ6Zn5vCGqSBj3wSpPz8THMgpRH2EUF2HCatBGtWmg"
+    );
+    assert_eq!(
+        board_instance_id(&code_hash[..], b"2026-12-26"),
+        "4o8WJvaggV4ATiUk6Gd7uY5z5gNTUZPVx4Mt2GateXNV"
+    );
+}
