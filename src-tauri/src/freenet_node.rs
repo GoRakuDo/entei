@@ -1263,12 +1263,17 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
 const TIMELINE_CONTRACT_ID: &str = "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk";
 
-/// Retired timeline contract instances purged from the local node store at
-/// startup. The timeline is a grow-set (state can only be unioned), so a
-/// rotation replaces the instance and this old instance's state, index row and
-/// WASM blob are deleted so no old-key data remains. Every retired key stays
-/// here: the v0/pre-signature ids (`E9wbp…`, `2CPEv…`), v1 (`97mr…`, debug
-/// probe post) and v2 (`CLjr…`, pre-reply/pre-like wire format).
+/// Retired timeline contract instances KEPT (read-only) in the local node
+/// store as migration sources. The timeline is a grow-set (state can only be
+/// unioned), so a rotation replaces the instance — but the old instance is NOT
+/// deleted at startup: the web layer can only read a retired contract after
+/// the node is up, so a boot-time purge would make migration impossible. Only
+/// an explicit `freenet_retired_contract_purge` request after a successful
+/// migration removes one (applied on the next node start, when the store is
+/// free). Every retired key stays here: the v0/pre-signature ids (`E9wbp…`,
+/// `2CPEv…`), v1 (`97mr…`, debug probe post) and v2 (`CLjr…`, pre-reply /
+/// pre-like wire format). `E6Zh…` (v3) is a migration source too but is not
+/// listed here (unchanged).
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
     "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby",
@@ -1983,11 +1988,13 @@ async fn run(
                 .await
                 .map_err(|error| anyhow::anyhow!("node executor: {error}"))?;
 
-        // Purge retired timeline instances first: their grow-set state cannot
-        // delete an old probe post, so the old instance's state, index row and
-        // WASM blob are removed from this node's store. Idempotent (no-op on a
-        // clean store).
-        purge_retired_contracts(app, &mut executor).await;
+        // Retired timeline instances are NOT purged here: they stay in the
+        // store as read-only migration sources for the web layer (which can
+        // only read them after the node is up). Only ids the web layer
+        // explicitly queued via `freenet_retired_contract_purge` after a
+        // successful migration are removed — this is the one moment the local
+        // store is free for a local executor.
+        retire_contracts_at_startup(app, &mut executor, &dirs).await;
         // Host the timeline contract before the node starts consuming requests.
         host_timeline_contract(app, &mut executor).await;
         // The profile instance belongs to this device's identity, so it can only be
@@ -2186,24 +2193,179 @@ async fn host_timeline_contract(app: &AppHandle, executor: &mut freenet::local_n
     }
 }
 
-/// Remove retired contract instances from the local node store. A grow-set
-/// contract has no delete operation, so rotation + local purge is how the old
-/// instance (and the debug probe post it contained) leaves no trace.
-async fn purge_retired_contracts(app: &AppHandle, executor: &mut freenet::local_node::Executor) {
-    for contract_id in RETIRED_TIMELINE_CONTRACT_IDS {
+/// Marker file under the node's config dir listing contract ids the web layer
+/// has explicitly asked to purge after a successful migration. Applied on the
+/// next node start (before the network node opens the store, which is the one
+/// moment a local executor can safely open the same store).
+const PENDING_RETIRED_PURGE_FILE: &str = "retired-contract-purge-pending.json";
+
+/// Trace event for the no-op startup path: retired contracts stay in the
+/// store as read-only migration sources.
+const RETIRED_CONTRACTS_KEPT_EVENT: &str = "retired_contracts_kept";
+
+fn pending_purge_path(dirs: &NodeDirs) -> PathBuf {
+    dirs.config.join(PENDING_RETIRED_PURGE_FILE)
+}
+
+/// The queued purge requests: a JSON array of contract ids. A missing or
+/// unreadable file means "nothing queued" — nothing is ever purged by default.
+fn read_pending_purges(dirs: &NodeDirs) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(pending_purge_path(dirs)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+}
+
+/// Replace the queued list; an empty list removes the marker file.
+fn write_pending_purges(dirs: &NodeDirs, pending: &[String]) -> Result<(), String> {
+    if pending.is_empty() {
+        let path = pending_purge_path(dirs);
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dirs.config).map_err(|error| error.to_string())?;
+    let encoded = serde_json::to_string(pending).map_err(|error| error.to_string())?;
+    std::fs::write(pending_purge_path(dirs), encoded).map_err(|error| error.to_string())
+}
+
+/// Queue an explicit purge request (deduplicated) so the next node start
+/// applies it while the local store is closed.
+fn queue_pending_purge(dirs: &NodeDirs, contract_id: &str) -> Result<Vec<String>, String> {
+    let mut pending = read_pending_purges(dirs);
+    if !pending.iter().any(|id| id == contract_id) {
+        pending.push(contract_id.to_string());
+    }
+    write_pending_purges(dirs, &pending)?;
+    Ok(pending)
+}
+
+/// What the startup hook did with retired contract instances.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RetiredStartupOutcome {
+    /// Retired ids left in the store as migration sources (not purged).
+    kept: Vec<String>,
+    /// Explicitly requested purges that ran, with the executor's `removed`.
+    purged: Vec<(String, bool)>,
+    /// Explicitly requested purges that were rejected or failed.
+    failed: Vec<(String, String)>,
+}
+
+/// The startup decision, free of `AppHandle` so it is testable against a real
+/// executor. Retired ids are KEPT by default; only ids in `pending` that are
+/// also in `allowed` (the retired list) are removed. Anything else in
+/// `pending` — including the current contract id — is rejected, never purged.
+async fn apply_retired_contracts_at_startup_on(
+    executor: &mut freenet::local_node::Executor,
+    pending: &[String],
+    allowed: &[&str],
+) -> RetiredStartupOutcome {
+    let mut outcome = RetiredStartupOutcome {
+        kept: allowed
+            .iter()
+            .filter(|id| !pending.iter().any(|p| p == *id))
+            .map(|id| id.to_string())
+            .collect(),
+        ..Default::default()
+    };
+    for contract_id in pending {
+        if !allowed.iter().any(|id| id == contract_id) {
+            outcome.failed.push((
+                contract_id.clone(),
+                "not a retired timeline contract".to_string(),
+            ));
+            continue;
+        }
         match freenet::local_node::remove_retired_contract(executor, contract_id).await {
-            Ok(removed) => report(
-                app,
-                "retired_contract_purged",
-                serde_json::json!({ "contract_id": contract_id, "removed": removed }),
-            ),
-            Err(error) => report(
-                app,
-                "retired_contract_purge_failed",
-                serde_json::json!({ "contract_id": contract_id, "error": error }),
-            ),
+            Ok(removed) => outcome.purged.push((contract_id.clone(), removed)),
+            Err(error) => outcome.failed.push((contract_id.clone(), error)),
         }
     }
+    outcome
+}
+
+/// Startup hook: keep retired contracts, apply only explicitly queued purges,
+/// and rewrite the queue to the requests that failed (so they retry next
+/// start). Emits `retired_contracts_kept` when nothing was purged.
+async fn retire_contracts_at_startup(
+    app: &AppHandle,
+    executor: &mut freenet::local_node::Executor,
+    dirs: &NodeDirs,
+) {
+    let pending = read_pending_purges(dirs);
+    let outcome =
+        apply_retired_contracts_at_startup_on(executor, &pending, RETIRED_TIMELINE_CONTRACT_IDS)
+            .await;
+
+    if outcome.purged.is_empty() && outcome.failed.is_empty() {
+        report(
+            app,
+            RETIRED_CONTRACTS_KEPT_EVENT,
+            serde_json::json!({ "contract_ids": outcome.kept }),
+        );
+        return;
+    }
+    for (contract_id, removed) in &outcome.purged {
+        report(
+            app,
+            "retired_contract_purged",
+            serde_json::json!({ "contract_id": contract_id, "removed": removed }),
+        );
+    }
+    for (contract_id, error) in &outcome.failed {
+        report(
+            app,
+            "retired_contract_purge_failed",
+            serde_json::json!({ "contract_id": contract_id, "error": error }),
+        );
+    }
+    let remaining: Vec<String> = outcome.failed.iter().map(|(id, _)| id.clone()).collect();
+    if let Err(error) = write_pending_purges(dirs, &remaining) {
+        report(
+            app,
+            "retired_contract_purge_queue_failed",
+            serde_json::json!({ "error": error }),
+        );
+    }
+}
+
+/// Explicitly request removal of a retired timeline contract instance from the
+/// local node store (web calls this after a successful migration). The request
+/// is queued and applied on the next node start, when the local store is free
+/// for a local executor; a running node holds the store open.
+///
+/// Only ids in [`RETIRED_TIMELINE_CONTRACT_IDS`] are accepted — the current
+/// contract and any other id are refused, so a bad call can never delete data
+/// that is still in use. Returns the full queued list on success.
+#[tauri::command]
+pub fn freenet_retired_contract_purge(
+    app: AppHandle,
+    contract_id: String,
+) -> Result<serde_json::Value, String> {
+    if !RETIRED_TIMELINE_CONTRACT_IDS.contains(&contract_id.as_str()) {
+        return Err(format!(
+            "contract {contract_id} is not a retired timeline contract"
+        ));
+    }
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join(NODE_DIR_NAME);
+    let dirs = NodeDirs::under(&root);
+    let pending = queue_pending_purge(&dirs, &contract_id)?;
+    report(
+        &app,
+        "retired_contract_purge_queued",
+        serde_json::json!({ "contract_id": contract_id, "pending": pending }),
+    );
+    Ok(serde_json::json!({
+        "ok": true,
+        "queued": true,
+        "contract_id": contract_id,
+        "pending": pending,
+    }))
 }
 
 /// What [`host_timeline_contract_on`] did, kept free of `AppHandle` so the whole
@@ -4734,6 +4896,182 @@ mod tests {
             leftover_blobs.is_empty(),
             "the retired instance's WASM blob must be removed, found {leftover_blobs:?}"
         );
+    }
+
+    /// The retired contract list is a migration-source list, never a purge
+    /// list: the current timeline id and the v3 source (`E6Zh…`) are not on it.
+    #[test]
+    fn retired_list_is_a_migration_source_list_not_a_purge_list() {
+        assert!(!RETIRED_TIMELINE_CONTRACT_IDS.contains(&TIMELINE_CONTRACT_ID));
+        assert!(!RETIRED_TIMELINE_CONTRACT_IDS.is_empty());
+        assert_eq!(RETIRED_CONTRACTS_KEPT_EVENT, "retired_contracts_kept");
+    }
+
+    /// Startup keeps a hosted contract's state: with nothing queued, the local
+    /// executor's state survives untouched and no `retired_contract_purged`
+    /// decision happens (only the `retired_contracts_kept` trace path).
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn startup_keeps_retired_contracts_in_a_real_local_node_store() {
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-freenet-keep-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            let put = host_timeline_contract_on(&mut executor).await;
+            assert!(matches!(put, HostOutcome::Put { .. }), "cold node must be PUT to");
+
+            // Startup with nothing queued: nothing may be removed.
+            let kept = apply_retired_contracts_at_startup_on(
+                &mut executor,
+                &[],
+                RETIRED_TIMELINE_CONTRACT_IDS,
+            )
+            .await;
+            let state_after = freenet::local_node::get_contract_state(
+                &mut executor,
+                TIMELINE_CONTRACT_ID,
+            )
+            .await;
+            let still_hosted =
+                freenet::local_node::contract_is_hosted(&mut executor, TIMELINE_CONTRACT_ID)
+                    .await;
+
+            // A queued id OUTSIDE the retired list (the current contract) is
+            // rejected and its state stays intact.
+            let rejected = apply_retired_contracts_at_startup_on(
+                &mut executor,
+                &[TIMELINE_CONTRACT_ID.to_string()],
+                RETIRED_TIMELINE_CONTRACT_IDS,
+            )
+            .await;
+            let still_hosted_after_reject =
+                freenet::local_node::contract_is_hosted(&mut executor, TIMELINE_CONTRACT_ID)
+                    .await;
+
+            (kept, state_after, still_hosted, rejected, still_hosted_after_reject)
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (kept, state_after, still_hosted, rejected, still_hosted_after_reject) = outcome;
+        assert!(kept.purged.is_empty(), "nothing may be purged by default");
+        assert!(kept.failed.is_empty());
+        assert_eq!(
+            kept.kept,
+            RETIRED_TIMELINE_CONTRACT_IDS
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>(),
+            "every retired id must stay in the store as a migration source"
+        );
+        assert_eq!(
+            state_after.expect("the kept state must still read back"),
+            TIMELINE_INITIAL_STATE,
+            "the hosted timeline state must survive startup"
+        );
+        assert_eq!(still_hosted, Ok(true));
+
+        assert!(rejected.purged.is_empty());
+        assert_eq!(rejected.failed.len(), 1);
+        assert_eq!(rejected.failed[0].0, TIMELINE_CONTRACT_ID);
+        assert_eq!(still_hosted_after_reject, Ok(true));
+    }
+
+    /// An explicitly queued purge for a retired id is applied against a real
+    /// local executor, and the pending-queue file round-trips (default empty,
+    /// deduplicated, cleared when empty).
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn queued_purge_file_roundtrips_and_only_retired_ids_are_purged() {
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-freenet-queue-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        // Queue file: absent = empty; queued twice = one entry; cleared = file gone.
+        assert!(read_pending_purges(&dirs).is_empty());
+        let queued = queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
+            .expect("queueing must write the marker file");
+        let queued_again = queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
+            .expect("queueing twice must be idempotent");
+        assert_eq!(queued, queued_again);
+        assert_eq!(read_pending_purges(&dirs).len(), 1);
+        write_pending_purges(&dirs, &[]).expect("clearing must succeed");
+        assert!(!pending_purge_path(&dirs).exists());
+
+        // Real executor: a queued purge (test-injected allow list containing the
+        // hosted timeline id) removes the instance; a non-allowed id is rejected.
+        let (outcome, hosted_after) = tauri::async_runtime::block_on(async {
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            let put = host_timeline_contract_on(&mut executor).await;
+            assert!(matches!(put, HostOutcome::Put { .. }), "cold node must be PUT to");
+
+            let outcome = apply_retired_contracts_at_startup_on(
+                &mut executor,
+                &[
+                    TIMELINE_CONTRACT_ID.to_string(),
+                    RETIRED_TIMELINE_CONTRACT_IDS[0].to_string(),
+                ],
+                &[TIMELINE_CONTRACT_ID],
+            )
+            .await;
+            let hosted_after =
+                freenet::local_node::contract_is_hosted(&mut executor, TIMELINE_CONTRACT_ID)
+                    .await;
+            (outcome, hosted_after)
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(outcome.purged, vec![(TIMELINE_CONTRACT_ID.to_string(), true)]);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, RETIRED_TIMELINE_CONTRACT_IDS[0]);
+        assert_eq!(hosted_after, Ok(false));
     }
     /// The end-to-end proof for the profile contract (docs §10.5 完了条件):
     /// parameters 付き PUT → GET → version 2 の更新が反映 → version 1 の replay

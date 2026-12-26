@@ -255,6 +255,11 @@ pub fn run() {
             // Local node diagnostics for the settings status row: online, peer
             // count, listening address, uptime (native-encoding probe).
             freenet_node::freenet_node_status,
+            // Explicit request to remove a retired timeline contract instance
+            // after a successful migration. Queued and applied on the next
+            // node start (the running node holds the store open); only ids in
+            // `RETIRED_TIMELINE_CONTRACT_IDS` are accepted.
+            freenet_node::freenet_retired_contract_purge,
             // Local client-API token for the web layer's node WebSocket URLs.
             // Raw `invoke` only: the token must never reach the trace journal.
             freenet_node::freenet_node_ws_token,
