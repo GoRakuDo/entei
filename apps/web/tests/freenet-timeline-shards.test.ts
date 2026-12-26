@@ -83,7 +83,7 @@ describe('timeline shards — pure helpers', () => {
     expect(FREENET_TIMELINE_SHARD_CAPACITY).toBe(200);
     expect(FREENET_TIMELINE_SHARD_IDS).toEqual({
       '': 'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-      '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8LnicqJG',
+      '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8nLnicqJG',
       '1': '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
     });
     expect(FREENET_TIMELINE_SHARD_LABELS).toEqual(['', '0', '1']);
@@ -94,6 +94,27 @@ describe('timeline shards — pure helpers', () => {
       ['1', SHARD1_ID],
     ]);
     expect(timelineShardContractId('nope')).toBeNull();
+  });
+
+  it('prefers runtime-resolved shard ids over the pinned fallback map', () => {
+    const resolved = {
+      '': DEFAULT_ID,
+      '0': '9'.repeat(43),
+      '1': '8'.repeat(43),
+    };
+    expect(
+      timelineShards(DEFAULT_ID, resolved).map((shard) => [
+        shard.label,
+        shard.contractId,
+      ]),
+    ).toEqual([
+      ['', DEFAULT_ID],
+      ['0', resolved['0']],
+      ['1', resolved['1']],
+    ]);
+    expect(timelineShardContractId('0', resolved)).toBe(resolved['0']);
+    // A missing label falls back to the pinned map.
+    expect(timelineShardContractId('1', { '0': resolved['0'] })).toBe(SHARD1_ID);
   });
 
   it('resolveWriteShard picks the first shard with room for the collection', () => {

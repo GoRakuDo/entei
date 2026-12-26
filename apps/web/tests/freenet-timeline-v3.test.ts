@@ -9,13 +9,19 @@
 import { describe, expect, it, jest } from 'bun:test';
 import {
   FREENET_MAX_LIKES_PER_SET,
+  FREENET_PENDING_LIKES_KEY,
   canonicalLegacyLikeIds,
+  createLocalStoragePendingLikeStore,
+  derivePostLikeState,
+  enqueuePendingFreenetLike,
+  flushPendingTimelineLikes,
   mergeLikeSets,
   mergeThreadComments,
   migrateLegacyLikeSet,
   pruneMigratedLikedIds,
   publishTimelineLike,
   publishTimelineReply,
+  removePendingFreenetLike,
   repliesByParent,
   resolveWinningLikeSets,
   setLikedPostId,
@@ -527,6 +533,194 @@ describe('migrateLegacyLikeSet', () => {
     );
     expect(result.migrated).toBe(false);
     expect(result.reason).toBe('no-identity');
+  });
+});
+
+describe('derivePostLikeState (LikeSet is the source of truth)', () => {
+  const base = {
+    postId: POST_A,
+    canonicalId: POST_A,
+    selfAuthorId: SELF,
+    legacyLikedIds: [] as string[],
+    seedBaseline: 0,
+  };
+
+  it('prefers the v3 LikeSet over a stale person-box likes view', () => {
+    // The box still says liked, but the contract LikeSet (newer truth) says
+    // not liked: the LikeSet wins and the count does not include us.
+    const stale = derivePostLikeState({
+      ...base,
+      winningLikeSets: [likeSet(SELF, 3, [])],
+      bundleLikedPostIds: [POST_A],
+    });
+    expect(stale).toEqual({ liked: false, count: 0 });
+
+    // Conversely, the box says not liked while the contract LikeSet has it.
+    const fresh = derivePostLikeState({
+      ...base,
+      winningLikeSets: [likeSet(SELF, 4, [POST_A])],
+      bundleLikedPostIds: [],
+    });
+    expect(fresh).toEqual({ liked: true, count: 1 });
+  });
+
+  it('uses the person-box view only when no own LikeSet exists', () => {
+    const fromBox = derivePostLikeState({
+      ...base,
+      winningLikeSets: [],
+      bundleLikedPostIds: [POST_A],
+    });
+    expect(fromBox).toEqual({ liked: true, count: 1 });
+  });
+
+  it('counts our own like once and other LikeSets + seeds + legacy consistently', () => {
+    const state = derivePostLikeState({
+      ...base,
+      winningLikeSets: [
+        likeSet(SELF, 2, [POST_A]),
+        likeSet(PEER_A, 1, [POST_A]),
+        likeSet(PEER_B, 1, [POST_A, POST_B]),
+      ],
+      bundleLikedPostIds: [POST_A],
+      legacyLikedIds: [POST_A],
+      seedBaseline: 5,
+    });
+    // 5 seeds + 2 other authors + 1 own = 8 (own is not double counted via
+    // legacy/box).
+    expect(state).toEqual({ liked: true, count: 8 });
+  });
+});
+
+describe('publishTimelineLike no-change short-circuit', () => {
+  it('still publishes when only a newer LOCAL cache matches the desired state', async () => {
+    const client = fakeClient();
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    // Contract has an older empty set; the local cache already says POST_A is
+    // liked at version 5, but that value never reached the contract.
+    const result = await publishTimelineLike(
+      { postId: POST_A, liked: true, likeSets: [likeSet(SELF, 5, [POST_A])], now: 9_000 },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 1, [])],
+        signLikeSet,
+      }),
+    );
+    expect(result.published).toBe(true);
+    expect(signLikeSet).toHaveBeenCalledTimes(1);
+    expect(signLikeSet.mock.calls[0]![0].liked_post_ids).toEqual([POST_A]);
+    expect(signLikeSet.mock.calls[0]![0].version).toBe(6);
+    expect(client.likeSets).toHaveLength(1);
+  });
+
+  it('skips signing only when the CONTRACT already matches the desired state', async () => {
+    const client = fakeClient();
+    const signLikeSet = jest.fn(async () => likeSet(SELF, 9, []));
+    const result = await publishTimelineLike(
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 2, [POST_A])],
+        signLikeSet,
+      }),
+    );
+    expect(result.published).toBe(true);
+    expect(result.likeSet?.version).toBe(2);
+    expect(signLikeSet).not.toHaveBeenCalled();
+    expect(client.likeSets).toHaveLength(0);
+  });
+});
+
+describe('migrateLegacyLikeSet failure return', () => {
+  it('returns no likeSet when the publish failed (never adopt a failed value)', async () => {
+    const result = await migrateLegacyLikeSet(
+      { legacyIds: [POST_A], likeSets: [], now: 1 },
+      likeDeps({
+        client: null,
+        readLikeSets: async () => [],
+        signLikeSet: async (input) =>
+          likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+      }),
+    );
+    expect(result.migrated).toBe(false);
+    expect(result.likeSet).toBeNull();
+    expect(result.reason).toBe('offline');
+  });
+});
+
+describe('durable pending-like queue', () => {
+  function memoryStorage() {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+    };
+  }
+
+  it('persists desired states, keeeping the latest press per post id', () => {
+    const storage = memoryStorage();
+    const store = createLocalStoragePendingLikeStore(storage);
+    expect(store).not.toBeNull();
+    expect(
+      enqueuePendingFreenetLike({ postId: POST_A, liked: true, queuedAt: 1 }, store),
+    ).toBe(true);
+    expect(
+      enqueuePendingFreenetLike({ postId: POST_B, liked: true, queuedAt: 2 }, store),
+    ).toBe(true);
+    // Re-toggle POST_A to unliked: the latest desired state replaces the old one.
+    expect(
+      enqueuePendingFreenetLike({ postId: POST_A, liked: false, queuedAt: 3 }, store),
+    ).toBe(true);
+    expect(store?.load()).toEqual([
+      { postId: POST_B, liked: true, queuedAt: 2 },
+      { postId: POST_A, liked: false, queuedAt: 3 },
+    ]);
+    expect(storage.map.has(FREENET_PENDING_LIKES_KEY)).toBe(true);
+    expect(removePendingFreenetLike(POST_A, store)).toBe(true);
+    expect(store?.load()).toEqual([{ postId: POST_B, liked: true, queuedAt: 2 }]);
+    // Non-canonical ids and corrupt payloads are rejected.
+    expect(enqueuePendingFreenetLike({ postId: 'seed-1', liked: true, queuedAt: 1 }, store)).toBe(false);
+    storage.map.set(FREENET_PENDING_LIKES_KEY, '{broken');
+    expect(store?.load()).toEqual([]);
+  });
+
+  it('flush publishes queued desired states and removes them only on success', async () => {
+    const store = createLocalStoragePendingLikeStore(memoryStorage());
+    enqueuePendingFreenetLike({ postId: POST_A, liked: true, queuedAt: 1 }, store);
+    enqueuePendingFreenetLike({ postId: POST_B, liked: true, queuedAt: 2 }, store);
+
+    // Offline: nothing is removed (no lost like).
+    const offline = await flushPendingTimelineLikes(
+      { likeSets: () => [] },
+      likeDeps({ client: null }),
+      store,
+    );
+    expect(offline.flushed).toEqual([]);
+    expect(offline.remaining).toBe(2);
+    expect(store?.load()).toHaveLength(2);
+
+    // Online: each entry is published through the desired-state path.
+    const client = fakeClient();
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    const online = await flushPendingTimelineLikes(
+      { likeSets: () => [] },
+      likeDeps({ client, readLikeSets: async () => [], signLikeSet }),
+      store,
+    );
+    expect(online.flushed.map((entry) => entry.postId)).toEqual([POST_A, POST_B]);
+    expect(online.remaining).toBe(0);
+    expect(store?.load()).toEqual([]);
+    // Both presses are in the last published LikeSet, in order.
+    expect(online.likeSets.at(-1)?.liked_post_ids).toEqual([POST_A, POST_B]);
+    expect(client.likeSets).toHaveLength(2);
   });
 });
 

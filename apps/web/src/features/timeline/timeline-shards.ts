@@ -17,15 +17,15 @@
  *   parameters `"0"`           → GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8nLnicqJG
  *   parameters `"1"`           → 2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ
  *
- * TODO: additional shard labels need a pinned instance id (the code hash +
- * `parameters` derivation needs BLAKE3, which the web bundle does not carry).
- * When a new shard is needed, add its label/id here and run the contract crate
- * to produce it.
+ * The map below is the pinned fallback. At runtime the client resolves each
+ * shard's instance id through `freenet_timeline_shard_id` (Tauri command,
+ * `label: Option<String>` → contract id string) and only falls back to this
+ * map when the command is unavailable (plain browser, older app build).
  *
- * TODO(src-tauri): `freenet_timeline_contract_put` currently PUTs only the
- * DEFAULT shard (no `parameters` argument). A non-default shard needs a
- * parameterised PUT before the ring can host it; until then writes to shard
- * `"0"` / `"1"` only land when that shard is already hosted.
+ * TODO: additional shard labels need a pinned instance id (the code hash +
+ * `parameters` derivation needs BLAKE3, which the web bundle does not carry);
+ * once the Tauri resolver answers them the label list can grow without a
+ * pinned id here.
  * ---------------------------------------------------------------------------
  */
 
@@ -35,7 +35,7 @@ export const FREENET_TIMELINE_SHARD_CAPACITY = 200;
 /** Known shard label → contract instance id (see module docs). */
 export const FREENET_TIMELINE_SHARD_IDS: Readonly<Record<string, string>> = {
   '': 'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-  '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8LnicqJG',
+  '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8nLnicqJG',
   '1': '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
 };
 
@@ -52,18 +52,25 @@ export interface TimelineShardDefinition {
 /** The known shards in order, with the default shard optionally overridden. */
 export function timelineShards(
   defaultContractId: string = FREENET_TIMELINE_SHARD_IDS[''] as string,
+  shardIds: Readonly<Record<string, string>> = FREENET_TIMELINE_SHARD_IDS,
 ): readonly TimelineShardDefinition[] {
   return FREENET_TIMELINE_SHARD_LABELS.map((label) => ({
     label,
     contractId:
       label === ''
         ? defaultContractId
-        : (FREENET_TIMELINE_SHARD_IDS[label] as string),
+        : (shardIds[label] ?? FREENET_TIMELINE_SHARD_IDS[label] ?? ''),
   }));
 }
 
 /** The instance id for a shard label, or `null` when the label is unknown. */
-export function timelineShardContractId(label: string): string | null {
+export function timelineShardContractId(
+  label: string,
+  shardIds: Readonly<Record<string, string>> = FREENET_TIMELINE_SHARD_IDS,
+): string | null {
+  if (Object.prototype.hasOwnProperty.call(shardIds, label)) {
+    return shardIds[label] as string;
+  }
   return Object.prototype.hasOwnProperty.call(FREENET_TIMELINE_SHARD_IDS, label)
     ? (FREENET_TIMELINE_SHARD_IDS[label] as string)
     : null;

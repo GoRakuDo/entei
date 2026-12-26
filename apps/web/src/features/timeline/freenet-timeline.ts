@@ -105,7 +105,7 @@ export interface FreenetTimelineContractPutResult {
   error?: string | null;
 }
 
-let contractPutInFlight = false;
+const contractPutInFlight = new Set<string>();
 
 /**
  * Ask the local node to PUT the timeline contract WASM onto the ring
@@ -113,21 +113,32 @@ let contractPutInFlight = false;
  * hosted). Fail-soft and non-blocking: trace only, never awaited by the
  * session. No-op outside Tauri (plain browser has no node).
  *
- * TODO(src-tauri): the command takes no `parameters` argument, so only the
- * DEFAULT shard is PUT onto the ring. Non-default shards (`"0"`, `"1"`, ...)
- * need a parameterised PUT in src-tauri before they can be hosted.
+ * A non-default shard (`shardLabel` `"0"`, `"1"`, ...) is PUT with
+ * `{ label: shardLabel }` so the node hosts that shard instance too. The
+ * command is being extended in src-tauri: on an older command that does not
+ * accept the argument the invoke rejects, which is traced and ignored
+ * (fail-soft, existing behaviour unchanged). The default shard keeps the
+ * no-argument call so the existing command signature works as before.
  */
-function requestTimelineContractPut(): void {
-  if (!isTauri() || contractPutInFlight) return;
-  contractPutInFlight = true;
+function requestTimelineContractPut(shardLabel = ''): void {
+  const inflightKey = shardLabel;
+  if (!isTauri() || contractPutInFlight.has(inflightKey)) return;
+  contractPutInFlight.add(inflightKey);
   const startedAt = Date.now();
-  void invoke<FreenetTimelineContractPutResult>('freenet_timeline_contract_put')
+  const request =
+    shardLabel.length > 0
+      ? invoke<FreenetTimelineContractPutResult>('freenet_timeline_contract_put', {
+          label: shardLabel,
+        })
+      : invoke<FreenetTimelineContractPutResult>('freenet_timeline_contract_put');
+  void request
     .then((result) => {
       const put = result ?? null;
       trace('home', 'freenet_timeline_contract_put', {
         ok: put?.ok === true,
         skipped: put?.skipped === true,
         ms: Date.now() - startedAt,
+        ...(shardLabel.length > 0 ? { shard: shardLabel } : {}),
         ...(put?.wasm_bytes !== undefined ? { wasm_bytes: put.wasm_bytes } : {}),
         ...(typeof put?.error === 'string' && put.error.length > 0
           ? { reason: put.error.slice(0, 200) }
@@ -139,11 +150,12 @@ function requestTimelineContractPut(): void {
         ok: false,
         skipped: false,
         ms: Date.now() - startedAt,
+        ...(shardLabel.length > 0 ? { shard: shardLabel } : {}),
         reason: freenetErrorReason(error),
       });
     })
     .finally(() => {
-      contractPutInFlight = false;
+      contractPutInFlight.delete(inflightKey);
     });
 }
 
@@ -893,6 +905,72 @@ function sameIdList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
+/** Inputs for deriving one post's displayed like state (pure, testable). */
+export interface PostLikeStateInput {
+  /** Feed post id (local row id or canonical id). */
+  postId: string;
+  /** Canonical Freenet post id, or `null` when the mapping is not known yet. */
+  canonicalId: string | null;
+  /** Winning LikeSets per author (v3 contract state). */
+  winningLikeSets: readonly FreenetLikeSet[];
+  /** This device's signing identity id, when known. */
+  selfAuthorId: string | null;
+  /** Own person box likes view (reflection-only), or `null` when absent. */
+  bundleLikedPostIds: readonly string[] | null;
+  /** Local legacy/fallback liked ids. */
+  legacyLikedIds: readonly string[];
+  /** Dev seed baseline for this post (0 when seeds are disabled). */
+  seedBaseline: number;
+}
+
+/**
+ * Derive one post's like state and count.
+ *
+ * The v3 LikeSet is the contract's source of truth: when this identity has a
+ * winning LikeSet, it decides `ownLiked` and the person box likes view is only
+ * a fallback for when no LikeSet exists yet. Count = seed baseline + one per
+ * winning LikeSet containing the post + own fallback like (never double-counted
+ * against our own LikeSet).
+ */
+export function derivePostLikeState(
+  input: PostLikeStateInput,
+): { liked: boolean; count: number } {
+  const canonicalId = input.canonicalId;
+  const ownSet =
+    input.selfAuthorId === null
+      ? undefined
+      : input.winningLikeSets.find(
+          (item) => item.author === input.selfAuthorId,
+        );
+  const ownInSets =
+    canonicalId !== null &&
+    ownSet !== undefined &&
+    ownSet.liked_post_ids.includes(canonicalId);
+  const ownInBundle =
+    canonicalId !== null &&
+    input.bundleLikedPostIds !== null &&
+    input.bundleLikedPostIds.includes(canonicalId);
+  // Contract LikeSet wins; the box view is only used when no own LikeSet exists.
+  const ownLiked = ownSet !== undefined ? ownInSets : ownInBundle;
+  const likeSetCount =
+    canonicalId === null
+      ? 0
+      : input.winningLikeSets.filter((item) =>
+          item.liked_post_ids.includes(canonicalId),
+        ).length;
+  const otherLikeSetCount = likeSetCount - (ownInSets ? 1 : 0);
+  const legacyLiked =
+    input.legacyLikedIds.includes(input.postId) ||
+    (canonicalId !== null && input.legacyLikedIds.includes(canonicalId));
+  const liked = ownLiked || legacyLiked;
+  const count =
+    input.seedBaseline +
+    otherLikeSetCount +
+    (ownLiked ? 1 : 0) +
+    (legacyLiked && !ownLiked ? 1 : 0);
+  return { liked, count };
+}
+
 /** Identity facts the publish helpers need (injected so they stay testable). */
 export interface TimelinePublishIdentity {
   unlocked: boolean;
@@ -977,7 +1055,15 @@ async function publishLikeSetDesired(
   const baseIds = previous?.liked_post_ids ?? [];
   const nextIds = input.computeIds(baseIds);
   if (previous !== null && sameIdList(nextIds, previous.liked_post_ids)) {
-    return { likeSet: previous, published: true };
+    // "No change" is only true when the CONTRACT already holds this state: a
+    // newer local cache value that never reached the contract must still be
+    // signed and published instead of being reported as already published.
+    if (
+      contractPrevious !== null &&
+      sameIdList(nextIds, contractPrevious.liked_post_ids)
+    ) {
+      return { likeSet: contractPrevious, published: true };
+    }
   }
   if (previous === null && nextIds.length === 0) {
     return { likeSet: null, published: true };
@@ -1209,12 +1295,231 @@ export async function migrateLegacyLikeSet(
   if (result.published) {
     return { likeSet: result.likeSet, migrated: true, dropped };
   }
+  // Not migrated: the signed value MUST NOT be adopted by callers (only the
+  // contract's state is authoritative), so return no likeSet on failure.
   return {
-    likeSet: result.likeSet,
+    likeSet: null,
     migrated: false,
     dropped,
     ...(result.reason !== undefined ? { reason: result.reason } : {}),
   };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Durable pending-like queue (offline desired state)                       */
+/* ------------------------------------------------------------------------ */
+
+/** One like press waiting to reach the contract (desired state, not a toggle). */
+export interface PendingLikeEntry {
+  /** Canonical post id the press applies to (64-hex). */
+  postId: string;
+  /** Desired state: true = liked, false = not liked. */
+  liked: boolean;
+  /** Epoch ms when the press was queued (ordering / supersede marker). */
+  queuedAt: number;
+}
+
+/** Persistence port for the pending-like queue (injectable for tests). */
+export interface FreenetPendingLikeStore {
+  load(): PendingLikeEntry[];
+  save(entries: readonly PendingLikeEntry[]): void;
+}
+
+/** localStorage key for the durable pending-like queue. */
+export const FREENET_PENDING_LIKES_KEY = 'entei.freenet.pending-likes.v1';
+
+/** Validate one stored entry; `null` when invalid. */
+function parsePendingLikeEntry(value: unknown): PendingLikeEntry | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const postId = typeof raw.postId === 'string' ? raw.postId : '';
+  if (!isCanonicalPostIdHex(postId)) return null;
+  if (typeof raw.liked !== 'boolean') return null;
+  const queuedAt =
+    typeof raw.queuedAt === 'number' && Number.isFinite(raw.queuedAt)
+      ? raw.queuedAt
+      : 0;
+  return { postId, liked: raw.liked, queuedAt };
+}
+
+/**
+ * localStorage-backed pending-like queue (fail-soft, mirrors the pending
+ * publish store): unreadable payloads load as empty and are never overwritten
+ * until a valid save.
+ */
+export function createLocalStoragePendingLikeStore(
+  storage?: FreenetKeyValueStorage | null,
+): FreenetPendingLikeStore | null {
+  const resolved =
+    storage !== undefined
+      ? storage
+      : typeof localStorage !== 'undefined'
+        ? localStorage
+        : null;
+  if (resolved === null) return null;
+  return {
+    load() {
+      try {
+        const raw = resolved.getItem(FREENET_PENDING_LIKES_KEY);
+        if (raw === null) return [];
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return [];
+        }
+        if (!Array.isArray(parsed)) return [];
+        const entries: PendingLikeEntry[] = [];
+        const seen = new Set<string>();
+        for (const item of parsed) {
+          const entry = parsePendingLikeEntry(item);
+          if (entry === null || seen.has(entry.postId)) continue;
+          seen.add(entry.postId);
+          entries.push(entry);
+        }
+        return entries;
+      } catch {
+        return [];
+      }
+    },
+    save(entries) {
+      try {
+        const raw = resolved.getItem(FREENET_PENDING_LIKES_KEY);
+        if (raw !== null) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            // Never clobber an unreadable payload.
+            return;
+          }
+          if (!Array.isArray(parsed)) return;
+        }
+        resolved.setItem(
+          FREENET_PENDING_LIKES_KEY,
+          JSON.stringify(entries),
+        );
+      } catch {
+        // Storage unavailable/full: the queue stays in memory for this session.
+      }
+    },
+  };
+}
+
+/** Queued like presses, as persisted (empty without storage). */
+export function readPendingFreenetLikes(
+  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
+): PendingLikeEntry[] {
+  return store === null ? [] : store.load();
+}
+
+/**
+ * Upsert one desired like state in the durable queue: the latest press per
+ * post id wins (so repeated offline toggles collapse into one desired state).
+ */
+export function enqueuePendingFreenetLike(
+  entry: PendingLikeEntry,
+  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
+): boolean {
+  if (store === null || !isCanonicalPostIdHex(entry.postId)) return false;
+  try {
+    const pending = store.load().filter((item) => item.postId !== entry.postId);
+    store.save([...pending, entry]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove one post's queued like (a direct publish superseded it). */
+export function removePendingFreenetLike(
+  postId: string,
+  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
+): boolean {
+  if (store === null) return false;
+  try {
+    const pending = store.load();
+    const next = pending.filter((item) => item.postId !== postId);
+    if (next.length === pending.length) return false;
+    store.save(next);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface FlushPendingLikesResult {
+  /** Entries that reached the contract (or already matched it) in this flush. */
+  flushed: PendingLikeEntry[];
+  /** LikeSets adopted from the flushed publishes (contract winners). */
+  likeSets: FreenetLikeSet[];
+  /** Entries still queued (offline or a failure stopped the flush). */
+  remaining: number;
+}
+
+/**
+ * Flush the durable pending-like queue against a live session, in order. Each
+ * entry goes through the same GET-before-sign desired-state publish as an
+ * online like. Stops at the first failure (keeps the rest queued) and drops
+ * entries the contract can never accept (`invalid-id`).
+ */
+export async function flushPendingTimelineLikes(
+  input: {
+    /** Current known LikeSets (local cache); refreshed by the flush results. */
+    likeSets: () => readonly FreenetLikeSet[];
+    now?: () => number;
+  },
+  deps: PublishTimelineLikeDeps,
+  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
+): Promise<FlushPendingLikesResult> {
+  const result: FlushPendingLikesResult = {
+    flushed: [],
+    likeSets: [],
+    remaining: 0,
+  };
+  if (store === null) return result;
+  const entries = store.load();
+  let kept: PendingLikeEntry[] = [...entries];
+  for (const entry of entries) {
+    const localLikeSets = [...input.likeSets(), ...result.likeSets];
+    let outcome: PublishTimelineLikeResult;
+    try {
+      outcome = await publishTimelineLike(
+        {
+          postId: entry.postId,
+          liked: entry.liked,
+          likeSets: localLikeSets,
+          now: (input.now ?? Date.now)(),
+        },
+        deps,
+      );
+    } catch {
+      break;
+    }
+    if (outcome.published) {
+      if (outcome.likeSet !== null) result.likeSets.push(outcome.likeSet);
+      kept = kept.filter(
+        (item) =>
+          !(item.postId === entry.postId && item.queuedAt === entry.queuedAt),
+      );
+      store.save(kept);
+      result.flushed.push(entry);
+      continue;
+    }
+    if (outcome.reason === 'invalid-id') {
+      // The contract can never accept this entry: drop it instead of wedging
+      // every later queued like behind it.
+      kept = kept.filter(
+        (item) =>
+          !(item.postId === entry.postId && item.queuedAt === entry.queuedAt),
+      );
+      store.save(kept);
+      continue;
+    }
+    break;
+  }
+  result.remaining = kept.length;
+  return result;
 }
 
 /**
@@ -1664,6 +1969,12 @@ export class FreenetTimelineClient {
   private key: ContractKey | null = null;
   /** Last observed post/like counts per shard label (missing = 0/0). */
   private shardOccupancy = new Map<string, { posts: number; likes: number }>();
+  /** Non-default shards we already asked the live session to subscribe to. */
+  private subscribedShards = new Set<string>();
+  /** Shard contract ids resolved from Rust; `null` = pinned fallback map. */
+  private shardIds: Readonly<Record<string, string>> | null = null;
+  private shardIdsResolved = false;
+  private shardIdsResolving: Promise<void> | null = null;
   /** Resolves the pending `connect()` when the socket opens (or fails). */
   private settleOpen: ((opened: boolean) => void) | null = null;
   /** The in-flight attempt, shared by concurrent callers (never cached). */
@@ -1759,7 +2070,51 @@ export class FreenetTimelineClient {
 
   /** Known shards in read/write order (default shard honours `contractId`). */
   private shardDefinitions(): readonly TimelineShardDefinition[] {
-    return timelineShards(this.contractId);
+    return timelineShards(this.contractId, this.shardIds ?? undefined);
+  }
+
+  /**
+   * Resolve shard contract ids through `freenet_timeline_shard_id` (Tauri
+   * command, `label: Option<String>` → contract id string). Fail-soft: any
+   * label the command cannot answer (unavailable/older build, plain browser)
+   * keeps the pinned fallback map value. Runs once per client.
+   */
+  private async resolveShardIds(): Promise<void> {
+    if (this.shardIdsResolved) return;
+    if (this.shardIdsResolving !== null) return this.shardIdsResolving;
+    const run = (async () => {
+      if (!isTauri()) return;
+      const resolved: Record<string, string> = {};
+      for (const def of this.shardDefinitions()) {
+        resolved[def.label] = def.contractId;
+      }
+      let any = false;
+      for (const def of timelineShards(this.contractId)) {
+        try {
+          const raw = await invoke<string>('freenet_timeline_shard_id', {
+            label: def.label === '' ? null : def.label,
+          });
+          if (typeof raw === 'string' && raw.trim().length > 0) {
+            resolved[def.label] = raw.trim();
+            any = true;
+          }
+        } catch {
+          // Command unavailable: keep the pinned fallback id for this label.
+        }
+      }
+      if (any) {
+        this.shardIds = resolved;
+        trace('home', 'freenet_timeline_shard_ids', {
+          ok: true,
+          shards: Object.keys(resolved).length,
+        });
+      }
+    })().finally(() => {
+      this.shardIdsResolved = true;
+      this.shardIdsResolving = null;
+    });
+    this.shardIdsResolving = run;
+    await run;
   }
 
   /** Snapshot of shard definitions + last-observed occupancy. */
@@ -1892,6 +2247,7 @@ export class FreenetTimelineClient {
     const key = this.buildKey();
     if (key === null) return false;
     await ensureFreenetNodeToken();
+    await this.resolveShardIds();
     const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
 
     const startedAt = Date.now();
@@ -1956,6 +2312,41 @@ export class FreenetTimelineClient {
       this.settleOpen = null;
       if (timer !== null) clearTimeout(timer);
     }
+  }
+
+  /**
+   * Best-effort subscribe to one non-default shard. Serialized on the get
+   * queue (the stdlib matches responses to the oldest outstanding request, so
+   * a subscribe must never race a GET). Failures are traced and ignored.
+   */
+  private requestShardSubscription(def: TimelineShardDefinition): void {
+    if (this.subscribedShards.has(def.label)) return;
+    const api = this.api;
+    const key = this.buildKeyFor(def.contractId);
+    if (api === null || key === null) return;
+    this.subscribedShards.add(def.label);
+    const startedAt = Date.now();
+    const run = this.getQueue.then(async () => {
+      try {
+        await api.subscribe(new SubscribeRequest(key, []));
+        trace('home', 'freenet_ws_subscribe', {
+          ok: true,
+          ms: Date.now() - startedAt,
+          shard: def.label,
+        });
+      } catch (error) {
+        trace('home', 'freenet_ws_subscribe', {
+          ok: false,
+          ms: Date.now() - startedAt,
+          shard: def.label,
+          reason: freenetErrorReason(error),
+        });
+      }
+    });
+    this.getQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   private enqueueGet(key?: ContractKey): Promise<{ state: number[] }> {
@@ -2048,6 +2439,11 @@ export class FreenetTimelineClient {
         break;
       }
       anyOk = true;
+      // A non-default shard that answered ok is hosted: try to subscribe to it
+      // too so its notifications arrive. Fail-soft (serialized on the get
+      // queue); a shard the node cannot subscribe to falls back to the 60 s
+      // re-GET reconciliation.
+      if (def.label.length > 0) this.requestShardSubscription(def);
       this.recordOccupancy(def.label, parsed.state);
       postLists.push(parsed.state.posts);
       likeLists.push(parsed.state.likes);
@@ -2264,6 +2660,7 @@ export class FreenetTimelineClient {
     this.api = null;
     this.key = null;
     this.subscribed = false;
+    this.subscribedShards.clear();
     // The reconciliation interval belongs to a LIVE session: stop it with the
     // session. Each tick is a no-op while offline (`loadState()` returns `[]`
     // once `api` is null, so there is no stray GET), but a surviving timer
@@ -2527,6 +2924,11 @@ export class FreenetTimelineClient {
         }
         return { ok: false, reason: freenetErrorReason(error) };
       }
+      // A write to a non-default shard asks the node to host that shard on the
+      // ring (fire-and-forget, fail-soft).
+      if (candidate.label.length > 0) {
+        requestTimelineContractPut(candidate.label);
+      }
       const saved = await this.verifySaved(post, candidate);
       return { ok: true, shard: candidate, saved };
     }
@@ -2552,6 +2954,9 @@ export class FreenetTimelineClient {
           continue;
         }
         return { ok: false, reason: freenetErrorReason(error) };
+      }
+      if (candidate.label.length > 0) {
+        requestTimelineContractPut(candidate.label);
       }
       const saved = await this.verifyLikeSetSaved(likeSet, candidate);
       return { ok: true, shard: candidate, saved };
@@ -2722,6 +3127,7 @@ export class FreenetTimelineClient {
     this.disposed = true;
     this.listener = null;
     this.subscribed = false;
+    this.subscribedShards.clear();
     this.cancelReconnect();
     this.detachWakeListeners();
     this.stopRefreshLoop();
