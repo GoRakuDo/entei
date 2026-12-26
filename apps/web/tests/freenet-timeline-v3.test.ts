@@ -9,9 +9,11 @@
 import { describe, expect, it, jest } from 'bun:test';
 import {
   FREENET_MAX_LIKES_PER_SET,
+  canonicalLegacyLikeIds,
   mergeLikeSets,
   mergeThreadComments,
   migrateLegacyLikeSet,
+  pruneMigratedLikedIds,
   publishTimelineLike,
   publishTimelineReply,
   repliesByParent,
@@ -316,6 +318,53 @@ describe('publishTimelineLike (desired state, GET-before-sign, mocked)', () => {
     );
     expect(rejected.published).toBe(false);
     expect(rejected.reason).toBe('publish-failed');
+  });
+});
+
+describe('legacy liked-id canonicalization (local row → canonical)', () => {
+  const canonicalIds = { 'local-42': POST_B };
+
+  it('resolves mapped local rows and drops seeds/unpublished rows', () => {
+    expect(
+      canonicalLegacyLikeIds(
+        [POST_A, 'local-42', 'seed-1', 'local-unmapped'],
+        canonicalIds,
+      ),
+    ).toEqual([POST_A, POST_B]);
+    expect(
+      canonicalLegacyLikeIds(['local-bad'], { 'local-bad': 'not-hex' }),
+    ).toEqual([]);
+  });
+
+  it('folds a mapped local-row like into the LikeSet and prunes exactly what was folded', async () => {
+    const client = fakeClient();
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    const legacy = ['local-42', 'local-unmapped'];
+    const result = await publishTimelineLike(
+      {
+        postId: POST_A,
+        liked: true,
+        legacyIds: canonicalLegacyLikeIds(legacy, canonicalIds),
+        likeSets: [],
+        now: 1,
+      },
+      likeDeps({ client, readLikeSets: async () => [], signLikeSet }),
+    );
+    expect(result.published).toBe(true);
+    // The published LikeSet carries both the requested like and the mapped
+    // local row's canonical id folded from the legacy fallback.
+    expect(signLikeSet.mock.calls[0]![0].liked_post_ids).toEqual([
+      POST_A,
+      POST_B,
+    ]);
+    expect(result.likeSet?.liked_post_ids).toContain(POST_B);
+    // Pruning removes exactly the represented ids; the unmapped row stays.
+    expect(pruneMigratedLikedIds(legacy, canonicalIds)).toEqual([
+      'local-unmapped',
+    ]);
   });
 });
 

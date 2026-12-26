@@ -107,6 +107,7 @@ import {
   FREENET_TIMELINE_CONTRACT_ID,
   FreenetTimelineClient,
   createLocalStoragePendingStore,
+  canonicalLegacyLikeIds,
   enqueuePendingFreenetPost,
   freenetPostToTimelinePost,
   isCanonicalPostIdHex,
@@ -115,6 +116,7 @@ import {
   mergeRemotePosts,
   mergeThreadComments,
   migrateLegacyLikeSet,
+  pruneMigratedLikedIds,
   publishTimelineLike,
   publishTimelineReply,
   repliesByParent,
@@ -1452,28 +1454,26 @@ export default function TimelineFeed({
    * the v3 migration carries canonical ids into the LikeSet later.
    */
   const toggleFallbackLike = useCallback(
-    (postId: string, nextLiked: boolean) => {
+    async (postId: string, nextLiked: boolean): Promise<void> => {
       if (isTauri()) {
-        void (async () => {
-          const base = likedIdsRef.current;
-          const next = nextLiked
-            ? base.includes(postId)
-              ? base
-              : [...base, postId]
-            : base.filter((id) => id !== postId);
-          const saved = await writeLikedIdsDb(next);
-          if (!saved) return;
-          likedIdsRef.current = next;
-          setLikedIds(next);
-          pendingSnapshotRef.current = null;
-          pendingLikesRef.current = [];
-          setPendingCount(0);
-          trace('home', 'like_toggle', {
-            postId,
-            liked: next.includes(postId),
-            likes: next.length,
-          });
-        })();
+        const base = likedIdsRef.current;
+        const next = nextLiked
+          ? base.includes(postId)
+            ? base
+            : [...base, postId]
+          : base.filter((id) => id !== postId);
+        const saved = await writeLikedIdsDb(next);
+        if (!saved) return;
+        likedIdsRef.current = next;
+        setLikedIds(next);
+        pendingSnapshotRef.current = null;
+        pendingLikesRef.current = [];
+        setPendingCount(0);
+        trace('home', 'like_toggle', {
+          postId,
+          liked: next.includes(postId),
+          likes: next.length,
+        });
         return;
       }
       const state = readTimelineState();
@@ -1571,9 +1571,13 @@ export default function TimelineFeed({
                     {
                       postId: canonicalId,
                       liked,
-                      // Fold any not-yet-migrated legacy canonical ids into the
-                      // base so a fallback press is never lost or mis-toggled.
-                      legacyIds: likedIdsRef.current,
+                      // Fold any not-yet-migrated legacy ids into the base using
+                      // the same canonicalization map as migration/pruning, so
+                      // a fallback press on a published local row is not lost.
+                      legacyIds: canonicalLegacyLikeIds(
+                        likedIdsRef.current,
+                        canonicalIdsRef.current,
+                      ),
                       likeSets: likeSetsRef.current,
                       now: Date.now(),
                     },
@@ -1587,15 +1591,14 @@ export default function TimelineFeed({
             if (result.published) {
               if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
               clearLikeOverride(postId);
-              // Every canonical legacy id was folded into the LikeSet above, so
-              // prune them from the local fallback store on both runtimes.
-              const cleaned = likedIdsRef.current.filter(
-                (id) =>
-                  !isCanonicalPostIdHex(id) &&
-                  canonicalIdsRef.current[id] === undefined,
+              // Prune exactly the legacy ids that were folded into the LikeSet
+              // above (canonical ids + mapped local rows) on both runtimes.
+              const remaining = pruneMigratedLikedIds(
+                likedIdsRef.current,
+                canonicalIdsRef.current,
               );
-              if (cleaned.length !== likedIdsRef.current.length) {
-                applyLikedIds(cleaned);
+              if (remaining.length !== likedIdsRef.current.length) {
+                applyLikedIds(remaining);
               }
               trace('home', 'freenet_like_publish', {
                 postId,
@@ -1610,17 +1613,17 @@ export default function TimelineFeed({
                 reason: result.reason ?? 'unknown',
               });
               clearLikeOverride(postId);
-              toggleFallbackLike(postId, liked);
+              await toggleFallbackLike(postId, liked);
             }
           })
-          .catch((error: unknown) => {
+          .catch(async (error: unknown) => {
             // Keep the queue usable after an unexpected failure and restore the UI.
             trace('home', 'freenet_like_publish_failed', {
               postId,
               reason: error instanceof Error ? error.message : String(error),
             });
             clearLikeOverride(postId);
-            toggleFallbackLike(postId, likeDesiredRef.current[postId] ?? nextLiked);
+            await toggleFallbackLike(postId, nextLiked);
           })
           .finally(() => {
             markLikeBusy(postId, false);
@@ -1630,7 +1633,7 @@ export default function TimelineFeed({
       }
       const state = isTauri() ? null : readTimelineState();
       const merged = mergeLikedIds(likedIdsRef.current, state?.likedIds ?? []);
-      toggleFallbackLike(postId, !merged.includes(postId));
+      void toggleFallbackLike(postId, !merged.includes(postId));
     },
     [
       author?.authorId,
@@ -1823,11 +1826,10 @@ export default function TimelineFeed({
       .then(async () => {
         const client = freenetRef.current;
         if (client === null) return;
-        const canonicalLegacy = migratable
-          .map((id) =>
-            isCanonicalPostIdHex(id) ? id : (canonicalIdsRef.current[id] ?? null),
-          )
-          .filter((id): id is string => id !== null);
+        const canonicalLegacy = canonicalLegacyLikeIds(
+          likedIdsRef.current,
+          canonicalIdsRef.current,
+        );
         const result = await migrateLegacyLikeSet(
           {
             legacyIds: canonicalLegacy,
@@ -1843,9 +1845,9 @@ export default function TimelineFeed({
         );
         if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
         if (result.migrated) {
-          const remaining = likedIdsRef.current.filter(
-            (id) =>
-              !isCanonicalPostIdHex(id) && canonicalIdsRef.current[id] === undefined,
+          const remaining = pruneMigratedLikedIds(
+            likedIdsRef.current,
+            canonicalIdsRef.current,
           );
           if (remaining.length !== likedIdsRef.current.length) {
             applyLikedIds(remaining);

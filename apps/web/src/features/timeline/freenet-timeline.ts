@@ -853,6 +853,48 @@ function canonicalLikedIds(ids: readonly string[]): string[] {
 }
 
 /**
+ * Canonicalize the legacy local liked-id list using the local-id → canonical
+ * post-id map: canonical ids pass through, mapped local row ids resolve to
+ * their canonical id, and anything else (dev seeds, unpublished local rows) is
+ * dropped. Shared by like publish (legacy fold) and migration so the set that
+ * is folded into the LikeSet is exactly the set pruned from the local store.
+ */
+export function canonicalLegacyLikeIds(
+  legacyIds: readonly string[],
+  canonicalIds: Readonly<Record<string, string>>,
+): string[] {
+  const resolved = new Set<string>();
+  for (const id of legacyIds) {
+    if (isCanonicalPostIdHex(id)) {
+      resolved.add(id);
+      continue;
+    }
+    const mapped = canonicalIds[id];
+    if (mapped !== undefined && isCanonicalPostIdHex(mapped)) {
+      resolved.add(mapped);
+    }
+  }
+  return [...resolved].sort();
+}
+
+/**
+ * Legacy liked ids that are now represented in the v3 LikeSet and can be
+ * pruned from the local fallback store (canonical ids and mapped local rows).
+ */
+export function pruneMigratedLikedIds(
+  legacyIds: readonly string[],
+  canonicalIds: Readonly<Record<string, string>>,
+): string[] {
+  const represented = new Set(canonicalLegacyLikeIds(legacyIds, canonicalIds));
+  return legacyIds.filter((id) => {
+    if (isCanonicalPostIdHex(id)) return false;
+    const mapped = canonicalIds[id];
+    if (mapped !== undefined && isCanonicalPostIdHex(mapped)) return false;
+    return !represented.has(id);
+  });
+}
+
+/**
  * Publish this identity's LikeSet so `postId` is in the DESIRED state
  * (`liked: true` = add, `liked: false` = remove). The base is the contract's
  * current winning set (GET before signing) union any not-yet-migrated legacy
