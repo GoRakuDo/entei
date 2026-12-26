@@ -17,7 +17,11 @@ import {
 import {
   FREENET_MAX_AUTHOR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
+  FREENET_MAX_LIKED_POST_ID_BYTES,
+  FREENET_MAX_LIKES_PER_SET,
+  FREENET_MAX_LIKE_SETS,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_PARENT_BYTES,
   FREENET_MAX_PUBKEY_HEX_BYTES,
   FREENET_MAX_SIG_HEX_BYTES,
   FREENET_REMOTE_AVATAR,
@@ -32,9 +36,12 @@ import {
   freenetErrorReason,
   freenetPostToTimelinePost,
   freenetReconnectDelay,
+  isCanonicalPostIdHex,
   mergeFeedPosts,
   mergeRemotePosts,
   parseFreenetState,
+  parseFreenetTimelineState,
+  parseSignedFreenetLikeSet,
   parseSignedFreenetPost,
   readPendingFreenetPublishes,
   resolveFreenetTimelineWsUrl,
@@ -42,6 +49,7 @@ import {
   type FreenetConnection,
   type FreenetConnectionFactory,
   type FreenetConnectionStatus,
+  type FreenetLikeSet,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
@@ -84,6 +92,7 @@ const post = (over: Partial<FreenetPost> = {}): FreenetPost => ({
   handle: '@yosia',
   message: 'Freenet実証テスト',
   created_at: 1_766_100_000_000,
+  parent: null,
   // Hex `VerifyingKeySet::to_bytes()` (76 chars for Ed25519) and
   // `SignatureSet::to_bytes()` (140 chars). The JS layer never verifies the
   // cryptography — it only checks shape and caps, exactly as the contract does.
@@ -92,9 +101,23 @@ const post = (over: Partial<FreenetPost> = {}): FreenetPost => ({
   ...over,
 });
 
+const likeSet = (over: Partial<FreenetLikeSet> = {}): FreenetLikeSet => ({
+  author: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  liked_post_ids: ['a'.repeat(64)],
+  updated_at: 1_766_100_000_000,
+  version: 1,
+  pubkey: 'aa'.repeat(38),
+  sig: 'bb'.repeat(70),
+  ...over,
+});
+
+/** Wrap posts/likes in the v3 state envelope. */
+const stateBytes = (posts: unknown[], likes: unknown[] = []): number[] =>
+  encode(JSON.stringify({ posts, likes }));
+
 describe('parseFreenetState', () => {
-  it('returns an empty list for the empty contract state', () => {
-    expect(parseFreenetState(encode('[]'))).toEqual([]);
+  it('returns an empty list for the empty v3 contract state', () => {
+    expect(parseFreenetState(stateBytes([]))).toEqual([]);
   });
 
   it('returns an empty list for missing bytes', () => {
@@ -103,10 +126,8 @@ describe('parseFreenetState', () => {
     expect(parseFreenetState([])).toEqual([]);
   });
 
-  it('parses a single post', () => {
-    expect(parseFreenetState(encode(JSON.stringify([post()])))).toEqual([
-      post(),
-    ]);
+  it('parses posts out of the v3 state envelope', () => {
+    expect(parseFreenetState(stateBytes([post()]))).toEqual([post()]);
   });
 
   it('parses multiple posts and keeps their order', () => {
@@ -114,21 +135,24 @@ describe('parseFreenetState', () => {
       post({ id: 'smoke-2', message: 'JSからの投稿' }),
       post(),
     ];
-    expect(parseFreenetState(encode(JSON.stringify(state)))).toEqual(state);
+    expect(parseFreenetState(stateBytes(state))).toEqual(state);
   });
 
-  it('accepts a bare object (the delta shape) as a one-post state', () => {
-    expect(parseFreenetState(encode(JSON.stringify(post())))).toEqual([post()]);
+  it('rejects the retired v2 bare array and bare post object', () => {
+    // v2 stored a bare array of posts / sent a bare post delta. The v3 contract
+    // rotates the key and only emits the object envelope.
+    expect(parseFreenetState(encode(JSON.stringify([post()])))).toEqual([]);
+    expect(parseFreenetState(encode(JSON.stringify(post())))).toEqual([]);
   });
 
   it('returns an empty list for broken JSON', () => {
-    expect(parseFreenetState(encode('[{not json'))).toEqual([]);
+    expect(parseFreenetState(encode('{not json'))).toEqual([]);
     expect(parseFreenetState(encode('null'))).toEqual([]);
     expect(parseFreenetState(encode('"a string"'))).toEqual([]);
   });
 
   it('strips the NUL padding some node payloads carry', () => {
-    const padded = encode(`${JSON.stringify([post()])}\u0000\u0000`);
+    const padded = encode(`${JSON.stringify({ posts: [post()], likes: [] })}\u0000\u0000`);
     expect(parseFreenetState(padded)).toEqual([post()]);
   });
 
@@ -145,34 +169,29 @@ describe('parseFreenetState', () => {
       null,
       'nope',
     ];
-    expect(parseFreenetState(encode(JSON.stringify(state)))).toEqual([valid]);
+    expect(parseFreenetState(stateBytes(state))).toEqual([valid]);
   });
 
   it('rejects the pre-signature wire format (missing handle/pubkey/sig)', () => {
-    // The old contract stored `{id, author, message, created_at}`. Those posts
-    // are unverifiable, so the client drops them instead of showing them.
     const legacy = {
       id: 'smoke-1',
       author: '@yosia',
       message: 'old format',
       created_at: 1_766_100_000_000,
     };
-    expect(parseFreenetState(encode(JSON.stringify([legacy])))).toEqual([]);
+    expect(parseFreenetState(stateBytes([legacy]))).toEqual([]);
     expect(
-      parseFreenetState(encode(JSON.stringify([{ ...post(), sig: '' }]))),
+      parseFreenetState(stateBytes([{ ...post(), sig: '' }])),
     ).toEqual([]);
     expect(
-      parseFreenetState(encode(JSON.stringify([{ ...post(), pubkey: '' }]))),
+      parseFreenetState(stateBytes([{ ...post(), pubkey: '' }])),
     ).toEqual([]);
     expect(
-      parseFreenetState(encode(JSON.stringify([{ ...post(), handle: '' }]))),
+      parseFreenetState(stateBytes([{ ...post(), handle: '' }])),
     ).toEqual([]);
   });
 
   it('rejects a post that exceeds the contract byte caps instead of truncating it', () => {
-    // A signed post cannot be truncated client-side: cutting the message would
-    // display text no signature covers. The contract rejects over-cap deltas
-    // fail-closed, so the client drops the post the same way.
     const overCap = [
       post({ id: 'long-message', message: 'あ'.repeat(FREENET_MAX_MESSAGE_BYTES / 3 + 1) }),
       post({ id: 'long-handle', handle: 'a'.repeat(FREENET_MAX_HANDLE_BYTES + 1) }),
@@ -180,7 +199,7 @@ describe('parseFreenetState', () => {
       post({ id: 'long-pubkey', pubkey: 'aa'.repeat(FREENET_MAX_PUBKEY_HEX_BYTES / 2 + 1) }),
       post({ id: 'long-sig', sig: 'bb'.repeat(FREENET_MAX_SIG_HEX_BYTES / 2 + 1) }),
     ];
-    expect(parseFreenetState(encode(JSON.stringify(overCap)))).toEqual([]);
+    expect(parseFreenetState(stateBytes(overCap))).toEqual([]);
   });
 
   it('rejects malformed pubkey/sig hex and keeps valid posts', () => {
@@ -191,7 +210,65 @@ describe('parseFreenetState', () => {
       post({ id: 'upper-hex', pubkey: 'AA'.repeat(38) }),
       post({ id: 'not-hex', pubkey: 'zz'.repeat(38) }),
     ];
-    expect(parseFreenetState(encode(JSON.stringify(state)))).toEqual([good]);
+    expect(parseFreenetState(stateBytes(state))).toEqual([good]);
+  });
+
+  it('accepts a reply with a canonical parent id and maps parentId', () => {
+    const parent = 'c'.repeat(64);
+    const reply = post({ id: 'd'.repeat(64), parent, message: 'reply' });
+    expect(parseFreenetState(stateBytes([reply]))).toEqual([reply]);
+    expect(freenetPostToTimelinePost(reply).parentId).toBe(parent);
+    // Top-level posts carry no parentId field.
+    expect('parentId' in freenetPostToTimelinePost(post())).toBe(false);
+  });
+
+  it('rejects malformed reply parents and self-parents', () => {
+    const bad = [
+      post({ parent: 'not-a-post-id' }),
+      post({ parent: 'A'.repeat(64) }),
+      post({ parent: 'a'.repeat(63) }),
+      post({ parent: 'a'.repeat(65) }),
+      post({ id: 'e'.repeat(64), parent: 'e'.repeat(64) }),
+    ];
+    expect(parseFreenetState(stateBytes(bad))).toEqual([]);
+    // An empty string is top-level, normalized to null.
+    expect(parseFreenetState(stateBytes([post({ parent: '' })]))).toEqual([
+      post({ parent: null }),
+    ]);
+  });
+
+  it('parses the likes collection of the v3 state', () => {
+    const parsed = parseFreenetTimelineState(stateBytes([post()], [likeSet()]));
+    expect(parsed.posts).toEqual([post()]);
+    expect(parsed.likes).toEqual([likeSet()]);
+  });
+
+  it('drops only invalid like sets', () => {
+    const good = likeSet();
+    const likes = [
+      good,
+      likeSet({ author: '' }),
+      likeSet({ liked_post_ids: ['a'.repeat(64), 'a'.repeat(64)] }),
+      likeSet({ liked_post_ids: ['b'.repeat(64), 'a'.repeat(64)] }),
+      likeSet({ liked_post_ids: ['not-hex'] }),
+      likeSet({ liked_post_ids: ['A'.repeat(64)] }),
+      likeSet({ updated_at: Number.NaN }),
+      likeSet({ version: -1 }),
+      likeSet({ sig: '' }),
+      null,
+      'nope',
+    ];
+    expect(parseFreenetTimelineState(stateBytes([], likes)).likes).toEqual([good]);
+  });
+
+  it('rejects like sets over the entry cap and empty-string parents', () => {
+    const tooMany = Array.from({ length: FREENET_MAX_LIKES_PER_SET + 1 }, (_, i) =>
+      i.toString(16).padStart(64, '0'),
+    );
+    expect(parseFreenetTimelineState(stateBytes([], [likeSet({ liked_post_ids: tooMany })])).likes).toEqual([]);
+    expect(parseSignedFreenetLikeSet(likeSet({ liked_post_ids: tooMany }))).toBeNull();
+    expect(isCanonicalPostIdHex('a'.repeat(64))).toBe(true);
+    expect(isCanonicalPostIdHex('a'.repeat(63))).toBe(false);
   });
 });
 
@@ -209,6 +286,8 @@ describe('freenetPostToTimelinePost', () => {
       avatar: FREENET_REMOTE_AVATAR,
       message: 'Freenet実証テスト',
       createdAt: 1_766_100_000_000,
+      sig: post().sig,
+      pubkey: post().pubkey,
     });
   });
 
@@ -254,6 +333,56 @@ describe('parseSignedFreenetPost (the wire post Rust sign command returns)', () 
 });
 
 describe('mergeRemotePosts', () => {
+  it('breaks same-id ties by handle/sig in the contract order (deterministic)', () => {
+    const base: TimelinePost = {
+      id: 'same-id',
+      authorName: '@aaa',
+      authorHandle: '@aaa',
+      authorId: 'AUTHOR_ID',
+      avatar: FREENET_REMOTE_AVATAR,
+      message: 'same body',
+      createdAt: 1_766_100_000_000,
+      sig: '11'.repeat(70),
+      pubkey: 'aa'.repeat(38),
+    };
+    const higher: TimelinePost = {
+      ...base,
+      authorName: '@zzz',
+      authorHandle: '@zzz',
+      sig: '22'.repeat(70),
+    };
+    const forward = mergeRemotePosts([base], [higher]);
+    const backward = mergeRemotePosts([higher], [base]);
+    expect(forward).toEqual(backward);
+    expect(forward).toHaveLength(1);
+    // Higher handle wins the tie-break, matching the contract's total order.
+    expect(forward[0]?.authorHandle).toBe('@zzz');
+  });
+
+  it('compares the identity id (authorId), not the display handle, first', () => {
+    // Same id, time and message, different identity ids: the contract's
+    // `(created_at, author, ...)` order must pick the greater identity id even
+    // if its display handle is lexicographically smaller.
+    const lowId: TimelinePost = {
+      id: 'same-id',
+      authorName: '@zzz',
+      authorHandle: '@zzz',
+      authorId: 'AAA',
+      avatar: FREENET_REMOTE_AVATAR,
+      message: 'same body',
+      createdAt: 1_766_100_000_000,
+      sig: '11'.repeat(70),
+      pubkey: 'aa'.repeat(38),
+    };
+    const highId: TimelinePost = {
+      ...lowId,
+      authorName: '@aaa',
+      authorHandle: '@aaa',
+      authorId: 'ZZZ',
+    };
+    const merged = mergeRemotePosts([lowId], [highId]);
+    expect(merged[0]?.authorId).toBe('ZZZ');
+  });
   const base: TimelinePost[] = [
     {
       id: 'a',
@@ -600,13 +729,14 @@ describe('extractUpdateBytes', () => {
 
 describe('constants', () => {
   it('pins the published contract instance id', () => {
-    // Rotated with the v2 contract (POST_DOMAIN v1 → v2): a code change rotates
-    // the key (docs §6.4, §10.6). The old keys were
-    // `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`,
-    // `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` and
-    // `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`; all are retired.
+    // Rotated with the v3 contract (POST_DOMAIN v2 → v3, reply parent + like
+    // sets): a code change rotates the key (docs §6.4, §10.15). The old keys
+    // were `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`,
+    // `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`,
+    // `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` and
+    // `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`; all are retired.
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi',
+      'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
     );
   });
 
@@ -618,6 +748,10 @@ describe('constants', () => {
     expect(FREENET_MAX_HANDLE_BYTES).toBe(64);
     expect(FREENET_MAX_PUBKEY_HEX_BYTES).toBe(128);
     expect(FREENET_MAX_SIG_HEX_BYTES).toBe(512);
+    expect(FREENET_MAX_PARENT_BYTES).toBe(64);
+    expect(FREENET_MAX_LIKES_PER_SET).toBe(200);
+    expect(FREENET_MAX_LIKE_SETS).toBe(200);
+    expect(FREENET_MAX_LIKED_POST_ID_BYTES).toBe(64);
   });
 
   it('matches the caps the contract source actually declares', () => {
@@ -629,6 +763,10 @@ describe('constants', () => {
     expect(FREENET_MAX_HANDLE_BYTES).toBe(rustConstant('MAX_HANDLE_BYTES'));
     expect(FREENET_MAX_PUBKEY_HEX_BYTES).toBe(rustConstant('MAX_PUBKEY_HEX_BYTES'));
     expect(FREENET_MAX_SIG_HEX_BYTES).toBe(rustConstant('MAX_SIG_HEX_BYTES'));
+    expect(FREENET_MAX_PARENT_BYTES).toBe(rustConstant('MAX_PARENT_BYTES'));
+    expect(FREENET_MAX_LIKES_PER_SET).toBe(rustConstant('MAX_LIKES_PER_SET'));
+    expect(FREENET_MAX_LIKE_SETS).toBe(rustConstant('MAX_LIKE_SETS'));
+    expect(FREENET_MAX_LIKED_POST_ID_BYTES).toBe(rustConstant('MAX_LIKED_POST_ID_BYTES'));
     expect(TIMELINE_POST_MAX_BYTES).toBe(FREENET_MAX_MESSAGE_BYTES);
   });
 
@@ -707,9 +845,11 @@ function scriptedNode(options: {
   failUpdates?: number;
   failSubscribes?: number;
   posts?: FreenetPost[];
+  likes?: FreenetLikeSet[];
 } = {}) {
   const sockets: ScriptedSocket[] = [];
   const posts = [...(options.posts ?? [])];
+  const likes = [...(options.likes ?? [])];
   const failAttempts = options.failAttempts ?? 0;
   let updatesToFail = options.failUpdates ?? 0;
   let subscribesToFail = options.failSubscribes ?? 0;
@@ -730,7 +870,7 @@ function scriptedNode(options: {
     return {
       get: async () => {
         socket.getCalls += 1;
-        return { state: encode(JSON.stringify(posts)) };
+        return { state: encode(JSON.stringify({ posts, likes })) };
       },
       subscribe: async () => {
         socket.subscribeCalls += 1;
@@ -745,16 +885,32 @@ function scriptedNode(options: {
           updatesToFail -= 1;
           throw new Error('contract rejected delta');
         }
-        // Mirror the contract: a delta is a bare post object, merged by id.
+        // Mirror the v3 contract: a delta is the `{ posts, likes }` envelope,
+        // posts merged by id, like sets LWW per author by (updated_at, version).
         // `UpdateT` stores the UpdateData in `data` (`update` is not a field).
         const delta = (
           request as { data?: { updateData?: { delta?: number[] } } }
         ).data?.updateData?.delta;
         if (Array.isArray(delta)) {
-          const post = JSON.parse(
+          const payload = JSON.parse(
             new TextDecoder().decode(Uint8Array.from(delta)),
-          ) as FreenetPost;
-          if (!posts.some((item) => item.id === post.id)) posts.push(post);
+          ) as { posts?: FreenetPost[]; likes?: FreenetLikeSet[] };
+          for (const post of payload.posts ?? []) {
+            if (!posts.some((item) => item.id === post.id)) posts.push(post);
+          }
+          for (const incoming of payload.likes ?? []) {
+            const index = likes.findIndex((item) => item.author === incoming.author);
+            if (index === -1) {
+              likes.push(incoming);
+            } else {
+              const current = likes[index] as FreenetLikeSet;
+              const newer =
+                incoming.version > current.version ||
+                (incoming.version === current.version &&
+                  incoming.updated_at >= current.updated_at);
+              if (newer) likes[index] = incoming;
+            }
+          }
         }
         return { summary: [] };
       },
@@ -763,7 +919,7 @@ function scriptedNode(options: {
       },
     } as unknown as FreenetConnection;
   };
-  return { sockets, posts, factory };
+  return { sockets, posts, likes, factory };
 }
 
 /** A stand-in for `window` so the wake listeners can be observed and fired. */
@@ -813,6 +969,7 @@ describe('FreenetTimelineClient — reconnect loop', () => {
       failUpdates?: number;
       failSubscribes?: number;
       posts?: FreenetPost[];
+      likes?: FreenetLikeSet[];
     } = {},
   ) {
     const node = scriptedNode(options);
@@ -983,6 +1140,40 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     // A fresh publish now goes straight out and is verified by GET.
     expect(await client.publishPost(post({ id: 'online-1' }))).toBe(true);
     expect(sockets[1]?.updateCalls).toBe(2);
+  });
+
+  it('publishes a like set and verifies the exact revision is stored', async () => {
+    const { client, sockets, likes } = build();
+    expect(await client.subscribe(() => {})).toBe(true);
+    const first = likeSet({ liked_post_ids: ['a'.repeat(64)], updated_at: 100, version: 1 });
+    expect(await client.publishLikeSet(first)).toBe(true);
+    expect(likes).toEqual([first]);
+    // Unlike: the next revision replaces the same author's record.
+    const second = likeSet({ liked_post_ids: [], updated_at: 200, version: 2 });
+    expect(await client.publishLikeSet(second)).toBe(true);
+    expect(likes).toEqual([second]);
+    expect(sockets[0]?.updateCalls).toBe(2);
+  });
+
+  it('publishLikeSet fails verification when the node kept an older version', async () => {
+    const { client, sockets } = build({
+      likes: [likeSet({ version: 5, updated_at: 100 })],
+    });
+    expect(await client.subscribe(() => {})).toBe(true);
+    // Version 4 is older than the stored version 5: the node LWW keeps v5, so
+    // the verify GET must not report success for the rejected revision.
+    expect(
+      await client.publishLikeSet(likeSet({ version: 4, updated_at: 999 })),
+    ).toBe(false);
+    expect(sockets[0]?.updateCalls).toBe(1);
+  });
+
+  it('returns false for a like set published while offline (not queued)', async () => {
+    const { client } = build({ failAttempts: 1 });
+    expect(await client.subscribe(() => {})).toBe(false);
+    expect(
+      await client.publishLikeSet(likeSet({ updated_at: 100, version: 1 })),
+    ).toBe(false);
   });
 
   it('queues a post whose update the node rejected, and flushes it after reconnect', async () => {
@@ -1276,7 +1467,7 @@ describe('FreenetTimelineClient — reconnect loop', () => {
       // still null — a synchronous-only fake hid that and the client sat offline.
       setTimeout(() => handler.onOpen(), 0);
       return {
-        get: async () => ({ state: encode(JSON.stringify(posts)) }),
+        get: async () => ({ state: stateBytes(posts) }),
         subscribe: async () => {},
         update: async () => ({ summary: [] }),
         disconnect: async () => {},

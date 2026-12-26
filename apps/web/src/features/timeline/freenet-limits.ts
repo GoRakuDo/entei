@@ -32,6 +32,18 @@ export const FREENET_MAX_PUBKEY_HEX_BYTES = 128;
 /** Contract cap for the hex `sig` (`MAX_SIG_HEX_BYTES`). */
 export const FREENET_MAX_SIG_HEX_BYTES = 512;
 
+/** Contract cap for a reply parent id (`MAX_PARENT_BYTES`) — 64 lowercase hex. */
+export const FREENET_MAX_PARENT_BYTES = 64;
+
+/** Contract cap for one LikeSet's `liked_post_ids` (`MAX_LIKES_PER_SET`). */
+export const FREENET_MAX_LIKES_PER_SET = 200;
+
+/** Contract cap for stored LikeSets (`MAX_LIKE_SETS`), one per identity. */
+export const FREENET_MAX_LIKE_SETS = 200;
+
+/** Length of one canonical post id (`MAX_LIKED_POST_ID_BYTES`) in bytes. */
+export const FREENET_MAX_LIKED_POST_ID_BYTES = 64;
+
 /**
  * Contract cap for the DECODED avatar (`MAX_AVATAR_BYTES`) of a profile state.
  *

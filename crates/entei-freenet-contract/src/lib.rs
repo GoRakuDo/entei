@@ -1,78 +1,93 @@
-//! Entei Freenet timeline contract — convergent P2P post grow-set.
+//! Entei Freenet timeline contract — convergent P2P post + like grow-set (v3).
 //!
 //! One contract instance is the whole public timeline. Every peer publishes the
 //! same contract key (derived from this code hash + empty parameters), so any
 //! node can read, update, and gossip the timeline without a central server.
 //!
+//! ## v3 scope (docs/FREENET_SOCIAL_TIMELINE.md §10.15)
+//!
+//! v3 makes **replies** and **likes** shareable across devices:
+//!
+//! - a reply is a normal [`EnteiPost`] carrying `parent: Option<String>` (the
+//!   parent post's canonical id); `None` / empty string = top-level post.
+//!   The parent participates in the canonical id AND the signed payload, so a
+//!   peer cannot re-parent a signed reply.
+//! - a like is **not** a grow-set entry (an unlike has to be expressible), so
+//!   each identity maintains ONE [`LikeSet`] (`{ author, liked_post_ids,
+//!   updated_at, version, pubkey, sig }`) and replicas keep the newest record
+//!   per author by last-write-wins. The PRIMARY LWW key is the monotonic
+//!   `version` (not the client clock); `updated_at` is display metadata and
+//!   only a secondary tie-break, so a skewed clock can neither freeze an
+//!   identity nor let a far-future timestamp evict someone else.
+//!
+//! There is no backward compatibility with v2: the wire shape and the signing
+//! domain changed, which rotates the contract key (BLAKE3 of the code hash).
+//!
 //! ## State
 //!
-//! State is a bare JSON array of [`EnteiPost`] — newest-first, at most
-//! [`MAX_POSTS`] entries:
+//! State is one JSON object holding both sets:
 //!
 //! ```json
-//! [{
-//!   "id":"<hex: blake3(author || created_at_be || message)>",
-//!   "author":"<base58(key_set_id(\"entei identity v1\", keys))>",
-//!   "handle":"@yosia",
-//!   "message":"...",
-//!   "created_at":1730000000000,
-//!   "pubkey":"<hex: VerifyingKeySet::to_bytes()>",
-//!   "sig":"<hex: SignatureSet::to_bytes()>"
-//! }]
+//! {
+//!   "posts": [{
+//!     "id":"<hex: blake3(author ‖ created_at_be ‖ len(parent) ‖ parent ‖ message)>",
+//!     "author":"<base58(key_set_id(\"entei identity v1\", keys))>",
+//!     "handle":"@yosia",
+//!     "message":"...",
+//!     "created_at":1730000000000,
+//!     "parent":null,
+//!     "pubkey":"<hex: VerifyingKeySet::to_bytes()>",
+//!     "sig":"<hex: SignatureSet::to_bytes()>"
+//!   }],
+//!   "likes": [{
+//!     "author":"<base58(key_set_id(\"entei identity v1\", keys))>",
+//!     "liked_post_ids":["<64 lowercase hex canonical post id>", "..."],
+//!     "updated_at":1730000000000,
+//!     "version":1,
+//!     "pubkey":"<hex: VerifyingKeySet::to_bytes()>",
+//!     "sig":"<hex: SignatureSet::to_bytes()>"
+//!   }]
+//! }
 //! ```
 //!
-//! `created_at` is epoch **milliseconds** (what the client sends and what
-//! `TimelinePost.createdAt` holds). The number is only ever compared with other
-//! `created_at` values, so the unit matters for ordering humans expect, not for
-//! trust: any consistent unit would converge, but milliseconds is the one on the
-//! wire. (An earlier revision of this doc said "seconds" while the client sent
-//! milliseconds; the code was always milliseconds and the doc was wrong.)
-//!
-//! ## Identity (docs/FREENET_SOCIAL_TIMELINE.md §10.3)
-//!
-//! Every post carries its author's verifying-key set (`pubkey`, hex) and a
-//! signature over the canonical payload built by [`post_signing_payload`]
-//! (`sig`, hex). `author` is no longer a free-form name: it is the base58 of
-//! [`freenet_crypto::key_set_id`] over the `b"entei identity v1"` domain, so the
-//! contract can recompute it from `pubkey` and reject a mismatch. The display
-//! name lives in the signed `handle` field.
-//!
-//! [`post_signing_payload`] is the ONE canonicalization: the contract verifies
-//! with it and `src-tauri` signs with it, so the two can never disagree (the
-//! JS layer never builds a payload itself).
+//! `created_at` / `updated_at` are epoch **milliseconds** (what the client
+//! sends). They are only compared with other timestamps for ordering, never
+//! trusted as wall-clock truth.
 //!
 //! ## Delta
 //!
-//! A delta is either a single post object or an array of posts (`parse_posts`
-//! accepts both, so a full-state sync and a one-post delta share one code path).
-//! A delta that carries a post without the signature fields (the old v1 wire
-//! format) fails to deserialize and is rejected — there is no grace period,
-//! because adding the signature rotates the contract key anyway.
+//! A delta uses the SAME envelope as state, with either array omitted when
+//! empty: `{"posts":[post]}` for one post/reply, `{"likes":[like_set]}` for one
+//! like set. `validate_delta` applies the same validation and caps as
+//! `validate_state` and fails closed on any invalid entry.
 //!
 //! ## Convergence
 //!
-//! `update_state` is an idempotent commutative monoid over the post set:
+//! `update_state` is an idempotent commutative monoid over the post set and the
+//! like-set map:
 //!
-//! 1. **dedup by `id`** (grow-set, like Raven's `user-shard`);
-//! 2. when two *different* bodies claim the same `id`, the winner is chosen by
-//!    the total order `(created_at, author, message)` — a pure function of the
-//!    two records, never of arrival order, so replicas cannot diverge;
-//! 3. sort by `(created_at, id)` descending and truncate to [`MAX_POSTS`].
+//! 1. **posts**: dedup by `id` (deterministic winner `(created_at, author,
+//!    message, parent, handle, sig, pubkey)` when two bodies share an id —
+//!    including a differing `handle`/`sig`), sort by `(created_at, id)`
+//!    descending and truncate to [`MAX_POSTS`].
+//! 2. **likes**: dedup by `author` (LWW winner `(version, updated_at,
+//!    liked_post_ids, sig)` — `version` is the primary key, a pure function of
+//!    the two records), sort by `(version, updated_at, author)` descending and
+//!    truncate to [`MAX_LIKE_SETS`].
 //!
-//! Order-independence and idempotence hold because steps 1–3 are all functions
-//! of the merged *set*, not of the sequence it was folded in.
-
-// MSVC prints "Creating library … .dll.lib / .dll.exp" for the cdylib
-// artifact; Rust surfaces that stdout as a warning. Informational only.
-#![allow(linker_messages)]
+//! `summarize_state` carries a content digest for each post AND each like set,
+//! so `get_state_delta` also re-sends a record whose id matches but whose body
+//! (e.g. a differing signed `handle`) does not.
+//!
+//! Order-independence and idempotence hold because both normalizations are
+//! functions of the merged sets, not of arrival order.
 
 use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Retention window: the newest N posts survive. Raven's user-shard policy
-/// (~200) applied to a single shared timeline.
+/// Retention window for posts (top-level + replies): the newest N survive.
 pub const MAX_POSTS: usize = 200;
 
 /// Upper bound on a post body, in UTF-8 **bytes**.
@@ -84,11 +99,7 @@ pub const MAX_POSTS: usize = 200;
 ///
 /// `360` is the client's per-post budget too
 /// (`TIMELINE_POST_MAX_BYTES` in `apps/web/src/features/timeline/`), so the
-/// composer and this contract measure the same thing in the same unit: a post
-/// the author can finish writing is exactly a post the network stores. The
-/// client still truncates to this byte budget before publishing (see
-/// `normalizePost`), so a normal post never reaches the rejection path; the
-/// limit exists to bound a hostile or buggy peer, not to police the composer.
+/// composer and this contract measure the same thing in the same unit.
 pub const MAX_MESSAGE_BYTES: usize = 360;
 
 /// Upper bound on an `author` string (the base58 key-set id), in UTF-8 bytes.
@@ -99,36 +110,46 @@ pub const MAX_AUTHOR_BYTES: usize = 64;
 pub const MAX_HANDLE_BYTES: usize = 64;
 
 /// Upper bound on the hex-encoded verifying-key set (`pubkey`), in bytes.
-/// Ed25519 alone is 38 bytes → 76 hex chars; 128 leaves room for the tagged
-/// encoding's header without letting a peer stuff arbitrary bytes into state.
 pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
-/// Ed25519 alone is 70 bytes → 140 hex chars; 512 leaves headroom for a future
-/// hybrid (Ed25519 + ML-DSA-65 is 3,385 bytes, which a rotation would raise
-/// this cap for along with [`REQUIRED_ALGS`]).
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
-/// The signature algorithms this contract requires for every post (v1: Ed25519
-/// only). Raising this to a hybrid set is a deliberate wire change that rotates
-/// the contract key (docs §10.2, §10.8).
+/// Length of a canonical post id in hex (`blake3` 32 bytes → 64 chars). A
+/// reply's `parent` and every entry of a [`LikeSet::liked_post_ids`] must
+/// match exactly this shape.
+pub const MAX_PARENT_BYTES: usize = 64;
+
+/// Upper bound on `liked_post_ids` entries in one [`LikeSet`].
+pub const MAX_LIKES_PER_SET: usize = 200;
+
+/// Upper bound on [`LikeSet`] entries stored in state (one per identity).
+/// Older sets are pruned by `(updated_at, version, author)` when exceeded.
+pub const MAX_LIKE_SETS: usize = 200;
+
+/// Length of one canonical post id referenced by a [`LikeSet`], in bytes.
+pub const MAX_LIKED_POST_ID_BYTES: usize = 64;
+
+/// The signature algorithms this contract requires for every post and like set
+/// (Ed25519 only). Raising this to a hybrid set is a deliberate wire change
+/// that rotates the contract key (docs §10.2, §10.8).
 pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
 
 /// Domain for the author id (`author = base58(key_set_id(this, keys))`).
 pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
 
-/// Domain for the post signature (see [`post_signing_payload`]).
-///
-/// v2 rotates the contract key (BLAKE3(code_hash) is baked into the instance
-/// id): the v1 timeline accumulated a debug probe post, and a grow-set contract
-/// has no delete operation, so v2 is a fresh, empty timeline that accepts only
-/// re-signed posts.
-pub const POST_DOMAIN: &[u8] = b"entei timeline post v2";
+/// Domain for the post signature (see [`post_signing_payload`]). v3 adds the
+/// reply `parent` field and the like-set collection, so the key rotates.
+pub const POST_DOMAIN: &[u8] = b"entei timeline post v3";
 
-/// One timeline post, exactly as it travels over the wire.
+/// Domain for the like-set signature (see [`like_set_signing_payload`]).
+pub const LIKE_SET_DOMAIN: &[u8] = b"entei timeline likes v3";
+
+/// One timeline post (or reply), exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnteiPost {
-    /// Canonical identity: hex of `blake3(author ‖ created_at_be ‖ message)`.
+    /// Canonical identity: hex of
+    /// `blake3(author ‖ created_at_be ‖ u32be len(parent) ‖ parent ‖ message)`.
     /// Derived by [`canonical_post_id`] — the contract recomputes it and
     /// rejects anything else, so two peers can never disagree on a post's id.
     pub id: String,
@@ -144,6 +165,9 @@ pub struct EnteiPost {
     /// Unix epoch **milliseconds** (client clock). Used only for ordering, never
     /// for trust.
     pub created_at: u64,
+    /// Parent post's canonical id for a reply; `None` / empty string = top-level.
+    #[serde(default)]
+    pub parent: Option<String>,
     /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding), at most
     /// [`MAX_PUBKEY_HEX_BYTES`] bytes.
     pub pubkey: String,
@@ -152,24 +176,123 @@ pub struct EnteiPost {
     pub sig: String,
 }
 
+/// One identity's like state. Exactly one record per `author` is retained
+/// (last-write-wins), because an unlike has to be expressible — a grow-set of
+/// liked ids could never remove a like.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LikeSet {
+    /// Base58 identity id of the liker; the contract recomputes it from
+    /// `pubkey` and rejects a mismatch, so nobody can overwrite another
+    /// identity's like set.
+    pub author: String,
+    /// Canonical post ids this identity currently likes. Stored in strictly
+    /// ascending order with no duplicates (canonical form); each id is 64
+    /// lowercase hex chars. At most [`MAX_LIKES_PER_SET`] entries.
+    pub liked_post_ids: Vec<String>,
+    /// Unix epoch **milliseconds** of the last change. DISPLAY METADATA ONLY:
+    /// the contract never uses it as the primary conflict key (a skewed clock
+    /// must not freeze an identity or let a far-future timestamp win).
+    pub updated_at: u64,
+    /// Monotonic per-identity counter. PRIMARY LWW key, then `updated_at`,
+    /// then `liked_post_ids` / `sig` as deterministic tie-breaks.
+    pub version: u64,
+    /// Hex of `VerifyingKeySet::to_bytes()`, at most [`MAX_PUBKEY_HEX_BYTES`].
+    pub pubkey: String,
+    /// Hex of `SignatureSet::to_bytes()` over [`like_set_signing_payload`].
+    pub sig: String,
+}
+
+/// The contract state (and delta) envelope: both collections, either may be
+/// empty. Missing arrays default to empty so a delta can carry only one side.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelineState {
+    #[serde(default)]
+    pub posts: Vec<EnteiPost>,
+    #[serde(default)]
+    pub likes: Vec<LikeSet>,
+}
+
 /// The timeline contract. Stateless struct; all data lives in `State`.
 pub struct EnteiTimelineContract;
 
 /// Newest-first ordering: `created_at` descending, `id` descending as a total
 /// tie-break (there is no monotonic clock inside a contract, so ties must be
-/// broken by data).
+/// broken by data). Replies and top-level posts share this order; the tree is
+/// derived from `parent` links and each sibling list is ordered by this same
+/// total order, so the tree layout is uniquely determined by the state.
 fn newest_first(a: &EnteiPost, b: &EnteiPost) -> std::cmp::Ordering {
     b.created_at
         .cmp(&a.created_at)
         .then_with(|| b.id.cmp(&a.id))
 }
 
-/// Deterministic winner when two records share one `id` but differ in body.
-/// Compares a total order over the records themselves, so every replica picks
-/// the same one regardless of which arrived first.
+/// The `parent` string used in canonicalization/signing: `None` and `Some("")`
+/// are both the top level.
+pub fn parent_id_of(parent: &Option<String>) -> &str {
+    parent.as_deref().unwrap_or("")
+}
+
+/// True when `value` is a canonical post id shape: exactly 64 lowercase hex
+/// characters.
+pub fn is_canonical_post_id_hex(value: &str) -> bool {
+    value.len() == MAX_LIKED_POST_ID_BYTES
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Deterministic winner when two post records share one `id` but differ in
+/// body. Compares a total order over ALL record fields (`created_at`, `author`,
+/// `message`, `parent`, `handle`, `sig`, `pubkey`), so every replica picks the
+/// same one regardless of which arrived first — including the case where only
+/// the signed `handle` (or `sig`) differs.
 fn post_wins(candidate: &EnteiPost, current: &EnteiPost) -> bool {
-    (candidate.created_at, &candidate.author, &candidate.message)
-        > (current.created_at, &current.author, &current.message)
+    (
+        candidate.created_at,
+        &candidate.author,
+        &candidate.message,
+        parent_id_of(&candidate.parent),
+        &candidate.handle,
+        &candidate.sig,
+        &candidate.pubkey,
+    ) > (
+        current.created_at,
+        &current.author,
+        &current.message,
+        parent_id_of(&current.parent),
+        &current.handle,
+        &current.sig,
+        &current.pubkey,
+    )
+}
+
+/// LWW winner for two [`LikeSet`] records claiming the same `author`.
+/// `version` is the PRIMARY key (monotonic per identity); `updated_at` is
+/// display metadata and only the next tie-break, followed by `liked_post_ids`
+/// and `sig`. A pure function of the two records, so replicas cannot diverge,
+/// and a skewed/future client clock can neither block an update nor evict
+/// another identity.
+fn like_set_wins(candidate: &LikeSet, current: &LikeSet) -> bool {
+    (
+        candidate.version,
+        candidate.updated_at,
+        &candidate.liked_post_ids,
+        &candidate.sig,
+    ) > (
+        current.version,
+        current.updated_at,
+        &current.liked_post_ids,
+        &current.sig,
+    )
+}
+
+/// Descending order for like sets: newest `(version, updated_at)` first, with
+/// `author` as a total tie-break. Used for pruning to [`MAX_LIKE_SETS`].
+fn like_newest_first(a: &LikeSet, b: &LikeSet) -> std::cmp::Ordering {
+    b.version
+        .cmp(&a.version)
+        .then_with(|| b.updated_at.cmp(&a.updated_at))
+        .then_with(|| b.author.cmp(&a.author))
 }
 
 const BASE58_ALPHABET: &[u8; 58] =
@@ -238,26 +361,36 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-/// The canonical post id: hex of `blake3(author ‖ created_at_be ‖ message)`.
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// The canonical post id:
+/// `hex(blake3(author ‖ created_at_be ‖ u32be len(parent) ‖ parent ‖ message))`.
 ///
-/// `created_at` is 8 big-endian bytes. The contract recomputes this for every
-/// post and rejects a mismatch, so a peer cannot pick an id that does not
-/// commit to the author, timestamp, and body.
-pub fn canonical_post_id(author: &str, created_at: u64, message: &str) -> String {
+/// `parent` is `""` for a top-level post (both `None` and `Some("")` map to
+/// it). The contract recomputes this for every post and rejects a mismatch, so
+/// a peer cannot pick an id that does not commit to the author, timestamp,
+/// parent and body — a reply cannot be re-parented under the same id.
+pub fn canonical_post_id(author: &str, created_at: u64, parent: &str, message: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(author.as_bytes());
     hasher.update(&created_at.to_be_bytes());
+    hasher.update(&(parent.len() as u32).to_be_bytes());
+    hasher.update(parent.as_bytes());
     hasher.update(message.as_bytes());
     hex_encode(hasher.finalize().as_bytes())
 }
 
-/// The canonical signing payload for a post (docs §10.3):
+/// The canonical signing payload for a post (docs §10.3 / §10.15):
 ///
 /// ```text
 /// payload = u32be len(id)      || id
 ///         || u64be created_at
 ///         || u32be len(author)  || author
 ///         || u32be len(handle)  || handle
+///         || u32be len(parent)  || parent      (empty for top-level)
 ///         || u32be len(message) || message
 /// ```
 ///
@@ -273,20 +406,125 @@ pub fn post_signing_payload(
     created_at: u64,
     author: &str,
     handle: &str,
+    parent: &str,
     message: &str,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        4 + id.len() + 8 + 4 + author.len() + 4 + handle.len() + 4 + message.len(),
+        4 + id.len()
+            + 8
+            + 4
+            + author.len()
+            + 4
+            + handle.len()
+            + 4
+            + parent.len()
+            + 4
+            + message.len(),
     );
-    fn push(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        out.extend_from_slice(bytes);
-    }
-    push(&mut out, id.as_bytes());
+    push_len_prefixed(&mut out, id.as_bytes());
     out.extend_from_slice(&created_at.to_be_bytes());
-    push(&mut out, author.as_bytes());
-    push(&mut out, handle.as_bytes());
-    push(&mut out, message.as_bytes());
+    push_len_prefixed(&mut out, author.as_bytes());
+    push_len_prefixed(&mut out, handle.as_bytes());
+    push_len_prefixed(&mut out, parent.as_bytes());
+    push_len_prefixed(&mut out, message.as_bytes());
+    out
+}
+
+/// The canonical signing payload for a [`LikeSet`]:
+///
+/// ```text
+/// payload = u32be len(author)  || author
+///         || u64be updated_at
+///         || u64be version
+///         || u32be len(liked_post_ids)
+///         || for each id: u32be len(id) || id
+/// ```
+///
+/// Same single source of truth as [`post_signing_payload`]: `src-tauri` signs
+/// with it and the contract verifies with it.
+pub fn like_set_signing_payload(
+    author: &str,
+    updated_at: u64,
+    version: u64,
+    liked_post_ids: &[String],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        4 + author.len() + 8 + 8 + 4 + liked_post_ids.iter().map(|id| 4 + id.len()).sum::<usize>(),
+    );
+    push_len_prefixed(&mut out, author.as_bytes());
+    out.extend_from_slice(&updated_at.to_be_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&(liked_post_ids.len() as u32).to_be_bytes());
+    for id in liked_post_ids {
+        push_len_prefixed(&mut out, id.as_bytes());
+    }
+    out
+}
+
+/// The canonical id (content digest) of a [`LikeSet`]:
+/// `hex(blake3("entei like-set digest v3" ‖ author ‖ updated_at_be ‖
+/// version_be ‖ u32be count ‖ each len-prefixed liked id))`.
+///
+/// Used as the `summarize_state` fingerprint for like sets and as a unique
+/// identity of one record; two records with different author/timestamp/version/
+/// liked ids cannot share it.
+pub fn canonical_like_set_id(
+    author: &str,
+    updated_at: u64,
+    version: u64,
+    liked_post_ids: &[String],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"entei like-set digest v3");
+    hasher.update(author.as_bytes());
+    hasher.update(&updated_at.to_be_bytes());
+    hasher.update(&version.to_be_bytes());
+    hasher.update(&(liked_post_ids.len() as u32).to_be_bytes());
+    for id in liked_post_ids {
+        hasher.update(&(id.len() as u32).to_be_bytes());
+        hasher.update(id.as_bytes());
+    }
+    hex_encode(hasher.finalize().as_bytes())
+}
+
+/// Fingerprint of a concrete [`LikeSet`] (canonical id over its signed body).
+pub fn like_set_digest(like_set: &LikeSet) -> String {
+    canonical_like_set_id(
+        &like_set.author,
+        like_set.updated_at,
+        like_set.version,
+        &like_set.liked_post_ids,
+    )
+}
+
+/// Content digest of a post record. The canonical `id` commits to
+/// `author/created_at/parent/message` only, so two valid records can share an
+/// id while differing in `handle` or `sig`. This digest covers every field
+/// that determines the winner, letting `summarize_state` / `get_state_delta`
+/// detect such divergence.
+pub fn post_digest(post: &EnteiPost) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"entei post digest v3");
+    push_len_prefixed(&mut buf, post.id.as_bytes());
+    buf.extend_from_slice(&post.created_at.to_be_bytes());
+    push_len_prefixed(&mut buf, post.author.as_bytes());
+    push_len_prefixed(&mut buf, post.handle.as_bytes());
+    push_len_prefixed(&mut buf, post.message.as_bytes());
+    push_len_prefixed(&mut buf, parent_id_of(&post.parent).as_bytes());
+    push_len_prefixed(&mut buf, post.sig.as_bytes());
+    push_len_prefixed(&mut buf, post.pubkey.as_bytes());
+    hex_encode(blake3::hash(&buf).as_bytes())
+}
+
+/// Sort and deduplicate liked post ids into canonical form. The ONLY
+/// canonicalization of `liked_post_ids`: `src-tauri` signs with this and the
+/// contract verifies that the list is already in this exact form.
+pub fn canonicalize_liked_post_ids(
+    ids: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = ids.into_iter().collect();
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -299,21 +537,49 @@ pub fn author_id_for_keys(keys: &VerifyingKeySet) -> Option<String> {
         .map(|id| base58_encode(&id))
 }
 
+fn decode_canonical_pubkey(pubkey: &str) -> Option<VerifyingKeySet> {
+    let bytes = hex_decode(pubkey)?;
+    let keys = VerifyingKeySet::from_bytes(&bytes).ok()?;
+    if hex_encode(&keys.to_bytes()) != pubkey {
+        return None;
+    }
+    Some(keys)
+}
+
+fn decode_canonical_sig(sig: &str) -> Option<SignatureSet> {
+    let bytes = hex_decode(sig)?;
+    let sigs = SignatureSet::from_bytes(&bytes).ok()?;
+    if hex_encode(&sigs.to_bytes()) != sig {
+        return None;
+    }
+    Some(sigs)
+}
+
+fn parent_field_is_valid(post: &EnteiPost) -> bool {
+    match post.parent.as_deref() {
+        // `None` and `Some("")` are both a top-level post.
+        None | Some("") => true,
+        Some(parent) => {
+            is_canonical_post_id_hex(parent) && parent.len() <= MAX_PARENT_BYTES && parent != post.id
+        }
+    }
+}
+
 /// A post is well-formed and authentic iff ALL of these hold (fail-closed):
 ///
 /// 1. `pubkey` decodes as a canonical `VerifyingKeySet`;
 /// 2. `author == base58(key_set_id("entei identity v1", keys))`;
 /// 3. `sig` decodes as a canonical `SignatureSet` and
 ///    `verify_exact(REQUIRED_ALGS, POST_DOMAIN, payload, sigs)` passes;
-/// 4. `id == canonical_post_id(author, created_at, message)`;
+/// 4. `id == canonical_post_id(author, created_at, parent, message)`;
 /// 5. byte caps: `message <= 360`, `handle <= 64`, `author <= 64`,
 ///    `pubkey <= 128` hex chars, `sig <= 512` hex chars, all non-empty;
-/// 6. the id is non-empty (implied by 4) and the body/handle are non-empty.
+/// 6. `parent` is absent/empty OR a 64-lowercase-hex canonical post id that is
+///    not the post's own id (a post cannot be its own parent).
 ///
 /// The cheap checks run before any signature verification so a hostile peer
 /// cannot make a replica spend Ed25519 time on a malformed post.
 pub fn post_is_valid(post: &EnteiPost) -> bool {
-    // 5/6 — cheap structural checks first.
     if post.id.trim().is_empty() {
         return false;
     }
@@ -335,42 +601,89 @@ pub fn post_is_valid(post: &EnteiPost) -> bool {
     if post.sig.is_empty() || post.sig.len() > MAX_SIG_HEX_BYTES {
         return false;
     }
-    // 4 — canonical id.
-    if post.id != canonical_post_id(&post.author, post.created_at, &post.message) {
+    if !parent_field_is_valid(post) {
         return false;
     }
-    // 1 — pubkey decodes and re-encodes to the same canonical hex.
-    let Some(pubkey_bytes) = hex_decode(&post.pubkey) else {
-        return false;
-    };
-    let Ok(keys) = VerifyingKeySet::from_bytes(&pubkey_bytes) else {
-        return false;
-    };
-    if hex_encode(&keys.to_bytes()) != post.pubkey {
+    let parent = parent_id_of(&post.parent);
+    if post.id != canonical_post_id(&post.author, post.created_at, parent, &post.message) {
         return false;
     }
-    // 2 — author is the key-set id.
+    let Some(keys) = decode_canonical_pubkey(&post.pubkey) else {
+        return false;
+    };
     if author_id_for_keys(&keys).as_deref() != Some(post.author.as_str()) {
         return false;
     }
-    // 3 — signature decodes canonically and verifies exactly.
-    let Some(sig_bytes) = hex_decode(&post.sig) else {
+    let Some(sigs) = decode_canonical_sig(&post.sig) else {
         return false;
     };
-    let Ok(sigs) = SignatureSet::from_bytes(&sig_bytes) else {
-        return false;
-    };
-    if hex_encode(&sigs.to_bytes()) != post.sig {
-        return false;
-    }
     let payload = post_signing_payload(
         &post.id,
         post.created_at,
         &post.author,
         &post.handle,
+        parent,
         &post.message,
     );
     keys.verify_exact(REQUIRED_ALGS, POST_DOMAIN, &payload, &sigs)
+        .is_ok()
+}
+
+/// A [`LikeSet`] is well-formed and authentic iff ALL of these hold
+/// (fail-closed):
+///
+/// 1. `pubkey` decodes as a canonical `VerifyingKeySet`;
+/// 2. `author == base58(key_set_id("entei identity v1", keys))` — a peer can
+///    only ever write its OWN like set;
+/// 3. `sig` decodes as a canonical `SignatureSet` and
+///    `verify_exact(REQUIRED_ALGS, LIKE_SET_DOMAIN, payload, sigs)` passes;
+/// 4. `liked_post_ids` has at most [`MAX_LIKES_PER_SET`] entries, every id is
+///    a 64-lowercase-hex canonical post id, and the list is in strictly
+///    ascending order (canonical form, no duplicates);
+/// 5. byte caps: `author <= 64`, `pubkey <= 128` hex, `sig <= 512` hex, all
+///    non-empty.
+pub fn like_set_is_valid(like_set: &LikeSet) -> bool {
+    if like_set.author.trim().is_empty() || like_set.author.len() > MAX_AUTHOR_BYTES {
+        return false;
+    }
+    if like_set.pubkey.is_empty() || like_set.pubkey.len() > MAX_PUBKEY_HEX_BYTES {
+        return false;
+    }
+    if like_set.sig.is_empty() || like_set.sig.len() > MAX_SIG_HEX_BYTES {
+        return false;
+    }
+    if like_set.liked_post_ids.len() > MAX_LIKES_PER_SET {
+        return false;
+    }
+    let mut previous: Option<&str> = None;
+    for id in &like_set.liked_post_ids {
+        if !is_canonical_post_id_hex(id) {
+            return false;
+        }
+        if let Some(prev) = previous {
+            // Strictly ascending == sorted + unique (canonical form).
+            if prev >= id.as_str() {
+                return false;
+            }
+        }
+        previous = Some(id.as_str());
+    }
+    let Some(keys) = decode_canonical_pubkey(&like_set.pubkey) else {
+        return false;
+    };
+    if author_id_for_keys(&keys).as_deref() != Some(like_set.author.as_str()) {
+        return false;
+    }
+    let Some(sigs) = decode_canonical_sig(&like_set.sig) else {
+        return false;
+    };
+    let payload = like_set_signing_payload(
+        &like_set.author,
+        like_set.updated_at,
+        like_set.version,
+        &like_set.liked_post_ids,
+    );
+    keys.verify_exact(REQUIRED_ALGS, LIKE_SET_DOMAIN, &payload, &sigs)
         .is_ok()
 }
 
@@ -378,44 +691,45 @@ fn posts_are_valid(posts: &[EnteiPost]) -> bool {
     posts.len() <= MAX_POSTS && posts.iter().all(post_is_valid)
 }
 
-/// Decode post bytes. Accepts a JSON array (state / batched delta) or a single
-/// JSON object (the one-post delta the client sends). Empty bytes decode to an
-/// empty set so an uninitialized contract can be updated in place.
-///
-/// A post missing any signature field (the old v1 wire format) fails to
-/// deserialize and therefore rejects the whole delta (`ContractError::Deser`) —
-/// deliberately no grace period: the signature change rotates the contract key.
-pub fn parse_posts(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if let Ok(posts) = serde_json::from_slice::<Vec<EnteiPost>>(bytes) {
-        return Ok(posts);
-    }
-    let single: EnteiPost =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
-    Ok(vec![single])
+fn likes_are_valid(likes: &[LikeSet]) -> bool {
+    likes.len() <= MAX_LIKE_SETS && likes.iter().all(like_set_is_valid)
 }
 
-/// Validate delta bytes (a post object or a post array) and return the posts.
-/// Same rules as `validate_state`, applied to the incoming side. A single
-/// invalid or forged post fails the whole delta closed
-/// ([`ContractError::InvalidDelta`]) rather than being silently dropped: a peer
-/// sending it is misbehaving, and dropping would make two replicas disagree on
-/// what the delta meant.
-pub fn validate_delta(bytes: &[u8]) -> Result<Vec<EnteiPost>, ContractError> {
-    let posts = parse_posts(bytes)?;
-    if !posts_are_valid(&posts) {
+/// Decode a state or delta envelope. Empty bytes decode to an empty state so
+/// an uninitialized contract can be updated in place.
+///
+/// The v2 bare JSON array no longer decodes (the wire shape changed with the
+/// v3 rotation; there is deliberately no grace period).
+pub fn parse_state(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    if bytes.is_empty() {
+        return Ok(TimelineState::default());
+    }
+    serde_json::from_slice::<TimelineState>(bytes)
+        .map_err(|e| ContractError::Deser(e.to_string()))
+}
+
+/// Validate delta bytes and return the entries. Same rules as
+/// `validate_state`, applied to the incoming side. A single invalid or forged
+/// entry fails the whole delta closed ([`ContractError::InvalidDelta`]) rather
+/// than being silently dropped: a peer sending it is misbehaving, and dropping
+/// would make two replicas disagree on what the delta meant.
+pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    let state = parse_state(bytes)?;
+    if !posts_are_valid(&state.posts) || !likes_are_valid(&state.likes) {
         return Err(ContractError::InvalidDelta);
     }
-    Ok(posts)
+    Ok(state)
 }
 
-/// Canonical merge: dedup by `id` (deterministic body winner), sort newest-first,
-/// truncate to [`MAX_POSTS`]. Pure and idempotent, so fold order is irrelevant.
+/// Canonical post merge: dedup by `id` (deterministic body winner), normalize
+/// empty parents to `None`, sort newest-first, truncate to [`MAX_POSTS`]. Pure
+/// and idempotent, so fold order is irrelevant.
 pub fn normalize_posts(posts: impl IntoIterator<Item = EnteiPost>) -> Vec<EnteiPost> {
     let mut by_id: BTreeMap<String, EnteiPost> = BTreeMap::new();
-    for post in posts {
+    for mut post in posts {
+        if matches!(post.parent.as_deref(), Some("")) {
+            post.parent = None;
+        }
         match by_id.get(&post.id) {
             Some(current) if !post_wins(&post, current) => {}
             _ => {
@@ -429,8 +743,57 @@ pub fn normalize_posts(posts: impl IntoIterator<Item = EnteiPost>) -> Vec<EnteiP
     out
 }
 
-fn encode(posts: &[EnteiPost]) -> Result<Vec<u8>, ContractError> {
-    serde_json::to_vec(posts).map_err(|e| ContractError::Deser(e.to_string()))
+/// Canonical like-set merge: LWW per `author` (one record per identity), sort
+/// newest-first, truncate to [`MAX_LIKE_SETS`]. Pure and idempotent.
+pub fn normalize_likes(likes: impl IntoIterator<Item = LikeSet>) -> Vec<LikeSet> {
+    let mut by_author: BTreeMap<String, LikeSet> = BTreeMap::new();
+    for like_set in likes {
+        match by_author.get(&like_set.author) {
+            Some(current) if !like_set_wins(&like_set, current) => {}
+            _ => {
+                by_author.insert(like_set.author.clone(), like_set);
+            }
+        }
+    }
+    let mut out: Vec<LikeSet> = by_author.into_values().collect();
+    out.sort_by(like_newest_first);
+    out.truncate(MAX_LIKE_SETS);
+    out
+}
+
+/// Canonical whole-state merge (posts and like sets independently).
+pub fn normalize_state(state: TimelineState) -> TimelineState {
+    TimelineState {
+        posts: normalize_posts(state.posts),
+        likes: normalize_likes(state.likes),
+    }
+}
+
+fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
+    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
+}
+
+/// Summary of the state: `(id, digest)` for every post + `(author, digest)` for
+/// every like set. A state-sized summary would defeat delta computation, which
+/// the stdlib explicitly forbids.
+#[derive(Serialize, Deserialize, Default)]
+struct RecordSummary {
+    id: String,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct TimelineSummary {
+    posts: Vec<RecordSummary>,
+    likes: Vec<RecordSummary>,
+}
+
+fn parse_summary(bytes: &[u8]) -> Result<TimelineSummary, ContractError> {
+    if bytes.is_empty() {
+        return Ok(TimelineSummary::default());
+    }
+    serde_json::from_slice::<TimelineSummary>(bytes)
+        .map_err(|e| ContractError::Deser(e.to_string()))
 }
 
 #[contract]
@@ -445,15 +808,21 @@ impl ContractInterface for EnteiTimelineContract {
         if bytes.is_empty() {
             return Ok(ValidateResult::Valid);
         }
-        let posts = parse_posts(bytes)?;
-        if !posts_are_valid(&posts) {
+        let decoded = parse_state(bytes)?;
+        if !posts_are_valid(&decoded.posts) || !likes_are_valid(&decoded.likes) {
             return Ok(ValidateResult::Invalid);
         }
         // Uniqueness is what `update_state` guarantees by dedup; enforcing it
         // here keeps the two halves of the contract agreeing on "valid state".
-        let mut seen = std::collections::HashSet::with_capacity(posts.len());
-        for post in &posts {
-            if !seen.insert(post.id.as_str()) {
+        let mut seen_posts = std::collections::HashSet::with_capacity(decoded.posts.len());
+        for post in &decoded.posts {
+            if !seen_posts.insert(post.id.as_str()) {
+                return Ok(ValidateResult::Invalid);
+            }
+        }
+        let mut seen_authors = std::collections::HashSet::with_capacity(decoded.likes.len());
+        for like_set in &decoded.likes {
+            if !seen_authors.insert(like_set.author.as_str()) {
                 return Ok(ValidateResult::Invalid);
             }
         }
@@ -465,8 +834,8 @@ impl ContractInterface for EnteiTimelineContract {
         state: State<'static>,
         data: Vec<UpdateData<'static>>,
     ) -> Result<UpdateModification<'static>, ContractError> {
-        let mut posts = parse_posts(state.as_ref())?;
-        if !posts_are_valid(&posts) {
+        let mut merged = parse_state(state.as_ref())?;
+        if !posts_are_valid(&merged.posts) || !likes_are_valid(&merged.likes) {
             return Err(ContractError::InvalidState);
         }
 
@@ -474,59 +843,109 @@ impl ContractInterface for EnteiTimelineContract {
             // Related-contract variants carry no timeline data; this contract
             // has no dependencies, so ignoring them is correct rather than lossy.
             match update {
-                UpdateData::State(s) => posts.extend(validate_delta(s.as_ref())?),
-                UpdateData::Delta(d) => posts.extend(validate_delta(d.as_ref())?),
+                UpdateData::State(s) => {
+                    let delta = validate_delta(s.as_ref())?;
+                    merged.posts.extend(delta.posts);
+                    merged.likes.extend(delta.likes);
+                }
+                UpdateData::Delta(d) => {
+                    let delta = validate_delta(d.as_ref())?;
+                    merged.posts.extend(delta.posts);
+                    merged.likes.extend(delta.likes);
+                }
                 UpdateData::StateAndDelta { state, delta } => {
-                    posts.extend(validate_delta(state.as_ref())?);
-                    posts.extend(validate_delta(delta.as_ref())?);
+                    let from_state = validate_delta(state.as_ref())?;
+                    let from_delta = validate_delta(delta.as_ref())?;
+                    merged.posts.extend(from_state.posts);
+                    merged.likes.extend(from_state.likes);
+                    merged.posts.extend(from_delta.posts);
+                    merged.likes.extend(from_delta.likes);
                 }
                 _ => {}
             }
         }
 
-        let merged = normalize_posts(posts);
-        let new_state = State::from(encode(&merged)?);
+        let normalized = normalize_state(merged);
+        let new_state = State::from(encode_state(&normalized)?);
         Ok(UpdateModification::valid(new_state))
     }
 
-    /// Summary = the sorted list of post ids (a few thousand bytes at most)
-    /// instead of the state itself. A state-sized summary would defeat delta
-    /// computation, which the stdlib explicitly forbids.
+    /// Summary = `(id, digest)` for every post and `(author, digest)` for every
+    /// like set (a few thousand bytes at most) instead of the state itself.
     fn summarize_state(
         _parameters: Parameters<'static>,
         state: State<'static>,
     ) -> Result<StateSummary<'static>, ContractError> {
-        let posts = parse_posts(state.as_ref())?;
-        let mut ids: Vec<&str> = posts.iter().map(|p| p.id.as_str()).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let bytes = serde_json::to_vec(&ids).map_err(|e| ContractError::Deser(e.to_string()))?;
+        let decoded = parse_state(state.as_ref())?;
+        let mut posts: Vec<RecordSummary> = decoded
+            .posts
+            .iter()
+            .map(|post| RecordSummary {
+                id: post.id.clone(),
+                digest: post_digest(post),
+            })
+            .collect();
+        posts.sort_by(|a, b| a.id.cmp(&b.id));
+        posts.dedup_by(|a, b| a.id == b.id && a.digest == b.digest);
+        let mut likes: Vec<RecordSummary> = decoded
+            .likes
+            .iter()
+            .map(|like_set| RecordSummary {
+                id: like_set.author.clone(),
+                digest: like_set_digest(like_set),
+            })
+            .collect();
+        likes.sort_by(|a, b| a.id.cmp(&b.id));
+        let summary = TimelineSummary { posts, likes };
+        let bytes =
+            serde_json::to_vec(&summary).map_err(|e| ContractError::Deser(e.to_string()))?;
         Ok(StateSummary::from(bytes))
     }
 
-    /// `state_delta_from_request`: return only the posts the requester's summary
-    /// does not name. An up-to-date peer gets a literally empty delta (zero
-    /// bytes), which the network reads as "converged".
+    /// `state_delta_from_request`: return only the posts and like sets the
+    /// requester's summary does not name (or holds a different content digest
+    /// of). An up-to-date peer gets a literally empty delta (zero bytes), which
+    /// the network reads as "converged".
     fn get_state_delta(
         _parameters: Parameters<'static>,
         state: State<'static>,
         summary: StateSummary<'static>,
     ) -> Result<StateDelta<'static>, ContractError> {
-        let posts = parse_posts(state.as_ref())?;
-        let known: Vec<String> = if summary.as_ref().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_slice(summary.as_ref())
-                .map_err(|e| ContractError::Deser(e.to_string()))?
-        };
-        let known: std::collections::HashSet<String> = known.into_iter().collect();
-        let missing: Vec<EnteiPost> = posts
+        let decoded = parse_state(state.as_ref())?;
+        let known = parse_summary(summary.as_ref())?;
+        let known_posts: std::collections::HashMap<String, String> = known
+            .posts
             .into_iter()
-            .filter(|post| !known.contains(&post.id))
+            .map(|item| (item.id, item.digest))
             .collect();
-        if missing.is_empty() {
+        let known_likes: std::collections::HashMap<String, String> = known
+            .likes
+            .into_iter()
+            .map(|item| (item.id, item.digest))
+            .collect();
+        let missing_posts: Vec<EnteiPost> = decoded
+            .posts
+            .into_iter()
+            .filter(|post| {
+                known_posts.get(&post.id).map(String::as_str)
+                    != Some(post_digest(post).as_str())
+            })
+            .collect();
+        let missing_likes: Vec<LikeSet> = decoded
+            .likes
+            .into_iter()
+            .filter(|like_set| {
+                known_likes.get(&like_set.author).map(String::as_str)
+                    != Some(like_set_digest(like_set).as_str())
+            })
+            .collect();
+        if missing_posts.is_empty() && missing_likes.is_empty() {
             return Ok(StateDelta::from(vec![]));
         }
-        Ok(StateDelta::from(encode(&missing)?))
+        let delta = TimelineState {
+            posts: missing_posts,
+            likes: missing_likes,
+        };
+        Ok(StateDelta::from(encode_state(&delta)?))
     }
 }

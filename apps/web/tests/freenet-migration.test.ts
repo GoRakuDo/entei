@@ -34,6 +34,7 @@ function wirePost(id: string): FreenetPost {
     handle: '@yosiakefas',
     message: 'Test post pertama',
     created_at: 1_798_052_781_116,
+    parent: null,
     pubkey: 'aa'.repeat(38),
     sig: 'bb'.repeat(70),
   };

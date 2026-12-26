@@ -167,9 +167,9 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。このコントラクトは parameters を使わない（空）ため、タイムラインは単一のインスタンスキーを持つ。
 
-**現在のキー: `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`**（v2: `POST_DOMAIN` を `entei timeline post v2` に上げたキー回転）
+**現在のキー: `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ`**（v3: 返信 `parent` ＋ LikeSet の追加と `POST_DOMAIN` v3 化。詳細は §10.15）
 
-（以前の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` は grow-set のタイムラインに混入したデバッグ用プローブ投稿（`@yosia` / `post 99`）を契約上削除できないため廃止した。旧インスタンスはどのアプリも読まない。同じ理由でそれ以前の `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も廃止済み。）
+（v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて廃止済みで、起動時に retired としてローカルノードストアから purge される。）
 
 ```bash
 # WASM をビルドしてキーを確認する
@@ -179,9 +179,9 @@ fdev get-contract-id --code \
   target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm
 ```
 
-- 生成物: `target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm`（約 253 KB）。
+- 生成物: `target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm`（v3 は約 483 KB）。
 - **コードを1バイトでも変えるとキーが変わる**ため、公開後の変更はコントラクトキーのローテーション（＝別タイムライン）になる。依存バージョン（`freenet-stdlib`）もキーに影響するので、意図的な移行として扱う。
-- `initial_state.json` は `[]`（空タイムライン）。
+- `initial_state.json` は `{"posts":[],"likes":[]}`（空タイムライン、v3 の封筒形式）。
 - キーの更新箇所は**3つ**（＋テスト）: `crates/entei-freenet-contract/wasm/` の WASM、`src-tauri/src/freenet_node.rs` の `TIMELINE_CONTRACT_ID`、`apps/web/src/features/timeline/freenet-timeline.ts` の `FREENET_TIMELINE_CONTRACT_ID`。`src-tauri` のテストが「埋め込み WASM のハッシュ == ピン留めした id」を検証するので、ずれると `cargo test --lib freenet_node` が落ちる。
 
 ### 6.5 コントラクト WASM の更新手順（ソースを変えたら必ず実行）
@@ -1186,3 +1186,113 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 - **実行**: systemd user timer `entei-gateway-announcer.timer`（`OnBootSec=30s`、`OnUnitActiveSec=5min`）＋ oneshot service `entei-gateway-announcer.service`（lingering 有効）。1 回の署名付き `POST /announce`（`reachable:true`）で、成功/失敗を stderr に 1 行、終了コードで成否。
 - **TTL**: Supabase 住所録のクライアント採用は `ts` 鮮度窓 24h。5 分間隔で更新するため鮮度内に維持される。
 - **役割**: kasou は住所録の**最後尾**に載る最後の助け役の入口。通常はオンラインなアプリ端末どうしが住所録の上位で先に選ばれる。
+
+### 10.15 実装記録（タイムライン契約 v3 — 返信と LikeSet 共有）
+
+v2 契約（`crates/entei-freenet-contract`）をベースに、**返信（コメント）といいねを端末間で共有**するための v3 を実装した。後方互換は持たない（wire 形式と署名ドメインが変わり、キーが回転する）。契約の実装・検証・WASM 同梱は完了し、Web の UI 配線（返信/いいねの送信ボタン連携）は既存の送信経路（`publishPost` / `publishLikeSet`）を用意した段階で、端末間の実機 E2E は未実施。
+
+### 10.15.1 新コントラクトキー
+
+```
+E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ
+```
+
+- `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm`（`--release`、`cargo rustc --crate-type cdylib`）
+- `src-tauri/src/freenet_node.rs` `TIMELINE_CONTRACT_ID` ＋テストのピン値
+- `apps/web/src/features/timeline/freenet-timeline.ts` `FREENET_TIMELINE_CONTRACT_ID`
+- `apps/web/tests/freenet-timeline.test.ts` 期待値
+- `crates/entei-freenet-contract/wasm/README.md`
+
+**retired（起動時に purge）**: `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` / `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` / `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`（v2）。`RETIRED_TIMELINE_CONTRACT_IDS` に全件を列挙してある。
+
+### 10.15.2 State / wire 形式
+
+State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`parse_state` は `[]` を拒否する）。**delta も同じ封筒**で、空でない方の配列だけを載せる（例: `{"posts":[post]}` / `{"likes":[like_set]}`）。
+
+```json
+{
+  "posts": [{
+    "id": "<hex: blake3(author ‖ created_at_be ‖ u32be len(parent) ‖ parent ‖ message)>",
+    "author": "<base58(key_set_id(\"entei identity v1\", keys))>",
+    "handle": "@yosia",
+    "message": "...",
+    "created_at": 1730000000000,
+    "parent": null,
+    "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
+    "sig": "<hex: SignatureSet::to_bytes()>"
+  }],
+  "likes": [{
+    "author": "<base58 identity id>",
+    "liked_post_ids": ["<64 lowercase hex post id>", "..."],
+    "updated_at": 1730000000000,
+    "version": 1,
+    "pubkey": "<hex>",
+    "sig": "<hex>"
+  }]
+}
+```
+
+- **返信**は `EnteiPost.parent: Option<String>`。`None` / 空文字 = トップレベル。`parent` は canonical id と署名 payload の両方に含まれる（再親付け不可）。
+- `initial_state.json` は `{"posts":[],"likes":[]}`。
+
+### 10.15.3 署名対象（Rust 1 実装）
+
+- `post_signing_payload(id, created_at, author, handle, parent, message)`（domain `entei timeline post v3`）
+  - `u32be len(id)‖id ‖ u64be created_at ‖ u32be len(author)‖author ‖ u32be len(handle)‖handle ‖ u32be len(parent)‖parent ‖ u32be len(message)‖message`
+- `like_set_signing_payload(author, updated_at, version, liked_post_ids)`（domain `entei timeline likes v3`）
+  - `u32be len(author)‖author ‖ u64be updated_at ‖ u64be version ‖ u32be len(ids) ‖ 各 id を u32be len‖id`
+- どちらも契約 crate の 1 関数だけが定義し、`src-tauri` の署名コマンドが同じ関数を呼ぶ。JS は canonical 化も署名も実装しない。
+- `canonicalize_liked_post_ids` が liked ids を昇順・重複除去に正準化する（署名側がこれを通し、契約は既に正準であることを要求する）。
+- `canonical_like_set_id(author, updated_at, version, liked_post_ids)` と `post_digest(post)` が summary 用の内容ダイジェスト。
+
+### 10.15.4 検証ルール（fail-closed）
+
+**Post / 返信**
+1. `pubkey` が canonical `VerifyingKeySet`、`author == base58(key_set_id("entei identity v1", keys))`
+2. `sig` が canonical `SignatureSet`、`verify_exact(ED25519, POST_DOMAIN, payload, sigs)` が成功
+3. `id == canonical_post_id(author, created_at, parent, message)`
+4. 上限: `message <= 360B` / `handle <= 64B` / `author <= 64B` / `pubkey <= 128 hex` / `sig <= 512 hex`、すべて非空
+5. `parent` は `None`/空 OR **64 文字小文字 hex の canonical post id** かつ **自分の id でない**（自己参照禁止）。
+   - **親が state に存在するかは検証しない（孤児返信を許容）**。grow-set の順序非依存（返信が親より先に届く／親が window から落ちる）を壊さないため。ツリー表示側の責務。
+6. 1 delta あたり `posts <= MAX_POSTS (200)`。`validate_state` はさらに id 一意性を要求。
+
+**LikeSet**
+1. `pubkey` canonical、`author == base58(key_set_id("entei identity v1", keys))`（他人の LikeSet は書けない）
+2. `sig` canonical、`verify_exact(ED25519, LIKE_SET_DOMAIN, payload, sigs)` が成功
+3. 上限: `author <= 64B` / `pubkey <= 128 hex` / `sig <= 512 hex`、`liked_post_ids.len() <= MAX_LIKES_PER_SET (200)`
+4. `liked_post_ids` の各要素は 64 文字小文字 hex、**厳密昇順（ソート済み・重複なし）**
+5. `updated_at` / `version` は任意の u64（上限なし）。1 delta あたり `likes <= MAX_LIKE_SETS (200)`。`validate_state` は author 一意性を要求。
+
+**超過時の扱い**
+- delta / state の検証で上限超過は **fail-closed で拒否**（`ContractError::InvalidDelta` / `ValidateResult::Invalid`）。
+- 複数 delta を畳んだ結果の件数超過は **古いものから剪定**（決定的）:
+  - posts: `(created_at, id)` 降順で上位 `MAX_POSTS`
+  - likes: `(version, updated_at, author)` 降順で上位 `MAX_LIKE_SETS`
+
+### 10.15.5 収束（LWW / winner 規則）
+
+- **Post の同一 id 競合**: 全フィールドの全順序 `(created_at, author, message, parent, handle, sig, pubkey)` の大きい方が勝つ。`handle` だけ／`sig` だけが違う 2 レコードでも全レプリカで勝者が一致する。JS の `postWins`（`freenet-timeline.ts`）も同じキー列を比較する（`authorId` = wire `author`、`parentId`、`authorHandle`、`sig`、`pubkey`。文字列は UTF-8 バイト順）。
+- **LikeSet の LWW**: `author` ごとに 1 件。**`version` が主キー**（同一 identity の単調増加カウンタ）、`updated_at` は表示用メタデータで副キー、さらに `liked_post_ids` / `sig` を全順序タイブレークに使う。`(version, updated_at, liked_post_ids, sig)` の大きい方が勝つ。
+  - `version` 主キーなので、時計がずれても更新不能にならず、未来の `updated_at` を持つレコードが他人の LikeSet を追い出せない（そもそも author ごとに独立）。
+  - **unlike** は `liked_post_ids` から外した新しい `version` を publish するだけで表現できる。
+  - 古い `version` の replay は LWW で無視される（状態は変わらない）。
+- **summary / delta**: `summarize_state` は posts の `(id, post_digest)` と likes の `(author, like_set_digest)` を返す。`get_state_delta` は id/author が未知 **または内容ダイジェストが異なる** レコードを返す。内容差（例: 同一 id で handle だけ違う）も検出でき、収束済みなら 0 バイト。
+
+### 10.15.6 src-tauri 署名コマンド
+
+- `freenet_timeline_sign_post(created_at, handle, message, parent?: string | null)` — parent 込みで canonical id / payload を作って署名（空/null はトップレベル）。
+- `freenet_timeline_sign_like_set(liked_post_ids, updated_at, version)` — liked ids を正準化して LikeSet を署名。上限超過・不正 id は Err。**署名のみ**で、WS 送信は既存方針どおり JS（`FreenetTimelineClient.publishPost` / `publishLikeSet`）が行う。
+- `lib.rs` の `generate_handler!` に両方登録済み。
+
+### 10.15.7 移行経路
+
+- 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。旧 v2 の投稿は v3 へ移行される（旧インスタンスは purge）。
+- 返信のローカル UI データ（`TimelineComment`）は v3 投稿への移行対象外（既存 migration はローカル posts のみ）。今後の UI 配線で返信を `parent` 付き post として署名・publish する経路を接続する。
+
+### 10.15.8 テスト
+
+- `crates/entei-freenet-contract/tests/timeline.rs`: **57 pass**（既存の収束・上限・署名テストを v3 に更新し、返信 parent の改ざん/不正形式/自己参照/孤児許容、LikeSet の署名不正・改ざん・他人 author 詐称・version 主キー LWW・replay 無効・unlike・ids 正準形・件数上限/剪定、同一 id で handle だけ違う winner の決定性、内容ダイジェストによる delta 検出、v2 裸配列拒否を追加）。
+- `apps/web/tests/freenet-timeline.test.ts` / `freenet-identity.test.ts` / `freenet-migration.test.ts`: **111 pass**（v3 封筒パース、返信 parent、LikeSet パース/publish/LWW、JS `postWins` の契約一致、契約 id ピン、署名コマンド引数）。
+- `src-tauri`: `cargo check` pass、`cargo test --manifest-path src-tauri/Cargo.toml --lib freenet` **85 pass**（実 executor E2E 含む）。
+- Web: `bun test --isolate tests/freenet-*.test.ts tests/timeline-*.test.ts*` **370 pass**、`bun run check` **0 errors**。
+- WASM の決定性: 同一ソース・同一 `--release` 設定で再ビルドし SHA-256 が一致することを確認（`1f8f24695803d8b55708b7d44224ccb4dda12bd91b0b0e7058507e645e462289`）。

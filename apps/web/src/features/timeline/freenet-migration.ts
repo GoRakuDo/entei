@@ -3,9 +3,9 @@
  * timeline contract.
  * ---------------------------------------------------------------------------
  * The timeline contract is a grow-set: its state can only be unioned, never
- * edited or shrunk. When a contract version is retired (currently v1 → v2
- * because a debug probe post could not be removed), the app starts a fresh
- * contract instance and must carry the user's own legitimate posts over.
+ * edited or shrunk. When a contract version is retired (v1 → v2 because a debug
+ * probe post could not be removed, v2 → v3 for replies/likes), the app starts
+ * a fresh contract instance and must carry the user's own legitimate posts over.
  *
  * The local store is the source of truth for "my posts". Each local post is
  * re-signed in Rust (`signFreenetPost` → `freenet_timeline_sign_post`) for the

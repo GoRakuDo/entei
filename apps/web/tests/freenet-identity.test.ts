@@ -19,6 +19,7 @@ import {
   identityRuntimeAvailable,
   lockFreenetIdentity,
   parseIdentityStatus,
+  signFreenetLikeSet,
   signFreenetPost,
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
@@ -44,6 +45,7 @@ const SIGNED_POST = {
   handle: '@yosia',
   message: 'こんにちは',
   created_at: 1_730_000_000_000,
+  parent: null,
   pubkey: 'aa'.repeat(38),
   sig: 'bb'.repeat(70),
 };
@@ -222,10 +224,30 @@ describe('signFreenetPost', () => {
     expect(calls).toEqual([
       {
         command: 'freenet_timeline_sign_post',
-        args: { createdAt: 1_730_000_000_000, handle: '@yosia', message: 'こんにちは' },
+        args: {
+          createdAt: 1_730_000_000_000,
+          handle: '@yosia',
+          message: 'こんにちは',
+          parent: null,
+        },
       },
     ]);
     expect(signed).toEqual(SIGNED_POST);
+  });
+
+  it('passes the reply parent through to the Rust signer', async () => {
+    const parent = 'a'.repeat(64);
+    const reply = { ...SIGNED_POST, id: 'b'.repeat(64), parent };
+    const { calls } = installTauri({ freenet_timeline_sign_post: () => reply });
+    const signed = await signFreenetPost({
+      created_at: 1_730_000_000_000,
+      handle: '@yosia',
+      message: 'こんにちは',
+      authorId: AUTHOR_ID,
+      parent,
+    });
+    expect(calls[0]?.args.parent).toBe(parent);
+    expect(signed?.parent).toBe(parent);
   });
 
   it('pins the handle on first use and keeps it after a profile rename', async () => {
@@ -314,6 +336,60 @@ describe('signFreenetPost', () => {
     installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
     expect(
       await signFreenetPost({ created_at: 1, handle: '   ', message: 'm', authorId: null }),
+    ).toBeNull();
+  });
+});
+
+describe('signFreenetLikeSet', () => {
+  const SIGNED_LIKE_SET = {
+    author: STATUS.authorId,
+    liked_post_ids: ['a'.repeat(64)],
+    updated_at: 1_730_000_000_000,
+    version: 1,
+    pubkey: 'aa'.repeat(38),
+    sig: 'bb'.repeat(70),
+  };
+
+  it('calls the Rust like-set signer with camelCase args and parses the record', async () => {
+    const { calls } = installTauri({
+      freenet_timeline_sign_like_set: () => SIGNED_LIKE_SET,
+    });
+    const signed = await signFreenetLikeSet({
+      liked_post_ids: ['a'.repeat(64)],
+      updated_at: 1_730_000_000_000,
+      version: 1,
+    });
+    expect(calls).toEqual([
+      {
+        command: 'freenet_timeline_sign_like_set',
+        args: {
+          likedPostIds: ['a'.repeat(64)],
+          updatedAt: 1_730_000_000_000,
+          version: 1,
+        },
+      },
+    ]);
+    expect(signed).toEqual(SIGNED_LIKE_SET);
+  });
+
+  it('returns null when the identity is locked or the record is malformed', async () => {
+    installTauri({
+      freenet_timeline_sign_like_set: () => {
+        throw new Error('identity locked');
+      },
+    });
+    expect(
+      await signFreenetLikeSet({ liked_post_ids: [], updated_at: 1, version: 1 }),
+    ).toBeNull();
+    installTauri({
+      freenet_timeline_sign_like_set: () => ({
+        ...SIGNED_LIKE_SET,
+        liked_post_ids: ['b'.repeat(64), 'a'.repeat(64)],
+      }),
+    });
+    // Unsorted ids are not canonical: the parser drops the record.
+    expect(
+      await signFreenetLikeSet({ liked_post_ids: [], updated_at: 1, version: 1 }),
     ).toBeNull();
   });
 });

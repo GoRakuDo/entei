@@ -1160,19 +1160,24 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi";
+const TIMELINE_CONTRACT_ID: &str = "E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ";
 
 /// Retired timeline contract instances purged from the local node store at
-/// startup. The timeline is a grow-set (state can only be unioned), so the v1
-/// instance that collected a debug probe post (`@yosia` / `post 99`) cannot be
-/// cleaned by an update; the contract was rotated to v2 and this old instance's
-/// state, index row and WASM blob are deleted so no old-key data remains.
-const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] =
-    &["97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C"];
+/// startup. The timeline is a grow-set (state can only be unioned), so a
+/// rotation replaces the instance and this old instance's state, index row and
+/// WASM blob are deleted so no old-key data remains. Every retired key stays
+/// here: the v0/pre-signature ids (`E9wbp…`, `2CPEv…`), v1 (`97mr…`, debug
+/// probe post) and v2 (`CLjr…`, pre-reply/pre-like wire format).
+const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
+    "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
+    "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby",
+    "97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C",
+    "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi",
+];
 
-/// The contract's initial state: an empty timeline (`[]`), matching
-/// `crates/entei-freenet-contract/initial_state.json`.
-const TIMELINE_INITIAL_STATE: &[u8] = b"[]";
+/// The contract's initial state: an empty timeline (no posts, no like sets),
+/// matching `crates/entei-freenet-contract/initial_state.json`.
+const TIMELINE_INITIAL_STATE: &[u8] = b"{\"posts\":[],\"likes\":[]}";
 
 /// The bundled contract WASM. `build.rs` copies it to `OUT_DIR` and sets the cfg
 /// when the artifact is committed; without it the app still runs (the timeline
@@ -3323,7 +3328,7 @@ mod tests {
         // empty.
         assert_eq!(
             TIMELINE_CONTRACT_ID,
-            "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi"
+            "E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ"
         );
         // The id must parse as the node's own key type: a typo would otherwise
         // only surface as a probe failure at runtime.
@@ -3335,9 +3340,10 @@ mod tests {
 
     #[test]
     fn the_initial_state_is_an_empty_timeline() {
-        // `crates/entei-freenet-contract/initial_state.json` is `[]`; the contract
-        // parses an empty array as "no posts" and treats empty bytes the same way.
-        assert_eq!(TIMELINE_INITIAL_STATE, b"[]");
+        // `crates/entei-freenet-contract/initial_state.json` is
+        // `{"posts":[],"likes":[]}`; the contract parses empty bytes as an
+        // empty state too.
+        assert_eq!(TIMELINE_INITIAL_STATE, b"{\"posts\":[],\"likes\":[]}");
     }
 
     #[cfg(entei_freenet_contract_wasm)]

@@ -5,22 +5,26 @@
  * writes a real Freenet contract through the local node's WebSocket API
  * (`ws://127.0.0.1:7509/v1/contract/command`).
  *
- * The contract (`crates/entei-freenet-contract`) stores a bare JSON array of
- * posts, newest first (docs §10.3):
+ * The contract (`crates/entei-freenet-contract`) stores one JSON object
+ * (docs §10.15, v3):
  *
- *   [{ "id": string, "author": string, "handle": string, "message": string,
- *      "created_at": ms, "pubkey": string, "sig": string }]
+ *   { "posts": [{ "id", "author", "handle", "message", "created_at",
+ *                 "parent", "pubkey", "sig" }],
+ *     "likes": [{ "author", "liked_post_ids": [...], "updated_at",
+ *                 "version", "pubkey", "sig" }] }
  *
  * `author` is the identity id (base58 of the author's key-set id), `handle` is
- * the signed display name, and `pubkey`/`sig` are the hex-encoded key set and
- * signature the contract verifies. A delta is a single post object (or an array
- * of them). `created_at` is epoch **milliseconds**, matching
- * `TimelinePost.createdAt`.
+ * the signed display name, `parent` is the parent post's canonical id for a
+ * reply (null for top-level), and `pubkey`/`sig` are the hex-encoded key set
+ * and signature the contract verifies. A delta uses the same envelope with one
+ * array omitted (`{"posts":[post]}` or `{"likes":[like_set]}`). `created_at`
+ * is epoch **milliseconds**, matching `TimelinePost.createdAt`.
  *
- * **JS never builds or signs a wire post.** The signing command in
- * `src-tauri/src/freenet_identity.rs` builds the canonical payload through
- * `entei_freenet_contract::post_signing_payload` and returns the finished
- * wire post, which is published unchanged (`freenet-identity.ts`).
+ * **JS never builds or signs a wire post/like set.** The signing commands in
+ * `src-tauri/src/freenet_identity.rs` build the canonical payloads through
+ * `entei_freenet_contract::post_signing_payload` /
+ * `like_set_signing_payload` and return the finished wire record, which is
+ * published unchanged (`freenet-identity.ts`).
  *
  * Design rules:
  * - **Best effort, never fatal.** A missing local node is a normal state: every
@@ -62,7 +66,11 @@ import {
   FREENET_MAX_AUTHOR_BYTES,
   FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
+  FREENET_MAX_LIKED_POST_ID_BYTES,
+  FREENET_MAX_LIKES_PER_SET,
+  FREENET_MAX_LIKE_SETS,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_PARENT_BYTES,
   FREENET_MAX_PUBKEY_HEX_BYTES,
   FREENET_MAX_SIG_HEX_BYTES,
   truncateUtf8,
@@ -77,9 +85,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
 
-/** The published timeline contract instance (see docs §6.4). */
+/** The published timeline contract instance (see docs §6.4 / §10.15). */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi';
+  'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ';
 
 /**
  * Contract-side byte caps, re-exported from their single source
@@ -92,7 +100,11 @@ export {
   FREENET_MAX_AUTHOR_BYTES,
   FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
+  FREENET_MAX_LIKED_POST_ID_BYTES,
+  FREENET_MAX_LIKES_PER_SET,
+  FREENET_MAX_LIKE_SETS,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_PARENT_BYTES,
   FREENET_MAX_PUBKEY_HEX_BYTES,
   FREENET_MAX_SIG_HEX_BYTES,
   truncateUtf8,
@@ -147,9 +159,9 @@ export function freenetReconnectDelay(
 /** Avatar shown for a post that arrived over the network. */
 export const FREENET_REMOTE_AVATAR = '/avatars/1.webp';
 
-/** A post exactly as the contract stores it (`created_at` is epoch ms). */
+/** A post/reply exactly as the contract stores it (`created_at` is epoch ms). */
 export interface FreenetPost {
-  /** Canonical id: hex of `blake3(author ‖ created_at_be ‖ message)`. */
+  /** Canonical id: hex of `blake3(author ‖ created_at_be ‖ len(parent) ‖ parent ‖ message)`. */
   id: string;
   /** Identity id: base58 of the author's key-set id (NOT a display name). */
   author: string;
@@ -157,10 +169,34 @@ export interface FreenetPost {
   handle: string;
   message: string;
   created_at: number;
+  /** Parent post's canonical id for a reply; `null` = top-level post. */
+  parent: string | null;
   /** Hex `VerifyingKeySet::to_bytes()`. */
   pubkey: string;
   /** Hex `SignatureSet::to_bytes()` over the canonical payload. */
   sig: string;
+}
+
+/** One identity's like state, as stored in the v3 contract (LWW per author). */
+export interface FreenetLikeSet {
+  /** Identity id: base58 of the liker's key-set id. */
+  author: string;
+  /** Canonical post ids currently liked (sorted ascending, unique). */
+  liked_post_ids: string[];
+  /** Last change, epoch milliseconds (primary LWW key). */
+  updated_at: number;
+  /** Monotonic per-identity counter (secondary LWW key). */
+  version: number;
+  /** Hex `VerifyingKeySet::to_bytes()`. */
+  pubkey: string;
+  /** Hex `SignatureSet::to_bytes()` over the like-set payload. */
+  sig: string;
+}
+
+/** Contract state / delta envelope (v3): both collections, either may be empty. */
+export interface FreenetTimelineState {
+  posts: FreenetPost[];
+  likes: FreenetLikeSet[];
 }
 
 /**
@@ -229,6 +265,16 @@ function isLowerHex(value: string): boolean {
 }
 
 /**
+ * A canonical post id shape: exactly 64 lowercase hex chars. Mirrors the
+ * contract's `is_canonical_post_id_hex` (liked ids and reply parents).
+ */
+export function isCanonicalPostIdHex(value: string): boolean {
+  return (
+    value.length === FREENET_MAX_LIKED_POST_ID_BYTES && /^[0-9a-f]{64}$/.test(value)
+  );
+}
+
+/**
  * Human-readable failure reason for the trace journal: the message of an
  * Error / a host `{ cause }` object / a string, clipped so a giant payload
  * cannot bloat the log. Never throws (tracing is best-effort).
@@ -271,6 +317,17 @@ export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
   const pubkey = typeof raw.pubkey === 'string' ? raw.pubkey.trim() : '';
   const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
   const createdAt = raw.created_at;
+  // v3: parent is null/absent/empty (top-level) or a 64-lowercase-hex id.
+  const rawParent = raw.parent;
+  let parent: string | null = null;
+  if (rawParent !== undefined && rawParent !== null && rawParent !== '') {
+    if (typeof rawParent !== 'string') return null;
+    if (!isCanonicalPostIdHex(rawParent) || rawParent.length > FREENET_MAX_PARENT_BYTES) {
+      return null;
+    }
+    if (rawParent === id) return null;
+    parent = rawParent;
+  }
   if (id.length === 0) return null;
   if (author.length === 0 || utf8Length(author) > FREENET_MAX_AUTHOR_BYTES) {
     return null;
@@ -292,7 +349,59 @@ export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
     return null;
   }
-  return { id, author, handle, message, created_at: createdAt, pubkey, sig };
+  return { id, author, handle, message, created_at: createdAt, parent, pubkey, sig };
+}
+
+/**
+ * Validate and narrow one wire like set (fail-closed, mirroring the v3
+ * contract): author/pubkey/sig shapes and caps, `updated_at`/`version` non-
+ * negative finite integers, and `liked_post_ids` a sorted unique list of
+ * canonical 64-hex post ids within `MAX_LIKES_PER_SET`.
+ */
+export function parseSignedFreenetLikeSet(value: unknown): FreenetLikeSet | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const author = typeof raw.author === 'string' ? raw.author.trim() : '';
+  const pubkey = typeof raw.pubkey === 'string' ? raw.pubkey.trim() : '';
+  const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
+  const updatedAt = raw.updated_at;
+  const version = raw.version;
+  if (author.length === 0 || utf8Length(author) > FREENET_MAX_AUTHOR_BYTES) {
+    return null;
+  }
+  if (
+    !isLowerHex(pubkey) ||
+    pubkey.length > FREENET_MAX_PUBKEY_HEX_BYTES ||
+    !isLowerHex(sig) ||
+    sig.length > FREENET_MAX_SIG_HEX_BYTES
+  ) {
+    return null;
+  }
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < 0) {
+    return null;
+  }
+  if (typeof version !== 'number' || !Number.isFinite(version) || version < 0) {
+    return null;
+  }
+  if (!Array.isArray(raw.liked_post_ids)) return null;
+  if (raw.liked_post_ids.length > FREENET_MAX_LIKES_PER_SET) return null;
+  const liked: string[] = [];
+  let previous: string | null = null;
+  for (const item of raw.liked_post_ids) {
+    if (typeof item !== 'string' || !isCanonicalPostIdHex(item)) return null;
+    // Strictly ascending == sorted + unique (canonical signed form).
+    if (previous !== null && previous >= item) return null;
+    previous = item;
+    liked.push(item);
+  }
+  return {
+    author,
+    liked_post_ids: liked,
+    updated_at: updatedAt,
+    version,
+    pubkey,
+    sig,
+  };
 }
 
 /**
@@ -316,29 +425,53 @@ function compareUtf8(a: string, b: string): number {
 }
 
 /**
- * Parse contract state bytes into posts. Accepts a serialized array (the state
- * shape) or a single object (the delta shape), returns `[]` for anything
- * unreadable, and drops only the individual posts whose fields are unusable —
- * one corrupt entry never discards the whole feed.
+ * Parse v3 contract state bytes into posts + like sets. Only the object
+ * envelope `{ posts: [...], likes: [...] }` is accepted (the v2 bare array is
+ * rejected — the contract key rotates with the wire change). Returns empty
+ * collections for anything unreadable, and drops only the individual entries
+ * whose fields are unusable — one corrupt entry never discards the rest.
  */
-export function parseFreenetState(
+export function parseFreenetTimelineState(
   bytes: number[] | Uint8Array | null | undefined,
-): FreenetPost[] {
+): FreenetTimelineState {
   const text = decodeBytes(bytes).trim();
-  if (text.length === 0) return [];
+  if (text.length === 0) return { posts: [], likes: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
-    return [];
+    return { posts: [], likes: [] };
   }
-  const list = Array.isArray(parsed) ? parsed : [parsed];
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { posts: [], likes: [] };
+  }
+  const raw = parsed as Record<string, unknown>;
   const posts: FreenetPost[] = [];
-  for (const item of list) {
-    const post = parseSignedFreenetPost(item);
-    if (post !== null) posts.push(post);
+  if (Array.isArray(raw.posts)) {
+    for (const item of raw.posts) {
+      const post = parseSignedFreenetPost(item);
+      if (post !== null) posts.push(post);
+    }
   }
-  return posts;
+  const likes: FreenetLikeSet[] = [];
+  if (Array.isArray(raw.likes)) {
+    for (const item of raw.likes) {
+      const likeSet = parseSignedFreenetLikeSet(item);
+      if (likeSet !== null) likes.push(likeSet);
+    }
+  }
+  return { posts, likes };
+}
+
+/**
+ * Posts-only view of contract state (kept for the feed pipeline). Accepts the
+ * v3 envelope `{ posts, likes }`; a bare array/single post from v2 parses to
+ * `[]` because the contract no longer emits it.
+ */
+export function parseFreenetState(
+  bytes: number[] | Uint8Array | null | undefined,
+): FreenetPost[] {
+  return parseFreenetTimelineState(bytes).posts;
 }
 
 /** Wire post → the feed's post shape (handle displayed, avatar defaulted). */
@@ -359,6 +492,11 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
     avatar: FREENET_REMOTE_AVATAR,
     message: post.message,
     createdAt: post.created_at,
+    // v3 reply link: only carried when this post is a reply.
+    ...(post.parent !== null ? { parentId: post.parent } : {}),
+    // Wire fields so `postWins` matches the contract's total order exactly.
+    sig: post.sig,
+    pubkey: post.pubkey,
   };
 }
 
@@ -366,19 +504,41 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
  * The contract's winner rule, applied to feed posts.
  *
  * `crates/entei-freenet-contract` resolves two bodies claiming one id by the
- * total order `(created_at, author, message)` — a pure function of the two
- * records, so every replica picks the same winner regardless of arrival order.
- * This mirrors it exactly (`author` is the wire `authorHandle`, and the string
- * comparison is UTF-8 byte order). Using "first one wins" here instead would
- * let this client keep a body the rest of the network has already replaced.
+ * total order
+ * `(created_at, author, message, parent, handle, sig, pubkey)` — a pure
+ * function of the two records, so every replica picks the same winner
+ * regardless of arrival order. This mirrors it exactly: `author` is the
+ * identity id (`authorId`, NOT the display handle), string comparison is UTF
+ * 8 byte order, and missing local-only fields compare as `''`.
  */
 function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
   if (candidate.createdAt !== current.createdAt) {
     return candidate.createdAt > current.createdAt;
   }
-  const byAuthor = compareUtf8(candidate.authorHandle, current.authorHandle);
-  if (byAuthor !== 0) return byAuthor > 0;
-  return compareUtf8(candidate.message, current.message) > 0;
+  const candidateFields = [
+    candidate.authorId ?? '',
+    candidate.message,
+    candidate.parentId ?? '',
+    candidate.authorHandle,
+    candidate.sig ?? '',
+    candidate.pubkey ?? '',
+  ];
+  const currentFields = [
+    current.authorId ?? '',
+    current.message,
+    current.parentId ?? '',
+    current.authorHandle,
+    current.sig ?? '',
+    current.pubkey ?? '',
+  ];
+  for (let index = 0; index < candidateFields.length; index += 1) {
+    const by = compareUtf8(
+      candidateFields[index] as string,
+      currentFields[index] as string,
+    );
+    if (by !== 0) return by > 0;
+  }
+  return false;
 }
 
 /**
@@ -1245,10 +1405,18 @@ export class FreenetTimelineClient {
     this.refreshTimer = null;
   }
 
-  /** Encode one signed post as the delta the contract accepts. */
+  /** Encode one signed post as the v3 delta envelope the contract accepts. */
   private deltaFor(post: FreenetPost): UpdateData {
     const payload = Array.from(
-      new TextEncoder().encode(JSON.stringify(post)),
+      new TextEncoder().encode(JSON.stringify({ posts: [post] })),
+    );
+    return new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
+  }
+
+  /** Encode one signed like set as the v3 delta envelope. */
+  private likeSetDeltaFor(likeSet: FreenetLikeSet): UpdateData {
+    const payload = Array.from(
+      new TextEncoder().encode(JSON.stringify({ likes: [likeSet] })),
     );
     return new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
   }
@@ -1267,6 +1435,29 @@ export class FreenetTimelineClient {
     try {
       const response = await this.enqueueGet();
       return parseFreenetState(response.state).some((post) => post.id === postId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Confirm the exact like-set revision is in the state the node now serves
+   * (LWW winner by author; comparing updated_at/version/ids avoids accepting a
+   * different revision). `null` when the verification GET itself failed.
+   */
+  private async verifyLikeSetSaved(likeSet: FreenetLikeSet): Promise<boolean | null> {
+    try {
+      const response = await this.enqueueGet();
+      const stored = parseFreenetTimelineState(response.state).likes.find(
+        (item) => item.author === likeSet.author,
+      );
+      if (stored === undefined) return false;
+      return (
+        stored.updated_at === likeSet.updated_at &&
+        stored.version === likeSet.version &&
+        stored.liked_post_ids.length === likeSet.liked_post_ids.length &&
+        stored.liked_post_ids.every((id, index) => id === likeSet.liked_post_ids[index])
+      );
     } catch {
       return null;
     }
@@ -1340,6 +1531,46 @@ export class FreenetTimelineClient {
       saved,
     });
     return true;
+  }
+
+  /**
+   * Publish one signed like set (v3 LWW record). Best effort like `publishPost`
+   * but not queued offline: the caller always holds the current full list, so
+   * the next toggle produces a newer `updated_at`/`version` anyway. `false`
+   * means the write did not land now.
+   */
+  async publishLikeSet(likeSet: FreenetLikeSet): Promise<boolean> {
+    const startedAt = Date.now();
+    const api = this.api;
+    const key = this.key;
+    if (api === null || key === null) {
+      trace('home', 'freenet_ws_publish_like_set', {
+        author: likeSet.author,
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: 'offline',
+      });
+      return false;
+    }
+    try {
+      await api.update(new UpdateRequest(key, this.likeSetDeltaFor(likeSet)));
+    } catch (error) {
+      trace('home', 'freenet_ws_publish_like_set', {
+        author: likeSet.author,
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
+      return false;
+    }
+    const saved = await this.verifyLikeSetSaved(likeSet);
+    trace('home', 'freenet_ws_publish_like_set', {
+      author: likeSet.author,
+      ok: saved !== false,
+      ms: Date.now() - startedAt,
+      saved,
+    });
+    return saved !== false;
   }
 
   /**

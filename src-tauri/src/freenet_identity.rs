@@ -55,8 +55,10 @@ use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
 
 use entei_freenet_contract::{
-    author_id_for_keys, canonical_post_id, hex_encode, post_signing_payload, EnteiPost,
-    MAX_HANDLE_BYTES, MAX_MESSAGE_BYTES, POST_DOMAIN, REQUIRED_ALGS,
+    author_id_for_keys, canonical_post_id, canonicalize_liked_post_ids, hex_encode,
+    is_canonical_post_id_hex, like_set_is_valid, like_set_signing_payload, post_signing_payload,
+    EnteiPost, LikeSet, LIKE_SET_DOMAIN, MAX_HANDLE_BYTES, MAX_LIKES_PER_SET, MAX_MESSAGE_BYTES,
+    POST_DOMAIN, REQUIRED_ALGS,
 };
 use entei_freenet_profile_contract::{
     base58_decode, identity_id_for_keys, profile_fields_are_valid, profile_signing_payload,
@@ -786,17 +788,22 @@ fn status_for(app: &AppHandle) -> IdentityStatus {
     }
 }
 
-/// Sign one timeline post with the currently unlocked seed.
+/// Sign one timeline post (or reply) with the currently unlocked seed.
 ///
 /// The id and the canonical payload come from `entei_freenet_contract`, so this
 /// signer and the contract verifier share one definition. Refuses over-cap
 /// inputs rather than truncating: the caller (`freenet-timeline.ts`) already
 /// clamps to the same byte caps, so an over-cap call is a bug worth surfacing.
+///
+/// `parent` is the parent post's canonical id for a reply; `None` or an empty
+/// string means a top-level post (v3, docs §10.15). A non-empty parent must be
+/// a 64-lowercase-hex post id.
 pub(crate) fn sign_post_with_seed(
     seed: &[u8; SEED_LEN],
     created_at: u64,
     handle: &str,
     message: &str,
+    parent: Option<&str>,
 ) -> Result<EnteiPost, String> {
     if handle.trim().is_empty() || handle.len() > MAX_HANDLE_BYTES {
         return Err(format!(
@@ -808,12 +815,16 @@ pub(crate) fn sign_post_with_seed(
             "message must be 1..={MAX_MESSAGE_BYTES} UTF-8 bytes"
         ));
     }
+    let parent_text = parent.unwrap_or("");
+    if !parent_text.is_empty() && !is_canonical_post_id_hex(parent_text) {
+        return Err("parent must be a 64-char lowercase hex post id".to_string());
+    }
     let keys = keyset_from_seed(seed)?;
     let verifying = keys.verifying_keys();
     let author = author_id_for_keys(&verifying).ok_or_else(|| "author id derivation failed".to_string())?;
     let pubkey_hex = hex_encode(&verifying.to_bytes());
-    let id = canonical_post_id(&author, created_at, message);
-    let payload = post_signing_payload(&id, created_at, &author, handle, message);
+    let id = canonical_post_id(&author, created_at, parent_text, message);
+    let payload = post_signing_payload(&id, created_at, &author, handle, parent_text, message);
     let sig = keys
         .sign(POST_DOMAIN, &payload)
         .map_err(|e| format!("signing failed: {e}"))?;
@@ -823,9 +834,64 @@ pub(crate) fn sign_post_with_seed(
         handle: handle.to_string(),
         message: message.to_string(),
         created_at,
+        parent: if parent_text.is_empty() {
+            None
+        } else {
+            Some(parent_text.to_string())
+        },
         pubkey: pubkey_hex,
         sig: hex_encode(&sig.to_bytes()),
     })
+}
+
+/// Sign one like set (v3 LWW record, docs §10.15) with the unlocked seed.
+///
+/// `liked_post_ids` is canonicalized (sorted + deduplicated) with the contract's
+/// own `canonicalize_liked_post_ids`, then the canonical payload is built with
+/// `like_set_signing_payload` — the same function the contract verifies with.
+/// Refuses malformed post ids and over-cap lists instead of truncating, so the
+/// signed record always passes `like_set_is_valid`.
+pub(crate) fn sign_like_set_with_seed(
+    seed: &[u8; SEED_LEN],
+    liked_post_ids: Vec<String>,
+    updated_at: u64,
+    version: u64,
+) -> Result<LikeSet, String> {
+    let canonical = canonicalize_liked_post_ids(liked_post_ids);
+    if canonical.len() > MAX_LIKES_PER_SET {
+        return Err(format!(
+            "liked_post_ids must have at most {MAX_LIKES_PER_SET} entries"
+        ));
+    }
+    if let Some(bad) = canonical
+        .iter()
+        .find(|id| !is_canonical_post_id_hex(id))
+    {
+        return Err(format!(
+            "liked_post_ids entry must be a 64-char lowercase hex post id: {bad}"
+        ));
+    }
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let author = author_id_for_keys(&verifying)
+        .ok_or_else(|| "author id derivation failed".to_string())?;
+    let pubkey_hex = hex_encode(&verifying.to_bytes());
+    let payload = like_set_signing_payload(&author, updated_at, version, &canonical);
+    let sig = keys
+        .sign(LIKE_SET_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    let like_set = LikeSet {
+        author,
+        liked_post_ids: canonical,
+        updated_at,
+        version,
+        pubkey: pubkey_hex,
+        sig: hex_encode(&sig.to_bytes()),
+    };
+    if !like_set_is_valid(&like_set) {
+        return Err("signed like set failed contract validation".to_string());
+    }
+    Ok(like_set)
 }
 
 /// Sign one profile state with the currently unlocked seed (docs §10.5).
@@ -1071,17 +1137,43 @@ pub fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
     status_for(&app)
 }
 
-/// Sign a timeline post with the unlocked identity and return the complete
-/// wire post (`EnteiPost`) the contract will verify.
+/// Sign a timeline post or reply with the unlocked identity and return the
+/// complete wire post (`EnteiPost`) the contract will verify.
+///
+/// `parent` is the parent post's canonical id for a reply; `null` (or omitted)
+/// means a top-level post (v3, docs §10.15).
 #[tauri::command]
 pub fn freenet_timeline_sign_post(
     created_at: u64,
     handle: String,
     message: String,
+    parent: Option<String>,
 ) -> Result<EnteiPost, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
-    sign_post_with_seed(seed, created_at, &handle, &message)
+    sign_post_with_seed(
+        seed,
+        created_at,
+        &handle,
+        &message,
+        parent.as_deref(),
+    )
+}
+
+/// Sign a like set (one LWW record per identity, docs §10.15) with the unlocked
+/// identity. `liked_post_ids` is the caller's UPDATED list (the full set after
+/// the like/unlike toggle); Rust canonicalizes and signs it and returns the
+/// complete wire record. **Signs only** — the web layer sends it over the same
+/// WebSocket client as posts.
+#[tauri::command]
+pub fn freenet_timeline_sign_like_set(
+    liked_post_ids: Vec<String>,
+    updated_at: u64,
+    version: u64,
+) -> Result<LikeSet, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_like_set_with_seed(seed, liked_post_ids, updated_at, version)
 }
 
 /// The profile contract instance id for an arbitrary base58 identity id.
@@ -1287,7 +1379,7 @@ pub fn freenet_identity_backup_sign(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entei_freenet_contract::post_is_valid;
+    use entei_freenet_contract::{like_set_is_valid, post_is_valid};
 
     const SEED: [u8; SEED_LEN] = [0x5a; SEED_LEN];
 
@@ -1353,12 +1445,13 @@ mod tests {
 
     #[test]
     fn a_signed_post_satisfies_every_contract_rule() {
-        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは").unwrap();
+        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは", None).unwrap();
         assert!(post_is_valid(&post), "signed post must pass post_is_valid");
         assert_eq!(post.handle, "@yosia");
         assert_eq!(post.message, "こんにちは");
+        assert_eq!(post.parent, None);
         // Deterministic: the same input signs to the same id and author.
-        let again = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは").unwrap();
+        let again = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "こんにちは", None).unwrap();
         assert_eq!(post.id, again.id);
         assert_eq!(post.author, again.author);
         assert_eq!(post.pubkey, again.pubkey);
@@ -1367,12 +1460,82 @@ mod tests {
     }
 
     #[test]
+    fn signing_a_reply_commits_to_its_parent() {
+        let parent = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "parent", None)
+            .unwrap()
+            .id;
+        let reply = sign_post_with_seed(
+            &SEED,
+            1_730_000_000_001,
+            "@yosia",
+            "こんにちは",
+            Some(&parent),
+        )
+        .unwrap();
+        assert!(post_is_valid(&reply), "signed reply must pass post_is_valid");
+        assert_eq!(reply.parent.as_deref(), Some(parent.as_str()));
+        // The same body without the parent is a different post id.
+        let top = sign_post_with_seed(&SEED, 1_730_000_000_001, "@yosia", "こんにちは", None)
+            .unwrap();
+        assert_ne!(reply.id, top.id);
+        // An empty parent is the top level, not a reply.
+        let empty = sign_post_with_seed(&SEED, 1_730_000_000_001, "@yosia", "こんにちは", Some(""))
+            .unwrap();
+        assert_eq!(empty.parent, None);
+        assert_eq!(empty.id, top.id);
+        // A malformed parent is refused before signing.
+        assert!(sign_post_with_seed(&SEED, 1, "@x", "m", Some("nope")).is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "@x", "m", Some(&"A".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn a_signed_like_set_satisfies_the_contract_and_canonicalizes_ids() {
+        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "p", None).unwrap();
+        let other = format!("{:064x}", 42);
+        let like_set = sign_like_set_with_seed(
+            &SEED,
+            vec![post.id.clone(), other.clone(), post.id.clone()],
+            1_730_000_000_100,
+            1,
+        )
+        .unwrap();
+        assert!(like_set_is_valid(&like_set), "signed like set must pass like_set_is_valid");
+        // Sorted ascending, duplicates removed (canonical signed form).
+        let mut expected = vec![post.id.clone(), other.clone()];
+        expected.sort();
+        assert_eq!(like_set.liked_post_ids, expected);
+        assert_eq!(like_set.author, post.author);
+        // Same input → identical signature (Ed25519 is deterministic).
+        let again = sign_like_set_with_seed(
+            &SEED,
+            vec![expected[1].clone(), expected[0].clone()],
+            1_730_000_000_100,
+            1,
+        )
+        .unwrap();
+        assert_eq!(like_set.sig, again.sig);
+        // Unlike is just the next version with a one-element list.
+        let unliked = sign_like_set_with_seed(&SEED, vec![other], 1_730_000_000_200, 2).unwrap();
+        assert_eq!(unliked.liked_post_ids.len(), 1);
+        assert_eq!(unliked.version, 2);
+    }
+
+    #[test]
+    fn signing_a_like_set_refuses_malformed_ids_and_over_cap_lists() {
+        assert!(sign_like_set_with_seed(&SEED, vec!["nope".to_string()], 1, 1).is_err());
+        let too_many: Vec<String> = (0..=(MAX_LIKES_PER_SET as u64))
+            .map(|n| format!("{n:064x}"))
+            .collect();
+        assert!(sign_like_set_with_seed(&SEED, too_many, 1, 1).is_err());
+    }
+
+    #[test]
     fn signing_refuses_over_cap_or_blank_inputs() {
-        assert!(sign_post_with_seed(&SEED, 1, "", "ok").is_err());
-        assert!(sign_post_with_seed(&SEED, 1, "@x", "   ").is_err());
-        assert!(sign_post_with_seed(&SEED, 1, &"a".repeat(MAX_HANDLE_BYTES + 1), "ok").is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "", "ok", None).is_err());
+        assert!(sign_post_with_seed(&SEED, 1, "@x", "   ", None).is_err());
+        assert!(sign_post_with_seed(&SEED, 1, &"a".repeat(MAX_HANDLE_BYTES + 1), "ok", None).is_err());
         assert!(
-            sign_post_with_seed(&SEED, 1, "@x", &"a".repeat(MAX_MESSAGE_BYTES + 1)).is_err()
+            sign_post_with_seed(&SEED, 1, "@x", &"a".repeat(MAX_MESSAGE_BYTES + 1), None).is_err()
         );
     }
 
@@ -1382,14 +1545,17 @@ mod tests {
         // slot here and confirm the guard logic (no Tauri runtime needed since
         // the command only touches the static).
         *lock_slot() = None;
-        let err = freenet_timeline_sign_post(1, "@x".to_string(), "hi".to_string()).unwrap_err();
+        let err = freenet_timeline_sign_post(1, "@x".to_string(), "hi".to_string(), None)
+            .unwrap_err();
+        assert_eq!(err, "identity locked");
+        let err = freenet_timeline_sign_like_set(vec![], 1, 1).unwrap_err();
         assert_eq!(err, "identity locked");
     }
 
     #[test]
     fn a_different_seed_produces_a_different_author_and_pubkey() {
-        let a = sign_post_with_seed(&[0x11; SEED_LEN], 1, "@a", "x").unwrap();
-        let b = sign_post_with_seed(&[0x22; SEED_LEN], 1, "@a", "x").unwrap();
+        let a = sign_post_with_seed(&[0x11; SEED_LEN], 1, "@a", "x", None).unwrap();
+        let b = sign_post_with_seed(&[0x22; SEED_LEN], 1, "@a", "x", None).unwrap();
         assert_ne!(a.author, b.author);
         assert_ne!(a.pubkey, b.pubkey);
         // The same body from two identities also yields two different ids.

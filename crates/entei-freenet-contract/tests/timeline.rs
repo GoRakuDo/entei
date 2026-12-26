@@ -1,13 +1,16 @@
-//! Unit tests for the timeline contract's merge algebra and identity checks.
+//! Unit tests for the v3 timeline contract: post/reply merge algebra, like-set
+//! LWW convergence, identity checks and caps.
 //!
 //! These call `ContractInterface` directly against in-memory states; they do not
 //! need a WASM runtime.
 
 use entei_freenet_contract::{
-    author_id_for_keys, base58_encode, canonical_post_id, hex_encode, normalize_posts,
-    post_signing_payload, EnteiPost, EnteiTimelineContract, AUTHOR_DOMAIN, MAX_AUTHOR_BYTES,
-    MAX_HANDLE_BYTES, MAX_MESSAGE_BYTES, MAX_POSTS, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES,
-    POST_DOMAIN, REQUIRED_ALGS,
+    author_id_for_keys, base58_encode, canonical_like_set_id, canonical_post_id,
+    canonicalize_liked_post_ids, hex_encode, like_set_digest, like_set_signing_payload,
+    normalize_posts, post_digest, post_signing_payload, EnteiPost, EnteiTimelineContract, LikeSet,
+    TimelineState, AUTHOR_DOMAIN, LIKE_SET_DOMAIN, MAX_AUTHOR_BYTES, MAX_HANDLE_BYTES,
+    MAX_LIKES_PER_SET, MAX_LIKE_SETS, MAX_MESSAGE_BYTES, MAX_POSTS, MAX_PUBKEY_HEX_BYTES,
+    MAX_SIG_HEX_BYTES, POST_DOMAIN, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SignatureSet, SigningKeySet, VerifyingKeySet};
 use freenet_stdlib::prelude::{
@@ -29,26 +32,40 @@ fn author_of(keys: &SigningKeySet) -> String {
 
 /// An `EnteiPost` with a canonical id and pubkey but an empty `sig`, ready to
 /// be signed. Mutating fields after this produces a genuine "tampered" post.
-fn unsigned(keys: &SigningKeySet, created_at: u64, handle: &str, message: &str) -> EnteiPost {
+fn unsigned_with_parent(
+    keys: &SigningKeySet,
+    created_at: u64,
+    handle: &str,
+    message: &str,
+    parent: Option<&str>,
+) -> EnteiPost {
     let author = author_of(keys);
-    let id = canonical_post_id(&author, created_at, message);
+    let parent_text = parent.unwrap_or("");
+    let id = canonical_post_id(&author, created_at, parent_text, message);
     EnteiPost {
         id,
         author,
         handle: handle.to_string(),
         message: message.to_string(),
         created_at,
+        parent: parent.map(str::to_string),
         pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
         sig: String::new(),
     }
 }
 
+fn unsigned(keys: &SigningKeySet, created_at: u64, handle: &str, message: &str) -> EnteiPost {
+    unsigned_with_parent(keys, created_at, handle, message, None)
+}
+
 fn sign(keys: &SigningKeySet, mut post: EnteiPost) -> EnteiPost {
+    let parent = post.parent.clone().unwrap_or_default();
     let payload = post_signing_payload(
         &post.id,
         post.created_at,
         &post.author,
         &post.handle,
+        &parent,
         &post.message,
     );
     let sig = keys.sign(POST_DOMAIN, &payload).expect("signing must succeed");
@@ -66,17 +83,65 @@ fn signed_with(
     sign(keys, base)
 }
 
-/// A correctly signed post from the stable seed.
+fn signed_reply(
+    keys: &SigningKeySet,
+    created_at: u64,
+    handle: &str,
+    message: &str,
+    parent: &str,
+) -> EnteiPost {
+    let base = unsigned_with_parent(keys, created_at, handle, message, Some(parent));
+    sign(keys, base)
+}
+
+/// A correctly signed top-level post from the stable seed.
 fn post(n: u64) -> EnteiPost {
     let keys = keyset(SEED_A);
     signed_with(&keys, 1_700_000_000_000 + n, "@yosia", &format!("post {n}"))
 }
 
-fn delta_of(posts: &[EnteiPost]) -> UpdateData<'static> {
-    UpdateData::Delta(StateDelta::from(serde_json::to_vec(posts).unwrap()))
+/// A correctly signed like set from `keys` (liked ids canonicalized).
+fn like_set(
+    keys: &SigningKeySet,
+    liked: &[&str],
+    updated_at: u64,
+    version: u64,
+) -> LikeSet {
+    let author = author_of(keys);
+    let liked_ids: Vec<String> = canonicalize_liked_post_ids(liked.iter().map(|id| id.to_string()));
+    let payload = like_set_signing_payload(&author, updated_at, version, &liked_ids);
+    let sig = keys
+        .sign(LIKE_SET_DOMAIN, &payload)
+        .expect("signing must succeed");
+    LikeSet {
+        author,
+        liked_post_ids: liked_ids,
+        updated_at,
+        version,
+        pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+        sig: hex_encode(&sig.to_bytes()),
+    }
 }
 
-fn apply(state: &[EnteiPost], deltas: &[&[EnteiPost]]) -> Vec<EnteiPost> {
+fn posts_state(posts: &[EnteiPost]) -> TimelineState {
+    TimelineState {
+        posts: posts.to_vec(),
+        likes: Vec::new(),
+    }
+}
+
+fn likes_state(likes: &[LikeSet]) -> TimelineState {
+    TimelineState {
+        posts: Vec::new(),
+        likes: likes.to_vec(),
+    }
+}
+
+fn delta_of(state: &TimelineState) -> UpdateData<'static> {
+    UpdateData::Delta(StateDelta::from(serde_json::to_vec(state).unwrap()))
+}
+
+fn apply(state: &TimelineState, deltas: &[&TimelineState]) -> TimelineState {
     let mut data: Vec<UpdateData<'static>> = Vec::new();
     for delta in deltas {
         data.push(delta_of(delta));
@@ -90,18 +155,60 @@ fn apply(state: &[EnteiPost], deltas: &[&[EnteiPost]]) -> Vec<EnteiPost> {
     serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap()
 }
 
-/// Try to apply one delta; `true` means it was rejected.
+fn apply_posts(state: &[EnteiPost], deltas: &[&[EnteiPost]]) -> Vec<EnteiPost> {
+    let wrapped: Vec<TimelineState> = deltas.iter().map(|d| posts_state(d)).collect();
+    let refs: Vec<&TimelineState> = wrapped.iter().collect();
+    apply(&posts_state(state), &refs).posts
+}
+
+fn apply_likes(state: &[LikeSet], deltas: &[&[LikeSet]]) -> Vec<LikeSet> {
+    let wrapped: Vec<TimelineState> = deltas.iter().map(|d| likes_state(d)).collect();
+    let refs: Vec<&TimelineState> = wrapped.iter().collect();
+    apply(&likes_state(state), &refs).likes
+}
+
+/// Try to apply one post delta; `true` means it was rejected.
 fn apply_rejects(bad: &EnteiPost) -> bool {
     EnteiTimelineContract::update_state(
         Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&Vec::<EnteiPost>::new()).unwrap()),
-        vec![delta_of(std::slice::from_ref(bad))],
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+        vec![delta_of(&posts_state(std::slice::from_ref(bad)))],
     )
     .is_err()
 }
 
+/// Try to apply one like-set delta; `true` means it was rejected.
+fn apply_rejects_like_set(bad: &LikeSet) -> bool {
+    EnteiTimelineContract::update_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+        vec![delta_of(&likes_state(std::slice::from_ref(bad)))],
+    )
+    .is_err()
+}
+
+fn validate_state_of(state: &TimelineState) -> ValidateResult {
+    EnteiTimelineContract::validate_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(state).unwrap()),
+        Default::default(),
+    )
+    .unwrap()
+}
+
 fn ids(posts: &[EnteiPost]) -> Vec<&str> {
     posts.iter().map(|p| p.id.as_str()).collect()
+}
+
+fn hex_to_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn canonical_hex_id(n: u64) -> String {
+    format!("{n:064x}")
 }
 
 // ---------------------------------------------------------------------------
@@ -118,18 +225,30 @@ fn base58_matches_the_bitcoin_test_vectors() {
 }
 
 #[test]
-fn canonical_post_id_commits_to_author_time_and_message() {
-    let base = canonical_post_id("author", 1_700_000_000_000, "hello");
+fn canonical_post_id_commits_to_author_time_parent_and_message() {
+    let base = canonical_post_id("author", 1_700_000_000_000, "", "hello");
     // 32-byte blake3 → 64 lowercase hex chars.
     assert_eq!(base.len(), 64);
-    assert_ne!(base, canonical_post_id("author2", 1_700_000_000_000, "hello"));
-    assert_ne!(base, canonical_post_id("author", 1_700_000_000_001, "hello"));
-    assert_ne!(base, canonical_post_id("author", 1_700_000_000_000, "hello!"));
+    assert_ne!(base, canonical_post_id("author2", 1_700_000_000_000, "", "hello"));
+    assert_ne!(base, canonical_post_id("author", 1_700_000_000_001, "", "hello"));
+    assert_ne!(base, canonical_post_id("author", 1_700_000_000_000, "", "hello!"));
+    // A reply's parent is part of its id: the same body under two parents is
+    // two different posts.
+    let parent_a = canonical_hex_id(1);
+    let parent_b = canonical_hex_id(2);
+    assert_ne!(
+        canonical_post_id("author", 1_700_000_000_000, &parent_a, "hello"),
+        canonical_post_id("author", 1_700_000_000_000, &parent_b, "hello")
+    );
+    assert_ne!(
+        canonical_post_id("author", 1_700_000_000_000, &parent_a, "hello"),
+        canonical_post_id("author", 1_700_000_000_000, "", "hello")
+    );
 }
 
 #[test]
 fn signing_payload_is_length_prefixed_and_deterministic() {
-    let payload = post_signing_payload("id", 1, "author", "handle", "message");
+    let payload = post_signing_payload("id", 1, "author", "handle", "parent", "message");
     let mut expected: Vec<u8> = Vec::new();
     expected.extend_from_slice(&2u32.to_be_bytes());
     expected.extend_from_slice(b"id");
@@ -138,23 +257,90 @@ fn signing_payload_is_length_prefixed_and_deterministic() {
     expected.extend_from_slice(b"author");
     expected.extend_from_slice(&6u32.to_be_bytes());
     expected.extend_from_slice(b"handle");
+    expected.extend_from_slice(&6u32.to_be_bytes());
+    expected.extend_from_slice(b"parent");
     expected.extend_from_slice(&7u32.to_be_bytes());
     expected.extend_from_slice(b"message");
     assert_eq!(payload, expected);
     // A field boundary cannot be shifted: "ab"+"c" must differ from "a"+"bc".
     assert_ne!(
-        post_signing_payload("x", 1, "ab", "c", "m"),
-        post_signing_payload("x", 1, "a", "bc", "m")
+        post_signing_payload("x", 1, "ab", "c", "", "m"),
+        post_signing_payload("x", 1, "a", "bc", "", "m")
+    );
+    // Parent is inside the signed payload: changing it changes the bytes.
+    assert_ne!(
+        post_signing_payload("x", 1, "a", "h", "", "m"),
+        post_signing_payload("x", 1, "a", "h", "p", "m")
+    );
+}
+
+#[test]
+fn like_set_signing_payload_is_length_prefixed_and_deterministic() {
+    let ids = vec!["aa".to_string(), "bb".to_string()];
+    let payload = like_set_signing_payload("author", 7, 3, &ids);
+    let mut expected: Vec<u8> = Vec::new();
+    expected.extend_from_slice(&6u32.to_be_bytes());
+    expected.extend_from_slice(b"author");
+    expected.extend_from_slice(&7u64.to_be_bytes());
+    expected.extend_from_slice(&3u64.to_be_bytes());
+    expected.extend_from_slice(&2u32.to_be_bytes());
+    expected.extend_from_slice(&2u32.to_be_bytes());
+    expected.extend_from_slice(b"aa");
+    expected.extend_from_slice(&2u32.to_be_bytes());
+    expected.extend_from_slice(b"bb");
+    assert_eq!(payload, expected);
+    assert_eq!(payload, like_set_signing_payload("author", 7, 3, &ids));
+    // Framing cannot shift between the timestamp, version and list count.
+    assert_ne!(
+        like_set_signing_payload("author", 7, 3, &ids),
+        like_set_signing_payload("author", 3, 7, &ids)
+    );
+    assert_ne!(
+        like_set_signing_payload("a", 7, 3, &["bc".to_string()]),
+        like_set_signing_payload("ab", 7, 3, &["c".to_string()])
+    );
+}
+
+#[test]
+fn canonical_like_set_id_is_unique_per_field() {
+    let a = vec!["aa".to_string()];
+    let b = vec!["bb".to_string()];
+    let base = canonical_like_set_id("author", 1, 1, &a);
+    assert_eq!(base.len(), 64);
+    assert_eq!(base, canonical_like_set_id("author", 1, 1, &a));
+    assert_ne!(base, canonical_like_set_id("author2", 1, 1, &a));
+    assert_ne!(base, canonical_like_set_id("author", 2, 1, &a));
+    assert_ne!(base, canonical_like_set_id("author", 1, 2, &a));
+    assert_ne!(base, canonical_like_set_id("author", 1, 1, &b));
+    assert_ne!(base, canonical_like_set_id("author", 1, 1, &[]));
+    // Order matters to the id because the signed list is canonical (sorted).
+    assert_ne!(
+        canonical_like_set_id("author", 1, 1, &[a[0].clone(), b[0].clone()]),
+        canonical_like_set_id("author", 1, 1, &[b[0].clone(), a[0].clone()])
+    );
+}
+
+#[test]
+fn canonicalize_liked_post_ids_sorts_and_dedups() {
+    let input = vec![
+        "bb".to_string(),
+        "aa".to_string(),
+        "bb".to_string(),
+        "cc".to_string(),
+    ];
+    assert_eq!(
+        canonicalize_liked_post_ids(input),
+        vec!["aa".to_string(), "bb".to_string(), "cc".to_string()]
     );
 }
 
 // ---------------------------------------------------------------------------
-// Existing merge algebra (15 tests, now with signed posts)
+// Post merge algebra
 // ---------------------------------------------------------------------------
 
 #[test]
 fn same_post_twice_is_deduped() {
-    let merged = apply(&[], &[&[post(1)], &[post(1)]]);
+    let merged = apply_posts(&[], &[&[post(1)], &[post(1)]]);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].id, post(1).id);
 }
@@ -165,13 +351,12 @@ fn merge_is_order_independent() {
     let b = [post(3)];
     let c = [post(4), post(1)];
 
-    let forward = apply(&[], &[&a, &b, &c]);
-    let backward = apply(&[], &[&c, &b, &a]);
-    let interleaved = apply(&[], &[&b, &a, &c]);
+    let forward = apply_posts(&[], &[&a, &b, &c]);
+    let backward = apply_posts(&[], &[&c, &b, &a]);
+    let interleaved = apply_posts(&[], &[&b, &a, &c]);
 
     assert_eq!(forward, backward, "reversed delta order must converge");
     assert_eq!(forward, interleaved, "interleaved delta order must converge");
-    // Newest-first: created_at desc.
     assert_eq!(
         ids(&forward),
         vec![
@@ -181,34 +366,22 @@ fn merge_is_order_independent() {
             post(1).id.as_str()
         ]
     );
-    assert_eq!(
-        forward.iter().map(|p| p.created_at).collect::<Vec<_>>(),
-        vec![
-            1_700_000_000_004,
-            1_700_000_000_003,
-            1_700_000_000_002,
-            1_700_000_000_001
-        ]
-    );
 }
 
 #[test]
 fn reapplying_a_delta_does_not_change_state() {
-    let once = apply(&[], &[&[post(1), post(2)]]);
-    let twice = apply(&once, &[&[post(1), post(2)]]);
+    let once = apply_posts(&[], &[&[post(1), post(2)]]);
+    let twice = apply_posts(&once, &[&[post(1), post(2)]]);
     assert_eq!(once, twice, "merge must be idempotent");
 }
 
 #[test]
 fn over_cap_drops_the_oldest_posts() {
-    // A single delta may not exceed MAX_POSTS (validate_delta is fail-closed), so
-    // posts arrive in more than one batch and the window trims across merges.
     let first: Vec<EnteiPost> = (0..(MAX_POSTS as u64)).map(post).collect();
     let second: Vec<EnteiPost> = (MAX_POSTS as u64..(MAX_POSTS as u64 + 25)).map(post).collect();
-    let merged = apply(&[], &[&first, &second]);
+    let merged = apply_posts(&[], &[&first, &second]);
 
     assert_eq!(merged.len(), MAX_POSTS);
-    // Oldest 25 are gone; the newest survives at the head.
     assert_eq!(merged[0].id, post(MAX_POSTS as u64 + 24).id);
     assert!(!ids(&merged).contains(&post(0).id.as_str()));
     assert!(!ids(&merged).contains(&post(24).id.as_str()));
@@ -217,9 +390,6 @@ fn over_cap_drops_the_oldest_posts() {
 
 #[test]
 fn same_id_with_different_body_picks_a_deterministic_winner() {
-    // A valid post cannot carry two bodies under one canonical id (the id
-    // commits to the message), but the merge algebra itself must still pick a
-    // deterministic winner if such a pair ever reaches `normalize_posts`.
     let original = post(7);
     let mut newer = original.clone();
     newer.message = "edited".to_string();
@@ -234,9 +404,57 @@ fn same_id_with_different_body_picks_a_deterministic_winner() {
 }
 
 #[test]
+fn same_id_differing_only_in_handle_picks_a_deterministic_winner() {
+    // Both records are validly signed and share the canonical id (the id does
+    // not commit to `handle`), but their signed handles differ. The winner must
+    // be a pure function of the records — including handle/sig — so replicas
+    // never diverge.
+    let keys = keyset(SEED_A);
+    let base = unsigned(&keys, 1_700_000_000_000, "@aaa", "same body");
+    let low = sign(&keys, base.clone());
+    let high = sign(&keys, EnteiPost { handle: "@zzz".to_string(), ..base });
+    assert_eq!(low.id, high.id, "id does not commit to handle");
+    assert_ne!(low.sig, high.sig);
+    assert_ne!(post_digest(&low), post_digest(&high));
+
+    let forward = normalize_posts([low.clone(), high.clone()]);
+    let backward = normalize_posts([high.clone(), low.clone()]);
+    assert_eq!(forward, backward, "winner must not depend on arrival order");
+    assert_eq!(forward.len(), 1);
+    assert_eq!(forward[0].handle, "@zzz", "higher handle wins the tie-break");
+}
+
+#[test]
+fn summary_digest_detects_same_id_with_a_different_handle() {
+    // A peer that holds the losing body for an id must still receive the
+    // winning record: the summary carries a content digest, not just the id.
+    let keys = keyset(SEED_A);
+    let base = unsigned(&keys, 1_700_000_000_000, "@aaa", "same body");
+    let low = sign(&keys, base.clone());
+    let high = sign(&keys, EnteiPost { handle: "@zzz".to_string(), ..base });
+
+    let peer_state = posts_state(&[low]);
+    let summary = EnteiTimelineContract::summarize_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&peer_state).unwrap()),
+    )
+    .unwrap();
+    let full_state = posts_state(&[high.clone()]);
+    let delta = EnteiTimelineContract::get_state_delta(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&full_state).unwrap()),
+        summary,
+    )
+    .unwrap();
+    let missing: TimelineState = serde_json::from_slice(delta.as_ref()).unwrap();
+    assert_eq!(missing.posts, vec![high]);
+}
+
+#[test]
 fn empty_delta_is_accepted() {
-    let merged = apply(&[], &[&[]]);
-    assert!(merged.is_empty());
+    let merged = apply(&TimelineState::default(), &[&TimelineState::default()]);
+    assert!(merged.posts.is_empty());
+    assert!(merged.likes.is_empty());
 }
 
 #[test]
@@ -246,14 +464,10 @@ fn posts_with_blank_ids_are_rejected() {
     assert!(apply_rejects(&bad), "blank id must be rejected");
 }
 
-/// The state count limit (`MAX_POSTS`) bounds how many posts a replica holds;
-/// these caps bound how big each one may be, which is the other half of the
-/// "no peer can inflate every replica's state" property.
 #[test]
 fn posts_over_the_byte_caps_are_rejected() {
     let keys = keyset(SEED_A);
 
-    // Signed correctly (so the cap is what rejects it, not the signature).
     let too_long_message = signed_with(
         &keys,
         1_700_000_000_000,
@@ -267,8 +481,6 @@ fn posts_over_the_byte_caps_are_rejected() {
         "ok",
     );
 
-    // The derived author is 43-44 chars, so an over-cap author cannot be
-    // signed — it is rejected by the cap (and would fail the id check anyway).
     let mut author_too_long = post(1);
     author_too_long.author = "a".repeat(MAX_AUTHOR_BYTES + 1);
 
@@ -302,12 +514,10 @@ fn posts_exactly_at_the_byte_caps_are_accepted() {
         &"a".repeat(MAX_HANDLE_BYTES),
         &"a".repeat(MAX_MESSAGE_BYTES),
     );
-    let merged = apply(&[], &[&[at_limit]]);
+    let merged = apply_posts(&[], &[&[at_limit]]);
     assert_eq!(merged.len(), 1, "the caps are inclusive");
 }
 
-/// The caps are BYTE limits, so multibyte text fills them sooner. 120 Japanese
-/// characters are 360 bytes and fit; 121 are 363 and do not.
 #[test]
 fn byte_caps_count_utf8_bytes_not_characters() {
     let keys = keyset(SEED_A);
@@ -318,7 +528,7 @@ fn byte_caps_count_utf8_bytes_not_characters() {
         &"あ".repeat(MAX_MESSAGE_BYTES / 3),
     );
     assert_eq!(fits.message.len(), MAX_MESSAGE_BYTES);
-    assert_eq!(apply(&[], &[&[fits]]).len(), 1);
+    assert_eq!(apply_posts(&[], &[&[fits]]).len(), 1);
 
     let overflows = signed_with(
         &keys,
@@ -330,8 +540,6 @@ fn byte_caps_count_utf8_bytes_not_characters() {
     assert!(apply_rejects(&overflows), "a 363-byte message must be rejected");
 }
 
-/// A stored state carrying an oversized post is not valid state either, so a
-/// node cannot be made to hold one by replaying a state that predates the cap.
 #[test]
 fn validate_state_rejects_an_oversized_stored_post() {
     let keys = keyset(SEED_A);
@@ -341,57 +549,59 @@ fn validate_state_rejects_an_oversized_stored_post() {
         "@yosia",
         &"a".repeat(MAX_MESSAGE_BYTES + 1),
     );
-    let verdict = EnteiTimelineContract::validate_state(
-        Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&[bad]).unwrap()),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(verdict, ValidateResult::Invalid);
+    assert_eq!(validate_state_of(&posts_state(&[bad])), ValidateResult::Invalid);
 }
 
 #[test]
-fn single_post_object_delta_is_accepted() {
-    // The client sends one post at a time as a bare JSON object.
-    let delta = UpdateData::Delta(StateDelta::from(serde_json::to_vec(&post(1)).unwrap()));
+fn single_post_envelope_delta_is_accepted() {
+    // The client sends one post/reply at a time as `{"posts":[post]}`.
+    let delta = UpdateData::Delta(StateDelta::from(
+        serde_json::to_vec(&posts_state(&[post(1)])).unwrap(),
+    ));
     let out = EnteiTimelineContract::update_state(
         Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&Vec::<EnteiPost>::new()).unwrap()),
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
         vec![delta],
     )
     .unwrap();
-    let merged: Vec<EnteiPost> = serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap();
-    assert_eq!(merged.len(), 1);
+    let merged: TimelineState = serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap();
+    assert_eq!(merged.posts.len(), 1);
+    assert!(merged.likes.is_empty());
+}
+
+#[test]
+fn v2_bare_array_state_is_rejected() {
+    // The v2 state was a bare JSON array; v3 wraps it in an object. There is no
+    // grace period — the key rotates with the wire change.
+    let legacy = serde_json::to_vec(&vec![post(1)]).unwrap();
+    assert!(entei_freenet_contract::parse_state(&legacy).is_err());
+    let result = EnteiTimelineContract::update_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+        vec![UpdateData::Delta(StateDelta::from(legacy))],
+    );
+    assert!(result.is_err(), "a v2 array delta must be rejected");
 }
 
 #[test]
 fn validate_state_rejects_duplicates_and_accepts_canonical_state() {
-    let dup = vec![post(1), post(1)];
-    let verdict = EnteiTimelineContract::validate_state(
-        Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&dup).unwrap()),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        verdict,
-        ValidateResult::Invalid,
-        "duplicate ids are not a valid stored state"
-    );
+    let dup = posts_state(&[post(1), post(1)]);
+    assert_eq!(validate_state_of(&dup), ValidateResult::Invalid);
 
-    let ok = apply(&[], &[&[post(1), post(2)]]);
-    let verdict = EnteiTimelineContract::validate_state(
-        Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&ok).unwrap()),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(verdict, ValidateResult::Valid);
+    let ok = posts_state(&[post(2), post(1)]);
+    assert_eq!(validate_state_of(&ok), ValidateResult::Valid);
 }
 
 #[test]
 fn state_delta_is_empty_for_an_up_to_date_peer() {
-    let state = apply(&[], &[&[post(1), post(2)]]);
+    let keys = keyset(SEED_A);
+    let state = apply(
+        &TimelineState::default(),
+        &[
+            &posts_state(&[post(1), post(2)]),
+            &likes_state(&[like_set(&keys, &[&post(1).id], 100, 1)]),
+        ],
+    );
     let summary = EnteiTimelineContract::summarize_state(
         Parameters::from(vec![]),
         State::from(serde_json::to_vec(&state).unwrap()),
@@ -412,41 +622,426 @@ fn state_delta_is_empty_for_an_up_to_date_peer() {
 
 #[test]
 fn state_delta_returns_only_the_missing_posts() {
-    let peer_state = apply(&[], &[&[post(1)]]);
+    let peer_state = posts_state(&[post(1)]);
     let summary = EnteiTimelineContract::summarize_state(
         Parameters::from(vec![]),
         State::from(serde_json::to_vec(&peer_state).unwrap()),
     )
     .unwrap();
 
-    let full = apply(&[], &[&[post(1), post(2), post(3)]]);
+    let full = posts_state(&[post(3), post(2), post(1)]);
     let delta = EnteiTimelineContract::get_state_delta(
         Parameters::from(vec![]),
         State::from(serde_json::to_vec(&full).unwrap()),
         StateSummary::from(summary.into_bytes()),
     )
     .unwrap();
-    let missing: Vec<EnteiPost> = serde_json::from_slice(delta.as_ref()).unwrap();
-    // Post 1 is already in the peer's summary, so only 3 and 2 come back.
-    let mut missing_ids: Vec<&str> = missing.iter().map(|p| p.id.as_str()).collect();
+    let missing: TimelineState = serde_json::from_slice(delta.as_ref()).unwrap();
+    let mut missing_ids: Vec<&str> = missing.posts.iter().map(|p| p.id.as_str()).collect();
     missing_ids.sort_unstable();
-    assert_eq!(missing_ids, vec![post(2).id.as_str(), post(3).id.as_str()]);
-    assert_eq!(missing.len(), 2);
+    let p2 = post(2);
+    let p3 = post(3);
+    let mut expected = vec![p2.id.as_str(), p3.id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(missing_ids, expected);
+    assert!(missing.likes.is_empty());
 }
 
 // ---------------------------------------------------------------------------
-// Identity / signature rules (docs §10.3)
+// Replies (parent field)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reply_is_committed_to_its_parent_in_id_and_signature() {
+    let keys = keyset(SEED_A);
+    let parent = post(1).id;
+    let reply = signed_reply(&keys, 1_700_000_000_100, "@yosia", "reply body", &parent);
+    assert_eq!(reply.parent.as_deref(), Some(parent.as_str()));
+    assert_eq!(
+        reply.id,
+        canonical_post_id(&author_of(&keys), 1_700_000_000_100, &parent, "reply body")
+    );
+
+    let merged = apply_posts(&[], &[&[post(1), reply.clone()]]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(
+        merged.iter().filter(|p| p.parent.as_deref() == Some(parent.as_str())).count(),
+        1
+    );
+    assert_eq!(validate_state_of(&posts_state(&merged)), ValidateResult::Valid);
+}
+
+#[test]
+fn tampering_with_the_parent_is_rejected() {
+    let keys = keyset(SEED_A);
+    let parent_a = post(1).id;
+    let parent_b = post(2).id;
+    let mut tampered = signed_reply(&keys, 1_700_000_000_100, "@yosia", "reply body", &parent_a);
+    // Re-parent after signing: both the canonical id and the signed payload
+    // commit to the parent, so the contract must refuse it.
+    tampered.parent = Some(parent_b);
+    assert!(apply_rejects(&tampered), "re-parented reply must fail validation");
+}
+
+#[test]
+fn reply_with_a_malformed_parent_is_rejected() {
+    let keys = keyset(SEED_A);
+    let cases = vec![
+        "not-a-post-id".to_string(),
+        "AABBCCDD".to_string(),
+        "A".repeat(64),            // uppercase hex is not canonical
+        "a".repeat(63),            // too short
+        "a".repeat(65),            // too long
+        format!("{}g", "a".repeat(63)), // non-hex
+    ];
+    for parent in &cases {
+        // Build a post whose id commits to this parent and is signed with it:
+        // the signature is valid, so rejection must come from the parent rule.
+        let bad = signed_reply(&keys, 1_700_000_000_100, "@yosia", "reply body", parent);
+        assert!(
+            apply_rejects(&bad),
+            "malformed parent must be rejected: {parent:?}"
+        );
+    }
+}
+
+#[test]
+fn reply_cannot_name_itself_as_parent() {
+    let keys = keyset(SEED_A);
+    let mut post = signed_reply(&keys, 1_700_000_000_100, "@yosia", "self", &canonical_hex_id(9));
+    post.parent = Some(post.id.clone());
+    assert!(apply_rejects(&post), "a post cannot be its own parent");
+}
+
+#[test]
+fn empty_string_parent_is_top_level_and_normalizes_to_none() {
+    let keys = keyset(SEED_A);
+    let empty_parent = unsigned_with_parent(&keys, 1_700_000_000_200, "@yosia", "top", Some(""));
+    // `Some("")` is signed exactly like `None` (the payload uses "").
+    let signed = sign(&keys, empty_parent);
+    assert_eq!(signed.parent.as_deref(), Some(""));
+    assert_eq!(
+        signed.id,
+        signed_with(&keys, 1_700_000_000_200, "@yosia", "top").id
+    );
+    let merged = apply_posts(&[], &[&[signed]]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].parent, None, "empty parent normalizes to None");
+}
+
+#[test]
+fn reply_may_reference_a_parent_not_yet_in_state() {
+    // Order independence: a reply arriving before its parent must still be
+    // accepted (the parent is structural, its presence is a UI concern).
+    let keys = keyset(SEED_A);
+    let parent_id = canonical_hex_id(4242);
+    let reply = signed_reply(&keys, 1_700_000_000_300, "@yosia", "orphan reply", &parent_id);
+    let merged = apply_posts(&[], &[&[reply.clone()]]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].parent.as_deref(), Some(parent_id.as_str()));
+
+    // And the same result in the other order.
+    let reordered = apply_posts(&[], &[&[post(1), reply.clone()]]);
+    assert!(ids(&reordered).contains(&reply.id.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// Like sets (LWW)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn like_set_roundtrip_is_valid_state() {
+    let keys = keyset(SEED_A);
+    let ids = [post(1).id, post(2).id];
+    let ls = like_set(&keys, &[&ids[0], &ids[1]], 1_700_000_000_000, 1);
+    assert_eq!(ls.liked_post_ids.len(), 2);
+    let merged = apply_likes(&[], &[&[ls.clone()]]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0], ls);
+    assert_eq!(validate_state_of(&likes_state(&[ls])), ValidateResult::Valid);
+}
+
+#[test]
+fn like_set_tampering_is_rejected() {
+    let keys = keyset(SEED_A);
+    let ids = [post(1).id, post(2).id];
+    let base = like_set(&keys, &[&ids[0]], 1_700_000_000_000, 1);
+
+    let mut different_ids = base.clone();
+    different_ids.liked_post_ids = vec![ids[1].clone()];
+    assert!(apply_rejects_like_set(&different_ids));
+
+    let mut different_time = base.clone();
+    different_time.updated_at += 1;
+    assert!(apply_rejects_like_set(&different_time));
+
+    let mut different_version = base.clone();
+    different_version.version += 1;
+    assert!(apply_rejects_like_set(&different_version));
+
+    let mut empty_sig = base.clone();
+    empty_sig.sig.clear();
+    assert!(apply_rejects_like_set(&empty_sig));
+
+    let mut bad_sig = base.clone();
+    bad_sig.sig = "zz".repeat(20);
+    assert!(apply_rejects_like_set(&bad_sig));
+}
+
+#[test]
+fn another_seed_cannot_write_victims_like_set() {
+    let victim = keyset(SEED_A);
+    let attacker = keyset(SEED_B);
+    let ids = [post(1).id];
+
+    // Attacker signs with their own key but claims the victim's author id.
+    let victim_author = author_of(&victim);
+    let payload = like_set_signing_payload(&victim_author, 1, 1, &[ids[0].clone()]);
+    let sig = attacker.sign(LIKE_SET_DOMAIN, &payload).unwrap();
+    let forged = LikeSet {
+        author: victim_author,
+        liked_post_ids: vec![ids[0].clone()],
+        updated_at: 1,
+        version: 1,
+        pubkey: hex_encode(&attacker.verifying_keys().to_bytes()),
+        sig: hex_encode(&sig.to_bytes()),
+    };
+    assert!(
+        apply_rejects_like_set(&forged),
+        "a different seed must not write another identity's like set"
+    );
+}
+
+#[test]
+fn like_set_lww_higher_version_wins_regardless_of_order() {
+    // `version` is the PRIMARY key, not the client clock: a much larger
+    // updated_at on the older version must not win.
+    let keys = keyset(SEED_A);
+    let post_a = post(1).id;
+    let post_b = post(2).id;
+    let older = like_set(&keys, &[&post_a], 9_999_999_999_999, 1);
+    let newer = like_set(&keys, &[&post_b], 100, 2);
+
+    let forward = apply_likes(&[], &[&[older.clone()], &[newer.clone()]]);
+    let backward = apply_likes(&[], &[&[newer.clone()], &[older.clone()]]);
+    assert_eq!(forward, backward, "LWW must be order independent");
+    assert_eq!(forward.len(), 1, "one record per identity");
+    assert_eq!(forward[0], newer);
+}
+
+#[test]
+fn like_set_lww_same_timestamp_higher_version_wins() {
+    let keys = keyset(SEED_A);
+    let post_a = post(1).id;
+    let post_b = post(2).id;
+    let older = like_set(&keys, &[&post_a], 100, 1);
+    let newer = like_set(&keys, &[&post_b], 100, 2);
+
+    let forward = apply_likes(&[], &[&[older.clone()], &[newer.clone()]]);
+    let backward = apply_likes(&[], &[&[newer.clone()], &[older.clone()]]);
+    assert_eq!(forward, backward);
+    assert_eq!(forward[0], newer);
+}
+
+#[test]
+fn like_set_lww_equal_time_and_version_breaks_ties_deterministically() {
+    let keys = keyset(SEED_A);
+    let post_a = post(1).id;
+    let post_b = post(2).id;
+    // Same (updated_at, version) but different bodies, both validly signed:
+    // the winner is the lexicographically greater liked_post_ids list.
+    let a = like_set(&keys, &[&post_a], 100, 1);
+    let b = like_set(&keys, &[&post_b], 100, 1);
+    let expected = if (post_a.clone(),) > (post_b.clone(),) {
+        a.clone()
+    } else {
+        b.clone()
+    };
+
+    let forward = apply_likes(&[], &[&[a.clone()], &[b.clone()]]);
+    let backward = apply_likes(&[], &[&[b.clone()], &[a.clone()]]);
+    assert_eq!(forward, backward);
+    assert_eq!(forward[0], expected);
+}
+
+#[test]
+fn like_set_unlike_is_expressed_by_a_newer_record() {
+    let keys = keyset(SEED_A);
+    let post_a = post(1).id;
+    let post_b = post(2).id;
+    let liked = like_set(&keys, &[&post_a, &post_b], 100, 1);
+    let unliked = like_set(&keys, &[&post_a], 200, 2);
+
+    let merged = apply_likes(&[], &[&[liked], &[unliked.clone()]]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0], unliked);
+    assert_eq!(merged[0].liked_post_ids, vec![post_a]);
+}
+
+#[test]
+fn like_set_replay_of_an_older_record_does_not_overwrite() {
+    let keys = keyset(SEED_A);
+    let post_a = post(1).id;
+    let post_b = post(2).id;
+    let current = like_set(&keys, &[&post_b], 200, 2);
+    // The replay has a LARGER clock value but a LOWER version: version wins.
+    let replay = like_set(&keys, &[&post_a], 9_999_999_999_999, 1);
+
+    let merged = apply_likes(&[], &[&[current.clone()], &[replay.clone()]]);
+    assert_eq!(merged[0], current, "an older-version replay must not win");
+    let other = apply_likes(&[], &[&[replay], &[current.clone()]]);
+    assert_eq!(other, merged);
+}
+
+#[test]
+fn like_set_ids_must_be_canonical_sorted_unique() {
+    let keys = keyset(SEED_A);
+    let id_a = canonical_hex_id(1);
+    let id_b = canonical_hex_id(2);
+    let base = like_set(&keys, &[&id_a], 100, 1);
+
+    // Reorder/duplicate after signing (canonical list is `[id_a]` / sorted).
+    let mut unsorted = base.clone();
+    unsorted.liked_post_ids = vec![id_b.clone(), id_a.clone()];
+    assert!(apply_rejects_like_set(&unsorted), "unsorted ids must be rejected");
+
+    let mut duplicate = base.clone();
+    duplicate.liked_post_ids = vec![id_a.clone(), id_a.clone()];
+    assert!(apply_rejects_like_set(&duplicate), "duplicate ids must be rejected");
+
+    let mut wrong_shape = base.clone();
+    wrong_shape.liked_post_ids = vec!["not-a-post-id".to_string()];
+    assert!(apply_rejects_like_set(&wrong_shape));
+
+    let mut uppercase = base.clone();
+    uppercase.liked_post_ids = vec!["A".repeat(64)];
+    assert!(apply_rejects_like_set(&uppercase));
+}
+
+#[test]
+fn like_set_over_the_entries_cap_is_rejected() {
+    let keys = keyset(SEED_A);
+    let too_many: Vec<String> = (0..=(MAX_LIKES_PER_SET as u64))
+        .map(canonical_hex_id)
+        .collect();
+    let author = author_of(&keys);
+    let payload = like_set_signing_payload(&author, 100, 1, &too_many);
+    let sig = keys.sign(LIKE_SET_DOMAIN, &payload).unwrap();
+    let over = LikeSet {
+        author: author.clone(),
+        liked_post_ids: too_many,
+        updated_at: 100,
+        version: 1,
+        pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+        sig: hex_encode(&sig.to_bytes()),
+    };
+    assert!(
+        apply_rejects_like_set(&over),
+        "more than MAX_LIKES_PER_SET entries must be rejected"
+    );
+
+    // Exactly at the cap is accepted.
+    let at_cap: Vec<String> = (0..(MAX_LIKES_PER_SET as u64))
+        .map(canonical_hex_id)
+        .collect();
+    let payload = like_set_signing_payload(&author, 100, 1, &at_cap);
+    let sig = keys.sign(LIKE_SET_DOMAIN, &payload).unwrap();
+    let ok = LikeSet {
+        author,
+        liked_post_ids: at_cap,
+        updated_at: 100,
+        version: 1,
+        pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+        sig: hex_encode(&sig.to_bytes()),
+    };
+    assert_eq!(apply_likes(&[], &[&[ok]]).len(), 1);
+}
+
+#[test]
+fn like_sets_over_the_store_cap_prune_the_oldest() {
+    // Two batches so each delta stays within MAX_LIKE_SETS; the merge window
+    // trims the oldest by (updated_at, version, author).
+    let make = |range: std::ops::Range<u64>| -> Vec<LikeSet> {
+        range
+            .map(|n| {
+                let mut seed = [0u8; 32];
+                seed[..8].copy_from_slice(&n.to_be_bytes());
+                let keys = keyset(seed);
+                // Same wall-clock value for everyone: pruning must follow the
+                // monotonic version, not the client clock.
+                like_set(&keys, &[], 1_700_000_000_000, n + 1)
+            })
+            .collect()
+    };
+    let first = make(0..(MAX_LIKE_SETS as u64));
+    let second = make((MAX_LIKE_SETS as u64)..(MAX_LIKE_SETS as u64 + 5));
+    let merged = apply_likes(&[], &[&first, &second]);
+
+    assert_eq!(merged.len(), MAX_LIKE_SETS);
+    let oldest = first[0].author.as_str();
+    let evicted = first[4].author.as_str();
+    let kept = first[5].author.as_str();
+    let newest = second[4].author.as_str();
+    assert!(!merged.iter().any(|l| l.author == oldest));
+    assert!(!merged.iter().any(|l| l.author == evicted));
+    assert!(merged.iter().any(|l| l.author == kept));
+    assert_eq!(merged[0].author, newest);
+}
+
+#[test]
+fn validate_state_rejects_duplicate_like_set_authors() {
+    let keys = keyset(SEED_A);
+    let a = like_set(&keys, &[], 100, 1);
+    let b = like_set(&keys, &[], 200, 2);
+    let dup = likes_state(&[a, b]);
+    assert_eq!(validate_state_of(&dup), ValidateResult::Invalid);
+}
+
+#[test]
+fn summary_delta_returns_missing_and_newer_like_sets() {
+    let keys = keyset(SEED_A);
+    let post1 = post(1);
+    let old_like = like_set(&keys, &[&post1.id], 100, 1);
+    let new_like = like_set(&keys, &[], 200, 2);
+
+    let peer_state = apply(
+        &TimelineState::default(),
+        &[&posts_state(&[post1.clone()]), &likes_state(&[old_like])],
+    );
+    let summary = EnteiTimelineContract::summarize_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&peer_state).unwrap()),
+    )
+    .unwrap();
+
+    let full_state = apply(
+        &TimelineState::default(),
+        &[
+            &posts_state(&[post1, post(2)]),
+            &likes_state(&[new_like.clone()]),
+        ],
+    );
+    let delta = EnteiTimelineContract::get_state_delta(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&full_state).unwrap()),
+        summary,
+    )
+    .unwrap();
+    let missing: TimelineState = serde_json::from_slice(delta.as_ref()).unwrap();
+    assert_eq!(missing.posts.len(), 1);
+    assert_eq!(missing.posts[0].id, post(2).id);
+    assert_eq!(missing.likes.len(), 1);
+    assert_eq!(missing.likes[0], new_like);
+}
+
+// ---------------------------------------------------------------------------
+// Identity / signature rules
 // ---------------------------------------------------------------------------
 
 #[test]
 fn a_properly_signed_post_is_valid_state() {
-    let verdict = EnteiTimelineContract::validate_state(
-        Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&[post(1)]).unwrap()),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(verdict, ValidateResult::Valid);
+    let state = posts_state(&[post(1)]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
 }
 
 #[test]
@@ -460,7 +1055,6 @@ fn tampering_with_the_message_is_rejected() {
 #[test]
 fn tampering_with_the_id_is_rejected() {
     let mut tampered = post(1);
-    // A different but well-formed 64-hex id.
     tampered.id = "0".repeat(64);
     assert!(apply_rejects(&tampered), "non-canonical id must be rejected");
 }
@@ -479,10 +1073,7 @@ fn tampering_with_the_author_is_rejected() {
 fn tampering_with_the_handle_is_rejected() {
     let mut tampered = post(1);
     tampered.handle = "@someone_else".to_string();
-    assert!(
-        apply_rejects(&tampered),
-        "handle is inside the signed payload"
-    );
+    assert!(apply_rejects(&tampered), "handle is inside the signed payload");
 }
 
 #[test]
@@ -490,15 +1081,14 @@ fn another_seed_cannot_claim_someone_elses_author() {
     let victim = keyset(SEED_A);
     let attacker = keyset(SEED_B);
 
-    // The attacker signs with their own key but puts the victim's author id in
-    // the post (and derives the id from that claimed author).
     let victim_author = author_of(&victim);
-    let id = canonical_post_id(&victim_author, 1_700_000_000_000, "forged");
+    let id = canonical_post_id(&victim_author, 1_700_000_000_000, "", "forged");
     let payload = post_signing_payload(
         &id,
         1_700_000_000_000,
         &victim_author,
         "@yosia",
+        "",
         "forged",
     );
     let sig = attacker.sign(POST_DOMAIN, &payload).unwrap();
@@ -508,6 +1098,7 @@ fn another_seed_cannot_claim_someone_elses_author() {
         handle: "@yosia".to_string(),
         message: "forged".to_string(),
         created_at: 1_700_000_000_000,
+        parent: None,
         pubkey: hex_encode(&attacker.verifying_keys().to_bytes()),
         sig: hex_encode(&sig.to_bytes()),
     };
@@ -519,8 +1110,6 @@ fn another_seed_cannot_claim_someone_elses_author() {
 
 #[test]
 fn a_valid_signature_over_a_wrong_author_id_is_rejected() {
-    // Even the real key owner cannot decouple author from pubkey: swapping the
-    // author field to another identity id must fail rule 2.
     let keys = keyset(SEED_A);
     let mut post = post(1);
     post.author = author_of(&keyset(SEED_B));
@@ -529,6 +1118,7 @@ fn a_valid_signature_over_a_wrong_author_id_is_rejected() {
         post.created_at,
         &post.author,
         &post.handle,
+        "",
         &post.message,
     );
     let sig = keys.sign(POST_DOMAIN, &payload).unwrap();
@@ -537,27 +1127,27 @@ fn a_valid_signature_over_a_wrong_author_id_is_rejected() {
 }
 
 #[test]
-fn missing_pubkey_or_sig_is_rejected_as_the_old_wire_format() {
-    // The pre-signature wire format (4 fields) must not decode at all.
-    let legacy = serde_json::json!([{
-        "id": post(1).id,
-        "author": "@yosia",
-        "message": "post 1",
-        "created_at": 1_700_000_000_001u64,
-    }]);
+fn missing_pubkey_or_sig_is_rejected() {
+    let legacy = serde_json::json!({
+        "posts": [{
+            "id": post(1).id,
+            "author": "@yosia",
+            "message": "post 1",
+            "created_at": 1_700_000_000_001u64,
+        }]
+    });
     let bytes = serde_json::to_vec(&legacy).unwrap();
     assert!(
-        entei_freenet_contract::parse_posts(&bytes).is_err(),
+        entei_freenet_contract::parse_state(&bytes).is_err(),
         "a legacy post missing pubkey/sig/handle must not deserialize"
     );
     let result = EnteiTimelineContract::update_state(
         Parameters::from(vec![]),
-        State::from(serde_json::to_vec(&Vec::<EnteiPost>::new()).unwrap()),
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
         vec![UpdateData::Delta(StateDelta::from(bytes))],
     );
     assert!(result.is_err(), "legacy delta must be rejected");
 
-    // Empty-string placeholders are rejected too (structural checks).
     let mut empty_pubkey = post(1);
     empty_pubkey.pubkey.clear();
     assert!(apply_rejects(&empty_pubkey));
@@ -570,14 +1160,13 @@ fn missing_pubkey_or_sig_is_rejected_as_the_old_wire_format() {
 fn a_non_canonical_id_is_rejected() {
     let keys = keyset(SEED_A);
     let mut post = signed_with(&keys, 1_700_000_000_000, "@yosia", "hello");
-    // Re-sign over a hand-picked id: the signature is valid for the payload,
-    // but the id is not blake3(author ‖ created_at_be ‖ message).
     post.id = "not-the-canonical-id".to_string();
     let payload = post_signing_payload(
         &post.id,
         post.created_at,
         &post.author,
         &post.handle,
+        "",
         &post.message,
     );
     let sig = keys.sign(POST_DOMAIN, &payload).unwrap();
@@ -588,14 +1177,13 @@ fn a_non_canonical_id_is_rejected() {
 #[test]
 fn malformed_pubkey_or_sig_bytes_are_rejected() {
     let mut bad_pubkey = post(1);
-    bad_pubkey.pubkey = "zz".repeat(20); // not hex
+    bad_pubkey.pubkey = "zz".repeat(20);
     assert!(apply_rejects(&bad_pubkey));
 
     let mut bad_sig = post(1);
-    bad_sig.sig = "zz".repeat(20); // not hex
+    bad_sig.sig = "zz".repeat(20);
     assert!(apply_rejects(&bad_sig));
 
-    // Well-formed hex that is not a canonical key-set encoding.
     let mut junk_pubkey = post(1);
     junk_pubkey.pubkey = "00".repeat(4);
     assert!(apply_rejects(&junk_pubkey));
@@ -603,19 +1191,10 @@ fn malformed_pubkey_or_sig_bytes_are_rejected() {
 
 #[test]
 fn an_extra_signature_entry_is_rejected_by_verify_exact() {
-    // `verify_exact` rejects any signature entry outside REQUIRED_ALGS. Build a
-    // signature set carrying an extra (unknown-alg) entry on top of the valid
-    // Ed25519 one and confirm the contract refuses it.
     let keys = keyset(SEED_A);
     let mut post = signed_with(&keys, 1_700_000_000_000, "@yosia", "hello");
     let valid = SignatureSet::from_bytes(&hex_to_bytes(&post.sig)).unwrap();
-    // Tagged wire form: alg u16 BE | len u32 BE | bytes. Append an entry for an
-    // alg that is not in REQUIRED_ALGS (0x0002 = ML-DSA-65 is known but not
-    // required; its fixed length is 3,309 bytes — instead use a small unknown
-    // signature-range id with an empty body? Unknown algs reject zero length.)
     let mut bytes = valid.to_bytes();
-    // A second entry with alg 0x00ff (unregistered, signature range) and 1 byte
-    // of opaque data — decode_set keeps unknown algorithms as opaque entries.
     bytes.extend_from_slice(&0x00ffu16.to_be_bytes());
     bytes.extend_from_slice(&1u32.to_be_bytes());
     bytes.push(0x42);
@@ -627,23 +1206,25 @@ fn an_extra_signature_entry_is_rejected_by_verify_exact() {
     );
 }
 
-fn hex_to_bytes(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect()
-}
-
 #[test]
 fn author_id_is_base58_of_key_set_id() {
     let keys = keyset(SEED_A);
     let verifying: VerifyingKeySet = keys.verifying_keys();
     let raw = key_set_id(AUTHOR_DOMAIN, &verifying).unwrap();
     assert_eq!(author_of(&keys), base58_encode(&raw));
-    // 32 bytes → 43 or 44 base58 chars, inside MAX_AUTHOR_BYTES.
     let author = author_of(&keys);
     assert!(author.len() >= 43 && author.len() <= 44);
     assert!(author.len() <= MAX_AUTHOR_BYTES);
+}
+
+#[test]
+fn like_set_digest_matches_canonical_id_of_its_fields() {
+    let keys = keyset(SEED_A);
+    let ls = like_set(&keys, &[&canonical_hex_id(1)], 100, 2);
+    assert_eq!(
+        like_set_digest(&ls),
+        canonical_like_set_id(&ls.author, 100, 2, &ls.liked_post_ids)
+    );
 }
 
 #[test]
@@ -651,8 +1232,11 @@ fn print_new_instance_id() {
     use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     let code = ContractCode::from(wasm);
-    for params in [b"".as_slice(), b"entei-timeline-v2".as_slice()] {
-        let id = ContractInstanceId::from_params_and_code(Parameters::from(params.to_vec()), code.clone());
+    for params in [b"".as_slice(), b"entei-timeline-v3".as_slice()] {
+        let id = ContractInstanceId::from_params_and_code(
+            Parameters::from(params.to_vec()),
+            code.clone(),
+        );
         println!("PARAMS={:?} ID={}", core::str::from_utf8(params).unwrap(), id);
     }
 }

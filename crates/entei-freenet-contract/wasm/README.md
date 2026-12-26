@@ -20,21 +20,24 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 ## 現在のキー
 
 ```
-CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi
+E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ
 ```
 
-（v2: `POST_DOMAIN` を `entei timeline post v2` に上げてキー回転。v1 の
-`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` は grow-set に混入した
-デバッグ用プローブ投稿を削除できないため廃止した。）
+（v3: 返信 `parent` と LikeSet（LWW）を追加し、`POST_DOMAIN` を
+`entei timeline post v3` に上げてキー回転。v2 の
+`CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の
+`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、旧
+`2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` /
+`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて retired として起動時に purge される。）
 
 ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
 
 1. `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — この WASM 自体（`--release` で再ビルドして差し替え）
 2. `src-tauri/src/freenet_node.rs` — `TIMELINE_CONTRACT_ID`
-3. 同上 — テストのピン留め値（`the_embedded_wasm_hashes_to_the_pinned_contract_id`）
+3. 同上 — テストのピン留め値（`the_pinned_contract_id_is_valid_base58_and_matches_the_web_layer`）
 4. `apps/web/src/features/timeline/freenet-timeline.ts` — `FREENET_TIMELINE_CONTRACT_ID`
 5. `apps/web/tests/freenet-timeline.test.ts` — 期待値
-6. `docs/FREENET_SOCIAL_TIMELINE.md` — §6.4 と本文（この README の「現在のキー」も含む）
+6. `docs/FREENET_SOCIAL_TIMELINE.md` — §6.4 と §10.15（この README の「現在のキー」も含む）
 
 ## 再ビルド手順（`crates/entei-freenet-contract/src/lib.rs` を変更したら必須）
 
@@ -43,7 +46,9 @@ CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi
 cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml
 
 # 2. WASM をビルド（--release 必須。debug WASM はノードの PUT が拒否する）
-cargo build --target wasm32-unknown-unknown --release \
+#    crate-type は rlib のみなので `cargo rustc --crate-type cdylib` を使う
+#    （src-tauri と共有する target/ の rlib 衝突を避けるため）。
+cargo rustc --target wasm32-unknown-unknown --release --crate-type cdylib \
   --manifest-path crates/entei-freenet-contract/Cargo.toml
 
 # 2b. 反復中は速いプロファイルでもよい（フル1分強、出荷は --release のまま）

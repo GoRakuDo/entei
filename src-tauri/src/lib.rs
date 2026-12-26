@@ -204,6 +204,7 @@ pub fn run() {
             freenet_identity::freenet_identity_unlock,
             freenet_identity::freenet_identity_lock,
             freenet_identity::freenet_timeline_sign_post,
+            freenet_identity::freenet_timeline_sign_like_set,
             // Profile contract (docs §10.5): the instance id for any identity
             // (JS has no blake3) and the signer for this device's own profile.
             // `freenet_profile_publish` SIGNS ONLY — the web layer sends the

@@ -68,6 +68,19 @@ export interface TimelinePost {
   message: string;
   /** Creation time in epoch milliseconds. */
   createdAt: number;
+  /**
+   * Parent post's canonical id when this is a reply (v3 timeline contract).
+   * Absent for top-level posts and for local-only rows.
+   */
+  parentId?: string;
+  /**
+   * Wire signature / pubkey of a post that arrived over Freenet. Present so
+   * `postWins` can mirror the contract's total order exactly (same-id records
+   * that differ only in `handle`/`sig` still converge deterministically).
+   * Absent for local rows.
+   */
+  sig?: string;
+  pubkey?: string;
 }
 
 /** A reply on a post's detail view (phase 1.5 comments thread). */

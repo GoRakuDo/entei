@@ -25,6 +25,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke } from '@/features/trace/trace-logger';
 import { parseSignedFreenetPost, type FreenetPost } from './freenet-timeline';
+import { parseSignedFreenetLikeSet, type FreenetLikeSet } from './freenet-timeline';
 import { resolveIdentityHandle } from './freenet-identity-handle';
 
 /** Public identity state (never contains key material). */
@@ -168,6 +169,11 @@ export interface SignTimelinePostInput {
   handle: string;
   message: string;
   /**
+   * Parent post's canonical id for a reply; omitted/null means a top-level
+   * post (v3 timeline contract).
+   */
+  parent?: string | null;
+  /**
    * The signer's identity id, from the status the caller already fetched.
    * Passed in (not re-read here) so signing costs exactly one IPC round trip;
    * `null` only when no identity is readable, in which case no pin applies.
@@ -195,8 +201,41 @@ export async function signFreenetPost(
       createdAt: input.created_at,
       handle,
       message: input.message,
+      parent: input.parent ?? null,
     });
     return parseSignedFreenetPost(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Inputs for one signed like set (v3 LWW record, docs §10.15). */
+export interface SignFreenetLikeSetInput {
+  /** The UPDATED full list of liked post ids (after the like/unlike toggle). */
+  liked_post_ids: string[];
+  /** Last change, epoch milliseconds (primary LWW key). */
+  updated_at: number;
+  /** Monotonic per-identity counter (secondary LWW key). */
+  version: number;
+}
+
+/**
+ * `freenet_timeline_sign_like_set` — Rust canonicalizes `liked_post_ids`
+ * (sorted + deduplicated), builds the canonical payload and signs the LWW
+ * record. `null` when the identity is locked, an id is malformed, the list is
+ * over the cap, or the IPC failed.
+ */
+export async function signFreenetLikeSet(
+  input: SignFreenetLikeSetInput,
+): Promise<FreenetLikeSet | null> {
+  if (!identityRuntimeAvailable()) return null;
+  try {
+    const raw = await tracedInvoke('freenet_timeline_sign_like_set', {
+      likedPostIds: input.liked_post_ids,
+      updatedAt: input.updated_at,
+      version: input.version,
+    });
+    return parseSignedFreenetLikeSet(raw);
   } catch {
     return null;
   }
