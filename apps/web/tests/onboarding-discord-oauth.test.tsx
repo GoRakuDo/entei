@@ -33,6 +33,18 @@ const toast = vi.hoisted(() => ({
 }));
 vi.mock('sonner', () => ({ toast }));
 
+/**
+ * The fresh-device identity backup probe is scripted here: these suites drive
+ * the Discord sign-in / avatar wiring, not the node probe. "missing" is the
+ * no-backup answer that opens the new-account form.
+ */
+const backupProbe = vi.hoisted(() => ({
+  probeIdentityBackup: vi.fn(async (_discordId: string) => ({
+    status: 'missing' as const,
+  })),
+}));
+vi.mock('@/features/onboarding/identity-backup-probe', () => backupProbe);
+
 const AVATAR_PATH =
   'C:\\Users\\yosia\\AppData\\Roaming\\org.gorakudo.entei\\avatars\\discord-80351110224678912.png';
 const AVATAR_SRC = `asset://localhost/${encodeURIComponent(AVATAR_PATH)}`;
@@ -133,14 +145,12 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     // The mount-time boot-cover identity probe runs first (fail-soft), then
-    // the sign-in flow: OAuth, the auto-detect status probe, and — with no
-    // local identity — the Discord-keyed identity backup lookup (fail-soft
-    // here: the fake answers no such command, which reads as "no backup").
+    // the sign-in flow: OAuth and the auto-detect status probe. The
+    // Discord-keyed backup probe is scripted (no-backup) in this suite.
     expect(calls).toEqual([
       { command: 'freenet_identity_status', args: {} },
       { command: 'discord_oauth_start', args: {} },
       { command: 'freenet_identity_status', args: {} },
-      { command: 'freenet_identity_backup_instance_id', args: { discordId: IDENTITY.id } },
     ]);
     expect(fieldValue('ユーザー名')).toBe('yosia_id');
     expect(fieldValue('ニックネーム')).toBe('Yosia Kefas');
