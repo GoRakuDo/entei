@@ -1,27 +1,31 @@
 /**
  * Regression tests for the v3 timeline wiring helpers (replies + LikeSets):
- * LWW winner resolution, cross-device like aggregation, like/reply publish
- * functions (sign + publish mocked), legacy liked-id migration, and thread
- * reply merging. No real network or Tauri IPC is touched.
+ * LWW winner resolution, cross-device like aggregation, desired-state like
+ * publish (GET-before-sign version, legacy fold), parent-signed reply publish
+ * (including the durable queue fallback), legacy liked-id migration, and
+ * thread reply merging. No real network or Tauri IPC is touched.
  */
 
 import { describe, expect, it, jest } from 'bun:test';
 import {
-  countLikeSetsForPost,
-  isPostLikedBy,
+  FREENET_MAX_LIKES_PER_SET,
   mergeLikeSets,
   mergeThreadComments,
   migrateLegacyLikeSet,
   publishTimelineLike,
   publishTimelineReply,
-  repliesForPost,
+  repliesByParent,
   resolveWinningLikeSets,
-  toggleLikedId,
+  setLikedPostId,
   type FreenetLikeSet,
   type FreenetPost,
+  type PublishTimelineLikeDeps,
   type TimelinePublishIdentity,
 } from '@/features/timeline/freenet-timeline';
-import type { TimelineComment, TimelinePost } from '@/features/timeline/timeline-store';
+import type {
+  TimelineComment,
+  TimelinePost,
+} from '@/features/timeline/timeline-store';
 
 const POST_A = 'a'.repeat(64);
 const POST_B = 'b'.repeat(64);
@@ -65,6 +69,12 @@ function signedPost(overrides: Partial<FreenetPost> = {}): FreenetPost {
 
 const unlocked: TimelinePublishIdentity = { unlocked: true, authorId: SELF };
 
+function countLikes(likes: readonly FreenetLikeSet[], postId: string): number {
+  return resolveWinningLikeSets(likes).filter((set) =>
+    set.liked_post_ids.includes(postId),
+  ).length;
+}
+
 function fakeClient() {
   return {
     posts: [] as FreenetPost[],
@@ -80,12 +90,24 @@ function fakeClient() {
   };
 }
 
+function likeDeps(
+  overrides: Partial<PublishTimelineLikeDeps> = {},
+): PublishTimelineLikeDeps {
+  return {
+    client: fakeClient(),
+    readLikeSets: async () => [],
+    fetchStatus: async () => unlocked,
+    signLikeSet: async (input) =>
+      likeSet(SELF, input.version, input.liked_post_ids, input.updated_at, 'ef'.repeat(32)),
+    ...overrides,
+  };
+}
+
 describe('LikeSet winner resolution (version-primary LWW)', () => {
   it('keeps the highest version per author even with an older updated_at', () => {
     const older = likeSet(PEER_A, 1, [POST_A], 9_999);
     const newer = likeSet(PEER_A, 2, [POST_B], 1_000);
-    const winners = resolveWinningLikeSets([older, newer]);
-    expect(winners).toEqual([newer]);
+    expect(resolveWinningLikeSets([older, newer])).toEqual([newer]);
   });
 
   it('uses updated_at as the secondary key on equal versions', () => {
@@ -106,100 +128,191 @@ describe('LikeSet winner resolution (version-primary LWW)', () => {
     ]);
   });
 
-  it('aggregates like counts from other devices LikeSets', () => {
+  it('aggregates like counts from other devices LikeSets once per author', () => {
     const likes = [
       likeSet(PEER_A, 1, [POST_A, POST_B]),
       likeSet(PEER_B, 4, [POST_A]),
       likeSet(PEER_B, 3, [POST_C]),
     ];
-    expect(countLikeSetsForPost(likes, POST_A)).toBe(2);
-    expect(countLikeSetsForPost(likes, POST_B)).toBe(1);
+    expect(countLikes(likes, POST_A)).toBe(2);
+    expect(countLikes(likes, POST_B)).toBe(1);
     // PEER_B's version 3 is superseded by version 4.
-    expect(countLikeSetsForPost(likes, POST_C)).toBe(0);
-    expect(isPostLikedBy(likes, PEER_A, POST_A)).toBe(true);
-    expect(isPostLikedBy(likes, PEER_B, POST_C)).toBe(false);
+    expect(countLikes(likes, POST_C)).toBe(0);
   });
 
-  it('toggles a like id in canonical sorted order', () => {
-    expect(toggleLikedId([], POST_B)).toEqual([POST_B]);
-    expect(toggleLikedId([POST_B], POST_A)).toEqual([POST_A, POST_B]);
-    expect(toggleLikedId([POST_A, POST_B], POST_A)).toEqual([POST_B]);
+  it('sets or clears a like id by desired state in canonical sorted order', () => {
+    expect(setLikedPostId([], POST_B, true)).toEqual([POST_B]);
+    expect(setLikedPostId([POST_B], POST_A, true)).toEqual([POST_A, POST_B]);
+    expect(setLikedPostId([POST_A, POST_B], POST_A, true)).toEqual([
+      POST_A,
+      POST_B,
+    ]);
+    expect(setLikedPostId([POST_A, POST_B], POST_A, false)).toEqual([POST_B]);
+    expect(setLikedPostId([POST_B], POST_A, false)).toEqual([POST_B]);
   });
 });
 
-describe('publishTimelineLike (sign + publish, mocked)', () => {
-  it('toggles the post in the author LikeSet, signs the full list and publishes it', async () => {
+describe('publishTimelineLike (desired state, GET-before-sign, mocked)', () => {
+  it('adds the post to the signed full list using the contract version + 1', async () => {
     const client = fakeClient();
     const signLikeSet = jest.fn(
       async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
         likeSet(SELF, input.version, input.liked_post_ids, input.updated_at, 'ef'.repeat(32)),
     );
+    const readLikeSets = jest.fn(async () => [likeSet(SELF, 3, [POST_B])]);
     const result = await publishTimelineLike(
-      { postId: POST_A, likeSets: [likeSet(SELF, 3, [POST_B])], now: 10_000 },
-      { client, fetchStatus: async () => unlocked, signLikeSet },
+      { postId: POST_A, liked: true, likeSets: [], now: 10_000 },
+      likeDeps({ client, readLikeSets, signLikeSet }),
     );
     expect(result.published).toBe(true);
-    expect(signLikeSet).toHaveBeenCalledTimes(1);
+    expect(readLikeSets).toHaveBeenCalledTimes(1);
     const signedInput = signLikeSet.mock.calls[0]![0];
     expect(signedInput.liked_post_ids).toEqual([POST_A, POST_B]);
     expect(signedInput.version).toBe(4);
     expect(signedInput.updated_at).toBe(10_000);
     expect(client.likeSets).toHaveLength(1);
-    expect(client.likeSets[0]?.liked_post_ids).toEqual([POST_A, POST_B]);
-    // Aggregating the published set reflects the press.
-    expect(countLikeSetsForPost([result.likeSet!], POST_A)).toBe(1);
+    expect(countLikes([result.likeSet!], POST_A)).toBe(1);
   });
 
-  it('removes the id on unlike and never mutates the previous ordering', async () => {
+  it('clears the post on unlike instead of blindly toggling', async () => {
     const client = fakeClient();
     const signLikeSet = jest.fn(
       async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
         likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
     );
     const result = await publishTimelineLike(
-      {
-        postId: POST_A,
-        likeSets: [likeSet(SELF, 1, [POST_A, POST_B])],
-        now: 11_000,
-      },
-      { client, fetchStatus: async () => unlocked, signLikeSet },
+      { postId: POST_A, liked: false, likeSets: [], now: 11_000 },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 1, [POST_A, POST_B])],
+        signLikeSet,
+      }),
     );
     expect(result.published).toBe(true);
     expect(signLikeSet.mock.calls[0]![0].liked_post_ids).toEqual([POST_B]);
     expect(signLikeSet.mock.calls[0]![0].version).toBe(2);
-    expect(countLikeSetsForPost([result.likeSet!], POST_A)).toBe(0);
+    expect(countLikes([result.likeSet!], POST_A)).toBe(0);
   });
 
-  it('reports failure reasons and does not publish when signing/publishing cannot happen', async () => {
+  it('folds legacyLiked into the base so unlike clears it (no accidental add)', async () => {
     const client = fakeClient();
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    // Legacy fallback says POST_A is liked, the contract LikeSet does not know
+    // about it yet. The user presses "unlike": the base must include POST_A
+    // (legacy fold) and then clear it, and also fold POST_C from legacy.
+    const result = await publishTimelineLike(
+      {
+        postId: POST_A,
+        liked: false,
+        legacyIds: [POST_A, POST_C, 'seed-1'],
+        likeSets: [],
+        now: 12_000,
+      },
+      likeDeps({ client, readLikeSets: async () => [], signLikeSet }),
+    );
+    expect(result.published).toBe(true);
+    expect(signLikeSet.mock.calls[0]![0].liked_post_ids).toEqual([POST_C]);
+  });
+
+  it('derives version as max(contract, local) + 1', async () => {
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    await publishTimelineLike(
+      { postId: POST_A, liked: true, likeSets: [likeSet(SELF, 7, [POST_B])], now: 1 },
+      likeDeps({
+        readLikeSets: async () => [likeSet(SELF, 5, [POST_B])],
+        signLikeSet,
+      }),
+    );
+    expect(signLikeSet.mock.calls[0]![0].version).toBe(8);
+  });
+
+  it('skips publishing when the desired state already matches', async () => {
+    const client = fakeClient();
+    const signLikeSet = jest.fn(async () => likeSet(SELF, 9, []));
+    const result = await publishTimelineLike(
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 2, [POST_A])],
+        signLikeSet,
+      }),
+    );
+    expect(result.published).toBe(true);
+    expect(signLikeSet).not.toHaveBeenCalled();
+    expect(client.likeSets).toHaveLength(0);
+  });
+
+  it('refuses to sign when the contract LikeSet read fails', async () => {
+    const signLikeSet = jest.fn(async () => likeSet(SELF, 1, []));
+    const result = await publishTimelineLike(
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({ readLikeSets: async () => null, signLikeSet }),
+    );
+    expect(result).toEqual({
+      likeSet: null,
+      published: false,
+      reason: 'state-unavailable',
+    });
+    expect(signLikeSet).not.toHaveBeenCalled();
+  });
+
+  it('reports too-many-likes instead of signing over MAX_LIKES_PER_SET', async () => {
+    const signLikeSet = jest.fn(async () => likeSet(SELF, 1, []));
+    const full = Array.from({ length: FREENET_MAX_LIKES_PER_SET }, (_, index) =>
+      index.toString(16).padStart(64, '0'),
+    );
+    const extra = 'f'.repeat(64);
+    const result = await publishTimelineLike(
+      { postId: extra, liked: true, likeSets: [], now: 1 },
+      likeDeps({
+        readLikeSets: async () => [likeSet(SELF, 1, full)],
+        signLikeSet,
+      }),
+    );
+    expect(result).toEqual({
+      likeSet: null,
+      published: false,
+      reason: 'too-many-likes',
+    });
+    expect(signLikeSet).not.toHaveBeenCalled();
+  });
+
+  it('reports failure reasons for locked identity, bad id, offline and rejected publish', async () => {
     const signLikeSet = jest.fn(async () => likeSet(SELF, 1, [POST_A]));
     const locked = await publishTimelineLike(
-      { postId: POST_A, likeSets: [], now: 1 },
-      { client, fetchStatus: async () => ({ unlocked: false, authorId: null }), signLikeSet },
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({
+        fetchStatus: async () => ({ unlocked: false, authorId: null }),
+        signLikeSet,
+      }),
     );
-    expect(locked).toEqual({ likeSet: null, published: false, reason: 'no-identity' });
-    expect(signLikeSet).not.toHaveBeenCalled();
+    expect(locked.reason).toBe('no-identity');
 
     const invalid = await publishTimelineLike(
-      { postId: 'local-1', likeSets: [], now: 1 },
-      { client, fetchStatus: async () => unlocked, signLikeSet },
+      { postId: 'local-1', liked: true, likeSets: [], now: 1 },
+      likeDeps({ signLikeSet }),
     );
     expect(invalid.reason).toBe('invalid-id');
 
     const offline = await publishTimelineLike(
-      { postId: POST_A, likeSets: [], now: 1 },
-      { client: null, fetchStatus: async () => unlocked, signLikeSet },
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({ client: null, signLikeSet }),
     );
     expect(offline.published).toBe(false);
     expect(offline.reason).toBe('offline');
 
     const rejected = await publishTimelineLike(
-      { postId: POST_A, likeSets: [], now: 1 },
-      {
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({
         client: { publishLikeSet: async () => false },
-        fetchStatus: async () => unlocked,
         signLikeSet,
-      },
+      }),
     );
     expect(rejected.published).toBe(false);
     expect(rejected.reason).toBe('publish-failed');
@@ -235,6 +348,33 @@ describe('publishTimelineReply (parent-signed, mocked)', () => {
     expect(input.created_at).toBe(4_000);
     expect(input.authorId).toBe(SELF);
     expect(client.posts[0]).toEqual(signedPost({ parent: POST_A }));
+  });
+
+  it('queues the signed reply durably when no client instance exists', async () => {
+    const queued: FreenetPost[] = [];
+    const signPost = jest.fn(async () => signedPost());
+    const result = await publishTimelineReply(
+      {
+        parentCanonicalId: POST_A,
+        message: '返信です',
+        handle: '@self',
+        createdAt: 4_000,
+      },
+      {
+        client: null,
+        fetchStatus: async () => unlocked,
+        signPost,
+        queuePost: (post) => {
+          queued.push(post);
+          return true;
+        },
+      },
+    );
+    expect(result.published).toBe(false);
+    expect(result.queued).toBe(true);
+    expect(result.reason).toBe('queued');
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.parent).toBe(POST_A);
   });
 
   it('refuses a non-canonical parent and a locked identity without signing', async () => {
@@ -273,7 +413,7 @@ describe('publishTimelineReply (parent-signed, mocked)', () => {
 });
 
 describe('migrateLegacyLikeSet', () => {
-  it('unions canonical legacy ids into the signed LikeSet and drops non-canonical ones', async () => {
+  it('unions canonical legacy ids with the contract set and counts dropped ids once', async () => {
     const client = fakeClient();
     const signLikeSet = jest.fn(
       async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
@@ -281,13 +421,18 @@ describe('migrateLegacyLikeSet', () => {
     );
     const result = await migrateLegacyLikeSet(
       {
-        legacyIds: [POST_A, 'seed-1', POST_A],
-        likeSets: [likeSet(SELF, 2, [POST_B])],
+        legacyIds: [POST_A, 'seed-1', POST_A, 'seed-2'],
+        likeSets: [],
         now: 20_000,
       },
-      { client, fetchStatus: async () => unlocked, signLikeSet },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 2, [POST_B])],
+        signLikeSet,
+      }),
     );
     expect(result.migrated).toBe(true);
+    // Distinct non-canonical ids only ('seed-1', 'seed-2'); duplicates ignored.
     expect(result.dropped).toBe(2);
     expect(signLikeSet.mock.calls[0]![0].liked_post_ids).toEqual([POST_A, POST_B]);
     expect(signLikeSet.mock.calls[0]![0].version).toBe(3);
@@ -298,8 +443,12 @@ describe('migrateLegacyLikeSet', () => {
     const client = fakeClient();
     const signLikeSet = jest.fn(async () => likeSet(SELF, 1, []));
     const result = await migrateLegacyLikeSet(
-      { legacyIds: [POST_A], likeSets: [likeSet(SELF, 2, [POST_A])], now: 1 },
-      { client, fetchStatus: async () => unlocked, signLikeSet },
+      { legacyIds: [POST_A], likeSets: [], now: 1 },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 2, [POST_A])],
+        signLikeSet,
+      }),
     );
     expect(result.migrated).toBe(true);
     expect(signLikeSet).not.toHaveBeenCalled();
@@ -309,11 +458,10 @@ describe('migrateLegacyLikeSet', () => {
   it('does not report migrated when no identity is unlocked', async () => {
     const result = await migrateLegacyLikeSet(
       { legacyIds: [POST_A], likeSets: [], now: 1 },
-      {
-        client: fakeClient(),
+      likeDeps({
         fetchStatus: async () => ({ unlocked: false, authorId: null }),
         signLikeSet: async () => likeSet(SELF, 1, [POST_A]),
-      },
+      }),
     );
     expect(result.migrated).toBe(false);
     expect(result.reason).toBe('no-identity');
@@ -335,13 +483,15 @@ describe('remote reply mapping and thread merge', () => {
     ...overrides,
   });
 
-  it('matches replies by parent id or the local post canonical id', () => {
-    const replies = repliesForPost([remotePost()], 'local-42', POST_A);
-    expect(replies).toHaveLength(1);
-    expect(replies[0]?.text).toBe('返信');
-    expect(replies[0]?.postId).toBe('local-42');
-    expect(replies[0]?.wireId).toBe(POST_B);
-    expect(repliesForPost([remotePost()], 'local-42', null)).toHaveLength(0);
+  it('groups remote replies by parent and skips top-level posts', () => {
+    const byParent = repliesByParent([
+      remotePost(),
+      remotePost({ id: POST_C, parentId: undefined, message: 'top-level' }),
+    ]);
+    expect(byParent.get(POST_A)).toHaveLength(1);
+    expect(byParent.get(POST_A)?.[0]?.text).toBe('返信');
+    expect(byParent.get(POST_A)?.[0]?.wireId).toBe(POST_B);
+    expect(byParent.size).toBe(1);
   });
 
   it('dedupes the network echo of our own reply and enriches the local copy', () => {
@@ -352,18 +502,15 @@ describe('remote reply mapping and thread merge', () => {
       text: '自分の返信',
       createdAt: 3_000,
     };
-    const echo = repliesForPost(
-      [
-        remotePost({
-          id: POST_C,
-          authorId: SELF,
-          message: '自分の返信',
-          createdAt: 3_000,
-          parentId: POST_A,
-        }),
-      ],
-      POST_A,
-    );
+    const echo = repliesByParent([
+      remotePost({
+        id: POST_C,
+        authorId: SELF,
+        message: '自分の返信',
+        createdAt: 3_000,
+        parentId: POST_A,
+      }),
+    ]).get(POST_A) ?? [];
     const merged = mergeThreadComments([local], echo, {
       postId: POST_A,
       selfAuthorId: SELF,
@@ -382,10 +529,9 @@ describe('remote reply mapping and thread merge', () => {
       text: '自分の返信',
       createdAt: 5_000,
     };
-    const remote = repliesForPost(
-      [remotePost({ id: POST_B, createdAt: 1_000, parentId: POST_A })],
-      POST_A,
-    );
+    const remote = repliesByParent([
+      remotePost({ id: POST_B, createdAt: 1_000, parentId: POST_A }),
+    ]).get(POST_A) ?? [];
     const merged = mergeThreadComments([local], remote, {
       postId: POST_A,
       selfAuthorId: SELF,

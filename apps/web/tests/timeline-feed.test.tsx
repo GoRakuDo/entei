@@ -1214,7 +1214,6 @@ describe('TimelineFeed — v3 LikeSets and remote replies', () => {
   const REPLY_ID = 'c'.repeat(64);
   const PEER_A = 'd'.repeat(44);
   const PEER_B = 'e'.repeat(44);
-  const PEER_C = 'f'.repeat(44);
 
   const remotePost = {
     id: POST_ID,

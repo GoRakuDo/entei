@@ -9,18 +9,16 @@ import {
   EMPTY_TIMELINE_STATE,
   TIMELINE_POST_MAX_BYTES,
   TIMELINE_SEED_COMMENTS,
+  TIMELINE_SEED_LIKE_COUNTS,
   TIMELINE_SEED_POSTS,
   TIMELINE_STORAGE_KEY,
   clampTimelineDraft,
   clampTimelineMessage,
-  countTimelineComments,
-  countTimelineLikes,
   createTimelineComment,
   createTimelinePost,
   deriveHandle,
   formatMetricCount,
   formatRelativeTime,
-  mergeTimelineComments,
   mergeTimelinePosts,
   readTimelineState,
   timelineSeedsEnabled,
@@ -141,38 +139,6 @@ describe('createTimelineComment', () => {
     const first = createTimelineComment('seed-1', 'one', author, 1_700_000_000_000);
     const second = createTimelineComment('seed-1', 'two', author, 1_700_000_000_000);
     expect(first?.id).not.toBe(second?.id);
-  });
-});
-
-describe('mergeTimelineComments', () => {
-  it('returns the seeded replies of a post, oldest first', () => {
-    const thread = mergeTimelineComments([], 'seed-1');
-    expect(thread).toHaveLength(
-      TIMELINE_SEED_COMMENTS.filter((comment) => comment.postId === 'seed-1')
-        .length,
-    );
-    for (let index = 1; index < thread.length; index += 1) {
-      expect(thread[index - 1]!.createdAt).toBeLessThanOrEqual(
-        thread[index]!.createdAt,
-      );
-    }
-  });
-
-  it('slots a local reply into the thread by its timestamp', () => {
-    const seedReply = mergeTimelineComments([], 'seed-1')[0]!;
-    const local = createTimelineComment(
-      'seed-1',
-      'ローカル返信',
-      author,
-      seedReply.createdAt - 1_000,
-    )!;
-    const thread = mergeTimelineComments([local], 'seed-1');
-    expect(thread[0]!.id).toBe(local.id);
-  });
-
-  it('excludes replies that belong to another post', () => {
-    const other = createTimelineComment('seed-2', 'other', author)!;
-    expect(mergeTimelineComments([other], 'seed-1').some((c) => c.id === other.id)).toBe(false);
   });
 });
 
@@ -380,21 +346,68 @@ describe('metric labels', () => {
     expect(formatMetricCount(2_450_000)).toBe('2.5M');
   });
 
-  it('adds the seed like baseline and this device\u2019s own like', () => {
-    expect(countTimelineLikes('seed-3', false)).toBe(42);
-    expect(countTimelineLikes('seed-3', true)).toBe(43);
-    // A post written on this device has no baseline.
-    expect(countTimelineLikes('local-abc', false)).toBe(0);
-    expect(countTimelineLikes('local-abc', true)).toBe(1);
+  it('keeps the seed baselines as data the feed derives counts from', () => {
+    expect(TIMELINE_SEED_LIKE_COUNTS['seed-3']).toBe(42);
+    expect(
+      TIMELINE_SEED_COMMENTS.filter((comment) => comment.postId === 'seed-1')
+        .length,
+    ).toBeGreaterThan(0);
   });
 
-  it('counts seeded and local replies for the same post', () => {
-    const seeded = countTimelineComments([], 'seed-1');
-    const local = createTimelineComment('seed-1', 'ありがとう', author)!;
-    expect(countTimelineComments([local], 'seed-1')).toBe(seeded + 1);
-    expect(countTimelineComments([local], 'seed-4')).toBe(
-      countTimelineComments([], 'seed-4'),
+  it('drops non-string optional fields when restoring persisted state', () => {
+    localStorage.setItem(
+      TIMELINE_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        posts: [
+          {
+            id: 'local-1',
+            authorName: 'A',
+            authorHandle: '@a',
+            avatar: '/a.webp',
+            message: 'ok',
+            createdAt: 1,
+            authorId: 123,
+            parentId: ['bad'],
+            sig: {}, 
+            pubkey: 'abcd',
+            wireHandle: null,
+          },
+        ],
+        likedIds: [],
+        comments: [
+          {
+            id: 'reply-1',
+            postId: 'local-1',
+            author: { name: 'A', handle: '@a', avatar: '/a.webp' },
+            text: 'hi',
+            createdAt: 2,
+            authorId: 42,
+            wireId: false,
+            sig: 'abcd',
+            pubkey: null,
+          },
+        ],
+      }),
     );
+    const restored = readTimelineState();
+    expect(restored.posts[0]).toEqual({
+      id: 'local-1',
+      authorName: 'A',
+      authorHandle: '@a',
+      avatar: '/a.webp',
+      message: 'ok',
+      createdAt: 1,
+      pubkey: 'abcd',
+    });
+    expect(restored.comments[0]).toEqual({
+      id: 'reply-1',
+      postId: 'local-1',
+      author: { name: 'A', handle: '@a', avatar: '/a.webp' },
+      text: 'hi',
+      createdAt: 2,
+      sig: 'abcd',
+    });
   });
 });
 
@@ -402,8 +415,8 @@ describe('dev-only seeds', () => {
   it('keeps the seeds in the browser build', () => {
     expect(timelineSeedsEnabled()).toBe(true);
     expect(mergeTimelinePosts([])).toHaveLength(TIMELINE_SEED_POSTS.length);
-    expect(mergeTimelineComments([], 'seed-1').length).toBeGreaterThan(0);
-    expect(countTimelineLikes('seed-3', false)).toBe(42);
+    expect(TIMELINE_SEED_COMMENTS.length).toBeGreaterThan(0);
+    expect(TIMELINE_SEED_LIKE_COUNTS['seed-3']).toBe(42);
   });
 
   it('hides the seeds on Android, which shares the desktop Freenet feed', () => {
@@ -422,15 +435,10 @@ describe('dev-only seeds', () => {
     expect(mergeTimelinePosts([local])).toEqual([local]);
   });
 
-  it('hides the seed likes and replies in the shipped desktop app', () => {
+  it('hides seed likes and replies in the shipped desktop app via the seed gate', () => {
     installTauri();
-    expect(countTimelineLikes('seed-3', false)).toBe(0);
-    expect(countTimelineLikes('seed-3', true)).toBe(1);
-    expect(countTimelineLikes('local-abc', false)).toBe(0);
-    expect(mergeTimelineComments([], 'seed-1')).toEqual([]);
-    expect(countTimelineComments([], 'seed-1')).toBe(0);
-
-    const localReply = createTimelineComment('seed-1', 'mine only', author)!;
-    expect(mergeTimelineComments([localReply], 'seed-1')).toEqual([localReply]);
+    // The seed constants stay in code; `timelineSeedsEnabled()` is the single
+    // switch the feed consults before merging them (likes, replies and posts).
+    expect(timelineSeedsEnabled()).toBe(false);
   });
 });

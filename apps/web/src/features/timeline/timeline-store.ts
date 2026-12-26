@@ -293,6 +293,14 @@ function isTimelineComment(value: unknown): value is TimelineComment {
   );
 }
 
+function optionalStringField(
+  source: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const value = source[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 function parseTimelineState(value: unknown): TimelineState | null {
   if (typeof value !== 'object' || value === null) return null;
   const state = value as Record<string, unknown>;
@@ -304,22 +312,57 @@ function parseTimelineState(value: unknown): TimelineState | null {
   // are re-clamped to the byte budget instead of being rejected for size: the
   // budget used to be counted in characters, so a feed written under the old
   // rule can hold text that is over budget today — that is a limit change, not
-  // a reason to throw away the user's own post.
-  const posts = state.posts
-    .filter(isTimelinePost)
-    .map((post) => ({ ...post, message: clampTimelineMessage(post.message) }));
+  // a reason to throw away the user's own post. Optional fields are validated
+  // too: a non-string value is dropped instead of leaking into the state.
+  const posts = state.posts.filter(isTimelinePost).map((post) => {
+    const raw = post as unknown as Record<string, unknown>;
+    const authorId = optionalStringField(raw, 'authorId');
+    const parentId = optionalStringField(raw, 'parentId');
+    const sig = optionalStringField(raw, 'sig');
+    const pubkey = optionalStringField(raw, 'pubkey');
+    const wireHandle = optionalStringField(raw, 'wireHandle');
+    return {
+      id: post.id,
+      authorName: post.authorName,
+      authorHandle: post.authorHandle,
+      avatar: post.avatar,
+      message: clampTimelineMessage(post.message),
+      createdAt: post.createdAt,
+      ...(authorId !== undefined ? { authorId } : {}),
+      ...(parentId !== undefined ? { parentId } : {}),
+      ...(sig !== undefined ? { sig } : {}),
+      ...(pubkey !== undefined ? { pubkey } : {}),
+      ...(wireHandle !== undefined ? { wireHandle } : {}),
+    };
+  });
   const likedIds = state.likedIds.filter(
     (id): id is string => typeof id === 'string',
   );
   // `comments` joined the schema in phase 1.5; a payload written before it
   // existed is still valid and simply has no replies yet.
   const comments = Array.isArray(state.comments)
-    ? state.comments
-        .filter(isTimelineComment)
-        .map((comment) => ({
-          ...comment,
+    ? state.comments.filter(isTimelineComment).map((comment) => {
+        const raw = comment as unknown as Record<string, unknown>;
+        const authorId = optionalStringField(raw, 'authorId');
+        const wireId = optionalStringField(raw, 'wireId');
+        const sig = optionalStringField(raw, 'sig');
+        const pubkey = optionalStringField(raw, 'pubkey');
+        return {
+          id: comment.id,
+          postId: comment.postId,
+          author: {
+            name: comment.author.name,
+            handle: comment.author.handle,
+            avatar: comment.author.avatar,
+          },
           text: clampTimelineComment(comment.text),
-        }))
+          createdAt: comment.createdAt,
+          ...(authorId !== undefined ? { authorId } : {}),
+          ...(wireId !== undefined ? { wireId } : {}),
+          ...(sig !== undefined ? { sig } : {}),
+          ...(pubkey !== undefined ? { pubkey } : {}),
+        };
+      })
     : [];
   return {
     schemaVersion: TIMELINE_SCHEMA_VERSION,
@@ -400,43 +443,6 @@ export function createTimelineComment(
     text: body,
     createdAt: now,
   };
-}
-
-/**
- * Every reply on `postId`, oldest first — the reading order of a thread.
- *
- * Local replies are merged with the seeded ones and sorted by `createdAt`, so a
- * reply written on this device slots into the conversation by its real time
- * instead of always landing at the bottom.
- */
-export function mergeTimelineComments(
-  localComments: readonly TimelineComment[],
-  postId: string,
-): TimelineComment[] {
-  const seeds = timelineSeedsEnabled() ? TIMELINE_SEED_COMMENTS : [];
-  return [...localComments, ...seeds]
-    .filter((comment) => comment.postId === postId)
-    .sort((a, b) => a.createdAt - b.createdAt);
-}
-
-/** Reply count for a post, seeds included (used by the action row). */
-export function countTimelineComments(
-  localComments: readonly TimelineComment[],
-  postId: string,
-): number {
-  return mergeTimelineComments(localComments, postId).length;
-}
-
-/**
- * Displayed like count: the seed baseline (0 for local posts) plus this
- * device's own like. The count is derived, never persisted, so the stored
- * `likedIds` stays the single source of truth for the pressed state.
- */
-export function countTimelineLikes(postId: string, liked: boolean): number {
-  const base = timelineSeedsEnabled()
-    ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
-    : 0;
-  return base + (liked ? 1 : 0);
 }
 
 /**
@@ -562,10 +568,13 @@ export function formatRelativeTime(
  * On desktop the embedded SQLite database is the source of truth for the
  * *user-created* timeline. The split, decided in design review, is:
  * - user posts and replies live in `timeline_posts` (a reply is a post with a
- *   `parentId`; the plugin bumps the parent's `reply_count`);
- * - the set of liked post ids lives in the key/value store under
- *   `timeline:likedIds` (a single JSON array), because likes also cover the
- *   code-resident seed posts which have no row to hang a per-post flag on;
+ *   `parentId`; the plugin bumps the parent's `reply_count`); replies to remote
+ *   (canonical-id) posts have no local row to satisfy the `parent_id` FK and
+ *   live in the local-storage comments instead, merged on load;
+ * - the v3 LikeSet on the timeline contract is the authority for likes; the
+ *   old key/value liked-id array under `timeline:likedIds` is kept only as the
+ *   migration/fallback source for seeds, unpublished local posts and offline
+ *   presses;
  * - seed posts and seed replies stay in code (see the constants above, dev-only
  *   via `timelineSeedsEnabled()`) and are merged into the feed at render, so
  *   their relative "time ago" labels keep refreshing on every page load. The
@@ -787,21 +796,3 @@ export async function createReplyDb(
   }
 }
 
-/**
- * Toggle a like on desktop. Likes are the key/value liked-id array (covering
- * seed posts too), so this never touches `timeline_posts`' own like columns —
- * the displayed count stays derived via `countTimelineLikes`.
- */
-export async function toggleLikeDb(postId: string): Promise<string[] | null> {
-  if (!isTauri()) return null;
-  try {
-    const current = await loadLikedIds();
-    const next = current.includes(postId)
-      ? current.filter((id) => id !== postId)
-      : [...current, postId];
-    await dbKvSet(LIKED_IDS_KV_KEY, JSON.stringify(next));
-    return next;
-  } catch {
-    return null;
-  }
-}
