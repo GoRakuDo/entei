@@ -237,6 +237,12 @@ pub fn run() {
             // signed state over its one WebSocket client.
             freenet_identity::freenet_person_instance_id,
             freenet_identity::freenet_person_sign_bundle,
+            // Network PUT of the timeline contract over the running node's
+            // loopback client API. Startup seeding only PUTs into the local
+            // store, so publishes hit BROADCAST_NO_TARGETS and other devices
+            // read an empty timeline. Idempotent (GET-success skips the PUT),
+            // fail-soft (trace + `error` field, never blocks the UI).
+            freenet_node::freenet_timeline_contract_put,
             // Host the device identity's profile + person instances in the
             // RUNNING node after create/unlock (startup hosting only sees an
             // identity that already existed). Idempotent; web calls it from

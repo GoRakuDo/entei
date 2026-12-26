@@ -1205,7 +1205,7 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ";
+const TIMELINE_CONTRACT_ID: &str = "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk";
 
 /// Retired timeline contract instances purged from the local node store at
 /// startup. The timeline is a grow-set (state can only be unioned), so a
@@ -2189,6 +2189,208 @@ async fn host_timeline_contract_on(executor: &mut freenet::local_node::Executor)
     }
 }
 
+/// What [`freenet_timeline_contract_put`] did, kept free of `AppHandle` so
+/// the decision (skip when the ring already serves the contract) is testable.
+#[cfg(entei_freenet_contract_wasm)]
+#[derive(Debug, PartialEq, Eq)]
+enum TimelineNetworkPutOutcome {
+    /// The probe answered: the ring already serves the contract, so no PUT.
+    AlreadyHosted,
+    /// The network PUT ran over the loopback client API.
+    Put {
+        contract_id: String,
+        wasm_bytes: usize,
+    },
+}
+
+/// PUT the bundled timeline contract into the RUNNING node over its loopback
+/// client API (native encoding) so it reaches the FREENET RING.
+///
+/// The startup seeding ([`host_timeline_contract`]) PUTs through a local
+/// executor only: the contract lands in the node's own store, never on the
+/// ring. Publishes then hit `BROADCAST_NO_TARGETS` and are dropped, and other
+/// devices read an empty timeline. A PUT over the running node's client API is
+/// a real network PUT: the node distributes the contract (and code) to the
+/// ring and — with `subscribe: true` — registers a node-level subscription so
+/// later publishes have targets.
+///
+/// Idempotent: a GET that succeeds (the ring already serves the contract) skips
+/// the PUT. Never throws: a failure is logged to the trace journal and returned
+/// in the reply's `error` field so the UI is never blocked.
+#[tauri::command]
+pub async fn freenet_timeline_contract_put(app: AppHandle) -> serde_json::Value {
+    #[cfg(not(entei_freenet_contract_wasm))]
+    {
+        let reason =
+            "entei_freenet_contract.wasm was absent at build time; see crates/entei-freenet-contract/wasm/README.md";
+        report(
+            &app,
+            "timeline_contract_not_bundled",
+            serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID, "reason": reason }),
+        );
+        serde_json::json!({
+            "ok": false,
+            "skipped": false,
+            "contract_id": TIMELINE_CONTRACT_ID,
+            "wasm_bytes": 0,
+            "error": reason,
+        })
+    }
+
+    #[cfg(entei_freenet_contract_wasm)]
+    {
+        match timeline_contract_put_over_ws().await {
+            Ok(TimelineNetworkPutOutcome::AlreadyHosted) => {
+                report(
+                    &app,
+                    "timeline_contract_already_in_ring",
+                    serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID }),
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "skipped": true,
+                    "contract_id": TIMELINE_CONTRACT_ID,
+                    "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
+                    "error": serde_json::Value::Null,
+                })
+            }
+            Ok(TimelineNetworkPutOutcome::Put {
+                contract_id,
+                wasm_bytes,
+            }) => {
+                report(
+                    &app,
+                    "timeline_contract_network_put",
+                    serde_json::json!({ "contract_id": contract_id, "wasm_bytes": wasm_bytes }),
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "skipped": false,
+                    "contract_id": contract_id,
+                    "wasm_bytes": wasm_bytes,
+                    "error": serde_json::Value::Null,
+                })
+            }
+            Err(error) => {
+                report(
+                    &app,
+                    "timeline_contract_network_put_failed",
+                    serde_json::json!({
+                        "contract_id": TIMELINE_CONTRACT_ID,
+                        "error": error,
+                        "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
+                    }),
+                );
+                serde_json::json!({
+                    "ok": false,
+                    "skipped": false,
+                    "contract_id": TIMELINE_CONTRACT_ID,
+                    "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
+                    "error": error,
+                })
+            }
+        }
+    }
+}
+
+/// The hosting decision for the timeline contract over the loopback client API.
+#[cfg(entei_freenet_contract_wasm)]
+async fn timeline_contract_put_over_ws() -> Result<TimelineNetworkPutOutcome, String> {
+    let wasm_bytes = TIMELINE_CONTRACT_WASM.len();
+    let skipped = put_unless_hosted(node_instance_is_hosted(TIMELINE_CONTRACT_ID), || {
+        put_contract_over_ws(
+            TIMELINE_CONTRACT_WASM.to_vec(),
+            Vec::new(),
+            TIMELINE_INITIAL_STATE.to_vec(),
+            TIMELINE_CONTRACT_ID,
+        )
+    })
+    .await?;
+    if skipped {
+        Ok(TimelineNetworkPutOutcome::AlreadyHosted)
+    } else {
+        Ok(TimelineNetworkPutOutcome::Put {
+            contract_id: TIMELINE_CONTRACT_ID.to_string(),
+            wasm_bytes,
+        })
+    }
+}
+
+/// Run `put` only when the probe did not answer "hosted". Returns `Ok(true)`
+/// when the PUT was skipped, `Ok(false)` when it ran.
+///
+/// A probe that erred (node unreachable, timing out) is NOT treated as hosted:
+/// the PUT is the authoritative attempt, and its own error is reported instead
+/// of the probe's. `put` is a closure so a skipped call never copies the WASM.
+async fn put_unless_hosted<ProbeFut, PutFn, PutFut>(
+    probe: ProbeFut,
+    put: PutFn,
+) -> Result<bool, String>
+where
+    ProbeFut: std::future::Future<Output = Result<bool, String>>,
+    PutFn: FnOnce() -> PutFut,
+    PutFut: std::future::Future<Output = Result<(), String>>,
+{
+    if matches!(probe.await, Ok(true)) {
+        return Ok(true);
+    }
+    put().await?;
+    Ok(false)
+}
+
+/// Build the container + initial state for a contract PUT, refusing a key that
+/// does not match the caller's expected instance id (a WASM/parameters mismatch
+/// would host a contract nobody dials).
+fn contract_put_parts(
+    wasm: Vec<u8>,
+    parameters: Vec<u8>,
+    initial_state: Vec<u8>,
+    instance_id: &str,
+) -> Result<
+    (
+        freenet_stdlib::prelude::ContractContainer,
+        freenet_stdlib::prelude::WrappedState,
+    ),
+    String,
+> {
+    use freenet_stdlib::prelude::{
+        ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        WrappedState,
+    };
+
+    let code = ContractCode::from(wasm);
+    let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+        std::sync::Arc::new(code),
+        Parameters::from(parameters),
+    )));
+    let key = container.key().id().to_string();
+    if key != instance_id {
+        return Err(format!(
+            "contract key {key} does not match instance id {instance_id}"
+        ));
+    }
+    Ok((container, WrappedState::new(initial_state)))
+}
+
+/// The one PUT request shape every loopback network PUT in this module uses:
+/// `subscribe: true` (the node registers a node-level subscription so the
+/// contract stays on the ring and later publishes have a broadcast target),
+/// never a blocking subscribe (the PUT reply must not wait on the subscription
+/// op). Factored out so a test can pin those two flags.
+fn contract_put_request(
+    container: freenet_stdlib::prelude::ContractContainer,
+    state: freenet_stdlib::prelude::WrappedState,
+) -> freenet_stdlib::client_api::ClientRequest<'static> {
+    use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
+    ClientRequest::ContractOp(ContractRequest::Put {
+        contract: container,
+        state,
+        related_contracts: Default::default(),
+        subscribe: true,
+        blocking_subscribe: false,
+    })
+}
+
 /// The profile contract instance id for a set of identity-id parameters, or
 /// `None` when the profile WASM was not bundled at build time.
 ///
@@ -2629,46 +2831,30 @@ async fn node_instance_is_hosted(instance_id: &str) -> Result<bool, String> {
     }
 }
 
-/// PUT one per-identity contract instance into the RUNNING local node over its
-/// loopback client API (the same WebSocket path the web layer uses for the
-/// handle/backup PUTs).
-async fn put_instance_over_ws(
+/// PUT one contract instance into the RUNNING node over its loopback client API
+/// (the same WebSocket path the web layer uses for the handle/backup PUTs).
+///
+/// On the network node this is a real NETWORK PUT: the node distributes the
+/// contract and its code to the ring, not just into its own store. The PUT
+/// carries `subscribe: true` so the node also registers a node-level
+/// subscription to the contract — that is what keeps the instance on the ring
+/// and gives later publishes a broadcast target. Failure reasons are the
+/// caller's to report; this only knows the wire.
+async fn put_contract_over_ws(
     wasm: Vec<u8>,
     parameters: Vec<u8>,
     initial_state: Vec<u8>,
     instance_id: &str,
 ) -> Result<(), String> {
-    use freenet_stdlib::client_api::{
-        ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
-    };
-    use freenet_stdlib::prelude::{
-        ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
-        WrappedState,
-    };
+    use freenet_stdlib::client_api::{ContractResponse, HostResponse, WebApi};
 
+    let (container, state) = contract_put_parts(wasm, parameters, initial_state, instance_id)?;
     let connect = tokio_tungstenite::connect_async(node_ws_native_url());
     let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
         return Err("node did not answer".to_string());
     };
-    let code = ContractCode::from(wasm);
-    let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
-        std::sync::Arc::new(code),
-        Parameters::from(parameters),
-    )));
-    let key = container.key().id().to_string();
-    if key != instance_id {
-        return Err(format!(
-            "contract key {key} does not match instance id {instance_id}"
-        ));
-    }
     let mut api = WebApi::start(stream);
-    let request = ClientRequest::ContractOp(ContractRequest::Put {
-        contract: container,
-        state: WrappedState::new(initial_state),
-        related_contracts: Default::default(),
-        subscribe: false,
-        blocking_subscribe: false,
-    });
+    let request = contract_put_request(container, state);
     if api.send(request).await.is_err() {
         close_web_api(&mut api).await;
         return Err("node did not accept the PUT".to_string());
@@ -2684,6 +2870,17 @@ async fn put_instance_over_ws(
         Ok(true) => Ok(()),
         _ => Err("node did not confirm the PUT".to_string()),
     }
+}
+
+/// The per-identity PUT (profile / person box), kept as its own name for the
+/// call sites that read naturally with it.
+async fn put_instance_over_ws(
+    wasm: Vec<u8>,
+    parameters: Vec<u8>,
+    initial_state: Vec<u8>,
+    instance_id: &str,
+) -> Result<(), String> {
+    put_contract_over_ws(wasm, parameters, initial_state, instance_id).await
 }
 
 /// Reply of [`freenet_identity_host_contracts`]: the per-identity instances the
@@ -2722,30 +2919,29 @@ pub async fn freenet_identity_host_contracts(
         person_hosted: false,
     };
     for item in plan {
-        let hosted = match node_instance_is_hosted(&item.instance_id).await {
-            Ok(true) => true,
-            _ => match put_instance_over_ws(
+        let hosted = match put_unless_hosted(node_instance_is_hosted(&item.instance_id), || {
+            put_instance_over_ws(
                 item.wasm.to_vec(),
                 item.parameters.clone(),
                 item.initial_state.to_vec(),
                 &item.instance_id,
             )
-            .await
-            {
-                Ok(()) => true,
-                Err(error) => {
-                    report(
-                        &app,
-                        "identity_contract_host_failed",
-                        serde_json::json!({
-                            "kind": item.kind,
-                            "contract_id": item.instance_id,
-                            "error": error,
-                        }),
-                    );
-                    return Err(error);
-                }
-            },
+        })
+        .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                report(
+                    &app,
+                    "identity_contract_host_failed",
+                    serde_json::json!({
+                        "kind": item.kind,
+                        "contract_id": item.instance_id,
+                        "error": error,
+                    }),
+                );
+                return Err(error);
+            }
         };
         match item.kind {
             "profile" => {
@@ -3886,7 +4082,7 @@ mod tests {
         // empty.
         assert_eq!(
             TIMELINE_CONTRACT_ID,
-            "E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ"
+            "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk"
         );
         // The id must parse as the node's own key type: a typo would otherwise
         // only surface as a probe failure at runtime.
@@ -4047,6 +4243,139 @@ mod tests {
             matches!(outcome.1, HostOutcome::AlreadyHosted),
             "after the PUT the probe must report the contract hosted, got {:?}",
             outcome.1
+        );
+    }
+
+    /// The network PUT for the timeline must send exactly the bundled WASM with
+    /// EMPTY parameters and the empty-timeline initial state, hashed to the
+    /// pinned instance id — otherwise the ring would host a key no UI dials.
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn the_timeline_put_parts_carry_the_bundled_wasm_empty_parameters_and_initial_state() {
+        let (container, state) = contract_put_parts(
+            TIMELINE_CONTRACT_WASM.to_vec(),
+            Vec::new(),
+            TIMELINE_INITIAL_STATE.to_vec(),
+            TIMELINE_CONTRACT_ID,
+        )
+        .expect("the bundled WASM + empty parameters must derive the pinned id");
+
+        assert_eq!(container.key().id().to_string(), TIMELINE_CONTRACT_ID);
+        assert!(
+            container.params().as_ref().is_empty(),
+            "the timeline contract has no parameters"
+        );
+        assert_eq!(state.as_ref(), TIMELINE_INITIAL_STATE);
+
+        // A mismatched expected id is refused before anything goes on the wire.
+        let wrong = contract_put_parts(
+            TIMELINE_CONTRACT_WASM.to_vec(),
+            Vec::new(),
+            TIMELINE_INITIAL_STATE.to_vec(),
+            "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
+        );
+        assert!(wrong.is_err());
+    }
+
+    /// The per-identity PUTs (profile / person) must carry the identity id as
+    /// parameters and derive the same instance ids the app computes.
+    #[cfg(all(entei_profile_contract_wasm, entei_person_contract_wasm))]
+    #[test]
+    fn the_identity_put_parts_use_the_identity_parameters_and_match_the_derived_ids() {
+        let parameters: Vec<u8> = (0u8..32).collect();
+        let profile_id = profile_contract_id(&parameters).expect("bundled");
+        let person_id = person_contract_id(&parameters).expect("bundled");
+
+        let (profile, profile_state) = contract_put_parts(
+            PROFILE_CONTRACT_WASM.to_vec(),
+            parameters.clone(),
+            PROFILE_INITIAL_STATE.to_vec(),
+            &profile_id,
+        )
+        .expect("profile parts must build");
+        let (person, person_state) = contract_put_parts(
+            PERSON_CONTRACT_WASM.to_vec(),
+            parameters.clone(),
+            PERSON_INITIAL_STATE.to_vec(),
+            &person_id,
+        )
+        .expect("person parts must build");
+
+        assert_eq!(profile.key().id().to_string(), profile_id);
+        assert_eq!(profile.params().as_ref(), parameters.as_slice());
+        assert_eq!(profile_state.as_ref(), PROFILE_INITIAL_STATE);
+        assert_eq!(person.key().id().to_string(), person_id);
+        assert_eq!(person.params().as_ref(), parameters.as_slice());
+        assert_eq!(person_state.as_ref(), PERSON_INITIAL_STATE);
+        assert_ne!(profile_id, person_id);
+    }
+
+    /// Every loopback PUT must carry `subscribe: true` so the running node also
+    /// registers a node-level subscription (a re-PUT without it would reach the
+    /// ring but leave later publishes without a broadcast target).
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn the_loopback_put_request_subscribes_and_does_not_block_on_the_subscription() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
+
+        let (container, state) = contract_put_parts(
+            TIMELINE_CONTRACT_WASM.to_vec(),
+            Vec::new(),
+            TIMELINE_INITIAL_STATE.to_vec(),
+            TIMELINE_CONTRACT_ID,
+        )
+        .expect("parts");
+        match contract_put_request(container, state) {
+            ClientRequest::ContractOp(ContractRequest::Put {
+                contract,
+                subscribe,
+                blocking_subscribe,
+                ..
+            }) => {
+                assert_eq!(contract.key().id().to_string(), TIMELINE_CONTRACT_ID);
+                assert!(subscribe, "the network PUT must subscribe");
+                assert!(
+                    !blocking_subscribe,
+                    "the PUT reply must not wait on the subscription op"
+                );
+            }
+            other => panic!("expected a Put request, got {other:?}"),
+        }
+    }
+
+    /// Idempotency: a probe that reports the contract hosted skips the PUT
+    /// entirely (and never copies the WASM into a request); a probe that says
+    /// NOT hosted — or one that failed — runs it exactly once.
+    #[test]
+    fn a_put_is_skipped_only_when_the_probe_reports_the_contract_hosted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let run = |probe: Result<bool, String>, put: Result<(), String>| {
+            let puts = AtomicUsize::new(0);
+            let outcome = tauri::async_runtime::block_on(put_unless_hosted(
+                async move { probe },
+                || async {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    put
+                },
+            ));
+            (outcome, puts.load(Ordering::SeqCst))
+        };
+
+        // Hosted → skip, the PUT closure never runs.
+        assert_eq!(run(Ok(true), Ok(())), (Ok(true), 0));
+        // Not hosted → PUT once.
+        assert_eq!(run(Ok(false), Ok(())), (Ok(false), 1));
+        // Probe failure is not "hosted": the PUT is the authoritative attempt.
+        assert_eq!(run(Err("node did not answer".into()), Ok(())), (Ok(false), 1));
+        // A failing PUT surfaces its own error (not the probe's).
+        assert_eq!(
+            run(Ok(false), Err("put refused".into())),
+            (Err("put refused".into()), 1)
+        );
+        assert_eq!(
+            run(Err("probe".into()), Err("put refused".into())),
+            (Err("put refused".into()), 1)
         );
     }
 
