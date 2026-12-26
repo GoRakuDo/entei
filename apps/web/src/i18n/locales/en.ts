@@ -730,6 +730,13 @@ export const en: Dictionary = {
     discordAuthFailed: 'Discord sign-in failed. Please try again.',
     identityCreateFailed: 'Could not create your Freenet identity. Please try again.',
     identityUnlockFailed: 'Could not unlock your Freenet identity. Check your password.',
+    profileSyncFailed:
+      'Could not load your account profile. Check your connection and try again.',
+    backupCheckFailed:
+      'Could not check your account backup. Check your connection and try again.',
+    backupRetry: 'Try again',
+    backupRetrying: 'Checking…',
+    backupContinueWithout: 'Continue without a backup',
     dictionaryConfirmTitle: 'Import the Yomitan dictionary for beginners?',
     dictionaryConfirmYes: 'Yes',
     dictionaryConfirmSkip: 'Skip',

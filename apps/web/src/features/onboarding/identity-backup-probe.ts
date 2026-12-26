@@ -31,6 +31,22 @@ export type IdentityBackupProbeResult =
 /** Error text the stdlib rejects a GET with when the contract is not hosted. */
 const CONTRACT_NOT_FOUND = 'Contract not found';
 
+const textDecoder = new TextDecoder();
+
+/**
+ * True only for the states that mean "nothing was published yet": no bytes at
+ * all, or the contract's own `null` initial state. Any other payload that
+ * failed to parse is CORRUPT — reported as `failed`, never as `missing`
+ * (creating a second identity over a damaged backup is exactly what the
+ * three-way probe exists to prevent).
+ */
+function isAbsentBackupState(bytes: number[] | Uint8Array | null | undefined): boolean {
+  if (bytes === null || bytes === undefined) return true;
+  const view = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  const text = textDecoder.decode(view).replace(/\x00/g, '').trim();
+  return text.length === 0 || text === 'null';
+}
+
 export async function probeIdentityBackup(
   discordId: string,
 ): Promise<IdentityBackupProbeResult> {
@@ -40,6 +56,7 @@ export async function probeIdentityBackup(
     if (instanceId === null) return { status: 'failed' };
 
     let getFailure: 'not-found' | 'error' | null = null;
+    let rawState: number[] | Uint8Array | null = null;
     const client = new FreenetIdentityBackupClient({
       createConnection: (url, handler) => {
         const api = new FreenetWsApi(new URL(url), handler, '');
@@ -48,6 +65,7 @@ export async function probeIdentityBackup(
             try {
               const response = await api.get(request);
               getFailure = null;
+              rawState = (response.state ?? null) as number[] | Uint8Array | null;
               return response;
             } catch (error) {
               getFailure =
@@ -66,8 +84,10 @@ export async function probeIdentityBackup(
     try {
       const state = await client.getBackupState(instanceId);
       if (state !== null) return { status: 'found', state };
-      if (client.isConnected && getFailure !== 'error') return { status: 'missing' };
-      return { status: 'failed' };
+      // No parsed state: the reason decides missing vs failed.
+      if (!client.isConnected || getFailure === 'error') return { status: 'failed' };
+      if (getFailure === 'not-found') return { status: 'missing' };
+      return isAbsentBackupState(rawState) ? { status: 'missing' } : { status: 'failed' };
     } finally {
       client.disconnect();
     }

@@ -1518,6 +1518,9 @@ describe('onboarding identity (desktop Tauri)', () => {
       expect(screen.getByLabelText('ユーザー名は既に使用されています')).toBeInTheDocument(),
     );
     expect(navigate).not.toHaveBeenCalled();
+    // Rolled back: the lost handle is NOT pinned or left in the local profile.
+    expect(readIdentityHandle(STATUS.authorId)).toBeNull();
+    expect(readLocalProfile().username).not.toBe('agent');
 
     // Retry with another handle: the identity already exists and must be
     // reused (a second create would be refused by Rust and trap the reader).
@@ -1565,7 +1568,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     }));
     backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => {
       restored = true;
-      return { status: 'restored' as const, owner: 'OWNER' };
+      return { status: 'restored' as const, owner: STATUS.authorId };
     });
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
@@ -1620,7 +1623,140 @@ describe('onboarding identity (desktop Tauri)', () => {
     });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    // The publish is bounded (3 s), so onboarding does not hang forever.
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'), { timeout: 6000 });
+    // The publish is bounded (PROFILE_SYNC_TIMEOUT_MS = 10 s), so onboarding
+    // does not hang forever on a silent node.
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'), { timeout: 14_000 });
+  }, 20_000);
+  it('does not skip the backup import for a pre-existing identity that this session did not restore', async () => {
+    // Cloud restore is chosen on a fresh device (no local identity at the
+    // probe), then an identity appears on disk before submit (e.g. another
+    // flow): the backup import must still run so the password is verified.
+    let identityExists = false;
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => (identityExists ? STATUS : MISSING),
+      ...ACCOUNT_PROFILE_HANDLERS,
+    });
+    backupProbe.probeIdentityBackup.mockImplementation(async () => ({
+      status: 'found' as const,
+      state: { owner: 'OWNER', blob: 'aGVsbG8=', version: 1 },
+    }));
+    backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => ({
+      status: 'failed' as const,
+      reason: 'import-failed',
+    }));
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    identityExists = true;
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'wrong password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledWith(
+      DISCORD_IDENTITY.id,
+      'wrong password',
+    );
+    expect(toast.error.mock.calls[0]?.[0]).toBe(UNLOCK_FAILED);
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('unlocks the session-restored identity again on retry when it is locked (and rejects a wrong password)', async () => {
+    let restored = false;
+    let locked = false;
+    let profileAvailable = false;
+    const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      const payload = args ?? {};
+      calls.push({ command, args: payload });
+      if (command === 'discord_oauth_start') return DISCORD_IDENTITY;
+      if (command === 'freenet_identity_status') {
+        if (!restored) return MISSING;
+        return locked ? { ...STATUS, unlocked: false } : STATUS;
+      }
+      if (command === 'plugin:database|db_get_freenet_profiles') {
+        return profileAvailable
+          ? [
+              {
+                authorId: STATUS.authorId,
+                version: 1,
+                handle: '@agent',
+                displayName: 'Agent',
+                bio: '',
+                avatarMime: '',
+                avatarBase64: '',
+                fetchedAt: Date.now(),
+              },
+            ]
+          : [];
+      }
+      if (command === 'plugin:database|db_get_freenet_profile_avatars') return [];
+      if (command === 'plugin:database|db_upsert_profile') return null;
+      if (command === 'freenet_identity_unlock') {
+        if (payload.password !== 'my password') throw new Error('wrong password');
+        locked = false;
+        return STATUS;
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke };
+
+    backupProbe.probeIdentityBackup.mockImplementation(async () => ({
+      status: 'found' as const,
+      state: { owner: 'OWNER', blob: 'aGVsbG8=', version: 1 },
+    }));
+    backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => {
+      restored = true;
+      locked = true; // the identity is locked again before the retry
+      return { status: 'restored' as const, owner: STATUS.authorId };
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    // First attempt: restore imported the identity, but the profile mirror
+    // found nothing (empty fresh-device profile) → stay on the step.
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+
+    // Retry with a WRONG password: the locked session-restored identity must be
+    // unlocked (password verified) before anything else — no silent reuse.
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'wrong password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+    expect(
+      calls.filter((call) => call.command === 'freenet_identity_unlock'),
+    ).toHaveLength(1);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledTimes(1);
+
+    // Retry with the right password: unlock succeeds and the already-restored
+    // identity is reused without a second backup import.
+    profileAvailable = true;
+    fireEvent.change(screen.getByLabelText('パスワードが違います'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(
+      calls.filter((call) => call.command === 'freenet_identity_unlock'),
+    ).toHaveLength(2);
+    expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledTimes(1);
   });
 });

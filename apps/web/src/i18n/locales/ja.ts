@@ -727,6 +727,13 @@ export const ja: Dictionary = {
     discordAuthFailed: 'Discord でのログインに失敗しました。もう一度お試しください。',
     identityCreateFailed: 'Freenet ID の作成に失敗しました。もう一度お試しください。',
     identityUnlockFailed: 'Freenet ID のロック解除に失敗しました。パスワードを確認してください。',
+    profileSyncFailed:
+      'アカウント情報を取得できませんでした。接続を確認してもう一度お試しください。',
+    backupCheckFailed:
+      'アカウントのバックアップを確認できませんでした。接続を確認してもう一度お試しください。',
+    backupRetry: 'もう一度試す',
+    backupRetrying: '確認中…',
+    backupContinueWithout: 'バックアップなしで新規作成に進む',
     dictionaryConfirmTitle: 'Yomitan 辞書をインストールしますか？',
     dictionaryConfirmYes: 'はい',
     dictionaryConfirmSkip: 'スキップ',

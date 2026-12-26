@@ -8,12 +8,13 @@
  *   - a stored state            → `found`
  *   - an empty state            → `missing`
  *   - contract not found        → `missing`
+ *   - corrupt state             → `failed` (never `missing`)
  *   - GET error while connected → `failed`
  *   - socket close / unreachable → `failed`
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 
-type ProbeMode = 'found' | 'empty' | 'not-found' | 'get-error' | 'offline';
+type ProbeMode = 'found' | 'empty' | 'corrupt' | 'not-found' | 'get-error' | 'offline';
 const apiState = vi.hoisted(() => ({ mode: 'empty' as ProbeMode }));
 
 vi.mock('@freenetorg/freenet-stdlib', () => {
@@ -56,6 +57,10 @@ vi.mock('@freenetorg/freenet-stdlib', () => {
     async get() {
       if (apiState.mode === 'not-found') throw new Error('Contract not found');
       if (apiState.mode === 'get-error') throw new Error('host error: timeout');
+      if (apiState.mode === 'corrupt') {
+        // A payload that exists but cannot be parsed as a backup state.
+        return { state: Array.from(new TextEncoder().encode('{"owner":')) };
+      }
       if (apiState.mode === 'found') {
         const state = {
           owner: 'OWNER',
@@ -151,6 +156,11 @@ describe('probeIdentityBackup', () => {
   it('reports missing when the contract has no state yet', async () => {
     apiState.mode = 'empty';
     expect(await probeIdentityBackup('80351110224678912')).toEqual({ status: 'missing' });
+  });
+
+  it('reports failed (not missing) when the stored state is corrupt', async () => {
+    apiState.mode = 'corrupt';
+    expect(await probeIdentityBackup('80351110224678912')).toEqual({ status: 'failed' });
   });
 
   it('reports missing when the contract is not found', async () => {

@@ -729,6 +729,13 @@ export const id: Dictionary = {
     discordAuthFailed: 'Gagal masuk dengan Discord. Silakan coba lagi.',
     identityCreateFailed: 'Gagal membuat identitas Freenet. Silakan coba lagi.',
     identityUnlockFailed: 'Gagal membuka kunci identitas Freenet. Periksa kata sandi Anda.',
+    profileSyncFailed:
+      'Tidak dapat memuat profil akun. Periksa koneksi lalu coba lagi.',
+    backupCheckFailed:
+      'Tidak dapat memeriksa cadangan akun. Periksa koneksi lalu coba lagi.',
+    backupRetry: 'Coba lagi',
+    backupRetrying: 'Memeriksa…',
+    backupContinueWithout: 'Lanjut tanpa cadangan',
     dictionaryConfirmTitle: 'Mau Import Kamus Yomitan untuk Pemula?',
     dictionaryConfirmYes: 'Ya',
     dictionaryConfirmSkip: 'Skip',

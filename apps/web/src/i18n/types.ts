@@ -822,6 +822,16 @@ export interface Dictionary {
     identityCreateFailed: string;
     /** Toast copy when unlocking the native Freenet identity fails. */
     identityUnlockFailed: string;
+    /** Toast copy when the account profile could not be mirrored after unlock/restore. */
+    profileSyncFailed: string;
+    /** Fresh-device backup probe failed (offline/timeout): message on the retry step. */
+    backupCheckFailed: string;
+    /** Primary action on the backup-failed step (re-run the probe). */
+    backupRetry: string;
+    /** In-flight label while the backup probe is retried. */
+    backupRetrying: string;
+    /** Secondary action on the backup-failed step (open the new-account form). */
+    backupContinueWithout: string;
     /** Yomitan dictionary autodownload — confirmation heading. */
     dictionaryConfirmTitle: string;
     dictionaryConfirmYes: string;

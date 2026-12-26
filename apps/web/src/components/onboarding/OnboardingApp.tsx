@@ -65,22 +65,25 @@ import {
   restoreIdentityFromBackup,
 } from '@/features/timeline/freenet-identity-backup-runtime';
 import {
+  IDENTITY_HANDLE_STORAGE_KEY,
   pinIdentityHandle,
-  updateIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
 import { probeIdentityBackup } from '@/features/onboarding/identity-backup-probe';
-import { onboardingFailureCopy } from '@/features/onboarding/onboarding-failure-copy';
 import {
   claimFreenetHandle,
   fetchHandleOwnership,
 } from '@/features/timeline/freenet-handle-runtime';
 import {
+  PROFILE_STORAGE_KEY,
+  createInitialProfile,
   deriveProfileUsername,
   isPlaceholderProfileName,
   normalizeProfileUsername,
   readLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
+  writeLocalProfile,
+  type LocalProfile,
 } from '@/features/player/profile/profile-store';
 import {
   hydrateLocalProfileFromFreenet,
@@ -107,11 +110,64 @@ type Step = 'welcome' | 'account' | 'restore' | 'dictionary' | 'backup-failed';
 const MIN_PASSWORD_LENGTH = 8;
 /**
  * Upper bound for the post-unlock/restore profile mirror and the after-create
- * profile publish. The Freenet profile GET/PUT carry no response timeout, so a
- * silent node would otherwise hang onboarding forever; past this bound the
- * flow moves on (fail-soft, same as the existing offline contract).
+ * profile publish.
+ *
+ * The stdlib's `FreenetWsApi` has a 30 s per-request timeout and the WS connect
+ * bound is 5 s (`FREENET_TIMELINE_CONNECT_TIMEOUT_MS`). This bound sits safely
+ * above connect + one short GET/PUT, so a healthy node finishes well inside it
+ * while a silent node cannot hang onboarding forever; past the bound the flow
+ * moves on (fail-soft, same as the existing offline contract). A hydration that
+ * resolves AFTER the bound keeps running detached: it only ever mirrors the
+ * ACCOUNT values (never local edits), so a late completion is harmless — the
+ * reader has already been asked to retry or has moved on.
  */
-const PROFILE_SYNC_TIMEOUT_MS = 3000;
+const PROFILE_SYNC_TIMEOUT_MS = 10_000;
+
+/**
+ * Snapshot of the two local writes a create attempt makes before the handle
+ * claim settles (profile row + pinned handle). Restored verbatim when the
+ * claim loses the race (`taken`), so another identity's handle never stays
+ * pinned locally and the reader's previous profile is not clobbered.
+ */
+interface LocalProfileWriteSnapshot {
+  profile: LocalProfile;
+  handleStorage: string | null;
+}
+
+/**
+ * Capture the rollback target WITHOUT writing: an already stored profile is
+ * read as-is (valid JSON is not rewritten), and with nothing stored yet the
+ * target is the empty initial profile (never materialized by reading it).
+ */
+function snapshotLocalProfileWrite(): LocalProfileWriteSnapshot {
+  let stored = false;
+  try {
+    stored = localStorage.getItem(PROFILE_STORAGE_KEY) !== null;
+  } catch {
+    stored = false;
+  }
+  return {
+    profile: stored ? readLocalProfile() : createInitialProfile(),
+    handleStorage: readIdentityHandleStorage(),
+  };
+}
+
+function readIdentityHandleStorage(): string | null {
+  try {
+    return localStorage.getItem(IDENTITY_HANDLE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function restoreIdentityHandleStorage(value: string | null): void {
+  try {
+    if (value === null) localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
+    else localStorage.setItem(IDENTITY_HANDLE_STORAGE_KEY, value);
+  } catch {
+    // Storage unavailable: nothing was persisted, so there is nothing to roll back.
+  }
+}
 
 /** Resolve `fallback` when `promise` does not settle within `ms`. */
 function withTimeout<T>(promise: Promise<T>, fallback: T, ms: number): Promise<T> {
@@ -247,6 +303,12 @@ export function OnboardingApp({
   const [backupRetrying, setBackupRetrying] = useState(false);
   /** Discord profile kept for the retry / continue-without-backup actions. */
   const pendingProfileRef = useRef<DiscordIdentity | null>(null);
+  /**
+   * Identity id (backup `owner`) this session restored from the Discord-keyed
+   * backup. Only a matching on-disk identity may skip the backup import on a
+   * retry (the password is still verified by unlocking it).
+   */
+  const cloudRestoreOwnerRef = useRef<string | null>(null);
   const [nickname, setNickname] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -458,8 +520,9 @@ export function OnboardingApp({
    * on the step and lets the reader retry.
    */
   const hydrateProfileAfterSignIn = async (authorId: string | null): Promise<boolean> => {
+    // `hydrateLocalProfileFromFreenet` never throws (fail-soft, returns false).
     const hydrated = await withTimeout(
-      hydrateLocalProfileFromFreenet(authorId).catch(() => false),
+      hydrateLocalProfileFromFreenet(authorId),
       false,
       PROFILE_SYNC_TIMEOUT_MS,
     );
@@ -489,14 +552,20 @@ export function OnboardingApp({
    *      a handle held by another identity stops here with the `taken` label, so
    *      neither the profile row nor the avatar is touched and no key material
    *      exists yet;
-   *   2. `prepareProfile()` — the chosen display name AND username are saved so
+   *   2. **snapshot** of the local profile + pinned handle (rollback target);
+   *   3. `prepareProfile()` — the chosen display name AND username are saved so
    *      the pin below writes exactly what the reader sees;
-   *   3. `createFreenetIdentity` + `pinIdentityHandle`;
-   *   4. **claim** (`claimFreenetHandle`) of the handle that was just saved and
-   *      pinned — signing needs the seed that step 3 created.
-   * Both 1 and 4 use the SAME value: the canonical handle the profile will
+   *   4. **key material**: `createFreenetIdentity`, or the identity an earlier
+   *      failed attempt already created (reused; unlocked with the password if
+   *      it is locked);
+   *   5. **claim** (`claimFreenetHandle`) of the handle that was saved — signing
+   *      needs the seed step 4 created. `taken` here rolls the snapshot back
+   *      (local profile + handle pin) before showing the `taken` label;
+   *   6. `pinIdentityHandle` — only AFTER the claim settled, so a failed claim
+   *      never leaves another identity's handle pinned to this one.
+   * Steps 1 and 5 use the SAME value: the canonical handle the profile will
    * actually hold (`handleToClaim`, already canonicalised by the caller and
-   * written as `saved.username`; `saved.username` is preferred at step 4 when
+   * written as `saved.username`; `saved.username` is preferred at step 5 when
    * present). A reader who types no username therefore still claims their
    * `@handle` — otherwise the name they post under would stay unclaimed for
    * anyone else to take first.
@@ -521,6 +590,7 @@ export function OnboardingApp({
     // bounces straight back to onboarding).
     if (identityPendingRef.current) return true;
     identityPendingRef.current = true;
+    let unlockingExisting = false;
     void (async () => {
       try {
         const precheckHandle = handleToClaim ?? '';
@@ -535,60 +605,68 @@ export function OnboardingApp({
             return;
           }
         }
-        // 2. Only now does anything touch the disk.
+        // 2. Snapshot the local state a create attempt may write, so a claim
+        //    that loses the race can be rolled back exactly.
+        const snapshot: LocalProfileWriteSnapshot | null =
+          kind === 'create' ? snapshotLocalProfileWrite() : null;
+        // 3. Only now does anything touch the disk.
         const prepared = await prepareProfile?.();
         const saved = prepared ?? null;
         if (kind === 'create') {
-          // Never create / pin / claim with an empty or legacy placeholder
-          // display name (that would leak as an author name and claim a
-          // derived `@entei_xxxx` handle).
-          if (
-            saved === null ||
-            isPlaceholderProfileName(saved.name) ||
-            saved.username.length === 0
-          ) {
+          // `persistChosenName` returns `null` for an empty or legacy
+          // placeholder display name: never create / pin / claim with one (it
+          // would leak as an author name and claim a derived fallback handle).
+          if (saved === null) {
             setFieldError('nickname');
             setErrorKind('empty');
             return;
           }
-          // 3. Key material, then the signed handle pin from what was saved.
-          // An identity is created at most once: a previous submit that stopped
-          // at the handle claim (`taken`) already created it, so reuse that
-          // identity instead of calling create again (Rust refuses a second
-          // create and the reader would be stuck on this step forever).
+          // 4. Key material. An identity is created at most once: a previous
+          // submit that stopped at the handle claim (`taken`) already created
+          // it, so reuse that identity instead of calling create again (Rust
+          // refuses a second create and the reader would be stuck forever).
           const existing = await fetchFreenetIdentityStatus();
-          const status = existing?.exists
-            ? existing.unlocked
-              ? existing
-              : await unlockFreenetIdentity(password)
-            : await createFreenetIdentity(password);
-          // Pin the identity's signed handle now, from the profile that was just
-          // saved — the reader's chosen username, not a name-derived slug. Until
-          // ② (the profile contract) ships this pin is the only name this
-          // identity ever signs with, so it must not wait for the placeholder
-          // that the first Home paint would otherwise see. A stale pin from the
-          // failed earlier attempt follows the handle the reader just chose.
+          let status;
+          if (existing?.exists) {
+            if (existing.unlocked) {
+              status = existing;
+            } else {
+              unlockingExisting = true;
+              status = await unlockFreenetIdentity(password);
+              unlockingExisting = false;
+            }
+          } else {
+            status = await createFreenetIdentity(password);
+          }
           if (status.authorId !== null) {
-            const chosen = `@${saved.username}`;
-            const pinned = pinIdentityHandle(status.authorId, chosen);
-            if (pinned !== chosen) updateIdentityHandle(status.authorId, chosen);
-            // 4. Claim exactly the handle that was saved/pinned.
-            // Sign + host + claim. `taken` (a race: someone claimed between the
-            // pre-check and here) blocks the reader with the same label; any
-            // other failure (offline, locked, no bundled WASM) is fail-soft and
-            // traced, never a dead end.
+            // 5. Claim exactly the handle that was saved. `taken` (a race:
+            // someone claimed between the pre-check and here) blocks the reader
+            // with the same label AND rolls the local profile / handle writes
+            // back so another identity's handle is never left pinned locally;
+            // any other failure (offline, locked, no bundled WASM) is fail-soft
+            // and traced, never a dead end.
             const outcome = await claimFreenetHandle(saved.username);
             if (outcome.status === 'taken') {
+              if (snapshot !== null) {
+                writeLocalProfile(snapshot.profile);
+                restoreIdentityHandleStorage(snapshot.handleStorage);
+              }
               setFieldError('username');
               setErrorKind('taken');
               return;
             }
+            // 6. Claim settled: pin the identity's signed handle to exactly the
+            // chosen username. `pinIdentityHandle` never overwrites an existing
+            // pin, and because the pin is written only after a successful claim
+            // there is no stale pin from a failed attempt to repin.
+            pinIdentityHandle(status.authorId, `@${saved.username}`);
           }
           // The profile belongs to the ACCOUNT: publish the chosen profile to
           // Freenet so another device restoring this identity hydrates the same
           // display name / @username / avatar. Fail-soft and BOUNDED: the
-          // profile PUT has no response timeout, so a silent node must not hang
-          // onboarding (the local cache keeps the values either way).
+          // stdlib request timeout is 30 s, so this tighter bound keeps a
+          // silent node from hanging onboarding (the local cache keeps the
+          // values either way).
           const localProfile = readLocalProfile();
           let publicAvatar = '';
           try {
@@ -613,7 +691,7 @@ export function OnboardingApp({
           // retryable) instead of landing on Home with the wrong/empty values.
           const hydrated = await hydrateProfileAfterSignIn(unlocked.authorId);
           if (!hydrated) {
-            toast.error(onboardingFailureCopy(locale).profileSyncFailed, {
+            toast.error(t.profileSyncFailed, {
               id: 'onboarding-profile-sync-error',
               icon: <CircleAlert aria-hidden="true" />,
             });
@@ -629,14 +707,17 @@ export function OnboardingApp({
         finishOnboarding();
       } catch {
         // No IPC detail in the toast (the password is never part of one).
-        if (kind === 'unlock') {
-          // A wrong password must turn the label red (the toast alone was too
-          // easy to miss and the reader pressed again).
+        // An unlock (restore, or reusing a locked identity on create) is a
+        // password problem: turn the label red (the toast alone was too easy
+        // to miss and the reader pressed again).
+        if (kind === 'unlock' || unlockingExisting) {
           setFieldError('password');
           setErrorKind('wrong');
         }
         toast.error(
-          kind === 'create' ? t.identityCreateFailed : t.identityUnlockFailed,
+          kind === 'create' && !unlockingExisting
+            ? t.identityCreateFailed
+            : t.identityUnlockFailed,
           { id: 'onboarding-identity-error', icon: <CircleAlert aria-hidden="true" /> },
         );
       } finally {
@@ -786,6 +867,13 @@ export function OnboardingApp({
    * shows the same unlock-failed toast as a local unlock. If the backup
    * vanished between the pre-check and submit, fall back to the new-account
    * form (same Discord profile, same password field).
+   *
+   * The backup import is skipped ONLY when the on-disk identity is the exact
+   * owner this session already restored (`cloudRestoreOwnerRef`, e.g. a retry
+   * after the profile mirror failed). In that case the password is still
+   * verified by unlocking when the identity is locked. Any other on-disk
+   * identity goes through the import again — otherwise a wrong password could
+   * be accepted by reusing a pre-existing identity.
    */
   const submitCloudRestore = () => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return;
@@ -799,11 +887,23 @@ export function OnboardingApp({
     identityPendingRef.current = true;
     void (async () => {
       try {
-        // A previous attempt may have already imported the identity and only
-        // failed at the profile mirror: reuse it instead of importing twice.
+        // Only reuse an on-disk identity that THIS session restored from the
+        // backup (a previous attempt that failed at the profile mirror): any
+        // other case goes through the backup import so the password is really
+        // verified. A locked identity is always unlocked (with the password).
         const existing = await fetchFreenetIdentityStatus();
-        let restoredAuthorId: string | null = null;
-        if (!existing?.exists) {
+        let authorId: string | null = null;
+        const restoredOwner = cloudRestoreOwnerRef.current;
+        if (
+          existing?.exists &&
+          existing.authorId !== null &&
+          restoredOwner !== null &&
+          existing.authorId === restoredOwner
+        ) {
+          authorId = existing.unlocked
+            ? existing.authorId
+            : (await unlockFreenetIdentity(password)).authorId;
+        } else {
           const outcome = await restoreIdentityFromBackup(discordUserId, password);
           if (outcome.status === 'missing') {
             clearErrors();
@@ -816,7 +916,11 @@ export function OnboardingApp({
           if (outcome.status !== 'restored') throw new Error('identity backup restore failed');
           // The backup owner IS the identity id; used when the status probe
           // cannot confirm it yet.
-          restoredAuthorId = outcome.owner;
+          cloudRestoreOwnerRef.current = outcome.owner;
+          // Prefer the on-disk identity's own authorId (the backup owner is
+          // the identity id too, but the status is the authority when present).
+          authorId =
+            (await fetchFreenetIdentityStatus())?.authorId ?? outcome.owner;
         }
         await persistDiscordAvatar();
         // Hydrate the local profile cache from the ACCOUNT profile (the same
@@ -824,13 +928,9 @@ export function OnboardingApp({
         // wait; when it cannot land on this fresh device (empty local profile)
         // stay on the step so the reader can retry instead of landing on Home
         // with empty account values.
-        const authorId =
-          existing?.authorId ??
-          (await fetchFreenetIdentityStatus())?.authorId ??
-          restoredAuthorId;
         const hydrated = await hydrateProfileAfterSignIn(authorId);
         if (!hydrated) {
-          toast.error(onboardingFailureCopy(locale).profileSyncFailed, {
+          toast.error(t.profileSyncFailed, {
             id: 'onboarding-profile-sync-error',
             icon: <CircleAlert aria-hidden="true" />,
           });
@@ -1127,7 +1227,7 @@ export function OnboardingApp({
           >
             <div className="entei-onboarding-form">
               <p className="entei-onboarding-terms" role="alert">
-                {onboardingFailureCopy(locale).backupCheckFailed}
+                {t.backupCheckFailed}
               </p>
               <button
                 type="button"
@@ -1138,8 +1238,8 @@ export function OnboardingApp({
                 onClick={retryBackupProbe}
               >
                 {backupRetrying
-                  ? onboardingFailureCopy(locale).retrying
-                  : onboardingFailureCopy(locale).retry}
+                  ? t.backupRetrying
+                  : t.backupRetry}
               </button>
               <button
                 type="button"
@@ -1148,7 +1248,7 @@ export function OnboardingApp({
                 disabled={backupRetrying}
                 onClick={continueWithoutBackup}
               >
-                {onboardingFailureCopy(locale).continueWithoutBackup}
+                {t.backupContinueWithout}
               </button>
             </div>
           </section>
