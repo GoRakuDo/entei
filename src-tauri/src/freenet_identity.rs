@@ -1444,9 +1444,11 @@ pub fn freenet_handle_contract_wasm() -> Result<String, String> {
 pub fn freenet_handle_sign_claim(
     handle: String,
     claimed_at: u64,
+    expected_author_id: Option<String>,
 ) -> Result<HandleState, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_handle_claim_with_seed(seed, &handle, claimed_at)
 }
 
@@ -1459,9 +1461,11 @@ pub fn freenet_handle_sign_claim(
 pub fn freenet_handle_sign_release(
     handle: String,
     claimed_at: u64,
+    expected_author_id: Option<String>,
 ) -> Result<HandleState, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_handle_release_with_seed(seed, &handle, claimed_at)
 }
 
@@ -1547,9 +1551,11 @@ pub fn freenet_identity_backup_sign(
     blob: String,
     version: u64,
     updated_at: u64,
+    expected_author_id: Option<String>,
 ) -> Result<IdentityBackupState, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_identity_backup_with_seed(seed, &discord_id, &blob, version, updated_at)
 }
 
@@ -1594,9 +1600,11 @@ pub fn freenet_person_sign_bundle(
     posts: Vec<BundlePost>,
     bundle_version: u64,
     updated_at: u64,
+    expected_author_id: Option<String>,
 ) -> Result<PersonBundleState, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_person_bundle_with_seed(
         seed,
         &handle,
@@ -1620,9 +1628,14 @@ pub fn freenet_person_sign_bundle(
 /// re-verified with the contract's own `presence_is_valid` before it is
 /// returned. A locked identity is an error here.
 #[tauri::command]
-pub fn freenet_presence_sign(version: u64, at: u64) -> Result<PresenceState, String> {
+pub fn freenet_presence_sign(
+    version: u64,
+    at: u64,
+    expected_author_id: Option<String>,
+) -> Result<PresenceState, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_presence_with_seed(seed, version, at)
 }
 
@@ -1888,7 +1901,7 @@ mod tests {
         assert_eq!(err, "identity locked");
         let err = freenet_timeline_sign_like_set(vec![], 1, 1, None).unwrap_err();
         assert_eq!(err, "identity locked");
-        let err = freenet_presence_sign(1, 1_730_000_000_000).unwrap_err();
+        let err = freenet_presence_sign(1, 1_730_000_000_000, None).unwrap_err();
         assert_eq!(err, "identity locked");
     }
 
@@ -1927,7 +1940,7 @@ mod tests {
     /// The test author seed `[0x11; 32]` pinned across contract READMEs.
     const PRESENCE_TEST_SEED: [u8; SEED_LEN] = [0x11; SEED_LEN];
     const PRESENCE_TEST_AUTHOR_ID: &str = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
-    const PRESENCE_TEST_INSTANCE_ID: &str = "ALUpLw7ZrttvXn8bhiwsvtcrobp65G7G8HLEHdRvMiTn";
+    const PRESENCE_TEST_INSTANCE_ID: &str = "4GJtXkj24WaavvyVbaeQb8iWzjz8z9wSUqCrV8auLCtE";
 
     #[test]
     fn a_signed_presence_passes_the_contracts_own_checks() {
@@ -2272,11 +2285,11 @@ mod tests {
     fn handle_commands_refuse_a_locked_identity() {
         *lock_slot() = None;
         assert_eq!(
-            freenet_handle_sign_claim("yosiakefas".to_string(), 1).unwrap_err(),
+            freenet_handle_sign_claim("yosiakefas".to_string(), 1, None).unwrap_err(),
             "identity locked"
         );
         assert_eq!(
-            freenet_handle_sign_release("yosiakefas".to_string(), 1).unwrap_err(),
+            freenet_handle_sign_release("yosiakefas".to_string(), 1, None).unwrap_err(),
             "identity locked"
         );
     }
@@ -2368,7 +2381,8 @@ mod tests {
                 DISCORD_ID.to_string(),
                 BACKUP_BLOB.to_string(),
                 1,
-                1
+                1,
+                None
             )
             .unwrap_err(),
             "identity locked"
@@ -2661,6 +2675,7 @@ mod tests {
                 Vec::new(),
                 1,
                 1,
+                None,
             )
             .unwrap_err(),
             "identity locked"

@@ -37,11 +37,12 @@
 //! ---------------------------------------------------------------------------
 
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -1282,7 +1283,7 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 
 /// The timeline contract instance this app hosts (see
 /// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6";
+const TIMELINE_CONTRACT_ID: &str = "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j";
 
 /// Retired timeline contract instances KEPT (read-only) in the local node
 /// store as migration sources. The timeline is a grow-set (state can only be
@@ -1294,8 +1295,9 @@ const TIMELINE_CONTRACT_ID: &str = "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6
 /// free). Every retired key stays here: the v0/pre-signature ids (`E9wbp…`,
 /// `2CPEv…`), v1 (`97mr…`, debug probe post), v2 (`CLjr…`, pre-reply /
 /// pre-like wire format), the pre-`comments_enabled` v3 generation
-/// (`DYJf…` / `GT7n…` / `2cwE…`) and the intermediate `CW7m…` / `2FxS…` /
-/// `Eype…` build all stay here as read-only migration sources. `E6Zh…` (v3) is
+/// (`DYJf…` / `GT7n…` / `2cwE…`), the intermediate `CW7m…` / `2FxS…` /
+/// `Eype…` build and the `AA18…` / `7f5j…` / `5kK1…` build all stay here as
+/// read-only migration sources. `E6Zh…` (v3) is
 /// a migration source too but is not listed here (unchanged).
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
@@ -1310,6 +1312,10 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo",
     "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH",
     "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U",
+    // `AA18…` generation (post-digest/size hardening): default, shard "0", "1".
+    "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6",
+    "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM",
+    "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX",
 ];
 
 /// The contract's initial state: an empty timeline (no posts, no like sets),
@@ -1391,7 +1397,7 @@ const PRESENCE_INITIAL_STATE: &[u8] = b"null";
 
 /// The directory (案内板) contract instance this app hosts. ONE fixed instance
 /// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
-const DIRECTORY_CONTRACT_ID: &str = "AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp";
+const DIRECTORY_CONTRACT_ID: &str = "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2";
 
 /// The bundled directory contract WASM.
 #[cfg(entei_directory_contract_wasm)]
@@ -2366,24 +2372,80 @@ fn pending_purge_path(dirs: &NodeDirs) -> PathBuf {
     dirs.config.join(PENDING_RETIRED_PURGE_FILE)
 }
 
+/// Serializes every read-modify-write of the purge queue file inside this
+/// module (the client-API command and the startup hook can overlap).
+static PURGE_QUEUE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Makes temp/quarantine file names unique even within one millisecond.
+static PURGE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn purge_queue_guard() -> std::sync::MutexGuard<'static, ()> {
+    PURGE_QUEUE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn unique_purge_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = PURGE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", std::process::id(), nanos, counter)
+}
+
+/// Result of reading the purge queue file.
+#[derive(Debug, Default)]
+struct PendingPurges {
+    ids: Vec<String>,
+    /// A CORRUPT queue file was moved aside to this path and reading restarted
+    /// from empty (the file is never silently deleted or ignored).
+    corrupt_backup: Option<PathBuf>,
+}
+
 /// The queued purge requests: a JSON array of contract ids.
 ///
-/// A MISSING file is `Ok(vec![])` (nothing queued). A present but unreadable or
-/// unparseable file is an `Err` — callers report it to the trace journal instead
-/// of silently treating a corrupt queue as empty.
-fn read_pending_purges(dirs: &NodeDirs) -> Result<Vec<String>, String> {
+/// A MISSING file is `Ok(PendingPurges::default())` (nothing queued). An
+/// unparseable file is QUARANTINED: renamed aside to
+/// `<file>.corrupt-<pid>-<nanos>-<n>` and read as empty, with the backup path
+/// returned so the caller can report it. An I/O failure that prevents even
+/// the quarantine rename is an `Err` (never silently treated as empty).
+fn read_pending_purges(dirs: &NodeDirs) -> Result<PendingPurges, String> {
     let path = pending_purge_path(dirs);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PendingPurges::default())
+        }
         Err(error) => return Err(format!("read pending purge file: {error}")),
     };
-    serde_json::from_str::<Vec<String>>(&raw).map_err(|error| format!("parse pending purge file: {error}"))
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(ids) => Ok(PendingPurges {
+            ids,
+            corrupt_backup: None,
+        }),
+        Err(error) => {
+            let backup = dirs.config.join(format!(
+                "{PENDING_RETIRED_PURGE_FILE}.corrupt-{}",
+                unique_purge_suffix()
+            ));
+            std::fs::rename(&path, &backup).map_err(|rename_error| {
+                format!(
+                    "parse pending purge file: {error}; quarantine rename failed: {rename_error}"
+                )
+            })?;
+            Ok(PendingPurges {
+                ids: Vec::new(),
+                corrupt_backup: Some(backup),
+            })
+        }
+    }
 }
 
-/// Replace the queued list atomically: write a temp file in the same directory,
-/// then rename it over the target (rename is atomic on the same volume, so a
-/// crash never leaves a half-written queue). An empty list removes the file.
+/// Replace the queued list atomically: write a uniquely named temp file in the
+/// same directory, then rename it over the target (rename is atomic on the
+/// same volume, so a crash never leaves a half-written queue). An empty list
+/// removes the file. Callers serialize through [`purge_queue_guard`].
 fn write_pending_purges(dirs: &NodeDirs, pending: &[String]) -> Result<(), String> {
     let path = pending_purge_path(dirs);
     if pending.is_empty() {
@@ -2396,7 +2458,7 @@ fn write_pending_purges(dirs: &NodeDirs, pending: &[String]) -> Result<(), Strin
     let encoded = serde_json::to_string(pending).map_err(|error| error.to_string())?;
     let tmp = dirs.config.join(format!(
         "{PENDING_RETIRED_PURGE_FILE}.{}.tmp",
-        std::process::id()
+        unique_purge_suffix()
     ));
     std::fs::write(&tmp, encoded).map_err(|error| error.to_string())?;
     if let Err(error) = std::fs::rename(&tmp, &path) {
@@ -2406,15 +2468,24 @@ fn write_pending_purges(dirs: &NodeDirs, pending: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-/// Queue an explicit purge request (deduplicated) so the next node start
-/// applies it while the local store is closed.
-fn queue_pending_purge(dirs: &NodeDirs, contract_id: &str) -> Result<Vec<String>, String> {
-    let mut pending = read_pending_purges(dirs)?;
-    if !pending.iter().any(|id| id == contract_id) {
-        pending.push(contract_id.to_string());
+/// Queue an explicit purge request (deduplicated) under the module mutex, so
+/// concurrent callers cannot lose each other's read-modify-write. Returns the
+/// full queued list and the quarantine path when a corrupt file was moved
+/// aside (the caller reports it).
+fn queue_pending_purge_on(
+    dirs: &NodeDirs,
+    contract_id: &str,
+) -> Result<(Vec<String>, Option<PathBuf>), String> {
+    let _guard = purge_queue_guard();
+    let PendingPurges {
+        mut ids,
+        corrupt_backup,
+    } = read_pending_purges(dirs)?;
+    if !ids.iter().any(|id| id == contract_id) {
+        ids.push(contract_id.to_string());
     }
-    write_pending_purges(dirs, &pending)?;
-    Ok(pending)
+    write_pending_purges(dirs, &ids)?;
+    Ok((ids, corrupt_backup))
 }
 
 /// What the startup hook did with retired contract instances.
@@ -2469,17 +2540,29 @@ async fn retire_contracts_at_startup(
     executor: &mut freenet::local_node::Executor,
     dirs: &NodeDirs,
 ) {
-    let pending = match read_pending_purges(dirs) {
-        Ok(pending) => pending,
-        Err(error) => {
-            // Never silently treat an unreadable queue as empty: report it and
-            // purge nothing this start.
-            report(
-                app,
-                "retired_contract_purge_read_failed",
-                serde_json::json!({ "error": error }),
-            );
-            Vec::new()
+    let pending = {
+        let _guard = purge_queue_guard();
+        match read_pending_purges(dirs) {
+            Ok(queue) => {
+                if queue.corrupt_backup.is_some() {
+                    report(
+                        app,
+                        "retired_contract_purge_quarantined",
+                        serde_json::json!({}),
+                    );
+                }
+                queue.ids
+            }
+            Err(error) => {
+                // Never silently treat an unreadable queue as empty: report it
+                // and purge nothing this start.
+                report(
+                    app,
+                    "retired_contract_purge_read_failed",
+                    serde_json::json!({ "error": error }),
+                );
+                Vec::new()
+            }
         }
     };
     let outcome =
@@ -2509,12 +2592,15 @@ async fn retire_contracts_at_startup(
         );
     }
     let remaining: Vec<String> = outcome.failed.iter().map(|(id, _)| id.clone()).collect();
-    if let Err(error) = write_pending_purges(dirs, &remaining) {
-        report(
-            app,
-            "retired_contract_purge_queue_failed",
-            serde_json::json!({ "error": error }),
-        );
+    {
+        let _guard = purge_queue_guard();
+        if let Err(error) = write_pending_purges(dirs, &remaining) {
+            report(
+                app,
+                "retired_contract_purge_queue_failed",
+                serde_json::json!({ "error": error }),
+            );
+        }
     }
 }
 
@@ -2538,7 +2624,14 @@ pub fn freenet_retired_contract_purge(
         .map_err(|error| error.to_string())?
         .join(NODE_DIR_NAME);
     let dirs = NodeDirs::under(&root);
-    let pending = queue_pending_purge(&dirs, &contract_id)?;
+    let (pending, corrupt_backup) = queue_pending_purge_on(&dirs, &contract_id)?;
+    if corrupt_backup.is_some() {
+        report(
+            &app,
+            "retired_contract_purge_quarantined",
+            serde_json::json!({}),
+        );
+    }
     report(
         &app,
         "retired_contract_purge_queued",
@@ -2611,10 +2704,11 @@ async fn host_timeline_contract_on(executor: &mut freenet::local_node::Executor)
 #[cfg(entei_freenet_contract_wasm)]
 #[derive(Debug, PartialEq, Eq)]
 enum TimelineNetworkPutOutcome {
-    /// The network PUT ran over the loopback client API.
+    /// A full network PUT (WASM + state + `subscribe: true`) ran.
     Put {
         contract_id: String,
         wasm_bytes: usize,
+        skipped: bool,
     },
 }
 
@@ -2629,13 +2723,14 @@ enum TimelineNetworkPutOutcome {
 /// ring and — with `subscribe: true` — registers a node-level subscription so
 /// later publishes have targets.
 ///
-/// ALWAYS sends a `subscribe: true` PUT (never skipped on a local GET):
-/// startup seeding leaves the contract in the node's own store, so a GET says
-/// "hosted" even when the ring has no copy and no node-level subscription
-/// exists. The PUT is idempotent on the contract state and re-registers the
-/// subscription after every restart. Never throws: a failure is logged to the
-/// trace journal and returned in the reply's `error` field so the UI is never
-/// blocked.
+/// First call for an instance in this process → full `subscribe: true` PUT
+/// (carries the 486 KB WASM). Later calls (shard writes / reconnects in the
+/// SAME process) → lightweight `ContractRequest::Subscribe` only and the reply
+/// reports `skipped: true, wasm_bytes: 0`. After a restart the process-local
+/// record is empty, so the first call sends the full PUT again (re-establishing
+/// ring distribution + subscription). A failed attempt is never recorded.
+/// Never throws: a failure is logged to the trace journal and returned in the
+/// reply's `error` field so the UI is never blocked.
 #[tauri::command]
 pub async fn freenet_timeline_contract_put(
     app: AppHandle,
@@ -2690,15 +2785,20 @@ pub async fn freenet_timeline_contract_put(
             Ok(TimelineNetworkPutOutcome::Put {
                 contract_id,
                 wasm_bytes,
+                skipped,
             }) => {
                 report(
                     &app,
-                    "timeline_contract_network_put",
+                    if skipped {
+                        "timeline_contract_resubscribed"
+                    } else {
+                        "timeline_contract_network_put"
+                    },
                     serde_json::json!({ "contract_id": contract_id, "wasm_bytes": wasm_bytes }),
                 );
                 serde_json::json!({
                     "ok": true,
-                    "skipped": false,
+                    "skipped": skipped,
                     "contract_id": contract_id,
                     "wasm_bytes": wasm_bytes,
                     "error": serde_json::Value::Null,
@@ -2863,8 +2963,9 @@ pub async fn freenet_directory_get() -> Result<DirectoryGetReply, String> {
 
 /// PUT the bundled directory contract into the RUNNING node over its loopback
 /// client API (network PUT, same shape as `freenet_timeline_contract_put`).
-/// ALWAYS sends a `subscribe: true` PUT (never skipped on a local GET — see
-/// `freenet_timeline_contract_put`). Fixed key, empty parameters.
+/// First call per instance in this process → full `subscribe: true` PUT; later
+/// calls → lightweight re-subscribe only (`skipped: true`, `wasm_bytes: 0`).
+/// Fixed key, empty parameters.
 #[tauri::command]
 pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value {
     #[cfg(not(entei_directory_contract_wasm))]
@@ -2886,7 +2987,7 @@ pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value
 
     #[cfg(entei_directory_contract_wasm)]
     {
-        let outcome = put_contract_over_ws(
+        let outcome = ensure_network_present(
             DIRECTORY_CONTRACT_WASM.to_vec(),
             Vec::new(),
             DIRECTORY_INITIAL_STATE.to_vec(),
@@ -2894,17 +2995,27 @@ pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value
         )
         .await;
         match outcome {
-            Ok(()) => {
+            Ok(full) => {
+                let skipped = !full;
+                let wasm_bytes = if full {
+                    DIRECTORY_CONTRACT_WASM.len()
+                } else {
+                    0
+                };
                 report(
                     &app,
-                    "directory_contract_network_put",
+                    if skipped {
+                        "directory_contract_resubscribed"
+                    } else {
+                        "directory_contract_network_put"
+                    },
                     serde_json::json!({ "contract_id": DIRECTORY_CONTRACT_ID }),
                 );
                 serde_json::json!({
                     "ok": true,
-                    "skipped": false,
+                    "skipped": skipped,
                     "contract_id": DIRECTORY_CONTRACT_ID,
-                    "wasm_bytes": DIRECTORY_CONTRACT_WASM.len(),
+                    "wasm_bytes": wasm_bytes,
                     "error": serde_json::Value::Null,
                 })
             }
@@ -2989,15 +3100,16 @@ pub fn freenet_timeline_shard_id(label: Option<String>) -> Result<String, String
 }
 
 /// The network PUT for the timeline contract over the loopback client API.
-/// ALWAYS PUTs with `subscribe: true` (no local-GET skip: a locally seeded
-/// contract still needs the ring distribution + node-level subscription).
+/// First call per instance in this process → full `subscribe: true` PUT; later
+/// calls → lightweight re-subscribe only (`skipped: true`, `wasm_bytes: 0`).
+/// A new process starts empty, so after a restart the full PUT is sent again.
 #[cfg(entei_freenet_contract_wasm)]
 async fn timeline_contract_put_over_ws(
     parameters: Vec<u8>,
     contract_id: &str,
 ) -> Result<TimelineNetworkPutOutcome, String> {
     let wasm_bytes = TIMELINE_CONTRACT_WASM.len();
-    put_contract_over_ws(
+    let full = ensure_network_present(
         TIMELINE_CONTRACT_WASM.to_vec(),
         parameters,
         TIMELINE_INITIAL_STATE.to_vec(),
@@ -3006,7 +3118,8 @@ async fn timeline_contract_put_over_ws(
     .await?;
     Ok(TimelineNetworkPutOutcome::Put {
         contract_id: contract_id.to_string(),
-        wasm_bytes,
+        wasm_bytes: if full { wasm_bytes } else { 0 },
+        skipped: !full,
     })
 }
 
@@ -3157,17 +3270,17 @@ pub struct PresenceContractPutReply {
 /// RUNNING node over its loopback client API.
 ///
 /// Presence instances are per-author (`parameters` = the author's 32-byte
-/// identity id), so this is called after an identity exists. ALWAYS sends a
-/// `subscribe: true` PUT (never skipped on a local GET — see
-/// `freenet_timeline_contract_put`); the PUT is idempotent on the contract
-/// state and re-registers the node-level subscription.
+/// identity id), so this is called after an identity exists. First call per
+/// instance in this process → full `subscribe: true` PUT; later calls →
+/// lightweight re-subscribe only (returns `Ok(false)` = skipped). A new process
+/// starts empty, so after a restart the full PUT is sent again.
 async fn presence_contract_put_on(
     parameters: Vec<u8>,
     contract_id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     #[cfg(entei_presence_contract_wasm)]
     {
-        put_contract_over_ws(
+        ensure_network_present(
             PRESENCE_CONTRACT_WASM.to_vec(),
             parameters,
             PRESENCE_INITIAL_STATE.to_vec(),
@@ -3186,8 +3299,10 @@ async fn presence_contract_put_on(
 }
 
 /// Host the presence contract instance of `author_id` in the RUNNING local node
-/// (network PUT over the loopback client API). Always PUTs with `subscribe:
-/// true`; a failure is reported in the trace journal and returned as `Err`.
+/// (network PUT over the loopback client API). First call → full PUT with
+/// `subscribe: true`; later calls → lightweight re-subscribe (`skipped: true`,
+/// `wasm_bytes: 0`). A failure is reported in the trace journal and returned as
+/// `Err`.
 #[tauri::command]
 pub async fn freenet_presence_contract_put(
     app: AppHandle,
@@ -3198,16 +3313,21 @@ pub async fn freenet_presence_contract_put(
         "presence contract id unavailable (WASM was absent at build time)".to_string()
     })?;
     match presence_contract_put_on(parameters, &contract_id).await {
-        Ok(()) => {
+        Ok(full) => {
+            let skipped = !full;
             report(
                 &app,
-                "presence_contract_network_put",
+                if skipped {
+                    "presence_contract_resubscribed"
+                } else {
+                    "presence_contract_network_put"
+                },
                 serde_json::json!({ "contract_id": contract_id }),
             );
             Ok(PresenceContractPutReply {
                 contract_id,
-                skipped: false,
-                wasm_bytes: presence_contract_wasm_len(),
+                skipped,
+                wasm_bytes: if full { presence_contract_wasm_len() } else { 0 },
             })
         }
         Err(error) => {
@@ -3665,15 +3785,117 @@ async fn put_contract_over_ws(
     }
 }
 
-/// The per-identity PUT (profile / person box), kept as its own name for the
-/// call sites that read naturally with it.
-async fn put_instance_over_ws(
+/// The per-identity network host path used to have its own name; the shared
+/// [`ensure_network_present`] now handles PUT-then-resubscribe for all kinds.
+
+/// Instances this PROCESS has already PUT to the running node with
+/// `subscribe: true` (and confirmed). Process-local on purpose: a new node
+/// process starts with an empty set, so the first call per instance after a
+/// restart sends the full PUT again — which is what re-establishes the node's
+/// ring distribution and subscription after a restart.
+fn subscribed_instances() -> &'static Mutex<HashSet<String>> {
+    static SUBSCRIBED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SUBSCRIBED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// `true` when this process has not yet confirmed a full `subscribe: true` PUT
+/// for `instance_id` (so the next call must send the WASM PUT).
+fn needs_full_network_put(instance_id: &str) -> bool {
+    !subscribed_instances()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains(instance_id)
+}
+
+/// Record a confirmed full PUT for `instance_id` in this process.
+fn mark_network_put_subscribed(instance_id: &str) {
+    subscribed_instances()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(instance_id.to_string());
+}
+
+#[cfg(test)]
+fn forget_subscribed_instance(instance_id: &str) {
+    subscribed_instances()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(instance_id);
+}
+
+/// The client-API request used for the lightweight re-subscribe path: it
+/// re-registers the node-level subscription WITHOUT transferring the WASM
+/// bytes (used after the first full PUT in this process).
+fn contract_subscribe_request(
+    key: freenet_stdlib::prelude::ContractInstanceId,
+) -> freenet_stdlib::client_api::ClientRequest<'static> {
+    use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
+    ClientRequest::ContractOp(ContractRequest::Subscribe {
+        key,
+        summary: None,
+    })
+}
+
+/// Send a lightweight `ContractRequest::Subscribe` for `instance_id` over the
+/// loopback client API (no WASM bytes). Returns `Ok(())` only when the node
+/// answers `SubscribeResponse { subscribed: true }`.
+async fn subscribe_contract_over_ws(instance_id: &str) -> Result<(), String> {
+    use freenet_stdlib::client_api::{ContractResponse, HostResponse, WebApi};
+    use freenet_stdlib::prelude::ContractInstanceId;
+
+    let id: ContractInstanceId = instance_id
+        .parse()
+        .map_err(|error| format!("invalid instance id: {error}"))?;
+    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
+        return Err("node did not answer".to_string());
+    };
+    let mut api = WebApi::start(stream);
+    if api
+        .send(contract_subscribe_request(id))
+        .await
+        .is_err()
+    {
+        close_web_api(&mut api).await;
+        return Err("node did not accept the subscribe".to_string());
+    }
+    let response = tokio::time::timeout(HOST_PUT_TIMEOUT, api.recv()).await;
+    close_web_api(&mut api).await;
+    match response {
+        Ok(Ok(HostResponse::ContractResponse(
+            ContractResponse::SubscribeResponse {
+                subscribed: true, ..
+            },
+        ))) => Ok(()),
+        Ok(Ok(other)) => Err(format!("unexpected node response to subscribe: {other:?}")),
+        Ok(Err(error)) => Err(format!("node answered with an error: {error}")),
+        Err(_) => Err("node did not confirm the subscribe".to_string()),
+    }
+}
+
+/// Ensure `instance_id` is distributed + subscribed on the running node.
+///
+/// First call for an instance in this process → full `subscribe: true` PUT
+/// (carries the WASM bytes) and records the instance AFTER the node confirms.
+/// Later calls → lightweight `ContractRequest::Subscribe` only (no 486 KB WASM
+/// per shard write / reconnect), which re-registers the node-level
+/// subscription. A failed attempt is never recorded, so the next call retries
+/// the full PUT. Returns `Ok(true)` when a full PUT ran, `Ok(false)` when only
+/// a re-subscribe ran.
+async fn ensure_network_present(
     wasm: Vec<u8>,
     parameters: Vec<u8>,
     initial_state: Vec<u8>,
     instance_id: &str,
-) -> Result<(), String> {
-    put_contract_over_ws(wasm, parameters, initial_state, instance_id).await
+) -> Result<bool, String> {
+    if needs_full_network_put(instance_id) {
+        put_contract_over_ws(wasm, parameters, initial_state, instance_id).await?;
+        mark_network_put_subscribed(instance_id);
+        Ok(true)
+    } else {
+        subscribe_contract_over_ws(instance_id).await?;
+        Ok(false)
+    }
 }
 
 /// Reply of [`freenet_identity_host_contracts`]: the per-identity instances the
@@ -3694,9 +3916,10 @@ pub struct HostedIdentityContracts {
 /// runs before the node opens and therefore only sees an identity file that
 /// already existed. A session that creates or unlocks an identity AFTER startup
 /// has no hosted instance yet, and the first publish would fail. The web layer
-/// calls this command after create/unlock; it PUTs over the running node's
-/// loopback client API and is idempotent (an already-hosted instance is left
-/// alone). Fails with `"no identity"` when there is no identity file yet.
+/// calls this command after create/unlock; it hosts over the running node's
+/// loopback client API. First call per instance in this process → full
+/// `subscribe: true` PUT; later calls → lightweight re-subscribe only. Fails
+/// with `"no identity"` when there is no identity file yet.
 #[tauri::command]
 pub async fn freenet_identity_host_contracts(
     app: AppHandle,
@@ -3712,7 +3935,7 @@ pub async fn freenet_identity_host_contracts(
         person_hosted: false,
     };
     for item in plan {
-        let hosted = match put_instance_over_ws(
+        let hosted = match ensure_network_present(
             item.wasm.to_vec(),
             item.parameters.clone(),
             item.initial_state.to_vec(),
@@ -3720,7 +3943,7 @@ pub async fn freenet_identity_host_contracts(
         )
         .await
         {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(error) => {
                 report(
                     &app,
@@ -4928,7 +5151,7 @@ mod tests {
         // empty.
         assert_eq!(
             TIMELINE_CONTRACT_ID,
-            "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"
+            "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"
         );
         // The id must parse as the node's own key type: a typo would otherwise
         // only surface as a probe failure at runtime.
@@ -5149,10 +5372,10 @@ mod tests {
         assert!(freenet_timeline_shard_id(Some("x".repeat(17))).is_err());
 
         let expected = [
-            (None, "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"),
-            (Some(""), "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"),
-            (Some("0"), "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM"),
-            (Some("1"), "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX"),
+            (None, "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"),
+            (Some(""), "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"),
+            (Some("0"), "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC"),
+            (Some("1"), "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1"),
         ];
         for (label, pinned) in expected {
             let parameters = timeline_shard_parameters(label).unwrap();
@@ -5195,7 +5418,7 @@ mod tests {
 
         let parameters = timeline_shard_parameters(Some("0")).unwrap();
         let shard_id = timeline_contract_id(&parameters).expect("bundled");
-        assert_eq!(shard_id, "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM");
+        assert_eq!(shard_id, "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC");
 
         let (container, state) = contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
@@ -5302,9 +5525,10 @@ mod tests {
 
     /// The pre-fix bug: a local GET reported a locally seeded contract as
     /// "hosted", so the network PUT was skipped and the ring never got the
-    /// contract or the node-level subscription. The network PUT paths now
-    /// ALWAYS issue a `subscribe: true` PUT; this pins the request shape for
-    /// every hosted contract kind (presence / directory / identity).
+    /// contract or the node-level subscription. The full network PUT (first
+    /// call per instance per process) issues `subscribe: true`; this pins the
+    /// request shape for every hosted contract kind (presence / directory /
+    /// identity). Later calls use the lightweight `Subscribe` request instead.
     #[test]
     fn network_put_requests_always_subscribe_and_never_block() {
         use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
@@ -5583,25 +5807,46 @@ mod tests {
         }
 
         // Queue file: absent = empty; queued twice = one entry; cleared = file gone.
-        assert!(read_pending_purges(&dirs).unwrap().is_empty());
-        let queued = queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
+        assert!(read_pending_purges(&dirs).unwrap().ids.is_empty());
+        let (queued, backup) = queue_pending_purge_on(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
             .expect("queueing must write the marker file");
-        let queued_again = queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
+        assert!(backup.is_none());
+        let (queued_again, _) = queue_pending_purge_on(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
             .expect("queueing twice must be idempotent");
         assert_eq!(queued, queued_again);
-        assert_eq!(read_pending_purges(&dirs).unwrap().len(), 1);
+        assert_eq!(read_pending_purges(&dirs).unwrap().ids.len(), 1);
         // No temp file is left behind by the atomic write.
-        assert!(!dirs
-            .config
-            .join(format!("{PENDING_RETIRED_PURGE_FILE}.{}.tmp", std::process::id()))
-            .exists());
+        let stray_tmp = std::fs::read_dir(&dirs.config)
+            .expect("config dir readable")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            });
+        assert!(!stray_tmp, "the atomic write must not leave a .tmp file behind");
         write_pending_purges(&dirs, &[]).expect("clearing must succeed");
         assert!(!pending_purge_path(&dirs).exists());
 
-        // A corrupt queue file is reported as an error, never silently empty.
+        // A corrupt queue file is quarantined (renamed aside, never deleted and
+        // never silently treated as empty), and reading restarts from empty.
         std::fs::write(pending_purge_path(&dirs), b"not json").expect("write corrupt queue");
-        assert!(read_pending_purges(&dirs).is_err());
-        assert!(queue_pending_purge(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi").is_err());
+        let read = read_pending_purges(&dirs).expect("corrupt file must be quarantined, not errored");
+        assert!(read.ids.is_empty());
+        let quarantined = read.corrupt_backup.expect("quarantine path must be reported");
+        assert!(quarantined.exists());
+        assert_eq!(std::fs::read(&quarantined).unwrap(), b"not json");
+        assert!(!pending_purge_path(&dirs).exists(), "the corrupt queue must be moved aside");
+
+        // Queueing on top of another corrupt file also quarantines it and
+        // succeeds with the new id instead of losing the request.
+        std::fs::write(pending_purge_path(&dirs), b"not json").expect("write corrupt queue");
+        let (ids_after_corrupt, backup2) =
+            queue_pending_purge_on(&dirs, "CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi")
+                .expect("queueing must recover from a corrupt file");
+        assert!(backup2.is_some());
+        assert_eq!(ids_after_corrupt.len(), 1);
         write_pending_purges(&dirs, &[]).expect("clearing must succeed");
 
         // Real executor: a queued purge (test-injected allow list containing the
@@ -6606,9 +6851,46 @@ mod tests {
             "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo",
             "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH",
             "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U",
+            "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6",
+            "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM",
+            "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX",
         ] {
             assert!(RETIRED_TIMELINE_CONTRACT_IDS.contains(&id), "{id}");
             assert_ne!(id, TIMELINE_CONTRACT_ID);
+        }
+    }
+
+    /// Process-local PUT registry: the first call per instance in a process
+    /// needs the full PUT; afterwards only a re-subscribe is needed. Clearing
+    /// the registry is the “restart” case and requires the full PUT again.
+    #[test]
+    fn network_put_is_full_once_per_process_then_resubscribe_only() {
+        let id = "entei-test-instance-subscribe-registry-1";
+        forget_subscribed_instance(id);
+        assert!(needs_full_network_put(id));
+        mark_network_put_subscribed(id);
+        assert!(!needs_full_network_put(id));
+        // A different instance is unaffected.
+        assert!(needs_full_network_put("entei-test-instance-subscribe-registry-2"));
+        // Forget = fresh process after restart → full PUT again.
+        forget_subscribed_instance(id);
+        assert!(needs_full_network_put(id));
+    }
+
+    /// The lightweight re-subscribe carries NO WASM: it is a
+    /// `ContractRequest::Subscribe` for the instance id with `summary: None`.
+    #[test]
+    fn the_resubscribe_request_is_a_lightweight_subscribe() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
+        let id: freenet_stdlib::prelude::ContractInstanceId = DIRECTORY_CONTRACT_ID
+            .parse()
+            .expect("contract id parses");
+        match contract_subscribe_request(id) {
+            ClientRequest::ContractOp(ContractRequest::Subscribe { key, summary }) => {
+                assert_eq!(key.to_string(), DIRECTORY_CONTRACT_ID);
+                assert!(summary.is_none());
+            }
+            other => panic!("expected a Subscribe request, got {other:?}"),
         }
     }
 
@@ -6649,7 +6931,7 @@ mod tests {
 
     /// The test author seed `[0x11; 32]` pinned across the contract READMEs.
     const PRESENCE_TEST_AUTHOR_ID: &str = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
-    const PRESENCE_TEST_INSTANCE_ID: &str = "ALUpLw7ZrttvXn8bhiwsvtcrobp65G7G8HLEHdRvMiTn";
+    const PRESENCE_TEST_INSTANCE_ID: &str = "4GJtXkj24WaavvyVbaeQb8iWzjz8z9wSUqCrV8auLCtE";
 
     /// The test author's 32-byte identity id (presence / directory parameters).
     fn presence_test_parameters() -> Vec<u8> {
@@ -6694,8 +6976,9 @@ mod tests {
         }
     }
 
-    /// The network PUT for presence is ALWAYS sent (never skipped on a local
-    /// GET) with the author's 32-byte parameters and `subscribe: true`.
+    /// The full network PUT for presence carries the author's 32-byte
+    /// parameters and `subscribe: true` (first call per process; later calls
+    /// only send the lightweight `Subscribe`).
     #[cfg(entei_presence_contract_wasm)]
     #[test]
     fn the_presence_put_always_sends_the_author_parameters_with_subscribe() {
@@ -6889,13 +7172,13 @@ mod tests {
             timeline: DirectoryTimeline {
                 default: TIMELINE_CONTRACT_ID.to_string(),
                 shards: vec![
-                    "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM".to_string(),
-                    "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX".to_string(),
+                    "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC".to_string(),
+                    "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1".to_string(),
                 ],
-                retired: vec!["CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo".to_string()],
+                retired: vec!["AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6".to_string()],
             },
             presence: DirectoryPresence {
-                code: "Bz7At2r6CrKNUwEmVrnd3eVeBzFxwuR8n9DHvAv9nUGH".to_string(),
+                code: "HF2JTR4bbmGWQUnR4mXCvTcLaVbgXd3jqyc2uzJGLgQt".to_string(),
             },
             updated_at: 1_790_000_000_000,
             pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
@@ -6915,11 +7198,11 @@ mod tests {
         let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
         assert_eq!(
             entei_freenet_directory_contract::base58_encode(&hash),
-            "HiaBeuVVUUR12m6AnwzpuD5SavRn66GNrambzVkkbvUL"
+            "7uaKZpCrgWF8kcdy8x2Fq1pKMuuEYbea7eGJ19ZNv9S8"
         );
         assert_eq!(
             DIRECTORY_CONTRACT_ID,
-            "AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp"
+            "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2"
         );
         assert_eq!(
             directory_contract_id().as_deref(),
@@ -6981,8 +7264,9 @@ mod tests {
         assert!(validate_directory_state(b"not json").is_err());
     }
 
-    /// The network PUT for the directory is ALWAYS sent (never skipped on a
-    /// local GET) for the fixed key with empty parameters and `subscribe: true`.
+    /// The full network PUT for the directory carries the fixed key with
+    /// empty parameters and `subscribe: true` (first call per process; later
+    /// calls only send the lightweight `Subscribe`).
     #[cfg(entei_directory_contract_wasm)]
     #[test]
     fn the_directory_put_always_sends_empty_parameters_with_subscribe() {
@@ -7083,18 +7367,14 @@ mod tests {
             matches!(host_outcome, HostOutcome::AlreadyHosted),
             "the fixed directory instance must be reported hosted after the PUT, got {host_outcome:?}"
         );
-        update.expect_err("a non-root first publish must be refused");
+        // First publish is accepted when the signer is in `admins` and `admins`
+        // contains ROOT_ADMIN_ID — this test state satisfies both.
+        update.expect("the signed directory state must be accepted");
         let stored = stored.expect("GET must succeed");
         assert_eq!(
             validate_directory_state(&stored).unwrap(),
-            None,
-            "the directory must stay unpublished after the refused non-root publish"
-        );
-        // The signed state itself is valid for readers (admins contains ROOT).
-        assert!(entei_freenet_directory_contract::directory_is_valid(&valid));
-        assert_eq!(
-            validate_directory_state(&serde_json::to_vec(&valid).unwrap()).unwrap(),
-            Some(valid)
+            Some(valid),
+            "the stored directory state must pass directory_is_valid"
         );
     }
 }

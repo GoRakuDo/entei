@@ -248,15 +248,17 @@ pub fn run() {
             // re-verifies with the contract's own `presence_is_valid`;
             // `freenet_presence_instance_id` derives the per-author instance id
             // (JS has no blake3) and `freenet_node::freenet_presence_contract_put`
-            // hosts it over the running node's loopback API (idempotent).
+            // hosts it over the running node's loopback API (first call per
+            // process: full PUT; later calls: lightweight re-subscribe).
             freenet_identity::freenet_presence_sign,
             freenet_identity::freenet_presence_instance_id,
             freenet_node::freenet_presence_contract_put,
             // Directory (案内板) contract (docs FREENET_ACTIVITY_AND_DECAY.md §0):
             // one fixed-key bulletin board. `freenet_directory_get` returns its
             // state ONLY after `directory_is_valid` accepts it (JS never
-            // validates); `freenet_directory_contract_put` is the idempotent
-            // network PUT. The app holds NO directory signing key — there is
+            // validates); `freenet_directory_contract_put` does the network
+            // host (first call per process: full PUT; later: lightweight
+            // re-subscribe). The app holds NO directory signing key — there is
             // deliberately no signing command.
             freenet_node::freenet_directory_get,
             freenet_node::freenet_directory_contract_put,
