@@ -169,7 +169,7 @@ Freenet の contract key は **WASM コードハッシュ + parameters** から�
 
 **現在のキー（デフォルトシャード、parameters 空）: `AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6`（shards: `0` = `7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM`, `1` = `5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX`。旧 `DYJf…`/`GT7n…`/`2cwE…` と `CW7m…`/`2FxSf…`/`Eype2…` は retired。）**
 
-シャード例: parameters `"0"` → `GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG`、`"1"` → `2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
+シャード例: parameters `"0"` → `7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM`、`"1"` → `5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
 
 （v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて廃止済みだが、起動時には削除せず移行元の読み取り専用データとしてローカルノードストアに残す。削除は web が移行成功後に `freenet_retired_contract_purge` で明示的に要求したものだけを次回起動時に適用する。直前 v3 の `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` は移行元だが `RETIRED_TIMELINE_CONTRACT_IDS` には未登録で、現状もノードに残置されている。）
 

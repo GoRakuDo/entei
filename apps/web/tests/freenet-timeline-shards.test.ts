@@ -15,6 +15,7 @@ import {
   FREENET_TIMELINE_SHARD_IDS,
   FREENET_TIMELINE_SHARD_LABELS,
   FreenetTimelineClient,
+  isShardCapacityError,
   isShardFullError,
   isShardMissingError,
   resolveWriteShard,
@@ -137,6 +138,26 @@ describe('timeline shards — pure helpers', () => {
     expect(retired).not.toContain(FREENET_TIMELINE_SHARD_IDS['1'] as string);
   });
 
+  it('documents the intended TS-vs-Rust retired difference (E6Zh only in TS replay list)', () => {
+    const rustSource = readFileSync(
+      new URL('../../../src-tauri/src/freenet_node.rs', import.meta.url),
+      'utf8',
+    );
+    const start = rustSource.indexOf('const RETIRED_TIMELINE_CONTRACT_IDS');
+    expect(start).toBeGreaterThan(-1);
+    const block = rustSource.slice(start, rustSource.indexOf('];', start));
+    const e6zh = 'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ';
+    // TS replay list MUST include E6Zh (it shares the v3 wire format).
+    expect(FREENET_RETIRED_TIMELINE_CONTRACT_IDS).toContain(e6zh);
+    // Rust's node-side purge list deliberately keeps E6Zh out until web
+    // migration is confirmed (documented in the vendored WASM README).
+    expect(block).not.toContain(e6zh);
+    // Everything else in the Rust retired list is also in the TS list.
+    for (const match of block.matchAll(/"([1-9A-HJ-NP-Za-km-z]{43,44})"/g)) {
+      expect(FREENET_RETIRED_TIMELINE_CONTRACT_IDS).toContain(match[1]);
+    }
+  });
+
   it('prefers runtime-resolved shard ids over the pinned fallback map', () => {
     const resolved = {
       '': DEFAULT_ID,
@@ -199,16 +220,23 @@ describe('timeline shards — pure helpers', () => {
     expect(writeShardCandidates(allFull, 'post')).toEqual([]);
   });
 
-  it('recognises ONLY capacity-overflow messages as shard-full', () => {
-    expect(isShardFullError(new Error('InvalidState: max posts exceeded'))).toBe(true);
+  it('recognises InvalidState failover and confirms capacity separately', () => {
+    // The real node wording for InvalidState is "trying to read an invalid state".
+    expect(isShardFullError(new Error('trying to read an invalid state'))).toBe(true);
+    expect(isShardFullError(new Error('ContractError::InvalidState'))).toBe(true);
+    expect(isShardFullError({ cause: 'InvalidState' })).toBe(true);
     expect(isShardFullError('invalid state: too many posts')).toBe(true);
-    expect(isShardFullError('MAX_LIKE_SETS reached')).toBe(true);
-    expect(isShardFullError('state byte cap exceeded (MAX_STATE_BYTES)')).toBe(true);
     expect(isShardFullError('contract rejected delta')).toBe(false);
-    // A bare generic InvalidState (malformed delta etc.) must NOT mark the
-    // shard as permanently full and skip it.
-    expect(isShardFullError(new Error('ContractError::InvalidState'))).toBe(false);
-    expect(isShardFullError({ cause: 'InvalidState' })).toBe(false);
+
+    // Only confirmed capacity overflow may permanently mark a shard full.
+    expect(isShardCapacityError(new Error('InvalidState: max posts exceeded'))).toBe(true);
+    expect(isShardCapacityError('invalid state: too many posts')).toBe(true);
+    expect(isShardCapacityError('MAX_LIKE_SETS reached')).toBe(true);
+    expect(isShardCapacityError('state byte cap exceeded (MAX_STATE_BYTES)')).toBe(true);
+    // Generic InvalidState is NOT confirmed capacity.
+    expect(isShardCapacityError(new Error('trying to read an invalid state'))).toBe(false);
+    expect(isShardCapacityError(new Error('ContractError::InvalidState'))).toBe(false);
+    expect(isShardCapacityError({ cause: 'InvalidState' })).toBe(false);
   });
 
   it('recognises uncreated-shard errors', () => {
@@ -502,22 +530,51 @@ describe('FreenetTimelineClient — sharded reads and writes', () => {
     expect(node.updateOrder).toEqual([SHARD0_ID]);
   });
 
-  it('does NOT skip the shard on a generic InvalidState rejection', async () => {
+  it('failovers on the real InvalidState wording and only marks full on capacity', async () => {
     const node = build({
       [DEFAULT_ID]: {
         posts: postsRange(3, 'default'),
-        updateError: 'ContractError::InvalidState',
+        updateError: 'trying to read an invalid state',
       },
       [SHARD0_ID]: { posts: [], likes: [] },
     });
     expect(await node.client.subscribe(() => {})).toBe(true);
     await flush();
     node.updateOrder.length = 0;
-    const fresh = makePost({ id: 'rejected-post', message: 'rejected' });
-    // The rejection is NOT capacity: the post must not be written to the next
-    // shard (and the default shard must not be marked full forever).
-    expect(await node.client.publishPostNow(fresh)).toBe(false);
-    expect(node.updateOrder).toEqual([DEFAULT_ID]);
+    const first = makePost({ id: 'invalid-state-post', message: 'first' });
+    // The write continues to the next candidate for THIS write…
+    expect(await node.client.publishPostNow(first)).toBe(true);
+    expect(node.updateOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
+
+    // …but the default shard was NOT marked permanently full: the next write
+    // still tries the default shard first.
+    node.updateOrder.length = 0;
+    const second = makePost({ id: 'second-post', message: 'second' });
+    expect(await node.client.publishPostNow(second)).toBe(true);
+    expect(node.updateOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
+  });
+
+  it('marks the shard permanently full only on a capacity rejection', async () => {
+    const node = build({
+      [DEFAULT_ID]: {
+        posts: postsRange(3, 'default'),
+        updateError: 'InvalidState: max posts exceeded',
+      },
+      [SHARD0_ID]: { posts: [], likes: [] },
+    });
+    expect(await node.client.subscribe(() => {})).toBe(true);
+    await flush();
+    node.updateOrder.length = 0;
+    expect(
+      await node.client.publishPostNow(makePost({ id: 'cap-1', message: 'a' })),
+    ).toBe(true);
+    expect(node.updateOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
+    // Capacity confirmed → the default shard is skipped on the next write.
+    node.updateOrder.length = 0;
+    expect(
+      await node.client.publishPostNow(makePost({ id: 'cap-2', message: 'b' })),
+    ).toBe(true);
+    expect(node.updateOrder).toEqual([SHARD0_ID]);
   });
 
   it('fails closed with error (not empty) when the only read is a missing error', async () => {
@@ -563,6 +620,36 @@ describe('FreenetTimelineClient — directory target injection', () => {
       expect(node.getOrder[0]).toBe(SHARD0_ID);
       const state = await client.loadFullState();
       expect(state.posts.map((p) => p.id)).toEqual(['dir-post']);
+    } finally {
+      client.disconnect();
+    }
+  });
+});
+
+describe('FreenetTimelineClient — directory shard layout is exact', () => {
+  it('uses ONLY the directory shards (no pinned backfill for missing labels)', async () => {
+    const node = shardNode({
+      [DEFAULT_ID]: { posts: postsRange(200, 'default'), likes: [] },
+      [SHARD0_ID]: { posts: postsRange(200, 'shard0'), likes: [] },
+      [SHARD1_ID]: { posts: [makePost({ id: 'pinned-only' })], likes: [] },
+    });
+    const client = new FreenetTimelineClient({
+      createConnection: node.factory,
+      resolveTargets: async () => ({
+        source: 'directory',
+        defaultContractId: DEFAULT_ID,
+        // Directory declares only '' and '0' — pinned '1' must NOT be mixed in.
+        shardIds: { '': DEFAULT_ID, '0': SHARD0_ID },
+        retiredContractIds: [],
+        presenceCode: null,
+      }),
+    });
+    try {
+      expect(await client.subscribe(() => {})).toBe(true);
+      await flush();
+      // Both declared shards are full, so a pinned '1' would have been read if
+      // the layout were backfilled. Only the directory's two shards are read.
+      expect(node.getOrder).toEqual([DEFAULT_ID, SHARD0_ID]);
     } finally {
       client.disconnect();
     }

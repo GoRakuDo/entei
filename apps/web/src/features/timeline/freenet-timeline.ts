@@ -83,6 +83,7 @@ import {
   type TimelinePost,
 } from './timeline-store';
 import {
+  isShardCapacityError,
   isShardFullError,
   isShardMissingError,
   timelineShardLimit,
@@ -179,6 +180,7 @@ export {
   FREENET_TIMELINE_SHARD_CAPACITY,
   FREENET_TIMELINE_SHARD_IDS,
   FREENET_TIMELINE_SHARD_LABELS,
+  isShardCapacityError,
   isShardFullError,
   isShardMissingError,
   resolveWriteShard,
@@ -1046,6 +1048,7 @@ export interface PublishTimelineReplyDeps {
     message: string;
     parent?: string | null;
     authorId: string | null;
+    expectedAuthorId?: string;
   }) => Promise<FreenetPost | null>;
   /**
    * Durable fallback queue used when no client instance exists yet: the signed
@@ -1285,6 +1288,7 @@ export async function publishTimelineReply(
       message,
       parent: input.parentCanonicalId,
       authorId: status.authorId,
+      expectedAuthorId: status.authorId,
     });
   } catch {
     signed = null;
@@ -2190,8 +2194,13 @@ export class FreenetTimelineClient {
   private shardOccupancy = new Map<string, { posts: number; likes: number }>();
   /** Non-default shards we already asked the live session to subscribe to. */
   private subscribedShards = new Set<string>();
-  /** Shard contract ids resolved from Rust; `null` = pinned fallback map. */
+  /** Shard contract ids resolved from Rust/directory; `null` = pinned map. */
   private shardIds: Readonly<Record<string, string>> | null = null;
+  /**
+   * True when the layout came from the directory: use ONLY its declared
+   * shards (never backfill missing labels from the pinned constants).
+   */
+  private exactShardLayout = false;
   private shardIdsResolved = false;
   private shardIdsResolving: Promise<void> | null = null;
   /** Resolves the pending `connect()` when the socket opens (or fails). */
@@ -2299,6 +2308,11 @@ export class FreenetTimelineClient {
 
   /** Known shards in read/write order (default shard honours the resolved id). */
   private shardDefinitions(): readonly TimelineShardDefinition[] {
+    if (this.exactShardLayout) {
+      return timelineShards(this.defaultContractId(), this.shardIds ?? {}, {
+        exact: true,
+      });
+    }
     return timelineShards(this.defaultContractId(), this.shardIds ?? undefined);
   }
 
@@ -2322,6 +2336,7 @@ export class FreenetTimelineClient {
         targets = null;
       }
       if (targets !== null && targets.source !== 'fallback') {
+        this.exactShardLayout = true;
         if (this.explicitContractId === null) {
           this.resolvedContractId = targets.defaultContractId;
         }
@@ -2330,25 +2345,26 @@ export class FreenetTimelineClient {
           const trimmed = id.trim();
           if (label.length > 0 && trimmed.length > 0) resolved[label] = trimmed;
         }
-        if (Object.keys(resolved).length > 0) {
-          this.shardIds = resolved;
-          trace('home', 'freenet_timeline_shard_ids', {
-            ok: true,
-            source: targets.source,
-            shards: Object.keys(resolved).length,
-          });
-        }
-        this.shardIdsResolved = true;
+        this.shardIds = Object.keys(resolved).length > 0 ? resolved : null;
+        trace('home', 'freenet_timeline_shard_ids', {
+          ok: true,
+          source: targets.source,
+          shards: Object.keys(resolved).length,
+        });
+        // A STALE cache is applied now but re-resolved on the next reconnect;
+        // only a live directory / fresh cache settles the resolution.
+        if (targets.stale !== true) this.shardIdsResolved = true;
         return;
       }
+      // 2. Pinned fallback (older exe without the directory command, or the
+      //    node could not answer): NEVER settle — the next reconnect retries.
+      this.exactShardLayout = false;
+      this.resolvedContractId = null;
       if (!isTauri()) {
         // Plain browser: pinned fallback map is final.
         this.shardIdsResolved = true;
         return;
       }
-      // 2. Older exe (no directory command): derive shard ids from the
-      //    bundled WASM via `freenet_timeline_shard_id`. A failure here stays
-      //    UNRESOLVED so a later connect retries instead of caching failure.
       const resolved: Record<string, string> = {};
       let any = false;
       for (const def of timelineShards(this.defaultContractId())) {
@@ -2366,12 +2382,11 @@ export class FreenetTimelineClient {
       }
       if (any) {
         this.shardIds = resolved;
-        this.shardIdsResolved = true;
-        trace('home', 'freenet_timeline_shard_ids', {
-          ok: true,
-          shards: Object.keys(resolved).length,
-        });
       }
+      trace('home', 'freenet_timeline_shard_ids', {
+        ok: any,
+        source: 'fallback',
+      });
     })().finally(() => {
       this.shardIdsResolving = null;
     });
@@ -3226,7 +3241,12 @@ export class FreenetTimelineClient {
         await api.update(new UpdateRequest(key, this.deltaFor(post)));
       } catch (error) {
         if (isShardFullError(error)) {
-          this.markShardFull(candidate.label, 'post');
+          // Generic InvalidState still failovers to the next candidate for
+          // THIS write, but only a confirmed capacity overflow marks the shard
+          // permanently full (a malformed delta must not skip it forever).
+          if (isShardCapacityError(error)) {
+            this.markShardFull(candidate.label, 'post');
+          }
           continue;
         }
         return { ok: false, reason: freenetErrorReason(error) };
@@ -3257,7 +3277,9 @@ export class FreenetTimelineClient {
         await api.update(new UpdateRequest(key, this.likeSetDeltaFor(likeSet)));
       } catch (error) {
         if (isShardFullError(error)) {
-          this.markShardFull(candidate.label, 'like');
+          if (isShardCapacityError(error)) {
+            this.markShardFull(candidate.label, 'like');
+          }
           continue;
         }
         return { ok: false, reason: freenetErrorReason(error) };

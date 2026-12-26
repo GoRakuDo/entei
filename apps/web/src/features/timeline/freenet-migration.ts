@@ -134,6 +134,7 @@ export interface MigrateLocalPostsDeps {
     message: string;
     parent?: string | null;
     authorId: string | null;
+    expectedAuthorId?: string;
   }) => Promise<FreenetPost | null>;
   /** The timeline client's durable publish queue. */
   publishPost: (post: FreenetPost) => Promise<boolean>;
@@ -442,6 +443,7 @@ export interface MigrateLegacyContractsDeps {
     message: string;
     parent?: string | null;
     authorId: string | null;
+    expectedAuthorId?: string;
   }) => Promise<FreenetPost | null>;
   markerStore: FreenetMigrationStore | null;
   /** Override the retired contract list (tests); defaults to the pinned list. */
@@ -720,6 +722,7 @@ export async function migrateLegacyContractsToCurrent(
             handle: post.handle,
             message: post.message,
             authorId: identity?.authorId ?? null,
+            expectedAuthorId: identity?.authorId ?? undefined,
           });
         } catch {
           signed = null;

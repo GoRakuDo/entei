@@ -184,6 +184,13 @@ export interface SignTimelinePostInput {
    * ALWAYS signed with `false` regardless of this input.
    */
   commentsEnabled?: boolean;
+  /**
+   * Identity the post should be signed by. When provided it is sent to the
+   * Rust signer as `expectedAuthorId` (Rust `expected_author_id`) so a
+   * GET/pause→sign identity switch cannot sign under another key; an older
+   * command that rejects the extra argument falls back to the legacy call.
+   */
+  expectedAuthorId?: string;
 }
 
 /**
@@ -206,14 +213,43 @@ export async function signFreenetPost(
   // Replies never enable comments (the contract rejects a reply with
   // `comments_enabled: true`).
   const commentsEnabled = hasParent ? false : input.commentsEnabled === true;
+  const baseArgs = {
+    createdAt: input.created_at,
+    handle,
+    message: input.message,
+    parent: input.parent ?? null,
+    commentsEnabled,
+  };
+  if (
+    typeof input.expectedAuthorId === 'string' &&
+    input.expectedAuthorId.length > 0
+  ) {
+    try {
+      const raw = await tracedInvoke('freenet_timeline_sign_post', {
+        ...baseArgs,
+        expectedAuthorId: input.expectedAuthorId,
+      });
+      return parseSignedFreenetPost(raw);
+    } catch (error) {
+      // ONLY an older command that does not know the argument falls back; a
+      // genuine refusal (identity mismatch) stays a failure.
+      const text =
+        error instanceof Error
+          ? error.message
+          : typeof error === 'string'
+            ? error
+            : String(error);
+      if (
+        !/expectedAuthorId|expected_author_id|unknown (?:field|argument)|unexpected argument|invalid args/i.test(
+          text,
+        )
+      ) {
+        return null;
+      }
+    }
+  }
   try {
-    const raw = await tracedInvoke('freenet_timeline_sign_post', {
-      createdAt: input.created_at,
-      handle,
-      message: input.message,
-      parent: input.parent ?? null,
-      commentsEnabled,
-    });
+    const raw = await tracedInvoke('freenet_timeline_sign_post', baseArgs);
     return parseSignedFreenetPost(raw);
   } catch {
     return null;

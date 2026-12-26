@@ -41,6 +41,9 @@ export const FREENET_PRESENCE_FUTURE_SKEW_MS = 5 * 60 * 1000;
 /** Dormant after this much silence: the 30-day activity rule. */
 export const FREENET_PRESENCE_DORMANT_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** Bounded parallel presence fetches (max in flight at once). */
+export const FREENET_PRESENCE_FETCH_CONCURRENCY = 4;
+
 /** One author's presence record as the contract stores it. */
 export interface FreenetPresenceState {
   schema_version: number;
@@ -72,10 +75,10 @@ export function parseFreenetPresence(raw: unknown): FreenetPresenceState | null 
   if (typeof author !== 'string' || author.length === 0 || author.length > 128) {
     return null;
   }
-  if (typeof version !== 'number' || !Number.isFinite(version) || version < 1) {
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
     return null;
   }
-  if (typeof at !== 'number' || !Number.isFinite(at) || at < 0) return null;
+  if (typeof at !== 'number' || !Number.isInteger(at) || at < 0) return null;
   if (typeof pubkey !== 'string' || !isLowerHex(pubkey) || pubkey.length > 128) {
     return null;
   }
@@ -216,6 +219,10 @@ export class FreenetPresenceClient {
   private readonly records = new Map<string, FreenetPresenceState>();
   /** Clamped lastActiveAt per author (only for records we actually fetched). */
   private readonly lastActive = new Map<string, number>();
+  /** In-flight fetch per author (dedupes concurrent loads). */
+  private readonly inflight = new Map<string, Promise<number | null>>();
+  /** Authors already visited this session (skip repeated loads). */
+  private readonly visited = new Set<string>();
 
   constructor(deps: FreenetPresenceClientDeps = {}) {
     this.ownsTransport = deps.transport === undefined;
@@ -263,10 +270,25 @@ export class FreenetPresenceClient {
    */
   async fetchAuthorLastActive(authorId: string): Promise<number | null> {
     if (authorId.length === 0) return null;
+    const running = this.inflight.get(authorId);
+    if (running !== undefined) return running;
+    const request = this.fetchAuthorLastActiveOnce(authorId).finally(() => {
+      if (this.inflight.get(authorId) === request) {
+        this.inflight.delete(authorId);
+      }
+    });
+    this.inflight.set(authorId, request);
+    return request;
+  }
+
+  private async fetchAuthorLastActiveOnce(authorId: string): Promise<number | null> {
     try {
       const instanceId = await this.instanceIdFor(authorId);
       if (instanceId === null) return null;
       const read: FreenetContractStateRead = await this.transport.getState(instanceId);
+      // The round trip completed: remember the visit even when the author has
+      // no published record yet (unknown = Active).
+      this.visited.add(authorId);
       if (!read.ok || read.state === null) return null;
       const parsed = parseFreenetPresenceState(read.state);
       if (parsed === null || parsed.author !== authorId) return null;
@@ -289,16 +311,33 @@ export class FreenetPresenceClient {
     }
   }
 
+  /** Whether an author was already fetched this session. */
+  hasVisited(authorId: string): boolean {
+    return this.visited.has(authorId);
+  }
+
   /**
-   * Fetch presence for a set of authors and return `authorId → lastActiveAt`.
-   * Authors that could not be fetched are simply absent from the map (=
-   * Active for `filterDormantAuthors`).
+   * Fetch presence for a set of authors in BOUNDED parallel (4 at a time) and
+   * return `authorId → lastActiveAt`. Already-visited authors are skipped
+   * (cached), in-flight fetches are shared, and authors whose fetch failed are
+   * simply absent from the map (= Active for `filterDormantAuthors`).
    */
   async loadLastActive(authorIds: readonly string[]): Promise<Map<string, number>> {
-    const unique = [...new Set(authorIds.filter((id) => id.length > 0))];
-    for (const authorId of unique) {
-      await this.fetchAuthorLastActive(authorId);
-    }
+    const unique = [
+      ...new Set(authorIds.filter((id) => id.length > 0)),
+    ].filter((id) => !this.visited.has(id) && !this.inflight.has(id));
+    const concurrency = Math.min(FREENET_PRESENCE_FETCH_CONCURRENCY, unique.length);
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < unique.length) {
+        const authorId = unique[cursor] as string;
+        cursor += 1;
+        await this.fetchAuthorLastActive(authorId);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: concurrency }, () => worker()),
+    );
     return new Map(this.lastActive);
   }
 
@@ -395,25 +434,36 @@ export class FreenetPresenceClient {
 }
 
 let startupPublishDone = false;
+let startupPublishInFlight: Promise<boolean> | null = null;
 
 /**
- * Process-wide "publish my presence once on startup" wrapper: the first call
- * publishes, later calls are no-ops resolving `false` without touching the
- * node. Fail-soft (never throws).
+ * Process-wide "publish my presence once on startup" wrapper: the first
+ * SUCCESS marks the startup publish done; a failure leaves it retryable (a
+ * later call publishes again). Concurrent calls share the in-flight attempt.
+ * Fail-soft (never throws).
  */
 export async function publishOwnPresenceOnStartup(
   client: FreenetPresenceClient,
 ): Promise<boolean> {
   if (startupPublishDone) return false;
-  startupPublishDone = true;
-  try {
-    return await client.publishOwnPresence();
-  } catch {
-    return false;
-  }
+  if (startupPublishInFlight !== null) return startupPublishInFlight;
+  const attempt = (async () => {
+    try {
+      const ok = await client.publishOwnPresence();
+      if (ok) startupPublishDone = true;
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      startupPublishInFlight = null;
+    }
+  })();
+  startupPublishInFlight = attempt;
+  return attempt;
 }
 
 /** Test hook: forget that startup publish already ran. */
 export function resetPresenceStartupPublishForTests(): void {
   startupPublishDone = false;
+  startupPublishInFlight = null;
 }

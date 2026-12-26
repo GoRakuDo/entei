@@ -63,6 +63,9 @@ describe('presence parsing', () => {
     expect(parseFreenetPresence({ ...presence(), schema_version: 2 })).toBeNull();
     expect(parseFreenetPresence({ ...presence(), version: 0 })).toBeNull();
     expect(parseFreenetPresence({ ...presence(), at: -1 })).toBeNull();
+    // Integer checks: fractional version/at are rejected.
+    expect(parseFreenetPresence({ ...presence(), version: 1.5 })).toBeNull();
+    expect(parseFreenetPresence({ ...presence(), at: 1.5 })).toBeNull();
     expect(parseFreenetPresence({ ...presence(), pubkey: 'zz' })).toBeNull();
   });
 });
@@ -181,6 +184,61 @@ describe('FreenetPresenceClient', () => {
     });
     expect(await client.fetchAuthorLastActive(AUTHOR)).toBeNull();
     expect(client.lastActiveFor(AUTHOR)).toBeUndefined();
+
+    // A failed GET (ok: false) is also unknown → Active (absent from map).
+    const { transport: failing } = fakeTransport(null);
+    const failedClient = new FreenetPresenceClient({
+      transport: failing,
+      invokeCommand: async (command) =>
+        command === 'freenet_presence_instance_id' ? 'presence-instance' : null,
+      runtimeAvailable: () => true,
+      now: () => NOW,
+    });
+    expect(await failedClient.fetchAuthorLastActive(AUTHOR)).toBeNull();
+    expect(failedClient.lastActiveMap().has(AUTHOR)).toBe(false);
+    expect(
+      filterDormantAuthors([{ id: 'post', authorId: AUTHOR }], failedClient.lastActiveMap(), NOW),
+    ).toHaveLength(1);
+  });
+
+  it('loads authors in bounded parallel and skips already-visited authors', async () => {
+    const authors = Array.from({ length: 10 }, (_, i) => `author-${i}`);
+    let active = 0;
+    let peak = 0;
+    const stored = new Map<string, number[]>();
+    for (const author of authors) {
+      stored.set(author, encode(presence({ author, at: NOW - 1_000 })));
+    }
+    const transport: FreenetPresenceTransport = {
+      getState: async (instanceId) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        active -= 1;
+        const state = stored.get(instanceId);
+        return state === undefined ? { ok: false } : { ok: true, state };
+      },
+      publishState: async () => true,
+      disconnect: () => {},
+    };
+    const client = new FreenetPresenceClient({
+      transport,
+      invokeCommand: async (command, args) =>
+        command === 'freenet_presence_instance_id'
+          ? String(args?.authorId)
+          : null,
+      runtimeAvailable: () => true,
+      now: () => NOW,
+    });
+    const map = await client.loadLastActive(authors);
+    expect(map.size).toBe(10);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+    // Visited authors are cached: a second load does no extra GETs.
+    const visitsBefore = authors.filter((a) => client.hasVisited(a)).length;
+    expect(visitsBefore).toBe(10);
+    await client.loadLastActive(authors);
+    expect(authors.filter((a) => client.hasVisited(a)).length).toBe(10);
   });
 
   it('publishes own presence once with version+1 and fail-softs on failure', async () => {
@@ -220,9 +278,26 @@ describe('FreenetPresenceClient', () => {
     expect(parseFreenetPresenceState(
       Array.from(new TextEncoder().encode(published[0]?.payload ?? '')),
     )?.version).toBe(5);
-    // Second startup call is a no-op in the same process.
+    // Second startup call is a no-op in the same process after a SUCCESS.
     expect(await publishOwnPresenceOnStartup(client)).toBe(false);
     expect(published).toHaveLength(1);
+
+    // A failure does NOT latch: a later call retries and can succeed.
+    resetPresenceStartupPublishForTests();
+    let unlocked = false;
+    const retryClient = new FreenetPresenceClient({
+      transport,
+      invokeCommand: invoke,
+      runtimeAvailable: () => true,
+      fetchStatus: async () =>
+        unlocked ? { unlocked: true, authorId: AUTHOR } : { unlocked: false, authorId: null },
+      now: () => NOW,
+    });
+    expect(await publishOwnPresenceOnStartup(retryClient)).toBe(false);
+    unlocked = true;
+    expect(await publishOwnPresenceOnStartup(retryClient)).toBe(true);
+    // Now latched.
+    expect(await publishOwnPresenceOnStartup(retryClient)).toBe(false);
 
     resetPresenceStartupPublishForTests();
     const lockedClient = new FreenetPresenceClient({

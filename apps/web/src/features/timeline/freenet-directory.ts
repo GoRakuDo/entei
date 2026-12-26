@@ -82,6 +82,12 @@ export interface ResolvedTimelineTargets {
   retiredContractIds: readonly string[];
   /** Presence contract code hash (base58), or `null` when unknown. */
   presenceCode: string | null;
+  /**
+   * True when the targets come from a STALE cache entry (TTL expired and the
+   * node fetch failed). The client keeps them for now but re-resolves on the
+   * next reconnect.
+   */
+  stale?: boolean;
 }
 
 /** Minimal storage face so tests need no DOM globals. */
@@ -131,10 +137,9 @@ export function parseDirectoryState(value: unknown): FreenetDirectoryState | nul
   const presenceRaw = raw.presence;
   if (typeof presenceRaw !== 'object' || presenceRaw === null) return null;
   const presence = presenceRaw as Record<string, unknown>;
-  const schemaVersion =
-    typeof raw.schema_version === 'number' && Number.isFinite(raw.schema_version)
-      ? raw.schema_version
-      : 1;
+  // Only schema_version 1 is accepted (fail-closed on an unknown layout).
+  if (raw.schema_version !== 1) return null;
+  const schemaVersion = 1;
   const version =
     typeof raw.version === 'number' && Number.isFinite(raw.version)
       ? raw.version
@@ -241,6 +246,7 @@ export function fallbackTimelineTargets(): ResolvedTimelineTargets {
 export function targetsFromDirectoryState(
   state: FreenetDirectoryState,
   source: ResolvedTimelineTargets['source'],
+  stale = false,
 ): ResolvedTimelineTargets {
   const defaultContractId =
     nonEmptyString(state.timeline.default) ??
@@ -250,14 +256,15 @@ export function targetsFromDirectoryState(
     const contractId = nonEmptyString(id);
     if (contractId !== null) shardIds[String(index)] = contractId;
   });
-  const retired = [...state.timeline.retired];
   return {
     source,
     defaultContractId,
     shardIds,
-    retiredContractIds:
-      retired.length > 0 ? retired : FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
+    // An empty retired list in the directory is a valid declaration: do NOT
+    // backfill the pinned list here (fallback targets carry it themselves).
+    retiredContractIds: [...state.timeline.retired],
     presenceCode: nonEmptyString(state.presence.code),
+    stale,
   };
 }
 
@@ -287,7 +294,7 @@ export async function resolveTimelineTargets(
   const nowMs = now();
   const cached = readDirectoryCache(storage);
   if (cached !== null && isDirectoryCacheFresh(cached, nowMs, ttlMs)) {
-    return targetsFromDirectoryState(cached.state, 'cache');
+    return targetsFromDirectoryState(cached.state, 'cache', false);
   }
   const fetchDirectory = deps.fetchDirectory ?? fetchDirectoryFromNode;
   let reply: FreenetDirectoryReply | null = null;
@@ -301,7 +308,7 @@ export async function resolveTimelineTargets(
     return targetsFromDirectoryState(reply.state, 'directory');
   }
   if (cached !== null) {
-    return targetsFromDirectoryState(cached.state, 'cache');
+    return targetsFromDirectoryState(cached.state, 'cache', true);
   }
   return fallbackTimelineTargets();
 }

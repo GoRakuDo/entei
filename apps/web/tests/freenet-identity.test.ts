@@ -269,6 +269,61 @@ describe('signFreenetPost', () => {
     expect(calls[1]?.args.commentsEnabled).toBe(false);
   });
 
+  it('passes expectedAuthorId when given and falls back on an older command', async () => {
+    const { calls } = installTauri({
+      freenet_timeline_sign_post: () => SIGNED_POST,
+    });
+    await signFreenetPost({
+      created_at: 1,
+      handle: '@yosia',
+      message: 'm',
+      authorId: AUTHOR_ID,
+      expectedAuthorId: AUTHOR_ID,
+    });
+    expect(calls[0]?.args.expectedAuthorId).toBe(AUTHOR_ID);
+
+    // Older command rejects the unknown argument → legacy call without it.
+    const legacy = installTauri({
+      freenet_timeline_sign_post: (args) => {
+        if ('expectedAuthorId' in args) {
+          throw new Error('invalid args `expectedAuthorId` for command');
+        }
+        return SIGNED_POST;
+      },
+    });
+    expect(
+      await signFreenetPost({
+        created_at: 1,
+        handle: '@yosia',
+        message: 'm',
+        authorId: AUTHOR_ID,
+        expectedAuthorId: AUTHOR_ID,
+      }),
+    ).toEqual(SIGNED_POST);
+    expect(legacy.calls).toHaveLength(2);
+    expect('expectedAuthorId' in (legacy.calls[1]?.args ?? {})).toBe(false);
+
+    // A genuine refusal (identity mismatch) is NOT retried unguarded.
+    const refused = installTauri({
+      freenet_timeline_sign_post: (args) => {
+        if ('expectedAuthorId' in args) {
+          throw new Error('identity mismatch: unlocked author differs');
+        }
+        return SIGNED_POST;
+      },
+    });
+    expect(
+      await signFreenetPost({
+        created_at: 1,
+        handle: '@yosia',
+        message: 'm',
+        authorId: AUTHOR_ID,
+        expectedAuthorId: AUTHOR_ID,
+      }),
+    ).toBeNull();
+    expect(refused.calls).toHaveLength(1);
+  });
+
   it('passes the reply parent through to the Rust signer', async () => {
     const parent = 'a'.repeat(64);
     const reply = { ...SIGNED_POST, id: 'b'.repeat(64), parent };

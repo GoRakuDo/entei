@@ -61,6 +61,11 @@ describe('directory state parsing', () => {
     expect(parseDirectoryState(null)).toBeNull();
     expect(parseDirectoryState({ timeline: {} })).toBeNull();
     expect(parseDirectoryState({ timeline: { default: '' }, presence: { code: 'x' } })).toBeNull();
+    // schema_version must be exactly 1 (unknown layouts are rejected).
+    const { schema_version: _omit, ...withoutVersion } = directoryState();
+    expect(parseDirectoryState(withoutVersion)).toBeNull();
+    expect(parseDirectoryState(directoryState({ schema_version: 2 }))).toBeNull();
+    expect(parseDirectoryState(directoryState({ schema_version: 1 }))).not.toBeNull();
 
     const reply = parseDirectoryReply({
       contract_id: 'dir-contract',
@@ -122,7 +127,26 @@ describe('resolveTimelineTargets', () => {
     });
     expect(targets.retiredContractIds).toEqual(['OldContract_____________________________']);
     expect(targets.presenceCode).toBe('PresenceCodeBase58______________________');
+    expect(targets.stale).toBe(false);
     expect(readDirectoryCache(storage)?.state.version).toBe(3);
+  });
+
+  it('respects an empty shards list and an empty retired list (no pinned backfill)', async () => {
+    const storage = memoryStorage();
+    const state = directoryState({
+      timeline: {
+        default: 'OnlyDefault_____________________________',
+        shards: [],
+        retired: [],
+      },
+    });
+    const targets = await resolveTimelineTargets({
+      fetchDirectory: async () => ({ contract_id: 'dir', state }),
+      storage,
+      now: () => NOW,
+    });
+    expect(targets.shardIds).toEqual({ '': 'OnlyDefault_____________________________' });
+    expect(targets.retiredContractIds).toEqual([]);
   });
 
   it('uses a fresh cache without calling the node', async () => {
@@ -136,6 +160,7 @@ describe('resolveTimelineTargets', () => {
     });
     expect(fetchDirectory).not.toHaveBeenCalled();
     expect(targets.source).toBe('cache');
+    expect(targets.stale).toBe(false);
     expect(targets.defaultContractId).toBe('DirDefault_____________________________');
   });
 
@@ -171,6 +196,7 @@ describe('resolveTimelineTargets', () => {
       now: () => later,
     });
     expect(failed.source).toBe('cache');
+    expect(failed.stale).toBe(true);
     expect(failed.defaultContractId).toBe('DirDefault_____________________________');
 
     const unpublished = await resolveTimelineTargets({

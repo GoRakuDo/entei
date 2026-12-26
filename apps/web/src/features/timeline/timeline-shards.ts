@@ -91,11 +91,32 @@ export function timelineShardLabels(
   return labels;
 }
 
+export interface TimelineShardsOptions {
+  /**
+   * Use ONLY the labels present in `shardIds` (plus the default `''`) — never
+   * fill missing labels from the pinned fallback map. A directory (案内板) that
+   * declares fewer shards than the pinned constants must be respected exactly.
+   */
+  exact?: boolean;
+}
+
 /** The known shards in order, with the default shard optionally overridden. */
 export function timelineShards(
   defaultContractId: string = FREENET_TIMELINE_SHARD_IDS[''] as string,
   shardIds: Readonly<Record<string, string>> = FREENET_TIMELINE_SHARD_IDS,
+  options: TimelineShardsOptions = {},
 ): readonly TimelineShardDefinition[] {
+  if (options.exact === true) {
+    const labels = Object.keys(shardIds);
+    if (!labels.includes('')) labels.unshift('');
+    return labels.map((label) => ({
+      label,
+      contractId:
+        label === ''
+          ? defaultContractId
+          : (shardIds[label] ?? ''),
+    }));
+  }
   return timelineShardLabels(shardIds).map((label) => ({
     label,
     contractId:
@@ -184,13 +205,27 @@ function errorText(error: unknown): string {
 }
 
 /**
- * True when an update rejection means the shard is at/over capacity: the
- * contract rejects over-cap merges fail-closed with `InvalidState` carrying a
- * capacity reason (max posts / max like sets / state byte cap). ONLY those
- * capacity messages count — a bare generic `InvalidState` (e.g. a malformed
- * delta) must not mark the shard permanently full and skip it.
+ * True when an update rejection could mean the shard is full: the contract
+ * rejects fail-closed with `InvalidState` (the real node wording is
+ * `ContractError::InvalidState` / "trying to read an invalid state") and
+ * capacity overflow also surfaces as `InvalidState` with a capacity reason.
+ * A caller may try the next shard candidate, but must call
+ * [`isShardCapacityError`] before marking the shard permanently full — a bare
+ * generic `InvalidState` (malformed delta etc.) must not stick.
  */
 export function isShardFullError(error: unknown): boolean {
+  const text = errorText(error);
+  return /invalid[-_ ]?state|max[_ ]?posts|max[_ ]?like[_ ]?sets|max[_ ]?state[_ ]?bytes|too many (?:posts|likes?)|state (?:size )?(?:cap|limit|too large|exceed)|byte cap|over (?:the )?cap|capacity/i.test(
+    text,
+  );
+}
+
+/**
+ * True ONLY when the rejection is confirmed to be a capacity overflow (max
+ * posts / max like sets / state byte cap / too many …). Only then is it safe
+ * to mark the shard full for the rest of the session.
+ */
+export function isShardCapacityError(error: unknown): boolean {
   const text = errorText(error);
   return /max[_ ]?posts|max[_ ]?like[_ ]?sets|max[_ ]?state[_ ]?bytes|too many (?:posts|likes?)|state (?:size )?(?:cap|limit|too large|exceed)|byte cap|over (?:the )?cap|capacity/i.test(
     text,
