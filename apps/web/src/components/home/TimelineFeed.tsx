@@ -130,7 +130,9 @@ import {
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
 import {
+  FREENET_LEGACY_MIGRATION_KEY,
   createLocalStorageMigrationStore,
+  migrateLegacyContractsToCurrent,
   migrateLocalPostsToContract,
 } from '@/features/timeline/freenet-migration';
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
@@ -939,6 +941,25 @@ export default function TimelineFeed({
         markerStore: createLocalStorageMigrationStore(),
       }).then((result) => {
         trace('home', 'freenet_migrate_local_posts', { ...result });
+        const live = freenetRef.current;
+        if (live === null) return undefined;
+        return migrateLegacyContractsToCurrent({
+          contractId: FREENET_TIMELINE_CONTRACT_ID,
+          readContractBytes: (id) => live.getContractStateBytes(id),
+          readExistingPostIds: async () =>
+            (await live.loadFullState()).posts.map((post) => post.id),
+          readExistingLikeSets: async () => (await live.loadFullState()).likes,
+          publishPost: (post) => live.publishPostNow(post),
+          publishLikeSet: (likeSet) => live.publishLikeSet(likeSet),
+          fetchStatus: fetchFreenetIdentityStatus,
+          signPost: signFreenetPost,
+          markerStore: createLocalStorageMigrationStore(
+            undefined,
+            FREENET_LEGACY_MIGRATION_KEY,
+          ),
+        }).then((legacy) => {
+          trace('home', 'freenet_migrate_legacy_done', { ...legacy });
+        });
       });
     };
     const client = new FreenetTimelineClient({
@@ -2060,12 +2081,21 @@ export default function TimelineFeed({
     if (freenetRef.current === null) return;
     if (pendingLikeFlushingRef.current) return;
     pendingLikeFlushingRef.current = true;
-    const scheduleRetry = () => {
-      if (pendingLikeFlushRetryRef.current !== null) return;
+    // A live flush supersedes any armed retry: clear the timer so a later
+    // healthy run does not double-fire.
+    if (pendingLikeFlushRetryRef.current !== null) {
+      clearTimeout(pendingLikeFlushRetryRef.current);
+      pendingLikeFlushRetryRef.current = null;
+    }
+    const scheduleRetry = (delay: number = PENDING_LIKE_FLUSH_RETRY_MS) => {
+      if (pendingLikeFlushRetryRef.current !== null) {
+        clearTimeout(pendingLikeFlushRetryRef.current);
+        pendingLikeFlushRetryRef.current = null;
+      }
       pendingLikeFlushRetryRef.current = setTimeout(() => {
         pendingLikeFlushRetryRef.current = null;
         setPendingLikeFlushTick((tick) => tick + 1);
-      }, PENDING_LIKE_FLUSH_RETRY_MS);
+      }, delay);
     };
     const legacySnapshot = [...likedIdsRef.current];
     const canonicalSnapshot = { ...canonicalIdsRef.current };
@@ -2100,7 +2130,8 @@ export default function TimelineFeed({
             flushed: outcome.flushed.length,
             remaining: outcome.remaining,
           });
-          scheduleRetry();
+          // Immediate re-run for the new identity's own entries.
+          scheduleRetry(0);
           return;
         }
         if (outcome.likeSets.length > 0) adoptLikeSets(outcome.likeSets);

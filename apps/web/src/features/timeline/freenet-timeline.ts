@@ -1333,6 +1333,10 @@ export interface FreenetPendingLikeStore {
 /** localStorage key for the durable pending-like queue. */
 export const FREENET_PENDING_LIKES_KEY = 'entei.freenet.pending-likes.v1';
 
+/** Quarantine key for raw pending-like entries that failed validation. */
+export const FREENET_PENDING_LIKES_QUARANTINE_KEY =
+  'entei.freenet.pending-likes.quarantine';
+
 /** Validate one stored entry; `null` when invalid. */
 function parsePendingLikeEntry(value: unknown): PendingLikeEntry | null {
   if (typeof value !== 'object' || value === null) return null;
@@ -1376,18 +1380,43 @@ export function createLocalStoragePendingLikeStore(
         try {
           parsed = JSON.parse(raw);
         } catch {
-          quarantinePendingRaw(resolved, raw);
+          quarantinePendingRaw(
+            resolved,
+            raw,
+            FREENET_PENDING_LIKES_QUARANTINE_KEY,
+          );
           return [];
         }
         if (!Array.isArray(parsed)) {
-          quarantinePendingRaw(resolved, raw);
+          quarantinePendingRaw(
+            resolved,
+            raw,
+            FREENET_PENDING_LIKES_QUARANTINE_KEY,
+          );
           return [];
         }
         const entries: PendingLikeEntry[] = [];
         const seen = new Set<string>();
         for (const item of parsed) {
           const entry = parsePendingLikeEntry(item);
-          if (entry === null) continue;
+          if (entry === null) {
+            // Quarantine the raw item (e.g. a legacy entry with no authorId)
+            // before it is dropped by the next save.
+            try {
+              quarantinePendingRaw(
+                resolved,
+                JSON.stringify(item),
+                FREENET_PENDING_LIKES_QUARANTINE_KEY,
+              );
+            } catch {
+              quarantinePendingRaw(
+                resolved,
+                String(item),
+                FREENET_PENDING_LIKES_QUARANTINE_KEY,
+              );
+            }
+            continue;
+          }
           const key = `${entry.authorId}\u0000${entry.postId}`;
           if (seen.has(key)) continue;
           seen.add(key);
@@ -1412,7 +1441,11 @@ export function createLocalStoragePendingLikeStore(
           if (corrupt || !Array.isArray(parsed)) {
             // Quarantine the unreadable payload, then recover the key so a
             // new entry can actually be persisted (enqueue never no-ops).
-            quarantinePendingRaw(resolved, raw);
+            quarantinePendingRaw(
+              resolved,
+              raw,
+              FREENET_PENDING_LIKES_QUARANTINE_KEY,
+            );
           }
         }
         resolved.setItem(
@@ -1547,13 +1580,19 @@ export async function flushPendingTimelineLikes(
     remainingForAuthor: 0,
   };
   if (store === null) return result;
-  // Never sign an entry under a different identity: the status read inside the
-  // publish core is wrapped so a mismatch (identity switched mid-flush) looks
-  // like `no-identity` and keeps the remaining entries queued untouched.
+  // Never sign an entry under a different identity: the status is checked
+  // BEFORE signing too (not only before the GET), so an identity switch while
+  // the contract GET was in flight cannot sign the old liked list with the new
+  // key. A mismatch yields `null` (treated as sign-failed, entry kept).
   const guardedDeps: PublishTimelineLikeDeps = {
     ...deps,
     fetchStatus: async () => {
-      const status = await deps.fetchStatus();
+      let status: TimelinePublishIdentity | null = null;
+      try {
+        status = await deps.fetchStatus();
+      } catch {
+        status = null;
+      }
       if (
         status === null ||
         !status.unlocked ||
@@ -1562,6 +1601,22 @@ export async function flushPendingTimelineLikes(
         return null;
       }
       return status;
+    },
+    signLikeSet: async (signInput) => {
+      let status: TimelinePublishIdentity | null = null;
+      try {
+        status = await deps.fetchStatus();
+      } catch {
+        status = null;
+      }
+      if (
+        status === null ||
+        !status.unlocked ||
+        status.authorId !== input.authorId
+      ) {
+        return null;
+      }
+      return deps.signLikeSet(signInput);
     },
   };
   const entries = store.load();
@@ -1819,9 +1874,10 @@ export interface FreenetPendingStore {
 function quarantinePendingRaw(
   storage: FreenetKeyValueStorage,
   raw: string,
+  quarantineKey: string = FREENET_PENDING_PUBLISHES_QUARANTINE_KEY,
 ): void {
   try {
-    const existing = storage.getItem(FREENET_PENDING_PUBLISHES_QUARANTINE_KEY);
+    const existing = storage.getItem(quarantineKey);
     let list: string[] = [];
     if (existing !== null) {
       try {
@@ -1836,10 +1892,7 @@ function quarantinePendingRaw(
       }
     }
     if (!list.includes(raw)) list.push(raw);
-    storage.setItem(
-      FREENET_PENDING_PUBLISHES_QUARANTINE_KEY,
-      JSON.stringify(list),
-    );
+    storage.setItem(quarantineKey, JSON.stringify(list));
   } catch {
     // Storage unavailable/full: best effort, never throw into the transport.
   }
@@ -2572,6 +2625,24 @@ export class FreenetTimelineClient {
   }
 
   /**
+   * Raw state bytes of ANY contract instance (e.g. a retired timeline
+   * contract being migrated). `null` when offline, when the node cannot serve
+   * the instance (purged/missing), or the read failed. Serialized on the same
+   * get queue as every other read, so it never races a subscribe/GET.
+   */
+  async getContractStateBytes(contractId: string): Promise<number[] | null> {
+    if (!this.isConnected) return null;
+    const key = this.buildKeyFor(contractId);
+    if (key === null) return null;
+    try {
+      const response = await this.enqueueGet(key);
+      return response.state;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Current LikeSets merged across shards, or `null` when offline or a shard
    * read was invalid/failed. Used before signing a like-set revision so
    * `version` is always derived from the contract's current winner rather than
@@ -3118,6 +3189,34 @@ export class FreenetTimelineClient {
       ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
     });
     return true;
+  }
+
+  /**
+   * Publish one already-signed record WITHOUT queueing on failure. Used to
+   * replay records read from a retired contract into the current one: a
+   * legacy record the current contract rejects must never enter the durable
+   * outbox (it would sit at the head and wedge every later post).
+   */
+  async publishPostNow(post: FreenetPost): Promise<boolean> {
+    const startedAt = Date.now();
+    const api = this.api;
+    if (api === null || this.key === null) return false;
+    const result = await this.tryUpdatePost(post, api);
+    const ok = result.ok && result.saved !== false;
+    trace('home', 'freenet_ws_publish', {
+      postId: post.id,
+      ok,
+      queued: false,
+      flushed: false,
+      ms: Date.now() - startedAt,
+      ...(result.ok
+        ? {
+            saved: result.saved,
+            ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
+          }
+        : { reason: result.reason }),
+    });
+    return ok;
   }
 
   /**

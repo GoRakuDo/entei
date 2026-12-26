@@ -319,3 +319,211 @@ describe('createLocalStorageMigrationStore', () => {
     expect(createLocalStorageMigrationStore(null)).toBeNull();
   });
 });
+
+/* ------------------------------------------------------------------------ */
+/* Retired contract → current shard migration                                */
+/* ------------------------------------------------------------------------ */
+
+import {
+  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
+  migrateLegacyContractsToCurrent,
+  parseLegacyContractState,
+} from '@/features/timeline/freenet-migration';
+import type { FreenetLikeSet } from '@/features/timeline/freenet-timeline';
+
+const LEGACY_V3 = 'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ';
+const LEGACY_V2 = 'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi';
+
+function encodeJson(value: unknown): number[] {
+  return Array.from(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+function wirePostV3(over: Partial<FreenetPost> = {}): FreenetPost {
+  return { ...wirePost('a'.repeat(64)), ...over };
+}
+
+function wireLikeSet(over: Partial<FreenetLikeSet> = {}): FreenetLikeSet {
+  return {
+    author: 'author-1',
+    liked_post_ids: ['b'.repeat(64)],
+    updated_at: 1_798_052_781_116,
+    version: 3,
+    pubkey: 'cc'.repeat(38),
+    sig: 'dd'.repeat(70),
+    ...over,
+  };
+}
+
+describe('parseLegacyContractState', () => {
+  it('parses a v3 envelope and a v2 bare array', () => {
+    const v3 = parseLegacyContractState(
+      encodeJson({ posts: [wirePostV3()], likes: [wireLikeSet()] }),
+    );
+    expect(v3?.form).toBe('v3');
+    if (v3?.form === 'v3') {
+      expect(v3.posts).toHaveLength(1);
+      expect(v3.likes).toHaveLength(1);
+    }
+    const v2 = parseLegacyContractState(encodeJson([wirePostV3()]));
+    expect(v2?.form).toBe('v2');
+    if (v2?.form === 'v2') expect(v2.posts).toHaveLength(1);
+    expect(parseLegacyContractState([])).toBeNull();
+    expect(parseLegacyContractState(null)).toBeNull();
+  });
+
+  it('pins the retired ids including the previous v3 and v2', () => {
+    expect(FREENET_RETIRED_TIMELINE_CONTRACT_IDS).toContain(LEGACY_V3);
+    expect(FREENET_RETIRED_TIMELINE_CONTRACT_IDS).toContain(LEGACY_V2);
+  });
+});
+
+describe('migrateLegacyContractsToCurrent', () => {
+  const baseDeps = (store: ReturnType<typeof memoryStore>) => ({
+    contractId: 'current-contract',
+    readContractBytes: async (id: string): Promise<number[] | null> =>
+      id === LEGACY_V3
+        ? encodeJson({ posts: [wirePostV3()], likes: [wireLikeSet()] })
+        : null,
+    readExistingPostIds: async () => [] as string[],
+    readExistingLikeSets: async () => [] as FreenetLikeSet[],
+    publishPost: async () => true,
+    publishLikeSet: async () => true,
+    fetchStatus: async () => ({ unlocked: true, authorId: 'author-1' }),
+    signPost: async () => null,
+    markerStore: store,
+    legacyContractIds: [LEGACY_V3],
+  });
+
+  it('replays a v3 legacy post and like set, skipping ids already present', async () => {
+    const store = memoryStore();
+    const publishedPosts: string[] = [];
+    const publishedLikes: string[] = [];
+    const result = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      publishPost: async (post) => {
+        publishedPosts.push(post.id);
+        return true;
+      },
+      publishLikeSet: async (likeSet) => {
+        publishedLikes.push(likeSet.author);
+        return true;
+      },
+    });
+    expect(result).toEqual({
+      migratedPosts: 1,
+      migratedLikes: 1,
+      failed: 0,
+      skipped: 0,
+      v2LostOtherAuthors: 0,
+    });
+    expect(publishedPosts).toEqual(['a'.repeat(64)]);
+    expect(publishedLikes).toEqual(['author-1']);
+    expect(store.saved.at(-1)?.postIds).toContain(`legacy:${LEGACY_V3}:post:${'a'.repeat(64)}`);
+
+    // Second run: marker skips everything (no double migration).
+    const again = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      publishPost: async () => {
+        throw new Error('must not publish twice');
+      },
+      publishLikeSet: async () => {
+        throw new Error('must not publish likes twice');
+      },
+    });
+    expect(again.migratedPosts).toBe(0);
+    expect(again.migratedLikes).toBe(0);
+  });
+
+  it('skips a legacy post whose id already exists in the current shards', async () => {
+    const store = memoryStore();
+    const result = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      readExistingPostIds: async () => ['a'.repeat(64)],
+      readExistingLikeSets: async () => [wireLikeSet()],
+      publishPost: async () => {
+        throw new Error('must not republish an existing post');
+      },
+      publishLikeSet: async () => {
+        throw new Error('must not republish an existing like set');
+      },
+    });
+    expect(result.migratedPosts).toBe(0);
+    expect(result.migratedLikes).toBe(0);
+  });
+
+  it('does not mark a failed publish so the next run retries', async () => {
+    const store = memoryStore();
+    const first = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      publishPost: async () => false,
+      publishLikeSet: async () => false,
+    });
+    expect(first.failed).toBe(2);
+    expect(first.migratedPosts).toBe(0);
+    expect(store.saved).toEqual([]);
+
+    const second = await migrateLegacyContractsToCurrent(baseDeps(store));
+    expect(second.migratedPosts).toBe(1);
+    expect(second.migratedLikes).toBe(1);
+  });
+
+  it('re-signs this device own v2 post and reports other-author v2 posts lost', async () => {
+    const store = memoryStore();
+    const own = wirePostV3({
+      id: '1'.repeat(64),
+      author: 'author-1',
+      message: 'own v2 post',
+    });
+    const other = wirePostV3({
+      id: '2'.repeat(64),
+      author: 'stranger',
+      message: 'other v2 post',
+    });
+    const published: string[] = [];
+    const result = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      legacyContractIds: [LEGACY_V2],
+      readContractBytes: async (id) =>
+        id === LEGACY_V2 ? encodeJson([own, other]) : null,
+      signPost: async (input) => {
+        expect(input.message).toBe('own v2 post');
+        expect(input.authorId).toBe('author-1');
+        return wirePostV3({ id: 'f'.repeat(64), message: 'own v2 post' });
+      },
+      publishPost: async (post) => {
+        published.push(post.id);
+        return true;
+      },
+    });
+    expect(published).toEqual(['f'.repeat(64)]);
+    expect(result.migratedPosts).toBe(1);
+    expect(result.v2LostOtherAuthors).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  it('leaves own v2 post unmarked while the identity is locked', async () => {
+    const store = memoryStore();
+    const own = wirePostV3({ id: '1'.repeat(64), author: 'author-1' });
+    const result = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      legacyContractIds: [LEGACY_V2],
+      readContractBytes: async () => encodeJson([own]),
+      fetchStatus: async () => ({ unlocked: false, authorId: 'author-1' }),
+      publishPost: async () => {
+        throw new Error('must not publish while locked');
+      },
+    });
+    expect(result.migratedPosts).toBe(0);
+    expect(store.saved).toEqual([]);
+  });
+
+  it('skips unreadable contracts without marking them', async () => {
+    const store = memoryStore();
+    const result = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      readContractBytes: async () => null,
+    });
+    expect(result.migratedPosts).toBe(0);
+    expect(store.saved).toEqual([]);
+  });
+});

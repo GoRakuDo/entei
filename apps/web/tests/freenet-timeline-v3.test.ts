@@ -10,6 +10,7 @@ import { describe, expect, it, jest } from 'bun:test';
 import {
   FREENET_MAX_LIKES_PER_SET,
   FREENET_PENDING_LIKES_KEY,
+  FREENET_PENDING_LIKES_QUARANTINE_KEY,
   canonicalLegacyLikeIds,
   createLocalStoragePendingLikeStore,
   derivePostLikeState,
@@ -724,11 +725,36 @@ describe('durable pending-like queue', () => {
     expect(store?.load()).toEqual([
       { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
     ]);
-    // The corrupt original is preserved in the quarantine key.
-    const quarantine = storage.map.get(
-      'entei.freenet.pending-publishes.quarantine',
-    );
+    // The corrupt original is preserved in the pending-likes quarantine key.
+    const quarantine = storage.map.get(FREENET_PENDING_LIKES_QUARANTINE_KEY);
     expect(quarantine).toContain('{broken');
+  });
+
+  it('quarantines legacy entries without authorId instead of dropping them silently', () => {
+    const storage = memoryStorage();
+    // Legacy v1 entry: valid postId/liked but no authorId.
+    storage.map.set(
+      FREENET_PENDING_LIKES_KEY,
+      JSON.stringify([{ postId: POST_A, liked: true, queuedAt: 1 }]),
+    );
+    const store = createLocalStoragePendingLikeStore(storage);
+    expect(store?.load()).toEqual([]);
+    const quarantine = storage.map.get(FREENET_PENDING_LIKES_QUARANTINE_KEY);
+    expect(quarantine).toContain(POST_A);
+    // Recovery: a new valid entry saves normally and the legacy one stays in
+    // the quarantine key.
+    expect(
+      enqueuePendingFreenetLike(
+        { postId: POST_B, liked: true, queuedAt: 2, authorId: SELF },
+        store,
+      ),
+    ).toBe(true);
+    expect(store?.load()).toEqual([
+      { postId: POST_B, liked: true, queuedAt: 2, authorId: SELF },
+    ]);
+    expect(storage.map.get(FREENET_PENDING_LIKES_QUARANTINE_KEY)).toContain(
+      POST_A,
+    );
   });
 
   it('flush publishes queued desired states and removes them only on success', async () => {
@@ -872,6 +898,42 @@ describe('durable pending-like queue', () => {
     expect(result.remaining).toBe(1);
     expect(signLikeSet).not.toHaveBeenCalled();
     expect(client.likeSets).toHaveLength(0);
+    expect(store?.load()).toHaveLength(1);
+  });
+
+  it('refuses to sign when the identity switches between GET and sign (TOCTOU)', async () => {
+    const store = createLocalStoragePendingLikeStore(memoryStorage());
+    enqueuePendingFreenetLike(
+      { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+      store,
+    );
+    const client = fakeClient();
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    // First fetchStatus (publish start) matches SELF; the re-check right before
+    // signing sees identity-b (switch during the GET).
+    let statusCalls = 0;
+    const result = await flushPendingTimelineLikes(
+      { likeSets: () => [], authorId: SELF },
+      likeDeps({
+        client,
+        fetchStatus: async () => {
+          statusCalls += 1;
+          return statusCalls === 1
+            ? { unlocked: true, authorId: SELF }
+            : { unlocked: true, authorId: 'identity-b' };
+        },
+        readLikeSets: async () => [],
+        signLikeSet,
+      }),
+      store,
+    );
+    expect(signLikeSet).not.toHaveBeenCalled();
+    expect(client.likeSets).toHaveLength(0);
+    expect(result.flushed).toEqual([]);
+    expect(result.remaining).toBe(1);
     expect(store?.load()).toHaveLength(1);
   });
 
