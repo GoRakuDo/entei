@@ -645,8 +645,8 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
     // `author` is now the identity id (base58 key-set hash), so the display
     // name comes from the signed `handle` instead.
     authorName: post.handle,
-    // The wire handle is already `@slug` (`deriveHandle` output, computed by
-    // the composer before signing), so it is used verbatim — re-deriving it
+    // The wire handle is already `@slug` (the profile contract's handle,
+    // carried into the composer), so it is used verbatim — re-deriving it
     // would double the `@`.
     authorHandle: post.handle.startsWith('@') ? post.handle : `@${post.handle}`,
     // The signing identity id. Only this id can tell "my own post echoing
@@ -1047,7 +1047,6 @@ export interface PublishTimelineReplyDeps {
     handle: string;
     message: string;
     parent?: string | null;
-    authorId: string | null;
     expectedAuthorId?: string;
   }) => Promise<FreenetPost | null>;
   /**
@@ -1287,7 +1286,6 @@ export async function publishTimelineReply(
       handle: input.handle,
       message,
       parent: input.parentCanonicalId,
-      authorId: status.authorId,
       expectedAuthorId: status.authorId,
     });
   } catch {

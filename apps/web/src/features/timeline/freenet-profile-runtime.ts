@@ -33,11 +33,6 @@ import {
   isUnknownExpectedAuthorArg,
 } from './freenet-identity';
 import {
-  readIdentityHandle,
-  resolveIdentityHandle,
-  updateIdentityHandle,
-} from './freenet-identity-handle';
-import {
   applyCachedAvatars,
   avatarDataUrl,
   decodeSharedAvatar,
@@ -70,7 +65,6 @@ import {
   type ProfileDisplay,
   type PublishOwnProfileOutcome,
 } from './freenet-profile';
-
 export { accountAvatarSupersedesLocal } from './freenet-profile';
 
 /** One client for the whole session (it reconnects on demand). */
@@ -404,10 +398,6 @@ export interface OwnProfileHydrationDeps {
   applyHydratedProfile: (update: HydratedProfileUpdate) => void;
   /** Whether this device has unpublished local edits that hydration must keep. */
   hasUnpublishedLocalEdits: () => boolean;
-  /** The handle currently pinned to this identity, or `null` when unpinned. */
-  readPinnedHandle: (authorId: string) => string | null;
-  /** Repin this identity's signed handle to the account username (`@name`). */
-  updatePinnedHandle: (authorId: string, handle: string) => void;
   /** Whether the local avatar may be reset to the bundled default right now. */
   shouldResetAvatar: () => boolean;
   /** Epoch ms of the last local avatar edit/publish (`0` when none). */
@@ -469,7 +459,7 @@ export async function hydrateOwnLocalProfile(
   });
   // Re-check after the awaits: a local edit may have landed while the profile
   // / avatar was being resolved. The SSOT write also guards this, but aborting
-  // here keeps the pin sync and the trace honest.
+  // here keeps the trace honest.
   if (deps.hasUnpublishedLocalEdits()) {
     deps.trace?.('freenet_profile_hydration_skipped_unpublished', { authorId });
     return false;
@@ -482,15 +472,6 @@ export async function hydrateOwnLocalProfile(
     ...(typeof display.bio === 'string' ? { bio: display.bio } : {}),
     ...(avatar !== undefined ? { avatar } : {}),
   });
-  // Another device may have renamed the profile: the pinned signed handle must
-  // follow the account username or this device keeps signing/publishing the
-  // old handle forever.
-  if (username.length > 0) {
-    const desired = `@${username}`;
-    if (deps.readPinnedHandle(authorId) !== desired) {
-      deps.updatePinnedHandle(authorId, desired);
-    }
-  }
   deps.trace?.('freenet_profile_local_hydrated', { authorId });
   return true;
 }
@@ -519,6 +500,35 @@ async function readOwnAccountFields(
   }
 }
 
+/**
+ * Re-encode the local avatar into the contract's 64 KiB budget and publish the
+ * local profile to the profile contract. A failed re-encode or unreadable
+ * previous avatar aborts instead of wiping the shared picture; never throws.
+ * Returns whether the publish landed.
+ */
+export async function publishLocalProfileSafely(): Promise<boolean> {
+  const profile = readLocalProfile();
+  let shared: AvatarShareResult;
+  try {
+    shared = await shareLocalAvatar(profile.avatar);
+  } catch {
+    return false;
+  }
+  if (shared.kind === 'failed') return false;
+  let publicAvatar = '';
+  if (shared.kind === 'shared') {
+    publicAvatar = shared.dataUrl;
+  } else {
+    const previous = await readOwnSharedAvatarResult();
+    if (!previous.ok) return false;
+    // Keep the already shared account picture instead of publishing an empty
+    // avatar (that would delete it everywhere).
+    publicAvatar = previous.avatar ?? '';
+  }
+  const outcome = await publishLocalProfileToFreenet(profile, publicAvatar);
+  return outcome === 'published';
+}
+
 /** How long the startup dirty-profile publish retry waits before giving up. */
 const DIRTY_PUBLISH_RETRY_TIMEOUT_MS = 2500;
 
@@ -536,41 +546,15 @@ async function retryUnpublishedLocalProfile(): Promise<boolean> {
   if (dirtyPublishRetry !== null) return dirtyPublishRetry;
   const attempt = (async () => {
     try {
-      const profile = readLocalProfile();
-      let shared: AvatarShareResult;
-      try {
-        shared = await shareLocalAvatar(profile.avatar);
-      } catch {
-        return false;
-      }
-      if (shared.kind === 'failed') return false;
-      // Everything after the local re-encode — including the previous-avatar
-      // read for a bundled avatar — runs inside ONE timeout race. A hanging IPC
-      // must not block startup indefinitely, and a failed read must abort the
-      // publish (publishing '' would delete the account's shared picture).
+      // A hanging IPC must not block startup indefinitely.
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const work = (async (): Promise<boolean> => {
-          let publicAvatar = '';
-          if (shared.kind === 'shared') {
-            publicAvatar = shared.dataUrl;
-          } else {
-            const previous = await readOwnSharedAvatarResult();
-            if (!previous.ok) return false;
-            // Keep the already shared account picture instead of publishing an
-            // empty avatar (that would delete it everywhere).
-            publicAvatar = previous.avatar ?? '';
-          }
-          const outcome = await publishLocalProfileToFreenet(profile, publicAvatar);
-          return outcome === 'published';
-        })();
-        const outcome = await Promise.race([
-          work,
+        return await Promise.race([
+          publishLocalProfileSafely(),
           new Promise<boolean>((resolve) => {
             timer = setTimeout(() => resolve(false), DIRTY_PUBLISH_RETRY_TIMEOUT_MS);
           }),
         ]);
-        return outcome;
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
@@ -604,30 +588,6 @@ export function serializeProfileSync<T>(run: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Whether a person box profile has already been applied in this session. The
- * box is the source of truth, so the profile-contract hydration (legacy mirror)
- * must not overwrite it afterwards.
- */
-let bundleProfileAppliedAuthorId: string | null = null;
-
-export function noteBundleProfileApplied(authorId: string): void {
-  bundleProfileAppliedAuthorId = authorId.length > 0 ? authorId : null;
-}
-
-/**
- * Whether a person box profile was already applied for THIS identity in this
- * session. Bound to the author id: restoring another identity in the same
- * session must not skip its own profile hydration.
- */
-export function hasAppliedBundleProfile(authorId: string | null): boolean {
-  return (
-    bundleProfileAppliedAuthorId !== null &&
-    authorId !== null &&
-    bundleProfileAppliedAuthorId === authorId
-  );
-}
-
-/**
  * Unlock/restore hydration entry point: fetch this identity's account profile
  * (cache-first) and reflect it into the local profile cache.
  *
@@ -645,30 +605,20 @@ async function hydrateLocalProfileFromFreenetNow(
 ): Promise<boolean> {
   if (!profileRuntimeAvailable() || !isTauri()) return false;
   try {
-    // Unpublished local edits win over a cache-first account value: try to
-    // publish them once instead of rolling them back. This runs BEFORE the
-    // box-applied skip so a dirty profile is always flushed.
-    if (hasUnpublishedLocalProfileChanges()) {
-      const published = await retryUnpublishedLocalProfile();
-      if (!published) {
-        trace('profile', 'freenet_profile_hydration_skipped_unpublished', {
-          authorId: authorId ?? null,
-        });
-        return false;
-      }
-    }
     const resolvedAuthorId =
       authorId !== undefined
         ? authorId
         : ((await fetchFreenetIdentityStatus())?.authorId ?? null);
-    // The person box (source of truth) was already applied for this identity
-    // this session: the profile contract is a legacy mirror and must not roll
-    // it back. A different identity resolves freshly.
-    if (hasAppliedBundleProfile(resolvedAuthorId)) {
-      trace('profile', 'freenet_profile_hydration_skipped_bundle', {
-        authorId: resolvedAuthorId,
-      });
-      return false;
+    // Unpublished local edits win over a cache-first account value: try to
+    // publish them once instead of rolling them back.
+    if (hasUnpublishedLocalProfileChanges()) {
+      const published = await retryUnpublishedLocalProfile();
+      if (!published) {
+        trace('profile', 'freenet_profile_hydration_skipped_unpublished', {
+          authorId: resolvedAuthorId,
+        });
+        return false;
+      }
     }
     return await hydrateOwnLocalProfile({
       readOwnAuthorId: async () => resolvedAuthorId,
@@ -690,11 +640,6 @@ async function hydrateLocalProfileFromFreenetNow(
         applyHydratedLocalProfile(update);
       },
       hasUnpublishedLocalEdits: hasUnpublishedLocalProfileChanges,
-      readPinnedHandle: readIdentityHandle,
-      updatePinnedHandle: (id, handle) => {
-        updateIdentityHandle(id, handle);
-        trace('profile', 'freenet_profile_identity_handle_synced', { authorId: id });
-      },
       shouldResetAvatar: () => !isBundledProfileAvatar(readLocalProfile().avatar),
       localAvatarEditedAt,
       bundledAvatar: () => createInitialProfile().avatar,
@@ -842,7 +787,6 @@ async function publishProfileNow(
         profileClient().publishProfile(instanceId, signed),
       cachedVersion,
       storeProfile: (row, signed) => storeProfile(row, signed),
-      resolveHandle: resolveIdentityHandle,
       trace: (event, data) => trace('profile', event, data ?? {}),
     },
   );

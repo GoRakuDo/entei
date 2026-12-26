@@ -30,7 +30,6 @@ import {
   setLocalProfileName,
 } from '@/features/player/profile/profile-store';
 import { bytesToBase64 } from '@/features/timeline/freenet-avatar';
-import { IDENTITY_HANDLE_STORAGE_KEY } from '@/features/timeline/freenet-identity-handle';
 
 const toast = vi.hoisted(() => ({
   error: vi.fn(),
@@ -146,7 +145,6 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   globalThis.fetch = originalFetch;
-  localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
   localStorage.clear();
   removeTauri();
   document.documentElement.lang = '';

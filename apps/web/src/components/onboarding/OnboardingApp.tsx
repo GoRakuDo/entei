@@ -71,10 +71,6 @@ import {
   publishStoredIdentityBackup,
   restoreIdentityFromBackup,
 } from '@/features/timeline/freenet-identity-backup-runtime';
-import {
-  pinIdentityHandle,
-  updateIdentityHandle,
-} from '@/features/timeline/freenet-identity-handle';
 import { probeIdentityBackup } from '@/features/onboarding/identity-backup-probe';
 import {
   claimFreenetHandle,
@@ -616,12 +612,8 @@ export function OnboardingApp({
             return;
           }
           await persistDiscordAvatar();
-          // 5. Pin the identity's signed handle to the saved ID.
-          if (status.authorId !== null) {
-            const chosen = `@${saved.username}`;
-            const pinned = pinIdentityHandle(status.authorId, chosen);
-            if (pinned !== chosen) updateIdentityHandle(status.authorId, chosen);
-          }
+          // The chosen `@ID` lives in the profile contract (published below):
+          // there is no separate device-local handle pin.
           // The profile belongs to the ACCOUNT: publish the chosen profile to
           // Freenet so another device restoring this identity hydrates the same
           // display name / @ID / avatar. Fail-soft and BOUNDED: the stdlib

@@ -26,12 +26,6 @@ import {
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
-import {
-  IDENTITY_HANDLE_STORAGE_KEY,
-  pinIdentityHandle,
-  readIdentityHandle,
-  updateIdentityHandle,
-} from '@/features/timeline/freenet-identity-handle';
 
 const STATUS = {
   exists: true,
@@ -89,9 +83,6 @@ function removeAndroidUserAgent() {
 
 beforeEach(() => {
   resetTraceState();
-  // The pinned handle lives in localStorage; a leaked pin from an earlier test
-  // would make the next one sign under the wrong name.
-  localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
 });
 
 afterEach(() => {
@@ -203,7 +194,7 @@ describe('traced commands (no secrets)', () => {
 
   it('returns null without a Tauri runtime', async () => {
     expect(await fetchFreenetIdentityStatus()).toBeNull();
-    expect(await signFreenetPost({ created_at: 1, handle: '@x', message: 'm', authorId: null })).toBeNull();
+    expect(await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' })).toBeNull();
   });
 
   it('locks through tracedInvoke', async () => {
@@ -222,7 +213,6 @@ describe('signFreenetPost', () => {
       created_at: 1_730_000_000_000,
       handle: '@yosia',
       message: 'こんにちは',
-      authorId: AUTHOR_ID,
     });
     expect(calls).toEqual([
       {
@@ -252,7 +242,6 @@ describe('signFreenetPost', () => {
       created_at: 1,
       handle: '@yosia',
       message: 'top',
-      authorId: AUTHOR_ID,
       commentsEnabled: true,
     });
     expect(calls[0]?.args.commentsEnabled).toBe(true);
@@ -260,7 +249,6 @@ describe('signFreenetPost', () => {
       created_at: 2,
       handle: '@yosia',
       message: 'reply',
-      authorId: AUTHOR_ID,
       parent,
       commentsEnabled: true,
     });
@@ -277,7 +265,6 @@ describe('signFreenetPost', () => {
       created_at: 1,
       handle: '@yosia',
       message: 'm',
-      authorId: AUTHOR_ID,
       expectedAuthorId: AUTHOR_ID,
     });
     expect(calls[0]?.args.expectedAuthorId).toBe(AUTHOR_ID);
@@ -296,8 +283,7 @@ describe('signFreenetPost', () => {
         created_at: 1,
         handle: '@yosia',
         message: 'm',
-        authorId: AUTHOR_ID,
-        expectedAuthorId: AUTHOR_ID,
+          expectedAuthorId: AUTHOR_ID,
       }),
     ).toEqual(SIGNED_POST);
     expect(legacy.calls).toHaveLength(2);
@@ -317,8 +303,7 @@ describe('signFreenetPost', () => {
         created_at: 1,
         handle: '@yosia',
         message: 'm',
-        authorId: AUTHOR_ID,
-        expectedAuthorId: AUTHOR_ID,
+          expectedAuthorId: AUTHOR_ID,
       }),
     ).toBeNull();
     expect(refused.calls).toHaveLength(1);
@@ -332,67 +317,20 @@ describe('signFreenetPost', () => {
       created_at: 1_730_000_000_000,
       handle: '@yosia',
       message: 'こんにちは',
-      authorId: AUTHOR_ID,
       parent,
     });
     expect(calls[0]?.args.parent).toBe(parent);
     expect(signed?.parent).toBe(parent);
   });
 
-  it('pins the handle on first use and keeps it after a profile rename', async () => {
-    installTauri({ freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }) });
-
-    // First publish: the profile's handle is pinned to this identity.
-    await signFreenetPost({
-      created_at: 1,
-      handle: '@first_name',
-      message: 'a',
-      authorId: AUTHOR_ID,
-    });
-    expect(readIdentityHandle(AUTHOR_ID)).toBe('@first_name');
-
-    // The reader renames the profile; the next post keeps the pinned name, so
-    // the same key never signs under two different names.
-    const second = installTauri({
-      freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }),
-    });
-    await signFreenetPost({
-      created_at: 2,
-      handle: '@renamed',
-      message: 'b',
-      authorId: AUTHOR_ID,
-    });
-    expect(second.calls[0]?.args.handle).toBe('@first_name');
-  });
-
-  it('does not reuse a handle pinned to a different identity', async () => {
-    pinIdentityHandle('someOtherIdentityId', '@theirs');
-    const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
-    await signFreenetPost({
-      created_at: 1,
-      handle: '@mine',
-      message: 'm',
-      authorId: AUTHOR_ID,
-    });
-    expect(calls[0]?.args.handle).toBe('@mine');
-    expect(readIdentityHandle(AUTHOR_ID)).toBe('@mine');
-  });
-
-  it('signs the repinned handle after a profile rename', async () => {
-    // Onboarding pins the chosen username; the profile editor REPINS on a
-    // rename, so the next post signs the new name instead of the first one.
-    pinIdentityHandle(AUTHOR_ID, '@first_name');
-    updateIdentityHandle(AUTHOR_ID, '@renamed');
-    expect(readIdentityHandle(AUTHOR_ID)).toBe('@renamed');
-
+  it('signs the handle it is given verbatim (the profile contract handle, no device pin)', async () => {
     const { calls } = installTauri({
       freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }),
     });
     const signed = await signFreenetPost({
-      created_at: 2,
-      handle: '@first_name',
+      created_at: 1,
+      handle: '@renamed',
       message: 'b',
-      authorId: AUTHOR_ID,
     });
     expect(calls[0]?.args.handle).toBe('@renamed');
     expect(signed?.handle).toBe('@renamed');
@@ -406,7 +344,7 @@ describe('signFreenetPost', () => {
       },
     });
     expect(
-      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm', authorId: AUTHOR_ID }),
+      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
     ).toBeNull();
   });
 
@@ -417,16 +355,10 @@ describe('signFreenetPost', () => {
       },
     });
     expect(
-      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm', authorId: AUTHOR_ID }),
+      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
     ).toBeNull();
   });
 
-  it('refuses to sign a blank handle', async () => {
-    installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
-    expect(
-      await signFreenetPost({ created_at: 1, handle: '   ', message: 'm', authorId: null }),
-    ).toBeNull();
-  });
 });
 
 describe('signFreenetLikeSet', () => {

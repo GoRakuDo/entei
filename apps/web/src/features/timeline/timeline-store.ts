@@ -29,6 +29,49 @@ import { FREENET_MAX_MESSAGE_BYTES, truncateUtf8 } from './freenet-limits';
 /** localStorage key (versioned, matches the other Entei preference stores). */
 export const TIMELINE_STORAGE_KEY = 'entei.timeline.v1';
 
+/**
+ * Local row id → its signing identity id (`authorId`).
+ *
+ * The SQLite `timeline_posts` table has no author_id column, so this device
+ * keeps the identity tag for its own rows here: a row read back from the DB
+ * still carries the authorId it was written with instead of relying on the
+ * feed to guess "this is me".
+ */
+export const TIMELINE_AUTHOR_IDS_STORAGE_KEY = 'entei.timeline.author-ids.v1';
+
+function readLocalAuthorIdMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(TIMELINE_AUTHOR_IDS_STORAGE_KEY);
+    if (raw === null) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+    const map: Record<string, string> = {};
+    for (const [id, authorId] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof authorId === 'string' && authorId.length > 0) map[id] = authorId;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+/** Remember the signing identity id for one local post/reply row. */
+export function rememberLocalAuthorId(rowId: string, authorId: string): void {
+  if (rowId.length === 0 || authorId.length === 0) return;
+  try {
+    const map = readLocalAuthorIdMap();
+    if (map[rowId] === authorId) return;
+    map[rowId] = authorId;
+    localStorage.setItem(TIMELINE_AUTHOR_IDS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable: the row simply carries no identity tag.
+  }
+}
+
+function localAuthorIdFor(rowId: string): string | undefined {
+  return readLocalAuthorIdMap()[rowId];
+}
+
 /** Current schema version. Bump when the persisted shape changes. */
 export const TIMELINE_SCHEMA_VERSION = 1;
 
@@ -543,7 +586,7 @@ let commentCounter = 0;
 export function createTimelineComment(
   postId: string,
   text: string,
-  author: TimelineAuthor,
+  author: TimelineAuthor & { authorId?: string },
   now: number = Date.now(),
 ): TimelineComment | null {
   const body = clampTimelineComment(text);
@@ -555,6 +598,9 @@ export function createTimelineComment(
     author: { name: author.name, handle: author.handle, avatar: author.avatar },
     text: body,
     createdAt: now,
+    ...(author.authorId !== undefined && author.authorId.length > 0
+      ? { authorId: author.authorId }
+      : {}),
   };
 }
 
@@ -578,7 +624,7 @@ export function formatMetricCount(count: number): string {
 /** Build a new local post from the composer draft and the device profile. */
 export function createTimelinePost(
   message: string,
-  author: { name: string; handle: string; avatar: string },
+  author: { name: string; handle: string; avatar: string; authorId?: string },
   now: number = Date.now(),
 ): TimelinePost | null {
   const text = clampTimelineMessage(message);
@@ -588,6 +634,10 @@ export function createTimelinePost(
     id: `local-${now.toString(36)}-${postCounter}`,
     authorName: author.name,
     authorHandle: author.handle,
+    authorId:
+      author.authorId !== undefined && author.authorId.length > 0
+        ? author.authorId
+        : undefined,
     avatar: author.avatar,
     message: text,
     createdAt: now,
@@ -607,16 +657,6 @@ export function mergePostsById(
   for (const post of secondary) byId.set(post.id, post);
   for (const post of primary) byId.set(post.id, post);
   return [...byId.values()];
-}
-
-/** Derive a display handle from the local profile name (`@kitsune_a9k2`). */
-export function deriveHandle(name: string): string {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '_')
-    .replace(/^_+|_+$/g, '');
-  return `@${slug.length > 0 ? slug : 'entei'}`;
 }
 
 /**
@@ -772,10 +812,12 @@ export async function writeLikedIdsDb(ids: readonly string[]): Promise<boolean> 
 
 /** SQLite post row → the web feed's post shape. */
 function dbRowToWebPost(row: DbTimelinePost): TimelinePost {
+  const authorId = localAuthorIdFor(row.id);
   return {
     id: row.id,
     authorName: row.authorName,
     authorHandle: row.authorHandle,
+    ...(authorId !== undefined ? { authorId } : {}),
     avatar: row.authorAvatar,
     message: row.content,
     createdAt: row.createdAt,
@@ -784,6 +826,7 @@ function dbRowToWebPost(row: DbTimelinePost): TimelinePost {
 
 /** SQLite reply row → the web feed's comment shape. */
 function dbRowToWebComment(row: DbTimelinePost): TimelineComment {
+  const authorId = localAuthorIdFor(row.id);
   return {
     id: row.id,
     postId: row.parentId ?? '',
@@ -794,6 +837,7 @@ function dbRowToWebComment(row: DbTimelinePost): TimelineComment {
     },
     text: row.content,
     createdAt: row.createdAt,
+    ...(authorId !== undefined ? { authorId } : {}),
   };
 }
 
@@ -891,7 +935,7 @@ export async function loadTimelineState(): Promise<TimelineState> {
  */
 export async function createPostDb(
   message: string,
-  author: { name: string; handle: string; avatar: string },
+  author: { name: string; handle: string; avatar: string; authorId?: string },
   now: number = Date.now(),
 ): Promise<TimelinePost | null> {
   const text = clampTimelineMessage(message);
@@ -905,6 +949,9 @@ export async function createPostDb(
       createdAt: now,
       parentId: null,
     });
+    // The SQLite row has no author_id column: keep the identity tag locally so
+    // a DB read-back still knows this row is ours.
+    if (author.authorId !== undefined) rememberLocalAuthorId(row.id, author.authorId);
     return dbRowToWebPost(row);
   } catch {
     return null;
@@ -915,7 +962,7 @@ export async function createPostDb(
 export async function createReplyDb(
   postId: string,
   text: string,
-  author: { name: string; handle: string; avatar: string },
+  author: { name: string; handle: string; avatar: string; authorId?: string },
   now: number = Date.now(),
 ): Promise<TimelineComment | null> {
   const body = clampTimelineComment(text);
@@ -929,6 +976,7 @@ export async function createReplyDb(
       createdAt: now,
       parentId: postId,
     });
+    if (author.authorId !== undefined) rememberLocalAuthorId(row.id, author.authorId);
     return dbRowToWebComment(row);
   } catch {
     return null;

@@ -397,7 +397,6 @@ describe('publishTimelineReply (parent-signed, mocked)', () => {
         handle: string;
         message: string;
         parent?: string | null;
-        authorId: string | null;
       }) => signedPost({ parent: POST_A }),
     );
     const result = await publishTimelineReply(
@@ -415,7 +414,6 @@ describe('publishTimelineReply (parent-signed, mocked)', () => {
     expect(input.parent).toBe(POST_A);
     expect(input.message).toBe('返信です');
     expect(input.created_at).toBe(4_000);
-    expect(input.authorId).toBe(SELF);
     expect(client.posts[0]).toEqual(signedPost({ parent: POST_A }));
   });
 

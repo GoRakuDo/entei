@@ -4,7 +4,8 @@
  * - General users: the username input is prefilled with the automatic profile
  *   ID (`YYYYMMDD.NNNNNN`) and locked (readOnly) — no ownership GET / claim.
  * - Discord OAuth app owner: the input stays editable and the old claim flow
- *   (ownership pre-check, claim, taken error, identity handle repin) runs.
+ *   (ownership pre-check, claim, taken error) runs; the profile contract is the
+ *   only handle source.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
@@ -20,10 +21,6 @@ import {
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
 import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
-import {
-  readIdentityHandle,
-  updateIdentityHandle,
-} from '@/features/timeline/freenet-identity-handle';
 import {
   DISCORD_USER_ID_STORAGE_KEY,
   OWNER_DISCORD_USER_ID,
@@ -69,6 +66,8 @@ vi.mock('@/features/timeline/freenet-identity', () => ({
 const profileRuntime = vi.hoisted(() => ({
   publishLocalProfileToFreenet: vi.fn(async () => ({ status: 'skipped' as const })),
   readOwnSharedAvatar: vi.fn(async () => null),
+  hydrateLocalProfileFromFreenet: vi.fn(async () => false),
+  loadFeedProfiles: vi.fn(async () => new Map()),
 }));
 vi.mock('@/features/timeline/freenet-profile-runtime', () => profileRuntime);
 
@@ -187,7 +186,7 @@ describe('profile editor — Discord OAuth app owner (editable username)', () =>
     seedProfile('old_handle');
   });
 
-  it('lets the owner edit, validate, claim and repin the username', async () => {
+  it('lets the owner edit, validate and claim the username', async () => {
     handleRuntime.fetchHandleOwnership.mockImplementation(async () => ({
       owner: SELF,
       claimed: true,
@@ -206,7 +205,6 @@ describe('profile editor — Discord OAuth app owner (editable username)', () =>
     expect(readLocalProfile().name).toBe('Yoshia Kefasu');
     expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('yosiakefas');
     expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('yosiakefas');
-    expect(readIdentityHandle(SELF)).toBe('@yosiakefas');
     expect(screen.getByText('@yosiakefas')).toBeInTheDocument();
     expect(toast.error).not.toHaveBeenCalled();
   });
@@ -259,15 +257,4 @@ describe('profile editor — Discord OAuth app owner (editable username)', () =>
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
 
-  it('does not repin the identity handle when the username is unchanged', async () => {
-    updateIdentityHandle(SELF, '@stale_pin');
-    render(<ProfileDashboard />);
-    openEditor();
-    typeUsername('@OLD_HANDLE');
-    clickSave();
-
-    await waitFor(() => expect(readLocalProfile().username).toBe('old_handle'));
-    expect(readIdentityHandle(SELF)).toBe('@stale_pin');
-    expect(identity.fetchFreenetIdentityStatus).not.toHaveBeenCalled();
-  });
 });

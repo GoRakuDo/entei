@@ -21,10 +21,6 @@ import {
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
 import {
-  IDENTITY_HANDLE_STORAGE_KEY,
-  readIdentityHandle,
-} from '@/features/timeline/freenet-identity-handle';
-import {
   DISCORD_USER_ID_STORAGE_KEY,
   OWNER_DISCORD_USER_ID,
 } from '@/features/onboarding/discord-user-id';
@@ -224,7 +220,6 @@ afterEach(() => {
   backupProbe.probeIdentityBackup.mockReset();
   backupRuntime.publishStoredIdentityBackup.mockReset();
   backupRuntime.restoreIdentityFromBackup.mockReset();
-  localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
   localStorage.removeItem(PROFILE_STORAGE_KEY);
   localStorage.removeItem(PROFILE_SYNC_STORAGE_KEY);
   localStorage.removeItem(PROFILE_AUTO_ID_STORAGE_KEY);
@@ -489,7 +484,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     const saved = readLocalProfile();
     expect(saved.name).toBe('Agen San');
     expectAutomaticId(saved.username);
-    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
   });
 
   it('assigns YYYYMMDD.NNNNNN and never claims a handle for a general user', async () => {
@@ -523,7 +517,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(saved.name).toBe('Yoshia Kefasu');
     expect(saved.username).toBe(prefilled);
     expectAutomaticId(saved.username);
-    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
     const upsert = calls
       .filter((call) => call.command === 'plugin:database|db_upsert_profile')
       .at(-1);
@@ -561,7 +554,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     const saved = readLocalProfile();
     expect(saved.name).toBe('Yosia');
     expect(saved.username).toBe('yosiakefas');
-    expect(readIdentityHandle(STATUS.authorId)).toBe('@yosiakefas');
     expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('yosiakefas');
     expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('yosiakefas');
     const upsert = calls
@@ -660,7 +652,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(navigate).not.toHaveBeenCalled();
     expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
     expect(calls.filter((call) => call.command.includes('db_upsert_profile'))).toHaveLength(0);
-    expect(readIdentityHandle(STATUS.authorId)).toBeNull();
   });
 
   it('replaces a legacy random local profile with the account profile after unlocking', async () => {
@@ -892,7 +883,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(saved.name).toBe('テスト');
     // The automatic ID is ASCII, not the Japanese name.
     expectAutomaticId(saved.username);
-    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
@@ -1359,7 +1349,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
-    expect(readIdentityHandle(STATUS.authorId)).toBeNull();
   });
 
   it('reuses an existing on-disk identity on a create retry and assigns the automatic ID', async () => {
@@ -1395,7 +1384,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     const saved = readLocalProfile();
     expect(saved.name).toBe('Agent');
     expectAutomaticId(saved.username);
-    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
     expect(profileUpserts.at(-1)?.handle).toBe(`@${saved.username}`);
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
@@ -1622,19 +1610,16 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledTimes(1);
   });
   it('repins an existing stale handle pin to the automatic profile ID', async () => {
-    // An earlier attempt in this flow pinned a different handle. Create
-    // assigns the automatic ID and must move the pin to it.
+    // An earlier attempt in this flow left another username behind. Create
+    // assigns the automatic ID and must replace it.
     let identityOnDisk = false;
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       // Fresh device at the probe; the identity exists by the time the reader
-      // re-submits (it was created and pinned by the earlier attempt).
+      // re-submits (it was created by the earlier attempt).
       freenet_identity_status: () => (identityOnDisk ? STATUS : MISSING),
       ...ACCOUNT_PROFILE_HANDLERS,
     });
-    const { pinIdentityHandle } = await import(
-      '@/features/timeline/freenet-identity-handle'
-    );
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
@@ -1643,7 +1628,6 @@ describe('onboarding identity (desktop Tauri)', () => {
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     identityOnDisk = true;
-    pinIdentityHandle(STATUS.authorId, '@old_handle');
     fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'Agent' } });
     fireEvent.change(screen.getByLabelText('パスワード'), {
       target: { value: 'correct horse battery' },
@@ -1653,8 +1637,6 @@ describe('onboarding identity (desktop Tauri)', () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
     const saved = readLocalProfile();
     expectAutomaticId(saved.username);
-    expect(readIdentityHandle(STATUS.authorId)).toBe(`@${saved.username}`);
-    expect(readIdentityHandle(STATUS.authorId)).not.toBe('@old_handle');
     // The existing identity was reused, not recreated.
     expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();

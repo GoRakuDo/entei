@@ -26,7 +26,6 @@ import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import { parseSignedFreenetPost, type FreenetPost } from './freenet-timeline';
 import { parseSignedFreenetLikeSet, type FreenetLikeSet } from './freenet-timeline';
-import { resolveIdentityHandle } from './freenet-identity-handle';
 
 /** Public identity state (never contains key material). */
 export interface FreenetIdentityStatus {
@@ -180,11 +179,9 @@ export function isUnknownExpectedAuthorArg(error: unknown): boolean {
 export interface SignTimelinePostInput {
   created_at: number;
   /**
-   * The handle the post should carry. It is a CANDIDATE: the handle currently
-   * pinned to this identity wins (see `freenet-identity-handle.ts` for why a
-   * signed handle is fixed rather than re-derived from the profile). A profile
-   * rename repins it, so a post signed AFTER the rename claims the new name,
-   * while posts signed before keep theirs.
+   * The handle the post carries — the handle of the author's profile contract
+   * (the single source of truth; see `postDisplay` / `profileDisplayFrom`).
+   * Posts signed before a rename keep their immutable old handle.
    */
   handle: string;
   message: string;
@@ -193,12 +190,6 @@ export interface SignTimelinePostInput {
    * post (v3 timeline contract).
    */
   parent?: string | null;
-  /**
-   * The signer's identity id, from the status the caller already fetched.
-   * Passed in (not re-read here) so signing costs exactly one IPC round trip;
-   * `null` only when no identity is readable, in which case no pin applies.
-   */
-  authorId: string | null;
   /**
    * Per-post comment opt-in (default OFF). A reply (`parent` non-empty) is
    * ALWAYS signed with `false` regardless of this input.
@@ -218,15 +209,15 @@ export interface SignTimelinePostInput {
  * signs it, and hands back the complete wire post. `null` means the post could
  * not be signed (locked identity, over-cap input, IPC failure).
  *
- * The handle is resolved here (not in Rust) because the pin lives with the
- * profile store, which is the web layer's business: Rust only ever signs what
+ * The handle comes straight from the caller's profile resolution (the
+ * profile contract is the single source of truth): Rust only ever signs what
  * it is handed, so the verifier's definition of the payload stays untouched.
  */
 export async function signFreenetPost(
   input: SignTimelinePostInput,
 ): Promise<FreenetPost | null> {
   if (!identityRuntimeAvailable()) return null;
-  const handle = resolveIdentityHandle(input.authorId, input.handle);
+  const handle = input.handle.trim();
   if (handle.length === 0) return null;
   const hasParent =
     typeof input.parent === 'string' && input.parent.length > 0;

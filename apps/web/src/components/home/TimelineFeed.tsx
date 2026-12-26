@@ -95,6 +95,7 @@ import {
   readCanonicalIdMap,
   readTimelineState,
   rememberCanonicalId,
+  rememberLocalAuthorId,
   timelineSeedsEnabled,
   upsertLocalTimelineComment,
   writeLikedIdsDb,
@@ -826,11 +827,11 @@ export default function TimelineFeed({
    * the avatars must be re-read only AFTER that has been discovered.
    */
   const resolveProfiles = useCallback(
-    async (authorIds: readonly string[]): Promise<void> => {
+    async (authorIds: readonly string[]): Promise<Map<string, ProfileDisplay>> => {
       const pending = authorIds.filter(
         (id) => id.length > 0 && !profileRequestedRef.current.has(id),
       );
-      if (pending.length === 0) return;
+      if (pending.length === 0) return new Map();
       for (const id of pending) profileRequestedRef.current.add(id);
       const resolved = await loadFeedProfiles(pending);
       // Forget the authors that could NOT be resolved (offline node, unhosted
@@ -839,12 +840,13 @@ export default function TimelineFeed({
       for (const id of pending) {
         if (!resolved.has(id)) profileRequestedRef.current.delete(id);
       }
-      if (resolved.size === 0) return;
+      if (resolved.size === 0) return resolved;
       setProfiles((current) => {
         const next = new Map(current);
         for (const [authorId, display] of resolved) next.set(authorId, display);
         return next;
       });
+      return resolved;
     },
     [],
   );
@@ -898,14 +900,18 @@ export default function TimelineFeed({
     void hydrateLocalProfileFromFreenet(authorId).catch(() => undefined);
   }, [author?.authorId]);
 
-  // Resolve (and re-resolve after a local profile save) the own account
-  // profile so every own post shows the account display_name / @username.
+  // Resolve (and re-resolve after a local profile save / when the node comes
+  // online) the own account profile so every own post shows the profile
+  // contract's display_name / @handle. The online dependency matters: a first
+  // attempt against a still-starting node resolves nothing (`resolveProfiles`
+  // drops the author from the requested set), and the local-only feed has no
+  // incoming notification to trigger a retry.
   useEffect(() => {
     const authorId = author?.authorId;
     if (!authorId) return;
     profileRequestedRef.current.delete(authorId);
     void resolveProfiles([authorId]).then(() => resolveAvatars([authorId]));
-  }, [author?.authorId, profileRevision, resolveProfiles, resolveAvatars]);
+  }, [author?.authorId, profileRevision, freenetOnline, resolveProfiles, resolveAvatars]);
 
   /**
    * The picture to show for one post (docs §10.7 ③). The rule itself is pure
@@ -1543,11 +1549,10 @@ export default function TimelineFeed({
    *
    * Signing is done in Rust (docs §10.3/§10.4): the JS layer never builds the
    * canonical payload, it hands over the public fields and publishes the wire
-   * post the identity command returns. The handle is the one PINNED to this
-   * identity (`freenet-identity-handle.ts`), so a later profile rename cannot
-   * make the same key sign under a second name. Without an unlocked identity
-   * the post stays local-only — no toast, just a
-   * `freenet_publish_no_identity` trace.
+   * post the identity command returns. The handle comes from the profile
+   * contract (the single source of truth, mirrored into the local cache the
+   * author row was written from). Without an unlocked identity the post stays
+   * local-only — no toast, just a `freenet_publish_no_identity` trace.
    */
   const publishToFreenet = useCallback(
     (post: TimelinePost) => {
@@ -1562,7 +1567,6 @@ export default function TimelineFeed({
           handle: post.authorHandle,
           message: post.message,
           parent: null,
-          authorId: status.authorId,
           commentsEnabled: post.commentsEnabled === true,
           ...(status.authorId !== null
             ? { expectedAuthorId: status.authorId }
@@ -1584,6 +1588,9 @@ export default function TimelineFeed({
             item.id === post.id ? { ...item, authorId: signed.author } : item,
           ),
         );
+        // Persist the identity tag for the DB row read-back too (the SQLite
+        // row has no author_id column).
+        rememberLocalAuthorId(post.id, signed.author);
         // Read the client at publish time (not at click time): a session may
         // have been rebuilt while signing. Without one, queue the signed post
         // so the next live session flushes it.
@@ -1657,6 +1664,8 @@ export default function TimelineFeed({
             current.map((item) => (item.id === comment.id ? enriched : item)),
           );
           upsertLocalTimelineComment(enriched);
+          // Keep the identity tag for the DB row read-back too.
+          rememberLocalAuthorId(comment.id, signed.author);
           recordOwnSignedPost(signed);
           void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
         }
@@ -2530,11 +2539,11 @@ export default function TimelineFeed({
               <div className="entei-timeline-post-main">
                 <span className="entei-timeline-author">
                   <span className="entei-timeline-author-name">
-                    {selectedPostDisplay?.name ?? selectedPost.authorHandle}
+                    {selectedPostDisplay?.name ?? ''}
                   </span>
                   <span className="entei-timeline-author-meta">
                     <span className="entei-timeline-author-handle">
-                      {selectedPostDisplay?.handle ?? selectedPost.authorHandle}
+                      {selectedPostDisplay?.handle ?? ''}
                     </span>
                     {now !== null && (
                       <>

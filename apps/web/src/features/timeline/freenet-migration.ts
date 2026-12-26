@@ -133,7 +133,6 @@ export interface MigrateLocalPostsDeps {
     handle: string;
     message: string;
     parent?: string | null;
-    authorId: string | null;
     expectedAuthorId?: string;
   }) => Promise<FreenetPost | null>;
   /** The timeline client's durable publish queue. */
@@ -288,7 +287,6 @@ export async function migrateLocalPostsToContract(
           handle: item.handle,
           message: item.message,
           ...(item.parent !== null ? { parent: item.parent } : {}),
-          authorId: status.authorId,
           ...(status.authorId !== null
             ? { expectedAuthorId: status.authorId }
             : {}),
@@ -445,7 +443,6 @@ export interface MigrateLegacyContractsDeps {
     handle: string;
     message: string;
     parent?: string | null;
-    authorId: string | null;
     expectedAuthorId?: string;
   }) => Promise<FreenetPost | null>;
   markerStore: FreenetMigrationStore | null;
@@ -724,7 +721,6 @@ export async function migrateLegacyContractsToCurrent(
             created_at: post.created_at,
             handle: post.handle,
             message: post.message,
-            authorId: identity?.authorId ?? null,
             expectedAuthorId: identity?.authorId ?? undefined,
           });
         } catch {

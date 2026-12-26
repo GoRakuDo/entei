@@ -1,10 +1,13 @@
 /**
  * Freenet person bundle — one signed "person box" per identity (docs §10.16).
  * ---------------------------------------------------------------------------
- * The person box is the source of truth for one identity: profile, likes,
- * own posts/replies, handle, Discord id and the encrypted identity backup, all
- * in ONE state at ONE instance id (`freenet_person_instance_id(author_id)`),
- * replaced as a whole under a single monotonic `bundle_version`.
+ * The person box is the legacy mirror for likes, own posts/replies, Discord
+ * id and the encrypted identity backup, all in ONE state at ONE instance id
+ * (`freenet_person_instance_id(author_id)`), replaced as a whole under a single
+ * monotonic `bundle_version`. It is NOT a profile source: the profile contract
+ * (`freenet-profile.ts`) is the single source of truth for display name /
+ * `@handle` / bio / avatar, and the box's `handle`/`profile` fields are only
+ * carried (a mirror of the local profile) for backward compatibility.
  *
  * This module holds the pure rules (wire parse/encode, version rule, sign-input
  * shaping, bundle → feed projections, the GET/apply and publish flows with
@@ -22,8 +25,6 @@
 
 import {
   FreenetProfileClient,
-  accountProfileName,
-  chooseAccountAvatar,
   type FreenetContractStateRead,
   type FreenetProfileClientOptions,
 } from './freenet-profile';
@@ -540,43 +541,25 @@ export function isPersonBundleSnapshotEmpty(
  * - `posts`: union by id (newest `MAX_POSTS` kept)
  * - `likes`: union of the local canonical ids and the current box's likes
  * - `identity_backup`: local value when valid, else the current box's value
- * - `handle` / `discord_id` / `profile`: local value when non-empty, else the
- *   current box's value (an empty local field never clears the box's field)
+ *
+ * `handle` and `profile` come ONLY from the local snapshot: they are a mirror
+ * of the local profile (which follows the profile contract) and the box's own
+ * copy is never read back as a source of truth.
  */
 export function mergePersonBundleSnapshot(
   snapshot: PersonBundleLocalSnapshot,
   current: PersonBundleState | null,
 ): PersonBundleLocalSnapshot {
   if (current === null) return snapshot;
-  const localAvatarPresent =
-    snapshot.profile.avatar !== null &&
-    snapshot.profile.avatar.length > 0 &&
-    snapshot.profile.avatarMime.length > 0;
   return {
-    handle:
-      snapshot.handle.trim().length > 0 ? snapshot.handle : current.handle,
+    handle: snapshot.handle,
     discordId:
       snapshot.discordId.trim().length > 0
         ? snapshot.discordId
         : current.discord_id,
     identityBackup:
       validIdentityBackup(snapshot.identityBackup) ?? current.identity_backup,
-    profile: {
-      displayName:
-        snapshot.profile.displayName.trim().length > 0
-          ? snapshot.profile.displayName
-          : current.profile.display_name,
-      bio:
-        snapshot.profile.bio.trim().length > 0
-          ? snapshot.profile.bio
-          : current.profile.bio,
-      avatar: localAvatarPresent
-        ? snapshot.profile.avatar
-        : current.profile.avatar,
-      avatarMime: localAvatarPresent
-        ? snapshot.profile.avatarMime
-        : current.profile.avatar_mime,
-    },
+    profile: snapshot.profile,
     likedPostIds: [...current.likes.liked_post_ids, ...snapshot.likedPostIds],
     posts: mergeOwnSignedPosts(current.posts, snapshot.posts),
   };
@@ -629,88 +612,21 @@ export function bundleLikesView(
   };
 }
 
-/** Local profile facts the bundle profile apply needs (shared with hydration). */
-export interface BundleProfileApplyOptions {
-  localAvatarEditedAt: () => number;
-  shouldResetAvatar: () => boolean;
-  bundledAvatar: () => string;
-}
-
-/**
- * The local profile update a bundle contributes, or `null` when unusable.
- *
- * Uses the SAME rules as profile-contract hydration: `accountProfileName`
- * (placeholder names / `@handle` copies fall back to the username) and
- * `chooseAccountAvatar` (avatar freshness guard against a newer local edit,
- * bundled reset when the box shares none). A bundle can therefore never roll
- * back a newer local avatar or save a placeholder name.
- */
-export function bundleProfileUpdate(
-  bundle: PersonBundleState,
-  options: BundleProfileApplyOptions,
-): {
-  name: string;
-  username: string;
-  bio: string;
-  avatar?: string;
-} | null {
-  const { name, username } = accountProfileName(
-    bundle.profile.display_name,
-    bundle.handle,
-  );
-  if (name.length === 0 && username.length === 0) return null;
-  const resolvedAvatar =
-    bundle.profile.avatar !== null
-      ? `data:${bundle.profile.avatar_mime};base64,${bundle.profile.avatar}`
-      : null;
-  const avatar = chooseAccountAvatar({
-    hasAvatarNone: bundle.profile.avatar === null,
-    resolvedAvatar,
-    accountFetchedAt: bundle.updated_at,
-    localAvatarEditedAtMs: options.localAvatarEditedAt(),
-    shouldResetAvatar: options.shouldResetAvatar(),
-    bundledAvatar: options.bundledAvatar(),
-  });
-  return {
-    name,
-    username,
-    bio: bundle.profile.bio,
-    ...(avatar !== undefined ? { avatar } : {}),
-  };
-}
-
 /** Ports for [`applyOwnPersonBundle`], injected so the rule stays testable. */
 export interface PersonBundleApplyDeps {
-  /** Unpublished local edits win: the account profile must not roll them back. */
-  hasUnpublishedLocalEdits: () => boolean;
-  /** Avatar freshness inputs (shared predicate with profile hydration). */
-  localAvatarEditedAt: () => number;
-  shouldResetAvatar: () => boolean;
-  bundledAvatar: () => string;
   /**
-   * True when this bundle is older than a newer local publish or newer applied
-   * account profile — then the profile and handle pin are skipped (likes/posts
-   * still apply).
+   * True when this bundle is older than a newer local publish: EVERYTHING
+   * (likes and posts) is skipped so a stale box cannot roll back local state.
    */
   isStaleBundle: (bundle: PersonBundleState) => boolean;
-  applyProfile: (update: {
-    name: string;
-    username: string;
-    bio?: string;
-    avatar?: string;
-  }) => void;
-  updatePinnedHandle: (authorId: string, handle: string) => void;
-  /** Called once the bundle's profile was actually applied (freshness marker). */
-  recordAppliedBundle: (bundle: PersonBundleState) => void;
   trace: (event: string, data?: Record<string, unknown>) => void;
 }
 
 export interface PersonBundleApplyResult {
-  appliedProfile: boolean;
   /**
-   * True when the bundle was older than a newer local publish/apply: EVERYTHING
-   * (profile, handle pin, likes and posts) is skipped so a stale box cannot roll
-   * back the local state, not just the profile.
+   * True when the bundle was older than a newer local publish: EVERYTHING
+   * (likes and posts) is skipped so a stale box cannot roll back the local
+   * state.
    */
   stale: boolean;
   /** Reflection-only likes view; `null` when stale (nothing to adopt). */
@@ -720,10 +636,13 @@ export interface PersonBundleApplyResult {
 
 /**
  * Reflect one verified bundle into local state (docs §10.16 Web wiring):
- * profile → local hydration (freshness + stale guards shared with the profile
- * path), likes → reflection-only view, posts → remote feed merge.
+ * likes → reflection-only view, posts → remote feed merge.
  *
- * A STALE bundle (older than a newer local publish/apply) is skipped wholesale:
+ * The bundle is NOT a profile source: the profile contract is the single
+ * source of truth for display name / `@handle` / bio / avatar, so the box's
+ * `handle`/`profile` fields are ignored here (mirror-only on publish).
+ *
+ * A STALE bundle (older than a newer local publish) is skipped wholesale:
  * a stale GET must not resurrect old likes or posts either.
  */
 export function applyOwnPersonBundle(
@@ -736,31 +655,9 @@ export function applyOwnPersonBundle(
       authorId,
       bundleVersion: bundle.bundle_version,
     });
-    return { appliedProfile: false, stale: true, likes: null, posts: [] };
-  }
-  let appliedProfile = false;
-  if (deps.hasUnpublishedLocalEdits()) {
-    deps.trace('person_bundle_profile_skipped_unpublished', { authorId });
-  } else {
-    const update = bundleProfileUpdate(bundle, {
-      localAvatarEditedAt: deps.localAvatarEditedAt,
-      shouldResetAvatar: deps.shouldResetAvatar,
-      bundledAvatar: deps.bundledAvatar,
-    });
-    if (update !== null) {
-      deps.applyProfile(update);
-      const username = update.username;
-      if (username.length > 0) deps.updatePinnedHandle(authorId, `@${username}`);
-      deps.recordAppliedBundle(bundle);
-      appliedProfile = true;
-      deps.trace('person_bundle_profile_applied', {
-        authorId,
-        bundleVersion: bundle.bundle_version,
-      });
-    }
+    return { stale: true, likes: null, posts: [] };
   }
   return {
-    appliedProfile,
     stale: false,
     likes: bundleLikesView(bundle, authorId),
     posts: bundleToFreenetPosts(bundle),

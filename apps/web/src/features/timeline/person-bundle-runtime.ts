@@ -28,25 +28,20 @@ import {
   identityRuntimeAvailable,
   isUnknownExpectedAuthorArg,
 } from './freenet-identity';
-import { readIdentityHandle, updateIdentityHandle } from './freenet-identity-handle';
 import { readDiscordUserId } from '@/features/onboarding/discord-user-id';
 import {
-  applyHydratedLocalProfile,
-  createInitialProfile,
-  hasUnpublishedLocalProfileChanges,
-  isBundledProfileAvatar,
-  localAvatarEditedAt,
   readLocalProfile,
+  deriveAutoProfileUsername,
 } from '@/features/player/profile/profile-store';
 import { loadTimelineState } from './timeline-store';
-import { deriveAutoProfileUsername } from '@/features/player/profile/profile-store';
 import {
   parseSignedFreenetPost,
   type FreenetPost,
 } from './freenet-timeline';
-import { publicAvatarPayload } from './freenet-profile';
+import { normalizeProfileDisplay, publicAvatarPayload } from './freenet-profile';
 import {
-  noteBundleProfileApplied,
+  loadFeedProfiles,
+  publishLocalProfileSafely,
   serializeProfileSync,
   setProfilePublishedHook,
 } from './freenet-profile-runtime';
@@ -342,11 +337,13 @@ async function collectLocalBundleSnapshot(
   overrides?: { likedPostIds?: readonly string[] },
 ): Promise<PersonBundleLocalSnapshot> {
   const profile = readLocalProfile();
+  // The handle mirror inside the box comes from the local profile cache, which
+  // follows the profile contract (the single source of truth) — never from a
+  // separate pin.
   const handle =
-    readIdentityHandle(authorId) ??
-    (profile.username.length > 0
+    profile.username.length > 0
       ? `@${profile.username}`
-      : `@${deriveAutoProfileUsername()}`);
+      : `@${deriveAutoProfileUsername()}`;
   const discordId = readDiscordUserId() ?? '';
   let identityBackup: string | null = null;
   try {
@@ -450,16 +447,42 @@ setProfilePublishedHook(() => {
 /* ------------------------------------------------------------------------ */
 
 /**
- * GET this identity's person box and reflect it locally: profile → local
- * hydration (unpublished local edits win; shared avatar-freshness and
- * placeholder-name rules; a stale box never rolls back a newer local publish),
- * likes → reflection-only view, posts → the caller's remote feed.
- *
- * Serialized with `hydrateLocalProfileFromFreenet` through the shared profile
- * apply queue; once a box was applied, the legacy profile-contract hydration
- * skips so the later of the two never fights the box. Returns `null` when there
- * is nothing to apply (no identity, locked, offline, unpublished, invalid).
- * Never throws.
+ * Mirror the local profile (which follows the profile contract) into the
+ * profile contract after a person-box apply. The box is a legacy mirror and
+ * never a profile source; this only keeps the profile contract's record at the
+ * value the local app already shows. Publishes only when the profile contract's
+ * cached row disagrees with the local profile (handle / display name).
+ */
+async function mirrorLocalProfileToProfileContract(
+  authorId: string,
+): Promise<void> {
+  try {
+    const profile = readLocalProfile();
+    if (profile.username.length === 0) return;
+    const current = (await loadFeedProfiles([authorId])).get(authorId);
+    const local = normalizeProfileDisplay(profile.name, `@${profile.username}`);
+    if (
+      current !== undefined &&
+      current.name === local.name &&
+      current.handle === local.handle
+    ) {
+      return;
+    }
+    await publishLocalProfileSafely();
+  } catch (error) {
+    trace('profile', 'person_bundle_profile_mirror_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * GET this identity's person box and reflect it locally: likes → reflection-only
+ * view, posts → the caller's remote feed. The bundle is NOT a profile source:
+ * the profile contract stays authoritative and the local profile is mirrored
+ * back into it after a successful apply (see `mirrorLocalProfileToProfileContract`).
+ * Returns `null` when there is nothing to apply (no identity, locked, offline,
+ * unpublished, invalid). Never throws.
  *
  * `authorId` may be passed when the caller already resolved the identity status.
  */
@@ -492,10 +515,6 @@ export async function syncOwnPersonBundle(
       const resolvedAuthorId = result.authorId;
       const instanceId = result.instanceId;
       const applied = applyOwnPersonBundle(result.bundle, resolvedAuthorId, {
-        hasUnpublishedLocalEdits: hasUnpublishedLocalProfileChanges,
-        localAvatarEditedAt,
-        shouldResetAvatar: () => !isBundledProfileAvatar(readLocalProfile().avatar),
-        bundledAvatar: () => createInitialProfile().avatar,
         isStaleBundle: (bundle) => {
           if (instanceId === null) return false;
           const published = readLocalPublishedBundle(instanceId);
@@ -506,20 +525,17 @@ export async function syncOwnPersonBundle(
             bundle.updated_at < published.updatedAt
           );
         },
-        applyProfile: (update) => {
-          applyHydratedLocalProfile(update);
-        },
-        updatePinnedHandle: (id, handle) => {
-          updateIdentityHandle(id, handle);
-        },
-        recordAppliedBundle: () => {
-          noteBundleProfileApplied(resolvedAuthorId);
-        },
         trace: (event, data) => trace('profile', event, data ?? {}),
       });
       // A stale bundle returns `likes: null`; never adopt its likes either.
       if (applied.likes !== null) {
         noteOwnLikedPostIds(applied.likes.liked_post_ids, resolvedAuthorId);
+      }
+      // The box is NOT a profile source: after applying its likes/posts, mirror
+      // the local profile (which follows the profile contract) back into the
+      // profile contract so the two contracts stay at one value.
+      if (!applied.stale) {
+        void mirrorLocalProfileToProfileContract(resolvedAuthorId);
       }
       return applied;
     } catch (error) {

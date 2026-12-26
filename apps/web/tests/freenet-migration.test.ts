@@ -61,7 +61,6 @@ describe('migrateLocalPostsToContract', () => {
       fetchStatus: async () => ({ unlocked: true, authorId: 'author-1' }),
       signPost: async (input) => {
         expect(input.message).toBe('Test post pertama');
-        expect(input.authorId).toBe('author-1');
         return wirePost('wire-1');
       },
       publishPost: async (post) => {
@@ -529,7 +528,6 @@ describe('migrateLegacyContractsToCurrent', () => {
         id === LEGACY_V2 ? encodeJson([own, other]) : null,
       signPost: async (input) => {
         expect(input.message).toBe('own v2 post');
-        expect(input.authorId).toBe('author-1');
         return wirePostV3({ id: 'f'.repeat(64), message: 'own v2 post' });
       },
       publishPost: async (post) => {

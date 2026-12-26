@@ -53,10 +53,15 @@ import {
   truncateProfileBio,
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
-import { publishLocalProfileToFreenet, readOwnSharedAvatar } from '@/features/timeline/freenet-profile-runtime';
+import {
+  hydrateLocalProfileFromFreenet,
+  loadFeedProfiles,
+  publishLocalProfileToFreenet,
+  readOwnSharedAvatar,
+} from '@/features/timeline/freenet-profile-runtime';
+import { postDisplay, type ProfileDisplay } from '@/features/timeline/freenet-profile';
 import { claimFreenetHandle, fetchHandleOwnership } from '@/features/timeline/freenet-handle-runtime';
 import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
-import { updateIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
 import { isOwnerDiscordUserId, readDiscordUserId } from '@/features/onboarding/discord-user-id';
 import {
@@ -182,10 +187,13 @@ function ProfileAvatar({
 
 function ProfileHeader({
   profile,
+  display,
   t,
   onProfileChange,
 }: {
   profile: LocalProfile;
+  /** Resolved author display (the same `resolveAuthor`/`postDisplay` rule the feed uses). */
+  display: ProfileDisplay;
   t: Dictionary['profile'];
   onProfileChange: (profile: LocalProfile) => void;
 }) {
@@ -256,30 +264,34 @@ function ProfileHeader({
    * Save the profile (display name / bio / avatar, and the username only for
    * the Discord OAuth app owner).
    *
-   * General users: the username input is locked to the automatic profile ID
-   * (or their existing username) — no handle contract read or claim runs.
-   * Owner: the old editable-handle flow — canonical validation, ownership
-   * pre-check, claim (`taken` refuses the save), and identity handle repin.
+   * General users: the username input is locked to the profile contract's
+   * handle (or the automatic profile ID) — no handle contract read or claim
+   * runs. Owner: the old editable-handle flow — canonical validation,
+   * ownership pre-check, claim (`taken` refuses the save). The profile
+   * contract is the only handle source: the save publishes it.
    */
   const saveProfile = async () => {
     if (saving) return;
-    let normalizedUsername = profile.username;
-    let usernameChanged = false;
-    if (owner) {
-      normalizedUsername = normalizeProfileUsername(usernameDraft);
-      if (normalizedUsername.length === 0) {
-        setUsernameError('empty');
-        return;
-      }
-      if (!handleIsCanonical(normalizedUsername)) {
-        setUsernameError('invalid');
-        return;
-      }
-      setUsernameError(null);
-      usernameChanged = normalizedUsername !== profile.username;
-    }
     setSaving(true);
     try {
+      // The local `username` is the display cache of the profile contract's
+      // handle (synced at hydration). The owner's draft is the rename.
+      const baselineUsername = profile.username;
+      let normalizedUsername = baselineUsername;
+      let usernameChanged = false;
+      if (owner) {
+        normalizedUsername = normalizeProfileUsername(usernameDraft);
+        if (normalizedUsername.length === 0) {
+          setUsernameError('empty');
+          return;
+        }
+        if (!handleIsCanonical(normalizedUsername)) {
+          setUsernameError('invalid');
+          return;
+        }
+        setUsernameError(null);
+        usernameChanged = normalizedUsername !== baselineUsername;
+      }
       if (owner && usernameChanged) {
         try {
           const holder = await fetchHandleOwnership(normalizedUsername);
@@ -325,19 +337,6 @@ function ProfileHeader({
       };
       onProfileChange(next);
       setIsEditing(false);
-      if (owner && usernameChanged) {
-        try {
-          const status = await fetchFreenetIdentityStatus();
-          if (status !== null && status.authorId !== null) {
-            updateIdentityHandle(status.authorId, `@${next.username}`);
-            trace('profile', 'identity_handle_repinned', {});
-          }
-        } catch (error) {
-          trace('profile', 'identity_handle_repin_failed', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
       void shareProfile(next);
     } finally {
       setSaving(false);
@@ -481,7 +480,7 @@ function ProfileHeader({
                   </span>
                   <Input
                     id="profile-username"
-                    value={owner ? usernameDraft : profile.username}
+                    value={owner ? usernameDraft : display.handle.replace(/^@/, '') || profile.username}
                     readOnly={!owner}
                     aria-readonly={!owner}
                     data-locked={!owner ? 'true' : undefined}
@@ -522,7 +521,7 @@ function ProfileHeader({
             <div className="entei-profile-view">
               <div className="entei-profile-view-header">
                 <h1 id="profile-title" className="entei-profile-title">
-                  {profile.name}
+                  {display.name}
                 </h1>
                 <Button
                   type="button"
@@ -534,7 +533,7 @@ function ProfileHeader({
                   {t.editProfileShort}
                 </Button>
               </div>
-              <p className="entei-profile-handle">@{profile.username}</p>
+              <p className="entei-profile-handle">{display.handle}</p>
             </div>
           )}
         </div>
@@ -935,17 +934,39 @@ function ContentHistoryGrid({
 export default function ProfileDashboard() {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [profile, setProfile] = useState<LocalProfile>(() => readLocalProfile());
+  // Own author id + the profile contract's resolved display (the same
+  // `postDisplay`/`resolveAuthor` rule the feed cards use).
+  const [ownAuthorId, setOwnAuthorId] = useState<string | null>(null);
+  const [ownContractDisplay, setOwnContractDisplay] = useState<ProfileDisplay | null>(null);
   const [selectedHistoryRecord, setSelectedHistoryRecord] =
     useState<WatchHistoryRecord | null>(null);
 
   // Desktop: prefer the SQLite-backed profile row on mount. The synchronous
   // initializer above reads the localStorage cache so the first paint is
-  // instant; this hydration then reconciles to the DB value once it lands.
+  // instant; this hydration then reconciles to the profile contract value
+  // (the single source of truth for display name / @handle). The local
+  // username is only a cache and is synced from the contract handle here.
   useEffect(() => {
     let cancelled = false;
-    void loadLocalProfile().then((hydrated) => {
+    void (async () => {
+      const hydrated = await loadLocalProfile();
       if (!cancelled) setProfile(hydrated);
-    });
+      try {
+        const status = await fetchFreenetIdentityStatus();
+        const authorId = status?.authorId ?? null;
+        if (cancelled) return;
+        setOwnAuthorId(authorId);
+        if (authorId === null) return;
+        await hydrateLocalProfileFromFreenet(authorId);
+        if (cancelled) return;
+        setProfile(readLocalProfile());
+        const resolved = await loadFeedProfiles([authorId]);
+        if (cancelled) return;
+        setOwnContractDisplay(resolved.get(authorId) ?? null);
+      } catch {
+        // Identity/profile unavailable: keep the local cache as it is.
+      }
+    })();
     return () => {
       cancelled = true;
     };
@@ -961,10 +982,30 @@ export default function ProfileDashboard() {
   }, []);
 
   const t = getDictionary(locale).profile;
+  // The SAME resolver the feed cards use: the profile contract's display wins,
+  // otherwise the local cache (which is synced from the contract) normalised
+  // through the same rule.
+  const profiles = new Map<string, ProfileDisplay>();
+  if (ownAuthorId !== null && ownContractDisplay !== null) {
+    profiles.set(ownAuthorId, ownContractDisplay);
+  }
+  const display = postDisplay(
+    {
+      authorId: ownAuthorId,
+      authorName: profile.name,
+      authorHandle: profile.username.length > 0 ? `@${profile.username}` : '',
+    },
+    profiles,
+  );
 
   return (
     <div className="entei-profile-root" data-testid="profile-dashboard">
-      <ProfileHeader profile={profile} t={t} onProfileChange={setProfile} />
+      <ProfileHeader
+        profile={profile}
+        display={display}
+        t={t}
+        onProfileChange={setProfile}
+      />
 
       <Tabs
         defaultValue="stats"

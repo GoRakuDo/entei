@@ -38,7 +38,7 @@ vi.mock('@/features/timeline/freenet-identity', () => ({
 
 const profileRuntime = vi.hoisted(() => ({
   hydrateLocalProfileFromFreenet: vi.fn(async (_authorId?: string | null) => false),
-  noteBundleProfileApplied: vi.fn(),
+  publishLocalProfileSafely: vi.fn(async () => false),
   serializeProfileSync: vi.fn(<T,>(run: () => Promise<T>) => run()),
   setProfilePublishedHook: vi.fn(),
   loadFeedProfiles: vi.fn(async (_authorIds: readonly string[]) =>
@@ -181,8 +181,65 @@ describe('TimelineFeed — author display resolves the account profile', () => {
 
     const row = rowFor('他人の投稿');
     expect(row.textContent).toContain('@peer_signed');
-    expect(row.textContent).not.toContain('Peer');
+    // The row's own display name is shown above the handle, never a duplicate
+    // `@handle` on both lines.
+    expect(
+      row.querySelector('.entei-timeline-author-name')?.textContent,
+    ).toBe('Peer');
+    expect(
+      row.querySelector('.entei-timeline-author-handle')?.textContent,
+    ).toBe('@peer_signed');
     expect(avatarSrc(row)).toBe('/avatars/3.webp');
+  });
+
+  it('does not repeat the @handle on the name line when an own post has no fetched profile', async () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    // Wire echo of our own post (signed authorName is the handle) and no profile
+    // resolved yet: the name line must be the bare username, not `@handle`
+    // duplicated above the `@handle` meta line.
+    storePost({
+      authorId: SELF,
+      authorName: '@yosiakefas',
+      authorHandle: '@yosiakefas',
+      message: '自分の投稿',
+    });
+
+    render(<TimelineFeed />);
+    await screen.findByText('自分の投稿');
+
+    await waitFor(() => {
+      const row = rowFor('自分の投稿');
+      expect(
+        row.querySelector('.entei-timeline-author-name')?.textContent,
+      ).toBe('yosiakefas');
+      expect(
+        row.querySelector('.entei-timeline-author-handle')?.textContent,
+      ).toBe('@yosiakefas');
+      expect(row.textContent).not.toContain('@@');
+    });
+  });
+
+  it('shows the own display name and handle without duplication when the profile is unresolved', async () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    storePost({
+      authorId: SELF,
+      authorName: 'Yoshia Kefasu',
+      authorHandle: '@yosiakefas',
+      message: '自分のローカル投稿',
+    });
+
+    render(<TimelineFeed />);
+    await screen.findByText('自分のローカル投稿');
+
+    await waitFor(() => {
+      const row = rowFor('自分のローカル投稿');
+      expect(
+        row.querySelector('.entei-timeline-author-name')?.textContent,
+      ).toBe('Yoshia Kefasu');
+      expect(
+        row.querySelector('.entei-timeline-author-handle')?.textContent,
+      ).toBe('@yosiakefas');
+    });
   });
 
   it('shows the account profile or signed handle — never a legacy Kitsune local placeholder', async () => {

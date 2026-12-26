@@ -26,16 +26,18 @@ function harness(options: {
     fetchedAt?: number;
   } | null;
   avatar?: string | null;
-  pinnedHandle?: string | null;
   shouldResetAvatar?: boolean;
   localAvatarEditedAt?: number;
   unpublishedLocalEdits?: boolean | (() => boolean);
   onResolveDisplay?: () => void;
 }) {
-  const applied: Array<
-    | { kind: 'profile'; name: string; username: string; bio?: string; avatar?: string }
-    | { kind: 'handle'; handle: string }
-  > = [];
+  const applied: Array<{
+    kind: 'profile';
+    name: string;
+    username: string;
+    bio?: string;
+    avatar?: string;
+  }> = [];
   const traces: string[] = [];
   const isUnpublished = (): boolean =>
     typeof options.unpublishedLocalEdits === 'function'
@@ -57,10 +59,6 @@ function harness(options: {
       applied.push({ kind: 'profile', ...update });
     },
     hasUnpublishedLocalEdits: isUnpublished,
-    readPinnedHandle: () => options.pinnedHandle ?? null,
-    updatePinnedHandle: (_authorId: string, handle: string) => {
-      applied.push({ kind: 'handle', handle });
-    },
     shouldResetAvatar: () => options.shouldResetAvatar ?? false,
     localAvatarEditedAt: () => options.localAvatarEditedAt ?? 0,
     bundledAvatar: () => BUNDLED,
@@ -75,7 +73,6 @@ describe('hydrateOwnLocalProfile', () => {
       authorId: 'SELF',
       display: { name: 'Yosia', handle: '@yosiakefas', bio: 'learning Japanese', hasAvatar: true },
       avatar: 'data:image/png;base64,AAAA',
-      pinnedHandle: '@yosiakefas',
     });
 
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
@@ -97,7 +94,6 @@ describe('hydrateOwnLocalProfile', () => {
       authorId: 'SELF',
       display: { name: 'Yosia', handle: '@yosiakefas', bio: 'bio', hasAvatar: true },
       avatar: null,
-      pinnedHandle: '@yosiakefas',
     });
 
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
@@ -111,7 +107,6 @@ describe('hydrateOwnLocalProfile', () => {
       authorId: 'SELF',
       display: { name: 'Kitsune-LJSV', handle: '@yosiakefas', bio: 'bio', hasAvatar: true },
       avatar: null,
-      pinnedHandle: '@yosiakefas',
     });
 
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
@@ -128,26 +123,6 @@ describe('hydrateOwnLocalProfile', () => {
     const noProfile = harness({ authorId: 'SELF', display: null });
     expect(await hydrateOwnLocalProfile(noProfile.deps)).toBe(false);
     expect(noProfile.applied).toEqual([]);
-  });
-
-  it('syncs the pinned identity handle when another device renamed the account', async () => {
-    const { deps, applied } = harness({
-      authorId: 'SELF',
-      display: { name: 'Yosia', handle: '@new_name', bio: '', hasAvatar: true },
-      avatar: null,
-      pinnedHandle: '@old_name',
-    });
-    expect(await hydrateOwnLocalProfile(deps)).toBe(true);
-    expect(applied).toContainEqual({ kind: 'handle', handle: '@new_name' });
-
-    // Same pin → no redundant repin.
-    const same = harness({
-      authorId: 'SELF',
-      display: { name: 'Yosia', handle: '@new_name', bio: '', hasAvatar: true },
-      pinnedHandle: '@new_name',
-    });
-    expect(await hydrateOwnLocalProfile(same.deps)).toBe(true);
-    expect(same.applied.some((entry) => entry.kind === 'handle')).toBe(false);
   });
 
   it('mirrors an empty account bio (so a save cannot wipe it) and a non-empty one', async () => {
@@ -184,7 +159,6 @@ describe('hydrateOwnLocalProfile', () => {
       display: { name: 'Yosia', handle: '@yosia', bio: '', hasAvatar: false },
       avatar: null,
       shouldResetAvatar: true,
-      pinnedHandle: '@yosia',
     });
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
     expect(applied).toContainEqual({
@@ -201,7 +175,6 @@ describe('hydrateOwnLocalProfile', () => {
       display: { name: 'Yosia', handle: '@yosia', bio: '', hasAvatar: false },
       avatar: null,
       shouldResetAvatar: false,
-      pinnedHandle: '@yosia',
     });
     expect(await hydrateOwnLocalProfile(protectedRun.deps)).toBe(true);
     expect(protectedRun.applied).toEqual([
@@ -215,7 +188,6 @@ describe('hydrateOwnLocalProfile', () => {
       display: { name: 'Yosia', handle: '@yosia', bio: '' },
       avatar: null,
       shouldResetAvatar: true,
-      pinnedHandle: '@yosia',
     });
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
     expect(applied).toEqual([
@@ -228,7 +200,6 @@ describe('hydrateOwnLocalProfile', () => {
       authorId: 'SELF',
       display: { name: 'Old Account Name', handle: '@old_handle', bio: 'old bio', hasAvatar: true },
       avatar: 'data:image/png;base64,AAAA',
-      pinnedHandle: '@old_handle',
       unpublishedLocalEdits: true,
     });
     // Hydration must skip entirely: local edits win until they are published.
@@ -243,7 +214,6 @@ describe('hydrateOwnLocalProfile', () => {
       authorId: 'SELF',
       display: { name: 'Old Account', handle: '@old', bio: 'old bio', hasAvatar: true },
       avatar: 'data:image/png;base64,AAAA',
-      pinnedHandle: '@old',
       unpublishedLocalEdits: () => dirty,
       onResolveDisplay: () => {
         // A local save happens while the account profile is being resolved.
@@ -253,17 +223,6 @@ describe('hydrateOwnLocalProfile', () => {
     expect(await hydrateOwnLocalProfile(deps)).toBe(false);
     expect(applied).toEqual([]);
     expect(traces).toEqual(['freenet_profile_hydration_skipped_unpublished']);
-  });
-
-  it('normalizes the account username when syncing the pin', async () => {
-    const { deps, applied } = harness({
-      authorId: 'SELF',
-      display: { name: 'Yosia', handle: '@New_Name', bio: '', hasAvatar: true },
-      pinnedHandle: '@old',
-    });
-    expect(await hydrateOwnLocalProfile(deps)).toBe(true);
-    expect(applied).toContainEqual({ kind: 'handle', handle: '@new_name' });
-    expect(applied[0]).toMatchObject({ kind: 'profile', username: 'new_name' });
   });
 
   it('keeps the local avatar when the local edit is newer than the account row (shared avatar branch)', async () => {
@@ -277,7 +236,6 @@ describe('hydrateOwnLocalProfile', () => {
         fetchedAt: 1_000,
       },
       avatar: 'data:image/png;base64,ACCOUNT',
-      pinnedHandle: '@yosia',
       localAvatarEditedAt: 2_000,
     });
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
@@ -298,7 +256,6 @@ describe('hydrateOwnLocalProfile', () => {
         fetchedAt: 3_000,
       },
       avatar: 'data:image/png;base64,ACCOUNT',
-      pinnedHandle: '@yosia',
       localAvatarEditedAt: 2_000,
     });
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
@@ -323,7 +280,6 @@ describe('hydrateOwnLocalProfile', () => {
         hasAvatar: false,
         fetchedAt: 1_000,
       },
-      pinnedHandle: '@yosia',
       shouldResetAvatar: true,
       localAvatarEditedAt: 2_000,
     });

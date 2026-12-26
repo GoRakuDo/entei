@@ -20,8 +20,10 @@ import {
   isCachedProfileStale,
   parseFreenetProfile,
   parseFreenetProfileState,
+  normalizeProfileDisplay,
   postDisplay,
   profileDisplayFrom,
+  resolveAuthor,
   publicAvatarPayload,
   publishOwnProfile,
   resolveFeedProfiles,
@@ -31,12 +33,6 @@ import {
   type FreenetProfileConnection,
   type PublishOwnProfileDeps,
 } from '@/features/timeline/freenet-profile';
-import {
-  IDENTITY_HANDLE_STORAGE_KEY,
-  pinIdentityHandle,
-  resolveIdentityHandle,
-  updateIdentityHandle,
-} from '@/features/timeline/freenet-identity-handle';
 
 const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
 /** A valid base58 contract instance id (43–44 chars of the Bitcoin alphabet). */
@@ -112,16 +108,19 @@ describe('postDisplay', () => {
     authorHandle: '@peer',
   };
 
-  it('falls back to the signed handle when the profile is unknown', () => {
+  it('falls back to the signed handle when the profile is unknown (never duplicating the @)', () => {
     // The ACCOUNT profile (Freenet) is the only display-name source; otherwise
-    // the immutable signed handle is shown — never a local/legacy name.
+    // the immutable signed handle is shown — never a local/legacy name. The
+    // fallback NAME drops the leading `@` because the card already renders the
+    // `@handle` on its own line right below.
     expect(postDisplay(post, new Map())).toEqual({
-      name: '@peer',
+      name: 'peer',
       handle: '@peer',
     });
+    // A real signed display name stays as the name.
     expect(
       postDisplay({ authorName: 'Local', authorHandle: '@local' }, new Map()),
-    ).toEqual({ name: '@local', handle: '@local' });
+    ).toEqual({ name: 'Local', handle: '@local' });
   });
 
   it('uses the fetched Freenet profile when there is one', () => {
@@ -136,7 +135,7 @@ describe('postDisplay', () => {
 
   it('never applies another author profile', () => {
     const profiles = new Map([[AUTHOR, { name: 'Someone Else', handle: '@x' }]]);
-    expect(postDisplay(post, profiles).name).toBe('@peer');
+    expect(postDisplay(post, profiles).name).toBe('peer');
   });
 
   it('shows the account (Freenet) profile for our own post signed with an old handle', () => {
@@ -176,9 +175,10 @@ describe('postDisplay', () => {
       authorName: 'Kitsune-LJSV',
       authorHandle: '@yosiakefas',
     };
-    // No resolved profile → signed handle, not the legacy local name.
+    // No resolved profile → signed handle, not the legacy local name, and the
+    // name line carries no `@` (the handle line below already has it).
     expect(postDisplay(mine, new Map())).toEqual({
-      name: '@yosiakefas',
+      name: 'yosiakefas',
       handle: '@yosiakefas',
     });
     // A cached profile that itself carries a placeholder name is ignored too.
@@ -188,6 +188,18 @@ describe('postDisplay', () => {
         new Map([[AUTHOR, { name: 'Kitsune-LJSV', handle: '@yosiakefas' }]]),
       ),
     ).toEqual({ name: 'yosiakefas', handle: '@yosiakefas' });
+  });
+
+  it('keeps a real signed authorName as the fallback name (own post without a profile)', () => {
+    const mine = {
+      authorId: AUTHOR,
+      authorName: 'Yoshia Kefasu',
+      authorHandle: '@yosiakefas',
+    };
+    expect(postDisplay(mine, new Map())).toEqual({
+      name: 'Yoshia Kefasu',
+      handle: '@yosiakefas',
+    });
   });
 
   it('shows the same account profile for the same authorId on another device', () => {
@@ -206,9 +218,56 @@ describe('postDisplay', () => {
       ),
     ).toEqual({ name: 'Yosia', handle: '@yosiakefas' });
     expect(postDisplay(fromDeviceA, new Map())).toEqual({
-      name: '@yosiakefas',
+      name: 'yosiakefas',
       handle: '@yosiakefas',
     });
+  });
+});
+
+describe('resolveAuthor / normalizeProfileDisplay (single author resolution)', () => {
+  it('looks a profile up by authorId and normalizes name + handle', () => {
+    const profiles = new Map([
+      [AUTHOR, { name: '@Yosia', handle: 'yosiakefas' }],
+    ]);
+    expect(resolveAuthor(AUTHOR, profiles)).toEqual({
+      name: 'Yosia',
+      handle: '@yosiakefas',
+    });
+    expect(resolveAuthor('someone-else', profiles)).toBeNull();
+    expect(resolveAuthor(undefined, profiles)).toBeNull();
+  });
+
+  it('never lets a leading @ or a placeholder land in the display name', () => {
+    expect(normalizeProfileDisplay('@Yosia', '@yosiakefas')).toEqual({
+      name: 'Yosia',
+      handle: '@yosiakefas',
+    });
+    expect(normalizeProfileDisplay('Kitsune-LJSV', '@yosiakefas')).toEqual({
+      name: 'yosiakefas',
+      handle: '@yosiakefas',
+    });
+    expect(normalizeProfileDisplay('', 'yosiakefas')).toEqual({
+      name: 'yosiakefas',
+      handle: '@yosiakefas',
+    });
+  });
+
+  it('resolves the profile screen and a post card through the same lookup', () => {
+    // The profile screen renders `postDisplay` of the own row with the same
+    // profiles map the feed uses: both must show the identical name + handle.
+    const profiles = new Map([
+      [AUTHOR, { name: '@Yoshia Kefasu', handle: 'yosiakefas' }],
+    ]);
+    const card = postDisplay(
+      { authorId: AUTHOR, authorName: '@yosiakefas', authorHandle: '@yosiakefas' },
+      profiles,
+    );
+    const profileScreen = postDisplay(
+      { authorId: AUTHOR, authorName: 'Yoshia Kefasu', authorHandle: '@yoshia_kefasu' },
+      profiles,
+    );
+    expect(card).toEqual({ name: 'Yoshia Kefasu', handle: '@yosiakefas' });
+    expect(profileScreen).toEqual(card);
   });
 });
 
@@ -644,7 +703,6 @@ describe('publishOwnProfile', () => {
       storeProfile: async (row) => {
         stored.push(row);
       },
-      resolveHandle: (authorId, candidate) => `${candidate}|${authorId}`,
       trace: (event) => traces.push(event),
       now: () => now,
     };
@@ -666,8 +724,8 @@ describe('publishOwnProfile', () => {
     expect(h.signed).toHaveLength(1);
     // Version = cached + 1: the contract refuses an equal or lower one.
     expect(h.signed[0]?.version).toBe(3);
-    // The handle is the one PINNED to the identity, not the profile's name.
-    expect(h.signed[0]?.handle).toBe('@yosia|' + AUTHOR);
+    // The handle is the profile contract's handle, passed through normalized.
+    expect(h.signed[0]?.handle).toBe('@yosia');
     // A bundled avatar path is not shared (it is a local file, not bytes).
     expect(h.signed[0]?.avatar).toBeNull();
     expect(h.published).toHaveLength(1);
@@ -677,29 +735,19 @@ describe('publishOwnProfile', () => {
     expect(h.traces).toContain('freenet_profile_publish');
   });
 
-  it('publishes the handle currently pinned to the identity (a rename repins it)', async () => {
-    // Onboarding pins `@old`; the profile editor repins `@new` on a rename, so
-    // the published profile must carry the new name (not the orphaned claim).
-    try {
-      pinIdentityHandle(AUTHOR, '@old');
-      updateIdentityHandle(AUTHOR, '@new');
-      const h = harness();
-      h.deps.resolveHandle = (authorId, candidate) =>
-        resolveIdentityHandle(authorId, candidate);
-      const signedInputs: Array<{ handle: string }> = [];
-      h.deps.signProfile = async (input) => {
-        signedInputs.push({ handle: input.handle });
-        return profile({ version: input.version, handle: input.handle });
-      };
+  it('publishes the profile handle it is given (the profile contract is the only handle source)', async () => {
+    const h = harness();
+    const signedInputs: Array<{ handle: string }> = [];
+    h.deps.signProfile = async (input) => {
+      signedInputs.push({ handle: input.handle });
+      return profile({ version: input.version, handle: input.handle });
+    };
 
-      expect(await publishOwnProfile({ ...input, handle: '@old' }, h.deps)).toBe(
-        'published',
-      );
-      expect(signedInputs[0]?.handle).toBe('@new');
-      expect(h.published[0]?.profile.handle).toBe('@new');
-    } finally {
-      localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
-    }
+    expect(await publishOwnProfile({ ...input, handle: 'renamed' }, h.deps)).toBe(
+      'published',
+    );
+    expect(signedInputs[0]?.handle).toBe('@renamed');
+    expect(h.published[0]?.profile.handle).toBe('@renamed');
   });
 
   it('starts at version 1 when nothing is cached and the contract is empty', async () => {

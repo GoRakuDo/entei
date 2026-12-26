@@ -16,7 +16,6 @@ import {
   clampTimelineMessage,
   createTimelineComment,
   createTimelinePost,
-  deriveHandle,
   formatMetricCount,
   formatRelativeTime,
   mergeTimelinePosts,
@@ -141,20 +140,6 @@ describe('createTimelineComment', () => {
     const first = createTimelineComment('seed-1', 'one', author, 1_700_000_000_000);
     const second = createTimelineComment('seed-1', 'two', author, 1_700_000_000_000);
     expect(first?.id).not.toBe(second?.id);
-  });
-});
-
-describe('deriveHandle', () => {
-  it('slugifies the profile name into a lowercase handle', () => {
-    expect(deriveHandle('Kitsune-A9K2')).toBe('@kitsune_a9k2');
-  });
-
-  it('keeps non-latin letters', () => {
-    expect(deriveHandle('キツネ A9')).toBe('@キツネ_a9');
-  });
-
-  it('falls back to @entei when the name has no usable characters', () => {
-    expect(deriveHandle('   ')).toBe('@entei');
   });
 });
 
@@ -501,5 +486,18 @@ describe('dev-only seeds', () => {
     // The seed constants stay in code; `timelineSeedsEnabled()` is the single
     // switch the feed consults before merging them (likes, replies and posts).
     expect(timelineSeedsEnabled()).toBe(false);
+  });
+});
+
+describe('local row authorId retention', () => {
+  it('keeps the owner authorId on a locally created post and reply', () => {
+    const author = { name: 'Yoshia Kefasu', handle: '@yosiakefas', avatar: '/avatars/1.webp' };
+    const post = createTimelinePost('hello', { ...author, authorId: 'SELF_ID' });
+    expect(post?.authorId).toBe('SELF_ID');
+    const reply = createTimelineComment('local-1', 'hi', { ...author, authorId: 'SELF_ID' });
+    expect(reply?.authorId).toBe('SELF_ID');
+    // Without an identity tag the field stays absent (never an empty string).
+    expect(createTimelinePost('hello', author)?.authorId).toBeUndefined();
+    expect(createTimelineComment('local-1', 'hi', author)?.authorId).toBeUndefined();
   });
 });

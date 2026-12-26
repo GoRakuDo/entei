@@ -192,58 +192,71 @@ export function parseFreenetProfileState(
 /* Display + cache rules (pure)                                             */
 /* ------------------------------------------------------------------------ */
 
-/** The display fields a fetched profile contributes. */
-export function profileDisplayFrom(profile: FreenetProfile): ProfileDisplay {
-  const handle = profile.handle.startsWith('@')
-    ? profile.handle
-    : `@${profile.handle}`;
-  // A profile without a display name falls back to its USERNAME without the
-  // leading `@`: an empty name would render as a nameless card, while an
-  // `@handle` copied into the display name would be saved by hydration as a
-  // name that starts with `@` (and then published back as one).
-  const trimmedName = profile.display_name.trim();
-  const name = trimmedName.length > 0 ? trimmedName : handle.slice(1);
-  return { name, handle };
+/** `@handle` → the normalized slug stored as the local profile username. */
+export function profileHandleSlug(handle: string | null | undefined): string {
+  const raw = (handle ?? '').trim().replace(/^@+/, '');
+  if (raw.length === 0) return '';
+  return normalizeProfileUsername(raw) || raw;
 }
 
 /**
- * What to show for one post.
- *
- * The signed `handle`/name inside a post are IMMUTABLE — they are part of what
- * the contract verifies — and the ACCOUNT profile (Freenet) is the single
- * source of truth for display name/username. The local device profile is only
- * a cache and is NEVER used as an author name (a device with an empty or legacy
- * `Kitsune-XXXX` local profile must still show the account's real name):
- *
- * 1. the author's fetched/cached Freenet profile (`display_name` + `@handle`),
- * 2. otherwise the post's own signed `handle` (the immutable `@username`).
- *
- * A placeholder or empty display name from any source is ignored so a legacy
- * random name (`Kitsune-XXXX`) can never surface as an author name.
+ * THE single display rule for an author's name + handle: a leading `@` never
+ * lands in the display name (the card and the profile screen render the name
+ * and the `@handle` on two lines), and a placeholder (`Kitsune-XXXX`) or empty
+ * name falls back to the bare handle username.
+ */
+export function normalizeProfileDisplay(
+  name: string | null | undefined,
+  handle: string | null | undefined,
+): ProfileDisplay {
+  const trimmedHandle = (handle ?? '').trim();
+  const handleOut =
+    trimmedHandle.length === 0
+      ? ''
+      : trimmedHandle.startsWith('@')
+        ? trimmedHandle
+        : `@${trimmedHandle}`;
+  const slug = trimmedHandle.replace(/^@+/, '');
+  const rawName = (name ?? '').trim().replace(/^@+/, '');
+  const nameOut = !isPlaceholderProfileName(rawName) ? rawName : slug;
+  return { name: nameOut, handle: handleOut };
+}
+
+/** The display fields a fetched profile contributes. */
+export function profileDisplayFrom(profile: FreenetProfile): ProfileDisplay {
+  return normalizeProfileDisplay(profile.display_name, profile.handle);
+}
+
+/**
+ * `authorId → profile` — the ONE lookup every author display goes through
+ * (post cards, thread rows, profile screen). Returns the normalized display
+ * for a known profile, or `null` when this author has no resolved profile yet.
+ */
+export function resolveAuthor(
+  authorId: string | null | undefined,
+  profiles: ReadonlyMap<string, ProfileDisplay>,
+): ProfileDisplay | null {
+  if (typeof authorId !== 'string' || authorId.length === 0) return null;
+  const known = profiles.get(authorId);
+  if (known === undefined) return null;
+  return normalizeProfileDisplay(known.name, known.handle);
+}
+
+/**
+ * What to show for one post: `resolveAuthor` for a known profile, otherwise
+ * the post's own signed values normalized through the same display rule
+ * (the account profile is the single source of truth; a device with an empty
+ * or legacy `Kitsune-XXXX` local profile still shows the account's real name).
  */
 export function postDisplay(
   post: { authorId?: string | null; authorName: string; authorHandle: string },
   profiles: ReadonlyMap<string, ProfileDisplay>,
 ): ProfileDisplay {
-  const authorId = post.authorId;
-  if (typeof authorId === 'string') {
-    const known = profiles.get(authorId);
-    if (known !== undefined) {
-      if (!isPlaceholderProfileName(known.name)) return known;
-      // A known profile whose display name is a legacy placeholder still has
-      // the account's current handle. Keep it instead of falling back to the
-      // post's immutable (possibly old, pre-rename) signed handle.
-      const handle =
-        known.handle.trim().length > 0 ? known.handle.trim() : post.authorHandle;
-      if (handle.length > 0) {
-        // Keep the name aligned with the empty-display-name fallback (bare
-        // username, no `@`); the handle keeps its `@`.
-        return { name: handle.replace(/^@/, ''), handle };
-      }
-    }
-  }
-  const handle = post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
-  return { name: handle, handle };
+  const known = resolveAuthor(post.authorId, profiles);
+  if (known !== null && known.handle.length > 0) return known;
+  const handle =
+    post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
+  return normalizeProfileDisplay(post.authorName, handle);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -276,12 +289,8 @@ export function accountProfileName(
   displayName: string,
   handle: string,
 ): { name: string; username: string } {
-  const rawUsername = handle.trim().replace(/^@/, '');
-  const username = normalizeProfileUsername(rawUsername) || rawUsername;
-  const trimmedName = displayName.trim().replace(/^@/, '');
-  const accountName = isPlaceholderProfileName(trimmedName) ? '' : trimmedName;
-  const name = accountName.length > 0 ? accountName : username;
-  return { name, username };
+  const display = normalizeProfileDisplay(displayName, handle);
+  return { name: display.name, username: profileHandleSlug(handle) || display.handle };
 }
 
 /**
@@ -787,12 +796,6 @@ export interface PublishOwnProfileDeps {
   cachedVersion: (authorId: string) => Promise<number | null>;
   /** Persist the state that was just published (its avatar included). */
   storeProfile: (row: CachedFreenetProfile, profile: FreenetProfile) => Promise<void>;
-  /**
-   * The handle pinned to this identity — the one it currently signs with. It
-   * follows an explicit profile rename (see `updateIdentityHandle`), so it is
-   * never a freshly derived name.
-   */
-  resolveHandle: (authorId: string | null, candidate: string) => string;
   trace: (event: string, data?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -883,7 +886,10 @@ export async function publishOwnProfile(
   const cached = await deps.cachedVersion(status.authorId);
   const version = Math.max(contractVersion ?? 0, cached ?? 0) + 1;
   const avatar = publicAvatarPayload(input.avatar);
-  const handle = deps.resolveHandle(status.authorId, input.handle);
+  // The profile contract is the single source of truth for the handle: the
+  // caller passes the current profile handle (`@username`) verbatim.
+  const normalizedHandle = normalizeProfileDisplay(input.name, input.handle);
+  const handle = normalizedHandle.handle.length > 0 ? normalizedHandle.handle : input.handle.trim();
   const signed = await deps.signProfile(
     {
       handle,

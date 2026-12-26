@@ -7,7 +7,8 @@
  * - wire parse/encode is fail-closed (a bundle the contract would reject is
  *   dropped),
  * - the next version is `max(contract, local) + 1`,
- * - a verified GET reflects the bundle locally (profile / likes / posts),
+ * - a verified GET reflects the bundle locally (likes / posts only — the
+ *   profile contract is the single profile source),
  * - the publish sign input matches the contract fields and `freenet_person_sign_bundle`
  *   parameter names, and a failed GET abandons the publish,
  * - every failure is fail-soft (traced, never thrown).
@@ -20,7 +21,6 @@ import {
   buildPersonBundleSignInput,
   bundleLikesView,
   bundlePostFromWire,
-  bundleProfileUpdate,
   bundleToFreenetPosts,
   canonicalBundleLikeIds,
   encodePersonBundleState,
@@ -40,10 +40,6 @@ import {
   type PersonBundleState,
 } from '@/features/timeline/person-bundle';
 import type { FreenetProfileConnection } from '@/features/timeline/freenet-profile';
-import {
-  hasAppliedBundleProfile,
-  noteBundleProfileApplied,
-} from '@/features/timeline/freenet-profile-runtime';
 import type { FreenetPost } from '@/features/timeline/freenet-timeline';
 import {
   noteOwnLikedPostIds,
@@ -366,41 +362,19 @@ describe('buildPersonBundleSignInput', () => {
 /* ------------------------------------------------------------------------ */
 
 function applyDeps(overrides: Partial<PersonBundleApplyDeps> = {}) {
-  const profiles: Array<Record<string, unknown>> = [];
-  const handles: Array<[string, string]> = [];
   const events: string[] = [];
-  const recorded: number[] = [];
   const deps: PersonBundleApplyDeps = {
-    hasUnpublishedLocalEdits: () => false,
-    localAvatarEditedAt: () => 0,
-    shouldResetAvatar: () => true,
-    bundledAvatar: () => '/avatars/1.webp',
     isStaleBundle: () => false,
-    applyProfile: (update) => profiles.push(update),
-    updatePinnedHandle: (id, handle) => handles.push([id, handle]),
-    recordAppliedBundle: (appliedBundle) => recorded.push(appliedBundle.bundle_version),
     trace: (event) => events.push(event),
     ...overrides,
   };
-  return { deps, profiles, handles, events, recorded };
+  return { deps, events };
 }
 
 describe('applyOwnPersonBundle (GET → reflect)', () => {
-  it('applies profile, pins handle, reflects likes and posts', () => {
-    const { deps, profiles, handles, events, recorded } = applyDeps();
+  it('reflects likes and posts and NEVER reads the bundle profile/handle', () => {
+    const { deps, events } = applyDeps();
     const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
-    expect(applied.appliedProfile).toBe(true);
-    expect(profiles).toEqual([
-      {
-        name: 'Yosia',
-        username: 'yosia',
-        bio: 'learning Japanese',
-        // The box shares no avatar and the local picture is not newer.
-        avatar: '/avatars/1.webp',
-      },
-    ]);
-    expect(handles).toEqual([[AUTHOR, '@yosia']]);
-    expect(recorded).toEqual([3]);
     // Reflection-only: no pubkey/sig (it is NOT a v3 LikeSet).
     expect(applied.stale).toBe(false);
     expect(applied.likes).toEqual({
@@ -412,113 +386,19 @@ describe('applyOwnPersonBundle (GET → reflect)', () => {
     expect(applied.likes !== null && 'sig' in applied.likes).toBe(false);
     expect(applied.likes !== null && 'pubkey' in applied.likes).toBe(false);
     expect(applied.posts).toEqual(bundleToFreenetPosts(bundle()));
-    expect(events).toContain('person_bundle_profile_applied');
-  });
-
-  it('includes the shared avatar as a data URL when present and fresh', () => {
-    const withAvatar = bundle({
-      profile: {
-        display_name: 'Yosia',
-        bio: '',
-        avatar: AVATAR_B64,
-        avatar_mime: 'image/webp',
-      },
-    });
-    expect(
-      bundleProfileUpdate(withAvatar, {
-        localAvatarEditedAt: () => 0,
-        shouldResetAvatar: () => true,
-        bundledAvatar: () => '/avatars/1.webp',
-      }),
-    ).toEqual({
-      name: 'Yosia',
-      username: 'yosia',
-      bio: '',
-      avatar: `data:image/webp;base64,${AVATAR_B64}`,
-    });
     expect(bundleLikesView(bundle(), AUTHOR).author).toBe(AUTHOR);
+    expect(events).not.toContain('person_bundle_profile_applied');
   });
 
-  it('does not roll back a newer local avatar edit (shared freshness guard)', () => {
-    const withAvatar = bundle({
-      updated_at: 1_000,
-      profile: {
-        display_name: 'Yosia',
-        bio: '',
-        avatar: AVATAR_B64,
-        avatar_mime: 'image/webp',
-      },
-    });
-    const older = bundleProfileUpdate(withAvatar, {
-      localAvatarEditedAt: () => 2_000,
-      shouldResetAvatar: () => true,
-      bundledAvatar: () => '/avatars/1.webp',
-    });
-    expect(older).not.toBeNull();
-    expect(older?.avatar).toBeUndefined();
-
-    // The box shares no avatar: reset to bundled only when allowed.
-    const noAvatar = bundle({ updated_at: 3_000 });
-    expect(
-      bundleProfileUpdate(noAvatar, {
-        localAvatarEditedAt: () => 2_000,
-        shouldResetAvatar: () => true,
-        bundledAvatar: () => '/avatars/1.webp',
-      })?.avatar,
-    ).toBe('/avatars/1.webp');
-    expect(
-      bundleProfileUpdate(noAvatar, {
-        localAvatarEditedAt: () => 2_000,
-        shouldResetAvatar: () => false,
-        bundledAvatar: () => '/avatars/1.webp',
-      })?.avatar,
-    ).toBeUndefined();
-  });
-
-  it('never saves a placeholder display name (falls back to the username)', () => {
-    const placeholder = bundle({
-      profile: {
-        display_name: 'Kitsune-A9K2',
-        bio: '',
-        avatar: null,
-        avatar_mime: '',
-      },
-    });
-    const update = bundleProfileUpdate(placeholder, {
-      localAvatarEditedAt: () => 0,
-      shouldResetAvatar: () => true,
-      bundledAvatar: () => '/avatars/1.webp',
-    });
-    expect(update?.name).toBe('yosia');
-    expect(update?.username).toBe('yosia');
-  });
-
-  it('skips EVERYTHING for a stale bundle (profile, pin, likes, posts)', () => {
-    const { deps, profiles, handles, recorded, events } = applyDeps({
+  it('skips EVERYTHING for a stale bundle (likes and posts)', () => {
+    const { deps, events } = applyDeps({
       isStaleBundle: () => true,
     });
     const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
-    expect(applied.appliedProfile).toBe(false);
     expect(applied.stale).toBe(true);
     expect(applied.likes).toBeNull();
     expect(applied.posts).toEqual([]);
-    expect(profiles).toEqual([]);
-    expect(handles).toEqual([]);
-    expect(recorded).toEqual([]);
     expect(events).toContain('person_bundle_skipped_stale');
-  });
-
-  it('keeps unpublished local edits and still reflects likes/posts', () => {
-    const { deps, profiles, events } = applyDeps({
-      hasUnpublishedLocalEdits: () => true,
-    });
-    const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
-    expect(profiles).toEqual([]);
-    expect(applied.appliedProfile).toBe(false);
-    expect(events).toContain('person_bundle_profile_skipped_unpublished');
-    expect(applied.stale).toBe(false);
-    expect(applied.likes?.liked_post_ids).toEqual([POST_ID_A]);
-    expect(applied.posts).toHaveLength(1);
   });
 });
 
@@ -792,12 +672,13 @@ describe('publishOwnPersonBundleWith', () => {
     });
     const { value, signedInputs, publishedPayloads } = deps({
       getState: async () => ({ ok: true, state: encodeText(currentBox) }),
-      // Partial local snapshot: no posts/likes/backup, empty handle/discord/bio.
+      // Partial local snapshot: no posts/likes/backup; the handle/profile mirror
+      // comes from the local profile only — never from the box.
       collect: async () => ({
-        handle: '',
+        handle: '@local_only',
         discordId: '',
         identityBackup: null,
-        profile: { displayName: 'Yosia', bio: '', avatar: null, avatarMime: '' },
+        profile: { displayName: 'Local Name', bio: 'local bio', avatar: null, avatarMime: '' },
         likedPostIds: [],
         posts: [],
       }),
@@ -808,9 +689,11 @@ describe('publishOwnPersonBundleWith', () => {
     expect(input.posts.map((item) => item.id)).toEqual([OTHER_POST_ID, POST_ID_A]);
     expect(input.likes.liked_post_ids).toEqual([POST_ID_A, POST_ID_B]);
     expect(input.identityBackup).toBe(BACKUP);
-    expect(input.handle).toBe('@yosia');
+    // The box's own handle/profile copy is NOT a profile source.
+    expect(input.handle).toBe('@local_only');
+    expect(input.profile.display_name).toBe('Local Name');
+    expect(input.profile.bio).toBe('local bio');
     expect(input.discordId).toBe('80351110224678912');
-    expect(input.profile.bio).toBe('learning Japanese');
     expect(publishedPayloads).toHaveLength(1);
   });
 
@@ -944,15 +827,5 @@ describe('PersonBundleClient', () => {
     expect(await client.getBundleState(INSTANCE)).toEqual({ ok: false });
     expect(await client.getBundle(INSTANCE)).toBeNull();
     expect(await client.publishBundle(INSTANCE, bundle())).toBe(false);
-  });
-});
-
-describe('bundle-applied skip (profile hydration)', () => {
-  it('is bound to the author id, so another identity restored in the same session is not skipped', () => {
-    expect(hasAppliedBundleProfile(AUTHOR)).toBe(false);
-    noteBundleProfileApplied(AUTHOR);
-    expect(hasAppliedBundleProfile(AUTHOR)).toBe(true);
-    expect(hasAppliedBundleProfile('another-author')).toBe(false);
-    expect(hasAppliedBundleProfile(null)).toBe(false);
   });
 });
