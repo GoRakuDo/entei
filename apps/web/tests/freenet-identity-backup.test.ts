@@ -510,3 +510,23 @@ describe('FreenetIdentityBackupClient', () => {
     }
   });
 });
+
+describe('flow-start owner is the sign guard (no re-read before signing)', () => {
+  it('passes the owner resolved at flow start even if the identity switches mid-flow', async () => {
+    let ownerCalls = 0;
+    const expected: string[] = [];
+    const { deps } = publishDeps(null, {
+      ownOwnerId: async () => {
+        ownerCalls += 1;
+        return ownerCalls === 1 ? OWNER : 'switched-identity-id';
+      },
+      signBackup: async (_discordId, blob, version, updatedAt, expectedAuthorId) => {
+        expected.push(expectedAuthorId);
+        return backupState({ blob, version, updated_at: updatedAt });
+      },
+    });
+    const outcome = await publishIdentityBackupWith(DISCORD, deps);
+    expect(outcome.status).toBe('published');
+    expect(expected).toEqual([OWNER]);
+  });
+});

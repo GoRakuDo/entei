@@ -220,10 +220,22 @@ export interface HandleFlowDeps {
   instanceIdFor: (handle: string) => Promise<string | null>;
   /** The unlocked identity's id (`freenet_identity_status.authorId`), or null. */
   ownOwnerId: () => Promise<string | null>;
-  /** `freenet_handle_sign_claim` — Rust signs, JS only forwards. */
-  signClaim: (handle: string, claimedAt: number) => Promise<FreenetHandleState | null>;
-  /** `freenet_handle_sign_release` — Rust signs. */
-  signRelease: (handle: string, claimedAt: number) => Promise<FreenetHandleState | null>;
+  /**
+   * `freenet_handle_sign_claim` — Rust signs, JS only forwards.
+   * `expectedAuthorId` is the owner resolved at flow start (NOT re-read before
+   * signing): an identity switch mid-flow must make Rust refuse, not re-target.
+   */
+  signClaim: (
+    handle: string,
+    claimedAt: number,
+    expectedAuthorId: string,
+  ) => Promise<FreenetHandleState | null>;
+  /** `freenet_handle_sign_release` — Rust signs (same owner guard). */
+  signRelease: (
+    handle: string,
+    claimedAt: number,
+    expectedAuthorId: string,
+  ) => Promise<FreenetHandleState | null>;
   /** `freenet_handle_contract_wasm` — the code a PUT carries. */
   contractWasm: () => Promise<number[] | null>;
   getState: (instanceId: string) => Promise<FreenetHandleState | null>;
@@ -281,7 +293,7 @@ export async function claimHandleWith(
 
   // 2. Sign the claim with the unlocked seed (Rust owns the payload).
   const now = deps.now ?? Date.now;
-  const signed = await deps.signClaim(handle, now());
+  const signed = await deps.signClaim(handle, now(), owner);
   if (signed === null) {
     deps.trace('freenet_handle_sign_claim_failed', { handle });
     return { status: 'failed', reason: 'sign-failed' };
@@ -345,7 +357,7 @@ export async function releaseHandleWith(
   if (holder.owner !== owner) return { status: 'not-owner', owner: holder.owner };
 
   const now = deps.now ?? Date.now;
-  const signed = await deps.signRelease(handle, now());
+  const signed = await deps.signRelease(handle, now(), owner);
   if (signed === null) {
     deps.trace('freenet_handle_sign_release_failed', { handle });
     return { status: 'failed', reason: 'sign-failed' };

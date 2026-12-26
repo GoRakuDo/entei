@@ -96,10 +96,12 @@ function realDeps(): IdentityBackupFlowDeps & {
     instanceIdFor: identityBackupInstanceId,
     ownOwnerId,
     exportBlob: exportFreenetIdentityBackup,
-    signBackup: async (discordId, blob, version, updatedAt) => {
+    // The owner is the one resolved at flow start (passed in), never re-read
+    // here: re-reading would let an identity switch mid-flow turn the guard
+    // into a no-op.
+    signBackup: async (discordId, blob, version, updatedAt, expectedAuthorId) => {
       const baseArgs = { discordId, blob, version, updatedAt };
-      const expectedAuthorId = await ownOwnerId();
-      if (expectedAuthorId !== null && expectedAuthorId.length > 0) {
+      if (expectedAuthorId.length > 0) {
         try {
           const raw = await tracedInvoke('freenet_identity_backup_sign', {
             ...baseArgs,

@@ -502,3 +502,40 @@ describe('FreenetHandleClient', () => {
     expect(gets).toHaveLength(2);
   });
 });
+
+describe('flow-start owner is the sign guard (no re-read before signing)', () => {
+  it('passes the owner resolved at flow start even if the identity switches mid-flow', async () => {
+    // Claim: first owner read wins; a later read returns a different identity.
+    let claimOwnerCalls = 0;
+    const claimExpected: string[] = [];
+    const claimHarness = harness({
+      ownOwnerId: async () => {
+        claimOwnerCalls += 1;
+        return claimOwnerCalls === 1 ? OWNER : 'switched-identity-id';
+      },
+      signClaim: async (handle, _claimedAt, expectedAuthorId) => {
+        claimExpected.push(expectedAuthorId);
+        return state({ handle, owner: OWNER });
+      },
+    });
+    await claimHandleWith(HANDLE, claimHarness.deps);
+    expect(claimExpected).toEqual([OWNER]);
+
+    // Release: same guard with its own flow-start owner read.
+    let releaseOwnerCalls = 0;
+    const releaseExpected: string[] = [];
+    const releaseHarness = harness({
+      ownOwnerId: async () => {
+        releaseOwnerCalls += 1;
+        return releaseOwnerCalls === 1 ? OWNER : 'switched-identity-id';
+      },
+      getState: async () => state({ handle: HANDLE, owner: OWNER }),
+      signRelease: async (handle, _claimedAt, expectedAuthorId) => {
+        releaseExpected.push(expectedAuthorId);
+        return state({ handle, owner: OWNER, released: true });
+      },
+    });
+    await releaseHandleWith(HANDLE, releaseHarness.deps);
+    expect(releaseExpected).toEqual([OWNER]);
+  });
+});

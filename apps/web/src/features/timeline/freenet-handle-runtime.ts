@@ -129,19 +129,22 @@ function realDeps(): HandleFlowDeps {
   return {
     instanceIdFor: freenetHandleInstanceId,
     ownOwnerId,
-    signClaim: async (handle, claimedAt) =>
+    // The owner is the one resolved at flow start (passed in), never re-read
+    // here: re-reading would let an identity switch mid-flow turn the guard
+    // into a no-op.
+    signClaim: (handle, claimedAt, expectedAuthorId) =>
       signViaIpc(
         'freenet_handle_sign_claim',
         handle,
         claimedAt,
-        await ownOwnerId(),
+        expectedAuthorId,
       ),
-    signRelease: async (handle, claimedAt) =>
+    signRelease: (handle, claimedAt, expectedAuthorId) =>
       signViaIpc(
         'freenet_handle_sign_release',
         handle,
         claimedAt,
-        await ownOwnerId(),
+        expectedAuthorId,
       ),
     contractWasm: handleContractWasm,
     getState: (instanceId) => c.getHandleState(instanceId),

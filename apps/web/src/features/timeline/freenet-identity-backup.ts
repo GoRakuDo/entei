@@ -171,12 +171,17 @@ export interface IdentityBackupFlowDeps {
   ownOwnerId: () => Promise<string | null>;
   /** `freenet_identity_export_backup` — base64 of the encrypted identity.json. */
   exportBlob: () => Promise<string | null>;
-  /** `freenet_identity_backup_sign` — Rust signs. */
+  /**
+   * `freenet_identity_backup_sign` — Rust signs. `expectedAuthorId` is the
+   * owner resolved at flow start (NOT re-read before signing): an identity
+   * switch mid-flow must make Rust refuse, not re-target.
+   */
   signBackup: (
     discordId: string,
     blob: string,
     version: number,
     updatedAt: number,
+    expectedAuthorId: string,
   ) => Promise<FreenetIdentityBackupState | null>;
   /** `freenet_identity_backup_contract_wasm` — the code a PUT carries. */
   contractWasm: () => Promise<number[] | null>;
@@ -246,7 +251,7 @@ export async function publishIdentityBackupWith(
   }
 
   const now = deps.now ?? Date.now;
-  const signed = await deps.signBackup(discordId, blob, version, now());
+  const signed = await deps.signBackup(discordId, blob, version, now(), owner);
   if (signed === null) {
     deps.trace('freenet_identity_backup_sign_failed', { instanceId });
     return { status: 'failed', reason: 'sign-failed' };
