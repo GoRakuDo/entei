@@ -167,7 +167,7 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。タイムラインは parameters をシャード番号（空 = デフォルトシャード、`"0"`, `"1"` …）として使い、同じ WASM のまま複数インスタンス（シャード）に分散できる（`timeline-shards.ts` / §10.15）。
 
-**現在のキー（デフォルトシャード、parameters 空）: `DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk`**
+**現在のキー（デフォルトシャード、parameters 空）: `AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6`（shards: `0` = `7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM`, `1` = `5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX`。旧 `DYJf…`/`GT7n…`/`2cwE…` と `CW7m…`/`2FxSf…`/`Eype2…` は retired。）**
 
 シャード例: parameters `"0"` → `GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG`、`"1"` → `2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
 

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { ContractKey, type ResponseHandler } from '@freenetorg/freenet-stdlib';
 import {
+  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
   FREENET_TIMELINE_CONTRACT_ID,
   FREENET_TIMELINE_SHARD_CAPACITY,
   FREENET_TIMELINE_SHARD_IDS,
@@ -45,6 +46,7 @@ function makePost(over: Partial<FreenetPost> & { id: string }): FreenetPost {
     message: 'shard post',
     created_at: 1_766_100_000_000,
     parent: null,
+    comments_enabled: false,
     pubkey: 'aa'.repeat(38),
     sig: 'bb'.repeat(70),
     ...over,
@@ -83,10 +85,13 @@ describe('timeline shards — pure helpers', () => {
   it('pins the known shard labels in read/write order', () => {
     expect(FREENET_TIMELINE_SHARD_CAPACITY).toBe(200);
     expect(FREENET_TIMELINE_SHARD_IDS).toEqual({
-      '': 'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-      '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
-      '1': '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
+      '': 'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+      '0': '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
+      '1': '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
     });
+    expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
+      'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+    );
     expect(FREENET_TIMELINE_SHARD_LABELS).toEqual(['', '0', '1']);
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(DEFAULT_ID);
     expect(timelineShards().map((shard) => [shard.label, shard.contractId])).toEqual([
@@ -102,12 +107,34 @@ describe('timeline shards — pure helpers', () => {
       new URL('../../../src-tauri/src/freenet_node.rs', import.meta.url),
       'utf8',
     );
+    // Cross-check against the EXPECTED literals (not the constants), so a
+    // simultaneous drift on both sides cannot pass as a false positive.
     expect(rustSource).toContain(
-      `(Some("0"), "${FREENET_TIMELINE_SHARD_IDS['0'] as string}")`,
+      'const TIMELINE_CONTRACT_ID: &str = "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6";',
     );
     expect(rustSource).toContain(
-      `(Some("1"), "${FREENET_TIMELINE_SHARD_IDS['1'] as string}")`,
+      '(Some("0"), "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM")',
     );
+    expect(rustSource).toContain(
+      '(Some("1"), "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX")',
+    );
+  });
+
+  it('keeps the retired timeline ids in the retired list, not the pinned current ids', () => {
+    const retired = FREENET_RETIRED_TIMELINE_CONTRACT_IDS;
+    for (const id of [
+      'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
+      'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
+      '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
+      'CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo',
+      '2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH',
+      'Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U',
+    ]) {
+      expect(retired).toContain(id);
+    }
+    expect(retired).not.toContain(FREENET_TIMELINE_CONTRACT_ID);
+    expect(retired).not.toContain(FREENET_TIMELINE_SHARD_IDS['0'] as string);
+    expect(retired).not.toContain(FREENET_TIMELINE_SHARD_IDS['1'] as string);
   });
 
   it('prefers runtime-resolved shard ids over the pinned fallback map', () => {
@@ -172,12 +199,19 @@ describe('timeline shards — pure helpers', () => {
     expect(writeShardCandidates(allFull, 'post')).toEqual([]);
   });
 
-  it('recognises InvalidState and uncreated-shard errors', () => {
-    expect(isShardFullError(new Error('ContractError::InvalidState'))).toBe(true);
+  it('recognises ONLY capacity-overflow messages as shard-full', () => {
+    expect(isShardFullError(new Error('InvalidState: max posts exceeded'))).toBe(true);
     expect(isShardFullError('invalid state: too many posts')).toBe(true);
-    expect(isShardFullError(new Error('contract rejected delta'))).toBe(false);
-    expect(isShardFullError({ cause: 'InvalidState' })).toBe(true);
+    expect(isShardFullError('MAX_LIKE_SETS reached')).toBe(true);
+    expect(isShardFullError('state byte cap exceeded (MAX_STATE_BYTES)')).toBe(true);
+    expect(isShardFullError('contract rejected delta')).toBe(false);
+    // A bare generic InvalidState (malformed delta etc.) must NOT mark the
+    // shard as permanently full and skip it.
+    expect(isShardFullError(new Error('ContractError::InvalidState'))).toBe(false);
+    expect(isShardFullError({ cause: 'InvalidState' })).toBe(false);
+  });
 
+  it('recognises uncreated-shard errors', () => {
     expect(isShardMissingError(new Error('contract GT7n not found'))).toBe(true);
     expect(isShardMissingError('contract does not exist')).toBe(true);
     expect(isShardMissingError(new Error('timeout waiting for get'))).toBe(false);
@@ -413,7 +447,7 @@ describe('FreenetTimelineClient — sharded reads and writes', () => {
     const node = build({
       [DEFAULT_ID]: {
         posts: postsRange(3, 'default'),
-        updateError: 'ContractError::InvalidState',
+        updateError: 'InvalidState: max posts exceeded',
       },
       [SHARD0_ID]: { posts: [], likes: [] },
     });
@@ -466,5 +500,71 @@ describe('FreenetTimelineClient — sharded reads and writes', () => {
     const fresh = makePost({ id: 'uncreated-target', message: 'next shard' });
     expect(await node.client.publishPost(fresh)).toBe(true);
     expect(node.updateOrder).toEqual([SHARD0_ID]);
+  });
+
+  it('does NOT skip the shard on a generic InvalidState rejection', async () => {
+    const node = build({
+      [DEFAULT_ID]: {
+        posts: postsRange(3, 'default'),
+        updateError: 'ContractError::InvalidState',
+      },
+      [SHARD0_ID]: { posts: [], likes: [] },
+    });
+    expect(await node.client.subscribe(() => {})).toBe(true);
+    await flush();
+    node.updateOrder.length = 0;
+    const fresh = makePost({ id: 'rejected-post', message: 'rejected' });
+    // The rejection is NOT capacity: the post must not be written to the next
+    // shard (and the default shard must not be marked full forever).
+    expect(await node.client.publishPostNow(fresh)).toBe(false);
+    expect(node.updateOrder).toEqual([DEFAULT_ID]);
+  });
+
+  it('fails closed with error (not empty) when the only read is a missing error', async () => {
+    const node = build({
+      [DEFAULT_ID]: { getError: 'contract not found' },
+    });
+    expect(await node.client.subscribe(() => {})).toBe(true);
+    await flush();
+    const detailed = await node.client.loadFullStateDetailed();
+    expect(detailed.kind).toBe('error');
+  });
+
+  it('reports empty only when a shard answers with empty bytes', async () => {
+    const node = build({
+      [DEFAULT_ID]: { rawState: '' },
+    });
+    expect(await node.client.subscribe(() => {})).toBe(true);
+    await flush();
+    const detailed = await node.client.loadFullStateDetailed();
+    expect(detailed.kind).toBe('empty');
+  });
+});
+
+describe('FreenetTimelineClient — directory target injection', () => {
+  it('uses the directory default/shard ids instead of pinned constants', async () => {
+    const node = shardNode({
+      [SHARD0_ID]: { posts: [makePost({ id: 'dir-post' })], likes: [] },
+      [SHARD1_ID]: { posts: [], likes: [] },
+    });
+    const client = new FreenetTimelineClient({
+      createConnection: node.factory,
+      resolveTargets: async () => ({
+        source: 'directory',
+        defaultContractId: SHARD0_ID,
+        shardIds: { '': SHARD0_ID, '0': SHARD1_ID },
+        retiredContractIds: [],
+        presenceCode: null,
+      }),
+    });
+    try {
+      expect(await client.subscribe(() => {})).toBe(true);
+      await flush();
+      expect(node.getOrder[0]).toBe(SHARD0_ID);
+      const state = await client.loadFullState();
+      expect(state.posts.map((p) => p.id)).toEqual(['dir-post']);
+    } finally {
+      client.disconnect();
+    }
   });
 });

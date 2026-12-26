@@ -1032,3 +1032,60 @@ describe('remote reply mapping and thread merge', () => {
     expect(merged.map((comment) => comment.text)).toEqual(['返信', '自分の返信']);
   });
 });
+
+describe('like publish identity TOCTOU guard', () => {
+  it('refuses to sign when the identity switched during the GET await', async () => {
+    let calls = 0;
+    const signLikeSet = jest.fn(async () =>
+      likeSet(SELF, 1, [POST_A]),
+    );
+    const result = await publishTimelineLike(
+      { postId: POST_A, liked: true, likeSets: [], now: 1 },
+      likeDeps({
+        fetchStatus: async () => {
+          calls += 1;
+          // First check: SELF unlocked; after the GET: another identity.
+          return calls === 1
+            ? { unlocked: true, authorId: SELF }
+            : { unlocked: true, authorId: PEER_A };
+        },
+        readLikeSets: async () => [],
+        signLikeSet,
+      }),
+    );
+    expect(result).toEqual({
+      likeSet: null,
+      published: false,
+      reason: 'identity-changed',
+    });
+    expect(signLikeSet).not.toHaveBeenCalled();
+  });
+});
+
+describe('pending-like duplicate resolution', () => {
+  it('keeps the newest queuedAt when the stored queue holds duplicates', async () => {
+    const {
+      createLocalStoragePendingLikeStore,
+      FREENET_PENDING_LIKES_KEY,
+    } = await import('@/features/timeline/freenet-timeline');
+    const backing = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+    };
+    backing.set(
+      FREENET_PENDING_LIKES_KEY,
+      JSON.stringify([
+        { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+        { postId: POST_A, liked: false, queuedAt: 5, authorId: SELF },
+        { postId: POST_A, liked: true, queuedAt: 3, authorId: SELF },
+      ]),
+    );
+    const store = createLocalStoragePendingLikeStore(storage);
+    expect(store?.load()).toEqual([
+      { postId: POST_A, liked: false, queuedAt: 5, authorId: SELF },
+    ]);
+  });
+});

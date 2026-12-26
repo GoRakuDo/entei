@@ -179,6 +179,11 @@ export interface SignTimelinePostInput {
    * `null` only when no identity is readable, in which case no pin applies.
    */
   authorId: string | null;
+  /**
+   * Per-post comment opt-in (default OFF). A reply (`parent` non-empty) is
+   * ALWAYS signed with `false` regardless of this input.
+   */
+  commentsEnabled?: boolean;
 }
 
 /**
@@ -196,12 +201,18 @@ export async function signFreenetPost(
   if (!identityRuntimeAvailable()) return null;
   const handle = resolveIdentityHandle(input.authorId, input.handle);
   if (handle.length === 0) return null;
+  const hasParent =
+    typeof input.parent === 'string' && input.parent.length > 0;
+  // Replies never enable comments (the contract rejects a reply with
+  // `comments_enabled: true`).
+  const commentsEnabled = hasParent ? false : input.commentsEnabled === true;
   try {
     const raw = await tracedInvoke('freenet_timeline_sign_post', {
       createdAt: input.created_at,
       handle,
       message: input.message,
       parent: input.parent ?? null,
+      commentsEnabled,
     });
     return parseSignedFreenetPost(raw);
   } catch {
@@ -217,6 +228,13 @@ export interface SignFreenetLikeSetInput {
   updated_at: number;
   /** Monotonic per-identity counter (secondary LWW key). */
   version: number;
+  /**
+   * Identity the like belongs to. When provided it is sent to the Rust signer
+   * as `expectedAuthorId` (when the installed command supports it) so a TOCTOU
+   * identity switch cannot sign another identity's list; an older command that
+   * rejects the extra argument falls back to the legacy call.
+   */
+  expectedAuthorId?: string;
 }
 
 /**
@@ -229,12 +247,42 @@ export async function signFreenetLikeSet(
   input: SignFreenetLikeSetInput,
 ): Promise<FreenetLikeSet | null> {
   if (!identityRuntimeAvailable()) return null;
+  const baseArgs = {
+    likedPostIds: input.liked_post_ids,
+    updatedAt: input.updated_at,
+    version: input.version,
+  };
+  if (
+    typeof input.expectedAuthorId === 'string' &&
+    input.expectedAuthorId.length > 0
+  ) {
+    try {
+      const raw = await tracedInvoke('freenet_timeline_sign_like_set', {
+        ...baseArgs,
+        expectedAuthorId: input.expectedAuthorId,
+      });
+      return parseSignedFreenetLikeSet(raw);
+    } catch (error) {
+      // ONLY an older command that does not know the `expectedAuthorId`
+      // argument falls back to the legacy call. A genuine refusal (e.g. an
+      // identity mismatch) must stay a failure, not be retried unguarded.
+      const text =
+        error instanceof Error
+          ? error.message
+          : typeof error === 'string'
+            ? error
+            : String(error);
+      if (
+        !/expectedAuthorId|unknown (?:field|argument)|unexpected argument|invalid args/i.test(
+          text,
+        )
+      ) {
+        return null;
+      }
+    }
+  }
   try {
-    const raw = await tracedInvoke('freenet_timeline_sign_like_set', {
-      likedPostIds: input.liked_post_ids,
-      updatedAt: input.updated_at,
-      version: input.version,
-    });
+    const raw = await tracedInvoke('freenet_timeline_sign_like_set', baseArgs);
     return parseSignedFreenetLikeSet(raw);
   } catch {
     return null;

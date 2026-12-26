@@ -95,6 +95,10 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
+import {
+  resolveTimelineTargets,
+  type ResolvedTimelineTargets,
+} from './freenet-directory';
 
 /** Result of the Tauri command that PUTs the timeline contract onto the ring. */
 export interface FreenetTimelineContractPutResult {
@@ -164,13 +168,14 @@ function requestTimelineContractPut(shardLabel = ''): void {
  * see docs §6.4 / §10.15 and `timeline-shards.ts` for the shard keys).
  */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk';
+  'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6';
 
 /**
  * Timeline shard layout helpers (`resolveWriteShard`, shard keys). Re-exported
  * so callers who already import the transport get them from one place.
  */
 export {
+  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
   FREENET_TIMELINE_SHARD_CAPACITY,
   FREENET_TIMELINE_SHARD_IDS,
   FREENET_TIMELINE_SHARD_LABELS,
@@ -185,6 +190,15 @@ export {
   type TimelineShardKind,
   type TimelineShardOccupancy,
 } from './timeline-shards';
+
+/** Directory (案内板) target resolution, re-exported for callers. */
+export {
+  FREENET_DIRECTORY_CACHE_TTL_MS,
+  FREENET_DIRECTORY_STORAGE_KEY,
+  fallbackTimelineTargets,
+  resolveTimelineTargets,
+  type ResolvedTimelineTargets,
+} from './freenet-directory';
 
 /**
  * Contract-side byte caps, re-exported from their single source
@@ -268,6 +282,12 @@ export interface FreenetPost {
   created_at: number;
   /** Parent post's canonical id for a reply; `null` = top-level post. */
   parent: string | null;
+  /**
+   * Per-post comment opt-in (docs/FREENET_ACTIVITY_AND_DECAY.md §3).
+   * Optional/unsigned: absent = `false` (older records and pre-flag local
+   * storage). A reply (`parent` non-null) must always be `false`.
+   */
+  comments_enabled?: boolean;
   /** Hex `VerifyingKeySet::to_bytes()`. */
   pubkey: string;
   /** Hex `SignatureSet::to_bytes()` over the canonical payload. */
@@ -446,7 +466,18 @@ export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
     return null;
   }
-  return { id, author, handle, message, created_at: createdAt, parent, pubkey, sig };
+  const commentsEnabled = raw.comments_enabled === true;
+  return {
+    id,
+    author,
+    handle,
+    message,
+    created_at: createdAt,
+    parent,
+    comments_enabled: commentsEnabled,
+    pubkey,
+    sig,
+  };
 }
 
 /**
@@ -625,6 +656,8 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
     createdAt: post.created_at,
     // v3 reply link: only carried when this post is a reply.
     ...(post.parent !== null ? { parentId: post.parent } : {}),
+    // Per-post comment opt-in (absent on the wire = false).
+    commentsEnabled: post.comments_enabled === true,
     // Wire fields so `postWins` matches the contract's total order exactly:
     // the raw wire handle is compared, NOT the display-normalized `@handle`.
     wireHandle: post.handle,
@@ -673,6 +706,11 @@ function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
     );
     if (by !== 0) return by > 0;
   }
+  // `comments_enabled` is LAST in the contract's total order; compare as a
+  // boolean (`false < true`), never as a stringified value.
+  const candidateComments = candidate.commentsEnabled === true;
+  const currentComments = current.commentsEnabled === true;
+  if (candidateComments !== currentComments) return candidateComments;
   return false;
 }
 
@@ -836,6 +874,9 @@ function wirePostWins(candidate: FreenetPost, current: FreenetPost): boolean {
     );
     if (by !== 0) return by > 0;
   }
+  const candidateComments = candidate.comments_enabled === true;
+  const currentComments = current.comments_enabled === true;
+  if (candidateComments !== currentComments) return candidateComments;
   return false;
 }
 
@@ -990,6 +1031,8 @@ export interface PublishTimelineLikeDeps {
     liked_post_ids: string[];
     updated_at: number;
     version: number;
+    /** Author the LIKE belongs to; Rust refuses to sign under another key. */
+    expectedAuthorId?: string;
   }) => Promise<FreenetLikeSet | null>;
 }
 
@@ -1043,6 +1086,25 @@ async function publishLikeSetDesired(
   if (contractLikes === null) {
     return { likeSet: null, published: false, reason: 'state-unavailable' };
   }
+  // Re-check the identity AFTER the GET await: an identity switch/lock while
+  // the read was in flight must not sign the old author's list with another
+  // key (same guard as `flushPendingTimelineLikes`).
+  let statusAfterGet: TimelinePublishIdentity | null = null;
+  try {
+    statusAfterGet = await deps.fetchStatus();
+  } catch {
+    statusAfterGet = null;
+  }
+  if (
+    statusAfterGet === null ||
+    !statusAfterGet.unlocked ||
+    statusAfterGet.authorId === null
+  ) {
+    return { likeSet: null, published: false, reason: 'no-identity' };
+  }
+  if (statusAfterGet.authorId !== status.authorId) {
+    return { likeSet: null, published: false, reason: 'identity-changed' };
+  }
   const contractPrevious = winningLikeSetForAuthor(contractLikes, status.authorId);
   const localPrevious = winningLikeSetForAuthor(input.localLikeSets, status.authorId);
   let previous: FreenetLikeSet | null = contractPrevious;
@@ -1079,6 +1141,7 @@ async function publishLikeSetDesired(
       liked_post_ids: nextIds,
       updated_at,
       version,
+      expectedAuthorId: status.authorId,
     });
   } catch {
     signed = null;
@@ -1396,7 +1459,7 @@ export function createLocalStoragePendingLikeStore(
           return [];
         }
         const entries: PendingLikeEntry[] = [];
-        const seen = new Set<string>();
+        const seen = new Map<string, number>();
         for (const item of parsed) {
           const entry = parsePendingLikeEntry(item);
           if (entry === null) {
@@ -1418,8 +1481,16 @@ export function createLocalStoragePendingLikeStore(
             continue;
           }
           const key = `${entry.authorId}\u0000${entry.postId}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
+          const existingIndex = seen.get(key);
+          if (existingIndex !== undefined) {
+            // Duplicate (author, post): the NEWEST queuedAt wins.
+            const existing = entries[existingIndex] as PendingLikeEntry;
+            if (entry.queuedAt > existing.queuedAt) {
+              entries[existingIndex] = entry;
+            }
+            continue;
+          }
+          seen.set(key, entries.length);
           entries.push(entry);
         }
         return entries;
@@ -2053,6 +2124,12 @@ export interface FreenetTimelineClientOptions {
   url?: string;
   /** Contract instance id; defaults to `FREENET_TIMELINE_CONTRACT_ID`. */
   contractId?: string;
+  /**
+   * Directory target resolver (tests / injection). Defaults to
+   * `resolveTimelineTargets()` — the fixed-key directory state, falling back
+   * to the pinned constants when unavailable.
+   */
+  resolveTargets?: () => Promise<ResolvedTimelineTargets>;
   /** Socket factory; defaults to a real `FreenetWsApi`. */
   createConnection?: FreenetConnectionFactory;
   /** Trace sink for the retry loop (`online` / `offline`). */
@@ -2088,8 +2165,12 @@ export type FreenetPostsListener = (
  */
 export class FreenetTimelineClient {
   private readonly url: string;
-  private readonly contractId: string;
+  /** Explicit constructor override (tests); `null` = resolve via directory. */
+  private readonly explicitContractId: string | null;
   private readonly createConnection: FreenetConnectionFactory;
+  private readonly resolveTargets: () => Promise<ResolvedTimelineTargets>;
+  /** Contract id resolved from the directory (or fallback) at connect time. */
+  private resolvedContractId: string | null = null;
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
   private readonly pendingStore: FreenetPendingStore | null;
   private readonly onPublish: ((outcome: FreenetPublishOutcome) => void) | null;
@@ -2141,9 +2222,10 @@ export class FreenetTimelineClient {
 
   constructor(options: FreenetTimelineClientOptions = {}) {
     this.url = options.url ?? '';
-    this.contractId = options.contractId ?? FREENET_TIMELINE_CONTRACT_ID;
+    this.explicitContractId = options.contractId ?? null;
     this.createConnection =
       options.createConnection ?? defaultConnectionFactory;
+    this.resolveTargets = options.resolveTargets ?? (() => resolveTimelineTargets());
     this.onStatus = options.onStatus ?? null;
     this.pendingStore = options.pendingStore ?? null;
     this.onPublish = options.onPublish ?? null;
@@ -2201,14 +2283,23 @@ export class FreenetTimelineClient {
     }
   }
 
-  /** The contract key handed to every request (instance and code share bytes). */
-  private buildKey(): ContractKey | null {
-    return this.buildKeyFor(this.contractId);
+  /** Effective default contract id (explicit > resolved directory > pinned). */
+  private defaultContractId(): string {
+    return (
+      this.explicitContractId ??
+      this.resolvedContractId ??
+      FREENET_TIMELINE_CONTRACT_ID
+    );
   }
 
-  /** Known shards in read/write order (default shard honours `contractId`). */
+  /** The contract key handed to every request (instance and code share bytes). */
+  private buildKey(): ContractKey | null {
+    return this.buildKeyFor(this.defaultContractId());
+  }
+
+  /** Known shards in read/write order (default shard honours the resolved id). */
   private shardDefinitions(): readonly TimelineShardDefinition[] {
-    return timelineShards(this.contractId, this.shardIds ?? undefined);
+    return timelineShards(this.defaultContractId(), this.shardIds ?? undefined);
   }
 
   /**
@@ -2221,13 +2312,46 @@ export class FreenetTimelineClient {
     if (this.shardIdsResolved) return;
     if (this.shardIdsResolving !== null) return this.shardIdsResolving;
     const run = (async () => {
-      if (!isTauri()) return;
-      const resolved: Record<string, string> = {};
-      for (const def of this.shardDefinitions()) {
-        resolved[def.label] = def.contractId;
+      // 1. Directory (案内板): the fixed-key source of truth for the timeline
+      //    contract ids, shards and retired list. Fail-soft — a missing
+      //    command/state returns the pinned fallback targets.
+      let targets: ResolvedTimelineTargets | null = null;
+      try {
+        targets = await this.resolveTargets();
+      } catch {
+        targets = null;
       }
+      if (targets !== null && targets.source !== 'fallback') {
+        if (this.explicitContractId === null) {
+          this.resolvedContractId = targets.defaultContractId;
+        }
+        const resolved: Record<string, string> = {};
+        for (const [label, id] of Object.entries(targets.shardIds)) {
+          const trimmed = id.trim();
+          if (label.length > 0 && trimmed.length > 0) resolved[label] = trimmed;
+        }
+        if (Object.keys(resolved).length > 0) {
+          this.shardIds = resolved;
+          trace('home', 'freenet_timeline_shard_ids', {
+            ok: true,
+            source: targets.source,
+            shards: Object.keys(resolved).length,
+          });
+        }
+        this.shardIdsResolved = true;
+        return;
+      }
+      if (!isTauri()) {
+        // Plain browser: pinned fallback map is final.
+        this.shardIdsResolved = true;
+        return;
+      }
+      // 2. Older exe (no directory command): derive shard ids from the
+      //    bundled WASM via `freenet_timeline_shard_id`. A failure here stays
+      //    UNRESOLVED so a later connect retries instead of caching failure.
+      const resolved: Record<string, string> = {};
       let any = false;
-      for (const def of timelineShards(this.contractId)) {
+      for (const def of timelineShards(this.defaultContractId())) {
         try {
           const raw = await invoke<string>('freenet_timeline_shard_id', {
             label: def.label === '' ? null : def.label,
@@ -2242,13 +2366,13 @@ export class FreenetTimelineClient {
       }
       if (any) {
         this.shardIds = resolved;
+        this.shardIdsResolved = true;
         trace('home', 'freenet_timeline_shard_ids', {
           ok: true,
           shards: Object.keys(resolved).length,
         });
       }
     })().finally(() => {
-      this.shardIdsResolved = true;
       this.shardIdsResolving = null;
     });
     this.shardIdsResolving = run;
@@ -2382,10 +2506,12 @@ export class FreenetTimelineClient {
 
   private async open(): Promise<boolean> {
     if (this.disposed) return false;
+    await ensureFreenetNodeToken();
+    // Resolve the directory/shard ids FIRST: the default contract key must be
+    // built from the resolved targets, not the pinned constant.
+    await this.resolveShardIds();
     const key = this.buildKey();
     if (key === null) return false;
-    await ensureFreenetNodeToken();
-    await this.resolveShardIds();
     const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
 
     const startedAt = Date.now();
@@ -2526,6 +2652,7 @@ export class FreenetTimelineClient {
     const likeLists: FreenetLikeSet[][] = [];
     let readShards = 0;
     let anyOk = false;
+    let sawMissingError = false;
     for (const def of this.shardDefinitions()) {
       const key = this.buildKeyFor(def.contractId);
       if (key === null) {
@@ -2542,8 +2669,11 @@ export class FreenetTimelineClient {
         response = await this.enqueueGet(key);
       } catch (error) {
         if (isShardMissingError(error)) {
-          // Uncreated shard: keep the data read so far, do not wipe it.
+          // Uncreated later shard: keep the data read so far, do not wipe it.
+          // If NOTHING was read yet this is a not-found/unhosted error, not
+          // proof of an empty contract — fail closed as `error`.
           this.shardOccupancy.delete(def.label);
+          sawMissingError = true;
           trace('home', 'freenet_ws_get', {
             ok: true,
             ms: Date.now() - startedAt,
@@ -2604,6 +2734,11 @@ export class FreenetTimelineClient {
       likes: state.likes.length,
       shards: readShards,
     });
+    if (!anyOk && sawMissingError) {
+      // A GET error (even "not found") is NOT an empty contract; only a shard
+      // that answered with empty bytes counts as uncreated (`empty`).
+      return { kind: 'error', state };
+    }
     return { kind: anyOk ? 'ok' : 'empty', state };
   }
 
@@ -3032,6 +3167,7 @@ export class FreenetTimelineClient {
         stored.message === post.message &&
         stored.created_at === post.created_at &&
         stored.parent === post.parent &&
+        (stored.comments_enabled === true) === (post.comments_enabled === true) &&
         stored.pubkey === post.pubkey &&
         stored.sig === post.sig
       );

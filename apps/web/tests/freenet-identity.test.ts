@@ -48,6 +48,7 @@ const SIGNED_POST = {
   message: 'こんにちは',
   created_at: 1_730_000_000_000,
   parent: null,
+  comments_enabled: false,
   pubkey: 'aa'.repeat(38),
   sig: 'bb'.repeat(70),
 };
@@ -231,10 +232,41 @@ describe('signFreenetPost', () => {
           handle: '@yosia',
           message: 'こんにちは',
           parent: null,
+          commentsEnabled: false,
         },
       },
     ]);
     expect(signed).toEqual(SIGNED_POST);
+  });
+
+  it('passes commentsEnabled for a top-level post and forces false for a reply', async () => {
+    const parent = 'a'.repeat(64);
+    const { calls } = installTauri({
+      freenet_timeline_sign_post: (args) => ({
+        ...SIGNED_POST,
+        parent: (args.parent as string | null) ?? null,
+        comments_enabled: args.commentsEnabled === true,
+      }),
+    });
+    await signFreenetPost({
+      created_at: 1,
+      handle: '@yosia',
+      message: 'top',
+      authorId: AUTHOR_ID,
+      commentsEnabled: true,
+    });
+    expect(calls[0]?.args.commentsEnabled).toBe(true);
+    await signFreenetPost({
+      created_at: 2,
+      handle: '@yosia',
+      message: 'reply',
+      authorId: AUTHOR_ID,
+      parent,
+      commentsEnabled: true,
+    });
+    // A reply must never carry comments_enabled:true (contract rejects it).
+    expect(calls[1]?.args.parent).toBe(parent);
+    expect(calls[1]?.args.commentsEnabled).toBe(false);
   });
 
   it('passes the reply parent through to the Rust signer', async () => {
@@ -372,6 +404,65 @@ describe('signFreenetLikeSet', () => {
       },
     ]);
     expect(signed).toEqual(SIGNED_LIKE_SET);
+  });
+
+  it('passes expectedAuthorId when given and falls back on an older command', async () => {
+    const { calls } = installTauri({
+      freenet_timeline_sign_like_set: () => SIGNED_LIKE_SET,
+    });
+    await signFreenetLikeSet({
+      liked_post_ids: ['a'.repeat(64)],
+      updated_at: 1_730_000_000_000,
+      version: 1,
+      expectedAuthorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+    });
+    expect(calls[0]?.args.expectedAuthorId).toBe(
+      '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+    );
+
+    // Suite: older command rejects the unknown argument.
+    let attempt = 0;
+    const legacy = installTauri({
+      freenet_timeline_sign_like_set: (args) => {
+        attempt += 1;
+        if ('expectedAuthorId' in args) {
+          throw new Error('invalid args `expectedAuthorId` for command');
+        }
+        return SIGNED_LIKE_SET;
+      },
+    });
+    const signed = await signFreenetLikeSet({
+      liked_post_ids: ['a'.repeat(64)],
+      updated_at: 1_730_000_000_000,
+      version: 1,
+      expectedAuthorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+    });
+    expect(attempt).toBe(2);
+    expect(legacy.calls[1]?.args).toEqual({
+      likedPostIds: ['a'.repeat(64)],
+      updatedAt: 1_730_000_000_000,
+      version: 1,
+    });
+    expect(signed).toEqual(SIGNED_LIKE_SET);
+
+    // A genuine refusal (identity mismatch) is NOT retried unguarded.
+    const refused = installTauri({
+      freenet_timeline_sign_like_set: (args) => {
+        if ('expectedAuthorId' in args) {
+          throw new Error('identity mismatch: expected author differs');
+        }
+        return SIGNED_LIKE_SET;
+      },
+    });
+    expect(
+      await signFreenetLikeSet({
+        liked_post_ids: ['a'.repeat(64)],
+        updated_at: 1_730_000_000_000,
+        version: 1,
+        expectedAuthorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+      }),
+    ).toBeNull();
+    expect(refused.calls).toHaveLength(1);
   });
 
   it('returns null when the identity is locked or the record is malformed', async () => {

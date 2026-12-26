@@ -97,6 +97,7 @@ const post = (over: Partial<FreenetPost> = {}): FreenetPost => ({
   message: 'Freenet実証テスト',
   created_at: 1_766_100_000_000,
   parent: null,
+  comments_enabled: false,
   // Hex `VerifyingKeySet::to_bytes()` (76 chars for Ed25519) and
   // `SignatureSet::to_bytes()` (140 chars). The JS layer never verifies the
   // cryptography — it only checks shape and caps, exactly as the contract does.
@@ -321,6 +322,7 @@ describe('freenetPostToTimelinePost', () => {
       avatar: FREENET_REMOTE_AVATAR,
       message: 'Freenet実証テスト',
       createdAt: 1_766_100_000_000,
+      commentsEnabled: false,
       wireHandle: '@yosia',
       sig: post().sig,
       pubkey: post().pubkey,
@@ -792,7 +794,7 @@ describe('constants', () => {
     // `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi` and
     // `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ`; all are retired.
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
+      'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
     );
   });
 
@@ -1803,5 +1805,44 @@ describe('pending publish store and error reasons', () => {
       'number',
     );
     clearFreenetTransportStatus();
+  });
+});
+
+describe('comments_enabled (per-post comment opt-in)', () => {
+  it('parseSignedFreenetPost normalizes missing/false to false and true to true', () => {
+    const raw = post();
+    const { comments_enabled: _omit, ...withoutFlag } = raw;
+    expect(parseSignedFreenetPost(withoutFlag)?.comments_enabled).toBe(false);
+    expect(parseSignedFreenetPost({ ...raw, comments_enabled: false })?.comments_enabled).toBe(false);
+    expect(parseSignedFreenetPost({ ...raw, comments_enabled: true })?.comments_enabled).toBe(true);
+    // A non-boolean truthy value is NOT coerced to true.
+    expect(parseSignedFreenetPost({ ...raw, comments_enabled: 'true' })?.comments_enabled).toBe(false);
+    expect(parseSignedFreenetPost({ ...raw, comments_enabled: 1 })?.comments_enabled).toBe(false);
+  });
+
+  it('carries comments_enabled through the v3 state round trip and the feed shape', () => {
+    const enabled = post({ id: 'enabled-1', comments_enabled: true });
+    const disabled = post({ id: 'disabled-1', comments_enabled: false });
+    const parsed = parseFreenetTimelineState(stateBytes([enabled, disabled]));
+    expect(parsed.posts.map((item) => item.comments_enabled)).toEqual([true, false]);
+    const timeline = freenetPostToTimelinePost(enabled);
+    expect(timeline.commentsEnabled).toBe(true);
+    expect(freenetPostToTimelinePost(disabled).commentsEnabled).toBe(false);
+  });
+
+  it('breaks an otherwise identical post tie by comments_enabled last (false < true)', () => {
+    const base = post({ id: 'tie-1', comments_enabled: false });
+    const enabled = post({ id: 'tie-1', comments_enabled: true });
+    // Same id/created_at/author/message/parent/handle/sig/pubkey: only the flag differs.
+    const forward = mergeRemotePosts(
+      [freenetPostToTimelinePost(base)],
+      [freenetPostToTimelinePost(enabled)],
+    );
+    const backward = mergeRemotePosts(
+      [freenetPostToTimelinePost(enabled)],
+      [freenetPostToTimelinePost(base)],
+    );
+    expect(forward[0]?.commentsEnabled).toBe(true);
+    expect(backward[0]?.commentsEnabled).toBe(true);
   });
 });

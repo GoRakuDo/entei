@@ -97,6 +97,11 @@ export interface TimelinePost {
    */
   parentId?: string;
   /**
+   * Per-post comment opt-in carried from the wire (`comments_enabled`).
+   * Absent = false (old local rows and pre-flag posts).
+   */
+  commentsEnabled?: boolean;
+  /**
    * Raw wire `handle` as signed by the author (trimmed/converted only into
    * `authorHandle` for display). Present so `postWins` can mirror the
    * contract's total order exactly (the contract compares the raw wire
@@ -341,6 +346,8 @@ function parseTimelineState(value: unknown): TimelineState | null {
     const raw = post as unknown as Record<string, unknown>;
     const authorId = optionalStringField(raw, 'authorId');
     const parentId = optionalStringField(raw, 'parentId');
+    const commentsEnabled =
+      typeof raw.commentsEnabled === 'boolean' ? raw.commentsEnabled : undefined;
     const sig = optionalStringField(raw, 'sig');
     const pubkey = optionalStringField(raw, 'pubkey');
     const wireHandle = optionalStringField(raw, 'wireHandle');
@@ -353,6 +360,7 @@ function parseTimelineState(value: unknown): TimelineState | null {
       createdAt: post.createdAt,
       ...(authorId !== undefined ? { authorId } : {}),
       ...(parentId !== undefined ? { parentId } : {}),
+      ...(commentsEnabled !== undefined ? { commentsEnabled } : {}),
       ...(sig !== undefined ? { sig } : {}),
       ...(pubkey !== undefined ? { pubkey } : {}),
       ...(wireHandle !== undefined ? { wireHandle } : {}),

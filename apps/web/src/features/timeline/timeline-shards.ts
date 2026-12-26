@@ -13,9 +13,9 @@
  * instance ids below are pinned from
  * `crates/entei-freenet-contract/wasm/README.md`:
  *
- *   parameters `""`  (default) → DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk
- *   parameters `"0"`           → GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG
- *   parameters `"1"`           → 2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ
+ *   parameters `""`  (default) → AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6
+ *   parameters `"0"`           → 7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM
+ *   parameters `"1"`           → 5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX
  *
  * The map below is the pinned fallback. At runtime the client resolves each
  * shard's instance id through `freenet_timeline_shard_id` (Tauri command,
@@ -34,10 +34,37 @@ export const FREENET_TIMELINE_SHARD_CAPACITY = 200;
 
 /** Known shard label → contract instance id (see module docs). */
 export const FREENET_TIMELINE_SHARD_IDS: Readonly<Record<string, string>> = {
-  '': 'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-  '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
-  '1': '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
+  '': 'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
+  '0': '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
+  '1': '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
 };
+
+/**
+ * Retired timeline contract instances whose state is replayed into the current
+ * shard layout when the node can still serve them. Older v3 contracts share the
+ * wire format and signing domain with the current contract, so their records
+ * are re-published verbatim; v2 (`CLjr…`) is read as a bare array and only this
+ * device's own posts can be re-signed for v3.
+ *
+ * Includes every retired key rotation:
+ * - v2/v1: `CLjr…`, `97mr…`, `2CPE…`, `E9wb…`
+ * - v3: `E6Zh…`
+ * - v3 + comments_enabled (previous rotations): `DYJf…`/`GT7n…`/`2cwE…` and
+ *   `CW7m…`/`2FxSf…`/`Eype2…`
+ */
+export const FREENET_RETIRED_TIMELINE_CONTRACT_IDS: readonly string[] = [
+  'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
+  'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi',
+  '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby',
+  'E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu',
+  'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
+  'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
+  '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
+  'CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo',
+  '2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH',
+  'Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U',
+];
 
 /** Shard labels in read/write order (default first, then "0", "1"). */
 export const FREENET_TIMELINE_SHARD_LABELS: readonly string[] = ['', '0', '1'];
@@ -49,12 +76,27 @@ export interface TimelineShardDefinition {
   contractId: string;
 }
 
+/**
+ * Shard labels to read/write, in order: the pinned `['', '0', '1']` first, then
+ * any extra labels a runtime-resolved map carries (so a directory shard list
+ * longer than the pinned fallback still works without a rebuild).
+ */
+export function timelineShardLabels(
+  shardIds: Readonly<Record<string, string>> = FREENET_TIMELINE_SHARD_IDS,
+): readonly string[] {
+  const labels = [...FREENET_TIMELINE_SHARD_LABELS];
+  for (const label of Object.keys(shardIds)) {
+    if (!labels.includes(label)) labels.push(label);
+  }
+  return labels;
+}
+
 /** The known shards in order, with the default shard optionally overridden. */
 export function timelineShards(
   defaultContractId: string = FREENET_TIMELINE_SHARD_IDS[''] as string,
   shardIds: Readonly<Record<string, string>> = FREENET_TIMELINE_SHARD_IDS,
 ): readonly TimelineShardDefinition[] {
-  return FREENET_TIMELINE_SHARD_LABELS.map((label) => ({
+  return timelineShardLabels(shardIds).map((label) => ({
     label,
     contractId:
       label === ''
@@ -142,13 +184,15 @@ function errorText(error: unknown): string {
 }
 
 /**
- * True when an update rejection means the shard is full (or its state grew
- * past the byte cap): the contract rejects over-cap merges fail-closed with
- * `InvalidState`. The write should be retried on the next shard.
+ * True when an update rejection means the shard is at/over capacity: the
+ * contract rejects over-cap merges fail-closed with `InvalidState` carrying a
+ * capacity reason (max posts / max like sets / state byte cap). ONLY those
+ * capacity messages count — a bare generic `InvalidState` (e.g. a malformed
+ * delta) must not mark the shard permanently full and skip it.
  */
 export function isShardFullError(error: unknown): boolean {
   const text = errorText(error);
-  return /invalid[-_ ]?state|max[_ ]?posts|max[_ ]?like[_ ]?sets|too many (?:posts|likes?)/i.test(
+  return /max[_ ]?posts|max[_ ]?like[_ ]?sets|max[_ ]?state[_ ]?bytes|too many (?:posts|likes?)|state (?:size )?(?:cap|limit|too large|exceed)|byte cap|over (?:the )?cap|capacity/i.test(
     text,
   );
 }

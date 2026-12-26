@@ -40,18 +40,13 @@ export const FREENET_LEGACY_MIGRATION_KEY = 'entei.freenet.migration.legacy.v1';
 
 /**
  * Retired timeline contract instances whose state is replayed into the current
- * shard layout when the node can still serve them. E6Zh (previous v3) is the
- * important one: it shares the v3 wire format and signing domain with the
- * current contract, so its records are re-published verbatim. CLjr (v2) is
- * read as a bare array; only this device's own posts can be re-signed for v3.
+ * shard layout when the node can still serve them (single source: pinned in
+ * `timeline-shards.ts`). The vendored README keeps `E6Zh…` out of the NODE-side
+ * purge list until web migration is confirmed; the WEB replay list includes it
+ * (and every retired key rotation) so its records are read once and replayed.
  */
-export const FREENET_RETIRED_TIMELINE_CONTRACT_IDS: readonly string[] = [
-  'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
-  'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi',
-  '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
-  '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby',
-  'E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu',
-];
+import { FREENET_RETIRED_TIMELINE_CONTRACT_IDS } from './timeline-shards';
+export { FREENET_RETIRED_TIMELINE_CONTRACT_IDS };
 
 /** Which local posts were already handed to the publish queue, per contract. */
 export interface FreenetMigrationMarker {
