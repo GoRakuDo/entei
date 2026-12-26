@@ -1282,8 +1282,20 @@ export async function decodeFreenetTimelineStateBytes(
 export interface TimelineContractResolver {
   boardContractId(day: string): Promise<string | null>;
   chunkContractId(label: string): Promise<string | null>;
-  requestBoardPut?(day: string): void;
-  requestChunkPut?(label: string): void;
+  /**
+   * Host/PUT the Board instance before any update uses it. MUST be awaited
+   * before the first update (PUT can take seconds; an update before the code
+   * is present fails with `originator missing contract code`). Returning
+   * `false` aborts the write (fail-soft); `void`/`undefined` is treated as
+   * success for older test doubles.
+   */
+  requestBoardPut?: (
+    day: string,
+  ) => Promise<boolean | void> | boolean | void;
+  /** Host/PUT the chunk instance before any update uses it (awaited). */
+  requestChunkPut?: (
+    label: string,
+  ) => Promise<boolean | void> | boolean | void;
 }
 
 const defaultContractResolver: TimelineContractResolver = {
@@ -1309,19 +1321,51 @@ const defaultContractResolver: TimelineContractResolver = {
       return null;
     }
   },
-  requestBoardPut(day) {
-    if (!isTauri()) return;
-    void invoke(FREENET_TIMELINE_COMMANDS.boardContractPut, { date: day }).catch(
-      () => undefined,
+  async requestBoardPut(day) {
+    return invokeContractPut(
+      FREENET_TIMELINE_COMMANDS.boardContractPut,
+      { date: day },
     );
   },
-  requestChunkPut(label) {
-    if (!isTauri()) return;
-    void invoke(FREENET_TIMELINE_COMMANDS.chunkContractPut, { label }).catch(
-      () => undefined,
+  async requestChunkPut(label) {
+    return invokeContractPut(
+      FREENET_TIMELINE_COMMANDS.chunkContractPut,
+      { label },
     );
   },
 };
+
+/** Await one PUT command and interpret its `{ok, error}` reply fail-soft. */
+async function invokeContractPut(
+  command: string,
+  args: Record<string, unknown>,
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    const raw = await invoke<unknown>(command, args);
+    if (raw !== null && typeof raw === 'object' && 'ok' in raw) {
+      const ok = (raw as { ok?: unknown }).ok;
+      if (ok === true) return true;
+      const reason = (raw as { error?: unknown }).error;
+      trace('home', 'freenet_contract_put', {
+        ok: false,
+        command,
+        ...(typeof reason === 'string' && reason.length > 0
+          ? { reason: reason.slice(0, 200) }
+          : {}),
+      });
+      return false;
+    }
+    return true;
+  } catch (error) {
+    trace('home', 'freenet_contract_put', {
+      ok: false,
+      command,
+      reason: freenetErrorReason(error),
+    });
+    return false;
+  }
+}
 
 /** True when an update rejection could mean the chunk's 10 MiB cap overflowed. */
 export function isChunkCapError(error: unknown): boolean {
@@ -2164,16 +2208,35 @@ export class FreenetTimelineClient {
     const boardId = await this.resolveContracts.boardContractId(day);
     const key = boardId === null ? null : this.keyFor(boardId);
     if (key === null) return false;
-    this.resolveContracts.requestBoardPut?.(day);
-    const candidate = { chunks: [...currentLabels, label] };
-    try {
-      await api.update(new UpdateRequest(key, this.encodeDelta(candidate)));
-    } catch (error) {
+    const putOk = await this.resolveContracts.requestBoardPut?.(day);
+    if (putOk === false) {
       trace('home', 'freenet_board_append', {
         ok: false,
         day,
         label,
-        reason: freenetErrorReason(error),
+        reason: 'board-put-failed',
+      });
+      return false;
+    }
+    const candidate = { chunks: [...currentLabels, label] };
+    const request = new UpdateRequest(key, this.encodeDelta(candidate));
+    let lastError: unknown = null;
+    let updated = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await api.update(request);
+        updated = true;
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!updated) {
+      trace('home', 'freenet_board_append', {
+        ok: false,
+        day,
+        label,
+        reason: freenetErrorReason(lastError),
       });
       return false;
     }
@@ -2214,20 +2277,34 @@ export class FreenetTimelineClient {
     const chunkId = await this.resolveContracts.chunkContractId(label);
     const key = chunkId === null ? null : this.keyFor(chunkId);
     if (key === null) return { ok: false, cap: false, reason: 'chunk-unavailable' };
-    this.resolveContracts.requestChunkPut?.(label);
-    try {
-      await api.update(
-        new UpdateRequest(
-          key,
-          this.encodeDelta({
-            schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
-            records: [record],
-          }),
-        ),
-      );
-    } catch (error) {
-      const reason = freenetErrorReason(error);
-      return { ok: false, cap: isChunkCapError(error), reason };
+    const putOk = await this.resolveContracts.requestChunkPut?.(label);
+    if (putOk === false) {
+      return { ok: false, cap: false, reason: 'chunk-put-failed' };
+    }
+    const request = new UpdateRequest(
+      key,
+      this.encodeDelta({
+        schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
+        records: [record],
+      }),
+    );
+    let lastError: unknown = null;
+    let updated = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await api.update(request);
+        updated = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        // Capacity overflow is not a transient failure: let the caller start
+        // a new chunk immediately instead of retrying the same full chunk.
+        if (isChunkCapError(error)) break;
+      }
+    }
+    if (!updated) {
+      const reason = freenetErrorReason(lastError);
+      return { ok: false, cap: isChunkCapError(lastError), reason };
     }
     const saved = await this.verifySaved(label, record);
     return { ok: true, saved };

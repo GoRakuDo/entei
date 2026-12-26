@@ -874,6 +874,7 @@ export interface PublishOwnProfileDeps {
       avatarMime: string;
       version: number;
       updatedAt: number;
+      previousUpdatedAt?: number;
       history: string[];
     },
     /** Identity the profile must be signed by (Rust `expected_author_id`). */
@@ -884,6 +885,11 @@ export interface PublishOwnProfileDeps {
    * the contract is unreadable/unpublished). Optional for older callers.
    */
   readContractHistory?: (instanceId: string) => Promise<string[] | null>;
+  /**
+   * Existing profile `updated_at` (presence clock never moves backwards).
+   * Passed to Rust as `previousUpdatedAt` → `previous_updated_at`.
+   */
+  readContractUpdatedAt?: (instanceId: string) => Promise<number | null>;
   /** `freenet_profile_contract_id` — the instance id for a given author. */
   contractIdFor: (authorId: string) => Promise<string | null>;
   /**
@@ -922,6 +928,8 @@ export interface PublishOwnProfileInput {
   handle: string;
   /** This device's own record ids to append to History on publish. */
   historyIds?: readonly string[];
+  /** Current profile `updated_at` (passed to Rust as `previous_updated_at`). */
+  previousUpdatedAt?: number;
 }
 
 /**
@@ -997,6 +1005,14 @@ export async function publishOwnProfile(
     existingHistory = [];
   }
   const history = appendProfileHistory(existingHistory, input.historyIds ?? []);
+  let previousUpdatedAt = input.previousUpdatedAt;
+  if (previousUpdatedAt === undefined && deps.readContractUpdatedAt !== undefined) {
+    try {
+      previousUpdatedAt = (await deps.readContractUpdatedAt(instanceId)) ?? undefined;
+    } catch {
+      previousUpdatedAt = undefined;
+    }
+  }
   const avatar = publicAvatarPayload(input.avatar);
   // The profile contract is the single source of truth for the handle: the
   // caller passes the current profile handle (`@username`) verbatim.
@@ -1011,6 +1027,7 @@ export async function publishOwnProfile(
       avatarMime: avatar.mime,
       version,
       updatedAt: now(),
+      ...(previousUpdatedAt !== undefined ? { previousUpdatedAt } : {}),
       history,
     },
     status.authorId,

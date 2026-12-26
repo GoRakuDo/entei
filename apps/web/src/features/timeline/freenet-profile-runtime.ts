@@ -845,6 +845,15 @@ async function publishProfileNow(
   },
   publicAvatar?: string,
 ): Promise<PublishOwnProfileOutcome> {
+  // One GET per publish attempt: version / history / previous updated_at all
+  // come from the same contract state read.
+  let currentProfilePromise: Promise<FreenetProfile | null> | null = null;
+  const readCurrentProfile = (instanceId: string): Promise<FreenetProfile | null> => {
+    if (currentProfilePromise === null) {
+      currentProfilePromise = profileClient().getProfile(instanceId);
+    }
+    return currentProfilePromise;
+  };
   return publishOwnProfile(
     {
       name: profile.name,
@@ -888,12 +897,16 @@ async function publishProfileNow(
       readContractVersion: async (instanceId) => {
         // The contract is the authority on the next version; a cache that lost
         // its row must not pin this identity back to version 1.
-        const current = await profileClient().getProfile(instanceId);
+        const current = await readCurrentProfile(instanceId);
         return current?.version ?? null;
       },
       readContractHistory: async (instanceId) => {
-        const current = await profileClient().getProfile(instanceId);
+        const current = await readCurrentProfile(instanceId);
         return current?.history ?? null;
+      },
+      readContractUpdatedAt: async (instanceId) => {
+        const current = await readCurrentProfile(instanceId);
+        return current?.updated_at ?? null;
       },
       publish: (instanceId, signed) =>
         profileClient().publishProfile(instanceId, signed),

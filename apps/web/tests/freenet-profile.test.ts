@@ -1098,7 +1098,11 @@ describe('presence via profile updated_at', () => {
   });
 
   it('publishOwnProfile passes contract history + new own ids to the signer', async () => {
-    const signedInputs: Array<{ history: string[]; updatedAt: number }> = [];
+    const signedInputs: Array<{
+      history: string[];
+      updatedAt: number;
+      previousUpdatedAt?: number;
+    }> = [];
     const deps: PublishOwnProfileDeps = {
       fetchStatus: async () => ({
         unlocked: true,
@@ -1106,12 +1110,19 @@ describe('presence via profile updated_at', () => {
         profileContractId: INSTANCE,
       }),
       signProfile: async (input) => {
-        signedInputs.push({ history: input.history, updatedAt: input.updatedAt });
+        signedInputs.push({
+          history: input.history,
+          updatedAt: input.updatedAt,
+          ...(input.previousUpdatedAt !== undefined
+            ? { previousUpdatedAt: input.previousUpdatedAt }
+            : {}),
+        });
         return profile({ version: input.version, history: input.history });
       },
       contractIdFor: async () => INSTANCE,
       readContractVersion: async () => 3,
       readContractHistory: async () => ['old-1', 'old-2'],
+      readContractUpdatedAt: async () => 1_700_000_000_000,
       publish: async () => true,
       cachedVersion: async () => 3,
       storeProfile: async () => undefined,
@@ -1132,6 +1143,44 @@ describe('presence via profile updated_at', () => {
     expect(signedInputs[0]).toEqual({
       history: ['old-1', 'old-2', 'new-1'],
       updatedAt: 1_800_000_000_000,
+      previousUpdatedAt: 1_700_000_000_000,
     });
+  });
+
+  it('passes an explicit input.previousUpdatedAt through to the signer', async () => {
+    const seen: Array<number | undefined> = [];
+    const deps: PublishOwnProfileDeps = {
+      fetchStatus: async () => ({
+        unlocked: true,
+        authorId: AUTHOR,
+        profileContractId: INSTANCE,
+      }),
+      signProfile: async (input) => {
+        seen.push(input.previousUpdatedAt);
+        return profile({ version: input.version, history: input.history });
+      },
+      contractIdFor: async () => INSTANCE,
+      readContractVersion: async () => 3,
+      readContractHistory: async () => [],
+      readContractUpdatedAt: async () => 999,
+      publish: async () => true,
+      cachedVersion: async () => 3,
+      storeProfile: async () => undefined,
+      trace: () => undefined,
+      now: () => 1_800_000_000_000,
+    };
+    expect(
+      await publishOwnProfile(
+        {
+          name: 'Yosia',
+          bio: 'bio',
+          avatar: '/avatars/1.webp',
+          handle: '@yosia',
+          previousUpdatedAt: 1234,
+        },
+        deps,
+      ),
+    ).toBe('published');
+    expect(seen).toEqual([1234]);
   });
 });

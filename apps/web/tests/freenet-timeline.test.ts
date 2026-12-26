@@ -417,6 +417,8 @@ function makeHarness(options: {
   boards?: Map<string, { chunks: string[] }>;
   chunks?: Map<string, FreenetTimelineRecord[]>;
   failCapLabels?: Set<string>;
+  putHook?: (kind: 'board' | 'chunk', id: string) => Promise<boolean | void> | boolean | void;
+  updateRejectOnce?: Set<string>;
 }) {
   const boards = options.boards ?? new Map<string, { chunks: string[] }>();
   const chunks = options.chunks ?? new Map<string, FreenetTimelineRecord[]>();
@@ -426,6 +428,7 @@ function makeHarness(options: {
     keyToTarget.set(hexKey(ContractKey.fromInstanceId(contractId)), { kind, id });
     return contractId;
   };
+  const events: string[] = [];
   const resolver: TimelineContractResolver = {
     async boardContractId(day) {
       return register('board', day);
@@ -433,10 +436,17 @@ function makeHarness(options: {
     async chunkContractId(label) {
       return register('chunk', label);
     },
-    requestBoardPut: () => undefined,
-    requestChunkPut: () => undefined,
+    requestBoardPut: async (day) => {
+      events.push(`board-put:${day}`);
+      return options.putHook?.('board', day);
+    },
+    requestChunkPut: async (label) => {
+      events.push(`chunk-put:${label}`);
+      return options.putHook?.('chunk', label);
+    },
   };
   const updates: Array<{ kind: 'board' | 'chunk'; id: string; payload: unknown }> = [];
+  const rejectedOnce = new Set<string>();
   const connection: FreenetConnection = {
     async get(req: GetRequest) {
       const target = keyToTarget.get(
@@ -464,6 +474,15 @@ function makeHarness(options: {
       const target = keyToTarget.get(hexKey(rawReq.key));
       const data = rawReq.updateData ?? rawReq.data;
       if (!target || !data) throw new Error('invalid update');
+      events.push(`${target.kind}-update:${target.id}`);
+      const rejectKey = `${target.kind}:${target.id}`;
+      if (
+        options.updateRejectOnce?.has(rejectKey) &&
+        !rejectedOnce.has(rejectKey)
+      ) {
+        rejectedOnce.add(rejectKey);
+        throw new Error('originator missing contract code');
+      }
       const raw = extractUpdateBytes(data)?.bytes ?? [];
       const parsed = JSON.parse(new TextDecoder().decode(Uint8Array.from(raw)));
       updates.push({ kind: target.kind, id: target.id, payload: parsed });
@@ -499,7 +518,7 @@ function makeHarness(options: {
     resolveContracts: resolver,
     now: () => options.now,
   });
-  return { client, boards, chunks, updates, connection };
+  return { client, boards, chunks, updates, connection, events };
 }
 
 /** Deterministic valid 32-byte base58 contract id per label. */
@@ -593,6 +612,78 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     expect(boards.get(day)?.chunks).toEqual([first, expectedNew]);
     expect(chunks.get(expectedNew)?.map((r) => r.id)).toEqual([ID('7')]);
     expect(updates.some((u) => u.kind === 'board')).toBe(true);
+  });
+
+  it('awaits Board PUT before any Board update (never updates while PUT pending)', async () => {
+    let releasePut!: (ok: boolean) => void;
+    const putPending = new Promise<boolean>((resolve) => {
+      releasePut = resolve;
+    });
+    const { client, updates, events } = makeHarness({
+      now: NOW,
+      putHook: (kind) => (kind === 'board' ? putPending : true),
+    });
+    await client.connect();
+    const rec = record({ id: ID('8'), created_at: NOW });
+    const publishing = client.publishRecord(rec);
+    // Give the async chain a chance: update must NOT have run yet.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(updates).toHaveLength(0);
+    expect(events).toEqual(['board-put:2026-12-26']);
+    releasePut(true);
+    expect(await publishing).toBe(true);
+    expect(updates.some((u) => u.kind === 'board')).toBe(true);
+    expect(events.indexOf('board-put:2026-12-26')).toBeLessThan(
+      events.indexOf('board-update:2026-12-26'),
+    );
+  });
+
+  it('awaits chunk PUT before the chunk update and retries a rejected update once', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const { client, events, updates } = makeHarness({
+      now: NOW,
+      boards: new Map([[day, { chunks: [label] }]]),
+      chunks: new Map([[label, []]]),
+      updateRejectOnce: new Set([`chunk:${label}`]),
+    });
+    await client.connect();
+    const rec = record({ id: ID('9'), created_at: NOW });
+    expect(await client.publishRecord(rec)).toBe(true);
+    expect(events).toContain(`chunk-put:${label}`);
+    expect(events.indexOf(`chunk-put:${label}`)).toBeLessThan(
+      events.indexOf(`chunk-update:${label}`),
+    );
+    // First chunk update was rejected, the one-shot retry succeeded.
+    expect(
+      events.filter((event) => event === `chunk-update:${label}`),
+    ).toHaveLength(2);
+    expect(updates.filter((u) => u.kind === 'chunk')).toHaveLength(1);
+  });
+
+  it('does not send any update when Board or chunk PUT fails', async () => {
+    const boardFailed = makeHarness({
+      now: NOW,
+      putHook: (kind) => kind !== 'board',
+    });
+    await boardFailed.client.connect();
+    expect(
+      await boardFailed.client.publishRecord(record({ id: ID('6'), created_at: NOW })),
+    ).toBe(false);
+    expect(boardFailed.updates).toHaveLength(0);
+
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const chunkFailed = makeHarness({
+      now: NOW,
+      boards: new Map([[day, { chunks: [label] }]]),
+      putHook: (kind) => kind !== 'chunk',
+    });
+    await chunkFailed.client.connect();
+    expect(
+      await chunkFailed.client.publishRecord(record({ id: ID('5'), created_at: NOW })),
+    ).toBe(false);
+    expect(chunkFailed.updates.filter((u) => u.kind === 'chunk')).toHaveLength(0);
   });
 
   it('decodes EB1 compressed chunk state through the injected decoder', async () => {
