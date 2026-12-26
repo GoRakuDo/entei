@@ -3,8 +3,9 @@
 //! whole-state 10 MiB cap, summary/delta, and the pinned WASM instance id.
 
 use entei_freenet_timeline_board_contract::{
-    base58_encode, board_instance_id, board_is_valid, chunks_extend, date_is_valid, label_is_valid,
-    parameters_are_valid, parse_board, BoardState, EnteiTimelineBoardContract, LABEL_LEN,
+    base58_encode, board_instance_id, board_is_valid, brotli_decompress_bounded, chunks_extend,
+    date_is_valid, encode_state, label_is_valid, parameters_are_valid, parse_board, BoardState,
+    EnteiTimelineBoardContract, COMPRESSED_MAGIC, LABEL_LEN, MAX_DECOMPRESSED_BYTES,
     MAX_STATE_BYTES, PARAMETERS_LEN,
 };
 use freenet_stdlib::prelude::{
@@ -262,22 +263,128 @@ fn empty_update_payload_is_a_noop() {
     assert_eq!(out, stored.as_ref());
 }
 
+// ------------------------------------------------- brotli state compression
+
+fn compressed_state_of(board: &BoardState) -> State<'static> {
+    State::from(encode_state(board).expect("board must encode"))
+}
+
+#[test]
+fn updates_store_eb1_prefixed_brotli_json_and_round_trip() {
+    let target = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+    ]);
+    let out = update_bytes(DAY, State::from(vec![]), vec![delta_of(&target)])
+        .expect("first publish must be accepted");
+    assert_eq!(COMPRESSED_MAGIC, b"EB1");
+    assert!(out.starts_with(b"EB1"), "stored state must use the EB1 magic");
+    assert!(out.len() < serde_json::to_vec(&target).unwrap().len());
+    // Not plain JSON on the wire anymore.
+    assert!(serde_json::from_slice::<BoardState>(&out).is_err());
+    // Decompressed JSON is the board.
+    let json = brotli_decompress_bounded(&out[3..], MAX_DECOMPRESSED_BYTES)
+        .expect("payload must decompress");
+    assert_eq!(serde_json::from_slice::<BoardState>(&json).unwrap(), target);
+    assert_eq!(parse_board(&out).unwrap().unwrap(), target);
+    assert!(matches!(
+        validate(DAY, State::from(out.clone())),
+        ValidateResult::Valid
+    ));
+
+    // Replaying the identical board over the compressed state is a byte-for-byte
+    // no-op (the stored EB1 bytes come back untouched).
+    let out2 = update_bytes(DAY, State::from(out.clone()), vec![delta_of(&target)])
+        .expect("replay must be accepted as a no-op");
+    assert_eq!(out2, out);
+}
+
+#[test]
+fn legacy_uncompressed_json_is_still_readable() {
+    let legacy = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+    ]);
+    let raw = serde_json::to_vec(&legacy).unwrap();
+    assert!(!raw.starts_with(b"EB1"));
+    assert_eq!(parse_board(&raw).unwrap().unwrap(), legacy);
+    assert!(matches!(
+        validate(DAY, State::from(raw.clone())),
+        ValidateResult::Valid
+    ));
+    // Appending onto a legacy state writes the compressed form.
+    let extended = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 14:00:00.000",
+    ]);
+    let out = update_bytes(DAY, State::from(raw), vec![delta_of(&extended)])
+        .expect("appending to a legacy state must be accepted");
+    assert!(out.starts_with(b"EB1"));
+    assert_eq!(parse_board(&out).unwrap().unwrap(), extended);
+}
+
+#[test]
+fn compression_is_deterministic() {
+    let b = board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 14:00:00.000",
+    ]);
+    let first = encode_state(&b).unwrap();
+    let second = encode_state(&b).unwrap();
+    assert_eq!(first, second, "same board must produce identical bytes");
+
+    let update1 = update_bytes(DAY, State::from(vec![]), vec![delta_of(&b)]).unwrap();
+    let update2 = update_bytes(DAY, State::from(vec![]), vec![delta_of(&b)]).unwrap();
+    assert_eq!(update1, update2);
+    assert_eq!(update1, first);
+}
+
+#[test]
+fn brotli_bomb_over_50_mib_decompressed_is_rejected_fail_closed() {
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
+
+    // A tiny compressed payload that expands past the 50 MiB cap.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(COMPRESSED_MAGIC);
+    {
+        use std::io::Write;
+        let mut w = brotli::CompressorWriter::new(&mut payload, 4096, 0, 22);
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..51 {
+            w.write_all(&chunk).unwrap();
+        }
+        let _ = w.into_inner();
+    }
+    assert!(payload.len() < MAX_STATE_BYTES, "bomb must fit the stored cap");
+    assert!(brotli_decompress_bounded(&payload[3..], MAX_DECOMPRESSED_BYTES).is_err());
+    assert!(parse_board(&payload).is_err());
+    assert!(matches!(
+        validate(DAY, State::from(payload.clone())),
+        ValidateResult::Invalid
+    ));
+    assert!(update_bytes(DAY, State::from(payload), vec![]).is_err());
+}
+
 // ------------------------------------------------------------- 10 MiB cap
 
 #[test]
 fn states_over_10_mib_are_rejected_fail_closed() {
     assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 50 * 1024 * 1024);
 
-    // Raw bytes over the cap are rejected BEFORE parsing.
+    // Raw (stored) bytes over the cap are rejected BEFORE parsing.
     let too_big_raw = State::from(vec![b' '; MAX_STATE_BYTES + 1]);
     assert!(matches!(validate(DAY, too_big_raw.clone()), ValidateResult::Invalid));
     assert!(update_bytes(DAY, too_big_raw, vec![]).is_err());
 
-    // A structurally valid board whose JSON exceeds the cap is Invalid, and an
-    // update producing it is rejected rather than pruned.
-    let mut labels = Vec::with_capacity(450_000);
+    // A large but valid board compresses far below the 10 MiB stored cap (there
+    // is no entry-count cap) and still round-trips.
+    let mut labels = Vec::with_capacity(100_000);
     let mut total_ms: u32 = 0;
-    while labels.len() < 450_000 {
+    while labels.len() < 100_000 {
         let h = total_ms / 3_600_000;
         let m = total_ms / 60_000 % 60;
         let s = total_ms / 1000 % 60;
@@ -286,17 +393,16 @@ fn states_over_10_mib_are_rejected_fail_closed() {
         total_ms += 1;
     }
     let big = BoardState { chunks: labels };
-    let encoded_len = serde_json::to_vec(&big).unwrap().len();
-    assert!(encoded_len > MAX_STATE_BYTES, "fixture must exceed the cap");
-    assert!(!board_is_valid(&big, DAY.as_bytes()));
-    let out = update_bytes(DAY, State::from(vec![]), vec![delta_of(&big)]);
-    assert!(matches!(out, Err(_)), "over-cap update must fail closed");
-    // A just-under-cap state is still valid (no entry-count cap).
-    let small = board(&[
-        "2026-12-26 00:00:00.000",
-        "2026-12-26 23:59:59.999",
-    ]);
-    assert!(board_is_valid(&small, DAY.as_bytes()));
+    assert!(board_is_valid(&big, DAY.as_bytes()));
+    let encoded = encode_state(&big).unwrap();
+    assert!(encoded.starts_with(b"EB1"));
+    assert!(
+        encoded.len() < MAX_STATE_BYTES,
+        "100k labels must fit the 10 MiB stored cap"
+    );
+    let out = update_bytes(DAY, State::from(vec![]), vec![delta_of(&big)])
+        .expect("large board update must be accepted");
+    assert_eq!(parse_board(&out).unwrap().unwrap(), big);
 }
 
 // ------------------------------------------------------- summary and delta
@@ -309,7 +415,7 @@ fn summary_and_delta_track_the_append_only_chunk_count() {
     assert_eq!(summary.as_ref(), &0u64.to_be_bytes());
 
     let current = board(&["2026-12-26 00:00:00.000"]);
-    let state = state_of(&current);
+    let state = compressed_state_of(&current);
     let summary = EnteiTimelineBoardContract::summarize_state(parameters(DAY), state.clone())
         .expect("summary must compute");
     let known = u64::from_be_bytes(summary.as_ref().try_into().unwrap());
@@ -375,14 +481,14 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_day() {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
-        "840ad5a2e42420e91df19b793aec575950c30c393d16dfd956ab516cf0eba19b"
+        "97176e0ec35d13e8b3b7d0a28b530a2bf48d5eba15288ac479992ad2c3bf412d"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "9tSQ6Zn5vCGqSBj3wSpPz8THMgpRH2EUF2HCatBGtWmg"
+        "BAoHU2S9FdTHvW7XfDERHq4Ue9K2GdhWj6bxyRoSNpcC"
     );
     assert_eq!(
         board_instance_id(&code_hash[..], b"2026-12-26"),
-        "4o8WJvaggV4ATiUk6Gd7uY5z5gNTUZPVx4Mt2GateXNV"
+        "HiZR92o423nWndDAJTGFoW5WrseSDPqTfuGaToXqebNe"
     );
 }

@@ -11,7 +11,9 @@
 //!
 //! ## State
 //!
-//! One JSON object (or `null` / empty bytes before the first publish):
+//! Stored as `b"EB1"` followed by the brotli-compressed JSON of one object
+//! (or `null` / empty bytes before the first publish). Legacy uncompressed JSON
+//! is still accepted when read; every update writes the compressed form.
 //!
 //! ```json
 //! {
@@ -41,12 +43,23 @@
 //! Deletion, reordering, rewriting and duplicates are rejected (`InvalidDelta`).
 //! An identical replay is a no-op that hands the stored bytes back unchanged.
 //!
-//! ## Size cap
+//! ## Size caps
 //!
-//! The only bound is the whole-state byte cap [`MAX_STATE_BYTES`] = 10 MiB (the
-//! same operating value as the chunk contract's cap). There is NO entry-count
-//! cap. Over-cap states and updates fail closed (Invalid / InvalidDelta) — the
-//! state is never pruned.
+//! - The stored (compressed) state is capped at [`MAX_STATE_BYTES`] = 10 MiB
+//!   (the same operating value as the chunk contract's cap), checked BEFORE
+//!   parsing on the raw bytes and after encoding an update.
+//! - The decompressed JSON is capped at [`MAX_DECOMPRESSED_BYTES`] = 50 MiB. A
+//!   payload that expands beyond it is rejected while reading, so a hostile
+//!   brotli bomb cannot make a replica allocate without bound.
+//! - There is NO entry-count cap. Over-cap states and updates fail closed
+//!   (Invalid / InvalidDelta) — the state is never pruned.
+//!
+//! ## Compression
+//!
+//! [`encode_state`] is the ONE compressor: `b"EB1"` + brotli(JSON) with a fixed
+//! quality/window ([`COMPRESSION_QUALITY`], [`COMPRESSION_LGWIN`]), single
+//! threaded, so the same board always produces the same bytes (a deterministic
+//! wire form; no timestamps or RNG in the brotli stream).
 
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -60,10 +73,24 @@ pub const PARAMETERS_LEN: usize = 10;
 /// Length of one chunk label: `"YYYY-MM-DD HH:MM:SS.MS"` in ASCII bytes.
 pub const LABEL_LEN: usize = 23;
 
-/// Upper bound on the whole serialized state, in bytes: 10 MiB — the same
-/// operating cap as the chunk contract. Bounded solely by this limit; there is
-/// no entry-count or per-entry cap. Fail-closed.
+/// Magic prefix of the compressed state format: `b"EB1"` + brotli(JSON).
+/// One shared format with the timeline (chunk) contract.
+pub const COMPRESSED_MAGIC: &[u8; 3] = b"EB1";
+
+/// Brotli quality used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_QUALITY: u32 = 5;
+
+/// Brotli lgwin used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_LGWIN: u32 = 22;
+
+/// Upper bound on the STORED (compressed) state, in bytes: 10 MiB — the same
+/// operating cap as the chunk contract. Checked on raw state bytes before
+/// parsing and on encoded update output. Fail-closed.
 pub const MAX_STATE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 50 MiB (fail-closed while
+/// decompressing, so a brotli bomb is rejected before it can allocate more).
+pub const MAX_DECOMPRESSED_BYTES: usize = 50 * 1024 * 1024;
 
 /// One day's board: the ordered list of chunk-contract parameters labels.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -217,7 +244,7 @@ pub fn board_is_valid(board: &BoardState, parameters: &[u8]) -> bool {
         previous = Some(label.as_str());
     }
     match serde_json::to_vec(board) {
-        Ok(bytes) if bytes.len() <= MAX_STATE_BYTES => true,
+        Ok(bytes) if bytes.len() <= MAX_DECOMPRESSED_BYTES => true,
         _ => false,
     }
 }
@@ -233,14 +260,83 @@ pub fn board_instance_id(code_hash: &[u8], parameters: &[u8]) -> String {
     base58_encode(hasher.finalize().as_bytes())
 }
 
+/// Decompress `EB1` payload bytes (without the magic) with a hard cap of
+/// `limit` bytes on the output. Exceeding the cap is an error, never a truncation.
+pub fn brotli_decompress_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, ContractError> {
+    use std::io::Read;
+    let mut reader = brotli::Decompressor::new(input, 4096);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| ContractError::Deser(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Encode a board as the stored wire form: `b"EB1"` + brotli(canonical JSON).
+///
+/// Deterministic: same board ⇒ same bytes (fixed quality/window, single thread,
+/// no timestamps). Callers must still check the output against
+/// [`MAX_STATE_BYTES`].
+pub fn encode_state(board: &BoardState) -> Result<Vec<u8>, ContractError> {
+    use std::io::Write;
+    let json = serde_json::to_vec(board).map_err(|e| ContractError::Deser(e.to_string()))?;
+    if json.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidDelta);
+    }
+    let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 4 + 64);
+    out.extend_from_slice(COMPRESSED_MAGIC);
+    {
+        let mut writer = brotli::CompressorWriter::new(
+            &mut out,
+            4096,
+            COMPRESSION_QUALITY,
+            COMPRESSION_LGWIN,
+        );
+        writer
+            .write_all(&json)
+            .map_err(|e| ContractError::Deser(e.to_string()))?;
+        // `into_inner` finishes the brotli stream (writes the final block).
+        let _ = writer.into_inner();
+    }
+    Ok(out)
+}
+
 /// Decode board state bytes. Empty bytes and `null` both mean "this instance
 /// has not been published to yet", which is a valid (empty) state.
+///
+/// Accepts the current compressed form (`b"EB1"` + brotli(JSON)) and the legacy
+/// uncompressed JSON form.
 pub fn parse_board(bytes: &[u8]) -> Result<Option<BoardState>, ContractError> {
     if bytes.is_empty() {
         return Ok(None);
     }
+    let json: std::borrow::Cow<'_, [u8]> = if bytes.starts_with(COMPRESSED_MAGIC) {
+        std::borrow::Cow::Owned(brotli_decompress_bounded(
+            &bytes[COMPRESSED_MAGIC.len()..],
+            MAX_DECOMPRESSED_BYTES,
+        )?)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    if json.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::Deser(
+            "state exceeds MAX_DECOMPRESSED_BYTES".into(),
+        ));
+    }
     let parsed: Option<BoardState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(parsed)
 }
 
@@ -261,7 +357,7 @@ fn parse_candidates(bytes: &[u8]) -> Result<Vec<BoardState>, ContractError> {
 
 #[cfg(feature = "freenet-main-contract")]
 fn encode(state: &BoardState) -> Result<Vec<u8>, ContractError> {
-    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
+    encode_state(state)
 }
 
 /// The payload bytes carried by one `UpdateData`, ignoring the variants that
@@ -299,11 +395,11 @@ impl ContractInterface for EnteiTimelineBoardContract {
         if state.as_ref().len() > MAX_STATE_BYTES {
             return Ok(ValidateResult::Invalid);
         }
-        let board = parse_board(state.as_ref())?;
+        let board = parse_board(state.as_ref());
         Ok(match board {
-            None => ValidateResult::Valid,
-            Some(board) if board_is_valid(&board, parameters) => ValidateResult::Valid,
-            Some(_) => ValidateResult::Invalid,
+            Ok(None) => ValidateResult::Valid,
+            Ok(Some(board)) if board_is_valid(&board, parameters) => ValidateResult::Valid,
+            _ => ValidateResult::Invalid,
         })
     }
 
@@ -319,7 +415,10 @@ impl ContractInterface for EnteiTimelineBoardContract {
         if state.as_ref().len() > MAX_STATE_BYTES {
             return Err(ContractError::InvalidState);
         }
-        let current = parse_board(state.as_ref())?;
+        let current = match parse_board(state.as_ref()) {
+            Ok(b) => b,
+            Err(_) => return Err(ContractError::InvalidState),
+        };
         if let Some(current) = current.as_ref() {
             if !board_is_valid(current, parameters) {
                 return Err(ContractError::InvalidState);
@@ -329,7 +428,11 @@ impl ContractInterface for EnteiTimelineBoardContract {
         let mut next = current.clone();
         for update in data {
             for bytes in update_payloads(update) {
-                for candidate in parse_candidates(&bytes)? {
+                let candidates = match parse_candidates(&bytes) {
+                    Ok(c) => c,
+                    Err(_) => return Err(ContractError::InvalidDelta),
+                };
+                for candidate in candidates {
                     if !board_is_valid(&candidate, parameters) {
                         return Err(ContractError::InvalidDelta);
                     }

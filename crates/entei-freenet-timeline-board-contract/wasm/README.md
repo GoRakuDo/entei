@@ -6,7 +6,10 @@
 
 設計: `docs/FREENET_DAILY_TIMELINE.md` §1。
 
-## 状態
+## 状態（`b"EB1"` + brotli 圧縮）
+
+保存形式は `b"EB1"`（3 バイトのマジック）＋ brotli(JSON)。
+展開後の JSON は:
 
 ```json
 {"chunks":["2026-12-26 00:00:00.000","2026-12-26 13:45:01.123"]}
@@ -19,8 +22,16 @@
   拒否（`InvalidDelta`）。同一 state の再送は no-op（保存バイトをそのまま返す）。
 - 署名・version は持たない（Board は読むべきチャンクの索引だけ。レコード本体の
   署名検証はチャンク契約側で行うため Board を信用しなくても安全）。
-- サイズ上限は state 全体で **10 MiB**（チャンク契約と同じ運用値、fail-closed）。
-  件数上限なし。パース前の raw バイトと canonical JSON の両方で検査。
+- サイズ上限:
+  - **保存時（圧縮後）10 MiB**（`MAX_STATE_BYTES`、チャンク契約と同じ運用値、
+    raw バイトはパース前に検査、更新エンコード後にも検査、fail-closed）。
+  - **展開後 50 MiB**（`MAX_DECOMPRESSED_BYTES`。展開しながら上限超過で即拒否し、
+    圧縮爆弾で無制限に展開しない）。
+  - 件数上限なし。
+- 旧フォーマット（非圧縮 JSON）も読み取り互換で受理する（`EB1` マジックで
+  始まらなければ従来の JSON として読む）。更新は常に `EB1` 圧縮で書き出す。
+- 圧縮は決定的: `encode_state` 固定の quality `5` / lgwin `22` / 単一スレッド、
+  タイムスタンプや乱数なし。同じ Board からは常に同じバイト列。
 - 空バイト / `null` は未 publish の valid 状態。
 - `summarize_state` は `chunks.len() + 1` を 8 バイト big-endian で返す
   （未 publish は 0）。`get_state_delta` は summary より新しければ state 全体を
@@ -31,11 +42,11 @@
 テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_day`
 （`tests/board.rs`）が以下をピン留めしている:
 
-- WASM bytes: `204529`
-- code hash (hex): `840ad5a2e42420e91df19b793aec575950c30c393d16dfd956ab516cf0eba19b`
-- code hash (base58, params 無しのコード id): `9tSQ6Zn5vCGqSBj3wSpPz8THMgpRH2EUF2HCatBGtWmg`
+- WASM bytes: `1324495`
+- code hash (hex): `97176e0ec35d13e8b3b7d0a28b530a2bf48d5eba15288ac479992ad2c3bf412d`
+- code hash (base58, params 無しのコード id): `BAoHU2S9FdTHvW7XfDERHq4Ue9K2GdhWj6bxyRoSNpcC`
 - instance id（テスト用 parameters `"2026-12-26"`）:
-  `4o8WJvaggV4ATiUk6Gd7uY5z5gNTUZPVx4Mt2GateXNV`
+  `HiZR92o423nWndDAJTGFoW5WrseSDPqTfuGaToXqebNe`
 
 **WASM を再ビルドすると全 instance id が変わる**（`code_hash` が変わるため）。
 

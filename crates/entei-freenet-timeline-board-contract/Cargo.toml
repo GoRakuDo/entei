@@ -17,6 +17,14 @@ freenet-stdlib = { version = "0.12.4", features = ["contract"] }
 freenet-crypto = "=0.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# State is stored as `b"EB1" + brotli(JSON)`. Pure-Rust, deterministic for a
+# fixed quality/lgwin, and compiles for wasm32-unknown-unknown with std.
+brotli = "8.0.2"
+
+[dev-dependencies]
+# Integration tests build a brotli-bomb fixture and a deterministic-compression
+# fixture directly.
+brotli = "8.0.2"
 
 [lib]
 # `rlib` only: a `cdylib` output here would also emit an unhashed
