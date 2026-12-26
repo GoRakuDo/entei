@@ -59,7 +59,11 @@
 //! A delta uses the SAME envelope as state, with either array omitted when
 //! empty: `{"posts":[post]}` for one post/reply, `{"likes":[like_set]}` for one
 //! like set. `validate_delta` applies the same validation and caps as
-//! `validate_state` and fails closed on any invalid entry.
+//! `validate_state` and fails closed on any invalid entry. One `update_state`
+//! message may carry at most [`MAX_DELTAS_PER_UPDATE`] (128) absorbs
+//! (`State`/`Delta` = 1, `StateAndDelta` = 2); over that the message is
+//! rejected with [`ContractError::InvalidDelta`], which keeps the per-delta
+//! size re-check from becoming quadratic.
 //!
 //! ## Convergence
 //!
@@ -562,11 +566,11 @@ pub fn like_set_digest(like_set: &LikeSet) -> String {
 /// covers every field that determines the winner, letting `summarize_state` /
 /// `get_state_delta` detect such divergence.
 ///
-/// The domain tag is `entei post digest v4`: it moved from v3 when
-/// `comments_enabled` joined the digest, so a digest computed by the previous
-/// code can never be mistaken for one computed here. (Digests are only ever
-/// compared between replicas of the same WASM, so the bump costs nothing; it
-/// just keeps the two layouts apart on paper.)
+/// The domain tag is `entei post digest v4`: it was bumped from v3 for
+/// `comments_enabled` (an extra trailing byte) purely so the two digest
+/// layouts are never confused on paper. (Digests are only ever compared
+/// between replicas of the same WASM code, so the bump costs nothing; it is a
+/// clarity/versioning bump, not a compatibility break.)
 pub fn post_digest(post: &EnteiPost) -> String {
     let mut buf: Vec<u8> = Vec::new();
     buf.extend_from_slice(b"entei post digest v4");
@@ -869,6 +873,16 @@ fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
     serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
+/// Entry cap on the number of `UpdateData` absorbs handled in ONE
+/// `update_state` message: 128. Each message is validated per delta, and each
+/// absorbed delta re-checks the encoded state size, so an unbounded number of
+/// tiny deltas in one message would make the merge quadratic (N normalizations
+/// over a growing state). Over this cap the message is rejected fail-closed
+/// with [`ContractError::InvalidDelta`] (a peer sending hundreds of update
+/// entries in one message is misbehaving). A `StateAndDelta` counts as two
+/// (state + delta).
+pub const MAX_DELTAS_PER_UPDATE: usize = 128;
+
 /// Absorb one validated delta into `merged` and re-check the byte budget
 /// IMMEDIATELY: normalize (dedup/sort, fail-closed over the entry caps) and
 /// reject as soon as the encoded state exceeds [`MAX_STATE_BYTES`].
@@ -973,6 +987,20 @@ impl ContractInterface for EnteiTimelineContract {
         let mut merged = parse_state(state.as_ref())?;
         if !posts_are_valid(&merged.posts) || !likes_are_valid(&merged.likes) {
             return Err(ContractError::InvalidState);
+        }
+
+        // Cheap pre-loop guard: an unbounded chain of tiny deltas would make the
+        // per-delta size re-check quadratic. Reject the whole message up front.
+        let absorbs: usize = data
+            .iter()
+            .map(|update| match update {
+                UpdateData::State(_) | UpdateData::Delta(_) => 1,
+                UpdateData::StateAndDelta { .. } => 2,
+                _ => 0,
+            })
+            .sum();
+        if absorbs > MAX_DELTAS_PER_UPDATE {
+            return Err(ContractError::InvalidDelta);
         }
 
         for update in data {

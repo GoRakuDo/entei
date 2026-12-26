@@ -1389,7 +1389,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
     assert_eq!(
         hex_encode(hash.as_bytes()),
-        "3987c99b7b8a49e1f76ac9316dd110c0779a1b861a0d481fe973261faf5929ab"
+        "49c699b6f113cd5ce02d269b1f48a01cd294b929a8d0215903fd2b064fb531f5"
     );
     let code = ContractCode::from(wasm);
     let default_id = ContractInstanceId::from_params_and_code(
@@ -1398,7 +1398,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         default_id.to_string(),
-        "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"
+        "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"
     );
     let shard0 = ContractInstanceId::from_params_and_code(
         Parameters::from(b"0".to_vec()),
@@ -1406,7 +1406,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         shard0.to_string(),
-        "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM"
+        "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC"
     );
     let shard1 = ContractInstanceId::from_params_and_code(
         Parameters::from(b"1".to_vec()),
@@ -1414,7 +1414,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         shard1.to_string(),
-        "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX"
+        "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1"
     );
     assert_ne!(default_id, shard1, "shard 1 must be a distinct instance");
 }
@@ -1572,5 +1572,37 @@ fn a_chain_of_deltas_over_the_state_cap_fails_early_with_invalid_state() {
     assert!(
         matches!(err, ContractError::InvalidState),
         "the cap must trip inside the loop (before the trailing forged delta), got {err:?}"
+    );
+}
+
+#[test]
+fn too_many_deltas_in_one_message_are_rejected_before_merging() {
+    // Each delta is tiny and valid, but a message with more than
+    // MAX_DELTAS_PER_UPDATE (128) absorbs is rejected up front with
+    // InvalidDelta so the per-delta size re-check cannot go quadratic.
+    use entei_freenet_contract::MAX_DELTAS_PER_UPDATE;
+    use freenet_stdlib::prelude::ContractError;
+
+    let one = post(1);
+    let delta = posts_state(std::slice::from_ref(&one));
+    let run = |count: usize| {
+        let data: Vec<UpdateData<'static>> = (0..count).map(|_| delta_of(&delta)).collect();
+        EnteiTimelineContract::update_state(
+            Parameters::from(vec![]),
+            State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+            data,
+        )
+    };
+
+    // At the cap: accepted (duplicates dedup to one post, well under the cap).
+    let ok = run(MAX_DELTAS_PER_UPDATE).expect("exactly at the delta cap must succeed");
+    let merged: TimelineState = serde_json::from_slice(ok.unwrap_valid().as_ref()).unwrap();
+    assert_eq!(merged.posts.len(), 1);
+
+    // One over: rejected before any merge work.
+    let err = run(MAX_DELTAS_PER_UPDATE + 1).expect_err("over the delta cap must fail closed");
+    assert!(
+        matches!(err, ContractError::InvalidDelta),
+        "expected InvalidDelta for an over-cap delta chain, got {err:?}"
     );
 }
