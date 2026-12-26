@@ -2625,6 +2625,19 @@ export class FreenetTimelineClient {
   }
 
   /**
+   * Current contract state WITH its read status (`ok` / `empty` / `invalid` /
+   * `error`). Callers that must tell "the shards are empty" from "the read
+   * failed" (e.g. migration dedupe) use this instead of `loadFullState()`'s
+   * fail-open empty result.
+   */
+  async loadFullStateDetailed(): Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    state: FreenetTimelineState;
+  }> {
+    return this.readFullStateDetailed();
+  }
+
+  /**
    * Raw state bytes of ANY contract instance (e.g. a retired timeline
    * contract being migrated). `null` when offline, when the node cannot serve
    * the instance (purged/missing), or the read failed. Serialized on the same

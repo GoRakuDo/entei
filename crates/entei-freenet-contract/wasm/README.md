@@ -34,7 +34,10 @@ DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk
 `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の
 `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、旧
 `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` /
-`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も retired として起動時に purge される。）
+`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も retired として起動時に purge される。
+ただし `E6Zh…` は web 側の自動移行が旧 state を読めるよう、現状
+`RETIRED_TIMELINE_CONTRACT_IDS` に追加していない（ノードに残置中）。
+移行完了を確認してから purge 追加を判断すること。
 
 デフォルトシャード（parameters = 空）の instance id が上のキー。シャード例:
 

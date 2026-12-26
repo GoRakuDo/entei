@@ -384,8 +384,10 @@ describe('migrateLegacyContractsToCurrent', () => {
       id === LEGACY_V3
         ? encodeJson({ posts: [wirePostV3()], likes: [wireLikeSet()] })
         : null,
-    readExistingPostIds: async () => [] as string[],
-    readExistingLikeSets: async () => [] as FreenetLikeSet[],
+    readExistingState: async () => ({
+      posts: [] as FreenetPost[],
+      likes: [] as FreenetLikeSet[],
+    }),
     publishPost: async () => true,
     publishLikeSet: async () => true,
     fetchStatus: async () => ({ unlocked: true, authorId: 'author-1' }),
@@ -438,8 +440,10 @@ describe('migrateLegacyContractsToCurrent', () => {
     const store = memoryStore();
     const result = await migrateLegacyContractsToCurrent({
       ...baseDeps(store),
-      readExistingPostIds: async () => ['a'.repeat(64)],
-      readExistingLikeSets: async () => [wireLikeSet()],
+      readExistingState: async () => ({
+        posts: [wirePostV3({ id: 'a'.repeat(64) })],
+        likes: [wireLikeSet()],
+      }),
       publishPost: async () => {
         throw new Error('must not republish an existing post');
       },
@@ -449,6 +453,44 @@ describe('migrateLegacyContractsToCurrent', () => {
     });
     expect(result.migratedPosts).toBe(0);
     expect(result.migratedLikes).toBe(0);
+  });
+
+  it('skips a legacy LikeSet when the current shard already has a newer one', async () => {
+    const store = memoryStore();
+    const result = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      readExistingState: async () => ({
+        posts: [],
+        likes: [wireLikeSet({ version: 9, updated_at: 1_900_000_000_000 })],
+      }),
+      publishPost: async () => true,
+      publishLikeSet: async () => {
+        throw new Error('must not publish an older LikeSet over a newer one');
+      },
+    });
+    expect(result.migratedLikes).toBe(0);
+    expect(result.skipped).toBeGreaterThan(0);
+  });
+
+  it('aborts unmarked when the current shard state is unreadable, then retries', async () => {
+    const store = memoryStore();
+    const aborted = await migrateLegacyContractsToCurrent({
+      ...baseDeps(store),
+      readExistingState: async () => null,
+      publishPost: async () => {
+        throw new Error('must not publish when existing state is unreadable');
+      },
+      publishLikeSet: async () => {
+        throw new Error('must not publish when existing state is unreadable');
+      },
+    });
+    expect(aborted.migratedPosts).toBe(0);
+    expect(aborted.migratedLikes).toBe(0);
+    expect(store.saved).toEqual([]);
+
+    const retried = await migrateLegacyContractsToCurrent(baseDeps(store));
+    expect(retried.migratedPosts).toBe(1);
+    expect(retried.migratedLikes).toBe(1);
   });
 
   it('does not mark a failed publish so the next run retries', async () => {
@@ -499,6 +541,9 @@ describe('migrateLegacyContractsToCurrent', () => {
     expect(result.migratedPosts).toBe(1);
     expect(result.v2LostOtherAuthors).toBe(1);
     expect(result.failed).toBe(0);
+    // The other author's v2 post is NOT burned into the marker: another
+    // identity unlocked later must be able to migrate its own post.
+    expect(store.saved.at(-1)?.postIds ?? []).not.toContain(`legacy:${LEGACY_V2}:post:${'2'.repeat(64)}`);
   });
 
   it('leaves own v2 post unmarked while the identity is locked', async () => {

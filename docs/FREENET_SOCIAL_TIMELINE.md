@@ -165,11 +165,13 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 ### 6.4 key 算出
 
-Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。このコントラクトは parameters を使わない（空）ため、タイムラインは単一のインスタンスキーを持つ。
+Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。タイムラインは parameters をシャード番号（空 = デフォルトシャード、`"0"`, `"1"` …）として使い、同じ WASM のまま複数インスタンス（シャード）に分散できる（`timeline-shards.ts` / §10.15）。
 
-**現在のキー: `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ`**（v3: 返信 `parent` ＋ LikeSet の追加と `POST_DOMAIN` v3 化。詳細は §10.15）
+**現在のキー（デフォルトシャード、parameters 空）: `DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk`**
 
-（v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて廃止済みで、起動時に retired としてローカルノードストアから purge される。）
+シャード例: parameters `"0"` → `GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG`、`"1"` → `2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
+
+（v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて廃止済みだが、起動時には削除せず移行元の読み取り専用データとしてローカルノードストアに残す。削除は web が移行成功後に `freenet_retired_contract_purge` で明示的に要求したものだけを次回起動時に適用する。直前 v3 の `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` は移行元だが `RETIRED_TIMELINE_CONTRACT_IDS` には未登録で、現状もノードに残置されている。）
 
 ```bash
 # WASM をビルドしてキーを確認する
@@ -1208,7 +1210,7 @@ E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ
 - `apps/web/tests/freenet-timeline.test.ts` 期待値
 - `crates/entei-freenet-contract/wasm/README.md`
 
-**retired（起動時に purge）**: `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` / `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` / `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`（v2）。`RETIRED_TIMELINE_CONTRACT_IDS` に全件を列挙してある。
+**retired（起動時は保持し、移行元として残す）**: `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` / `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` / `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`（v2）。`RETIRED_TIMELINE_CONTRACT_IDS` に全件を列挙してある。起動時は削除しない（`retired_contracts_kept` trace のみ）。削除は `freenet_retired_contract_purge(contract_id)` で明示的に要求された id のみ、次回起動時に適用される。
 
 ### 10.15.2 State / wire 形式
 
@@ -1291,8 +1293,8 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 
 ### 10.15.7 移行経路
 
-- 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。旧 v2 の投稿は v3 へ移行される（旧インスタンスは purge）。
-- **旧契約の自動移行**（`migrateLegacyContractsToCurrent`）: オンライン時に retired 契約（`E6Zh…` v3 / `CLjr…` v2 等）の state を読み、旧 v3 の post/LikeSet は同一署名ドメイン・形式のまま現行シャードへ verbatim 再 publish（既存 id/author はスキップ、他者の投稿も保持）。旧 v2（裸配列）は自端末の投稿のみ v3 再署名して移行し、他者投稿は再署名不可のため lost として trace する。成功分だけ `entei.freenet.migration.legacy.v1` marker に記録し、失敗・未読は未記録で次回起動に再試行する。注: Rust の起動時 purge はクライアントAPIが処理を始める前に走るため、purge 済みの旧契約は web からは読めない（`E6Zh…` は現状 `RETIRED_TIMELINE_CONTRACT_IDS` に未登録のためノードに残っており読み取り可能）。
+- 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。旧 v2 の投稿は v3 へ移行される（旧インスタンスの削除は移行成功後に `freenet_retired_contract_purge` で明示要求した場合のみ、次回起動時に適用）。
+- **旧契約の自動移行**（`migrateLegacyContractsToCurrent`）: オンライン時に retired 契約（`E6Zh…` v3 / `CLjr…` v2 等）の state を読み、旧 v3 の post/LikeSet は同一署名ドメイン・形式のまま現行シャードへ verbatim 再 publish（既存 id/author はスキップ、他者の投稿も保持）。旧 v2（裸配列）は自端末の投稿のみ v3 再署名して移行し、他者投稿は再署名不可のため lost として trace する。成功分だけ `entei.freenet.migration.legacy.v1` marker に記録し、失敗・未読は未記録で次回起動に再試行する。注: Rust の起動時は旧契約を削除せず保持するため、web からは全 retired 契約（`E6Zh…` を含む）が読み取り可能（削除は上記の明示 purge のみ）。
 - 返信のローカル UI データ（`TimelineComment`）は v3 投稿への旧データ再署名対象外（既存 migration はローカル posts のみ）。新規返信は `publishTimelineReply` が `parent` = 親の canonical id で署名・publish し、ローカルにも保存する。リモート投稿（canonical id）への返信はローカル `timeline_posts` に行が無いため SQLite の `parent_id` FK を避け、localStorage の comments に保存して `loadTimelineState` が SQLite 分と id マージする。返信のスレッド表示はローカル返信 + 契約の `parent` 付き投稿 + dev seeds を統合し（自分返信の echo は `wireId`/自己author+時刻+本文で重複排除）、フィードのコメント件数も同じ導出を共有する。
 - **LikeSet の version 導出**: 署名前に契約の現行 LikeSet を GET（`fetchLikeSets`）し、契約側とローカルキャッシュの新しい方を採用して `version = max(contract, local) + 1`、`updated_at = max(now, previous.updated_at)` で署名する。GET 失敗時は publish を諦めてローカル fallback に戻す。
 - **LikeSet の押下状態**: UI の望む状態（`liked: boolean`）を `setLikedPostId` で add/clear する（盲目 toggle しない）。移行未完了の旧 `likedIds` のうち canonical な id は base に畳み込んでから適用し、publish 成功後にローカル fallback から剪定する。`MAX_LIKES_PER_SET` (200) 超過は `too-many-likes` で署名・publish せず拒否する。

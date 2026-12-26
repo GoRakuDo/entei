@@ -946,9 +946,18 @@ export default function TimelineFeed({
         return migrateLegacyContractsToCurrent({
           contractId: FREENET_TIMELINE_CONTRACT_ID,
           readContractBytes: (id) => live.getContractStateBytes(id),
-          readExistingPostIds: async () =>
-            (await live.loadFullState()).posts.map((post) => post.id),
-          readExistingLikeSets: async () => (await live.loadFullState()).likes,
+          readExistingState: async () => {
+            const current = await live.loadFullStateDetailed();
+            if (current.kind === 'ok' || current.kind === 'empty') {
+              return {
+                posts: current.state.posts,
+                likes: current.state.likes,
+              };
+            }
+            // `invalid` / `error`: unreadable is NOT empty — migration aborts
+            // without marking and retries on the next launch.
+            return null;
+          },
           publishPost: (post) => live.publishPostNow(post),
           publishLikeSet: (likeSet) => live.publishLikeSet(likeSet),
           fetchStatus: fetchFreenetIdentityStatus,

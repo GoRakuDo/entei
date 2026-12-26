@@ -353,8 +353,14 @@ export async function migrateLocalPostsToContract(
 
 /** One legacy source: v3 envelope (same wire + signing domain as current). */
 type LegacyContractState =
-  | { form: 'v3'; posts: FreenetPost[]; likes: FreenetLikeSet[] }
-  | { form: 'v2'; posts: FreenetPost[] };
+  | {
+      form: 'v3';
+      posts: FreenetPost[];
+      likes: FreenetLikeSet[];
+      droppedPosts: number;
+      droppedLikes: number;
+    }
+  | { form: 'v2'; posts: FreenetPost[]; droppedPosts: number };
 
 function decodeStateText(bytes: readonly number[]): string {
   const text = new TextDecoder().decode(Uint8Array.from(bytes));
@@ -381,30 +387,36 @@ export function parseLegacyContractState(
   }
   if (Array.isArray(parsed)) {
     const posts: FreenetPost[] = [];
+    let droppedPosts = 0;
     for (const item of parsed) {
       const post = parseSignedFreenetPost(item);
       if (post !== null) posts.push(post);
+      else droppedPosts += 1;
     }
-    return { form: 'v2', posts };
+    return { form: 'v2', posts, droppedPosts };
   }
   if (typeof parsed !== 'object' || parsed === null) return null;
   const raw = parsed as Record<string, unknown>;
   if (!Array.isArray(raw.posts) && !Array.isArray(raw.likes)) return null;
   const posts: FreenetPost[] = [];
+  let droppedPosts = 0;
   if (Array.isArray(raw.posts)) {
     for (const item of raw.posts) {
       const post = parseSignedFreenetPost(item);
       if (post !== null) posts.push(post);
+      else droppedPosts += 1;
     }
   }
   const likes: FreenetLikeSet[] = [];
+  let droppedLikes = 0;
   if (Array.isArray(raw.likes)) {
     for (const item of raw.likes) {
       const likeSet = parseSignedFreenetLikeSet(item);
       if (likeSet !== null) likes.push(likeSet);
+      else droppedLikes += 1;
     }
   }
-  return { form: 'v3', posts, likes };
+  return { form: 'v3', posts, likes, droppedPosts, droppedLikes };
 }
 
 /** Inputs for replaying retired timeline contracts into the current layout. */
@@ -413,10 +425,15 @@ export interface MigrateLegacyContractsDeps {
   contractId: string;
   /** Read the raw state bytes of a contract instance; `null` when unreadable. */
   readContractBytes: (contractId: string) => Promise<number[] | null>;
-  /** Post ids already present in the current shards (dedupe target). */
-  readExistingPostIds?: () => Promise<readonly string[]>;
-  /** LikeSets already present in the current shards (LWW dedupe target). */
-  readExistingLikeSets?: () => Promise<readonly FreenetLikeSet[]>;
+  /**
+   * Current shard state (posts + like sets) for dedupe. `null` means the
+   * read FAILED (offline / invalid shard bytes): migration must abort without
+   * marking so a transient failure never turns into a full re-publish loop.
+   */
+  readExistingState?: () => Promise<{
+    posts: readonly FreenetPost[];
+    likes: readonly FreenetLikeSet[];
+  } | null>;
   /** Publish a verbatim v3 post without queueing on failure. */
   publishPost: (post: FreenetPost) => Promise<boolean>;
   /** Publish a verbatim v3 like set (only called when legacy has likes). */
@@ -503,24 +520,32 @@ export async function migrateLegacyContractsToCurrent(
       postIds: Set<string>;
       likeSets: FreenetLikeSet[];
     } | null = null;
+    let existingLoadFailed = false;
     const loadExisting = async (): Promise<{
       postIds: Set<string>;
       likeSets: FreenetLikeSet[];
-    }> => {
+    } | null> => {
       if (existingCache !== null) return existingCache;
-      let ids: readonly string[] = [];
-      try {
-        ids = (await deps.readExistingPostIds?.()) ?? [];
-      } catch {
-        ids = [];
+      if (existingLoadFailed) return null;
+      let state: {
+        posts: readonly FreenetPost[];
+        likes: readonly FreenetLikeSet[];
+      } | null = null;
+      if (deps.readExistingState !== undefined) {
+        try {
+          state = await deps.readExistingState();
+        } catch {
+          state = null;
+        }
       }
-      let likes: readonly FreenetLikeSet[] = [];
-      try {
-        likes = (await deps.readExistingLikeSets?.()) ?? [];
-      } catch {
-        likes = [];
+      if (state === null) {
+        existingLoadFailed = true;
+        return null;
       }
-      existingCache = { postIds: new Set(ids), likeSets: [...likes] };
+      existingCache = {
+        postIds: new Set(state.posts.map((post) => post.id)),
+        likeSets: [...state.likes],
+      };
       return existingCache;
     };
 
@@ -566,7 +591,23 @@ export async function migrateLegacyContractsToCurrent(
         });
         continue;
       }
+      if (legacy.droppedPosts > 0 || (legacy.form === 'v3' && legacy.droppedLikes > 0)) {
+        trace('home', 'freenet_migrate_legacy_dropped', {
+          legacyContractId: legacyId,
+          form: legacy.form,
+          droppedPosts: legacy.droppedPosts,
+          ...(legacy.form === 'v3' ? { droppedLikes: legacy.droppedLikes } : {}),
+        });
+      }
       const existing = await loadExisting();
+      if (existing === null) {
+        // Existing shard state is unreadable: abort WITHOUT marking so the
+        // next launch retries instead of re-publishing everything blindly.
+        trace('home', 'freenet_migrate_legacy_existing_unavailable', {
+          legacyContractId: legacyId,
+        });
+        return result;
+      }
 
       if (legacy.form === 'v3') {
         for (const post of legacy.posts) {
@@ -660,10 +701,12 @@ export async function migrateLegacyContractsToCurrent(
           post.author === identity.authorId;
         if (!own) {
           if (identity !== null && identity.unlocked) {
-            // Another author's v2 post: we cannot re-sign it for v3.
+            // Another author's v2 post: we cannot re-sign it for v3. Do NOT
+            // burn it into the marker (the marker is not identity-scoped, so
+            // another identity unlocked later on this device must still be
+            // able to migrate its own posts); re-evaluate on each launch.
             result.v2LostOtherAuthors += 1;
             result.skipped += 1;
-            doneIds.push(key);
             trace('home', 'freenet_migrate_legacy_v2_lost', {
               legacyContractId: legacyId,
               wireId: post.id,
@@ -694,6 +737,13 @@ export async function migrateLegacyContractsToCurrent(
             ok: false,
             reason: 'sign-failed',
           });
+          continue;
+        }
+        if (existing.postIds.has(signed.id)) {
+          // Re-signed id (created_at/handle/message/parent deterministic) is
+          // already present in the current shards: nothing to publish.
+          result.skipped += 1;
+          doneIds.push(key);
           continue;
         }
         let ok = false;
