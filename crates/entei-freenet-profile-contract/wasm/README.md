@@ -14,8 +14,10 @@
 - `history`（`#[serde(default)]`, `Vec<String>`）: その人の投稿・いいね・コメントの
   レコード ID の追記専用リスト。更新は既存の前方一致（追記のみ）で、削除・並べ替え・
   重複は拒否。**件数上限・1件サイズ上限は無し**（`2000` 等の任意上限は撤去）。
-  上限は state 全体のバイト上限 `MAX_STATE_BYTES = 512 KiB` だけ
-  （raw wire bytes と canonical JSON の両方で検査）。**超過は fail-closed で拒否
+  上限は state 全体のバイト上限 `MAX_STATE_BYTES = 50 MiB` だけ
+  （Freenet 本体の `MAX_STATE_SIZE = 50 * 1024 * 1024`
+  = `crates/freenet-core/crates/core/src/wasm_runtime/state_store.rs:40` に一致。
+  raw wire bytes と canonical JSON の両方で検査）。**超過は fail-closed で拒否
   （消さない）**。
   署名 payload には空でない時だけ末尾に `u32be count || 各 id 長さ前置` が付く
   （空の時は旧 payload とバイト同一なので旧 state の署名も有効なまま）。
@@ -49,14 +51,14 @@ identity id なので、**instance id は利用者ごとに違う**。それで�
 テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author`
 （`tests/profile.rs`）が以下をピン留めしている:
 
-- WASM bytes: `389685`
-- code hash (hex): `1db3ceaf1b4b9eaf4852d7b3eeb415db806e2777195625079c5a71cd82a75966`
-- code hash (base58, params 無しのコード id): `2zwr4BuHbbWo7ybgSuhVvYZCn8MiAZiR1xVjCB6RbUaq`
+- WASM bytes: `389686`
+- code hash (hex): `0d8d18de5dbec0f71059a9681b0eefabe8b76f2e75e5638f11958a3c11e26c54`
+- code hash (base58, params 無しのコード id): `uu6419rkvyqFnqiU47bf2VegU4VQZBSg3Vynw72NuDu`
 - instance id（テスト author: seed `[0x11; 32]` の identity id
   `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4`）:
-  `E6ndCNaT8TWfY4MdX8sPR1QeMGyBN9RWoEowHxxiPwNt`
+  `GhFwLW8P9emag6Eobko25x95qRhFDA9RsUzctT7F2fXc`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `F554iATzXco8P3bj9fERs3w7d7DTGxcJSFD6xeTrvEXP`
+  `Gmdh7H8rC3u8bQyzFmikFH7FEm1wazWdCDQ5f2feKvAo`
 
 **WASM を再ビルドすると全員の instance id が変わる**（`code_hash` が変わるため）。
 既存のプロフィールは新キーでは読めない。

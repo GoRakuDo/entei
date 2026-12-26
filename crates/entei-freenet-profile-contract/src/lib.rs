@@ -113,10 +113,12 @@ pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
-/// Upper bound on the canonical JSON state size, in bytes (512 KiB), the same
-/// budget as the timeline contract. History has no entry-count or per-entry
-/// cap; it is bounded solely by this state size, fail-closed.
-pub const MAX_STATE_BYTES: usize = 512 * 1024;
+/// Upper bound on the state size, in bytes: 50 MiB, matching Freenet's own
+/// node-level limit `MAX_STATE_SIZE = 50 * 1024 * 1024`
+/// (`crates/freenet-core/crates/core/src/wasm_runtime/state_store.rs:40`).
+/// History has no entry-count or per-entry cap; it is bounded solely by this
+/// whole-state byte limit, fail-closed.
+pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
 
 /// One identity's profile, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

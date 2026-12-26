@@ -622,38 +622,42 @@ fn duplicate_history_entries_are_rejected() {
 fn history_is_bounded_only_by_the_state_byte_cap_fail_closed() {
     let params = params_of(SEED_A);
 
+    // The cap is Freenet's own node-level limit (50 MiB), not an arbitrary
+    // contract-local number.
+    assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
+
     // No entry-count cap: well over 2000 short ids are valid as long as the
     // encoded state stays within MAX_STATE_BYTES.
     let many: Vec<String> = (0..5000).map(|i| format!("{:016x}", i)).collect();
-    let many_state = with_history(SEED_A, 1, many.clone());
+    let many_state = with_history(SEED_A, 1, many);
     let many_bytes = serde_json::to_vec(&many_state).expect("state must encode");
     assert!(many_bytes.len() <= MAX_STATE_BYTES);
     assert!(profile_is_valid(&many_state, &params));
     assert_eq!(validate(&many_state, &params), ValidateResult::Valid);
 
     // A history whose encoded state exceeds MAX_STATE_BYTES is invalid...
-    let big_id = |i: usize| format!("{:0width$x}", i, width = 4096);
-    let chunk = |n: usize| -> Vec<String> { (0..n).map(big_id).collect() };
-    let over = chunk(140); // 140 * 4096 > 512 KiB
-    assert!(over.iter().map(|s| s.len()).sum::<usize>() > MAX_STATE_BYTES);
-    let over_state = with_history(SEED_A, 2, over);
-    assert!(serde_json::to_vec(&over_state).unwrap().len() > MAX_STATE_BYTES);
+    // (The size check fires before any signature work, so the oversized state
+    // does not need a real 50 MiB signature.)
+    let mut over_state = unsigned(SEED_A, 2, "Yosia");
+    over_state.history = vec!["a".repeat(MAX_STATE_BYTES)];
+    over_state.sig = "00".to_string();
     assert!(!profile_is_valid(&over_state, &params));
     assert_eq!(validate(&over_state, &params), ValidateResult::Invalid);
 
     // ...and an update that would cross the cap fails closed, keeping the old
     // state untouched (nothing is pruned).
-    let under = with_history(SEED_A, 2, chunk(120));
-    assert!(profile_is_valid(&under, &params));
-    let mut crossing = under.history.clone();
-    crossing.extend(chunk(140));
-    let crossing_state = with_history(SEED_A, 3, crossing);
-    assert!(update(Some(&under), &params, vec![delta_of(&crossing_state)]).is_err());
+    let under = with_history(SEED_A, 2, vec![hex_id(1), hex_id(2)]);
+    let mut candidate = unsigned(SEED_A, 3, "Yosia");
+    candidate.history = vec![hex_id(1), hex_id(2), "a".repeat(MAX_STATE_BYTES)];
+    candidate.sig = "00".to_string();
+    assert!(update(Some(&under), &params, vec![delta_of(&candidate)]).is_err());
 
     // An empty history entry is still rejected.
     let empty_entry = with_history(SEED_A, 1, vec![String::new()]);
     assert!(!profile_is_valid(&empty_entry, &params));
 
+    // A single huge entry is fine for history_is_valid itself; the byte cap is
+    // what bounds it.
     assert!(history_is_valid(&["a".repeat(10_000)]));
 }
 
@@ -759,18 +763,18 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         hex_encode(&code_hash[..]),
-        "1db3ceaf1b4b9eaf4852d7b3eeb415db806e2777195625079c5a71cd82a75966"
+        "0d8d18de5dbec0f71059a9681b0eefabe8b76f2e75e5638f11958a3c11e26c54"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "2zwr4BuHbbWo7ybgSuhVvYZCn8MiAZiR1xVjCB6RbUaq"
+        "uu6419rkvyqFnqiU47bf2VegU4VQZBSg3Vynw72NuDu"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &params_of(SEED_A)),
-        "E6ndCNaT8TWfY4MdX8sPR1QeMGyBN9RWoEowHxxiPwNt"
+        "GhFwLW8P9emag6Eobko25x95qRhFDA9RsUzctT7F2fXc"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &(0u8..32).collect::<Vec<u8>>()),
-        "F554iATzXco8P3bj9fERs3w7d7DTGxcJSFD6xeTrvEXP"
+        "Gmdh7H8rC3u8bQyzFmikFH7FEm1wazWdCDQ5f2feKvAo"
     );
 }
