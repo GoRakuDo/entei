@@ -27,7 +27,11 @@ import {
   isTauri,
 } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
-import { fetchFreenetIdentityStatus, identityRuntimeAvailable } from './freenet-identity';
+import {
+  fetchFreenetIdentityStatus,
+  identityRuntimeAvailable,
+  isUnknownExpectedAuthorArg,
+} from './freenet-identity';
 import {
   readIdentityHandle,
   resolveIdentityHandle,
@@ -800,11 +804,27 @@ async function publishProfileNow(
     },
     {
       fetchStatus: fetchFreenetIdentityStatus,
-      signProfile: async (input) => {
+      signProfile: async (input, expectedAuthorId) => {
+        // Traced: the profile fields are public by definition, and the trace
+        // journal clips every string to 300 chars (so an 87 KB avatar base64
+        // cannot bloat the log). The seed never leaves Rust.
+        if (
+          typeof expectedAuthorId === 'string' &&
+          expectedAuthorId.length > 0
+        ) {
+          try {
+            const raw = await tracedInvoke('freenet_profile_publish', {
+              ...input,
+              expectedAuthorId,
+            });
+            return parseFreenetProfile(raw);
+          } catch (error) {
+            // Only an older command that does not accept the argument falls
+            // back to the legacy call; a genuine refusal stays a failure.
+            if (!isUnknownExpectedAuthorArg(error)) return null;
+          }
+        }
         try {
-          // Traced: the profile fields are public by definition, and the trace
-          // journal clips every string to 300 chars (so an 87 KB avatar base64
-          // cannot bloat the log). The seed never leaves Rust.
           const raw = await tracedInvoke('freenet_profile_publish', input);
           return parseFreenetProfile(raw);
         } catch {

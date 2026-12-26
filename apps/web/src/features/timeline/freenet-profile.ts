@@ -759,15 +759,19 @@ export interface PublishOwnProfileDeps {
     profileContractId: string | null;
   } | null>;
   /** `freenet_profile_publish` — Rust signs, JS only forwards the result. */
-  signProfile: (input: {
-    handle: string;
-    displayName: string;
-    bio: string;
-    avatar: string | null;
-    avatarMime: string;
-    version: number;
-    updatedAt: number;
-  }) => Promise<FreenetProfile | null>;
+  signProfile: (
+    input: {
+      handle: string;
+      displayName: string;
+      bio: string;
+      avatar: string | null;
+      avatarMime: string;
+      version: number;
+      updatedAt: number;
+    },
+    /** Identity the profile must be signed by (Rust `expected_author_id`). */
+    expectedAuthorId?: string,
+  ) => Promise<FreenetProfile | null>;
   /** `freenet_profile_contract_id` — the instance id for a given author. */
   contractIdFor: (authorId: string) => Promise<string | null>;
   /**
@@ -880,15 +884,18 @@ export async function publishOwnProfile(
   const version = Math.max(contractVersion ?? 0, cached ?? 0) + 1;
   const avatar = publicAvatarPayload(input.avatar);
   const handle = deps.resolveHandle(status.authorId, input.handle);
-  const signed = await deps.signProfile({
-    handle,
-    displayName: truncateUtf8(input.name, FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES),
-    bio: truncateUtf8(input.bio, FREENET_PROFILE_MAX_BIO_BYTES),
-    avatar: avatar.base64,
-    avatarMime: avatar.mime,
-    version,
-    updatedAt: now(),
-  });
+  const signed = await deps.signProfile(
+    {
+      handle,
+      displayName: truncateUtf8(input.name, FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES),
+      bio: truncateUtf8(input.bio, FREENET_PROFILE_MAX_BIO_BYTES),
+      avatar: avatar.base64,
+      avatarMime: avatar.mime,
+      version,
+      updatedAt: now(),
+    },
+    status.authorId,
+  );
   if (signed === null) {
     deps.trace('freenet_profile_sign_failed', { authorId: status.authorId });
     return 'sign-failed';

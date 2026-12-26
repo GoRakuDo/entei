@@ -777,6 +777,18 @@ describe('publishOwnProfile', () => {
     expect(h.traces).toContain('freenet_profile_publish_failed');
   });
 
+  it('passes the author id to the signer as the expected author (TOCTOU guard)', async () => {
+    const h = harness({ cachedVersion: 2 });
+    const seen: Array<string | undefined> = [];
+    const original = h.deps.signProfile;
+    h.deps.signProfile = (signInput, expectedAuthorId) => {
+      seen.push(expectedAuthorId);
+      return original(signInput);
+    };
+    expect(await publishOwnProfile(input, h.deps)).toBe('published');
+    expect(seen).toEqual([AUTHOR]);
+  });
+
   it('truncates over-cap name and bio instead of failing the whole update', async () => {
     const h = harness();
     await publishOwnProfile(
