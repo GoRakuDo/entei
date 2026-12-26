@@ -93,6 +93,7 @@ import {
   hydrateLocalProfileFromFreenet,
   publishLocalProfileToFreenet,
 } from '@/features/timeline/freenet-profile-runtime';
+import { syncOwnPersonBundle } from '@/features/timeline/person-bundle-runtime';
 import { shareLocalAvatar } from '@/features/timeline/freenet-avatar';
 import {
   FREENET_HANDLE_MAX_BYTES,
@@ -539,6 +540,9 @@ export function OnboardingApp({
       false,
       PROFILE_SYNC_TIMEOUT_MS,
     );
+    // Reflect the person box on unlock too (docs §10.16): profile hydration,
+    // likes and own posts. Fail-soft and fire-and-forget.
+    void syncOwnPersonBundle(authorId).catch(() => undefined);
     if (hydrated) return true;
     return !isPlaceholderProfileName(readLocalProfile().name);
   };

@@ -65,6 +65,7 @@ import {
   type ProfileDisplay,
   type PublishOwnProfileOutcome,
 } from './freenet-profile';
+import { publishOwnPersonBundle } from './person-bundle-runtime';
 
 /** One client for the whole session (it reconnects on demand). */
 let client: FreenetProfileClient | null = null;
@@ -711,6 +712,10 @@ export function publishLocalProfileToFreenet(
         // (the cache row was just updated by `storeProfile`).
         markLocalProfileSynced(profile);
         notifyProfileChanged();
+        // Mirror the whole person box after a successful profile publish
+        // (docs §10.16: the box is the source of truth, the profile contract
+        // stays as a mirror). Fail-soft, never awaited.
+        void publishOwnPersonBundle();
       }
       return outcome;
     });

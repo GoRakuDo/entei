@@ -376,6 +376,11 @@ export async function resolveFeedProfiles(
 /* Client                                                                   */
 /* ------------------------------------------------------------------------ */
 
+/** Outcome of one raw contract state GET (see [`FreenetProfileClient.getState`]). */
+export type FreenetContractStateRead =
+  | { ok: true; state: number[] | null }
+  | { ok: false };
+
 /** The subset of `FreenetWsApi` this client drives (injectable for tests). */
 export type FreenetProfileConnection = Pick<FreenetWsApi, 'get' | 'update' | 'disconnect'>;
 
@@ -597,30 +602,52 @@ export class FreenetProfileClient {
     return step;
   }
 
-  /** Read one profile; `null` when it is not hosted, unreadable or offline. */
-  async getProfile(instanceId: string): Promise<FreenetProfile | null> {
+  /**
+   * Read one contract's raw state bytes.
+   *
+   * `ok: false` means the GET could not be completed (offline, unreadable
+   * instance id, transport failure). `ok: true` with `state: null` means the
+   * node answered and the instance has no state yet (unpublished) — the
+   * distinction lets a caller that must not publish on stale version knowledge
+   * (the person bundle) tell "empty" from "could not read".
+   */
+  async getState(instanceId: string): Promise<FreenetContractStateRead> {
     const key = this.key(instanceId);
-    if (key === null) return null;
+    if (key === null) return { ok: false };
     const response = await this.enqueue('get', (api) =>
       api.get(new GetRequest(key, false)),
     );
-    if (response === null) return null;
-    return parseFreenetProfileState(response.state);
+    if (response === null) return { ok: false };
+    const state = response.state;
+    if (state === null || state === undefined || state.length === 0) {
+      return { ok: true, state: null };
+    }
+    return { ok: true, state };
   }
 
-  /** Send one signed profile as a delta. `false` means the write did not land. */
-  async publishProfile(instanceId: string, profile: FreenetProfile): Promise<boolean> {
+  /** Send one JSON payload as a delta update. `false` means the write did not land. */
+  async publishState(instanceId: string, payloadText: string): Promise<boolean> {
     const key = this.key(instanceId);
     if (key === null) return false;
-    const payload = Array.from(
-      new TextEncoder().encode(JSON.stringify(profile)),
-    );
+    const payload = Array.from(new TextEncoder().encode(payloadText));
     const update = new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
     const done = await this.enqueue('update', async (api) => {
       await api.update(new UpdateRequest(key, update));
       return true;
     });
     return done === true;
+  }
+
+  /** Read one profile; `null` when it is not hosted, unreadable or offline. */
+  async getProfile(instanceId: string): Promise<FreenetProfile | null> {
+    const read = await this.getState(instanceId);
+    if (!read.ok || read.state === null) return null;
+    return parseFreenetProfileState(read.state);
+  }
+
+  /** Send one signed profile as a delta. `false` means the write did not land. */
+  async publishProfile(instanceId: string, profile: FreenetProfile): Promise<boolean> {
+    return this.publishState(instanceId, JSON.stringify(profile));
   }
 
   /** Close the socket (safe to call repeatedly). */

@@ -149,6 +149,11 @@ import {
   loadFeedProfileAvatars,
   loadFeedProfiles,
 } from '@/features/timeline/freenet-profile-runtime';
+import {
+  publishOwnPersonBundle,
+  recordOwnSignedPost,
+  syncOwnPersonBundle,
+} from '@/features/timeline/person-bundle-runtime';
 import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identity-backup-runtime';
 
 interface LocalAuthor {
@@ -653,6 +658,21 @@ export default function TimelineFeed({
     return canonicalIdsRef.current[postId] ?? null;
   }, []);
 
+  /**
+   * This identity's current liked canonical post ids, for the person box
+   * publish: the own v3 LikeSet when known, else the canonicalized legacy ids.
+   */
+  const ownLikedPostIds = useCallback((): string[] => {
+    const selfAuthorId = author?.authorId ?? null;
+    if (selfAuthorId !== null) {
+      const ownSet = resolveWinningLikeSets(likeSetsRef.current).find(
+        (item) => item.author === selfAuthorId,
+      );
+      if (ownSet !== undefined) return ownSet.liked_post_ids;
+    }
+    return canonicalLegacyLikeIds(likedIdsRef.current, canonicalIdsRef.current);
+  }, [author?.authorId]);
+
   /** Remember a local-row id → canonical post id mapping (state + storage). */
   const rememberCanonical = useCallback(
     (localId: string, canonicalId: string) => {
@@ -805,6 +825,21 @@ export default function TimelineFeed({
     },
     [adoptLikeSets, resolveProfiles, resolveAvatars],
   );
+
+  // Person box (docs §10.16): on Home mount / identity arrival, GET the own
+  // box and reflect it into the feed — likes as a LikeSet, posts as remote
+  // posts (the profile part is applied inside `syncOwnPersonBundle`).
+  useEffect(() => {
+    const authorId = author?.authorId;
+    if (!authorId) return;
+    void syncOwnPersonBundle(authorId)
+      .then((applied) => {
+        if (applied === null) return;
+        adoptLikeSets([applied.likeSet]);
+        if (applied.posts.length > 0) adoptRemotePosts(applied.posts);
+      })
+      .catch(() => undefined);
+  }, [author?.authorId, adoptLikeSets, adoptRemotePosts]);
 
   // Freenet sync. Best effort by design: the client retries the connection
   // forever with exponential backoff (1 s → 2 m 30 s, plus a wake-up retry on
@@ -1299,6 +1334,8 @@ export default function TimelineFeed({
         // Remember the canonical wire id so v3 replies/likes on this local row
         // address the post the network knows.
         rememberCanonical(post.id, signed.id);
+        // The person box's posts[] is built from the wire posts we signed.
+        recordOwnSignedPost(signed);
         // Tag the local row with the signing identity so its network echo is
         // recognised as the same post instead of appearing a second time.
         setLocalPosts((current) =>
@@ -1321,9 +1358,13 @@ export default function TimelineFeed({
         }
         const published = await client.publishPost(signed);
         trace('home', 'freenet_publish', { postId: post.id, published });
+        if (published) {
+          // Mirror the whole person box after a successful post publish.
+          void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
+        }
       })();
     },
-    [rememberCanonical],
+    [rememberCanonical, ownLikedPostIds],
   );
 
   /**
@@ -1375,6 +1416,8 @@ export default function TimelineFeed({
             current.map((item) => (item.id === comment.id ? enriched : item)),
           );
           upsertLocalTimelineComment(enriched);
+          recordOwnSignedPost(signed);
+          void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
         }
         trace('home', 'freenet_reply_publish', {
           commentId: comment.id,
@@ -1385,7 +1428,7 @@ export default function TimelineFeed({
         });
       })();
     },
-    [],
+    [ownLikedPostIds],
   );
 
   const handlePublish = useCallback(
@@ -1620,6 +1663,10 @@ export default function TimelineFeed({
                 liked,
                 version: result.likeSet?.version ?? null,
               });
+              // Mirror the whole person box after a successful like publish.
+              void publishOwnPersonBundle({
+                likedPostIds: result.likeSet?.liked_post_ids ?? ownLikedPostIds(),
+              });
             } else {
               // Could not publish (locked identity, offline, state read failed,
               // rejected): keep the press in the local fallback store.
@@ -1659,6 +1706,7 @@ export default function TimelineFeed({
       applyLikedIds,
       likeOverride,
       markLikeBusy,
+      ownLikedPostIds,
       toggleFallbackLike,
     ],
   );
@@ -1887,6 +1935,9 @@ export default function TimelineFeed({
             migrated: canonicalLegacy.length,
             dropped: result.dropped,
           });
+          void publishOwnPersonBundle({
+            likedPostIds: result.likeSet?.liked_post_ids ?? ownLikedPostIds(),
+          });
         } else {
           trace('home', 'freenet_like_migrate_failed', {
             reason: result.reason ?? 'unknown',
@@ -1909,6 +1960,7 @@ export default function TimelineFeed({
     canonicalIds,
     adoptLikeSets,
     applyLikedIds,
+    ownLikedPostIds,
   ]);
 
   const indicatorHeight = isRefreshing ? 44 : pullDistance;

@@ -13,6 +13,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import ProfileDashboard from '@/components/player/ProfileDashboard';
 import {
   hasUnpublishedLocalProfileChanges,
+  localAvatarEditedAt,
   markLocalProfileDirty,
   markLocalProfileSynced,
   readLocalProfile,
@@ -117,6 +118,7 @@ describe('profile username editing', () => {
     // The seeded profile is the already-synced account state (clean).
     markLocalProfileSynced(readLocalProfile());
     const before = readLocalProfile();
+    const editedAtBefore = localAvatarEditedAt();
     render(<ProfileDashboard />);
     openEditor();
     // Simulate picking a new avatar while editing (written to the local store
@@ -129,6 +131,7 @@ describe('profile username editing', () => {
 
     expect(readLocalProfile()).toEqual(before);
     expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+    expect(localAvatarEditedAt()).toBe(editedAtBefore);
   });
 
   it('caps the username field at the 24-byte handle cap', () => {

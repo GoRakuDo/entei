@@ -1,0 +1,663 @@
+/**
+ * Tests for the Freenet person bundle layer (docs §10.16, Web wiring).
+ * ---------------------------------------------------------------------------
+ * No Rust process and no node is started: the pure rules and flows are called
+ * directly and the WS client is driven through a scripted connection. What
+ * matters here:
+ * - wire parse/encode is fail-closed (a bundle the contract would reject is
+ *   dropped),
+ * - the next version is `max(contract, local) + 1`,
+ * - a verified GET reflects the bundle locally (profile / likes / posts),
+ * - the publish sign input matches the contract fields and `freenet_person_sign_bundle`
+ *   parameter names, and a failed GET abandons the publish,
+ * - every failure is fail-soft (traced, never thrown).
+ */
+import { afterEach, describe, expect, it } from 'bun:test';
+import {
+  PERSON_BUNDLE_MAX_POSTS,
+  PersonBundleClient,
+  applyOwnPersonBundle,
+  buildPersonBundleSignInput,
+  bundleProfileUpdate,
+  bundleToFreenetPosts,
+  canonicalBundleLikeIds,
+  encodePersonBundleState,
+  fetchOwnPersonBundleWith,
+  likeSetFromBundle,
+  mergeOwnSignedPosts,
+  nextBundleVersion,
+  parsePersonBundle,
+  parsePersonBundleStateBytes,
+  publishOwnPersonBundleWith,
+  type PersonBundleLocalSnapshot,
+  type PersonBundlePublishDeps,
+  type PersonBundleSignInput,
+  type PersonBundleState,
+} from '@/features/timeline/person-bundle';
+import type { FreenetProfileConnection } from '@/features/timeline/freenet-profile';
+import type { FreenetPost } from '@/features/timeline/freenet-timeline';
+
+const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
+const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+const POST_ID_A = 'a'.repeat(64);
+const POST_ID_B = 'b'.repeat(64);
+const PUBKEY = 'aa'.repeat(38);
+const SIG = 'bb'.repeat(70);
+
+function post(id: string, overrides: Partial<FreenetPost> = {}): FreenetPost {
+  return {
+    id,
+    author: AUTHOR,
+    handle: '@yosia',
+    message: 'hello box',
+    created_at: 1_730_000_000_000,
+    parent: null,
+    pubkey: PUBKEY,
+    sig: SIG,
+    ...overrides,
+  };
+}
+
+function bundle(overrides: Partial<PersonBundleState> = {}): PersonBundleState {
+  return {
+    bundle_version: 3,
+    updated_at: 1_730_000_000_000,
+    handle: '@yosia',
+    discord_id: '80351110224678912',
+    identity_backup: null,
+    profile: {
+      display_name: 'Yosia',
+      bio: 'learning Japanese',
+      avatar: null,
+      avatar_mime: '',
+    },
+    likes: { liked_post_ids: [POST_ID_A] },
+    posts: [
+      {
+        id: POST_ID_A,
+        author: AUTHOR,
+        handle: '@yosia',
+        message: 'hello box',
+        created_at: 1_730_000_000_000,
+        parent: null,
+        pubkey: PUBKEY,
+        sig: SIG,
+      },
+    ],
+    pubkey: PUBKEY,
+    sig: SIG,
+    ...overrides,
+  };
+}
+
+function encodeText(value: unknown): number[] {
+  return Array.from(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+const AVATAR_B64 = 'aGVsbG8=';
+
+/* ------------------------------------------------------------------------ */
+/* Parse / encode                                                           */
+/* ------------------------------------------------------------------------ */
+
+describe('parsePersonBundle', () => {
+  it('accepts a well-formed bundle and round-trips through wire bytes', () => {
+    const parsed = parsePersonBundle(bundle());
+    expect(parsed).not.toBeNull();
+    expect(parsed?.bundle_version).toBe(3);
+    expect(parsed?.likes.liked_post_ids).toEqual([POST_ID_A]);
+    expect(parsed?.posts).toHaveLength(1);
+
+    const bytes = encodePersonBundleState(parsed as PersonBundleState);
+    const decoded = parsePersonBundleStateBytes(bytes);
+    expect(decoded).toEqual(parsed);
+  });
+
+  it('treats empty bytes and literal null as unpublished', () => {
+    expect(parsePersonBundleStateBytes([])).toBeNull();
+    expect(parsePersonBundleStateBytes(null)).toBeNull();
+    expect(parsePersonBundleStateBytes(encodeText(null))).toBeNull();
+  });
+
+  it('drops a bundle with missing, malformed or over-cap fields', () => {
+    expect(parsePersonBundle(null)).toBeNull();
+    expect(parsePersonBundle('nope')).toBeNull();
+    expect(parsePersonBundle(bundle({ bundle_version: 0 }))).toBeNull();
+    expect(parsePersonBundle(bundle({ handle: '' }))).toBeNull();
+    expect(parsePersonBundle(bundle({ discord_id: '9'.repeat(33) }))).toBeNull();
+    expect(parsePersonBundle(bundle({ pubkey: 'zz' }))).toBeNull();
+    expect(parsePersonBundle(bundle({ sig: '' }))).toBeNull();
+    // likes must be canonical (64 lowercase hex), sorted and unique
+    expect(
+      parsePersonBundle({ ...bundle(), likes: { liked_post_ids: [POST_ID_B, POST_ID_A] } }),
+    ).toBeNull();
+    expect(
+      parsePersonBundle({ ...bundle(), likes: { liked_post_ids: [POST_ID_A, POST_ID_A] } }),
+    ).toBeNull();
+    expect(
+      parsePersonBundle({ ...bundle(), likes: { liked_post_ids: ['not-hex'] } }),
+    ).toBeNull();
+    // duplicate post ids
+    const p = bundle().posts[0] as PersonBundleState['posts'][number];
+    expect(parsePersonBundle(bundle({ posts: [p, p] }))).toBeNull();
+    // parent self-reference
+    expect(
+      parsePersonBundle(
+        bundle({ posts: [{ ...p, parent: POST_ID_A }] }),
+      ),
+    ).toBeNull();
+  });
+
+  it('enforces avatar / avatar_mime agreement and the allowlist', () => {
+    expect(
+      parsePersonBundle(
+        bundle({ profile: { display_name: 'Y', bio: '', avatar: AVATAR_B64, avatar_mime: '' } }),
+      ),
+    ).toBeNull();
+    expect(
+      parsePersonBundle(
+        bundle({
+          profile: {
+            display_name: 'Y',
+            bio: '',
+            avatar: AVATAR_B64,
+            avatar_mime: 'image/svg+xml',
+          },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parsePersonBundle(
+        bundle({
+          profile: {
+            display_name: 'Y',
+            bio: '',
+            avatar: AVATAR_B64,
+            avatar_mime: 'image/webp',
+          },
+        }),
+      ),
+    ).not.toBeNull();
+  });
+
+  it('enforces the post cap', () => {
+    const posts = Array.from({ length: PERSON_BUNDLE_MAX_POSTS + 1 }, (_, i) => ({
+      ...(bundle().posts[0] as PersonBundleState['posts'][number]),
+      id: i.toString(16).padStart(64, '0'),
+    }));
+    expect(parsePersonBundle(bundle({ posts }))).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Version rule + sign input                                                */
+/* ------------------------------------------------------------------------ */
+
+describe('nextBundleVersion', () => {
+  it('is max(contract, local) + 1', () => {
+    expect(nextBundleVersion(null, null)).toBe(1);
+    expect(nextBundleVersion(3, null)).toBe(4);
+    expect(nextBundleVersion(null, 5)).toBe(6);
+    expect(nextBundleVersion(3, 5)).toBe(6);
+    expect(nextBundleVersion(7, 2)).toBe(8);
+  });
+});
+
+describe('buildPersonBundleSignInput', () => {
+  function snapshot(overrides: Partial<PersonBundleLocalSnapshot> = {}): PersonBundleLocalSnapshot {
+    return {
+      handle: '@yosia',
+      discordId: '80351110224678912',
+      identityBackup: null,
+      profile: {
+        displayName: 'Yosia',
+        bio: 'learning Japanese',
+        avatar: null,
+        avatarMime: '',
+      },
+      likedPostIds: [POST_ID_B, POST_ID_A, POST_ID_A, 'not-canonical'],
+      posts: [post(POST_ID_A), post(POST_ID_B, { created_at: 1_730_000_000_001 })],
+      ...overrides,
+    };
+  }
+
+  it('matches the freenet_person_sign_bundle parameter names and contract fields', () => {
+    const input = buildPersonBundleSignInput(snapshot(), 4, 1_730_000_000_999);
+    // Tauri converts the Rust snake_case command params to camelCase JS keys.
+    expect(Object.keys(input).sort()).toEqual(
+      [
+        'bundleVersion',
+        'discordId',
+        'handle',
+        'identityBackup',
+        'likes',
+        'posts',
+        'profile',
+        'updatedAt',
+      ].sort(),
+    );
+    expect(input.bundleVersion).toBe(4);
+    expect(input.updatedAt).toBe(1_730_000_000_999);
+    expect(input.discordId).toBe('80351110224678912');
+    expect(input.identityBackup).toBeNull();
+    // Nested contract structs keep their serde snake_case fields.
+    expect(input.profile).toEqual({
+      display_name: 'Yosia',
+      bio: 'learning Japanese',
+      avatar: null,
+      avatar_mime: '',
+    });
+    expect(input.likes).toEqual({ liked_post_ids: [POST_ID_A, POST_ID_B] });
+    // Newest first, unique.
+    expect(input.posts.map((item) => item.id)).toEqual([POST_ID_B, POST_ID_A]);
+    expect(input.posts[0]).toEqual({
+      id: POST_ID_B,
+      author: AUTHOR,
+      handle: '@yosia',
+      message: 'hello box',
+      created_at: 1_730_000_000_001,
+      parent: null,
+      pubkey: PUBKEY,
+      sig: SIG,
+    });
+  });
+
+  it('clips display name and bio to the contract caps', () => {
+    const input = buildPersonBundleSignInput(
+      snapshot({
+        profile: {
+          displayName: 'x'.repeat(100),
+          bio: 'y'.repeat(500),
+          avatar: AVATAR_B64,
+          avatarMime: 'image/webp',
+        },
+      }),
+      1,
+      1,
+    );
+    expect(new TextEncoder().encode(input.profile.display_name).length).toBe(64);
+    expect(new TextEncoder().encode(input.profile.bio).length).toBe(360);
+    expect(input.profile.avatar).toBe(AVATAR_B64);
+    expect(input.profile.avatar_mime).toBe('image/webp');
+  });
+
+  it('caps like ids and posts', () => {
+    const liked = Array.from({ length: 250 }, (_, i) =>
+      i.toString(16).padStart(64, '0'),
+    );
+    const posts = Array.from({ length: 250 }, (_, i) =>
+      post(i.toString(16).padStart(64, '0'), { created_at: 1_730_000_000_000 + i }),
+    );
+    const input = buildPersonBundleSignInput(snapshot({ likedPostIds: liked, posts }), 1, 1);
+    expect(input.likes.liked_post_ids).toHaveLength(200);
+    expect(input.posts).toHaveLength(PERSON_BUNDLE_MAX_POSTS);
+    expect(input.posts[0]?.created_at).toBe(1_730_000_000_000 + 249);
+    expect(canonicalBundleLikeIds(['nope', POST_ID_A])).toEqual([POST_ID_A]);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Bundle → local projections                                               */
+/* ------------------------------------------------------------------------ */
+
+describe('applyOwnPersonBundle (GET → reflect)', () => {
+  it('applies profile, pins handle, adopts likes as a LikeSet and posts as remote', () => {
+    const profiles: Array<Record<string, unknown>> = [];
+    const handles: Array<[string, string]> = [];
+    const events: string[] = [];
+    const applied = applyOwnPersonBundle(bundle(), AUTHOR, {
+      hasUnpublishedLocalEdits: () => false,
+      applyProfile: (update) => profiles.push(update),
+      updatePinnedHandle: (id, handle) => handles.push([id, handle]),
+      trace: (event) => events.push(event),
+    });
+    expect(applied.appliedProfile).toBe(true);
+    expect(profiles).toEqual([
+      { name: 'Yosia', username: 'yosia', bio: 'learning Japanese' },
+    ]);
+    expect(handles).toEqual([[AUTHOR, '@yosia']]);
+    expect(applied.likeSet).toEqual({
+      author: AUTHOR,
+      liked_post_ids: [POST_ID_A],
+      updated_at: 1_730_000_000_000,
+      version: 3,
+      pubkey: PUBKEY,
+      sig: SIG,
+    });
+    expect(applied.posts).toEqual(bundleToFreenetPosts(bundle()));
+    expect(events).toContain('person_bundle_profile_applied');
+  });
+
+  it('includes the shared avatar as a data URL when present', () => {
+    const withAvatar = bundle({
+      profile: {
+        display_name: 'Yosia',
+        bio: '',
+        avatar: AVATAR_B64,
+        avatar_mime: 'image/webp',
+      },
+    });
+    expect(bundleProfileUpdate(withAvatar)).toEqual({
+      name: 'Yosia',
+      username: 'yosia',
+      bio: '',
+      avatar: `data:image/webp;base64,${AVATAR_B64}`,
+    });
+    expect(likeSetFromBundle(bundle(), AUTHOR).author).toBe(AUTHOR);
+  });
+
+  it('keeps unpublished local edits and still adopts likes/posts', () => {
+    let appliedProfile = false;
+    const applied = applyOwnPersonBundle(bundle(), AUTHOR, {
+      hasUnpublishedLocalEdits: () => true,
+      applyProfile: () => {
+        appliedProfile = true;
+      },
+      updatePinnedHandle: () => undefined,
+      trace: () => undefined,
+    });
+    expect(appliedProfile).toBe(false);
+    expect(applied.appliedProfile).toBe(false);
+    expect(applied.likeSet.liked_post_ids).toEqual([POST_ID_A]);
+    expect(applied.posts).toHaveLength(1);
+  });
+});
+
+describe('mergeOwnSignedPosts', () => {
+  it('dedupes by id, keeps newest first and caps at MAX_POSTS', () => {
+    const merged = mergeOwnSignedPosts(
+      [post(POST_ID_A, { created_at: 10 }), post('not-canonical')],
+      [post(POST_ID_A, { created_at: 10, message: 'updated' }), post(POST_ID_B, { created_at: 20 })],
+    );
+    expect(merged.map((item) => item.id)).toEqual([POST_ID_B, POST_ID_A]);
+    expect(merged[1]?.message).toBe('updated');
+
+    const many = Array.from({ length: 260 }, (_, i) =>
+      post(i.toString(16).padStart(64, '0'), { created_at: i }),
+    );
+    expect(mergeOwnSignedPosts([], many)).toHaveLength(PERSON_BUNDLE_MAX_POSTS);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Flows                                                                    */
+/* ------------------------------------------------------------------------ */
+
+describe('fetchOwnPersonBundleWith', () => {
+  const status = { unlocked: true, authorId: AUTHOR };
+
+  it('returns the verified bundle and records the contract version', async () => {
+    const versions: Array<[string, number]> = [];
+    const result = await fetchOwnPersonBundleWith({
+      fetchStatus: async () => status,
+      instanceIdFor: async () => INSTANCE,
+      getState: async () => ({ ok: true, state: encodeText(bundle()) }),
+      recordVersion: (id, version) => versions.push([id, version]),
+      trace: () => undefined,
+    });
+    expect(result.authorId).toBe(AUTHOR);
+    expect(result.bundle?.bundle_version).toBe(3);
+    expect(versions).toEqual([[INSTANCE, 3]]);
+  });
+
+  it('returns null for unpublished, invalid, failed or locked reads', async () => {
+    const base = {
+      fetchStatus: async () => status,
+      instanceIdFor: async () => INSTANCE,
+      getState: async () => ({ ok: true, state: null }),
+      recordVersion: () => undefined,
+      trace: () => undefined,
+    };
+    expect(
+      (await fetchOwnPersonBundleWith({ ...base, getState: async () => ({ ok: true, state: null }) }))
+        .bundle,
+    ).toBeNull();
+    expect(
+      (
+        await fetchOwnPersonBundleWith({
+          ...base,
+          getState: async () => ({ ok: true, state: encodeText({ bad: true }) }),
+        })
+      ).bundle,
+    ).toBeNull();
+    expect(
+      (await fetchOwnPersonBundleWith({ ...base, getState: async () => ({ ok: false }) })).bundle,
+    ).toBeNull();
+    expect(
+      (
+        await fetchOwnPersonBundleWith({
+          ...base,
+          fetchStatus: async () => ({ unlocked: false, authorId: AUTHOR }),
+          getState: async () => ({ ok: true, state: encodeText(bundle()) }),
+        })
+      ).bundle,
+    ).toBeNull();
+    expect(
+      (await fetchOwnPersonBundleWith({ ...base, fetchStatus: async () => null })).bundle,
+    ).toBeNull();
+  });
+});
+
+describe('publishOwnPersonBundleWith', () => {
+  const status = { unlocked: true, authorId: AUTHOR };
+
+  function snapshot(): PersonBundleLocalSnapshot {
+    return {
+      handle: '@yosia',
+      discordId: '80351110224678912',
+      identityBackup: null,
+      profile: { displayName: 'Yosia', bio: 'bio', avatar: null, avatarMime: '' },
+      likedPostIds: [POST_ID_A],
+      posts: [post(POST_ID_A)],
+    };
+  }
+
+  function deps(overrides: Partial<PersonBundlePublishDeps> = {}) {
+    const signedInputs: PersonBundleSignInput[] = [];
+    const publishedPayloads: Array<[string, string]> = [];
+    const recorded: Array<[string, number]> = [];
+    const events: string[] = [];
+    const value: PersonBundlePublishDeps = {
+      fetchStatus: async () => status,
+      instanceIdFor: async () => INSTANCE,
+      getState: async () => ({ ok: true, state: null }),
+      publishState: async (instanceId, payload) => {
+        publishedPayloads.push([instanceId, payload]);
+        return true;
+      },
+      signBundle: async (input) => {
+        signedInputs.push(input);
+        return {
+          bundle_version: input.bundleVersion,
+          updated_at: input.updatedAt,
+          handle: input.handle,
+          discord_id: input.discordId,
+          identity_backup: input.identityBackup,
+          profile: input.profile,
+          likes: input.likes,
+          posts: input.posts,
+          pubkey: PUBKEY,
+          sig: SIG,
+        };
+      },
+      collect: async () => snapshot(),
+      localVersion: () => null,
+      recordVersion: (id, version) => recorded.push([id, version]),
+      trace: (event) => events.push(event),
+      now: () => 1_730_000_000_500,
+      ...overrides,
+    };
+    return { value, signedInputs, publishedPayloads, recorded, events };
+  }
+
+  it('signs the whole box at version 1 when unpublished and publishes it', async () => {
+    const { value, signedInputs, publishedPayloads, recorded, events } = deps();
+    expect(await publishOwnPersonBundleWith(value)).toBe('published');
+    expect(signedInputs).toHaveLength(1);
+    const input = signedInputs[0] as PersonBundleSignInput;
+    expect(input.bundleVersion).toBe(1);
+    expect(input.updatedAt).toBe(1_730_000_000_500);
+    expect(input.handle).toBe('@yosia');
+    expect(input.profile.display_name).toBe('Yosia');
+    expect(input.likes.liked_post_ids).toEqual([POST_ID_A]);
+    expect(publishedPayloads).toHaveLength(1);
+    expect(publishedPayloads[0]?.[0]).toBe(INSTANCE);
+    expect(parsePersonBundleStateBytes(encodeText(JSON.parse(publishedPayloads[0]?.[1] ?? 'null')))?.bundle_version).toBe(1);
+    expect(recorded).toEqual([[INSTANCE, 1]]);
+    expect(events).toContain('person_bundle_publish');
+  });
+
+  it('uses max(contract, local) + 1', async () => {
+    const { value, signedInputs } = deps({
+      getState: async () => ({ ok: true, state: encodeText(bundle({ bundle_version: 5 })) }),
+      localVersion: () => 2,
+    });
+    expect(await publishOwnPersonBundleWith(value)).toBe('published');
+    expect(signedInputs[0]?.bundleVersion).toBe(6);
+
+    const localWins = deps({
+      getState: async () => ({ ok: true, state: null }),
+      localVersion: () => 9,
+    });
+    expect(await publishOwnPersonBundleWith(localWins.value)).toBe('published');
+    expect(localWins.signedInputs[0]?.bundleVersion).toBe(10);
+  });
+
+  it('abandons the publish when the GET fails or the contract state is invalid', async () => {
+    const failedGet = deps({ getState: async () => ({ ok: false }) });
+    expect(await publishOwnPersonBundleWith(failedGet.value)).toBe('state-unavailable');
+    expect(failedGet.signedInputs).toHaveLength(0);
+    expect(failedGet.publishedPayloads).toHaveLength(0);
+    expect(failedGet.events).toContain('person_bundle_publish_get_failed');
+
+    const invalidState = deps({
+      getState: async () => ({ ok: true, state: encodeText({ nonsense: true }) }),
+    });
+    expect(await publishOwnPersonBundleWith(invalidState.value)).toBe('state-unavailable');
+    expect(invalidState.signedInputs).toHaveLength(0);
+  });
+
+  it('skips silently without an unlocked identity or contract id', async () => {
+    expect(
+      await publishOwnPersonBundleWith(deps({ fetchStatus: async () => null }).value),
+    ).toBe('skipped-no-identity');
+    expect(
+      await publishOwnPersonBundleWith(
+        deps({ fetchStatus: async () => ({ unlocked: false, authorId: AUTHOR }) }).value,
+      ),
+    ).toBe('skipped-locked');
+    expect(
+      await publishOwnPersonBundleWith(deps({ instanceIdFor: async () => null }).value),
+    ).toBe('skipped-no-contract');
+  });
+
+  it('is fail-soft when sign or publish throws', async () => {
+    const sign = deps({ signBundle: async () => null });
+    expect(await publishOwnPersonBundleWith(sign.value)).toBe('sign-failed');
+    expect(sign.publishedPayloads).toHaveLength(0);
+
+    const signThrows = deps({
+      signBundle: async () => {
+        throw new Error('locked');
+      },
+    });
+    expect(await publishOwnPersonBundleWith(signThrows.value)).toBe('sign-failed');
+
+    const publishThrows = deps({
+      publishState: async () => {
+        throw new Error('node rejected');
+      },
+    });
+    expect(await publishOwnPersonBundleWith(publishThrows.value)).toBe('publish-failed');
+    expect(publishThrows.recorded).toEqual([]);
+
+    const collectThrows = deps({
+      collect: async () => {
+        throw new Error('storage broken');
+      },
+    });
+    expect(await publishOwnPersonBundleWith(collectThrows.value)).toBe('state-unavailable');
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Client                                                                   */
+/* ------------------------------------------------------------------------ */
+
+describe('PersonBundleClient', () => {
+  let clients: PersonBundleClient[] = [];
+
+  afterEach(() => {
+    for (const client of clients) client.disconnect();
+    clients = [];
+  });
+
+  function build(state: unknown) {
+    const sockets: Array<{ getCalls: string[]; updateCalls: number; closed: boolean }> = [];
+    const client = new PersonBundleClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: ((_url: string, handler: { onOpen: () => void }) => {
+        const socket = { getCalls: [] as string[], updateCalls: 0, closed: false };
+        sockets.push(socket);
+        handler.onOpen();
+        return {
+          get: async () => {
+            socket.getCalls.push('get');
+            return { state: state === undefined ? null : encodeText(state) };
+          },
+          update: async () => {
+            socket.updateCalls += 1;
+            return { summary: [] };
+          },
+          disconnect: async () => {
+            socket.closed = true;
+          },
+        } as unknown as FreenetProfileConnection;
+      }) as never,
+    });
+    clients.push(client);
+    return { client, sockets };
+  }
+
+  it('reads and publishes the bundle through the contract instance id', async () => {
+    const { client, sockets } = build(bundle());
+    const read = await client.getBundle(INSTANCE);
+    expect(read?.bundle_version).toBe(3);
+    expect(read?.profile.display_name).toBe('Yosia');
+    expect(await client.publishBundle(INSTANCE, bundle({ bundle_version: 4 }))).toBe(true);
+    expect(sockets[0]?.updateCalls).toBe(1);
+  });
+
+  it('reports an unpublished instance as null and a publish failure as false', async () => {
+    const unpublished = build(undefined);
+    expect(await unpublished.client.getBundle(INSTANCE)).toBeNull();
+    const state = await unpublished.client.getBundleState(INSTANCE);
+    expect(state).toEqual({ ok: true, state: null });
+
+    const factory = (_url: string, handler: { onOpen: () => void }) => {
+      handler.onOpen();
+      return {
+        get: async () => ({ state: [] }),
+        update: async () => {
+          throw new Error('node rejected the delta');
+        },
+        disconnect: async () => undefined,
+      } as unknown as FreenetProfileConnection;
+    };
+    const failing = new PersonBundleClient({ createConnection: factory as never });
+    clients.push(failing);
+    expect(await failing.publishBundle(INSTANCE, bundle())).toBe(false);
+    expect(await failing.publishState(INSTANCE, '{}')).toBe(false);
+  });
+
+  it('reports an unreachable node as ok:false instead of throwing', async () => {
+    const factory = () => {
+      throw new Error('connection refused');
+    };
+    const client = new PersonBundleClient({ createConnection: factory as never });
+    clients.push(client);
+    expect(await client.getBundleState(INSTANCE)).toEqual({ ok: false });
+    expect(await client.getBundle(INSTANCE)).toBeNull();
+    expect(await client.publishBundle(INSTANCE, bundle())).toBe(false);
+  });
+});

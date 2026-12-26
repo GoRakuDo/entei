@@ -1310,7 +1310,7 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 
 ### 10.16 実装記録（人の箱＝1人1コントラクト・person bundle contract）
 
-**方針**: 「1人（1アカウント）= 1つのコントラクト（人の箱）」。その人のデータを全部1つの state に内包し、単一 `bundle_version` で丸ごと置換する。既存のタイムライン v3・プロフィール・ハンドル・identity バックアップの各コントラクトは**触らず残す**。実装は契約 crate と本ドキュメントのみ（`src-tauri` / `apps/web` は未配線）。
+**方針**: 「1人（1アカウント）= 1つのコントラクト（人の箱）」。その人のデータを全部1つの state に内包し、単一 `bundle_version` で丸ごと置換する。既存のタイムライン v3・プロフィール・ハンドル・identity バックアップの各コントラクトは**触らず残す**。契約 crate は完了し、`src-tauri` は起動時 PUT（host）と署名コマンド `freenet_person_sign_bundle` / `freenet_person_instance_id` を配線済み、`apps/web` も §10.16.8 の通り配線済み。
 
 #### 10.16.1 契約 crate / キー
 
@@ -1393,8 +1393,12 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 
 #### 10.16.6 索引（タイムライン v3）との関係・移行方針
 
-公開タイムライン v3 は**発見用ミラー**として現行のまま残す。人の箱が正（source of truth）で、索引は投稿・いいねの公開集計用ミラー。箱の `posts[]` は v3 `EnteiPost` とフィールド互換、`likes.liked_post_ids` は v3 `LikeSet` の `liked_post_ids` と同じ id 空間なので、箱から索引へは同じ id/同じ署名のまま写せる。両者が矛盾した場合も投稿 id と署名は同一（同一 identity の署名）なので、索引側の既存 LWW（`post_wins` / `like_set_wins`）がそのまま決着させる。移行は、既存のローカルデータ・プロフィール・バックアップ・いいねを新しい person instance へ1つの `bundle_version=1` として初回 publish し、以降は箱→索引へミラーする経路を `src-tauri` / Web 側で配線する（本タスクでは未実施）。旧プロフィール/ハンドル/identity-backup 契約は残置し、person 契約が正になった後も参照用に読み取り可能。
+公開タイムライン v3 は**発見用ミラー**として現行のまま残す。人の箱が正（source of truth）で、索引は投稿・いいねの公開集計用ミラー。箱の `posts[]` は v3 `EnteiPost` とフィールド互換、`likes.liked_post_ids` は v3 `LikeSet` の `liked_post_ids` と同じ id 空間なので、箱から索引へは同じ id/同じ署名のまま写せる。両者が矛盾した場合も投稿 id と署名は同一（同一 identity の署名）なので、索引側の既存 LWW（`post_wins` / `like_set_wins`）がそのまま決着させる。移行は、既存のローカルデータ・プロフィール・バックアップ・いいねを新しい person instance へ1つの `bundle_version=1` として初回 publish し、以降は箱→索引へミラーする経路を `src-tauri` / Web 側で配線する（Web 側の箱の GET/publish 配線は §10.16.8 で実施済み、既存ローカルデータの明示的な一括移行 publish は未実施）。旧プロフィール/ハンドル/identity-backup 契約は残置し、person 契約が正になった後も参照用に読み取り可能。
 
 #### 10.16.7 テスト
 
 - `crates/entei-freenet-person-contract/tests/person.rs`: **36 pass**（owner 一致・他鍵/他 instance 拒否、全署名フィールド改ざん検知、パラメータ長、null avatar/backup、avatar/backup 上限の境界、各フィールド上限、likes/posts 件数・形状・parent 自己参照、likes の厳密昇順・重複拒否、avatar と avatar_mime の整合/allowlist、post の pubkey/sig canonical hex 検証と author==owner/鍵導出、post id 一意性、生 wire サイズ上限と signer の JSON 長一致の fail-closed、初回 publish・厳密増加の全体置換・同 version 別内容拒否・同一再送 no-op・旧 version replay 拒否・他人/改ざん/上限超過 delta 拒否、state ペイロード受理、空更新 no-op、未 publish 検証、summary/delta、instance id 導出、base58/base64 往復、WASM code hash/instance id ピン）。
+
+#### 10.16.8 Web 配線の現状
+
+`apps/web/src/features/timeline/person-bundle.ts`（純粋ルール＋契約クライアント）と `person-bundle-runtime.ts`（IPC/localStorage/WS グルー）で Web 側を「人の箱＝正」に配線済み。契約クライアントは既存 `FreenetProfileClient` の直列化・fail-soft WS トランスポートに汎用 `getState`/`publishState` を足して再利用し、instance id は `freenet_person_instance_id`、署名は `freenet_person_sign_bundle`（JS は payload を組まない、`bundle_version = max(契約側, ローカル既知) + 1`、GET 失敗や契約 state 不正時は publish を諦めて次回再試行）。取得は解錠時（`OnboardingApp`）と Home mount/identity 到着時（`TimelineFeed`）に自動実行し、検証済み bundle を反映する: profile は `applyHydratedLocalProfile` の hydrate 経路（未公開のローカル編集があればスキップ）＋ identity handle の再 pin、likes は箱の `bundle_version`/`updated_at`/`pubkey`/`sig` を流用した LikeSet として `adoptLikeSets`、posts は `freenetPostToTimelinePost` 経由で `adoptRemotePosts` にマージ。公開はプロフィール保存成功（`publishLocalProfileToFreenet`）、いいね publish/legacy 移行成功、投稿/返信 publish 成功の各フックから呼び、ローカル現在値（profile、likedIds/own LikeSet、自分の署名済み投稿（localStorage `entei.freenet.own-signed-posts.v1` に記録した wire post）、handle、discord_id、identity_backup）を1つの箱にまとめて署名・publish する（既存の profile/timeline v3 契約への publish は索引ミラーとして残置）。すべての失敗は trace（area `profile`、event `person_bundle_*`）のみの fail-soft で、既存動作を壊さない。`apps/web/tests/person-bundle.test.ts` が encode/decode・版規則・GET→反映・署名引数一致・GET 失敗時の publish 中止・fail-soft・クライアントをカバーする。**未確認**: 実ノード WS 経由の実契約 E2E（モック/スクリプト接続のみ）と、複数端末間での箱→索引ミラーの実挙動。
