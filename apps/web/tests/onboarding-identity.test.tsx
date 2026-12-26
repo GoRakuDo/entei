@@ -499,10 +499,10 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(saved.username).toBe('chosen_handle');
   });
 
-  it('falls back to the username for both the profile and the pinned handle', async () => {
-    // No nickname typed: the profile AND the pin must both come from the same
-    // resolved name, or the identity is pinned to a name the profile never had.
-    installTauri({
+  it('blocks the submit and shows a red nickname label when the display name is emptied', async () => {
+    // A new account must have a chosen display name: an empty name is refused
+    // instead of falling back to a random placeholder / the username.
+    const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => MISSING,
       'plugin:database|db_upsert_profile': () => null,
@@ -516,16 +516,219 @@ describe('onboarding identity (desktop Tauri)', () => {
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     // The Discord reply pre-fills the nickname, so clear it first.
-    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: '   ' } });
     fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'Kitsune X' } });
     fireEvent.change(screen.getByLabelText('パスワード'), {
       target: { value: 'correct horse battery' },
     });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
+    await waitFor(() =>
+      expect(screen.getByLabelText('ニックネームを入力してください')).toBeInTheDocument(),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+    expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
+    expect(calls.filter((call) => call.command.includes('db_upsert_profile'))).toHaveLength(0);
+    expect(readIdentityHandle(STATUS.authorId)).toBeNull();
+  });
+
+  it('replaces a legacy random local profile with the account profile after unlocking', async () => {
+    // The local device still has a legacy Kitsune-XXXX profile (or any stale
+    // value); unlocking mirrors the ACCOUNT profile into the local cache.
+    setLocalProfileNameAndUsername('Kitsune-LJSV', 'kitsune_ljsv');
+    const { calls } = installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      freenet_identity_unlock: () => STATUS,
+      'plugin:database|db_get_freenet_profiles': () => [
+        {
+          authorId: STATUS.authorId,
+          version: 2,
+          handle: '@yosiakefas',
+          displayName: 'Yosia',
+          fetchedAt: Date.now(),
+        },
+      ],
+      'plugin:database|db_get_freenet_profile_avatars': () => [
+        {
+          authorId: STATUS.authorId,
+          version: 2,
+          avatarMime: 'image/png',
+          avatarBase64: 'AAAA',
+        },
+      ],
+      'plugin:database|db_upsert_profile': () => null,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => {
+      const saved = readLocalProfile();
+      expect(saved.name).toBe('Yosia');
+      expect(saved.username).toBe('yosiakefas');
+      expect(saved.avatar).toBe('data:image/png;base64,AAAA');
+    });
+    expect(navigate).toHaveBeenCalledWith('/');
+    expect(calls).toContainEqual({
+      command: 'plugin:database|db_get_freenet_profiles',
+      args: { authorIds: [STATUS.authorId] },
+    });
+  });
+
+  it('overwrites an existing local name with the account profile on unlock (account is the source of truth)', async () => {
+    setLocalProfileNameAndUsername('Old Local Name', 'old_local');
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => EXISTS,
+      freenet_identity_unlock: () => STATUS,
+      'plugin:database|db_get_freenet_profiles': () => [
+        {
+          authorId: STATUS.authorId,
+          version: 3,
+          handle: '@yosiakefas',
+          displayName: 'Yosia',
+          fetchedAt: Date.now(),
+        },
+      ],
+      'plugin:database|db_get_freenet_profile_avatars': () => [],
+      'plugin:database|db_upsert_profile': () => null,
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => expect(readLocalProfile().name).toBe('Yosia'));
+    expect(readLocalProfile().username).toBe('yosiakefas');
+    expect(navigate).toHaveBeenCalledWith('/');
+  });
+
+  it('hydrates the local profile from the account after a cloud backup restore', async () => {
+    // Fresh device (device B): no local profile yet; restoring the identity
+    // backup mirrors the SAME display_name / @username / avatar as device A.
+    let restored = false;
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      freenet_identity_status: () => (restored ? STATUS : MISSING),
+      'plugin:database|db_get_freenet_profiles': () => [
+        {
+          authorId: STATUS.authorId,
+          version: 4,
+          handle: '@yosiakefas',
+          displayName: 'Yosia',
+          fetchedAt: Date.now(),
+        },
+      ],
+      'plugin:database|db_get_freenet_profile_avatars': () => [
+        {
+          authorId: STATUS.authorId,
+          version: 4,
+          avatarMime: 'image/png',
+          avatarBase64: 'AAAA',
+        },
+      ],
+      'plugin:database|db_upsert_profile': () => null,
+    });
+    backupRuntime.fetchIdentityBackup.mockImplementation(async () => ({
+      owner: 'OWNER',
+      blob: 'aGVsbG8=',
+      version: 1,
+    }));
+    backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => {
+      restored = true;
+      return { status: 'restored' as const, owner: 'OWNER' };
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'my password' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
+
+    await waitFor(() => {
+      const saved = readLocalProfile();
+      expect(saved.name).toBe('Yosia');
+      expect(saved.username).toBe('yosiakefas');
+      expect(saved.avatar).toBe('data:image/png;base64,AAAA');
+      expect(saved.name.startsWith('Kitsune')).toBe(false);
+    });
+    expect(navigate).toHaveBeenCalledWith('/');
+  });
+
+  it('publishes the chosen account profile to Freenet when a new account is created', async () => {
+    const profilePublishes: Array<Record<string, unknown>> = [];
+    let created = false;
+    installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      // Before creation there is no identity; after it the status reports the
+      // identity + profile contract.
+      freenet_identity_status: () =>
+        created ? { ...STATUS, profileContractId: 'invalid-contract-id' } : MISSING,
+      'plugin:database|db_upsert_profile': () => null,
+      freenet_identity_create: () => {
+        created = true;
+        return STATUS;
+      },
+      freenet_profile_publish: (input) => {
+        profilePublishes.push(input);
+        return {
+          version: input.version,
+          handle: input.handle,
+          display_name: input.displayName,
+          bio: input.bio,
+          avatar: input.avatar,
+          avatar_mime: input.avatarMime,
+          updated_at: input.updatedAt,
+          pubkey: 'aa'.repeat(38),
+          sig: 'bb'.repeat(70),
+        };
+      },
+    });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByLabelText('ニックネーム'), {
+      target: { value: 'Yoshia Kefasu' },
+    });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), {
+      target: { value: 'yosiakefas' },
+    });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
-    expect(readLocalProfile().name).toBe('Kitsune X');
-    expect(readIdentityHandle(STATUS.authorId)).toBe('@kitsune_x');
+    expect(profilePublishes).toHaveLength(1);
+    expect(profilePublishes[0]).toMatchObject({
+      handle: '@yosiakefas',
+      displayName: 'Yoshia Kefasu',
+    });
   });
 
   /* -------------------------------------------------------------------- */

@@ -6,6 +6,7 @@ import {
   PROFILE_STORAGE_KEY,
   dbToProfile,
   getProfileAvatarDataUrlBytes,
+  isPlaceholderProfileName,
   loadLocalProfile,
   normalizeProfileUsername,
   profileToDb,
@@ -31,22 +32,32 @@ afterEach(() => {
 });
 
 describe('local profile store', () => {
-  it('creates a random initial profile and persists it on first read', () => {
+  it('creates an EMPTY initial profile (no random placeholder name) and persists it on first read', () => {
     vi.spyOn(Math, 'random')
-      .mockReturnValueOnce(0)
       .mockReturnValueOnce(0.1)
       .mockReturnValueOnce(0.2)
       .mockReturnValueOnce(0.3)
-      .mockReturnValueOnce(0.4);
+      .mockReturnValueOnce(0.4)
+      .mockReturnValueOnce(0.5);
 
     const profile = readLocalProfile();
 
     expect(profile.schemaVersion).toBe(1);
-    expect(profile.name).toMatch(/^Kitsune-[A-Z0-9]{4}$/);
-    expect(profile.username).toBe(profile.name.toLowerCase().replace('-', '_'));
+    expect(profile.name).toBe('');
+    expect(profile.username).toBe('');
     expect(profile.bio).toBe('');
     expect(profile.avatar).toMatch(/^\/avatars\/([1-9]|1[0-5])\.webp$/);
     expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!)).toEqual(profile);
+  });
+
+  it('recognises legacy placeholder names (and empty names) as unusable', () => {
+    expect(isPlaceholderProfileName('Kitsune-AB12')).toBe(true);
+    expect(isPlaceholderProfileName('Kitsune-LJSV')).toBe(true);
+    expect(isPlaceholderProfileName('')).toBe(true);
+    expect(isPlaceholderProfileName('   ')).toBe(true);
+    expect(isPlaceholderProfileName('Yosia')).toBe(false);
+    expect(isPlaceholderProfileName('Kitsune')).toBe(false);
+    expect(isPlaceholderProfileName('kitsune-ab12')).toBe(false);
   });
 
   it('restores username from the display name for a legacy cached profile without one', () => {
@@ -122,8 +133,8 @@ describe('local profile store', () => {
     const recovered = readLocalProfile();
 
     expect(recovered.schemaVersion).toBe(1);
-    expect(recovered.name).toMatch(/^Kitsune-[A-Z0-9]{4}$/);
-    expect(recovered.username).toBe(recovered.name.toLowerCase().replace('-', '_'));
+    expect(recovered.name).toBe('');
+    expect(recovered.username).toBe('');
     expect(recovered.bio).toBe('');
     expect(recovered.avatar).toMatch(/^\/avatars\/([1-9]|1[0-5])\.webp$/);
     expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!)).toEqual(recovered);

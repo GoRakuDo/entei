@@ -58,6 +58,7 @@ import {
   utf8Length,
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
+import { isPlaceholderProfileName } from '@/features/player/profile/profile-store';
 
 /** Contract cap for `display_name` (`MAX_DISPLAY_NAME_BYTES`). */
 export const FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES = 64;
@@ -189,49 +190,31 @@ export function profileDisplayFrom(profile: FreenetProfile): ProfileDisplay {
 }
 
 /**
- * This device's own profile, as the feed needs it for the display rule.
- *
- * `authorId` is `null` until the Freenet identity status has been read; while it
- * is unknown no post can be recognised as ours, so every row keeps its signed
- * values (the documented fallback).
- */
-export interface OwnProfileDisplay {
-  authorId: string | null;
-  display: ProfileDisplay;
-}
-
-/**
  * What to show for one post.
  *
  * The signed `handle`/name inside a post are IMMUTABLE — they are part of what
- * the contract verifies, so a rename can never rewrite them. Display therefore
- * resolves the author's CURRENT profile instead (docs §10.5):
+ * the contract verifies — and the ACCOUNT profile (Freenet) is the single
+ * source of truth for display name/username. The local device profile is only
+ * a cache and is NEVER used as an author name (a device with an empty or legacy
+ * `Kitsune-XXXX` local profile must still show the account's real name):
  *
- * 1. our own post (`authorId === own.authorId`) → the local profile, which is
- *    the value the reader just saved (no network round trip needed);
- * 2. another author with a fetched/cached profile → that profile;
- * 3. otherwise the post's own signed `handle`, so an unfetched author still
- *    renders instead of disappearing.
+ * 1. the author's fetched/cached Freenet profile (`display_name` + `@handle`),
+ * 2. otherwise the post's own signed `handle` (the immutable `@username`).
+ *
+ * A placeholder or empty display name from any source is ignored so a legacy
+ * random name (`Kitsune-XXXX`) can never surface as an author name.
  */
 export function postDisplay(
   post: { authorId?: string | null; authorName: string; authorHandle: string },
   profiles: ReadonlyMap<string, ProfileDisplay>,
-  own?: OwnProfileDisplay | null,
 ): ProfileDisplay {
   const authorId = post.authorId;
-  if (
-    own != null &&
-    own.authorId !== null &&
-    typeof authorId === 'string' &&
-    authorId === own.authorId
-  ) {
-    return own.display;
-  }
   if (typeof authorId === 'string') {
     const known = profiles.get(authorId);
-    if (known !== undefined) return known;
+    if (known !== undefined && !isPlaceholderProfileName(known.name)) return known;
   }
-  return { name: post.authorName, handle: post.authorHandle };
+  const handle = post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
+  return { name: handle, handle };
 }
 
 /** Whether a cached row is old enough to warrant another GET. */

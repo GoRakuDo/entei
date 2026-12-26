@@ -37,6 +37,11 @@ import {
 } from './freenet-avatar';
 import { deriveHandle } from './timeline-store';
 import {
+  isPlaceholderProfileName,
+  setLocalProfileAvatar,
+  setLocalProfileNameAndUsername,
+} from '@/features/player/profile/profile-store';
+import {
   FreenetProfileClient,
   parseFreenetProfile,
   publishOwnProfile,
@@ -282,6 +287,19 @@ export function invalidateFeedProfileAvatars(authorIds: readonly string[]): void
   }
 }
 
+/** The cached shared avatar for `authorId` as a data URL, or `null`. */
+async function sharedAvatarDataUrlFor(authorId: string): Promise<string | null> {
+  try {
+    const rows = await dbGetFreenetProfileAvatars([authorId]);
+    const row = rows[0];
+    if (row === undefined) return null;
+    if (decodeSharedAvatar(row.avatarBase64, row.avatarMime) === null) return null;
+    return avatarDataUrl(row.avatarMime.trim().toLowerCase(), row.avatarBase64);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The avatar this identity has already PUBLISHED, as a data URL (review Q1).
  *
@@ -295,11 +313,7 @@ export async function readOwnSharedAvatar(): Promise<string | null> {
   try {
     const status = await fetchFreenetIdentityStatus();
     if (status === null || status.authorId === null) return null;
-    const rows = await dbGetFreenetProfileAvatars([status.authorId]);
-    const row = rows[0];
-    if (row === undefined) return null;
-    if (decodeSharedAvatar(row.avatarBase64, row.avatarMime) === null) return null;
-    return avatarDataUrl(row.avatarMime.trim().toLowerCase(), row.avatarBase64);
+    return await sharedAvatarDataUrlFor(status.authorId);
   } catch (error) {
     // Best effort: with no readable previous picture the editor publishes an
     // empty avatar, which is the same outcome as before this helper existed.
@@ -307,6 +321,87 @@ export async function readOwnSharedAvatar(): Promise<string | null> {
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Account profile → local profile cache (hydration)                        */
+/* ------------------------------------------------------------------------ */
+
+/** Ports for [`hydrateOwnLocalProfile`], injected so the rule is testable. */
+export interface OwnProfileHydrationDeps {
+  /** Own Freenet identity id, or `null` when unavailable. */
+  readOwnAuthorId: () => Promise<string | null>;
+  /** Own published profile display (cache-first, GET when missing/stale). */
+  resolveOwnDisplay: (authorId: string) => Promise<ProfileDisplay | null>;
+  /** Own published avatar as a local data URL, or `null` when none. */
+  resolveOwnAvatar: (authorId: string) => Promise<string | null>;
+  /** Persist the account display name + username into the local cache. */
+  applyNameAndUsername: (name: string, username: string) => void;
+  /** Persist the account avatar into the local cache. */
+  applyAvatar: (avatar: string) => void;
+  trace?: (event: string, data?: Record<string, unknown>) => void;
+}
+
+/**
+ * Mirror the ACCOUNT profile (Freenet) into the local profile cache.
+ *
+ * The account is the source of truth: on unlock/restore the local values are
+ * replaced by the account's `display_name` / `@username` / avatar, even when
+ * the local cache holds a legacy random name or an older value. Fail-soft:
+ * when the account profile cannot be resolved nothing is touched and `false`
+ * is returned (the caller keeps its current local cache / signed-handle
+ * display).
+ */
+export async function hydrateOwnLocalProfile(
+  deps: OwnProfileHydrationDeps,
+): Promise<boolean> {
+  const authorId = await deps.readOwnAuthorId();
+  if (authorId === null) return false;
+  const display = await deps.resolveOwnDisplay(authorId);
+  if (display === null) return false;
+  const username = display.handle.trim().replace(/^@/, '');
+  // Never copy a legacy placeholder name from the account onto this device;
+  // the username is a safe display name until the account fixes it.
+  const accountName = isPlaceholderProfileName(display.name) ? '' : display.name.trim();
+  const name = accountName.length > 0 ? accountName : username;
+  if (name.length === 0 && username.length === 0) return false;
+  deps.applyNameAndUsername(name, username);
+  const avatar = await deps.resolveOwnAvatar(authorId);
+  if (avatar !== null) deps.applyAvatar(avatar);
+  deps.trace?.('freenet_profile_local_hydrated', { authorId });
+  return true;
+}
+
+/**
+ * Unlock/restore hydration entry point: fetch this identity's account profile
+ * (cache-first) and reflect it into the local profile cache.
+ *
+ * `authorId` may be passed when the caller already resolved the identity
+ * status, saving one IPC round trip. Never throws (fail-soft).
+ */
+export async function hydrateLocalProfileFromFreenet(
+  authorId?: string | null,
+): Promise<boolean> {
+  if (!profileRuntimeAvailable() || !isTauri()) return false;
+  try {
+    return await hydrateOwnLocalProfile({
+      readOwnAuthorId: async () =>
+        authorId !== undefined
+          ? authorId
+          : ((await fetchFreenetIdentityStatus())?.authorId ?? null),
+      resolveOwnDisplay: async (id) => (await loadFeedProfiles([id])).get(id) ?? null,
+      resolveOwnAvatar: (id) => sharedAvatarDataUrlFor(id),
+      applyNameAndUsername: (name, username) => {
+        setLocalProfileNameAndUsername(name, username);
+      },
+      applyAvatar: (avatar) => {
+        setLocalProfileAvatar(avatar);
+      },
+      trace: (event, data) => trace('profile', event, data ?? {}),
+    });
+  } catch {
+    return false;
   }
 }
 

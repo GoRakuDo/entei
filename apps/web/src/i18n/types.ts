@@ -807,6 +807,8 @@ export interface Dictionary {
     passwordShow: string;
     /** Submit button on the account / restore steps ("Lanjutkan"). */
     continueLabel: string;
+    /** Field label swapped in red when the nickname is empty (new account). */
+    nicknameRequired: string;
     /** Field label swapped in red when the password is too short. */
     passwordTooShort: string;
     /** Field label swapped in red when the password is empty (restore step). */

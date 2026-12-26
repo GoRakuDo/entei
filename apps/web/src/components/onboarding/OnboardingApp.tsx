@@ -20,6 +20,7 @@
  *     into a data URL and stored on the local profile (`setLocalProfileAvatar`)
  *     so `/profile/` and the Home composer show it instead of the default
  *   - validation is field-label based (no inline error paragraphs):
+ *       · nickname empty (new account)  → red label `nicknameRequired`
  *       · password shorter than 8 chars → red label `passwordTooShort`
  *       · password empty (restore)      → red label `passwordEmpty`
  *       · username held by another identity → red label `usernameTaken`
@@ -59,9 +60,15 @@ import {
 import {
   deriveProfileUsername,
   normalizeProfileUsername,
+  readLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
+import {
+  hydrateLocalProfileFromFreenet,
+  publishLocalProfileToFreenet,
+} from '@/features/timeline/freenet-profile-runtime';
+import { shareLocalAvatar } from '@/features/timeline/freenet-avatar';
 import {
   FREENET_HANDLE_MAX_BYTES,
   canonicalizeHandle,
@@ -137,7 +144,7 @@ function localAvatarSrc(avatarPath: string): string | null {
 type SavedProfileIdentity = { name: string; username: string };
 
 /** Which field carries the red label, plus which copy it shows. */
-type FieldError = 'password' | 'username' | null;
+type FieldError = 'nickname' | 'password' | 'username' | null;
 
 export interface OnboardingAppProps {
   /** Navigation hook (defaults to a real same-tab navigation). Tests inject a spy. */
@@ -453,8 +460,27 @@ export function OnboardingApp({
               return;
             }
           }
+          // The profile belongs to the ACCOUNT: publish the chosen profile to
+          // Freenet so another device restoring this identity hydrates the same
+          // display name / @username / avatar. Fail-soft (an offline node still
+          // lets onboarding finish; the local cache keeps the values).
+          const localProfile = readLocalProfile();
+          let publicAvatar = '';
+          try {
+            const shared = await shareLocalAvatar(localProfile.avatar);
+            if (shared.kind === 'shared') publicAvatar = shared.dataUrl;
+          } catch {
+            // Publish the profile without a shared picture.
+          }
+          await publishLocalProfileToFreenet(localProfile, publicAvatar).catch(
+            () => undefined,
+          );
         } else {
           await unlockFreenetIdentity(password);
+          // The account profile is the source of truth: after unlock, mirror it
+          // into this device's local profile cache (overwrites a legacy random
+          // or stale local value). Fail-soft when the node/profile is missing.
+          await hydrateLocalProfileFromFreenet();
         }
         // Discord-linked: publish the encrypted identity to the backup contract
         // (once — an unchanged backup is skipped). Fail-soft and detached: the
@@ -592,6 +618,13 @@ export function OnboardingApp({
   };
 
   const submitAccount = () => {
+    // The display name is required for a new account: an empty name must not
+    // fall back to a generated placeholder (which would leak as an author name).
+    if (nickname.trim().length === 0) {
+      setFieldError('nickname');
+      setErrorKind('empty');
+      return;
+    }
     if (password.length < MIN_PASSWORD_LENGTH) {
       setFieldError('password');
       setErrorKind('short');
@@ -638,6 +671,9 @@ export function OnboardingApp({
         }
         if (outcome.status !== 'restored') throw new Error('identity backup restore failed');
         await persistDiscordAvatar();
+        // Hydrate the local profile cache from the ACCOUNT profile (the same
+        // display name / @username / avatar another device published).
+        await hydrateLocalProfileFromFreenet();
         clearErrors();
         finishOnboarding();
       } catch {
@@ -718,6 +754,9 @@ export function OnboardingApp({
     })();
   };
 
+  const nicknameLabel =
+    fieldError === 'nickname' && errorKind === 'empty' ? t.nicknameRequired : t.nicknameLabel;
+
   const passwordLabel =
     fieldError === 'password' && errorKind === 'short'
       ? t.passwordTooShort
@@ -730,10 +769,17 @@ export function OnboardingApp({
   const usernameLabel =
     fieldError === 'username' && errorKind === 'taken' ? t.usernameTaken : t.usernameLabel;
 
+  const nicknameInvalid = fieldError === 'nickname';
   const passwordInvalid = fieldError === 'password';
   const usernameInvalid = fieldError === 'username';
   /** Live-region copy: the same localized message the red label shows. */
-  const alertMessage = passwordInvalid ? passwordLabel : usernameInvalid ? usernameLabel : '';
+  const alertMessage = nicknameInvalid
+    ? nicknameLabel
+    : passwordInvalid
+      ? passwordLabel
+      : usernameInvalid
+        ? usernameLabel
+        : '';
   /* The red label alone is visual-only; this visually-hidden alert carries the
      same message to screen readers. Both form steps render it, never at once. */
   const errorAnnouncement = (
@@ -816,8 +862,12 @@ export function OnboardingApp({
               {errorAnnouncement}
 
               <div className="entei-onboarding-field">
-                <label className="entei-onboarding-label" htmlFor="onboarding-nickname">
-                  {t.nicknameLabel}
+                <label
+                  className="entei-onboarding-label"
+                  data-invalid={nicknameInvalid ? 'true' : undefined}
+                  htmlFor="onboarding-nickname"
+                >
+                  {nicknameLabel}
                 </label>
                 <input
                   id="onboarding-nickname"
@@ -826,7 +876,11 @@ export function OnboardingApp({
                   type="text"
                   value={nickname}
                   autoComplete="nickname"
-                  onChange={(e) => setNickname(e.target.value)}
+                  aria-invalid={nicknameInvalid}
+                  onChange={(e) => {
+                    setNickname(e.target.value);
+                    if (fieldError === 'nickname') clearErrors();
+                  }}
                 />
               </div>
 

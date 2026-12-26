@@ -62,6 +62,7 @@ import {
 import type { Locale } from '@i18n/types';
 import {
   PROFILE_CHANGED_EVENT,
+  isPlaceholderProfileName,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
 import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-avatar-migration';
@@ -124,11 +125,14 @@ import {
 } from '@/features/onboarding/first-run';
 import {
   postDisplay,
-  type OwnProfileDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
 import { resolvePostAvatar } from '@/features/timeline/freenet-avatar';
-import { loadFeedProfileAvatars, loadFeedProfiles } from '@/features/timeline/freenet-profile-runtime';
+import {
+  hydrateLocalProfileFromFreenet,
+  loadFeedProfileAvatars,
+  loadFeedProfiles,
+} from '@/features/timeline/freenet-profile-runtime';
 import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identity-backup-runtime';
 
 interface LocalAuthor {
@@ -142,6 +146,15 @@ interface LocalAuthor {
    * up twice.
    */
   authorId?: string;
+}
+
+/**
+ * The author values persisted on a local row: never store an empty or legacy
+ * `Kitsune-XXXX` display name (the display falls back to the signed handle).
+ */
+function storableAuthor(author: LocalAuthor): LocalAuthor {
+  if (!isPlaceholderProfileName(author.name)) return author;
+  return { ...author, name: author.handle };
 }
 
 /** Posts rendered before the user scrolls (the feed grows from here). */
@@ -372,6 +385,9 @@ export default function TimelineFeed({
   // Authors already asked for in this session, so a feed that keeps notifying
   // never re-GETs the same profile.
   const profileRequestedRef = useRef<Set<string>>(new Set());
+  // Bumped on every local profile save so the own account profile display is
+  // re-resolved (the account profile was just published by the editor).
+  const [profileRevision, setProfileRevision] = useState(0);
   // Fetched avatars (docs §10.7 ③), keyed by identity id and holding a `blob:`
   // URL that the avatar cache owns (one per author, revoked when replaced). An
   // author whose avatar is not cached, oversized or undecodable is simply
@@ -574,6 +590,7 @@ export default function TimelineFeed({
               avatar: profile.avatar,
             },
       );
+      setProfileRevision((value) => value + 1);
     };
     window.addEventListener(PROFILE_CHANGED_EVENT, onProfileChanged);
     return () =>
@@ -659,6 +676,25 @@ export default function TimelineFeed({
       });
     })();
   }, []);
+
+  // The account profile is the source of truth: on mount / when the identity
+  // id arrives, hydrate the local profile cache from Freenet (existing devices
+  // with a legacy random/stale name migrate here) and resolve the own account
+  // profile for author display.
+  useEffect(() => {
+    const authorId = author?.authorId;
+    if (!authorId) return;
+    void hydrateLocalProfileFromFreenet(authorId).catch(() => undefined);
+  }, [author?.authorId]);
+
+  // Resolve (and re-resolve after a local profile save) the own account
+  // profile so every own post shows the account display_name / @username.
+  useEffect(() => {
+    const authorId = author?.authorId;
+    if (!authorId) return;
+    profileRequestedRef.current.delete(authorId);
+    void resolveProfiles([authorId]).then(() => resolveAvatars([authorId]));
+  }, [author?.authorId, profileRevision, resolveProfiles, resolveAvatars]);
 
   /**
    * The picture to show for one post (docs §10.7 ③). The rule itself is pure
@@ -749,19 +785,6 @@ export default function TimelineFeed({
   }, [adoptRemotePosts]);
 
   const t = getDictionary(locale).timeline;
-  // Our own display values, resolved from the local profile. Signed posts keep
-  // their immutable `handle`/name (the contract verifies them), so the DISPLAY
-  // rule reads the current profile instead (docs §10.5).
-  const ownDisplay = useMemo<OwnProfileDisplay | null>(
-    () =>
-      author === null
-        ? null
-        : {
-            authorId: author.authorId ?? null,
-            display: { name: author.name, handle: author.handle },
-          },
-    [author],
-  );
   const feed = useMemo(
     // `selfAuthorId` lets an echo of our own post be recognised even when the
     // local row has no identity tag (it was written before the identity was
@@ -817,9 +840,7 @@ export default function TimelineFeed({
   // as a feed row: the fetched profile wins, the signed `handle` is the
   // fallback).
   const selectedPostDisplay =
-    selectedPost === null
-      ? null
-      : postDisplay(selectedPost, profiles, ownDisplay);
+    selectedPost === null ? null : postDisplay(selectedPost, profiles);
   const canReply = clampTimelineComment(replyDraft).length > 0;
   const isDetail = selectedPost !== null;
   // Computed once for the thread view, exactly like a feed row: the label
@@ -1087,12 +1108,13 @@ export default function TimelineFeed({
     (event: React.SyntheticEvent<HTMLFormElement>) => {
       event.preventDefault();
       if (author === null) return;
+      const postAuthor = storableAuthor(author);
       if (isTauri()) {
         // Desktop: persist to SQLite and adopt the DB-assigned id so likes and
         // the detail view stay keyed to the persisted row. No cross-tab merge
         // is needed (a single desktop window has no second tab writing).
         void (async () => {
-          const post = await createPostDb(draft, author);
+          const post = await createPostDb(draft, postAuthor);
           if (post === null) return;
           setLocalPosts((current) => mergePostsById([post], current));
           pendingSnapshotRef.current = null;
@@ -1110,7 +1132,7 @@ export default function TimelineFeed({
         })();
         return;
       }
-      const post = createTimelinePost(draft, author);
+      const post = createTimelinePost(draft, postAuthor);
       if (post === null) return;
       // Fold in whatever the store holds (a cross-tab write parked behind the
       // pill, a like from another tab) so publishing never clobbers it.
@@ -1262,11 +1284,12 @@ export default function TimelineFeed({
     (event: React.SyntheticEvent<HTMLFormElement>) => {
       event.preventDefault();
       if (author === null || selectedPostId === null) return;
+      const replyAuthor = storableAuthor(author);
       if (isTauri()) {
         // Desktop: persist the reply (a post with a parentId) and adopt the
         // DB-assigned id.
         void (async () => {
-          const comment = await createReplyDb(selectedPostId, replyDraft, author);
+          const comment = await createReplyDb(selectedPostId, replyDraft, replyAuthor);
           if (comment === null) return;
           setComments((current) => mergeCommentsById(current, [], comment));
           setReplyDraft('');
@@ -1281,7 +1304,7 @@ export default function TimelineFeed({
         })();
         return;
       }
-      const comment = createTimelineComment(selectedPostId, replyDraft, author);
+      const comment = createTimelineComment(selectedPostId, replyDraft, replyAuthor);
       if (comment === null) return;
       // Fold in whatever the store holds so a cross-tab reply is never dropped.
       const state = readTimelineState();
@@ -1357,7 +1380,7 @@ export default function TimelineFeed({
               <div className="entei-timeline-post-main">
                 <span className="entei-timeline-author">
                   <span className="entei-timeline-author-name">
-                    {selectedPostDisplay?.name ?? selectedPost.authorName}
+                    {selectedPostDisplay?.name ?? selectedPost.authorHandle}
                   </span>
                   <span className="entei-timeline-author-meta">
                     <span className="entei-timeline-author-handle">
@@ -1495,13 +1518,20 @@ export default function TimelineFeed({
                   author !== null && localCommentIds.has(comment.id)
                     ? author
                     : null;
+                const commentDisplay = postDisplay(
+                  {
+                    authorId: own !== null ? author?.authorId : undefined,
+                    authorName: comment.author.name,
+                    authorHandle: comment.author.handle,
+                  },
+                  profiles,
+                );
                 return (
                   <li className="entei-timeline-comment" key={comment.id}>
                     {/* Replies are written on this device (the network has
-                        posts only), so a reply that is in the local store
-                        follows the CURRENT local profile — its stored name,
-                        handle and picture are only what it looked like when it
-                        was written. A bundled seed reply keeps its own author. */}
+                        posts only), so a local reply follows the ACCOUNT
+                        profile display (Freenet profile → signed handle); a
+                        bundled seed reply keeps its own author. */}
                     <HexAvatar
                       className="entei-timeline-avatar"
                       src={own?.avatar ?? comment.author.avatar}
@@ -1509,11 +1539,11 @@ export default function TimelineFeed({
                     <div className="entei-timeline-comment-main">
                       <span className="entei-timeline-author">
                         <span className="entei-timeline-author-name">
-                          {own?.name ?? comment.author.name}
+                          {commentDisplay.name}
                         </span>
                         <span className="entei-timeline-author-meta">
                           <span className="entei-timeline-author-handle">
-                            {own?.handle ?? comment.author.handle}
+                            {commentDisplay.handle}
                           </span>
                           {now !== null && (
                             <>
@@ -1644,7 +1674,7 @@ export default function TimelineFeed({
               // Resolved once per row: the current profile wins (our own local
               // profile first, then the fetched/cached one), the signed `handle`
               // is the fallback (docs §10.5).
-              const authorDisplay = postDisplay(post, profiles, ownDisplay);
+              const authorDisplay = postDisplay(post, profiles);
               // Computed once per post: the label feeds both the aria-label
               // and the badge below.
               const commentCountLabel = formatMetricCount(

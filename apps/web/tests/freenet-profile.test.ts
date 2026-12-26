@@ -113,16 +113,18 @@ describe('postDisplay', () => {
   };
 
   it('falls back to the signed handle when the profile is unknown', () => {
-    // This is the documented "not fetched" state: the feed still renders.
+    // The ACCOUNT profile (Freenet) is the only display-name source; otherwise
+    // the immutable signed handle is shown — never a local/legacy name.
     expect(postDisplay(post, new Map())).toEqual({
       name: '@peer',
       handle: '@peer',
     });
-    expect(postDisplay({ authorName: 'Local', authorHandle: '@local' }, new Map()))
-      .toEqual({ name: 'Local', handle: '@local' });
+    expect(
+      postDisplay({ authorName: 'Local', authorHandle: '@local' }, new Map()),
+    ).toEqual({ name: '@local', handle: '@local' });
   });
 
-  it('uses the fetched profile when there is one', () => {
+  it('uses the fetched Freenet profile when there is one', () => {
     const profiles = new Map([
       [OTHER_AUTHOR, { name: 'Peer Name', handle: '@peer' }],
     ]);
@@ -137,48 +139,60 @@ describe('postDisplay', () => {
     expect(postDisplay(post, profiles).name).toBe('@peer');
   });
 
-  it('shows our own current profile for a post signed with an old handle', () => {
-    // The signed handle is immutable; the display resolves the local profile.
-    const own = {
-      authorId: AUTHOR,
-      display: { name: 'Yosia', handle: '@new_handle' },
-    };
+  it('shows the account (Freenet) profile for our own post signed with an old handle', () => {
+    // The signed handle is immutable; the display resolves the author's
+    // account profile, not a local device cache.
     const mine = {
       authorId: AUTHOR,
-      authorName: 'Yosia',
+      authorName: '@old_handle',
       authorHandle: '@old_handle',
     };
-    expect(postDisplay(mine, new Map(), own)).toEqual({
+    const profiles = new Map([[AUTHOR, { name: 'Yosia', handle: '@new_handle' }]]);
+    expect(postDisplay(mine, profiles)).toEqual({
       name: 'Yosia',
       handle: '@new_handle',
     });
   });
 
-  it('never applies our profile to another author', () => {
-    const own = {
+  it('never renders a legacy placeholder display name as the author', () => {
+    const mine = {
       authorId: AUTHOR,
-      display: { name: 'Yosia', handle: '@new_handle' },
+      authorName: 'Kitsune-LJSV',
+      authorHandle: '@yosiakefas',
     };
-    // A different identity keeps the fetched profile / the signed fallback.
-    expect(postDisplay(post, new Map(), own)).toEqual({
-      name: '@peer',
-      handle: '@peer',
+    // No resolved profile → signed handle, not the legacy local name.
+    expect(postDisplay(mine, new Map())).toEqual({
+      name: '@yosiakefas',
+      handle: '@yosiakefas',
     });
-    expect(
-      postDisplay(post, new Map([[OTHER_AUTHOR, { name: 'Peer', handle: '@peer' }]]), own),
-    ).toEqual({ name: 'Peer', handle: '@peer' });
-  });
-
-  it('keeps the signed fallback while the own identity is unknown', () => {
-    // `own.authorId === null` (the status has not loaded): no row is ours yet.
-    const own = { authorId: null, display: { name: 'Yosia', handle: '@new_handle' } };
+    // A cached profile that itself carries a placeholder name is ignored too.
     expect(
       postDisplay(
-        { authorId: AUTHOR, authorName: 'Yosia', authorHandle: '@old_handle' },
-        new Map(),
-        own,
+        mine,
+        new Map([[AUTHOR, { name: 'Kitsune-LJSV', handle: '@yosiakefas' }]]),
       ),
-    ).toEqual({ name: 'Yosia', handle: '@old_handle' });
+    ).toEqual({ name: '@yosiakefas', handle: '@yosiakefas' });
+  });
+
+  it('shows the same account profile for the same authorId on another device', () => {
+    // Device B has no local profile for this post (its local profile is empty /
+    // legacy random), yet the author display is the account profile or the
+    // signed handle — Kitsune never appears.
+    const fromDeviceA = {
+      authorId: AUTHOR,
+      authorName: '@yosiakefas',
+      authorHandle: '@yosiakefas',
+    };
+    expect(
+      postDisplay(
+        fromDeviceA,
+        new Map([[AUTHOR, { name: 'Yosia', handle: '@yosiakefas' }]]),
+      ),
+    ).toEqual({ name: 'Yosia', handle: '@yosiakefas' });
+    expect(postDisplay(fromDeviceA, new Map())).toEqual({
+      name: '@yosiakefas',
+      handle: '@yosiakefas',
+    });
   });
 });
 

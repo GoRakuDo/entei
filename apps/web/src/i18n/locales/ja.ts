@@ -719,6 +719,7 @@ export const ja: Dictionary = {
     passwordHide: 'パスワードを隠す',
     passwordShow: 'パスワードを表示',
     continueLabel: '続ける',
+    nicknameRequired: 'ニックネームを入力してください',
     passwordTooShort: 'パスワードが短すぎます',
     passwordEmpty: 'パスワードを入力してください',
     passwordWrong: 'パスワードが違います',

@@ -722,6 +722,7 @@ export const en: Dictionary = {
     passwordHide: 'Hide password',
     passwordShow: 'Show password',
     continueLabel: 'Continue',
+    nicknameRequired: 'Nickname is required',
     passwordTooShort: 'Password too short',
     passwordEmpty: 'Password is required',
     passwordWrong: 'Wrong password',

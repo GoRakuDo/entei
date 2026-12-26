@@ -15,9 +15,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import TimelineFeed from '@/components/home/TimelineFeed';
 import {
+  readLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
-  setLocalProfileUsername,
 } from '@/features/player/profile/profile-store';
 import { TIMELINE_STORAGE_KEY, type TimelinePost } from '@/features/timeline/timeline-store';
 
@@ -35,6 +35,17 @@ vi.mock('@/features/timeline/freenet-identity', () => ({
   identityRuntimeAvailable: () => false,
   signFreenetPost: async () => null,
 }));
+
+const profileRuntime = vi.hoisted(() => ({
+  hydrateLocalProfileFromFreenet: vi.fn(async (_authorId?: string | null) => false),
+  loadFeedProfiles: vi.fn(async (_authorIds: readonly string[]) =>
+    new Map<string, { name: string; handle: string }>()),
+  loadFeedProfileAvatars: vi.fn(async (_authorIds: readonly string[]) => ({
+    urls: new Map<string, string | null>(),
+    failed: false,
+  })),
+}));
+vi.mock('@/features/timeline/freenet-profile-runtime', () => profileRuntime);
 
 function storePost(overrides: Partial<TimelinePost> = {}): TimelinePost {
   const post: TimelinePost = {
@@ -70,6 +81,12 @@ beforeEach(() => {
   localStorage.clear();
   document.documentElement.lang = 'ja';
   window.history.replaceState({ index: 0 }, '');
+  profileRuntime.hydrateLocalProfileFromFreenet.mockImplementation(async () => false);
+  profileRuntime.loadFeedProfiles.mockImplementation(async () => new Map());
+  profileRuntime.loadFeedProfileAvatars.mockImplementation(async () => ({
+    urls: new Map<string, string | null>(),
+    failed: false,
+  }));
 });
 
 afterEach(() => {
@@ -79,36 +96,61 @@ afterEach(() => {
   document.documentElement.lang = '';
 });
 
-describe('TimelineFeed — own posts follow the current profile', () => {
-  it('renders the new @username and avatar for a post signed with the old handle', async () => {
+describe('TimelineFeed — author display resolves the account profile', () => {
+  it('renders the Freenet account profile name/username and avatar for a post signed with an old handle', async () => {
     setLocalProfileNameAndUsername('Yosia Kefasu', 'yoshia_kefasu');
     setLocalProfileAvatar('/avatars/5.webp');
-    storePost();
+    profileRuntime.loadFeedProfiles.mockImplementation(
+      async (authorIds: readonly string[]) =>
+        new Map(
+          authorIds.map((id: string) => [
+            id,
+            { name: 'Yosia Kefasu', handle: '@yoshia_kefasu' },
+          ]),
+        ),
+    );
+    storePost({ authorId: SELF });
 
     render(<TimelineFeed />);
     await screen.findByText('過去の投稿');
 
-    const row = rowFor('過去の投稿');
-    expect(row.textContent).toContain('@yoshia_kefasu');
-    expect(row.textContent).not.toContain('@old_handle');
+    await waitFor(() => {
+      const row = rowFor('過去の投稿');
+      expect(row.textContent).toContain('Yosia Kefasu');
+      expect(row.textContent).toContain('@yoshia_kefasu');
+      expect(row.textContent).not.toContain('@old_handle');
+    });
     // The stored picture (`/avatars/1.webp`) is only what it looked like at
-    // write time; the row shows the current local profile picture.
-    expect(avatarSrc(row)).toBe('/avatars/5.webp');
+    // write time; the row shows the current local mirror picture.
+    expect(avatarSrc(rowFor('過去の投稿'))).toBe('/avatars/5.webp');
+    expect(profileRuntime.hydrateLocalProfileFromFreenet).toHaveBeenCalledWith(SELF);
   });
 
-  it('updates an already-rendered row when the profile is saved', async () => {
+  it('re-resolves the own account profile display when the profile is saved', async () => {
     setLocalProfileNameAndUsername('Yosia Kefasu', 'yoshia_kefasu');
     setLocalProfileAvatar('/avatars/1.webp');
-    storePost({ authorHandle: '@yoshia_kefasu' });
+    // The account profile follows what the editor published (local mirror).
+    profileRuntime.loadFeedProfiles.mockImplementation(
+      async (authorIds: readonly string[]) =>
+        new Map(
+          authorIds.map((id: string) => [
+            id,
+            { name: 'Yosia Kefasu', handle: `@${readLocalProfile().username}` },
+          ]),
+        ),
+    );
+    storePost({ authorId: SELF, authorHandle: '@old_handle' });
 
     render(<TimelineFeed />);
     await screen.findByText('過去の投稿');
-    expect(rowFor('過去の投稿').textContent).toContain('@yoshia_kefasu');
+    await waitFor(() =>
+      expect(rowFor('過去の投稿').textContent).toContain('@yoshia_kefasu'),
+    );
 
     // The profile editor saves a rename + a new picture while the feed is
-    // mounted: `writeLocalProfile` announces it and the feed re-reads it.
+    // mounted: `writeLocalProfile` announces it and the feed re-resolves.
     act(() => {
-      setLocalProfileUsername('renamed_handle');
+      setLocalProfileNameAndUsername('Yosia Kefasu', 'renamed_handle');
       setLocalProfileAvatar('/avatars/9.webp');
     });
 
@@ -119,10 +161,9 @@ describe('TimelineFeed — own posts follow the current profile', () => {
     });
   });
 
-  it('keeps the signed fallback for another author without a fetched profile', async () => {
+  it('keeps the signed handle fallback for another author without a fetched profile', async () => {
     setLocalProfileNameAndUsername('Yosia Kefasu', 'yoshia_kefasu');
-    // A row written by someone else on this device's store: it is not ours, so
-    // the signed values stay until their profile is fetched.
+    // A row written by someone else: not ours, signed fallback until fetched.
     storePost({
       id: 'local-peer',
       authorName: 'Peer',
@@ -137,6 +178,57 @@ describe('TimelineFeed — own posts follow the current profile', () => {
 
     const row = rowFor('他人の投稿');
     expect(row.textContent).toContain('@peer_signed');
+    expect(row.textContent).not.toContain('Peer');
     expect(avatarSrc(row)).toBe('/avatars/3.webp');
+  });
+
+  it('shows the account profile or signed handle — never a legacy Kitsune local placeholder', async () => {
+    // Device B: the local profile still holds a legacy random placeholder.
+    setLocalProfileNameAndUsername('Kitsune-LJSV', 'kitsune_ljsv');
+    storePost({
+      authorId: SELF,
+      authorName: 'Kitsune-LJSV',
+      authorHandle: '@yosiakefas',
+      message: '端末Aで作った投稿',
+    });
+
+    profileRuntime.loadFeedProfiles.mockImplementation(
+      async (authorIds: readonly string[]) =>
+        new Map(
+          authorIds.map((id: string) => [
+            id,
+            { name: 'Yosia', handle: '@yosiakefas' },
+          ]),
+        ),
+    );
+
+    render(<TimelineFeed />);
+    await screen.findByText('端末Aで作った投稿');
+
+    await waitFor(() => {
+      const row = rowFor('端末Aで作った投稿');
+      expect(row.textContent).toContain('Yosia');
+      expect(row.textContent).toContain('@yosiakefas');
+      expect(row.textContent).not.toContain('Kitsune');
+    });
+  });
+
+  it('falls back to the signed handle when no account profile is available (still no Kitsune)', async () => {
+    setLocalProfileNameAndUsername('Kitsune-LJSV', 'kitsune_ljsv');
+    storePost({
+      authorId: SELF,
+      authorName: 'Kitsune-LJSV',
+      authorHandle: '@yosiakefas',
+      message: 'プロフィール未取得の投稿',
+    });
+
+    render(<TimelineFeed />);
+    await screen.findByText('プロフィール未取得の投稿');
+
+    await waitFor(() => {
+      const row = rowFor('プロフィール未取得の投稿');
+      expect(row.textContent).toContain('@yosiakefas');
+      expect(row.textContent).not.toContain('Kitsune');
+    });
   });
 });

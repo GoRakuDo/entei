@@ -721,6 +721,7 @@ export const id: Dictionary = {
     passwordHide: 'Sembunyikan kata sandi',
     passwordShow: 'Tampilkan kata sandi',
     continueLabel: 'Lanjutkan',
+    nicknameRequired: 'Nama Panggilan wajib diisi',
     passwordTooShort: 'Password terlalu pendek',
     passwordEmpty: 'Password wajib diisi',
     passwordWrong: 'Kata sandi salah',

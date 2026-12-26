@@ -172,7 +172,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ username: 'yosiakefas', password: 'short' });
+    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).not.toHaveBeenCalled();
@@ -207,7 +207,7 @@ describe('onboarding account validation', () => {
     clickDiscord();
     expect(screen.getByRole('alert').textContent).toBe('');
 
-    fillAccount({ username: 'yosiakefas', password: 'short' });
+    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     const alert = screen.getByRole('alert');
@@ -224,7 +224,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ username: 'yosia', password: 'password123' });
+    fillAccount({ nickname: 'Yosia', username: 'yosia', password: 'password123' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).toHaveBeenCalledWith('/');
@@ -235,7 +235,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp />);
 
     clickDiscord();
-    fillAccount({ username: 'yosiakefas', password: 'short' });
+    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
     expect(labelText('パスワードが短すぎます')).toBeInTheDocument();
 
@@ -250,11 +250,31 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ username: 'yosiakefas', password: 'x' });
+    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'x' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(labelText('パスワードが短すぎます')).toBeInTheDocument();
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('marks the nickname label red and blocks the submit when the display name is empty', () => {
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    clickDiscord();
+    fillAccount({ username: 'yosiakefas', password: 'password123' });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    expect(navigate).not.toHaveBeenCalled();
+    const label = labelText('ニックネームを入力してください');
+    expect(label).toHaveAttribute('data-invalid', 'true');
+    expect(screen.getByLabelText('ニックネームを入力してください')).toHaveAttribute(
+      'aria-invalid',
+      'true',
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('ニックネームを入力してください');
+    // No placeholder profile was saved on the way out.
+    expect(readLocalProfile().name).toBe('');
   });
 });
 
