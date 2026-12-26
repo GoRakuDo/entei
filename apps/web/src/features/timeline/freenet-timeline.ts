@@ -531,7 +531,11 @@ export function parseFreenetTimelineStateDetailed(
   } catch {
     return { kind: 'invalid', state: EMPTY_STATE() };
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  // A freshly PUT contract can serve `"null"` as its initial state.
+  if (parsed === null) {
+    return { kind: 'empty', state: EMPTY_STATE() };
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { kind: 'invalid', state: EMPTY_STATE() };
   }
   const raw = parsed as Record<string, unknown>;
@@ -604,7 +608,11 @@ export function parseFreenetBoardStateDetailed(
   } catch {
     return { kind: 'invalid', state: { chunks: [] } };
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  // Board PUT initial state is `null` (treated as unpublished/empty).
+  if (parsed === null) {
+    return { kind: 'empty', state: { chunks: [] } };
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { kind: 'invalid', state: { chunks: [] } };
   }
   const raw = parsed as Record<string, unknown>;

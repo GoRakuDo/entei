@@ -189,7 +189,11 @@ describe('state + board parsing', () => {
     expect(ok.kind).toBe('ok');
     expect(ok.state.records).toHaveLength(1);
     expect(parseFreenetTimelineStateDetailed([]).kind).toBe('empty');
+    // null is the contract's initial state (empty, not invalid).
+    expect(parseFreenetTimelineStateDetailed(encode(null)).kind).toBe('empty');
+    expect(parseFreenetTimelineStateDetailed(encode('null')).kind).toBe('invalid');
     expect(parseFreenetTimelineStateDetailed(encode({ posts: [], likes: [] })).kind).toBe('invalid');
+    expect(parseFreenetTimelineStateDetailed(encode([])).kind).toBe('invalid');
     // Duplicate ids / invalid record fail closed.
     expect(
       parseFreenetTimelineStateDetailed(
@@ -223,6 +227,26 @@ describe('state + board parsing', () => {
       ).kind,
     ).toBe('ok');
     expect(parseFreenetBoardStateDetailed([], '2026-12-26').kind).toBe('empty');
+    // Board PUT initial state is `null` → empty.
+    expect(
+      parseFreenetBoardStateDetailed(
+        Array.from(new TextEncoder().encode('null')),
+        '2026-12-26',
+      ).kind,
+    ).toBe('empty');
+    // A JSON string "null" is NOT the null initial state: invalid.
+    expect(
+      parseFreenetBoardStateDetailed(
+        Array.from(new TextEncoder().encode('"null"')),
+        '2026-12-26',
+      ).kind,
+    ).toBe('invalid');
+    expect(
+      parseFreenetBoardStateDetailed(
+        Array.from(new TextEncoder().encode('123')),
+        '2026-12-26',
+      ).kind,
+    ).toBe('invalid');
   });
 
   it('matches the chunk contract byte cap (10 MiB)', () => {
