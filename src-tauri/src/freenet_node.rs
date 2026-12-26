@@ -1281,10 +1281,6 @@ const PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// moved up before a Network-mode node opens the same data dir.
 const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"];
 
-/// The timeline contract instance this app hosts (see
-/// `apps/web/src/features/timeline/freenet-timeline.ts`, which pins the same id).
-const TIMELINE_CONTRACT_ID: &str = "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j";
-
 /// Retired timeline contract instances KEPT (read-only) in the local node
 /// store as migration sources. The timeline is a grow-set (state can only be
 /// unioned), so a rotation replaces the instance — but the old instance is NOT
@@ -1299,7 +1295,15 @@ const TIMELINE_CONTRACT_ID: &str = "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j
 /// `Eype…` build and the `AA18…` / `7f5j…` / `5kK1…` build all stay here as
 /// read-only migration sources. `E6Zh…` (v3) is
 /// a migration source too but is not listed here (unchanged).
+///
+/// The single pinned timeline contract of the pre-chunk generation
+/// (`GhEZ…`, default shard) is retired too: `docs/FREENET_DAILY_TIMELINE.md`
+/// §5 migrates its posts into the per-day chunk contracts by `created_at`
+/// (UTC date). The chunk contracts now take a `YYYY-MM-DD HH:MM:SS.MS`
+/// parameter, so they cannot share the old id; the day→chunk index is the
+/// per-day Board contract.
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
+    "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j",
     "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
     "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby",
     "97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C",
@@ -1318,13 +1322,15 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX",
 ];
 
-/// The contract's initial state: an empty timeline (no posts, no like sets),
-/// matching `crates/entei-freenet-contract/initial_state.json`.
-const TIMELINE_INITIAL_STATE: &[u8] = b"{\"posts\":[],\"likes\":[]}";
+/// The timeline chunk contract's initial state: an empty timeline
+/// (`schema_version: 1, records: []`), matching
+/// `crates/entei-freenet-contract/initial_state.json`.
+const TIMELINE_INITIAL_STATE: &[u8] = b"{\"schema_version\":1,\"records\":[]}";
 
-/// The bundled contract WASM. `build.rs` copies it to `OUT_DIR` and sets the cfg
-/// when the artifact is committed; without it the app still runs (the timeline
-/// falls back to local-only) and the reason reaches the trace journal.
+/// The bundled timeline (chunk) contract WASM. `build.rs` copies it to
+/// `OUT_DIR` and sets the cfg when the artifact is committed; without it the
+/// app still runs (the timeline falls back to local-only) and the reason
+/// reaches the trace journal.
 #[cfg(entei_freenet_contract_wasm)]
 const TIMELINE_CONTRACT_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/entei_freenet_contract.wasm"));
@@ -1340,6 +1346,18 @@ const PROFILE_CONTRACT_WASM: &[u8] =
 /// published a profile yet", which the contract reads as an empty state (and
 /// therefore accepts as valid).
 const PROFILE_INITIAL_STATE: &[u8] = b"null";
+
+/// The bundled timeline Board contract WASM (`docs/FREENET_DAILY_TIMELINE.md`
+/// §1). ONE INSTANCE PER UTC DAY: `parameters` is `"YYYY-MM-DD"` (10 ASCII
+/// bytes), so the instance id is per day rather than pinned. The Board holds
+/// the ordered list of chunk labels for that day.
+#[cfg(entei_timeline_board_contract_wasm)]
+const TIMELINE_BOARD_CONTRACT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entei_timeline_board_contract.wasm"));
+
+/// Initial state of a Board instance: `null` = "no chunk has been indexed for
+/// this day yet", which the contract reads as an empty board.
+const TIMELINE_BOARD_INITIAL_STATE: &[u8] = b"null";
 
 /// The bundled handle contract WASM (docs §10.13). One instance PER HANDLE:
 /// `parameters` is the canonical handle slug (`yosiakefas`), so the instance id
@@ -1384,21 +1402,6 @@ const PERSON_CONTRACT_WASM: &[u8] =
 /// published a person box yet", which the contract reads as an empty state.
 const PERSON_INITIAL_STATE: &[u8] = b"null";
 
-/// The bundled presence contract WASM (docs FREENET_ACTIVITY_AND_DECAY.md §2).
-/// ONE INSTANCE PER IDENTITY: `parameters` is the author's 32-byte identity id,
-/// so the instance id is `base58(BLAKE3(code_hash ‖ identity_id))`.
-#[cfg(entei_presence_contract_wasm)]
-const PRESENCE_CONTRACT_WASM: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/entei_presence_contract.wasm"));
-
-/// Initial state of a presence instance: `null` = "this identity has not
-/// declared presence yet", which the contract reads as an empty state.
-const PRESENCE_INITIAL_STATE: &[u8] = b"null";
-
-/// The directory (案内板) contract instance this app hosts. ONE fixed instance
-/// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
-const DIRECTORY_CONTRACT_ID: &str = "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2";
-
 /// The bundled directory contract WASM.
 #[cfg(entei_directory_contract_wasm)]
 const DIRECTORY_CONTRACT_WASM: &[u8] =
@@ -1407,6 +1410,10 @@ const DIRECTORY_CONTRACT_WASM: &[u8] =
 /// Initial state of the directory instance: `null` = "never published yet",
 /// which the contract reads as a valid (empty) state.
 const DIRECTORY_INITIAL_STATE: &[u8] = b"null";
+
+/// The directory (案内板) contract instance this app hosts. ONE fixed instance
+/// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
+const DIRECTORY_CONTRACT_ID: &str = "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2";
 
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
@@ -2056,8 +2063,10 @@ async fn run(
         // successful migration are removed — this is the one moment the local
         // store is free for a local executor.
         retire_contracts_at_startup(app, &mut executor, &dirs).await;
-        // Host the timeline contract before the node starts consuming requests.
-        host_timeline_contract(app, &mut executor).await;
+        // The timeline is no longer one pinned instance: each day has its own
+        // Board ("YYYY-MM-DD") and chunk ("YYYY-MM-DD HH:MM:SS.MS") contracts,
+        // so the web layer PUTs the one it needs over the running node
+        // (`freenet_timeline_board_contract_put` / `freenet_timeline_contract_put`).
         // The directory is one fixed-key instance with empty parameters; host
         // it alongside the timeline so a cold node always has it locally.
         host_directory_contract(app, &mut executor).await;
@@ -2179,82 +2188,6 @@ pub fn freenet_node_ws_token() -> Result<String, String> {
     node_auth_token()
         .map(str::to_string)
         .ok_or_else(|| "node auth token unavailable".to_string())
-}
-
-/// PUT the bundled timeline contract into the node unless it is already hosted.
-///
-/// "Already hosted" is answered by a GET on the same executor the node will
-/// serve from, so it cannot disagree with what clients see. A re-PUT would also
-/// be safe (the contract merges an `[]` delta to a no-op) but it re-validates the
-/// whole stored state through wasmtime on every launch, which is exactly the
-/// work that GET just did.
-async fn host_timeline_contract(app: &AppHandle, executor: &mut freenet::local_node::Executor) {
-    #[cfg(not(entei_freenet_contract_wasm))]
-    {
-        // No artifact at build time; `build.rs` printed the path it looked for.
-        let _ = executor;
-        report(
-            app,
-            "contract_not_bundled",
-            serde_json::json!({
-                "contract_id": TIMELINE_CONTRACT_ID,
-                "reason": "entei_freenet_contract.wasm was absent at build time; see crates/entei-freenet-contract/wasm/README.md",
-            }),
-        );
-    }
-
-    #[cfg(entei_freenet_contract_wasm)]
-    {
-        match host_timeline_contract_on(executor).await {
-            HostOutcome::AlreadyHosted => report(
-                app,
-                "contract_present",
-                serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID }),
-            ),
-            HostOutcome::Put { hosted, wasm_bytes } => {
-                report(
-                    app,
-                    "contract_put",
-                    serde_json::json!({
-                        "contract_id": hosted,
-                        "expected": TIMELINE_CONTRACT_ID,
-                        "wasm_bytes": wasm_bytes,
-                    }),
-                );
-                // The key is derived from the WASM bytes, so a mismatch means the
-                // committed artifact and the pinned id disagree: the node now hosts
-                // a contract no UI dials, and the timeline stays empty with no
-                // error anywhere. `cargo test --lib freenet_node` catches this at
-                // build time; this line catches a build whose artifact was swapped
-                // after the fact.
-                if hosted != TIMELINE_CONTRACT_ID {
-                    report(
-                        app,
-                        "contract_key_mismatch",
-                        serde_json::json!({
-                            "hosted": hosted,
-                            "expected": TIMELINE_CONTRACT_ID,
-                            "hint": "rebuild crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm (see its README)",
-                        }),
-                    );
-                }
-            }
-            HostOutcome::Failed(error) => report(
-                app,
-                "contract_put_failed",
-                serde_json::json!({
-                    "contract_id": TIMELINE_CONTRACT_ID,
-                    "error": error,
-                    "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
-                }),
-            ),
-            HostOutcome::IdInvalid(error) => report(
-                app,
-                "contract_id_invalid",
-                serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID, "error": error }),
-            ),
-        }
-    }
 }
 
 /// PUT the bundled directory contract into the node unless it is already
@@ -2706,11 +2639,11 @@ fn ensure_retireable_contract(contract_id: &str) -> Result<(), String> {
     }
 }
 
-/// What [`host_timeline_contract_on`] / [`host_directory_contract_on`] did,
-/// kept free of `AppHandle` so the whole decision is testable against a real
-/// executor (see the `hosts_the_bundled…` test, which PUTs the committed WASM
-/// into a real node store).
-#[cfg(any(entei_freenet_contract_wasm, entei_directory_contract_wasm))]
+/// What [`host_directory_contract_on`] did, kept free of `AppHandle` so the
+/// whole decision is testable against a real executor (see the
+/// `hosts_the_bundled…` test, which PUTs the committed WASM into a real node
+/// store).
+#[cfg(entei_directory_contract_wasm)]
 #[derive(Debug)]
 enum HostOutcome {
     /// A GET answered: the node already holds this contract.
@@ -2723,29 +2656,6 @@ enum HostOutcome {
     IdInvalid(String),
 }
 
-/// The hosting decision, independent of the app handle and of the log sink.
-#[cfg(entei_freenet_contract_wasm)]
-async fn host_timeline_contract_on(executor: &mut freenet::local_node::Executor) -> HostOutcome {
-    match freenet::local_node::contract_is_hosted(executor, TIMELINE_CONTRACT_ID).await {
-        Ok(true) => return HostOutcome::AlreadyHosted,
-        Ok(false) => {}
-        Err(error) => return HostOutcome::IdInvalid(error),
-    }
-
-    match freenet::local_node::put_contract(
-        executor,
-        TIMELINE_CONTRACT_WASM.to_vec(),
-        TIMELINE_INITIAL_STATE.to_vec(),
-    )
-    .await
-    {
-        Ok(key) => HostOutcome::Put {
-            hosted: key.id().to_string(),
-            wasm_bytes: TIMELINE_CONTRACT_WASM.len(),
-        },
-        Err(error) => HostOutcome::Failed(error),
-    }
-}
 
 /// What [`freenet_timeline_contract_put`] did, kept free of `AppHandle` so it
 /// is testable.
@@ -2760,34 +2670,31 @@ enum TimelineNetworkPutOutcome {
     },
 }
 
-/// PUT the bundled timeline contract into the RUNNING node over its loopback
+/// PUT one timeline **chunk** contract into the RUNNING node over its loopback
 /// client API (native encoding) so it reaches the FREENET RING.
 ///
-/// The startup seeding ([`host_timeline_contract`]) PUTs through a local
-/// executor only: the contract lands in the node's own store, never on the
-/// ring. Publishes then hit `BROADCAST_NO_TARGETS` and are dropped, and other
-/// devices read an empty timeline. A PUT over the running node's client API is
-/// a real network PUT: the node distributes the contract (and code) to the
-/// ring and — with `subscribe: true` — registers a node-level subscription so
-/// later publishes have targets.
+/// `label` is the chunk's `parameters` (`"YYYY-MM-DD HH:MM:SS.MS"`, 23 ASCII
+/// bytes, e.g. `"2026-12-26 00:00:00.000"`). The instance id is
+/// `base58(BLAKE3(code_hash ‖ parameters))`: one contract per chunk start
+/// time. The per-day Board that lists these labels is addressed separately
+/// (`freenet_timeline_board_contract_put`).
 ///
-/// First call for an instance in this process → full `subscribe: true` PUT
-/// (carries the 486 KB WASM). Later calls (shard writes / reconnects in the
-/// SAME process) → lightweight `ContractRequest::Subscribe` only and the reply
-/// reports `skipped: true, wasm_bytes: 0`. After a restart the process-local
-/// record is empty, so the first call sends the full PUT again (re-establishing
-/// ring distribution + subscription). A failed attempt is never recorded.
-/// Never throws: a failure is logged to the trace journal and returned in the
-/// reply's `error` field so the UI is never blocked.
+/// A PUT over the running node's client API is a real network PUT: the node
+/// distributes the contract (and code) to the ring and — with
+/// `subscribe: true` — registers a node-level subscription so later publishes
+/// have targets. First call for an instance in this process → full
+/// `subscribe: true` PUT (carries the WASM). Later calls (record writes /
+/// reconnects in the SAME process) → lightweight `ContractRequest::Subscribe`
+/// only and the reply reports `skipped: true, wasm_bytes: 0`. After a restart
+/// the process-local record is empty, so the first call sends the full PUT
+/// again (re-establishing ring distribution + subscription). A failed attempt
+/// is never recorded. Never throws: a failure is logged to the trace journal
+/// and returned in the reply's `error` field so the UI is never blocked.
 #[tauri::command]
-pub async fn freenet_timeline_contract_put(
-    app: AppHandle,
-    label: Option<String>,
-) -> serde_json::Value {
-    // `label` is the shard label: None / empty = the default shard (empty
-    // parameters, the pinned `TIMELINE_CONTRACT_ID`), else the ASCII label
-    // bytes go on the wire as the contract `parameters`.
-    let parameters = match timeline_shard_parameters(label.as_deref()) {
+pub async fn freenet_timeline_contract_put(app: AppHandle, label: String) -> serde_json::Value {
+    // `label` is the chunk label (`YYYY-MM-DD HH:MM:SS.MS`): its ASCII bytes go
+    // on the wire as the contract `parameters`.
+    let parameters = match timeline_chunk_parameters(&label) {
         Ok(parameters) => parameters,
         Err(error) => {
             report(
@@ -2812,12 +2719,12 @@ pub async fn freenet_timeline_contract_put(
         report(
             &app,
             "timeline_contract_not_bundled",
-            serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID, "reason": reason }),
+            serde_json::json!({ "label": label, "reason": reason }),
         );
         serde_json::json!({
             "ok": false,
             "skipped": false,
-            "contract_id": TIMELINE_CONTRACT_ID,
+            "contract_id": serde_json::Value::Null,
             "wasm_bytes": 0,
             "error": reason,
         })
@@ -2825,10 +2732,25 @@ pub async fn freenet_timeline_contract_put(
 
     #[cfg(entei_freenet_contract_wasm)]
     {
-        let contract_id = timeline_contract_id(&parameters).unwrap_or_else(|| {
-            // Unreachable with the bundled WASM: derivation always yields an id.
-            TIMELINE_CONTRACT_ID.to_string()
-        });
+        let contract_id = match timeline_contract_id(&parameters) {
+            Some(contract_id) => contract_id,
+            None => {
+                // Unreachable with the bundled WASM: derivation always yields an id.
+                let reason = "timeline contract id unavailable".to_string();
+                report(
+                    &app,
+                    "timeline_contract_not_bundled",
+                    serde_json::json!({ "label": label, "reason": reason }),
+                );
+                return serde_json::json!({
+                    "ok": false,
+                    "skipped": false,
+                    "contract_id": serde_json::Value::Null,
+                    "wasm_bytes": 0,
+                    "error": reason,
+                });
+            }
+        };
         match timeline_contract_put_over_ws(parameters, &contract_id).await {
             Ok(TimelineNetworkPutOutcome::Put {
                 contract_id,
@@ -3089,31 +3011,21 @@ pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value
     }
 }
 
-/// Max length of a timeline shard label, in bytes.
-const TIMELINE_SHARD_LABEL_MAX_BYTES: usize = 16;
-
-/// The contract `parameters` for a shard label: `None` or `""` is the default
-/// shard (empty parameters), any other label is its printable-ASCII bytes,
-/// capped at [`TIMELINE_SHARD_LABEL_MAX_BYTES`]. Non-ASCII or over-cap labels
-/// are refused with `Err` rather than silently truncated.
-fn timeline_shard_parameters(label: Option<&str>) -> Result<Vec<u8>, String> {
-    match label {
-        None | Some("") => Ok(Vec::new()),
-        Some(label) => {
-            if label.len() > TIMELINE_SHARD_LABEL_MAX_BYTES {
-                return Err(format!(
-                    "shard label must be at most {TIMELINE_SHARD_LABEL_MAX_BYTES} bytes"
-                ));
-            }
-            if !label.bytes().all(|byte| byte.is_ascii_graphic()) {
-                return Err("shard label must be printable ASCII".to_string());
-            }
-            Ok(label.as_bytes().to_vec())
-        }
+/// The chunk-label `parameters` for a timeline chunk contract:
+/// `"YYYY-MM-DD HH:MM:SS.MS"` (23 ASCII bytes, e.g. `"2026-12-26 00:00:00.000"`).
+///
+/// Validation is the contract crate's own `is_valid_chunk_label` — the same
+/// shape check `validate_state` / `update_state` apply — so a label accepted
+/// here is one the contract accepts. Malformed labels are refused with `Err`
+/// rather than truncated or normalized.
+fn timeline_chunk_parameters(label: &str) -> Result<Vec<u8>, String> {
+    if !entei_freenet_contract::is_valid_chunk_label(label.as_bytes()) {
+        return Err("chunk label must be \"YYYY-MM-DD HH:MM:SS.MS\" (23 ASCII bytes)".to_string());
     }
+    Ok(label.as_bytes().to_vec())
 }
 
-/// The timeline contract instance id for shard `parameters`
+/// The timeline chunk contract instance id for chunk `parameters`
 /// (`base58(BLAKE3(code_hash ‖ parameters))` via the node's own key type), or
 /// `None` when the timeline WASM was not bundled at build time.
 pub(crate) fn timeline_contract_id(parameters: &[u8]) -> Option<String> {
@@ -3134,17 +3046,35 @@ pub(crate) fn timeline_contract_id(parameters: &[u8]) -> Option<String> {
     }
 }
 
-/// The contract instance id for a timeline shard label.
+/// The chunk contract instance id for a chunk label
+/// (`"YYYY-MM-DD HH:MM:SS.MS"`).
 ///
-/// Exists so the web layer can address shards beyond the pinned known map
-/// (`""` / `"0"` / `"1"`): JavaScript has no BLAKE3 nor the code hash of the
-/// WASM this binary embeds. `None` / empty label is the default shard.
-/// Invalid labels (non-ASCII / over-cap) and a missing WASM artifact are `Err`.
+/// Exists because JavaScript has no BLAKE3 nor the code hash of the WASM this
+/// binary embeds: the web layer derives the chunk it publishes into by asking
+/// this command. An invalid label or a missing WASM artifact is `Err`.
 #[tauri::command]
-pub fn freenet_timeline_shard_id(label: Option<String>) -> Result<String, String> {
-    let parameters = timeline_shard_parameters(label.as_deref())?;
+pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, String> {
+    let parameters = timeline_chunk_parameters(&label)?;
     timeline_contract_id(&parameters)
         .ok_or_else(|| "timeline contract WASM was absent at build time".to_string())
+}
+
+/// Decode a timeline chunk contract's stored state bytes to its JSON text.
+///
+/// The chunk contract stores `b"EB1"` + brotli-compressed JSON (legacy
+/// uncompressed JSON is accepted too), and browsers have no brotli decoder —
+/// so the web layer hands the raw state bytes here (`{ state: number[] }`) and
+/// receives the decoded JSON string. Decoding goes through the contract crate's
+/// own `parse_state` (same bounds: 10 MiB stored, 50 MiB decompressed,
+/// fail-closed on anything invalid) and re-serializes the parsed
+/// `TimelineState`. Empty bytes / `null` (never published) decode to the empty
+/// timeline.
+#[tauri::command]
+pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
+    let parsed = entei_freenet_contract::parse_state(&state)
+        .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
+    serde_json::to_string(&parsed)
+        .map_err(|error| format!("timeline state encode failed: {error}"))
 }
 
 /// The network PUT for the timeline contract over the loopback client API.
@@ -3169,6 +3099,395 @@ async fn timeline_contract_put_over_ws(
         wasm_bytes: if full { wasm_bytes } else { 0 },
         skipped: !full,
     })
+}
+
+/// The timeline Board contract instance id for a date's `parameters`
+/// (`"YYYY-MM-DD"`), or `None` when the Board WASM was not bundled at build
+/// time. Same per-parameters derivation as the profile/person instance ids:
+/// `base58(BLAKE3(code_hash ‖ parameters))`.
+pub(crate) fn timeline_board_contract_id(parameters: &[u8]) -> Option<String> {
+    #[cfg(entei_timeline_board_contract_wasm)]
+    {
+        use freenet_stdlib::prelude::ContractCode;
+        let code = ContractCode::from(TIMELINE_BOARD_CONTRACT_WASM.to_vec());
+        let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
+        Some(entei_freenet_timeline_board_contract::board_instance_id(
+            &hash, parameters,
+        ))
+    }
+    #[cfg(not(entei_timeline_board_contract_wasm))]
+    {
+        let _ = parameters;
+        None
+    }
+}
+
+/// The Board contract `parameters` for a UTC date label (`"YYYY-MM-DD"`, 10
+/// ASCII bytes, a real calendar date). Validation is the board contract
+/// crate's own `parameters_are_valid`, so a date accepted here is one the
+/// contract accepts.
+fn timeline_board_parameters(date: &str) -> Result<Vec<u8>, String> {
+    if !entei_freenet_timeline_board_contract::parameters_are_valid(date.as_bytes()) {
+        return Err("date must be a UTC date \"YYYY-MM-DD\"".to_string());
+    }
+    Ok(date.as_bytes().to_vec())
+}
+
+/// The Board contract instance id for a UTC date label (`"YYYY-MM-DD"`).
+///
+/// Exists because JavaScript has no BLAKE3 nor the code hash of the WASM this
+/// binary embeds: the web layer asks this to dial the right day's Board.
+/// An invalid date or a missing WASM artifact is `Err`.
+#[tauri::command]
+pub fn freenet_timeline_board_contract_id(date: String) -> Result<String, String> {
+    let parameters = timeline_board_parameters(&date)?;
+    timeline_board_contract_id(&parameters)
+        .ok_or_else(|| "timeline board contract WASM was absent at build time".to_string())
+}
+
+/// PUT one day's Board contract into the RUNNING node over its loopback client
+/// API (network PUT, the same `ensure_network_present` path as the chunk and
+/// directory contracts): first call per instance per process → full
+/// `subscribe: true` PUT, later → lightweight re-subscribe (`skipped: true`).
+/// Returns the same JSON shape as `freenet_timeline_contract_put`.
+#[tauri::command]
+pub async fn freenet_timeline_board_contract_put(
+    app: AppHandle,
+    date: String,
+) -> serde_json::Value {
+    let parameters = match timeline_board_parameters(&date) {
+        Ok(parameters) => parameters,
+        Err(error) => {
+            report(
+                &app,
+                "timeline_board_contract_put_invalid_date",
+                serde_json::json!({ "error": error }),
+            );
+            return serde_json::json!({
+                "ok": false,
+                "skipped": false,
+                "contract_id": serde_json::Value::Null,
+                "wasm_bytes": 0,
+                "error": error,
+            });
+        }
+    };
+    #[cfg(not(entei_timeline_board_contract_wasm))]
+    {
+        let _ = parameters;
+        let reason = "entei_timeline_board_contract.wasm was absent at build time; see crates/entei-freenet-timeline-board-contract/wasm/README.md";
+        report(
+            &app,
+            "timeline_board_contract_not_bundled",
+            serde_json::json!({ "date": date, "reason": reason }),
+        );
+        serde_json::json!({
+            "ok": false,
+            "skipped": false,
+            "contract_id": serde_json::Value::Null,
+            "wasm_bytes": 0,
+            "error": reason,
+        })
+    }
+
+    #[cfg(entei_timeline_board_contract_wasm)]
+    {
+        let contract_id = match timeline_board_contract_id(&parameters) {
+            Some(contract_id) => contract_id,
+            None => {
+                let reason = "timeline board contract id unavailable".to_string();
+                report(
+                    &app,
+                    "timeline_board_contract_not_bundled",
+                    serde_json::json!({ "date": date, "reason": reason }),
+                );
+                return serde_json::json!({
+                    "ok": false,
+                    "skipped": false,
+                    "contract_id": serde_json::Value::Null,
+                    "wasm_bytes": 0,
+                    "error": reason,
+                });
+            }
+        };
+        match ensure_network_present(
+            TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+            parameters,
+            TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+            &contract_id,
+        )
+        .await
+        {
+            Ok(full) => {
+                let skipped = !full;
+                let wasm_bytes = if full {
+                    TIMELINE_BOARD_CONTRACT_WASM.len()
+                } else {
+                    0
+                };
+                report(
+                    &app,
+                    if skipped {
+                        "timeline_board_contract_resubscribed"
+                    } else {
+                        "timeline_board_contract_network_put"
+                    },
+                    serde_json::json!({ "contract_id": contract_id }),
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "skipped": skipped,
+                    "contract_id": contract_id,
+                    "wasm_bytes": wasm_bytes,
+                    "error": serde_json::Value::Null,
+                })
+            }
+            Err(error) => {
+                report(
+                    &app,
+                    "timeline_board_contract_network_put_failed",
+                    serde_json::json!({
+                        "contract_id": contract_id,
+                        "error": error,
+                        "wasm_bytes": TIMELINE_BOARD_CONTRACT_WASM.len(),
+                    }),
+                );
+                serde_json::json!({
+                    "ok": false,
+                    "skipped": false,
+                    "contract_id": contract_id,
+                    "wasm_bytes": TIMELINE_BOARD_CONTRACT_WASM.len(),
+                    "error": error,
+                })
+            }
+        }
+    }
+}
+
+/// Send one `ContractRequest::Update` (`Delta` carrying `payload`) for
+/// `instance_id` over the loopback client API and wait for `UpdateResponse`.
+/// The contract key is rebuilt from the bundled `wasm` + `parameters` and must
+/// match `instance_id`, so an update can never be sent to a mismatched key.
+/// Returns the node's state summary length.
+async fn update_contract_delta_over_ws(
+    wasm: &[u8],
+    instance_id: &str,
+    parameters: Vec<u8>,
+    payload: &[u8],
+) -> Result<usize, String> {
+    use freenet_stdlib::client_api::{
+        ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
+    };
+    use freenet_stdlib::prelude::{
+        ContractCode, ContractKey, Parameters, StateDelta, UpdateData,
+    };
+
+    let code = ContractCode::from(wasm.to_vec());
+    let key = ContractKey::from_params_and_code(Parameters::from(parameters), code);
+    if key.id().to_string() != instance_id {
+        return Err(format!(
+            "contract key {} does not match instance id {instance_id}",
+            key.id()
+        ));
+    }
+    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
+        return Err("node did not answer".to_string());
+    };
+    let mut api = WebApi::start(stream);
+    let request = ClientRequest::ContractOp(ContractRequest::Update {
+        key,
+        data: UpdateData::Delta(StateDelta::from(payload.to_vec())),
+    });
+    if api.send(request).await.is_err() {
+        close_web_api(&mut api).await;
+        return Err("node did not accept the update".to_string());
+    }
+    let response = tokio::time::timeout(HOST_PUT_TIMEOUT, api.recv()).await;
+    close_web_api(&mut api).await;
+    match response {
+        Ok(Ok(HostResponse::ContractResponse(
+            ContractResponse::UpdateResponse { summary, .. },
+        ))) => Ok(summary.as_ref().len()),
+        Ok(Ok(other)) => Err(format!("unexpected node response to update: {other:?}")),
+        Ok(Err(error)) => Err(format!("node answered with an error: {error}")),
+        Err(_) => Err("node did not confirm the update".to_string()),
+    }
+}
+
+/// Append chunk labels to one day's Board (a network `Update` delta).
+///
+/// `chunks` is the candidate FULL list (`current chunks` + the new labels).
+/// It is validated with the board contract's own `board_is_valid` BEFORE
+/// anything is sent: every label must be a `YYYY-MM-DD HH:MM:SS.MS` on `date`,
+/// unique (any order), and under the 10 MiB state cap.
+/// The contract then enforces append-only against the stored state (any
+/// deletion / rewrite is refused fail-closed with `InvalidDelta`).
+/// The Board is ensured present + subscribed first (full `subscribe: true` PUT
+/// once per process, lightweight re-subscribe after). Returns the same JSON
+/// shape as the other network commands; never throws.
+#[tauri::command]
+pub async fn freenet_timeline_board_append_chunks(
+    app: AppHandle,
+    date: String,
+    chunks: Vec<String>,
+) -> serde_json::Value {
+    let parameters = match timeline_board_parameters(&date) {
+        Ok(parameters) => parameters,
+        Err(error) => {
+            report(
+                &app,
+                "timeline_board_append_invalid_date",
+                serde_json::json!({ "error": error }),
+            );
+            return serde_json::json!({
+                "ok": false,
+                "contract_id": serde_json::Value::Null,
+                "chunks": 0,
+                "error": error,
+            });
+        }
+    };
+    let board = entei_freenet_timeline_board_contract::BoardState {
+        chunks: chunks.clone(),
+    };
+    if !entei_freenet_timeline_board_contract::board_is_valid(&board, &parameters) {
+        let error = format!(
+            "chunks must be unique \"YYYY-MM-DD HH:MM:SS.MS\" labels on {date} within the state cap"
+        );
+        report(
+            &app,
+            "timeline_board_append_invalid_chunks",
+            serde_json::json!({ "date": date, "error": error }),
+        );
+        return serde_json::json!({
+            "ok": false,
+            "contract_id": serde_json::Value::Null,
+            "chunks": chunks.len(),
+            "error": error,
+        });
+    }
+    #[cfg(not(entei_timeline_board_contract_wasm))]
+    {
+        let reason = "entei_timeline_board_contract.wasm was absent at build time; see crates/entei-freenet-timeline-board-contract/wasm/README.md";
+        report(
+            &app,
+            "timeline_board_contract_not_bundled",
+            serde_json::json!({ "date": date, "reason": reason }),
+        );
+        serde_json::json!({
+            "ok": false,
+            "contract_id": serde_json::Value::Null,
+            "chunks": chunks.len(),
+            "error": reason,
+        })
+    }
+
+    #[cfg(entei_timeline_board_contract_wasm)]
+    {
+        let contract_id = match timeline_board_contract_id(&parameters) {
+            Some(contract_id) => contract_id,
+            None => {
+                let error = "timeline board contract id unavailable".to_string();
+                report(
+                    &app,
+                    "timeline_board_contract_not_bundled",
+                    serde_json::json!({ "date": date, "error": error }),
+                );
+                return serde_json::json!({
+                    "ok": false,
+                    "contract_id": serde_json::Value::Null,
+                    "chunks": chunks.len(),
+                    "error": error,
+                });
+            }
+        };
+        // Ensure the Board is hosted + subscribed before the update; the first
+        // call in this process carries the WASM (`subscribe: true`).
+        if let Err(error) = ensure_network_present(
+            TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+            parameters.clone(),
+            TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+            &contract_id,
+        )
+        .await
+        {
+            report(
+                &app,
+                "timeline_board_contract_network_put_failed",
+                serde_json::json!({
+                    "contract_id": contract_id,
+                    "error": error,
+                    "wasm_bytes": TIMELINE_BOARD_CONTRACT_WASM.len(),
+                }),
+            );
+            return serde_json::json!({
+                "ok": false,
+                "contract_id": contract_id,
+                "chunks": chunks.len(),
+                "error": error,
+            });
+        }
+        // A delta payload is plain JSON (the contract's `parse_candidates` reads
+        // candidate boards as JSON, not EB1); only the stored state is EB1.
+        let payload = match serde_json::to_vec(&board) {
+            Ok(payload) => payload,
+            Err(error) => {
+                let error = format!("board state encode failed: {error}");
+                report(
+                    &app,
+                    "timeline_board_append_encode_failed",
+                    serde_json::json!({ "contract_id": contract_id, "error": error }),
+                );
+                return serde_json::json!({
+                    "ok": false,
+                    "contract_id": contract_id,
+                    "chunks": chunks.len(),
+                    "error": error,
+                });
+            }
+        };
+        match update_contract_delta_over_ws(
+            TIMELINE_BOARD_CONTRACT_WASM,
+            &contract_id,
+            parameters,
+            &payload,
+        )
+        .await
+        {
+            Ok(summary_bytes) => {
+                report(
+                    &app,
+                    "timeline_board_chunks_appended",
+                    serde_json::json!({
+                        "contract_id": contract_id,
+                        "chunks": chunks.len(),
+                        "summary_bytes": summary_bytes,
+                    }),
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "contract_id": contract_id,
+                    "chunks": chunks.len(),
+                    "summary_bytes": summary_bytes,
+                    "error": serde_json::Value::Null,
+                })
+            }
+            Err(error) => {
+                report(
+                    &app,
+                    "timeline_board_append_failed",
+                    serde_json::json!({ "contract_id": contract_id, "error": error }),
+                );
+                serde_json::json!({
+                    "ok": false,
+                    "contract_id": contract_id,
+                    "chunks": chunks.len(),
+                    "error": error,
+                })
+            }
+        }
+    }
 }
 
 /// Build the container + initial state for a contract PUT, refusing a key that
@@ -3274,133 +3593,6 @@ pub(crate) fn person_contract_id(parameters: &[u8]) -> Option<String> {
     }
 }
 
-/// The presence contract instance id for a set of identity-id parameters, or
-/// `None` when the presence WASM was not bundled at build time.
-///
-/// Same per-identity derivation as [`profile_contract_id`]: the instance id is
-/// `base58(BLAKE3(code_hash ‖ parameters))` with the author's 32-byte identity
-/// id as `parameters`.
-pub(crate) fn presence_contract_id(parameters: &[u8]) -> Option<String> {
-    #[cfg(entei_presence_contract_wasm)]
-    {
-        use freenet_stdlib::prelude::ContractCode;
-        let code = ContractCode::from(PRESENCE_CONTRACT_WASM.to_vec());
-        let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
-        Some(entei_freenet_presence_contract::presence_instance_id(
-            &hash, parameters,
-        ))
-    }
-    #[cfg(not(entei_presence_contract_wasm))]
-    {
-        let _ = parameters;
-        None
-    }
-}
-
-/// Decode a base58 identity id into the 32-byte contract `parameters` of a
-/// presence instance. Malformed or wrong-length ids are refused.
-fn presence_contract_parameters(author_id: &str) -> Result<Vec<u8>, String> {
-    entei_freenet_presence_contract::base58_decode(author_id)
-        .filter(|bytes| bytes.len() == entei_freenet_presence_contract::PARAMETERS_LEN)
-        .ok_or_else(|| "author id is not a 32-byte base58 identity id".to_string())
-}
-
-/// Reply of [`freenet_presence_contract_put`]: which presence instance the
-/// running node hosts for `author_id`.
-#[derive(Debug, Serialize)]
-pub struct PresenceContractPutReply {
-    pub contract_id: String,
-    pub skipped: bool,
-    pub wasm_bytes: usize,
-}
-
-/// Host (and network-PUT) one author's presence contract instance in the
-/// RUNNING node over its loopback client API.
-///
-/// Presence instances are per-author (`parameters` = the author's 32-byte
-/// identity id), so this is called after an identity exists. First call per
-/// instance in this process → full `subscribe: true` PUT; later calls →
-/// lightweight re-subscribe only (returns `Ok(false)` = skipped). A new process
-/// starts empty, so after a restart the full PUT is sent again.
-async fn presence_contract_put_on(
-    parameters: Vec<u8>,
-    contract_id: &str,
-) -> Result<bool, String> {
-    #[cfg(entei_presence_contract_wasm)]
-    {
-        ensure_network_present(
-            PRESENCE_CONTRACT_WASM.to_vec(),
-            parameters,
-            PRESENCE_INITIAL_STATE.to_vec(),
-            contract_id,
-        )
-        .await
-    }
-    #[cfg(not(entei_presence_contract_wasm))]
-    {
-        let _ = (parameters, contract_id);
-        Err(
-            "entei_presence_contract.wasm was absent at build time; see crates/entei-freenet-presence-contract/wasm/README.md"
-                .to_string(),
-        )
-    }
-}
-
-/// Host the presence contract instance of `author_id` in the RUNNING local node
-/// (network PUT over the loopback client API). First call → full PUT with
-/// `subscribe: true`; later calls → lightweight re-subscribe (`skipped: true`,
-/// `wasm_bytes: 0`). A failure is reported in the trace journal and returned as
-/// `Err`.
-#[tauri::command]
-pub async fn freenet_presence_contract_put(
-    app: AppHandle,
-    author_id: String,
-) -> Result<PresenceContractPutReply, String> {
-    let parameters = presence_contract_parameters(&author_id)?;
-    let contract_id = presence_contract_id(&parameters).ok_or_else(|| {
-        "presence contract id unavailable (WASM was absent at build time)".to_string()
-    })?;
-    match presence_contract_put_on(parameters, &contract_id).await {
-        Ok(full) => {
-            let skipped = !full;
-            report(
-                &app,
-                if skipped {
-                    "presence_contract_resubscribed"
-                } else {
-                    "presence_contract_network_put"
-                },
-                serde_json::json!({ "contract_id": contract_id }),
-            );
-            Ok(PresenceContractPutReply {
-                contract_id,
-                skipped,
-                wasm_bytes: if full { presence_contract_wasm_len() } else { 0 },
-            })
-        }
-        Err(error) => {
-            report(
-                &app,
-                "presence_contract_network_put_failed",
-                serde_json::json!({ "contract_id": contract_id, "error": error }),
-            );
-            Err(error)
-        }
-    }
-}
-
-/// Bundled presence WASM length, or 0 when the artifact was absent at build
-/// time (reported back so the caller can see whether a WASM was embedded).
-fn presence_contract_wasm_len() -> usize {
-    #[cfg(entei_presence_contract_wasm)]
-    {
-        PRESENCE_CONTRACT_WASM.len()
-    }
-    #[cfg(not(entei_presence_contract_wasm))]
-    {
-        0
-    }
-}
 
 /// The handle contract instance id for a canonical handle slug (`yosiakefas`),
 /// or `None` when the handle WASM was not bundled at build time.
@@ -5231,48 +5423,133 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_contract_id_is_valid_base58_and_matches_the_web_layer() {
-        // `apps/web/src/features/timeline/freenet-timeline.ts` pins the same id in
-        // `FREENET_TIMELINE_CONTRACT_ID`. A drift here means the app hosts one
-        // contract while its UI dials another, and the timeline silently stays
-        // empty.
+    fn the_chunk_label_is_the_23_byte_start_time_format() {
+        // Chunk contract `parameters` is `YYYY-MM-DD HH:MM:SS.MS` (23 ASCII
+        // bytes, single SPACE separator only); the shape check is the contract
+        // crate's own `is_valid_chunk_label`.
         assert_eq!(
-            TIMELINE_CONTRACT_ID,
-            "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"
+            timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap(),
+            b"2026-12-26 00:00:00.000"
         );
-        // The id must parse as the node's own key type: a typo would otherwise
-        // only surface as a probe failure at runtime.
-        let parsed: freenet_stdlib::prelude::ContractInstanceId = TIMELINE_CONTRACT_ID
-            .parse()
-            .expect("contract id must parse");
-        assert_eq!(parsed.to_string(), TIMELINE_CONTRACT_ID);
+        // Old/invalid shapes are refused before anything goes on the wire.
+        for bad in [
+            "",
+            "20261226",
+            "2026-12-26",
+            "2026-12-26T00:00:00.000",
+            "2026-12-26 00:00:00",
+            "2026-12-26 00:00:00.00",
+            "2026-12-26_00:00:00.000",
+            "日本語",
+        ] {
+            assert!(timeline_chunk_parameters(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
     fn the_initial_state_is_an_empty_timeline() {
         // `crates/entei-freenet-contract/initial_state.json` is
-        // `{"posts":[],"likes":[]}`; the contract parses empty bytes as an
-        // empty state too.
-        assert_eq!(TIMELINE_INITIAL_STATE, b"{\"posts\":[],\"likes\":[]}");
+        // `{"schema_version":1,"records":[]}`; the contract parses empty
+        // bytes as an empty state too.
+        assert_eq!(
+            TIMELINE_INITIAL_STATE,
+            b"{\"schema_version\":1,\"records\":[]}"
+        );
+    }
+
+    #[test]
+    fn the_state_decode_command_returns_json_for_eb1_and_legacy_json() {
+        // EB1 (`b"EB1"` + brotli JSON): the browser has no brotli decoder, so
+        // the web layer hands the raw bytes to this command and gets JSON text.
+        let empty = entei_freenet_contract::TimelineState::default();
+        let eb1 = entei_freenet_contract::encode_state(&empty).expect("encode");
+        assert!(eb1.starts_with(b"EB1"));
+        let decoded = freenet_timeline_state_decode(eb1).expect("EB1 must decode");
+        let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["records"].as_array().map(Vec::len), Some(0));
+        // Legacy plain JSON is accepted too.
+        let legacy = freenet_timeline_state_decode(TIMELINE_INITIAL_STATE.to_vec())
+            .expect("legacy JSON must decode");
+        let value: serde_json::Value = serde_json::from_str(&legacy).expect("JSON text");
+        assert_eq!(value["schema_version"], 1);
+        // Empty bytes are the never-published empty state, not an error.
+        let empty = freenet_timeline_state_decode(Vec::new()).expect("empty must decode");
+        assert!(empty.contains("\"records\":[]"));
+        // Unrecognized bytes fail closed (the web layer treats null as invalid,
+        // never as an empty timeline).
+        assert!(freenet_timeline_state_decode(b"not a state".to_vec()).is_err());
+    }
+
+    #[test]
+    fn the_chunk_and_board_ids_match_the_contract_pins() {
+        // parameters `"2026-12-26 00:00:00.000"` → `5oysb…` (chunk contract
+        // WASM, code hash `e63a…`); `"2026-12-26"` → `T2AYV…` (board contract
+        // WASM, code hash `4469…`). Both are derived from the WASM this binary
+        // embeds — a rebuilt artifact changes them and this pin is the reminder
+        // that the web layer must follow.
+        #[cfg(entei_freenet_contract_wasm)]
+        assert_eq!(
+            freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
+            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F"
+        );
+        #[cfg(entei_timeline_board_contract_wasm)]
+        assert_eq!(
+            freenet_timeline_board_contract_id("2026-12-26".to_string()).unwrap(),
+            "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT"
+        );
+        // Both ids must parse as the node's own key type.
+        for id in [
+            #[cfg(entei_freenet_contract_wasm)]
+            freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
+            #[cfg(entei_timeline_board_contract_wasm)]
+            freenet_timeline_board_contract_id("2026-12-26".to_string()).unwrap(),
+        ] {
+            let parsed: freenet_stdlib::prelude::ContractInstanceId = id
+                .parse()
+                .expect("contract id must parse");
+            assert_eq!(parsed.to_string(), id);
+        }
+        // A different chunk start time / different day is a different instance.
+        #[cfg(entei_freenet_contract_wasm)]
+        assert_ne!(
+            freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
+            freenet_timeline_chunk_contract_id("2026-12-27 00:00:00.000".to_string()).unwrap()
+        );
+        #[cfg(entei_timeline_board_contract_wasm)]
+        assert_ne!(
+            freenet_timeline_board_contract_id("2026-12-26".to_string()).unwrap(),
+            freenet_timeline_board_contract_id("2026-12-27".to_string()).unwrap()
+        );
+        // Invalid date labels are refused.
+        assert!(freenet_timeline_board_contract_id("".to_string()).is_err());
+        assert!(freenet_timeline_board_contract_id("20261226".to_string()).is_err());
+        assert!(freenet_timeline_board_contract_id("2026-13-01".to_string()).is_err());
     }
 
     #[cfg(entei_freenet_contract_wasm)]
     #[test]
-    fn the_embedded_wasm_hashes_to_the_pinned_contract_id() {
+    fn the_embedded_wasm_derives_the_chunk_instance_id_from_a_label() {
         // The one check that catches the real failure mode: a contract source
-        // change without rebuilding/replacing the committed WASM. The app would
-        // then host a DIFFERENT key than the one the web layer dials, with no
-        // error anywhere — just an empty timeline forever.
+        // change without rebuilding/replacing the committed WASM. The chunk
+        // instance id is derived from code hash + the label parameters.
         use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
 
+        let parameters = timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap();
         let code = ContractCode::from(TIMELINE_CONTRACT_WASM.to_vec());
-        let derived = ContractInstanceId::from_params_and_code(Parameters::from(Vec::new()), code);
+        let derived = ContractInstanceId::from_params_and_code(
+            Parameters::from(parameters.clone()),
+            code,
+        );
         assert_eq!(
             derived.to_string(),
-            TIMELINE_CONTRACT_ID,
+            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
             "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm does not match \
-             TIMELINE_CONTRACT_ID — rebuild it (see that directory's README) and update the id \
-             in both this file and apps/web/src/features/timeline/freenet-timeline.ts"
+             the pinned code hash — rebuild it (see that directory's README)"
+        );
+        assert_eq!(
+            timeline_contract_id(&parameters).unwrap(),
+            derived.to_string()
         );
     }
 
@@ -5325,7 +5602,7 @@ mod tests {
         // Frozen value: `base58(BLAKE3(code_hash ‖ parameters))` over the
         // committed WASM. It changes only when the profile WASM is rebuilt, and
         // then this pin is the reminder that every profile instance id moved.
-        assert_eq!(derived, "9Fv8KMvXZ2QqCNTgny8xqny4Kg4mjRBe7a7ck4Hg7gCf");
+        assert_eq!(derived, "GF876GKnm35PBkYG8u9p3YKYSGHCByHGjVn3vC4GTfYu");
 
         // A different identity is a different instance: that is what makes the
         // contract single-writer per user.
@@ -5337,9 +5614,9 @@ mod tests {
         assert_ne!(other, empty);
     }
 
-    /// The end-to-end proof for the startup PUT: a REAL local-mode executor over a
-    /// temp dir, the same decision the app runs at startup, and the node's own
-    /// answer afterwards.
+    /// The end-to-end proof for the chunk contract: a REAL local-mode executor
+    /// over a temp dir, the committed chunk WASM with a `YYYY-MM-DD HH:MM:SS.MS`
+    /// label as `parameters`, and the node's own answer afterwards.
     ///
     /// This is deliberately not mocked. The two things it can catch that no pure
     /// test can are (a) the committed WASM being rejected by wasmtime/the
@@ -5349,7 +5626,7 @@ mod tests {
     /// (or skip) on every launch.
     #[cfg(entei_freenet_contract_wasm)]
     #[test]
-    fn puts_the_bundled_contract_into_a_real_local_node_and_then_finds_it_hosted() {
+    fn puts_a_chunk_contract_with_label_parameters_into_a_real_local_node() {
         use freenet::config::ConfigArgs;
         use freenet::local_node::OperationMode;
 
@@ -5363,6 +5640,9 @@ mod tests {
         for dir in [&dirs.config, &dirs.data, &dirs.log] {
             std::fs::create_dir_all(dir).expect("node dirs must be creatable");
         }
+
+        let parameters = timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap();
+        let expected_id = timeline_contract_id(&parameters).expect("bundled");
 
         let outcome = tauri::async_runtime::block_on(async {
             let mut args = ConfigArgs::default();
@@ -5378,100 +5658,74 @@ mod tests {
                     .await
                     .expect("local executor must build");
 
-            let first = host_timeline_contract_on(&mut executor).await;
-            let second = host_timeline_contract_on(&mut executor).await;
-            (first, second)
+            let put = freenet::local_node::put_contract_with_params(
+                &mut executor,
+                TIMELINE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                TIMELINE_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            let hosted = freenet::local_node::contract_is_hosted(&mut executor, &expected_id).await;
+            (put, hosted)
         });
 
         let _ = std::fs::remove_dir_all(&root);
 
-        match outcome.0 {
-            HostOutcome::Put { hosted, wasm_bytes } => {
-                assert_eq!(
-                    hosted, TIMELINE_CONTRACT_ID,
-                    "the node derived a different key from the bundled WASM"
-                );
-                assert_eq!(wasm_bytes, TIMELINE_CONTRACT_WASM.len());
-            }
-            other => panic!("a cold node must be PUT to, got {other:?}"),
-        }
-        assert!(
-            matches!(outcome.1, HostOutcome::AlreadyHosted),
-            "after the PUT the probe must report the contract hosted, got {:?}",
-            outcome.1
-        );
+        let key = outcome.0.expect("the chunk PUT must succeed");
+        assert_eq!(key.id().to_string(), expected_id, "the node derived a different key from the bundled WASM + label");
+        assert_eq!(outcome.1, Ok(true), "the chunk must be hosted after the PUT");
     }
 
-    /// The network PUT for the timeline must send exactly the bundled WASM with
-    /// EMPTY parameters and the empty-timeline initial state, hashed to the
-    /// pinned instance id — otherwise the ring would host a key no UI dials.
+    /// The chunk PUT must send exactly the bundled WASM with the LABEL bytes as
+    /// `parameters` and the empty-timeline initial state, hashed to the derived
+    /// instance id — otherwise the ring would host a key no UI dials.
     #[cfg(entei_freenet_contract_wasm)]
     #[test]
-    fn the_timeline_put_parts_carry_the_bundled_wasm_empty_parameters_and_initial_state() {
+    fn the_timeline_chunk_put_parts_carry_the_label_parameters_and_initial_state() {
+        let parameters = timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap();
+        let chunk_id = timeline_contract_id(&parameters).expect("bundled");
         let (container, state) = contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
-            Vec::new(),
+            parameters.clone(),
             TIMELINE_INITIAL_STATE.to_vec(),
-            TIMELINE_CONTRACT_ID,
+            &chunk_id,
         )
-        .expect("the bundled WASM + empty parameters must derive the pinned id");
+        .expect("the bundled WASM + label parameters must derive the chunk id");
 
-        assert_eq!(container.key().id().to_string(), TIMELINE_CONTRACT_ID);
-        assert!(
-            container.params().as_ref().is_empty(),
-            "the timeline contract has no parameters"
-        );
+        assert_eq!(container.key().id().to_string(), chunk_id);
+        assert_eq!(container.params().as_ref(), parameters.as_slice());
         assert_eq!(state.as_ref(), TIMELINE_INITIAL_STATE);
 
         // A mismatched expected id is refused before anything goes on the wire.
         let wrong = contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
-            Vec::new(),
+            parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
             "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
         );
         assert!(wrong.is_err());
     }
 
-    /// Shard labels map to the pinned web-layer instance ids, computed here
-    /// from the bundled WASM's code hash + `parameters` (no known map).
+    /// Chunk labels map to distinct instance ids computed from the bundled
+    /// WASM's code hash + `parameters` (no known map).
     #[cfg(entei_freenet_contract_wasm)]
     #[test]
-    fn timeline_shard_ids_match_the_pinned_web_layer_ids() {
+    fn timeline_chunk_ids_are_distinct_per_label_and_match_the_nodes_derivation() {
         use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
 
-        // None and "" are the default shard (empty parameters).
-        for label in [None, Some("")] {
-            assert!(timeline_shard_parameters(label).unwrap().is_empty());
-        }
-        assert_eq!(timeline_shard_parameters(Some("0")).unwrap(), b"0");
-        assert_eq!(timeline_shard_parameters(Some("1")).unwrap(), b"1");
-
-        // Label validation: printable ASCII only, capped at the byte limit.
-        assert!(timeline_shard_parameters(Some("日本語")).is_err());
-        assert!(timeline_shard_parameters(Some("a\nb")).is_err());
-        assert!(timeline_shard_parameters(Some(&"x".repeat(17))).is_err());
-        assert_eq!(
-            timeline_shard_parameters(Some(&"x".repeat(16))).unwrap(),
-            "x".repeat(16).into_bytes()
-        );
-        assert!(freenet_timeline_shard_id(Some("日本語".to_string())).is_err());
-        assert!(freenet_timeline_shard_id(Some("x".repeat(17))).is_err());
-
-        let expected = [
-            (None, "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"),
-            (Some(""), "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"),
-            (Some("0"), "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC"),
-            (Some("1"), "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1"),
+        let labels = [
+            "2026-12-26 00:00:00.000",
+            "2026-12-26 13:45:01.123",
+            "2026-12-27 00:00:00.000",
         ];
-        for (label, pinned) in expected {
-            let parameters = timeline_shard_parameters(label).unwrap();
+        let mut ids = Vec::new();
+        for label in labels {
+            let parameters = timeline_chunk_parameters(label).unwrap();
             let derived = timeline_contract_id(&parameters).expect("bundled");
-            assert_eq!(derived, pinned, "label {label:?}");
             // The command returns the exact same id the web layer will dial.
             assert_eq!(
-                freenet_timeline_shard_id(label.map(str::to_string)).unwrap(),
-                pinned
+                freenet_timeline_chunk_contract_id(label.to_string()).unwrap(),
+                derived
             );
             // Cross-check against the node's own key derivation.
             let code = ContractCode::from(TIMELINE_CONTRACT_WASM.to_vec());
@@ -5479,43 +5733,38 @@ mod tests {
                 Parameters::from(parameters),
                 code,
             );
-            assert_eq!(node_id.to_string(), pinned);
+            assert_eq!(node_id.to_string(), derived, "label {label}");
+            ids.push(derived);
         }
-
-        // A label outside the pinned known map still derives a distinct id.
-        let next =
-            timeline_contract_id(&timeline_shard_parameters(Some("2")).unwrap()).unwrap();
-        assert_ne!(next, TIMELINE_CONTRACT_ID);
-        assert_eq!(
-            freenet_timeline_shard_id(Some("2".to_string())).unwrap(),
-            next
-        );
-        assert_ne!(
-            next,
-            freenet_timeline_shard_id(Some("0".to_string())).unwrap()
-        );
+        assert_eq!(ids[0], "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F");
+        // Every distinct start time is a distinct contract.
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[1], ids[2]);
+        // Invalid labels are refused by the command.
+        assert!(freenet_timeline_chunk_contract_id("20261226".to_string()).is_err());
+        assert!(freenet_timeline_chunk_contract_id("日本語".to_string()).is_err());
     }
 
-    /// A shard PUT carries the label bytes as `parameters`, derives the pinned
-    /// shard instance id, subscribes, and refuses a mismatched expected id.
+    /// A chunk PUT carries the label bytes as `parameters`, derives the chunk
+    /// instance id, subscribes, and refuses a mismatched expected id.
     #[cfg(entei_freenet_contract_wasm)]
     #[test]
-    fn the_timeline_shard_put_carries_the_label_parameters_and_pinned_id() {
+    fn the_timeline_chunk_put_carries_the_label_parameters_and_instance_id() {
         use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 
-        let parameters = timeline_shard_parameters(Some("0")).unwrap();
-        let shard_id = timeline_contract_id(&parameters).expect("bundled");
-        assert_eq!(shard_id, "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC");
+        let parameters = timeline_chunk_parameters("2026-12-26 13:45:01.123").unwrap();
+        let chunk_id = timeline_contract_id(&parameters).expect("bundled");
 
         let (container, state) = contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
             parameters.clone(),
             TIMELINE_INITIAL_STATE.to_vec(),
-            &shard_id,
+            &chunk_id,
         )
-        .expect("shard parts must build");
-        assert_eq!(container.key().id().to_string(), shard_id);
-        assert_eq!(container.params().as_ref(), b"0");
+        .expect("chunk parts must build");
+        assert_eq!(container.key().id().to_string(), chunk_id);
+        assert_eq!(container.params().as_ref(), b"2026-12-26 13:45:01.123");
         assert_eq!(state.as_ref(), TIMELINE_INITIAL_STATE);
 
         match contract_put_request(container, state) {
@@ -5525,24 +5774,208 @@ mod tests {
                 blocking_subscribe,
                 ..
             }) => {
-                assert_eq!(contract.key().id().to_string(), shard_id);
-                assert_eq!(contract.params().as_ref(), b"0");
+                assert_eq!(contract.key().id().to_string(), chunk_id);
+                assert_eq!(contract.params().as_ref(), b"2026-12-26 13:45:01.123");
                 assert!(subscribe);
                 assert!(!blocking_subscribe);
             }
             other => panic!("expected a Put request, got {other:?}"),
         }
 
-        // A label whose derived id is a different shard must match its own id,
-        // never the default shard's.
+        // A label whose derived id is a different chunk must match its own id.
         assert!(contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
-            TIMELINE_CONTRACT_ID,
+            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
         )
         .is_err());
     }
+
+    /// The Board PUT must carry the `YYYY-MM-DD` date bytes as `parameters` and
+    /// the `null` initial state, hashed to the board's own derived id.
+    #[cfg(entei_timeline_board_contract_wasm)]
+    #[test]
+    fn the_board_put_parts_carry_the_date_parameters_and_null_initial_state() {
+        let parameters = timeline_board_parameters("2026-12-26").unwrap();
+        let board_id = timeline_board_contract_id(&parameters).expect("bundled");
+        assert_eq!(board_id, "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT");
+
+        let (container, state) = contract_put_parts(
+            TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+            parameters.clone(),
+            TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+            &board_id,
+        )
+        .expect("board parts must build");
+        assert_eq!(container.key().id().to_string(), board_id);
+        assert_eq!(container.params().as_ref(), b"2026-12-26");
+        assert_eq!(state.as_ref(), b"null");
+
+        // A mismatched expected id is refused before anything goes on the wire.
+        assert!(contract_put_parts(
+            TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+            parameters,
+            TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
+        )
+        .is_err());
+    }
+
+    /// End-to-end Board proof against a REAL local-mode executor and the
+    /// committed Board WASM: `null` → chunks appended → a second append is
+    /// accepted → a shrinking/reordering candidate is refused fail-closed.
+    #[cfg(entei_timeline_board_contract_wasm)]
+    #[test]
+    fn puts_a_board_instance_then_accepts_only_appending_chunks() {
+        use entei_freenet_timeline_board_contract::BoardState;
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        let parameters = timeline_board_parameters("2026-12-26").unwrap();
+        let instance_id = timeline_board_contract_id(&parameters).expect("bundled");
+        let first = BoardState {
+            chunks: vec!["2026-12-26 00:00:00.000".to_string()],
+        };
+        let second = BoardState {
+            chunks: vec![
+                "2026-12-26 00:00:00.000".to_string(),
+                "2026-12-26 13:45:01.123".to_string(),
+            ],
+        };
+        let shrinking = BoardState {
+            chunks: vec!["2026-12-26 00:00:00.000".to_string()],
+        };
+        let first_bytes = serde_json::to_vec(&first).expect("encode");
+        let second_bytes = serde_json::to_vec(&second).expect("encode");
+        let shrinking_bytes = serde_json::to_vec(&shrinking).expect("encode");
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-board-e2e-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            use freenet::local_node::{
+                contract_is_hosted, get_contract_state, put_contract_with_params, update_contract,
+            };
+
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            let put = put_contract_with_params(
+                &mut executor,
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            let hosted = contract_is_hosted(&mut executor, &instance_id).await;
+            let empty = get_contract_state(&mut executor, &instance_id).await;
+            let first_update = update_contract(
+                &mut executor,
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                first_bytes.clone(),
+            )
+            .await;
+            let after_first = get_contract_state(&mut executor, &instance_id).await;
+            let second_update = update_contract(
+                &mut executor,
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                second_bytes.clone(),
+            )
+            .await;
+            let after_second = get_contract_state(&mut executor, &instance_id).await;
+            let shrink_update = update_contract(
+                &mut executor,
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                shrinking_bytes,
+            )
+            .await;
+            let after_shrink = get_contract_state(&mut executor, &instance_id).await;
+            (
+                put,
+                hosted,
+                empty,
+                first_update,
+                after_first,
+                second_update,
+                after_second,
+                shrink_update,
+                after_shrink,
+            )
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (
+            put,
+            hosted,
+            empty,
+            first_update,
+            after_first,
+            second_update,
+            after_second,
+            shrink_update,
+            after_shrink,
+        ) = outcome;
+
+        assert_eq!(
+            put.expect("the board PUT must succeed").id().to_string(),
+            instance_id
+        );
+        assert_eq!(hosted, Ok(true));
+        let empty = empty.expect("GET must succeed");
+        assert_eq!(
+            entei_freenet_timeline_board_contract::parse_board(&empty).expect("decode"),
+            None,
+            "an unpublished board must read back as empty, got {empty:?}"
+        );
+        first_update.expect("the first chunk append must be accepted");
+        let stored_first = entei_freenet_timeline_board_contract::parse_board(
+            &after_first.expect("GET must succeed"),
+        )
+        .expect("decode")
+        .expect("a board must be stored");
+        assert_eq!(stored_first.chunks, vec!["2026-12-26 00:00:00.000".to_string()]);
+        second_update.expect("an appending update must be accepted");
+        let stored_second = entei_freenet_timeline_board_contract::parse_board(
+            &after_second.expect("GET must succeed"),
+        )
+        .expect("decode")
+        .expect("a board must be stored");
+        assert_eq!(stored_second.chunks.len(), 2);
+        assert!(
+            shrink_update.is_err(),
+            "a shrinking candidate must be refused fail-closed, got {shrink_update:?}"
+        );
+        let after_shrink = entei_freenet_timeline_board_contract::parse_board(
+            &after_shrink.expect("GET must succeed"),
+        )
+        .expect("decode")
+        .expect("a board must be stored");
+        assert_eq!(after_shrink, stored_second);
+    }
+
 
     /// The per-identity PUTs (profile / person) must carry the identity id as
     /// parameters and derive the same instance ids the app computes.
@@ -5585,11 +6018,13 @@ mod tests {
     fn the_loopback_put_request_subscribes_and_does_not_block_on_the_subscription() {
         use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 
+        let parameters = timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap();
+        let chunk_id = timeline_contract_id(&parameters).expect("bundled");
         let (container, state) = contract_put_parts(
             TIMELINE_CONTRACT_WASM.to_vec(),
-            Vec::new(),
+            parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
-            TIMELINE_CONTRACT_ID,
+            &chunk_id,
         )
         .expect("parts");
         match contract_put_request(container, state) {
@@ -5599,7 +6034,7 @@ mod tests {
                 blocking_subscribe,
                 ..
             }) => {
-                assert_eq!(contract.key().id().to_string(), TIMELINE_CONTRACT_ID);
+                assert_eq!(contract.key().id().to_string(), chunk_id);
                 assert!(subscribe, "the network PUT must subscribe");
                 assert!(
                     !blocking_subscribe,
@@ -5610,12 +6045,24 @@ mod tests {
         }
     }
 
+    /// The test identity's 32-byte identity id (the `parameters` of a person /
+    /// profile instance).
+    #[cfg(entei_person_contract_wasm)]
+    fn test_identity_parameters() -> Vec<u8> {
+        use entei_freenet_person_contract::{identity_id_for_keys, REQUIRED_ALGS};
+        use freenet_crypto::SigningKeySet;
+        let keys = SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS).unwrap();
+        identity_id_for_keys(&keys.verifying_keys())
+            .expect("identity id must derive")
+            .to_vec()
+    }
+
     /// The pre-fix bug: a local GET reported a locally seeded contract as
     /// "hosted", so the network PUT was skipped and the ring never got the
     /// contract or the node-level subscription. The full network PUT (first
     /// call per instance per process) issues `subscribe: true`; this pins the
-    /// request shape for every hosted contract kind (presence / directory /
-    /// identity). Later calls use the lightweight `Subscribe` request instead.
+    /// request shape for every hosted contract kind (chunk / board / directory /
+    /// person). Later calls use the lightweight `Subscribe` request instead.
     #[test]
     fn network_put_requests_always_subscribe_and_never_block() {
         use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
@@ -5637,17 +6084,30 @@ mod tests {
             other => panic!("expected a Put request, got {other:?}"),
         };
 
-        #[cfg(entei_presence_contract_wasm)]
+        #[cfg(entei_freenet_contract_wasm)]
         {
-            let parameters = presence_test_parameters();
-            let id = presence_contract_id(&parameters).expect("bundled");
+            let parameters = timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap();
+            let id = timeline_contract_id(&parameters).expect("bundled");
             let (container, state) = contract_put_parts(
-                PRESENCE_CONTRACT_WASM.to_vec(),
+                TIMELINE_CONTRACT_WASM.to_vec(),
                 parameters,
-                PRESENCE_INITIAL_STATE.to_vec(),
+                TIMELINE_INITIAL_STATE.to_vec(),
                 &id,
             )
-            .expect("presence parts");
+            .expect("chunk parts");
+            check(container, state, &id);
+        }
+        #[cfg(entei_timeline_board_contract_wasm)]
+        {
+            let parameters = timeline_board_parameters("2026-12-26").unwrap();
+            let id = timeline_board_contract_id(&parameters).expect("bundled");
+            let (container, state) = contract_put_parts(
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters,
+                TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+                &id,
+            )
+            .expect("board parts");
             check(container, state, &id);
         }
         #[cfg(entei_directory_contract_wasm)]
@@ -5663,7 +6123,7 @@ mod tests {
         }
         #[cfg(entei_person_contract_wasm)]
         {
-            let parameters = presence_test_parameters();
+            let parameters = test_identity_parameters();
             let id = person_contract_id(&parameters).expect("bundled");
             let (container, state) = contract_put_parts(
                 PERSON_CONTRACT_WASM.to_vec(),
@@ -5676,10 +6136,23 @@ mod tests {
         }
     }
 
-    /// A retired timeline instance is purged from a real local-node store:
+    /// The current chunk contract instance used by the retired/purge tests: the
+    /// chunk contract for label `2026-12-26 00:00:00.000`, derived from the
+    /// bundled WASM. There is no pinned timeline contract id any more — every
+    /// chunk is its own instance keyed by its label.
+    #[cfg(entei_freenet_contract_wasm)]
+    fn test_chunk_parameters() -> Vec<u8> {
+        timeline_chunk_parameters("2026-12-26 00:00:00.000").unwrap()
+    }
+
+    #[cfg(entei_freenet_contract_wasm)]
+    fn test_chunk_instance_id() -> String {
+        timeline_contract_id(&test_chunk_parameters()).expect("bundled")
+    }
+
+    /// A hosted timeline chunk instance is purged from a real local-node store:
     /// state, params, hosting metadata, index row and its WASM blob are gone,
-    /// and a second purge is a no-op. This is how the v1 contract (which held
-    /// the debug probe post) leaves no trace after the v2 rotation.
+    /// and a second purge is a no-op.
     #[cfg(entei_freenet_contract_wasm)]
     #[test]
     fn retired_contract_is_purged_from_a_real_local_node_store() {
@@ -5696,6 +6169,9 @@ mod tests {
         for dir in [&dirs.config, &dirs.data, &dirs.log] {
             std::fs::create_dir_all(dir).expect("node dirs must be creatable");
         }
+
+        let parameters = test_chunk_parameters();
+        let instance_id = test_chunk_instance_id();
 
         let (hosted_after_put, removed_first, removed_second, hosted_after_purge) =
             tauri::async_runtime::block_on(async {
@@ -5715,23 +6191,29 @@ mod tests {
                         .await
                         .expect("local executor must build");
 
-                let put = host_timeline_contract_on(&mut executor).await;
-                let hosted_after_put = matches!(put, HostOutcome::Put { .. });
+                let put = freenet::local_node::put_contract_with_params(
+                    &mut executor,
+                    TIMELINE_CONTRACT_WASM.to_vec(),
+                    parameters.clone(),
+                    TIMELINE_INITIAL_STATE.to_vec(),
+                )
+                .await;
+                let hosted_after_put = put.is_ok();
                 let removed_first = freenet::local_node::remove_retired_contract(
                     &mut executor,
-                    TIMELINE_CONTRACT_ID,
+                    &instance_id,
                 )
                 .await
                 .expect("purge must not error");
                 let removed_second = freenet::local_node::remove_retired_contract(
                     &mut executor,
-                    TIMELINE_CONTRACT_ID,
+                    &instance_id,
                 )
                 .await
                 .expect("a second purge must be a no-op");
                 let hosted_after_purge = freenet::local_node::contract_is_hosted(
                     &mut executor,
-                    TIMELINE_CONTRACT_ID,
+                    &instance_id,
                 )
                 .await
                 .expect("hosted probe must answer");
@@ -5771,11 +6253,21 @@ mod tests {
     }
 
     /// The retired contract list is a migration-source list, never a purge
-    /// list: the current timeline id and the v3 source (`E6Zh…`) are not on it.
+    /// list: it keeps the pre-chunk pinned generation (`GhEZ…`) and every old
+    /// id parses as the node's own contract id type.
     #[test]
     fn retired_list_is_a_migration_source_list_not_a_purge_list() {
-        assert!(!RETIRED_TIMELINE_CONTRACT_IDS.contains(&TIMELINE_CONTRACT_ID));
         assert!(!RETIRED_TIMELINE_CONTRACT_IDS.is_empty());
+        assert!(
+            RETIRED_TIMELINE_CONTRACT_IDS
+                .contains(&"GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j"),
+            "the pre-chunk pinned timeline contract must stay a migration source"
+        );
+        for id in RETIRED_TIMELINE_CONTRACT_IDS {
+            let parsed: freenet_stdlib::prelude::ContractInstanceId =
+                id.parse().unwrap_or_else(|_| panic!("retired id {id} must parse"));
+            assert_eq!(&parsed.to_string(), id);
+        }
         assert_eq!(RETIRED_CONTRACTS_KEPT_EVENT, "retired_contracts_kept");
     }
 
@@ -5799,6 +6291,9 @@ mod tests {
             std::fs::create_dir_all(dir).expect("node dirs must be creatable");
         }
 
+        let parameters = test_chunk_parameters();
+        let instance_id = test_chunk_instance_id();
+
         let outcome = tauri::async_runtime::block_on(async {
             let mut args = ConfigArgs::default();
             args.mode = Some(OperationMode::Local);
@@ -5813,8 +6308,14 @@ mod tests {
                     .await
                     .expect("local executor must build");
 
-            let put = host_timeline_contract_on(&mut executor).await;
-            assert!(matches!(put, HostOutcome::Put { .. }), "cold node must be PUT to");
+            let put = freenet::local_node::put_contract_with_params(
+                &mut executor,
+                TIMELINE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                TIMELINE_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            assert!(put.is_ok(), "cold node must be PUT to");
 
             // Startup with nothing queued: nothing may be removed.
             let kept = apply_retired_contracts_at_startup_on(
@@ -5825,24 +6326,22 @@ mod tests {
             .await;
             let state_after = freenet::local_node::get_contract_state(
                 &mut executor,
-                TIMELINE_CONTRACT_ID,
+                &instance_id,
             )
             .await;
             let still_hosted =
-                freenet::local_node::contract_is_hosted(&mut executor, TIMELINE_CONTRACT_ID)
-                    .await;
+                freenet::local_node::contract_is_hosted(&mut executor, &instance_id).await;
 
-            // A queued id OUTSIDE the retired list (the current contract) is
+            // A queued id OUTSIDE the retired list (the live chunk contract) is
             // rejected and its state stays intact.
             let rejected = apply_retired_contracts_at_startup_on(
                 &mut executor,
-                &[TIMELINE_CONTRACT_ID.to_string()],
+                std::slice::from_ref(&instance_id),
                 RETIRED_TIMELINE_CONTRACT_IDS,
             )
             .await;
             let still_hosted_after_reject =
-                freenet::local_node::contract_is_hosted(&mut executor, TIMELINE_CONTRACT_ID)
-                    .await;
+                freenet::local_node::contract_is_hosted(&mut executor, &instance_id).await;
 
             (kept, state_after, still_hosted, rejected, still_hosted_after_reject)
         });
@@ -5869,7 +6368,7 @@ mod tests {
 
         assert!(rejected.purged.is_empty());
         assert_eq!(rejected.failed.len(), 1);
-        assert_eq!(rejected.failed[0].0, TIMELINE_CONTRACT_ID);
+        assert_eq!(rejected.failed[0].0, instance_id);
         assert_eq!(still_hosted_after_reject, Ok(true));
     }
 
@@ -5937,7 +6436,9 @@ mod tests {
         write_pending_purges(&dirs, &[]).expect("clearing must succeed");
 
         // Real executor: a queued purge (test-injected allow list containing the
-        // hosted timeline id) removes the instance; a non-allowed id is rejected.
+        // hosted chunk id) removes the instance; a non-allowed id is rejected.
+        let parameters = test_chunk_parameters();
+        let instance_id = test_chunk_instance_id();
         let (outcome, hosted_after) = tauri::async_runtime::block_on(async {
             let mut args = ConfigArgs::default();
             args.mode = Some(OperationMode::Local);
@@ -5952,27 +6453,32 @@ mod tests {
                     .await
                     .expect("local executor must build");
 
-            let put = host_timeline_contract_on(&mut executor).await;
-            assert!(matches!(put, HostOutcome::Put { .. }), "cold node must be PUT to");
+            let put = freenet::local_node::put_contract_with_params(
+                &mut executor,
+                TIMELINE_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                TIMELINE_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            assert!(put.is_ok(), "cold node must be PUT to");
 
             let outcome = apply_retired_contracts_at_startup_on(
                 &mut executor,
                 &[
-                    TIMELINE_CONTRACT_ID.to_string(),
+                    instance_id.to_string(),
                     RETIRED_TIMELINE_CONTRACT_IDS[0].to_string(),
                 ],
-                &[TIMELINE_CONTRACT_ID],
+                &[instance_id.as_str()],
             )
             .await;
             let hosted_after =
-                freenet::local_node::contract_is_hosted(&mut executor, TIMELINE_CONTRACT_ID)
-                    .await;
+                freenet::local_node::contract_is_hosted(&mut executor, &instance_id).await;
             (outcome, hosted_after)
         });
 
         let _ = std::fs::remove_dir_all(&root);
 
-        assert_eq!(outcome.purged, vec![(TIMELINE_CONTRACT_ID.to_string(), true)]);
+        assert_eq!(outcome.purged, vec![(instance_id.to_string(), true)]);
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].0, RETIRED_TIMELINE_CONTRACT_IDS[0]);
         assert_eq!(hosted_after, Ok(false));
@@ -6008,6 +6514,7 @@ mod tests {
             None,
             "",
             1_730_000_000_001,
+            &["a".repeat(64)],
         )
         .expect("v1 must sign");
         let v2 = crate::freenet_identity::sign_profile_with_seed(
@@ -6019,6 +6526,7 @@ mod tests {
             None,
             "",
             1_730_000_000_002,
+            &["a".repeat(64), "b".repeat(64)],
         )
         .expect("v2 must sign");
         let v1_bytes = serde_json::to_vec(&v1).expect("v1 must encode");
@@ -6941,9 +7449,10 @@ mod tests {
             "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6",
             "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM",
             "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX",
+            // The pre-chunk pinned default (now a migration source).
+            "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j",
         ] {
             assert!(RETIRED_TIMELINE_CONTRACT_IDS.contains(&id), "{id}");
-            assert_ne!(id, TIMELINE_CONTRACT_ID);
         }
     }
 
@@ -7041,18 +7550,20 @@ mod tests {
         assert!(remaining_purge_ids(&[], &[a.clone()], &[a]).is_empty());
     }
 
-    /// Command-level purge guard: only retired ids are accepted; the current
-    /// contract and unknown ids are refused before any queue file is written.
+    /// Command-level purge guard: only retired ids are accepted; unknown ids
+    /// (including any live chunk contract id) are refused before any queue file
+    /// is written.
     #[test]
     fn ensure_retireable_contract_refuses_current_and_unknown_ids() {
-        assert!(ensure_retireable_contract(TIMELINE_CONTRACT_ID).is_err());
         assert!(ensure_retireable_contract("").is_err());
         assert!(ensure_retireable_contract("not-a-retired-id").is_err());
         assert!(ensure_retireable_contract("E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu").is_ok());
         for id in RETIRED_TIMELINE_CONTRACT_IDS {
             assert!(ensure_retireable_contract(id).is_ok(), "{id}");
-            assert_ne!(*id, TIMELINE_CONTRACT_ID);
         }
+        // A live chunk contract (keyed by its label) is never retireable.
+        #[cfg(entei_freenet_contract_wasm)]
+        assert!(ensure_retireable_contract(&test_chunk_instance_id()).is_err());
     }
 
     /// `merge_gateway_entries` caps the TOTAL at [`GATEWAY_LIST_MAX`] even when
@@ -7070,226 +7581,6 @@ mod tests {
         let merged = merge_gateway_entries(&primary, &discovered);
         assert_eq!(merged.len(), GATEWAY_LIST_MAX);
         assert_eq!(merged, primary[..GATEWAY_LIST_MAX].to_vec());
-    }
-
-    /* -------------------------------------------------------------------- */
-    /* Presence contract wiring (docs FREENET_ACTIVITY_AND_DECAY.md §2)     */
-    /* -------------------------------------------------------------------- */
-
-    /// The test author seed `[0x11; 32]` pinned across the contract READMEs.
-    const PRESENCE_TEST_AUTHOR_ID: &str = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
-    const PRESENCE_TEST_INSTANCE_ID: &str = "4GJtXkj24WaavvyVbaeQb8iWzjz8z9wSUqCrV8auLCtE";
-
-    /// The test author's 32-byte identity id (presence / directory parameters).
-    fn presence_test_parameters() -> Vec<u8> {
-        use entei_freenet_presence_contract::{identity_id_for_keys, REQUIRED_ALGS};
-        use freenet_crypto::SigningKeySet;
-        let keys = SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS).unwrap();
-        identity_id_for_keys(&keys.verifying_keys())
-            .expect("identity id must derive")
-            .to_vec()
-    }
-
-    #[cfg(entei_presence_contract_wasm)]
-    #[test]
-    fn the_presence_wasm_derives_the_pinned_instance_id_and_put_parts() {
-        let parameters = presence_test_parameters();
-        let author_id = entei_freenet_presence_contract::base58_encode(&parameters);
-        assert_eq!(author_id, PRESENCE_TEST_AUTHOR_ID);
-        let id = presence_contract_id(&parameters).expect("the presence WASM is bundled");
-        assert_eq!(id, PRESENCE_TEST_INSTANCE_ID);
-        // A different author yields a different instance id.
-        let other = presence_contract_id(&[0x33u8; IDENTITY_ID_LEN]).expect("bundled");
-        assert_ne!(other, id);
-
-        assert_eq!(presence_contract_parameters(&author_id).unwrap(), parameters);
-        let (container, state) = contract_put_parts(
-            PRESENCE_CONTRACT_WASM.to_vec(),
-            parameters.clone(),
-            PRESENCE_INITIAL_STATE.to_vec(),
-            &id,
-        )
-        .expect("presence parts must build");
-        assert_eq!(container.key().id().to_string(), id);
-        assert_eq!(container.params().as_ref(), parameters.as_slice());
-        assert_eq!(state.as_ref(), b"null");
-
-        for bad in [
-            "",
-            "not base58!!",
-            &entei_freenet_presence_contract::base58_encode(&[0x11u8; 31]),
-        ] {
-            assert!(presence_contract_parameters(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    /// The full network PUT for presence carries the author's 32-byte
-    /// parameters and `subscribe: true` (first call per process; later calls
-    /// only send the lightweight `Subscribe`).
-    #[cfg(entei_presence_contract_wasm)]
-    #[test]
-    fn the_presence_put_always_sends_the_author_parameters_with_subscribe() {
-        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
-
-        let parameters = presence_test_parameters();
-        let id = presence_contract_id(&parameters).expect("bundled");
-        let (container, state) = contract_put_parts(
-            PRESENCE_CONTRACT_WASM.to_vec(),
-            parameters.clone(),
-            PRESENCE_INITIAL_STATE.to_vec(),
-            &id,
-        )
-        .expect("presence parts");
-        assert_eq!(container.key().id().to_string(), id);
-        assert_eq!(container.params().as_ref(), parameters.as_slice());
-        match contract_put_request(container, state) {
-            ClientRequest::ContractOp(ContractRequest::Put {
-                contract,
-                subscribe,
-                blocking_subscribe,
-                ..
-            }) => {
-                assert_eq!(contract.key().id().to_string(), id);
-                assert_eq!(contract.params().as_ref(), parameters.as_slice());
-                assert!(subscribe);
-                assert!(!blocking_subscribe);
-            }
-            other => panic!("expected a Put request, got {other:?}"),
-        }
-    }
-
-    /// End-to-end presence proof against a REAL local-mode executor and the
-    /// committed WASM: null initial state → signed presence accepted → replay
-    /// refused → newer version accepted, and every read back re-verifies with
-    /// `presence_is_valid`.
-    #[cfg(entei_presence_contract_wasm)]
-    #[test]
-    fn puts_a_presence_instance_then_accepts_only_newer_versions() {
-        use freenet::config::ConfigArgs;
-        use freenet::local_node::{get_contract_state, put_contract_with_params, update_contract};
-        use freenet::local_node::OperationMode;
-
-        const SEED: [u8; 32] = [0x11; 32];
-        let parameters = presence_test_parameters();
-        let instance_id = presence_contract_id(&parameters).expect("bundled");
-        let v1 = crate::freenet_identity::sign_presence_with_seed(&SEED, 1, 1_790_000_000_000)
-            .expect("presence v1 must sign");
-        let v2 = crate::freenet_identity::sign_presence_with_seed(&SEED, 2, 1_790_000_001_000)
-            .expect("presence v2 must sign");
-
-        let root = std::env::temp_dir().join(format!(
-            "entei-presence-e2e-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let dirs = NodeDirs::under(&root);
-        for dir in [&dirs.config, &dirs.data, &dirs.log] {
-            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
-        }
-
-        let outcome = tauri::async_runtime::block_on(async {
-            let mut args = ConfigArgs::default();
-            args.mode = Some(OperationMode::Local);
-            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-            args.ws_api.ws_api_port = Some(NODE_PORT);
-            args.config_paths.config_dir = Some(dirs.config.clone());
-            args.config_paths.data_dir = Some(dirs.data.clone());
-            args.config_paths.log_dir = Some(dirs.log.clone());
-            let config = args.build().await.expect("local config must build offline");
-            let mut executor =
-                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
-                    .await
-                    .expect("local executor must build");
-
-            let put = put_contract_with_params(
-                &mut executor,
-                PRESENCE_CONTRACT_WASM.to_vec(),
-                parameters.clone(),
-                PRESENCE_INITIAL_STATE.to_vec(),
-            )
-            .await;
-            let empty = get_contract_state(&mut executor, &instance_id).await;
-            let encode = |state: &entei_freenet_presence_contract::PresenceState| {
-                serde_json::to_vec(state).expect("encodes")
-            };
-
-            let first = update_contract(
-                &mut executor,
-                PRESENCE_CONTRACT_WASM.to_vec(),
-                parameters.clone(),
-                encode(&v1),
-            )
-            .await;
-            let after_first = get_contract_state(&mut executor, &instance_id).await;
-
-            let replay = update_contract(
-                &mut executor,
-                PRESENCE_CONTRACT_WASM.to_vec(),
-                parameters.clone(),
-                encode(&v1),
-            )
-            .await;
-            let after_replay = get_contract_state(&mut executor, &instance_id).await;
-
-            let second = update_contract(
-                &mut executor,
-                PRESENCE_CONTRACT_WASM.to_vec(),
-                parameters.clone(),
-                encode(&v2),
-            )
-            .await;
-            let after_second = get_contract_state(&mut executor, &instance_id).await;
-
-            (
-                put,
-                empty,
-                first,
-                after_first,
-                replay,
-                after_replay,
-                second,
-                after_second,
-            )
-        });
-
-        let _ = std::fs::remove_dir_all(&root);
-
-        let (put, empty, first, after_first, replay, after_replay, second, after_second) = outcome;
-
-        let decode = |bytes: Vec<u8>| -> Option<entei_freenet_presence_contract::PresenceState> {
-            serde_json::from_slice(&bytes).expect("state must decode")
-        };
-        let key = put.expect("the parameterised PUT must succeed");
-        assert_eq!(key.id().to_string(), instance_id);
-        assert_eq!(
-            decode(empty.expect("GET must succeed")),
-            None,
-            "an unpublished presence instance must read back as empty"
-        );
-        first.expect("the first presence must be accepted");
-        let stored_v1 = decode(after_first.expect("GET must succeed")).expect("must exist");
-        assert_eq!(stored_v1.version, 1);
-        assert!(entei_freenet_presence_contract::presence_is_valid(
-            &stored_v1,
-            &parameters
-        ));
-        assert!(
-            replay.is_err(),
-            "a same-version replay must be refused, got {replay:?}"
-        );
-        assert_eq!(
-            decode(after_replay.expect("GET must succeed")).map(|s| s.version),
-            Some(1),
-            "the stored presence must stay at version 1 after the replay"
-        );
-        second.expect("a strictly newer version must be accepted");
-        let stored_v2 = decode(after_second.expect("GET must succeed")).expect("must exist");
-        assert_eq!(stored_v2.version, 2);
-        assert!(entei_freenet_presence_contract::presence_is_valid(
-            &stored_v2,
-            &parameters
-        ));
     }
 
     /* -------------------------------------------------------------------- */
@@ -7317,11 +7608,20 @@ mod tests {
             // test identity signs as an ordinary co-admin (never the root key).
             admins: vec![ROOT_ADMIN_ID.to_string(), admin],
             timeline: DirectoryTimeline {
-                default: TIMELINE_CONTRACT_ID.to_string(),
-                shards: vec![
-                    "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC".to_string(),
-                    "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1".to_string(),
-                ],
+                // A live timeline chunk (the board/chunk generation replaced
+                // the pinned "default"; the directory contract still validates
+                // ids only, so any live instance id is a valid pointer).
+                default: {
+                    #[cfg(entei_freenet_contract_wasm)]
+                    {
+                        test_chunk_instance_id()
+                    }
+                    #[cfg(not(entei_freenet_contract_wasm))]
+                    {
+                        "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j".to_string()
+                    }
+                },
+                shards: vec![],
                 retired: vec!["AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6".to_string()],
             },
             presence: DirectoryPresence {

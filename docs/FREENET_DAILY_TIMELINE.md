@@ -1,19 +1,20 @@
 # Entei 日別タイムライン契約・プロフィール参照 設計
 
-状態: 設計（未実装）。`FREENET_ACTIVITY_AND_DECAY.md` の上位設計。
+状態: src-tauri 配線済み（chunk + Board + profile）。`FREENET_ACTIVITY_AND_DECAY.md` の上位設計。
 
 ## 0. 契約は単位だけの 3 つに集約
 
 1. **UserProfile 契約**（identity ごと）: プロフィール（画像/名前/@handle）＋ **presence（最終活動）を統合** ＋ History（自分の投稿・いいね・コメントの ID）＋ identity backup。
-   - presence は別契約にしない。UserProfile の更新時刻（`updated_at` / 署名時刻）をそのまま最終活動として使う。
+   - presence は別契約にしない。UserProfile の `updated_at` をそのまま最終活動として使う（publish 時は `max(now, 前値)` で時計巻き戻しでも過去に戻さない）。
+   - `history` は append-only（重複・空要素・縮小は契約が fail-closed）。
 2. **タイムライン契約**（1日1契約・UTC）: 本文テキストだけなので**大きくても良い**（シャード分割しない）。
 3. **案内板契約**（1本）: 日別タイムラインの作り方／プロフィールの code hash を指す。
 
 ## 1. 形（1日1契約・UTC）
 
-- **Board 契約**（UTC 日付ごと1本、parameters = `"YYYY-MM-DD"` UTC）: その日のタイムライン契約（チャンク）の一覧を持つ。
+- **Board 契約**（UTC 日付ごと1本、parameters = `"YYYY-MM-DD"` UTC）: その日のタイムライン契約（チャンク）の一覧を持つ。state `{chunks:[label...]}`、chunks は順序自由・重複拒否・形式と日付一致のみ・追記のみ・署名なし、10MiBEB1+brotli（旧JSONも読む）。
 - **タイムライン契約（チャンク）**（parameters = `"YYYY-MM-DD HH:MM:SS.MS"` 開始時刻つき）: 実際のレコードが入るところ。
-  - **上限は 10MiB**。超えたら新しいチャンク（`StartTime` をそのときの時刻にして）を**自動的に開始**し、Board に追記する。
+  - **上限は 10MiB**（state は `b"EB1"`+brotli、旧JSONも読む）。超えたら新しいチャンク（`StartTime` をそのときの時刻にして）を**自動的に開始**し、Board に追記する。
   - 0時（UTC）に Board と最初のチャンク（StartTime 00:00:00.000）を開始する（その日誰も投稿しなければ作られない）。
 - 端末の画面表示は**その端末のローカル時刻に変換**して見せる（契約キーは UTC 基準、表示だけ現地時間）。
 - 0時（UTC）に新しい日の契約へ切り替わる。**その日誰も投稿しなければその日の契約は作られない**。
@@ -23,6 +24,8 @@
 
 - 投稿・いいね・コメントはすべて**その人の UserProfile 契約の鍵（identity id）で署名**する。
 - レコードには **author（identity id）／名前／@handle** を全部埋める（誰が書いたか明明白白）。
+- レコードは `id/kind(post|reply|like)/author/name/handle/message/created_at/parent/reply_to_copy/pubkey/sig`。
+  署名ドメイン `entei timeline record v2`、`id` は全署名フィールドからの blake3。`reply` は `reply_to_copy.id == parent` 必須。
 - `author`（identity id）から **UserProfile 契約を引ける**（author_id → profile instance 導出は決定論的）。
   表示は「埋まった名前・handle」＋「UserProfile 契約の画像など」を参照。
   → **どの投稿・いいね・コメントからも本人のプロフィールへ戻れる**（トレース可能）。
@@ -59,6 +62,7 @@
 ## 5. 移行
 
 - 既存の1本のタイムライン契約（現行 `GhEZ…` と旧世代）の投稿は、**投稿の created_at（UTC日付）の日別契約へ振り分けて移行**する。
+  `GhEZ…` は retired 移行元リストに残し、`freenet_retired_contract_purge` でのみ（移行完了後に）削除する。
 
 ## 6. 残る元の決定
 

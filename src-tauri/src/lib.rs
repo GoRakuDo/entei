@@ -209,7 +209,7 @@ pub fn run() {
             freenet_identity::freenet_identity_unlock,
             freenet_identity::freenet_identity_lock,
             freenet_identity::freenet_timeline_sign_post,
-            freenet_identity::freenet_timeline_sign_like_set,
+            freenet_identity::freenet_timeline_sign_like,
             // Profile contract (docs §10.5): the instance id for any identity
             // (JS has no blake3) and the signer for this device's own profile.
             // `freenet_profile_publish` SIGNS ONLY — the web layer sends the
@@ -242,17 +242,9 @@ pub fn run() {
             // signed state over its one WebSocket client.
             freenet_identity::freenet_person_instance_id,
             freenet_identity::freenet_person_sign_bundle,
-            // Presence contract (docs FREENET_ACTIVITY_AND_DECAY.md §2): one
-            // last-write-wins presence record per identity. `freenet_presence_sign`
-            // signs with the unlocked identity (author = own identity id) and
-            // re-verifies with the contract's own `presence_is_valid`;
-            // `freenet_presence_instance_id` derives the per-author instance id
-            // (JS has no blake3) and `freenet_node::freenet_presence_contract_put`
-            // hosts it over the running node's loopback API (first call per
-            // process: full PUT; later calls: lightweight re-subscribe).
-            freenet_identity::freenet_presence_sign,
-            freenet_identity::freenet_presence_instance_id,
-            freenet_node::freenet_presence_contract_put,
+            // Presence no longer has its own contract (docs
+            // FREENET_DAILY_TIMELINE.md §0): presence is the profile's
+            // `updated_at`, so nothing is hosted or signed for it here.
             // Directory (案内板) contract (docs FREENET_ACTIVITY_AND_DECAY.md §0):
             // one fixed-key bulletin board. `freenet_directory_get` returns its
             // state ONLY after `directory_is_valid` accepts it (JS never
@@ -262,16 +254,24 @@ pub fn run() {
             // deliberately no signing command.
             freenet_node::freenet_directory_get,
             freenet_node::freenet_directory_contract_put,
-            // Network PUT of the timeline contract over the running node's
-            // loopback client API. Startup seeding only PUTs into the local
-            // store, so publishes hit BROADCAST_NO_TARGETS and other devices
-            // read an empty timeline. Idempotent (GET-success skips the PUT),
+            // Network PUT of one timeline CHUNK contract over the running
+            // node's loopback client API. The chunk is addressed by its
+            // `YYYY-MM-DD HH:MM:SS.MS` label (parameters). Idempotent (first
+            // call per process: full PUT; later: lightweight re-subscribe),
             // fail-soft (trace + `error` field, never blocks the UI).
             freenet_node::freenet_timeline_contract_put,
-            // Timeline shard instance id for an arbitrary shard label
-            // (base58(BLAKE3(code_hash ‖ parameters))); lets the web layer
-            // address shards beyond its pinned ""/"0"/"1" map.
-            freenet_node::freenet_timeline_shard_id,
+            // Timeline chunk instance id for a chunk label
+            // (`base58(BLAKE3(code_hash ‖ parameters))`); JS has no blake3.
+            freenet_node::freenet_timeline_chunk_contract_id,
+            // Decode a chunk's stored state bytes (`EB1` + brotli JSON, or
+            // legacy JSON) to its JSON text; browsers have no brotli decoder.
+            freenet_node::freenet_timeline_state_decode,
+            // Per-day Board contract (the append-only list of chunk labels):
+            // instance id for a `YYYY-MM-DD` date, network PUT, and the chunk
+            // append (`Update` delta) command.
+            freenet_node::freenet_timeline_board_contract_id,
+            freenet_node::freenet_timeline_board_contract_put,
+            freenet_node::freenet_timeline_board_append_chunks,
             // Host the device identity's profile + person instances in the
             // RUNNING node after create/unlock (startup hosting only sees an
             // identity that already existed). Idempotent; web calls it from

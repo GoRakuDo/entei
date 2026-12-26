@@ -30,10 +30,10 @@ fn main() {
         "freenet person contract",
     );
     embed_freenet_contract(
-        "entei_presence_contract.wasm",
-        "crates/entei-freenet-presence-contract/wasm/entei_presence_contract.wasm",
-        "entei_presence_contract_wasm",
-        "freenet presence contract",
+        "entei_timeline_board_contract.wasm",
+        "crates/entei-freenet-timeline-board-contract/wasm/entei_timeline_board_contract.wasm",
+        "entei_timeline_board_contract_wasm",
+        "freenet timeline board contract",
     );
     embed_freenet_contract(
         "entei_directory_contract.wasm",
