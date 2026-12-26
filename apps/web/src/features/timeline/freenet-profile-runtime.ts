@@ -604,14 +604,23 @@ export function serializeProfileSync<T>(run: () => Promise<T>): Promise<T> {
  * box is the source of truth, so the profile-contract hydration (legacy mirror)
  * must not overwrite it afterwards.
  */
-let bundleProfileApplied = false;
+let bundleProfileAppliedAuthorId: string | null = null;
 
-export function noteBundleProfileApplied(): void {
-  bundleProfileApplied = true;
+export function noteBundleProfileApplied(authorId: string): void {
+  bundleProfileAppliedAuthorId = authorId.length > 0 ? authorId : null;
 }
 
-export function hasAppliedBundleProfile(): boolean {
-  return bundleProfileApplied;
+/**
+ * Whether a person box profile was already applied for THIS identity in this
+ * session. Bound to the author id: restoring another identity in the same
+ * session must not skip its own profile hydration.
+ */
+export function hasAppliedBundleProfile(authorId: string | null): boolean {
+  return (
+    bundleProfileAppliedAuthorId !== null &&
+    authorId !== null &&
+    bundleProfileAppliedAuthorId === authorId
+  );
 }
 
 /**
@@ -631,18 +640,10 @@ async function hydrateLocalProfileFromFreenetNow(
   authorId?: string | null,
 ): Promise<boolean> {
   if (!profileRuntimeAvailable() || !isTauri()) return false;
-  // The person box (source of truth) was already applied this session: the
-  // profile contract is a legacy mirror and must not roll it back.
-  if (hasAppliedBundleProfile()) {
-    trace('profile', 'freenet_profile_hydration_skipped_bundle', {
-      authorId: authorId ?? null,
-    });
-    return false;
-  }
   try {
     // Unpublished local edits win over a cache-first account value: try to
-    // publish them once instead of rolling them back. If the retry fails
-    // (offline), skip hydration for this pass and keep the edits protected.
+    // publish them once instead of rolling them back. This runs BEFORE the
+    // box-applied skip so a dirty profile is always flushed.
     if (hasUnpublishedLocalProfileChanges()) {
       const published = await retryUnpublishedLocalProfile();
       if (!published) {
@@ -652,11 +653,21 @@ async function hydrateLocalProfileFromFreenetNow(
         return false;
       }
     }
+    const resolvedAuthorId =
+      authorId !== undefined
+        ? authorId
+        : ((await fetchFreenetIdentityStatus())?.authorId ?? null);
+    // The person box (source of truth) was already applied for this identity
+    // this session: the profile contract is a legacy mirror and must not roll
+    // it back. A different identity resolves freshly.
+    if (hasAppliedBundleProfile(resolvedAuthorId)) {
+      trace('profile', 'freenet_profile_hydration_skipped_bundle', {
+        authorId: resolvedAuthorId,
+      });
+      return false;
+    }
     return await hydrateOwnLocalProfile({
-      readOwnAuthorId: async () =>
-        authorId !== undefined
-          ? authorId
-          : ((await fetchFreenetIdentityStatus())?.authorId ?? null),
+      readOwnAuthorId: async () => resolvedAuthorId,
       resolveOwnDisplay: async (id) => {
         const display = (await loadFeedProfiles([id])).get(id) ?? null;
         if (display === null) return null;

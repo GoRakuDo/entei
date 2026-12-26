@@ -75,6 +75,9 @@ export const FREENET_PROFILE_MAX_AVATAR_BYTES = FREENET_MAX_AVATAR_BYTES;
 /** How long a cached profile is used without asking the node again. */
 export const FREENET_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
 
+/** Per-request ceiling for one GET/UPDATE on the shared WS transport. */
+export const FREENET_PROFILE_REQUEST_TIMEOUT_MS = 30_000;
+
 /** A profile exactly as the contract stores it. */
 export interface FreenetProfile {
   /** Monotonic revision: an update is accepted only if this strictly increases. */
@@ -646,7 +649,7 @@ export class FreenetProfileClient {
         return null;
       }
       try {
-        const value = await run(api);
+        const value = await this.withRequestTimeout(run(api));
         trace('profile', `freenet_ws_${op}`, {
           ok: true,
           ms: Date.now() - startedAt,
@@ -666,6 +669,28 @@ export class FreenetProfileClient {
       () => undefined,
     );
     return step;
+  }
+
+  /**
+   * One request must not wedge the serialized queue forever: a silent stdlib
+   * promise (a node that never answers) is rejected at the request ceiling, so
+   * later GETs/UPDATEs still get a turn instead of hanging for the session.
+   */
+  private async withRequestTimeout<T>(request: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        request,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('request timeout')),
+            FREENET_PROFILE_REQUEST_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   /**

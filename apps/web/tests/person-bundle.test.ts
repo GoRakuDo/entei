@@ -37,6 +37,10 @@ import {
   type PersonBundleState,
 } from '@/features/timeline/person-bundle';
 import type { FreenetProfileConnection } from '@/features/timeline/freenet-profile';
+import {
+  hasAppliedBundleProfile,
+  noteBundleProfileApplied,
+} from '@/features/timeline/freenet-profile-runtime';
 import type { FreenetPost } from '@/features/timeline/freenet-timeline';
 
 const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
@@ -376,14 +380,15 @@ describe('applyOwnPersonBundle (GET → reflect)', () => {
     expect(handles).toEqual([[AUTHOR, '@yosia']]);
     expect(recorded).toEqual([3]);
     // Reflection-only: no pubkey/sig (it is NOT a v3 LikeSet).
+    expect(applied.stale).toBe(false);
     expect(applied.likes).toEqual({
       author: AUTHOR,
       liked_post_ids: [POST_ID_A],
       updated_at: 1_730_000_000_000,
       bundle_version: 3,
     });
-    expect('sig' in applied.likes).toBe(false);
-    expect('pubkey' in applied.likes).toBe(false);
+    expect(applied.likes !== null && 'sig' in applied.likes).toBe(false);
+    expect(applied.likes !== null && 'pubkey' in applied.likes).toBe(false);
     expect(applied.posts).toEqual(bundleToFreenetPosts(bundle()));
     expect(events).toContain('person_bundle_profile_applied');
   });
@@ -466,15 +471,19 @@ describe('applyOwnPersonBundle (GET → reflect)', () => {
     expect(update?.username).toBe('yosia');
   });
 
-  it('skips profile and handle pin for a stale bundle, still reflecting likes/posts', () => {
-    const { deps, profiles, handles, events } = applyDeps({ isStaleBundle: () => true });
+  it('skips EVERYTHING for a stale bundle (profile, pin, likes, posts)', () => {
+    const { deps, profiles, handles, recorded, events } = applyDeps({
+      isStaleBundle: () => true,
+    });
     const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
     expect(applied.appliedProfile).toBe(false);
+    expect(applied.stale).toBe(true);
+    expect(applied.likes).toBeNull();
+    expect(applied.posts).toEqual([]);
     expect(profiles).toEqual([]);
     expect(handles).toEqual([]);
-    expect(events).toContain('person_bundle_profile_skipped_stale');
-    expect(applied.likes.liked_post_ids).toEqual([POST_ID_A]);
-    expect(applied.posts).toHaveLength(1);
+    expect(recorded).toEqual([]);
+    expect(events).toContain('person_bundle_skipped_stale');
   });
 
   it('keeps unpublished local edits and still reflects likes/posts', () => {
@@ -485,7 +494,8 @@ describe('applyOwnPersonBundle (GET → reflect)', () => {
     expect(profiles).toEqual([]);
     expect(applied.appliedProfile).toBe(false);
     expect(events).toContain('person_bundle_profile_skipped_unpublished');
-    expect(applied.likes.liked_post_ids).toEqual([POST_ID_A]);
+    expect(applied.stale).toBe(false);
+    expect(applied.likes?.liked_post_ids).toEqual([POST_ID_A]);
     expect(applied.posts).toHaveLength(1);
   });
 });
@@ -792,5 +802,15 @@ describe('PersonBundleClient', () => {
     expect(await client.getBundleState(INSTANCE)).toEqual({ ok: false });
     expect(await client.getBundle(INSTANCE)).toBeNull();
     expect(await client.publishBundle(INSTANCE, bundle())).toBe(false);
+  });
+});
+
+describe('bundle-applied skip (profile hydration)', () => {
+  it('is bound to the author id, so another identity restored in the same session is not skipped', () => {
+    expect(hasAppliedBundleProfile(AUTHOR)).toBe(false);
+    noteBundleProfileApplied(AUTHOR);
+    expect(hasAppliedBundleProfile(AUTHOR)).toBe(true);
+    expect(hasAppliedBundleProfile('another-author')).toBe(false);
+    expect(hasAppliedBundleProfile(null)).toBe(false);
   });
 });

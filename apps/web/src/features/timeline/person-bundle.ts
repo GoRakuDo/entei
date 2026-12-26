@@ -610,8 +610,14 @@ export interface PersonBundleApplyDeps {
 
 export interface PersonBundleApplyResult {
   appliedProfile: boolean;
-  /** Reflection-only likes view (not a v3 LikeSet — see [`BundleLikesView`]). */
-  likes: BundleLikesView;
+  /**
+   * True when the bundle was older than a newer local publish/apply: EVERYTHING
+   * (profile, handle pin, likes and posts) is skipped so a stale box cannot roll
+   * back the local state, not just the profile.
+   */
+  stale: boolean;
+  /** Reflection-only likes view; `null` when stale (nothing to adopt). */
+  likes: BundleLikesView | null;
   posts: FreenetPost[];
 }
 
@@ -619,20 +625,25 @@ export interface PersonBundleApplyResult {
  * Reflect one verified bundle into local state (docs §10.16 Web wiring):
  * profile → local hydration (freshness + stale guards shared with the profile
  * path), likes → reflection-only view, posts → remote feed merge.
+ *
+ * A STALE bundle (older than a newer local publish/apply) is skipped wholesale:
+ * a stale GET must not resurrect old likes or posts either.
  */
 export function applyOwnPersonBundle(
   bundle: PersonBundleState,
   authorId: string,
   deps: PersonBundleApplyDeps,
 ): PersonBundleApplyResult {
-  let appliedProfile = false;
-  if (deps.hasUnpublishedLocalEdits()) {
-    deps.trace('person_bundle_profile_skipped_unpublished', { authorId });
-  } else if (deps.isStaleBundle(bundle)) {
-    deps.trace('person_bundle_profile_skipped_stale', {
+  if (deps.isStaleBundle(bundle)) {
+    deps.trace('person_bundle_skipped_stale', {
       authorId,
       bundleVersion: bundle.bundle_version,
     });
+    return { appliedProfile: false, stale: true, likes: null, posts: [] };
+  }
+  let appliedProfile = false;
+  if (deps.hasUnpublishedLocalEdits()) {
+    deps.trace('person_bundle_profile_skipped_unpublished', { authorId });
   } else {
     const update = bundleProfileUpdate(bundle, {
       localAvatarEditedAt: deps.localAvatarEditedAt,
@@ -653,6 +664,7 @@ export function applyOwnPersonBundle(
   }
   return {
     appliedProfile,
+    stale: false,
     likes: bundleLikesView(bundle, authorId),
     posts: bundleToFreenetPosts(bundle),
   };

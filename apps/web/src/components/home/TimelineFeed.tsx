@@ -686,10 +686,27 @@ export default function TimelineFeed({
 
   // Keep the person-bundle runtime supplied with this identity's current own
   // liked ids (own winning LikeSet wins over the legacy store), so a profile
-  // save never publishes an empty/stale like list into the box.
+  // save never publishes an empty/stale like list into the box. Never note
+  // an EMPTY list before a real source is loaded: the mount-render moment
+  // (likes/likeSets still empty) must not erase the box's likes.
   useEffect(() => {
-    noteOwnLikedPostIds(ownLikedPostIds());
-  }, [likeSets, likedIds, canonicalIds, bundleLikes, author?.authorId, ownLikedPostIds]);
+    const selfAuthorId = author?.authorId;
+    if (!selfAuthorId) return;
+    const ownSet = resolveWinningLikeSets(likeSets).find(
+      (item) => item.author === selfAuthorId,
+    );
+    if (ownSet !== undefined) {
+      noteOwnLikedPostIds(ownSet.liked_post_ids);
+      return;
+    }
+    if (bundleLikes !== null) {
+      noteOwnLikedPostIds(bundleLikes.liked_post_ids);
+      return;
+    }
+    if (likedIds.length > 0) {
+      noteOwnLikedPostIds(canonicalLegacyLikeIds(likedIds, canonicalIds));
+    }
+  }, [likeSets, likedIds, canonicalIds, bundleLikes, author?.authorId]);
 
   /** Remember a local-row id → canonical post id mapping (state + storage). */
   const rememberCanonical = useCallback(
@@ -844,6 +861,11 @@ export default function TimelineFeed({
     [adoptLikeSets, resolveProfiles, resolveAvatars],
   );
 
+  // A different identity must never inherit the previous one's box likes.
+  useEffect(() => {
+    setBundleLikes(null);
+  }, [author?.authorId]);
+
   // Person box (docs §10.16): on Home mount / identity arrival, GET the own
   // box and reflect it into the feed — likes as a reflection-only view, posts
   // as remote posts (the profile part is applied inside `syncOwnPersonBundle`).
@@ -852,7 +874,8 @@ export default function TimelineFeed({
     if (!authorId) return;
     void syncOwnPersonBundle(authorId)
       .then((applied) => {
-        if (applied === null) return;
+        // A stale box is skipped wholesale (likes are null, posts empty).
+        if (applied === null || applied.stale || applied.likes === null) return;
         setBundleLikes(applied.likes);
         if (applied.posts.length > 0) adoptRemotePosts(applied.posts);
       })

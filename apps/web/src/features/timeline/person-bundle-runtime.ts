@@ -450,11 +450,14 @@ export async function syncOwnPersonBundle(
           updateIdentityHandle(id, handle);
         },
         recordAppliedBundle: () => {
-          noteBundleProfileApplied();
+          noteBundleProfileApplied(result.authorId as string);
         },
         trace: (event, data) => trace('profile', event, data ?? {}),
       });
-      noteOwnLikedPostIds(applied.likes.liked_post_ids);
+      // A stale bundle returns `likes: null`; never adopt its likes either.
+      if (applied.likes !== null) {
+        noteOwnLikedPostIds(applied.likes.liked_post_ids);
+      }
       return applied;
     } catch (error) {
       trace('profile', 'person_bundle_sync_unexpected', {
