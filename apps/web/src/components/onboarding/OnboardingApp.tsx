@@ -79,12 +79,14 @@ import {
   PROFILE_STORAGE_KEY,
   createInitialProfile,
   deriveProfileUsername,
+  hasUnpublishedLocalProfileChanges,
   isPlaceholderProfileName,
+  localAvatarEditedAt,
   normalizeProfileUsername,
   readLocalProfile,
+  restoreLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
-  writeLocalProfile,
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
 import {
@@ -135,6 +137,10 @@ interface LocalProfileWriteSnapshot {
   /** Whether a profile was already persisted BEFORE the attempt. */
   stored: boolean;
   profile: LocalProfile;
+  /** Unpublished-edits marker before the attempt. */
+  dirty: boolean;
+  /** Last local avatar edit timestamp before the attempt. */
+  avatarEditedAt: number;
   handleStorage: string | null;
 }
 
@@ -153,6 +159,8 @@ function snapshotLocalProfileWrite(): LocalProfileWriteSnapshot {
   return {
     stored,
     profile: stored ? readLocalProfile() : createInitialProfile(),
+    dirty: hasUnpublishedLocalProfileChanges(),
+    avatarEditedAt: localAvatarEditedAt(),
     handleStorage: readIdentityHandleStorage(),
   };
 }
@@ -653,17 +661,16 @@ export function OnboardingApp({
             const outcome = await claimFreenetHandle(saved.username);
             if (outcome.status === 'taken') {
               if (snapshot !== null) {
-                if (snapshot.stored) {
-                  writeLocalProfile(snapshot.profile);
-                } else {
-                  // Nothing was stored before this attempt: drop the row this
-                  // attempt wrote instead of persisting an empty profile.
-                  try {
-                    localStorage.removeItem(PROFILE_STORAGE_KEY);
-                  } catch {
-                    // Storage unavailable: nothing was persisted to roll back.
-                  }
-                }
+                // One rollback path (`restoreLocalProfile`): restores the local
+                // cache AND the durable SQLite `user_profile` row (it is what
+                // `loadLocalProfile` reads next launch), and puts the dirty /
+                // avatar-edit markers back. With nothing stored before the
+                // attempt, the target is the initial (empty) profile so the
+                // taken handle cannot survive in SQLite either.
+                restoreLocalProfile(snapshot.profile, {
+                  dirty: snapshot.dirty,
+                  avatarEditedAt: snapshot.avatarEditedAt,
+                });
                 restoreIdentityHandleStorage(snapshot.handleStorage);
               }
               setFieldError('username');

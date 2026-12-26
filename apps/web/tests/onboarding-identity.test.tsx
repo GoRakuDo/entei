@@ -15,6 +15,7 @@ import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
 import {
   PROFILE_STORAGE_KEY,
   PROFILE_SYNC_STORAGE_KEY,
+  hasUnpublishedLocalProfileChanges,
   readLocalProfile,
   setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
@@ -1483,6 +1484,7 @@ describe('onboarding identity (desktop Tauri)', () => {
 
   it('reuses the identity created by a failed taken attempt when the reader retries with another handle', async () => {
     let created = false;
+    const profileUpserts: Array<Record<string, unknown>> = [];
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => (created ? STATUS : MISSING),
@@ -1491,6 +1493,10 @@ describe('onboarding identity (desktop Tauri)', () => {
         return STATUS;
       },
       ...ACCOUNT_PROFILE_HANDLERS,
+      'plugin:database|db_upsert_profile': (args) => {
+        profileUpserts.push(args.profile as Record<string, unknown>);
+        return null;
+      },
     });
     let attempt = 0;
     handleRuntime.claimFreenetHandle.mockImplementation(async (handle: string) => {
@@ -1518,11 +1524,18 @@ describe('onboarding identity (desktop Tauri)', () => {
       expect(screen.getByLabelText('ユーザー名は既に使用されています')).toBeInTheDocument(),
     );
     expect(navigate).not.toHaveBeenCalled();
-    // Rolled back: the lost handle is NOT pinned or left in the local profile,
-    // and nothing was stored before the attempt, so the row is removed (no
-    // empty profile is persisted as a rollback artefact).
+    // Rolled back through `restoreLocalProfile`: the lost handle is NOT pinned,
+    // the local profile holds the initial (empty) state, and the durable SQLite
+    // row was restored too — so `loadLocalProfile` next launch cannot revive
+    // the taken handle.
     expect(readIdentityHandle(STATUS.authorId)).toBeNull();
-    expect(localStorage.getItem(PROFILE_STORAGE_KEY)).toBeNull();
+    expect(readLocalProfile().username).not.toBe('agent');
+    expect(readLocalProfile().name).toBe('');
+    const lastUpsert = profileUpserts.at(-1);
+    expect(lastUpsert?.handle).not.toBe('@agent');
+    expect(lastUpsert?.displayName).toBe('');
+    // The dirty marker is back to what it was before the attempt (initial state).
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
 
     // Retry with another handle: the identity already exists and must be
     // reused (a second create would be refused by Rust and trap the reader).
