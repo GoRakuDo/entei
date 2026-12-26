@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 publish = false
-description = "Entei Freenet timeline contract - convergent, server-less post grow-set (MAX 200)"
+description = "Entei Freenet timeline chunk contract - EB1/brotli-compressed append-only post/reply/like records"
 license = "Unlicense"
 repository = "https://github.com/GoRakuDo/entei"
 

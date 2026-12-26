@@ -75,7 +75,16 @@ fn unsigned_record(
 ) -> TimelineRecord {
     let author = author_of(keys);
     let parent_text = parent.unwrap_or("");
-    let id = canonical_record_id(kind, &author, created_at, parent_text, message);
+    let id = canonical_record_id(
+        kind,
+        &author,
+        name,
+        handle,
+        message,
+        created_at,
+        parent_text,
+        reply_to_copy.as_ref(),
+    );
     TimelineRecord {
         id,
         kind,
@@ -238,43 +247,68 @@ fn base58_matches_the_bitcoin_test_vectors() {
 }
 
 #[test]
-fn canonical_record_id_commits_to_kind_author_time_parent_and_message() {
-    let base = canonical_record_id(RecordKind::Post, "author", 1_700_000_000_000, "", "hello");
+fn canonical_record_id_commits_to_every_signed_field() {
+    let id = |kind, author, name, handle, message, created_at, parent, copy: Option<&ReplyToCopy>| {
+        canonical_record_id(kind, author, name, handle, message, created_at, parent, copy)
+    };
+    let base = id(
+        RecordKind::Post,
+        "author",
+        "Name",
+        "@h",
+        "hello",
+        1_700_000_000_000,
+        "",
+        None,
+    );
     assert_eq!(base.len(), MAX_ID_BYTES);
     assert!(base.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
 
+    assert_ne!(base, id(RecordKind::Post, "author", "Name", "@h", "hello", 1_700_000_000_001, "", None));
+    assert_ne!(base, id(RecordKind::Post, "other", "Name", "@h", "hello", 1_700_000_000_000, "", None));
+    assert_ne!(base, id(RecordKind::Post, "author", "Name", "@h", "other", 1_700_000_000_000, "", None));
+    assert_ne!(base, id(RecordKind::Post, "author", "OtherName", "@h", "hello", 1_700_000_000_000, "", None));
+    assert_ne!(base, id(RecordKind::Post, "author", "Name", "@other", "hello", 1_700_000_000_000, "", None));
     assert_ne!(
         base,
-        canonical_record_id(RecordKind::Post, "author", 1_700_000_000_001, "", "hello")
-    );
-    assert_ne!(
-        base,
-        canonical_record_id(RecordKind::Post, "other", 1_700_000_000_000, "", "hello")
-    );
-    assert_ne!(
-        base,
-        canonical_record_id(RecordKind::Post, "author", 1_700_000_000_000, "", "other")
-    );
-    assert_ne!(
-        base,
-        canonical_record_id(RecordKind::Reply, "author", 1_700_000_000_000, "", "hello"),
+        id(RecordKind::Reply, "author", "Name", "@h", "hello", 1_700_000_000_000, "", None),
         "kind is committed"
     );
+
     let parent = canonical_hex_id(7);
     assert_ne!(
-        canonical_record_id(RecordKind::Post, "author", 1_700_000_000_000, &parent, "like"),
-        canonical_record_id(RecordKind::Like, "author", 1_700_000_000_000, &parent, "like"),
+        id(RecordKind::Post, "author", "Name", "@h", "like", 1_700_000_000_000, &parent, None),
+        id(RecordKind::Like, "author", "Name", "@h", "like", 1_700_000_000_000, &parent, None),
         "like id commits to kind and parent"
     );
+    let parent8 = canonical_hex_id(8);
     assert_ne!(
-        canonical_record_id(RecordKind::Like, "author", 1_700_000_000_000, &parent, "like"),
-        canonical_record_id(
-            RecordKind::Like,
-            "author",
-            1_700_000_000_000,
-            &canonical_hex_id(8),
-            "like"
-        )
+        id(RecordKind::Like, "author", "Name", "@h", "like", 1_700_000_000_000, &parent, None),
+        id(RecordKind::Like, "author", "Name", "@h", "like", 1_700_000_000_000, &parent8, None)
+    );
+
+    // reply_to_copy is committed to the id too.
+    let copy_a = ReplyToCopy {
+        id: parent.clone(),
+        author: "pa".to_string(),
+        name: "Parent".to_string(),
+        handle: "@p".to_string(),
+        message: "parent text".to_string(),
+        created_at: 123,
+    };
+    let mut copy_b = copy_a.clone();
+    copy_b.message = "different parent text".to_string();
+    assert_ne!(
+        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_a)),
+        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_b)),
+        "reply_to_copy is committed to the id"
+    );
+    // Same copy with/without whitespace/name changes also forks.
+    let mut copy_c = copy_a.clone();
+    copy_c.created_at = 124;
+    assert_ne!(
+        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_a)),
+        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_c)),
     );
 }
 
@@ -449,11 +483,14 @@ fn another_seed_cannot_claim_someone_elses_author() {
     let mut forged = signed_post(&attacker, 1_700_000_000_000, "forged");
     forged.author = author_of(&victim);
     forged.id = canonical_record_id(
-        RecordKind::Post,
+        forged.kind,
         &forged.author,
+        &forged.name,
+        &forged.handle,
+        &forged.message,
         forged.created_at,
         "",
-        &forged.message,
+        None,
     );
     assert!(apply_rejects(&forged));
 }
@@ -473,6 +510,16 @@ fn a_valid_signature_over_a_wrong_author_id_is_rejected() {
         None,
     );
     unsigned.author = other;
+    unsigned.id = canonical_record_id(
+        unsigned.kind,
+        &unsigned.author,
+        &unsigned.name,
+        &unsigned.handle,
+        &unsigned.message,
+        unsigned.created_at,
+        "",
+        None,
+    );
     let signed = sign_record(&keys, unsigned);
     assert!(apply_rejects(&signed), "author must be derived from pubkey");
 }
@@ -635,21 +682,30 @@ fn reply_requires_parent_and_well_formed_copy() {
 }
 
 #[test]
-fn reply_to_copy_is_shape_validated_only() {
+fn reply_to_copy_is_shape_validated_only_besides_id_matching_parent() {
     let keys = keyset(SEED_A);
     let parent = canonical_hex_id(42);
 
-    // Arbitrary copy whose id does not match `parent` and whose content refers
-    // to a parent that is not present anywhere: still valid (shape only).
+    // Copy.id MUST equal parent, but the snapshot's other fields are not looked
+    // up against a real parent record (which may live in another chunk).
     let mut copy = sample_copy(&keys, &parent);
-    copy.id = canonical_hex_id(99);
+    copy.author = author_of(&keyset(SEED_B));
+    copy.name = "Totally Different".to_string();
+    copy.handle = "@elsewhere".to_string();
     copy.message = "snapshot of a parent on another day".to_string();
+    copy.created_at = 999;
     let reply = signed_reply(&keys, 100, "reply", &parent, copy);
     assert_eq!(
         validate_state_of(&state_of(vec![reply.clone()])),
         ValidateResult::Valid
     );
     assert!(try_apply(&empty_state(), &[&state_of(vec![reply])]).is_ok());
+
+    // A copy whose id differs from parent is Invalid.
+    let mut mismatch = sample_copy(&keys, &parent);
+    mismatch.id = canonical_hex_id(99);
+    let bad = signed_reply(&keys, 101, "reply", &parent, mismatch);
+    assert!(apply_rejects(&bad), "copy.id must equal parent");
 }
 
 #[test]
@@ -967,8 +1023,8 @@ fn decompressed_state_over_50_mib_is_rejected_fail_closed() {
 }
 
 #[test]
-fn legacy_json_over_50_mib_is_rejected_fail_closed() {
-    let mut huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 1];
+fn legacy_json_over_10_mib_is_rejected_fail_closed() {
+    let mut huge = vec![b' '; MAX_STATE_BYTES + 1];
     huge[0] = b'{';
     assert_eq!(validate_state_bytes(huge.clone()), ValidateResult::Invalid);
     assert!(matches!(
@@ -1108,6 +1164,64 @@ fn there_is_no_record_count_cap_only_the_byte_cap() {
 fn state_cap_is_the_contracts_10_mib_operational_limit() {
     // Operational cap for this contract (below Freenet's 50 MiB ceiling).
     assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
+}
+
+#[test]
+fn update_state_rejects_duplicate_ids_in_the_existing_state() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 100, "hello");
+    // Identical duplicate: must be rejected, not silently collapsed.
+    let base = serde_json::to_vec(&state_of(vec![post.clone(), post.clone()])).unwrap();
+    let delta = delta_of(&state_of(vec![signed_post(&keys, 200, "new")]));
+    let err = EnteiTimelineContract::update_state(
+        params(TEST_LABEL),
+        State::from(base),
+        vec![delta],
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidState));
+
+    // Same id, different signed body: also rejected.
+    let mut other = signed_post(&keys, 101, "different");
+    other.id = post.id.clone();
+    let base = serde_json::to_vec(&state_of(vec![post, other])).unwrap();
+    let err = EnteiTimelineContract::update_state(
+        params(TEST_LABEL),
+        State::from(base),
+        vec![],
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidState));
+}
+
+#[test]
+fn empty_string_parent_replay_is_idempotent() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 100, "post");
+    let base = apply(&empty_state(), &[&state_of(vec![post.clone()])]);
+    assert_eq!(base.records[0].parent, None);
+
+    // The same signed post spelled with `parent: Some("")` replays as a no-op.
+    let mut respelled = post.clone();
+    respelled.parent = Some(String::new());
+    let merged = apply(&base, &[&state_of(vec![respelled])]);
+    assert_eq!(merged, base);
+
+    // And an existing state storing `parent: Some("")` merges cleanly too.
+    let raw_existing = serde_json::to_vec(&state_of(vec![{
+        let mut r = post.clone();
+        r.parent = Some(String::new());
+        r
+    }]))
+    .unwrap();
+    let out = update_state_bytes(
+        raw_existing,
+        Some(serde_json::to_vec(&state_of(vec![post])).unwrap()),
+    )
+    .unwrap();
+    let decoded = parse_state(&out).unwrap();
+    assert_eq!(decoded.records.len(), 1);
+    assert_eq!(decoded.records[0].parent, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,7 +1393,6 @@ fn normalize_records_sorts_newest_first_with_id_tie_break() {
 fn chunk_label_validation() {
     for good in [
         "2026-12-26 00:00:00.000",
-        "2026-12-26T00:00:00.000",
         "2026-12-26 23:59:59.999",
         "1999-01-01 00:00:00.000",
         // Shape-only: calendar-range checks are deliberately NOT performed.
@@ -1300,6 +1413,7 @@ fn chunk_label_validation() {
         "2026-12-26_00:00:00.000",
         "2026-12-26 00-00-00.000",
         "2026-12-26 00:00:00.00a",
+        "2026-12-26T00:00:00.000",
         "202a-12-26 00:00:00.000",
         " 2026-12-26 00:00:00.00",
         "2026-12-26 00:00:00.000 ",
@@ -1321,6 +1435,7 @@ fn validate_and_update_reject_invalid_parameters() {
         "2026-12-26 00:00:00.00",
         "2026-12-26 00:00:00,000",
         "2026-12-26 00:00:00.000 ",
+        "2026-12-26T00:00:00.000",
     ] {
         assert_eq!(
             validate_state_on(bad, &state),
@@ -1338,7 +1453,7 @@ fn validate_and_update_reject_invalid_parameters() {
         ValidateResult::Valid
     );
     assert_eq!(
-        validate_state_on("2026-12-26T00:00:00.000", &state),
+        validate_state_on("2026-12-27 00:00:00.000", &state),
         ValidateResult::Valid
     );
 }
@@ -1353,9 +1468,9 @@ fn different_labels_are_different_contract_instances() {
     };
     let label_a = id_for(b"2026-12-26 00:00:00.000");
     let label_b = id_for(b"2026-12-26 00:00:00.001");
-    let label_t = id_for(b"2026-12-26T00:00:00.000");
+    let label_day = id_for(b"2026-12-27 00:00:00.000");
     assert_ne!(label_a, label_b, "a different chunk label is a different instance");
-    assert_ne!(label_a, label_t, "space vs T separator is a distinct label");
+    assert_ne!(label_a, label_day, "a different day is a distinct label");
     assert_eq!(
         label_a,
         id_for(b"2026-12-26 00:00:00.000"),
@@ -1369,7 +1484,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032");
+    assert_eq!(hex_encode(hash.as_bytes()), "e63a8e17c6b0656f4586b52136c2f9e43dd228ce93ff3f7de3eab90c112e0149");
     let code = ContractCode::from(wasm);
     let id_for = |label: &[u8]| {
         ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
@@ -1377,15 +1492,15 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     };
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.000"),
-        "22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7"
+        "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F"
     );
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.001"),
-        "FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q"
+        "8Wu9e2xebiepNo9LGAoUVq87gF5ehGokMTFyKTEovxmM"
     );
     assert_eq!(
-        id_for(b"2026-12-26T00:00:00.000"),
-        "AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C"
+        id_for(b"2026-12-27 00:00:00.000"),
+        "Wgs2fYAj2uRpUoePUVBqgysAcSTg9wcZXF22MCx7yKx"
     );
 }
 

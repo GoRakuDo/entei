@@ -7,9 +7,9 @@
 ## この契約の形（タイムライン・チャンク契約・`docs/FREENET_DAILY_TIMELINE.md`）
 
 - **1チャンク1契約（UTC 開始時刻ラベル）**。`parameters` は
-  `"YYYY-MM-DD HH:MM:SS.MS"` 形式のラベル（23 バイト ASCII、区切りはスペース
-  または `T`、例: `"2026-12-26 00:00:00.000"`）。
-  **ラベル形式は `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d{3}$` の体裁
+  `"YYYY-MM-DD HH:MM:SS.MS"` 形式のラベル（23 バイト ASCII、区切りは**スペースのみ**、
+  例: `"2026-12-26 00:00:00.000"`。`T` 区切りは拒否）。
+  **ラベル形式は `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$` の体裁
   チェックのみ**（全ラベル受理はせず、暦日の妥当性チェックもしない）。不正な
   parameters は `validate_state` → `Invalid`、`update_state` → `InvalidUpdate`
   で fail-closed。**シャードは無い**。別ラベルは同じ WASM から別インスタンス
@@ -23,22 +23,25 @@
   `MAX_STATE_SIZE`）と JSON/構造を検査。展開失敗・上限超過・未知マジックは
   `Invalid` / `InvalidState` / `InvalidDelta` で fail-closed。
   **旧非圧縮 JSON state も読める**（先頭非空白が `{` または `null` なら従来
-  JSON として解釈、`null` は空 state）。出力は常に EB1 圧縮。
+  JSON として解釈、`null` は空 state。サイズ上限は 10MiB）。出力は常に EB1 圧縮。
 - **state の中身**:
   `{"schema_version":1,"records":[...]}`
   - record = `id / kind(post|reply|like) / author / name / handle / message /
     created_at / parent / reply_to_copy / pubkey / sig`
   - `post`: `parent` なし、`reply_to_copy` なし。
   - `reply`: `parent` = 親レコード id（64 lowercase hex）、`reply_to_copy` 必須
-    （親のスナップショット `{id, author, name, handle, message, created_at}`、
-    検証は**形だけ**。親の実物照合はしない）。
+    （親のスナップショット `{id, author, name, handle, message, created_at}`）。
+    `reply_to_copy.id == parent` は契約が強制（不一致は Invalid）。それ以外の
+    フィールドは形のみ検証し、親の実物照合はしない。
   - `like`: `parent` = 対象 id、`message` は固定文字列 `"like"`（署名対象）、
     `reply_to_copy` なし。
-  - `id` 導出: `hex(blake3("entei timeline record id v1" ‖ kind ‖ author ‖
-    created_at_be ‖ u32be len(parent) ‖ parent ‖ message))`（64 lowercase hex）。
-    like も kind と parent を id に含む。
+  - `id` 導出: 署名対象の全フィールド（kind, author, name, handle, message,
+    created_at, parent, reply_to_copy）で作るペイロードを
+    `hex(blake3("entei timeline record id v2" ‖ payload))`（64 lowercase hex）。
+    全署名対象フィールドが id にコミットされるので衝突・分岐不可。
 - **署名検証**: 全レコードが `author` の鍵で `RECORD_DOMAIN = b"entei timeline
-  record v1"` により署名検証される。`author = base58(key_set_id(b"entei identity
+  record v2"` により署名検証される（署名ペイロードは id を除く全署名対象
+  フィールド。id はそのペイロードのハッシュ）。`author = base58(key_set_id(b"entei identity
   v1", keys))` を `pubkey` から再計算して一致を要求。`name`/`handle` は署名対象の
   表示フィールドだが、プロフィールとの一致までは求めない（クライアントが
   UserProfile を参照する）。`reply_to_copy` も署名対象（改ざん不可）。
@@ -47,17 +50,22 @@
     この契約の運用上限。Freenet 天井より意図的に低い）。EB1 の state/delta
     入力と merge 後の圧縮結果がこれを超えたら fail-closed 拒否（切り捨てなし、
     既存 state 保持）。圧縮後の上限なので 10MiB を超える JSON 内容も入る。
+    `absorb_delta` 内は JSON 長による安価な上限判定のみで、brotli 圧縮・
+    エンコードは `update_state` 末尾の 1 回だけ。既存 state の Ed25519 再検証は
+    行わず、重複 id 検出と `parent:""`→`null` 正規化のみ行う。
   - **展開後上限** `MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024`（50 MiB、
     Freenet 本体 `MAX_STATE_SIZE`、`state_store.rs:40` 由来）。有界展開で
     デコードし、超過・破損は fail-closed 拒否（圧縮爆弾対策）。旧非圧縮 JSON
-    入力もこの上限で判定。
+    入力は `MAX_STATE_BYTES`（10MiB）で判定。
 - **過去/現在の締まりは契約では強制できない**: 決定的な WASM は現在時刻を持てず、
   `parameters` が過去か現在かを判定できない。よって契約は形式・署名・上限のみ
   検証する。**新規トップレベル投稿を現在のチャンク契約にだけ書くのはクライアント
   責務**（返信・いいねは過去チャンク契約への追記を許可）。
 - **delta / convergence**: `update_state` は id で重複排除し `(created_at, id)`
-  降順に正規化する冪等・可換マージ。同一レコードの replay は no-op、同じ id を
-  別内容で再利用する delta は `InvalidDelta`、state/delta 内の重複 id は拒否。
+  降順に正規化する冪等・可換マージ。同一レコードの replay は no-op（`parent:""`
+  と `null` は比較前に正規化）、同じ id を別内容で再利用する delta は
+  `InvalidDelta`、state/delta 内の重複 id は拒否（既存 state の重複 id も
+  `InvalidState` で拒否、黙って捨てない）。
   `schema_version != 1` は拒否。`summarize_state` は `(id, digest)` を返し、
   `get_state_delta` は不足または digest 不一致のレコードだけを返す（最新なら空）。
 
@@ -66,16 +74,19 @@
 ## 現在のキー
 
 ```
-code hash (hex): 4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032
+code hash (hex): e63a8e17c6b0656f4586b52136c2f9e43dd228ce93ff3f7de3eab90c112e0149
 ```
 
 インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-- parameters `"2026-12-26 00:00:00.000"` → `22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7`
-- parameters `"2026-12-26 00:00:00.001"` → `FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q`
-- parameters `"2026-12-26T00:00:00.000"` → `AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C`
+- parameters `"2026-12-26 00:00:00.000"` → `5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F`
+- parameters `"2026-12-26 00:00:00.001"` → `8Wu9e2xebiepNo9LGAoUVq87gF5ehGokMTFyKTEovxmM`
+- parameters `"2026-12-27 00:00:00.000"` → `Wgs2fYAj2uRpUoePUVBqgysAcSTg9wcZXF22MCx7yKx`
 
 **retired**（旧世代のキー・publish していない途中ビルドを含む）:
+初回 EB1 圧縮版（`code hash 4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032`、
+例 `22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7` / `FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q` /
+`AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C`（旧 T 区切りラベル）、
 EB1 圧縮前のチャンクラベル版（`code hash a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f`、
 例 `DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm` / `6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo` /
 `54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5`）、日付 `"YYYYMMDD"` 版（`code hash 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c`、

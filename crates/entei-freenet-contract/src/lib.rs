@@ -2,7 +2,7 @@
 //!
 //! See `docs/FREENET_DAILY_TIMELINE.md`. One contract instance = one timeline
 //! chunk identified by a UTC start timestamp label in `parameters`
-//! (`"YYYY-MM-DD HH:MM:SS.MS"`, 23 ASCII bytes, e.g.
+//! (`"YYYY-MM-DD HH:MM:SS.MS"`, 23 ASCII bytes, space separator, e.g.
 //! `"2026-12-26 00:00:00.000"`). A separate Board contract (one per day) will
 //! list the chunk labels that belong to that day; this contract does not know
 //! about the Board. There are no shard contracts: a chunk is a single
@@ -11,8 +11,8 @@
 //! ## Parameters (chunk label)
 //!
 //! `parameters` MUST match the label shape
-//! `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d{3}$` (23 ASCII bytes;
-//! separator may be a space or `T`). Only this **shape** is validated — not
+//! `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$` (23 ASCII bytes;
+//! separator is a single space only). Only this **shape** is validated — not
 //! "every label is accepted" and not calendar-range checking either.
 //! Malformed parameters are rejected (`validate_state` → `Invalid`,
 //! `update_state` → `InvalidUpdate`). Different labels yield different
@@ -58,9 +58,10 @@
 //! - `like`: `parent` is the target post/reply id and `message` is the fixed
 //!   string `"like"` (part of the signed payload); `reply_to_copy` null.
 //!
-//! `id` derivation: `canonical_record_id(kind, author, created_at, parent,
-//! message)` — 64 lowercase hex. Like includes `kind` and `parent` in the id,
-//! so the same author/time/message yields distinct ids for different targets.
+//! `id` derivation: `canonical_record_id(...)` is the blake3 hash of the full
+//! signed payload (kind, author, name, handle, message, created_at, parent,
+//! reply_to_copy) — 64 lowercase hex. Every signed field is committed to the
+//! id, so records cannot be altered or forked under one id.
 //!
 //! ## Identity / signature
 //!
@@ -100,6 +101,7 @@
 //!   `MAX_STATE_SIZE` (`crates/freenet-core/crates/core/src/wasm_runtime/
 //!   state_store.rs:40`). The bounded decompressor stops at this limit, so a
 //!   compression bomb cannot exhaust contract memory.
+//! - **legacy raw JSON** is bounded by [`MAX_STATE_BYTES`] (10 MiB).
 //!
 //! Over-limit merges fail closed with [`ContractError::InvalidState`] — the
 //! previous state is kept untouched and nothing is dropped.
@@ -193,7 +195,7 @@ pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
 pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
 
 /// Domain for the record signature (see [`record_signing_payload`]).
-pub const RECORD_DOMAIN: &[u8] = b"entei timeline record v1";
+pub const RECORD_DOMAIN: &[u8] = b"entei timeline record v2";
 
 /// Record kind. Serialized lowercase: `"post"`, `"reply"`, `"like"`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -283,10 +285,11 @@ impl Default for TimelineState {
 pub struct EnteiTimelineContract;
 
 /// True when `parameters` has the chunk-label shape
-/// `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d{3}$` (23 ASCII bytes,
-/// e.g. `"2026-12-26 00:00:00.000"`). This is the ONLY thing the contract
-/// reads from `parameters`: a pure shape check (no calendar range check, no
-/// shards). Malformed labels are rejected fail-closed.
+/// `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$` (23 ASCII bytes,
+/// separator is a **single space only**, e.g. `"2026-12-26 00:00:00.000"`).
+/// This is the ONLY thing the contract reads from `parameters`: a pure shape
+/// check (no calendar range check, no shards). Malformed labels are rejected
+/// fail-closed.
 pub fn is_valid_chunk_label(parameters: &[u8]) -> bool {
     if parameters.len() != 23 {
         return false;
@@ -299,7 +302,7 @@ pub fn is_valid_chunk_label(parameters: &[u8]) -> bool {
         && parameters[7] == b'-'
         && digit(8)
         && digit(9)
-        && matches!(parameters[10], b' ' | b'T')
+        && parameters[10] == b' '
         && digit(11)
         && digit(12)
         && parameters[13] == b':'
@@ -406,56 +409,37 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// The canonical record id:
-/// `hex(blake3("entei timeline record id v1" ‖ kind ‖ author ‖ created_at_be
-/// ‖ u32be len(parent) ‖ parent ‖ message))`.
-///
-/// `parent` is `""` for a top-level post. `kind` and `parent` are committed so
-/// a like/reply/post cannot be swapped and a reply/like cannot be re-parented
-/// under the same id. The contract recomputes this and rejects a mismatch.
-pub fn canonical_record_id(
-    kind: RecordKind,
-    author: &str,
-    created_at: u64,
-    parent: &str,
-    message: &str,
-) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"entei timeline record id v1");
-    hasher.update(kind.as_str().as_bytes());
-    hasher.update(author.as_bytes());
-    hasher.update(&created_at.to_be_bytes());
-    hasher.update(&(parent.len() as u32).to_be_bytes());
-    hasher.update(parent.as_bytes());
-    hasher.update(message.as_bytes());
-    hex_encode(hasher.finalize().as_bytes())
-}
-
-/// The canonical signing payload for a record:
+/// The canonical signed field payload shared by the record id and the
+/// signature:
 ///
 /// ```text
-/// payload = lp(id) ‖ lp(kind) ‖ lp(author) ‖ lp(name) ‖ lp(handle)
-///         ‖ lp(message) ‖ u64be created_at ‖ lp(parent)
+/// payload = lp(kind) ‖ lp(author) ‖ lp(name) ‖ lp(handle) ‖ lp(message)
+///         ‖ u64be created_at ‖ lp(parent)
 ///         ‖ u8 has_reply_to_copy [ ‖ lp(id) ‖ lp(author) ‖ lp(name)
 ///                                  ‖ lp(handle) ‖ lp(message)
 ///                                  ‖ u64be created_at ]
 /// ```
 ///
-/// (`lp` = u32be length prefix + bytes.) Single source of truth: clients sign
-/// exactly these bytes and the contract verifies exactly these bytes.
-/// `pubkey` is not in the payload: swapping the key set changes `author`,
-/// which is in the payload.
-pub fn record_signing_payload(record: &TimelineRecord) -> Vec<u8> {
+/// (`lp` = u32be length prefix + bytes; `parent` is `""` for no parent.)
+fn record_payload_fields(
+    kind: RecordKind,
+    author: &str,
+    name: &str,
+    handle: &str,
+    message: &str,
+    created_at: u64,
+    parent: &str,
+    reply_to_copy: Option<&ReplyToCopy>,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    push_len_prefixed(&mut out, record.id.as_bytes());
-    push_len_prefixed(&mut out, record.kind.as_str().as_bytes());
-    push_len_prefixed(&mut out, record.author.as_bytes());
-    push_len_prefixed(&mut out, record.name.as_bytes());
-    push_len_prefixed(&mut out, record.handle.as_bytes());
-    push_len_prefixed(&mut out, record.message.as_bytes());
-    out.extend_from_slice(&record.created_at.to_be_bytes());
-    push_len_prefixed(&mut out, parent_id_of(&record.parent).as_bytes());
-    match &record.reply_to_copy {
+    push_len_prefixed(&mut out, kind.as_str().as_bytes());
+    push_len_prefixed(&mut out, author.as_bytes());
+    push_len_prefixed(&mut out, name.as_bytes());
+    push_len_prefixed(&mut out, handle.as_bytes());
+    push_len_prefixed(&mut out, message.as_bytes());
+    out.extend_from_slice(&created_at.to_be_bytes());
+    push_len_prefixed(&mut out, parent.as_bytes());
+    match reply_to_copy {
         None => out.push(0),
         Some(copy) => {
             out.push(1);
@@ -470,12 +454,73 @@ pub fn record_signing_payload(record: &TimelineRecord) -> Vec<u8> {
     out
 }
 
-/// Content digest of a record: `hex(blake3("entei timeline record digest v1"
+/// The canonical record id:
+/// `hex(blake3("entei timeline record id v2" ‖ payload))`, where `payload` is
+/// [`record_signing_payload`]'s full signed-field payload (kind, author, name,
+/// handle, message, created_at, parent, reply_to_copy).
+///
+/// Every signed field is committed to the id, so a peer cannot alter a field or
+/// fork two records under one id. The contract recomputes this and rejects a
+/// mismatch.
+pub fn canonical_record_id(
+    kind: RecordKind,
+    author: &str,
+    name: &str,
+    handle: &str,
+    message: &str,
+    created_at: u64,
+    parent: &str,
+    reply_to_copy: Option<&ReplyToCopy>,
+) -> String {
+    let payload = record_payload_fields(
+        kind,
+        author,
+        name,
+        handle,
+        message,
+        created_at,
+        parent,
+        reply_to_copy,
+    );
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"entei timeline record id v2");
+    hasher.update(&payload);
+    hex_encode(hasher.finalize().as_bytes())
+}
+
+/// The canonical signing payload for a record (all signed fields; the `id` is
+/// derived from this same payload, so it is not included):
+///
+/// ```text
+/// payload = lp(kind) ‖ lp(author) ‖ lp(name) ‖ lp(handle) ‖ lp(message)
+///         ‖ u64be created_at ‖ lp(parent)
+///         ‖ u8 has_reply_to_copy [ ‖ lp(id) ‖ lp(author) ‖ lp(name)
+///                                  ‖ lp(handle) ‖ lp(message)
+///                                  ‖ u64be created_at ]
+/// ```
+///
+/// Single source of truth: clients sign exactly these bytes and the contract
+/// verifies exactly these bytes. `pubkey` is not in the payload: swapping the
+/// key set changes `author`, which is in the payload.
+pub fn record_signing_payload(record: &TimelineRecord) -> Vec<u8> {
+    record_payload_fields(
+        record.kind,
+        &record.author,
+        &record.name,
+        &record.handle,
+        &record.message,
+        record.created_at,
+        parent_id_of(&record.parent),
+        record.reply_to_copy.as_ref(),
+    )
+}
+
+/// Content digest of a record: `hex(blake3("entei timeline record digest v2"
 /// ‖ signing_payload ‖ lp(pubkey) ‖ lp(sig)))`. Used by `summarize_state` /
 /// `get_state_delta` to detect any divergence for the same id.
 pub fn record_digest(record: &TimelineRecord) -> String {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"entei timeline record digest v1");
+    buf.extend_from_slice(b"entei timeline record digest v2");
     buf.extend_from_slice(&record_signing_payload(record));
     push_len_prefixed(&mut buf, record.pubkey.as_bytes());
     push_len_prefixed(&mut buf, record.sig.as_bytes());
@@ -587,7 +632,7 @@ pub fn record_is_valid(record: &TimelineRecord) -> bool {
                 return false;
             }
             match &record.reply_to_copy {
-                Some(copy) if reply_copy_is_valid(copy) => {}
+                Some(copy) if reply_copy_is_valid(copy) && copy.id == parent => {}
                 _ => return false,
             }
         }
@@ -607,9 +652,12 @@ pub fn record_is_valid(record: &TimelineRecord) -> bool {
         != canonical_record_id(
             record.kind,
             &record.author,
+            &record.name,
+            &record.handle,
+            &record.message,
             record.created_at,
             parent,
-            &record.message,
+            record.reply_to_copy.as_ref(),
         )
     {
         return false;
@@ -649,9 +697,11 @@ fn is_legacy_json(bytes: &[u8]) -> bool {
 }
 
 fn decode_legacy_json(bytes: &[u8]) -> Result<TimelineState, ContractError> {
-    if bytes.len() > MAX_DECOMPRESSED_BYTES {
+    // Legacy uncompressed JSON is bounded by the same 10 MiB budget as the
+    // stored state (it is only accepted for migration; output is always EB1).
+    if bytes.len() > MAX_STATE_BYTES {
         return Err(ContractError::Deser(
-            "legacy JSON state exceeds MAX_DECOMPRESSED_BYTES (50 MiB)".to_string(),
+            "legacy JSON state exceeds MAX_STATE_BYTES (10 MiB)".to_string(),
         ));
     }
     let start = bytes
@@ -693,9 +743,10 @@ fn brotli_decompress_bounded(payload: &[u8]) -> Result<Vec<u8>, ContractError> {
 /// Empty bytes decode to an empty state so an uninitialized contract can be
 /// updated in place.
 ///
-/// Fail-closed bounds: `EB1` input must be ≤ [`MAX_STATE_BYTES`] (10 MiB);
-/// decompressed JSON (and legacy raw JSON) must be ≤ [`MAX_DECOMPRESSED_BYTES`]
-/// (50 MiB). Unknown magic and brotli/JSON decode failures are errors.
+/// Fail-closed bounds: `EB1` input and legacy raw JSON must be ≤
+/// [`MAX_STATE_BYTES`] (10 MiB); decompressed JSON must be ≤
+/// [`MAX_DECOMPRESSED_BYTES`] (50 MiB). Unknown magic and brotli/JSON decode
+/// failures are errors.
 pub fn parse_state(bytes: &[u8]) -> Result<TimelineState, ContractError> {
     if bytes.is_empty() {
         return Ok(TimelineState::default());
@@ -768,14 +819,35 @@ pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
 /// that reuses an existing id fails closed with
 /// [`ContractError::InvalidState`]. Pure and idempotent. No record-count cap
 /// and never prunes.
+fn normalize_record_parent(record: &mut TimelineRecord) {
+    if matches!(record.parent.as_deref(), Some("")) {
+        record.parent = None;
+    }
+}
+
+/// Build an id map, normalizing `parent: ""` → `None` first and rejecting ANY
+/// duplicate id ([`ContractError::InvalidState`]) instead of silently dropping
+/// one.
+fn records_into_map(
+    records: impl IntoIterator<Item = TimelineRecord>,
+) -> Result<BTreeMap<String, TimelineRecord>, ContractError> {
+    let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
+    for mut record in records {
+        normalize_record_parent(&mut record);
+        if by_id.contains_key(&record.id) {
+            return Err(ContractError::InvalidState);
+        }
+        by_id.insert(record.id.clone(), record);
+    }
+    Ok(by_id)
+}
+
 pub fn normalize_records(
     records: impl IntoIterator<Item = TimelineRecord>,
 ) -> Result<Vec<TimelineRecord>, ContractError> {
     let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
     for mut record in records {
-        if matches!(record.parent.as_deref(), Some("")) {
-            record.parent = None;
-        }
+        normalize_record_parent(&mut record);
         match by_id.get(&record.id) {
             Some(current) if *current == record => {}
             Some(_) => return Err(ContractError::InvalidState),
@@ -801,12 +873,15 @@ pub fn normalize_state(state: TimelineState) -> Result<TimelineState, ContractEr
     })
 }
 
-/// Absorb one validated delta into `merged`, then IMMEDIATELY re-check the
-/// encoded byte budget so a chain of deltas cannot blow past
-/// [`MAX_STATE_BYTES`] mid-merge. An identical replay of an existing id is a
-/// no-op; a conflicting reuse of an existing id rejects the delta
-/// ([`ContractError::InvalidDelta`]). Over the byte cap fails closed with
-/// [`ContractError::InvalidState`] (previous state kept).
+/// Absorb one validated delta into `merged`. An identical replay of an
+/// existing id is a no-op (parents normalized before comparison, so `""` and
+/// `null` compare equal); a conflicting reuse of an existing id rejects the
+/// delta ([`ContractError::InvalidDelta`]).
+///
+/// The per-absorb size guard is CHEAP: it only measures the uncompressed JSON
+/// length against [`MAX_DECOMPRESSED_BYTES`]; brotli compression/encoding runs
+/// exactly ONCE at the end of `update_state`. (A state whose compressed form is
+/// over [`MAX_STATE_BYTES`] is still rejected fail-closed at that final encode.)
 fn absorb_delta(
     merged: &mut TimelineState,
     delta: TimelineState,
@@ -816,7 +891,8 @@ fn absorb_delta(
         .drain(..)
         .map(|record| (record.id.clone(), record))
         .collect();
-    for record in delta.records {
+    for mut record in delta.records {
+        normalize_record_parent(&mut record);
         match by_id.get(&record.id) {
             Some(existing) if *existing == record => {}
             Some(_) => return Err(ContractError::InvalidDelta),
@@ -825,11 +901,16 @@ fn absorb_delta(
             }
         }
     }
+    let mut records: Vec<TimelineRecord> = by_id.into_values().collect();
+    records.sort_by(newest_first);
     let normalized = TimelineState {
         schema_version: SCHEMA_VERSION,
-        records: normalize_records(by_id.into_values())?,
+        records,
     };
-    if encode_state(&normalized)?.len() > MAX_STATE_BYTES {
+    let json_len = serde_json::to_vec(&normalized)
+        .map_err(|e| ContractError::Deser(e.to_string()))?
+        .len();
+    if json_len > MAX_DECOMPRESSED_BYTES {
         return Err(ContractError::InvalidState);
     }
     *merged = normalized;
@@ -897,9 +978,14 @@ impl ContractInterface for EnteiTimelineContract {
         }
         let mut merged =
             parse_state(state.as_ref()).map_err(|_| ContractError::InvalidState)?;
-        if merged.schema_version != SCHEMA_VERSION || !records_are_valid(&merged.records) {
+        if merged.schema_version != SCHEMA_VERSION {
             return Err(ContractError::InvalidState);
         }
+        // Existing state is the node's already-validated stored state: do NOT
+        // re-verify all Ed25519 signatures here. Only reject duplicate ids
+        // (silently dropping one via BTreeMap would be wrong) and normalize
+        // `parent: ""` so replays compare equal.
+        merged.records = records_into_map(merged.records)?.into_values().collect();
 
         // Cheap pre-loop guard against quadratic merges from tiny deltas.
         let absorbs: usize = data
