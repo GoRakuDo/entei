@@ -150,10 +150,12 @@ import {
   loadFeedProfiles,
 } from '@/features/timeline/freenet-profile-runtime';
 import {
+  noteOwnLikedPostIds,
   publishOwnPersonBundle,
   recordOwnSignedPost,
   syncOwnPersonBundle,
 } from '@/features/timeline/person-bundle-runtime';
+import type { BundleLikesView } from '@/features/timeline/person-bundle';
 import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identity-backup-runtime';
 
 interface LocalAuthor {
@@ -389,6 +391,10 @@ export default function TimelineFeed({
   // legacy/fallback liked ids above (seeds, unpublished local posts, offline).
   const [likeSets, setLikeSets] = useState<FreenetLikeSet[]>([]);
   const likeSetsRef = useRef<FreenetLikeSet[]>([]);
+  // The own person box's likes (reflection-only view, NOT a v3 LikeSet: it
+  // carries no per-set signature and lives in a different version space).
+  const [bundleLikes, setBundleLikes] = useState<BundleLikesView | null>(null);
+  const bundleLikesRef = useRef<BundleLikesView | null>(null);
   const likedIdsRef = useRef<string[]>([]);
   // Optimistic press state per feed post id until the LikeSet publish settles.
   const [likeOverride, setLikeOverride] = useState<Record<string, boolean>>({});
@@ -651,6 +657,9 @@ export default function TimelineFeed({
   useEffect(() => {
     canonicalIdsRef.current = canonicalIds;
   }, [canonicalIds]);
+  useEffect(() => {
+    bundleLikesRef.current = bundleLikes;
+  }, [bundleLikes]);
 
   /** Canonical id for a feed post id: itself when already canonical, else the map. */
   const canonicalIdFor = useCallback((postId: string): string | null => {
@@ -670,8 +679,17 @@ export default function TimelineFeed({
       );
       if (ownSet !== undefined) return ownSet.liked_post_ids;
     }
+    const bundle = bundleLikesRef.current;
+    if (bundle !== null) return bundle.liked_post_ids;
     return canonicalLegacyLikeIds(likedIdsRef.current, canonicalIdsRef.current);
   }, [author?.authorId]);
+
+  // Keep the person-bundle runtime supplied with this identity's current own
+  // liked ids (own winning LikeSet wins over the legacy store), so a profile
+  // save never publishes an empty/stale like list into the box.
+  useEffect(() => {
+    noteOwnLikedPostIds(ownLikedPostIds());
+  }, [likeSets, likedIds, canonicalIds, bundleLikes, author?.authorId, ownLikedPostIds]);
 
   /** Remember a local-row id → canonical post id mapping (state + storage). */
   const rememberCanonical = useCallback(
@@ -827,19 +845,19 @@ export default function TimelineFeed({
   );
 
   // Person box (docs §10.16): on Home mount / identity arrival, GET the own
-  // box and reflect it into the feed — likes as a LikeSet, posts as remote
-  // posts (the profile part is applied inside `syncOwnPersonBundle`).
+  // box and reflect it into the feed — likes as a reflection-only view, posts
+  // as remote posts (the profile part is applied inside `syncOwnPersonBundle`).
   useEffect(() => {
     const authorId = author?.authorId;
     if (!authorId) return;
     void syncOwnPersonBundle(authorId)
       .then((applied) => {
         if (applied === null) return;
-        adoptLikeSets([applied.likeSet]);
+        setBundleLikes(applied.likes);
         if (applied.posts.length > 0) adoptRemotePosts(applied.posts);
       })
       .catch(() => undefined);
-  }, [author?.authorId, adoptLikeSets, adoptRemotePosts]);
+  }, [author?.authorId, adoptRemotePosts]);
 
   // Freenet sync. Best effort by design: the client retries the connection
   // forever with exponential backoff (1 s → 2 m 30 s, plus a wake-up retry on
@@ -1045,6 +1063,14 @@ export default function TimelineFeed({
         canonicalId !== null &&
         ownSet !== undefined &&
         ownSet.liked_post_ids.includes(canonicalId);
+      // The person box is the source of truth for our own likes: when a box
+      // view is present it decides `ownLiked` instead of the v3 own set (which
+      // stays in `likeSets` for the mirror / other authors only).
+      const ownInBundle =
+        canonicalId !== null &&
+        bundleLikes !== null &&
+        bundleLikes.liked_post_ids.includes(canonicalId);
+      const ownLiked = bundleLikes !== null ? ownInBundle : ownInSets;
       const base = timelineSeedsEnabled()
         ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
         : 0;
@@ -1054,15 +1080,21 @@ export default function TimelineFeed({
           : winningLikeSets.filter((item) =>
               item.liked_post_ids.includes(canonicalId),
             ).length;
+      // Our own identity is counted once (from the box when present, else from
+      // the v3 own set) — never twice.
+      const otherLikeSetCount = likeSetCount - (ownInSets ? 1 : 0);
       const legacyLiked =
         likedIds.includes(postId) ||
         (canonicalId !== null && likedIds.includes(canonicalId));
-      const liked = ownInSets || legacyLiked;
+      const liked = ownLiked || legacyLiked;
       const count =
-        base + likeSetCount + (legacyLiked && !ownInSets ? 1 : 0);
+        base +
+        otherLikeSetCount +
+        (ownLiked ? 1 : 0) +
+        (legacyLiked && !ownLiked ? 1 : 0);
       return { liked, count };
     },
-    [canonicalIdFor, winningLikeSets, likedIds, author?.authorId],
+    [canonicalIdFor, winningLikeSets, likedIds, bundleLikes, author?.authorId],
   );
   /** Display like state: derived state with the optimistic press override. */
   const postLikeState = useCallback(

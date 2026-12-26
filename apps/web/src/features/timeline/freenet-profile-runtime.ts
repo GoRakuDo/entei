@@ -47,16 +47,17 @@ import {
   createInitialProfile,
   hasUnpublishedLocalProfileChanges,
   isBundledProfileAvatar,
-  isPlaceholderProfileName,
   localAvatarEditedAt,
   markLocalAvatarEdited,
   markLocalProfileSynced,
-  normalizeProfileUsername,
   notifyProfileChanged,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
 import {
   FreenetProfileClient,
+  accountAvatarSupersedesLocal,
+  accountProfileName,
+  chooseAccountAvatar,
   parseFreenetProfile,
   publishOwnProfile,
   resolveFeedProfiles,
@@ -65,7 +66,8 @@ import {
   type ProfileDisplay,
   type PublishOwnProfileOutcome,
 } from './freenet-profile';
-import { publishOwnPersonBundle } from './person-bundle-runtime';
+
+export { accountAvatarSupersedesLocal } from './freenet-profile';
 
 /** One client for the whole session (it reconnects on demand). */
 let client: FreenetProfileClient | null = null;
@@ -372,22 +374,6 @@ export interface OwnProfileDisplay extends ProfileDisplay {
   fetchedAt?: number;
 }
 
-/**
- * Whether the account profile row is NEWER than the last local avatar edit.
- *
- * Both hydration branches (adopt a shared avatar / reset to bundled when the
- * account shares none) use this single rule: while a local avatar edit is newer
- * than the fetched account row, the local picture is kept (avatar omitted from
- * the hydration update).
- */
-export function accountAvatarSupersedesLocal(
-  accountFetchedAt: number | undefined,
-  localAvatarEditedAtMs: number,
-): boolean {
-  if (localAvatarEditedAtMs <= 0) return true;
-  return accountFetchedAt !== undefined && accountFetchedAt > localAvatarEditedAtMs;
-}
-
 /** The account profile fields a hydration pass applies in one write. */
 export interface HydratedProfileUpdate {
   name: string;
@@ -452,17 +438,10 @@ export async function hydrateOwnLocalProfile(
   }
   const display = await deps.resolveOwnDisplay(authorId);
   if (display === null) return false;
-  const rawUsername = display.handle.trim().replace(/^@/, '');
-  const username = normalizeProfileUsername(rawUsername) || rawUsername;
-  // Never copy a legacy placeholder name from the account onto this device;
-  // the username is a safe display name until the account fixes it. A display
-  // name that is just the `@handle` (legacy cached rows) is stripped of its
-  // leading `@` so it is never saved as a name that starts with `@`.
-  const trimmedName = display.name.trim().replace(/^@/, '');
-  const accountName = isPlaceholderProfileName(trimmedName) ? '' : trimmedName;
-  const name = accountName.length > 0 ? accountName : username;
+  // Shared with the person bundle apply: placeholder names and `@handle` copies
+  // fall back to the username, so no account path can save them.
+  const { name, username } = accountProfileName(display.name, display.handle);
   if (name.length === 0 && username.length === 0) return false;
-  let avatar: string | undefined;
   // ONE rule for both branches: the account avatar (shared or null) is applied
   // only when the account cache row is newer than the last local avatar edit.
   // While a local edit is newer (e.g. a save whose re-encode failed, so it
@@ -472,15 +451,18 @@ export async function hydrateOwnLocalProfile(
     display.fetchedAt,
     deps.localAvatarEditedAt(),
   );
-  if (avatarFresh) {
-    if (display.hasAvatar === false) {
-      // The contract shares no avatar: a stale local picture must not survive.
-      if (deps.shouldResetAvatar()) avatar = deps.bundledAvatar();
-    } else {
-      const resolved = await deps.resolveOwnAvatar(authorId);
-      if (resolved !== null) avatar = resolved;
-    }
+  let resolvedAvatar: string | null = null;
+  if (avatarFresh && display.hasAvatar !== false) {
+    resolvedAvatar = await deps.resolveOwnAvatar(authorId);
   }
+  const avatar = chooseAccountAvatar({
+    hasAvatarNone: display.hasAvatar === false,
+    resolvedAvatar,
+    accountFetchedAt: display.fetchedAt,
+    localAvatarEditedAtMs: deps.localAvatarEditedAt(),
+    shouldResetAvatar: deps.shouldResetAvatar(),
+    bundledAvatar: deps.bundledAvatar(),
+  });
   // Re-check after the awaits: a local edit may have landed while the profile
   // / avatar was being resolved. The SSOT write also guards this, but aborting
   // here keeps the pin sync and the trace honest.
@@ -601,16 +583,62 @@ async function retryUnpublishedLocalProfile(): Promise<boolean> {
 }
 
 /**
+ * Serialized queue for account-profile applies (profile-contract hydration and
+ * the person bundle sync). Both write the same local profile, so they must not
+ * interleave: the later of the two (in the person box's favour) wins
+ * deterministically instead of "whichever finished last".
+ */
+let profileSyncQueue: Promise<unknown> = Promise.resolve();
+
+export function serializeProfileSync<T>(run: () => Promise<T>): Promise<T> {
+  const step = profileSyncQueue.then(run);
+  profileSyncQueue = step.then(
+    () => undefined,
+    () => undefined,
+  );
+  return step;
+}
+
+/**
+ * Whether a person box profile has already been applied in this session. The
+ * box is the source of truth, so the profile-contract hydration (legacy mirror)
+ * must not overwrite it afterwards.
+ */
+let bundleProfileApplied = false;
+
+export function noteBundleProfileApplied(): void {
+  bundleProfileApplied = true;
+}
+
+export function hasAppliedBundleProfile(): boolean {
+  return bundleProfileApplied;
+}
+
+/**
  * Unlock/restore hydration entry point: fetch this identity's account profile
  * (cache-first) and reflect it into the local profile cache.
  *
  * `authorId` may be passed when the caller already resolved the identity
  * status, saving one IPC round trip. Never throws (fail-soft).
  */
-export async function hydrateLocalProfileFromFreenet(
+export function hydrateLocalProfileFromFreenet(
+  authorId?: string | null,
+): Promise<boolean> {
+  return serializeProfileSync(() => hydrateLocalProfileFromFreenetNow(authorId));
+}
+
+async function hydrateLocalProfileFromFreenetNow(
   authorId?: string | null,
 ): Promise<boolean> {
   if (!profileRuntimeAvailable() || !isTauri()) return false;
+  // The person box (source of truth) was already applied this session: the
+  // profile contract is a legacy mirror and must not roll it back.
+  if (hasAppliedBundleProfile()) {
+    trace('profile', 'freenet_profile_hydration_skipped_bundle', {
+      authorId: authorId ?? null,
+    });
+    return false;
+  }
   try {
     // Unpublished local edits win over a cache-first account value: try to
     // publish them once instead of rolling them back. If the retry fails
@@ -669,6 +697,17 @@ async function cachedVersion(authorId: string): Promise<number | null> {
 }
 
 /**
+ * Hook invoked after a profile publish succeeds. `person-bundle-runtime`
+ * registers it at import time to mirror the whole person box (covers every
+ * profile publish path, including the dirty-profile startup retry).
+ */
+let profilePublishedHook: (() => void) | null = null;
+
+export function setProfilePublishedHook(hook: (() => void) | null): void {
+  profilePublishedHook = hook;
+}
+
+/**
  * One publish at a time: the version read, the signing and the send are a single
  * critical section.
  *
@@ -714,8 +753,10 @@ export function publishLocalProfileToFreenet(
         notifyProfileChanged();
         // Mirror the whole person box after a successful profile publish
         // (docs §10.16: the box is the source of truth, the profile contract
-        // stays as a mirror). Fail-soft, never awaited.
-        void publishOwnPersonBundle();
+        // stays as a mirror). Registered by `person-bundle-runtime` so this
+        // module stays free of a dependency on it (the box runtime imports this
+        // one for profile-sync serialization).
+        profilePublishedHook?.();
       }
       return outcome;
     });

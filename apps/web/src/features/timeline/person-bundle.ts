@@ -22,12 +22,13 @@
 
 import {
   FreenetProfileClient,
+  accountProfileName,
+  chooseAccountAvatar,
   type FreenetContractStateRead,
   type FreenetProfileClientOptions,
 } from './freenet-profile';
 import {
   isCanonicalPostIdHex,
-  type FreenetLikeSet,
   type FreenetPost,
 } from './freenet-timeline';
 import { truncateUtf8, utf8Length } from './freenet-limits';
@@ -120,6 +121,11 @@ function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+/** Contract `u64` fields: non-negative finite integers. */
+function isUnsignedInt(value: unknown): value is number {
+  return isFiniteNonNegative(value) && Number.isInteger(value);
+}
+
 function parsePersonProfile(raw: unknown): PersonProfile | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const record = raw as Record<string, unknown>;
@@ -181,7 +187,7 @@ function parseBundlePost(raw: unknown): BundlePost | null {
   ) {
     return null;
   }
-  if (!isFiniteNonNegative(createdAt)) return null;
+  if (!isUnsignedInt(createdAt)) return null;
   if (
     !isLowerHex(pubkey) ||
     pubkey.length > PERSON_BUNDLE_MAX_PUBKEY_HEX_BYTES ||
@@ -217,7 +223,7 @@ export function parsePersonBundle(raw: unknown): PersonBundleState | null {
   ) {
     return null;
   }
-  if (!isFiniteNonNegative(updated_at)) return null;
+  if (!isUnsignedInt(updated_at)) return null;
   if (typeof handle !== 'string' || handle.trim().length === 0) return null;
   if (utf8Length(handle) > PERSON_BUNDLE_MAX_HANDLE_BYTES) return null;
   if (typeof discord_id !== 'string') return null;
@@ -370,17 +376,48 @@ export function canonicalBundleLikeIds(ids: readonly string[]): string[] {
     .slice(0, PERSON_BUNDLE_MAX_LIKES);
 }
 
-/** Wire post → box post (drops local-only shapes that cannot be boxed). */
+/**
+ * Wire post → box post, or `null` when the item cannot pass the contract's
+ * own post checks (a single bad post must not make the whole box fail to sign).
+ */
 export function bundlePostFromWire(post: FreenetPost): BundlePost | null {
   if (!isCanonicalPostIdHex(post.id)) return null;
-  if (post.author.length === 0 || post.handle.trim().length === 0) return null;
+  if (
+    post.author.length === 0 ||
+    utf8Length(post.author) > PERSON_BUNDLE_MAX_AUTHOR_BYTES
+  ) {
+    return null;
+  }
+  if (
+    post.handle.trim().length === 0 ||
+    utf8Length(post.handle) > PERSON_BUNDLE_MAX_HANDLE_BYTES
+  ) {
+    return null;
+  }
+  const message = truncateUtf8(post.message, PERSON_BUNDLE_MAX_MESSAGE_BYTES);
+  if (message.trim().length === 0) return null;
+  let parent: string | null = null;
+  if (post.parent !== null && post.parent !== undefined && post.parent !== '') {
+    // A self-referencing or non-canonical parent is rejected by the contract.
+    if (!isCanonicalPostIdHex(post.parent) || post.parent === post.id) return null;
+    parent = post.parent;
+  }
+  if (
+    !isLowerHex(post.pubkey) ||
+    post.pubkey.length > PERSON_BUNDLE_MAX_PUBKEY_HEX_BYTES ||
+    !isLowerHex(post.sig) ||
+    post.sig.length > PERSON_BUNDLE_MAX_SIG_HEX_BYTES
+  ) {
+    return null;
+  }
+  if (!isUnsignedInt(post.created_at)) return null;
   return {
     id: post.id,
     author: post.author,
     handle: post.handle,
-    message: truncateUtf8(post.message, PERSON_BUNDLE_MAX_MESSAGE_BYTES),
+    message,
     created_at: post.created_at,
-    parent: post.parent ?? null,
+    parent,
     pubkey: post.pubkey,
     sig: post.sig,
   };
@@ -408,7 +445,25 @@ export function buildPersonBundleSignInput(
   const posts = [...byId.values()]
     .sort((a, b) => b.created_at - a.created_at)
     .slice(0, PERSON_BUNDLE_MAX_POSTS);
-  const avatar = snapshot.profile.avatar;
+  const rawAvatar = snapshot.profile.avatar;
+  const rawMime = snapshot.profile.avatarMime;
+  const avatarValid =
+    typeof rawAvatar === 'string' &&
+    ALLOWED_AVATAR_MIMES.includes(rawMime) &&
+    rawAvatar.length <= PERSON_BUNDLE_MAX_AVATAR_B64_BYTES &&
+    (() => {
+      const bytes = base64DecodedBytes(rawAvatar);
+      return bytes !== null && bytes <= PERSON_BUNDLE_MAX_AVATAR_BYTES;
+    })();
+  const avatar: string | null =
+    avatarValid && typeof rawAvatar === 'string' ? rawAvatar : null;
+  const backup = snapshot.identityBackup;
+  const identityBackup =
+    typeof backup === 'string' &&
+    backup.length <= PERSON_BUNDLE_MAX_BACKUP_B64_BYTES &&
+    base64DecodedBytes(backup) !== null
+      ? backup
+      : null;
   const profile: PersonProfile = {
     display_name: truncateUtf8(
       snapshot.profile.displayName,
@@ -416,12 +471,12 @@ export function buildPersonBundleSignInput(
     ),
     bio: truncateUtf8(snapshot.profile.bio, PERSON_BUNDLE_MAX_BIO_BYTES),
     avatar,
-    avatar_mime: avatar === null ? '' : snapshot.profile.avatarMime,
+    avatar_mime: avatar === null ? '' : rawMime,
   };
   return {
-    handle: snapshot.handle,
-    discordId: snapshot.discordId,
-    identityBackup: snapshot.identityBackup,
+    handle: truncateUtf8(snapshot.handle, PERSON_BUNDLE_MAX_HANDLE_BYTES),
+    discordId: truncateUtf8(snapshot.discordId, PERSON_BUNDLE_MAX_DISCORD_ID_BYTES),
+    identityBackup,
     profile,
     likes: { liked_post_ids: canonicalBundleLikeIds(snapshot.likedPostIds) },
     posts,
@@ -449,41 +504,76 @@ export function bundleToFreenetPosts(bundle: PersonBundleState): FreenetPost[] {
 }
 
 /**
- * The owner's likes as a v3 LikeSet (the shape the feed already consumes).
+ * The owner's likes as a REFLECTION-ONLY view of the box.
  *
- * The box carries one signature over everything, so the LikeSet reuses the box
- * `pubkey`/`sig` and `bundle_version`/`updated_at` as its LWW keys: it is the
- * newest statement of this identity's likes and wins over older mirror sets.
+ * Deliberately NOT a v3 `FreenetLikeSet`: the box carries one signature over
+ * everything, not a per-like-set signature, and its `bundle_version` lives in
+ * a different space than the timeline v3 LWW counter. Feeding a bundle-derived
+ * object into v3 comparison/`previous` selection/same-id short-circuits would
+ * let it dominate the mirror and mark unpublished like sets as already
+ * published — so it has no `sig`/`pubkey` and is only used to display likes.
  */
-export function likeSetFromBundle(
+export interface BundleLikesView {
+  author: string;
+  liked_post_ids: string[];
+  updated_at: number;
+  bundle_version: number;
+}
+
+export function bundleLikesView(
   bundle: PersonBundleState,
   authorId: string,
-): FreenetLikeSet {
+): BundleLikesView {
   return {
     author: authorId,
     liked_post_ids: [...bundle.likes.liked_post_ids],
     updated_at: bundle.updated_at,
-    version: bundle.bundle_version,
-    pubkey: bundle.pubkey,
-    sig: bundle.sig,
+    bundle_version: bundle.bundle_version,
   };
 }
 
-/** The local profile update a bundle contributes, or `null` when unusable. */
-export function bundleProfileUpdate(bundle: PersonBundleState): {
+/** Local profile facts the bundle profile apply needs (shared with hydration). */
+export interface BundleProfileApplyOptions {
+  localAvatarEditedAt: () => number;
+  shouldResetAvatar: () => boolean;
+  bundledAvatar: () => string;
+}
+
+/**
+ * The local profile update a bundle contributes, or `null` when unusable.
+ *
+ * Uses the SAME rules as profile-contract hydration: `accountProfileName`
+ * (placeholder names / `@handle` copies fall back to the username) and
+ * `chooseAccountAvatar` (avatar freshness guard against a newer local edit,
+ * bundled reset when the box shares none). A bundle can therefore never roll
+ * back a newer local avatar or save a placeholder name.
+ */
+export function bundleProfileUpdate(
+  bundle: PersonBundleState,
+  options: BundleProfileApplyOptions,
+): {
   name: string;
   username: string;
   bio: string;
   avatar?: string;
 } | null {
-  const username = bundle.handle.trim().replace(/^@/, '');
-  const displayName = bundle.profile.display_name.trim();
-  const name = displayName.length > 0 ? displayName : username;
+  const { name, username } = accountProfileName(
+    bundle.profile.display_name,
+    bundle.handle,
+  );
   if (name.length === 0 && username.length === 0) return null;
-  const avatar =
+  const resolvedAvatar =
     bundle.profile.avatar !== null
       ? `data:${bundle.profile.avatar_mime};base64,${bundle.profile.avatar}`
-      : undefined;
+      : null;
+  const avatar = chooseAccountAvatar({
+    hasAvatarNone: bundle.profile.avatar === null,
+    resolvedAvatar,
+    accountFetchedAt: bundle.updated_at,
+    localAvatarEditedAtMs: options.localAvatarEditedAt(),
+    shouldResetAvatar: options.shouldResetAvatar(),
+    bundledAvatar: options.bundledAvatar(),
+  });
   return {
     name,
     username,
@@ -496,6 +586,16 @@ export function bundleProfileUpdate(bundle: PersonBundleState): {
 export interface PersonBundleApplyDeps {
   /** Unpublished local edits win: the account profile must not roll them back. */
   hasUnpublishedLocalEdits: () => boolean;
+  /** Avatar freshness inputs (shared predicate with profile hydration). */
+  localAvatarEditedAt: () => number;
+  shouldResetAvatar: () => boolean;
+  bundledAvatar: () => string;
+  /**
+   * True when this bundle is older than a newer local publish or newer applied
+   * account profile — then the profile and handle pin are skipped (likes/posts
+   * still apply).
+   */
+  isStaleBundle: (bundle: PersonBundleState) => boolean;
   applyProfile: (update: {
     name: string;
     username: string;
@@ -503,18 +603,22 @@ export interface PersonBundleApplyDeps {
     avatar?: string;
   }) => void;
   updatePinnedHandle: (authorId: string, handle: string) => void;
+  /** Called once the bundle's profile was actually applied (freshness marker). */
+  recordAppliedBundle: (bundle: PersonBundleState) => void;
   trace: (event: string, data?: Record<string, unknown>) => void;
 }
 
 export interface PersonBundleApplyResult {
   appliedProfile: boolean;
-  likeSet: FreenetLikeSet;
+  /** Reflection-only likes view (not a v3 LikeSet — see [`BundleLikesView`]). */
+  likes: BundleLikesView;
   posts: FreenetPost[];
 }
 
 /**
  * Reflect one verified bundle into local state (docs §10.16 Web wiring):
- * profile → local hydration, likes → LikeSet, posts → remote feed merge.
+ * profile → local hydration (freshness + stale guards shared with the profile
+ * path), likes → reflection-only view, posts → remote feed merge.
  */
 export function applyOwnPersonBundle(
   bundle: PersonBundleState,
@@ -524,12 +628,22 @@ export function applyOwnPersonBundle(
   let appliedProfile = false;
   if (deps.hasUnpublishedLocalEdits()) {
     deps.trace('person_bundle_profile_skipped_unpublished', { authorId });
+  } else if (deps.isStaleBundle(bundle)) {
+    deps.trace('person_bundle_profile_skipped_stale', {
+      authorId,
+      bundleVersion: bundle.bundle_version,
+    });
   } else {
-    const update = bundleProfileUpdate(bundle);
+    const update = bundleProfileUpdate(bundle, {
+      localAvatarEditedAt: deps.localAvatarEditedAt,
+      shouldResetAvatar: deps.shouldResetAvatar,
+      bundledAvatar: deps.bundledAvatar,
+    });
     if (update !== null) {
       deps.applyProfile(update);
       const username = update.username;
       if (username.length > 0) deps.updatePinnedHandle(authorId, `@${username}`);
+      deps.recordAppliedBundle(bundle);
       appliedProfile = true;
       deps.trace('person_bundle_profile_applied', {
         authorId,
@@ -539,7 +653,7 @@ export function applyOwnPersonBundle(
   }
   return {
     appliedProfile,
-    likeSet: likeSetFromBundle(bundle, authorId),
+    likes: bundleLikesView(bundle, authorId),
     posts: bundleToFreenetPosts(bundle),
   };
 }
@@ -585,6 +699,8 @@ export interface PersonBundleFetchDeps {
 
 export interface PersonBundleFetchResult {
   authorId: string | null;
+  /** The contract instance id the bundle came from, or `null` when unresolved. */
+  instanceId: string | null;
   bundle: PersonBundleState | null;
 }
 
@@ -598,27 +714,29 @@ export async function fetchOwnPersonBundleWith(
 ): Promise<PersonBundleFetchResult> {
   const status = await deps.fetchStatus();
   if (status === null || status.authorId === null) {
-    return { authorId: null, bundle: null };
+    return { authorId: null, instanceId: null, bundle: null };
   }
   if (!status.unlocked) {
     deps.trace('person_bundle_fetch_locked', { authorId: status.authorId });
-    return { authorId: status.authorId, bundle: null };
+    return { authorId: status.authorId, instanceId: null, bundle: null };
   }
   const instanceId = await deps.instanceIdFor(status.authorId);
   if (instanceId === null) {
     deps.trace('person_bundle_no_contract', { authorId: status.authorId });
-    return { authorId: status.authorId, bundle: null };
+    return { authorId: status.authorId, instanceId: null, bundle: null };
   }
   const read = await deps.getState(instanceId);
   if (!read.ok) {
     deps.trace('person_bundle_get_failed', { authorId: status.authorId });
-    return { authorId: status.authorId, bundle: null };
+    return { authorId: status.authorId, instanceId, bundle: null };
   }
-  if (read.state === null) return { authorId: status.authorId, bundle: null };
+  if (read.state === null) {
+    return { authorId: status.authorId, instanceId, bundle: null };
+  }
   const bundle = parsePersonBundleStateBytes(read.state);
   if (bundle === null) {
     deps.trace('person_bundle_invalid_state', { authorId: status.authorId });
-    return { authorId: status.authorId, bundle: null };
+    return { authorId: status.authorId, instanceId, bundle: null };
   }
   // The contract's version is the high-water mark the next publish must pass.
   deps.recordVersion(instanceId, bundle.bundle_version);
@@ -627,7 +745,7 @@ export async function fetchOwnPersonBundleWith(
     bundleVersion: bundle.bundle_version,
     posts: bundle.posts.length,
   });
-  return { authorId: status.authorId, bundle };
+  return { authorId: status.authorId, instanceId, bundle };
 }
 
 /** Ports for the publish flow. */
@@ -640,6 +758,15 @@ export interface PersonBundlePublishDeps {
   collect: (authorId: string) => Promise<PersonBundleLocalSnapshot>;
   localVersion: (instanceId: string) => number | null;
   recordVersion: (instanceId: string, version: number) => void;
+  /**
+   * Records the bundle this device just published (version + updated_at) so a
+   * later GET of an older box cannot roll the profile back.
+   */
+  recordPublished?: (
+    instanceId: string,
+    version: number,
+    updatedAt: number,
+  ) => void;
   trace: (event: string, data?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -727,6 +854,7 @@ export async function publishOwnPersonBundleWith(
     return 'publish-failed';
   }
   deps.recordVersion(instanceId, signed.bundle_version);
+  deps.recordPublished?.(instanceId, signed.bundle_version, signed.updated_at);
   deps.trace('person_bundle_publish', {
     authorId: status.authorId,
     contractId: instanceId,

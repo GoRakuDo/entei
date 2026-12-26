@@ -5,10 +5,13 @@
  * real ports:
  * - instance id from Rust (`freenet_person_instance_id`) — the derivation
  *   needs the embedded WASM's code hash, which JS cannot compute;
- * - signed state from Rust (`freenet_person_sign_bundle`) — JS never signs;
+ * - signed state from Rust (`freenet_person_sign_bundle`) — JS never signs.
+ *   Called through the raw `invoke`: the arguments carry the encrypted identity
+ *   backup blob and avatar bytes, which must not land in the trace journal;
  * - the bundle's posts[] source is the local record of wire posts this device
  *   signed (local timeline rows do not persist the wire `sig`/`pubkey`);
- * - version high-water mark and own signed posts live in localStorage;
+ * - version high-water mark, last locally published box and own signed posts
+ *   live in localStorage;
  * - GET/publish go through `PersonBundleClient` (shared serialized transport).
  *
  * Everything is fail-soft: no node, a locked identity or a failed GET is traced
@@ -16,6 +19,7 @@
  * ---------------------------------------------------------------------------
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { trace, tracedInvoke } from '@/features/trace/trace-logger';
 import { isTauri } from '@/features/player/tauri-bridge';
 import {
@@ -27,7 +31,10 @@ import { readIdentityHandle, updateIdentityHandle } from './freenet-identity-han
 import { readDiscordUserId } from '@/features/onboarding/discord-user-id';
 import {
   applyHydratedLocalProfile,
+  createInitialProfile,
   hasUnpublishedLocalProfileChanges,
+  isBundledProfileAvatar,
+  localAvatarEditedAt,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
 import { deriveHandle, loadTimelineState } from './timeline-store';
@@ -36,6 +43,11 @@ import {
   type FreenetPost,
 } from './freenet-timeline';
 import { publicAvatarPayload } from './freenet-profile';
+import {
+  noteBundleProfileApplied,
+  serializeProfileSync,
+  setProfilePublishedHook,
+} from './freenet-profile-runtime';
 import {
   PersonBundleClient,
   applyOwnPersonBundle,
@@ -47,6 +59,7 @@ import {
   type PersonBundleLocalSnapshot,
   type PersonBundlePublishOutcome,
   type PersonBundleSignInput,
+  type PersonBundleState,
 } from './person-bundle';
 
 /** One client for the whole session (it reconnects on demand). */
@@ -75,17 +88,35 @@ export async function freenetPersonInstanceId(
   }
 }
 
-/** `freenet_person_sign_bundle` — Rust signs, JS only forwards the fields. */
+/**
+ * `freenet_person_sign_bundle` — Rust signs, JS only forwards the fields.
+ *
+ * Raw `invoke` on purpose: the arguments carry the encrypted identity backup
+ * blob and the avatar base64, which `tracedInvoke` would write to the trace
+ * journal (clipped, but still a leak). Only safe, non-payload fields are traced.
+ */
 async function signPersonBundle(
   input: PersonBundleSignInput,
-): Promise<ReturnType<typeof parsePersonBundle>> {
+): Promise<PersonBundleState | null> {
   try {
-    const raw = await tracedInvoke(
+    const raw = await invoke<unknown>(
       'freenet_person_sign_bundle',
       input as unknown as Record<string, unknown>,
     );
-    return parsePersonBundle(raw);
-  } catch {
+    const parsed = parsePersonBundle(raw);
+    trace('profile', 'person_bundle_sign', {
+      ok: parsed !== null,
+      bundleVersion: input.bundleVersion,
+      posts: input.posts.length,
+      hasAvatar: input.profile.avatar !== null,
+      hasBackup: input.identityBackup !== null,
+    });
+    return parsed;
+  } catch (error) {
+    trace('profile', 'person_bundle_sign_failed', {
+      bundleVersion: input.bundleVersion,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }
@@ -132,6 +163,70 @@ function recordLocalBundleVersion(instanceId: string, version: number): void {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Last locally published box (stale-GET guard, localStorage, fail-soft)    */
+/* ------------------------------------------------------------------------ */
+
+export const PERSON_BUNDLE_PUBLISHED_STORAGE_KEY =
+  'entei.freenet.person-bundle-published.v1';
+
+export interface LocalPublishedBundle {
+  version: number;
+  updatedAt: number;
+}
+
+function readPublishedMap(): Record<string, LocalPublishedBundle> {
+  try {
+    const raw = localStorage.getItem(PERSON_BUNDLE_PUBLISHED_STORAGE_KEY);
+    if (raw === null) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return {};
+    const result: Record<string, LocalPublishedBundle> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value !== 'object' || value === null) continue;
+      const record = value as Record<string, unknown>;
+      if (
+        typeof record.version === 'number' &&
+        Number.isInteger(record.version) &&
+        record.version > 0 &&
+        typeof record.updatedAt === 'number' &&
+        Number.isFinite(record.updatedAt)
+      ) {
+        result[key] = { version: record.version, updatedAt: record.updatedAt };
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function readLocalPublishedBundle(instanceId: string): LocalPublishedBundle | null {
+  return readPublishedMap()[instanceId] ?? null;
+}
+
+function recordLocalPublishedBundle(
+  instanceId: string,
+  version: number,
+  updatedAt: number,
+): void {
+  try {
+    const map = readPublishedMap();
+    const current = map[instanceId];
+    if (
+      current !== undefined &&
+      (current.version > version ||
+        (current.version === version && current.updatedAt >= updatedAt))
+    ) {
+      return;
+    }
+    map[instanceId] = { version, updatedAt };
+    localStorage.setItem(PERSON_BUNDLE_PUBLISHED_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable: the next GET can only be caught in-session.
+  }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Own signed posts (the box's `posts[]` source, localStorage, fail-soft)   */
 /* ------------------------------------------------------------------------ */
 
@@ -168,6 +263,22 @@ export function recordOwnSignedPost(post: FreenetPost): void {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Own likes (the box's `likes` source, session memory)                     */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * The last known own canonical liked ids (own v3 LikeSet / box likes).
+ * Preferred over the legacy `likedIds` store when collecting the box, so a
+ * profile save never overwrites the box's likes with empty/stale legacy ids.
+ */
+let lastKnownOwnLikedPostIds: readonly string[] | null = null;
+
+/** Record the identity's current own liked canonical post ids (feed hook). */
+export function noteOwnLikedPostIds(ids: readonly string[]): void {
+  lastKnownOwnLikedPostIds = [...ids];
+}
+
+/* ------------------------------------------------------------------------ */
 /* Local snapshot                                                           */
 /* ------------------------------------------------------------------------ */
 
@@ -188,6 +299,8 @@ async function collectLocalBundleSnapshot(
   let likedPostIds: readonly string[];
   if (overrides?.likedPostIds !== undefined) {
     likedPostIds = overrides.likedPostIds;
+  } else if (lastKnownOwnLikedPostIds !== null) {
+    likedPostIds = lastKnownOwnLikedPostIds;
   } else {
     try {
       likedPostIds = (await loadTimelineState()).likedIds;
@@ -228,6 +341,9 @@ let publishQueue: Promise<unknown> = Promise.resolve();
 export function publishOwnPersonBundle(overrides?: {
   likedPostIds?: readonly string[];
 }): Promise<PersonBundlePublishOutcome> {
+  if (overrides?.likedPostIds !== undefined) {
+    noteOwnLikedPostIds(overrides.likedPostIds);
+  }
   const run = publishQueue.then(async (): Promise<PersonBundlePublishOutcome> => {
     if (!personBundleRuntimeAvailable() || !isTauri()) {
       return 'skipped-no-identity';
@@ -243,6 +359,7 @@ export function publishOwnPersonBundle(overrides?: {
         collect: (authorId) => collectLocalBundleSnapshot(authorId, overrides),
         localVersion: readLocalBundleVersion,
         recordVersion: recordLocalBundleVersion,
+        recordPublished: recordLocalPublishedBundle,
         trace: (event, data) => trace('profile', event, data ?? {}),
       });
     } catch (error) {
@@ -259,15 +376,28 @@ export function publishOwnPersonBundle(overrides?: {
   return run;
 }
 
+// Every successful profile publish mirrors the whole person box (the box is the
+// source of truth; the profile contract stays as a mirror). Registered here so
+// `freenet-profile-runtime` needs no import of this module (no cycle).
+setProfilePublishedHook(() => {
+  void publishOwnPersonBundle();
+});
+
 /* ------------------------------------------------------------------------ */
 /* GET + reflect flow                                                       */
 /* ------------------------------------------------------------------------ */
 
 /**
  * GET this identity's person box and reflect it locally: profile → local
- * hydration (unpublished local edits win), likes → LikeSet, posts → the
- * caller's remote feed. Returns `null` when there is nothing to apply (no
- * identity, locked, offline, unpublished, invalid). Never throws.
+ * hydration (unpublished local edits win; shared avatar-freshness and
+ * placeholder-name rules; a stale box never rolls back a newer local publish),
+ * likes → reflection-only view, posts → the caller's remote feed.
+ *
+ * Serialized with `hydrateLocalProfileFromFreenet` through the shared profile
+ * apply queue; once a box was applied, the legacy profile-contract hydration
+ * skips so the later of the two never fights the box. Returns `null` when there
+ * is nothing to apply (no identity, locked, offline, unpublished, invalid).
+ * Never throws.
  *
  * `authorId` may be passed when the caller already resolved the identity status.
  */
@@ -275,41 +405,62 @@ export async function syncOwnPersonBundle(
   authorId?: string | null,
 ): Promise<PersonBundleApplyResult | null> {
   if (!personBundleRuntimeAvailable() || !isTauri()) return null;
-  try {
-    const fetchStatus = async (): Promise<{
-      unlocked: boolean;
-      authorId: string | null;
-    } | null> => {
-      if (authorId !== undefined && authorId !== null && authorId.length > 0) {
-        return { unlocked: true, authorId };
-      }
-      const status = await fetchFreenetIdentityStatus();
-      return status === null
-        ? null
-        : { unlocked: status.unlocked, authorId: status.authorId };
-    };
-    const result = await fetchOwnPersonBundleWith({
-      fetchStatus,
-      instanceIdFor: freenetPersonInstanceId,
-      getState: (instanceId) => bundleClient().getBundleState(instanceId),
-      recordVersion: recordLocalBundleVersion,
-      trace: (event, data) => trace('profile', event, data ?? {}),
-    });
-    if (result.bundle === null || result.authorId === null) return null;
-    return applyOwnPersonBundle(result.bundle, result.authorId, {
-      hasUnpublishedLocalEdits: hasUnpublishedLocalProfileChanges,
-      applyProfile: (update) => {
-        applyHydratedLocalProfile(update);
-      },
-      updatePinnedHandle: (id, handle) => {
-        updateIdentityHandle(id, handle);
-      },
-      trace: (event, data) => trace('profile', event, data ?? {}),
-    });
-  } catch (error) {
-    trace('profile', 'person_bundle_sync_unexpected', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
+  return serializeProfileSync(async () => {
+    try {
+      const fetchStatus = async (): Promise<{
+        unlocked: boolean;
+        authorId: string | null;
+      } | null> => {
+        if (authorId !== undefined && authorId !== null && authorId.length > 0) {
+          return { unlocked: true, authorId };
+        }
+        const status = await fetchFreenetIdentityStatus();
+        return status === null
+          ? null
+          : { unlocked: status.unlocked, authorId: status.authorId };
+      };
+      const result = await fetchOwnPersonBundleWith({
+        fetchStatus,
+        instanceIdFor: freenetPersonInstanceId,
+        getState: (instanceId) => bundleClient().getBundleState(instanceId),
+        recordVersion: recordLocalBundleVersion,
+        trace: (event, data) => trace('profile', event, data ?? {}),
+      });
+      if (result.bundle === null || result.authorId === null) return null;
+      const instanceId = result.instanceId;
+      const applied = applyOwnPersonBundle(result.bundle, result.authorId, {
+        hasUnpublishedLocalEdits: hasUnpublishedLocalProfileChanges,
+        localAvatarEditedAt,
+        shouldResetAvatar: () => !isBundledProfileAvatar(readLocalProfile().avatar),
+        bundledAvatar: () => createInitialProfile().avatar,
+        isStaleBundle: (bundle) => {
+          if (instanceId === null) return false;
+          const published = readLocalPublishedBundle(instanceId);
+          if (published === null) return false;
+          if (bundle.bundle_version < published.version) return true;
+          return (
+            bundle.bundle_version === published.version &&
+            bundle.updated_at < published.updatedAt
+          );
+        },
+        applyProfile: (update) => {
+          applyHydratedLocalProfile(update);
+        },
+        updatePinnedHandle: (id, handle) => {
+          updateIdentityHandle(id, handle);
+        },
+        recordAppliedBundle: () => {
+          noteBundleProfileApplied();
+        },
+        trace: (event, data) => trace('profile', event, data ?? {}),
+      });
+      noteOwnLikedPostIds(applied.likes.liked_post_ids);
+      return applied;
+    } catch (error) {
+      trace('profile', 'person_bundle_sync_unexpected', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  });
 }

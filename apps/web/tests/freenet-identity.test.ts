@@ -16,8 +16,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import {
   createFreenetIdentity,
   fetchFreenetIdentityStatus,
+  hostFreenetIdentityContracts,
   identityRuntimeAvailable,
   lockFreenetIdentity,
+  parseHostedIdentityContracts,
   parseIdentityStatus,
   signFreenetLikeSet,
   signFreenetPost,
@@ -391,5 +393,57 @@ describe('signFreenetLikeSet', () => {
     expect(
       await signFreenetLikeSet({ liked_post_ids: [], updated_at: 1, version: 1 }),
     ).toBeNull();
+  });
+});
+
+describe('freenet_identity_host_contracts', () => {
+  const HOSTED = {
+    author_id: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+    profile_instance_id: 'profile-instance',
+    person_instance_id: 'person-instance',
+    profile_hosted: true,
+    person_hosted: false,
+  };
+
+  it('parses the hosted-contracts reply', () => {
+    expect(parseHostedIdentityContracts(HOSTED)).toEqual({
+      authorId: HOSTED.author_id,
+      profileInstanceId: 'profile-instance',
+      personInstanceId: 'person-instance',
+      profileHosted: true,
+      personHosted: false,
+    });
+    expect(parseHostedIdentityContracts(null)).toBeNull();
+    expect(parseHostedIdentityContracts({ ...HOSTED, person_hosted: 'yes' })).toBeNull();
+    expect(parseHostedIdentityContracts({ ...HOSTED, author_id: '' })).toBeNull();
+  });
+
+  it('invokes the command with no args (app-only) and returns the parsed reply', async () => {
+    resetTraceState();
+    const { calls } = installTauri({
+      freenet_identity_host_contracts: () => HOSTED,
+    });
+    const hosted = await hostFreenetIdentityContracts();
+    expect(calls).toEqual([{ command: 'freenet_identity_host_contracts', args: {} }]);
+    expect(hosted?.authorId).toBe(HOSTED.author_id);
+    expect(hosted?.personHosted).toBe(false);
+  });
+
+  it('is fail-soft: a rejected command returns null and is traced, never thrown', async () => {
+    resetTraceState();
+    installTauri({
+      freenet_identity_host_contracts: () => {
+        throw new Error('no identity');
+      },
+    });
+    expect(await hostFreenetIdentityContracts()).toBeNull();
+    // A malformed reply is also null (not a throw).
+    installTauri({ freenet_identity_host_contracts: () => ({ nope: true }) });
+    expect(await hostFreenetIdentityContracts()).toBeNull();
+    expect(
+      getTraceRecent().some(
+        (entry) => entry.event === 'freenet_identity_contracts_host_failed',
+      ),
+    ).toBe(true);
   });
 });

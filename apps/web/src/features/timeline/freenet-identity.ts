@@ -23,7 +23,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
-import { tracedInvoke } from '@/features/trace/trace-logger';
+import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import { parseSignedFreenetPost, type FreenetPost } from './freenet-timeline';
 import { parseSignedFreenetLikeSet, type FreenetLikeSet } from './freenet-timeline';
 import { resolveIdentityHandle } from './freenet-identity-handle';
@@ -237,6 +237,67 @@ export async function signFreenetLikeSet(
     });
     return parseSignedFreenetLikeSet(raw);
   } catch {
+    return null;
+  }
+}
+
+/** Reply of `freenet_identity_host_contracts` (per-identity hosted instances). */
+export interface FreenetHostedIdentityContracts {
+  authorId: string;
+  profileInstanceId: string;
+  personInstanceId: string;
+  profileHosted: boolean;
+  personHosted: boolean;
+}
+
+/** Narrow the IPC reply; `null` when it is not a hosted-contracts reply. */
+export function parseHostedIdentityContracts(
+  raw: unknown,
+): FreenetHostedIdentityContracts | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const authorId = optionalString(record.author_id);
+  if (authorId === null) return null;
+  if (
+    typeof record.profile_hosted !== 'boolean' ||
+    typeof record.person_hosted !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    authorId,
+    profileInstanceId: optionalString(record.profile_instance_id) ?? '',
+    personInstanceId: optionalString(record.person_instance_id) ?? '',
+    profileHosted: record.profile_hosted,
+    personHosted: record.person_hosted,
+  };
+}
+
+/**
+ * `freenet_identity_host_contracts` — host this identity's per-identity
+ * instances (profile and person box) in the RUNNING local node.
+ *
+ * Startup hosting only sees an identity file that already existed; a session
+ * that creates or unlocks an identity AFTER node startup has no hosted instance
+ * yet, and the first publish would fail. Idempotent (already-hosted instances
+ * are left alone) and fail-soft: `null` on any failure, traced, never throws.
+ */
+export async function hostFreenetIdentityContracts(): Promise<FreenetHostedIdentityContracts | null> {
+  if (!identityRuntimeAvailable()) return null;
+  try {
+    const raw = await tracedInvoke('freenet_identity_host_contracts');
+    const parsed = parseHostedIdentityContracts(raw);
+    trace('identity', 'freenet_identity_contracts_hosted', {
+      ok: parsed !== null,
+      authorId: parsed?.authorId ?? null,
+      profileHosted: parsed?.profileHosted ?? false,
+      personHosted: parsed?.personHosted ?? false,
+    });
+    return parsed;
+  } catch (error) {
+    trace('identity', 'freenet_identity_contracts_host_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }

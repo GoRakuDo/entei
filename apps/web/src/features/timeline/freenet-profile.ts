@@ -58,7 +58,10 @@ import {
   utf8Length,
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
-import { isPlaceholderProfileName } from '@/features/player/profile/profile-store';
+import {
+  isPlaceholderProfileName,
+  normalizeProfileUsername,
+} from '@/features/player/profile/profile-store';
 
 /** Contract cap for `display_name` (`MAX_DISPLAY_NAME_BYTES`). */
 export const FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES = 64;
@@ -238,6 +241,69 @@ export function postDisplay(
   }
   const handle = post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
   return { name: handle, handle };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Shared account-profile apply rules (hydration + person bundle)          */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * Whether the account profile row is NEWER than the last local avatar edit.
+ *
+ * Both hydration branches (adopt a shared avatar / reset to bundled when the
+ * account shares none) use this single rule: while a local avatar edit is newer
+ * than the fetched account row, the local picture is kept (avatar omitted from
+ * the hydration update).
+ */
+export function accountAvatarSupersedesLocal(
+  accountFetchedAt: number | undefined,
+  localAvatarEditedAtMs: number,
+): boolean {
+  if (localAvatarEditedAtMs <= 0) return true;
+  return accountFetchedAt !== undefined && accountFetchedAt > localAvatarEditedAtMs;
+}
+
+/**
+ * The account display name + username every account-profile apply uses
+ * (profile-contract hydration and the person bundle): a legacy placeholder
+ * name or an `@handle` copied into the name is never kept — it falls back to
+ * the username.
+ */
+export function accountProfileName(
+  displayName: string,
+  handle: string,
+): { name: string; username: string } {
+  const rawUsername = handle.trim().replace(/^@/, '');
+  const username = normalizeProfileUsername(rawUsername) || rawUsername;
+  const trimmedName = displayName.trim().replace(/^@/, '');
+  const accountName = isPlaceholderProfileName(trimmedName) ? '' : trimmedName;
+  const name = accountName.length > 0 ? accountName : username;
+  return { name, username };
+}
+
+/**
+ * The avatar an account-profile apply should write, or `undefined` to keep the
+ * local picture (one rule for both hydration branches and the person bundle).
+ */
+export function chooseAccountAvatar(input: {
+  /** The account holds no avatar (reset to bundled when `shouldResetAvatar`). */
+  hasAvatarNone: boolean;
+  /** Resolved avatar data URL when the account shares one. */
+  resolvedAvatar: string | null;
+  accountFetchedAt: number | undefined;
+  localAvatarEditedAtMs: number;
+  shouldResetAvatar: boolean;
+  bundledAvatar: string;
+}): string | undefined {
+  if (
+    !accountAvatarSupersedesLocal(input.accountFetchedAt, input.localAvatarEditedAtMs)
+  ) {
+    return undefined;
+  }
+  if (input.hasAvatarNone) {
+    return input.shouldResetAvatar ? input.bundledAvatar : undefined;
+  }
+  return input.resolvedAvatar ?? undefined;
 }
 
 /** Whether a cached row is old enough to warrant another GET. */

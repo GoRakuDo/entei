@@ -18,18 +18,20 @@ import {
   PersonBundleClient,
   applyOwnPersonBundle,
   buildPersonBundleSignInput,
+  bundleLikesView,
+  bundlePostFromWire,
   bundleProfileUpdate,
   bundleToFreenetPosts,
   canonicalBundleLikeIds,
   encodePersonBundleState,
   fetchOwnPersonBundleWith,
-  likeSetFromBundle,
   mergeOwnSignedPosts,
   nextBundleVersion,
   parsePersonBundle,
   parsePersonBundleStateBytes,
   publishOwnPersonBundleWith,
   type PersonBundleLocalSnapshot,
+  type PersonBundleApplyDeps,
   type PersonBundlePublishDeps,
   type PersonBundleSignInput,
   type PersonBundleState,
@@ -180,6 +182,12 @@ describe('parsePersonBundle', () => {
     ).not.toBeNull();
   });
 
+  it('rejects non-integer updated_at / created_at (contract u64 fields)', () => {
+    expect(parsePersonBundle(bundle({ updated_at: 1.5 }))).toBeNull();
+    const p = bundle().posts[0] as PersonBundleState['posts'][number];
+    expect(parsePersonBundle(bundle({ posts: [{ ...p, created_at: 1.5 }] }))).toBeNull();
+  });
+
   it('enforces the post cap', () => {
     const posts = Array.from({ length: PERSON_BUNDLE_MAX_POSTS + 1 }, (_, i) => ({
       ...(bundle().posts[0] as PersonBundleState['posts'][number]),
@@ -281,6 +289,37 @@ describe('buildPersonBundleSignInput', () => {
     expect(input.profile.avatar_mime).toBe('image/webp');
   });
 
+  it('rounds every field to the contract caps so the box never fails to sign', () => {
+    const input = buildPersonBundleSignInput(
+      snapshot({
+        handle: '@' + 'h'.repeat(80),
+        discordId: '9'.repeat(40),
+        identityBackup: 'a'.repeat(9000),
+        profile: {
+          displayName: 'Yosia',
+          bio: 'bio',
+          avatar: AVATAR_B64,
+          avatarMime: 'image/svg+xml',
+        },
+        posts: [
+          post(POST_ID_A),
+          post(POST_ID_B, { parent: POST_ID_B }), // self-parent: dropped
+          post('c'.repeat(64), { sig: 'not-hex' }), // malformed sig: dropped
+        ],
+      }),
+      1,
+      1,
+    );
+    expect(new TextEncoder().encode(input.handle).length).toBe(64);
+    expect(input.discordId.length).toBe(32);
+    expect(input.identityBackup).toBeNull();
+    // A disallowed MIME drops the avatar instead of the whole box.
+    expect(input.profile.avatar).toBeNull();
+    expect(input.profile.avatar_mime).toBe('');
+    expect(input.posts.map((item) => item.id)).toEqual([POST_ID_A]);
+    expect(bundlePostFromWire(post(POST_ID_A, { message: '   ' }))).toBeNull();
+  });
+
   it('caps like ids and posts', () => {
     const liked = Array.from({ length: 250 }, (_, i) =>
       i.toString(16).padStart(64, '0'),
@@ -300,35 +339,56 @@ describe('buildPersonBundleSignInput', () => {
 /* Bundle → local projections                                               */
 /* ------------------------------------------------------------------------ */
 
+function applyDeps(overrides: Partial<PersonBundleApplyDeps> = {}) {
+  const profiles: Array<Record<string, unknown>> = [];
+  const handles: Array<[string, string]> = [];
+  const events: string[] = [];
+  const recorded: number[] = [];
+  const deps: PersonBundleApplyDeps = {
+    hasUnpublishedLocalEdits: () => false,
+    localAvatarEditedAt: () => 0,
+    shouldResetAvatar: () => true,
+    bundledAvatar: () => '/avatars/1.webp',
+    isStaleBundle: () => false,
+    applyProfile: (update) => profiles.push(update),
+    updatePinnedHandle: (id, handle) => handles.push([id, handle]),
+    recordAppliedBundle: (appliedBundle) => recorded.push(appliedBundle.bundle_version),
+    trace: (event) => events.push(event),
+    ...overrides,
+  };
+  return { deps, profiles, handles, events, recorded };
+}
+
 describe('applyOwnPersonBundle (GET → reflect)', () => {
-  it('applies profile, pins handle, adopts likes as a LikeSet and posts as remote', () => {
-    const profiles: Array<Record<string, unknown>> = [];
-    const handles: Array<[string, string]> = [];
-    const events: string[] = [];
-    const applied = applyOwnPersonBundle(bundle(), AUTHOR, {
-      hasUnpublishedLocalEdits: () => false,
-      applyProfile: (update) => profiles.push(update),
-      updatePinnedHandle: (id, handle) => handles.push([id, handle]),
-      trace: (event) => events.push(event),
-    });
+  it('applies profile, pins handle, reflects likes and posts', () => {
+    const { deps, profiles, handles, events, recorded } = applyDeps();
+    const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
     expect(applied.appliedProfile).toBe(true);
     expect(profiles).toEqual([
-      { name: 'Yosia', username: 'yosia', bio: 'learning Japanese' },
+      {
+        name: 'Yosia',
+        username: 'yosia',
+        bio: 'learning Japanese',
+        // The box shares no avatar and the local picture is not newer.
+        avatar: '/avatars/1.webp',
+      },
     ]);
     expect(handles).toEqual([[AUTHOR, '@yosia']]);
-    expect(applied.likeSet).toEqual({
+    expect(recorded).toEqual([3]);
+    // Reflection-only: no pubkey/sig (it is NOT a v3 LikeSet).
+    expect(applied.likes).toEqual({
       author: AUTHOR,
       liked_post_ids: [POST_ID_A],
       updated_at: 1_730_000_000_000,
-      version: 3,
-      pubkey: PUBKEY,
-      sig: SIG,
+      bundle_version: 3,
     });
+    expect('sig' in applied.likes).toBe(false);
+    expect('pubkey' in applied.likes).toBe(false);
     expect(applied.posts).toEqual(bundleToFreenetPosts(bundle()));
     expect(events).toContain('person_bundle_profile_applied');
   });
 
-  it('includes the shared avatar as a data URL when present', () => {
+  it('includes the shared avatar as a data URL when present and fresh', () => {
     const withAvatar = bundle({
       profile: {
         display_name: 'Yosia',
@@ -337,28 +397,95 @@ describe('applyOwnPersonBundle (GET → reflect)', () => {
         avatar_mime: 'image/webp',
       },
     });
-    expect(bundleProfileUpdate(withAvatar)).toEqual({
+    expect(
+      bundleProfileUpdate(withAvatar, {
+        localAvatarEditedAt: () => 0,
+        shouldResetAvatar: () => true,
+        bundledAvatar: () => '/avatars/1.webp',
+      }),
+    ).toEqual({
       name: 'Yosia',
       username: 'yosia',
       bio: '',
       avatar: `data:image/webp;base64,${AVATAR_B64}`,
     });
-    expect(likeSetFromBundle(bundle(), AUTHOR).author).toBe(AUTHOR);
+    expect(bundleLikesView(bundle(), AUTHOR).author).toBe(AUTHOR);
   });
 
-  it('keeps unpublished local edits and still adopts likes/posts', () => {
-    let appliedProfile = false;
-    const applied = applyOwnPersonBundle(bundle(), AUTHOR, {
-      hasUnpublishedLocalEdits: () => true,
-      applyProfile: () => {
-        appliedProfile = true;
+  it('does not roll back a newer local avatar edit (shared freshness guard)', () => {
+    const withAvatar = bundle({
+      updated_at: 1_000,
+      profile: {
+        display_name: 'Yosia',
+        bio: '',
+        avatar: AVATAR_B64,
+        avatar_mime: 'image/webp',
       },
-      updatePinnedHandle: () => undefined,
-      trace: () => undefined,
     });
-    expect(appliedProfile).toBe(false);
+    const older = bundleProfileUpdate(withAvatar, {
+      localAvatarEditedAt: () => 2_000,
+      shouldResetAvatar: () => true,
+      bundledAvatar: () => '/avatars/1.webp',
+    });
+    expect(older).not.toBeNull();
+    expect(older?.avatar).toBeUndefined();
+
+    // The box shares no avatar: reset to bundled only when allowed.
+    const noAvatar = bundle({ updated_at: 3_000 });
+    expect(
+      bundleProfileUpdate(noAvatar, {
+        localAvatarEditedAt: () => 2_000,
+        shouldResetAvatar: () => true,
+        bundledAvatar: () => '/avatars/1.webp',
+      })?.avatar,
+    ).toBe('/avatars/1.webp');
+    expect(
+      bundleProfileUpdate(noAvatar, {
+        localAvatarEditedAt: () => 2_000,
+        shouldResetAvatar: () => false,
+        bundledAvatar: () => '/avatars/1.webp',
+      })?.avatar,
+    ).toBeUndefined();
+  });
+
+  it('never saves a placeholder display name (falls back to the username)', () => {
+    const placeholder = bundle({
+      profile: {
+        display_name: 'Kitsune-A9K2',
+        bio: '',
+        avatar: null,
+        avatar_mime: '',
+      },
+    });
+    const update = bundleProfileUpdate(placeholder, {
+      localAvatarEditedAt: () => 0,
+      shouldResetAvatar: () => true,
+      bundledAvatar: () => '/avatars/1.webp',
+    });
+    expect(update?.name).toBe('yosia');
+    expect(update?.username).toBe('yosia');
+  });
+
+  it('skips profile and handle pin for a stale bundle, still reflecting likes/posts', () => {
+    const { deps, profiles, handles, events } = applyDeps({ isStaleBundle: () => true });
+    const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
     expect(applied.appliedProfile).toBe(false);
-    expect(applied.likeSet.liked_post_ids).toEqual([POST_ID_A]);
+    expect(profiles).toEqual([]);
+    expect(handles).toEqual([]);
+    expect(events).toContain('person_bundle_profile_skipped_stale');
+    expect(applied.likes.liked_post_ids).toEqual([POST_ID_A]);
+    expect(applied.posts).toHaveLength(1);
+  });
+
+  it('keeps unpublished local edits and still reflects likes/posts', () => {
+    const { deps, profiles, events } = applyDeps({
+      hasUnpublishedLocalEdits: () => true,
+    });
+    const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
+    expect(profiles).toEqual([]);
+    expect(applied.appliedProfile).toBe(false);
+    expect(events).toContain('person_bundle_profile_skipped_unpublished');
+    expect(applied.likes.liked_post_ids).toEqual([POST_ID_A]);
     expect(applied.posts).toHaveLength(1);
   });
 });
@@ -396,6 +523,7 @@ describe('fetchOwnPersonBundleWith', () => {
       trace: () => undefined,
     });
     expect(result.authorId).toBe(AUTHOR);
+    expect(result.instanceId).toBe(INSTANCE);
     expect(result.bundle?.bundle_version).toBe(3);
     expect(versions).toEqual([[INSTANCE, 3]]);
   });
@@ -456,6 +584,7 @@ describe('publishOwnPersonBundleWith', () => {
     const signedInputs: PersonBundleSignInput[] = [];
     const publishedPayloads: Array<[string, string]> = [];
     const recorded: Array<[string, number]> = [];
+    const publishedRecords: Array<[string, number, number]> = [];
     const events: string[] = [];
     const value: PersonBundlePublishDeps = {
       fetchStatus: async () => status,
@@ -483,15 +612,17 @@ describe('publishOwnPersonBundleWith', () => {
       collect: async () => snapshot(),
       localVersion: () => null,
       recordVersion: (id, version) => recorded.push([id, version]),
+      recordPublished: (id, version, updatedAt) =>
+        publishedRecords.push([id, version, updatedAt]),
       trace: (event) => events.push(event),
       now: () => 1_730_000_000_500,
       ...overrides,
     };
-    return { value, signedInputs, publishedPayloads, recorded, events };
+    return { value, signedInputs, publishedPayloads, recorded, publishedRecords, events };
   }
 
   it('signs the whole box at version 1 when unpublished and publishes it', async () => {
-    const { value, signedInputs, publishedPayloads, recorded, events } = deps();
+    const { value, signedInputs, publishedPayloads, recorded, publishedRecords, events } = deps();
     expect(await publishOwnPersonBundleWith(value)).toBe('published');
     expect(signedInputs).toHaveLength(1);
     const input = signedInputs[0] as PersonBundleSignInput;
@@ -504,6 +635,8 @@ describe('publishOwnPersonBundleWith', () => {
     expect(publishedPayloads[0]?.[0]).toBe(INSTANCE);
     expect(parsePersonBundleStateBytes(encodeText(JSON.parse(publishedPayloads[0]?.[1] ?? 'null')))?.bundle_version).toBe(1);
     expect(recorded).toEqual([[INSTANCE, 1]]);
+    // The published box is recorded so a later GET of an older box cannot roll back.
+    expect(publishedRecords).toEqual([[INSTANCE, 1, 1_730_000_000_500]]);
     expect(events).toContain('person_bundle_publish');
   });
 

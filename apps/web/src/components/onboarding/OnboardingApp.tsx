@@ -56,6 +56,7 @@ import { dispatchAppReady } from '@/features/boot/boot-cover';
 import {
   createFreenetIdentity,
   fetchFreenetIdentityStatus,
+  hostFreenetIdentityContracts,
   identityRuntimeAvailable,
   unlockFreenetIdentity,
   type FreenetIdentityStatus,
@@ -93,7 +94,9 @@ import {
   hydrateLocalProfileFromFreenet,
   publishLocalProfileToFreenet,
 } from '@/features/timeline/freenet-profile-runtime';
-import { syncOwnPersonBundle } from '@/features/timeline/person-bundle-runtime';
+import {
+  syncOwnPersonBundle,
+} from '@/features/timeline/person-bundle-runtime';
 import { shareLocalAvatar } from '@/features/timeline/freenet-avatar';
 import {
   FREENET_HANDLE_MAX_BYTES,
@@ -655,6 +658,16 @@ export function OnboardingApp({
           } else {
             status = await createFreenetIdentity(password);
           }
+          // Host this identity's per-identity instances (profile + person box)
+          // in the running node: a session that created/unlocked an identity
+          // after node startup has none hosted yet, so the first publish would
+          // fail. Idempotent and fail-soft, bounded so a starting node cannot
+          // hang onboarding.
+          await withTimeout(
+            hostFreenetIdentityContracts(),
+            null,
+            PROFILE_SYNC_TIMEOUT_MS,
+          );
           if (status.authorId !== null) {
             // 5. Claim exactly the handle that was saved. `taken` (a race:
             // someone claimed between the pre-check and here) blocks the reader
@@ -714,6 +727,13 @@ export function OnboardingApp({
           );
         } else {
           const unlocked = await unlockFreenetIdentity(password);
+          // Host this identity's per-identity instances (profile + person box)
+          // after unlock (idempotent, fail-soft, bounded).
+          await withTimeout(
+            hostFreenetIdentityContracts(),
+            null,
+            PROFILE_SYNC_TIMEOUT_MS,
+          );
           // The account profile is the source of truth: after unlock, mirror it
           // into this device's local profile cache (overwrites a legacy random
           // or stale local value). When the mirror cannot land and this device
@@ -952,6 +972,13 @@ export function OnboardingApp({
           authorId =
             (await fetchFreenetIdentityStatus())?.authorId ?? outcome.owner;
         }
+        // Host this identity's per-identity instances after restore/unlock
+        // (idempotent, fail-soft, bounded).
+        await withTimeout(
+          hostFreenetIdentityContracts(),
+          null,
+          PROFILE_SYNC_TIMEOUT_MS,
+        );
         await persistDiscordAvatar();
         // Hydrate the local profile cache from the ACCOUNT profile (the same
         // display name / @username / avatar another device published). Bounded
