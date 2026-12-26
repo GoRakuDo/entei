@@ -82,6 +82,16 @@ import {
   type TimelineComment,
   type TimelinePost,
 } from './timeline-store';
+import {
+  isShardFullError,
+  isShardMissingError,
+  timelineShardLimit,
+  timelineShards,
+  writeShardCandidates,
+  type TimelineShardDefinition,
+  type TimelineShardKind,
+  type TimelineShardOccupancy,
+} from './timeline-shards';
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
@@ -102,6 +112,10 @@ let contractPutInFlight = false;
  * (`freenet_timeline_contract_put`, idempotent: `skipped: true` when already
  * hosted). Fail-soft and non-blocking: trace only, never awaited by the
  * session. No-op outside Tauri (plain browser has no node).
+ *
+ * TODO(src-tauri): the command takes no `parameters` argument, so only the
+ * DEFAULT shard is PUT onto the ring. Non-default shards (`"0"`, `"1"`, ...)
+ * need a parameterised PUT in src-tauri before they can be hosted.
  */
 function requestTimelineContractPut(): void {
   if (!isTauri() || contractPutInFlight) return;
@@ -133,9 +147,32 @@ function requestTimelineContractPut(): void {
     });
 }
 
-/** The published timeline contract instance (see docs §6.4 / §10.15). */
+/**
+ * The published timeline contract instance (default shard, empty parameters;
+ * see docs §6.4 / §10.15 and `timeline-shards.ts` for the shard keys).
+ */
 export const FREENET_TIMELINE_CONTRACT_ID =
   'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk';
+
+/**
+ * Timeline shard layout helpers (`resolveWriteShard`, shard keys). Re-exported
+ * so callers who already import the transport get them from one place.
+ */
+export {
+  FREENET_TIMELINE_SHARD_CAPACITY,
+  FREENET_TIMELINE_SHARD_IDS,
+  FREENET_TIMELINE_SHARD_LABELS,
+  isShardFullError,
+  isShardMissingError,
+  resolveWriteShard,
+  timelineShardContractId,
+  timelineShardLimit,
+  timelineShards,
+  writeShardCandidates,
+  type TimelineShardDefinition,
+  type TimelineShardKind,
+  type TimelineShardOccupancy,
+} from './timeline-shards';
 
 /**
  * Contract-side byte caps, re-exported from their single source
@@ -755,6 +792,55 @@ function likeSetWins(candidate: FreenetLikeSet, current: FreenetLikeSet): boolea
   return compareUtf8(candidate.sig, current.sig) > 0;
 }
 
+/**
+ * Winner rule for two wire posts claiming the same id — the contract's total
+ * order `(created_at, author, message, parent, handle, sig, pubkey)` in UTF-8
+ * byte order (used when merging shards that both hold the same id).
+ */
+function wirePostWins(candidate: FreenetPost, current: FreenetPost): boolean {
+  if (candidate.created_at !== current.created_at) {
+    return candidate.created_at > current.created_at;
+  }
+  const candidateFields = [
+    candidate.author,
+    candidate.message,
+    candidate.parent ?? '',
+    candidate.handle,
+    candidate.sig,
+    candidate.pubkey,
+  ];
+  const currentFields = [
+    current.author,
+    current.message,
+    current.parent ?? '',
+    current.handle,
+    current.sig,
+    current.pubkey,
+  ];
+  for (let index = 0; index < candidateFields.length; index += 1) {
+    const by = compareUtf8(
+      candidateFields[index] as string,
+      currentFields[index] as string,
+    );
+    if (by !== 0) return by > 0;
+  }
+  return false;
+}
+
+/** Merge wire posts from several shards by id (contract winner), order kept. */
+function mergeShardPosts(lists: readonly (readonly FreenetPost[])[]): FreenetPost[] {
+  const byId = new Map<string, FreenetPost>();
+  for (const list of lists) {
+    for (const post of list) {
+      const current = byId.get(post.id);
+      if (current === undefined || wirePostWins(post, current)) {
+        byId.set(post.id, post);
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
 /** Resolve the winning LikeSet per author across a list of records. */
 export function resolveWinningLikeSets(
   likes: readonly FreenetLikeSet[],
@@ -1303,6 +1389,8 @@ export interface FreenetPublishOutcome {
   reason?: string;
   /** Post-publish GET confirmation (null when the verify GET failed). */
   saved?: boolean | null;
+  /** Shard label the write landed on (omitted = default shard `''`). */
+  shard?: string;
 }
 
 /** Key for the durable publish queue in localStorage.
@@ -1572,7 +1660,10 @@ export class FreenetTimelineClient {
    * 5 s and the client stayed offline forever.
    */
   private pendingSocket: FreenetConnection | null = null;
+  /** Default-shard contract key (kept for existing single-shard paths). */
   private key: ContractKey | null = null;
+  /** Last observed post/like counts per shard label (missing = 0/0). */
+  private shardOccupancy = new Map<string, { posts: number; likes: number }>();
   /** Resolves the pending `connect()` when the socket opens (or fails). */
   private settleOpen: ((opened: boolean) => void) | null = null;
   /** The in-flight attempt, shared by concurrent callers (never cached). */
@@ -1649,16 +1740,65 @@ export class FreenetTimelineClient {
     return this.api !== null && this.key !== null;
   }
 
-  /** The contract key handed to every request (instance and code share bytes). */
-  private buildKey(): ContractKey | null {
+  /** Build the contract key for one shard instance id. */
+  private buildKeyFor(contractId: string): ContractKey | null {
     try {
-      const bytes = ContractKey.fromInstanceId(this.contractId).bytes();
+      const bytes = ContractKey.fromInstanceId(contractId).bytes();
       // A single-instance contract is addressed by its instance id in both
       // slots; this is the shape the local node accepts (verified on-node).
       return new ContractKey(bytes, bytes);
     } catch {
       return null;
     }
+  }
+
+  /** The contract key handed to every request (instance and code share bytes). */
+  private buildKey(): ContractKey | null {
+    return this.buildKeyFor(this.contractId);
+  }
+
+  /** Known shards in read/write order (default shard honours `contractId`). */
+  private shardDefinitions(): readonly TimelineShardDefinition[] {
+    return timelineShards(this.contractId);
+  }
+
+  /** Snapshot of shard definitions + last-observed occupancy. */
+  private shardOccupancies(): TimelineShardOccupancy[] {
+    return this.shardDefinitions().map((def) => {
+      const counts = this.shardOccupancy.get(def.label);
+      return {
+        ...def,
+        posts: counts?.posts ?? 0,
+        likes: counts?.likes ?? 0,
+      };
+    });
+  }
+
+  /** Remember one shard's observed collection sizes. */
+  private recordOccupancy(
+    label: string,
+    counts: { posts: readonly unknown[]; likes: readonly unknown[] },
+  ): void {
+    this.shardOccupancy.set(label, {
+      posts: counts.posts.length,
+      likes: counts.likes.length,
+    });
+  }
+
+  /** Mark a shard full for one collection after an InvalidState rejection. */
+  private markShardFull(label: string, kind: TimelineShardKind): void {
+    const current = this.shardOccupancy.get(label) ?? { posts: 0, likes: 0 };
+    this.shardOccupancy.set(
+      label,
+      kind === 'post'
+        ? { posts: timelineShardLimit('post'), likes: current.likes }
+        : { posts: current.posts, likes: timelineShardLimit('like') },
+    );
+  }
+
+  /** Shards to try for one write (resolved target, then later shards). */
+  private writeCandidates(kind: TimelineShardKind): TimelineShardOccupancy[] {
+    return writeShardCandidates(this.shardOccupancies(), kind);
   }
 
   /**
@@ -1818,11 +1958,13 @@ export class FreenetTimelineClient {
     }
   }
 
-  private enqueueGet(): Promise<{ state: number[] }> {
+  private enqueueGet(key?: ContractKey): Promise<{ state: number[] }> {
     const api = this.api;
-    const key = this.key;
-    if (api === null || key === null) return Promise.reject(new Error('offline'));
-    const run = this.getQueue.then(() => api.get(new GetRequest(key, false)));
+    const requestKey = key ?? this.key;
+    if (api === null || requestKey === null) {
+      return Promise.reject(new Error('offline'));
+    }
+    const run = this.getQueue.then(() => api.get(new GetRequest(requestKey, false)));
     // Keep the queue alive after a failed get; the caller sees the failure.
     this.getQueue = run.then(
       () => undefined,
@@ -1832,8 +1974,14 @@ export class FreenetTimelineClient {
   }
 
   /**
-   * Current contract state (posts + like sets) in one GET, with read status.
-   * `invalid`/`error` must not be emitted as empty state.
+   * Read every known shard in order and merge what they hold.
+   *
+   * The walk stops at the first shard that is not at the 200-record cap for
+   * either collection: shards fill sequentially, so a non-full shard means no
+   * later shard has data yet (keeps the ordinary case at ONE GET). An uncreated
+   * shard (GET not-found / empty bytes) ends the walk without clearing data
+   * from the shards that did answer. `invalid` or a read error on any visited
+   * shard aborts with that kind so callers never emit an empty collection.
    */
   private async readFullStateDetailed(): Promise<{
     kind: 'ok' | 'empty' | 'invalid' | 'error';
@@ -1843,25 +1991,84 @@ export class FreenetTimelineClient {
       return { kind: 'error', state: { posts: [], likes: [] } };
     }
     const startedAt = Date.now();
-    try {
-      const response = await this.enqueueGet();
+    const postLists: FreenetPost[][] = [];
+    const likeLists: FreenetLikeSet[][] = [];
+    let readShards = 0;
+    let anyOk = false;
+    for (const def of this.shardDefinitions()) {
+      const key = this.buildKeyFor(def.contractId);
+      if (key === null) {
+        trace('home', 'freenet_ws_get', {
+          ok: false,
+          ms: Date.now() - startedAt,
+          reason: 'invalid shard contract id',
+        });
+        return { kind: 'error', state: { posts: [], likes: [] } };
+      }
+      readShards += 1;
+      let response: { state: number[] };
+      try {
+        response = await this.enqueueGet(key);
+      } catch (error) {
+        if (isShardMissingError(error)) {
+          // Uncreated shard: keep the data read so far, do not wipe it.
+          this.shardOccupancy.delete(def.label);
+          trace('home', 'freenet_ws_get', {
+            ok: true,
+            ms: Date.now() - startedAt,
+            shard: def.label,
+            missing: true,
+          });
+          break;
+        }
+        trace('home', 'freenet_ws_get', {
+          ok: false,
+          ms: Date.now() - startedAt,
+          shard: def.label,
+          reason: freenetErrorReason(error),
+        });
+        return { kind: 'error', state: { posts: [], likes: [] } };
+      }
       const parsed = parseFreenetTimelineStateDetailed(response.state);
-      trace('home', 'freenet_ws_get', {
-        ok: true,
-        ms: Date.now() - startedAt,
-        posts: parsed.state.posts.length,
-        likes: parsed.state.likes.length,
-        ...(parsed.kind === 'invalid' ? { invalid: true } : {}),
-      });
-      return { kind: parsed.kind, state: parsed.state };
-    } catch (error) {
-      trace('home', 'freenet_ws_get', {
-        ok: false,
-        ms: Date.now() - startedAt,
-        reason: freenetErrorReason(error),
-      });
-      return { kind: 'error', state: { posts: [], likes: [] } };
+      if (parsed.kind === 'invalid') {
+        trace('home', 'freenet_ws_get', {
+          ok: true,
+          ms: Date.now() - startedAt,
+          posts: 0,
+          likes: 0,
+          shard: def.label,
+          invalid: true,
+        });
+        // Invalid bytes are NOT an empty contract: keep whatever is shown.
+        return { kind: 'invalid', state: { posts: [], likes: [] } };
+      }
+      if (parsed.kind === 'empty') {
+        // Never-published shard: treat as uncreated and stop walking.
+        this.shardOccupancy.delete(def.label);
+        break;
+      }
+      anyOk = true;
+      this.recordOccupancy(def.label, parsed.state);
+      postLists.push(parsed.state.posts);
+      likeLists.push(parsed.state.likes);
+      const limit = timelineShardLimit('post');
+      const shardFull =
+        parsed.state.posts.length >= limit ||
+        parsed.state.likes.length >= timelineShardLimit('like');
+      if (!shardFull) break;
     }
+    const state: FreenetTimelineState = {
+      posts: mergeShardPosts(postLists),
+      likes: resolveWinningLikeSets(likeLists.flat()),
+    };
+    trace('home', 'freenet_ws_get', {
+      ok: true,
+      ms: Date.now() - startedAt,
+      posts: state.posts.length,
+      likes: state.likes.length,
+      shards: readShards,
+    });
+    return { kind: anyOk ? 'ok' : 'empty', state };
   }
 
   /** Current contract state as posts; `[]` when offline or unreadable. */
@@ -1870,9 +2077,10 @@ export class FreenetTimelineClient {
   }
 
   /**
-   * Current contract state (posts + like sets) in one GET; empty collections
-   * when offline or unreadable (existing contract). Internal emit paths use
-   * `readFullStateDetailed` so invalid bytes never replace shown state.
+   * Current contract state (posts + like sets) merged across shards; empty
+   * collections when offline or unreadable (existing contract). Internal emit
+   * paths use `readFullStateDetailed` so invalid bytes never replace shown
+   * state.
    */
   async loadFullState(): Promise<FreenetTimelineState> {
     const result = await this.readFullStateDetailed();
@@ -1881,21 +2089,16 @@ export class FreenetTimelineClient {
   }
 
   /**
-   * Current LikeSets from one GET, or `null` when offline or the GET failed.
-   * Used before signing a like-set revision so `version` is always derived
-   * from the contract's current winner rather than a local cache alone.
+   * Current LikeSets merged across shards, or `null` when offline or a shard
+   * read was invalid/failed. Used before signing a like-set revision so
+   * `version` is always derived from the contract's current winner rather than
+   * a local cache alone.
    */
   async fetchLikeSets(): Promise<FreenetLikeSet[] | null> {
     if (!this.isConnected) return null;
-    try {
-      const response = await this.enqueueGet();
-      const parsed = parseFreenetTimelineStateDetailed(response.state);
-      // Unreadable state is not "zero likes": abort the like publish.
-      if (parsed.kind === 'invalid') return null;
-      return parsed.state.likes;
-    } catch {
-      return null;
-    }
+    const result = await this.readFullStateDetailed();
+    if (result.kind === 'invalid' || result.kind === 'error') return null;
+    return result.state.likes;
   }
 
   /**
@@ -2237,13 +2440,19 @@ export class FreenetTimelineClient {
    * wire field is equivalent to matching the contract content digest.
    * `null` means the verification GET itself failed.
    */
-  private async verifySaved(post: FreenetPost): Promise<boolean | null> {
+  private async verifySaved(
+    post: FreenetPost,
+    shard: TimelineShardDefinition,
+  ): Promise<boolean | null> {
+    const key = this.buildKeyFor(shard.contractId);
+    if (key === null) return null;
     try {
-      const response = await this.enqueueGet();
+      const response = await this.enqueueGet(key);
       const parsed = parseFreenetTimelineStateDetailed(response.state);
       // Unreadable state cannot confirm the write — report `null` (unknown)
       // instead of pretending the post was lost.
       if (parsed.kind === 'invalid') return null;
+      if (parsed.kind === 'ok') this.recordOccupancy(shard.label, parsed.state);
       const stored = parsed.state.posts.find(
         (item) => item.id === post.id,
       );
@@ -2268,11 +2477,17 @@ export class FreenetTimelineClient {
    * (LWW winner by author; comparing updated_at/version/ids avoids accepting a
    * different revision). `null` when the verification GET itself failed.
    */
-  private async verifyLikeSetSaved(likeSet: FreenetLikeSet): Promise<boolean | null> {
+  private async verifyLikeSetSaved(
+    likeSet: FreenetLikeSet,
+    shard: TimelineShardDefinition,
+  ): Promise<boolean | null> {
+    const key = this.buildKeyFor(shard.contractId);
+    if (key === null) return null;
     try {
-      const response = await this.enqueueGet();
+      const response = await this.enqueueGet(key);
       const parsed = parseFreenetTimelineStateDetailed(response.state);
       if (parsed.kind === 'invalid') return null;
+      if (parsed.kind === 'ok') this.recordOccupancy(shard.label, parsed.state);
       const stored = parsed.state.likes.find(
         (item) => item.author === likeSet.author,
       );
@@ -2289,6 +2504,62 @@ export class FreenetTimelineClient {
   }
 
   /**
+   * Send one post delta to the resolved write shard, falling back to later
+   * shards when a shard rejects the update as full (`InvalidState`). Returns
+   * the shard that accepted it and the verification GET result.
+   */
+  private async tryUpdatePost(
+    post: FreenetPost,
+    api: FreenetConnection,
+  ): Promise<
+    | { ok: true; shard: TimelineShardOccupancy; saved: boolean | null }
+    | { ok: false; reason: string }
+  > {
+    for (const candidate of this.writeCandidates('post')) {
+      const key = this.buildKeyFor(candidate.contractId);
+      if (key === null) continue;
+      try {
+        await api.update(new UpdateRequest(key, this.deltaFor(post)));
+      } catch (error) {
+        if (isShardFullError(error)) {
+          this.markShardFull(candidate.label, 'post');
+          continue;
+        }
+        return { ok: false, reason: freenetErrorReason(error) };
+      }
+      const saved = await this.verifySaved(post, candidate);
+      return { ok: true, shard: candidate, saved };
+    }
+    return { ok: false, reason: 'shards-full' };
+  }
+
+  /** Like-set counterpart of `tryUpdatePost`. */
+  private async tryUpdateLikeSet(
+    likeSet: FreenetLikeSet,
+    api: FreenetConnection,
+  ): Promise<
+    | { ok: true; shard: TimelineShardOccupancy; saved: boolean | null }
+    | { ok: false; reason: string }
+  > {
+    for (const candidate of this.writeCandidates('like')) {
+      const key = this.buildKeyFor(candidate.contractId);
+      if (key === null) continue;
+      try {
+        await api.update(new UpdateRequest(key, this.likeSetDeltaFor(likeSet)));
+      } catch (error) {
+        if (isShardFullError(error)) {
+          this.markShardFull(candidate.label, 'like');
+          continue;
+        }
+        return { ok: false, reason: freenetErrorReason(error) };
+      }
+      const saved = await this.verifyLikeSetSaved(likeSet, candidate);
+      return { ok: true, shard: candidate, saved };
+    }
+    return { ok: false, reason: 'shards-full' };
+  }
+
+  /**
    * Publish one post as a delta. `false` means the write did not happen NOW —
    * the signed post is queued and sent as soon as the session is live.
    *
@@ -2299,8 +2570,7 @@ export class FreenetTimelineClient {
   async publishPost(post: FreenetPost): Promise<boolean> {
     const startedAt = Date.now();
     const api = this.api;
-    const key = this.key;
-    if (api === null || key === null) {
+    if (api === null || this.key === null) {
       this.rememberPending(post);
       this.scheduleReconnect();
       this.reportPublish({
@@ -2313,10 +2583,8 @@ export class FreenetTimelineClient {
       });
       return false;
     }
-    try {
-      await api.update(new UpdateRequest(key, this.deltaFor(post)));
-    } catch (error) {
-      const reason = freenetErrorReason(error);
+    const result = await this.tryUpdatePost(post, api);
+    if (!result.ok) {
       this.rememberPending(post);
       this.scheduleReconnect();
       this.reportPublish({
@@ -2325,12 +2593,11 @@ export class FreenetTimelineClient {
         queued: true,
         flushed: false,
         ms: Date.now() - startedAt,
-        reason,
+        reason: result.reason,
       });
       return false;
     }
-    const saved = await this.verifySaved(post);
-    if (saved === false) {
+    if (result.saved === false) {
       // The node acknowledged the delta but its state does not contain the
       // post (or kept a different body with the same id): keep it queued
       // rather than pretending the publish landed.
@@ -2344,6 +2611,7 @@ export class FreenetTimelineClient {
         ms: Date.now() - startedAt,
         reason: 'not persisted',
         saved: false,
+        ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
       });
       return false;
     }
@@ -2354,7 +2622,8 @@ export class FreenetTimelineClient {
       queued: false,
       flushed: false,
       ms: Date.now() - startedAt,
-      saved,
+      saved: result.saved,
+      ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
     });
     return true;
   }
@@ -2368,8 +2637,7 @@ export class FreenetTimelineClient {
   async publishLikeSet(likeSet: FreenetLikeSet): Promise<boolean> {
     const startedAt = Date.now();
     const api = this.api;
-    const key = this.key;
-    if (api === null || key === null) {
+    if (api === null || this.key === null) {
       trace('home', 'freenet_ws_publish_like_set', {
         author: likeSet.author,
         ok: false,
@@ -2378,25 +2646,19 @@ export class FreenetTimelineClient {
       });
       return false;
     }
-    try {
-      await api.update(new UpdateRequest(key, this.likeSetDeltaFor(likeSet)));
-    } catch (error) {
-      trace('home', 'freenet_ws_publish_like_set', {
-        author: likeSet.author,
-        ok: false,
-        ms: Date.now() - startedAt,
-        reason: freenetErrorReason(error),
-      });
-      return false;
-    }
-    const saved = await this.verifyLikeSetSaved(likeSet);
+    const result = await this.tryUpdateLikeSet(likeSet, api);
     trace('home', 'freenet_ws_publish_like_set', {
       author: likeSet.author,
-      ok: saved !== false,
+      ok: result.ok && result.saved !== false,
       ms: Date.now() - startedAt,
-      saved,
+      ...(result.ok
+        ? {
+            saved: result.saved,
+            ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
+          }
+        : { reason: result.reason }),
     });
-    return saved !== false;
+    return result.ok && result.saved !== false;
   }
 
   /**
@@ -2406,29 +2668,25 @@ export class FreenetTimelineClient {
   private async flushPending(): Promise<void> {
     if (this.disposed || this.pendingPublishes.length === 0) return;
     const api = this.api;
-    const key = this.key;
-    if (api === null || key === null) return;
+    if (api === null || this.key === null) return;
     while (this.pendingPublishes.length > 0) {
       const post = this.pendingPublishes[0];
       if (post === undefined) break;
       const startedAt = Date.now();
-      try {
-        await api.update(new UpdateRequest(key, this.deltaFor(post)));
-      } catch (error) {
+      const result = await this.tryUpdatePost(post, api);
+      if (!result.ok) {
         this.reportPublish({
           postId: post.id,
           ok: false,
           queued: true,
           flushed: true,
           ms: Date.now() - startedAt,
-          reason: freenetErrorReason(error),
+          reason: result.reason,
         });
         this.scheduleReconnect();
         return;
       }
-      this.forgetPending(post.id);
-      const saved = await this.verifySaved(post);
-      if (saved === false) {
+      if (result.saved === false) {
         this.rememberPending(post);
         this.reportPublish({
           postId: post.id,
@@ -2438,17 +2696,20 @@ export class FreenetTimelineClient {
           ms: Date.now() - startedAt,
           reason: 'not persisted',
           saved: false,
+          ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
         });
         this.scheduleReconnect();
         return;
       }
+      this.forgetPending(post.id);
       this.reportPublish({
         postId: post.id,
         ok: true,
         queued: false,
         flushed: true,
         ms: Date.now() - startedAt,
-        saved,
+        saved: result.saved,
+        ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
       });
     }
   }
