@@ -1,15 +1,21 @@
 # 同梱コントラクト WASM（`entei_freenet_contract.wasm`）
 
 アプリ（`src-tauri`）は起動時にこのファイルを自分の Freenet ノードへ PUT し、
-日別タイムラインコントラクトをホストする。`src-tauri/build.rs` がこのファイルを
-`OUT_DIR` へコピーし、`freenet_node.rs` が `include_bytes!` で埋め込む。
+タイムラインのチャンクコントラクトをホストする。`src-tauri/build.rs` がこの
+ファイルを `OUT_DIR` へコピーし、`freenet_node.rs` が `include_bytes!` で埋め込む。
 
-## この契約の形（日別タイムライン契約・`docs/FREENET_DAILY_TIMELINE.md`）
+## この契約の形（タイムライン・チャンク契約・`docs/FREENET_DAILY_TIMELINE.md`）
 
-- **1日1契約（UTC）**。`parameters` は UTC 日付 `"YYYYMMDD"`（8 バイト ASCII、
-  実在する暦日のみ受理。不正な parameters は `validate_state` → `Invalid`、
-  `update_state` → `InvalidUpdate` で fail-closed）。**シャードは無い**。
-  別の日は同じ WASM から別のインスタンス id になる。
+- **1チャンク1契約（UTC 開始時刻ラベル）**。`parameters` は
+  `"YYYY-MM-DD HH:MM:SS.MS"` 形式のラベル（23 バイト ASCII、区切りはスペース
+  または `T`、例: `"2026-12-26 00:00:00.000"`）。
+  **ラベル形式は `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d{3}$` の体裁
+  チェックのみ**（全ラベル受理はせず、暦日の妥当性チェックもしない）。不正な
+  parameters は `validate_state` → `Invalid`、`update_state` → `InvalidUpdate`
+  で fail-closed。**シャードは無い**。別ラベルは同じ WASM から別インスタンス
+  id になる。
+- 日ごとの**チャンク一覧**は別の小契約 **Board 契約**（後で追加）が持つ。Board
+  に載るのはこのチャンクのラベル文字列。この契約自身は Board を知らない。
 - **state**:
   `{"schema_version":1,"records":[...]}`
   - record = `id / kind(post|reply|like) / author / name / handle / message /
@@ -28,15 +34,15 @@
   v1", keys))` を `pubkey` から再計算して一致を要求。`name`/`handle` は署名対象の
   表示フィールドだが、プロフィールとの一致までは求めない（クライアントが
   UserProfile を参照する）。`reply_to_copy` も署名対象（改ざん不可）。
-- **上限は state のバイト上限のみ**: `MAX_STATE_BYTES = 50 * 1024 * 1024`
-  （Freenet 本体の `MAX_STATE_SIZE`、`crates/freenet-core/crates/core/src/
-  wasm_runtime/state_store.rs:40` に一致）。**件数上限の cap は無い**。
-  超過は fail-closed 拒否（切り捨てなし、既存 state 保持）。パース前サイズ拒否
-  （state/delta とも）と merge 後の正規化 state サイズ再検査を行う。
-- **過去日の締まりは契約では強制できない**: 決定的な WASM は現在時刻を持てず、
-  `parameters` が過去日か今日かを判定できない。よって契約は形式・署名・上限のみ
-  検証する。**新規トップレベル投稿を今日の UTC 契約にだけ書くのはクライアント
-  責務**（返信・いいねは過去日契約への追記を許可）。
+- **上限は state のバイト上限のみ**: `MAX_STATE_BYTES = 10 * 1024 * 1024`
+  （**この契約の運用上限**。Freenet 本体の天井 `MAX_STATE_SIZE = 50 MiB` より
+  意図的に低く取る）。**件数上限の cap は無い**。超過は fail-closed 拒否
+  （切り捨てなし、既存 state 保持）。パース前サイズ拒否（state/delta とも）と
+  merge 後の正規化 state サイズ再検査を行う。
+- **過去/現在の締まりは契約では強制できない**: 決定的な WASM は現在時刻を持てず、
+  `parameters` が過去か現在かを判定できない。よって契約は形式・署名・上限のみ
+  検証する。**新規トップレベル投稿を現在のチャンク契約にだけ書くのはクライアント
+  責務**（返信・いいねは過去チャンク契約への追記を許可）。
 - **delta / convergence**: `update_state` は id で重複排除し `(created_at, id)`
   降順に正規化する冪等・可換マージ。同一レコードの replay は no-op、同じ id を
   別内容で再利用する delta は `InvalidDelta`、state/delta 内の重複 id は拒否。
@@ -48,16 +54,19 @@
 ## 現在のキー
 
 ```
-code hash (hex): 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c
+code hash (hex): a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f
 ```
 
 インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-- parameters `"20261226"` → `Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G`
-- parameters `"20261227"` → `Hgju6KYARDrxbgGMFweTguBFuWogS841sQd1wHmRXMxr`
-- parameters `"20240229"`（うるう日） → `B6JpU7DcTvhvEcVrZ4K4nJZUM9ADoV7yxfMaQM1m5YpE`
+- parameters `"2026-12-26 00:00:00.000"` → `DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm`
+- parameters `"2026-12-26 00:00:00.001"` → `6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo`
+- parameters `"2026-12-26T00:00:00.000"` → `54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5`
 
-**retired**（旧 v3 世代の単一タイムライン契約・シャード keys）:
+**retired**（旧世代のキー・publish していない途中ビルドを含む）:
+日付 `"YYYYMMDD"` 版（`code hash 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c`、
+例 `Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G` / `Hgju6KYARDrxbgGMFweTguBFuWogS841sQd1wHmRXMxr` /
+`B6JpU7DcTvhvEcVrZ4K4nJZUM9ADoV7yxfMaQM1m5YpE`）、旧 v3 単一タイムライン
 `GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j` とそのシャード例
 `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC` /
 `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`、および旧世代の
@@ -68,7 +77,7 @@ code hash (hex): 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478
 
 ## ピン留めしている箇所
 
-この crate だけでは完結しない。新しい日別契約へ切り替える際は、関連する
+この crate だけでは完結しない。新しいチャンク契約へ切り替える際は、関連する
 ピン留め・呼び出し側を**同時に**更新する（本タスクではこの crate のみ変更し、
 以下は未更新）:
 
@@ -94,9 +103,9 @@ cargo rustc --target wasm32-unknown-unknown --release --crate-type cdylib \
 cp target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm \
    crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
 
-# 4. 新しい code hash と日別インスタンス id を算出
+# 4. 新しい code hash とチャンクインスタンス id を算出
 #    （parameters は文字列ではなくファイルパスを渡す）
-printf '20261226' > /tmp/params.bin
+printf '2026-12-26 00:00:00.000' > /tmp/params.bin
 fdev get-contract-id --code crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm \
   --parameters /tmp/params.bin
 
@@ -109,6 +118,6 @@ fdev get-contract-id --code crates/entei-freenet-contract/wasm/entei_freenet_con
 - `fdev build` の出力は使わない。あれは WASM の前に 8 バイトのバージョン +
   32 バイトのハッシュヘッダを付けるため、`include_bytes!` で埋め込むと wasmtime が
   opaque なエラーで拒否する（テストが `\0asm` マジックを検証している）。
-- このディレクトリの WASM を差し替えると code hash が変わり、全 days の
+- このディレクトリの WASM を差し替えると code hash が変わり、全チャンクの
   インスタンス id が変わる。旧キーのデータは切り離される。
 - `wasm-fast` プロファイルの成果物を `wasm/` へコピーしてはいけない（別キーになる）。

@@ -6,7 +6,7 @@
 //! runtime is needed.
 
 use entei_freenet_contract::{
-    author_id_for_keys, base58_encode, canonical_record_id, hex_encode, is_valid_day_parameters,
+    author_id_for_keys, base58_encode, canonical_record_id, hex_encode, is_valid_chunk_label,
     normalize_records, record_digest, record_signing_payload, RecordKind, ReplyToCopy,
     TimelineRecord, TimelineState, AUTHOR_DOMAIN, MAX_AUTHOR_BYTES, MAX_HANDLE_BYTES,
     MAX_ID_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES,
@@ -21,7 +21,7 @@ use freenet_stdlib::prelude::{
 
 const SEED_A: [u8; 32] = [0x11; 32];
 const SEED_B: [u8; 32] = [0x22; 32];
-const TEST_DAY: &str = "20261226";
+const TEST_LABEL: &str = "2026-12-26 00:00:00.000";
 
 fn keyset(seed: [u8; 32]) -> SigningKeySet {
     SigningKeySet::from_seed(&seed, REQUIRED_ALGS).expect("fixed seed must derive a key set")
@@ -192,7 +192,7 @@ fn try_apply(
     state: &TimelineState,
     deltas: &[&TimelineState],
 ) -> Result<TimelineState, ContractError> {
-    try_apply_on(TEST_DAY, state, deltas)
+    try_apply_on(TEST_LABEL, state, deltas)
 }
 
 fn apply(state: &TimelineState, deltas: &[&TimelineState]) -> TimelineState {
@@ -213,7 +213,7 @@ fn validate_state_on(day: &str, state: &TimelineState) -> ValidateResult {
 }
 
 fn validate_state_of(state: &TimelineState) -> ValidateResult {
-    validate_state_on(TEST_DAY, state)
+    validate_state_on(TEST_LABEL, state)
 }
 
 fn hex_to_bytes(text: &str) -> Vec<u8> {
@@ -371,8 +371,8 @@ fn past_timestamps_are_accepted_because_the_contract_has_no_clock() {
     let keys = keyset(SEED_A);
     let ancient = signed_post(&keys, 1_000_000_000_000, "from the past");
     let state = state_of(vec![ancient]);
-    assert_eq!(validate_state_on("20261226", &state), ValidateResult::Valid);
-    assert!(try_apply_on("20261226", &empty_state(), &[&state]).is_ok());
+    assert_eq!(validate_state_on("2026-12-26 00:00:00.000", &state), ValidateResult::Valid);
+    assert!(try_apply_on("2026-12-26 00:00:00.000", &empty_state(), &[&state]).is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -862,7 +862,7 @@ fn state_payload_over_the_byte_cap_is_rejected_before_parsing() {
     let oversize = vec![b' '; MAX_STATE_BYTES + 1];
     assert_eq!(
         EnteiTimelineContract::validate_state(
-            params(TEST_DAY),
+            params(TEST_LABEL),
             State::from(oversize.clone()),
             Default::default(),
         )
@@ -870,7 +870,7 @@ fn state_payload_over_the_byte_cap_is_rejected_before_parsing() {
         ValidateResult::Invalid
     );
     let err = EnteiTimelineContract::update_state(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(oversize.clone()),
         vec![],
     )
@@ -880,7 +880,7 @@ fn state_payload_over_the_byte_cap_is_rejected_before_parsing() {
     // Delta size gate: rejected as InvalidDelta before parsing, wrapped in an
     // update message.
     let err = EnteiTimelineContract::update_state(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(serde_json::to_vec(&empty_state()).unwrap()),
         vec![UpdateData::Delta(StateDelta::from(oversize))],
     )
@@ -904,9 +904,9 @@ fn there_is_no_record_count_cap_only_the_byte_cap() {
 }
 
 #[test]
-fn state_cap_matches_freenets_max_state_size() {
-    // Must mirror Freenet's own MAX_STATE_SIZE (state_store.rs:40).
-    assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
+fn state_cap_is_the_contracts_10_mib_operational_limit() {
+    // Operational cap for this contract (below Freenet's 50 MiB ceiling).
+    assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
 }
 
 // ---------------------------------------------------------------------------
@@ -929,7 +929,7 @@ fn wrong_schema_version_is_rejected() {
     let mut data = Vec::new();
     data.push(delta_of(&state_of(vec![signed_post(&keys, 200, "ok")])));
     let err = EnteiTimelineContract::update_state(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(serde_json::to_vec(&state).unwrap()),
         data,
     )
@@ -962,7 +962,7 @@ fn legacy_v3_shaped_state_is_rejected() {
     let bytes = serde_json::to_vec(&legacy).unwrap();
     let state = State::from(bytes);
     assert_eq!(
-        EnteiTimelineContract::validate_state(params(TEST_DAY), state, Default::default()).unwrap(),
+        EnteiTimelineContract::validate_state(params(TEST_LABEL), state, Default::default()).unwrap(),
         ValidateResult::Invalid
     );
 }
@@ -1075,15 +1075,36 @@ fn normalize_records_sorts_newest_first_with_id_tie_break() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn day_parameters_validation() {
-    for good in ["20261226", "20240229", "20240101", "19991231", "20261231"] {
-        assert!(is_valid_day_parameters(good.as_bytes()), "{good}");
+fn chunk_label_validation() {
+    for good in [
+        "2026-12-26 00:00:00.000",
+        "2026-12-26T00:00:00.000",
+        "2026-12-26 23:59:59.999",
+        "1999-01-01 00:00:00.000",
+        // Shape-only: calendar-range checks are deliberately NOT performed.
+        "0000-00-00 00:00:00.000",
+        "2026-99-99 99:99:99.999",
+    ] {
+        assert!(is_valid_chunk_label(good.as_bytes()), "{good}");
     }
     for bad in [
-        "", "0", "2026122", "202612266", "20261301", "20260230", "20250229", "2026122a",
-        "00000101", "20260001",
+        "",
+        "0",
+        "20261226",
+        "2026-12-26",
+        "2026-12-26 00:00:00",
+        "2026-12-26 00:00:00.00",
+        "2026-12-26 00:00:00.0000",
+        "2026-12-26 00:00:00,000",
+        "2026-12-26_00:00:00.000",
+        "2026-12-26 00-00-00.000",
+        "2026-12-26 00:00:00.00a",
+        "202a-12-26 00:00:00.000",
+        " 2026-12-26 00:00:00.00",
+        "2026-12-26 00:00:00.000 ",
+        "2026/12/26 00:00:00.000",
     ] {
-        assert!(!is_valid_day_parameters(bad.as_bytes()), "{bad}");
+        assert!(!is_valid_chunk_label(bad.as_bytes()), "{bad:?}");
     }
 }
 
@@ -1091,7 +1112,15 @@ fn day_parameters_validation() {
 fn validate_and_update_reject_invalid_parameters() {
     let keys = keyset(SEED_A);
     let state = state_of(vec![signed_post(&keys, 100, "hello")]);
-    for bad in ["", "0", "1", "20261301", "20260230"] {
+    for bad in [
+        "",
+        "0",
+        "20261226",
+        "2026-12-26",
+        "2026-12-26 00:00:00.00",
+        "2026-12-26 00:00:00,000",
+        "2026-12-26 00:00:00.000 ",
+    ] {
         assert_eq!(
             validate_state_on(bad, &state),
             ValidateResult::Invalid,
@@ -1103,8 +1132,34 @@ fn validate_and_update_reject_invalid_parameters() {
             "update_state must reject params {bad:?}, got {err:?}"
         );
     }
-    assert_eq!(validate_state_on("20261226", &state), ValidateResult::Valid);
-    assert_eq!(validate_state_on("20240229", &state), ValidateResult::Valid);
+    assert_eq!(
+        validate_state_on("2026-12-26 00:00:00.000", &state),
+        ValidateResult::Valid
+    );
+    assert_eq!(
+        validate_state_on("2026-12-26T00:00:00.000", &state),
+        ValidateResult::Valid
+    );
+}
+
+#[test]
+fn different_labels_are_different_contract_instances() {
+    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId};
+    let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
+    let code = ContractCode::from(wasm);
+    let id_for = |label: &[u8]| {
+        ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
+    };
+    let label_a = id_for(b"2026-12-26 00:00:00.000");
+    let label_b = id_for(b"2026-12-26 00:00:00.001");
+    let label_t = id_for(b"2026-12-26T00:00:00.000");
+    assert_ne!(label_a, label_b, "a different chunk label is a different instance");
+    assert_ne!(label_a, label_t, "space vs T separator is a distinct label");
+    assert_eq!(
+        label_a,
+        id_for(b"2026-12-26 00:00:00.000"),
+        "instance id derivation is deterministic"
+    );
 }
 
 #[test]
@@ -1113,38 +1168,24 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c");
+    assert_eq!(hex_encode(hash.as_bytes()), "a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f");
     let code = ContractCode::from(wasm);
-    let id_for = |day: &[u8]| {
-        ContractInstanceId::from_params_and_code(Parameters::from(day.to_vec()), code.clone())
+    let id_for = |label: &[u8]| {
+        ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
             .to_string()
     };
     assert_eq!(
-        id_for(b"20261226"),
-        "Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G"
+        id_for(b"2026-12-26 00:00:00.000"),
+        "DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm"
     );
     assert_eq!(
-        id_for(b"20261227"),
-        "Hgju6KYARDrxbgGMFweTguBFuWogS841sQd1wHmRXMxr"
+        id_for(b"2026-12-26 00:00:00.001"),
+        "6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo"
     );
     assert_eq!(
-        id_for(b"20240229"),
-        "B6JpU7DcTvhvEcVrZ4K4nJZUM9ADoV7yxfMaQM1m5YpE"
+        id_for(b"2026-12-26T00:00:00.000"),
+        "54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5"
     );
-}
-
-#[test]
-fn different_days_are_different_contract_instances() {
-    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId};
-    let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
-    let code = ContractCode::from(wasm);
-    let id_for = |day: &[u8]| {
-        ContractInstanceId::from_params_and_code(Parameters::from(day.to_vec()), code.clone())
-    };
-    let day_a = id_for(b"20261226");
-    let day_b = id_for(b"20261227");
-    assert_ne!(day_a, day_b, "a different day must be a different instance");
-    assert_eq!(day_a, id_for(b"20261226"), "instance id derivation is deterministic");
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,7 +1194,7 @@ fn different_days_are_different_contract_instances() {
 
 fn summary_of(state: &TimelineState) -> StateSummary<'static> {
     EnteiTimelineContract::summarize_state(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(serde_json::to_vec(state).unwrap()),
     )
     .unwrap()
@@ -1161,7 +1202,7 @@ fn summary_of(state: &TimelineState) -> StateSummary<'static> {
 
 fn delta_from(state: &TimelineState, summary: &StateSummary<'static>) -> Vec<u8> {
     EnteiTimelineContract::get_state_delta(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(serde_json::to_vec(state).unwrap()),
         summary.clone(),
     )
@@ -1204,7 +1245,7 @@ fn summary_digest_detects_same_id_with_a_different_body() {
 
     let fake_state = state_of(vec![real.clone()]);
     let stale_summary = EnteiTimelineContract::summarize_state(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(serde_json::to_vec(&state_of(vec![fake])).unwrap()),
     )
     .unwrap();
@@ -1266,7 +1307,7 @@ fn too_many_deltas_in_one_message_are_rejected_before_merging() {
             .collect();
     assert!(
         EnteiTimelineContract::update_state(
-            params(TEST_DAY),
+            params(TEST_LABEL),
             State::from(serde_json::to_vec(&empty_state()).unwrap()),
             std::mem::take(&mut up_to_cap),
         )
@@ -1277,7 +1318,7 @@ fn too_many_deltas_in_one_message_are_rejected_before_merging() {
             .map(|_| delta_of(&empty_delta))
             .collect();
     let err = EnteiTimelineContract::update_state(
-        params(TEST_DAY),
+        params(TEST_LABEL),
         State::from(serde_json::to_vec(&empty_state()).unwrap()),
         over_cap,
     )

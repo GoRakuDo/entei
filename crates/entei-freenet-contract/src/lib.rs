@@ -1,23 +1,28 @@
-//! Entei Freenet daily timeline contract — one contract per UTC day.
+//! Entei Freenet timeline chunk contract — one contract per UTC time chunk.
 //!
-//! See `docs/FREENET_DAILY_TIMELINE.md`. One contract instance = one UTC day.
-//! Every peer publishes the same contract key derived from this code hash plus
-//! the day in `parameters` (`"YYYYMMDD"`, 8 ASCII bytes). There are no shard
-//! contracts: a day is a single instance, sized by bytes rather than an
-//! arbitrary record count.
+//! See `docs/FREENET_DAILY_TIMELINE.md`. One contract instance = one timeline
+//! chunk identified by a UTC start timestamp label in `parameters`
+//! (`"YYYY-MM-DD HH:MM:SS.MS"`, 23 ASCII bytes, e.g.
+//! `"2026-12-26 00:00:00.000"`). A separate Board contract (one per day) will
+//! list the chunk labels that belong to that day; this contract does not know
+//! about the Board. There are no shard contracts: a chunk is a single
+//! instance, sized by state bytes rather than an arbitrary record count.
 //!
-//! ## Parameters
+//! ## Parameters (chunk label)
 //!
-//! `parameters` MUST be a valid UTC calendar date `"YYYYMMDD"` (8 ASCII
-//! digits). Malformed parameters are rejected (`validate_state` → `Invalid`,
-//! `update_state` → error). Different days yield different instance ids from
-//! the same WASM code.
+//! `parameters` MUST match the label shape
+//! `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d{3}$` (23 ASCII bytes;
+//! separator may be a space or `T`). Only this **shape** is validated — not
+//! "every label is accepted" and not calendar-range checking either.
+//! Malformed parameters are rejected (`validate_state` → `Invalid`,
+//! `update_state` → `InvalidUpdate`). Different labels yield different
+//! instance ids from the same WASM code.
 //!
 //! **Client responsibility (not enforceable here):** a deterministic WASM
-//! contract has no clock, so it cannot tell whether a day is in the past or
-//! "today". The contract therefore validates only shape, signature and size.
+//! contract has no clock, so it cannot tell whether a chunk is in the past or
+//! "now". The contract therefore validates only shape, signature and size.
 //! Clients MUST write new top-level posts (`kind = "post"`) only to the
-//! current UTC day's contract; replies and likes may target any day.
+//! current chunk's contract; replies and likes may target any chunk.
 //!
 //! ## State
 //!
@@ -70,9 +75,9 @@
 //! ## Limits (fail-closed, never pruned)
 //!
 //! There is **no record-count cap**. The single bound is the canonical JSON
-//! state size [`MAX_STATE_BYTES`] (50 MiB, matching Freenet's own
-//! `MAX_STATE_SIZE` in `crates/freenet-core/crates/core/src/wasm_runtime/
-//! state_store.rs:40`): state/delta payloads over it are rejected before
+//! state size [`MAX_STATE_BYTES`] (10 MiB — an operational cap for this
+//! contract, deliberately below Freenet's own 50 MiB `MAX_STATE_SIZE`
+//! transport ceiling): state/delta payloads over it are rejected before
 //! parsing, and any merge whose normalized encoded state exceeds it fails
 //! closed with [`ContractError::InvalidState`] — the previous state is kept
 //! untouched and nothing is dropped.
@@ -101,14 +106,14 @@ use std::collections::BTreeMap;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Hard cap on the serialized state (and any single incoming delta/state
-/// payload), in bytes: 50 MiB. Matches Freenet's own protocol constant
-/// `MAX_STATE_SIZE = 50 * 1024 * 1024`
-/// (`crates/freenet-core/crates/core/src/wasm_runtime/state_store.rs:40`);
-/// anything larger is rejected by the node anyway, so the contract mirrors
-/// that limit instead of inventing its own. Enforced fail-closed everywhere —
-/// no record is ever silently dropped to fit. There is deliberately NO
-/// record-count cap; this byte budget is the only storage bound.
-pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
+/// payload), in bytes: 10 MiB. This is an **operational limit for this
+/// contract**, not Freenet's ceiling (Freenet's own transport limit is
+/// `MAX_STATE_SIZE = 50 MiB` in
+/// `crates/freenet-core/crates/core/src/wasm_runtime/state_store.rs:40`).
+/// Enforced fail-closed everywhere — no record is ever silently dropped to
+/// fit. There is deliberately NO record-count cap; this byte budget is the
+/// only storage bound.
+pub const MAX_STATE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Upper bound on a record body (`message`), in UTF-8 **bytes** (360, same
 /// budget as the composer). Counts bytes, not characters.
@@ -235,42 +240,36 @@ impl Default for TimelineState {
 /// The timeline contract. Stateless struct; all data lives in `State`.
 pub struct EnteiTimelineContract;
 
-/// True when `parameters` is a valid UTC date `"YYYYMMDD"` (8 ASCII digits,
-/// month 01–12, valid day-of-month with Gregorian leap years, year 0001–9999).
-///
-/// This is the only thing the contract reads from `parameters`: there are no
-/// shards, and a malformed label is rejected fail-closed.
-pub fn is_valid_day_parameters(parameters: &[u8]) -> bool {
-    if parameters.len() != 8 || !parameters.iter().all(|b| b.is_ascii_digit()) {
+/// True when `parameters` has the chunk-label shape
+/// `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d{3}$` (23 ASCII bytes,
+/// e.g. `"2026-12-26 00:00:00.000"`). This is the ONLY thing the contract
+/// reads from `parameters`: a pure shape check (no calendar range check, no
+/// shards). Malformed labels are rejected fail-closed.
+pub fn is_valid_chunk_label(parameters: &[u8]) -> bool {
+    if parameters.len() != 23 {
         return false;
     }
-    let text = std::str::from_utf8(parameters).unwrap_or("");
-    let Ok(year) = text[0..4].parse::<u32>() else {
-        return false;
-    };
-    let Ok(month) = text[4..6].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = text[6..8].parse::<u32>() else {
-        return false;
-    };
-    if year == 0 || !(1..=12).contains(&month) {
-        return false;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return false,
-    };
-    (1..=max_day).contains(&day)
+    let digit = |i: usize| parameters[i].is_ascii_digit();
+    (0..4).all(digit)
+        && parameters[4] == b'-'
+        && digit(5)
+        && digit(6)
+        && parameters[7] == b'-'
+        && digit(8)
+        && digit(9)
+        && matches!(parameters[10], b' ' | b'T')
+        && digit(11)
+        && digit(12)
+        && parameters[13] == b':'
+        && digit(14)
+        && digit(15)
+        && parameters[16] == b':'
+        && digit(17)
+        && digit(18)
+        && parameters[19] == b'.'
+        && digit(20)
+        && digit(21)
+        && digit(22)
 }
 
 /// Newest-first ordering: `created_at` descending, `id` descending tie-break.
@@ -728,7 +727,7 @@ impl ContractInterface for EnteiTimelineContract {
         state: State<'static>,
         _related: RelatedContracts<'static>,
     ) -> Result<ValidateResult, ContractError> {
-        if !is_valid_day_parameters(parameters.as_ref()) {
+        if !is_valid_chunk_label(parameters.as_ref()) {
             return Ok(ValidateResult::Invalid);
         }
         let bytes = state.as_ref();
@@ -736,7 +735,7 @@ impl ContractInterface for EnteiTimelineContract {
         if bytes.is_empty() {
             return Ok(ValidateResult::Valid);
         }
-        // Size cap first (cheap, before parsing): over 50 MiB is invalid.
+        // Size cap first (cheap, before parsing): over 10 MiB is invalid.
         if bytes.len() > MAX_STATE_BYTES {
             return Ok(ValidateResult::Invalid);
         }
@@ -755,7 +754,7 @@ impl ContractInterface for EnteiTimelineContract {
         state: State<'static>,
         data: Vec<UpdateData<'static>>,
     ) -> Result<UpdateModification<'static>, ContractError> {
-        if !is_valid_day_parameters(parameters.as_ref()) {
+        if !is_valid_chunk_label(parameters.as_ref()) {
             return Err(ContractError::InvalidUpdate);
         }
         if state.as_ref().len() > MAX_STATE_BYTES {
