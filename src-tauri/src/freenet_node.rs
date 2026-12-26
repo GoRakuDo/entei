@@ -24,8 +24,8 @@
 //!   gateway (kasou) and never loads the public Freenet gateway index or its
 //!   compiled-in public fallbacks, so no unrelated third-party contract comes
 //!   in. The gateway address and public key live in one place each
-//!   ([`GATEWAY_ADDRESS`], [`GATEWAY_PUBLIC_KEY`]); the secret key stays on
-//!   kasou. The WebSocket API stays loopback-only.
+//!   ([`GATEWAY_ADDRESS`], [`GATEWAY_LAN_ADDRESS`], [`GATEWAY_PUBLIC_KEY`]);
+//!   the secret key stays on kasou. The WebSocket API stays loopback-only.
 //! - **Local data kept.** Local mode stored its contracts under
 //!   `<store>/local`; network mode uses `<store>` itself. The stores are moved
 //!   into the network layout before the node opens them, so contracts this
@@ -53,10 +53,19 @@ use tauri::{AppHandle, Manager};
 /// `FREENET_TIMELINE_DEFAULT_WS_URL` (which hard-codes 7509).
 const NODE_PORT: u16 = 7509;
 
-/// The ONLY gateway this node connects to: GoRakuDo's own gateway on kasou
-/// (LAN address:port of its P2P listener). Change this one constant to move
-/// the ring to another address (e.g. a WAN-forwarded host).
-const GATEWAY_ADDRESS: &str = "192.168.100.46:33702";
+/// The ONLY gateway this node connects to: GoRakuDo's own gateway on kasou.
+///
+/// Primary address is the public DNS name (Cloudflare A record → router
+/// UDP/TCP 33702 port forward → kasou), so devices outside the home WiFi can
+/// still join the ring. freenet's `--gateway` parser (`parse_gateway`) reads
+/// the address as a literal `SocketAddr` and rejects a hostname at config
+/// build, so this name is resolved once per node start by [`gateway_entries`]
+/// and the LAN address [`GATEWAY_LAN_ADDRESS`] is appended as a fallback.
+const GATEWAY_ADDRESS: &str = "entei-fn.gorakudo.org:33702";
+
+/// LAN fallback address of the same kasou gateway, used when the public name
+/// is unreachable (no NAT loopback on the router, or offline LAN).
+const GATEWAY_LAN_ADDRESS: &str = "192.168.100.46:33702";
 
 /// kasou's X25519 transport **public** key (64 hex chars), the identity peers
 /// verify it by. The matching secret stays in kasou's `secrets/transport_keypair`
@@ -88,8 +97,53 @@ fn is_trusted_gateway_pubkey(pubkey: &str) -> bool {
 }
 
 /// `--gateway` entry in freenet's `ip:port,pubkey` format.
-fn gateway_entry() -> String {
-    format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
+fn gateway_entry_for(addr: &str) -> String {
+    format!("{addr},{GATEWAY_PUBLIC_KEY}")
+}
+
+/// Built-in kasou gateway entries (`ip:port,pubkey`), in dial order: the
+/// resolved public address(es) first, then the LAN fallback. Duplicate
+/// addresses are dropped (e.g. a split-horizon router resolving the public
+/// name to the LAN address).
+///
+/// freenet takes multiple gateways as a list of entries (`Vec<String>`, one
+/// `addr,pubkey` per item): a comma separates addr from pubkey *inside* one
+/// entry, not entries from each other.
+fn gateway_entries_from(resolved: &[SocketAddr]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut addrs: Vec<String> = Vec::new();
+    for addr in resolved {
+        let text = addr.to_string();
+        if seen.insert(text.clone()) {
+            addrs.push(text);
+        }
+    }
+    let lan = GATEWAY_LAN_ADDRESS.to_string();
+    if seen.insert(lan.clone()) {
+        addrs.push(lan);
+    }
+    addrs.iter().map(|addr| gateway_entry_for(addr)).collect()
+}
+
+/// Resolve the public gateway host to its IPv4 socket addresses (order kept,
+/// duplicates dropped). Empty on DNS failure so the LAN fallback still works.
+fn resolve_gateway_ipv4(host_port: &str) -> Vec<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    if let Ok(iter) = host_port.to_socket_addrs() {
+        for addr in iter {
+            if addr.is_ipv4() && !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+    }
+    addrs
+}
+
+/// Built-in kasou gateway entries for a node start: public DNS name resolved
+/// first, LAN fallback last.
+fn gateway_entries() -> Vec<String> {
+    gateway_entries_from(&resolve_gateway_ipv4(GATEWAY_ADDRESS))
 }
 
 /// Supabase project URL.
@@ -270,7 +324,7 @@ fn gateway_ts_is_fresh(ts: u64, now_ms: u64) -> bool {
     }
 }
 
-/// Merge discovered gateways with the built-in kasou gateway.
+/// Merge discovered gateways with the built-in kasou gateway entries.
 ///
 /// Layout: every discovered entry first, then kasou **last** — the directory
 /// is the primary entry-point list (online app nodes declare themselves
@@ -279,23 +333,25 @@ fn gateway_ts_is_fresh(ts: u64, now_ms: u64) -> bool {
 /// `BASE_CONCURRENT_CONNECTIONS` (3) gateways per round from the front of
 /// this list, so with 3+ directory entries kasou is not tried in that round
 /// — the intended "kasou is the last help" behaviour (see
-/// docs/FREENET_SOCIAL_TIMELINE.md §11.8). A discovered entry with kasou's
+/// docs/FREENET_SOCIAL_TIMELINE.md §11.8). A discovered entry with a kasou
 /// address is dropped in favour of kasou, duplicates by address are removed,
 /// invalid entries are skipped, and the result is capped at
-/// [`GATEWAY_LIST_MAX`] (kasou included, so at most `MAX - 1` discovered
-/// entries are kept). Entries are `host:port,pubkeyHex` (freenet's
+/// [`GATEWAY_LIST_MAX`] (kasou entries included, so at most `MAX - kasou len`
+/// discovered entries are kept). Entries are `ip:port,pubkeyHex` (freenet's
 /// `--gateway` format).
 ///
 /// Only entries whose public key is in [`TRUSTED_GATEWAY_PUBKEYS`] survive:
 /// the directory rows are self-signed, so an untrusted key is an untrusted
 /// gateway no matter how valid its signature or how fresh its timestamp.
-fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<String> {
+fn merge_gateway_entries(primary: &[String], discovered: &[(String, String)]) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut valid: Vec<String> = Vec::new();
 
-    // Reserve kasou's address so the directory cannot shadow it.
-    if let Some((addr, _)) = primary.split_once(',') {
-        seen.insert(addr.trim().to_ascii_lowercase());
+    // Reserve kasou's addresses so the directory cannot shadow them.
+    for entry in primary {
+        if let Some((addr, _)) = entry.split_once(',') {
+            seen.insert(addr.trim().to_ascii_lowercase());
+        }
     }
     for (addr, pubkey) in discovered {
         if !valid_gateway_addr(addr)
@@ -311,8 +367,8 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
         valid.push(format!("{},{}", addr.trim(), pubkey));
     }
 
-    valid.truncate(GATEWAY_LIST_MAX.saturating_sub(1));
-    valid.push(primary.to_string());
+    valid.truncate(GATEWAY_LIST_MAX.saturating_sub(primary.len()));
+    valid.extend(primary.iter().cloned());
     valid
 }
 
@@ -1452,9 +1508,9 @@ fn network_config_args(
     args.network_api.is_gateway = false;
     // Directory entries first, kasou last (from `merge_gateway_entries`);
     // an empty list means discovery never ran (e.g. in tests) and falls back to
-    // kasou alone.
+    // the built-in LAN kasou entry (no DNS lookup on this test-only path).
     args.network_api.gateway = Some(if gateways.is_empty() {
-        vec![gateway_entry()]
+        gateway_entries_from(&[])
     } else {
         gateways.to_vec()
     });
@@ -1798,6 +1854,7 @@ fn attempt(app: &AppHandle, root: &Path) -> Attempt {
             "data_dir": dirs.data.display().to_string(),
             "skip_load_from_network": true,
             "gateway": GATEWAY_ADDRESS,
+            "gateway_lan_fallback": GATEWAY_LAN_ADDRESS,
         }),
     );
 
@@ -1849,7 +1906,7 @@ async fn run(
     // Failures are never cached (next start fetches again).
     // With no cache at all, kasou is the only gateway for this attempt.
     let discovered = startup_discovered_gateways(app);
-    let gateways = merge_gateway_entries(&gateway_entry(), &discovered);
+    let gateways = merge_gateway_entries(&gateway_entries(), &discovered);
 
     let args = network_config_args(&dirs, share_pct, hosting_budget, &gateways);
     let config = args.build().await?;
@@ -3071,6 +3128,46 @@ mod tests {
         assert!(!node_ws_url().contains("nodeToken"));
     }
 
+    /// Deterministic built-in kasou entries for tests: one fixed "public"
+    /// resolved address first, the LAN fallback last (no DNS lookup in tests).
+    fn test_kasou_entries() -> Vec<String> {
+        gateway_entries_from(&["203.0.113.10:33702".parse().unwrap()])
+    }
+
+    #[test]
+    fn builtin_gateway_entries_put_resolved_public_address_before_lan_fallback() {
+        let lan: SocketAddr = GATEWAY_LAN_ADDRESS.parse().unwrap();
+        let public: SocketAddr = "203.0.113.10:33702".parse().unwrap();
+
+        // Configured gateway addresses are valid host:port shapes: the public
+        // DNS name first and the LAN fallback it forwards to.
+        assert_eq!(GATEWAY_ADDRESS, "entei-fn.gorakudo.org:33702");
+        assert_eq!(GATEWAY_LAN_ADDRESS, "192.168.100.46:33702");
+        assert!(valid_gateway_addr(GATEWAY_ADDRESS));
+        assert!(valid_gateway_addr(GATEWAY_LAN_ADDRESS));
+
+        // Resolved public address(es) first, LAN fallback last; duplicates of
+        // a resolved address are dropped.
+        assert_eq!(
+            gateway_entries_from(&[public, public]),
+            vec![
+                gateway_entry_for("203.0.113.10:33702"),
+                gateway_entry_for(GATEWAY_LAN_ADDRESS),
+            ]
+        );
+        // A split-horizon router resolving the public name to the LAN address
+        // must not dial the same gateway twice.
+        assert_eq!(
+            gateway_entries_from(&[lan]),
+            vec![gateway_entry_for(GATEWAY_LAN_ADDRESS)]
+        );
+        // DNS failure/offline (empty resolution) still leaves the LAN fallback.
+        assert_eq!(
+            gateway_entries_from(&[]),
+            vec![gateway_entry_for(GATEWAY_LAN_ADDRESS)]
+        );
+    }
+
     #[test]
     fn network_args_join_the_ring_with_a_loopback_api_and_the_hosting_budget() {
         use freenet::local_node::OperationMode;
@@ -3084,10 +3181,13 @@ mod tests {
         assert_eq!(args.mode, Some(OperationMode::Network));
         assert!(args.network_api.skip_load_from_network);
         assert!(!args.network_api.is_gateway);
-        assert_eq!(args.network_api.gateway, Some(vec![gateway_entry()]));
+        assert_eq!(
+            args.network_api.gateway,
+            Some(vec![gateway_entry_for(GATEWAY_LAN_ADDRESS)])
+        );
         assert_eq!(
             args.network_api.gateway.as_ref().unwrap()[0],
-            format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
+            format!("{GATEWAY_LAN_ADDRESS},{GATEWAY_PUBLIC_KEY}")
         );
         // The join gate passphrase rides along both as this node's allowed
         // list (it verifies every inbound connection, not only the gateway)
@@ -3126,11 +3226,11 @@ mod tests {
 
     #[test]
     fn gateway_list_puts_directory_entries_first_and_kasou_last() {
-        let kasou = gateway_entry();
+        let kasou = test_kasou_entries();
         let pubkey = GATEWAY_PUBLIC_KEY.to_string();
 
-        // No discovered gateways → kasou alone.
-        assert_eq!(merge_gateway_entries(&kasou, &[]), vec![kasou.clone()]);
+        // No discovered gateways → kasou entries alone, public first.
+        assert_eq!(merge_gateway_entries(&kasou, &[]), kasou.clone());
 
         // Discovered entries keep their order and kasou is LAST: the directory
         // is the primary entry list, kasou is the last-resort fallback.
@@ -3144,21 +3244,23 @@ mod tests {
                 format!("10.0.0.2:33702,{pubkey}"),
                 format!("10.0.0.3:33702,{pubkey}"),
                 format!("10.0.0.4:33702,{pubkey}"),
-                kasou.clone(),
+                kasou[0].clone(),
+                kasou[1].clone(),
             ]
         );
-        assert_eq!(merged.last().unwrap(), &kasou);
+        assert_eq!(&merged[merged.len() - kasou.len()..], kasou.as_slice());
     }
 
     #[test]
     fn gateway_list_is_deduplicated_validated_and_capped() {
-        let kasou = gateway_entry();
+        let kasou = test_kasou_entries();
         let pubkey = GATEWAY_PUBLIC_KEY.to_string();
 
         let discovered: Vec<(String, String)> = vec![
-            // Duplicate of kasou by address is dropped in favour of kasou (the
-            // pubkey is trusted, so only the address dedupe can drop this row).
-            (GATEWAY_ADDRESS.to_string(), pubkey.clone()),
+            // Duplicate of kasou's resolved address is dropped in favour of
+            // kasou (the pubkey is trusted, so only the address dedupe can drop
+            // this row).
+            ("203.0.113.10:33702".to_string(), pubkey.clone()),
             // Valid directory gateway.
             ("entei-fn2.gorakudo.org:33702".to_string(), pubkey.clone()),
             // Duplicate by address (host case differs) is dropped; the pubkey is
@@ -3179,7 +3281,8 @@ mod tests {
             vec![
                 format!("entei-fn2.gorakudo.org:33702,{pubkey}"),
                 format!("10.0.0.3:33702,{pubkey}"),
-                kasou.clone(),
+                kasou[0].clone(),
+                kasou[1].clone(),
             ]
         );
         // The duplicate rows used a trusted pubkey, so their absence is real
@@ -3188,7 +3291,7 @@ mod tests {
         assert_eq!(
             merged
                 .iter()
-                .filter(|entry| entry.starts_with(&format!("{GATEWAY_ADDRESS},")))
+                .filter(|entry| entry.starts_with("203.0.113.10:33702,"))
                 .count(),
             1
         );
@@ -3202,34 +3305,42 @@ mod tests {
             1
         );
 
-        // Cap: MAX - 1 discovered entries + kasou last = GATEWAY_LIST_MAX.
+        // Cap: MAX - kasou len discovered entries + kasou last = GATEWAY_LIST_MAX.
         let many: Vec<(String, String)> = (0..150)
             .map(|i| (format!("10.{}.{}.{}:33702", i / 250, i % 250, (i % 250) + 1), pubkey.clone()))
             .collect();
         let capped = merge_gateway_entries(&kasou, &many);
         assert_eq!(GATEWAY_LIST_MAX, 5);
         assert_eq!(capped.len(), GATEWAY_LIST_MAX);
-        assert_eq!(capped.last().unwrap(), &kasou);
-        assert_eq!(capped[GATEWAY_LIST_MAX - 2], format!("10.0.3.4:33702,{pubkey}"));
+        assert_eq!(
+            &capped[capped.len() - kasou.len()..],
+            kasou.as_slice()
+        );
+        assert_eq!(
+            capped[GATEWAY_LIST_MAX - kasou.len() - 1],
+            format!("10.0.2.3:33702,{pubkey}")
+        );
     }
 
     #[test]
     fn configured_gateway_list_reaches_network_args_with_kasou_last() {
         let root = Path::new("app-data").join("freenet-node");
         let dirs = NodeDirs::under(&root);
+        let kasou = test_kasou_entries();
         let discovered = vec![(
             "entei-fn2.gorakudo.org:33702".to_string(),
             GATEWAY_PUBLIC_KEY.to_string(),
         )];
-        let gateways = merge_gateway_entries(&gateway_entry(), &discovered);
+        let gateways = merge_gateway_entries(&kasou, &discovered);
         let args = network_config_args(&dirs, 0.25, 0, &gateways);
         let configured = args.network_api.gateway.expect("gateway list must be set");
-        assert_eq!(configured.len(), 2);
+        assert_eq!(configured.len(), 3);
         assert_eq!(
             configured[0],
             format!("entei-fn2.gorakudo.org:33702,{GATEWAY_PUBLIC_KEY}")
         );
-        assert_eq!(configured[1], gateway_entry());
+        assert_eq!(configured[1], kasou[0]);
+        assert_eq!(configured[2], kasou[1]);
     }
 
     #[test]
@@ -3639,11 +3750,12 @@ mod tests {
             ("198.51.100.1:33702".to_string(), attacker_pubkey),
             ("10.0.0.2:33702".to_string(), GATEWAY_PUBLIC_KEY.to_string()),
         ];
+        let kasou = gateway_entries_from(&[]);
         assert_eq!(
-            merge_gateway_entries(&gateway_entry(), &discovered),
+            merge_gateway_entries(&kasou, &discovered),
             vec![
                 format!("10.0.0.2:33702,{GATEWAY_PUBLIC_KEY}"),
-                gateway_entry(),
+                kasou[0].clone(),
             ]
         );
     }
@@ -3932,16 +4044,18 @@ mod tests {
             .iter()
             .map(|gateway| (gateway.addr.clone(), GATEWAY_PUBLIC_KEY.to_string()))
             .collect();
-        let merged = merge_gateway_entries(&gateway_entry(), &discovered_tuples);
+        let kasou = test_kasou_entries();
+        let merged = merge_gateway_entries(&kasou, &discovered_tuples);
         assert_eq!(merged.len(), 5);
-        assert_eq!(merged.last().unwrap(), &gateway_entry());
-        let expected_first: Vec<String> = (0..4)
+        assert_eq!(&merged[merged.len() - kasou.len()..], kasou.as_slice());
+        let kept = GATEWAY_LIST_MAX - kasou.len();
+        let expected_first: Vec<String> = (0..kept)
             .map(|i| {
                 let addr = format!("203.0.113.{}:33702", i + 1);
                 format!("{addr},{GATEWAY_PUBLIC_KEY}")
             })
             .collect();
-        assert_eq!(&merged[..4], expected_first.as_slice());
+        assert_eq!(&merged[..kept], expected_first.as_slice());
     }
 
     #[test]
@@ -3952,10 +4066,8 @@ mod tests {
         ));
         assert!(result.is_err());
         // Which leaves kasou as the only gateway (the merge fallback).
-        assert_eq!(
-            merge_gateway_entries(&gateway_entry(), &[]),
-            vec![gateway_entry()]
-        );
+        let kasou = gateway_entries_from(&[]);
+        assert_eq!(merge_gateway_entries(&kasou, &[]), kasou);
     }
 
     #[test]
