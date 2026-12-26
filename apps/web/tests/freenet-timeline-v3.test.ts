@@ -662,46 +662,95 @@ describe('durable pending-like queue', () => {
     };
   }
 
-  it('persists desired states, keeeping the latest press per post id', () => {
+  it('persists desired states, keeping the latest press per author+post', () => {
     const storage = memoryStorage();
     const store = createLocalStoragePendingLikeStore(storage);
     expect(store).not.toBeNull();
     expect(
-      enqueuePendingFreenetLike({ postId: POST_A, liked: true, queuedAt: 1 }, store),
+      enqueuePendingFreenetLike(
+        { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+        store,
+      ),
     ).toBe(true);
     expect(
-      enqueuePendingFreenetLike({ postId: POST_B, liked: true, queuedAt: 2 }, store),
+      enqueuePendingFreenetLike(
+        { postId: POST_B, liked: true, queuedAt: 2, authorId: SELF },
+        store,
+      ),
     ).toBe(true);
     // Re-toggle POST_A to unliked: the latest desired state replaces the old one.
     expect(
-      enqueuePendingFreenetLike({ postId: POST_A, liked: false, queuedAt: 3 }, store),
+      enqueuePendingFreenetLike(
+        { postId: POST_A, liked: false, queuedAt: 3, authorId: SELF },
+        store,
+      ),
     ).toBe(true);
     expect(store?.load()).toEqual([
-      { postId: POST_B, liked: true, queuedAt: 2 },
-      { postId: POST_A, liked: false, queuedAt: 3 },
+      { postId: POST_B, liked: true, queuedAt: 2, authorId: SELF },
+      { postId: POST_A, liked: false, queuedAt: 3, authorId: SELF },
     ]);
     expect(storage.map.has(FREENET_PENDING_LIKES_KEY)).toBe(true);
-    expect(removePendingFreenetLike(POST_A, store)).toBe(true);
-    expect(store?.load()).toEqual([{ postId: POST_B, liked: true, queuedAt: 2 }]);
-    // Non-canonical ids and corrupt payloads are rejected.
-    expect(enqueuePendingFreenetLike({ postId: 'seed-1', liked: true, queuedAt: 1 }, store)).toBe(false);
+    expect(removePendingFreenetLike(POST_A, SELF, store)).toBe(true);
+    expect(store?.load()).toEqual([
+      { postId: POST_B, liked: true, queuedAt: 2, authorId: SELF },
+    ]);
+    // Non-canonical ids and missing authorId are rejected.
+    expect(
+      enqueuePendingFreenetLike(
+        { postId: 'seed-1', liked: true, queuedAt: 1, authorId: SELF },
+        store,
+      ),
+    ).toBe(false);
+    expect(
+      enqueuePendingFreenetLike(
+        { postId: POST_A, liked: true, queuedAt: 1, authorId: '' },
+        store,
+      ),
+    ).toBe(false);
+  });
+
+  it('quarantines a corrupt payload and recovers on the next enqueue', () => {
+    const storage = memoryStorage();
     storage.map.set(FREENET_PENDING_LIKES_KEY, '{broken');
+    const store = createLocalStoragePendingLikeStore(storage);
     expect(store?.load()).toEqual([]);
+    // Enqueue must not silently no-op on a corrupt store.
+    expect(
+      enqueuePendingFreenetLike(
+        { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+        store,
+      ),
+    ).toBe(true);
+    expect(store?.load()).toEqual([
+      { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+    ]);
+    // The corrupt original is preserved in the quarantine key.
+    const quarantine = storage.map.get(
+      'entei.freenet.pending-publishes.quarantine',
+    );
+    expect(quarantine).toContain('{broken');
   });
 
   it('flush publishes queued desired states and removes them only on success', async () => {
     const store = createLocalStoragePendingLikeStore(memoryStorage());
-    enqueuePendingFreenetLike({ postId: POST_A, liked: true, queuedAt: 1 }, store);
-    enqueuePendingFreenetLike({ postId: POST_B, liked: true, queuedAt: 2 }, store);
+    enqueuePendingFreenetLike(
+      { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+      store,
+    );
+    enqueuePendingFreenetLike(
+      { postId: POST_B, liked: true, queuedAt: 2, authorId: SELF },
+      store,
+    );
 
     // Offline: nothing is removed (no lost like).
     const offline = await flushPendingTimelineLikes(
-      { likeSets: () => [] },
+      { likeSets: () => [], authorId: SELF },
       likeDeps({ client: null }),
       store,
     );
     expect(offline.flushed).toEqual([]);
     expect(offline.remaining).toBe(2);
+    expect(offline.remainingForAuthor).toBe(2);
     expect(store?.load()).toHaveLength(2);
 
     // Online: each entry is published through the desired-state path.
@@ -711,16 +760,142 @@ describe('durable pending-like queue', () => {
         likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
     );
     const online = await flushPendingTimelineLikes(
-      { likeSets: () => [] },
+      { likeSets: () => [], authorId: SELF },
       likeDeps({ client, readLikeSets: async () => [], signLikeSet }),
       store,
     );
     expect(online.flushed.map((entry) => entry.postId)).toEqual([POST_A, POST_B]);
     expect(online.remaining).toBe(0);
+    expect(online.remainingForAuthor).toBe(0);
     expect(store?.load()).toEqual([]);
     // Both presses are in the last published LikeSet, in order.
     expect(online.likeSets.at(-1)?.liked_post_ids).toEqual([POST_A, POST_B]);
     expect(client.likeSets).toHaveLength(2);
+  });
+
+  it('preserves an entry appended while the flush is awaiting', async () => {
+    const store = createLocalStoragePendingLikeStore(memoryStorage());
+    enqueuePendingFreenetLike(
+      { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+      store,
+    );
+    const client = {
+      likeSets: [] as FreenetLikeSet[],
+      async publishLikeSet(set: FreenetLikeSet): Promise<boolean> {
+        this.likeSets.push(set);
+        // A new press arrives mid-publish; it must survive the flush's
+        // read-modify-write removal of the processed entry.
+        enqueuePendingFreenetLike(
+          { postId: POST_B, liked: true, queuedAt: 99, authorId: SELF },
+          store,
+        );
+        return true;
+      },
+    };
+    const result = await flushPendingTimelineLikes(
+      { likeSets: () => [], authorId: SELF },
+      likeDeps({ client, readLikeSets: async () => [] }),
+      store,
+    );
+    expect(result.flushed.map((entry) => entry.postId)).toEqual([POST_A]);
+    expect(store?.load()).toEqual([
+      { postId: POST_B, liked: true, queuedAt: 99, authorId: SELF },
+    ]);
+    expect(result.remaining).toBe(1);
+    expect(result.remainingForAuthor).toBe(1);
+  });
+
+  it('keeps other identities entries untouched and never signs them', async () => {
+    const store = createLocalStoragePendingLikeStore(memoryStorage());
+    enqueuePendingFreenetLike(
+      { postId: POST_A, liked: true, queuedAt: 1, authorId: 'identity-a' },
+      store,
+    );
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    const client = fakeClient();
+    // Running as a different identity: A's entry is kept and not published.
+    const other = await flushPendingTimelineLikes(
+      { likeSets: () => [], authorId: SELF },
+      likeDeps({ client, readLikeSets: async () => [], signLikeSet }),
+      store,
+    );
+    expect(other.flushed).toEqual([]);
+    expect(other.remaining).toBe(1);
+    expect(other.remainingForAuthor).toBe(0);
+    expect(signLikeSet).not.toHaveBeenCalled();
+    expect(client.likeSets).toHaveLength(0);
+    expect(store?.load()).toHaveLength(1);
+
+    // Running as identity-a signs and flushes its own entry only when the
+    // current status matches that identity.
+    const matching = await flushPendingTimelineLikes(
+      { likeSets: () => [], authorId: 'identity-a' },
+      likeDeps({
+        client,
+        fetchStatus: async () => ({ unlocked: true, authorId: 'identity-a' }),
+        readLikeSets: async () => [],
+        signLikeSet,
+      }),
+      store,
+    );
+    expect(matching.flushed.map((entry) => entry.postId)).toEqual([POST_A]);
+    expect(store?.load()).toEqual([]);
+  });
+
+  it('does not publish when the active identity switched mid-flush', async () => {
+    const store = createLocalStoragePendingLikeStore(memoryStorage());
+    enqueuePendingFreenetLike(
+      { postId: POST_A, liked: true, queuedAt: 1, authorId: SELF },
+      store,
+    );
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    const client = fakeClient();
+    // Queue says SELF, but the current identity is now someone else: the
+    // guarded status read refuses to sign, entry stays queued.
+    const result = await flushPendingTimelineLikes(
+      { likeSets: () => [], authorId: SELF },
+      likeDeps({
+        client,
+        fetchStatus: async () => ({ unlocked: true, authorId: 'identity-b' }),
+        readLikeSets: async () => [],
+        signLikeSet,
+      }),
+      store,
+    );
+    expect(result.flushed).toEqual([]);
+    expect(result.remaining).toBe(1);
+    expect(signLikeSet).not.toHaveBeenCalled();
+    expect(client.likeSets).toHaveLength(0);
+    expect(store?.load()).toHaveLength(1);
+  });
+
+  it('folds legacyIds symmetrically so an offline unlike clears a legacy like', async () => {
+    const store = createLocalStoragePendingLikeStore(memoryStorage());
+    enqueuePendingFreenetLike(
+      { postId: POST_A, liked: false, queuedAt: 1, authorId: SELF },
+      store,
+    );
+    const client = fakeClient();
+    const signLikeSet = jest.fn(
+      async (input: { liked_post_ids: string[]; updated_at: number; version: number }) =>
+        likeSet(SELF, input.version, input.liked_post_ids, input.updated_at),
+    );
+    await flushPendingTimelineLikes(
+      { likeSets: () => [], authorId: SELF, legacyIds: [POST_A, POST_C] },
+      likeDeps({
+        client,
+        readLikeSets: async () => [likeSet(SELF, 1, [])],
+        signLikeSet,
+      }),
+      store,
+    );
+    expect(signLikeSet.mock.calls[0]![0].liked_post_ids).toEqual([POST_C]);
   });
 });
 

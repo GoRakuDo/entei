@@ -205,6 +205,9 @@ const REFRESH_SETTLE_MS = 600;
  */
 export const NEW_POSTS_POLL_INTERVAL_MS = 30_000;
 
+/** Retry delay for the durable pending-like queue after a failed flush. */
+export const PENDING_LIKE_FLUSH_RETRY_MS = 30_000;
+
 /** Matches the `(min-width: 768px)` desktop breakpoint in `styles/timeline.css`. */
 const DESKTOP_MEDIA_QUERY = '(min-width: 768px)';
 
@@ -418,6 +421,12 @@ export default function TimelineFeed({
   const [freenetOnline, setFreenetOnline] = useState(false);
   const legacyLikeMigratingRef = useRef(false);
   const pendingLikeFlushingRef = useRef(false);
+  const pendingLikeFlushRetryRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const [pendingLikeFlushTick, setPendingLikeFlushTick] = useState(0);
+  // Current identity id, readable after awaits (identity switch mid-flush).
+  const authorIdRef = useRef<string | undefined>(author?.authorId);
   // Post detail view: `null` is the feed, an id is that post's thread.
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
@@ -653,6 +662,10 @@ export default function TimelineFeed({
 
   // Mirror the rendered posts so the polling callback can diff without being
   // re-created on every publish.
+  useEffect(() => {
+    authorIdRef.current = author?.authorId;
+  }, [author?.authorId]);
+
   useEffect(() => {
     localPostsRef.current = localPosts;
   }, [localPosts]);
@@ -1678,7 +1691,7 @@ export default function TimelineFeed({
                     },
                   );
             if (result.published) {
-              removePendingFreenetLike(canonicalId);
+              removePendingFreenetLike(canonicalId, selfAuthorId);
               if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
               clearLikeOverride(postId);
               // Remove only the legacy entries that were actually folded (the
@@ -1721,6 +1734,7 @@ export default function TimelineFeed({
                 postId: canonicalId,
                 liked,
                 queuedAt: Date.now(),
+                authorId: selfAuthorId,
               });
               clearLikeOverride(postId);
               await toggleFallbackLike(postId, liked);
@@ -1736,6 +1750,7 @@ export default function TimelineFeed({
               postId: canonicalId,
               liked: nextLiked,
               queuedAt: Date.now(),
+              authorId: selfAuthorId,
             });
             clearLikeOverride(postId);
             await toggleFallbackLike(postId, nextLiked);
@@ -1750,12 +1765,14 @@ export default function TimelineFeed({
       const merged = mergeLikedIds(likedIdsRef.current, state?.likedIds ?? []);
       const nextLiked = !merged.includes(postId);
       // A like on a canonical post that cannot go through the v3 path now
-      // (no identity / no client) still enters the durable desired-state queue.
-      if (canonicalId !== null) {
+      // (no client / offline) still enters the durable desired-state queue,
+      // scoped to the pressing identity.
+      if (canonicalId !== null && selfAuthorId !== null) {
         enqueuePendingFreenetLike({
           postId: canonicalId,
           liked: nextLiked,
           queuedAt: Date.now(),
+          authorId: selfAuthorId,
         });
       }
       void toggleFallbackLike(postId, nextLiked);
@@ -2031,20 +2048,44 @@ export default function TimelineFeed({
   ]);
 
   // Flush the durable pending-like queue once the session is live (mirrors
-  // the pending-post flush): each entry is a desired state, published through
-  // the same GET-before-sign path as an online like, then its legacy fallback
-  // ids are pruned so the LikeSet is the only source of truth.
+  // the pending-post flush): each entry is a desired state scoped to the
+  // identity that pressed it, published through the same GET-before-sign path
+  // as an online like, then its legacy fallback ids are pruned so the LikeSet
+  // is the only source of truth. A failed flush arms a retry (the queue stays
+  // durable) and an identity switch aborts without touching the old identity's
+  // results.
   useEffect(() => {
-    if (!freenetOnline || author?.authorId === undefined) return;
+    const flushAuthorId = author?.authorId;
+    if (!freenetOnline || flushAuthorId === undefined) return;
     if (freenetRef.current === null) return;
     if (pendingLikeFlushingRef.current) return;
     pendingLikeFlushingRef.current = true;
+    const scheduleRetry = () => {
+      if (pendingLikeFlushRetryRef.current !== null) return;
+      pendingLikeFlushRetryRef.current = setTimeout(() => {
+        pendingLikeFlushRetryRef.current = null;
+        setPendingLikeFlushTick((tick) => tick + 1);
+      }, PENDING_LIKE_FLUSH_RETRY_MS);
+    };
+    const legacySnapshot = [...likedIdsRef.current];
+    const canonicalSnapshot = { ...canonicalIdsRef.current };
+    const legacyCanonical = canonicalLegacyLikeIds(
+      legacySnapshot,
+      canonicalSnapshot,
+    );
     const run = likeQueueRef.current
       .then(async () => {
         const client = freenetRef.current;
         if (client === null) return;
+        // Identity changed before the flush started: leave the queue alone
+        // (the next identity only ever processes its own entries).
+        if (authorIdRef.current !== flushAuthorId) return;
         const outcome = await flushPendingTimelineLikes(
-          { likeSets: () => likeSetsRef.current },
+          {
+            likeSets: () => likeSetsRef.current,
+            authorId: flushAuthorId,
+            legacyIds: legacyCanonical,
+          },
           {
             client,
             readLikeSets: () => client.fetchLikeSets(),
@@ -2052,17 +2093,33 @@ export default function TimelineFeed({
             signLikeSet: signFreenetLikeSet,
           },
         );
+        // Identity switched while the flush was in flight: do not apply the old
+        // identity's results to the new identity's UI; retry for the new one.
+        if (authorIdRef.current !== flushAuthorId) {
+          trace('home', 'freenet_like_flush_identity_changed', {
+            flushed: outcome.flushed.length,
+            remaining: outcome.remaining,
+          });
+          scheduleRetry();
+          return;
+        }
         if (outcome.likeSets.length > 0) adoptLikeSets(outcome.likeSets);
         if (outcome.flushed.length > 0) {
-          const flushedIds = new Set(outcome.flushed.map((entry) => entry.postId));
-          const next = likedIdsRef.current.filter(
-            (id) =>
-              !flushedIds.has(id) &&
-              !(canonicalIdsRef.current[id] !== undefined &&
-                flushedIds.has(canonicalIdsRef.current[id] as string)),
+          // The flush folded every canonical legacy id into the base (same
+          // snapshot), so prune exactly what the fold represented.
+          const remainingLegacy = pruneMigratedLikedIds(
+            legacySnapshot,
+            canonicalSnapshot,
           );
-          if (next.length !== likedIdsRef.current.length) {
-            applyLikedIds(next);
+          const kept = new Set(remainingLegacy);
+          const removed = new Set(
+            legacySnapshot.filter((id) => !kept.has(id)),
+          );
+          if (removed.size > 0) {
+            const next = likedIdsRef.current.filter((id) => !removed.has(id));
+            if (next.length !== likedIdsRef.current.length) {
+              applyLikedIds(next);
+            }
           }
           const lastSet = outcome.likeSets.at(-1) ?? null;
           if (lastSet !== null) {
@@ -2073,11 +2130,15 @@ export default function TimelineFeed({
           flushed: outcome.flushed.length,
           remaining: outcome.remaining,
         });
+        // Still queued for THIS identity (a failure stopped the flush): retry.
+        // Entries of other identities do not trigger retries.
+        if (outcome.remainingForAuthor > 0) scheduleRetry();
       })
       .catch((error: unknown) => {
         trace('home', 'freenet_like_flush_failed', {
           reason: error instanceof Error ? error.message : String(error),
         });
+        scheduleRetry();
       })
       .finally(() => {
         pendingLikeFlushingRef.current = false;
@@ -2086,9 +2147,21 @@ export default function TimelineFeed({
   }, [
     freenetOnline,
     author?.authorId,
+    pendingLikeFlushTick,
     adoptLikeSets,
     applyLikedIds,
   ]);
+
+  // Drop a pending flush retry timer on unmount.
+  useEffect(
+    () => () => {
+      if (pendingLikeFlushRetryRef.current !== null) {
+        clearTimeout(pendingLikeFlushRetryRef.current);
+        pendingLikeFlushRetryRef.current = null;
+      }
+    },
+    [],
+  );
 
   const indicatorHeight = isRefreshing ? 44 : pullDistance;
   const pullState = isRefreshing

@@ -68,12 +68,10 @@ export function timelineShardContractId(
   label: string,
   shardIds: Readonly<Record<string, string>> = FREENET_TIMELINE_SHARD_IDS,
 ): string | null {
-  if (Object.prototype.hasOwnProperty.call(shardIds, label)) {
-    return shardIds[label] as string;
-  }
-  return Object.prototype.hasOwnProperty.call(FREENET_TIMELINE_SHARD_IDS, label)
-    ? (FREENET_TIMELINE_SHARD_IDS[label] as string)
-    : null;
+  const resolved = shardIds[label];
+  if (typeof resolved === 'string' && resolved.length > 0) return resolved;
+  const pinned = FREENET_TIMELINE_SHARD_IDS[label];
+  return typeof pinned === 'string' && pinned.length > 0 ? pinned : null;
 }
 
 /** Which collection a write targets. Both share the 200 cap. */

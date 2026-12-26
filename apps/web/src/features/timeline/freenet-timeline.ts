@@ -1317,6 +1317,11 @@ export interface PendingLikeEntry {
   liked: boolean;
   /** Epoch ms when the press was queued (ordering / supersede marker). */
   queuedAt: number;
+  /**
+   * Identity id that made the press: a queued like is only ever published
+   * under the identity that pressed it (never re-signed by another identity).
+   */
+  authorId: string;
 }
 
 /** Persistence port for the pending-like queue (injectable for tests). */
@@ -1335,17 +1340,22 @@ function parsePendingLikeEntry(value: unknown): PendingLikeEntry | null {
   const postId = typeof raw.postId === 'string' ? raw.postId : '';
   if (!isCanonicalPostIdHex(postId)) return null;
   if (typeof raw.liked !== 'boolean') return null;
+  const authorId = typeof raw.authorId === 'string' ? raw.authorId : '';
+  if (authorId.length === 0 || utf8Length(authorId) > FREENET_MAX_AUTHOR_BYTES) {
+    return null;
+  }
   const queuedAt =
     typeof raw.queuedAt === 'number' && Number.isFinite(raw.queuedAt)
       ? raw.queuedAt
       : 0;
-  return { postId, liked: raw.liked, queuedAt };
+  return { postId, liked: raw.liked, queuedAt, authorId };
 }
 
 /**
  * localStorage-backed pending-like queue (fail-soft, mirrors the pending
- * publish store): unreadable payloads load as empty and are never overwritten
- * until a valid save.
+ * publish store): unreadable payloads are quarantined and never leave the
+ * queue permanently unwritable — the next save recovers the key while the
+ * original payload stays in the quarantine key.
  */
 export function createLocalStoragePendingLikeStore(
   storage?: FreenetKeyValueStorage | null,
@@ -1366,15 +1376,21 @@ export function createLocalStoragePendingLikeStore(
         try {
           parsed = JSON.parse(raw);
         } catch {
+          quarantinePendingRaw(resolved, raw);
           return [];
         }
-        if (!Array.isArray(parsed)) return [];
+        if (!Array.isArray(parsed)) {
+          quarantinePendingRaw(resolved, raw);
+          return [];
+        }
         const entries: PendingLikeEntry[] = [];
         const seen = new Set<string>();
         for (const item of parsed) {
           const entry = parsePendingLikeEntry(item);
-          if (entry === null || seen.has(entry.postId)) continue;
-          seen.add(entry.postId);
+          if (entry === null) continue;
+          const key = `${entry.authorId}\u0000${entry.postId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
           entries.push(entry);
         }
         return entries;
@@ -1387,13 +1403,17 @@ export function createLocalStoragePendingLikeStore(
         const raw = resolved.getItem(FREENET_PENDING_LIKES_KEY);
         if (raw !== null) {
           let parsed: unknown;
+          let corrupt = false;
           try {
             parsed = JSON.parse(raw);
           } catch {
-            // Never clobber an unreadable payload.
-            return;
+            corrupt = true;
           }
-          if (!Array.isArray(parsed)) return;
+          if (corrupt || !Array.isArray(parsed)) {
+            // Quarantine the unreadable payload, then recover the key so a
+            // new entry can actually be persisted (enqueue never no-ops).
+            quarantinePendingRaw(resolved, raw);
+          }
         }
         resolved.setItem(
           FREENET_PENDING_LIKES_KEY,
@@ -1415,15 +1435,26 @@ export function readPendingFreenetLikes(
 
 /**
  * Upsert one desired like state in the durable queue: the latest press per
- * post id wins (so repeated offline toggles collapse into one desired state).
+ * (author, post) wins (so repeated offline toggles collapse into one state).
  */
 export function enqueuePendingFreenetLike(
   entry: PendingLikeEntry,
   store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
 ): boolean {
-  if (store === null || !isCanonicalPostIdHex(entry.postId)) return false;
+  if (
+    store === null ||
+    !isCanonicalPostIdHex(entry.postId) ||
+    entry.authorId.length === 0
+  ) {
+    return false;
+  }
   try {
-    const pending = store.load().filter((item) => item.postId !== entry.postId);
+    const pending = store
+      .load()
+      .filter(
+        (item) =>
+          !(item.postId === entry.postId && item.authorId === entry.authorId),
+      );
     store.save([...pending, entry]);
     return true;
   } catch {
@@ -1431,15 +1462,18 @@ export function enqueuePendingFreenetLike(
   }
 }
 
-/** Remove one post's queued like (a direct publish superseded it). */
+/** Remove one author's queued like for a post (a direct publish superseded it). */
 export function removePendingFreenetLike(
   postId: string,
+  authorId: string,
   store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
 ): boolean {
   if (store === null) return false;
   try {
     const pending = store.load();
-    const next = pending.filter((item) => item.postId !== postId);
+    const next = pending.filter(
+      (item) => !(item.postId === postId && item.authorId === authorId),
+    );
     if (next.length === pending.length) return false;
     store.save(next);
     return true;
@@ -1448,26 +1482,60 @@ export function removePendingFreenetLike(
   }
 }
 
+/**
+ * Remove exactly one processed entry from the LIVE store (read-modify-write),
+ * so an entry appended while the flush was awaiting is never overwritten.
+ */
+function removeProcessedPendingLike(
+  store: FreenetPendingLikeStore,
+  entry: PendingLikeEntry,
+): void {
+  try {
+    const pending = store.load();
+    const next = pending.filter(
+      (item) =>
+        !(
+          item.postId === entry.postId &&
+          item.authorId === entry.authorId &&
+          item.queuedAt === entry.queuedAt
+        ),
+    );
+    if (next.length !== pending.length) store.save(next);
+  } catch {
+    // Best effort: the entry stays queued and is retried next flush.
+  }
+}
+
 export interface FlushPendingLikesResult {
   /** Entries that reached the contract (or already matched it) in this flush. */
   flushed: PendingLikeEntry[];
   /** LikeSets adopted from the flushed publishes (contract winners). */
   likeSets: FreenetLikeSet[];
-  /** Entries still queued (offline or a failure stopped the flush). */
+  /** Entries still queued (offline, other identity, or a failure stopped the flush). */
   remaining: number;
+  /** Entries still queued for `input.authorId` (drives retry scheduling). */
+  remainingForAuthor: number;
 }
 
 /**
- * Flush the durable pending-like queue against a live session, in order. Each
- * entry goes through the same GET-before-sign desired-state publish as an
- * online like. Stops at the first failure (keeps the rest queued) and drops
- * entries the contract can never accept (`invalid-id`).
+ * Flush the durable pending-like queue against a live session, in order. Only
+ * entries belonging to `authorId` are processed (another identity's entries
+ * are kept untouched, never re-signed under the current identity). Each entry
+ * goes through the same GET-before-sign desired-state publish as an online
+ * like (folding `legacyIds` the same way). Stops at the first failure (keeps
+ * the rest queued), drops entries the contract can never accept (`invalid-id`),
+ * and removes processed entries with a live read-modify-write so concurrent
+ * appends survive.
  */
 export async function flushPendingTimelineLikes(
   input: {
     /** Current known LikeSets (local cache); refreshed by the flush results. */
     likeSets: () => readonly FreenetLikeSet[];
     now?: () => number;
+    /** Identity the flush is running for (entries of other identities stay). */
+    authorId: string;
+    /** Legacy canonical liked ids to fold into the base (same as online like). */
+    legacyIds?: readonly string[];
   },
   deps: PublishTimelineLikeDeps,
   store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
@@ -1476,11 +1544,29 @@ export async function flushPendingTimelineLikes(
     flushed: [],
     likeSets: [],
     remaining: 0,
+    remainingForAuthor: 0,
   };
   if (store === null) return result;
+  // Never sign an entry under a different identity: the status read inside the
+  // publish core is wrapped so a mismatch (identity switched mid-flush) looks
+  // like `no-identity` and keeps the remaining entries queued untouched.
+  const guardedDeps: PublishTimelineLikeDeps = {
+    ...deps,
+    fetchStatus: async () => {
+      const status = await deps.fetchStatus();
+      if (
+        status === null ||
+        !status.unlocked ||
+        status.authorId !== input.authorId
+      ) {
+        return null;
+      }
+      return status;
+    },
+  };
   const entries = store.load();
-  let kept: PendingLikeEntry[] = [...entries];
   for (const entry of entries) {
+    if (entry.authorId !== input.authorId) continue;
     const localLikeSets = [...input.likeSets(), ...result.likeSets];
     let outcome: PublishTimelineLikeResult;
     try {
@@ -1488,37 +1574,36 @@ export async function flushPendingTimelineLikes(
         {
           postId: entry.postId,
           liked: entry.liked,
+          ...(input.legacyIds !== undefined
+            ? { legacyIds: input.legacyIds }
+            : {}),
           likeSets: localLikeSets,
           now: (input.now ?? Date.now)(),
         },
-        deps,
+        guardedDeps,
       );
     } catch {
       break;
     }
     if (outcome.published) {
       if (outcome.likeSet !== null) result.likeSets.push(outcome.likeSet);
-      kept = kept.filter(
-        (item) =>
-          !(item.postId === entry.postId && item.queuedAt === entry.queuedAt),
-      );
-      store.save(kept);
+      removeProcessedPendingLike(store, entry);
       result.flushed.push(entry);
       continue;
     }
     if (outcome.reason === 'invalid-id') {
       // The contract can never accept this entry: drop it instead of wedging
       // every later queued like behind it.
-      kept = kept.filter(
-        (item) =>
-          !(item.postId === entry.postId && item.queuedAt === entry.queuedAt),
-      );
-      store.save(kept);
+      removeProcessedPendingLike(store, entry);
       continue;
     }
     break;
   }
-  result.remaining = kept.length;
+  const after = store.load();
+  result.remaining = after.length;
+  result.remainingForAuthor = after.filter(
+    (item) => item.authorId === input.authorId,
+  ).length;
   return result;
 }
 
@@ -2335,6 +2420,8 @@ export class FreenetTimelineClient {
           shard: def.label,
         });
       } catch (error) {
+        // Allow a later attempt (the shard may become hostable/subscribable).
+        this.subscribedShards.delete(def.label);
         trace('home', 'freenet_ws_subscribe', {
           ok: false,
           ms: Date.now() - startedAt,

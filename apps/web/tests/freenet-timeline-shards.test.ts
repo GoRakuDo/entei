@@ -127,8 +127,10 @@ describe('timeline shards — pure helpers', () => {
       ['1', resolved['1']],
     ]);
     expect(timelineShardContractId('0', resolved)).toBe(resolved['0']);
-    // A missing label falls back to the pinned map.
+    // A missing or empty label falls back to the pinned map.
     expect(timelineShardContractId('1', { '0': resolved['0'] })).toBe(SHARD1_ID);
+    expect(timelineShardContractId('', { '': '' })).toBe(DEFAULT_ID);
+    expect(timelineShardContractId('0', { '0': '' })).toBe(SHARD0_ID);
   });
 
   it('resolveWriteShard picks the first shard with room for the collection', () => {
