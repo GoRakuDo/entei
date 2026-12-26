@@ -1245,6 +1245,7 @@ export const FREENET_TIMELINE_COMMANDS = {
   boardContractPut: 'freenet_timeline_board_contract_put',
   chunkContractPut: 'freenet_timeline_contract_put',
   decodeState: 'freenet_timeline_state_decode',
+  decodeBoardState: 'freenet_timeline_board_state_decode',
 } as const;
 
 /**
@@ -1253,26 +1254,50 @@ export const FREENET_TIMELINE_COMMANDS = {
  * `null` when the command is unavailable (fail-soft: legacy raw JSON still
  * parses; an undecodable EB1 state is treated as invalid, never as empty).
  *
- * TODO(src-tauri): align command name/args (`freenet_timeline_chunk_state` /
- * a shared state decode command) with the Board/chunk IPC. Accepts a string
- * JSON reply, a UTF-8 byte array, or an already-parsed JSON value.
+ * Aligned with src-tauri `freenet_timeline_state_decode(state: Vec<u8>) ->
+ * Result<String, String>` (returns decoded JSON for EB1 + legacy JSON).
+ * Accepts a string JSON reply, a UTF-8 byte array, or a parsed JSON value.
+ */
+function normalizeDecodedStateReply(raw: unknown): string | null {
+  if (typeof raw === 'string' && raw.length > 0) return raw;
+  if (Array.isArray(raw)) return textDecoder.decode(Uint8Array.from(raw as number[]));
+  if (raw instanceof Uint8Array) return textDecoder.decode(raw);
+  if (raw !== null && typeof raw === 'object') return JSON.stringify(raw);
+  return null;
+}
+
+/**
+ * Decode EB1 chunk state bytes through `freenet_timeline_state_decode`.
+ * Returns decoded JSON text, or `null` when unavailable (fail-soft).
  */
 export async function decodeFreenetTimelineStateBytes(
   bytes: number[] | Uint8Array,
 ): Promise<string | null> {
   if (!isTauri()) return null;
-  const list = Array.from(bytes);
   try {
     const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.decodeState, {
-      state: list,
+      state: Array.from(bytes),
     });
-    if (typeof raw === 'string' && raw.length > 0) return raw;
-    if (Array.isArray(raw)) {
-      return textDecoder.decode(Uint8Array.from(raw as number[]));
-    }
-    if (raw instanceof Uint8Array) return textDecoder.decode(raw);
-    if (raw !== null && typeof raw === 'object') return JSON.stringify(raw);
+    return normalizeDecodedStateReply(raw);
+  } catch {
     return null;
+  }
+}
+
+/**
+ * Decode EB1 Board state bytes through `freenet_timeline_board_state_decode`.
+ * Board state `{chunks}` is a different envelope from chunk `{records}` and
+ * must NOT go through the chunk decoder (which validates the records format).
+ */
+export async function decodeFreenetBoardStateBytes(
+  bytes: number[] | Uint8Array,
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.decodeBoardState, {
+      state: Array.from(bytes),
+    });
+    return normalizeDecodedStateReply(raw);
   } catch {
     return null;
   }
@@ -1572,8 +1597,12 @@ export interface FreenetTimelineClientOptions {
   recentDays?: number;
   /** Clock injection for tests. */
   now?: () => number;
-  /** EB1 state decoder override (tests); defaults to the Rust IPC command. */
+  /** Chunk EB1 state decoder override (tests); defaults to the Rust IPC command. */
   decodeStateBytes?: (bytes: number[] | Uint8Array) => Promise<string | null>;
+  /** Board EB1 state decoder override (tests); defaults to its own Rust command. */
+  decodeBoardStateBytes?: (
+    bytes: number[] | Uint8Array,
+  ) => Promise<string | null>;
 }
 
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
@@ -1586,6 +1615,9 @@ export class FreenetTimelineClient {
   private readonly recentDays: number;
   private readonly now: () => number;
   private readonly decodeStateBytes: (
+    bytes: number[] | Uint8Array,
+  ) => Promise<string | null>;
+  private readonly decodeBoardStateBytes: (
     bytes: number[] | Uint8Array,
   ) => Promise<string | null>;
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
@@ -1620,6 +1652,8 @@ export class FreenetTimelineClient {
     this.recentDays = options.recentDays ?? 1;
     this.now = options.now ?? (() => Date.now());
     this.decodeStateBytes = options.decodeStateBytes ?? decodeFreenetTimelineStateBytes;
+    this.decodeBoardStateBytes =
+      options.decodeBoardStateBytes ?? decodeFreenetBoardStateBytes;
     this.onStatus = options.onStatus ?? null;
     this.pendingStore = options.pendingStore ?? null;
     this.onPublish = options.onPublish ?? null;
@@ -1813,7 +1847,10 @@ export class FreenetTimelineClient {
     return run;
   }
 
-  private async readContractBytes(contractId: string): Promise<
+  private async readContractBytes(
+    contractId: string,
+    stateKind: 'board' | 'chunk' = 'chunk',
+  ): Promise<
     | { kind: 'ok'; bytes: number[] }
     | { kind: 'empty' }
     | { kind: 'invalid' }
@@ -1830,10 +1867,14 @@ export class FreenetTimelineClient {
       return { kind: 'error', reason: freenetErrorReason(error) };
     }
     if (isEb1CompressedState(state)) {
-      const text = await this.decodeStateBytes(state);
+      const text =
+        stateKind === 'board'
+          ? await this.decodeBoardStateBytes(state)
+          : await this.decodeStateBytes(state);
       if (text === null) {
         trace('home', 'freenet_state_decode_unavailable', {
           contractId,
+          stateKind,
           bytes: state.length,
         });
         return { kind: 'invalid' };
@@ -1849,7 +1890,7 @@ export class FreenetTimelineClient {
   }> {
     const contractId = await this.resolveContracts.boardContractId(day);
     if (contractId === null) return { kind: 'error', chunks: [] };
-    const read = await this.readContractBytes(contractId);
+    const read = await this.readContractBytes(contractId, 'board');
     if (read.kind === 'empty') return { kind: 'empty', chunks: [] };
     if (read.kind === 'invalid') return { kind: 'invalid', chunks: [] };
     if (read.kind === 'error') return { kind: 'error', chunks: [] };

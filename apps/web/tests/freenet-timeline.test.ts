@@ -686,6 +686,61 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     expect(chunkFailed.updates.filter((u) => u.kind === 'chunk')).toHaveLength(0);
   });
 
+  it('decodes EB1 compressed Board state through the board decoder (separate from chunk)', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const boardId = fakeInstanceId(`board:${day}`);
+    const chunkId = fakeInstanceId(`chunk:${label}`);
+    const keyToTarget = new Map<string, string>([
+      [hexKey(ContractKey.fromInstanceId(boardId)), 'board'],
+      [hexKey(ContractKey.fromInstanceId(chunkId)), 'chunk'],
+    ]);
+    const eb1Board = Array.from(new TextEncoder().encode('EB1board-garbage')) as number[];
+    const connection: FreenetConnection = {
+      async get(req: GetRequest) {
+        const target = keyToTarget.get(hexKey((req as unknown as { key: ContractKey }).key));
+        if (target === 'board') return { state: eb1Board } as never;
+        return {
+          state: encode({
+            schema_version: 1,
+            records: [record({ id: ID('b'), created_at: NOW })],
+          }),
+        } as never;
+      },
+      async subscribe() { return undefined as never; },
+      async update() { return undefined as never; },
+      async disconnect() {},
+    } as FreenetConnection;
+    const resolver: TimelineContractResolver = {
+      async boardContractId(d) { return d === day ? boardId : null; },
+      async chunkContractId(l) { return l === label ? chunkId : null; },
+    };
+    const boardDecodeCalls: number[] = [];
+    const chunkDecodeCalls: number[] = [];
+    const client = new FreenetTimelineClient({
+      createConnection: (_u: string, handler: ResponseHandler) => {
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+      decodeBoardStateBytes: async (bytes) => {
+        boardDecodeCalls.push(bytes.length);
+        return JSON.stringify({ chunks: [label] });
+      },
+      decodeStateBytes: async (bytes) => {
+        chunkDecodeCalls.push(bytes.length);
+        return null;
+      },
+    });
+    await client.connect();
+    const state = await client.loadFullState();
+    // Board went through the board decoder; chunk was plain JSON.
+    expect(boardDecodeCalls).toEqual([eb1Board.length]);
+    expect(chunkDecodeCalls).toEqual([]);
+    expect(state.records.map((r) => r.id)).toEqual([ID('b')]);
+  });
+
   it('decodes EB1 compressed chunk state through the injected decoder', async () => {
     const day = '2026-12-26';
     const label = `${day} 00:00:00.000`;
