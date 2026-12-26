@@ -42,6 +42,7 @@ import {
   getProfileAvatarDataUrlBytes,
   hasUnpublishedLocalProfileChanges,
   loadLocalProfile,
+  localAvatarEditedAt,
   markLocalProfileDirty,
   normalizeProfileUsername,
   readLocalProfile,
@@ -199,7 +200,11 @@ function ProfileHeader({
   // Snapshot taken when editing starts: cancelling restores it (and the dirty
   // marker to its pre-edit value), so a cancelled avatar pick leaves no stray
   // unpublished state behind.
-  const editSnapshotRef = useRef<{ profile: LocalProfile; dirty: boolean } | null>(null);
+  const editSnapshotRef = useRef<{
+    profile: LocalProfile;
+    dirty: boolean;
+    avatarEditedAt: number;
+  } | null>(null);
   // The data URL this session last shared successfully, so a later failed
   // re-encode can publish it back instead of deleting the picture (review Q1).
   const sharedAvatarRef = useRef<string | null>(null);
@@ -223,6 +228,7 @@ function ProfileHeader({
     editSnapshotRef.current = {
       profile: readLocalProfile(),
       dirty: hasUnpublishedLocalProfileChanges(),
+      avatarEditedAt: localAvatarEditedAt(),
     };
     setIsEditing(true);
   };
@@ -234,7 +240,10 @@ function ProfileHeader({
     if (snapshot !== null) {
       // Cancel: roll back any avatar pick (written to the local store as soon as
       // it was chosen) and restore the pre-edit dirty marker.
-      const restored = restoreLocalProfile(snapshot.profile, { dirty: snapshot.dirty });
+      const restored = restoreLocalProfile(snapshot.profile, {
+        dirty: snapshot.dirty,
+        avatarEditedAt: snapshot.avatarEditedAt,
+      });
       if (restored !== null) next = restored;
     }
     setIsEditing(false);

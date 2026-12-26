@@ -358,6 +358,22 @@ export interface OwnProfileDisplay extends ProfileDisplay {
   fetchedAt?: number;
 }
 
+/**
+ * Whether the account profile row is NEWER than the last local avatar edit.
+ *
+ * Both hydration branches (adopt a shared avatar / reset to bundled when the
+ * account shares none) use this single rule: while a local avatar edit is newer
+ * than the fetched account row, the local picture is kept (avatar omitted from
+ * the hydration update).
+ */
+export function accountAvatarSupersedesLocal(
+  accountFetchedAt: number | undefined,
+  localAvatarEditedAtMs: number,
+): boolean {
+  if (localAvatarEditedAtMs <= 0) return true;
+  return accountFetchedAt !== undefined && accountFetchedAt > localAvatarEditedAtMs;
+}
+
 /** The account profile fields a hydration pass applies in one write. */
 export interface HydratedProfileUpdate {
   name: string;
@@ -389,7 +405,9 @@ export interface OwnProfileHydrationDeps {
   /** Repin this identity's signed handle to the account username (`@name`). */
   updatePinnedHandle: (authorId: string, handle: string) => void;
   /** Whether the local avatar may be reset to the bundled default right now. */
-  shouldResetAvatar: (accountFetchedAt?: number) => boolean;
+  shouldResetAvatar: () => boolean;
+  /** Epoch ms of the last local avatar edit/publish (`0` when none). */
+  localAvatarEditedAt: () => number;
   /** The bundled default avatar to reset to (the account shares none). */
   bundledAvatar: () => string;
   trace?: (event: string, data?: Record<string, unknown>) => void;
@@ -431,14 +449,23 @@ export async function hydrateOwnLocalProfile(
   const name = accountName.length > 0 ? accountName : username;
   if (name.length === 0 && username.length === 0) return false;
   let avatar: string | undefined;
-  if (display.hasAvatar === false) {
-    // The contract shares no avatar: a stale local picture must not survive.
-    // `shouldResetAvatar` keeps a just-edited/just-published local picture from
-    // being clobbered until the account cache row is newer than that edit.
-    if (deps.shouldResetAvatar(display.fetchedAt)) avatar = deps.bundledAvatar();
-  } else {
-    const resolved = await deps.resolveOwnAvatar(authorId);
-    if (resolved !== null) avatar = resolved;
+  // ONE rule for both branches: the account avatar (shared or null) is applied
+  // only when the account cache row is newer than the last local avatar edit.
+  // While a local edit is newer (e.g. a save whose re-encode failed, so it
+  // stays unpublished and dirty), the avatar is omitted from the update so the
+  // account's older picture cannot overwrite the user's local photo.
+  const avatarFresh = accountAvatarSupersedesLocal(
+    display.fetchedAt,
+    deps.localAvatarEditedAt(),
+  );
+  if (avatarFresh) {
+    if (display.hasAvatar === false) {
+      // The contract shares no avatar: a stale local picture must not survive.
+      if (deps.shouldResetAvatar()) avatar = deps.bundledAvatar();
+    } else {
+      const resolved = await deps.resolveOwnAvatar(authorId);
+      if (resolved !== null) avatar = resolved;
+    }
   }
   // Re-check after the awaits: a local edit may have landed while the profile
   // / avatar was being resolved. The SSOT write also guards this, but aborting
@@ -493,7 +520,7 @@ async function readOwnAccountFields(
 }
 
 /** How long the startup dirty-profile publish retry waits before giving up. */
-const DIRTY_PUBLISH_RETRY_TIMEOUT_MS = 5000;
+const DIRTY_PUBLISH_RETRY_TIMEOUT_MS = 2500;
 
 let dirtyPublishRetry: Promise<boolean> | null = null;
 
@@ -517,14 +544,26 @@ async function retryUnpublishedLocalProfile(): Promise<boolean> {
         return false;
       }
       if (shared.kind === 'failed') return false;
-      const publicAvatar = shared.kind === 'shared' ? shared.dataUrl : '';
-      const outcome = await Promise.race([
-        publishLocalProfileToFreenet(profile, publicAvatar),
-        new Promise<null>((resolve) => {
-          setTimeout(() => resolve(null), DIRTY_PUBLISH_RETRY_TIMEOUT_MS);
-        }),
-      ]);
-      return outcome === 'published';
+      let publicAvatar = '';
+      if (shared.kind === 'shared') {
+        publicAvatar = shared.dataUrl;
+      } else {
+        // Bundled local avatar: keep the already shared account picture instead
+        // of publishing an empty avatar (that would delete it everywhere).
+        publicAvatar = (await readOwnSharedAvatar()) ?? '';
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const outcome = await Promise.race([
+          publishLocalProfileToFreenet(profile, publicAvatar),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), DIRTY_PUBLISH_RETRY_TIMEOUT_MS);
+          }),
+        ]);
+        return outcome === 'published';
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     } catch {
       return false;
     }
@@ -589,16 +628,8 @@ export async function hydrateLocalProfileFromFreenet(
         updateIdentityHandle(id, handle);
         trace('profile', 'freenet_profile_identity_handle_synced', { authorId: id });
       },
-      shouldResetAvatar: (accountFetchedAt) => {
-        const local = readLocalProfile();
-        if (isBundledProfileAvatar(local.avatar)) return false;
-        const editedAt = localAvatarEditedAt();
-        if (editedAt === 0) return true;
-        // Only reset when the account cache row is NEWER than the last local
-        // avatar edit/publish: an older null-avatar row predates the local
-        // picture and must not wipe it.
-        return accountFetchedAt !== undefined && accountFetchedAt > editedAt;
-      },
+      shouldResetAvatar: () => !isBundledProfileAvatar(readLocalProfile().avatar),
+      localAvatarEditedAt,
       bundledAvatar: () => createInitialProfile().avatar,
       trace: (event, data) => trace('profile', event, data ?? {}),
     });

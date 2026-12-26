@@ -257,6 +257,30 @@ describe('local profile store', () => {
     expect(hasUnpublishedLocalProfileChanges()).toBe(true);
   });
 
+  it('restores the avatar edit timestamp on cancel', () => {
+    writeLocalProfile(bundledProfile);
+    markLocalAvatarEdited(1_000);
+    const snapshot = readLocalProfile();
+    setLocalProfileAvatar(uploadedAvatar); // stamps a newer edit time
+    expect(localAvatarEditedAt()).toBeGreaterThan(1_000);
+
+    restoreLocalProfile(snapshot, { dirty: false, avatarEditedAt: 1_000 });
+    expect(localAvatarEditedAt()).toBe(1_000);
+    expect(readLocalProfile()).toEqual(snapshot);
+  });
+
+  it('restoreLocalProfile is a no-op when the snapshot is identical (no write/notify)', () => {
+    writeLocalProfile(bundledProfile);
+    markLocalAvatarEdited(1_000);
+    const snapshot = readLocalProfile();
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const restored = restoreLocalProfile(snapshot, { dirty: false, avatarEditedAt: 1_000 });
+    expect(restored).toEqual(snapshot);
+    expect(
+      setItemSpy.mock.calls.filter(([key]) => key === PROFILE_STORAGE_KEY),
+    ).toHaveLength(0);
+  });
+
   it('persists the local avatar edit timestamp across storage (not only memory)', () => {
     markLocalAvatarEdited(1_730_000_000_000);
     expect(localStorage.getItem(PROFILE_AVATAR_EDIT_STORAGE_KEY)).toBe('1730000000000');

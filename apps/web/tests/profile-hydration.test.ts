@@ -9,7 +9,10 @@
  * account profile can be resolved.
  */
 import { describe, expect, it } from 'bun:test';
-import { hydrateOwnLocalProfile } from '@/features/timeline/freenet-profile-runtime';
+import {
+  accountAvatarSupersedesLocal,
+  hydrateOwnLocalProfile,
+} from '@/features/timeline/freenet-profile-runtime';
 
 const BUNDLED = '/avatars/7.webp';
 
@@ -25,6 +28,7 @@ function harness(options: {
   avatar?: string | null;
   pinnedHandle?: string | null;
   shouldResetAvatar?: boolean;
+  localAvatarEditedAt?: number;
   unpublishedLocalEdits?: boolean | (() => boolean);
   onResolveDisplay?: () => void;
 }) {
@@ -57,7 +61,8 @@ function harness(options: {
     updatePinnedHandle: (_authorId: string, handle: string) => {
       applied.push({ kind: 'handle', handle });
     },
-    shouldResetAvatar: (_accountFetchedAt?: number) => options.shouldResetAvatar ?? false,
+    shouldResetAvatar: () => options.shouldResetAvatar ?? false,
+    localAvatarEditedAt: () => options.localAvatarEditedAt ?? 0,
     bundledAvatar: () => BUNDLED,
     trace: (event: string) => traces.push(event),
   };
@@ -259,5 +264,90 @@ describe('hydrateOwnLocalProfile', () => {
     expect(await hydrateOwnLocalProfile(deps)).toBe(true);
     expect(applied).toContainEqual({ kind: 'handle', handle: '@new_name' });
     expect(applied[0]).toMatchObject({ kind: 'profile', username: 'new_name' });
+  });
+
+  it('keeps the local avatar when the local edit is newer than the account row (shared avatar branch)', async () => {
+    const { deps, applied } = harness({
+      authorId: 'SELF',
+      display: {
+        name: 'Yosia',
+        handle: '@yosia',
+        bio: '',
+        hasAvatar: true,
+        fetchedAt: 1_000,
+      },
+      avatar: 'data:image/png;base64,ACCOUNT',
+      pinnedHandle: '@yosia',
+      localAvatarEditedAt: 2_000,
+    });
+    expect(await hydrateOwnLocalProfile(deps)).toBe(true);
+    // Avatar omitted from the update: the user's newer local photo survives.
+    expect(applied).toEqual([
+      { kind: 'profile', name: 'Yosia', username: 'yosia', bio: '' },
+    ]);
+  });
+
+  it('applies the account avatar when the account row is newer than the local edit', async () => {
+    const { deps, applied } = harness({
+      authorId: 'SELF',
+      display: {
+        name: 'Yosia',
+        handle: '@yosia',
+        bio: '',
+        hasAvatar: true,
+        fetchedAt: 3_000,
+      },
+      avatar: 'data:image/png;base64,ACCOUNT',
+      pinnedHandle: '@yosia',
+      localAvatarEditedAt: 2_000,
+    });
+    expect(await hydrateOwnLocalProfile(deps)).toBe(true);
+    expect(applied).toEqual([
+      {
+        kind: 'profile',
+        name: 'Yosia',
+        username: 'yosia',
+        bio: '',
+        avatar: 'data:image/png;base64,ACCOUNT',
+      },
+    ]);
+  });
+
+  it('does not reset a local avatar to bundled when the null-avatar account row is older', async () => {
+    const { deps, applied } = harness({
+      authorId: 'SELF',
+      display: {
+        name: 'Yosia',
+        handle: '@yosia',
+        bio: '',
+        hasAvatar: false,
+        fetchedAt: 1_000,
+      },
+      pinnedHandle: '@yosia',
+      shouldResetAvatar: true,
+      localAvatarEditedAt: 2_000,
+    });
+    expect(await hydrateOwnLocalProfile(deps)).toBe(true);
+    expect(applied).toEqual([
+      { kind: 'profile', name: 'Yosia', username: 'yosia', bio: '' },
+    ]);
+  });
+});
+
+describe('accountAvatarSupersedesLocal (avatar reset/adopt boundary)', () => {
+  it('keeps the local avatar for an older null-avatar account row', () => {
+    expect(accountAvatarSupersedesLocal(1_000, 2_000)).toBe(false);
+  });
+
+  it('applies the account row when it is newer (reset to bundled allowed)', () => {
+    expect(accountAvatarSupersedesLocal(3_000, 2_000)).toBe(true);
+  });
+
+  it('keeps the local avatar when the account row has no fetchedAt', () => {
+    expect(accountAvatarSupersedesLocal(undefined, 2_000)).toBe(false);
+  });
+
+  it('applies the account row when there was never a local avatar edit', () => {
+    expect(accountAvatarSupersedesLocal(undefined, 0)).toBe(true);
   });
 });

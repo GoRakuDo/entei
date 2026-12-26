@@ -297,17 +297,25 @@ export function markLocalProfileSynced(profile: {
 /**
  * Restore a pre-edit snapshot (the profile editor's cancel path).
  *
- * Restoring is not a new user edit: the dirty marker returns to whatever it
- * was when editing started, so cancelling an edit leaves no stray dirty state
- * that would block hydration forever.
+ * Restoring is not a new user edit: the dirty marker and avatar-edit timestamp
+ * return to whatever they were when editing started, so cancelling an edit
+ * leaves no stray state that would block hydration or keep an old avatar
+ * protected. An identical snapshot is a no-op (no SQLite upsert, no notify).
  */
 export function restoreLocalProfile(
   snapshot: LocalProfile,
-  options: { dirty: boolean },
+  options: { dirty: boolean; avatarEditedAt?: number },
 ): LocalProfile | null {
   const parsed = parseLocalProfile(snapshot);
   if (parsed === null) return null;
+  const current = readCachedProfile();
+  const sameProfile = current !== null && JSON.stringify(current) === JSON.stringify(parsed);
+  const sameDirty = hasUnpublishedLocalProfileChanges() === options.dirty;
+  const sameAvatarTime =
+    options.avatarEditedAt === undefined || localAvatarEditedAt() === options.avatarEditedAt;
+  if (sameProfile && sameDirty && sameAvatarTime && current !== null) return current;
   setProfileDirty(options.dirty);
+  if (options.avatarEditedAt !== undefined) writeAvatarEditedAt(options.avatarEditedAt);
   writeLocalProfile(parsed);
   return parsed;
 }
@@ -499,21 +507,20 @@ export function applyHydratedLocalProfile(update: {
   return next;
 }
 
-/**
- * When the reader last changed the avatar on THIS device (or published it).
- *
- * Persisted in localStorage (not just module memory) so a relaunch still knows
- * the local picture is newer than an old cache row and must not be reset by
- * hydration. Hydration's own writes pass `{ hydrated: true }` so mirroring the
- * account never looks like a local edit; adoption (Discord avatar) is a local
- * value but NOT an unpublished user edit, so it never sets the dirty marker.
- */
-export function markLocalAvatarEdited(now: number = Date.now()): void {
+function writeAvatarEditedAt(now: number): void {
   try {
-    localStorage.setItem(PROFILE_AVATAR_EDIT_STORAGE_KEY, String(now));
+    if (now > 0) {
+      localStorage.setItem(PROFILE_AVATAR_EDIT_STORAGE_KEY, String(now));
+    } else {
+      localStorage.removeItem(PROFILE_AVATAR_EDIT_STORAGE_KEY);
+    }
   } catch {
     // Storage unavailable: the grace cannot persist across launches.
   }
+}
+
+export function markLocalAvatarEdited(now: number = Date.now()): void {
+  writeAvatarEditedAt(now);
 }
 
 /** Epoch ms of the last local avatar edit/publish (`0` when none). */
@@ -531,23 +538,24 @@ export function localAvatarEditedAt(): number {
 /**
  * Adopt a local avatar that is NOT a user edit (e.g. the saved Discord avatar
  * migration or onboarding's Discord read-back). Adoption never sets the dirty
- * marker — a dirty profile blocks hydration forever until a publish succeeds.
+ * marker — a dirty profile blocks hydration until a publish succeeds — but it
+ * does stamp the local avatar edit time so an older account row cannot reset it.
  */
 export function adoptLocalProfileAvatar(avatar: LocalProfileAvatar): LocalProfile {
-  return setLocalProfileAvatar(avatar, { adopted: true });
+  return setLocalProfileAvatar(avatar);
 }
 
 export function setLocalProfileAvatar(
   avatar: LocalProfileAvatar,
-  options: { hydrated?: boolean; adopted?: boolean } = {},
+  options: { hydrated?: boolean } = {},
 ): LocalProfile {
   const current = readLocalProfile();
   if (!isProfileAvatar(avatar)) return current;
   const next = { ...current, avatar };
-  // Default callers are user edits; hydration and adoption are not. Callers
-  // that write a user-chosen avatar through this setter explicitly mark dirty
-  // (the profile editor does), so the adoption path stays clean without
-  // needing to change onboarding.
+  // Default callers are user edits; hydration is not. Callers that write a
+  // user-chosen avatar through this setter explicitly mark dirty (the profile
+  // editor does), so the adoption path stays clean without needing to change
+  // onboarding.
   if (options.hydrated !== true) markLocalAvatarEdited();
   writeLocalProfile(next);
   return next;
