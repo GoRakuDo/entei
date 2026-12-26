@@ -120,6 +120,63 @@ pub const MAX_SIG_HEX_BYTES: usize = 512;
 /// whole-state byte limit, fail-closed.
 pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
 
+/// Allocation-free size probe for the canonical JSON encoding: counts bytes
+/// through `serde_json::to_writer` and aborts as soon as the limit is crossed.
+/// Never buffers the (up to 50 MiB) state, so validating does not collide with
+/// the WASM 256 MiB memory ceiling.
+struct SizeLimiter {
+    len: usize,
+}
+
+impl std::io::Write for SizeLimiter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > MAX_STATE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "state exceeds MAX_STATE_BYTES",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// True when the canonical JSON encoding of `state` fits in [`MAX_STATE_BYTES`].
+/// Uses a counting writer, so no full-size buffer is allocated.
+pub fn state_size_is_valid(state: &ProfileState) -> bool {
+    let mut limiter = SizeLimiter { len: 0 };
+    serde_json::to_writer(&mut limiter, state).is_ok()
+}
+
+/// Exact byte length [`profile_signing_payload_with_history`] will produce,
+/// computed arithmetically before any Vec is allocated.
+pub fn profile_signing_payload_len(
+    handle: &str,
+    display_name: &str,
+    bio: &str,
+    avatar_b64: Option<&str>,
+    avatar_mime: &str,
+    history: &[String],
+) -> usize {
+    let avatar = avatar_b64.unwrap_or("");
+    let base = 4 * 5
+        + handle.len()
+        + display_name.len()
+        + bio.len()
+        + avatar.len()
+        + avatar_mime.len()
+        + 16;
+    if history.is_empty() {
+        base
+    } else {
+        base + 4 + history.iter().map(|id| 4 + id.len()).sum::<usize>()
+    }
+}
+
 /// One identity's profile, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ProfileState {
@@ -310,6 +367,12 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The original 7-field signing payload (no History). Equivalent to
+/// [`profile_signing_payload_with_history`] with an empty `history` slice —
+/// byte-identical for legacy states. Signers that carry History must call
+/// [`profile_signing_payload_with_history`] or [`profile_state_payload`]
+/// instead of this function.
+///
 /// The canonical signing payload for a profile (docs §10.5):
 ///
 /// ```text
@@ -370,14 +433,14 @@ pub fn profile_signing_payload_with_history(
         out.extend_from_slice(bytes);
     }
     let avatar = avatar_b64.unwrap_or("");
-    let history_bytes: usize = history.iter().map(|id| id.len() + 4).sum();
-    let mut out = Vec::with_capacity(
-        4 * 5 + handle.len() + display_name.len() + bio.len() + avatar.len()
-            + avatar_mime.len()
-            + 16
-            + 4
-            + history_bytes,
-    );
+    let mut out = Vec::with_capacity(profile_signing_payload_len(
+        handle,
+        display_name,
+        bio,
+        avatar_b64,
+        avatar_mime,
+        history,
+    ));
     push(&mut out, handle.as_bytes());
     push(&mut out, display_name.as_bytes());
     push(&mut out, bio.as_bytes());
@@ -425,8 +488,11 @@ pub fn history_is_valid(history: &[String]) -> bool {
 }
 
 /// True when `candidate` only appends to `current` (same prefix, no removals
-/// or reordering). Duplicates inside `candidate` are already refused by
-/// [`history_is_valid`], so the appended tail cannot repeat an old id either.
+/// or reordering).
+///
+/// Precondition: `candidate` has already passed [`history_is_valid`] (which
+/// rejects duplicates), so the appended tail cannot repeat an old id either.
+/// The prefix comparison alone is not a full History validation.
 pub fn history_extends(current: &[String], candidate: &[String]) -> bool {
     candidate.len() >= current.len() && candidate[..current.len()] == *current
 }
@@ -478,10 +544,10 @@ pub fn profile_fields_are_valid(state: &ProfileState, parameters: &[u8]) -> bool
     if !history_is_valid(&state.history) {
         return false;
     }
-    // Whole-state byte budget (fail-closed): History grows only up to this.
-    match serde_json::to_vec(state) {
-        Ok(bytes) if bytes.len() <= MAX_STATE_BYTES => {}
-        _ => return false,
+    // Whole-state byte budget (fail-closed, allocation-free probe): History
+    // grows only up to this.
+    if !state_size_is_valid(state) {
+        return false;
     }
     // 3 — pubkey decodes canonically and belongs to these parameters.
     let Some(pubkey_bytes) = hex_decode(&state.pubkey) else {
@@ -506,10 +572,15 @@ pub fn profile_fields_are_valid(state: &ProfileState, parameters: &[u8]) -> bool
 /// The cheap checks run first so a hostile peer cannot make a replica spend
 /// Ed25519 time on a malformed record.
 pub fn profile_is_valid(state: &ProfileState, parameters: &[u8]) -> bool {
-    if state.sig.is_empty() || !profile_fields_are_valid(state, parameters) {
+    // 1-3 — structural caps, History, size budget, pubkey→parameters binding.
+    if !profile_fields_are_valid(state, parameters) {
         return false;
     }
-    // 4 — signature decodes canonically and verifies exactly.
+    // 4 — signature decodes canonically and verifies exactly. All cheap checks
+    // ran first so no Ed25519 time is spent on a malformed record.
+    if state.sig.is_empty() {
+        return false;
+    }
     let (Some(pubkey_bytes), Some(sig_bytes)) =
         (hex_decode(&state.pubkey), hex_decode(&state.sig))
     else {
@@ -685,11 +756,12 @@ impl ContractInterface for EnteiProfileContract {
         if current.as_ref() == Some(&next) {
             return unchanged(&state);
         }
-        let encoded = encode(&next)?;
-        if encoded.len() > MAX_STATE_BYTES {
+        // Candidate validation already enforced the cap; re-check the final
+        // merged state allocation-free before paying for the encode.
+        if !state_size_is_valid(&next) {
             return Err(ContractError::InvalidDelta);
         }
-        Ok(UpdateModification::valid(State::from(encoded)))
+        Ok(UpdateModification::valid(State::from(encode(&next)?)))
     }
 
     /// Summary = the current `version` only, as 8 big-endian bytes (all zero

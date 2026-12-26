@@ -17,8 +17,9 @@
   上限は state 全体のバイト上限 `MAX_STATE_BYTES = 50 MiB` だけ
   （Freenet 本体の `MAX_STATE_SIZE = 50 * 1024 * 1024`
   = `crates/freenet-core/crates/core/src/wasm_runtime/state_store.rs:40` に一致。
-  raw wire bytes と canonical JSON の両方で検査）。**超過は fail-closed で拒否
-  （消さない）**。
+  raw wire bytes と canonical JSON の両方で検査。JSON サイズは確保なしのカウント
+  ライター `serde_json::to_writer` + 上限超過 Err で測る＝WASM 256 MiB 上限に触れない）。
+  **超過は fail-closed で拒否（消さない）**。
   署名 payload には空でない時だけ末尾に `u32be count || 各 id 長さ前置` が付く
   （空の時は旧 payload とバイト同一なので旧 state の署名も有効なまま）。
 
@@ -51,14 +52,14 @@ identity id なので、**instance id は利用者ごとに違う**。それで�
 テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author`
 （`tests/profile.rs`）が以下をピン留めしている:
 
-- WASM bytes: `389686`
-- code hash (hex): `0d8d18de5dbec0f71059a9681b0eefabe8b76f2e75e5638f11958a3c11e26c54`
-- code hash (base58, params 無しのコード id): `uu6419rkvyqFnqiU47bf2VegU4VQZBSg3Vynw72NuDu`
+- WASM bytes: `393931`
+- code hash (hex): `58602946dd1512829f9ba2c34a87a9395ea2613a7a89b9f0a049a79df4555feb`
+- code hash (base58, params 無しのコード id): `6wyvXbi7nELvijartpNbF4TyC9WT6XUgZgM6LPd53666`
 - instance id（テスト author: seed `[0x11; 32]` の identity id
   `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4`）:
-  `GhFwLW8P9emag6Eobko25x95qRhFDA9RsUzctT7F2fXc`
+  `2WtUuiUvCcAsypB32rKGuuvE1MHmyRRFfJBSCnJmtEAq`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `Gmdh7H8rC3u8bQyzFmikFH7FEm1wazWdCDQ5f2feKvAo`
+  `GF876GKnm35PBkYG8u9p3YKYSGHCByHGjVn3vC4GTfYu`
 
 **WASM を再ビルドすると全員の instance id が変わる**（`code_hash` が変わるため）。
 既存のプロフィールは新キーでは読めない。

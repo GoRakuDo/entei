@@ -7,7 +7,8 @@
 use entei_freenet_profile_contract::{
     base58_decode, base58_encode, base64_decode, base64_encode, hex_encode, history_extends,
     history_is_valid, identity_id_for_keys, profile_instance_id, profile_is_valid,
-    profile_signing_payload, profile_signing_payload_with_history, profile_state_payload,
+    profile_signing_payload, profile_signing_payload_len, profile_signing_payload_with_history,
+    profile_state_payload,
     EnteiProfileContract, ProfileState, AUTHOR_DOMAIN, MAX_AVATAR_B64_BYTES, MAX_AVATAR_BYTES,
     MAX_BIO_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES, MAX_STATE_BYTES, PARAMETERS_LEN,
     PROFILE_DOMAIN, REQUIRED_ALGS,
@@ -763,18 +764,31 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         hex_encode(&code_hash[..]),
-        "0d8d18de5dbec0f71059a9681b0eefabe8b76f2e75e5638f11958a3c11e26c54"
+        "58602946dd1512829f9ba2c34a87a9395ea2613a7a89b9f0a049a79df4555feb"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "uu6419rkvyqFnqiU47bf2VegU4VQZBSg3Vynw72NuDu"
+        "6wyvXbi7nELvijartpNbF4TyC9WT6XUgZgM6LPd53666"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &params_of(SEED_A)),
-        "GhFwLW8P9emag6Eobko25x95qRhFDA9RsUzctT7F2fXc"
+        "2WtUuiUvCcAsypB32rKGuuvE1MHmyRRFfJBSCnJmtEAq"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &(0u8..32).collect::<Vec<u8>>()),
-        "Gmdh7H8rC3u8bQyzFmikFH7FEm1wazWdCDQ5f2feKvAo"
+        "GF876GKnm35PBkYG8u9p3YKYSGHCByHGjVn3vC4GTfYu"
     );
+}
+
+#[test]
+fn the_arithmetic_payload_length_matches_the_built_payload() {
+    for history in [vec![], vec![hex_id(1)], vec![hex_id(1), hex_id(2)]] {
+        let built = profile_signing_payload_with_history(
+            "@a", "A", "bio", Some("AAAA"), "image/webp", 7, 99, &history,
+        );
+        assert_eq!(
+            profile_signing_payload_len("@a", "A", "bio", Some("AAAA"), "image/webp", &history),
+            built.len()
+        );
+    }
 }
