@@ -72,15 +72,37 @@
 //! client's job). `message`, `kind`, `parent` and `reply_to_copy` are all in
 //! the signed payload.
 //!
+//! ## State encoding (EB1 / brotli)
+//!
+//! The stored state bytes are [`STATE_MAGIC`] (`b"EB1"`) followed by the
+//! brotli-compressed JSON of [`TimelineState`]. Compression uses fixed
+//! parameters ([`BROTLI_QUALITY`], [`BROTLI_LGWIN`]) so encoding is fully
+//! deterministic across replicas. Decompression happens inside the contract:
+//! invalid brotli, a corrupt stream, or output above
+//! [`MAX_DECOMPRESSED_BYTES`] fails closed (`Invalid` / `InvalidState` /
+//! `InvalidDelta`).
+//!
+//! Legacy uncompressed JSON state is still accepted on input (migration): if
+//! the bytes do not start with `EB1` and the first non-whitespace bytes are
+//! `{` or `null`, they are parsed as plain JSON (`null` = empty state). Output
+//! is always the `EB1` compressed form.
+//!
 //! ## Limits (fail-closed, never pruned)
 //!
-//! There is **no record-count cap**. The single bound is the canonical JSON
-//! state size [`MAX_STATE_BYTES`] (10 MiB — an operational cap for this
-//! contract, deliberately below Freenet's own 50 MiB `MAX_STATE_SIZE`
-//! transport ceiling): state/delta payloads over it are rejected before
-//! parsing, and any merge whose normalized encoded state exceeds it fails
-//! closed with [`ContractError::InvalidState`] — the previous state is kept
-//! untouched and nothing is dropped.
+//! There is **no record-count cap**. Two byte bounds apply:
+//!
+//! - **stored (compressed) state** [`MAX_STATE_BYTES`] = 10 MiB: an
+//!   operational cap for this contract, deliberately below Freenet's 50 MiB
+//!   ceiling. Because the payload is brotli-compressed, more than 10 MiB of
+//!   JSON content fits. An `EB1` payload over 10 MiB (or a merge whose
+//!   compressed encoding exceeds 10 MiB) is rejected fail-closed.
+//! - **decompressed JSON** [`MAX_DECOMPRESSED_BYTES`] = 50 MiB: Freenet's own
+//!   `MAX_STATE_SIZE` (`crates/freenet-core/crates/core/src/wasm_runtime/
+//!   state_store.rs:40`). The bounded decompressor stops at this limit, so a
+//!   compression bomb cannot exhaust contract memory.
+//!
+//! Over-limit merges fail closed with [`ContractError::InvalidState`] — the
+//! previous state is kept untouched and nothing is dropped.
 //!
 //! ## Convergence
 //!
@@ -101,19 +123,39 @@ use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read;
 
 /// Schema version carried in state/delta envelopes. Only `1` is valid.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Hard cap on the serialized state (and any single incoming delta/state
-/// payload), in bytes: 10 MiB. This is an **operational limit for this
-/// contract**, not Freenet's ceiling (Freenet's own transport limit is
-/// `MAX_STATE_SIZE = 50 MiB` in
+/// Magic prefix for the stored state encoding: `b"EB1"` followed by
+/// brotli-compressed JSON. Bytes not starting with this magic are treated as
+/// legacy uncompressed JSON if their first non-whitespace bytes are `{` or
+/// `null`.
+pub const STATE_MAGIC: &[u8; 3] = b"EB1";
+
+/// Brotli quality used when encoding state (fixed for deterministic output).
+pub const BROTLI_QUALITY: i32 = 5;
+
+/// Brotli window size (log2) used when encoding state (fixed for determinism).
+pub const BROTLI_LGWIN: i32 = 22;
+
+/// Hard cap on the **stored (compressed) state** bytes and any incoming `EB1`
+/// delta payload: 10 MiB. This is an operational limit for this contract, not
+/// Freenet's ceiling (Freenet's transport cap is 50 MiB `MAX_STATE_SIZE` in
 /// `crates/freenet-core/crates/core/src/wasm_runtime/state_store.rs:40`).
-/// Enforced fail-closed everywhere — no record is ever silently dropped to
-/// fit. There is deliberately NO record-count cap; this byte budget is the
-/// only storage bound.
+/// Because the state is brotli-compressed, more JSON content fits inside this
+/// byte budget. Enforced fail-closed everywhere — over the cap is rejected and
+/// the previous state is kept; nothing is silently dropped. There is
+/// deliberately NO record-count cap.
 pub const MAX_STATE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Hard cap on the **decompressed JSON** state, in bytes: 50 MiB. Mirrors
+/// Freenet's own `MAX_STATE_SIZE` (`crates/freenet-core/crates/core/src/
+/// wasm_runtime/state_store.rs:40`). The bounded brotli decompressor never
+/// produces more than this, so a decompression bomb is rejected fail-closed.
+/// Legacy uncompressed JSON input is also bounded by this limit.
+pub const MAX_DECOMPRESSED_BYTES: usize = 50 * 1024 * 1024;
 
 /// Upper bound on a record body (`message`), in UTF-8 **bytes** (360, same
 /// budget as the composer). Counts bytes, not characters.
@@ -595,25 +637,123 @@ fn has_duplicate_ids(records: &[TimelineRecord]) -> bool {
     records.iter().any(|record| !seen.insert(record.id.as_str()))
 }
 
-/// Decode a state or delta envelope. Empty bytes decode to an empty state so
-/// an uninitialized contract can be updated in place.
-pub fn parse_state(bytes: &[u8]) -> Result<TimelineState, ContractError> {
-    if bytes.is_empty() {
+/// True when `bytes` should be interpreted as legacy uncompressed JSON: the
+/// first non-whitespace byte is `{`, or the trimmed prefix is `null`.
+fn is_legacy_json(bytes: &[u8]) -> bool {
+    let trimmed: &[u8] = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])
+        .unwrap_or(&[]);
+    trimmed.first() == Some(&b'{') || trimmed.starts_with(b"null")
+}
+
+fn decode_legacy_json(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    if bytes.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::Deser(
+            "legacy JSON state exceeds MAX_DECOMPRESSED_BYTES (50 MiB)".to_string(),
+        ));
+    }
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    if &bytes[start..end] == b"null" {
         return Ok(TimelineState::default());
     }
     serde_json::from_slice::<TimelineState>(bytes)
         .map_err(|e| ContractError::Deser(e.to_string()))
 }
 
-/// Validate delta bytes and return the records. Fail-closed: any invalid or
-/// forged record, wrong `schema_version`, duplicate id, or payload larger than
-/// [`MAX_STATE_BYTES`] (checked BEFORE parsing) rejects the whole delta with
+/// Bounded brotli decompression: read at most [`MAX_DECOMPRESSED_BYTES`] + 1
+/// bytes; exceeding the limit or a corrupt stream is an error (fail-closed).
+fn brotli_decompress_bounded(payload: &[u8]) -> Result<Vec<u8>, ContractError> {
+    let mut decoder = brotli::Decompressor::new(payload, 4096);
+    let mut out = Vec::new();
+    let limit = MAX_DECOMPRESSED_BYTES as u64 + 1;
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| ContractError::Deser(format!("brotli decompression failed: {e}")))?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::Deser(
+            "decompressed state exceeds MAX_DECOMPRESSED_BYTES (50 MiB)".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Decode saved-state bytes (`EB1` + brotli JSON, or legacy uncompressed JSON).
+/// Empty bytes decode to an empty state so an uninitialized contract can be
+/// updated in place.
+///
+/// Fail-closed bounds: `EB1` input must be ≤ [`MAX_STATE_BYTES`] (10 MiB);
+/// decompressed JSON (and legacy raw JSON) must be ≤ [`MAX_DECOMPRESSED_BYTES`]
+/// (50 MiB). Unknown magic and brotli/JSON decode failures are errors.
+pub fn parse_state(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    if bytes.is_empty() {
+        return Ok(TimelineState::default());
+    }
+    if bytes.starts_with(STATE_MAGIC) {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "stored state exceeds MAX_STATE_BYTES (10 MiB)".to_string(),
+            ));
+        }
+        let json = brotli_decompress_bounded(&bytes[STATE_MAGIC.len()..])?;
+        if json.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES (50 MiB)".to_string(),
+            ));
+        }
+        return serde_json::from_slice::<TimelineState>(&json)
+            .map_err(|e| ContractError::Deser(e.to_string()));
+    }
+    if is_legacy_json(bytes) {
+        return decode_legacy_json(bytes);
+    }
+    Err(ContractError::Deser(
+        "unrecognized state encoding (expected EB1 or JSON object)".to_string(),
+    ))
+}
+
+/// Encode a state to the stored form: `b"EB1"` + deterministic brotli JSON.
+/// Fails closed with [`ContractError::InvalidState`] if the JSON exceeds
+/// [`MAX_DECOMPRESSED_BYTES`] or the compressed output (including magic)
+/// exceeds [`MAX_STATE_BYTES`].
+pub fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
+    let json = serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))?;
+    if json.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = BROTLI_QUALITY;
+    params.lgwin = BROTLI_LGWIN;
+    params.size_hint = json.len();
+    let mut out = Vec::with_capacity(STATE_MAGIC.len() + json.len() / 2 + 64);
+    out.extend_from_slice(STATE_MAGIC);
+    let mut reader: &[u8] = &json;
+    brotli::BrotliCompress(&mut reader, &mut out, &params)
+        .map_err(|e| ContractError::Deser(format!("brotli compression failed: {e}")))?;
+    if out.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(out)
+}
+
+/// Validate delta bytes and return the records. Accepts `EB1` brotli JSON or
+/// legacy plain JSON; enforces the same bounded decode limits as
+/// [`parse_state`]. Fail-closed: any decode failure, invalid or forged record,
+/// wrong `schema_version`, duplicate id, or over-cap payload is rejected as
 /// [`ContractError::InvalidDelta`].
 pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
-    if bytes.len() > MAX_STATE_BYTES {
-        return Err(ContractError::InvalidDelta);
-    }
-    let state = parse_state(bytes)?;
+    let state = parse_state(bytes).map_err(|_| ContractError::InvalidDelta)?;
     if state.schema_version != SCHEMA_VERSION {
         return Err(ContractError::InvalidDelta);
     }
@@ -659,10 +799,6 @@ pub fn normalize_state(state: TimelineState) -> Result<TimelineState, ContractEr
         schema_version: SCHEMA_VERSION,
         records: normalize_records(state.records)?,
     })
-}
-
-fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
-    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
 /// Absorb one validated delta into `merged`, then IMMEDIATELY re-check the
@@ -735,11 +871,13 @@ impl ContractInterface for EnteiTimelineContract {
         if bytes.is_empty() {
             return Ok(ValidateResult::Valid);
         }
-        // Size cap first (cheap, before parsing): over 10 MiB is invalid.
-        if bytes.len() > MAX_STATE_BYTES {
-            return Ok(ValidateResult::Invalid);
-        }
-        let decoded = parse_state(bytes)?;
+        // Decode (EB1 brotli or legacy JSON) with bounded sizes. Any decode
+        // failure — corrupt brotli, decompression bomb, unknown magic — is
+        // Invalid fail-closed.
+        let decoded = match parse_state(bytes) {
+            Ok(decoded) => decoded,
+            Err(_) => return Ok(ValidateResult::Invalid),
+        };
         if decoded.schema_version != SCHEMA_VERSION {
             return Ok(ValidateResult::Invalid);
         }
@@ -757,10 +895,8 @@ impl ContractInterface for EnteiTimelineContract {
         if !is_valid_chunk_label(parameters.as_ref()) {
             return Err(ContractError::InvalidUpdate);
         }
-        if state.as_ref().len() > MAX_STATE_BYTES {
-            return Err(ContractError::InvalidState);
-        }
-        let mut merged = parse_state(state.as_ref())?;
+        let mut merged =
+            parse_state(state.as_ref()).map_err(|_| ContractError::InvalidState)?;
         if merged.schema_version != SCHEMA_VERSION || !records_are_valid(&merged.records) {
             return Err(ContractError::InvalidState);
         }

@@ -6,11 +6,12 @@
 //! runtime is needed.
 
 use entei_freenet_contract::{
-    author_id_for_keys, base58_encode, canonical_record_id, hex_encode, is_valid_chunk_label,
-    normalize_records, record_digest, record_signing_payload, RecordKind, ReplyToCopy,
-    TimelineRecord, TimelineState, AUTHOR_DOMAIN, MAX_AUTHOR_BYTES, MAX_HANDLE_BYTES,
-    MAX_ID_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES,
-    MAX_STATE_BYTES, RECORD_DOMAIN, REQUIRED_ALGS, SCHEMA_VERSION,
+    author_id_for_keys, base58_encode, canonical_record_id, encode_state, hex_encode,
+    is_valid_chunk_label, normalize_records, parse_state, record_digest, record_signing_payload,
+    validate_delta, RecordKind, ReplyToCopy, TimelineRecord, TimelineState, AUTHOR_DOMAIN,
+    MAX_AUTHOR_BYTES, MAX_DECOMPRESSED_BYTES, MAX_HANDLE_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES,
+    MAX_NAME_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, RECORD_DOMAIN,
+    REQUIRED_ALGS, SCHEMA_VERSION, STATE_MAGIC,
 };
 use entei_freenet_contract::EnteiTimelineContract;
 use freenet_crypto::{SignatureSet, SigningKeySet, VerifyingKeySet};
@@ -185,7 +186,7 @@ fn try_apply_on(
         State::from(serde_json::to_vec(state).unwrap()),
         data,
     )?;
-    Ok(serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap())
+    Ok(parse_state(out.unwrap_valid().as_ref()).unwrap())
 }
 
 fn try_apply(
@@ -856,29 +857,44 @@ fn blank_required_fields_are_rejected() {
     assert!(MAX_PUBKEY_HEX_BYTES > 0 && MAX_SIG_HEX_BYTES > 0);
 }
 
-#[test]
-fn state_payload_over_the_byte_cap_is_rejected_before_parsing() {
-    // Not even valid JSON: the size gate must reject first.
-    let oversize = vec![b' '; MAX_STATE_BYTES + 1];
-    assert_eq!(
-        EnteiTimelineContract::validate_state(
-            params(TEST_LABEL),
-            State::from(oversize.clone()),
-            Default::default(),
-        )
-        .unwrap(),
-        ValidateResult::Invalid
-    );
-    let err = EnteiTimelineContract::update_state(
+fn validate_state_bytes(bytes: Vec<u8>) -> ValidateResult {
+    EnteiTimelineContract::validate_state(
         params(TEST_LABEL),
-        State::from(oversize.clone()),
-        vec![],
+        State::from(bytes),
+        Default::default(),
     )
-    .unwrap_err();
-    assert!(matches!(err, ContractError::InvalidState));
+    .unwrap()
+}
 
-    // Delta size gate: rejected as InvalidDelta before parsing, wrapped in an
-    // update message.
+fn update_state_bytes(state_bytes: Vec<u8>, delta_bytes: Option<Vec<u8>>) -> Result<Vec<u8>, ContractError> {
+    let data = match delta_bytes {
+        Some(d) => vec![UpdateData::Delta(StateDelta::from(d))],
+        None => vec![],
+    };
+    EnteiTimelineContract::update_state(
+        params(TEST_LABEL),
+        State::from(state_bytes),
+        data,
+    )
+    .map(|m| m.unwrap_valid().as_ref().to_vec())
+}
+
+#[test]
+fn stored_eb1_state_over_10_mib_is_rejected_fail_closed() {
+    // EB1 magic + payload that pushes the stored byte count over 10 MiB.
+    let mut oversize = STATE_MAGIC.to_vec();
+    oversize.extend_from_slice(&vec![0u8; MAX_STATE_BYTES]);
+    assert!(oversize.len() > MAX_STATE_BYTES);
+    assert_eq!(validate_state_bytes(oversize.clone()), ValidateResult::Invalid);
+    assert!(matches!(
+        update_state_bytes(oversize.clone(), None).unwrap_err(),
+        ContractError::InvalidState
+    ));
+    assert!(matches!(
+        validate_delta(&oversize).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+    // Same via a delta wrapped in an update message.
     let err = EnteiTimelineContract::update_state(
         params(TEST_LABEL),
         State::from(serde_json::to_vec(&empty_state()).unwrap()),
@@ -886,6 +902,191 @@ fn state_payload_over_the_byte_cap_is_rejected_before_parsing() {
     )
     .unwrap_err();
     assert!(matches!(err, ContractError::InvalidDelta));
+}
+
+#[test]
+fn encode_state_compressed_over_10_mib_fails_closed() {
+    // High-entropy printable text (62-char alphabet, no JSON escapes) that
+    // brotli cannot compress below 10 MiB.
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let len = 18 * 1024 * 1024;
+    let mut text = Vec::with_capacity(len);
+    let mut x: u64 = 0x0123_4567_89ab_cdef;
+    for _ in 0..len {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        text.push(ALPHABET[((x >> 33) as usize) % ALPHABET.len()]);
+    }
+    let text = String::from_utf8(text).unwrap();
+    let record = TimelineRecord {
+        id: "0".repeat(MAX_ID_BYTES),
+        kind: RecordKind::Post,
+        author: "a".to_string(),
+        name: "n".to_string(),
+        handle: "@h".to_string(),
+        message: text,
+        created_at: 0,
+        parent: None,
+        reply_to_copy: None,
+        pubkey: String::new(),
+        sig: String::new(),
+    };
+    let state = state_of(vec![record]);
+    assert!(serde_json::to_vec(&state).unwrap().len() < MAX_DECOMPRESSED_BYTES);
+    assert!(matches!(encode_state(&state).unwrap_err(), ContractError::InvalidState));
+}
+
+#[test]
+fn decompressed_state_over_50_mib_is_rejected_fail_closed() {
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 50 * 1024 * 1024);
+    // Compression bomb: ~50 MiB of spaces compresses to a few KiB.
+    let huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 4096];
+    let mut brotli_params = brotli::enc::BrotliEncoderParams::default();
+    brotli_params.quality = 1;
+    brotli_params.lgwin = 22;
+    let mut compressed = Vec::new();
+    let mut input: &[u8] = &huge;
+    brotli::BrotliCompress(&mut input, &mut compressed, &brotli_params).unwrap();
+    let mut stored = STATE_MAGIC.to_vec();
+    stored.extend_from_slice(&compressed);
+    assert!(
+        stored.len() < MAX_STATE_BYTES,
+        "bomb must fit the stored 10 MiB cap: {}",
+        stored.len()
+    );
+    assert_eq!(validate_state_bytes(stored.clone()), ValidateResult::Invalid);
+    assert!(matches!(
+        update_state_bytes(stored.clone(), None).unwrap_err(),
+        ContractError::InvalidState
+    ));
+    assert!(matches!(
+        validate_delta(&stored).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+}
+
+#[test]
+fn legacy_json_over_50_mib_is_rejected_fail_closed() {
+    let mut huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 1];
+    huge[0] = b'{';
+    assert_eq!(validate_state_bytes(huge.clone()), ValidateResult::Invalid);
+    assert!(matches!(
+        update_state_bytes(huge.clone(), None).unwrap_err(),
+        ContractError::InvalidState
+    ));
+    assert!(matches!(
+        validate_delta(&huge).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+}
+
+#[test]
+fn state_is_stored_as_eb1_brotli_and_round_trips() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 100, &"repeat ".repeat(40));
+    let raw_delta = serde_json::to_vec(&state_of(vec![post.clone()])).unwrap();
+    let stored = update_state_bytes(
+        serde_json::to_vec(&empty_state()).unwrap(),
+        Some(raw_delta),
+    )
+    .unwrap();
+    assert!(
+        stored.starts_with(STATE_MAGIC),
+        "stored state must begin with EB1 magic"
+    );
+    assert_ne!(stored[0], b'{');
+    let decoded = parse_state(&stored).unwrap();
+    assert_eq!(decoded.schema_version, SCHEMA_VERSION);
+    assert_eq!(decoded.records, vec![post.clone()]);
+    assert_eq!(validate_state_bytes(stored.clone()), ValidateResult::Valid);
+    // Compressed form is smaller than its JSON for repetitive content.
+    assert!(stored.len() < serde_json::to_vec(&decoded).unwrap().len());
+    // Deltas returned by get_state_delta are EB1 compressed too and decode back.
+    let delta_bytes = delta_from(&state_of(vec![post.clone()]), &summary_of(&empty_state()));
+    assert!(delta_bytes.starts_with(STATE_MAGIC));
+    assert_eq!(parse_state(&delta_bytes).unwrap().records, vec![post]);
+}
+
+#[test]
+fn compressed_encoding_is_deterministic() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 100, &"repeat ".repeat(40));
+    let other = signed_post(&keys, 200, "second");
+    let state = state_of(vec![post.clone(), other.clone()]);
+    assert_eq!(encode_state(&state).unwrap(), encode_state(&state).unwrap());
+
+    // Different arrival orders yield byte-identical stored state.
+    let s1 = state_of(vec![post.clone(), other.clone()]);
+    let s2 = state_of(vec![other, post]);
+    let out1 = update_state_bytes(vec![], Some(serde_json::to_vec(&s1).unwrap())).unwrap();
+    let out2 = update_state_bytes(vec![], Some(serde_json::to_vec(&s2).unwrap())).unwrap();
+    assert_eq!(out1, out2);
+}
+
+#[test]
+fn legacy_uncompressed_json_state_and_delta_are_accepted() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 100, "legacy");
+    let legacy = serde_json::to_vec(&state_of(vec![post.clone()])).unwrap();
+    assert_eq!(legacy[0], b'{');
+
+    // Plain JSON state is valid input.
+    assert_eq!(validate_state_bytes(legacy.clone()), ValidateResult::Valid);
+    assert_eq!(validate_delta(&legacy).unwrap().records, vec![post.clone()]);
+
+    // Plain JSON state as the base state of update_state; output becomes EB1.
+    let out =
+        update_state_bytes(legacy.clone(), Some(serde_json::to_vec(&empty_state()).unwrap()))
+            .unwrap();
+    assert!(out.starts_with(STATE_MAGIC));
+    assert_eq!(parse_state(&out).unwrap().records, vec![post.clone()]);
+
+    // Leading whitespace before `{` is still legacy JSON.
+    let padded = format!(" \n\t{}", String::from_utf8(legacy).unwrap());
+    assert!(parse_state(padded.as_bytes()).is_ok());
+
+    // `null` legacy state means empty state.
+    assert_eq!(
+        validate_state_bytes(b"null".to_vec()),
+        ValidateResult::Valid
+    );
+    assert!(parse_state(b"null").unwrap().records.is_empty());
+    assert!(parse_state(b"  null \n").unwrap().records.is_empty());
+}
+
+#[test]
+fn corrupt_or_unknown_state_encoding_is_rejected() {
+    let keys = keyset(SEED_A);
+    let valid_state = state_of(vec![signed_post(&keys, 100, "hello")]);
+    let stored = encode_state(&valid_state).unwrap();
+    let mut truncated = stored.clone();
+    truncated.pop();
+    truncated.pop();
+
+    let cases: Vec<Vec<u8>> = vec![
+        b"xyz".to_vec(),
+        b"EB1".to_vec(),
+        b"EB1not-brotli".to_vec(),
+        b"EB2abc".to_vec(),
+        vec![0u8; 16],
+        truncated,
+    ];
+    for bytes in cases {
+        assert_eq!(
+            validate_state_bytes(bytes.clone()),
+            ValidateResult::Invalid,
+            "validate_state must reject corrupt bytes"
+        );
+        assert!(matches!(
+            update_state_bytes(bytes.clone(), None).unwrap_err(),
+            ContractError::InvalidState
+        ));
+        assert!(matches!(
+            validate_delta(&bytes).unwrap_err(),
+            ContractError::InvalidDelta
+        ));
+    }
 }
 
 #[test]
@@ -1168,7 +1369,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f");
+    assert_eq!(hex_encode(hash.as_bytes()), "4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032");
     let code = ContractCode::from(wasm);
     let id_for = |label: &[u8]| {
         ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
@@ -1176,15 +1377,15 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     };
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.000"),
-        "DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm"
+        "22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7"
     );
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.001"),
-        "6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo"
+        "FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q"
     );
     assert_eq!(
         id_for(b"2026-12-26T00:00:00.000"),
-        "54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5"
+        "AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C"
     );
 }
 
@@ -1228,7 +1429,7 @@ fn state_delta_returns_only_missing_records() {
     let peer = state_of(vec![post_a.clone()]);
     let summary = summary_of(&peer);
     let delta_bytes = delta_from(&full, &summary);
-    let delta: TimelineState = serde_json::from_slice(&delta_bytes).unwrap();
+    let delta: TimelineState = parse_state(&delta_bytes).unwrap();
     assert_eq!(delta.schema_version, SCHEMA_VERSION);
     assert_eq!(delta.records, vec![post_b]);
 }
@@ -1250,7 +1451,7 @@ fn summary_digest_detects_same_id_with_a_different_body() {
     )
     .unwrap();
     let delta_bytes = delta_from(&fake_state, &stale_summary);
-    let delta: TimelineState = serde_json::from_slice(&delta_bytes).unwrap();
+    let delta: TimelineState = parse_state(&delta_bytes).unwrap();
     assert_eq!(delta.records, vec![real]);
 }
 
@@ -1276,9 +1477,9 @@ fn summary_and_delta_are_deterministic_across_input_order() {
     let d2 = delta_from(&shuffled, &empty_summary);
     // Both deltas decode to the same record set; canonical state gives
     // byte-identical output regardless of input order.
-    let parsed1: TimelineState = serde_json::from_slice(&d1).unwrap();
+    let parsed1: TimelineState = parse_state(&d1).unwrap();
     let mut set1 = parsed1.records.clone();
-    let parsed2: TimelineState = serde_json::from_slice(&d2).unwrap();
+    let parsed2: TimelineState = parse_state(&d2).unwrap();
     let mut set2 = parsed2.records.clone();
     set1.sort_by(|a, b| a.id.cmp(&b.id));
     set2.sort_by(|a, b| a.id.cmp(&b.id));

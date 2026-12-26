@@ -16,7 +16,15 @@
   id になる。
 - 日ごとの**チャンク一覧**は別の小契約 **Board 契約**（後で追加）が持つ。Board
   に載るのはこのチャンクのラベル文字列。この契約自身は Board を知らない。
-- **state**:
+- **state の保存形式（EB1 / brotli）**: 保存バイト = `b"EB1"`（3 バイトマジック）
+  ＋ brotli 圧縮した JSON。圧縮は契約 WASM 内で固定パラメータ
+  （quality=5, lgwin=22, size_hint=JSON長）により**決定的**に行う。
+  検証時は契約内で展開し、展開後サイズ ≤ 50MiB（Freenet 天井
+  `MAX_STATE_SIZE`）と JSON/構造を検査。展開失敗・上限超過・未知マジックは
+  `Invalid` / `InvalidState` / `InvalidDelta` で fail-closed。
+  **旧非圧縮 JSON state も読める**（先頭非空白が `{` または `null` なら従来
+  JSON として解釈、`null` は空 state）。出力は常に EB1 圧縮。
+- **state の中身**:
   `{"schema_version":1,"records":[...]}`
   - record = `id / kind(post|reply|like) / author / name / handle / message /
     created_at / parent / reply_to_copy / pubkey / sig`
@@ -34,11 +42,15 @@
   v1", keys))` を `pubkey` から再計算して一致を要求。`name`/`handle` は署名対象の
   表示フィールドだが、プロフィールとの一致までは求めない（クライアントが
   UserProfile を参照する）。`reply_to_copy` も署名対象（改ざん不可）。
-- **上限は state のバイト上限のみ**: `MAX_STATE_BYTES = 10 * 1024 * 1024`
-  （**この契約の運用上限**。Freenet 本体の天井 `MAX_STATE_SIZE = 50 MiB` より
-  意図的に低く取る）。**件数上限の cap は無い**。超過は fail-closed 拒否
-  （切り捨てなし、既存 state 保持）。パース前サイズ拒否（state/delta とも）と
-  merge 後の正規化 state サイズ再検査を行う。
+- **上限はバイト上限のみ**: **件数上限の cap は無い**。
+  - **保存（圧縮後）上限** `MAX_STATE_BYTES = 10 * 1024 * 1024`（10 MiB、
+    この契約の運用上限。Freenet 天井より意図的に低い）。EB1 の state/delta
+    入力と merge 後の圧縮結果がこれを超えたら fail-closed 拒否（切り捨てなし、
+    既存 state 保持）。圧縮後の上限なので 10MiB を超える JSON 内容も入る。
+  - **展開後上限** `MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024`（50 MiB、
+    Freenet 本体 `MAX_STATE_SIZE`、`state_store.rs:40` 由来）。有界展開で
+    デコードし、超過・破損は fail-closed 拒否（圧縮爆弾対策）。旧非圧縮 JSON
+    入力もこの上限で判定。
 - **過去/現在の締まりは契約では強制できない**: 決定的な WASM は現在時刻を持てず、
   `parameters` が過去か現在かを判定できない。よって契約は形式・署名・上限のみ
   検証する。**新規トップレベル投稿を現在のチャンク契約にだけ書くのはクライアント
@@ -54,17 +66,19 @@
 ## 現在のキー
 
 ```
-code hash (hex): a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f
+code hash (hex): 4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032
 ```
 
 インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-- parameters `"2026-12-26 00:00:00.000"` → `DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm`
-- parameters `"2026-12-26 00:00:00.001"` → `6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo`
-- parameters `"2026-12-26T00:00:00.000"` → `54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5`
+- parameters `"2026-12-26 00:00:00.000"` → `22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7`
+- parameters `"2026-12-26 00:00:00.001"` → `FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q`
+- parameters `"2026-12-26T00:00:00.000"` → `AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C`
 
 **retired**（旧世代のキー・publish していない途中ビルドを含む）:
-日付 `"YYYYMMDD"` 版（`code hash 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c`、
+EB1 圧縮前のチャンクラベル版（`code hash a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f`、
+例 `DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm` / `6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo` /
+`54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5`）、日付 `"YYYYMMDD"` 版（`code hash 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c`、
 例 `Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G` / `Hgju6KYARDrxbgGMFweTguBFuWogS841sQd1wHmRXMxr` /
 `B6JpU7DcTvhvEcVrZ4K4nJZUM9ADoV7yxfMaQM1m5YpE`）、旧 v3 単一タイムライン
 `GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j` とそのシャード例
