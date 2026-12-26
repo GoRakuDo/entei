@@ -2293,8 +2293,16 @@ export class FreenetTimelineClient {
     day: string,
   ): Promise<{ labels: string[]; label: string } | null> {
     const board = await this.readBoardDetailed(day);
-    if (board.kind === 'invalid' || board.kind === 'error') return null;
-    if (board.kind === 'empty' || board.chunks.length === 0) {
+    // An invalid Board state is fail-closed: never overwrite/append to it.
+    if (board.kind === 'invalid') return null;
+    // On the WRITE path, a missing/unhosted Board (read `error`) is treated
+    // like `empty`: PUT the Board, append the initial chunk, and proceed.
+    // (The READ path still keeps `error` distinct from empty.)
+    if (
+      board.kind === 'error' ||
+      board.kind === 'empty' ||
+      board.chunks.length === 0
+    ) {
       const label = initialChunkLabel(day);
       const appended = await this.appendBoardLabel(day, [], label);
       if (!appended) return null;

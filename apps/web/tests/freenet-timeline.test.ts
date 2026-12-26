@@ -419,7 +419,9 @@ function makeHarness(options: {
   failCapLabels?: Set<string>;
   putHook?: (kind: 'board' | 'chunk', id: string) => Promise<boolean | void> | boolean | void;
   updateRejectOnce?: Set<string>;
+  boardErrorUntilPut?: boolean;
 }) {
+  let boardPutDone = false;
   const boards = options.boards ?? new Map<string, { chunks: string[] }>();
   const chunks = options.chunks ?? new Map<string, FreenetTimelineRecord[]>();
   const keyToTarget = new Map<string, { kind: 'board' | 'chunk'; id: string }>();
@@ -438,7 +440,9 @@ function makeHarness(options: {
     },
     requestBoardPut: async (day) => {
       events.push(`board-put:${day}`);
-      return options.putHook?.('board', day);
+      const result = await options.putHook?.('board', day);
+      if (result !== false) boardPutDone = true;
+      return result;
     },
     requestChunkPut: async (label) => {
       events.push(`chunk-put:${label}`);
@@ -454,6 +458,9 @@ function makeHarness(options: {
       );
       if (!target) throw new Error('unknown contract');
       if (target.kind === 'board') {
+        if (options.boardErrorUntilPut && !boardPutDone) {
+          throw new Error('host error: contract not yet hosted');
+        }
         const board = boards.get(target.id);
         if (!board) throw new Error('not found');
         return { state: encode(board) } as never;
@@ -684,6 +691,37 @@ describe('FreenetTimelineClient — Board + chunks', () => {
       await chunkFailed.client.publishRecord(record({ id: ID('5'), created_at: NOW })),
     ).toBe(false);
     expect(chunkFailed.updates.filter((u) => u.kind === 'chunk')).toHaveLength(0);
+  });
+
+  it('write path treats an unhosted Board read error as empty and creates the first chunk', async () => {
+    const { client, boards, updates, events } = makeHarness({
+      now: NOW,
+      boardErrorUntilPut: true,
+    });
+    await client.connect();
+    const rec = record({ id: ID('3'), created_at: NOW });
+    // Read path still reports the error distinctly.
+    expect((await client.loadFullStateDetailed()).kind).toBe('error');
+    expect(await client.publishRecord(rec)).toBe(true);
+    expect(boards.get('2026-12-26')?.chunks).toEqual(['2026-12-26 00:00:00.000']);
+    expect(events.indexOf('board-put:2026-12-26')).toBeLessThan(
+      events.indexOf('board-update:2026-12-26'),
+    );
+    expect(boards.get('2026-12-26')?.chunks).toHaveLength(1);
+    expect(updates.some((u) => u.kind === 'board')).toBe(true);
+  });
+
+  it('write path still rejects an invalid Board state (never appends)', async () => {
+    const { client, updates } = makeHarness({
+      now: NOW,
+      boards: new Map([['2026-12-26', { chunks: ['not-a-chunk-label'] }]]),
+    });
+    await client.connect();
+    expect(
+      await client.publishRecord(record({ id: ID('4'), created_at: NOW })),
+    ).toBe(false);
+    expect(updates).toHaveLength(0);
+    expect((await client.loadFullStateDetailed()).kind).toBe('invalid');
   });
 
   it('decodes EB1 compressed Board state through the board decoder (separate from chunk)', async () => {
