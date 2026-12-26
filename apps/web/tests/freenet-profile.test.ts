@@ -995,7 +995,21 @@ describe('caps', () => {
 });
 
 describe('resolvePublishHandle', () => {
-  it('uses the profile contract handle when present', () => {
+  it('prefers an explicit local username over the cached contract handle (owner rename)', () => {
+    // The owner just renamed the username locally; the cached profile contract
+    // row still holds the OLD handle. The rename must be published, not the
+    // stale contract value.
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', 'yosiakefas', '@yoshia_kefasu', '20261226.000001'),
+    ).toBe('@yosiakefas');
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', '20261226.000001', '@yoshia_kefasu', '20261226.000001'),
+    ).toBe('@20261226.000001');
+  });
+
+  it('falls back to the profile contract handle when the local username is legacy-derived', () => {
+    // `yoshia_kefasu` is the slug an old build derived from the display name:
+    // it is not a handle, so the contract handle wins.
     expect(
       resolvePublishHandle('Yoshia Kefasu', 'yoshia_kefasu', '@yosiakefas', '20261226.000001'),
     ).toBe('@yosiakefas');
@@ -1004,20 +1018,12 @@ describe('resolvePublishHandle', () => {
     ).toBe('@yosiakefas');
   });
 
-  it('never publishes a legacy display-name-derived username when the contract is empty', () => {
-    // `yoshia_kefasu` is the slug an old build derived from the display name:
-    // it is not a handle, so the automatic profile ID is published instead.
+  it('never publishes a legacy derived username when the contract is empty — uses the automatic ID', () => {
     expect(
       resolvePublishHandle('Yoshia Kefasu', 'yoshia_kefasu', null, '20261226.000001'),
     ).toBe('@20261226.000001');
-  });
-
-  it('keeps an explicitly chosen username when the contract is empty', () => {
     expect(
-      resolvePublishHandle('Yoshia Kefasu', 'yosiakefas', null, '20261226.000001'),
-    ).toBe('@yosiakefas');
-    expect(
-      resolvePublishHandle('Yoshia Kefasu', '20261226.000001', null, '20261226.000001'),
+      resolvePublishHandle('Yoshia Kefasu', '', null, '20261226.000001'),
     ).toBe('@20261226.000001');
   });
 });

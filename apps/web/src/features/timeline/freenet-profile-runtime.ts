@@ -46,14 +46,15 @@ import {
   deriveAutoProfileUsername,
   hasUnpublishedLocalProfileChanges,
   isBundledProfileAvatar,
+  isLegacyDerivedUsername,
   localAvatarEditedAt,
   markLocalAvatarEdited,
   markLocalProfileSynced,
   migrateLegacyIdentityHandlePin,
-  normalizeProfileUsername,
   notifyProfileChanged,
   readLocalProfile,
   replaceLegacyDerivedUsername,
+  syncLocalProfileUsername,
 } from '@/features/player/profile/profile-store';
 import {
   FreenetProfileClient,
@@ -617,7 +618,8 @@ async function hydrateLocalProfileFromFreenetNow(
     // (`entei.freenet.identity-handle.v1`): the old build kept the real handle
     // there while the local profile cache held a legacy derived slug. Adopt it
     // into the cache (and delete the old key) before anything reads the cache.
-    if (migrateLegacyIdentityHandlePin(resolvedAuthorId) !== null) {
+    const migratedHandle = migrateLegacyIdentityHandlePin(resolvedAuthorId);
+    if (migratedHandle !== null) {
       trace('profile', 'freenet_profile_legacy_handle_migrated', {
         authorId: resolvedAuthorId,
       });
@@ -633,12 +635,17 @@ async function hydrateLocalProfileFromFreenetNow(
         return false;
       }
     }
+    const resolvedDisplayRef: { current: OwnProfileDisplay | null } = {
+      current: null,
+    };
     const hydrated = await hydrateOwnLocalProfile({
       readOwnAuthorId: async () => resolvedAuthorId,
       resolveOwnDisplay: async (id) => {
         const display = (await loadFeedProfiles([id])).get(id) ?? null;
         if (display === null) return null;
-        return { ...display, ...(await readOwnAccountFields(id)) };
+        const resolved = { ...display, ...(await readOwnAccountFields(id)) };
+        resolvedDisplayRef.current = resolved;
+        return resolved;
       },
       resolveOwnAvatar: async (id) => {
         try {
@@ -658,6 +665,29 @@ async function hydrateLocalProfileFromFreenetNow(
       bundledAvatar: () => createInitialProfile().avatar,
       trace: (event, data) => trace('profile', event, data ?? {}),
     });
+    // A migrated legacy pin handle must survive hydration when the profile
+    // contract holds no REAL handle (empty or a legacy display-name-derived
+    // slug): hydration would otherwise overwrite it with that derived value.
+    if (migratedHandle !== null) {
+      const resolved = resolvedDisplayRef.current;
+      const account =
+        resolved === null
+          ? null
+          : accountProfileName(resolved.name, resolved.handle);
+      const contractHasRealHandle =
+        account !== null &&
+        account.username.length > 0 &&
+        !isLegacyDerivedUsername(account.name, account.username);
+      if (
+        !contractHasRealHandle &&
+        readLocalProfile().username !== migratedHandle &&
+        syncLocalProfileUsername(migratedHandle) !== null
+      ) {
+        trace('profile', 'freenet_profile_legacy_handle_kept', {
+          authorId: resolvedAuthorId,
+        });
+      }
+    }
     // The profile contract carries no handle: a legacy display-name-derived
     // local username is not a handle and must not stay the displayed/published
     // one — fall back to the automatic profile ID.
@@ -762,8 +792,16 @@ async function publishHandleFor(profile: {
   try {
     const authorId = (await fetchFreenetIdentityStatus())?.authorId ?? null;
     if (authorId !== null) {
-      contractHandle =
-        (await readCachedProfiles([authorId])).get(authorId)?.handle ?? null;
+      const cached = (await readCachedProfiles([authorId])).get(authorId);
+      contractHandle = cached?.handle ?? null;
+      if (contractHandle === null) {
+        // No cached row: read the live profile contract so a legacy derived
+        // local username can still fall back to the real contract handle.
+        const instanceId = await freenetProfileContractId(authorId);
+        if (instanceId !== null) {
+          contractHandle = (await profileClient().getProfile(instanceId))?.handle ?? null;
+        }
+      }
     }
   } catch {
     contractHandle = null;

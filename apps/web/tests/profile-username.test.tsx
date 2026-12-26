@@ -169,22 +169,16 @@ describe('profile editor — general user (locked automatic ID)', () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it('re-resolves the contract display after a save instead of keeping the mount-time display', async () => {
+  it('shows the saved local values optimistically when the publish does not land (old contract cache never overrides them)', async () => {
     seedProfile('yoshia_kefasu');
-    let calls = 0;
-    profileRuntime.loadFeedProfiles.mockImplementation(async (authorIds: readonly string[]) => {
-      calls += 1;
-      if (calls === 1) {
-        // The mount-time contract row still carries the OLD handle.
-        return new Map(
-          authorIds.map((id) => [id, { name: 'Old Contract Name', handle: '@old_contract' }]),
-        );
-      }
-      const current = readLocalProfile();
-      return new Map(
-        authorIds.map((id) => [id, { name: current.name, handle: `@${current.username}` }]),
-      );
-    });
+    // The contract cache still returns the OLD row (TTL) on every read.
+    profileRuntime.loadFeedProfiles.mockImplementation(async (authorIds: readonly string[]) =>
+      new Map(authorIds.map((id) => [id, { name: 'Old Contract Name', handle: '@old_contract' }])),
+    );
+    // Publish skipped (e.g. locked identity): no contract re-resolution may run.
+    profileRuntime.publishLocalProfileToFreenet.mockImplementation(
+      async () => 'skipped-locked',
+    );
     render(<ProfileDashboard />);
     await waitFor(() => expect(screen.getByText('@old_contract')).toBeInTheDocument());
 
@@ -193,11 +187,79 @@ describe('profile editor — general user (locked automatic ID)', () => {
     clickSave();
 
     await waitFor(() => {
-      expect(screen.getByText('@yoshia_kefasu')).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: 'Renamed Person' })).toBeInTheDocument();
+      expect(screen.getByText('@yoshia_kefasu')).toBeInTheDocument();
     });
     expect(screen.queryByText('@old_contract')).toBeNull();
-    expect(calls).toBeGreaterThan(1);
+    expect(screen.queryByText('Old Contract Name')).toBeNull();
+  });
+
+  it('re-resolves the contract display only after the publish actually lands', async () => {
+    seedProfile('yoshia_kefasu');
+    profileRuntime.publishLocalProfileToFreenet.mockImplementation(async () => 'published');
+    let calls = 0;
+    profileRuntime.loadFeedProfiles.mockImplementation(async (authorIds: readonly string[]) => {
+      calls += 1;
+      if (calls === 1) {
+        // Mount-time contract row: the previous handle.
+        return new Map(
+          authorIds.map((id) => [id, { name: 'Old Contract Name', handle: '@old_contract' }]),
+        );
+      }
+      // After the publish the contract cache row carries the published value.
+      const current = readLocalProfile();
+      return new Map(
+        authorIds.map((id) => [id, { name: current.name, handle: `@${current.username}` }]),
+      );
+    });
+    render(<ProfileDashboard />);
+    await waitFor(() => expect(screen.getByText('@old_contract')).toBeInTheDocument());
+    expect(calls).toBe(1);
+
+    openEditor();
+    fireEvent.change(screen.getByLabelText('名前'), { target: { value: 'Renamed Person' } });
+    clickSave();
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Renamed Person' })).toBeInTheDocument();
+      expect(screen.getByText('@yoshia_kefasu')).toBeInTheDocument();
+    });
+    await waitFor(() => expect(calls).toBeGreaterThan(1));
+    expect(screen.queryByText('@old_contract')).toBeNull();
+  });
+
+  it('drops a late contract response that lands after a local save (sequence token)', async () => {
+    seedProfile('yoshia_kefasu');
+    let releaseFirst: (value: Map<string, { name: string; handle: string }>) => void = () =>
+      undefined;
+    const firstResponse = new Promise<Map<string, { name: string; handle: string }>>(
+      (resolve) => {
+        releaseFirst = resolve;
+      },
+    );
+    let calls = 0;
+    profileRuntime.loadFeedProfiles.mockImplementation(async (authorIds: readonly string[]) => {
+      calls += 1;
+      if (calls === 1) return firstResponse;
+      return new Map(authorIds.map((id) => [id, { name: 'Renamed Person', handle: '@yoshia_kefasu' }]));
+    });
+    render(<ProfileDashboard />);
+    await waitFor(() => expect(calls).toBe(1));
+
+    openEditor();
+    fireEvent.change(screen.getByLabelText('名前'), { target: { value: 'Renamed Person' } });
+    clickSave();
+    await waitFor(() => expect(readLocalProfile().name).toBe('Renamed Person'));
+
+    // The mount-time contract read lands late with the OLD row: it must be dropped.
+    releaseFirst(
+      new Map([[SELF, { name: 'Old Contract Name', handle: '@old_contract' }]]),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Renamed Person' })).toBeInTheDocument(),
+    );
+    expect(screen.queryByText('@old_contract')).toBeNull();
+    expect(screen.getByText('@yoshia_kefasu')).toBeInTheDocument();
   });
 
   it('keeps the automatic profile ID when saving a new user profile', async () => {
@@ -238,6 +300,13 @@ describe('profile editor — Discord OAuth app owner (editable username)', () =>
     expect(readLocalProfile().name).toBe('Yoshia Kefasu');
     expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('yosiakefas');
     expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('yosiakefas');
+    // The publish receives the renamed username (never the old contract handle).
+    await waitFor(() =>
+      expect(profileRuntime.publishLocalProfileToFreenet).toHaveBeenCalledWith(
+        expect.objectContaining({ username: 'yosiakefas', name: 'Yoshia Kefasu' }),
+        expect.anything(),
+      ),
+    );
     expect(screen.getByText('@yosiakefas')).toBeInTheDocument();
     expect(toast.error).not.toHaveBeenCalled();
   });

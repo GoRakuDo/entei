@@ -628,7 +628,8 @@ export function syncLocalProfileUsername(username: string): LocalProfile | null 
  * source now, so when the pin belongs to THIS identity and names a different
  * handle than the local profile cache, the cache adopts it (the next profile
  * contract publish carries it) and the legacy key is deleted. A pin belonging
- * to another identity is left untouched (that identity may still migrate it).
+ * to another identity — or a device with no local profile cache yet — leaves
+ * the key untouched so the migration can still land later.
  *
  * Returns the adopted username slug, or `null` when nothing changed.
  */
@@ -654,14 +655,18 @@ export function migrateLegacyIdentityHandlePin(
   if (typeof stored.authorId !== 'string' || stored.authorId !== authorId) {
     return null;
   }
-  // The pin belongs to this identity: retire the key whatever its value is.
+  // Without a local profile cache there is nowhere to adopt the value yet:
+  // keep the legacy key so a later hydration (after the profile exists) can
+  // still migrate it.
+  if (readCachedProfile() === null) return null;
+  const handle = typeof stored.handle === 'string' ? stored.handle : '';
+  // The pin belongs to this identity: retire the key once it was adopted.
+  const synced = syncLocalProfileUsername(handle);
   try {
     localStorage.removeItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY);
   } catch {
-    // Storage unavailable: the value below still migrates this session.
+    // Storage unavailable: the migrated cache value still stands.
   }
-  const handle = typeof stored.handle === 'string' ? stored.handle : '';
-  const synced = syncLocalProfileUsername(handle);
   return synced?.username ?? null;
 }
 

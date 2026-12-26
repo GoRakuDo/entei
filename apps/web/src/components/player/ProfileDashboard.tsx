@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownFromLine,
   ChevronDown,
@@ -39,7 +39,6 @@ import {
 import {
   PROFILE_AVATAR_MAX_BYTES,
   PROFILE_BIO_MAX_LENGTH,
-  PROFILE_CHANGED_EVENT,
   getProfileAvatarDataUrlBytes,
   hasUnpublishedLocalProfileChanges,
   loadLocalProfile,
@@ -60,7 +59,11 @@ import {
   publishLocalProfileToFreenet,
   readOwnSharedAvatar,
 } from '@/features/timeline/freenet-profile-runtime';
-import { postDisplay, type ProfileDisplay } from '@/features/timeline/freenet-profile';
+import {
+  normalizeProfileDisplay,
+  postDisplay,
+  type ProfileDisplay,
+} from '@/features/timeline/freenet-profile';
 import { claimFreenetHandle, fetchHandleOwnership } from '@/features/timeline/freenet-handle-runtime';
 import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
 import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
@@ -191,12 +194,15 @@ function ProfileHeader({
   display,
   t,
   onProfileChange,
+  onProfilePublished,
 }: {
   profile: LocalProfile;
   /** Resolved author display (the same `resolveAuthor`/`postDisplay` rule the feed uses). */
   display: ProfileDisplay;
   t: Dictionary['profile'];
   onProfileChange: (profile: LocalProfile) => void;
+  /** Called only after the profile contract publish actually landed. */
+  onProfilePublished: () => void;
 }) {
   const [isEditing, setIsEditing] = useState(false);
   const [owner] = useState<boolean>(() => isOwnerDiscordUserId(readDiscordUserId()));
@@ -394,7 +400,10 @@ function ProfileHeader({
     // Toast only (rule #2445: a dialog carries no inline error text).
     if (plan.report) toast.error(t.avatarShareFailed);
     try {
-      await publishLocalProfileToFreenet(next, plan.publish);
+      const outcome = await publishLocalProfileToFreenet(next, plan.publish);
+      // Only a landed publish may re-resolve the contract display: while the
+      // publish is skipped/failed the local save stays the displayed value.
+      if (outcome === 'published') onProfilePublished();
     } catch {
       // Publishing is best effort; `publishLocalProfileToFreenet` traces.
     }
@@ -942,6 +951,23 @@ export default function ProfileDashboard() {
   const [selectedHistoryRecord, setSelectedHistoryRecord] =
     useState<WatchHistoryRecord | null>(null);
 
+  // Sequence token for the own contract-display resolution: a late answer from
+  // an earlier request (or from before a local save) is dropped instead of
+  // overwriting the current display.
+  const displayRequestSeqRef = useRef(0);
+
+  const resolveContractDisplay = useCallback(async (authorId: string) => {
+    const seq = displayRequestSeqRef.current + 1;
+    displayRequestSeqRef.current = seq;
+    try {
+      const resolved = await loadFeedProfiles([authorId]);
+      if (displayRequestSeqRef.current !== seq) return;
+      setOwnContractDisplay(resolved.get(authorId) ?? null);
+    } catch {
+      // Keep the current display on a failed read.
+    }
+  }, []);
+
   // Desktop: prefer the SQLite-backed profile row on mount. The synchronous
   // initializer above reads the localStorage cache so the first paint is
   // instant; this hydration then reconciles to the profile contract value
@@ -961,9 +987,7 @@ export default function ProfileDashboard() {
         await hydrateLocalProfileFromFreenet(authorId);
         if (cancelled) return;
         setProfile(readLocalProfile());
-        const resolved = await loadFeedProfiles([authorId]);
-        if (cancelled) return;
-        setOwnContractDisplay(resolved.get(authorId) ?? null);
+        await resolveContractDisplay(authorId);
       } catch {
         // Identity/profile unavailable: keep the local cache as it is.
       }
@@ -971,30 +995,28 @@ export default function ProfileDashboard() {
     return () => {
       cancelled = true;
     };
+  }, [resolveContractDisplay]);
+
+  // A local save is reflected optimistically (the freshly saved values are the
+  // displayed ones) and invalidates any in-flight contract resolution; the
+  // contract display is re-resolved only once a publish actually landed
+  // (`onProfilePublished`), because before that the contract cache still holds
+  // the previous row.
+  const handleProfileChange = useCallback((next: LocalProfile) => {
+    displayRequestSeqRef.current += 1;
+    setProfile(next);
+    setOwnContractDisplay(
+      normalizeProfileDisplay(
+        next.name,
+        next.username.length > 0 ? `@${next.username}` : '',
+      ),
+    );
   }, []);
 
-  // The profile contract is the only handle source: re-resolve the own contract
-  // display whenever the local profile changes (a save announces itself, and a
-  // completed publish announces success with the same event), so the header
-  // never keeps a stale resolved display over the saved value.
-  useEffect(() => {
-    const authorId = ownAuthorId;
-    if (authorId === null) return;
-    let cancelled = false;
-    const refresh = () => {
-      setOwnContractDisplay(null);
-      void loadFeedProfiles([authorId])
-        .then((resolved) => {
-          if (!cancelled) setOwnContractDisplay(resolved.get(authorId) ?? null);
-        })
-        .catch(() => undefined);
-    };
-    window.addEventListener(PROFILE_CHANGED_EVENT, refresh);
-    return () => {
-      cancelled = true;
-      window.removeEventListener(PROFILE_CHANGED_EVENT, refresh);
-    };
-  }, [ownAuthorId]);
+  const handleProfilePublished = useCallback(() => {
+    if (ownAuthorId === null) return;
+    void resolveContractDisplay(ownAuthorId);
+  }, [ownAuthorId, resolveContractDisplay]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -1028,7 +1050,8 @@ export default function ProfileDashboard() {
         profile={profile}
         display={display}
         t={t}
-        onProfileChange={setProfile}
+        onProfileChange={handleProfileChange}
+        onProfilePublished={handleProfilePublished}
       />
 
       <Tabs

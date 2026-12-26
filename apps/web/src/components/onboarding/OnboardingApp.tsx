@@ -60,7 +60,6 @@ import {
   hostFreenetIdentityContracts,
   identityRuntimeAvailable,
   unlockFreenetIdentity,
-  type FreenetIdentityStatus,
 } from '@/features/timeline/freenet-identity';
 import {
   isOwnerDiscordUserId,
@@ -567,17 +566,14 @@ export function OnboardingApp({
           // of calling create again (Rust refuses a second create and the
           // reader would be stuck forever).
           const existing = await fetchFreenetIdentityStatus();
-          let status: FreenetIdentityStatus;
           if (existing?.exists) {
-            if (existing.unlocked) {
-              status = existing;
-            } else {
+            if (!existing.unlocked) {
               unlockingExisting = true;
-              status = await unlockFreenetIdentity(password);
+              await unlockFreenetIdentity(password);
               unlockingExisting = false;
             }
           } else {
-            status = await createFreenetIdentity(password);
+            await createFreenetIdentity(password);
           }
           // Host this identity's per-identity instances (profile + person box)
           // in the running node: a session that created/unlocked an identity

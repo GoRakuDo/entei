@@ -448,6 +448,21 @@ describe('legacy identity handle pin migration (one-time)', () => {
     expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).not.toBeNull();
   });
 
+  it('keeps the legacy key when there is no local profile to adopt into yet', () => {
+    // No local profile cache exists: the migration cannot land, so the key is
+    // retained for a later hydration instead of being deleted.
+    seedPin('SELF', '@yosiakefas');
+
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
+    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).not.toBeNull();
+
+    // Once a local profile exists the same pin migrates and the key retires.
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBe('yosiakefas');
+    expect(readLocalProfile().username).toBe('yosiakefas');
+    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).toBeNull();
+  });
+
   it('is a no-op without a pin, an identity or a readable payload', () => {
     setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
     expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();

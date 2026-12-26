@@ -208,10 +208,13 @@ export function profileHandleSlug(handle: string | null | undefined): string {
 /**
  * The handle a profile publish uses.
  *
- * The profile contract is the single source of truth: its handle wins when
- * present. Without one, a legacy display-name-derived local username
- * (`Yoshia Kefasu` → `yoshia_kefasu`) is NOT a handle and is never published —
- * the automatic profile ID (`autoUsername`) is used instead.
+ * Priority:
+ * 1. an EXPLICIT local username (not the legacy display-name-derived slug an
+ *    older build produced, e.g. `Yoshia Kefasu` → `yoshia_kefasu`) — an owner
+ *    rename saved locally must be published immediately, even while the cached
+ *    profile contract row still holds the old handle;
+ * 2. the profile contract's handle;
+ * 3. the automatic profile ID (`autoUsername`).
  */
 export function resolvePublishHandle(
   name: string,
@@ -219,12 +222,12 @@ export function resolvePublishHandle(
   contractHandle: string | null,
   autoUsername: string,
 ): string {
-  const fromContract = bareHandle(contractHandle);
-  if (fromContract.length > 0) return `@${fromContract}`;
   const slug = profileHandleSlug(username);
   if (slug.length > 0 && !isLegacyDerivedUsername(name, slug)) {
     return `@${slug}`;
   }
+  const fromContract = bareHandle(contractHandle);
+  if (fromContract.length > 0) return `@${fromContract}`;
   return `@${autoUsername}`;
 }
 
