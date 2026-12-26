@@ -427,8 +427,9 @@ export async function syncOwnPersonBundle(
         trace: (event, data) => trace('profile', event, data ?? {}),
       });
       if (result.bundle === null || result.authorId === null) return null;
+      const resolvedAuthorId = result.authorId;
       const instanceId = result.instanceId;
-      const applied = applyOwnPersonBundle(result.bundle, result.authorId, {
+      const applied = applyOwnPersonBundle(result.bundle, resolvedAuthorId, {
         hasUnpublishedLocalEdits: hasUnpublishedLocalProfileChanges,
         localAvatarEditedAt,
         shouldResetAvatar: () => !isBundledProfileAvatar(readLocalProfile().avatar),
@@ -450,7 +451,7 @@ export async function syncOwnPersonBundle(
           updateIdentityHandle(id, handle);
         },
         recordAppliedBundle: () => {
-          noteBundleProfileApplied(result.authorId as string);
+          noteBundleProfileApplied(resolvedAuthorId);
         },
         trace: (event, data) => trace('profile', event, data ?? {}),
       });

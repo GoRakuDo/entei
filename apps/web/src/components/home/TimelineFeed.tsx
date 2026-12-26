@@ -872,14 +872,21 @@ export default function TimelineFeed({
   useEffect(() => {
     const authorId = author?.authorId;
     if (!authorId) return;
+    let cancelled = false;
     void syncOwnPersonBundle(authorId)
       .then((applied) => {
+        // Identity switched (A → B) while A's GET was in flight: the previous
+        // identity's box must not land in the new identity's feed.
+        if (cancelled) return;
         // A stale box is skipped wholesale (likes are null, posts empty).
         if (applied === null || applied.stale || applied.likes === null) return;
         setBundleLikes(applied.likes);
         if (applied.posts.length > 0) adoptRemotePosts(applied.posts);
       })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [author?.authorId, adoptRemotePosts]);
 
   // Freenet sync. Best effort by design: the client retries the connection
