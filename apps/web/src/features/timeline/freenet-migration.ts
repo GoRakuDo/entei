@@ -22,8 +22,8 @@
  * ---------------------------------------------------------------------------
  */
 
-import type { FreenetPost } from './freenet-timeline';
-import type { TimelinePost } from './timeline-store';
+import { isCanonicalPostIdHex, type FreenetPost } from './freenet-timeline';
+import type { TimelineComment, TimelinePost } from './timeline-store';
 import { trace } from '@/features/trace/trace-logger';
 
 /** localStorage key holding the migration marker. */
@@ -94,6 +94,17 @@ export interface MigrateLocalPostsDeps {
   contractId: string;
   /** Local user posts (seeds excluded by the caller). */
   readLocalPosts: () => Promise<readonly TimelinePost[]>;
+  /**
+   * Local replies (parent-carrying comments). Re-signing them needs the
+   * parent's canonical id, so only replies whose parent resolves are migrated.
+   */
+  readLocalReplies?: () => Promise<readonly TimelineComment[]>;
+  /** Local-id → canonical-post-id map used to resolve a reply's parent. */
+  canonicalIds?: Readonly<Record<string, string>>;
+  /** Optional resolver (takes precedence over `canonicalIds`). */
+  resolveCanonicalId?: (
+    localId: string,
+  ) => string | null | undefined | Promise<string | null | undefined>;
   /** `freenet_identity_status`; `null` when unavailable. */
   fetchStatus: () => Promise<{ unlocked: boolean; authorId: string | null } | null>;
   /** `signFreenetPost` — Rust signs for the current contract version. */
@@ -101,11 +112,40 @@ export interface MigrateLocalPostsDeps {
     created_at: number;
     handle: string;
     message: string;
+    parent?: string | null;
     authorId: string | null;
   }) => Promise<FreenetPost | null>;
   /** The timeline client's durable publish queue. */
   publishPost: (post: FreenetPost) => Promise<boolean>;
   markerStore: FreenetMigrationStore | null;
+}
+
+/** One thing to re-sign (a post or a reply with a resolved canonical parent). */
+interface MigrationItem {
+  /** Marker id (`post.id`, or `reply:<comment.id>` for replies). */
+  id: string;
+  createdAt: number;
+  handle: string;
+  message: string;
+  parent: string | null;
+}
+
+async function canonicalOrNull(
+  parentId: string,
+  deps: MigrateLocalPostsDeps,
+): Promise<string | null> {
+  const id = parentId.trim();
+  if (id.length === 0) return null;
+  if (isCanonicalPostIdHex(id)) return id;
+  const fromMap = deps.canonicalIds?.[id];
+  if (fromMap !== undefined && isCanonicalPostIdHex(fromMap)) {
+    return fromMap;
+  }
+  if (deps.resolveCanonicalId === undefined) return null;
+  const resolved = await deps.resolveCanonicalId(id);
+  return typeof resolved === 'string' && isCanonicalPostIdHex(resolved)
+    ? resolved
+    : null;
 }
 
 export interface MigrateLocalPostsResult {
@@ -135,36 +175,98 @@ export async function migrateLocalPostsToContract(
       });
       return result;
     }
-    if (posts.length === 0) return result;
+    let replies: readonly TimelineComment[] = [];
+    if (deps.readLocalReplies !== undefined) {
+      try {
+        replies = await deps.readLocalReplies();
+      } catch {
+        replies = [];
+      }
+    }
+    if (posts.length === 0 && replies.length === 0) return result;
 
     const stored = deps.markerStore?.read() ?? null;
     const already =
       stored !== null && stored.contractId === deps.contractId
         ? new Set(stored.postIds)
         : new Set<string>();
-    const pending = posts.filter((post) => !already.has(post.id));
+
+    const items: MigrationItem[] = [];
+    for (const post of posts) {
+      if (already.has(post.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      const body = post.message.trim();
+      if (body.length === 0) {
+        result.skipped += 1;
+        continue;
+      }
+      let parent: string | null = null;
+      if (post.parentId !== undefined && post.parentId.length > 0) {
+        parent = await canonicalOrNull(post.parentId, deps);
+        // A reply whose parent canonical id cannot be resolved is skipped
+        // (never migrated with a wrong parent), not treated as a failure.
+        if (parent === null) {
+          result.skipped += 1;
+          continue;
+        }
+      }
+      items.push({
+        id: post.id,
+        createdAt: post.createdAt,
+        handle: post.authorHandle,
+        message: post.message,
+        parent,
+      });
+    }
+    for (const reply of replies) {
+      const id = `reply:${reply.id}`;
+      if (already.has(id)) {
+        result.skipped += 1;
+        continue;
+      }
+      const body = reply.text.trim();
+      if (body.length === 0) continue;
+      const parent = await canonicalOrNull(reply.postId, deps);
+      if (parent === null) {
+        // Parent canonical id unknown: leave it in the local store for a later
+        // run rather than dropping the reply or signing a wrong parent.
+        result.skipped += 1;
+        continue;
+      }
+      items.push({
+        id,
+        createdAt: reply.createdAt,
+        handle: reply.author.handle,
+        message: reply.text,
+        parent,
+      });
+    }
+
+    const pending = items;
     if (pending.length === 0) {
-      result.skipped = posts.length;
       return result;
     }
 
     const status = await deps.fetchStatus();
     if (status === null || !status.unlocked) {
       // Nothing signed, nothing marked: the next launch retries.
-      result.skipped = pending.length;
+      result.skipped += pending.length;
       trace('home', 'freenet_migrate_skipped', { reason: 'locked' });
       return result;
     }
 
     const migratedIds: string[] = [];
 
-    for (const post of pending) {
+    for (const item of pending) {
       let signed: FreenetPost | null = null;
       try {
         signed = await deps.signPost({
-          created_at: post.createdAt,
-          handle: post.authorHandle,
-          message: post.message,
+          created_at: item.createdAt,
+          handle: item.handle,
+          message: item.message,
+          ...(item.parent !== null ? { parent: item.parent } : {}),
           authorId: status.authorId,
         });
       } catch {
@@ -173,7 +275,7 @@ export async function migrateLocalPostsToContract(
       if (signed === null) {
         result.failed += 1;
         trace('home', 'freenet_migrate_post', {
-          localId: post.id,
+          localId: item.id,
           ok: false,
           reason: 'sign-failed',
         });
@@ -183,14 +285,23 @@ export async function migrateLocalPostsToContract(
       try {
         published = await deps.publishPost(signed);
       } catch {
-        published = false;
+        // Publish/queue hand-off failed: leave it unmarked so the next launch
+        // retries instead of silently losing the post.
+        result.failed += 1;
+        trace('home', 'freenet_migrate_post', {
+          localId: item.id,
+          wireId: signed.id,
+          ok: false,
+          reason: 'publish-failed',
+        });
+        continue;
       }
       // `published: false` still means the client accepted the post into its
       // durable outbox (a queued retry), so it is safe to mark as migrated.
-      migratedIds.push(post.id);
+      migratedIds.push(item.id);
       result.migrated += 1;
       trace('home', 'freenet_migrate_post', {
-        localId: post.id,
+        localId: item.id,
         wireId: signed.id,
         ok: true,
         published,
@@ -203,7 +314,6 @@ export async function migrateLocalPostsToContract(
         postIds: [...already, ...migratedIds],
       });
     }
-    result.skipped = posts.length - pending.length;
   } catch (error) {
     trace('home', 'freenet_migrate_failed', {
       reason: error instanceof Error ? error.message : String(error),

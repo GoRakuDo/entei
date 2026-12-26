@@ -162,6 +162,112 @@ describe('migrateLocalPostsToContract', () => {
     expect(store.saved.at(-1)?.postIds).toEqual(['post_1']);
   });
 
+  it('leaves a post unmarked when publish/queue hand-off fails so a later launch retries', async () => {
+    const store = memoryStore();
+    const result = await migrateLocalPostsToContract({
+      contractId: 'contract-v3',
+      readLocalPosts: async () => [localPost()],
+      fetchStatus: async () => ({ unlocked: true, authorId: 'author-1' }),
+      signPost: async () => wirePost('wire-fail'),
+      publishPost: async () => {
+        throw new Error('queue storage failed');
+      },
+      markerStore: store,
+    });
+    expect(result).toEqual({ migrated: 0, failed: 1, skipped: 0 });
+    expect(store.saved).toEqual([]);
+  });
+
+  it('re-signs local replies with their resolved canonical parent id', async () => {
+    const store = memoryStore();
+    const canonicalParent = 'a'.repeat(64);
+    const signedInputs: Array<{
+      message: string;
+      parent?: string | null;
+    }> = [];
+    const result = await migrateLocalPostsToContract({
+      contractId: 'contract-v3',
+      readLocalPosts: async () => [localPost()],
+      readLocalReplies: async () => [
+        {
+          id: 'reply-1',
+          postId: 'post_1',
+          author: {
+            name: 'Yoshia Kefasu',
+            handle: '@yosiakefas',
+            avatar: '/avatars/1.webp',
+          },
+          text: 'Balasan lokal',
+          createdAt: 1_798_052_782_000,
+        },
+        {
+          id: 'reply-unresolved',
+          postId: 'remote-unknown',
+          author: {
+            name: 'Yoshia Kefasu',
+            handle: '@yosiakefas',
+            avatar: '/avatars/1.webp',
+          },
+          text: 'Orphan reply',
+          createdAt: 1_798_052_783_000,
+        },
+      ],
+      canonicalIds: { post_1: canonicalParent },
+      fetchStatus: async () => ({ unlocked: true, authorId: 'author-1' }),
+      signPost: async (input) => {
+        signedInputs.push({
+          message: input.message,
+          ...(input.parent !== undefined ? { parent: input.parent } : {}),
+        });
+        return wirePost(`wire-${input.message}`);
+      },
+      publishPost: async () => true,
+      markerStore: store,
+    });
+    expect(result.migrated).toBe(2);
+    expect(signedInputs).toEqual([
+      { message: 'Test post pertama' },
+      { message: 'Balasan lokal', parent: canonicalParent },
+    ]);
+    expect(store.saved.at(-1)?.postIds).toEqual([
+      'post_1',
+      'reply:reply-1',
+    ]);
+  });
+
+  it('keeps a reply unmarked when its parent canonical id cannot be resolved', async () => {
+    const store = memoryStore();
+    const result = await migrateLocalPostsToContract({
+      contractId: 'contract-v3',
+      readLocalPosts: async () => [],
+      readLocalReplies: async () => [
+        {
+          id: 'reply-orphan',
+          postId: 'unknown-parent',
+          author: {
+            name: 'Yoshia Kefasu',
+            handle: '@yosiakefas',
+            avatar: '/avatars/1.webp',
+          },
+          text: 'Orphan reply',
+          createdAt: 1_798_052_783_000,
+        },
+      ],
+      fetchStatus: async () => {
+        throw new Error('must not query identity when nothing is migratable');
+      },
+      signPost: async () => {
+        throw new Error('must not sign a reply with an unresolved parent');
+      },
+      publishPost: async () => {
+        throw new Error('must not publish');
+      },
+      markerStore: store,
+    });
+    expect(result).toEqual({ migrated: 0, failed: 0, skipped: 1 });
+    expect(store.saved).toEqual([]);
+  });
+
   it('skips an empty local timeline without calling status/sign', async () => {
     const result = await migrateLocalPostsToContract({
       contractId: 'contract-v2',

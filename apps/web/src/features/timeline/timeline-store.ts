@@ -33,6 +33,29 @@ export const TIMELINE_STORAGE_KEY = 'entei.timeline.v1';
 export const TIMELINE_SCHEMA_VERSION = 1;
 
 /**
+ * Quarantine prefix for an existing localStorage payload that cannot be parsed
+ * under the current schema. The raw payload is copied here BEFORE any new
+ * state is written, so a schema change / corruption never destroys it.
+ */
+export const TIMELINE_STORAGE_QUARANTINE_PREFIX = 'entei.timeline.v1.quarantine';
+
+/** Parse status of the persisted localStorage payload. */
+export type TimelineStorageStatus =
+  | 'missing'
+  | 'ok'
+  | 'invalid-json'
+  | 'invalid-schema'
+  | 'invalid-shape';
+
+/** Result of reading the persisted localStorage payload, with its status. */
+export interface TimelineStorageReadResult {
+  status: TimelineStorageStatus;
+  state: TimelineState;
+  /** Raw payload that failed to parse (for quarantine), when present. */
+  raw?: string;
+}
+
+/**
  * Composer budget for one post or reply, in **UTF-8 bytes**
  * (docs/FREENET_SOCIAL_TIMELINE.md §2.2.3).
  *
@@ -377,27 +400,104 @@ function emptyTimelineState(): TimelineState {
   return { schemaVersion: TIMELINE_SCHEMA_VERSION, posts: [], likedIds: [], comments: [] };
 }
 
-/** Read the persisted timeline state; falls back to empty on any failure. */
-export function readTimelineState(): TimelineState {
+/**
+ * Parse one persisted payload while keeping WHY it failed (missing vs corrupt
+ * JSON vs unknown schema vs wrong shape). Callers can then distinguish "truly
+ * nothing stored" from "existing data we must not overwrite".
+ */
+function parseStoredTimeline(raw: string | null): TimelineStorageReadResult {
+  if (raw === null) {
+    return { status: 'missing', state: emptyTimelineState() };
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw) as unknown;
+  } catch {
+    return { status: 'invalid-json', state: emptyTimelineState(), raw };
+  }
+  if (typeof parsedJson !== 'object' || parsedJson === null) {
+    return { status: 'invalid-shape', state: emptyTimelineState(), raw };
+  }
+  const record = parsedJson as Record<string, unknown>;
+  if (record.schemaVersion !== TIMELINE_SCHEMA_VERSION) {
+    return { status: 'invalid-schema', state: emptyTimelineState(), raw };
+  }
+  const state = parseTimelineState(parsedJson);
+  if (state === null) {
+    return { status: 'invalid-shape', state: emptyTimelineState(), raw };
+  }
+  return { status: 'ok', state };
+}
+
+/** Read the persisted timeline state together with its parse status. */
+export function readTimelineStateDetailed(): TimelineStorageReadResult {
   try {
     const raw = localStorage.getItem(TIMELINE_STORAGE_KEY);
-    if (raw === null) return emptyTimelineState();
-    const parsed = parseTimelineState(JSON.parse(raw) as unknown);
-    if (parsed === null) return emptyTimelineState();
-    return parsed;
+    return parseStoredTimeline(raw);
   } catch {
-    return emptyTimelineState();
+    // Storage itself is unavailable: treat as missing (nothing to protect).
+    return { status: 'missing', state: emptyTimelineState() };
   }
 }
 
-/** Persist the timeline state; storage failures are safe to ignore here. */
-export function writeTimelineState(state: TimelineState): void {
-  const parsed = parseTimelineState(state);
-  if (parsed === null) return;
+/** Read the persisted timeline state; falls back to empty on any failure. */
+export function readTimelineState(): TimelineState {
+  return readTimelineStateDetailed().state;
+}
+
+/** Copy an unparseable raw payload to a quarantine key before any overwrite. */
+function quarantineTimelineRaw(raw: string): void {
   try {
+    const key = `${TIMELINE_STORAGE_QUARANTINE_PREFIX}.${Date.now()}`;
+    if (localStorage.getItem(key) === null) {
+      localStorage.setItem(key, raw);
+    } else {
+      localStorage.setItem(`${key}.${Math.random().toString(36).slice(2, 8)}`, raw);
+    }
+  } catch {
+    // Best effort: refusing the write already preserves the original payload.
+  }
+}
+
+/**
+ * Set while a desktop SQLite load failed; writes are refused until a load
+ * succeeds again so an empty in-memory state can never overwrite stored data.
+ */
+let timelineReadFailed = false;
+
+/** True while the last desktop load failed (writes are refused fail-closed). */
+export function isTimelineReadFailed(): boolean {
+  return timelineReadFailed;
+}
+
+/** Marker for tests: reset the desktop read-failure latch. */
+export function resetTimelineReadFailedForTest(): void {
+  timelineReadFailed = false;
+  lastGoodDesktopState = null;
+}
+
+/**
+ * Persist the timeline state. Fail-closed:
+ * - an existing payload that cannot be parsed under the current schema is NOT
+ *   overwritten (the raw copy is quarantined first, then the write is refused);
+ * - while a desktop read failure is active, writing is refused.
+ * Returns `true` when the state was actually written.
+ */
+export function writeTimelineState(state: TimelineState): boolean {
+  const parsed = parseTimelineState(state);
+  if (parsed === null) return false;
+  if (timelineReadFailed) return false;
+  try {
+    const existing = readTimelineStateDetailed();
+    if (existing.status !== 'missing' && existing.status !== 'ok') {
+      if (existing.raw !== undefined) quarantineTimelineRaw(existing.raw);
+      return false;
+    }
     localStorage.setItem(TIMELINE_STORAGE_KEY, JSON.stringify(parsed));
+    return true;
   } catch {
     // Storage may be unavailable or full; keep the in-memory feed usable.
+    return false;
   }
 }
 
@@ -684,11 +784,12 @@ function dbRowToWebComment(row: DbTimelinePost): TimelineComment {
   };
 }
 
-/** Read the liked-id array from the key/value store. */
+/** Read the liked-id array from the key/value store. A read failure throws so
+ * the whole load reports `ok: false` instead of an empty liked list. */
 async function loadLikedIds(): Promise<string[]> {
+  const raw = await dbKvGet(LIKED_IDS_KV_KEY);
+  if (!raw) return [];
   try {
-    const raw = await dbKvGet(LIKED_IDS_KV_KEY);
-    if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed)
       ? parsed.filter((id): id is string => typeof id === 'string')
@@ -698,17 +799,23 @@ async function loadLikedIds(): Promise<string[]> {
   }
 }
 
+/** Last successfully loaded desktop state (memory only, never persisted). */
+let lastGoodDesktopState: TimelineState | null = null;
+
+/** Outcome of one timeline load: distinguishes "loaded" from "read failed". */
+export type TimelineLoadResult =
+  | { ok: true; state: TimelineState }
+  | { ok: false; state: null };
+
 /**
- * Load the full timeline state. On desktop this reads user posts and replies
- * from SQLite and the liked ids from the key/value store; seeds are merged in
- * later by the feed. Falls back to the localStorage read on any DB error.
- *
- * Replies are fetched per parent (one query each). There is no "all replies"
- * command, and a local SQLite round-trip is sub-millisecond, so the N+1 is
- * acceptable for a personal timeline; revisit if a future command batches it.
+ * Load the full timeline state with an explicit success flag. On ANY read
+ * failure the result is `{ ok: false, state: null }` so the caller can keep the
+ * state it already shows instead of replacing it with empty collections.
  */
-export async function loadTimelineState(): Promise<TimelineState> {
-  if (!isTauri()) return readTimelineState();
+export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
+  if (!isTauri()) {
+    return { ok: true, state: readTimelineState() };
+  }
   try {
     // Ensure the one-shot browser→SQLite import has landed before the first
     // read, so a freshly migrated database is visible immediately.
@@ -734,15 +841,34 @@ export async function loadTimelineState(): Promise<TimelineState> {
     for (const comment of readTimelineState().comments) {
       mergedComments.set(comment.id, comment);
     }
-    return {
+    const state: TimelineState = {
       schemaVersion: TIMELINE_SCHEMA_VERSION,
       posts,
       likedIds,
       comments: [...mergedComments.values()],
     };
+    timelineReadFailed = false;
+    lastGoodDesktopState = state;
+    return { ok: true, state };
   } catch {
-    return readTimelineState();
+    timelineReadFailed = true;
+    return { ok: false, state: null };
   }
+}
+
+/**
+ * Load the full timeline state (existing contract). On desktop this reads user
+ * posts and replies from SQLite and the liked ids from the key/value store;
+ * seeds are merged in later by the feed. On a DB error the previously loaded
+ * state (or the localStorage read) is returned — never a fresh empty state
+ * that would wipe the screen, and the failure latch blocks overwrites until a
+ * load succeeds again. Callers that can handle the failure use
+ * `loadTimelineStateResult()` instead.
+ */
+export async function loadTimelineState(): Promise<TimelineState> {
+  const result = await loadTimelineStateResult();
+  if (result.ok) return result.state;
+  return lastGoodDesktopState ?? readTimelineState();
 }
 
 /**

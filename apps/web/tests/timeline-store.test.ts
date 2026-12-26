@@ -21,6 +21,8 @@ import {
   formatRelativeTime,
   mergeTimelinePosts,
   readTimelineState,
+  readTimelineStateDetailed,
+  TIMELINE_STORAGE_QUARANTINE_PREFIX,
   timelineSeedsEnabled,
   writeTimelineState,
 } from '@/features/timeline/timeline-store';
@@ -330,6 +332,65 @@ describe('timeline persistence', () => {
     const [stored] = readTimelineState().posts;
     expect(stored?.message).toHaveLength(120);
     expect(utf8ByteLength(stored?.message ?? '')).toBe(TIMELINE_POST_MAX_BYTES);
+  });
+
+  it('reports parse status so missing vs corrupt vs wrong schema are distinct', () => {
+    expect(readTimelineStateDetailed().status).toBe('missing');
+    localStorage.setItem(TIMELINE_STORAGE_KEY, '{not json');
+    expect(readTimelineStateDetailed().status).toBe('invalid-json');
+    localStorage.setItem(
+      TIMELINE_STORAGE_KEY,
+      JSON.stringify({ schemaVersion: 99, posts: [], likedIds: [] }),
+    );
+    expect(readTimelineStateDetailed().status).toBe('invalid-schema');
+    localStorage.setItem(TIMELINE_STORAGE_KEY, JSON.stringify('not an object'));
+    expect(readTimelineStateDetailed().status).toBe('invalid-shape');
+    localStorage.setItem(
+      TIMELINE_STORAGE_KEY,
+      JSON.stringify({ schemaVersion: 1, posts: [], likedIds: [] }),
+    );
+    expect(readTimelineStateDetailed().status).toBe('ok');
+  });
+
+  it('refuses to overwrite a corrupt payload and quarantines it', () => {
+    localStorage.setItem(TIMELINE_STORAGE_KEY, '{not json');
+    const post = createTimelinePost('new', author)!;
+    const wrote = writeTimelineState({
+      schemaVersion: 1,
+      posts: [post],
+      likedIds: [],
+      comments: [],
+    });
+    expect(wrote).toBe(false);
+    // Existing payload untouched.
+    expect(localStorage.getItem(TIMELINE_STORAGE_KEY)).toBe('{not json');
+    const keys = Object.keys(localStorage).filter((key) =>
+      key.startsWith(TIMELINE_STORAGE_QUARANTINE_PREFIX),
+    );
+    expect(keys.length).toBeGreaterThan(0);
+    expect(localStorage.getItem(keys[0]!)).toBe('{not json');
+  });
+
+  it('backs up a schema-mismatched payload and refuses to clobber it', () => {
+    const oldPayload = JSON.stringify({
+      schemaVersion: 0,
+      posts: [{ id: 'legacy', message: 'keep me' }],
+    });
+    localStorage.setItem(TIMELINE_STORAGE_KEY, oldPayload);
+    const wrote = writeTimelineState({
+      schemaVersion: 1,
+      posts: [createTimelinePost('new', author)!],
+      likedIds: [],
+      comments: [],
+    });
+    expect(wrote).toBe(false);
+    expect(localStorage.getItem(TIMELINE_STORAGE_KEY)).toBe(oldPayload);
+    const keys = Object.keys(localStorage).filter((key) =>
+      key.startsWith(TIMELINE_STORAGE_QUARANTINE_PREFIX),
+    );
+    expect(keys.some((key) => localStorage.getItem(key) === oldPayload)).toBe(
+      true,
+    );
   });
 });
 

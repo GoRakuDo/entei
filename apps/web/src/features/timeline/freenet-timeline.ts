@@ -86,9 +86,56 @@ import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
 
+/** Result of the Tauri command that PUTs the timeline contract onto the ring. */
+export interface FreenetTimelineContractPutResult {
+  ok: boolean;
+  skipped: boolean;
+  contract_id?: string;
+  wasm_bytes?: number;
+  error?: string | null;
+}
+
+let contractPutInFlight = false;
+
+/**
+ * Ask the local node to PUT the timeline contract WASM onto the ring
+ * (`freenet_timeline_contract_put`, idempotent: `skipped: true` when already
+ * hosted). Fail-soft and non-blocking: trace only, never awaited by the
+ * session. No-op outside Tauri (plain browser has no node).
+ */
+function requestTimelineContractPut(): void {
+  if (!isTauri() || contractPutInFlight) return;
+  contractPutInFlight = true;
+  const startedAt = Date.now();
+  void invoke<FreenetTimelineContractPutResult>('freenet_timeline_contract_put')
+    .then((result) => {
+      const put = result ?? null;
+      trace('home', 'freenet_timeline_contract_put', {
+        ok: put?.ok === true,
+        skipped: put?.skipped === true,
+        ms: Date.now() - startedAt,
+        ...(put?.wasm_bytes !== undefined ? { wasm_bytes: put.wasm_bytes } : {}),
+        ...(typeof put?.error === 'string' && put.error.length > 0
+          ? { reason: put.error.slice(0, 200) }
+          : {}),
+      });
+    })
+    .catch((error: unknown) => {
+      trace('home', 'freenet_timeline_contract_put', {
+        ok: false,
+        skipped: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
+    })
+    .finally(() => {
+      contractPutInFlight = false;
+    });
+}
+
 /** The published timeline contract instance (see docs §6.4 / §10.15). */
 export const FREENET_TIMELINE_CONTRACT_ID =
-  'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ';
+  'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk';
 
 /**
  * Contract-side byte caps, re-exported from their single source
@@ -426,27 +473,50 @@ function compareUtf8(a: string, b: string): number {
 }
 
 /**
- * Parse v3 contract state bytes into posts + like sets. Only the object
- * envelope `{ posts: [...], likes: [...] }` is accepted (the v2 bare array is
- * rejected — the contract key rotates with the wire change). Returns empty
- * collections for anything unreadable, and drops only the individual entries
- * whose fields are unusable — one corrupt entry never discards the rest.
+ * Parse status of contract state bytes: `ok` (readable v3 envelope), `empty`
+ * (no bytes yet — the contract was never published) or `invalid` (corrupt JSON,
+ * retired v2 bare array/object, or a non-envelope value). Callers MUST NOT
+ * treat `invalid` as `empty`: emitting `{posts:[],likes:[]}` would wipe the
+ * existing feed/cache, so an invalid state is ignored (kept as-is).
  */
-export function parseFreenetTimelineState(
+export type FreenetTimelineStateKind = 'empty' | 'ok' | 'invalid';
+
+export interface FreenetTimelineStateParseResult {
+  kind: FreenetTimelineStateKind;
+  state: FreenetTimelineState;
+}
+
+const EMPTY_TIMELINE_STATE_VALUE: FreenetTimelineState = { posts: [], likes: [] };
+
+/**
+ * Parse contract state bytes and report whether they were empty, readable, or
+ * invalid. Only the v3 object envelope `{ posts: [...], likes: [...] }` is
+ * accepted; a v2 bare array is `invalid` (never dropped as if empty).
+ */
+export function parseFreenetTimelineStateDetailed(
   bytes: number[] | Uint8Array | null | undefined,
-): FreenetTimelineState {
+): FreenetTimelineStateParseResult {
   const text = decodeBytes(bytes).trim();
-  if (text.length === 0) return { posts: [], likes: [] };
+  if (text.length === 0) {
+    return { kind: 'empty', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
-    return { posts: [], likes: [] };
+    return { kind: 'invalid', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { posts: [], likes: [] };
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    Array.isArray(parsed)
+  ) {
+    return { kind: 'invalid', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
   }
   const raw = parsed as Record<string, unknown>;
+  if (!Array.isArray(raw.posts) && !Array.isArray(raw.likes)) {
+    return { kind: 'invalid', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
+  }
   const posts: FreenetPost[] = [];
   if (Array.isArray(raw.posts)) {
     for (const item of raw.posts) {
@@ -461,7 +531,18 @@ export function parseFreenetTimelineState(
       if (likeSet !== null) likes.push(likeSet);
     }
   }
-  return { posts, likes };
+  return { kind: 'ok', state: { posts, likes } };
+}
+
+/**
+ * Parse v3 contract state bytes into posts + like sets. Returns empty
+ * collections for anything unreadable (existing contract); use
+ * `parseFreenetTimelineStateDetailed` when empty vs invalid must be told apart.
+ */
+export function parseFreenetTimelineState(
+  bytes: number[] | Uint8Array | null | undefined,
+): FreenetTimelineState {
+  return parseFreenetTimelineStateDetailed(bytes).state;
 }
 
 /**
@@ -1235,10 +1316,19 @@ export interface FreenetPublishOutcome {
  */
 export const FREENET_PENDING_PUBLISHES_KEY = 'entei.freenet.pending-publishes.v2';
 
+/** Legacy v1 queue key. Unreadable entries are quarantined (never dropped). */
+export const FREENET_PENDING_PUBLISHES_V1_KEY =
+  'entei.freenet.pending-publishes.v1';
+
+/** Quarantine key for raw entries that failed validation/were unreadable. */
+export const FREENET_PENDING_PUBLISHES_QUARANTINE_KEY =
+  'entei.freenet.pending-publishes.quarantine';
+
 /** Minimal storage surface so tests can supply a fake without DOM globals. */
 export interface FreenetKeyValueStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 /** Persistence port for the pending-publish queue. */
@@ -1247,9 +1337,76 @@ export interface FreenetPendingStore {
   save(posts: readonly FreenetPost[]): void;
 }
 
+/** Move one raw entry/payload into the quarantine key (append-only, never throws). */
+function quarantinePendingRaw(
+  storage: FreenetKeyValueStorage,
+  raw: string,
+): void {
+  try {
+    const existing = storage.getItem(FREENET_PENDING_PUBLISHES_QUARANTINE_KEY);
+    let list: string[] = [];
+    if (existing !== null) {
+      try {
+        const parsed: unknown = JSON.parse(existing);
+        if (Array.isArray(parsed)) {
+          list = parsed.filter((item): item is string => typeof item === 'string');
+        } else {
+          list = [existing];
+        }
+      } catch {
+        list = [existing];
+      }
+    }
+    if (!list.includes(raw)) list.push(raw);
+    storage.setItem(
+      FREENET_PENDING_PUBLISHES_QUARANTINE_KEY,
+      JSON.stringify(list),
+    );
+  } catch {
+    // Storage unavailable/full: best effort, never throw into the transport.
+  }
+}
+
+/** Parse one stored queue array; valid posts + raw rejected entries. */
+function parsePendingArray(
+  raw: string,
+  storage: FreenetKeyValueStorage,
+): { ok: boolean; posts: FreenetPost[] } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    quarantinePendingRaw(storage, raw);
+    return { ok: false, posts: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    quarantinePendingRaw(storage, raw);
+    return { ok: false, posts: [] };
+  }
+  const posts: FreenetPost[] = [];
+  for (const item of parsed) {
+    const post = parseSignedFreenetPost(item);
+    if (post !== null) {
+      posts.push(post);
+    } else {
+      try {
+        quarantinePendingRaw(storage, JSON.stringify(item));
+      } catch {
+        quarantinePendingRaw(storage, String(item));
+      }
+    }
+  }
+  return { ok: true, posts };
+}
+
 /**
- * localStorage-backed pending-publish queue (fail-closed: a broken/unreadable
- * store yields an empty queue rather than throwing into the transport).
+ * localStorage-backed pending-publish queue (fail-closed).
+ * - Unreadable/corrupt stored payloads are quarantined and `save` refuses to
+ *   overwrite them (existing data is never destroyed).
+ * - Individual entries that fail validation are quarantined raw before the
+ *   valid ones are kept, so nothing is silently discarded.
+ * - Legacy v1 queue entries that validate are migrated into v2 (union with any
+ *   existing v2 entries) instead of being dropped wholesale.
  * Returns `null` outside a browser (or when the caller passes `null` explicitly),
  * in which case the client keeps the queue in memory only.
  */
@@ -1267,13 +1424,38 @@ export function createLocalStoragePendingStore(
     load() {
       try {
         const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
-        if (raw === null) return [];
-        const parsed: unknown = JSON.parse(raw);
-        if (!Array.isArray(parsed)) return [];
-        const posts: FreenetPost[] = [];
-        for (const item of parsed) {
-          const post = parseSignedFreenetPost(item);
-          if (post !== null) posts.push(post);
+        let posts: FreenetPost[] = [];
+        if (raw !== null) {
+          const parsed = parsePendingArray(raw, resolved);
+          if (!parsed.ok) return [];
+          posts = parsed.posts;
+        }
+        // Legacy v1 → v2: keep every entry that validates, union by id.
+        const legacyRaw = resolved.getItem(FREENET_PENDING_PUBLISHES_V1_KEY);
+        if (legacyRaw !== null) {
+          const legacy = parsePendingArray(legacyRaw, resolved);
+          if (legacy.ok) {
+            const seen = new Set(posts.map((post) => post.id));
+            const merged = [...posts];
+            for (const post of legacy.posts) {
+              if (seen.has(post.id)) continue;
+              seen.add(post.id);
+              merged.push(post);
+            }
+            if (legacy.posts.length > 0) {
+              try {
+                resolved.setItem(FREENET_PENDING_PUBLISHES_KEY, JSON.stringify(merged));
+                if (typeof resolved.removeItem === 'function') {
+                  resolved.removeItem(FREENET_PENDING_PUBLISHES_V1_KEY);
+                } else {
+                  resolved.setItem(FREENET_PENDING_PUBLISHES_V1_KEY, '[]');
+                }
+              } catch {
+                // Keep both keys in place: nothing lost, retried next load.
+              }
+            }
+            posts = merged;
+          }
         }
         return posts;
       } catch {
@@ -1282,6 +1464,21 @@ export function createLocalStoragePendingStore(
     },
     save(posts) {
       try {
+        // Never overwrite an existing payload we cannot parse.
+        const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
+        if (raw !== null) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            quarantinePendingRaw(resolved, raw);
+            return;
+          }
+          if (!Array.isArray(parsed)) {
+            quarantinePendingRaw(resolved, raw);
+            return;
+          }
+        }
         resolved.setItem(
           FREENET_PENDING_PUBLISHES_KEY,
           JSON.stringify(posts),
@@ -1498,8 +1695,10 @@ export class FreenetTimelineClient {
         // is still a real post or like set, and the caller merges by id/author.
         const extracted = extractUpdateBytes(notification.update);
         if (extracted === null) return;
-        const state = parseFreenetTimelineState(extracted.bytes);
-        this.emit(state.posts, state.likes);
+        const parsed = parseFreenetTimelineStateDetailed(extracted.bytes);
+        // Invalid bytes are NOT an empty contract: keep whatever is shown.
+        if (parsed.kind !== 'ok') return;
+        this.emit(parsed.state.posts, parsed.state.likes);
       },
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
@@ -1593,6 +1792,10 @@ export class FreenetTimelineClient {
         ok: true,
         ms: Date.now() - startedAt,
       });
+      // The session is live: ask the node (idempotently) to host the contract
+      // on the ring. Fire-and-forget so a node that cannot PUT it never blocks
+      // the subscribe/GET that follows.
+      requestTimelineContractPut();
       return true;
     } catch (error) {
       if (api !== null) {
@@ -1628,6 +1831,39 @@ export class FreenetTimelineClient {
     return run;
   }
 
+  /**
+   * Current contract state (posts + like sets) in one GET, with read status.
+   * `invalid`/`error` must not be emitted as empty state.
+   */
+  private async readFullStateDetailed(): Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    state: FreenetTimelineState;
+  }> {
+    if (!this.isConnected) {
+      return { kind: 'error', state: { posts: [], likes: [] } };
+    }
+    const startedAt = Date.now();
+    try {
+      const response = await this.enqueueGet();
+      const parsed = parseFreenetTimelineStateDetailed(response.state);
+      trace('home', 'freenet_ws_get', {
+        ok: true,
+        ms: Date.now() - startedAt,
+        posts: parsed.state.posts.length,
+        likes: parsed.state.likes.length,
+        ...(parsed.kind === 'invalid' ? { invalid: true } : {}),
+      });
+      return { kind: parsed.kind, state: parsed.state };
+    } catch (error) {
+      trace('home', 'freenet_ws_get', {
+        ok: false,
+        ms: Date.now() - startedAt,
+        reason: freenetErrorReason(error),
+      });
+      return { kind: 'error', state: { posts: [], likes: [] } };
+    }
+  }
+
   /** Current contract state as posts; `[]` when offline or unreadable. */
   async loadState(): Promise<FreenetPost[]> {
     return (await this.loadFullState()).posts;
@@ -1635,29 +1871,13 @@ export class FreenetTimelineClient {
 
   /**
    * Current contract state (posts + like sets) in one GET; empty collections
-   * when offline or unreadable.
+   * when offline or unreadable (existing contract). Internal emit paths use
+   * `readFullStateDetailed` so invalid bytes never replace shown state.
    */
   async loadFullState(): Promise<FreenetTimelineState> {
-    if (!this.isConnected) return { posts: [], likes: [] };
-    const startedAt = Date.now();
-    try {
-      const response = await this.enqueueGet();
-      const state = parseFreenetTimelineState(response.state);
-      trace('home', 'freenet_ws_get', {
-        ok: true,
-        ms: Date.now() - startedAt,
-        posts: state.posts.length,
-        likes: state.likes.length,
-      });
-      return state;
-    } catch (error) {
-      trace('home', 'freenet_ws_get', {
-        ok: false,
-        ms: Date.now() - startedAt,
-        reason: freenetErrorReason(error),
-      });
-      return { posts: [], likes: [] };
-    }
+    const result = await this.readFullStateDetailed();
+    if (result.kind === 'ok' || result.kind === 'empty') return result.state;
+    return { posts: [], likes: [] };
   }
 
   /**
@@ -1669,7 +1889,10 @@ export class FreenetTimelineClient {
     if (!this.isConnected) return null;
     try {
       const response = await this.enqueueGet();
-      return parseFreenetTimelineState(response.state).likes;
+      const parsed = parseFreenetTimelineStateDetailed(response.state);
+      // Unreadable state is not "zero likes": abort the like publish.
+      if (parsed.kind === 'invalid') return null;
+      return parsed.state.likes;
     } catch {
       return null;
     }
@@ -1702,8 +1925,8 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    const initial = await this.loadFullState();
-    this.emit(initial.posts, initial.likes);
+    const initial = await this.readFullStateDetailed();
+    if (initial.kind === 'ok') this.emit(initial.state.posts, initial.state.likes);
     return true;
   }
 
@@ -1734,8 +1957,10 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    const refreshed = await this.loadFullState();
-    this.emit(refreshed.posts, refreshed.likes);
+    const refreshed = await this.readFullStateDetailed();
+    if (refreshed.kind === 'ok') {
+      this.emit(refreshed.state.posts, refreshed.state.likes);
+    }
     return true;
   }
 
@@ -1799,13 +2024,13 @@ export class FreenetTimelineClient {
       const fallbackStartedAt = Date.now();
       try {
         const response = await this.enqueueGet();
-        const state = parseFreenetTimelineState(response.state);
+        const parsed = parseFreenetTimelineStateDetailed(response.state);
         trace('home', 'freenet_ws_subscribe', {
           ok: true,
           ms: Date.now() - fallbackStartedAt,
           fallback: 'local-get',
-          localPosts: state.posts.length,
-          localLikeSets: state.likes.length,
+          localPosts: parsed.state.posts.length,
+          localLikeSets: parsed.state.likes.length,
         });
       } catch (fallbackError) {
         trace('home', 'freenet_ws_subscribe', {
@@ -1896,8 +2121,8 @@ export class FreenetTimelineClient {
     // the whole state is read once (merges by id on the caller's side).
     await this.flushPending();
     if (this.disposed) return;
-    const state = await this.loadFullState();
-    this.emit(state.posts, state.likes);
+    const state = await this.readFullStateDetailed();
+    if (state.kind === 'ok') this.emit(state.state.posts, state.state.likes);
   }
 
   /**
@@ -1967,9 +2192,11 @@ export class FreenetTimelineClient {
   private startRefreshLoop(): void {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = setInterval(() => {
-      void this.loadFullState().then((state) =>
-        this.emit(state.posts, state.likes),
-      );
+      void this.readFullStateDetailed().then((result) => {
+        if (result.kind === 'ok') {
+          this.emit(result.state.posts, result.state.likes);
+        }
+      });
     }, FREENET_TIMELINE_REFRESH_MS);
   }
 
@@ -2013,7 +2240,11 @@ export class FreenetTimelineClient {
   private async verifySaved(post: FreenetPost): Promise<boolean | null> {
     try {
       const response = await this.enqueueGet();
-      const stored = parseFreenetState(response.state).find(
+      const parsed = parseFreenetTimelineStateDetailed(response.state);
+      // Unreadable state cannot confirm the write — report `null` (unknown)
+      // instead of pretending the post was lost.
+      if (parsed.kind === 'invalid') return null;
+      const stored = parsed.state.posts.find(
         (item) => item.id === post.id,
       );
       if (stored === undefined) return false;
@@ -2040,7 +2271,9 @@ export class FreenetTimelineClient {
   private async verifyLikeSetSaved(likeSet: FreenetLikeSet): Promise<boolean | null> {
     try {
       const response = await this.enqueueGet();
-      const stored = parseFreenetTimelineState(response.state).likes.find(
+      const parsed = parseFreenetTimelineStateDetailed(response.state);
+      if (parsed.kind === 'invalid') return null;
+      const stored = parsed.state.likes.find(
         (item) => item.author === likeSet.author,
       );
       if (stored === undefined) return false;

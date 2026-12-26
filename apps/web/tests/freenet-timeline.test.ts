@@ -42,6 +42,9 @@ import {
   mergeRemotePosts,
   parseFreenetState,
   parseFreenetTimelineState,
+  parseFreenetTimelineStateDetailed,
+  FREENET_PENDING_PUBLISHES_QUARANTINE_KEY,
+  FREENET_PENDING_PUBLISHES_V1_KEY,
   parseSignedFreenetLikeSet,
   parseSignedFreenetPost,
   readPendingFreenetPublishes,
@@ -115,6 +118,37 @@ const likeSet = (over: Partial<FreenetLikeSet> = {}): FreenetLikeSet => ({
 /** Wrap posts/likes in the v3 state envelope. */
 const stateBytes = (posts: unknown[], likes: unknown[] = []): number[] =>
   encode(JSON.stringify({ posts, likes }));
+
+describe('parseFreenetTimelineStateDetailed', () => {
+  it('distinguishes truly empty bytes from unreadable/invalid bytes', () => {
+    expect(parseFreenetTimelineStateDetailed(null).kind).toBe('empty');
+    expect(parseFreenetTimelineStateDetailed(undefined).kind).toBe('empty');
+    expect(parseFreenetTimelineStateDetailed([]).kind).toBe('empty');
+    expect(parseFreenetTimelineStateDetailed(encode('  \u0000')).kind).toBe('empty');
+
+    expect(parseFreenetTimelineStateDetailed(encode('{not json')).kind).toBe(
+      'invalid',
+    );
+    expect(parseFreenetTimelineStateDetailed(encode('null')).kind).toBe('invalid');
+    // Retired v2 bare array/object are invalid, not empty.
+    expect(
+      parseFreenetTimelineStateDetailed(encode(JSON.stringify([post()]))).kind,
+    ).toBe('invalid');
+    expect(
+      parseFreenetTimelineStateDetailed(encode(JSON.stringify(post()))).kind,
+    ).toBe('invalid');
+    // An object with neither collection is not a v3 envelope either.
+    expect(
+      parseFreenetTimelineStateDetailed(encode(JSON.stringify({ x: 1 }))).kind,
+    ).toBe('invalid');
+  });
+
+  it('returns ok with the parsed envelope for valid v3 bytes', () => {
+    const result = parseFreenetTimelineStateDetailed(stateBytes([post()]));
+    expect(result.kind).toBe('ok');
+    expect(result.state.posts).toEqual([post()]);
+  });
+});
 
 describe('parseFreenetState', () => {
   it('returns an empty list for the empty v3 contract state', () => {
@@ -750,14 +784,15 @@ describe('extractUpdateBytes', () => {
 
 describe('constants', () => {
   it('pins the published contract instance id', () => {
-    // Rotated with the v3 contract (POST_DOMAIN v2 → v3, reply parent + like
-    // sets): a code change rotates the key (docs §6.4, §10.15). The old keys
-    // were `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`,
+    // Rotated with the rebuilt v3 contract WASM (default shard, empty
+    // parameters): a code change rotates the key (docs §6.4, §10.15). The old
+    // keys were `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`,
     // `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`,
-    // `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` and
-    // `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`; all are retired.
+    // `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`,
+    // `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi` and
+    // `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ`; all are retired.
     expect(FREENET_TIMELINE_CONTRACT_ID).toBe(
-      'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
+      'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
     );
   });
 
@@ -867,6 +902,8 @@ function scriptedNode(options: {
   failSubscribes?: number;
   posts?: FreenetPost[];
   likes?: FreenetLikeSet[];
+  /** Override the raw GET response text (for corrupt/invalid-state tests). */
+  rawState?: string;
 } = {}) {
   const sockets: ScriptedSocket[] = [];
   const posts = [...(options.posts ?? [])];
@@ -891,7 +928,12 @@ function scriptedNode(options: {
     return {
       get: async () => {
         socket.getCalls += 1;
-        return { state: encode(JSON.stringify({ posts, likes })) };
+        return {
+          state:
+            options.rawState !== undefined
+              ? encode(options.rawState)
+              : encode(JSON.stringify({ posts, likes })),
+        };
       },
       subscribe: async () => {
         socket.subscribeCalls += 1;
@@ -991,6 +1033,7 @@ describe('FreenetTimelineClient — reconnect loop', () => {
       failSubscribes?: number;
       posts?: FreenetPost[];
       likes?: FreenetLikeSet[];
+      rawState?: string;
     } = {},
   ) {
     const node = scriptedNode(options);
@@ -1519,6 +1562,98 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     await expect(promise).resolves.toBe(true);
     expect(client.isConnected).toBe(true);
   });
+
+  it('does not emit empty state when the contract bytes are invalid/corrupt', async () => {
+    const seen: unknown[] = [];
+    const { client, sockets, statuses } = build({ rawState: '{not json' });
+    const ok = await client.subscribe((posts, likes) => {
+      seen.push({ posts, likes });
+    });
+    await flush();
+    expect(ok).toBe(true);
+    expect(statuses).toContain('online');
+    // Invalid state is NOT an empty contract: nothing is emitted.
+    expect(seen).toEqual([]);
+
+    // A corrupt state notification is ignored the same way.
+    sockets[0]!.handler.onContractUpdateNotification({
+      update: {
+        updateDataType: UpdateDataType.StateUpdate,
+        updateData: { state: encode('{broken') },
+      },
+    } as never);
+    await flush();
+    expect(seen).toEqual([]);
+  });
+
+  it('PUTs the contract onto the ring once after connecting (fail-soft, non-blocking)', async () => {
+    const calls: string[] = [];
+    const globals = window as unknown as Record<string, unknown>;
+    const previous = globals.__TAURI_INTERNALS__;
+    globals.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string) => {
+        calls.push(cmd);
+        if (cmd === 'freenet_node_ws_token') return '';
+        if (cmd === 'freenet_timeline_contract_put') {
+          return {
+            ok: true,
+            skipped: false,
+            contract_id: FREENET_TIMELINE_CONTRACT_ID,
+            wasm_bytes: 1234,
+            error: null,
+          };
+        }
+        return null;
+      },
+    };
+    try {
+      const { client } = build({ posts: [post({ id: 'remote-1' })] });
+      expect(await client.subscribe(() => {})).toBe(true);
+      await flush();
+      expect(
+        calls.filter((cmd) => cmd === 'freenet_timeline_contract_put'),
+      ).toHaveLength(1);
+    } finally {
+      if (previous === undefined) delete globals.__TAURI_INTERNALS__;
+      else globals.__TAURI_INTERNALS__ = previous;
+    }
+  });
+
+  it('keeps the session alive when the contract PUT command fails', async () => {
+    const globals = window as unknown as Record<string, unknown>;
+    const previous = globals.__TAURI_INTERNALS__;
+    let putCalls = 0;
+    globals.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string) => {
+        if (cmd === 'freenet_node_ws_token') return '';
+        if (cmd === 'freenet_timeline_contract_put') {
+          putCalls += 1;
+          throw new Error('put rejected');
+        }
+        return null;
+      },
+    };
+    try {
+      const seen: unknown[] = [];
+      const { client } = build({ posts: [post({ id: 'remote-1' })] });
+      expect(
+        await client.subscribe((posts) => {
+          seen.push(posts);
+        }),
+      ).toBe(true);
+      await flush();
+      expect(putCalls).toBe(1);
+      expect(seen).toHaveLength(1);
+      expect(client.isConnected).toBe(true);
+      const putTrace = getTraceRecent()
+        .filter((entry) => entry.event === 'freenet_timeline_contract_put')
+        .at(-1);
+      expect(putTrace?.data.ok).toBe(false);
+    } finally {
+      if (previous === undefined) delete globals.__TAURI_INTERNALS__;
+      else globals.__TAURI_INTERNALS__ = previous;
+    }
+  });
 });
 
 describe('pending publish store and error reasons', () => {
@@ -1552,7 +1687,36 @@ describe('pending publish store and error reasons', () => {
     expect(store?.load()).toEqual([]);
   });
 
-  it('discards the legacy v1 queue (old v2-signed posts would wedge v3 flush)', () => {
+  it('migrates the legacy v1 queue into v2 (union with existing v2 entries)', () => {
+    const memory = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, value);
+      },
+      removeItem: (key: string) => {
+        memory.delete(key);
+      },
+    };
+    const existing = post({ id: 'v2-existing' });
+    const legacy = post({ id: 'v1-legacy' });
+    memory.set(FREENET_PENDING_PUBLISHES_KEY, JSON.stringify([existing]));
+    memory.set(FREENET_PENDING_PUBLISHES_V1_KEY, JSON.stringify([legacy]));
+
+    const store = createLocalStoragePendingStore(storage);
+    expect(store?.load().map((item) => item.id)).toEqual([
+      'v2-existing',
+      'v1-legacy',
+    ]);
+    // Migrated entries are written into v2 and the v1 key is consumed.
+    expect(memory.get(FREENET_PENDING_PUBLISHES_KEY)).toContain('v1-legacy');
+    expect(memory.has(FREENET_PENDING_PUBLISHES_V1_KEY)).toBe(false);
+    expect(FREENET_PENDING_PUBLISHES_KEY).toBe(
+      'entei.freenet.pending-publishes.v2',
+    );
+  });
+
+  it('quarantines invalid v2 entries raw instead of silently dropping them', () => {
     const memory = new Map<string, string>();
     const storage = {
       getItem: (key: string) => memory.get(key) ?? null,
@@ -1560,23 +1724,39 @@ describe('pending publish store and error reasons', () => {
         memory.set(key, value);
       },
     };
-    // The old key holds a v2-signed post that still looks shape-valid to the
-    // parser; the v3 contract would reject it forever and `flushPending` stops
-    // at the first failure, wedging every later post. Bumping the key means
-    // the store never reads the v1 payload at all.
+    const valid = post({ id: 'pending-valid' });
     memory.set(
-      'entei.freenet.pending-publishes.v1',
-      JSON.stringify([post({ id: 'v2-old', message: 'signed for v2' })]),
+      FREENET_PENDING_PUBLISHES_KEY,
+      JSON.stringify([
+        { id: 'broken', author: '@x', message: 'old', created_at: 1 },
+        valid,
+      ]),
     );
     const store = createLocalStoragePendingStore(storage);
+    expect(store?.load().map((item) => item.id)).toEqual(['pending-valid']);
+    const quarantined = memory.get(FREENET_PENDING_PUBLISHES_QUARANTINE_KEY) ?? '';
+    expect(quarantined).toContain('broken');
+    expect(JSON.parse(quarantined)).toHaveLength(1);
+  });
+
+  it('refuses to overwrite a corrupt v2 payload and quarantines it first', () => {
+    const memory = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, value);
+      },
+    };
+    memory.set(FREENET_PENDING_PUBLISHES_KEY, '{not json');
+    const store = createLocalStoragePendingStore(storage);
     expect(store?.load()).toEqual([]);
-    expect(readPendingFreenetPublishes(store)).toEqual([]);
-    // Saving writes the new key and leaves the legacy one untouched.
-    const fresh = post({ id: 'v3-new' });
-    store?.save([fresh]);
-    expect(store?.load().map((item) => item.id)).toEqual(['v3-new']);
-    expect(memory.get('entei.freenet.pending-publishes.v1')).toContain('v2-old');
-    expect(FREENET_PENDING_PUBLISHES_KEY).toBe('entei.freenet.pending-publishes.v2');
+    store?.save([post({ id: 'fresh' })]);
+    // The unreadable payload is preserved untouched, and a copy was
+    // quarantined so nothing is lost.
+    expect(memory.get(FREENET_PENDING_PUBLISHES_KEY)).toBe('{not json');
+    expect(memory.get(FREENET_PENDING_PUBLISHES_QUARANTINE_KEY)).toContain(
+      '{not json',
+    );
   });
 
   it('returns null when no storage is available (memory-only queue)', () => {
