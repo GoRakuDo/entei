@@ -61,8 +61,8 @@ use entei_freenet_contract::{
     POST_DOMAIN, REQUIRED_ALGS,
 };
 use entei_freenet_profile_contract::{
-    base58_decode, identity_id_for_keys, profile_fields_are_valid, profile_signing_payload,
-    ProfileState, PROFILE_DOMAIN as PROFILE_SIGN_DOMAIN,
+    profile_fields_are_valid, profile_signing_payload, ProfileState,
+    PROFILE_DOMAIN as PROFILE_SIGN_DOMAIN,
 };
 use entei_freenet_handle_contract::{
     handle_fields_are_valid, handle_is_canonical, handle_state_payload, HandleState,
@@ -74,8 +74,9 @@ use entei_freenet_identity_backup_contract::{
     IDENTITY_BACKUP_DOMAIN as IDENTITY_BACKUP_SIGN_DOMAIN,
 };
 use entei_freenet_person_contract::{
-    bundle_fields_are_valid, bundle_is_valid, bundle_signing_payload, BundlePost, PersonBundleState,
-    PersonLikes, PersonProfile, BUNDLE_DOMAIN as PERSON_BUNDLE_DOMAIN,
+    base58_decode, bundle_fields_are_valid, bundle_is_valid, bundle_signing_payload,
+    identity_id_for_keys, BundlePost, PersonBundleState, PersonLikes, PersonProfile,
+    BUNDLE_DOMAIN as PERSON_BUNDLE_DOMAIN,
 };
 
 /// App-data subdirectory holding the identity file.
@@ -1475,6 +1476,12 @@ pub fn freenet_person_instance_id(author_id: String) -> Result<String, String> {
 /// (`liked_post_ids`) and `posts` (`BundlePost[]`) are deserialized into the
 /// contract crate's own wire structs, so the JS shape and the signed state can
 /// never drift apart.
+///
+/// **Nested field names stay snake_case**: only the top-level command arguments
+/// are camelCased by Tauri's IPC layer. Inside `profile` use `display_name` and
+/// `avatar_mime`; inside `likes` use `liked_post_ids`; each post keeps `id`,
+/// `author`, `handle`, `message`, `created_at`, `parent`, `pubkey`, `sig`.
+/// `identity_backup` is `null` (not `""`) when there is no backup blob.
 #[tauri::command]
 pub fn freenet_person_sign_bundle(
     handle: String,

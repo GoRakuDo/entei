@@ -2537,6 +2537,239 @@ async fn host_person_contract(app: &AppHandle, executor: &mut freenet::local_nod
     }
 }
 
+/// One per-identity contract instance this device hosts in its own node.
+struct IdentityContractPlan {
+    /// `"profile"` or `"person"` — names the instance in the command reply.
+    kind: &'static str,
+    instance_id: String,
+    wasm: &'static [u8],
+    parameters: Vec<u8>,
+    initial_state: &'static [u8],
+}
+
+/// Plan for hosting the per-identity contracts (profile + person box) of the
+/// device identity `author_id`: both are keyed by the same 32-byte identity id
+/// as `parameters`, and both start from `null` ("nothing published yet").
+fn identity_contract_plan(author_id: &str) -> Result<Vec<IdentityContractPlan>, String> {
+    let parameters = entei_freenet_person_contract::base58_decode(author_id)
+        .filter(|bytes| bytes.len() == IDENTITY_ID_LEN)
+        .ok_or_else(|| "author id is not a 32-byte base58 identity id".to_string())?;
+    let mut plan = Vec::new();
+    #[cfg(entei_profile_contract_wasm)]
+    {
+        let instance_id = profile_contract_id(&parameters)
+            .ok_or_else(|| "profile contract id unavailable".to_string())?;
+        plan.push(IdentityContractPlan {
+            kind: "profile",
+            instance_id,
+            wasm: PROFILE_CONTRACT_WASM,
+            parameters: parameters.clone(),
+            initial_state: PROFILE_INITIAL_STATE,
+        });
+    }
+    #[cfg(entei_person_contract_wasm)]
+    {
+        let instance_id = person_contract_id(&parameters)
+            .ok_or_else(|| "person contract id unavailable".to_string())?;
+        plan.push(IdentityContractPlan {
+            kind: "person",
+            instance_id,
+            wasm: PERSON_CONTRACT_WASM,
+            parameters: parameters.clone(),
+            initial_state: PERSON_INITIAL_STATE,
+        });
+    }
+    #[cfg(not(all(entei_profile_contract_wasm, entei_person_contract_wasm)))]
+    {
+        let _ = &parameters;
+    }
+    Ok(plan)
+}
+
+/// How long one PUT over the loopback client API may take before the fallback
+/// GET probe decides whether the node stored the contract anyway.
+const HOST_PUT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connect + single request/response bound for the hosting probes.
+const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether the running node already hosts `instance_id`, asked over the same
+/// loopback client API the web layer uses.
+async fn node_instance_is_hosted(instance_id: &str) -> Result<bool, String> {
+    use freenet_stdlib::client_api::{
+        ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
+    };
+    use freenet_stdlib::prelude::ContractInstanceId;
+
+    let id: ContractInstanceId = instance_id
+        .parse()
+        .map_err(|error| format!("invalid instance id: {error}"))?;
+    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
+        return Err("node did not answer".to_string());
+    };
+    let mut api = WebApi::start(stream);
+    let request = ClientRequest::ContractOp(ContractRequest::Get {
+        key: id,
+        return_contract_code: false,
+        subscribe: false,
+        blocking_subscribe: false,
+    });
+    if api.send(request).await.is_err() {
+        close_web_api(&mut api).await;
+        return Err("node did not accept the request".to_string());
+    }
+    let response = tokio::time::timeout(HOST_PUT_TIMEOUT, api.recv()).await;
+    close_web_api(&mut api).await;
+    match response {
+        Ok(Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { .. }))) => Ok(true),
+        Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. }))) => Ok(false),
+        Ok(Err(error)) => Err(format!("node answered with an error: {error}")),
+        Ok(Ok(other)) => Err(format!("unexpected node response: {other:?}")),
+        Err(_) => Err("node did not answer in time".to_string()),
+    }
+}
+
+/// PUT one per-identity contract instance into the RUNNING local node over its
+/// loopback client API (the same WebSocket path the web layer uses for the
+/// handle/backup PUTs).
+async fn put_instance_over_ws(
+    wasm: Vec<u8>,
+    parameters: Vec<u8>,
+    initial_state: Vec<u8>,
+    instance_id: &str,
+) -> Result<(), String> {
+    use freenet_stdlib::client_api::{
+        ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
+    };
+    use freenet_stdlib::prelude::{
+        ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        WrappedState,
+    };
+
+    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
+        return Err("node did not answer".to_string());
+    };
+    let code = ContractCode::from(wasm);
+    let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+        std::sync::Arc::new(code),
+        Parameters::from(parameters),
+    )));
+    let key = container.key().id().to_string();
+    if key != instance_id {
+        return Err(format!(
+            "contract key {key} does not match instance id {instance_id}"
+        ));
+    }
+    let mut api = WebApi::start(stream);
+    let request = ClientRequest::ContractOp(ContractRequest::Put {
+        contract: container,
+        state: WrappedState::new(initial_state),
+        related_contracts: Default::default(),
+        subscribe: false,
+        blocking_subscribe: false,
+    });
+    if api.send(request).await.is_err() {
+        close_web_api(&mut api).await;
+        return Err("node did not accept the PUT".to_string());
+    }
+    let response = tokio::time::timeout(HOST_PUT_TIMEOUT, api.recv()).await;
+    close_web_api(&mut api).await;
+    if let Ok(Ok(HostResponse::ContractResponse(ContractResponse::PutResponse { .. }))) = response {
+        return Ok(());
+    }
+    // The node may store the contract yet answer after the timeout (measured by
+    // the web layer's handle PUT). Confirm with a GET before reporting failure.
+    match node_instance_is_hosted(instance_id).await {
+        Ok(true) => Ok(()),
+        _ => Err("node did not confirm the PUT".to_string()),
+    }
+}
+
+/// Reply of [`freenet_identity_host_contracts`]: the per-identity instances the
+/// running node now hosts for this device's identity.
+#[derive(Debug, Serialize)]
+pub struct HostedIdentityContracts {
+    pub author_id: String,
+    pub profile_instance_id: String,
+    pub person_instance_id: String,
+    pub profile_hosted: bool,
+    pub person_hosted: bool,
+}
+
+/// Host this device identity's per-identity contract instances (profile and
+/// person box) in the RUNNING local node.
+///
+/// The startup hosting ([`host_profile_contract`] / [`host_person_contract`])
+/// runs before the node opens and therefore only sees an identity file that
+/// already existed. A session that creates or unlocks an identity AFTER startup
+/// has no hosted instance yet, and the first publish would fail. The web layer
+/// calls this command after create/unlock; it PUTs over the running node's
+/// loopback client API and is idempotent (an already-hosted instance is left
+/// alone). Fails with `"no identity"` when there is no identity file yet.
+#[tauri::command]
+pub async fn freenet_identity_host_contracts(
+    app: AppHandle,
+) -> Result<HostedIdentityContracts, String> {
+    let author_id = crate::freenet_identity::author_id_from_disk(&app)
+        .ok_or_else(|| "no identity".to_string())?;
+    let plan = identity_contract_plan(&author_id)?;
+    let mut reply = HostedIdentityContracts {
+        author_id: author_id.clone(),
+        profile_instance_id: String::new(),
+        person_instance_id: String::new(),
+        profile_hosted: false,
+        person_hosted: false,
+    };
+    for item in plan {
+        let hosted = match node_instance_is_hosted(&item.instance_id).await {
+            Ok(true) => true,
+            _ => match put_instance_over_ws(
+                item.wasm.to_vec(),
+                item.parameters.clone(),
+                item.initial_state.to_vec(),
+                &item.instance_id,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    report(
+                        &app,
+                        "identity_contract_host_failed",
+                        serde_json::json!({
+                            "kind": item.kind,
+                            "contract_id": item.instance_id,
+                            "error": error,
+                        }),
+                    );
+                    return Err(error);
+                }
+            },
+        };
+        match item.kind {
+            "profile" => {
+                reply.profile_instance_id = item.instance_id;
+                reply.profile_hosted = hosted;
+            }
+            _ => {
+                reply.person_instance_id = item.instance_id;
+                reply.person_hosted = hosted;
+            }
+        }
+    }
+    report(
+        &app,
+        "identity_contracts_hosted",
+        serde_json::json!({
+            "author_id": author_id,
+            "profile_hosted": reply.profile_hosted,
+            "person_hosted": reply.person_hosted,
+        }),
+    );
+    Ok(reply)
+}
+
 /// Write a node lifecycle entry to the app's trace journal.
 ///
 /// The journal is the only logging surface shared by desktop (file) and Android
@@ -4598,6 +4831,36 @@ mod tests {
         let other = person_contract_id(&[0x33u8; IDENTITY_ID_LEN]).expect("bundled");
         assert_eq!(other, "Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa");
         assert_ne!(derived, other);
+    }
+
+    /// The post-startup hosting plan (used by `freenet_identity_host_contracts`
+    /// after create/unlock) covers BOTH per-identity contracts with the same
+    /// 32-byte identity id as parameters, the embedded WASM, and `null` as the
+    /// initial state — the exact inputs `put_contract_with_params` takes.
+    #[cfg(all(entei_profile_contract_wasm, entei_person_contract_wasm))]
+    #[test]
+    fn the_identity_host_plan_covers_profile_and_person_with_identity_parameters() {
+        let parameters: Vec<u8> = (0u8..32).collect();
+        let author_id = entei_freenet_person_contract::base58_encode(&parameters);
+        let plan = identity_contract_plan(&author_id).expect("plan must build");
+        assert_eq!(plan.len(), 2);
+        let profile = plan.iter().find(|p| p.kind == "profile").expect("profile");
+        let person = plan.iter().find(|p| p.kind == "person").expect("person");
+        assert_eq!(profile.parameters, parameters);
+        assert_eq!(person.parameters, parameters);
+        assert_eq!(profile.instance_id, profile_contract_id(&parameters).unwrap());
+        assert_eq!(person.instance_id, person_contract_id(&parameters).unwrap());
+        assert_ne!(profile.instance_id, person.instance_id);
+        assert!(profile.wasm.starts_with(b"\0asm"));
+        assert!(person.wasm.starts_with(b"\0asm"));
+        assert_eq!(profile.initial_state, b"null");
+        assert_eq!(person.initial_state, b"null");
+        // Malformed or non-32-byte author ids never produce a plan.
+        for bad in ["", "1", "not base58!!"] {
+            assert!(identity_contract_plan(bad).is_err(), "{bad:?}");
+        }
+        let short = entei_freenet_person_contract::base58_encode(&[0x11u8; 31]);
+        assert!(identity_contract_plan(&short).is_err());
     }
 
     /// End-to-end proof for the person bundle contract (docs §10.16): a REAL

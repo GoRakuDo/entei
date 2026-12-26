@@ -237,6 +237,11 @@ pub fn run() {
             // signed state over its one WebSocket client.
             freenet_identity::freenet_person_instance_id,
             freenet_identity::freenet_person_sign_bundle,
+            // Host the device identity's profile + person instances in the
+            // RUNNING node after create/unlock (startup hosting only sees an
+            // identity that already existed). Idempotent; web calls it from
+            // onboarding after `freenet_identity_create` / `_unlock`.
+            freenet_node::freenet_identity_host_contracts,
             // Local node diagnostics for the settings status row: online, peer
             // count, listening address, uptime (native-encoding probe).
             freenet_node::freenet_node_status,

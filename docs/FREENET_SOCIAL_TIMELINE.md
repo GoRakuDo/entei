@@ -1310,7 +1310,7 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 
 ### 10.16 実装記録（人の箱＝1人1コントラクト・person bundle contract）
 
-**方針**: 「1人（1アカウント）= 1つのコントラクト（人の箱）」。その人のデータを全部1つの state に内包し、単一 `bundle_version` で丸ごと置換する。既存のタイムライン v3・プロフィール・ハンドル・identity バックアップの各コントラクトは**触らず残す**。契約 crate は完了し、`src-tauri` は起動時 PUT（host）と署名コマンド `freenet_person_sign_bundle` / `freenet_person_instance_id` を配線済み、`apps/web` も §10.16.8 の通り配線済み。
+**方針**: 「1人（1アカウント）= 1つのコントラクト（人の箱）」。その人のデータを全部1つの state に内包し、単一 `bundle_version` で丸ごと置換する。既存のタイムライン v3・プロフィール・ハンドル・identity バックアップの各コントラクトは**触らず残す**。契約 crate は完了し、`src-tauri` は起動時 PUT（host）と署名コマンド `freenet_person_sign_bundle` / `freenet_person_instance_id`、および起動後の identity 作成/解錠向けの host コマンド `freenet_identity_host_contracts` を配線済み、`apps/web` も §10.16.8 の通り配線済み。
 
 #### 10.16.1 契約 crate / キー
 
@@ -1321,7 +1321,9 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
   - code hash (hex): `1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5`
   - code hash (base58, params 無し): `2wCWzub9HZvSsnpUcB1GKo8DaNduG4L89Kjbw2UnWAcC`
   - 固定 instance id（parameters = `0x00..0x1f`）: `2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3`
+  - 固定 instance id（parameters = `0x33` × 32）: `Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa`
   - `tests/person.rs` の `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め。**WASM 再ビルドで全員の instance id が変わる**。
+- `src-tauri` 配線: `freenet_node.rs` の `person_contract_id`（埋め込み WASM の code hash で導出）、起動時ホスト `host_person_contract`（profile と同じく identity file があれば `null` 初期 state で PUT）、`freenet_identity.rs` の `freenet_person_sign_bundle`（`bundle_fields_are_valid` で上限検証 → `bundle_signing_payload` で署名 → `bundle_is_valid` で自己検証）と `freenet_person_instance_id`。起動時ホストは起動前に identity file が存在する場合しか拾えないため、起動後に identity を作成/解錠したセッション向けに **`freenet_identity_host_contracts`**（起動中ノードの loopback WS API 経由で profile と person の両 instance を冪等に PUT、parameters は identity id）を追加。web の onboarding は create/unlock 後にこれを呼ぶ。
 
 #### 10.16.2 State / wire 形式
 
@@ -1397,6 +1399,7 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 
 #### 10.16.7 テスト
 
+- `src-tauri` (`cargo test -p entei --lib freenet`): person 署名が契約の `bundle_is_valid` を通る/他 identity では落ちる/各セクション改ざんで落ちる、上限超過・空 backup・不整合 mime・非昇順 likes の署名拒否、locked 時の `freenet_person_sign_bundle` 拒否、`freenet_person_instance_id` 導出、埋め込み WASM とノード自身の `ContractInstanceId::from_params_and_code` の一致＋固定値ピン、実 local executor での E2E（PUT→v1 publish→別 identity の上書き拒否→v2→v1 replay 拒否）、`freenet_identity_host_contracts` の計画関数（profile+person 両 instance・parameters=identity id・`null` 初期 state）。
 - `crates/entei-freenet-person-contract/tests/person.rs`: **36 pass**（owner 一致・他鍵/他 instance 拒否、全署名フィールド改ざん検知、パラメータ長、null avatar/backup、avatar/backup 上限の境界、各フィールド上限、likes/posts 件数・形状・parent 自己参照、likes の厳密昇順・重複拒否、avatar と avatar_mime の整合/allowlist、post の pubkey/sig canonical hex 検証と author==owner/鍵導出、post id 一意性、生 wire サイズ上限と signer の JSON 長一致の fail-closed、初回 publish・厳密増加の全体置換・同 version 別内容拒否・同一再送 no-op・旧 version replay 拒否・他人/改ざん/上限超過 delta 拒否、state ペイロード受理、空更新 no-op、未 publish 検証、summary/delta、instance id 導出、base58/base64 往復、WASM code hash/instance id ピン）。
 
 #### 10.16.8 Web 配線の現状

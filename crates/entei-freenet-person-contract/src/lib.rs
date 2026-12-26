@@ -54,7 +54,7 @@
 //! [`bundle_signing_payload`] is the ONE canonicalization: this contract verifies
 //! with it and `src-tauri` signs with it, so the two can never disagree. The JS
 //! layer never builds a payload — it hands the fields to
-//! `freenet_person_sign`, which returns the finished signed state.
+//! `freenet_person_sign_bundle`, which returns the finished signed state.
 //!
 //! The signature covers the WHOLE box (all sections plus `bundle_version` and
 //! `updated_at`), so there are no per-section signatures or versions.
