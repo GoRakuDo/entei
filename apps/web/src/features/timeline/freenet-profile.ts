@@ -59,6 +59,7 @@ import {
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
 import {
+  isLegacyDerivedUsername,
   isPlaceholderProfileName,
   normalizeProfileUsername,
 } from '@/features/player/profile/profile-store';
@@ -192,11 +193,39 @@ export function parseFreenetProfileState(
 /* Display + cache rules (pure)                                             */
 /* ------------------------------------------------------------------------ */
 
+/** `@handle` → bare handle text (trimmed, leading `@` removed, case kept). */
+function bareHandle(handle: string | null | undefined): string {
+  return (handle ?? '').trim().replace(/^@+/, '');
+}
+
 /** `@handle` → the normalized slug stored as the local profile username. */
 export function profileHandleSlug(handle: string | null | undefined): string {
-  const raw = (handle ?? '').trim().replace(/^@+/, '');
+  const raw = bareHandle(handle);
   if (raw.length === 0) return '';
   return normalizeProfileUsername(raw) || raw;
+}
+
+/**
+ * The handle a profile publish uses.
+ *
+ * The profile contract is the single source of truth: its handle wins when
+ * present. Without one, a legacy display-name-derived local username
+ * (`Yoshia Kefasu` → `yoshia_kefasu`) is NOT a handle and is never published —
+ * the automatic profile ID (`autoUsername`) is used instead.
+ */
+export function resolvePublishHandle(
+  name: string,
+  username: string,
+  contractHandle: string | null,
+  autoUsername: string,
+): string {
+  const fromContract = bareHandle(contractHandle);
+  if (fromContract.length > 0) return `@${fromContract}`;
+  const slug = profileHandleSlug(username);
+  if (slug.length > 0 && !isLegacyDerivedUsername(name, slug)) {
+    return `@${slug}`;
+  }
+  return `@${autoUsername}`;
 }
 
 /**
@@ -209,17 +238,10 @@ export function normalizeProfileDisplay(
   name: string | null | undefined,
   handle: string | null | undefined,
 ): ProfileDisplay {
-  const trimmedHandle = (handle ?? '').trim();
-  const handleOut =
-    trimmedHandle.length === 0
-      ? ''
-      : trimmedHandle.startsWith('@')
-        ? trimmedHandle
-        : `@${trimmedHandle}`;
-  const slug = trimmedHandle.replace(/^@+/, '');
-  const rawName = (name ?? '').trim().replace(/^@+/, '');
-  const nameOut = !isPlaceholderProfileName(rawName) ? rawName : slug;
-  return { name: nameOut, handle: handleOut };
+  const bare = bareHandle(handle);
+  const rawName = bareHandle(name);
+  const nameOut = !isPlaceholderProfileName(rawName) ? rawName : bare;
+  return { name: nameOut, handle: bare.length === 0 ? '' : `@${bare}` };
 }
 
 /** The display fields a fetched profile contributes. */
@@ -290,7 +312,7 @@ export function accountProfileName(
   handle: string,
 ): { name: string; username: string } {
   const display = normalizeProfileDisplay(displayName, handle);
-  return { name: display.name, username: profileHandleSlug(handle) || display.handle };
+  return { name: display.name, username: profileHandleSlug(handle) };
 }
 
 /**

@@ -867,29 +867,17 @@ tests/onboarding*.test.tsx tests/timeline-*.test.ts*` **408 pass**。
   （`freenet-handle.test.ts` 22 pass）。実ノードの WS に `putHandleInstance` を通す経路、とくに
   容器の `codeHash: []`（ノードがコードから再計算する前提）は実機確認が残っている。
 
-### 10.13.1 起動時の再 claim（回転した claim の修復・2026-12-24）
+### 10.13.1 起動時の自動 claim は行わない（2026-12-27 廃止）
 
-上限 24B への変更で instance id が回転すると、既存ユーザーの claim は新コントラクトでは
-**未 claim** に戻る。しかも再 claim する経路が無かった（claim は onboarding 作成時と
-プロフィール rename 時だけ、しかも username 未変更の rename はスキップ）。Home の起動時に
-一度だけ修復する:
+起動時の自動 reclaim（旧 `handle-reclaim.ts`）は撤去した。自動採番 ID でも旧派生 ID でも
+毎起動 claim を走らせる複雑さは不要で、自動 claim は古い派生 username（`yoshia_kefasu`）を
+再 claim してしまう。handle の正はプロフィール契約だけで、claim はオーナーがプロフィール
+保存時に明示的に行う経路（`ProfileDashboard.saveProfile`）のみ維持する。
 
-- `apps/web/src/features/player/profile/handle-reclaim.ts`（新規）: `reclaimProfileHandle` /
-  `reclaimProfileHandleOnce`。**解錠済みの identity があるときだけ**、保存済み
-  `profile.username` の ownership を 1 回 GET し、未 claim（`null` = 未保存 or 読めず、
-  または `claimed: false` = release 済み）なら `claimFreenetHandle` を実行する。
-  **他人が claimed なら claim せず `handle_taken_on_startup` を trace するだけ**（トーストなし、
-  既存の表示はそのまま）。未解錠／runtime 無し／非正準 handle は `handle_reclaim_skipped`、
-  claim 失敗・IPC 例外は `handle_reclaim_failed`（throw しない）。1 セッション 1 回・
-  in-flight 共有（`adoptSavedDiscordAvatarOnce` と同じ流儀）。**skip は記憶しない**ので、
-  セッション途中で解錠すればリロード無しに再試行される。
-- `apps/web/src/components/home/TimelineFeed.tsx`: 既存の avatar 移行の隣で
-  `void reclaimProfileHandleOnce()`。
-- `apps/web/tests/profile-handle-reclaim.test.ts`（新規・**11 pass**）: 未 claim／release 済みは
-  claim、他人 claim は trace のみ、自 claim は書込なし、locked／offline は何もしない、
-  throw は `failed`、1 セッション 1 回、skip 後の再試行。
-- i18n（ja/en/id）: ハンドル上限の文言を「24文字」→「**24バイト**」（正準は ASCII のみなので
-  実体はバイト上限）。
+旧 device-local pin（localStorage `entei.freenet.identity-handle.v1`）は
+`migrateLegacyIdentityHandlePin` が起動時 hydration で一度だけ読み、この identity のもので
+あればローカル username キャッシュへ移して旧キーを削除する。プロフィール契約が空でローカル
+username が表示名由来の旧派生値の場合は、その値を publish せず自動採番 ID へ置き換える。
 
 ### 10.14 実装記録（⑤ identity バックアップ＝Discord キーの暗号化 identity・2026-12-24）
 
@@ -1408,4 +1396,4 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 
 #### 10.16.8 Web 配線の現状
 
-`apps/web/src/features/timeline/person-bundle.ts`（純粋ルール＋契約クライアント）と `person-bundle-runtime.ts`（IPC/localStorage/WS グルー）で Web 側を「人の箱＝正」に配線済み。契約クライアントは既存 `FreenetProfileClient` の直列化・fail-soft WS トランスポートに汎用 `getState`/`publishState` を足して再利用し、instance id は `freenet_person_instance_id`、署名は `freenet_person_sign_bundle`（JS は payload を組まない、`bundle_version = max(契約側, ローカル既知) + 1`、GET 失敗や契約 state 不正時は publish を諦めて次回再試行）。取得は解錠時（`OnboardingApp`）と Home mount/identity 到着時（`TimelineFeed`）に自動実行し、検証済み bundle を反映する: profile は `applyHydratedLocalProfile` の hydrate 経路（未公開のローカル編集があればスキップ）＋ identity handle の再 pin、**箱はプロフィールの正ではない**（プロフィール契約が唯一の正で、箱の `handle`/`profile` は後方互換のミラー書き込みのみ。反映時は likes/posts だけを採用し、ローカルプロフィールをプロフィール契約へミラー publish する）。likes は箱の `bundle_version`/`updated_at`/`pubkey`/`sig` を流用した LikeSet として `adoptLikeSets`、posts は `freenetPostToTimelinePost` 経由で `adoptRemotePosts` にマージ。公開はプロフィール保存成功（`publishLocalProfileToFreenet`）、いいね publish/legacy 移行成功、投稿/返信 publish 成功の各フックから呼び、ローカル現在値（profile、likedIds/own LikeSet、自分の署名済み投稿（localStorage `entei.freenet.own-signed-posts.v1` に記録した wire post）、handle、discord_id、identity_backup）を1つの箱にまとめて署名・publish する（既存の profile/timeline v3 契約への publish は索引ミラーとして残置）。すべての失敗は trace（area `profile`、event `person_bundle_*`）のみの fail-soft で、既存動作を壊さない。`apps/web/tests/person-bundle.test.ts` が encode/decode・版規則・GET→反映・署名引数一致・GET 失敗時の publish 中止・fail-soft・クライアントをカバーする。**未確認**: 実ノード WS 経由の実契約 E2E（モック/スクリプト接続のみ）と、複数端末間での箱→索引ミラーの実挙動。
+`apps/web/src/features/timeline/person-bundle.ts`（純粋ルール＋契約クライアント）と `person-bundle-runtime.ts`（IPC/localStorage/WS グルー）で Web 側の人の箱（likes/posts/identity_backup/discord_id のミラー）を配線済み。契約クライアントは既存 `FreenetProfileClient` の直列化・fail-soft WS トランスポートに汎用 `getState`/`publishState` を足して再利用し、instance id は `freenet_person_instance_id`、署名は `freenet_person_sign_bundle`（JS は payload を組まない、`bundle_version = max(契約側, ローカル既知) + 1`、GET 失敗や契約 state 不正時は publish を諦めて次回再試行）。取得は解錠時（`OnboardingApp`）と Home mount/identity 到着時（`TimelineFeed`）に自動実行し、検証済み bundle を反映する: **箱はプロフィールの正ではない**（プロフィール契約が唯一の正で、箱の `handle`/`profile` は後方互換のミラー書き込みのみ。反映時は likes/posts だけを採用し、profile 契約への自動 publish は行わない — 書き込みはローカル編集時のみ）。likes は箱の `bundle_version`/`updated_at`/`pubkey`/`sig` を流用した LikeSet として `adoptLikeSets`、posts は `freenetPostToTimelinePost` 経由で `adoptRemotePosts` にマージ。公開はプロフィール保存成功（`publishLocalProfileToFreenet`）、いいね publish/legacy 移行成功、投稿/返信 publish 成功の各フックから呼び、ローカル現在値（profile、likedIds/own LikeSet、自分の署名済み投稿（localStorage `entei.freenet.own-signed-posts.v1` に記録した wire post）、handle、discord_id、identity_backup）を1つの箱にまとめて署名・publish する（既存の profile/timeline v3 契約への publish は索引ミラーとして残置）。すべての失敗は trace（area `profile`、event `person_bundle_*`）のみの fail-soft で、既存動作を壊さない。`apps/web/tests/person-bundle.test.ts` が encode/decode・版規則・GET→反映・署名引数一致・GET 失敗時の publish 中止・fail-soft・クライアントをカバーする。**未確認**: 実ノード WS 経由の実契約 E2E（モック/スクリプト接続のみ）と、複数端末間での箱→索引ミラーの実挙動。

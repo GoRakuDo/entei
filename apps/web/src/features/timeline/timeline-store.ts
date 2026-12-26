@@ -68,8 +68,11 @@ export function rememberLocalAuthorId(rowId: string, authorId: string): void {
   }
 }
 
-function localAuthorIdFor(rowId: string): string | undefined {
-  return readLocalAuthorIdMap()[rowId];
+function localAuthorIdFor(
+  rowId: string,
+  authorIds: Readonly<Record<string, string>>,
+): string | undefined {
+  return authorIds[rowId];
 }
 
 /** Current schema version. Bump when the persisted shape changes. */
@@ -811,8 +814,11 @@ export async function writeLikedIdsDb(ids: readonly string[]): Promise<boolean> 
 }
 
 /** SQLite post row → the web feed's post shape. */
-function dbRowToWebPost(row: DbTimelinePost): TimelinePost {
-  const authorId = localAuthorIdFor(row.id);
+function dbRowToWebPost(
+  row: DbTimelinePost,
+  authorIds: Readonly<Record<string, string>>,
+): TimelinePost {
+  const authorId = localAuthorIdFor(row.id, authorIds);
   return {
     id: row.id,
     authorName: row.authorName,
@@ -825,8 +831,11 @@ function dbRowToWebPost(row: DbTimelinePost): TimelinePost {
 }
 
 /** SQLite reply row → the web feed's comment shape. */
-function dbRowToWebComment(row: DbTimelinePost): TimelineComment {
-  const authorId = localAuthorIdFor(row.id);
+function dbRowToWebComment(
+  row: DbTimelinePost,
+  authorIds: Readonly<Record<string, string>>,
+): TimelineComment {
+  const authorId = localAuthorIdFor(row.id, authorIds);
   return {
     id: row.id,
     postId: row.parentId ?? '',
@@ -878,15 +887,20 @@ export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
     // read, so a freshly migrated database is visible immediately.
     await ensureDatabaseMigrated();
     const topRows = await dbGetTimelinePosts({ limit: 200 });
+    // Read the local row → authorId map ONCE for the whole load (per-row
+    // localStorage parsing would cost one JSON parse per row).
+    const localAuthorIds = readLocalAuthorIdMap();
     const posts: TimelinePost[] = [];
     const comments: TimelineComment[] = [];
     for (const row of topRows) {
-      posts.push(dbRowToWebPost(row));
+      posts.push(dbRowToWebPost(row, localAuthorIds));
       const replies = await dbGetTimelinePosts({
         parentId: row.id,
         limit: 200,
       });
-      for (const reply of replies) comments.push(dbRowToWebComment(reply));
+      for (const reply of replies) {
+        comments.push(dbRowToWebComment(reply, localAuthorIds));
+      }
     }
     const likedIds = await loadLikedIds();
     // Replies to remote posts have no SQLite row to hang a parent_id on (the
@@ -952,7 +966,7 @@ export async function createPostDb(
     // The SQLite row has no author_id column: keep the identity tag locally so
     // a DB read-back still knows this row is ours.
     if (author.authorId !== undefined) rememberLocalAuthorId(row.id, author.authorId);
-    return dbRowToWebPost(row);
+    return dbRowToWebPost(row, readLocalAuthorIdMap());
   } catch {
     return null;
   }
@@ -977,7 +991,7 @@ export async function createReplyDb(
       parentId: postId,
     });
     if (author.authorId !== undefined) rememberLocalAuthorId(row.id, author.authorId);
-    return dbRowToWebComment(row);
+    return dbRowToWebComment(row, readLocalAuthorIdMap());
   } catch {
     return null;
   }

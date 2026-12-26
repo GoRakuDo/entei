@@ -49,8 +49,11 @@ import {
   localAvatarEditedAt,
   markLocalAvatarEdited,
   markLocalProfileSynced,
+  migrateLegacyIdentityHandlePin,
+  normalizeProfileUsername,
   notifyProfileChanged,
   readLocalProfile,
+  replaceLegacyDerivedUsername,
 } from '@/features/player/profile/profile-store';
 import {
   FreenetProfileClient,
@@ -60,6 +63,7 @@ import {
   parseFreenetProfile,
   publishOwnProfile,
   resolveFeedProfiles,
+  resolvePublishHandle,
   type CachedFreenetProfile,
   type FreenetProfile,
   type ProfileDisplay,
@@ -609,6 +613,15 @@ async function hydrateLocalProfileFromFreenetNow(
       authorId !== undefined
         ? authorId
         : ((await fetchFreenetIdentityStatus())?.authorId ?? null);
+    // One-time migration of the retired device-local handle pin
+    // (`entei.freenet.identity-handle.v1`): the old build kept the real handle
+    // there while the local profile cache held a legacy derived slug. Adopt it
+    // into the cache (and delete the old key) before anything reads the cache.
+    if (migrateLegacyIdentityHandlePin(resolvedAuthorId) !== null) {
+      trace('profile', 'freenet_profile_legacy_handle_migrated', {
+        authorId: resolvedAuthorId,
+      });
+    }
     // Unpublished local edits win over a cache-first account value: try to
     // publish them once instead of rolling them back.
     if (hasUnpublishedLocalProfileChanges()) {
@@ -620,7 +633,7 @@ async function hydrateLocalProfileFromFreenetNow(
         return false;
       }
     }
-    return await hydrateOwnLocalProfile({
+    const hydrated = await hydrateOwnLocalProfile({
       readOwnAuthorId: async () => resolvedAuthorId,
       resolveOwnDisplay: async (id) => {
         const display = (await loadFeedProfiles([id])).get(id) ?? null;
@@ -645,6 +658,15 @@ async function hydrateLocalProfileFromFreenetNow(
       bundledAvatar: () => createInitialProfile().avatar,
       trace: (event, data) => trace('profile', event, data ?? {}),
     });
+    // The profile contract carries no handle: a legacy display-name-derived
+    // local username is not a handle and must not stay the displayed/published
+    // one — fall back to the automatic profile ID.
+    if (!hydrated && replaceLegacyDerivedUsername() !== null) {
+      trace('profile', 'freenet_profile_legacy_username_replaced', {
+        authorId: resolvedAuthorId,
+      });
+    }
+    return hydrated;
   } catch {
     return false;
   }
@@ -727,6 +749,33 @@ export function publishLocalProfileToFreenet(
   return run;
 }
 
+/**
+ * The handle a local save publishes with: the profile contract's cached handle
+ * wins; otherwise the pure `resolvePublishHandle` rule (a legacy derived local
+ * username is replaced by the automatic profile ID).
+ */
+async function publishHandleFor(profile: {
+  name: string;
+  username?: string;
+}): Promise<string> {
+  let contractHandle: string | null = null;
+  try {
+    const authorId = (await fetchFreenetIdentityStatus())?.authorId ?? null;
+    if (authorId !== null) {
+      contractHandle =
+        (await readCachedProfiles([authorId])).get(authorId)?.handle ?? null;
+    }
+  } catch {
+    contractHandle = null;
+  }
+  return resolvePublishHandle(
+    profile.name,
+    profile.username ?? '',
+    contractHandle,
+    deriveAutoProfileUsername(),
+  );
+}
+
 async function publishProfileNow(
   profile: {
     name: string;
@@ -736,7 +785,6 @@ async function publishProfileNow(
   },
   publicAvatar?: string,
 ): Promise<PublishOwnProfileOutcome> {
-  const username = profile.username?.trim() ?? '';
   return publishOwnProfile(
     {
       name: profile.name,
@@ -744,8 +792,7 @@ async function publishProfileNow(
       // An empty string means "publish without a picture": `publicAvatarPayload`
       // then yields no bytes instead of shipping something over the cap.
       avatar: publicAvatar ?? profile.avatar,
-      handle:
-        username.length > 0 ? `@${username}` : `@${deriveAutoProfileUsername()}`,
+      handle: await publishHandleFor(profile),
     },
     {
       fetchStatus: fetchFreenetIdentityStatus,

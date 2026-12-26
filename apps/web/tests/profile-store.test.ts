@@ -17,14 +17,18 @@ import {
   isAutoProfileId,
   isPlaceholderProfileName,
   loadLocalProfile,
+  LEGACY_IDENTITY_HANDLE_STORAGE_KEY,
+  isLegacyDerivedUsername,
   localAvatarEditedAt,
   markLocalAvatarEdited,
   markLocalProfileDirty,
   markLocalProfileSynced,
+  migrateLegacyIdentityHandlePin,
   normalizeProfileUsername,
   profileToDb,
   readActiveAutoProfileUsername,
   readLocalProfile,
+  replaceLegacyDerivedUsername,
   reserveAutoProfileUsername,
   restoreLocalProfile,
   setLocalProfileAvatar,
@@ -408,5 +412,80 @@ describe('profile username', () => {
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }
+  });
+});
+
+describe('legacy identity handle pin migration (one-time)', () => {
+  function seedPin(authorId: string, handle: string): void {
+    localStorage.setItem(
+      LEGACY_IDENTITY_HANDLE_STORAGE_KEY,
+      JSON.stringify({ authorId, handle }),
+    );
+  }
+
+  it('adopts the old pin handle into the local profile cache and deletes the old key', () => {
+    // The real-device shape: legacy derived local username `yoshia_kefasu`,
+    // old pin holding `@yosiakefas`.
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    seedPin('SELF', '@yosiakefas');
+
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBe('yosiakefas');
+    const profile = readLocalProfile();
+    expect(profile.username).toBe('yosiakefas');
+    expect(profile.name).toBe('Yoshia Kefasu');
+    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).toBeNull();
+    // One-time: the key is gone, a second call is a no-op.
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
+    expect(readLocalProfile().username).toBe('yosiakefas');
+  });
+
+  it('leaves a pin belonging to another identity untouched', () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    seedPin('OTHER', '@someone_else');
+
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
+    expect(readLocalProfile().username).toBe('yoshia_kefasu');
+    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).not.toBeNull();
+  });
+
+  it('is a no-op without a pin, an identity or a readable payload', () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
+    expect(migrateLegacyIdentityHandlePin(null)).toBeNull();
+
+    localStorage.setItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY, '{bad');
+    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
+    expect(readLocalProfile().username).toBe('yoshia_kefasu');
+  });
+});
+
+describe('legacy derived username fallback', () => {
+  it('recognises only the display-name slug (never an auto ID or a chosen handle)', () => {
+    expect(isLegacyDerivedUsername('Yoshia Kefasu', 'yoshia_kefasu')).toBe(true);
+    expect(isLegacyDerivedUsername('Yoshia Kefasu', 'yosiakefas')).toBe(false);
+    expect(isLegacyDerivedUsername('Yoshia Kefasu', '20261226.000123')).toBe(false);
+  });
+
+  it('replaces a legacy derived username with the automatic profile ID when the contract has no handle', () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    markLocalProfileSynced(readLocalProfile());
+
+    const replaced = replaceLegacyDerivedUsername();
+
+    expect(replaced).not.toBeNull();
+    expect(isAutoProfileId(readLocalProfile().username)).toBe(true);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+  });
+
+  it('keeps a non-derived username and never touches unpublished edits', () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yosiakefas');
+    markLocalProfileSynced(readLocalProfile());
+    expect(replaceLegacyDerivedUsername()).toBeNull();
+    expect(readLocalProfile().username).toBe('yosiakefas');
+
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    markLocalProfileDirty();
+    expect(replaceLegacyDerivedUsername()).toBeNull();
+    expect(readLocalProfile().username).toBe('yoshia_kefasu');
   });
 });

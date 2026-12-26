@@ -39,6 +39,7 @@ import {
 import {
   PROFILE_AVATAR_MAX_BYTES,
   PROFILE_BIO_MAX_LENGTH,
+  PROFILE_CHANGED_EVENT,
   getProfileAvatarDataUrlBytes,
   hasUnpublishedLocalProfileChanges,
   loadLocalProfile,
@@ -971,6 +972,29 @@ export default function ProfileDashboard() {
       cancelled = true;
     };
   }, []);
+
+  // The profile contract is the only handle source: re-resolve the own contract
+  // display whenever the local profile changes (a save announces itself, and a
+  // completed publish announces success with the same event), so the header
+  // never keeps a stale resolved display over the saved value.
+  useEffect(() => {
+    const authorId = ownAuthorId;
+    if (authorId === null) return;
+    let cancelled = false;
+    const refresh = () => {
+      setOwnContractDisplay(null);
+      void loadFeedProfiles([authorId])
+        .then((resolved) => {
+          if (!cancelled) setOwnContractDisplay(resolved.get(authorId) ?? null);
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener(PROFILE_CHANGED_EVENT, refresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(PROFILE_CHANGED_EVENT, refresh);
+    };
+  }, [ownAuthorId]);
 
   useEffect(() => {
     const handler = (event: Event) => {

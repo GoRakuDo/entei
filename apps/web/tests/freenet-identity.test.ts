@@ -336,6 +336,13 @@ describe('signFreenetPost', () => {
     expect(signed?.handle).toBe('@renamed');
   });
 
+  it('refuses to sign a blank handle', async () => {
+    installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
+    expect(
+      await signFreenetPost({ created_at: 1, handle: '   ', message: 'm' }),
+    ).toBeNull();
+  });
+
   it('returns null when the signed post is incomplete (old wire shape)', async () => {
     installTauri({
       freenet_timeline_sign_post: () => {

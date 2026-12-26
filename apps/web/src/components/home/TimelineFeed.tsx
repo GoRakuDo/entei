@@ -67,7 +67,6 @@ import {
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
 import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-avatar-migration';
-import { reclaimProfileHandleOnce } from '@/features/player/profile/handle-reclaim';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
 import { dispatchAppReady } from '@/features/boot/boot-cover';
@@ -610,12 +609,6 @@ export default function TimelineFeed({
       if (cancelled || avatar === null) return;
       setAuthor((current) => (current === null ? current : { ...current, avatar }));
     });
-    // One-time startup repair: a contract rebuild rotates the handle instance
-    // id, which leaves the profile's own claim behind in the OLD instance. The
-    // helper claims the saved handle again for the unlocked identity, never
-    // touches a handle another identity still holds, and runs at most once per
-    // session (no toast: everything it learns is traced).
-    void reclaimProfileHandleOnce();
     // Publish this device's Discord-keyed identity backup from Home.
     // Onboarding fires the publish and navigates away at once (a full page
     // load), so that detached request dies with the document — the backup was

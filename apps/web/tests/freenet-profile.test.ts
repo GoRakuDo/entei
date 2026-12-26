@@ -24,6 +24,7 @@ import {
   postDisplay,
   profileDisplayFrom,
   resolveAuthor,
+  resolvePublishHandle,
   publicAvatarPayload,
   publishOwnProfile,
   resolveFeedProfiles,
@@ -990,5 +991,33 @@ describe('caps', () => {
     // client shows up as a failing test rather than as silent rejections.
     expect(FREENET_PROFILE_MAX_AVATAR_BYTES).toBe(64 * 1024);
     expect(FREENET_PROFILE_CACHE_TTL_MS).toBeGreaterThan(0);
+  });
+});
+
+describe('resolvePublishHandle', () => {
+  it('uses the profile contract handle when present', () => {
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', 'yoshia_kefasu', '@yosiakefas', '20261226.000001'),
+    ).toBe('@yosiakefas');
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', '', 'yosiakefas', '20261226.000001'),
+    ).toBe('@yosiakefas');
+  });
+
+  it('never publishes a legacy display-name-derived username when the contract is empty', () => {
+    // `yoshia_kefasu` is the slug an old build derived from the display name:
+    // it is not a handle, so the automatic profile ID is published instead.
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', 'yoshia_kefasu', null, '20261226.000001'),
+    ).toBe('@20261226.000001');
+  });
+
+  it('keeps an explicitly chosen username when the contract is empty', () => {
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', 'yosiakefas', null, '20261226.000001'),
+    ).toBe('@yosiakefas');
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', '20261226.000001', null, '20261226.000001'),
+    ).toBe('@20261226.000001');
   });
 });

@@ -38,10 +38,8 @@ import {
   parseSignedFreenetPost,
   type FreenetPost,
 } from './freenet-timeline';
-import { normalizeProfileDisplay, publicAvatarPayload } from './freenet-profile';
+import { publicAvatarPayload } from './freenet-profile';
 import {
-  loadFeedProfiles,
-  publishLocalProfileSafely,
   serializeProfileSync,
   setProfilePublishedHook,
 } from './freenet-profile-runtime';
@@ -447,42 +445,11 @@ setProfilePublishedHook(() => {
 /* ------------------------------------------------------------------------ */
 
 /**
- * Mirror the local profile (which follows the profile contract) into the
- * profile contract after a person-box apply. The box is a legacy mirror and
- * never a profile source; this only keeps the profile contract's record at the
- * value the local app already shows. Publishes only when the profile contract's
- * cached row disagrees with the local profile (handle / display name).
- */
-async function mirrorLocalProfileToProfileContract(
-  authorId: string,
-): Promise<void> {
-  try {
-    const profile = readLocalProfile();
-    if (profile.username.length === 0) return;
-    const current = (await loadFeedProfiles([authorId])).get(authorId);
-    const local = normalizeProfileDisplay(profile.name, `@${profile.username}`);
-    if (
-      current !== undefined &&
-      current.name === local.name &&
-      current.handle === local.handle
-    ) {
-      return;
-    }
-    await publishLocalProfileSafely();
-  } catch (error) {
-    trace('profile', 'person_bundle_profile_mirror_failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
-
-/**
  * GET this identity's person box and reflect it locally: likes → reflection-only
- * view, posts → the caller's remote feed. The bundle is NOT a profile source:
- * the profile contract stays authoritative and the local profile is mirrored
- * back into it after a successful apply (see `mirrorLocalProfileToProfileContract`).
- * Returns `null` when there is nothing to apply (no identity, locked, offline,
- * unpublished, invalid). Never throws.
+ * view, posts → the caller's remote feed. The bundle is NOT a profile source
+ * and never writes the profile contract (the profile contract is authoritative;
+ * only a local profile edit publishes it). Returns `null` when there is nothing
+ * to apply (no identity, locked, offline, unpublished, invalid). Never throws.
  *
  * `authorId` may be passed when the caller already resolved the identity status.
  */
@@ -530,12 +497,6 @@ export async function syncOwnPersonBundle(
       // A stale bundle returns `likes: null`; never adopt its likes either.
       if (applied.likes !== null) {
         noteOwnLikedPostIds(applied.likes.liked_post_ids, resolvedAuthorId);
-      }
-      // The box is NOT a profile source: after applying its likes/posts, mirror
-      // the local profile (which follows the profile contract) back into the
-      // profile contract so the two contracts stay at one value.
-      if (!applied.stale) {
-        void mirrorLocalProfileToProfileContract(resolvedAuthorId);
       }
       return applied;
     } catch (error) {

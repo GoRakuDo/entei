@@ -111,6 +111,8 @@ beforeEach(() => {
     pubkeyHex: 'aa'.repeat(38),
     profileContractId: null,
   }));
+  profileRuntime.hydrateLocalProfileFromFreenet.mockImplementation(async () => false);
+  profileRuntime.loadFeedProfiles.mockImplementation(async () => new Map());
 });
 
 afterEach(() => {
@@ -165,6 +167,37 @@ describe('profile editor — general user (locked automatic ID)', () => {
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('re-resolves the contract display after a save instead of keeping the mount-time display', async () => {
+    seedProfile('yoshia_kefasu');
+    let calls = 0;
+    profileRuntime.loadFeedProfiles.mockImplementation(async (authorIds: readonly string[]) => {
+      calls += 1;
+      if (calls === 1) {
+        // The mount-time contract row still carries the OLD handle.
+        return new Map(
+          authorIds.map((id) => [id, { name: 'Old Contract Name', handle: '@old_contract' }]),
+        );
+      }
+      const current = readLocalProfile();
+      return new Map(
+        authorIds.map((id) => [id, { name: current.name, handle: `@${current.username}` }]),
+      );
+    });
+    render(<ProfileDashboard />);
+    await waitFor(() => expect(screen.getByText('@old_contract')).toBeInTheDocument());
+
+    openEditor();
+    fireEvent.change(screen.getByLabelText('名前'), { target: { value: 'Renamed Person' } });
+    clickSave();
+
+    await waitFor(() => {
+      expect(screen.getByText('@yoshia_kefasu')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Renamed Person' })).toBeInTheDocument();
+    });
+    expect(screen.queryByText('@old_contract')).toBeNull();
+    expect(calls).toBeGreaterThan(1);
   });
 
   it('keeps the automatic profile ID when saving a new user profile', async () => {

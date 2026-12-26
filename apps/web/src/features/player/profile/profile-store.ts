@@ -586,6 +586,103 @@ export function applyHydratedLocalProfile(update: {
   return next;
 }
 
+/**
+ * Retired device-local handle pin key (pre profile-contract-as-source builds).
+ * Read ONCE by `migrateLegacyIdentityHandlePin`; never written again.
+ */
+export const LEGACY_IDENTITY_HANDLE_STORAGE_KEY = 'entei.freenet.identity-handle.v1';
+
+/**
+ * Whether `username` is the slug an older build DERIVED from the display name
+ * (`Yoshia Kefasu` → `yoshia_kefasu`). Such a value is not a handle the reader
+ * ever claimed — it must never be published or claimed as one.
+ */
+export function isLegacyDerivedUsername(name: string, username: string): boolean {
+  const slug = normalizeProfileUsername(username);
+  if (slug.length === 0 || isAutoProfileId(slug)) return false;
+  const derived = normalizeProfileUsername(name);
+  return derived.length > 0 && slug === derived;
+}
+
+/**
+ * Mirror an authoritative `@username` (the profile contract's handle) into the
+ * local profile cache. Only the username changes; the unpublished-edits marker
+ * is NOT set (this is not a local edit). Returns the updated profile, or `null`
+ * when there was nothing to sync.
+ */
+export function syncLocalProfileUsername(username: string): LocalProfile | null {
+  const slug = normalizeProfileUsername(username);
+  if (slug.length === 0) return null;
+  const current = readCachedProfile();
+  if (current === null || current.username === slug) return null;
+  const next: LocalProfile = { ...current, username: slug };
+  writeLocalProfile(next);
+  return next;
+}
+
+/**
+ * One-time migration of the retired handle pin into the local profile cache.
+ *
+ * The old build kept `{ authorId, handle }` under
+ * `entei.freenet.identity-handle.v1`. The profile contract is the only handle
+ * source now, so when the pin belongs to THIS identity and names a different
+ * handle than the local profile cache, the cache adopts it (the next profile
+ * contract publish carries it) and the legacy key is deleted. A pin belonging
+ * to another identity is left untouched (that identity may still migrate it).
+ *
+ * Returns the adopted username slug, or `null` when nothing changed.
+ */
+export function migrateLegacyIdentityHandlePin(
+  authorId: string | null,
+): string | null {
+  if (authorId === null || authorId.length === 0) return null;
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (raw === null) return null;
+  let stored: { authorId?: unknown; handle?: unknown };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    stored = parsed as { authorId?: unknown; handle?: unknown };
+  } catch {
+    return null;
+  }
+  if (typeof stored.authorId !== 'string' || stored.authorId !== authorId) {
+    return null;
+  }
+  // The pin belongs to this identity: retire the key whatever its value is.
+  try {
+    localStorage.removeItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY);
+  } catch {
+    // Storage unavailable: the value below still migrates this session.
+  }
+  const handle = typeof stored.handle === 'string' ? stored.handle : '';
+  const synced = syncLocalProfileUsername(handle);
+  return synced?.username ?? null;
+}
+
+/**
+ * Replace a legacy display-name-derived local username with the automatic
+ * profile ID. Used when the profile contract holds no handle: the derived slug
+ * is not a handle, so it must not remain the published/displayed one.
+ */
+export function replaceLegacyDerivedUsername(): LocalProfile | null {
+  if (hasUnpublishedLocalProfileChanges()) return null;
+  const current = readCachedProfile();
+  if (current === null) return null;
+  if (!isLegacyDerivedUsername(current.name, current.username)) return null;
+  const next: LocalProfile = {
+    ...current,
+    username: deriveAutoProfileUsername(),
+  };
+  writeLocalProfile(next);
+  return next;
+}
+
 function writeAvatarEditedAt(now: number): void {
   try {
     if (now > 0) {
