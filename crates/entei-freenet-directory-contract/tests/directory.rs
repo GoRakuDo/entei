@@ -141,30 +141,64 @@ fn the_root_admin_id_is_a_valid_identity_id() {
 }
 
 #[test]
-fn the_authorization_rule_pins_root_on_first_publish_and_admits_listed_admins_after() {
-    // First publish: only the root admin.
-    assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID));
-    assert!(!directory_update_is_authorized(None, &id_of(SEED_A)));
-    assert!(!directory_update_is_authorized(None, &id_of(SEED_B)));
+fn the_authorization_rule_requires_a_self_listing_signer_with_root_on_first_publish() {
+    let root = vec![ROOT_ADMIN_ID.to_string()];
+    let root_a = vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)];
+    let root_b = vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_B)];
+
+    // First publish: signer lists itself AND root is present.
+    assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID, &root));
+    assert!(directory_update_is_authorized(
+        None,
+        &id_of(SEED_A),
+        &root_a
+    ));
+    assert!(directory_update_is_authorized(
+        None,
+        &id_of(SEED_B),
+        &root_b
+    ));
+    // Signer not listed in its own candidate admins: refused.
+    assert!(!directory_update_is_authorized(
+        None,
+        &id_of(SEED_A),
+        &root_b
+    ));
+    assert!(!directory_update_is_authorized(None, &id_of(SEED_A), &root));
+    // Root missing from candidate admins: refused even for root itself.
+    assert!(!directory_update_is_authorized(
+        None,
+        &id_of(SEED_A),
+        &[id_of(SEED_A)]
+    ));
+    assert!(!directory_update_is_authorized(
+        None,
+        ROOT_ADMIN_ID,
+        &[id_of(SEED_A)]
+    ));
 
     // Afterwards: anyone listed in the stored state's admins (root is always
     // listed there, so root stays authorized).
     let current = directory(1); // admins = [ROOT, A]
     assert!(directory_update_is_authorized(
         Some(&current),
-        ROOT_ADMIN_ID
+        ROOT_ADMIN_ID,
+        &root
     ));
     assert!(directory_update_is_authorized(
         Some(&current),
-        &id_of(SEED_A)
+        &id_of(SEED_A),
+        &root
     ));
     assert!(!directory_update_is_authorized(
         Some(&current),
-        &id_of(SEED_B)
+        &id_of(SEED_B),
+        &root
     ));
     assert!(!directory_update_is_authorized(
         Some(&current),
-        &id_of(SEED_C)
+        &id_of(SEED_C),
+        &root_a
     ));
 }
 
@@ -440,24 +474,28 @@ fn oversized_raw_state_and_payloads_are_rejected_before_parsing() {
 /* ------------------------------------------------------------------------ */
 
 #[test]
-fn a_non_root_first_publish_is_rejected() {
-    // A's state is structurally + signature valid, but the first publish must
-    // be signed by the pinned ROOT_ADMIN_ID.
-    let state = directory(1);
+fn the_first_publish_accepts_a_self_listing_signer_with_root_and_rejects_others() {
+    // Non-root signer A listing itself and root: accepted (a fresh node
+    // starting from null must accept a co-admin's later version).
+    let state = directory(1); // signed by A, admins = [ROOT, A]
     assert!(directory_is_valid(&state));
-    assert!(update(None, &[], vec![delta_of(&state)]).is_err());
-    // Even a state listing root in admins (signed by A) cannot seed.
-    assert!(update(
-        None,
-        &[],
-        vec![delta_of(&sign_with(
-            SEED_B,
-            unsigned(SEED_B, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_B)]),
-        ))]
-    )
-    .is_err());
-    // Root itself is authorized by the rule (signature layer separately).
-    assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID));
+    let out = update(None, &[], vec![delta_of(&state)]).expect("first publish must be accepted");
+    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    assert_eq!(parsed, state);
+
+    // Signer B not listing itself (admins = [ROOT, A]): refused.
+    let not_self = sign_with(
+        SEED_B,
+        unsigned(SEED_B, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]),
+    );
+    assert!(directory_is_valid(&not_self));
+    assert!(update(None, &[], vec![delta_of(&not_self)]).is_err());
+
+    // Signer listing itself but without root: the candidate is invalid on its
+    // own (root can never be dropped) and refused.
+    let no_root = sign_with(SEED_B, unsigned(SEED_B, 1, vec![id_of(SEED_B)]));
+    assert!(!directory_is_valid(&no_root));
+    assert!(update(None, &[], vec![delta_of(&no_root)]).is_err());
 }
 
 #[test]
@@ -730,7 +768,7 @@ fn the_wasm_artifact_derives_the_documented_root_instance_id() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         directory_instance_id(&code_hash[..], &[]),
-        "AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp"
+        "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2"
     );
 }
 

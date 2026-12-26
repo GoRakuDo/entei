@@ -34,9 +34,12 @@
 //!
 //! Update rule (`update_state`):
 //!
-//! - **first publish** (stored state is `null` / empty): the signer MUST be
-//!   [`ROOT_ADMIN_ID`] and `admins` must include it; the rest of `admins` is
-//!   free.
+//! - **first publish** (stored state is `null` / empty): the candidate is
+//!   accepted if its signer (`identity_id(pubkey)`) lists itself in `admins`
+//!   AND `admins` contains [`ROOT_ADMIN_ID`] (the fields check also requires
+//!   root). A squatter can never drop the root, the root can always overwrite
+//!   later, and a fresh node starting from `null` accepts a co-admin's later
+//!   version.
 //! - **afterwards**: a candidate is accepted only if its signer
 //!   (`identity_id(pubkey)`) is in the `admins` of the state being replaced.
 //!   `admins` must still contain [`ROOT_ADMIN_ID`] (fields check), so the root
@@ -101,7 +104,8 @@ pub const MAX_ADMINS: usize = 8;
 /// key on the owner's device.
 ///
 /// Every valid `admins` list MUST contain this id, and the first publish must
-/// be signed by it. It can never be removed from `admins`.
+/// list a signer that is itself an admin of the state it publishes. It can
+/// never be removed from `admins`.
 pub const ROOT_ADMIN_ID: &str = "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr";
 
 /// Upper bound on the serialized state, in bytes (fail-closed).
@@ -410,13 +414,23 @@ pub fn directory_signer_id(state: &DirectoryState) -> Option<String> {
 
 /// The admin authorization rule for `update_state`:
 ///
-/// - `current == None` (first publish): only the pinned [`ROOT_ADMIN_ID`] may
-///   seed the instance;
+/// - `current == None` (first publish): the signer must list itself in
+///   `candidate_admins`, and `candidate_admins` must contain
+///   [`ROOT_ADMIN_ID`] (so a squatter can never drop the root; the root can
+///   always overwrite later, and a fresh node starting from `null` accepts a
+///   co-admin's later version);
 /// - `current == Some(state)`: the signer must be listed in that state's
 ///   `admins` (which always contains [`ROOT_ADMIN_ID`]).
-pub fn directory_update_is_authorized(current: Option<&DirectoryState>, signer: &str) -> bool {
+pub fn directory_update_is_authorized(
+    current: Option<&DirectoryState>,
+    signer: &str,
+    candidate_admins: &[String],
+) -> bool {
     match current {
-        None => signer == ROOT_ADMIN_ID,
+        None => {
+            candidate_admins.iter().any(|id| id == ROOT_ADMIN_ID)
+                && candidate_admins.iter().any(|id| id == signer)
+        }
         Some(current) => current.admins.iter().any(|id| id == signer),
     }
 }
@@ -579,13 +593,14 @@ impl ContractInterface for EnteiDirectoryContract {
                     let Some(signer) = directory_signer_id(&candidate) else {
                         return Err(ContractError::InvalidDelta);
                     };
-                    // First publish: only the pinned root admin may seed the
-                    // instance (a squatter can never take it over). Afterwards:
-                    // only a signer in the admins of the state being replaced
-                    // may rewrite it (admins rotate here). Root removal is
+                    // First publish: signer lists itself and root stays in
+                    // admins (so a fresh node accepts a co-admin's later
+                    // version, a squatter cannot drop root, and root can always
+                    // overwrite). Afterwards: only a signer in the admins of
+                    // the state being replaced may rewrite it. Root removal is
                     // impossible because `directory_is_valid` requires
                     // ROOT_ADMIN_ID in `admins`.
-                    if !directory_update_is_authorized(next.as_ref(), &signer) {
+                    if !directory_update_is_authorized(next.as_ref(), &signer, &candidate.admins) {
                         return Err(ContractError::InvalidDelta);
                     }
                     // Last-write-wins with a STRICT increase (same rule as the

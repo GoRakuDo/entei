@@ -34,14 +34,14 @@
 
 ## キーの導出と固定値
 
-- code hash: `Bz7At2r6CrKNUwEmVrnd3eVeBzFxwuR8n9DHvAv9nUGH`
+- code hash: `HF2JTR4bbmGWQUnR4mXCvTcLaVbgXd3jqyc2uzJGLgQt`
 - instance id は author ごとに違い、`base58(BLAKE3(code_hash ‖ parameters))`
   （parameters = author の生 32 バイト identity id）。
   - Rust 側実装: `crates/entei-freenet-presence-contract/src/lib.rs` の
     `presence_instance_id(code_hash, parameters)`。
   - テスト用 author（seed `[0x11; 32]` の identity id
     `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4`）の instance id:
-    `ALUpLw7ZrttvXn8bhiwsvtcrobp65G7G8HLEHdRvMiTn`。
+    `4GJtXkj24WaavvyVbaeQb8iWzjz8z9wSUqCrV8auLCtE`。
     テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author`
     がこの値と WASM をピン留めしている。
 

@@ -466,7 +466,7 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         presence_instance_id(&code_hash[..], &params_of(SEED_A)),
-        "ALUpLw7ZrttvXn8bhiwsvtcrobp65G7G8HLEHdRvMiTn"
+        "4GJtXkj24WaavvyVbaeQb8iWzjz8z9wSUqCrV8auLCtE"
     );
 }
 

@@ -28,8 +28,11 @@
   base58 にデコードできること・重複無し）を持ち、**常に `ROOT_ADMIN_ID` を含む**。
   root 自身の除去は拒否。root 以外の admin は追加/削除/入替が自由（融通維持）。
 - 更新規則（`update_state`）:
-  - **初回 publish**（保存 state が `null`／空）: 署名者が `ROOT_ADMIN_ID` で
-    あること（squatter は instance を取れない）。admins は root を含め自由。
+  - **初回 publish**（保存 state が `null`／空）: 候補の署名者が candidate の
+    `admins` に含まれ（自己掲載）、かつ `admins` に `ROOT_ADMIN_ID` が含まれる
+    こと（fields でも ROOT 必須）。squatter は ROOT を外せず乗っ取り不可、
+    ROOT は後から上書き可能で、null から始まる新規ノードでも co-admin の
+    後続版（v2 以降）を受理できる。
   - **以降**: candidate の署名者（`identity_id(pubkey)`）が、置き換え対象の
     state（保存済み state）の `admins` に含まれるときだけ受理。自分自身の
     admin 削除も可能（root は削除不可）。
@@ -53,15 +56,15 @@
 
 ## キーの導出と固定値
 
-- code hash: `HiaBeuVVUUR12m6AnwzpuD5SavRn66GNrambzVkkbvUL`
-- **root instance id（parameters 空）**: `AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp`
+- code hash: `7uaKZpCrgWF8kcdy8x2Fq1pKMuuEYbea7eGJ19ZNv9S8`
+- **root instance id（parameters 空）**: `6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2`
   - 導出: `base58(BLAKE3(code_hash ‖ parameters))`、parameters は空。
   - Rust 側実装: `crates/entei-freenet-directory-contract/src/lib.rs` の
     `directory_instance_id(code_hash, &[])`。
   - テスト `the_wasm_artifact_derives_the_documented_root_instance_id` が
     この固定値と WASM をピン留めしている。
 - `presence.code` に載せる presence コントラクトの code hash は
-  `Bz7At2r6CrKNUwEmVrnd3eVeBzFxwuR8n9DHvAv9nUGH`
+  `HF2JTR4bbmGWQUnR4mXCvTcLaVbgXd3jqyc2uzJGLgQt`
   （`crates/entei-freenet-presence-contract/wasm/README.md` 参照。presence は
   author ごとに parameters が違うため instance id ではなく code hash を指す）。
 
