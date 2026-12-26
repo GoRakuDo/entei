@@ -243,6 +243,10 @@ pub fn run() {
             // read an empty timeline. Idempotent (GET-success skips the PUT),
             // fail-soft (trace + `error` field, never blocks the UI).
             freenet_node::freenet_timeline_contract_put,
+            // Timeline shard instance id for an arbitrary shard label
+            // (base58(BLAKE3(code_hash ‖ parameters))); lets the web layer
+            // address shards beyond its pinned ""/"0"/"1" map.
+            freenet_node::freenet_timeline_shard_id,
             // Host the device identity's profile + person instances in the
             // RUNNING node after create/unlock (startup hosting only sees an
             // identity that already existed). Idempotent; web calls it from

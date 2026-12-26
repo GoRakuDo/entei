@@ -2275,9 +2275,17 @@ enum TimelineNetworkPutOutcome {
 /// the PUT. Never throws: a failure is logged to the trace journal and returned
 /// in the reply's `error` field so the UI is never blocked.
 #[tauri::command]
-pub async fn freenet_timeline_contract_put(app: AppHandle) -> serde_json::Value {
+pub async fn freenet_timeline_contract_put(
+    app: AppHandle,
+    label: Option<String>,
+) -> serde_json::Value {
+    // `label` is the shard label: None / empty = the default shard (empty
+    // parameters, the pinned `TIMELINE_CONTRACT_ID`), else the UTF-8 label
+    // bytes go on the wire as the contract `parameters`.
+    let parameters = timeline_shard_parameters(label.as_deref());
     #[cfg(not(entei_freenet_contract_wasm))]
     {
+        let _ = parameters;
         let reason =
             "entei_freenet_contract.wasm was absent at build time; see crates/entei-freenet-contract/wasm/README.md";
         report(
@@ -2296,17 +2304,21 @@ pub async fn freenet_timeline_contract_put(app: AppHandle) -> serde_json::Value 
 
     #[cfg(entei_freenet_contract_wasm)]
     {
-        match timeline_contract_put_over_ws().await {
+        let contract_id = timeline_contract_id(&parameters).unwrap_or_else(|| {
+            // Unreachable with the bundled WASM: derivation always yields an id.
+            TIMELINE_CONTRACT_ID.to_string()
+        });
+        match timeline_contract_put_over_ws(parameters, &contract_id).await {
             Ok(TimelineNetworkPutOutcome::AlreadyHosted) => {
                 report(
                     &app,
                     "timeline_contract_already_in_ring",
-                    serde_json::json!({ "contract_id": TIMELINE_CONTRACT_ID }),
+                    serde_json::json!({ "contract_id": contract_id }),
                 );
                 serde_json::json!({
                     "ok": true,
                     "skipped": true,
-                    "contract_id": TIMELINE_CONTRACT_ID,
+                    "contract_id": contract_id,
                     "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
                     "error": serde_json::Value::Null,
                 })
@@ -2333,7 +2345,7 @@ pub async fn freenet_timeline_contract_put(app: AppHandle) -> serde_json::Value 
                     &app,
                     "timeline_contract_network_put_failed",
                     serde_json::json!({
-                        "contract_id": TIMELINE_CONTRACT_ID,
+                        "contract_id": contract_id,
                         "error": error,
                         "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
                     }),
@@ -2341,7 +2353,7 @@ pub async fn freenet_timeline_contract_put(app: AppHandle) -> serde_json::Value 
                 serde_json::json!({
                     "ok": false,
                     "skipped": false,
-                    "contract_id": TIMELINE_CONTRACT_ID,
+                    "contract_id": contract_id,
                     "wasm_bytes": TIMELINE_CONTRACT_WASM.len(),
                     "error": error,
                 })
@@ -2350,16 +2362,62 @@ pub async fn freenet_timeline_contract_put(app: AppHandle) -> serde_json::Value 
     }
 }
 
+/// The contract `parameters` for a shard label: `None` or `""` is the default
+/// shard (empty parameters), any other label is its UTF-8 bytes.
+fn timeline_shard_parameters(label: Option<&str>) -> Vec<u8> {
+    match label {
+        None | Some("") => Vec::new(),
+        Some(label) => label.as_bytes().to_vec(),
+    }
+}
+
+/// The timeline contract instance id for shard `parameters`
+/// (`base58(BLAKE3(code_hash ‖ parameters))` via the node's own key type), or
+/// `None` when the timeline WASM was not bundled at build time.
+pub(crate) fn timeline_contract_id(parameters: &[u8]) -> Option<String> {
+    #[cfg(entei_freenet_contract_wasm)]
+    {
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+        let code = ContractCode::from(TIMELINE_CONTRACT_WASM.to_vec());
+        let id = ContractInstanceId::from_params_and_code(
+            Parameters::from(parameters.to_vec()),
+            code,
+        );
+        Some(id.to_string())
+    }
+    #[cfg(not(entei_freenet_contract_wasm))]
+    {
+        let _ = parameters;
+        None
+    }
+}
+
+/// The contract instance id for a timeline shard label.
+///
+/// Exists so the web layer can address shards beyond the pinned known map
+/// (`""` / `"0"` / `"1"`): JavaScript has no BLAKE3 nor the code hash of the
+/// WASM this binary embeds. `None` / empty label is the default shard. Returns
+/// an empty string only when the timeline WASM was not bundled at build time.
+#[tauri::command]
+pub fn freenet_timeline_shard_id(label: Option<String>) -> String {
+    let parameters = timeline_shard_parameters(label.as_deref());
+    timeline_contract_id(&parameters).unwrap_or_default()
+}
+
 /// The hosting decision for the timeline contract over the loopback client API.
 #[cfg(entei_freenet_contract_wasm)]
-async fn timeline_contract_put_over_ws() -> Result<TimelineNetworkPutOutcome, String> {
+async fn timeline_contract_put_over_ws(
+    parameters: Vec<u8>,
+    contract_id: &str,
+) -> Result<TimelineNetworkPutOutcome, String> {
     let wasm_bytes = TIMELINE_CONTRACT_WASM.len();
-    let skipped = put_unless_hosted(node_instance_is_hosted(TIMELINE_CONTRACT_ID), || {
+    let put_parameters = parameters.clone();
+    let skipped = put_unless_hosted(node_instance_is_hosted(contract_id), || {
         put_contract_over_ws(
             TIMELINE_CONTRACT_WASM.to_vec(),
-            Vec::new(),
+            put_parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
-            TIMELINE_CONTRACT_ID,
+            contract_id,
         )
     })
     .await?;
@@ -2367,7 +2425,7 @@ async fn timeline_contract_put_over_ws() -> Result<TimelineNetworkPutOutcome, St
         Ok(TimelineNetworkPutOutcome::AlreadyHosted)
     } else {
         Ok(TimelineNetworkPutOutcome::Put {
-            contract_id: TIMELINE_CONTRACT_ID.to_string(),
+            contract_id: contract_id.to_string(),
             wasm_bytes,
         })
     }
@@ -4387,6 +4445,99 @@ mod tests {
             "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
         );
         assert!(wrong.is_err());
+    }
+
+    /// Shard labels map to the pinned web-layer instance ids, computed here
+    /// from the bundled WASM's code hash + `parameters` (no known map).
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn timeline_shard_ids_match_the_pinned_web_layer_ids() {
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+
+        // None and "" are the default shard (empty parameters).
+        for label in [None, Some("")] {
+            assert!(timeline_shard_parameters(label).is_empty());
+        }
+        assert_eq!(timeline_shard_parameters(Some("0")), b"0");
+        assert_eq!(timeline_shard_parameters(Some("1")), b"1");
+
+        let expected = [
+            (None, "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk"),
+            (Some(""), "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk"),
+            // NOTE: `apps/web/.../timeline-shards.ts` pins `...Btus8...` (missing
+            // `n`); the wasm README and the real derivation both yield
+            // `GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG`.
+            (Some("0"), "GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG"),
+            (Some("1"), "2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ"),
+        ];
+        for (label, pinned) in expected {
+            let parameters = timeline_shard_parameters(label);
+            let derived = timeline_contract_id(&parameters).expect("bundled");
+            assert_eq!(derived, pinned, "label {label:?}");
+            // The command returns the exact same id the web layer will dial.
+            assert_eq!(freenet_timeline_shard_id(label.map(str::to_string)), pinned);
+            // Cross-check against the node's own key derivation.
+            let code = ContractCode::from(TIMELINE_CONTRACT_WASM.to_vec());
+            let node_id = ContractInstanceId::from_params_and_code(
+                Parameters::from(parameters),
+                code,
+            );
+            assert_eq!(node_id.to_string(), pinned);
+        }
+
+        // A label outside the pinned known map still derives a distinct id.
+        let next = timeline_contract_id(&timeline_shard_parameters(Some("2"))).unwrap();
+        assert_ne!(next, TIMELINE_CONTRACT_ID);
+        assert_eq!(freenet_timeline_shard_id(Some("2".to_string())), next);
+        assert_ne!(next, freenet_timeline_shard_id(Some("0".to_string())));
+    }
+
+    /// A shard PUT carries the label bytes as `parameters`, derives the pinned
+    /// shard instance id, subscribes, and refuses a mismatched expected id.
+    #[cfg(entei_freenet_contract_wasm)]
+    #[test]
+    fn the_timeline_shard_put_carries_the_label_parameters_and_pinned_id() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
+
+        let parameters = timeline_shard_parameters(Some("0"));
+        let shard_id = timeline_contract_id(&parameters).expect("bundled");
+        assert_eq!(shard_id, "GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG");
+
+        let (container, state) = contract_put_parts(
+            TIMELINE_CONTRACT_WASM.to_vec(),
+            parameters.clone(),
+            TIMELINE_INITIAL_STATE.to_vec(),
+            &shard_id,
+        )
+        .expect("shard parts must build");
+        assert_eq!(container.key().id().to_string(), shard_id);
+        assert_eq!(container.params().as_ref(), b"0");
+        assert_eq!(state.as_ref(), TIMELINE_INITIAL_STATE);
+
+        match contract_put_request(container, state) {
+            ClientRequest::ContractOp(ContractRequest::Put {
+                contract,
+                subscribe,
+                blocking_subscribe,
+                ..
+            }) => {
+                assert_eq!(contract.key().id().to_string(), shard_id);
+                assert_eq!(contract.params().as_ref(), b"0");
+                assert!(subscribe);
+                assert!(!blocking_subscribe);
+            }
+            other => panic!("expected a Put request, got {other:?}"),
+        }
+
+        // A label whose derived id is a different shard must match its own id,
+        // never the default shard's.
+        assert!(contract_put_parts(
+            TIMELINE_CONTRACT_WASM.to_vec(),
+            parameters,
+            TIMELINE_INITIAL_STATE.to_vec(),
+            TIMELINE_CONTRACT_ID,
+        )
+        .is_err());
     }
 
     /// The per-identity PUTs (profile / person) must carry the identity id as
