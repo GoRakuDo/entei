@@ -67,8 +67,9 @@
 //! like-set map:
 //!
 //! 1. **posts**: dedup by `id` (deterministic winner `(created_at, author,
-//!    message, parent, handle, sig, pubkey)` when two bodies share an id —
-//!    including a differing `handle`/`sig`), sort by `(created_at, id)`
+//!    message, parent, handle, sig, pubkey, comments_enabled)` when two bodies
+//!    share an id — including a differing `handle`/`sig`/`comments_enabled`),
+//!    sort by `(created_at, id)`
 //!    descending. Nothing is ever pruned: a merge whose result exceeds
 //!    [`MAX_POSTS`] entries fails closed ([`ContractError::InvalidState`]) and
 //!    the previous state is kept.
@@ -205,6 +206,17 @@ pub struct EnteiPost {
     /// Parent post's canonical id for a reply; `None` / empty string = top-level.
     #[serde(default)]
     pub parent: Option<String>,
+    /// Per-post comment opt-in (docs/FREENET_ACTIVITY_AND_DECAY.md §3).
+    ///
+    /// DELIBERATELY NOT IN [`post_signing_payload`] / [`POST_DOMAIN`]: it is an
+    /// optional, unsigned boolean (`#[serde(default)]`, missing = `false`), so a
+    /// pre-existing v3 signature still verifies unchanged and other people's
+    /// posts need no migration. The cost is that a peer could flip the flag —
+    /// it only gates comment *display/submission*, so the blast radius is
+    /// cosmetic. A reply (`parent` non-empty) must have `comments_enabled ==
+    /// false`; [`post_is_valid`] rejects a reply with it set.
+    #[serde(default)]
+    pub comments_enabled: bool,
     /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding), at most
     /// [`MAX_PUBKEY_HEX_BYTES`] bytes.
     pub pubkey: String,
@@ -280,9 +292,16 @@ pub fn is_canonical_post_id_hex(value: &str) -> bool {
 
 /// Deterministic winner when two post records share one `id` but differ in
 /// body. Compares a total order over ALL record fields (`created_at`, `author`,
-/// `message`, `parent`, `handle`, `sig`, `pubkey`), so every replica picks the
-/// same one regardless of which arrived first — including the case where only
-/// the signed `handle` (or `sig`) differs.
+/// `message`, `parent`, `handle`, `sig`, `pubkey`, `comments_enabled`), so
+/// every replica picks the same one regardless of which arrived first —
+/// including the case where only the signed `handle` (or `sig`) differs, or
+/// where only the unsigned `comments_enabled` flag differs (`false < true`).
+///
+/// `comments_enabled` is compared as a value (`false < true`), never verified —
+/// it is outside the signature. The JS mirror (`postWins` / `wirePostWins` in
+/// `apps/web/src/features/timeline/freenet-timeline.ts`) must compare it in the
+/// SAME position, last, or replicas diverge on an id whose copies differ only
+/// in the flag.
 fn post_wins(candidate: &EnteiPost, current: &EnteiPost) -> bool {
     (
         candidate.created_at,
@@ -292,6 +311,7 @@ fn post_wins(candidate: &EnteiPost, current: &EnteiPost) -> bool {
         &candidate.handle,
         &candidate.sig,
         &candidate.pubkey,
+        candidate.comments_enabled,
     ) > (
         current.created_at,
         &current.author,
@@ -300,6 +320,7 @@ fn post_wins(candidate: &EnteiPost, current: &EnteiPost) -> bool {
         &current.handle,
         &current.sig,
         &current.pubkey,
+        current.comments_enabled,
     )
 }
 
@@ -537,9 +558,9 @@ pub fn like_set_digest(like_set: &LikeSet) -> String {
 
 /// Content digest of a post record. The canonical `id` commits to
 /// `author/created_at/parent/message` only, so two valid records can share an
-/// id while differing in `handle` or `sig`. This digest covers every field
-/// that determines the winner, letting `summarize_state` / `get_state_delta`
-/// detect such divergence.
+/// id while differing in `handle`, `sig` or `comments_enabled`. This digest
+/// covers every field that determines the winner, letting `summarize_state` /
+/// `get_state_delta` detect such divergence.
 pub fn post_digest(post: &EnteiPost) -> String {
     let mut buf: Vec<u8> = Vec::new();
     buf.extend_from_slice(b"entei post digest v3");
@@ -551,6 +572,7 @@ pub fn post_digest(post: &EnteiPost) -> String {
     push_len_prefixed(&mut buf, parent_id_of(&post.parent).as_bytes());
     push_len_prefixed(&mut buf, post.sig.as_bytes());
     push_len_prefixed(&mut buf, post.pubkey.as_bytes());
+    buf.push(post.comments_enabled as u8);
     hex_encode(blake3::hash(&buf).as_bytes())
 }
 
@@ -613,7 +635,12 @@ fn parent_field_is_valid(post: &EnteiPost) -> bool {
 /// 5. byte caps: `message <= 360`, `handle <= 64`, `author <= 64`,
 ///    `pubkey <= 128` hex chars, `sig <= 512` hex chars, all non-empty;
 /// 6. `parent` is absent/empty OR a 64-lowercase-hex canonical post id that is
-///    not the post's own id (a post cannot be its own parent).
+///    not the post's own id (a post cannot be its own parent);
+/// 7. a reply (`parent` non-empty) must have `comments_enabled == false`
+///    (docs/FREENET_ACTIVITY_AND_DECAY.md §3: replies do not carry the flag).
+///
+/// `comments_enabled` is NOT part of the signed payload, so it is checked as a
+/// value only and cannot invalidate a pre-existing v3 signature.
 ///
 /// The cheap checks run before any signature verification so a hostile peer
 /// cannot make a replica spend Ed25519 time on a malformed post.
@@ -643,6 +670,12 @@ pub fn post_is_valid(post: &EnteiPost) -> bool {
         return false;
     }
     let parent = parent_id_of(&post.parent);
+    // Replies never carry the comment opt-in (docs §3). Checking it here keeps
+    // both `validate_state` and `validate_delta` fail-closed on a reply that
+    // claims `comments_enabled: true`.
+    if !parent.is_empty() && post.comments_enabled {
+        return false;
+    }
     if post.id != canonical_post_id(&post.author, post.created_at, parent, &post.message) {
         return false;
     }

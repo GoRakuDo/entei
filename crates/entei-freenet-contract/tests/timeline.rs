@@ -49,6 +49,7 @@ fn unsigned_with_parent(
         message: message.to_string(),
         created_at,
         parent: parent.map(str::to_string),
+        comments_enabled: false,
         pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
         sig: String::new(),
     }
@@ -1211,6 +1212,7 @@ fn another_seed_cannot_claim_someone_elses_author() {
         message: "forged".to_string(),
         created_at: 1_700_000_000_000,
         parent: None,
+        comments_enabled: false,
         pubkey: hex_encode(&attacker.verifying_keys().to_bytes()),
         sig: hex_encode(&sig.to_bytes()),
     };
@@ -1387,7 +1389,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
     assert_eq!(
         hex_encode(hash.as_bytes()),
-        "a135ee1ec69c5f47f792267c575c046eb3a3008eb6af4e57bfea39269cc3d8e8"
+        "ee9557e3cacf569cf21de4b22b6fd2c5bb005830fab093166feaaa80194031a5"
     );
     let code = ContractCode::from(wasm);
     let default_id = ContractInstanceId::from_params_and_code(
@@ -1396,11 +1398,139 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         default_id.to_string(),
-        "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk"
+        "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo"
+    );
+    let shard0 = ContractInstanceId::from_params_and_code(
+        Parameters::from(b"0".to_vec()),
+        code.clone(),
+    );
+    assert_eq!(
+        shard0.to_string(),
+        "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH"
     );
     let shard1 = ContractInstanceId::from_params_and_code(
         Parameters::from(b"1".to_vec()),
         code,
     );
+    assert_eq!(
+        shard1.to_string(),
+        "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U"
+    );
     assert_ne!(default_id, shard1, "shard 1 must be a distinct instance");
+}
+
+#[test]
+fn comments_enabled_is_not_signed_so_an_old_v3_signature_still_verifies() {
+    // The flag is deliberately outside `post_signing_payload` / `POST_DOMAIN`:
+    // a post signed the old v3 way (no flag in the payload) must still verify
+    // after the field is added, and flipping the flag must not break the sig.
+    let keys = keyset(SEED_A);
+    let base = unsigned(&keys, 1_700_000_000_000, "@yosia", "hello");
+    let signed = sign(&keys, base);
+    let payload_before = post_signing_payload(
+        &signed.id,
+        signed.created_at,
+        &signed.author,
+        &signed.handle,
+        "",
+        &signed.message,
+    );
+    assert!(apply_posts(&[], &[&[signed.clone()]]).len() == 1);
+
+    let opened = EnteiPost {
+        comments_enabled: true,
+        ..signed.clone()
+    };
+    // Same signature bytes, same payload: the flag never entered the payload.
+    assert_eq!(opened.sig, signed.sig);
+    let payload_after = post_signing_payload(
+        &opened.id,
+        opened.created_at,
+        &opened.author,
+        &opened.handle,
+        "",
+        &opened.message,
+    );
+    assert_eq!(payload_before, payload_after);
+    assert!(
+        !apply_rejects(&opened),
+        "a top-level post with comments_enabled=true must be accepted as-is"
+    );
+}
+
+#[test]
+fn a_post_without_comments_enabled_deserializes_to_false() {
+    // Old records on the wire / in state carry no `comments_enabled` key.
+    let keys = keyset(SEED_A);
+    let signed = sign(&keys, unsigned(&keys, 1_700_000_000_000, "@yosia", "legacy"));
+    let mut value = serde_json::to_value(&signed).unwrap();
+    value.as_object_mut().unwrap().remove("comments_enabled");
+    let decoded: EnteiPost = serde_json::from_value(value).unwrap();
+    assert!(!decoded.comments_enabled, "missing flag defaults to false");
+    assert_eq!(decoded.id, signed.id);
+    assert!(!apply_rejects(&decoded), "legacy record must still validate");
+}
+
+#[test]
+fn a_reply_with_comments_enabled_true_is_rejected() {
+    let keys = keyset(SEED_A);
+    let parent = post(1);
+    let reply = signed_reply(&keys, 1_700_000_000_000, "@yosia", "reply", &parent.id);
+    assert!(!apply_rejects(&reply), "a reply with the flag off is valid");
+
+    let bad_reply = EnteiPost {
+        comments_enabled: true,
+        ..reply
+    };
+    assert!(
+        apply_rejects(&bad_reply),
+        "a reply (parent non-empty) with comments_enabled=true must be rejected"
+    );
+    let state = posts_state(&[bad_reply]);
+    assert_eq!(
+        validate_state_of(&state),
+        ValidateResult::Invalid,
+        "validate_state must reject it too"
+    );
+}
+
+#[test]
+fn comments_enabled_takes_part_in_the_total_order_and_digest() {
+    let keys = keyset(SEED_A);
+    let base = unsigned(&keys, 1_700_000_000_000, "@yosia", "same body");
+    let closed = sign(&keys, base.clone());
+    let opened = sign(
+        &keys,
+        EnteiPost {
+            comments_enabled: true,
+            ..base
+        },
+    );
+    assert_eq!(closed.id, opened.id, "id does not commit to comments_enabled");
+    assert_ne!(
+        post_digest(&closed),
+        post_digest(&opened),
+        "digest must distinguish the flag"
+    );
+
+    let forward = normalize_posts([closed.clone(), opened.clone()]).unwrap();
+    let backward = normalize_posts([opened.clone(), closed.clone()]).unwrap();
+    assert_eq!(forward, backward, "winner must not depend on arrival order");
+    assert_eq!(forward.len(), 1);
+    assert!(forward[0].comments_enabled, "true wins the tie-break");
+
+    // A peer holding the losing copy still receives the winner via the summary.
+    let summary = EnteiTimelineContract::summarize_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&posts_state(&[closed])).unwrap()),
+    )
+    .unwrap();
+    let delta = EnteiTimelineContract::get_state_delta(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&posts_state(&[opened.clone()])).unwrap()),
+        summary,
+    )
+    .unwrap();
+    let missing: TimelineState = serde_json::from_slice(delta.as_ref()).unwrap();
+    assert_eq!(missing.posts, vec![opened]);
 }

@@ -20,30 +20,39 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 ## 現在のキー
 
 ```
-DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk
+CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo
 ```
 
-（v3 + fail-closed 修正: `normalize_posts` / `normalize_likes` の静かな切り捨てを廃止し、
+（v3 + `comments_enabled` 任意フィールド: `EnteiPost` に `#[serde(default)]
+pub comments_enabled: bool` を追加（docs/FREENET_ACTIVITY_AND_DECAY.md §3）。
+**署名 payload には含めない**ので旧 v3 署名はそのまま検証できる。replica 発散防止の
+ため `post_wins` の total order と `post_digest` には `comments_enabled` を含める
+（値の一致だけ、署名検証はしない）。返信（`parent` 非空）は `comments_enabled ==
+false` 必須で `true` は Invalid。これらは WASM バイト列を変えるので旧 v3 キー
+`DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk` は retired。
+
+前世代: v3 + fail-closed 修正: `normalize_posts` / `normalize_likes` の静かな切り捨てを廃止し、
 `MAX_POSTS` / `MAX_LIKE_SETS` / `MAX_LIKES_PER_SET` (200) 超過は fail-closed で
 更新拒否（既存 state 保持）。加えて state / delta の 512 KiB (`MAX_STATE_BYTES`)
 超過も fail-closed 拒否。**parameters をシャード番号として受理**するようになった
 （空 = デフォルトシャード。契約キーは `code hash + parameters` で導出されるため、
 シャード番号ごとに別インスタンス id になり、同じコードのまま 200 × N 件を扱える）。
-これらは WASM バイト列を変えるので旧 v3 キー
-`E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` は retired。v2 の
+旧 v3 キー `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` も retired。v2 の
 `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の
 `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、旧
 `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` /
 `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も retired として起動時に purge される。
 ただし `E6Zh…` は web 側の自動移行が旧 state を読めるよう、現状
 `RETIRED_TIMELINE_CONTRACT_IDS` に追加していない（ノードに残置中）。
-移行完了を確認してから purge 追加を判断すること。
+移行完了を確認してから purge 追加を判断すること。同じ理由で、直前の `DYJf…` も
+web 側の自動移行（旧 state を読めるよう）が済むまでは `RETIRED_TIMELINE_CONTRACT_IDS`
+に追加しないこと。
 
 デフォルトシャード（parameters = 空）の instance id が上のキー。シャード例:
 
-- parameters `"0"` → `GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG`
-- parameters `"1"` → `2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ`
-- code hash (hex): `a135ee1ec69c5f47f792267c575c046eb3a3008eb6af4e57bfea39269cc3d8e8`
+- parameters `"0"` → `2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH`
+- parameters `"1"` → `Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U`
+- code hash (hex): `ee9557e3cacf569cf21de4b22b6fd2c5bb005830fab093166feaaa80194031a5`
 
 ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
 
