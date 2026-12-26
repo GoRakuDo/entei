@@ -91,6 +91,8 @@ export interface FreenetProfile {
   avatar: string | null;
   avatar_mime: string;
   updated_at: number;
+  /** Append-only record-id history (posts/likes/replies), default empty. */
+  history: string[];
   /** Hex `VerifyingKeySet::to_bytes()`. */
   pubkey: string;
   /** Hex `SignatureSet::to_bytes()` over the canonical profile payload. */
@@ -160,6 +162,17 @@ export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
   if (typeof updated_at !== 'number' || !Number.isFinite(updated_at)) return null;
   if (typeof pubkey !== 'string' || !isLowerHex(pubkey) || pubkey.length > 128) return null;
   if (typeof sig !== 'string' || !isLowerHex(sig) || sig.length > 512) return null;
+  const rawHistory = record.history;
+  const history: string[] = [];
+  if (rawHistory !== undefined && rawHistory !== null) {
+    if (!Array.isArray(rawHistory)) return null;
+    const seen = new Set<string>();
+    for (const item of rawHistory) {
+      if (typeof item !== 'string' || item.length === 0 || seen.has(item)) return null;
+      seen.add(item);
+      history.push(item);
+    }
+  }
   return {
     version,
     handle,
@@ -168,9 +181,68 @@ export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
     avatar: typeof avatar === 'string' ? avatar : null,
     avatar_mime,
     updated_at,
+    history,
     pubkey,
     sig,
   };
+}
+
+/**
+ * Append record ids to an append-only History: keeps the existing order and
+ * appends only ids not already present (contract refuses duplicates/shrinks).
+ */
+export function appendProfileHistory(
+  current: readonly string[],
+  ids: readonly string[],
+): string[] {
+  const out = [...current];
+  const seen = new Set(current);
+  for (const id of ids) {
+    if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/** A profile's last-activity time (presence is `updated_at` in the profile). */
+export function profileLastActiveAt(
+  profile: Pick<FreenetProfile, 'updated_at'> | null | undefined,
+): number | null {
+  if (profile === null || profile === undefined) return null;
+  return Number.isFinite(profile.updated_at) ? profile.updated_at : null;
+}
+
+/** Dormant after 30 days without activity (docs FREENET_ACTIVITY_AND_DECAY). */
+export const FREENET_AUTHOR_DORMANT_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Whether an author is dormant given their profile `updated_at`. An UNKNOWN
+ * last-active time (missing/failed fetch) is always Active, never dormant.
+ */
+export function isAuthorDormant(
+  lastActiveAt: number | null | undefined,
+  nowMs: number,
+): boolean {
+  if (lastActiveAt === null || lastActiveAt === undefined) return false;
+  if (!Number.isFinite(lastActiveAt)) return false;
+  return nowMs - lastActiveAt > FREENET_AUTHOR_DORMANT_MS;
+}
+
+/**
+ * Keep every item whose author is NOT known-dormant: local rows (no authorId)
+ * and authors without a fetched lastActiveAt stay Active.
+ */
+export function filterDormantAuthors<T extends { authorId?: string | null }>(
+  items: readonly T[],
+  lastActiveByAuthor: ReadonlyMap<string, number>,
+  nowMs: number,
+): T[] {
+  return items.filter((item) => {
+    const authorId = item.authorId;
+    if (typeof authorId !== 'string' || authorId.length === 0) return true;
+    return !isAuthorDormant(lastActiveByAuthor.get(authorId), nowMs);
+  });
 }
 
 /**
@@ -802,10 +874,16 @@ export interface PublishOwnProfileDeps {
       avatarMime: string;
       version: number;
       updatedAt: number;
+      history: string[];
     },
     /** Identity the profile must be signed by (Rust `expected_author_id`). */
     expectedAuthorId?: string,
   ) => Promise<FreenetProfile | null>;
+  /**
+   * Existing append-only History currently held by the contract (empty when
+   * the contract is unreadable/unpublished). Optional for older callers.
+   */
+  readContractHistory?: (instanceId: string) => Promise<string[] | null>;
   /** `freenet_profile_contract_id` — the instance id for a given author. */
   contractIdFor: (authorId: string) => Promise<string | null>;
   /**
@@ -842,6 +920,8 @@ export interface PublishOwnProfileInput {
   avatar: string;
   /** The handle candidate (derived from the name). */
   handle: string;
+  /** This device's own record ids to append to History on publish. */
+  historyIds?: readonly string[];
 }
 
 /**
@@ -910,6 +990,13 @@ export async function publishOwnProfile(
   const contractVersion = await deps.readContractVersion(instanceId);
   const cached = await deps.cachedVersion(status.authorId);
   const version = Math.max(contractVersion ?? 0, cached ?? 0) + 1;
+  let existingHistory: string[] = [];
+  try {
+    existingHistory = (await deps.readContractHistory?.(instanceId)) ?? [];
+  } catch {
+    existingHistory = [];
+  }
+  const history = appendProfileHistory(existingHistory, input.historyIds ?? []);
   const avatar = publicAvatarPayload(input.avatar);
   // The profile contract is the single source of truth for the handle: the
   // caller passes the current profile handle (`@username`) verbatim.
@@ -924,6 +1011,7 @@ export async function publishOwnProfile(
       avatarMime: avatar.mime,
       version,
       updatedAt: now(),
+      history,
     },
     status.authorId,
   );

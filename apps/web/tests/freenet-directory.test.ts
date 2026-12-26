@@ -19,7 +19,6 @@ import {
   type FreenetDirectoryStorage,
   type FreenetDirectoryState,
 } from '@/features/timeline/freenet-directory';
-import { FREENET_TIMELINE_SHARD_IDS } from '@/features/timeline/timeline-shards';
 
 function memoryStorage(): FreenetDirectoryStorage & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -246,8 +245,8 @@ describe('resolveTimelineTargets', () => {
     });
     expect(targets).toEqual(fallbackTimelineTargets());
     expect(targets.source).toBe('fallback');
-    expect(targets.defaultContractId).toBe(FREENET_TIMELINE_SHARD_IDS[''] as string);
-    expect(targets.shardIds).toEqual({ ...FREENET_TIMELINE_SHARD_IDS });
+    expect(targets.defaultContractId).toBe('');
+    expect(targets.shardIds).toEqual({});
     expect(targets.presenceCode).toBeNull();
   });
 

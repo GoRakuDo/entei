@@ -15,8 +15,8 @@
  *      no node round trip;
  *   2. `freenet_directory_get` (re-fetched on launch / after TTL);
  *   3. stale cache when the fetch failed;
- *   4. pinned fallback constants (`timeline-shards.ts`) when nothing is
- *      cached yet and the command is unavailable (older app build / browser).
+ *   4. an empty fallback (the timeline is now the per-day Board+chunk layout,
+ *      so there are no pinned shard constants to fall back to).
  *
  * The fallback keeps the client working exactly as it did before the
  * directory existed, so an older exe without the command never breaks.
@@ -25,10 +25,6 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
-import {
-  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
-  FREENET_TIMELINE_SHARD_IDS,
-} from './timeline-shards';
 
 /** localStorage key holding the cached directory state. */
 export const FREENET_DIRECTORY_STORAGE_KEY = 'entei.freenet.directory.v1';
@@ -233,13 +229,18 @@ export function isDirectoryCacheFresh(
   return entry.fetchedAt > nowMs;
 }
 
-/** Targets from the pinned fallback constants. */
+/**
+ * Targets when neither cache nor node answered. The timeline itself is now the
+ * per-day Board/chunk layout (no shard ids, no single pinned default), so the
+ * fallback carries no timeline targets: callers that still read this old
+ * directory shape get empty ids instead of retired shard contracts.
+ */
 export function fallbackTimelineTargets(): ResolvedTimelineTargets {
   return {
     source: 'fallback',
-    defaultContractId: FREENET_TIMELINE_SHARD_IDS[''] as string,
-    shardIds: { ...FREENET_TIMELINE_SHARD_IDS },
-    retiredContractIds: FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
+    defaultContractId: '',
+    shardIds: {},
+    retiredContractIds: [],
     presenceCode: null,
   };
 }
@@ -254,9 +255,7 @@ export function targetsFromDirectoryState(
   source: ResolvedTimelineTargets['source'],
   stale = false,
 ): ResolvedTimelineTargets {
-  const defaultContractId =
-    nonEmptyString(state.timeline.default) ??
-    (FREENET_TIMELINE_SHARD_IDS[''] as string);
+  const defaultContractId = nonEmptyString(state.timeline.default) ?? '';
   const shardIds: Record<string, string> = { '': defaultContractId };
   state.timeline.shards.forEach((id, index) => {
     const contractId = nonEmptyString(id);

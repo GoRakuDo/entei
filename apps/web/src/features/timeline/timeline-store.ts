@@ -180,6 +180,19 @@ export interface TimelineComment {
   /** Wire signature / pubkey of a reply that arrived over Freenet. */
   sig?: string;
   pubkey?: string;
+  /**
+   * Inline parent snapshot carried by a daily `reply` record. Keeps a thread
+   * self-contained even when the parent record is not loaded (other day /
+   * absent). `postId`/author display fields still come from the reply record.
+   */
+  replyToCopy?: {
+    id: string;
+    author: string;
+    name: string;
+    handle: string;
+    message: string;
+    created_at: number;
+  };
 }
 
 export interface TimelineState {

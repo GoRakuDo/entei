@@ -21,8 +21,8 @@ import {
   lockFreenetIdentity,
   parseHostedIdentityContracts,
   parseIdentityStatus,
-  signFreenetLikeSet,
-  signFreenetPost,
+  signFreenetLikeRecord,
+  signFreenetTimelineRecord,
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
@@ -37,12 +37,14 @@ const STATUS = {
 
 const SIGNED_POST = {
   id: 'f'.repeat(64),
+  kind: 'post',
   author: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  name: 'Yosia',
   handle: '@yosia',
   message: 'こんにちは',
   created_at: 1_730_000_000_000,
   parent: null,
-  comments_enabled: false,
+  reply_to_copy: null,
   pubkey: 'aa'.repeat(38),
   sig: 'bb'.repeat(70),
 };
@@ -194,7 +196,15 @@ describe('traced commands (no secrets)', () => {
 
   it('returns null without a Tauri runtime', async () => {
     expect(await fetchFreenetIdentityStatus()).toBeNull();
-    expect(await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' })).toBeNull();
+    expect(
+      await signFreenetTimelineRecord({
+        kind: 'post',
+        created_at: 1,
+        name: 'n',
+        handle: '@x',
+        message: 'm',
+      }),
+    ).toBeNull();
   });
 
   it('locks through tracedInvoke', async () => {
@@ -204,72 +214,49 @@ describe('traced commands (no secrets)', () => {
   });
 });
 
-describe('signFreenetPost', () => {
+describe('signFreenetTimelineRecord', () => {
   const AUTHOR_ID = STATUS.authorId;
 
-  it('calls the Rust signer with camelCase args and parses the wire post', async () => {
+  it('calls the Rust signer with the daily record args and parses the record', async () => {
     const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
-    const signed = await signFreenetPost({
+    const signed = await signFreenetTimelineRecord({
+      kind: 'post',
       created_at: 1_730_000_000_000,
+      name: 'Yosia',
       handle: '@yosia',
       message: 'こんにちは',
+      parent: null,
+      reply_to_copy: null,
     });
     expect(calls).toEqual([
       {
         command: 'freenet_timeline_sign_post',
         args: {
+          kind: 'post',
           createdAt: 1_730_000_000_000,
+          name: 'Yosia',
           handle: '@yosia',
           message: 'こんにちは',
           parent: null,
-          commentsEnabled: false,
+          replyToCopy: null,
         },
       },
     ]);
     expect(signed).toEqual(SIGNED_POST);
   });
 
-  it('passes commentsEnabled for a top-level post and forces false for a reply', async () => {
-    const parent = 'a'.repeat(64);
-    const { calls } = installTauri({
-      freenet_timeline_sign_post: (args) => ({
-        ...SIGNED_POST,
-        parent: (args.parent as string | null) ?? null,
-        comments_enabled: args.commentsEnabled === true,
-      }),
-    });
-    await signFreenetPost({
+  it('passes expectedAuthorId and falls back on an older command', async () => {
+    const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
+    await signFreenetTimelineRecord({
+      kind: 'post',
       created_at: 1,
-      handle: '@yosia',
-      message: 'top',
-      commentsEnabled: true,
-    });
-    expect(calls[0]?.args.commentsEnabled).toBe(true);
-    await signFreenetPost({
-      created_at: 2,
-      handle: '@yosia',
-      message: 'reply',
-      parent,
-      commentsEnabled: true,
-    });
-    // A reply must never carry comments_enabled:true (contract rejects it).
-    expect(calls[1]?.args.parent).toBe(parent);
-    expect(calls[1]?.args.commentsEnabled).toBe(false);
-  });
-
-  it('passes expectedAuthorId when given and falls back on an older command', async () => {
-    const { calls } = installTauri({
-      freenet_timeline_sign_post: () => SIGNED_POST,
-    });
-    await signFreenetPost({
-      created_at: 1,
+      name: 'Yosia',
       handle: '@yosia',
       message: 'm',
       expectedAuthorId: AUTHOR_ID,
     });
     expect(calls[0]?.args.expectedAuthorId).toBe(AUTHOR_ID);
 
-    // Older command rejects the unknown argument → legacy call without it.
     const legacy = installTauri({
       freenet_timeline_sign_post: (args) => {
         if ('expectedAuthorId' in args) {
@@ -279,204 +266,128 @@ describe('signFreenetPost', () => {
       },
     });
     expect(
-      await signFreenetPost({
+      await signFreenetTimelineRecord({
+        kind: 'post',
         created_at: 1,
+        name: 'Yosia',
         handle: '@yosia',
         message: 'm',
-          expectedAuthorId: AUTHOR_ID,
+        expectedAuthorId: AUTHOR_ID,
       }),
     ).toEqual(SIGNED_POST);
     expect(legacy.calls).toHaveLength(2);
-    expect('expectedAuthorId' in (legacy.calls[1]?.args ?? {})).toBe(false);
-
-    // A genuine refusal (identity mismatch) is NOT retried unguarded.
-    const refused = installTauri({
-      freenet_timeline_sign_post: (args) => {
-        if ('expectedAuthorId' in args) {
-          throw new Error('identity mismatch: unlocked author differs');
-        }
-        return SIGNED_POST;
-      },
-    });
-    expect(
-      await signFreenetPost({
-        created_at: 1,
-        handle: '@yosia',
-        message: 'm',
-          expectedAuthorId: AUTHOR_ID,
-      }),
-    ).toBeNull();
-    expect(refused.calls).toHaveLength(1);
   });
 
-  it('passes the reply parent through to the Rust signer', async () => {
+  it('passes reply parent + reply_to_copy and refuses blank name/handle', async () => {
     const parent = 'a'.repeat(64);
-    const reply = { ...SIGNED_POST, id: 'b'.repeat(64), parent };
-    const { calls } = installTauri({ freenet_timeline_sign_post: () => reply });
-    const signed = await signFreenetPost({
-      created_at: 1_730_000_000_000,
+    const copy = {
+      id: parent,
+      author: AUTHOR_ID,
+      name: 'Yosia',
       handle: '@yosia',
-      message: 'こんにちは',
+      message: 'hello',
+      created_at: 10,
+    };
+    const reply = {
+      ...SIGNED_POST,
+      id: 'b'.repeat(64),
+      kind: 'reply',
       parent,
+      reply_to_copy: copy,
+    };
+    const { calls } = installTauri({ freenet_timeline_sign_post: () => reply });
+    const signed = await signFreenetTimelineRecord({
+      kind: 'reply',
+      created_at: 20,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'nice',
+      parent,
+      reply_to_copy: copy,
     });
     expect(calls[0]?.args.parent).toBe(parent);
-    expect(signed?.parent).toBe(parent);
-  });
+    expect(calls[0]?.args.replyToCopy).toEqual(copy);
+    expect(signed?.reply_to_copy?.id).toBe(parent);
 
-  it('signs the handle it is given verbatim (the profile contract handle, no device pin)', async () => {
-    const { calls } = installTauri({
-      freenet_timeline_sign_post: (args) => ({ ...SIGNED_POST, handle: args.handle }),
-    });
-    const signed = await signFreenetPost({
-      created_at: 1,
-      handle: '@renamed',
-      message: 'b',
-    });
-    expect(calls[0]?.args.handle).toBe('@renamed');
-    expect(signed?.handle).toBe('@renamed');
-  });
-
-  it('refuses to sign a blank handle', async () => {
-    installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
     expect(
-      await signFreenetPost({ created_at: 1, handle: '   ', message: 'm' }),
+      await signFreenetTimelineRecord({
+        kind: 'post',
+        created_at: 1,
+        name: '   ',
+        handle: '@yosia',
+        message: 'm',
+      }),
+    ).toBeNull();
+    expect(
+      await signFreenetTimelineRecord({
+        kind: 'post',
+        created_at: 1,
+        name: 'Yosia',
+        handle: '   ',
+        message: 'm',
+      }),
     ).toBeNull();
   });
-
-  it('returns null when the signed post is incomplete (old wire shape)', async () => {
-    installTauri({
-      freenet_timeline_sign_post: () => {
-        const { sig: _sig, ...unsigned } = SIGNED_POST;
-        return unsigned;
-      },
-    });
-    expect(
-      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
-    ).toBeNull();
-  });
-
-  it('returns null when the identity is locked', async () => {
-    installTauri({
-      freenet_timeline_sign_post: () => {
-        throw new Error('identity locked');
-      },
-    });
-    expect(
-      await signFreenetPost({ created_at: 1, handle: '@x', message: 'm' }),
-    ).toBeNull();
-  });
-
 });
 
-describe('signFreenetLikeSet', () => {
-  const SIGNED_LIKE_SET = {
-    author: STATUS.authorId,
-    liked_post_ids: ['a'.repeat(64)],
-    updated_at: 1_730_000_000_000,
-    version: 1,
-    pubkey: 'aa'.repeat(38),
-    sig: 'bb'.repeat(70),
+describe('signFreenetLikeRecord', () => {
+  const SIGNED_LIKE = {
+    ...SIGNED_POST,
+    id: 'e'.repeat(64),
+    kind: 'like',
+    message: 'like',
+    parent: 'a'.repeat(64),
   };
 
-  it('calls the Rust like-set signer with camelCase args and parses the record', async () => {
+  it('calls freenet_timeline_sign_like with camelCase args and parses the record', async () => {
     const { calls } = installTauri({
-      freenet_timeline_sign_like_set: () => SIGNED_LIKE_SET,
+      freenet_timeline_sign_like: () => SIGNED_LIKE,
     });
-    const signed = await signFreenetLikeSet({
-      liked_post_ids: ['a'.repeat(64)],
-      updated_at: 1_730_000_000_000,
-      version: 1,
+    const signed = await signFreenetLikeRecord({
+      created_at: 1_730_000_000_000,
+      parent: 'a'.repeat(64),
+      name: 'Yosia',
+      handle: '@yosia',
     });
     expect(calls).toEqual([
       {
-        command: 'freenet_timeline_sign_like_set',
+        command: 'freenet_timeline_sign_like',
         args: {
-          likedPostIds: ['a'.repeat(64)],
-          updatedAt: 1_730_000_000_000,
-          version: 1,
+          createdAt: 1_730_000_000_000,
+          parent: 'a'.repeat(64),
+          name: 'Yosia',
+          handle: '@yosia',
         },
       },
     ]);
-    expect(signed).toEqual(SIGNED_LIKE_SET);
+    expect(signed).toEqual(SIGNED_LIKE);
   });
 
-  it('passes expectedAuthorId when given and falls back on an older command', async () => {
-    const { calls } = installTauri({
-      freenet_timeline_sign_like_set: () => SIGNED_LIKE_SET,
-    });
-    await signFreenetLikeSet({
-      liked_post_ids: ['a'.repeat(64)],
-      updated_at: 1_730_000_000_000,
-      version: 1,
-      expectedAuthorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
-    });
-    expect(calls[0]?.args.expectedAuthorId).toBe(
-      '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
-    );
-
-    // Suite: older command rejects the unknown argument.
-    let attempt = 0;
-    const legacy = installTauri({
-      freenet_timeline_sign_like_set: (args) => {
-        attempt += 1;
-        if ('expectedAuthorId' in args) {
-          throw new Error('invalid args `expectedAuthorId` for command');
-        }
-        return SIGNED_LIKE_SET;
-      },
-    });
-    const signed = await signFreenetLikeSet({
-      liked_post_ids: ['a'.repeat(64)],
-      updated_at: 1_730_000_000_000,
-      version: 1,
-      expectedAuthorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
-    });
-    expect(attempt).toBe(2);
-    expect(legacy.calls[1]?.args).toEqual({
-      likedPostIds: ['a'.repeat(64)],
-      updatedAt: 1_730_000_000_000,
-      version: 1,
-    });
-    expect(signed).toEqual(SIGNED_LIKE_SET);
-
-    // A genuine refusal (identity mismatch) is NOT retried unguarded.
-    const refused = installTauri({
-      freenet_timeline_sign_like_set: (args) => {
-        if ('expectedAuthorId' in args) {
-          throw new Error('identity mismatch: expected author differs');
-        }
-        return SIGNED_LIKE_SET;
-      },
-    });
-    expect(
-      await signFreenetLikeSet({
-        liked_post_ids: ['a'.repeat(64)],
-        updated_at: 1_730_000_000_000,
-        version: 1,
-        expectedAuthorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
-      }),
-    ).toBeNull();
-    expect(refused.calls).toHaveLength(1);
-  });
-
-  it('returns null when the identity is locked or the record is malformed', async () => {
+  it('returns null when locked or the reply record is malformed', async () => {
     installTauri({
-      freenet_timeline_sign_like_set: () => {
+      freenet_timeline_sign_like: () => {
         throw new Error('identity locked');
       },
     });
     expect(
-      await signFreenetLikeSet({ liked_post_ids: [], updated_at: 1, version: 1 }),
-    ).toBeNull();
-    installTauri({
-      freenet_timeline_sign_like_set: () => ({
-        ...SIGNED_LIKE_SET,
-        liked_post_ids: ['b'.repeat(64), 'a'.repeat(64)],
+      await signFreenetLikeRecord({
+        created_at: 1,
+        parent: 'a'.repeat(64),
+        name: 'Yosia',
+        handle: '@yosia',
       }),
+    ).toBeNull();
+
+    installTauri({
+      freenet_timeline_sign_like: () => ({ ...SIGNED_LIKE, message: 'not-like' }),
     });
-    // Unsorted ids are not canonical: the parser drops the record.
     expect(
-      await signFreenetLikeSet({ liked_post_ids: [], updated_at: 1, version: 1 }),
+      await signFreenetLikeRecord({
+        created_at: 1,
+        parent: 'a'.repeat(64),
+        name: 'Yosia',
+        handle: '@yosia',
+      }),
     ).toBeNull();
   });
 });

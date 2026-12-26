@@ -24,8 +24,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
-import { parseSignedFreenetPost, type FreenetPost } from './freenet-timeline';
-import { parseSignedFreenetLikeSet, type FreenetLikeSet } from './freenet-timeline';
+import {
+  parseFreenetTimelineRecord,
+  type FreenetReplyToCopy,
+  type FreenetTimelineRecord,
+} from './freenet-timeline';
 
 /** Public identity state (never contains key material). */
 export interface FreenetIdentityStatus {
@@ -175,61 +178,42 @@ export function isUnknownExpectedAuthorArg(error: unknown): boolean {
   );
 }
 
-/** Inputs for one signed post (all public — the message is about to be public). */
-export interface SignTimelinePostInput {
+/** Inputs for one signed daily timeline record (post / reply / like). */
+export interface SignTimelineRecordInput {
+  kind: 'post' | 'reply' | 'like';
   created_at: number;
-  /**
-   * The handle the post carries — the handle of the author's profile contract
-   * (the single source of truth; see `postDisplay` / `profileDisplayFrom`).
-   * Posts signed before a rename keep their immutable old handle.
-   */
+  name: string;
   handle: string;
   message: string;
-  /**
-   * Parent post's canonical id for a reply; omitted/null means a top-level
-   * post (v3 timeline contract).
-   */
   parent?: string | null;
-  /**
-   * Per-post comment opt-in (default OFF). A reply (`parent` non-empty) is
-   * ALWAYS signed with `false` regardless of this input.
-   */
-  commentsEnabled?: boolean;
-  /**
-   * Identity the post should be signed by. When provided it is sent to the
-   * Rust signer as `expectedAuthorId` (Rust `expected_author_id`) so a
-   * GET/pause→sign identity switch cannot sign under another key; an older
-   * command that rejects the extra argument falls back to the legacy call.
-   */
+  reply_to_copy?: FreenetReplyToCopy | null;
   expectedAuthorId?: string;
 }
 
 /**
- * `freenet_timeline_sign_post` — Rust computes the canonical id and payload,
- * signs it, and hands back the complete wire post. `null` means the post could
- * not be signed (locked identity, over-cap input, IPC failure).
+ * `freenet_timeline_sign_post` (new daily-record spec) — Rust derives the
+ * canonical id, signs the record with `entei timeline record v1` and returns a
+ * record re-validated by the contract's own `record_is_valid`.
  *
- * The handle comes straight from the caller's profile resolution (the
- * profile contract is the single source of truth): Rust only ever signs what
- * it is handed, so the verifier's definition of the payload stays untouched.
+ * Args mirror `src-tauri/src/freenet_identity.rs` (Tauri camelCase → snake_case):
+ * kind / createdAt / name / handle / message / parent / replyToCopy /
+ * expectedAuthorId. `replyToCopy` keeps the wire snake_case `created_at` field.
  */
-export async function signFreenetPost(
-  input: SignTimelinePostInput,
-): Promise<FreenetPost | null> {
+export async function signFreenetTimelineRecord(
+  input: SignTimelineRecordInput,
+): Promise<FreenetTimelineRecord | null> {
   if (!identityRuntimeAvailable()) return null;
+  const name = input.name.trim();
   const handle = input.handle.trim();
-  if (handle.length === 0) return null;
-  const hasParent =
-    typeof input.parent === 'string' && input.parent.length > 0;
-  // Replies never enable comments (the contract rejects a reply with
-  // `comments_enabled: true`).
-  const commentsEnabled = hasParent ? false : input.commentsEnabled === true;
-  const baseArgs = {
+  if (name.length === 0 || handle.length === 0) return null;
+  const baseArgs: Record<string, unknown> = {
+    kind: input.kind,
     createdAt: input.created_at,
+    name,
     handle,
     message: input.message,
     parent: input.parent ?? null,
-    commentsEnabled,
+    replyToCopy: input.reply_to_copy ?? null,
   };
   if (
     typeof input.expectedAuthorId === 'string' &&
@@ -240,73 +224,61 @@ export async function signFreenetPost(
         ...baseArgs,
         expectedAuthorId: input.expectedAuthorId,
       });
-      return parseSignedFreenetPost(raw);
+      return parseFreenetTimelineRecord(raw);
     } catch (error) {
-      // ONLY an older command that does not know the argument falls back; a
-      // genuine refusal (identity mismatch) stays a failure.
       if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {
     const raw = await tracedInvoke('freenet_timeline_sign_post', baseArgs);
-    return parseSignedFreenetPost(raw);
+    return parseFreenetTimelineRecord(raw);
   } catch {
     return null;
   }
 }
 
-/** Inputs for one signed like set (v3 LWW record, docs §10.15). */
-export interface SignFreenetLikeSetInput {
-  /** The UPDATED full list of liked post ids (after the like/unlike toggle). */
-  liked_post_ids: string[];
-  /** Last change, epoch milliseconds (primary LWW key). */
-  updated_at: number;
-  /** Monotonic per-identity counter (secondary LWW key). */
-  version: number;
-  /**
-   * Identity the like belongs to. When provided it is sent to the Rust signer
-   * as `expectedAuthorId` (when the installed command supports it) so a TOCTOU
-   * identity switch cannot sign another identity's list; an older command that
-   * rejects the extra argument falls back to the legacy call.
-   */
+export interface SignTimelineLikeInput {
+  created_at: number;
+  parent: string;
+  name: string;
+  handle: string;
   expectedAuthorId?: string;
 }
 
 /**
- * `freenet_timeline_sign_like_set` — Rust canonicalizes `liked_post_ids`
- * (sorted + deduplicated), builds the canonical payload and signs the LWW
- * record. `null` when the identity is locked, an id is malformed, the list is
- * over the cap, or the IPC failed.
+ * `freenet_timeline_sign_like` — signs an append-only `like` record (fixed
+ * message `"like"`, parent = target record id) and returns the wire record.
  */
-export async function signFreenetLikeSet(
-  input: SignFreenetLikeSetInput,
-): Promise<FreenetLikeSet | null> {
+export async function signFreenetLikeRecord(
+  input: SignTimelineLikeInput,
+): Promise<FreenetTimelineRecord | null> {
   if (!identityRuntimeAvailable()) return null;
-  const baseArgs = {
-    likedPostIds: input.liked_post_ids,
-    updatedAt: input.updated_at,
-    version: input.version,
+  const name = input.name.trim();
+  const handle = input.handle.trim();
+  if (name.length === 0 || handle.length === 0) return null;
+  const baseArgs: Record<string, unknown> = {
+    createdAt: input.created_at,
+    parent: input.parent,
+    name,
+    handle,
   };
   if (
     typeof input.expectedAuthorId === 'string' &&
     input.expectedAuthorId.length > 0
   ) {
     try {
-      const raw = await tracedInvoke('freenet_timeline_sign_like_set', {
+      const raw = await tracedInvoke('freenet_timeline_sign_like', {
         ...baseArgs,
         expectedAuthorId: input.expectedAuthorId,
       });
-      return parseSignedFreenetLikeSet(raw);
+      return parseFreenetTimelineRecord(raw);
     } catch (error) {
-      // ONLY an older command that does not know the `expectedAuthorId`
-      // argument falls back to the legacy call. A genuine refusal (e.g. an
-      // identity mismatch) must stay a failure, not be retried unguarded.
       if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {
-    const raw = await tracedInvoke('freenet_timeline_sign_like_set', baseArgs);
-    return parseSignedFreenetLikeSet(raw);
+    const raw = await tracedInvoke('freenet_timeline_sign_like', baseArgs);
+    return parseFreenetTimelineRecord(raw);
   } catch {
     return null;
   }

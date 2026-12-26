@@ -50,6 +50,7 @@ function profile(overrides: Partial<FreenetProfile> = {}): FreenetProfile {
     avatar: null,
     avatar_mime: '',
     updated_at: 1_730_000_000_000,
+    history: [],
     pubkey: 'aa'.repeat(38),
     sig: 'bb'.repeat(70),
     ...overrides,
@@ -1025,5 +1026,112 @@ describe('resolvePublishHandle', () => {
     expect(
       resolvePublishHandle('Yoshia Kefasu', '', null, '20261226.000001'),
     ).toBe('@20261226.000001');
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* History + updated_at presence replacement                                 */
+/* ------------------------------------------------------------------------ */
+
+import {
+  FREENET_AUTHOR_DORMANT_MS,
+  appendProfileHistory,
+  filterDormantAuthors,
+  isAuthorDormant,
+  profileLastActiveAt,
+} from '@/features/timeline/freenet-profile';
+
+describe('profile history (append-only)', () => {
+  it('defaults missing history to [] and rejects empty/duplicate entries', () => {
+    const parsed = parseFreenetProfile(profile());
+    expect(parsed?.history).toEqual([]);
+    expect(parseFreenetProfile(profile({ history: ['id-1', 'id-2'] }))?.history).toEqual([
+      'id-1',
+      'id-2',
+    ]);
+    expect(parseFreenetProfile(profile({ history: [''] }))).toBeNull();
+    expect(parseFreenetProfile(profile({ history: ['x', 'x'] }))).toBeNull();
+  });
+
+  it('appendProfileHistory appends only new ids in order', () => {
+    expect(appendProfileHistory(['a', 'b'], ['b', 'c', 'a', 'd'])).toEqual([
+      'a',
+      'b',
+      'c',
+      'd',
+    ]);
+    expect(appendProfileHistory(['a'], [])).toEqual(['a']);
+  });
+});
+
+describe('presence via profile updated_at', () => {
+  const now = 1_800_000_000_000;
+
+  it('reads lastActiveAt from updated_at', () => {
+    expect(profileLastActiveAt(profile({ updated_at: now - 1000 }))).toBe(now - 1000);
+    expect(profileLastActiveAt(null)).toBeNull();
+  });
+
+  it('unknown lastActiveAt is Active; exactly 30 days is Active; older is Dormant', () => {
+    expect(isAuthorDormant(undefined, now)).toBe(false);
+    expect(isAuthorDormant(null, now)).toBe(false);
+    expect(isAuthorDormant(now - FREENET_AUTHOR_DORMANT_MS, now)).toBe(false);
+    expect(isAuthorDormant(now - FREENET_AUTHOR_DORMANT_MS - 1, now)).toBe(true);
+  });
+
+  it('filterDormantAuthors keeps local rows and unknown authors, drops only dormant', () => {
+    const items = [
+      { id: 'local', authorId: undefined },
+      { id: 'unknown', authorId: 'u' },
+      { id: 'fresh', authorId: 'f' },
+      { id: 'old', authorId: 'o' },
+    ];
+    const lastActive = new Map<string, number>([
+      ['f', now - 1000],
+      ['o', now - FREENET_AUTHOR_DORMANT_MS - 1000],
+    ]);
+    expect(filterDormantAuthors(items, lastActive, now).map((i) => i.id)).toEqual([
+      'local',
+      'unknown',
+      'fresh',
+    ]);
+  });
+
+  it('publishOwnProfile passes contract history + new own ids to the signer', async () => {
+    const signedInputs: Array<{ history: string[]; updatedAt: number }> = [];
+    const deps: PublishOwnProfileDeps = {
+      fetchStatus: async () => ({
+        unlocked: true,
+        authorId: AUTHOR,
+        profileContractId: INSTANCE,
+      }),
+      signProfile: async (input) => {
+        signedInputs.push({ history: input.history, updatedAt: input.updatedAt });
+        return profile({ version: input.version, history: input.history });
+      },
+      contractIdFor: async () => INSTANCE,
+      readContractVersion: async () => 3,
+      readContractHistory: async () => ['old-1', 'old-2'],
+      publish: async () => true,
+      cachedVersion: async () => 3,
+      storeProfile: async () => undefined,
+      trace: () => undefined,
+      now: () => 1_800_000_000_000,
+    };
+    const outcome = await publishOwnProfile(
+      {
+        name: 'Yosia',
+        bio: 'bio',
+        avatar: '/avatars/1.webp',
+        handle: '@yosia',
+        historyIds: ['old-2', 'new-1'],
+      },
+      deps,
+    );
+    expect(outcome).toBe('published');
+    expect(signedInputs[0]).toEqual({
+      history: ['old-1', 'old-2', 'new-1'],
+      updatedAt: 1_800_000_000_000,
+    });
   });
 });

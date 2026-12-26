@@ -1,51 +1,32 @@
 /**
- * Freenet timeline transport — the P2P half of the Home feed.
+ * Freenet timeline transport — daily Board + append-only chunk contracts.
  * ---------------------------------------------------------------------------
- * Phase 2 of `docs/FREENET_SOCIAL_TIMELINE.md`: the Home timeline reads and
- * writes a real Freenet contract through the local node's WebSocket API
- * (`ws://127.0.0.1:7509/v1/contract/command`).
+ * Design: `docs/FREENET_DAILY_TIMELINE.md`.
  *
- * The contract (`crates/entei-freenet-contract`) stores one JSON object
- * (docs §10.15, v3):
+ * - **Board contract** (one per UTC day, parameters `YYYY-MM-DD`): append-only
+ *   `{ "chunks": ["YYYY-MM-DD HH:MM:SS.MS", ...] }` (no signature, 10 MiB cap).
+ * - **Chunk contract** (parameters = a 23-char UTC label): `{ schema_version: 1,
+ *   records: [TimelineRecord, ...] }` (signed records, 10 MiB cap, no record
+ *   count cap).
+ * - A record is `post` | `reply` | `like`:
+ *   - `post`: top-level, `parent: null`, no `reply_to_copy`;
+ *   - `reply`: `parent` = parent record id + inline `reply_to_copy` snapshot;
+ *   - `like`: `parent` = target record id, `message: "like"`, no copy.
  *
- *   { "posts": [{ "id", "author", "handle", "message", "created_at",
- *                 "parent", "pubkey", "sig" }],
- *     "likes": [{ "author", "liked_post_ids": [...], "updated_at",
- *                 "version", "pubkey", "sig" }] }
+ * Client responsibilities (the deterministic contract has no clock):
+ * - top-level `post` records may only be written to TODAY's UTC day;
+ * - replies/likes may target any day (they update that day's board/chunk);
+ * - writes go to the LAST chunk of the target day's Board; if the chunk rejects
+ *   the update as over its 10 MiB state cap, a new chunk label (that moment's
+ *   UTC time) is appended to the Board and the write is retried there.
  *
- * `author` is the identity id (base58 of the author's key-set id), `handle` is
- * the signed display name, `parent` is the parent post's canonical id for a
- * reply (null for top-level), and `pubkey`/`sig` are the hex-encoded key set
- * and signature the contract verifies. A delta uses the same envelope with one
- * array omitted (`{"posts":[post]}` or `{"likes":[like_set]}`). `created_at`
- * is epoch **milliseconds**, matching `TimelinePost.createdAt`.
+ * Transport rules are the same as the previous timeline client: best effort,
+ * never throws to callers, serialized GET queue (stdlib has no request id),
+ * forever reconnect with backoff, 60 s re-GET reconciliation, notifications are
+ * only an optimisation.
  *
- * **JS never builds or signs a wire post/like set.** The signing commands in
- * `src-tauri/src/freenet_identity.rs` build the canonical payloads through
- * `entei_freenet_contract::post_signing_payload` /
- * `like_set_signing_payload` and return the finished wire record, which is
- * published unchanged (`freenet-identity.ts`).
- *
- * Design rules:
- * - **Best effort, never fatal.** A missing local node is a normal state: every
- *   method resolves to an empty/false value instead of throwing, so the feed
- *   keeps working exactly as it did offline (no toasts, no error UI).
- * - **Reconnect forever.** A failed attempt is not the end of the session: the
- *   client retries with exponential backoff (1 s → 30 s, capped) until
- *   `disconnect()`, and a reconnect re-subscribes and re-GETs. A node that is
- *   still starting (the Android cold start compiles the contract before it
- *   listens) is therefore picked up instead of leaving the feed silently
- *   offline for the whole session.
- * - **Gets are serialized.** The stdlib carries NO request id: every response on
- *   one socket is matched to the oldest outstanding request, whatever contract it
- *   was for. Two concurrent gets would therefore resolve each other's response
- *   (and a get racing a subscribe could consume its reply). One queue, one
- *   outstanding get.
- * - **Notifications are only an optimisation.** A 60 s re-GET (and the re-GET
- *   after every reconnect) reconciles anything a dropped update notification
- *   missed.
- * - Parsing lives in the pure `parseFreenetState` / `mergeRemotePosts`
- *   helpers so the wire format is testable without a socket.
+ * The legacy v2/v3 wire post parser + merge helpers stay here for migration and
+ * the person-box mirror (that contract still stores the legacy post shape).
  * ---------------------------------------------------------------------------
  */
 
@@ -64,16 +45,13 @@ import {
 
 import {
   FREENET_MAX_AUTHOR_BYTES,
-  FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
-  FREENET_MAX_LIKED_POST_ID_BYTES,
-  FREENET_MAX_LIKES_PER_SET,
-  FREENET_MAX_LIKE_SETS,
   FREENET_MAX_MESSAGE_BYTES,
-  FREENET_MAX_PARENT_BYTES,
+  FREENET_MAX_NAME_BYTES,
   FREENET_MAX_PUBKEY_HEX_BYTES,
+  FREENET_MAX_RECORD_ID_BYTES,
   FREENET_MAX_SIG_HEX_BYTES,
-  truncateUtf8,
+  FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES,
   utf8Length,
 } from './freenet-limits';
 import {
@@ -82,147 +60,31 @@ import {
   type TimelineComment,
   type TimelinePost,
 } from './timeline-store';
-import {
-  isShardCapacityError,
-  isShardFullError,
-  isShardMissingError,
-  timelineShardLimit,
-  timelineShards,
-  writeShardCandidates,
-  type TimelineShardDefinition,
-  type TimelineShardKind,
-  type TimelineShardOccupancy,
-} from './timeline-shards';
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
-import {
-  resolveTimelineTargets,
-  type ResolvedTimelineTargets,
-} from './freenet-directory';
 
-/** Result of the Tauri command that PUTs the timeline contract onto the ring. */
-export interface FreenetTimelineContractPutResult {
-  ok: boolean;
-  skipped: boolean;
-  contract_id?: string;
-  wasm_bytes?: number;
-  error?: string | null;
-}
+/* ------------------------------------------------------------------------ */
+/* Shared transport constants + limits                                       */
+/* ------------------------------------------------------------------------ */
 
-const contractPutInFlight = new Set<string>();
-
-/**
- * Ask the local node to PUT the timeline contract WASM onto the ring
- * (`freenet_timeline_contract_put`, idempotent: `skipped: true` when already
- * hosted). Fail-soft and non-blocking: trace only, never awaited by the
- * session. No-op outside Tauri (plain browser has no node).
- *
- * A non-default shard (`shardLabel` `"0"`, `"1"`, ...) is PUT with
- * `{ label: shardLabel }` so the node hosts that shard instance too. The
- * command is being extended in src-tauri: on an older command that does not
- * accept the argument the invoke rejects, which is traced and ignored
- * (fail-soft, existing behaviour unchanged). The default shard keeps the
- * no-argument call so the existing command signature works as before.
- */
-function requestTimelineContractPut(shardLabel = ''): void {
-  const inflightKey = shardLabel;
-  if (!isTauri() || contractPutInFlight.has(inflightKey)) return;
-  contractPutInFlight.add(inflightKey);
-  const startedAt = Date.now();
-  const request =
-    shardLabel.length > 0
-      ? invoke<FreenetTimelineContractPutResult>('freenet_timeline_contract_put', {
-          label: shardLabel,
-        })
-      : invoke<FreenetTimelineContractPutResult>('freenet_timeline_contract_put');
-  void request
-    .then((result) => {
-      const put = result ?? null;
-      trace('home', 'freenet_timeline_contract_put', {
-        ok: put?.ok === true,
-        skipped: put?.skipped === true,
-        ms: Date.now() - startedAt,
-        ...(shardLabel.length > 0 ? { shard: shardLabel } : {}),
-        ...(put?.wasm_bytes !== undefined ? { wasm_bytes: put.wasm_bytes } : {}),
-        ...(typeof put?.error === 'string' && put.error.length > 0
-          ? { reason: put.error.slice(0, 200) }
-          : {}),
-      });
-    })
-    .catch((error: unknown) => {
-      trace('home', 'freenet_timeline_contract_put', {
-        ok: false,
-        skipped: false,
-        ms: Date.now() - startedAt,
-        ...(shardLabel.length > 0 ? { shard: shardLabel } : {}),
-        reason: freenetErrorReason(error),
-      });
-    })
-    .finally(() => {
-      contractPutInFlight.delete(inflightKey);
-    });
-}
-
-/**
- * The published timeline contract instance (default shard, empty parameters;
- * see docs §6.4 / §10.15 and `timeline-shards.ts` for the shard keys).
- */
-export const FREENET_TIMELINE_CONTRACT_ID =
-  'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j';
-
-/**
- * Timeline shard layout helpers (`resolveWriteShard`, shard keys). Re-exported
- * so callers who already import the transport get them from one place.
- */
-export {
-  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
-  FREENET_TIMELINE_SHARD_CAPACITY,
-  FREENET_TIMELINE_SHARD_IDS,
-  FREENET_TIMELINE_SHARD_LABELS,
-  isShardCapacityError,
-  isShardFullError,
-  isShardMissingError,
-  resolveWriteShard,
-  timelineShardContractId,
-  timelineShardLimit,
-  timelineShards,
-  writeShardCandidates,
-  type TimelineShardDefinition,
-  type TimelineShardKind,
-  type TimelineShardOccupancy,
-} from './timeline-shards';
-
-/** Directory (案内板) target resolution, re-exported for callers. */
-export {
-  FREENET_DIRECTORY_CACHE_TTL_MS,
-  FREENET_DIRECTORY_STORAGE_KEY,
-  fallbackTimelineTargets,
-  resolveTimelineTargets,
-  type ResolvedTimelineTargets,
-} from './freenet-directory';
-
-/**
- * Contract-side byte caps, re-exported from their single source
- * (`freenet-limits.ts`, shared with the composer budget in `timeline-store.ts`).
- * A delta that breaks either is rejected fail-closed by every replica, so the
- * client truncates BEFORE it publishes instead of discovering the rejection as
- * a silent no-op.
- */
 export {
   FREENET_MAX_AUTHOR_BYTES,
   FREENET_MAX_AVATAR_BYTES,
   FREENET_MAX_HANDLE_BYTES,
-  FREENET_MAX_LIKED_POST_ID_BYTES,
-  FREENET_MAX_LIKES_PER_SET,
-  FREENET_MAX_LIKE_SETS,
   FREENET_MAX_MESSAGE_BYTES,
+  FREENET_MAX_NAME_BYTES,
   FREENET_MAX_PARENT_BYTES,
   FREENET_MAX_PUBKEY_HEX_BYTES,
+  FREENET_MAX_RECORD_ID_BYTES,
   FREENET_MAX_SIG_HEX_BYTES,
+  FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES,
+  FREENET_TIMELINE_MAX_STATE_BYTES,
   truncateUtf8,
   utf8Length,
-};
+} from './freenet-limits';
+
+export const FREENET_TIMELINE_SCHEMA_VERSION = 1;
 
 /** Default local-node WebSocket endpoint. */
 export const FREENET_TIMELINE_DEFAULT_WS_URL =
@@ -231,7 +93,7 @@ export const FREENET_TIMELINE_DEFAULT_WS_URL =
 /** How long one connection attempt waits for the socket's OPEN. */
 export const FREENET_TIMELINE_CONNECT_TIMEOUT_MS = 5_000;
 
-/** Reconciliation cadence for the re-GET fallback (Raven uses the same idea). */
+/** Reconciliation cadence for the re-GET fallback. */
 export const FREENET_TIMELINE_REFRESH_MS = 60_000;
 
 /** First reconnect delay (1 s), doubling per failed attempt. */
@@ -243,20 +105,18 @@ export const FREENET_TIMELINE_RECONNECT_MAX_MS = 150_000;
 /** Upward-only jitter, so a fleet of tabs does not retry in lockstep. */
 export const FREENET_TIMELINE_RECONNECT_JITTER = 0.2;
 
+/** Avatar shown for a post that arrived over the network. */
+export const FREENET_REMOTE_AVATAR = '/avatars/1.webp';
+
 /**
- * Delay before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s, 8 s,
- * 16 s, 32 s, 64 s, 128 s, then 2 m 30 s for every attempt after that.
- *
- * Jitter is ADDITIVE and clamped to the ceiling, which keeps the schedule
- * monotonic (a later attempt never waits less than an earlier one) — a full
- * random jitter would break that and let a fresh client out-wait a retried one.
+ * Delay before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s, ...
+ * capped at 2 m 30 s, with upward-only jitter.
  */
 export function freenetReconnectDelay(
   attempt: number,
   random: () => number = Math.random,
 ): number {
   const index = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
-  // The exponent is capped so `2 ** index` cannot reach Infinity.
   const base = Math.min(
     FREENET_TIMELINE_RECONNECT_BASE_MS * 2 ** Math.min(index, 16),
     FREENET_TIMELINE_RECONNECT_MAX_MS,
@@ -269,61 +129,54 @@ export function freenetReconnectDelay(
   );
 }
 
-/** Avatar shown for a post that arrived over the network. */
-export const FREENET_REMOTE_AVATAR = '/avatars/1.webp';
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 
-/** A post/reply exactly as the contract stores it (`created_at` is epoch ms). */
-export interface FreenetPost {
-  /** Canonical id: hex of `blake3(author ‖ created_at_be ‖ len(parent) ‖ parent ‖ message)`. */
-  id: string;
-  /** Identity id: base58 of the author's key-set id (NOT a display name). */
-  author: string;
-  /** Signed display handle (`@yosia`). */
-  handle: string;
-  message: string;
-  created_at: number;
-  /** Parent post's canonical id for a reply; `null` = top-level post. */
-  parent: string | null;
-  /**
-   * Per-post comment opt-in (docs/FREENET_ACTIVITY_AND_DECAY.md §3).
-   * Optional/unsigned: absent = `false` (older records and pre-flag local
-   * storage). A reply (`parent` non-null) must always be `false`.
-   */
-  comments_enabled?: boolean;
-  /** Hex `VerifyingKeySet::to_bytes()`. */
-  pubkey: string;
-  /** Hex `SignatureSet::to_bytes()` over the canonical payload. */
-  sig: string;
+function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '';
+  const view = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  return textDecoder.decode(view).replace(/\x00/g, '');
 }
 
-/** One identity's like state, as stored in the v3 contract (LWW per author). */
-export interface FreenetLikeSet {
-  /** Identity id: base58 of the liker's key-set id. */
-  author: string;
-  /** Canonical post ids currently liked (sorted ascending, unique). */
-  liked_post_ids: string[];
-  /** Last change, epoch milliseconds (secondary LWW key). */
-  updated_at: number;
-  /** Monotonic per-identity counter (primary LWW key). */
-  version: number;
-  /** Hex `VerifyingKeySet::to_bytes()`. */
-  pubkey: string;
-  /** Hex `SignatureSet::to_bytes()` over the like-set payload. */
-  sig: string;
+/** True for the brotli-compressed stored state (`b"EB1"` + brotli JSON). */
+export function isEb1CompressedState(
+  bytes: number[] | Uint8Array | null | undefined,
+): boolean {
+  if (bytes === null || bytes === undefined || bytes.length < 3) return false;
+  return bytes[0] === 0x45 && bytes[1] === 0x42 && bytes[2] === 0x31;
 }
 
-/** Contract state / delta envelope (v3): both collections, either may be empty. */
-export interface FreenetTimelineState {
-  posts: FreenetPost[];
-  likes: FreenetLikeSet[];
+function isLowerHex(value: string): boolean {
+  return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
 }
 
-/**
- * Local client-API token for this app process. The in-process node refuses any
- * client-API WebSocket that does not present it as `?nodeToken=`, so other
- * local processes cannot update/put/subscribe. Fetched once through the raw
- * `invoke` (never traced), kept in memory, never logged.
- */
+/** Canonical 64-lowercase-hex record id shape. */
+export function isCanonicalIdHex(value: string): boolean {
+  return value.length === FREENET_MAX_RECORD_ID_BYTES && /^[0-9a-f]{64}$/.test(value);
+}
+
+/** Alias used by person-bundle / migration (same 64-hex shape). */
+export const isCanonicalPostIdHex = isCanonicalIdHex;
+
+/** Human-readable failure reason, clipped for the trace journal. */
+export function freenetErrorReason(error: unknown): string {
+  let text = '';
+  try {
+    if (error instanceof Error) text = error.message;
+    else if (typeof error === 'string') text = error;
+    else if (error !== null && typeof error === 'object' && 'cause' in error) {
+      const cause = (error as { cause?: unknown }).cause;
+      text = typeof cause === 'string' ? cause : String(cause);
+    } else {
+      text = String(error);
+    }
+  } catch {
+    text = 'unknown error';
+  }
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+}
+
+/** Local client-API token for this app process (raw invoke, never traced). */
 let freenetNodeToken = '';
 let freenetNodeTokenRequest: Promise<void> | null = null;
 
@@ -344,12 +197,7 @@ export async function ensureFreenetNodeToken(): Promise<void> {
   await freenetNodeTokenRequest;
 }
 
-/**
- * The node endpoint, overridable for a non-default local port
- * (`VITE_FREENET_TIMELINE_WS_URL`). Read lazily so a test can change the
- * environment before the first client is built. Appends the process's
- * `nodeToken` once fetched (the app's own node requires it).
- */
+/** Node endpoint (+ process nodeToken when available). */
 export function resolveFreenetTimelineWsUrl(): string {
   const env = (
     import.meta as ImportMeta & { env?: Record<string, string | undefined> }
@@ -365,202 +213,281 @@ export function resolveFreenetTimelineWsUrl(): string {
   return url.toString();
 }
 
-const textDecoder = new TextDecoder();
-const textEncoder = new TextEncoder();
+/* ------------------------------------------------------------------------ */
+/* UTC day + chunk label helpers                                             */
+/* ------------------------------------------------------------------------ */
 
-/**
- * Decode contract bytes to text. The node pads some payloads with NUL bytes, so
- * they are stripped before parsing rather than left to break `JSON.parse`.
- */
-function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
-  if (bytes === null || bytes === undefined) return '';
-  const view = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
-  return textDecoder.decode(view).replace(/\x00/g, '');
+function pad(value: number, width: number): string {
+  return String(value).padStart(width, '0');
 }
 
-/** Lowercase hex of an even length (the encoding the Rust side emits). */
-function isLowerHex(value: string): boolean {
-  return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
+/** UTC day label `YYYY-MM-DD` for an epoch-ms timestamp. */
+export function utcDayLabel(ms: number): string {
+  const date = new Date(ms);
+  return `${pad(date.getUTCFullYear(), 4)}-${pad(date.getUTCMonth() + 1, 2)}-${pad(
+    date.getUTCDate(),
+    2,
+  )}`;
 }
 
-/**
- * A canonical post id shape: exactly 64 lowercase hex chars. Mirrors the
- * contract's `is_canonical_post_id_hex` (liked ids and reply parents).
- */
-export function isCanonicalPostIdHex(value: string): boolean {
-  return (
-    value.length === FREENET_MAX_LIKED_POST_ID_BYTES && /^[0-9a-f]{64}$/.test(value)
-  );
+/** Chunk label `YYYY-MM-DD HH:MM:SS.MS` (UTC) for an epoch-ms timestamp. */
+export function chunkLabelForMs(ms: number): string {
+  const date = new Date(Math.floor(ms));
+  return `${utcDayLabel(ms)} ${pad(date.getUTCHours(), 2)}:${pad(
+    date.getUTCMinutes(),
+    2,
+  )}:${pad(date.getUTCSeconds(), 2)}.${pad(date.getUTCMilliseconds(), 3)}`;
 }
 
-/**
- * Human-readable failure reason for the trace journal: the message of an
- * Error / a host `{ cause }` object / a string, clipped so a giant payload
- * cannot bloat the log. Never throws (tracing is best-effort).
- */
-export function freenetErrorReason(error: unknown): string {
-  let text = '';
-  try {
-    if (error instanceof Error) text = error.message;
-    else if (typeof error === 'string') text = error;
-    else if (error !== null && typeof error === 'object' && 'cause' in error) {
-      const cause = (error as { cause?: unknown }).cause;
-      text = typeof cause === 'string' ? cause : String(cause);
-    } else {
-      text = String(error);
-    }
-  } catch {
-    text = 'unknown error';
+/** First chunk label of a UTC day (`00:00:00.000`). */
+export function initialChunkLabel(day: string): string {
+  return `${day} 00:00:00.000`;
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+      return 31;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    default:
+      return 0;
   }
-  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
-/** Validate and narrow one wire post; `null` when a field is missing or out of
- * bounds.
- *
- * This is fail-closed to mirror the contract (`docs` §10.3): a post from the
- * pre-signature wire format (no `handle`/`pubkey`/`sig`) is dropped rather
- * than shown, and an over-cap post is dropped rather than truncated — cutting
- * a signed message would display text no signature covers. "`pubkey`/`sig`
- * 欠如（旧形式）を拒否" is exactly this rule.
+/** True for a real calendar date `YYYY-MM-DD` (year 1..9999). */
+export function isValidDayLabel(day: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const year = Number(day.slice(0, 4));
+  const month = Number(day.slice(5, 7));
+  const date = Number(day.slice(8, 10));
+  if (year < 1 || month < 1 || month > 12) return false;
+  return date >= 1 && date <= daysInMonth(year, month);
+}
+
+/** True for a valid 23-char chunk label `YYYY-MM-DD HH:MM:SS.MS`. */
+export function isValidChunkLabel(label: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/.test(label)) return false;
+  if (!isValidDayLabel(label.slice(0, 10))) return false;
+  const hour = Number(label.slice(11, 13));
+  const minute = Number(label.slice(14, 16));
+  const second = Number(label.slice(17, 19));
+  return hour <= 23 && minute <= 59 && second <= 59;
+}
+
+function chunkLabelMs(label: string): number | null {
+  if (!isValidChunkLabel(label)) return null;
+  const parsed = Date.parse(`${label.replace(' ', 'T')}Z`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * The next chunk label for `day`, strictly after `lastLabel`: the current UTC
+ * time for today, or that time on `day` for a past-day overflow.
  */
-export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
+export function nextChunkLabel(
+  day: string,
+  lastLabel: string | null,
+  nowMs: number,
+): string {
+  const baseMs = Math.floor(nowMs);
+  let candidate =
+    utcDayLabel(baseMs) === day
+      ? chunkLabelForMs(baseMs)
+      : `${day} ${chunkLabelForMs(baseMs).slice(11)}`;
+  if (lastLabel === null || candidate > lastLabel) return candidate;
+  const lastMs = chunkLabelMs(lastLabel);
+  if (lastMs !== null) {
+    const nextMs = lastMs + 1;
+    if (utcDayLabel(nextMs) === day) return chunkLabelForMs(nextMs);
+  }
+  return `${day} 23:59:59.999`;
+}
+
+/** Today and the previous `count - 1` UTC days, newest first. */
+export function recentUtcDays(nowMs: number, count: number): string[] {
+  const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
+  const days: string[] = [];
+  for (let offset = 0; offset < n; offset += 1) {
+    days.push(utcDayLabel(nowMs - offset * 24 * 60 * 60 * 1000));
+  }
+  return days;
+}
+
+/** Client-side guard: top-level posts may only target TODAY's UTC day. */
+export function canPublishTopLevelPost(
+  createdAtMs: number,
+  nowMs: number = Date.now(),
+): boolean {
+  return utcDayLabel(createdAtMs) === utcDayLabel(nowMs);
+}
+
+/* ------------------------------------------------------------------------ */
+/* New daily record types                                                    */
+/* ------------------------------------------------------------------------ */
+
+export type FreenetRecordKind = 'post' | 'reply' | 'like';
+
+export interface FreenetReplyToCopy {
+  id: string;
+  author: string;
+  name: string;
+  handle: string;
+  message: string;
+  created_at: number;
+}
+
+/** One timeline record exactly as the chunk contract stores it. */
+export interface FreenetTimelineRecord {
+  id: string;
+  kind: FreenetRecordKind;
+  author: string;
+  name: string;
+  handle: string;
+  message: string;
+  created_at: number;
+  parent: string | null;
+  reply_to_copy: FreenetReplyToCopy | null;
+  pubkey: string;
+  sig: string;
+}
+
+/** Chunk state / delta envelope. */
+export interface FreenetTimelineState {
+  schema_version: 1;
+  records: FreenetTimelineRecord[];
+}
+
+/** Board contract state (`{chunks:[...]}`, no schema_version). */
+export interface FreenetBoardState {
+  chunks: string[];
+}
+
+/** Legacy v3 wire post shape (person-box mirror + migration input only). */
+export interface FreenetPost {
+  id: string;
+  author: string;
+  handle: string;
+  message: string;
+  created_at: number;
+  parent: string | null;
+  comments_enabled?: boolean;
+  pubkey: string;
+  sig: string;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Parsing                                                                   */
+/* ------------------------------------------------------------------------ */
+
+function nonEmptyWithin(value: string, maxBytes: number): boolean {
+  return value.trim().length > 0 && utf8Length(value) <= maxBytes;
+}
+
+/** Narrow a `reply_to_copy` snapshot (shape only, mirroring the contract). */
+export function parseReplyToCopy(value: unknown): FreenetReplyToCopy | null {
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as Record<string, unknown>;
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
   const author = typeof raw.author === 'string' ? raw.author.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
   const handle = typeof raw.handle === 'string' ? raw.handle.trim() : '';
-  // The body keeps its surrounding spaces (they are part of what was signed);
-  // only the blank check below trims, exactly like the contract.
+  const message = typeof raw.message === 'string' ? raw.message : '';
+  const createdAt = raw.created_at;
+  if (!isCanonicalIdHex(id)) return null;
+  if (!nonEmptyWithin(author, FREENET_MAX_AUTHOR_BYTES)) return null;
+  if (!nonEmptyWithin(name, FREENET_MAX_NAME_BYTES)) return null;
+  if (!nonEmptyWithin(handle, FREENET_MAX_HANDLE_BYTES)) return null;
+  if (!nonEmptyWithin(message, FREENET_MAX_MESSAGE_BYTES)) return null;
+  if (typeof createdAt !== 'number' || !Number.isInteger(createdAt) || createdAt < 0) {
+    return null;
+  }
+  return { id, author, name, handle, message, created_at: createdAt };
+}
+
+/** Narrow one wire TimelineRecord; `null` when a field/shape is invalid. */
+export function parseFreenetTimelineRecord(
+  value: unknown,
+): FreenetTimelineRecord | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const kind = raw.kind;
+  const author = typeof raw.author === 'string' ? raw.author.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  const handle = typeof raw.handle === 'string' ? raw.handle.trim() : '';
   const message = typeof raw.message === 'string' ? raw.message : '';
   const pubkey = typeof raw.pubkey === 'string' ? raw.pubkey.trim() : '';
   const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
   const createdAt = raw.created_at;
-  // v3: parent is null/absent/empty (top-level) or a 64-lowercase-hex id.
+  if (!isCanonicalIdHex(id)) return null;
+  if (kind !== 'post' && kind !== 'reply' && kind !== 'like') return null;
+  if (!nonEmptyWithin(author, FREENET_MAX_AUTHOR_BYTES)) return null;
+  if (!nonEmptyWithin(name, FREENET_MAX_NAME_BYTES)) return null;
+  if (!nonEmptyWithin(handle, FREENET_MAX_HANDLE_BYTES)) return null;
+  if (!nonEmptyWithin(message, FREENET_MAX_MESSAGE_BYTES)) return null;
+  if (typeof createdAt !== 'number' || !Number.isInteger(createdAt) || createdAt < 0) {
+    return null;
+  }
+  if (
+    !isLowerHex(pubkey) ||
+    pubkey.length > FREENET_MAX_PUBKEY_HEX_BYTES ||
+    !isLowerHex(sig) ||
+    sig.length > FREENET_MAX_SIG_HEX_BYTES
+  ) {
+    return null;
+  }
   const rawParent = raw.parent;
   let parent: string | null = null;
   if (rawParent !== undefined && rawParent !== null && rawParent !== '') {
     if (typeof rawParent !== 'string') return null;
-    if (!isCanonicalPostIdHex(rawParent) || rawParent.length > FREENET_MAX_PARENT_BYTES) {
-      return null;
-    }
-    if (rawParent === id) return null;
+    if (!isCanonicalIdHex(rawParent) || rawParent === id) return null;
     parent = rawParent;
   }
-  if (id.length === 0) return null;
-  if (author.length === 0 || utf8Length(author) > FREENET_MAX_AUTHOR_BYTES) {
+  const replyToCopy =
+    raw.reply_to_copy === undefined || raw.reply_to_copy === null
+      ? null
+      : parseReplyToCopy(raw.reply_to_copy);
+  if (raw.reply_to_copy !== undefined && raw.reply_to_copy !== null && replyToCopy === null) {
     return null;
   }
-  if (handle.length === 0 || utf8Length(handle) > FREENET_MAX_HANDLE_BYTES) {
-    return null;
+  if (kind === 'post') {
+    if (parent !== null || replyToCopy !== null) return null;
+  } else if (kind === 'reply') {
+    if (parent === null || replyToCopy === null) return null;
+  } else {
+    if (parent === null || replyToCopy !== null || message !== 'like') return null;
   }
-  if (message.trim().length === 0 || utf8Length(message) > FREENET_MAX_MESSAGE_BYTES) {
-    return null;
-  }
-  if (
-    !isLowerHex(pubkey) ||
-    pubkey.length > FREENET_MAX_PUBKEY_HEX_BYTES ||
-    !isLowerHex(sig) ||
-    sig.length > FREENET_MAX_SIG_HEX_BYTES
-  ) {
-    return null;
-  }
-  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
-    return null;
-  }
-  const commentsEnabled = raw.comments_enabled === true;
   return {
     id,
+    kind,
     author,
+    name,
     handle,
     message,
     created_at: createdAt,
     parent,
-    comments_enabled: commentsEnabled,
+    reply_to_copy: replyToCopy,
     pubkey,
     sig,
   };
 }
 
-/**
- * Validate and narrow one wire like set (fail-closed, mirroring the v3
- * contract): author/pubkey/sig shapes and caps, `updated_at`/`version` non-
- * negative finite integers, and `liked_post_ids` a sorted unique list of
- * canonical 64-hex post ids within `MAX_LIKES_PER_SET`.
- */
-export function parseSignedFreenetLikeSet(value: unknown): FreenetLikeSet | null {
-  if (typeof value !== 'object' || value === null) return null;
-  const raw = value as Record<string, unknown>;
-  const author = typeof raw.author === 'string' ? raw.author.trim() : '';
-  const pubkey = typeof raw.pubkey === 'string' ? raw.pubkey.trim() : '';
-  const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
-  const updatedAt = raw.updated_at;
-  const version = raw.version;
-  if (author.length === 0 || utf8Length(author) > FREENET_MAX_AUTHOR_BYTES) {
-    return null;
-  }
-  if (
-    !isLowerHex(pubkey) ||
-    pubkey.length > FREENET_MAX_PUBKEY_HEX_BYTES ||
-    !isLowerHex(sig) ||
-    sig.length > FREENET_MAX_SIG_HEX_BYTES
-  ) {
-    return null;
-  }
-  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < 0) {
-    return null;
-  }
-  if (typeof version !== 'number' || !Number.isFinite(version) || version < 0) {
-    return null;
-  }
-  if (!Array.isArray(raw.liked_post_ids)) return null;
-  if (raw.liked_post_ids.length > FREENET_MAX_LIKES_PER_SET) return null;
-  const liked: string[] = [];
-  let previous: string | null = null;
-  for (const item of raw.liked_post_ids) {
-    if (typeof item !== 'string' || !isCanonicalPostIdHex(item)) return null;
-    // Strictly ascending == sorted + unique (canonical signed form).
-    if (previous !== null && previous >= item) return null;
-    previous = item;
-    liked.push(item);
-  }
-  return {
-    author,
-    liked_post_ids: liked,
-    updated_at: updatedAt,
-    version,
-    pubkey,
-    sig,
-  };
-}
-
-/**
- * Compare two strings by their UTF-8 bytes — the order the CONTRACT compares
- * them in (Rust `String` ordering is byte ordering). JavaScript's `<` compares
- * UTF-16 code units, which disagrees for astral characters versus BMP
- * characters above U+E000, so using it here would let two peers pick different
- * winners for the same post id and diverge.
- */
-function compareUtf8(a: string, b: string): number {
-  if (a === b) return 0;
-  const left = textEncoder.encode(a);
-  const right = textEncoder.encode(b);
-  const shared = Math.min(left.length, right.length);
-  for (let index = 0; index < shared; index += 1) {
-    if (left[index] !== right[index]) {
-      return (left[index] as number) < (right[index] as number) ? -1 : 1;
-    }
-  }
-  return left.length < right.length ? -1 : 1;
-}
-
-/**
- * Parse status of contract state bytes: `ok` (readable v3 envelope), `empty`
- * (no bytes yet — the contract was never published) or `invalid` (corrupt JSON,
- * retired v2 bare array/object, or a non-envelope value). Callers MUST NOT
- * treat `invalid` as `empty`: emitting `{posts:[],likes:[]}` would wipe the
- * existing feed/cache, so an invalid state is ignored (kept as-is).
- */
 export type FreenetTimelineStateKind = 'empty' | 'ok' | 'invalid';
 
 export interface FreenetTimelineStateParseResult {
@@ -568,132 +495,300 @@ export interface FreenetTimelineStateParseResult {
   state: FreenetTimelineState;
 }
 
-const EMPTY_TIMELINE_STATE_VALUE: FreenetTimelineState = { posts: [], likes: [] };
+const EMPTY_STATE = (): FreenetTimelineState => ({
+  schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
+  records: [],
+});
 
-/**
- * Parse contract state bytes and report whether they were empty, readable, or
- * invalid. Only the v3 object envelope `{ posts: [...], likes: [...] }` is
- * accepted; a v2 bare array is `invalid` (never dropped as if empty).
- */
+/** Parse chunk state/delta bytes fail-closed (mirrors the contract). */
 export function parseFreenetTimelineStateDetailed(
   bytes: number[] | Uint8Array | null | undefined,
 ): FreenetTimelineStateParseResult {
+  const size =
+    bytes === null || bytes === undefined
+      ? 0
+      : bytes instanceof Uint8Array
+        ? bytes.byteLength
+        : bytes.length;
+  if (size > FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES) {
+    return { kind: 'invalid', state: EMPTY_STATE() };
+  }
+  // The stored state is `b"EB1"` + brotli JSON; browsers cannot decompress
+  // brotli here. Callers must decode through the Rust command before parsing.
+  if (isEb1CompressedState(bytes)) {
+    return { kind: 'invalid', state: EMPTY_STATE() };
+  }
   const text = decodeBytes(bytes).trim();
   if (text.length === 0) {
-    return { kind: 'empty', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
+    return { kind: 'empty', state: EMPTY_STATE() };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
-    return { kind: 'invalid', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
+    return { kind: 'invalid', state: EMPTY_STATE() };
   }
-  if (
-    typeof parsed !== 'object' ||
-    parsed === null ||
-    Array.isArray(parsed)
-  ) {
-    return { kind: 'invalid', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { kind: 'invalid', state: EMPTY_STATE() };
   }
   const raw = parsed as Record<string, unknown>;
-  if (!Array.isArray(raw.posts) && !Array.isArray(raw.likes)) {
-    return { kind: 'invalid', state: { ...EMPTY_TIMELINE_STATE_VALUE } };
+  const schema = raw.schema_version;
+  if (schema !== undefined && schema !== FREENET_TIMELINE_SCHEMA_VERSION) {
+    return { kind: 'invalid', state: EMPTY_STATE() };
   }
-  const posts: FreenetPost[] = [];
-  if (Array.isArray(raw.posts)) {
-    for (const item of raw.posts) {
-      const post = parseSignedFreenetPost(item);
-      if (post !== null) posts.push(post);
+  if (!Array.isArray(raw.records)) {
+    return { kind: 'invalid', state: EMPTY_STATE() };
+  }
+  const records: FreenetTimelineRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.records) {
+    const record = parseFreenetTimelineRecord(item);
+    if (record === null || seen.has(record.id)) {
+      return { kind: 'invalid', state: EMPTY_STATE() };
     }
+    seen.add(record.id);
+    records.push(record);
   }
-  const likes: FreenetLikeSet[] = [];
-  if (Array.isArray(raw.likes)) {
-    for (const item of raw.likes) {
-      const likeSet = parseSignedFreenetLikeSet(item);
-      if (likeSet !== null) likes.push(likeSet);
-    }
-  }
-  return { kind: 'ok', state: { posts, likes } };
+  return {
+    kind: 'ok',
+    state: { schema_version: FREENET_TIMELINE_SCHEMA_VERSION, records },
+  };
 }
 
-/**
- * Parse v3 contract state bytes into posts + like sets. Returns empty
- * collections for anything unreadable (existing contract); use
- * `parseFreenetTimelineStateDetailed` when empty vs invalid must be told apart.
- */
+/** Parse chunk state bytes (empty on unreadable; use Detailed to distinguish). */
 export function parseFreenetTimelineState(
   bytes: number[] | Uint8Array | null | undefined,
 ): FreenetTimelineState {
   return parseFreenetTimelineStateDetailed(bytes).state;
 }
 
-/**
- * Posts-only view of contract state (kept for the feed pipeline). Accepts the
- * v3 envelope `{ posts, likes }`; a bare array/single post from v2 parses to
- * `[]` because the contract no longer emits it.
- */
+/** Records-only view of chunk state bytes. */
 export function parseFreenetState(
   bytes: number[] | Uint8Array | null | undefined,
-): FreenetPost[] {
-  return parseFreenetTimelineState(bytes).posts;
+): FreenetTimelineRecord[] {
+  return parseFreenetTimelineState(bytes).records;
 }
 
-/** Wire post → the feed's post shape (handle displayed, avatar defaulted). */
+export interface FreenetBoardStateParseResult {
+  kind: FreenetTimelineStateKind;
+  state: FreenetBoardState;
+}
+
+/** Parse Board state bytes `{chunks:[...]}` (validated against `day`). */
+export function parseFreenetBoardStateDetailed(
+  bytes: number[] | Uint8Array | null | undefined,
+  day?: string,
+): FreenetBoardStateParseResult {
+  const size =
+    bytes === null || bytes === undefined
+      ? 0
+      : bytes instanceof Uint8Array
+        ? bytes.byteLength
+        : bytes.length;
+  if (size > FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES) {
+    return { kind: 'invalid', state: { chunks: [] } };
+  }
+  if (isEb1CompressedState(bytes)) {
+    return { kind: 'invalid', state: { chunks: [] } };
+  }
+  const text = decodeBytes(bytes).trim();
+  if (text.length === 0) {
+    return { kind: 'empty', state: { chunks: [] } };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return { kind: 'invalid', state: { chunks: [] } };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { kind: 'invalid', state: { chunks: [] } };
+  }
+  const raw = parsed as Record<string, unknown>;
+  if (!Array.isArray(raw.chunks)) {
+    return { kind: 'invalid', state: { chunks: [] } };
+  }
+  const chunks: string[] = [];
+  const seen = new Set<string>();
+  // Order is not constrained (only format/date match + no duplicates).
+  for (const item of raw.chunks) {
+    if (typeof item !== 'string' || !isValidChunkLabel(item)) {
+      return { kind: 'invalid', state: { chunks: [] } };
+    }
+    if (day !== undefined && item.slice(0, 10) !== day) {
+      return { kind: 'invalid', state: { chunks: [] } };
+    }
+    if (seen.has(item)) {
+      return { kind: 'invalid', state: { chunks: [] } };
+    }
+    seen.add(item);
+    chunks.push(item);
+  }
+  return { kind: 'ok', state: { chunks } };
+}
+
+/** Legacy v3/v2 wire post parser (person-box mirror + legacy migration). */
+export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const author = typeof raw.author === 'string' ? raw.author.trim() : '';
+  const handle = typeof raw.handle === 'string' ? raw.handle.trim() : '';
+  const message = typeof raw.message === 'string' ? raw.message : '';
+  const pubkey = typeof raw.pubkey === 'string' ? raw.pubkey.trim() : '';
+  const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
+  const createdAt = raw.created_at;
+  const rawParent = raw.parent;
+  let parent: string | null = null;
+  if (rawParent !== undefined && rawParent !== null && rawParent !== '') {
+    if (typeof rawParent !== 'string') return null;
+    if (!isCanonicalIdHex(rawParent) || rawParent === id) return null;
+    parent = rawParent;
+  }
+  if (!isCanonicalIdHex(id)) return null;
+  if (!nonEmptyWithin(author, FREENET_MAX_AUTHOR_BYTES)) return null;
+  if (!nonEmptyWithin(handle, FREENET_MAX_HANDLE_BYTES)) return null;
+  if (!nonEmptyWithin(message, FREENET_MAX_MESSAGE_BYTES)) return null;
+  if (
+    !isLowerHex(pubkey) ||
+    pubkey.length > FREENET_MAX_PUBKEY_HEX_BYTES ||
+    !isLowerHex(sig) ||
+    sig.length > FREENET_MAX_SIG_HEX_BYTES
+  ) {
+    return null;
+  }
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return null;
+  return {
+    id,
+    author,
+    handle,
+    message,
+    created_at: createdAt,
+    parent,
+    comments_enabled: raw.comments_enabled === true,
+    pubkey,
+    sig,
+  };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Pure merging / projection                                                 */
+/* ------------------------------------------------------------------------ */
+
+function recordEquals(
+  a: FreenetTimelineRecord,
+  b: FreenetTimelineRecord,
+): boolean {
+  if (
+    a.id !== b.id ||
+    a.kind !== b.kind ||
+    a.author !== b.author ||
+    a.name !== b.name ||
+    a.handle !== b.handle ||
+    a.message !== b.message ||
+    a.created_at !== b.created_at ||
+    a.parent !== b.parent ||
+    a.pubkey !== b.pubkey ||
+    a.sig !== b.sig
+  ) {
+    return false;
+  }
+  const x = a.reply_to_copy;
+  const y = b.reply_to_copy;
+  if (x === null || y === null) return x === y;
+  return (
+    x.id === y.id &&
+    x.author === y.author &&
+    x.name === y.name &&
+    x.handle === y.handle &&
+    x.message === y.message &&
+    x.created_at === y.created_at
+  );
+}
+
+function compareRecordsNewestFirst(
+  a: FreenetTimelineRecord,
+  b: FreenetTimelineRecord,
+): number {
+  if (a.created_at !== b.created_at) return b.created_at - a.created_at;
+  return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+}
+
+/** Merge record lists, deduplicating by id; newest first. */
+export function mergeTimelineRecords(
+  current: readonly FreenetTimelineRecord[],
+  incoming: readonly FreenetTimelineRecord[],
+): FreenetTimelineRecord[] {
+  const byId = new Map<string, FreenetTimelineRecord>();
+  for (const record of current) byId.set(record.id, record);
+  for (const record of incoming) {
+    const existing = byId.get(record.id);
+    if (existing === undefined || recordEquals(existing, record)) {
+      if (existing === undefined) byId.set(record.id, record);
+    }
+  }
+  return [...byId.values()].sort(compareRecordsNewestFirst);
+}
+
+export const mergeRemoteRecords = mergeTimelineRecords;
+
+/** Wire record → feed post shape (kind is ignored by callers where relevant). */
+export function freenetRecordToTimelinePost(
+  record: FreenetTimelineRecord,
+): TimelinePost {
+  return {
+    id: record.id,
+    authorName: record.name,
+    authorHandle: record.handle.startsWith('@')
+      ? record.handle
+      : `@${record.handle}`,
+    authorId: record.author,
+    avatar: FREENET_REMOTE_AVATAR,
+    message: record.message,
+    createdAt: record.created_at,
+    ...(record.parent !== null ? { parentId: record.parent } : {}),
+    // The daily record contract has no comment opt-in field; legacy behavior
+    // (absent = closed) is kept so the UI stays consistent.
+    commentsEnabled: false,
+    wireHandle: record.handle,
+    sig: record.sig,
+    pubkey: record.pubkey,
+  };
+}
+
+/** Legacy wire post → feed post (kept for tests / old adapters). */
 export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
   return {
     id: post.id,
-    // `author` is now the identity id (base58 key-set hash), so the display
-    // name comes from the signed `handle` instead.
     authorName: post.handle,
-    // The wire handle is already `@slug` (the profile contract's handle,
-    // carried into the composer), so it is used verbatim — re-deriving it
-    // would double the `@`.
-    authorHandle: post.handle.startsWith('@') ? post.handle : `@${post.handle}`,
-    // The signing identity id. Only this id can tell "my own post echoing
-    // back" from "someone else posted the same text at the same millisecond"
-    // (`mergeFeedPosts`).
+    authorHandle: post.handle.startsWith('@')
+      ? post.handle
+      : `@${post.handle}`,
     authorId: post.author,
     avatar: FREENET_REMOTE_AVATAR,
     message: post.message,
     createdAt: post.created_at,
-    // v3 reply link: only carried when this post is a reply.
     ...(post.parent !== null ? { parentId: post.parent } : {}),
-    // Per-post comment opt-in (absent on the wire = false).
     commentsEnabled: post.comments_enabled === true,
-    // Wire fields so `postWins` matches the contract's total order exactly:
-    // the raw wire handle is compared, NOT the display-normalized `@handle`.
     wireHandle: post.handle,
     sig: post.sig,
     pubkey: post.pubkey,
   };
 }
 
-/**
- * The contract's winner rule, applied to feed posts.
- *
- * `crates/entei-freenet-contract` resolves two bodies claiming one id by the
- * total order
- * `(created_at, author, message, parent, handle, sig, pubkey)` — a pure
- * function of the two records, so every replica picks the same winner
- * regardless of arrival order. This mirrors it exactly: `author` is the
- * identity id (`authorId`, NOT the display handle), string comparison is UTF
- * 8 byte order, and missing local-only fields compare as `''`.
- */
 function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
   if (candidate.createdAt !== current.createdAt) {
     return candidate.createdAt > current.createdAt;
   }
-  const candidateFields = [
+  const fieldsC = [
     candidate.authorId ?? '',
     candidate.message,
     candidate.parentId ?? '',
-    // Raw wire handle (contract compares `handle` verbatim); local rows have
-    // no wire handle, so fall back to the display handle.
     candidate.wireHandle ?? candidate.authorHandle,
     candidate.sig ?? '',
     candidate.pubkey ?? '',
   ];
-  const currentFields = [
+  const fieldsA = [
     current.authorId ?? '',
     current.message,
     current.parentId ?? '',
@@ -701,28 +796,13 @@ function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
     current.sig ?? '',
     current.pubkey ?? '',
   ];
-  for (let index = 0; index < candidateFields.length; index += 1) {
-    const by = compareUtf8(
-      candidateFields[index] as string,
-      currentFields[index] as string,
-    );
-    if (by !== 0) return by > 0;
+  for (let i = 0; i < fieldsC.length; i += 1) {
+    if (fieldsC[i] !== fieldsA[i]) return (fieldsC[i] as string) > (fieldsA[i] as string);
   }
-  // `comments_enabled` is LAST in the contract's total order; compare as a
-  // boolean (`false < true`), never as a stringified value.
-  const candidateComments = candidate.commentsEnabled === true;
-  const currentComments = current.commentsEnabled === true;
-  if (candidateComments !== currentComments) return candidateComments;
   return false;
 }
 
-/**
- * Union remote posts into the feed list by id, using the contract's winner rule
- * so a re-delivered or conflicting copy converges the way every other replica
- * converges. Newest first.
- *
- * Remote posts are not persisted, so this runs on every notification.
- */
+/** Union remote posts into the feed list by id, newest first. */
 export function mergeRemotePosts(
   base: readonly TimelinePost[],
   remote: readonly TimelinePost[],
@@ -731,60 +811,16 @@ export function mergeRemotePosts(
   for (const post of base) byId.set(post.id, post);
   for (const post of remote) {
     const current = byId.get(post.id);
-    if (current === undefined || postWins(post, current)) {
-      byId.set(post.id, post);
-    }
+    if (current === undefined || postWins(post, current)) byId.set(post.id, post);
   }
   return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
 }
 
-/* ------------------------------------------------------------------------ */
-/* Feed composition                                                          */
-/* ------------------------------------------------------------------------ */
-
-/**
- * The Home feed: this device's posts (plus the bundled seeds) and everything
- * that arrived over Freenet, unioned by id with the LOCAL copy winning, then
- * sorted newest first.
- *
- * Local wins deliberately. A post this device wrote comes back over the network
- * carrying only its wire fields — the display name is the derived handle and
- * there is no avatar — so a remote-wins merge would silently rewrite the
- * reader's own post from `Yosia` / their chosen avatar into `@yosia` /
- * `/avatars/1.webp` the moment the 60 s re-GET returned it. The remote copy
- * still supplies every id this device has never seen, which is the only thing
- * it knows that local does not.
- *
- * A network copy of our OWN post also has a different id than the local row:
- * the local store's id is assigned by SQLite (or `local-…` in the browser),
- * while the wire id is the canonical `blake3(author ‖ created_at_be ‖ message)`
- * the signer computed (docs §10.3). So an id-only union would show every post
- * twice once it echoes back.
- *
- * The echo test is therefore two-sided and identity-based:
- *
- *  1. a local post that carries an `authorId` claims
- *     `(createdAt, message, authorId)`;
- *  2. with the device's own identity (`selfAuthorId`, from
- *     `freenet_identity_status`) a remote post signed by that identity whose
- *     `(createdAt, message)` matches a local post is also an echo — this is the
- *     path that survives a restart, because a local row read back from storage
- *     has no `authorId`.
- *
- * Keying on the SIGNING IDENTITY (never on the display fields alone) is
- * deliberate: `handle` is self-declared, so a different person may legitimately
- * post the same text in the same millisecond under the same handle, and a
- * `(createdAt, handle, message)` key would silently swallow their post as
- * "mine".
- */
 export interface MergeFeedOptions {
-  /**
-   * This device's Freenet identity id, when it has one. Lets an echo of our own
-   * post be recognised even when the local row predates the identity tag.
-   */
   selfAuthorId?: string | null;
 }
 
+/** Local posts + remote posts unioned by id with local copy winning. */
 export function mergeFeedPosts(
   local: readonly TimelinePost[],
   remote: readonly TimelinePost[],
@@ -810,969 +846,62 @@ export function mergeFeedPosts(
   return mergeTimelinePosts(mergePostsById(local, fresh));
 }
 
-/* ------------------------------------------------------------------------ */
-/* v3 replies and LikeSets                                                  */
-/* ------------------------------------------------------------------------ */
-
-/** Compare two string arrays lexicographically (UTF-8 order, then length). */
-function compareStringLists(
-  candidate: readonly string[],
-  current: readonly string[],
-): number {
-  const shared = Math.min(candidate.length, current.length);
-  for (let index = 0; index < shared; index += 1) {
-    const by = compareUtf8(candidate[index] as string, current[index] as string);
-    if (by !== 0) return by;
-  }
-  return candidate.length - current.length;
-}
-
 /**
- * Contract LWW winner for two like sets of the SAME author: `version` is the
- * primary key, `updated_at` the secondary, then `liked_post_ids` and `sig` as
- * the total-order tie-break (docs §10.15.5).
+ * Like summary from append-only `kind:"like"` records: unique authors count and
+ * whether `selfAuthorId` is among them (gold Active button).
  */
-function likeSetWins(candidate: FreenetLikeSet, current: FreenetLikeSet): boolean {
-  if (candidate.version !== current.version) {
-    return candidate.version > current.version;
-  }
-  if (candidate.updated_at !== current.updated_at) {
-    return candidate.updated_at > current.updated_at;
-  }
-  const byIds = compareStringLists(candidate.liked_post_ids, current.liked_post_ids);
-  if (byIds !== 0) return byIds > 0;
-  return compareUtf8(candidate.sig, current.sig) > 0;
-}
-
-/**
- * Winner rule for two wire posts claiming the same id — the contract's total
- * order `(created_at, author, message, parent, handle, sig, pubkey)` in UTF-8
- * byte order (used when merging shards that both hold the same id).
- */
-function wirePostWins(candidate: FreenetPost, current: FreenetPost): boolean {
-  if (candidate.created_at !== current.created_at) {
-    return candidate.created_at > current.created_at;
-  }
-  const candidateFields = [
-    candidate.author,
-    candidate.message,
-    candidate.parent ?? '',
-    candidate.handle,
-    candidate.sig,
-    candidate.pubkey,
-  ];
-  const currentFields = [
-    current.author,
-    current.message,
-    current.parent ?? '',
-    current.handle,
-    current.sig,
-    current.pubkey,
-  ];
-  for (let index = 0; index < candidateFields.length; index += 1) {
-    const by = compareUtf8(
-      candidateFields[index] as string,
-      currentFields[index] as string,
-    );
-    if (by !== 0) return by > 0;
-  }
-  const candidateComments = candidate.comments_enabled === true;
-  const currentComments = current.comments_enabled === true;
-  if (candidateComments !== currentComments) return candidateComments;
-  return false;
-}
-
-/** Merge wire posts from several shards by id (contract winner), order kept. */
-function mergeShardPosts(lists: readonly (readonly FreenetPost[])[]): FreenetPost[] {
-  const byId = new Map<string, FreenetPost>();
-  for (const list of lists) {
-    for (const post of list) {
-      const current = byId.get(post.id);
-      if (current === undefined || wirePostWins(post, current)) {
-        byId.set(post.id, post);
-      }
+export function summarizeRecordLikes(
+  records: readonly FreenetTimelineRecord[],
+  targetId: string,
+  selfAuthorId: string | null,
+): { count: number; active: boolean } {
+  const authors = new Set<string>();
+  for (const record of records) {
+    if (record.kind === 'like' && record.parent === targetId && record.author.length > 0) {
+      authors.add(record.author);
     }
   }
-  return [...byId.values()];
-}
-
-/** Resolve the winning LikeSet per author across a list of records. */
-export function resolveWinningLikeSets(
-  likes: readonly FreenetLikeSet[],
-): FreenetLikeSet[] {
-  const byAuthor = new Map<string, FreenetLikeSet>();
-  for (const candidate of likes) {
-    const current = byAuthor.get(candidate.author);
-    if (current === undefined || likeSetWins(candidate, current)) {
-      byAuthor.set(candidate.author, candidate);
-    }
-  }
-  return [...byAuthor.values()];
-}
-
-/** Merge incoming LikeSets into the known list, keeping the LWW winner per author. */
-export function mergeLikeSets(
-  current: readonly FreenetLikeSet[],
-  incoming: readonly FreenetLikeSet[],
-): FreenetLikeSet[] {
-  return resolveWinningLikeSets([...current, ...incoming]);
-}
-
-/** The winning LikeSet of one author, or `null` when that author has none. */
-export function winningLikeSetForAuthor(
-  likes: readonly FreenetLikeSet[],
-  authorId: string,
-): FreenetLikeSet | null {
-  return (
-    resolveWinningLikeSets(likes).find((item) => item.author === authorId) ?? null
-  );
-}
-
-/**
- * Set or clear one canonical post id in a LikeSet's sorted unique id list —
- * the desired state, never a blind toggle (so a legacy-fallback press and the
- * published LikeSet can never disagree).
- */
-export function setLikedPostId(
-  ids: readonly string[],
-  postId: string,
-  liked: boolean,
-): string[] {
-  const next = liked
-    ? [...ids, postId]
-    : ids.filter((id) => id !== postId);
-  return [...new Set(next)].sort();
-}
-
-function sameIdList(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((id, index) => id === b[index]);
-}
-
-/** Inputs for deriving one post's displayed like state (pure, testable). */
-export interface PostLikeStateInput {
-  /** Feed post id (local row id or canonical id). */
-  postId: string;
-  /** Canonical Freenet post id, or `null` when the mapping is not known yet. */
-  canonicalId: string | null;
-  /** Winning LikeSets per author (v3 contract state). */
-  winningLikeSets: readonly FreenetLikeSet[];
-  /** This device's signing identity id, when known. */
-  selfAuthorId: string | null;
-  /** Own person box likes view (reflection-only), or `null` when absent. */
-  bundleLikedPostIds: readonly string[] | null;
-  /** Local legacy/fallback liked ids. */
-  legacyLikedIds: readonly string[];
-  /** Dev seed baseline for this post (0 when seeds are disabled). */
-  seedBaseline: number;
-}
-
-/**
- * Derive one post's like state and count.
- *
- * The v3 LikeSet is the contract's source of truth: when this identity has a
- * winning LikeSet, it decides `ownLiked` and the person box likes view is only
- * a fallback for when no LikeSet exists yet. Count = seed baseline + one per
- * winning LikeSet containing the post + own fallback like (never double-counted
- * against our own LikeSet).
- */
-export function derivePostLikeState(
-  input: PostLikeStateInput,
-): { liked: boolean; count: number } {
-  const canonicalId = input.canonicalId;
-  const ownSet =
-    input.selfAuthorId === null
-      ? undefined
-      : input.winningLikeSets.find(
-          (item) => item.author === input.selfAuthorId,
-        );
-  const ownInSets =
-    canonicalId !== null &&
-    ownSet !== undefined &&
-    ownSet.liked_post_ids.includes(canonicalId);
-  const ownInBundle =
-    canonicalId !== null &&
-    input.bundleLikedPostIds !== null &&
-    input.bundleLikedPostIds.includes(canonicalId);
-  // Contract LikeSet wins; the box view is only used when no own LikeSet exists.
-  const ownLiked = ownSet !== undefined ? ownInSets : ownInBundle;
-  const likeSetCount =
-    canonicalId === null
-      ? 0
-      : input.winningLikeSets.filter((item) =>
-          item.liked_post_ids.includes(canonicalId),
-        ).length;
-  const otherLikeSetCount = likeSetCount - (ownInSets ? 1 : 0);
-  const legacyLiked =
-    input.legacyLikedIds.includes(input.postId) ||
-    (canonicalId !== null && input.legacyLikedIds.includes(canonicalId));
-  const liked = ownLiked || legacyLiked;
-  const count =
-    input.seedBaseline +
-    otherLikeSetCount +
-    (ownLiked ? 1 : 0) +
-    (legacyLiked && !ownLiked ? 1 : 0);
-  return { liked, count };
-}
-
-/** Identity facts the publish helpers need (injected so they stay testable). */
-export interface TimelinePublishIdentity {
-  unlocked: boolean;
-  authorId: string | null;
-}
-
-/** Injected deps for publishing a like-set update. */
-export interface PublishTimelineLikeDeps {
-  client: Pick<FreenetTimelineClient, 'publishLikeSet'> | null;
-  /**
-   * Read the contract's CURRENT LikeSets (one GET). `null` means the read
-   * failed and the publish must not proceed on stale version knowledge.
-   */
-  readLikeSets: () => Promise<readonly FreenetLikeSet[] | null>;
-  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
-  signLikeSet: (input: {
-    liked_post_ids: string[];
-    updated_at: number;
-    version: number;
-    /** Author the LIKE belongs to; Rust refuses to sign under another key. */
-    expectedAuthorId?: string;
-  }) => Promise<FreenetLikeSet | null>;
-}
-
-/** Injected deps for publishing a reply post. */
-export interface PublishTimelineReplyDeps {
-  client: Pick<FreenetTimelineClient, 'publishPost'> | null;
-  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
-  signPost: (input: {
-    created_at: number;
-    handle: string;
-    message: string;
-    parent?: string | null;
-    expectedAuthorId?: string;
-  }) => Promise<FreenetPost | null>;
-  /**
-   * Durable fallback queue used when no client instance exists yet: the signed
-   * reply is stored so the next live session flushes it instead of losing it.
-   */
-  queuePost?: (post: FreenetPost) => boolean;
-}
-
-export interface PublishTimelineLikeResult {
-  likeSet: FreenetLikeSet | null;
-  published: boolean;
-  reason?: string;
-}
-
-/**
- * Shared LikeSet publish core: read the contract's current LikeSets (GET), pick
- * the newest revision between contract and local cache, and hand the computed
- * desired id list to sign+publish with `version = max(contract, local) + 1`.
- */
-async function publishLikeSetDesired(
-  input: {
-    localLikeSets: readonly FreenetLikeSet[];
-    now: number;
-    computeIds: (base: readonly string[]) => string[];
-  },
-  deps: PublishTimelineLikeDeps,
-): Promise<PublishTimelineLikeResult> {
-  const status = await deps.fetchStatus();
-  if (status === null || !status.unlocked || status.authorId === null) {
-    return { likeSet: null, published: false, reason: 'no-identity' };
-  }
-  let contractLikes: readonly FreenetLikeSet[] | null;
-  try {
-    contractLikes = await deps.readLikeSets();
-  } catch {
-    contractLikes = null;
-  }
-  if (contractLikes === null) {
-    return { likeSet: null, published: false, reason: 'state-unavailable' };
-  }
-  // Re-check the identity AFTER the GET await: an identity switch/lock while
-  // the read was in flight must not sign the old author's list with another
-  // key (same guard as `flushPendingTimelineLikes`).
-  let statusAfterGet: TimelinePublishIdentity | null = null;
-  try {
-    statusAfterGet = await deps.fetchStatus();
-  } catch {
-    statusAfterGet = null;
-  }
-  if (
-    statusAfterGet === null ||
-    !statusAfterGet.unlocked ||
-    statusAfterGet.authorId === null
-  ) {
-    return { likeSet: null, published: false, reason: 'no-identity' };
-  }
-  if (statusAfterGet.authorId !== status.authorId) {
-    return { likeSet: null, published: false, reason: 'identity-changed' };
-  }
-  const contractPrevious = winningLikeSetForAuthor(contractLikes, status.authorId);
-  const localPrevious = winningLikeSetForAuthor(input.localLikeSets, status.authorId);
-  let previous: FreenetLikeSet | null = contractPrevious;
-  if (
-    localPrevious !== null &&
-    (previous === null || likeSetWins(localPrevious, previous))
-  ) {
-    previous = localPrevious;
-  }
-  const baseIds = previous?.liked_post_ids ?? [];
-  const nextIds = input.computeIds(baseIds);
-  if (previous !== null && sameIdList(nextIds, previous.liked_post_ids)) {
-    // "No change" is only true when the CONTRACT already holds this state: a
-    // newer local cache value that never reached the contract must still be
-    // signed and published instead of being reported as already published.
-    if (
-      contractPrevious !== null &&
-      sameIdList(nextIds, contractPrevious.liked_post_ids)
-    ) {
-      return { likeSet: contractPrevious, published: true };
-    }
-  }
-  if (previous === null && nextIds.length === 0) {
-    return { likeSet: null, published: true };
-  }
-  if (nextIds.length > FREENET_MAX_LIKES_PER_SET) {
-    return { likeSet: null, published: false, reason: 'too-many-likes' };
-  }
-  const version = (previous?.version ?? 0) + 1;
-  const updated_at = Math.max(input.now, previous?.updated_at ?? 0);
-  let signed: FreenetLikeSet | null = null;
-  try {
-    signed = await deps.signLikeSet({
-      liked_post_ids: nextIds,
-      updated_at,
-      version,
-      expectedAuthorId: status.authorId,
-    });
-  } catch {
-    signed = null;
-  }
-  if (signed === null) {
-    return { likeSet: null, published: false, reason: 'sign-failed' };
-  }
-  if (deps.client === null) {
-    return { likeSet: signed, published: false, reason: 'offline' };
-  }
-  let published = false;
-  try {
-    published = await deps.client.publishLikeSet(signed);
-  } catch {
-    published = false;
-  }
-  return published
-    ? { likeSet: signed, published: true }
-    : { likeSet: signed, published: false, reason: 'publish-failed' };
-}
-
-/** Canonical (64-hex) deduplicated ids from an arbitrary legacy id list. */
-function canonicalLikedIds(ids: readonly string[]): string[] {
-  return [...new Set(ids.filter((id) => isCanonicalPostIdHex(id)))].sort();
-}
-
-/**
- * Canonicalize the legacy local liked-id list using the local-id → canonical
- * post-id map: canonical ids pass through, mapped local row ids resolve to
- * their canonical id, and anything else (dev seeds, unpublished local rows) is
- * dropped. Shared by like publish (legacy fold) and migration so the set that
- * is folded into the LikeSet is exactly the set pruned from the local store.
- */
-export function canonicalLegacyLikeIds(
-  legacyIds: readonly string[],
-  canonicalIds: Readonly<Record<string, string>>,
-): string[] {
-  const resolved = new Set<string>();
-  for (const id of legacyIds) {
-    if (isCanonicalPostIdHex(id)) {
-      resolved.add(id);
-      continue;
-    }
-    const mapped = canonicalIds[id];
-    if (mapped !== undefined && isCanonicalPostIdHex(mapped)) {
-      resolved.add(mapped);
-    }
-  }
-  return [...resolved].sort();
-}
-
-/**
- * Legacy liked ids that are now represented in the v3 LikeSet and can be
- * pruned from the local fallback store (canonical ids and mapped local rows).
- */
-export function pruneMigratedLikedIds(
-  legacyIds: readonly string[],
-  canonicalIds: Readonly<Record<string, string>>,
-): string[] {
-  return legacyIds.filter((id) => {
-    if (isCanonicalPostIdHex(id)) return false;
-    const mapped = canonicalIds[id];
-    return mapped === undefined || !isCanonicalPostIdHex(mapped);
-  });
-}
-
-/**
- * Publish this identity's LikeSet so `postId` is in the DESIRED state
- * (`liked: true` = add, `liked: false` = remove). The base is the contract's
- * current winning set (GET before signing) union any not-yet-migrated legacy
- * canonical ids, so a legacy-fallback press is folded into the LikeSet instead
- * of being blindly toggled against the wrong state.
- */
-export async function publishTimelineLike(
-  input: {
-    postId: string;
-    liked: boolean;
-    /** Legacy local liked ids to fold into the base before applying `liked`. */
-    legacyIds?: readonly string[];
-    likeSets: readonly FreenetLikeSet[];
-    now: number;
-  },
-  deps: PublishTimelineLikeDeps,
-): Promise<PublishTimelineLikeResult> {
-  if (!isCanonicalPostIdHex(input.postId)) {
-    return { likeSet: null, published: false, reason: 'invalid-id' };
-  }
-  const legacy = canonicalLikedIds(input.legacyIds ?? []);
-  return publishLikeSetDesired(
-    {
-      localLikeSets: input.likeSets,
-      now: input.now,
-      computeIds: (base) =>
-        setLikedPostId(
-          [...new Set([...base, ...legacy])],
-          input.postId,
-          input.liked,
-        ),
-    },
-    deps,
-  );
-}
-
-export interface PublishTimelineReplyResult {
-  signed: FreenetPost | null;
-  published: boolean;
-  /** True when the signed reply went into the durable queue instead of now. */
-  queued?: boolean;
-  reason?: string;
-}
-
-/**
- * Sign and publish one reply against its parent's canonical id (`parent` is
- * part of the signed v3 payload, so it can never be re-parented).
- */
-export async function publishTimelineReply(
-  input: {
-    parentCanonicalId: string;
-    message: string;
-    handle: string;
-    createdAt: number;
-  },
-  deps: PublishTimelineReplyDeps,
-): Promise<PublishTimelineReplyResult> {
-  if (!isCanonicalPostIdHex(input.parentCanonicalId)) {
-    return { signed: null, published: false, reason: 'invalid-parent' };
-  }
-  const message = input.message.trim();
-  if (message.length === 0) {
-    return { signed: null, published: false, reason: 'empty' };
-  }
-  const status = await deps.fetchStatus();
-  if (status === null || !status.unlocked || status.authorId === null) {
-    return { signed: null, published: false, reason: 'no-identity' };
-  }
-  let signed: FreenetPost | null = null;
-  try {
-    signed = await deps.signPost({
-      created_at: input.createdAt,
-      handle: input.handle,
-      message,
-      parent: input.parentCanonicalId,
-      expectedAuthorId: status.authorId,
-    });
-  } catch {
-    signed = null;
-  }
-  if (signed === null) {
-    return { signed: null, published: false, reason: 'sign-failed' };
-  }
-  if (deps.client === null) {
-    let queued = false;
-    try {
-      queued = deps.queuePost?.(signed) ?? false;
-    } catch {
-      queued = false;
-    }
-    return queued
-      ? { signed, published: false, queued: true, reason: 'queued' }
-      : { signed, published: false, reason: 'offline' };
-  }
-  let published = false;
-  try {
-    published = await deps.client.publishPost(signed);
-  } catch {
-    published = false;
-  }
-  return published
-    ? { signed, published: true }
-    : { signed, published: false, reason: 'publish-failed' };
-}
-
-export interface MigrateLegacyLikeSetResult {
-  /** Signed/stored LikeSet to adopt, or `null` when nothing could be signed. */
-  likeSet: FreenetLikeSet | null;
-  /** True once the legacy ids are represented in the contract LikeSet. */
-  migrated: boolean;
-  /** Legacy ids that could not be placed in a LikeSet (non-canonical ids). */
-  dropped: number;
-  reason?: string;
-}
-
-/**
- * Carry the legacy local `likedIds` into the v3 LikeSet: canonicalize, union
- * with the author's current winning set (contract GET + local cache), sign and
- * publish. Non-canonical ids (seeds, local row ids) cannot live in a LikeSet
- * and are reported as `dropped` (counted once per distinct id).
- */
-export async function migrateLegacyLikeSet(
-  input: {
-    legacyIds: readonly string[];
-    likeSets: readonly FreenetLikeSet[];
-    now: number;
-  },
-  deps: PublishTimelineLikeDeps,
-): Promise<MigrateLegacyLikeSetResult> {
-  const nonCanonical = new Set(
-    input.legacyIds.filter((id) => !isCanonicalPostIdHex(id)),
-  );
-  const dropped = nonCanonical.size;
-  const canonical = canonicalLikedIds(input.legacyIds);
-  if (canonical.length === 0) {
-    return { likeSet: null, migrated: false, dropped };
-  }
-  const result = await publishLikeSetDesired(
-    {
-      localLikeSets: input.likeSets,
-      now: input.now,
-      computeIds: (base) =>
-        [...new Set([...base, ...canonical])].sort(),
-    },
-    deps,
-  );
-  if (result.published) {
-    return { likeSet: result.likeSet, migrated: true, dropped };
-  }
-  // Not migrated: the signed value MUST NOT be adopted by callers (only the
-  // contract's state is authoritative), so return no likeSet on failure.
   return {
-    likeSet: null,
-    migrated: false,
-    dropped,
-    ...(result.reason !== undefined ? { reason: result.reason } : {}),
+    count: authors.size,
+    active: selfAuthorId !== null && authors.has(selfAuthorId),
   };
 }
 
-/* ------------------------------------------------------------------------ */
-/* Durable pending-like queue (offline desired state)                       */
-/* ------------------------------------------------------------------------ */
+export const computeLikeSummary = summarizeRecordLikes;
 
-/** One like press waiting to reach the contract (desired state, not a toggle). */
-export interface PendingLikeEntry {
-  /** Canonical post id the press applies to (64-hex). */
-  postId: string;
-  /** Desired state: true = liked, false = not liked. */
-  liked: boolean;
-  /** Epoch ms when the press was queued (ordering / supersede marker). */
-  queuedAt: number;
-  /**
-   * Identity id that made the press: a queued like is only ever published
-   * under the identity that pressed it (never re-signed by another identity).
-   */
-  authorId: string;
-}
-
-/** Persistence port for the pending-like queue (injectable for tests). */
-export interface FreenetPendingLikeStore {
-  load(): PendingLikeEntry[];
-  save(entries: readonly PendingLikeEntry[]): void;
-}
-
-/** localStorage key for the durable pending-like queue. */
-export const FREENET_PENDING_LIKES_KEY = 'entei.freenet.pending-likes.v1';
-
-/** Quarantine key for raw pending-like entries that failed validation. */
-export const FREENET_PENDING_LIKES_QUARANTINE_KEY =
-  'entei.freenet.pending-likes.quarantine';
-
-/** Validate one stored entry; `null` when invalid. */
-function parsePendingLikeEntry(value: unknown): PendingLikeEntry | null {
-  if (typeof value !== 'object' || value === null) return null;
-  const raw = value as Record<string, unknown>;
-  const postId = typeof raw.postId === 'string' ? raw.postId : '';
-  if (!isCanonicalPostIdHex(postId)) return null;
-  if (typeof raw.liked !== 'boolean') return null;
-  const authorId = typeof raw.authorId === 'string' ? raw.authorId : '';
-  if (authorId.length === 0 || utf8Length(authorId) > FREENET_MAX_AUTHOR_BYTES) {
-    return null;
-  }
-  const queuedAt =
-    typeof raw.queuedAt === 'number' && Number.isFinite(raw.queuedAt)
-      ? raw.queuedAt
-      : 0;
-  return { postId, liked: raw.liked, queuedAt, authorId };
-}
-
-/**
- * localStorage-backed pending-like queue (fail-soft, mirrors the pending
- * publish store): unreadable payloads are quarantined and never leave the
- * queue permanently unwritable — the next save recovers the key while the
- * original payload stays in the quarantine key.
- */
-export function createLocalStoragePendingLikeStore(
-  storage?: FreenetKeyValueStorage | null,
-): FreenetPendingLikeStore | null {
-  const resolved =
-    storage !== undefined
-      ? storage
-      : typeof localStorage !== 'undefined'
-        ? localStorage
-        : null;
-  if (resolved === null) return null;
-  return {
-    load() {
-      try {
-        const raw = resolved.getItem(FREENET_PENDING_LIKES_KEY);
-        if (raw === null) return [];
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          quarantinePendingRaw(
-            resolved,
-            raw,
-            FREENET_PENDING_LIKES_QUARANTINE_KEY,
-          );
-          return [];
-        }
-        if (!Array.isArray(parsed)) {
-          quarantinePendingRaw(
-            resolved,
-            raw,
-            FREENET_PENDING_LIKES_QUARANTINE_KEY,
-          );
-          return [];
-        }
-        const entries: PendingLikeEntry[] = [];
-        const seen = new Map<string, number>();
-        for (const item of parsed) {
-          const entry = parsePendingLikeEntry(item);
-          if (entry === null) {
-            // Quarantine the raw item (e.g. a legacy entry with no authorId)
-            // before it is dropped by the next save.
-            try {
-              quarantinePendingRaw(
-                resolved,
-                JSON.stringify(item),
-                FREENET_PENDING_LIKES_QUARANTINE_KEY,
-              );
-            } catch {
-              quarantinePendingRaw(
-                resolved,
-                String(item),
-                FREENET_PENDING_LIKES_QUARANTINE_KEY,
-              );
-            }
-            continue;
-          }
-          const key = `${entry.authorId}\u0000${entry.postId}`;
-          const existingIndex = seen.get(key);
-          if (existingIndex !== undefined) {
-            // Duplicate (author, post): the NEWEST queuedAt wins.
-            const existing = entries[existingIndex] as PendingLikeEntry;
-            if (entry.queuedAt > existing.queuedAt) {
-              entries[existingIndex] = entry;
-            }
-            continue;
-          }
-          seen.set(key, entries.length);
-          entries.push(entry);
-        }
-        return entries;
-      } catch {
-        return [];
-      }
-    },
-    save(entries) {
-      try {
-        const raw = resolved.getItem(FREENET_PENDING_LIKES_KEY);
-        if (raw !== null) {
-          let parsed: unknown;
-          let corrupt = false;
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            corrupt = true;
-          }
-          if (corrupt || !Array.isArray(parsed)) {
-            // Quarantine the unreadable payload, then recover the key so a
-            // new entry can actually be persisted (enqueue never no-ops).
-            quarantinePendingRaw(
-              resolved,
-              raw,
-              FREENET_PENDING_LIKES_QUARANTINE_KEY,
-            );
-          }
-        }
-        resolved.setItem(
-          FREENET_PENDING_LIKES_KEY,
-          JSON.stringify(entries),
-        );
-      } catch {
-        // Storage unavailable/full: the queue stays in memory for this session.
-      }
-    },
-  };
-}
-
-/** Queued like presses, as persisted (empty without storage). */
-export function readPendingFreenetLikes(
-  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
-): PendingLikeEntry[] {
-  return store === null ? [] : store.load();
-}
-
-/**
- * Upsert one desired like state in the durable queue: the latest press per
- * (author, post) wins (so repeated offline toggles collapse into one state).
- */
-export function enqueuePendingFreenetLike(
-  entry: PendingLikeEntry,
-  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
-): boolean {
-  if (
-    store === null ||
-    !isCanonicalPostIdHex(entry.postId) ||
-    entry.authorId.length === 0
-  ) {
-    return false;
-  }
-  try {
-    const pending = store
-      .load()
-      .filter(
-        (item) =>
-          !(item.postId === entry.postId && item.authorId === entry.authorId),
-      );
-    store.save([...pending, entry]);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Remove one author's queued like for a post (a direct publish superseded it). */
-export function removePendingFreenetLike(
-  postId: string,
-  authorId: string,
-  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
-): boolean {
-  if (store === null) return false;
-  try {
-    const pending = store.load();
-    const next = pending.filter(
-      (item) => !(item.postId === postId && item.authorId === authorId),
-    );
-    if (next.length === pending.length) return false;
-    store.save(next);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Remove exactly one processed entry from the LIVE store (read-modify-write),
- * so an entry appended while the flush was awaiting is never overwritten.
- */
-function removeProcessedPendingLike(
-  store: FreenetPendingLikeStore,
-  entry: PendingLikeEntry,
-): void {
-  try {
-    const pending = store.load();
-    const next = pending.filter(
-      (item) =>
-        !(
-          item.postId === entry.postId &&
-          item.authorId === entry.authorId &&
-          item.queuedAt === entry.queuedAt
-        ),
-    );
-    if (next.length !== pending.length) store.save(next);
-  } catch {
-    // Best effort: the entry stays queued and is retried next flush.
-  }
-}
-
-export interface FlushPendingLikesResult {
-  /** Entries that reached the contract (or already matched it) in this flush. */
-  flushed: PendingLikeEntry[];
-  /** LikeSets adopted from the flushed publishes (contract winners). */
-  likeSets: FreenetLikeSet[];
-  /** Entries still queued (offline, other identity, or a failure stopped the flush). */
-  remaining: number;
-  /** Entries still queued for `input.authorId` (drives retry scheduling). */
-  remainingForAuthor: number;
-}
-
-/**
- * Flush the durable pending-like queue against a live session, in order. Only
- * entries belonging to `authorId` are processed (another identity's entries
- * are kept untouched, never re-signed under the current identity). Each entry
- * goes through the same GET-before-sign desired-state publish as an online
- * like (folding `legacyIds` the same way). Stops at the first failure (keeps
- * the rest queued), drops entries the contract can never accept (`invalid-id`),
- * and removes processed entries with a live read-modify-write so concurrent
- * appends survive.
- */
-export async function flushPendingTimelineLikes(
-  input: {
-    /** Current known LikeSets (local cache); refreshed by the flush results. */
-    likeSets: () => readonly FreenetLikeSet[];
-    now?: () => number;
-    /** Identity the flush is running for (entries of other identities stay). */
-    authorId: string;
-    /** Legacy canonical liked ids to fold into the base (same as online like). */
-    legacyIds?: readonly string[];
-  },
-  deps: PublishTimelineLikeDeps,
-  store: FreenetPendingLikeStore | null = createLocalStoragePendingLikeStore(),
-): Promise<FlushPendingLikesResult> {
-  const result: FlushPendingLikesResult = {
-    flushed: [],
-    likeSets: [],
-    remaining: 0,
-    remainingForAuthor: 0,
-  };
-  if (store === null) return result;
-  // Never sign an entry under a different identity: the status is checked
-  // BEFORE signing too (not only before the GET), so an identity switch while
-  // the contract GET was in flight cannot sign the old liked list with the new
-  // key. A mismatch yields `null` (treated as sign-failed, entry kept).
-  const guardedDeps: PublishTimelineLikeDeps = {
-    ...deps,
-    fetchStatus: async () => {
-      let status: TimelinePublishIdentity | null = null;
-      try {
-        status = await deps.fetchStatus();
-      } catch {
-        status = null;
-      }
-      if (
-        status === null ||
-        !status.unlocked ||
-        status.authorId !== input.authorId
-      ) {
-        return null;
-      }
-      return status;
-    },
-    signLikeSet: async (signInput) => {
-      let status: TimelinePublishIdentity | null = null;
-      try {
-        status = await deps.fetchStatus();
-      } catch {
-        status = null;
-      }
-      if (
-        status === null ||
-        !status.unlocked ||
-        status.authorId !== input.authorId
-      ) {
-        return null;
-      }
-      return deps.signLikeSet(signInput);
-    },
-  };
-  const entries = store.load();
-  for (const entry of entries) {
-    if (entry.authorId !== input.authorId) continue;
-    const localLikeSets = [...input.likeSets(), ...result.likeSets];
-    let outcome: PublishTimelineLikeResult;
-    try {
-      outcome = await publishTimelineLike(
-        {
-          postId: entry.postId,
-          liked: entry.liked,
-          ...(input.legacyIds !== undefined
-            ? { legacyIds: input.legacyIds }
-            : {}),
-          likeSets: localLikeSets,
-          now: (input.now ?? Date.now)(),
-        },
-        guardedDeps,
-      );
-    } catch {
-      break;
-    }
-    if (outcome.published) {
-      if (outcome.likeSet !== null) result.likeSets.push(outcome.likeSet);
-      removeProcessedPendingLike(store, entry);
-      result.flushed.push(entry);
-      continue;
-    }
-    if (outcome.reason === 'invalid-id') {
-      // The contract can never accept this entry: drop it instead of wedging
-      // every later queued like behind it.
-      removeProcessedPendingLike(store, entry);
-      continue;
-    }
-    break;
-  }
-  const after = store.load();
-  result.remaining = after.length;
-  result.remainingForAuthor = after.filter(
-    (item) => item.authorId === input.authorId,
-  ).length;
-  return result;
-}
-
-/**
- * Group remote reply posts (`parent` set) by their parent id once, mapping
- * each to the feed's comment shape. Building this map once per remote-state
- * change keeps per-post thread lookups O(1) instead of O(remote posts).
- */
+/** Group reply records by parent id; `reply_to_copy` keeps orphans displayable. */
 export function repliesByParent(
-  remotePosts: readonly TimelinePost[],
+  records: readonly FreenetTimelineRecord[],
 ): Map<string, TimelineComment[]> {
   const byParent = new Map<string, TimelineComment[]>();
-  for (const post of remotePosts) {
-    if (post.parentId === undefined) continue;
+  for (const record of records) {
+    if (record.kind !== 'reply' || record.parent === null) continue;
     const comment: TimelineComment = {
-      id: post.id,
-      postId: post.parentId,
+      id: record.id,
+      postId: record.parent,
       author: {
-        name: post.authorName,
-        handle: post.authorHandle,
-        avatar: post.avatar,
+        name: record.name,
+        handle: record.handle.startsWith('@') ? record.handle : `@${record.handle}`,
+        avatar: FREENET_REMOTE_AVATAR,
       },
-      text: post.message,
-      createdAt: post.createdAt,
-      ...(post.authorId !== undefined ? { authorId: post.authorId } : {}),
-      wireId: post.id,
-      ...(post.sig !== undefined ? { sig: post.sig } : {}),
-      ...(post.pubkey !== undefined ? { pubkey: post.pubkey } : {}),
+      text: record.message,
+      createdAt: record.created_at,
+      authorId: record.author,
+      wireId: record.id,
+      sig: record.sig,
+      pubkey: record.pubkey,
+      ...(record.reply_to_copy !== null
+        ? { replyToCopy: record.reply_to_copy }
+        : {}),
     };
-    const list = byParent.get(post.parentId);
-    if (list === undefined) byParent.set(post.parentId, [comment]);
+    const list = byParent.get(record.parent);
+    if (list === undefined) byParent.set(record.parent, [comment]);
     else list.push(comment);
   }
   return byParent;
 }
 
-/**
- * Merge this device's replies with remote reply posts, oldest first. A local
- * reply's echo (same `wireId`, or same self author + time + text when the
- * wire id has not been recorded yet) is deduped and the local copy enriched.
- */
+/** Merge local replies with remote reply comments, oldest first. */
 export function mergeThreadComments(
   localComments: readonly TimelineComment[],
   remoteComments: readonly TimelineComment[],
@@ -1830,22 +959,11 @@ export function mergeThreadComments(
 /* Update payload extraction                                                 */
 /* ------------------------------------------------------------------------ */
 
-/**
- * The two payload shapes we read out of an update notification. The stdlib's
- * generated `UpdateDataT.updateData` is an untagged union of six flatbuffer
- * classes, so it is narrowed structurally here (the discriminant lives on
- * `updateDataType`, one field up).
- */
 interface UpdatePayloadBytes {
   delta?: number[] | null;
   state?: number[] | null;
 }
 
-/**
- * Bytes carried by an update notification: a delta (the normal case — one post
- * object) or a full state (when the contract converged by re-state). `null`
- * when the union member carries nothing usable.
- */
 export function extractUpdateBytes(
   update: UpdateData,
 ): { bytes: number[]; kind: 'delta' | 'state' } | null {
@@ -1866,10 +984,50 @@ export function extractUpdateBytes(
 }
 
 /* ------------------------------------------------------------------------ */
-/* Client                                                                    */
+/* Own record ids (profile history source)                                   */
 /* ------------------------------------------------------------------------ */
 
-/** The subset of `FreenetWsApi` this client drives (injectable for tests). */
+export const OWN_RECORD_IDS_STORAGE_KEY = 'entei.freenet.own-record-ids.v1';
+
+export function readOwnRecordIds(): string[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(OWN_RECORD_IDS_STORAGE_KEY);
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item === 'string' && isCanonicalIdHex(item) && !seen.has(item)) {
+        seen.add(item);
+        ids.push(item);
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+/** Remember one signed record id authored by this device (append-only). */
+export function recordOwnRecordId(id: string): void {
+  if (!isCanonicalIdHex(id)) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const ids = readOwnRecordIds();
+    if (ids.includes(id)) return;
+    ids.push(id);
+    localStorage.setItem(OWN_RECORD_IDS_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Storage unavailable: history misses this id until the next publish.
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Client types + contract id resolver                                       */
+/* ------------------------------------------------------------------------ */
+
 export type FreenetConnection = Pick<
   FreenetWsApi,
   'get' | 'subscribe' | 'update' | 'disconnect'
@@ -1880,70 +1038,51 @@ export type FreenetConnectionFactory = (
   handler: ResponseHandler,
 ) => FreenetConnection;
 
-/** Mutable slot so a socket's handler can recognise its own socket. */
 interface SocketHolder {
   socket: FreenetConnection | null;
-  /** Last transport reason (close code/reason or host error), for the trace. */
   error?: string;
 }
 
-/** Session status, for trace only — never shown to the reader. */
 export type FreenetConnectionStatus = 'online' | 'offline';
 
-/**
- * Outcome of one publish attempt, handed to `onPublish` so the caller (and
- * the settings debug row) can show what happened without parsing the trace.
- */
 export interface FreenetPublishOutcome {
   postId: string;
-  /** The node accepted and stored the delta. */
   ok: boolean;
-  /** The post is in the retry queue (it was offline or the update failed). */
   queued: boolean;
-  /** True when this send came from the queue flush, not a direct publish. */
   flushed: boolean;
   ms: number;
-  /** Failure reason when `ok` is false. */
   reason?: string;
-  /** Post-publish GET confirmation (null when the verify GET failed). */
   saved?: boolean | null;
-  /** Shard label the write landed on (omitted = default shard `''`). */
-  shard?: string;
+  /** UTC day label of the target Board (new daily timeline). */
+  day?: string;
+  /** Target chunk label inside that day's Board. */
+  chunk?: string;
 }
 
-/** Key for the durable publish queue in localStorage.
- *
- * **v2**: the queue used to be `entei.freenet.pending-publishes.v1` and could
- * hold old-domain (v2) signed posts (and, during the interim v3 UI wiring, a
- * mix with v3-signed posts). The v3 contract (parent + new domain) permanently
- * rejects old-domain posts, and `flushPending` stops at the first failure — a
- * stale entry at the head of the queue would wedge every later post. Bumping
- * the key discards the old queue outright instead of replaying it into v3.
- */
-export const FREENET_PENDING_PUBLISHES_KEY = 'entei.freenet.pending-publishes.v2';
-
-/** Legacy v1 queue key. Unreadable entries are quarantined (never dropped). */
+/** Key for the durable publish queue in localStorage (v3 = new record shape). */
+export const FREENET_PENDING_PUBLISHES_KEY = 'entei.freenet.pending-publishes.v3';
 export const FREENET_PENDING_PUBLISHES_V1_KEY =
   'entei.freenet.pending-publishes.v1';
-
-/** Quarantine key for raw entries that failed validation/were unreadable. */
 export const FREENET_PENDING_PUBLISHES_QUARANTINE_KEY =
   'entei.freenet.pending-publishes.quarantine';
 
-/** Minimal storage surface so tests can supply a fake without DOM globals. */
 export interface FreenetKeyValueStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem?(key: string): void;
 }
 
-/** Persistence port for the pending-publish queue. */
-export interface FreenetPendingStore {
-  load(): FreenetPost[];
-  save(posts: readonly FreenetPost[]): void;
+/** One queued record and the UTC day whose Board it should be written to. */
+export interface PendingPublishEntry {
+  record: FreenetTimelineRecord;
+  day?: string;
 }
 
-/** Move one raw entry/payload into the quarantine key (append-only, never throws). */
+export interface FreenetPendingStore {
+  load(): PendingPublishEntry[];
+  save(entries: readonly PendingPublishEntry[]): void;
+}
+
 function quarantinePendingRaw(
   storage: FreenetKeyValueStorage,
   raw: string,
@@ -1955,11 +1094,9 @@ function quarantinePendingRaw(
     if (existing !== null) {
       try {
         const parsed: unknown = JSON.parse(existing);
-        if (Array.isArray(parsed)) {
-          list = parsed.filter((item): item is string => typeof item === 'string');
-        } else {
-          list = [existing];
-        }
+        list = Array.isArray(parsed)
+          ? parsed.filter((item): item is string => typeof item === 'string')
+          : [existing];
       } catch {
         list = [existing];
       }
@@ -1967,32 +1104,41 @@ function quarantinePendingRaw(
     if (!list.includes(raw)) list.push(raw);
     storage.setItem(quarantineKey, JSON.stringify(list));
   } catch {
-    // Storage unavailable/full: best effort, never throw into the transport.
+    // Storage unavailable/full: best effort.
   }
 }
 
-/** Parse one stored queue array; valid posts + raw rejected entries. */
+function parsePendingEntry(value: unknown): PendingPublishEntry | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  // Accept either `{record, day}` or a bare record (still valid new shape).
+  const recordCandidate = 'record' in raw ? raw.record : value;
+  const record = parseFreenetTimelineRecord(recordCandidate);
+  if (record === null) return null;
+  const day = typeof raw.day === 'string' && isValidDayLabel(raw.day) ? raw.day : undefined;
+  return day !== undefined ? { record, day } : { record };
+}
+
 function parsePendingArray(
   raw: string,
   storage: FreenetKeyValueStorage,
-): { ok: boolean; posts: FreenetPost[] } {
+): { ok: boolean; entries: PendingPublishEntry[] } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     quarantinePendingRaw(storage, raw);
-    return { ok: false, posts: [] };
+    return { ok: false, entries: [] };
   }
   if (!Array.isArray(parsed)) {
     quarantinePendingRaw(storage, raw);
-    return { ok: false, posts: [] };
+    return { ok: false, entries: [] };
   }
-  const posts: FreenetPost[] = [];
+  const entries: PendingPublishEntry[] = [];
   for (const item of parsed) {
-    const post = parseSignedFreenetPost(item);
-    if (post !== null) {
-      posts.push(post);
-    } else {
+    const entry = parsePendingEntry(item);
+    if (entry !== null) entries.push(entry);
+    else {
       try {
         quarantinePendingRaw(storage, JSON.stringify(item));
       } catch {
@@ -2000,20 +1146,10 @@ function parsePendingArray(
       }
     }
   }
-  return { ok: true, posts };
+  return { ok: true, entries };
 }
 
-/**
- * localStorage-backed pending-publish queue (fail-closed).
- * - Unreadable/corrupt stored payloads are quarantined and `save` refuses to
- *   overwrite them (existing data is never destroyed).
- * - Individual entries that fail validation are quarantined raw before the
- *   valid ones are kept, so nothing is silently discarded.
- * - Legacy v1 queue entries that validate are migrated into v2 (union with any
- *   existing v2 entries) instead of being dropped wholesale.
- * Returns `null` outside a browser (or when the caller passes `null` explicitly),
- * in which case the client keeps the queue in memory only.
- */
+/** localStorage-backed pending-publish queue (fail-closed). */
 export function createLocalStoragePendingStore(
   storage?: FreenetKeyValueStorage | null,
 ): FreenetPendingStore | null {
@@ -2028,47 +1164,15 @@ export function createLocalStoragePendingStore(
     load() {
       try {
         const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
-        let posts: FreenetPost[] = [];
-        if (raw !== null) {
-          const parsed = parsePendingArray(raw, resolved);
-          if (!parsed.ok) return [];
-          posts = parsed.posts;
-        }
-        // Legacy v1 → v2: keep every entry that validates, union by id.
-        const legacyRaw = resolved.getItem(FREENET_PENDING_PUBLISHES_V1_KEY);
-        if (legacyRaw !== null) {
-          const legacy = parsePendingArray(legacyRaw, resolved);
-          if (legacy.ok) {
-            const seen = new Set(posts.map((post) => post.id));
-            const merged = [...posts];
-            for (const post of legacy.posts) {
-              if (seen.has(post.id)) continue;
-              seen.add(post.id);
-              merged.push(post);
-            }
-            if (legacy.posts.length > 0) {
-              try {
-                resolved.setItem(FREENET_PENDING_PUBLISHES_KEY, JSON.stringify(merged));
-                if (typeof resolved.removeItem === 'function') {
-                  resolved.removeItem(FREENET_PENDING_PUBLISHES_V1_KEY);
-                } else {
-                  resolved.setItem(FREENET_PENDING_PUBLISHES_V1_KEY, '[]');
-                }
-              } catch {
-                // Keep both keys in place: nothing lost, retried next load.
-              }
-            }
-            posts = merged;
-          }
-        }
-        return posts;
+        if (raw === null) return [];
+        const parsed = parsePendingArray(raw, resolved);
+        return parsed.ok ? parsed.entries : [];
       } catch {
         return [];
       }
     },
-    save(posts) {
+    save(entries) {
       try {
-        // Never overwrite an existing payload we cannot parse.
         const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
         if (raw !== null) {
           let parsed: unknown;
@@ -2083,379 +1187,437 @@ export function createLocalStoragePendingStore(
             return;
           }
         }
-        resolved.setItem(
-          FREENET_PENDING_PUBLISHES_KEY,
-          JSON.stringify(posts),
-        );
+        resolved.setItem(FREENET_PENDING_PUBLISHES_KEY, JSON.stringify(entries));
       } catch {
-        // Storage unavailable/full: the queue stays in memory for this session.
+        // Storage unavailable/full: memory only.
       }
     },
   };
 }
 
-/** Posts still waiting to be published, as persisted by the queue. */
 export function readPendingFreenetPublishes(
   store: FreenetPendingStore | null = createLocalStoragePendingStore(),
-): FreenetPost[] {
+): PendingPublishEntry[] {
   return store === null ? [] : store.load();
 }
 
-/**
- * Append one already-signed post to the durable pending-publish queue without
- * a live client (e.g. a reply signed while the session object was not built
- * yet). The next constructed client loads the queue and flushes it.
- */
-export function enqueuePendingFreenetPost(
-  post: FreenetPost,
+export function enqueuePendingFreenetRecord(
+  record: FreenetTimelineRecord,
+  day?: string,
   store: FreenetPendingStore | null = createLocalStoragePendingStore(),
 ): boolean {
   if (store === null) return false;
   try {
     const pending = store.load();
-    if (pending.some((item) => item.id === post.id)) return true;
-    store.save([...pending, post]);
+    if (pending.some((item) => item.record.id === record.id)) return true;
+    const entry: PendingPublishEntry =
+      day !== undefined && isValidDayLabel(day) ? { record, day } : { record };
+    store.save([...pending, entry]);
     return true;
   } catch {
     return false;
   }
 }
 
+/** Back-compat name for callers queueing a signed record. */
+export function enqueuePendingFreenetPost(
+  record: FreenetTimelineRecord,
+  day?: string,
+  store: FreenetPendingStore | null = createLocalStoragePendingStore(),
+): boolean {
+  return enqueuePendingFreenetRecord(record, day, store);
+}
+
+/**
+ * Tauri command names for the Board/chunk contract instance ids + hosting.
+ * Kept in ONE place: src-tauri owns the actual derivations (JS has no blake3).
+ *
+ * TODO(src-tauri): align these command names/args with the Board/chunk IPC
+ * when it lands. Every call is fail-soft (null / ignored), so an older binary
+ * simply stays offline for the P2P feed without crashing.
+ */
+export const FREENET_TIMELINE_COMMANDS = {
+  boardContractId: 'freenet_timeline_board_contract_id',
+  chunkContractId: 'freenet_timeline_chunk_contract_id',
+  boardContractPut: 'freenet_timeline_board_contract_put',
+  chunkContractPut: 'freenet_timeline_contract_put',
+  decodeState: 'freenet_timeline_state_decode',
+} as const;
+
+/**
+ * Decode EB1 (`b"EB1"` + brotli JSON) contract state bytes through Rust,
+ * because browsers have no brotli decoder. Returns the decoded JSON text, or
+ * `null` when the command is unavailable (fail-soft: legacy raw JSON still
+ * parses; an undecodable EB1 state is treated as invalid, never as empty).
+ *
+ * TODO(src-tauri): align command name/args (`freenet_timeline_chunk_state` /
+ * a shared state decode command) with the Board/chunk IPC. Accepts a string
+ * JSON reply, a UTF-8 byte array, or an already-parsed JSON value.
+ */
+export async function decodeFreenetTimelineStateBytes(
+  bytes: number[] | Uint8Array,
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  const list = Array.from(bytes);
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.decodeState, {
+      state: list,
+    });
+    if (typeof raw === 'string' && raw.length > 0) return raw;
+    if (Array.isArray(raw)) {
+      return textDecoder.decode(Uint8Array.from(raw as number[]));
+    }
+    if (raw instanceof Uint8Array) return textDecoder.decode(raw);
+    if (raw !== null && typeof raw === 'object') return JSON.stringify(raw);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Injectable resolution of Board/chunk contract instance ids. */
+export interface TimelineContractResolver {
+  boardContractId(day: string): Promise<string | null>;
+  chunkContractId(label: string): Promise<string | null>;
+  requestBoardPut?(day: string): void;
+  requestChunkPut?(label: string): void;
+}
+
+const defaultContractResolver: TimelineContractResolver = {
+  async boardContractId(day) {
+    if (!isTauri()) return null;
+    try {
+      const raw = await invoke<string>(FREENET_TIMELINE_COMMANDS.boardContractId, {
+        date: day,
+      });
+      return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+    } catch {
+      return null;
+    }
+  },
+  async chunkContractId(label) {
+    if (!isTauri()) return null;
+    try {
+      const raw = await invoke<string>(FREENET_TIMELINE_COMMANDS.chunkContractId, {
+        label,
+      });
+      return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+    } catch {
+      return null;
+    }
+  },
+  requestBoardPut(day) {
+    if (!isTauri()) return;
+    void invoke(FREENET_TIMELINE_COMMANDS.boardContractPut, { date: day }).catch(
+      () => undefined,
+    );
+  },
+  requestChunkPut(label) {
+    if (!isTauri()) return;
+    void invoke(FREENET_TIMELINE_COMMANDS.chunkContractPut, { label }).catch(
+      () => undefined,
+    );
+  },
+};
+
+/** True when an update rejection could mean the chunk's 10 MiB cap overflowed. */
+export function isChunkCapError(error: unknown): boolean {
+  return /invalid[-_ ]?state|max[_ ]?state|byte cap|capacity|too large|state (?:size )?(?:cap|limit|exceed)/i.test(
+    freenetErrorReason(error),
+  );
+}
+
+/** True when a GET rejection means the contract is not (yet) hosted. */
+export function isContractMissingError(error: unknown): boolean {
+  return /not found|unknown contract|no such contract|not hosted|does not exist/i.test(
+    freenetErrorReason(error),
+  );
+}
+
+/* ------------------------------------------------------------------------ */
+/* Signing / publish helper contracts (pure deps)                            */
+/* ------------------------------------------------------------------------ */
+
+export interface TimelinePublishIdentity {
+  unlocked: boolean;
+  authorId: string | null;
+}
+
+export interface SignTimelineRecordInput {
+  kind: FreenetRecordKind;
+  created_at: number;
+  name: string;
+  handle: string;
+  message: string;
+  parent?: string | null;
+  reply_to_copy?: FreenetReplyToCopy | null;
+  expectedAuthorId?: string;
+}
+
+export interface PublishTimelineReplyInput {
+  parentCanonicalId: string;
+  replyToCopy: FreenetReplyToCopy;
+  message: string;
+  name: string;
+  handle: string;
+  createdAt: number;
+}
+
+export interface PublishTimelineReplyDeps {
+  client: Pick<FreenetTimelineClient, 'publishRecord'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signRecord: (input: SignTimelineRecordInput) => Promise<FreenetTimelineRecord | null>;
+  queueRecord?: (entry: PendingPublishEntry) => boolean;
+}
+
+export interface PublishTimelineReplyResult {
+  signed: FreenetTimelineRecord | null;
+  published: boolean;
+  queued?: boolean;
+  reason?: string;
+}
+
+/** Sign and publish one reply record (with inline `reply_to_copy`). */
+export async function publishTimelineReply(
+  input: PublishTimelineReplyInput,
+  deps: PublishTimelineReplyDeps,
+): Promise<PublishTimelineReplyResult> {
+  if (!isCanonicalIdHex(input.parentCanonicalId)) {
+    return { signed: null, published: false, reason: 'invalid-parent' };
+  }
+  const message = input.message.trim();
+  if (message.length === 0) {
+    return { signed: null, published: false, reason: 'empty' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { signed: null, published: false, reason: 'no-identity' };
+  }
+  let signed: FreenetTimelineRecord | null = null;
+  try {
+    signed = await deps.signRecord({
+      kind: 'reply',
+      created_at: input.createdAt,
+      name: input.name,
+      handle: input.handle,
+      message,
+      parent: input.parentCanonicalId,
+      reply_to_copy: input.replyToCopy,
+      expectedAuthorId: status.authorId,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { signed: null, published: false, reason: 'sign-failed' };
+  }
+  const day = utcDayLabel(input.replyToCopy.created_at);
+  if (deps.client === null) {
+    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    return queued
+      ? { signed, published: false, queued: true, reason: 'queued' }
+      : { signed, published: false, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishRecord(signed, day);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { signed, published: true }
+    : { signed, published: false, reason: 'publish-failed' };
+}
+
+export interface PublishTimelineLikeInput {
+  targetId: string;
+  targetCreatedAt?: number;
+  name: string;
+  handle: string;
+  createdAt: number;
+}
+
+export interface PublishTimelineLikeDeps {
+  client: Pick<FreenetTimelineClient, 'publishRecord'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signRecord: (input: SignTimelineRecordInput) => Promise<FreenetTimelineRecord | null>;
+  queueRecord?: (entry: PendingPublishEntry) => boolean;
+}
+
+export interface PublishTimelineLikeResult {
+  record: FreenetTimelineRecord | null;
+  published: boolean;
+  queued?: boolean;
+  reason?: string;
+}
+
+/** Sign and append one `like` record for `targetId`. */
+export async function publishTimelineLike(
+  input: PublishTimelineLikeInput,
+  deps: PublishTimelineLikeDeps,
+): Promise<PublishTimelineLikeResult> {
+  if (!isCanonicalIdHex(input.targetId)) {
+    return { record: null, published: false, reason: 'invalid-id' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { record: null, published: false, reason: 'no-identity' };
+  }
+  let signed: FreenetTimelineRecord | null = null;
+  try {
+    signed = await deps.signRecord({
+      kind: 'like',
+      created_at: input.createdAt,
+      name: input.name,
+      handle: input.handle,
+      message: 'like',
+      parent: input.targetId,
+      reply_to_copy: null,
+      expectedAuthorId: status.authorId,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { record: null, published: false, reason: 'sign-failed' };
+  }
+  const day =
+    input.targetCreatedAt !== undefined
+      ? utcDayLabel(input.targetCreatedAt)
+      : utcDayLabel(input.createdAt);
+  if (deps.client === null) {
+    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    return queued
+      ? { record: signed, published: false, queued: true, reason: 'queued' }
+      : { record: signed, published: false, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishRecord(signed, day);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { record: signed, published: true }
+    : { record: signed, published: false, reason: 'publish-failed' };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Client                                                                    */
+/* ------------------------------------------------------------------------ */
+
+export type FreenetPostsListener = (
+  records: readonly FreenetTimelineRecord[],
+) => void;
+
 export interface FreenetTimelineClientOptions {
-  /** WebSocket endpoint; defaults to `resolveFreenetTimelineWsUrl()`. */
   url?: string;
-  /** Contract instance id; defaults to `FREENET_TIMELINE_CONTRACT_ID`. */
-  contractId?: string;
-  /**
-   * Directory target resolver (tests / injection). Defaults to
-   * `resolveTimelineTargets()` — the fixed-key directory state, falling back
-   * to the pinned constants when unavailable.
-   */
-  resolveTargets?: () => Promise<ResolvedTimelineTargets>;
-  /** Socket factory; defaults to a real `FreenetWsApi`. */
   createConnection?: FreenetConnectionFactory;
-  /** Trace sink for the retry loop (`online` / `offline`). */
   onStatus?: (status: FreenetConnectionStatus) => void;
-  /**
-   * Durable queue for posts published while offline. Omitted/null = memory
-   * only (tests); the app passes a localStorage-backed store so a post made
-   * before the node joined the ring still publishes on the next launch.
-   */
   pendingStore?: FreenetPendingStore | null;
-  /** Receives every publish outcome (direct or flushed), for the trace/UI. */
   onPublish?: (outcome: FreenetPublishOutcome) => void;
+  /** Contract id resolver (Board/chunk); tests inject a fake. */
+  resolveContracts?: TimelineContractResolver;
+  /** How many UTC days (today + previous) are read and merged. Default 1. */
+  recentDays?: number;
+  /** Clock injection for tests. */
+  now?: () => number;
+  /** EB1 state decoder override (tests); defaults to the Rust IPC command. */
+  decodeStateBytes?: (bytes: number[] | Uint8Array) => Promise<string | null>;
 }
 
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
   new FreenetWsApi(new URL(url), handler, '');
 
-/**
- * Receives remote posts and like sets from the subscription (and the 60 s
- * re-GET). `likes` is optional so older callers that only consume posts keep
- * working unchanged.
- */
-export type FreenetPostsListener = (
-  posts: readonly FreenetPost[],
-  likes?: readonly FreenetLikeSet[],
-) => void;
-
-/**
- * WebSocket client for the timeline contract.
- *
- * Every method is fail-safe: an unreachable node yields `false` / `[]`, never a
- * throw, so callers do not need try/catch around the P2P path.
- */
 export class FreenetTimelineClient {
   private readonly url: string;
-  /** Explicit constructor override (tests); `null` = resolve via directory. */
-  private readonly explicitContractId: string | null;
   private readonly createConnection: FreenetConnectionFactory;
-  private readonly resolveTargets: () => Promise<ResolvedTimelineTargets>;
-  /** Contract id resolved from the directory (or fallback) at connect time. */
-  private resolvedContractId: string | null = null;
+  private readonly resolveContracts: TimelineContractResolver;
+  private readonly recentDays: number;
+  private readonly now: () => number;
+  private readonly decodeStateBytes: (
+    bytes: number[] | Uint8Array,
+  ) => Promise<string | null>;
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
   private readonly pendingStore: FreenetPendingStore | null;
   private readonly onPublish: ((outcome: FreenetPublishOutcome) => void) | null;
-  /** Signed posts waiting for a live session (survives reconnects). */
-  private pendingPublishes: FreenetPost[] = [];
+  private pendingPublishes: PendingPublishEntry[] = [];
   private api: FreenetConnection | null = null;
-  /**
-   * The socket of an in-flight `open()`. The stdlib fires `open` asynchronously,
-   * i.e. AFTER `this.api` is still null — without this the handler's
-   * `isCurrent()` check rejected our own OPEN event, the attempt timed out after
-   * 5 s and the client stayed offline forever.
-   */
   private pendingSocket: FreenetConnection | null = null;
-  /** Default-shard contract key (kept for existing single-shard paths). */
-  private key: ContractKey | null = null;
-  /** Last observed post/like counts per shard label (missing = 0/0). */
-  private shardOccupancy = new Map<string, { posts: number; likes: number }>();
-  /** Non-default shards we already asked the live session to subscribe to. */
-  private subscribedShards = new Set<string>();
-  /** Shard contract ids resolved from Rust/directory; `null` = pinned map. */
-  private shardIds: Readonly<Record<string, string>> | null = null;
-  /**
-   * True when the layout came from the directory: use ONLY its declared
-   * shards (never backfill missing labels from the pinned constants).
-   */
-  private exactShardLayout = false;
-  private shardIdsResolved = false;
-  private shardIdsResolving: Promise<void> | null = null;
-  /** Resolves the pending `connect()` when the socket opens (or fails). */
+  /** Whether a contract key is usable (connection is open). */
+  private connected = false;
   private settleOpen: ((opened: boolean) => void) | null = null;
-  /** The in-flight attempt, shared by concurrent callers (never cached). */
   private connectPromise: Promise<boolean> | null = null;
-  /**
-   * The in-flight `api.subscribe()` call. `subscribe()` and `refresh()` share
-   * the same `connect()` (pull spam), so without this both continuations would
-   * send a second subscribe — and the stdlib carries no request id, so the
-   * second reply would be matched to the wrong outstanding request.
-   */
   private subscribing: Promise<boolean> | null = null;
-  /** Tail of the serialized get queue (never rejects). */
   private getQueue: Promise<unknown> = Promise.resolve();
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
-  /** Pending backoff timer; `null` when no retry is scheduled. */
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Bound wake listeners, removed on `disconnect()`. */
   private wakeListeners: Array<() => void> = [];
-  /** Consecutive failed attempts since the session last went healthy. */
   private attempt = 0;
   private subscribed = false;
-  /** Last status handed to `onStatus` (duplicates are suppressed). */
   private status: FreenetConnectionStatus | null = null;
   private listener: FreenetPostsListener | null = null;
   private disposed = false;
+  /** record id → { day, chunk label } learned by reading/publishing. */
+  private readonly recordChunk = new Map<string, { day: string; label: string }>();
+  /** Known records by id (used to resolve reply/like target day). */
+  private readonly knownRecords = new Map<string, FreenetTimelineRecord>();
 
   constructor(options: FreenetTimelineClientOptions = {}) {
     this.url = options.url ?? '';
-    this.explicitContractId = options.contractId ?? null;
-    this.createConnection =
-      options.createConnection ?? defaultConnectionFactory;
-    this.resolveTargets = options.resolveTargets ?? (() => resolveTimelineTargets());
+    this.createConnection = options.createConnection ?? defaultConnectionFactory;
+    this.resolveContracts = options.resolveContracts ?? defaultContractResolver;
+    this.recentDays = options.recentDays ?? 1;
+    this.now = options.now ?? (() => Date.now());
+    this.decodeStateBytes = options.decodeStateBytes ?? decodeFreenetTimelineStateBytes;
     this.onStatus = options.onStatus ?? null;
     this.pendingStore = options.pendingStore ?? null;
     this.onPublish = options.onPublish ?? null;
-    this.pendingPublishes = this.dedupePending(
-      this.pendingStore?.load() ?? [],
-    );
+    this.pendingPublishes = this.dedupePending(this.pendingStore?.load() ?? []);
   }
 
-  /** Deduplicate queued posts by id, keeping insertion order. */
-  private dedupePending(posts: readonly FreenetPost[]): FreenetPost[] {
+  private dedupePending(entries: readonly PendingPublishEntry[]): PendingPublishEntry[] {
     const seen = new Set<string>();
-    const out: FreenetPost[] = [];
-    for (const post of posts) {
-      if (seen.has(post.id)) continue;
-      seen.add(post.id);
-      out.push(post);
+    const out: PendingPublishEntry[] = [];
+    for (const entry of entries) {
+      if (seen.has(entry.record.id)) continue;
+      seen.add(entry.record.id);
+      out.push(entry);
     }
     return out;
   }
 
-  /** Remember a signed post and persist it, unless it is already queued. */
-  private rememberPending(post: FreenetPost): void {
-    if (this.pendingPublishes.some((item) => item.id === post.id)) return;
-    this.pendingPublishes = [...this.pendingPublishes, post];
+  private rememberPending(entry: PendingPublishEntry): void {
+    if (this.pendingPublishes.some((item) => item.record.id === entry.record.id)) return;
+    this.pendingPublishes = [...this.pendingPublishes, entry];
     this.pendingStore?.save(this.pendingPublishes);
   }
 
-  /** Drop a post from the queue (sent successfully) and persist. */
-  private forgetPending(postId: string): void {
-    const next = this.pendingPublishes.filter((item) => item.id !== postId);
+  private forgetPending(recordId: string): void {
+    const next = this.pendingPublishes.filter((item) => item.record.id !== recordId);
     if (next.length === this.pendingPublishes.length) return;
     this.pendingPublishes = next;
     this.pendingStore?.save(this.pendingPublishes);
   }
 
-  /** Number of posts waiting for a live session (for the debug row). */
   get pendingPublishCount(): number {
     return this.pendingPublishes.length;
   }
 
-  /** True once the socket is open and the contract key is built. */
   get isConnected(): boolean {
-    return this.api !== null && this.key !== null;
+    return this.api !== null && this.connected;
   }
 
-  /** Build the contract key for one shard instance id. */
-  private buildKeyFor(contractId: string): ContractKey | null {
+  private keyFor(contractId: string): ContractKey | null {
     try {
       const bytes = ContractKey.fromInstanceId(contractId).bytes();
-      // A single-instance contract is addressed by its instance id in both
-      // slots; this is the shape the local node accepts (verified on-node).
       return new ContractKey(bytes, bytes);
     } catch {
       return null;
     }
   }
 
-  /** Effective default contract id (explicit > resolved directory > pinned). */
-  private defaultContractId(): string {
-    return (
-      this.explicitContractId ??
-      this.resolvedContractId ??
-      FREENET_TIMELINE_CONTRACT_ID
-    );
-  }
-
-  /** The contract key handed to every request (instance and code share bytes). */
-  private buildKey(): ContractKey | null {
-    return this.buildKeyFor(this.defaultContractId());
-  }
-
-  /** Known shards in read/write order (default shard honours the resolved id). */
-  private shardDefinitions(): readonly TimelineShardDefinition[] {
-    if (this.exactShardLayout) {
-      return timelineShards(this.defaultContractId(), this.shardIds ?? {}, {
-        exact: true,
-      });
-    }
-    return timelineShards(this.defaultContractId(), this.shardIds ?? undefined);
-  }
-
-  /**
-   * Resolve shard contract ids through `freenet_timeline_shard_id` (Tauri
-   * command, `label: Option<String>` → contract id string). Fail-soft: any
-   * label the command cannot answer (unavailable/older build, plain browser)
-   * keeps the pinned fallback map value. Runs once per client.
-   */
-  private async resolveShardIds(): Promise<void> {
-    if (this.shardIdsResolved) return;
-    if (this.shardIdsResolving !== null) return this.shardIdsResolving;
-    const run = (async () => {
-      // 1. Directory (案内板): the fixed-key source of truth for the timeline
-      //    contract ids, shards and retired list. Fail-soft — a missing
-      //    command/state returns the pinned fallback targets.
-      let targets: ResolvedTimelineTargets | null = null;
-      try {
-        targets = await this.resolveTargets();
-      } catch {
-        targets = null;
-      }
-      if (targets !== null && targets.source !== 'fallback') {
-        this.exactShardLayout = true;
-        if (this.explicitContractId === null) {
-          this.resolvedContractId = targets.defaultContractId;
-        }
-        const resolved: Record<string, string> = {};
-        for (const [label, id] of Object.entries(targets.shardIds)) {
-          const trimmed = id.trim();
-          if (label.length > 0 && trimmed.length > 0) resolved[label] = trimmed;
-        }
-        this.shardIds = Object.keys(resolved).length > 0 ? resolved : null;
-        trace('home', 'freenet_timeline_shard_ids', {
-          ok: true,
-          source: targets.source,
-          shards: Object.keys(resolved).length,
-        });
-        // A STALE cache is applied now but re-resolved on the next reconnect;
-        // only a live directory / fresh cache settles the resolution.
-        if (targets.stale !== true) this.shardIdsResolved = true;
-        return;
-      }
-      // 2. Pinned fallback (older exe without the directory command, or the
-      //    node could not answer): NEVER settle — the next reconnect retries.
-      this.exactShardLayout = false;
-      this.resolvedContractId = null;
-      // Drop any previously-resolved shard map so a stale directory layout is
-      // never reused after falling back to the pinned constants.
-      this.shardIds = null;
-      if (!isTauri()) {
-        // Plain browser: pinned fallback map is final.
-        this.shardIdsResolved = true;
-        return;
-      }
-      const resolved: Record<string, string> = {};
-      let any = false;
-      for (const def of timelineShards(this.defaultContractId())) {
-        try {
-          const raw = await invoke<string>('freenet_timeline_shard_id', {
-            label: def.label === '' ? null : def.label,
-          });
-          if (typeof raw === 'string' && raw.trim().length > 0) {
-            resolved[def.label] = raw.trim();
-            any = true;
-          }
-        } catch {
-          // Command unavailable: keep the pinned fallback id for this label.
-        }
-      }
-      if (any) {
-        this.shardIds = resolved;
-      }
-      trace('home', 'freenet_timeline_shard_ids', {
-        ok: any,
-        source: 'fallback',
-      });
-    })().finally(() => {
-      this.shardIdsResolving = null;
-    });
-    this.shardIdsResolving = run;
-    await run;
-  }
-
-  /** Snapshot of shard definitions + last-observed occupancy. */
-  private shardOccupancies(): TimelineShardOccupancy[] {
-    return this.shardDefinitions().map((def) => {
-      const counts = this.shardOccupancy.get(def.label);
-      return {
-        ...def,
-        posts: counts?.posts ?? 0,
-        likes: counts?.likes ?? 0,
-      };
-    });
-  }
-
-  /** Remember one shard's observed collection sizes. */
-  private recordOccupancy(
-    label: string,
-    counts: { posts: readonly unknown[]; likes: readonly unknown[] },
-  ): void {
-    this.shardOccupancy.set(label, {
-      posts: counts.posts.length,
-      likes: counts.likes.length,
-    });
-  }
-
-  /**
-   * Whether the LAST OBSERVED occupancy of a shard is already at the cap for
-   * the collection. Used with an `InvalidState` rejection (the contract's
-   * wording carries no reason) to confirm a real capacity overflow before
-   * marking the shard full for the session.
-   */
-  private shardAtCapacity(
-    candidate: TimelineShardOccupancy,
-    kind: TimelineShardKind,
-  ): boolean {
-    const limit = timelineShardLimit(kind);
-    return kind === 'post' ? candidate.posts >= limit : candidate.likes >= limit;
-  }
-
-  /** Mark a shard full for one collection after an InvalidState rejection. */
-  private markShardFull(label: string, kind: TimelineShardKind): void {
-    const current = this.shardOccupancy.get(label) ?? { posts: 0, likes: 0 };
-    this.shardOccupancy.set(
-      label,
-      kind === 'post'
-        ? { posts: timelineShardLimit('post'), likes: current.likes }
-        : { posts: current.posts, likes: timelineShardLimit('like') },
-    );
-  }
-
-  /** Shards to try for one write (resolved target, then later shards). */
-  private writeCandidates(kind: TimelineShardKind): TimelineShardOccupancy[] {
-    return writeShardCandidates(this.shardOccupancies(), kind);
-  }
-
-  /**
-   * Handler bound to ONE socket. A socket we already dropped (a timed-out
-   * attempt) can still deliver a late OPEN/CLOSE/error; without the identity
-   * check such a ghost event would tear down the NEW session.
-   */
   private handler(holder: SocketHolder): ResponseHandler {
-    // `holder.socket` is null only while the factory is still running (the
-    // node can answer OPEN synchronously), which can only be this attempt.
     const isCurrent = (): boolean =>
       holder.socket === null ||
       holder.socket === this.api ||
@@ -2469,32 +1631,31 @@ export class FreenetTimelineClient {
       onClose: (code: number, reason: string) => {
         holder.error = `close ${code}${reason ? `: ${reason}` : ''}`;
         if (!isCurrent()) return;
-        // The node went away (or the port never accepted us): drop the session
-        // so the next `loadState()` reports "offline" instead of hanging, and
-        // let the retry loop bring it back.
         this.handleConnectionLost(holder.error);
       },
       onContractPut: () => {},
       onContractGet: () => {},
       onContractUpdate: () => {},
       onContractUpdateNotification: (notification) => {
-        // Content, not session state: a notification from a socket we dropped
-        // is still a real post or like set, and the caller merges by id/author.
         const extracted = extractUpdateBytes(notification.update);
         if (extracted === null) return;
         const parsed = parseFreenetTimelineStateDetailed(extracted.bytes);
-        // Invalid bytes are NOT an empty contract: keep whatever is shown.
-        if (parsed.kind !== 'ok') return;
-        this.emit(parsed.state.posts, parsed.state.likes);
+        if (parsed.kind === 'ok') {
+          this.emit(parsed.state.records);
+          return;
+        }
+        // Board updates carry `{chunks:[...]}` rather than records: re-read the
+        // recent chunks so the new chunk's records can arrive.
+        const text = decodeBytes(extracted.bytes);
+        if (text.includes('"chunks"')) {
+          void this.readRecentStateDetailed().then((result) => {
+            if (result.kind === 'ok') this.emit(result.state.records);
+          });
+        }
       },
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
       onErr: (response) => {
-        // A host-level ERROR frame is per-request (contract not found, a
-        // rejected delta, a rate limit): the socket is still open and usable,
-        // e.g. the subscribe network op rejects while the local node continues
-        // to serve the contract. Only `onClose` ends the session; tearing down
-        // here also dropped the very socket the local-GET fallback needs.
         holder.error = `host error: ${freenetErrorReason(response)}`;
         trace('home', 'freenet_ws_host_error', { reason: holder.error });
       },
@@ -2507,29 +1668,20 @@ export class FreenetTimelineClient {
     settle?.(opened);
   }
 
-  private emit(
-    posts: FreenetPost[],
-    likes: FreenetLikeSet[] = [],
-  ): void {
-    if (posts.length === 0 && likes.length === 0) return;
-    this.listener?.(posts, likes);
+  private emit(records: readonly FreenetTimelineRecord[]): void {
+    if (records.length === 0) return;
+    for (const record of records) this.knownRecords.set(record.id, record);
+    this.listener?.(records);
   }
 
-  /**
-   * One connection attempt, waiting up to 5 s for OPEN. Resolves `false` —
-   * never rejects — when no local node answers, which is the ordinary offline
-   * case. Retrying is the caller's job (`subscribe` / `refresh` / the loop).
-   */
   async connect(): Promise<boolean> {
-    if (this.api !== null && this.key !== null) return true;
+    if (this.api !== null && this.connected) return true;
     if (this.connectPromise !== null) return this.connectPromise;
     const attempt = this.open();
     this.connectPromise = attempt;
     try {
       return await attempt;
     } finally {
-      // Never cache the result: a resolved `true` would answer the NEXT attempt
-      // after the socket has already closed.
       if (this.connectPromise === attempt) this.connectPromise = null;
     }
   }
@@ -2537,13 +1689,7 @@ export class FreenetTimelineClient {
   private async open(): Promise<boolean> {
     if (this.disposed) return false;
     await ensureFreenetNodeToken();
-    // Resolve the directory/shard ids FIRST: the default contract key must be
-    // built from the resolved targets, not the pinned constant.
-    await this.resolveShardIds();
-    const key = this.buildKey();
-    if (key === null) return false;
     const url = this.url.length > 0 ? this.url : resolveFreenetTimelineWsUrl();
-
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout> | null = null;
     let api: FreenetConnection | null = null;
@@ -2557,17 +1703,11 @@ export class FreenetTimelineClient {
       holder.socket = api;
       this.pendingSocket = api;
       const timeout = new Promise<boolean>((resolve) => {
-        timer = setTimeout(
-          () => resolve(false),
-          FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
-        );
+        timer = setTimeout(() => resolve(false), FREENET_TIMELINE_CONNECT_TIMEOUT_MS);
       });
       const ok = await Promise.race([opened, timeout]);
       if (!ok || this.disposed) {
-        const reason =
-          holder.error ?? (this.disposed ? 'disposed' : 'connect timeout');
-        // Release the socket we opened: a timed-out attempt must not keep
-        // half-open sockets piling up while the retry loop runs.
+        const reason = holder.error ?? (this.disposed ? 'disposed' : 'connect timeout');
         void api.disconnect(new DisconnectRequest()).catch(() => undefined);
         trace('home', 'freenet_ws_connect', {
           ok: false,
@@ -2577,15 +1717,8 @@ export class FreenetTimelineClient {
         return false;
       }
       this.api = api;
-      this.key = key;
-      trace('home', 'freenet_ws_connect', {
-        ok: true,
-        ms: Date.now() - startedAt,
-      });
-      // The session is live: ask the node (idempotently) to host the contract
-      // on the ring. Fire-and-forget so a node that cannot PUT it never blocks
-      // the subscribe/GET that follows.
-      requestTimelineContractPut();
+      this.connected = true;
+      trace('home', 'freenet_ws_connect', { ok: true, ms: Date.now() - startedAt });
       return true;
     } catch (error) {
       if (api !== null) {
@@ -2608,51 +1741,10 @@ export class FreenetTimelineClient {
     }
   }
 
-  /**
-   * Best-effort subscribe to one non-default shard. Serialized on the get
-   * queue (the stdlib matches responses to the oldest outstanding request, so
-   * a subscribe must never race a GET). Failures are traced and ignored.
-   */
-  private requestShardSubscription(def: TimelineShardDefinition): void {
-    if (this.subscribedShards.has(def.label)) return;
+  private enqueueGet(key: ContractKey): Promise<{ state: number[] }> {
     const api = this.api;
-    const key = this.buildKeyFor(def.contractId);
-    if (api === null || key === null) return;
-    this.subscribedShards.add(def.label);
-    const startedAt = Date.now();
-    const run = this.getQueue.then(async () => {
-      try {
-        await api.subscribe(new SubscribeRequest(key, []));
-        trace('home', 'freenet_ws_subscribe', {
-          ok: true,
-          ms: Date.now() - startedAt,
-          shard: def.label,
-        });
-      } catch (error) {
-        // Allow a later attempt (the shard may become hostable/subscribable).
-        this.subscribedShards.delete(def.label);
-        trace('home', 'freenet_ws_subscribe', {
-          ok: false,
-          ms: Date.now() - startedAt,
-          shard: def.label,
-          reason: freenetErrorReason(error),
-        });
-      }
-    });
-    this.getQueue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-  }
-
-  private enqueueGet(key?: ContractKey): Promise<{ state: number[] }> {
-    const api = this.api;
-    const requestKey = key ?? this.key;
-    if (api === null || requestKey === null) {
-      return Promise.reject(new Error('offline'));
-    }
-    const run = this.getQueue.then(() => api.get(new GetRequest(requestKey, false)));
-    // Keep the queue alive after a failed get; the caller sees the failure.
+    if (api === null) return Promise.reject(new Error('offline'));
+    const run = this.getQueue.then(() => api.get(new GetRequest(key, false)));
     this.getQueue = run.then(
       () => undefined,
       () => undefined,
@@ -2660,196 +1752,169 @@ export class FreenetTimelineClient {
     return run;
   }
 
-  /**
-   * Read every known shard in order and merge what they hold.
-   *
-   * The walk stops at the first shard that is not at the 200-record cap for
-   * either collection: shards fill sequentially, so a non-full shard means no
-   * later shard has data yet (keeps the ordinary case at ONE GET). An uncreated
-   * shard (GET not-found / empty bytes) ends the walk without clearing data
-   * from the shards that did answer. `invalid` or a read error on any visited
-   * shard aborts with that kind so callers never emit an empty collection.
-   */
-  private async readFullStateDetailed(): Promise<{
+  private enqueueSubscribe(key: ContractKey): Promise<unknown> {
+    const api = this.api;
+    if (api === null) return Promise.reject(new Error('offline'));
+    const run = this.getQueue.then(() => api.subscribe(new SubscribeRequest(key, [])));
+    this.getQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async readContractBytes(contractId: string): Promise<
+    | { kind: 'ok'; bytes: number[] }
+    | { kind: 'empty' }
+    | { kind: 'invalid' }
+    | { kind: 'error'; reason: string }
+  > {
+    const key = this.keyFor(contractId);
+    if (key === null) return { kind: 'error', reason: 'invalid contract id' };
+    let state: number[];
+    try {
+      const response = await this.enqueueGet(key);
+      state = response.state;
+    } catch (error) {
+      if (isContractMissingError(error)) return { kind: 'empty' };
+      return { kind: 'error', reason: freenetErrorReason(error) };
+    }
+    if (isEb1CompressedState(state)) {
+      const text = await this.decodeStateBytes(state);
+      if (text === null) {
+        trace('home', 'freenet_state_decode_unavailable', {
+          contractId,
+          bytes: state.length,
+        });
+        return { kind: 'invalid' };
+      }
+      return { kind: 'ok', bytes: Array.from(textEncoder.encode(text)) };
+    }
+    return { kind: 'ok', bytes: state };
+  }
+
+  private async readBoardDetailed(day: string): Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    chunks: string[];
+  }> {
+    const contractId = await this.resolveContracts.boardContractId(day);
+    if (contractId === null) return { kind: 'error', chunks: [] };
+    const read = await this.readContractBytes(contractId);
+    if (read.kind === 'empty') return { kind: 'empty', chunks: [] };
+    if (read.kind === 'invalid') return { kind: 'invalid', chunks: [] };
+    if (read.kind === 'error') return { kind: 'error', chunks: [] };
+    const parsed = parseFreenetBoardStateDetailed(read.bytes, day);
+    if (parsed.kind === 'invalid') return { kind: 'invalid', chunks: [] };
+    if (parsed.kind === 'empty') return { kind: 'empty', chunks: [] };
+    return { kind: 'ok', chunks: parsed.state.chunks };
+  }
+
+  private async readChunkDetailed(label: string): Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    records: FreenetTimelineRecord[];
+  }> {
+    const contractId = await this.resolveContracts.chunkContractId(label);
+    if (contractId === null) return { kind: 'error', records: [] };
+    const read = await this.readContractBytes(contractId);
+    if (read.kind === 'empty') return { kind: 'empty', records: [] };
+    if (read.kind === 'invalid') return { kind: 'invalid', records: [] };
+    if (read.kind === 'error') return { kind: 'error', records: [] };
+    const parsed = parseFreenetTimelineStateDetailed(read.bytes);
+    if (parsed.kind === 'empty') return { kind: 'empty', records: [] };
+    if (parsed.kind === 'invalid') return { kind: 'invalid', records: [] };
+    return { kind: 'ok', records: parsed.state.records };
+  }
+
+  private async readRecentStateDetailed(): Promise<{
     kind: 'ok' | 'empty' | 'invalid' | 'error';
     state: FreenetTimelineState;
   }> {
-    if (!this.isConnected) {
-      return { kind: 'error', state: { posts: [], likes: [] } };
-    }
+    if (!this.isConnected) return { kind: 'error', state: EMPTY_STATE() };
     const startedAt = Date.now();
-    const postLists: FreenetPost[][] = [];
-    const likeLists: FreenetLikeSet[][] = [];
-    let readShards = 0;
+    const days = recentUtcDays(this.now(), this.recentDays);
+    const collected: FreenetTimelineRecord[] = [];
     let anyOk = false;
-    let sawMissingError = false;
-    for (const def of this.shardDefinitions()) {
-      const key = this.buildKeyFor(def.contractId);
-      if (key === null) {
-        trace('home', 'freenet_ws_get', {
-          ok: false,
-          ms: Date.now() - startedAt,
-          reason: 'invalid shard contract id',
-        });
-        return { kind: 'error', state: { posts: [], likes: [] } };
+    let anyInvalid = false;
+    let anyError = false;
+    let chunksRead = 0;
+    for (const day of days) {
+      const board = await this.readBoardDetailed(day);
+      if (board.kind === 'invalid') {
+        anyInvalid = true;
+        continue;
       }
-      readShards += 1;
-      let response: { state: number[] };
-      try {
-        response = await this.enqueueGet(key);
-      } catch (error) {
-        if (isShardMissingError(error)) {
-          // Uncreated later shard: keep the data read so far, do not wipe it.
-          // If NOTHING was read yet this is a not-found/unhosted error, not
-          // proof of an empty contract — fail closed as `error`.
-          this.shardOccupancy.delete(def.label);
-          sawMissingError = true;
-          trace('home', 'freenet_ws_get', {
-            ok: true,
-            ms: Date.now() - startedAt,
-            shard: def.label,
-            missing: true,
-          });
-          break;
-        }
-        trace('home', 'freenet_ws_get', {
-          ok: false,
-          ms: Date.now() - startedAt,
-          shard: def.label,
-          reason: freenetErrorReason(error),
-        });
-        return { kind: 'error', state: { posts: [], likes: [] } };
+      if (board.kind === 'error') {
+        anyError = true;
+        continue;
       }
-      const parsed = parseFreenetTimelineStateDetailed(response.state);
-      if (parsed.kind === 'invalid') {
-        trace('home', 'freenet_ws_get', {
-          ok: true,
-          ms: Date.now() - startedAt,
-          posts: 0,
-          likes: 0,
-          shard: def.label,
-          invalid: true,
-        });
-        // Invalid bytes are NOT an empty contract: keep whatever is shown.
-        return { kind: 'invalid', state: { posts: [], likes: [] } };
-      }
-      if (parsed.kind === 'empty') {
-        // Never-published shard: treat as uncreated and stop walking.
-        this.shardOccupancy.delete(def.label);
-        break;
-      }
+      if (board.kind === 'empty') continue;
       anyOk = true;
-      // A non-default shard that answered ok is hosted: try to subscribe to it
-      // too so its notifications arrive. Fail-soft (serialized on the get
-      // queue); a shard the node cannot subscribe to falls back to the 60 s
-      // re-GET reconciliation.
-      if (def.label.length > 0) this.requestShardSubscription(def);
-      this.recordOccupancy(def.label, parsed.state);
-      postLists.push(parsed.state.posts);
-      likeLists.push(parsed.state.likes);
-      const limit = timelineShardLimit('post');
-      const shardFull =
-        parsed.state.posts.length >= limit ||
-        parsed.state.likes.length >= timelineShardLimit('like');
-      if (!shardFull) break;
+      for (const label of board.chunks) {
+        chunksRead += 1;
+        const chunk = await this.readChunkDetailed(label);
+        if (chunk.kind === 'invalid') {
+          anyInvalid = true;
+          continue;
+        }
+        if (chunk.kind === 'error') {
+          anyError = true;
+          continue;
+        }
+        if (chunk.kind === 'empty') continue;
+        for (const record of chunk.records) {
+          this.recordChunk.set(record.id, { day, label });
+          this.knownRecords.set(record.id, record);
+          collected.push(record);
+        }
+      }
     }
+    const records = mergeTimelineRecords([], collected);
     const state: FreenetTimelineState = {
-      posts: mergeShardPosts(postLists),
-      likes: resolveWinningLikeSets(likeLists.flat()),
+      schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
+      records,
     };
     trace('home', 'freenet_ws_get', {
-      ok: true,
+      ok: !anyInvalid && !anyError,
       ms: Date.now() - startedAt,
-      posts: state.posts.length,
-      likes: state.likes.length,
-      shards: readShards,
+      records: records.length,
+      chunks: chunksRead,
+      days: days.length,
     });
-    if (!anyOk && sawMissingError) {
-      // A GET error (even "not found") is NOT an empty contract; only a shard
-      // that answered with empty bytes counts as uncreated (`empty`).
-      return { kind: 'error', state };
-    }
-    return { kind: anyOk ? 'ok' : 'empty', state };
+    if (anyInvalid) return { kind: 'invalid', state: EMPTY_STATE() };
+    if (anyError) return { kind: 'error', state: EMPTY_STATE() };
+    return {
+      kind: records.length > 0 || anyOk ? 'ok' : 'empty',
+      state,
+    };
   }
 
-  /** Current contract state as posts; `[]` when offline or unreadable. */
-  async loadState(): Promise<FreenetPost[]> {
-    return (await this.loadFullState()).posts;
+  async loadState(): Promise<FreenetTimelineRecord[]> {
+    return (await this.loadFullState()).records;
   }
 
-  /**
-   * Current contract state (posts + like sets) merged across shards; empty
-   * collections when offline or unreadable (existing contract). Internal emit
-   * paths use `readFullStateDetailed` so invalid bytes never replace shown
-   * state.
-   */
   async loadFullState(): Promise<FreenetTimelineState> {
-    const result = await this.readFullStateDetailed();
+    const result = await this.readRecentStateDetailed();
     if (result.kind === 'ok' || result.kind === 'empty') return result.state;
-    return { posts: [], likes: [] };
+    return EMPTY_STATE();
   }
 
-  /**
-   * Current contract state WITH its read status (`ok` / `empty` / `invalid` /
-   * `error`). Callers that must tell "the shards are empty" from "the read
-   * failed" (e.g. migration dedupe) use this instead of `loadFullState()`'s
-   * fail-open empty result.
-   */
   async loadFullStateDetailed(): Promise<{
     kind: 'ok' | 'empty' | 'invalid' | 'error';
     state: FreenetTimelineState;
   }> {
-    return this.readFullStateDetailed();
+    return this.readRecentStateDetailed();
   }
 
-  /**
-   * Raw state bytes of ANY contract instance (e.g. a retired timeline
-   * contract being migrated). `null` when offline, when the node cannot serve
-   * the instance (purged/missing), or the read failed. Serialized on the same
-   * get queue as every other read, so it never races a subscribe/GET.
-   */
+  /** Raw bytes of ANY contract instance (retired contract migration). */
   async getContractStateBytes(contractId: string): Promise<number[] | null> {
     if (!this.isConnected) return null;
-    const key = this.buildKeyFor(contractId);
-    if (key === null) return null;
-    try {
-      const response = await this.enqueueGet(key);
-      return response.state;
-    } catch {
-      return null;
-    }
+    const read = await this.readContractBytes(contractId);
+    return read.kind === 'ok' ? read.bytes : null;
   }
 
-  /**
-   * Current LikeSets merged across shards, or `null` when offline or a shard
-   * read was invalid/failed. Used before signing a like-set revision so
-   * `version` is always derived from the contract's current winner rather than
-   * a local cache alone.
-   */
-  async fetchLikeSets(): Promise<FreenetLikeSet[] | null> {
-    if (!this.isConnected) return null;
-    const result = await this.readFullStateDetailed();
-    if (result.kind === 'invalid' || result.kind === 'error') return null;
-    return result.state.likes;
-  }
-
-  /**
-   * Follow the contract. `onPosts` receives whatever each update notification
-   * (and the 60 s reconciliation) brought in, so the caller merges by id rather
-   * than replacing the feed.
-   *
-   * A failed attempt does NOT end the session: the client keeps retrying with
-   * exponential backoff until `disconnect()`, so a node that is still booting
-   * (the Android cold start compiles the contract before it listens) is picked
-   * up the moment it comes up. Resolves `true` only when the subscription is
-   * live on the first attempt.
-   */
-  async subscribe(onPosts: FreenetPostsListener): Promise<boolean> {
-    // BEFORE any listener/timer is installed: `disconnect()` is final, and a
-    // subscribe after it must not leave a 60 s interval and wake listeners
-    // behind for the rest of the session.
+  async subscribe(onRecords: FreenetPostsListener): Promise<boolean> {
     if (this.disposed) return false;
-    this.listener = onPosts;
+    this.listener = onRecords;
     this.attachWakeListeners();
     const connected = await this.connect();
     if (this.disposed) return false;
@@ -2860,23 +1925,14 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    const initial = await this.readFullStateDetailed();
-    if (initial.kind === 'ok') this.emit(initial.state.posts, initial.state.likes);
+    const initial = await this.readRecentStateDetailed();
+    if (initial.kind === 'ok') this.emit(initial.state.records);
     return true;
   }
 
-  /**
-   * Pull-to-refresh entry point: "try the node again, now".
-   *
-   * Disconnected → cancels the pending backoff and retries immediately, then
-   * re-subscribes and re-GETs so the posts missed while offline come back.
-   * Connected → re-GETs the contract. Resolves whether the session is live; it
-   * never throws and never blocks the UI for longer than one attempt.
-   */
   async refresh(): Promise<boolean> {
     if (this.disposed) return false;
     this.cancelReconnect();
-    // A human asked, so restart the schedule from the shortest delay.
     this.attempt = 0;
     const connected = await this.connect();
     if (this.disposed) return false;
@@ -2892,25 +1948,16 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    const refreshed = await this.readFullStateDetailed();
-    if (refreshed.kind === 'ok') {
-      this.emit(refreshed.state.posts, refreshed.state.likes);
-    }
+    const refreshed = await this.readRecentStateDetailed();
+    if (refreshed.kind === 'ok') this.emit(refreshed.state.records);
     return true;
   }
 
-  /** Subscribe once the socket is open, no matter how many callers ask. */
   private async ensureSubscribed(): Promise<boolean> {
     if (this.subscribed) return true;
     return this.startSubscription();
   }
 
-  /**
-   * Send the one outstanding subscribe. Memoized: `subscribe()` and
-   * `refresh()` share the same `connect()`, so both continuations see
-   * `subscribed === false` and would otherwise send TWO subscribe requests on a
-   * socket that carries no request id.
-   */
   private startSubscription(): Promise<boolean> {
     if (this.subscribing !== null) return this.subscribing;
     const run = this.sendSubscribe().then(
@@ -2929,86 +1976,64 @@ export class FreenetTimelineClient {
     return run;
   }
 
-  /** The actual subscribe request. `false` means the session is not usable. */
   private async sendSubscribe(): Promise<boolean> {
-    const api = this.api;
-    const key = this.key;
-    if (api === null || key === null) return false;
+    if (this.api === null) return false;
     const startedAt = Date.now();
-    try {
-      await api.subscribe(new SubscribeRequest(key, []));
-      trace('home', 'freenet_ws_subscribe', {
-        ok: true,
-        ms: Date.now() - startedAt,
-      });
-    } catch (error) {
+    const today = utcDayLabel(this.now());
+    const boardId = await this.resolveContracts.boardContractId(today);
+    if (boardId === null) {
       trace('home', 'freenet_ws_subscribe', {
         ok: false,
         ms: Date.now() - startedAt,
+        reason: 'board-unavailable',
+      });
+      return false;
+    }
+    const boardKey = this.keyFor(boardId);
+    if (boardKey === null) return false;
+    try {
+      await this.enqueueSubscribe(boardKey);
+      trace('home', 'freenet_ws_subscribe', {
+        ok: true,
+        ms: Date.now() - startedAt,
+        day: today,
+      });
+    } catch (error) {
+      // Same local-GET fallback by observing whether the node can serve the
+      // board (a freshly created day has no peers yet).
+      const read = await this.readBoardDetailed(today);
+      trace('home', 'freenet_ws_subscribe', {
+        ok: read.kind === 'ok' || read.kind === 'empty',
+        ms: Date.now() - startedAt,
+        fallback: 'local-get',
         reason: freenetErrorReason(error),
       });
-      // The stdlib `subscribe` promise rejects when the NETWORK subscribe op
-      // cannot find a peer hosting the contract — but the local node still
-      // hosts it and already registered our listener before starting that
-      // network op. This is the ordinary state right after a contract rotation
-      // (no peer has the new instance yet) and used to pin the feed offline
-      // for the whole session, blocking the very publish that would propagate
-      // the contract. A local GET is the decisive check: if the node answers
-      // with a state, the session is usable (publish/migrate now, reconcile
-      // with the 60 s re-GET).
-      const fallbackStartedAt = Date.now();
-      try {
-        const response = await this.enqueueGet();
-        const parsed = parseFreenetTimelineStateDetailed(response.state);
-        trace('home', 'freenet_ws_subscribe', {
-          ok: true,
-          ms: Date.now() - fallbackStartedAt,
-          fallback: 'local-get',
-          localPosts: parsed.state.posts.length,
-          localLikeSets: parsed.state.likes.length,
-        });
-      } catch (fallbackError) {
-        trace('home', 'freenet_ws_subscribe', {
-          ok: false,
-          ms: Date.now() - fallbackStartedAt,
-          fallback: 'local-get',
-          reason: freenetErrorReason(fallbackError),
-        });
-        return false;
-      }
+      if (read.kind === 'error' || read.kind === 'invalid') return false;
     }
     this.subscribed = true;
-    // Healthy again: the next failure starts over at 1 s.
     this.attempt = 0;
     this.markOnline();
-    // Reconciliation is only meaningful while a session exists.
     this.startRefreshLoop();
+    // Best-effort subscribe to today's last chunk so its notifications arrive.
+    const board = await this.readBoardDetailed(today);
+    const last = board.kind === 'ok' ? board.chunks.at(-1) : undefined;
+    if (typeof last === 'string') {
+      const chunkId = await this.resolveContracts.chunkContractId(last);
+      const chunkKey = chunkId === null ? null : this.keyFor(chunkId);
+      if (chunkKey !== null) {
+        void this.enqueueSubscribe(chunkKey).catch(() => undefined);
+      }
+    }
     return true;
   }
 
-  /**
-   * The node dropped us (WS close / error). Drop the session and fall back into
-   * the same backoff path; with no listener there is nothing to feed, so a
-   * publish-only client stays quiet.
-   */
   private handleConnectionLost(reason?: string): void {
     const dropped = this.api;
     this.api = null;
-    this.key = null;
+    this.connected = false;
     this.subscribed = false;
-    this.subscribedShards.clear();
-    // The reconciliation interval belongs to a LIVE session: stop it with the
-    // session. Each tick is a no-op while offline (`loadState()` returns `[]`
-    // once `api` is null, so there is no stray GET), but a surviving timer
-    // would outlive the socket it was armed for, and the reconnected session's
-    // `startRefreshLoop()` would early-return on it instead of arming a fresh
-    // loop. Stopping it here keeps "one interval, owned by the current session"
-    // true for both paths.
     this.stopRefreshLoop();
     this.settle(false);
-    // `api` is cleared BEFORE closing so the socket's own onClose is recognised
-    // as stale (see `handler`), and a socket that errored without closing is
-    // not left dangling.
     if (dropped !== null) {
       trace('home', 'freenet_ws_disconnected', {
         reason: reason ?? 'connection lost',
@@ -3024,11 +2049,8 @@ export class FreenetTimelineClient {
     this.scheduleReconnect();
   }
 
-  /** Arm the next attempt. Repeated calls are coalesced into one timer. */
   private scheduleReconnect(): void {
-    if (this.disposed || this.retryTimer !== null || this.listener === null) {
-      return;
-    }
+    if (this.disposed || this.retryTimer !== null || this.listener === null) return;
     const delay = freenetReconnectDelay(this.attempt);
     this.attempt += 1;
     this.retryTimer = setTimeout(() => {
@@ -3044,7 +2066,6 @@ export class FreenetTimelineClient {
     this.retryTimer = null;
   }
 
-  /** One retry cycle: connect, re-subscribe, then take the missed posts back. */
   private async reconnect(): Promise<void> {
     const connected = await this.connect();
     if (this.disposed) return;
@@ -3053,21 +2074,12 @@ export class FreenetTimelineClient {
       this.scheduleReconnect();
       return;
     }
-    // Resubscribed: the notifications that arrived while offline are gone, so
-    // the whole state is read once (merges by id on the caller's side).
     await this.flushPending();
     if (this.disposed) return;
-    const state = await this.readFullStateDetailed();
-    if (state.kind === 'ok') this.emit(state.state.posts, state.state.likes);
+    const state = await this.readRecentStateDetailed();
+    if (state.kind === 'ok') this.emit(state.state.records);
   }
 
-  /**
-   * Offline transition. THE only place that reports "offline", and it is
-   * edge-triggered: an already-offline client stays silent, so a node that
-   * keeps failing produces ONE trace line instead of one per attempt (the
-   * failure paths below overlap by design — connect, subscribe, close and the
-   * retry cycle can all notice the same outage).
-   */
   private markOffline(): void {
     this.subscribed = false;
     if (this.status === 'offline') return;
@@ -3075,25 +2087,17 @@ export class FreenetTimelineClient {
     this.onStatus?.('offline');
   }
 
-  /** Online transition: emitted once, the moment a subscription goes live. */
   private markOnline(): void {
     if (this.status === 'online') return;
     this.status = 'online';
     this.onStatus?.('online');
   }
 
-  /**
-   * Retry the moment the environment says the node may be back: the browser
-   * regained its network, or the tab became visible again after being
-   * backgrounded (a sleeping phone drops the socket without an error).
-   */
   private attachWakeListeners(): void {
     if (this.wakeListeners.length > 0) return;
     if (typeof window === 'undefined') return;
     const wake = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void this.refresh();
     };
     const online = () => {
@@ -3118,418 +2122,323 @@ export class FreenetTimelineClient {
     this.wakeListeners = [];
   }
 
-  /**
-   * Re-GET on a timer. Notifications can be lost (the node only forwards what
-   * its peers push), so this reconciles the feed while the session is live. A
-   * closed socket is the retry loop's business, not this timer's — which is why
-   * `handleConnectionLost()` stops it, so the interval never outlives the
-   * session that armed it.
-   */
   private startRefreshLoop(): void {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = setInterval(() => {
-      void this.readFullStateDetailed().then((result) => {
-        if (result.kind === 'ok') {
-          this.emit(result.state.posts, result.state.likes);
-        }
+      void this.readRecentStateDetailed().then((result) => {
+        if (result.kind === 'ok') this.emit(result.state.records);
       });
     }, FREENET_TIMELINE_REFRESH_MS);
   }
 
-  /** Stop the reconciliation timer (idempotent). */
   private stopRefreshLoop(): void {
     if (this.refreshTimer === null) return;
     clearInterval(this.refreshTimer);
     this.refreshTimer = null;
   }
 
-  /** Encode one signed post as the v3 delta envelope the contract accepts. */
-  private deltaFor(post: FreenetPost): UpdateData {
-    const payload = Array.from(
-      new TextEncoder().encode(JSON.stringify({ posts: [post] })),
-    );
+  private encodeDelta(obj: unknown): UpdateData {
+    const payload = Array.from(textEncoder.encode(JSON.stringify(obj)));
     return new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
   }
 
-  /** Encode one signed like set as the v3 delta envelope. */
-  private likeSetDeltaFor(likeSet: FreenetLikeSet): UpdateData {
-    const payload = Array.from(
-      new TextEncoder().encode(JSON.stringify({ likes: [likeSet] })),
-    );
-    return new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload));
-  }
-
-  /** Report one publish outcome to both the trace journal and the caller. */
   private reportPublish(outcome: FreenetPublishOutcome): void {
     trace('home', 'freenet_ws_publish', { ...outcome });
     this.onPublish?.(outcome);
   }
 
-  /**
-   * Confirm the EXACT post (not just its id) is in the state the node now
-   * serves. Two valid records can share an id while differing in `handle` or
-   * `sig`; if the node kept the losing body, an id-only check would report
-   * `saved: true` for a post that was actually replaced. Comparing every
-   * wire field is equivalent to matching the contract content digest.
-   * `null` means the verification GET itself failed.
-   */
-  private async verifySaved(
-    post: FreenetPost,
-    shard: TimelineShardDefinition,
-  ): Promise<boolean | null> {
-    const key = this.buildKeyFor(shard.contractId);
-    if (key === null) return null;
-    try {
-      const response = await this.enqueueGet(key);
-      const parsed = parseFreenetTimelineStateDetailed(response.state);
-      // Unreadable state cannot confirm the write — report `null` (unknown)
-      // instead of pretending the post was lost.
-      if (parsed.kind === 'invalid') return null;
-      if (parsed.kind === 'ok') this.recordOccupancy(shard.label, parsed.state);
-      const stored = parsed.state.posts.find(
-        (item) => item.id === post.id,
-      );
-      if (stored === undefined) return false;
-      return (
-        stored.id === post.id &&
-        stored.author === post.author &&
-        stored.handle === post.handle &&
-        stored.message === post.message &&
-        stored.created_at === post.created_at &&
-        stored.parent === post.parent &&
-        (stored.comments_enabled === true) === (post.comments_enabled === true) &&
-        stored.pubkey === post.pubkey &&
-        stored.sig === post.sig
-      );
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Confirm the exact like-set revision is in the state the node now serves
-   * (LWW winner by author; comparing updated_at/version/ids avoids accepting a
-   * different revision). `null` when the verification GET itself failed.
-   */
-  private async verifyLikeSetSaved(
-    likeSet: FreenetLikeSet,
-    shard: TimelineShardDefinition,
-  ): Promise<boolean | null> {
-    const key = this.buildKeyFor(shard.contractId);
-    if (key === null) return null;
-    try {
-      const response = await this.enqueueGet(key);
-      const parsed = parseFreenetTimelineStateDetailed(response.state);
-      if (parsed.kind === 'invalid') return null;
-      if (parsed.kind === 'ok') this.recordOccupancy(shard.label, parsed.state);
-      const stored = parsed.state.likes.find(
-        (item) => item.author === likeSet.author,
-      );
-      if (stored === undefined) return false;
-      return (
-        stored.updated_at === likeSet.updated_at &&
-        stored.version === likeSet.version &&
-        stored.liked_post_ids.length === likeSet.liked_post_ids.length &&
-        stored.liked_post_ids.every((id, index) => id === likeSet.liked_post_ids[index])
-      );
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Send one post delta to the resolved write shard, falling back to later
-   * shards when a shard rejects the update as full (`InvalidState`). Returns
-   * the shard that accepted it and the verification GET result.
-   */
-  private async tryUpdatePost(
-    post: FreenetPost,
-    api: FreenetConnection,
-  ): Promise<
-    | { ok: true; shard: TimelineShardOccupancy; saved: boolean | null }
-    | { ok: false; reason: string }
-  > {
-    const rejectedInvalidState: string[] = [];
-    for (const candidate of this.writeCandidates('post')) {
-      const key = this.buildKeyFor(candidate.contractId);
-      if (key === null) continue;
-      try {
-        await api.update(new UpdateRequest(key, this.deltaFor(post)));
-      } catch (error) {
-        if (isShardFullError(error)) {
-          // The contract's InvalidState carries no reason. Mark the shard full
-          // immediately only when capacity is confirmed (capacity message or
-          // known occupancy at the cap); otherwise failover to the next
-          // candidate and confirm AFTER another shard actually accepts the
-          // same delta (below). A rejection that never failovers marks nothing.
-          if (
-            isShardCapacityError(error) ||
-            this.shardAtCapacity(candidate, 'post')
-          ) {
-            this.markShardFull(candidate.label, 'post');
-          } else {
-            rejectedInvalidState.push(candidate.label);
-          }
-          continue;
-        }
-        return { ok: false, reason: freenetErrorReason(error) };
-      }
-      // A write to a non-default shard asks the node to host that shard on the
-      // ring (fire-and-forget, fail-soft).
-      if (candidate.label.length > 0) {
-        requestTimelineContractPut(candidate.label);
-      }
-      const saved = await this.verifySaved(post, candidate);
-      if (saved !== false) {
-        for (const label of rejectedInvalidState) {
-          this.markShardFull(label, 'post');
-        }
-      }
-      return { ok: true, shard: candidate, saved };
-    }
-    return { ok: false, reason: 'shards-full' };
-  }
-
-  /** Like-set counterpart of `tryUpdatePost`. */
-  private async tryUpdateLikeSet(
-    likeSet: FreenetLikeSet,
-    api: FreenetConnection,
-  ): Promise<
-    | { ok: true; shard: TimelineShardOccupancy; saved: boolean | null }
-    | { ok: false; reason: string }
-  > {
-    const rejectedInvalidState: string[] = [];
-    for (const candidate of this.writeCandidates('like')) {
-      const key = this.buildKeyFor(candidate.contractId);
-      if (key === null) continue;
-      try {
-        await api.update(new UpdateRequest(key, this.likeSetDeltaFor(likeSet)));
-      } catch (error) {
-        if (isShardFullError(error)) {
-          if (
-            isShardCapacityError(error) ||
-            this.shardAtCapacity(candidate, 'like')
-          ) {
-            this.markShardFull(candidate.label, 'like');
-          } else {
-            rejectedInvalidState.push(candidate.label);
-          }
-          continue;
-        }
-        return { ok: false, reason: freenetErrorReason(error) };
-      }
-      if (candidate.label.length > 0) {
-        requestTimelineContractPut(candidate.label);
-      }
-      const saved = await this.verifyLikeSetSaved(likeSet, candidate);
-      if (saved !== false) {
-        for (const label of rejectedInvalidState) {
-          this.markShardFull(label, 'like');
-        }
-      }
-      return { ok: true, shard: candidate, saved };
-    }
-    return { ok: false, reason: 'shards-full' };
-  }
-
-  /**
-   * Publish one post as a delta. `false` means the write did not happen NOW —
-   * the signed post is queued and sent as soon as the session is live.
-   *
-   * The queue is what makes a post published while the node is not joined (or
-   * the socket is down) survive: previously the write was simply dropped and
-   * the author's post never reached the P2P timeline.
-   */
-  async publishPost(post: FreenetPost): Promise<boolean> {
-    const startedAt = Date.now();
+  /** Append one new chunk label to a day's Board (append-only prefix). */
+  private async appendBoardLabel(
+    day: string,
+    currentLabels: readonly string[],
+    label: string,
+  ): Promise<boolean> {
     const api = this.api;
-    if (api === null || this.key === null) {
-      this.rememberPending(post);
+    if (api === null) return false;
+    const boardId = await this.resolveContracts.boardContractId(day);
+    const key = boardId === null ? null : this.keyFor(boardId);
+    if (key === null) return false;
+    this.resolveContracts.requestBoardPut?.(day);
+    const candidate = { chunks: [...currentLabels, label] };
+    try {
+      await api.update(new UpdateRequest(key, this.encodeDelta(candidate)));
+    } catch (error) {
+      trace('home', 'freenet_board_append', {
+        ok: false,
+        day,
+        label,
+        reason: freenetErrorReason(error),
+      });
+      return false;
+    }
+    // Confirm the board now names the label.
+    const after = await this.readBoardDetailed(day);
+    const ok = after.kind === 'ok' && after.chunks.includes(label);
+    trace('home', 'freenet_board_append', { ok, day, label });
+    return ok;
+  }
+
+  /** Last chunk label for `day`, creating the initial chunk on first write. */
+  private async resolveWriteChunk(
+    day: string,
+  ): Promise<{ labels: string[]; label: string } | null> {
+    const board = await this.readBoardDetailed(day);
+    if (board.kind === 'invalid' || board.kind === 'error') return null;
+    if (board.kind === 'empty' || board.chunks.length === 0) {
+      const label = initialChunkLabel(day);
+      const appended = await this.appendBoardLabel(day, [], label);
+      if (!appended) return null;
+      return { labels: [label], label };
+    }
+    const labels = board.chunks;
+    // Board order is free; the "last" chunk is the latest start-time label.
+    const label = [...labels].sort().at(-1) as string;
+    return { labels, label };
+  }
+
+  private async updateChunkRecord(
+    label: string,
+    record: FreenetTimelineRecord,
+  ): Promise<
+    | { ok: true; saved: boolean | null }
+    | { ok: false; cap: boolean; reason: string }
+  > {
+    const api = this.api;
+    if (api === null) return { ok: false, cap: false, reason: 'offline' };
+    const chunkId = await this.resolveContracts.chunkContractId(label);
+    const key = chunkId === null ? null : this.keyFor(chunkId);
+    if (key === null) return { ok: false, cap: false, reason: 'chunk-unavailable' };
+    this.resolveContracts.requestChunkPut?.(label);
+    try {
+      await api.update(
+        new UpdateRequest(
+          key,
+          this.encodeDelta({
+            schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
+            records: [record],
+          }),
+        ),
+      );
+    } catch (error) {
+      const reason = freenetErrorReason(error);
+      return { ok: false, cap: isChunkCapError(error), reason };
+    }
+    const saved = await this.verifySaved(label, record);
+    return { ok: true, saved };
+  }
+
+  private async verifySaved(
+    label: string,
+    record: FreenetTimelineRecord,
+  ): Promise<boolean | null> {
+    const chunk = await this.readChunkDetailed(label);
+    if (chunk.kind === 'invalid' || chunk.kind === 'error') return null;
+    const stored = chunk.records.find((item) => item.id === record.id);
+    if (stored === undefined) return false;
+    return recordEquals(stored, record);
+  }
+
+  private async publishRecordToDay(
+    record: FreenetTimelineRecord,
+    day: string,
+  ): Promise<
+    | { ok: true; day: string; chunk: string; saved: boolean | null }
+    | { ok: false; reason: string }
+  > {
+    const nowMs = this.now();
+    const write = await this.resolveWriteChunk(day);
+    if (write === null) return { ok: false, reason: 'board-unavailable' };
+    let target = write.label;
+    let result = await this.updateChunkRecord(target, record);
+    if (!result.ok && result.cap) {
+      // 10 MiB overflow: start a new chunk at this moment's UTC time and
+      // append it to the Board, then retry there.
+      const next = nextChunkLabel(day, write.label, nowMs);
+      if (next <= write.label) return { ok: false, reason: result.reason };
+      const appended = await this.appendBoardLabel(day, write.labels, next);
+      if (!appended) return { ok: false, reason: 'board-append-failed' };
+      target = next;
+      result = await this.updateChunkRecord(target, record);
+    }
+    if (!result.ok) return { ok: false, reason: result.reason };
+    if (result.saved === false) {
+      return { ok: false, reason: 'not persisted' };
+    }
+    this.recordChunk.set(record.id, { day, label: target });
+    this.knownRecords.set(record.id, record);
+    return { ok: true, day, chunk: target, saved: result.saved };
+  }
+
+  private targetDayFor(
+    record: FreenetTimelineRecord,
+    dayOverride?: string,
+  ): string {
+    if (dayOverride !== undefined && isValidDayLabel(dayOverride)) return dayOverride;
+    if (record.kind === 'post') return utcDayLabel(record.created_at);
+    const parentId = record.parent ?? '';
+    const known = this.recordChunk.get(parentId);
+    if (known !== undefined) return known.day;
+    return utcDayLabel(record.created_at);
+  }
+
+  /**
+   * Publish one signed record to its target day's last chunk. Top-level posts
+   * are refused (and NOT queued) when their UTC day is not today.
+   */
+  async publishRecord(
+    record: FreenetTimelineRecord,
+    dayOverride?: string,
+  ): Promise<boolean> {
+    const startedAt = Date.now();
+    const day = this.targetDayFor(record, dayOverride);
+    if (record.kind === 'post' && !canPublishTopLevelPost(record.created_at, this.now())) {
+      this.reportPublish({
+        postId: record.id,
+        ok: false,
+        queued: false,
+        flushed: false,
+        ms: Date.now() - startedAt,
+        reason: 'past-day',
+        day,
+      });
+      return false;
+    }
+    const api = this.api;
+    if (api === null || !this.connected) {
+      this.rememberPending({ record, day });
       this.scheduleReconnect();
       this.reportPublish({
-        postId: post.id,
+        postId: record.id,
         ok: false,
         queued: true,
         flushed: false,
         ms: Date.now() - startedAt,
         reason: 'offline',
+        day,
       });
       return false;
     }
-    const result = await this.tryUpdatePost(post, api);
+    const result = await this.publishRecordToDay(record, day);
     if (!result.ok) {
-      this.rememberPending(post);
+      this.rememberPending({ record, day });
       this.scheduleReconnect();
       this.reportPublish({
-        postId: post.id,
+        postId: record.id,
         ok: false,
         queued: true,
         flushed: false,
         ms: Date.now() - startedAt,
         reason: result.reason,
+        day,
       });
       return false;
     }
-    if (result.saved === false) {
-      // The node acknowledged the delta but its state does not contain the
-      // post (or kept a different body with the same id): keep it queued
-      // rather than pretending the publish landed.
-      this.rememberPending(post);
-      this.scheduleReconnect();
-      this.reportPublish({
-        postId: post.id,
-        ok: false,
-        queued: true,
-        flushed: false,
-        ms: Date.now() - startedAt,
-        reason: 'not persisted',
-        saved: false,
-        ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
-      });
-      return false;
-    }
-    this.forgetPending(post.id);
+    this.forgetPending(record.id);
     this.reportPublish({
-      postId: post.id,
+      postId: record.id,
       ok: true,
       queued: false,
       flushed: false,
       ms: Date.now() - startedAt,
       saved: result.saved,
-      ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
+      day: result.day,
+      chunk: result.chunk,
     });
     return true;
   }
 
   /**
-   * Publish one already-signed record WITHOUT queueing on failure. Used to
-   * replay records read from a retired contract into the current one: a
-   * legacy record the current contract rejects must never enter the durable
-   * outbox (it would sit at the head and wedge every later post).
+   * Publish one already-signed record WITHOUT queueing on failure (migration
+   * replay). Bypasses the past-day guard: migration explicitly targets the
+   * record's created_at day.
    */
-  async publishPostNow(post: FreenetPost): Promise<boolean> {
+  async publishRecordNow(
+    record: FreenetTimelineRecord,
+    dayOverride?: string,
+  ): Promise<boolean> {
     const startedAt = Date.now();
-    const api = this.api;
-    if (api === null || this.key === null) return false;
-    const result = await this.tryUpdatePost(post, api);
-    const ok = result.ok && result.saved !== false;
+    if (this.api === null || !this.connected) return false;
+    const day = this.targetDayFor(record, dayOverride);
+    const result = await this.publishRecordToDay(record, day);
+    const ok = result.ok;
     trace('home', 'freenet_ws_publish', {
-      postId: post.id,
+      postId: record.id,
       ok,
       queued: false,
       flushed: false,
       ms: Date.now() - startedAt,
       ...(result.ok
-        ? {
-            saved: result.saved,
-            ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
-          }
-        : { reason: result.reason }),
+        ? { saved: result.saved, day: result.day, chunk: result.chunk }
+        : { reason: result.reason, day }),
     });
     return ok;
   }
 
-  /**
-   * Publish one signed like set (v3 LWW record). Best effort like `publishPost`
-   * but not queued offline: the caller always holds the current full list, so
-   * the next toggle produces a newer `updated_at`/`version` anyway. `false`
-   * means the write did not land now.
-   */
-  async publishLikeSet(likeSet: FreenetLikeSet): Promise<boolean> {
-    const startedAt = Date.now();
-    const api = this.api;
-    if (api === null || this.key === null) {
-      trace('home', 'freenet_ws_publish_like_set', {
-        author: likeSet.author,
-        ok: false,
-        ms: Date.now() - startedAt,
-        reason: 'offline',
-      });
-      return false;
-    }
-    const result = await this.tryUpdateLikeSet(likeSet, api);
-    trace('home', 'freenet_ws_publish_like_set', {
-      author: likeSet.author,
-      ok: result.ok && result.saved !== false,
-      ms: Date.now() - startedAt,
-      ...(result.ok
-        ? {
-            saved: result.saved,
-            ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
-          }
-        : { reason: result.reason }),
-    });
-    return result.ok && result.saved !== false;
-  }
-
-  /**
-   * Send every queued post on a live session, in order. Stops at the first
-   * failure (the rest stay queued and the retry loop is re-armed).
-   */
   private async flushPending(): Promise<void> {
     if (this.disposed || this.pendingPublishes.length === 0) return;
     const api = this.api;
-    if (api === null || this.key === null) return;
+    if (api === null || !this.connected) return;
     while (this.pendingPublishes.length > 0) {
-      const post = this.pendingPublishes[0];
-      if (post === undefined) break;
+      const entry = this.pendingPublishes[0];
+      if (entry === undefined) break;
       const startedAt = Date.now();
-      const result = await this.tryUpdatePost(post, api);
+      const day = this.targetDayFor(entry.record, entry.day);
+      if (
+        entry.record.kind === 'post' &&
+        !canPublishTopLevelPost(entry.record.created_at, this.now())
+      ) {
+        // A queued top-level post from a previous UTC day can never be
+        // published (past-day contract): drop it so it does not wedge the queue.
+        this.forgetPending(entry.record.id);
+        this.reportPublish({
+          postId: entry.record.id,
+          ok: false,
+          queued: false,
+          flushed: true,
+          ms: Date.now() - startedAt,
+          reason: 'past-day',
+          day,
+        });
+        continue;
+      }
+      const result = await this.publishRecordToDay(entry.record, day);
       if (!result.ok) {
         this.reportPublish({
-          postId: post.id,
+          postId: entry.record.id,
           ok: false,
           queued: true,
           flushed: true,
           ms: Date.now() - startedAt,
           reason: result.reason,
+          day,
         });
         this.scheduleReconnect();
         return;
       }
-      if (result.saved === false) {
-        this.rememberPending(post);
-        this.reportPublish({
-          postId: post.id,
-          ok: false,
-          queued: true,
-          flushed: true,
-          ms: Date.now() - startedAt,
-          reason: 'not persisted',
-          saved: false,
-          ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
-        });
-        this.scheduleReconnect();
-        return;
-      }
-      this.forgetPending(post.id);
+      this.forgetPending(entry.record.id);
       this.reportPublish({
-        postId: post.id,
+        postId: entry.record.id,
         ok: true,
         queued: false,
         flushed: true,
         ms: Date.now() - startedAt,
         saved: result.saved,
-        ...(result.shard.label.length > 0 ? { shard: result.shard.label } : {}),
+        day: result.day,
+        chunk: result.chunk,
       });
     }
   }
 
-  /**
-   * Stop the retry loop, the refresh loop and the wake listeners, then close
-   * the socket. Safe to call repeatedly; nothing is retried after it.
-   */
   disconnect(): void {
     this.disposed = true;
     this.listener = null;
     this.subscribed = false;
-    this.subscribedShards.clear();
     this.cancelReconnect();
     this.detachWakeListeners();
     this.stopRefreshLoop();
     const api = this.api;
     this.api = null;
-    this.key = null;
+    this.connected = false;
     this.connectPromise = null;
     this.settle(false);
     if (api !== null) {

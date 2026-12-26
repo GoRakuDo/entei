@@ -1214,7 +1214,7 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
   });
 });
 
-describe('TimelineFeed — v3 LikeSets and remote replies', () => {
+describe('TimelineFeed — daily like records and remote replies', () => {
   const POST_ID = 'b'.repeat(64);
   const REPLY_ID = 'c'.repeat(64);
   const PEER_A = 'd'.repeat(44);
@@ -1222,40 +1222,55 @@ describe('TimelineFeed — v3 LikeSets and remote replies', () => {
 
   const remotePost = {
     id: POST_ID,
+    kind: 'post' as const,
     author: PEER_A,
+    name: 'Peer',
     handle: '@peer',
     message: 'リモート投稿',
     created_at: Date.now() - 5_000,
     parent: null,
+    reply_to_copy: null,
     pubkey: 'ab'.repeat(32),
     sig: 'cd'.repeat(32),
   };
   const remoteReply = {
     id: REPLY_ID,
+    kind: 'reply' as const,
     author: PEER_B,
+    name: 'Replyer',
     handle: '@replyer',
     message: 'リモート返信',
     created_at: Date.now() - 1_000,
     parent: POST_ID,
+    reply_to_copy: {
+      id: POST_ID,
+      author: PEER_A,
+      name: 'Peer',
+      handle: '@peer',
+      message: 'リモート投稿',
+      created_at: Date.now() - 5_000,
+    },
     pubkey: 'ab'.repeat(32),
     sig: 'ef'.repeat(32),
   };
-  const likeSet = (author: string, version: number, ids: string[]) => ({
+  const likeRecord = (id: string, author: string, target: string) => ({
+    id,
+    kind: 'like' as const,
     author,
-    liked_post_ids: ids,
-    updated_at: 1_000,
-    version,
+    name: author === PEER_A ? 'Peer' : 'Replyer',
+    handle: author === PEER_A ? '@peer' : '@replyer',
+    message: 'like',
+    created_at: Date.now() - 500,
+    parent: target,
+    reply_to_copy: null,
     pubkey: 'ab'.repeat(32),
     sig: 'cd'.repeat(32),
   });
 
-  function stubRemote(
-    posts: unknown[],
-    likes: unknown[],
-  ): void {
+  function stubRemote(records: unknown[]): void {
     vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
       async (listener) => {
-        (listener as (p: unknown[], l: unknown[]) => void)(posts, likes);
+        (listener as (r: unknown[]) => void)(records);
         return false;
       },
     );
@@ -1264,32 +1279,33 @@ describe('TimelineFeed — v3 LikeSets and remote replies', () => {
     );
   }
 
-  it('aggregates like counts across every identity LikeSet on the contract', async () => {
-    stubRemote([remotePost], [
-      likeSet(PEER_A, 1, [POST_ID]),
-      likeSet(PEER_B, 3, [POST_ID]),
+  it('aggregates like counts across unique authors from like records', async () => {
+    stubRemote([
+      remotePost,
+      likeRecord('1'.repeat(64), PEER_A, POST_ID),
+      likeRecord('2'.repeat(64), PEER_B, POST_ID),
     ]);
     renderFeed();
     const button = await screen.findByRole('button', { name: 'Suka 2' });
     expect(button.getAttribute('aria-pressed')).toBe('false');
   });
 
-  it('ignores superseded LikeSet versions and counts a post once per author', async () => {
-    stubRemote([remotePost], [
-      likeSet(PEER_A, 1, [POST_ID]),
-      likeSet(PEER_A, 2, []),
-      likeSet(PEER_B, 4, [POST_ID]),
-      likeSet(PEER_B, 5, [POST_ID]),
+  it('counts duplicate like records by the same author once', async () => {
+    stubRemote([
+      remotePost,
+      likeRecord('1'.repeat(64), PEER_A, POST_ID),
+      likeRecord('3'.repeat(64), PEER_A, POST_ID),
+      likeRecord('2'.repeat(64), PEER_B, POST_ID),
+      likeRecord('4'.repeat(64), PEER_B, POST_ID),
     ]);
     renderFeed();
-    await screen.findByRole('button', { name: 'Suka 1' });
+    await screen.findByRole('button', { name: 'Suka 2' });
   });
 
   it('keeps remote replies out of the feed and shows them in the parent thread', async () => {
-    stubRemote([remotePost, remoteReply], []);
+    stubRemote([remotePost, remoteReply]);
     renderFeed();
     await screen.findByText('リモート投稿');
-    // A `parent`-carrying wire post is a thread entry, not a top-level post.
     expect(screen.queryByText('リモート返信')).toBeNull();
 
     fireEvent.click(screen.getByText('リモート投稿'));
@@ -1297,7 +1313,7 @@ describe('TimelineFeed — v3 LikeSets and remote replies', () => {
   });
 
   it('counts remote replies on the feed card comment action', async () => {
-    stubRemote([remotePost, remoteReply], []);
+    stubRemote([remotePost, remoteReply]);
     renderFeed();
     const postText = await screen.findByText('リモート投稿');
     const item = postText.closest('li');

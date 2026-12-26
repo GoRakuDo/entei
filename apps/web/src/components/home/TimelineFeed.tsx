@@ -106,46 +106,40 @@ import {
 import {
   FreenetTimelineClient,
   createLocalStoragePendingStore,
-  canonicalLegacyLikeIds,
-  derivePostLikeState,
-  enqueuePendingFreenetLike,
-  enqueuePendingFreenetPost,
-  flushPendingTimelineLikes,
-  freenetPostToTimelinePost,
-  isCanonicalPostIdHex,
+  enqueuePendingFreenetRecord,
+  freenetRecordToTimelinePost,
+  isCanonicalIdHex,
   mergeFeedPosts,
-  mergeLikeSets,
-  mergeRemotePosts,
+  mergeRemoteRecords,
   mergeThreadComments,
-  migrateLegacyLikeSet,
-  pruneMigratedLikedIds,
   publishTimelineLike,
   publishTimelineReply,
-  removePendingFreenetLike,
+  recordOwnRecordId,
   repliesByParent,
-  resolveWinningLikeSets,
+  summarizeRecordLikes,
+  utcDayLabel,
   utf8Length,
-  type FreenetLikeSet,
-  type FreenetPost,
+  type FreenetReplyToCopy,
+  type FreenetTimelineRecord,
 } from '@/features/timeline/freenet-timeline';
 import {
   FREENET_LEGACY_MIGRATION_KEY,
+  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
   createLocalStorageMigrationStore,
   migrateLegacyContractsToCurrent,
   migrateLocalPostsToContract,
 } from '@/features/timeline/freenet-migration';
-import { resolveTimelineTargets } from '@/features/timeline/freenet-directory';
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
   fetchFreenetIdentityStatus,
-  signFreenetLikeSet,
-  signFreenetPost,
+  signFreenetTimelineRecord,
 } from '@/features/timeline/freenet-identity';
 import {
   ONBOARDING_PATH,
   resolveOnboardingRedirect,
 } from '@/features/onboarding/first-run';
 import {
+  filterDormantAuthors,
   postDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
@@ -153,6 +147,7 @@ import { resolvePostAvatar } from '@/features/timeline/freenet-avatar';
 import {
   hydrateLocalProfileFromFreenet,
   loadFeedProfileAvatars,
+  loadFeedProfileLastActive,
   loadFeedProfiles,
 } from '@/features/timeline/freenet-profile-runtime';
 import {
@@ -163,11 +158,6 @@ import {
 } from '@/features/timeline/person-bundle-runtime';
 import type { BundleLikesView } from '@/features/timeline/person-bundle';
 import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identity-backup-runtime';
-import {
-  FreenetPresenceClient,
-  filterDormantAuthors,
-  publishOwnPresenceOnStartup,
-} from '@/features/timeline/freenet-presence';
 import {
   recordTimelineReactionDb,
   recordTimelineViewDb,
@@ -436,49 +426,32 @@ export default function TimelineFeed({
   const [localPosts, setLocalPosts] = useState<TimelinePost[]>([]);
   const [likedIds, setLikedIds] = useState<string[]>([]);
   const [comments, setComments] = useState<TimelineComment[]>([]);
-  // v3 LikeSets from the contract (LWW winners per author), plus the local
-  // legacy/fallback liked ids above (seeds, unpublished local posts, offline).
-  const [likeSets, setLikeSets] = useState<FreenetLikeSet[]>([]);
-  const likeSetsRef = useRef<FreenetLikeSet[]>([]);
-  // The own person box's likes (reflection-only view, NOT a v3 LikeSet: it
-  // carries no per-set signature and lives in a different version space).
+  // The own person box's likes (reflection-only view).
   const [bundleLikes, setBundleLikes] = useState<BundleLikesView | null>(null);
   const bundleLikesRef = useRef<BundleLikesView | null>(null);
   const likedIdsRef = useRef<string[]>([]);
-  // Optimistic press state per feed post id until the LikeSet publish settles.
+  // Optimistic press state per feed post id until the like publish settles.
   const [likeOverride, setLikeOverride] = useState<Record<string, boolean>>({});
-  // Latest desired press state per post (synchronous, survives re-render lag).
-  const likeDesiredRef = useRef<Record<string, boolean>>({});
-  // Posts whose LikeSet publish is in flight (re-click is ignored while busy).
+  // Posts whose like publish is in flight (re-click is ignored while busy).
   const likeBusyRef = useRef<Set<string>>(new Set());
   const [likeBusy, setLikeBusy] = useState<Record<string, boolean>>({});
-  // Serializes like-set publishes/migration so `version` stays monotonic.
+  // Serializes like publishes.
   const likeQueueRef = useRef<Promise<void>>(Promise.resolve());
-  // Local post id → canonical Freenet post id (v3 replies/likes address the
-  // canonical id, while local rows keep their SQLite/local id).
+  // Local post id → canonical Freenet record id.
   const [canonicalIds, setCanonicalIds] = useState<Record<string, string>>(
     () => readCanonicalIdMap(),
   );
   const canonicalIdsRef = useRef<Record<string, string>>(canonicalIds);
-  // Presence client (created once, Tauri only) and the lastActiveAt map
-  // resolved for remote reply authors (docs §2). Unknown authors are absent =
-  // Active, so the decay filter never hides un-fetchable comments.
-  const presenceRef = useRef<FreenetPresenceClient | null>(null);
+  // Last active map resolved from profile `updated_at` for remote reply authors.
+  // Unknown authors are absent = Active, so the decay filter keeps them.
   const presenceRequestedRef = useRef<Set<string>>(new Set());
   const [presenceLastActive, setPresenceLastActive] = useState<
     ReadonlyMap<string, number>
   >(() => new Map());
-  // Reaction observations already recorded this session, so a re-render does
-  // not re-send the same local activity record repeatedly.
+  // Reaction observations already recorded this session.
   const recordedReactionRef = useRef<Set<string>>(new Set());
   const [freenetOnline, setFreenetOnline] = useState(false);
-  const legacyLikeMigratingRef = useRef(false);
-  const pendingLikeFlushingRef = useRef(false);
-  const pendingLikeFlushRetryRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
-  const [pendingLikeFlushTick, setPendingLikeFlushTick] = useState(0);
-  // Current identity id, readable after awaits (identity switch mid-flush).
+  // Current identity id, readable after awaits.
   const authorIdRef = useRef<string | undefined>(author?.authorId);
   // Post detail view: `null` is the feed, an id is that post's thread.
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
@@ -493,9 +466,11 @@ export default function TimelineFeed({
   const [pullDistance, setPullDistance] = useState(0);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
-  // Posts that arrived over Freenet. Memory only: the network is the store, so
-  // they are re-fetched on every mount instead of being persisted locally.
-  const [remotePosts, setRemotePosts] = useState<TimelinePost[]>([]);
+  // Records that arrived over Freenet (posts / replies / likes). Memory only:
+  // the network is the store, re-fetched on every mount.
+  const [remoteRecords, setRemoteRecords] = useState<FreenetTimelineRecord[]>(
+    [],
+  );
   // Fetched Freenet profiles, keyed by identity id (docs §10.5). Empty until a
   // profile is resolved, and every post then renders its signed `handle` — the
   // documented fallback, not an error state.
@@ -735,40 +710,59 @@ export default function TimelineFeed({
 
   /** Canonical id for a feed post id: itself when already canonical, else the map. */
   const canonicalIdFor = useCallback((postId: string): string | null => {
-    if (isCanonicalPostIdHex(postId)) return postId;
+    if (isCanonicalIdHex(postId)) return postId;
     return canonicalIdsRef.current[postId] ?? null;
   }, []);
 
+  /** Canonicalize local legacy liked ids using the local→canonical map. */
+  const canonicalizeLikedIds = useCallback(
+    (ids: readonly string[]): string[] => {
+      const resolved = new Set<string>();
+      for (const id of ids) {
+        if (isCanonicalIdHex(id)) resolved.add(id);
+        else {
+          const mapped = canonicalIdsRef.current[id];
+          if (mapped !== undefined && isCanonicalIdHex(mapped)) resolved.add(mapped);
+        }
+      }
+      return [...resolved].sort();
+    },
+    [],
+  );
+
   /**
    * This identity's current liked canonical post ids, for the person box
-   * publish: the own v3 LikeSet when known, else the canonicalized legacy ids.
+   * publish: `like` records authored by this identity plus canonicalized local
+   * fallback ids.
    */
   const ownLikedPostIds = useCallback((): string[] => {
     const selfAuthorId = author?.authorId ?? null;
-    if (selfAuthorId !== null) {
-      const ownSet = resolveWinningLikeSets(likeSetsRef.current).find(
-        (item) => item.author === selfAuthorId,
-      );
-      if (ownSet !== undefined) return ownSet.liked_post_ids;
-    }
+    const fromRecords =
+      selfAuthorId === null
+        ? []
+        : remoteRecords
+            .filter((record) => record.kind === 'like' && record.author === selfAuthorId)
+            .map((record) => record.parent ?? '')
+            .filter((id) => isCanonicalIdHex(id));
     const bundle = bundleLikesRef.current;
-    if (bundle !== null) return bundle.liked_post_ids;
-    return canonicalLegacyLikeIds(likedIdsRef.current, canonicalIdsRef.current);
-  }, [author?.authorId]);
+    const legacy =
+      bundle !== null
+        ? bundle.liked_post_ids
+        : canonicalizeLikedIds(likedIdsRef.current);
+    return [...new Set([...fromRecords, ...legacy])];
+  }, [author?.authorId, remoteRecords, canonicalizeLikedIds]);
 
   // Keep the person-bundle runtime supplied with this identity's current own
-  // liked ids (own winning LikeSet wins over the legacy store), so a profile
-  // save never publishes an empty/stale like list into the box. Never note
-  // an EMPTY list before a real source is loaded: the mount-render moment
-  // (likes/likeSets still empty) must not erase the box's likes.
+  // liked ids. Never note an EMPTY list before a real source is loaded.
   useEffect(() => {
     const selfAuthorId = author?.authorId;
     if (!selfAuthorId) return;
-    const ownSet = resolveWinningLikeSets(likeSets).find(
-      (item) => item.author === selfAuthorId,
-    );
-    if (ownSet !== undefined) {
-      noteOwnLikedPostIds(ownSet.liked_post_ids);
+    const fromRecords = remoteRecords
+      .filter((record) => record.kind === 'like' && record.author === selfAuthorId)
+      .map((record) => record.parent ?? '')
+      .filter((id) => isCanonicalIdHex(id));
+    if (fromRecords.length > 0) {
+      noteOwnLikedPostIds([...new Set(fromRecords)]);
       return;
     }
     if (bundleLikes !== null) {
@@ -776,16 +770,23 @@ export default function TimelineFeed({
       return;
     }
     if (likedIds.length > 0) {
-      noteOwnLikedPostIds(canonicalLegacyLikeIds(likedIds, canonicalIds));
+      noteOwnLikedPostIds(canonicalizeLikedIds(likedIds));
     }
-  }, [likeSets, likedIds, canonicalIds, bundleLikes, author?.authorId]);
+  }, [
+    remoteRecords,
+    likedIds,
+    canonicalIds,
+    bundleLikes,
+    author?.authorId,
+    canonicalizeLikedIds,
+  ]);
 
   /** Remember a local-row id → canonical post id mapping (state + storage). */
   const rememberCanonical = useCallback(
     (localId: string, canonicalId: string) => {
       if (
         localId === canonicalId ||
-        !isCanonicalPostIdHex(canonicalId) ||
+        !isCanonicalIdHex(canonicalId) ||
         canonicalIdsRef.current[localId] === canonicalId
       ) {
         return;
@@ -799,14 +800,6 @@ export default function TimelineFeed({
     },
     [],
   );
-
-  /** Fold incoming LikeSets into the known list with the contract LWW winner. */
-  const adoptLikeSets = useCallback((incoming: readonly FreenetLikeSet[]) => {
-    if (incoming.length === 0) return;
-    const next = mergeLikeSets(likeSetsRef.current, incoming);
-    likeSetsRef.current = next;
-    setLikeSets(next);
-  }, []);
 
   /**
    * Resolve display fields for the authors of newly arrived posts.
@@ -924,20 +917,21 @@ export default function TimelineFeed({
     [avatars, author?.authorId, author?.avatar],
   );
 
-  /** Fold remote wire posts + LikeSets into the rendered feed (deduped, newest first). */
-  const adoptRemotePosts = useCallback(
-    (incoming: readonly FreenetPost[], incomingLikes: readonly FreenetLikeSet[] = []) => {
-      if (incomingLikes.length > 0) adoptLikeSets(incomingLikes);
+  /** Fold incoming timeline records into the local remote state (deduped). */
+  const adoptRemoteRecords = useCallback(
+    (incoming: readonly FreenetTimelineRecord[]) => {
       if (incoming.length === 0) return;
-      const mapped = incoming.map(freenetPostToTimelinePost);
-      setRemotePosts((current) => mergeRemotePosts(current, mapped));
-      const authorIds = incoming.map((post) => post.author);
-      // Profiles FIRST, then avatars: a version rise replaces the cached picture
-      // inside the profile read, so the avatar read has to follow it to see the
-      // new bytes (review MED 2).
+      setRemoteRecords((current) => mergeRemoteRecords(current, incoming));
+      const authorIds: string[] = [];
+      for (const record of incoming) {
+        authorIds.push(record.author);
+        if (record.reply_to_copy !== null && record.reply_to_copy !== undefined) {
+          authorIds.push(record.reply_to_copy.author);
+        }
+      }
       void resolveProfiles(authorIds).then(() => resolveAvatars(authorIds));
     },
-    [adoptLikeSets, resolveProfiles, resolveAvatars],
+    [resolveProfiles, resolveAvatars],
   );
 
   // A different identity must never inherit the previous one's box likes.
@@ -946,27 +940,23 @@ export default function TimelineFeed({
   }, [author?.authorId]);
 
   // Person box (docs §10.16): on Home mount / identity arrival, GET the own
-  // box and reflect it into the feed — likes as a reflection-only view, posts
-  // as remote posts (the profile part is applied inside `syncOwnPersonBundle`).
+  // box and reflect its likes as a reflection-only view. (The timeline feed
+  // itself now comes from the daily Board+chunk contracts.)
   useEffect(() => {
     const authorId = author?.authorId;
     if (!authorId) return;
     let cancelled = false;
     void syncOwnPersonBundle(authorId)
       .then((applied) => {
-        // Identity switched (A → B) while A's GET was in flight: the previous
-        // identity's box must not land in the new identity's feed.
         if (cancelled) return;
-        // A stale box is skipped wholesale (likes are null, posts empty).
         if (applied === null || applied.stale || applied.likes === null) return;
         setBundleLikes(applied.likes);
-        if (applied.posts.length > 0) adoptRemotePosts(applied.posts);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [author?.authorId, adoptRemotePosts]);
+  }, [author?.authorId]);
 
   // Freenet sync. Best effort by design: the client retries the connection
   // forever with exponential backoff (1 s → 2 m 30 s, plus a wake-up retry on
@@ -987,48 +977,32 @@ export default function TimelineFeed({
       if (migrationStartedRef.current) return;
       migrationStartedRef.current = true;
       void (async () => {
-        // Resolve the directory (案内板) targets once and hand the SAME
-        // contract id / retired list to both migration steps, so a directory
-        // rotation moves local posts and retired shards to the current
-        // destination instead of the pinned constant.
-        const targets = await resolveTimelineTargets();
-        const contractId = targets.defaultContractId;
+        const live = freenetRef.current;
         await migrateLocalPostsToContract({
-          contractId,
           readLocalPosts: async () => (await loadTimelineState()).posts,
-          // Local replies are re-signed too when their parent's canonical id is
-          // known (parent-signed v3 reply); unresolved parents stay for later.
           readLocalReplies: async () => (await loadTimelineState()).comments,
           canonicalIds: { ...canonicalIdsRef.current },
           fetchStatus: fetchFreenetIdentityStatus,
-          signPost: signFreenetPost,
-          publishPost: (signed) =>
-            freenetRef.current?.publishPost(signed) ?? Promise.resolve(false),
+          signRecord: signFreenetTimelineRecord,
+          publishRecord: (record, day) =>
+            live?.publishRecordNow(record, day) ?? Promise.resolve(false),
           markerStore: createLocalStorageMigrationStore(),
         }).then((result) => {
           trace('home', 'freenet_migrate_local_posts', { ...result });
-          const live = freenetRef.current;
           if (live === null) return undefined;
           return migrateLegacyContractsToCurrent({
-            contractId,
-            legacyContractIds: targets.retiredContractIds,
+            legacyContractIds: FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
             readContractBytes: (id) => live.getContractStateBytes(id),
-            readExistingState: async () => {
+            readExistingRecords: async () => {
               const current = await live.loadFullStateDetailed();
               if (current.kind === 'ok' || current.kind === 'empty') {
-                return {
-                  posts: current.state.posts,
-                  likes: current.state.likes,
-                };
+                return current.state.records;
               }
-              // `invalid` / `error`: unreadable is NOT empty — migration aborts
-              // without marking and retries on the next launch.
               return null;
             },
-            publishPost: (post) => live.publishPostNow(post),
-            publishLikeSet: (likeSet) => live.publishLikeSet(likeSet),
+            publishRecord: (record, day) => live.publishRecordNow(record, day),
             fetchStatus: fetchFreenetIdentityStatus,
-            signPost: signFreenetPost,
+            signRecord: signFreenetTimelineRecord,
             markerStore: createLocalStorageMigrationStore(
               undefined,
               FREENET_LEGACY_MIGRATION_KEY,
@@ -1058,39 +1032,23 @@ export default function TimelineFeed({
       },
     });
     freenetRef.current = client;
-    void client.subscribe(adoptRemotePosts);
+    void client.subscribe(adoptRemoteRecords);
     return () => {
       freenetRef.current = null;
       client.disconnect();
     };
-  }, [adoptRemotePosts]);
-
-  // Presence (docs FREENET_ACTIVITY_AND_DECAY §2.2): create the client once on
-  // startup and declare this device Active (one signed record, fail-soft).
-  useEffect(() => {
-    if (!isTauri()) return;
-    const client = new FreenetPresenceClient();
-    presenceRef.current = client;
-    void publishOwnPresenceOnStartup(client).catch(() => undefined);
-    return () => {
-      if (presenceRef.current === client) presenceRef.current = null;
-      client.disconnect();
-    };
-  }, []);
-
-  // A startup publish attempted while the local node was still booting fails
-  // (fail-soft, not latched). Re-attempt when the timeline session transitions
-  // online so presence is declared once the node can actually accept it.
-  useEffect(() => {
-    if (!freenetOnline || !isTauri()) return;
-    const client = presenceRef.current;
-    if (client === null) return;
-    void publishOwnPresenceOnStartup(client).catch(() => undefined);
-  }, [freenetOnline]);
+  }, [adoptRemoteRecords]);
 
   const t = getDictionary(locale).timeline;
-  // Replies are thread entries, not top-level feed posts: `parent`-carrying
-  // wire posts are excluded from the feed and shown under their parent.
+  // Records → feed rows: only `post`/`reply` records are posts (likes are
+  // aggregated separately). Replies carry `parentId` and are excluded below.
+  const remotePosts = useMemo(
+    () =>
+      remoteRecords
+        .filter((record) => record.kind === 'post' || record.kind === 'reply')
+        .map(freenetRecordToTimelinePost),
+    [remoteRecords],
+  );
   const remoteTopLevel = useMemo(
     () => remotePosts.filter((post) => post.parentId === undefined),
     [remotePosts],
@@ -1135,8 +1093,8 @@ export default function TimelineFeed({
   // Remote replies grouped by parent once per remote-state change, so per-post
   // thread lookups are O(1) instead of scanning every remote post per card.
   const remoteRepliesByParent = useMemo(
-    () => repliesByParent(remotePosts),
-    [remotePosts],
+    () => repliesByParent(remoteRecords),
+    [remoteRecords],
   );
   // Local comments and dev seeds grouped by post id once (same reason).
   const localCommentsByPost = useMemo(() => {
@@ -1206,12 +1164,11 @@ export default function TimelineFeed({
       now,
     ],
   );
-  // Fetch presence for remote reply authors we have not asked about yet; only
-  // fetched records enter the map (a failed GET leaves the author Active).
+  // Fetch last-activity times for remote reply authors from their profile
+  // `updated_at` (presence is integrated into the profile contract). Authors
+  // that could not be fetched stay absent = Active (never hidden as dormant).
   useEffect(() => {
     if (!isTauri()) return;
-    const client = presenceRef.current;
-    if (client === null) return;
     const selfAuthorId = author?.authorId ?? null;
     const batch: string[] = [];
     for (const replies of remoteRepliesByParent.values()) {
@@ -1230,16 +1187,10 @@ export default function TimelineFeed({
       }
     }
     if (batch.length === 0) return;
-    void client
-      .loadLastActive(batch)
+    void loadFeedProfileLastActive(batch)
       .then((map) => {
-        // Authors that could not be fetched stay Active; release them from the
-        // requested set so a later pass can retry them.
         for (const authorId of batch) {
-          if (!map.has(authorId)) {
-            presenceRequestedRef.current.delete(authorId);
-            client.forgetVisited(authorId);
-          }
+          if (!map.has(authorId)) presenceRequestedRef.current.delete(authorId);
         }
         if (map.size === 0) return;
         setPresenceLastActive((current) => {
@@ -1271,31 +1222,35 @@ export default function TimelineFeed({
     () => new Set(comments.map((comment) => comment.id)),
     [comments],
   );
-  // Winning LikeSet per author (v3 LWW), derived once per render.
-  const winningLikeSets = useMemo(
-    () => resolveWinningLikeSets(likeSets),
-    [likeSets],
-  );
   /**
-   * Derived like state for a post: one per winning LikeSet containing the
-   * post's canonical id (never double-counted), plus the dev seed baseline and
-   * any local-only fallback press. The v3 LikeSet is the source of truth; the
-   * person box likes view is only used when no own LikeSet exists yet.
+   * Derived like state for a post: unique authors from `kind:"like"` records
+   * targeting its canonical id, plus the dev seed baseline and any local-only
+   * fallback press. Active (gold) when this identity's like record exists.
    */
   const derivedLikeState = useCallback(
-    (postId: string): { liked: boolean; count: number } =>
-      derivePostLikeState({
-        postId,
-        canonicalId: canonicalIdFor(postId),
-        winningLikeSets,
-        selfAuthorId: author?.authorId ?? null,
-        bundleLikedPostIds: bundleLikes?.liked_post_ids ?? null,
-        legacyLikedIds: likedIds,
-        seedBaseline: timelineSeedsEnabled()
-          ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
-          : 0,
-      }),
-    [canonicalIdFor, winningLikeSets, likedIds, bundleLikes, author?.authorId],
+    (postId: string): { liked: boolean; count: number } => {
+      const canonicalId = canonicalIdFor(postId);
+      const targetId = canonicalId ?? postId;
+      const summary = summarizeRecordLikes(
+        remoteRecords,
+        targetId,
+        author?.authorId ?? null,
+      );
+      const localLiked =
+        likedIds.includes(postId) ||
+        (canonicalId !== null && likedIds.includes(canonicalId));
+      const seedBaseline = timelineSeedsEnabled()
+        ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
+        : 0;
+      return {
+        liked: summary.active || localLiked,
+        count:
+          seedBaseline +
+          summary.count +
+          (localLiked && !summary.active ? 1 : 0),
+      };
+    },
+    [canonicalIdFor, remoteRecords, likedIds, author?.authorId],
   );
   /** Display like state: derived state with the optimistic press override. */
   const postLikeState = useCallback(
@@ -1550,17 +1505,27 @@ export default function TimelineFeed({
   const publishToFreenet = useCallback(
     (post: TimelinePost) => {
       void (async () => {
+        // Client-side past-day guard: top-level posts may only be written to
+        // TODAY's UTC day contract. Anything older stays local-only.
+        if (utcDayLabel(post.createdAt) !== utcDayLabel(Date.now())) {
+          trace('home', 'freenet_publish_past_day', { postId: post.id });
+          return;
+        }
         const status = await fetchFreenetIdentityStatus();
         if (status === null || !status.unlocked) {
           trace('home', 'freenet_publish_no_identity', { postId: post.id });
           return;
         }
-        const signed = await signFreenetPost({
+        const handle = post.authorHandle.trim() || '@unknown';
+        const name = post.authorName.trim() || handle;
+        const signed = await signFreenetTimelineRecord({
+          kind: 'post',
           created_at: post.createdAt,
-          handle: post.authorHandle,
+          name,
+          handle,
           message: post.message,
           parent: null,
-          commentsEnabled: post.commentsEnabled === true,
+          reply_to_copy: null,
           ...(status.authorId !== null
             ? { expectedAuthorId: status.authorId }
             : {}),
@@ -1569,27 +1534,19 @@ export default function TimelineFeed({
           trace('home', 'freenet_sign_failed', { postId: post.id });
           return;
         }
-        // Remember the canonical wire id so v3 replies/likes on this local row
-        // address the post the network knows.
         rememberCanonical(post.id, signed.id);
-        // The person box's posts[] is built from the wire posts we signed.
         recordOwnSignedPost(signed);
-        // Tag the local row with the signing identity so its network echo is
-        // recognised as the same post instead of appearing a second time.
+        recordOwnRecordId(signed.id);
         setLocalPosts((current) =>
           current.map((item) =>
             item.id === post.id ? { ...item, authorId: signed.author } : item,
           ),
         );
-        // Persist the identity tag for the DB row read-back too (the SQLite
-        // row has no author_id column).
         rememberLocalAuthorId(post.id, signed.author);
-        // Read the client at publish time (not at click time): a session may
-        // have been rebuilt while signing. Without one, queue the signed post
-        // so the next live session flushes it.
+        const day = utcDayLabel(signed.created_at);
         const client = freenetRef.current;
         if (client === null) {
-          const queued = enqueuePendingFreenetPost(signed);
+          const queued = enqueuePendingFreenetRecord(signed, day);
           trace('home', 'freenet_publish', {
             postId: post.id,
             published: false,
@@ -1597,10 +1554,9 @@ export default function TimelineFeed({
           });
           return;
         }
-        const published = await client.publishPost(signed);
-        trace('home', 'freenet_publish', { postId: post.id, published });
+        const published = await client.publishRecord(signed, day);
+        trace('home', 'freenet_publish', { postId: post.id, published, day });
         if (published) {
-          // Mirror the whole person box after a successful post publish.
           void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
         }
       })();
@@ -1609,14 +1565,13 @@ export default function TimelineFeed({
   );
 
   /**
-   * Best-effort v3 reply publish: signs with `parent = parent's canonical id`
-   * (Rust `freenet_timeline_sign_post`), publishes to the timeline contract and
-   * tags the local reply with its wire id so the network echo dedupes. A reply
-   * with no canonical parent yet stays local-only.
+   * Best-effort daily reply publish: signs a `reply` record carrying the
+   * inline `reply_to_copy` snapshot and publishes to the parent's UTC day.
    */
   const publishReplyToFreenet = useCallback(
     (
       comment: TimelineComment,
+      parentPost: TimelinePost,
       parentCanonicalId: string | null,
       handle: string,
     ) => {
@@ -1624,26 +1579,43 @@ export default function TimelineFeed({
         trace('home', 'freenet_reply_local_only', { commentId: comment.id });
         return;
       }
+      const parentHandle = parentPost.authorHandle.trim() || '@unknown';
+      const replyToCopy: FreenetReplyToCopy = {
+        id: parentCanonicalId,
+        author: parentPost.authorId ?? '',
+        name: parentPost.authorName.trim() || parentHandle,
+        handle: parentHandle,
+        message: parentPost.message,
+        created_at: parentPost.createdAt,
+      };
+      if (replyToCopy.author.length === 0) {
+        trace('home', 'freenet_reply_local_only', {
+          commentId: comment.id,
+          reason: 'unknown-parent-author',
+        });
+        return;
+      }
       void (async () => {
         const result = await publishTimelineReply(
           {
             parentCanonicalId,
+            replyToCopy,
             message: comment.text,
+            name: comment.author.name.trim() || handle,
             handle,
             createdAt: comment.createdAt,
           },
           {
-            // Read the client at publish time; with none, the signed reply goes
-            // to the durable pending queue instead of being dropped.
             client: freenetRef.current,
             fetchStatus: fetchFreenetIdentityStatus,
-            signPost: signFreenetPost,
-            queuePost: (post) => enqueuePendingFreenetPost(post),
+            signRecord: signFreenetTimelineRecord,
+            queueRecord: (entry) =>
+              enqueuePendingFreenetRecord(entry.record, entry.day),
           },
         );
-        // Only stamp the wire id once the reply was actually stored/queued by
-        // a live publish. A queued reply gets its wire id back through the
-        // network echo (`mergeThreadComments` dedupes it against this local row).
+        if (result.signed !== null) {
+          recordOwnRecordId(result.signed.id);
+        }
         if (result.published && result.signed !== null) {
           const signed = result.signed;
           const enriched: TimelineComment = {
@@ -1657,7 +1629,6 @@ export default function TimelineFeed({
             current.map((item) => (item.id === comment.id ? enriched : item)),
           );
           upsertLocalTimelineComment(enriched);
-          // Keep the identity tag for the DB row read-back too.
           rememberLocalAuthorId(comment.id, signed.author);
           recordOwnSignedPost(signed);
           void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
@@ -1802,22 +1773,9 @@ export default function TimelineFeed({
   );
 
   /** Replace the local liked-id fallback list and persist it on both runtimes. */
-  const applyLikedIds = useCallback(
-    (next: string[]) => {
-      likedIdsRef.current = next;
-      setLikedIds(next);
-      if (isTauri()) {
-        void writeLikedIdsDb(next);
-        return;
-      }
-      const state = readTimelineState();
-      persist(state.posts, next, state.comments);
-    },
-    [persist],
-  );
+
 
   const clearLikeOverride = useCallback((postId: string) => {
-    delete likeDesiredRef.current[postId];
     setLikeOverride((current) => {
       if (!(postId in current)) return current;
       const next = { ...current };
@@ -1863,132 +1821,84 @@ export default function TimelineFeed({
 
   const toggleLike = useCallback(
     (postId: string) => {
-      // A click while the same post's LikeSet publish is in flight is ignored
-      // (the button is disabled too); this keeps the desired state unambiguous.
       if (likeBusyRef.current.has(postId)) return;
       const canonicalId = canonicalIdFor(postId);
       const selfAuthorId = author?.authorId ?? null;
-      const targetAuthorId =
-        feed.find((post) => post.id === postId)?.authorId ?? null;
+      const targetPost = feed.find((post) => post.id === postId) ?? null;
+      const targetAuthorId = targetPost?.authorId ?? null;
       if (
         canonicalId !== null &&
         selfAuthorId !== null &&
+        author !== null &&
         freenetRef.current !== null
       ) {
-        // v3 path: optimistic DESIRED press (add or clear), then sign+publish.
         const derived = derivedLikeState(postId);
-        const displayed =
-          likeDesiredRef.current[postId] ?? likeOverride[postId] ?? derived.liked;
-        const nextLiked = !displayed;
-        if (nextLiked) {
-          recordReactionOnce(
-            canonicalId,
-            'like',
-            'given',
-            targetAuthorId,
-            Date.now(),
-          );
+        // Like records are append-only: pressing an already-active like cannot
+        // retract it, so it is a no-op (the button stays gold).
+        if (derived.liked) {
+          trace('home', 'freenet_like_already_active', { postId });
+          return;
         }
-        likeDesiredRef.current[postId] = nextLiked;
-        setLikeOverride((current) => ({ ...current, [postId]: nextLiked }));
+        recordReactionOnce(
+          canonicalId,
+          'like',
+          'given',
+          targetAuthorId,
+          Date.now(),
+        );
+        setLikeOverride((current) => ({ ...current, [postId]: true }));
         markLikeBusy(postId, true);
         const run = likeQueueRef.current
           .then(async () => {
             const client = freenetRef.current;
-            const liked = likeDesiredRef.current[postId] ?? nextLiked;
-            // Snapshot the legacy ids and the canonical-id map together so the
-            // fold and the prune below operate on EXACTLY the same set: an echo
-            // effect adding a mapping during the await must not make prune drop
-            // an id that was never folded.
-            const legacySnapshot = [...likedIdsRef.current];
-            const canonicalSnapshot = { ...canonicalIdsRef.current };
-            const result =
-              client === null
-                ? { likeSet: null, published: false, reason: 'offline' }
-                : await publishTimelineLike(
-                    {
-                      postId: canonicalId,
-                      liked,
-                      // Fold any not-yet-migrated legacy ids into the base using
-                      // the same canonicalization map as pruning.
-                      legacyIds: canonicalLegacyLikeIds(
-                        legacySnapshot,
-                        canonicalSnapshot,
-                      ),
-                      likeSets: likeSetsRef.current,
-                      now: Date.now(),
-                    },
-                    {
-                      client,
-                      readLikeSets: () => client.fetchLikeSets(),
-                      fetchStatus: fetchFreenetIdentityStatus,
-                      signLikeSet: signFreenetLikeSet,
-                    },
-                  );
-            if (result.published) {
-              removePendingFreenetLike(canonicalId, selfAuthorId);
-              if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
+            const handle = author.handle.trim() || '@unknown';
+            const result = await publishTimelineLike(
+              {
+                targetId: canonicalId,
+                ...(targetPost !== null
+                  ? { targetCreatedAt: targetPost.createdAt }
+                  : {}),
+                name: author.name.trim() || handle,
+                handle,
+                createdAt: Date.now(),
+              },
+              {
+                client,
+                fetchStatus: fetchFreenetIdentityStatus,
+                signRecord: signFreenetTimelineRecord,
+                queueRecord: (entry) =>
+                  enqueuePendingFreenetRecord(entry.record, entry.day),
+              },
+            );
+            if (result.record !== null) {
+              recordOwnRecordId(result.record.id);
+            }
+            if (result.published && result.record !== null) {
+              const record = result.record;
+              setRemoteRecords((current) => mergeRemoteRecords(current, [record]));
               clearLikeOverride(postId);
-              // Remove only the legacy entries that were actually folded (the
-              // prune uses the SAME snapshot as the fold). New ids added while
-              // the publish was in flight are left untouched.
-              const remainingLegacy = pruneMigratedLikedIds(
-                legacySnapshot,
-                canonicalSnapshot,
-              );
-              const kept = new Set(remainingLegacy);
-              const removed = new Set(
-                legacySnapshot.filter((id) => !kept.has(id)),
-              );
-              if (removed.size > 0) {
-                const next = likedIdsRef.current.filter(
-                  (id) => !removed.has(id),
-                );
-                if (next.length !== likedIdsRef.current.length) {
-                  applyLikedIds(next);
-                }
-              }
-              trace('home', 'freenet_like_publish', {
-                postId,
-                liked,
-                version: result.likeSet?.version ?? null,
-              });
-              // Mirror the whole person box after a successful like publish.
-              void publishOwnPersonBundle({
-                likedPostIds: result.likeSet?.liked_post_ids ?? ownLikedPostIds(),
-              });
+              trace('home', 'freenet_like_publish', { postId, liked: true });
+              void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
+            } else if (result.reason === 'queued') {
+              // Queued in the durable publish store: the record will arrive on
+              // flush; keep the local fallback so the press is not lost.
+              clearLikeOverride(postId);
+              await toggleFallbackLike(postId, true);
             } else {
-              // Could not publish (locked identity, offline, state read failed,
-              // rejected): keep the press in the local fallback store AND in
-              // the durable desired-state queue so a reconnect flushes it.
               trace('home', 'freenet_like_publish_failed', {
                 postId,
                 reason: result.reason ?? 'unknown',
               });
-              enqueuePendingFreenetLike({
-                postId: canonicalId,
-                liked,
-                queuedAt: Date.now(),
-                authorId: selfAuthorId,
-              });
               clearLikeOverride(postId);
-              await toggleFallbackLike(postId, liked);
+              await toggleFallbackLike(postId, true);
             }
           })
           .catch(async (error: unknown) => {
-            // Keep the queue usable after an unexpected failure and restore the UI.
             trace('home', 'freenet_like_publish_failed', {
               postId,
               reason: error instanceof Error ? error.message : String(error),
             });
-            enqueuePendingFreenetLike({
-              postId: canonicalId,
-              liked: nextLiked,
-              queuedAt: Date.now(),
-              authorId: selfAuthorId,
-            });
             clearLikeOverride(postId);
-            await toggleFallbackLike(postId, nextLiked);
           })
           .finally(() => {
             markLikeBusy(postId, false);
@@ -2008,28 +1918,14 @@ export default function TimelineFeed({
           Date.now(),
         );
       }
-      // A like on a canonical post that cannot go through the v3 path now
-      // (no client / offline) still enters the durable desired-state queue,
-      // scoped to the pressing identity.
-      if (canonicalId !== null && selfAuthorId !== null) {
-        enqueuePendingFreenetLike({
-          postId: canonicalId,
-          liked: nextLiked,
-          queuedAt: Date.now(),
-          authorId: selfAuthorId,
-        });
-      }
       void toggleFallbackLike(postId, nextLiked);
     },
     [
-      author?.authorId,
+      author,
       canonicalIdFor,
       clearLikeOverride,
       derivedLikeState,
-      adoptLikeSets,
-      applyLikedIds,
       feed,
-      likeOverride,
       markLikeBusy,
       ownLikedPostIds,
       recordReactionOnce,
@@ -2124,7 +2020,7 @@ export default function TimelineFeed({
       if (isTauri()) {
         void (async () => {
           let comment: TimelineComment | null = null;
-          if (isCanonicalPostIdHex(selectedPostId)) {
+          if (isCanonicalIdHex(selectedPostId)) {
             // Remote parent: there is no local `timeline_posts` row to hang a
             // parent_id FK on, so the reply lives in the local-storage comments
             // (merged into the state on every load) instead of failing the FK.
@@ -2157,7 +2053,7 @@ export default function TimelineFeed({
             replies:
               comments.filter((item) => item.postId === selectedPostId).length + 1,
           });
-          publishReplyToFreenet(comment, parentCanonicalId, replyAuthor.handle);
+          publishReplyToFreenet(comment, selectedPost, parentCanonicalId, replyAuthor.handle);
         })();
         return;
       }
@@ -2183,7 +2079,7 @@ export default function TimelineFeed({
         length: comment.text.length,
         replies: next.filter((item) => item.postId === selectedPostId).length,
       });
-      publishReplyToFreenet(comment, parentCanonicalId, replyAuthor.handle);
+      publishReplyToFreenet(comment, selectedPost, parentCanonicalId, replyAuthor.handle);
     },
     [
       author,
@@ -2224,14 +2120,19 @@ export default function TimelineFeed({
     for (const post of feed) {
       feedCanonicalIds.add(canonicalIdFor(post.id) ?? post.id);
     }
-    for (const set of winningLikeSets) {
-      if (set.author === selfAuthorId) continue;
-      for (const likedId of set.liked_post_ids) {
-        if (!feedCanonicalIds.has(likedId)) continue;
-        recordReactionOnce(likedId, 'like', 'received', set.author, set.updated_at);
-      }
+    for (const record of remoteRecords) {
+      if (record.kind !== 'like' || record.author === selfAuthorId) continue;
+      const targetId = record.parent ?? '';
+      if (!feedCanonicalIds.has(targetId)) continue;
+      recordReactionOnce(targetId, 'like', 'received', record.author, record.created_at);
     }
-  }, [winningLikeSets, feed, canonicalIdFor, author?.authorId, recordReactionOnce]);
+  }, [
+    remoteRecords,
+    feed,
+    canonicalIdFor,
+    author?.authorId,
+    recordReactionOnce,
+  ]);
 
   // Learn local-row → canonical-id mappings from the network echo of our own
   // posts (covers posts migrated or published in an earlier session).
@@ -2239,7 +2140,7 @@ export default function TimelineFeed({
     const selfAuthorId = author?.authorId;
     if (selfAuthorId === undefined) return;
     for (const remote of remoteTopLevel) {
-      if (remote.authorId !== selfAuthorId || !isCanonicalPostIdHex(remote.id)) {
+      if (remote.authorId !== selfAuthorId || !isCanonicalIdHex(remote.id)) {
         continue;
       }
       const local = localPosts.find(
@@ -2251,229 +2152,6 @@ export default function TimelineFeed({
       }
     }
   }, [remoteTopLevel, localPosts, author?.authorId, canonicalIdFor, rememberCanonical]);
-
-  // One-shot migration of the legacy local liked-id list into the v3 LikeSet:
-  // once the session is live and the identity is unlocked, run it through the
-  // SAME serialized queue as likes (so versions stay monotonic) to union
-  // canonical ids into the signed LikeSet, publish, then prune the legacy ids.
-  useEffect(() => {
-    if (legacyLikeMigratingRef.current) return;
-    if (!freenetOnline || author?.authorId === undefined || likedIds.length === 0) {
-      return;
-    }
-    if (freenetRef.current === null) return;
-    if (
-      canonicalLegacyLikeIds(likedIds, canonicalIdsRef.current).length === 0
-    ) {
-      return;
-    }
-    legacyLikeMigratingRef.current = true;
-    const run = likeQueueRef.current
-      .then(async () => {
-        const client = freenetRef.current;
-        if (client === null) return;
-        // Snapshot the legacy ids + canonical map together so the migration
-        // folds and prunes exactly the same set (echo mappings that arrive
-        // during the await cannot make prune drop an unfolded id).
-        const legacySnapshot = [...likedIdsRef.current];
-        const canonicalSnapshot = { ...canonicalIdsRef.current };
-        const canonicalLegacy = canonicalLegacyLikeIds(
-          legacySnapshot,
-          canonicalSnapshot,
-        );
-        if (canonicalLegacy.length === 0) return;
-        const result = await migrateLegacyLikeSet(
-          {
-            legacyIds: canonicalLegacy,
-            likeSets: likeSetsRef.current,
-            now: Date.now(),
-          },
-          {
-            client,
-            readLikeSets: () => client.fetchLikeSets(),
-            fetchStatus: fetchFreenetIdentityStatus,
-            signLikeSet: signFreenetLikeSet,
-          },
-        );
-        // Adopt the contract value ONLY when the migration actually published
-        // it: a failed publish must not show as migrated in the UI.
-        if (result.migrated && result.likeSet !== null) {
-          adoptLikeSets([result.likeSet]);
-        }
-        if (result.migrated) {
-          const remainingLegacy = pruneMigratedLikedIds(
-            legacySnapshot,
-            canonicalSnapshot,
-          );
-          const kept = new Set(remainingLegacy);
-          const removed = new Set(
-            legacySnapshot.filter((id) => !kept.has(id)),
-          );
-          if (removed.size > 0) {
-            const next = likedIdsRef.current.filter(
-              (id) => !removed.has(id),
-            );
-            if (next.length !== likedIdsRef.current.length) {
-              applyLikedIds(next);
-            }
-          }
-          trace('home', 'freenet_like_migrate', {
-            migrated: canonicalLegacy.length,
-            dropped: result.dropped,
-          });
-          void publishOwnPersonBundle({
-            likedPostIds: result.likeSet?.liked_post_ids ?? ownLikedPostIds(),
-          });
-        } else {
-          trace('home', 'freenet_like_migrate_failed', {
-            reason: result.reason ?? 'unknown',
-          });
-        }
-      })
-      .catch((error: unknown) => {
-        trace('home', 'freenet_like_migrate_failed', {
-          reason: error instanceof Error ? error.message : String(error),
-        });
-      })
-      .finally(() => {
-        legacyLikeMigratingRef.current = false;
-      });
-    likeQueueRef.current = run;
-  }, [
-    freenetOnline,
-    author?.authorId,
-    likedIds,
-    canonicalIds,
-    adoptLikeSets,
-    applyLikedIds,
-    ownLikedPostIds,
-  ]);
-
-  // Flush the durable pending-like queue once the session is live (mirrors
-  // the pending-post flush): each entry is a desired state scoped to the
-  // identity that pressed it, published through the same GET-before-sign path
-  // as an online like, then its legacy fallback ids are pruned so the LikeSet
-  // is the only source of truth. A failed flush arms a retry (the queue stays
-  // durable) and an identity switch aborts without touching the old identity's
-  // results.
-  useEffect(() => {
-    const flushAuthorId = author?.authorId;
-    if (!freenetOnline || flushAuthorId === undefined) return;
-    if (freenetRef.current === null) return;
-    if (pendingLikeFlushingRef.current) return;
-    pendingLikeFlushingRef.current = true;
-    // A live flush supersedes any armed retry: clear the timer so a later
-    // healthy run does not double-fire.
-    if (pendingLikeFlushRetryRef.current !== null) {
-      clearTimeout(pendingLikeFlushRetryRef.current);
-      pendingLikeFlushRetryRef.current = null;
-    }
-    const scheduleRetry = (delay: number = PENDING_LIKE_FLUSH_RETRY_MS) => {
-      if (pendingLikeFlushRetryRef.current !== null) {
-        clearTimeout(pendingLikeFlushRetryRef.current);
-        pendingLikeFlushRetryRef.current = null;
-      }
-      pendingLikeFlushRetryRef.current = setTimeout(() => {
-        pendingLikeFlushRetryRef.current = null;
-        setPendingLikeFlushTick((tick) => tick + 1);
-      }, delay);
-    };
-    const legacySnapshot = [...likedIdsRef.current];
-    const canonicalSnapshot = { ...canonicalIdsRef.current };
-    const legacyCanonical = canonicalLegacyLikeIds(
-      legacySnapshot,
-      canonicalSnapshot,
-    );
-    const run = likeQueueRef.current
-      .then(async () => {
-        const client = freenetRef.current;
-        if (client === null) return;
-        // Identity changed before the flush started: leave the queue alone
-        // (the next identity only ever processes its own entries).
-        if (authorIdRef.current !== flushAuthorId) return;
-        const outcome = await flushPendingTimelineLikes(
-          {
-            likeSets: () => likeSetsRef.current,
-            authorId: flushAuthorId,
-            legacyIds: legacyCanonical,
-          },
-          {
-            client,
-            readLikeSets: () => client.fetchLikeSets(),
-            fetchStatus: fetchFreenetIdentityStatus,
-            signLikeSet: signFreenetLikeSet,
-          },
-        );
-        // Identity switched while the flush was in flight: do not apply the old
-        // identity's results to the new identity's UI; retry for the new one.
-        if (authorIdRef.current !== flushAuthorId) {
-          trace('home', 'freenet_like_flush_identity_changed', {
-            flushed: outcome.flushed.length,
-            remaining: outcome.remaining,
-          });
-          // Immediate re-run for the new identity's own entries.
-          scheduleRetry(0);
-          return;
-        }
-        if (outcome.likeSets.length > 0) adoptLikeSets(outcome.likeSets);
-        if (outcome.flushed.length > 0) {
-          // The flush folded every canonical legacy id into the base (same
-          // snapshot), so prune exactly what the fold represented.
-          const remainingLegacy = pruneMigratedLikedIds(
-            legacySnapshot,
-            canonicalSnapshot,
-          );
-          const kept = new Set(remainingLegacy);
-          const removed = new Set(
-            legacySnapshot.filter((id) => !kept.has(id)),
-          );
-          if (removed.size > 0) {
-            const next = likedIdsRef.current.filter((id) => !removed.has(id));
-            if (next.length !== likedIdsRef.current.length) {
-              applyLikedIds(next);
-            }
-          }
-          const lastSet = outcome.likeSets.at(-1) ?? null;
-          if (lastSet !== null) {
-            publishOwnPersonBundle({ likedPostIds: lastSet.liked_post_ids });
-          }
-        }
-        trace('home', 'freenet_like_flush', {
-          flushed: outcome.flushed.length,
-          remaining: outcome.remaining,
-        });
-        // Still queued for THIS identity (a failure stopped the flush): retry.
-        // Entries of other identities do not trigger retries.
-        if (outcome.remainingForAuthor > 0) scheduleRetry();
-      })
-      .catch((error: unknown) => {
-        trace('home', 'freenet_like_flush_failed', {
-          reason: error instanceof Error ? error.message : String(error),
-        });
-        scheduleRetry();
-      })
-      .finally(() => {
-        pendingLikeFlushingRef.current = false;
-      });
-    likeQueueRef.current = run;
-  }, [
-    freenetOnline,
-    author?.authorId,
-    pendingLikeFlushTick,
-    adoptLikeSets,
-    applyLikedIds,
-  ]);
-
-  // Drop a pending flush retry timer on unmount.
-  useEffect(
-    () => () => {
-      if (pendingLikeFlushRetryRef.current !== null) {
-        clearTimeout(pendingLikeFlushRetryRef.current);
-        pendingLikeFlushRetryRef.current = null;
-      }
-    },
-    [],
-  );
 
   const indicatorHeight = isRefreshing ? 44 : pullDistance;
   const pullState = isRefreshing

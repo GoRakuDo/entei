@@ -32,6 +32,7 @@ import {
   identityRuntimeAvailable,
   isUnknownExpectedAuthorArg,
 } from './freenet-identity';
+import { readOwnRecordIds } from './freenet-timeline';
 import {
   applyCachedAvatars,
   avatarDataUrl,
@@ -226,6 +227,27 @@ const avatarUrls = new FreenetAvatarUrls();
 const avatarAttempted = new Set<string>();
 
 /** What [`loadFeedProfileAvatars`] found for the authors it was asked about. */
+/**
+ * Resolve each author's profile `updated_at` (last activity) from the profile
+ * contract. Missing/failed authors are simply absent (callers treat them as
+ * Active, never dormant). Uses the same serialized profile WS client.
+ */
+export async function loadFeedProfileLastActive(
+  authorIds: readonly string[],
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!profileRuntimeAvailable()) return out;
+  for (const authorId of authorIds) {
+    if (authorId.length === 0 || out.has(authorId)) continue;
+    const instanceId = await freenetProfileContractId(authorId);
+    if (instanceId === null) continue;
+    const profile = await profileClient().getProfile(instanceId);
+    if (profile === null) continue;
+    out.set(authorId, profile.updated_at);
+  }
+  return out;
+}
+
 export interface FeedProfileAvatars {
   /**
    * authorId → `blob:` URL for every requested author whose state is KNOWN:
@@ -831,6 +853,7 @@ async function publishProfileNow(
       // then yields no bytes instead of shipping something over the cap.
       avatar: publicAvatar ?? profile.avatar,
       handle: await publishHandleFor(profile),
+      historyIds: readOwnRecordIds(),
     },
     {
       fetchStatus: fetchFreenetIdentityStatus,
@@ -867,6 +890,10 @@ async function publishProfileNow(
         // its row must not pin this identity back to version 1.
         const current = await profileClient().getProfile(instanceId);
         return current?.version ?? null;
+      },
+      readContractHistory: async (instanceId) => {
+        const current = await profileClient().getProfile(instanceId);
+        return current?.history ?? null;
       },
       publish: (instanceId, signed) =>
         profileClient().publishProfile(instanceId, signed),
