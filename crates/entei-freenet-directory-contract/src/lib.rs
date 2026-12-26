@@ -19,12 +19,27 @@
 //! out by updating this state — no app rebuild. That is why the instance key is
 //! frozen and the WASM never rotates in normal operation.
 //!
-//! ## Owner
+//! ## Admins (no fixed owner key)
 //!
-//! The writer is ONE identity, pinned in this crate as [`DIRECTORY_OWNER_ID`]
-//! (`identity_id(pubkey) = base58(key_set_id(b"entei identity v1", keys))`).
-//! `validate_state` / `update_state` refuse any state whose `pubkey` derives to
-//! anybody else. No secret key is ever stored here — only the public id.
+//! There is NO hardcoded owner identity: the directory stays flexible by
+//! keeping a small set of trusted writer identities in the signed state itself
+//! (`admins`, 1..=8 base58 identity ids, where an identity id is
+//! `base58(key_set_id(b"entei identity v1", keys))` — the same id every other
+//! Entei contract uses, so an ordinary Entei identity key can write).
+//!
+//! Update rule (`update_state`):
+//!
+//! - **first publish** (stored state is `null` / empty): first-writer, but the
+//!   signer MUST include itself in `admins`; the rest of `admins` is free.
+//! - **afterwards**: a candidate is accepted only if its signer
+//!   (`identity_id(pubkey)`) is in the `admins` of the state being replaced.
+//!   Removing yourself from `admins` in the same update is allowed, so admins
+//!   can be handed over / rotated by signed update alone.
+//! - every accept also requires a **strictly increasing** `version` (same LWW
+//!   rule as the profile contract). An update carrying nothing is a no-op that
+//!   returns the stored bytes untouched.
+//!
+//! No secret key is ever stored here — only public `pubkey` / `admins` ids.
 //!
 //! ## State
 //!
@@ -34,6 +49,7 @@
 //! {
 //!   "schema_version": 1,
 //!   "version": 1,
+//!   "admins": ["<base58 identity id>"],
 //!   "timeline": {"default": "<id>", "shards": ["<id>"], "retired": ["<id>"]},
 //!   "presence": {"code": "<base58 code hash>"},
 //!   "updated_at": 0,
@@ -47,12 +63,6 @@
 //! [`directory_signing_payload`] is the ONE canonicalization: this contract
 //! verifies with it and a Rust signing tool / verifier signs with it, so the
 //! two can never disagree. Domain: `b"entei directory v1"`.
-//!
-//! ## Updates
-//!
-//! Single-writer last-write-wins with a **strictly increasing** `version`
-//! (same rule as the profile contract). An update carrying nothing is a no-op
-//! that returns the stored bytes untouched.
 
 use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
@@ -71,12 +81,12 @@ pub const DIRECTORY_DOMAIN: &[u8] = b"entei directory v1";
 /// The only `schema_version` this contract accepts.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// PLACEHOLDER owner identity id — replaced later with GoRakuDo's real public
-/// identity id (`base58(key_set_id(b"entei identity v1", keys))`). The value
-/// currently pinned here is the identity id of the fixed test seed in
-/// `tests/directory.rs`, so the owner path is exercised by tests without ever
-/// committing a secret key: only the PUBLIC id lives in this constant.
-pub const DIRECTORY_OWNER_ID: &str = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
+/// Minimum number of admins a state must list (the state is never admin-less,
+/// otherwise it could never be updated again).
+pub const MIN_ADMINS: usize = 1;
+
+/// Maximum number of admins a state may list.
+pub const MAX_ADMINS: usize = 8;
 
 /// Upper bound on the serialized state, in bytes (fail-closed).
 pub const MAX_STATE_BYTES: usize = 16 * 1024;
@@ -121,6 +131,9 @@ pub struct DirectoryState {
     pub schema_version: u32,
     /// Monotonic revision: an update is accepted only if this STRICTLY increases.
     pub version: u64,
+    /// Trusted writer identities (base58 identity ids), [`MIN_ADMINS`]..=[`MAX_ADMINS`].
+    /// Only a signer listed in the stored state's `admins` may replace it.
+    pub admins: Vec<String>,
     /// Timeline pointers.
     pub timeline: DirectoryTimeline,
     /// Presence contract pointer.
@@ -234,10 +247,20 @@ fn id_is_valid(id: &str) -> bool {
     id.bytes().all(|b| BASE58_ALPHABET.contains(&b))
 }
 
+/// An admin identity id: a base58-encoded 32-byte identity id
+/// (`key_set_id(b"entei identity v1", keys)`), the same shape as a contract id.
+fn admin_id_is_valid(id: &str) -> bool {
+    if !id_is_valid(id) {
+        return false;
+    }
+    matches!(base58_decode(id), Some(bytes) if bytes.len() == 32)
+}
+
 /// The canonical signing payload for the directory state:
 ///
 /// ```text
-/// payload = u32be len(default)        || default
+/// payload = u32be len(admins)         || (u32be len(id) || id)*
+///         || u32be len(default)       || default
 ///         || u32be len(shards)        || (u32be len(id) || id)*
 ///         || u32be len(retired)       || (u32be len(id) || id)*
 ///         || u32be len(presence_code) || presence_code
@@ -247,9 +270,9 @@ fn id_is_valid(id: &str) -> bool {
 ///
 /// `schema_version` is pinned to [`SCHEMA_VERSION`] by validation, so it needs
 /// no bytes here. `pubkey` is deliberately not in the payload: the contract
-/// recomputes the identity id from the key set and compares it with
-/// [`DIRECTORY_OWNER_ID`].
+/// recomputes the identity id from the key set to check the admin rule.
 pub fn directory_signing_payload(
+    admins: &[String],
     timeline_default: &str,
     timeline_shards: &[String],
     timeline_retired: &[String],
@@ -267,7 +290,8 @@ pub fn directory_signing_payload(
             push_str(out, id.as_bytes());
         }
     }
-    let mut out = Vec::with_capacity(4 * 4 + timeline_default.len() + presence_code.len() + 16);
+    let mut out = Vec::with_capacity(4 * 5 + timeline_default.len() + presence_code.len() + 16);
+    push_list(&mut out, admins);
     push_str(&mut out, timeline_default.as_bytes());
     push_list(&mut out, timeline_shards);
     push_list(&mut out, timeline_retired);
@@ -280,6 +304,7 @@ pub fn directory_signing_payload(
 /// The signing payload for a whole [`DirectoryState`].
 pub fn directory_state_payload(state: &DirectoryState) -> Vec<u8> {
     directory_signing_payload(
+        &state.admins,
         &state.timeline.default,
         &state.timeline.shards,
         &state.timeline.retired,
@@ -294,17 +319,25 @@ pub fn identity_id_for_keys(keys: &VerifyingKeySet) -> Option<[u8; 32]> {
     key_set_id(AUTHOR_DOMAIN, keys).ok()
 }
 
-/// The structural checks and the owner binding, WITHOUT the signature:
-/// schema version, caps, `pubkey` decodes canonically, and its identity id is
-/// [`DIRECTORY_OWNER_ID`].
+/// The structural checks, WITHOUT the signature: schema version, caps,
+/// `admins` ([`MIN_ADMINS`]..=[`MAX_ADMINS`] valid base58 32-byte identity
+/// ids), and `pubkey` decodes canonically. The admin authorization is a
+/// relation to the *stored* state, so it is enforced in `update_state`, not
+/// here.
 ///
 /// Separate from [`directory_is_valid`] so a signing tool can refuse an
-/// over-cap or foreign record BEFORE spending a signature on it.
+/// over-cap record BEFORE spending a signature on it.
 pub fn directory_fields_are_valid(state: &DirectoryState) -> bool {
     if state.schema_version != SCHEMA_VERSION {
         return false;
     }
     if state.version == 0 {
+        return false;
+    }
+    if state.admins.len() < MIN_ADMINS || state.admins.len() > MAX_ADMINS {
+        return false;
+    }
+    if state.admins.iter().any(|id| !admin_id_is_valid(id)) {
         return false;
     }
     if !id_is_valid(&state.timeline.default) {
@@ -342,10 +375,15 @@ pub fn directory_fields_are_valid(state: &DirectoryState) -> bool {
     if hex_encode(&keys.to_bytes()) != state.pubkey {
         return false;
     }
-    match identity_id_for_keys(&keys) {
-        Some(id) => base58_encode(&id) == DIRECTORY_OWNER_ID,
-        None => false,
-    }
+    identity_id_for_keys(&keys).is_some()
+}
+
+/// The base58 identity id of the signing key in a (valid) state: the
+/// `identity_id(pubkey)` the admin rule compares against `admins`.
+pub fn directory_signer_id(state: &DirectoryState) -> Option<String> {
+    let pubkey_bytes = hex_decode(&state.pubkey)?;
+    let keys = VerifyingKeySet::from_bytes(&pubkey_bytes).ok()?;
+    identity_id_for_keys(&keys).map(|id| base58_encode(&id))
 }
 
 /// A state is well-formed and authentic iff [`directory_fields_are_valid`]
@@ -493,16 +531,28 @@ impl ContractInterface for EnteiDirectoryContract {
                     if encode(&candidate)?.len() > MAX_STATE_BYTES {
                         return Err(ContractError::InvalidDelta);
                     }
-                    // Single-writer last-write-wins with a STRICT increase
-                    // (same rule as the profile contract): equal and lower
-                    // versions are refused so a replay cannot roll the
-                    // directory back.
+                    let Some(signer) = directory_signer_id(&candidate) else {
+                        return Err(ContractError::InvalidDelta);
+                    };
                     match next.as_ref() {
-                        Some(best) if candidate.version <= best.version => {
-                            return Err(ContractError::InvalidDelta)
-                        }
-                        _ => next = Some(candidate),
+                        // First publish: first-writer, but the signer must list
+                        // itself so the state is not born admin-less.
+                        None if candidate.admins.iter().any(|id| id == &signer) => {}
+                        None => return Err(ContractError::InvalidDelta),
+                        // Afterwards: only a signer in the admins of the state
+                        // being replaced may rewrite it (admins rotate here).
+                        Some(best) if best.admins.iter().any(|id| id == &signer) => {}
+                        Some(_) => return Err(ContractError::InvalidDelta),
                     }
+                    // Last-write-wins with a STRICT increase (same rule as the
+                    // profile contract): equal and lower versions are refused so
+                    // a replay cannot roll the directory back.
+                    if let Some(best) = next.as_ref() {
+                        if candidate.version <= best.version {
+                            return Err(ContractError::InvalidDelta);
+                        }
+                    }
+                    next = Some(candidate);
                 }
             }
         }

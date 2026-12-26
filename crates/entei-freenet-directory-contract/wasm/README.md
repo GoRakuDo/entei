@@ -12,6 +12,7 @@
 {
   "schema_version": 1,
   "version": 1,
+  "admins": ["<base58 identity id>"],
   "timeline": { "default": "<id>", "shards": ["<id>"], "retired": ["<id>"] },
   "presence": { "code": "<base58 code hash>" },
   "updated_at": 0,
@@ -20,29 +21,36 @@
 }
 ```
 
-- 書き手は**1人だけ**。`pubkey` の identity id
-  （`base58(key_set_id(b"entei identity v1", keys))`）がクレート定数
-  `DIRECTORY_OWNER_ID` と一致しなければ `validate_state` / `update_state` が拒否する。
-  秘密鍵は一切保存しない（`pubkey` のみ）。
-- `DIRECTORY_OWNER_ID` は**仮のプレースホルダ**。現在はテスト用 seed `[0x11; 32]` の
-  identity id `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4` をピンしている
-  （秘密鍵はリポジトリのどこにも無い）。あとで GoRakuDo の公開鍵の identity id に
-  差し替える。差し替えると WASM の code hash が変わり、**instance id も回転する**。
+- 固定 owner 鍵は無い。state 自身が `admins`（identity id の base58 一覧、
+  1..=8 件、各 32 バイト base58 にデコードできること）を持つ。identity id は
+  `base58(key_set_id(b"entei identity v1", keys))` で、他の Entei 契約と同じ
+  普通の Entei identity 鍵がそのまま使える（専用鍵は不要）。
+- 更新規則（`update_state`）:
+  - **初回 publish**（保存 state が `null`／空）: first-writer。誰でも書けるが、
+    署名者が自分自身を `admins` に含めていること（admin のいない state を作らない）。
+    他の admins は自由。
+  - **以降**: candidate の署名者（`identity_id(pubkey)`）が、置き換え対象の
+    state（保存済み state）の `admins` に含まれるときだけ受理。自分を `admins` から
+    外す更新も可能（admins の追加・入替・譲渡は signed update だけで行える）。
+  - 同じ update に複数 candidate がある場合、2件目以降は直前の candidate の
+    `admins` に対して判定される。
 - `parameters` は空のみ許可（非空は validate で Invalid、update で InvalidState）。
-- `version` は単調 LWW（profile と同じく**厳密増加**のみ受理。同値・減少は拒否）。
+- `version` は単調 LWW（**厳密増加**のみ受理。同値・減少は拒否）。
   何も含まない update は no-op で既存バイト列をそのまま返す。
 - 上限（fail-closed）: state シリアライズ 16 KiB（`MAX_STATE_BYTES`）、
-  `shards`/`retired` 各 64 件（`MAX_TIMELINE_IDS`）、id 文字列は各 128 B
-  （`MAX_ID_BYTES`）かつ base58 文字のみ。
+  `admins` 1..=8（`MAX_ADMINS`）、`shards`/`retired` 各 64 件
+  （`MAX_TIMELINE_IDS`）、id 文字列は各 128 B（`MAX_ID_BYTES`）かつ base58 文字のみ。
 - 署名 domain は `b"entei directory v1"`、Ed25519、`verify_exact`。
   payload は `directory_signing_payload`（長さ前置:
-  `default`, `shards` 各要素, `retired` 各要素, `presence.code`, `version`, `updated_at`）。
+  `admins` 各要素, `default`, `shards` 各要素, `retired` 各要素,
+  `presence.code`, `version`, `updated_at`）。
 - 初期 state は `null`（未 publish）で valid。
+- 秘密鍵は一切保存しない（`pubkey` と `admins` の公開 id のみ）。
 
 ## キーの導出と固定値
 
-- code hash: `F4Z5Zh5WpeLZL8M8q3cRXJ7ojhSy5ageDo7jwCY7LioM`
-- **root instance id（parameters 空）**: `73UK5aMA1oQMzhZCPD7nna7Dd1xtJqhoVXTQAQZZRzsz`
+- code hash: `EaG8hsfscmpSnxehmRiFnkNshfeeAXFzirTiivAvP5PU`
+- **root instance id（parameters 空）**: `FLtKm2HFtY5aMnwHcKmwLAAayn1DFNKpcqPHeEogNwSW`
   - 導出: `base58(BLAKE3(code_hash ‖ parameters))`、parameters は空。
   - Rust 側実装: `crates/entei-freenet-directory-contract/src/lib.rs` の
     `directory_instance_id(code_hash, &[])`。
