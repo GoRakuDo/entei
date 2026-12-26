@@ -19,22 +19,29 @@
 //! out by updating this state — no app rebuild. That is why the instance key is
 //! frozen and the WASM never rotates in normal operation.
 //!
-//! ## Admins (no fixed owner key)
+//! ## Admins (root admin + flexible co-admins)
 //!
-//! There is NO hardcoded owner identity: the directory stays flexible by
-//! keeping a small set of trusted writer identities in the signed state itself
-//! (`admins`, 1..=8 base58 identity ids, where an identity id is
+//! The directory keeps a small set of trusted writer identities in the signed
+//! state itself (`admins`, 1..=8 base58 identity ids, where an identity id is
 //! `base58(key_set_id(b"entei identity v1", keys))` — the same id every other
 //! Entei contract uses, so an ordinary Entei identity key can write).
 //!
+//! The root admin is pinned in the WASM as [`ROOT_ADMIN_ID`] (Yosia's normal
+//! Entei identity id — NOT a dedicated key; the secret stays on his device).
+//! `admins` MUST contain [`ROOT_ADMIN_ID`] in every state, so the root can
+//! never be removed and a first-writer squatter cannot take the instance over.
+//! Other admins can be added/removed freely by any current admin.
+//!
 //! Update rule (`update_state`):
 //!
-//! - **first publish** (stored state is `null` / empty): first-writer, but the
-//!   signer MUST include itself in `admins`; the rest of `admins` is free.
+//! - **first publish** (stored state is `null` / empty): the signer MUST be
+//!   [`ROOT_ADMIN_ID`] and `admins` must include it; the rest of `admins` is
+//!   free.
 //! - **afterwards**: a candidate is accepted only if its signer
 //!   (`identity_id(pubkey)`) is in the `admins` of the state being replaced.
-//!   Removing yourself from `admins` in the same update is allowed, so admins
-//!   can be handed over / rotated by signed update alone.
+//!   `admins` must still contain [`ROOT_ADMIN_ID`] (fields check), so the root
+//!   can never be dropped; any admin may rotate the non-root admins or remove
+//!   itself.
 //! - every accept also requires a **strictly increasing** `version` (same LWW
 //!   rule as the profile contract). An update carrying nothing is a no-op that
 //!   returns the stored bytes untouched.
@@ -87,6 +94,15 @@ pub const MIN_ADMINS: usize = 1;
 
 /// Maximum number of admins a state may list.
 pub const MAX_ADMINS: usize = 8;
+
+/// The root admin identity id (Yosia's normal Entei identity id, base58):
+/// `base58(key_set_id(b"entei identity v1", keys))`. It is a PUBLIC id only —
+/// no secret key lives in this repo; signing uses the ordinary Entei account
+/// key on the owner's device.
+///
+/// Every valid `admins` list MUST contain this id, and the first publish must
+/// be signed by it. It can never be removed from `admins`.
+pub const ROOT_ADMIN_ID: &str = "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr";
 
 /// Upper bound on the serialized state, in bytes (fail-closed).
 pub const MAX_STATE_BYTES: usize = 16 * 1024;
@@ -237,20 +253,15 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-/// A contract id / code hash string: non-empty, at most [`MAX_ID_BYTES`]
-/// bytes, and strictly base58 (no whitespace, no padding, no other alphabet —
-/// every id this contract points at is a base58 BLAKE3 hash).
+/// A contract id / code hash / identity id string: at most [`MAX_ID_BYTES`]
+/// bytes, strictly base58 (no whitespace, no padding), and it must decode to
+/// exactly 32 raw bytes (every id this contract points at is a base58 BLAKE3
+/// hash / key-set id).
 fn id_is_valid(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_ID_BYTES {
         return false;
     }
-    id.bytes().all(|b| BASE58_ALPHABET.contains(&b))
-}
-
-/// An admin identity id: a base58-encoded 32-byte identity id
-/// (`key_set_id(b"entei identity v1", keys)`), the same shape as a contract id.
-fn admin_id_is_valid(id: &str) -> bool {
-    if !id_is_valid(id) {
+    if !id.bytes().all(|b| BASE58_ALPHABET.contains(&b)) {
         return false;
     }
     matches!(base58_decode(id), Some(bytes) if bytes.len() == 32)
@@ -337,7 +348,18 @@ pub fn directory_fields_are_valid(state: &DirectoryState) -> bool {
     if state.admins.len() < MIN_ADMINS || state.admins.len() > MAX_ADMINS {
         return false;
     }
-    if state.admins.iter().any(|id| !admin_id_is_valid(id)) {
+    if state.admins.iter().any(|id| !id_is_valid(id)) {
+        return false;
+    }
+    // No duplicates: a duplicate would let a list of 8 entries hold fewer
+    // distinct admins than it appears to.
+    for (i, a) in state.admins.iter().enumerate() {
+        if state.admins[i + 1..].contains(a) {
+            return false;
+        }
+    }
+    // The root admin is pinned in the WASM and can never leave `admins`.
+    if !state.admins.iter().any(|id| id == ROOT_ADMIN_ID) {
         return false;
     }
     if !id_is_valid(&state.timeline.default) {
@@ -386,6 +408,19 @@ pub fn directory_signer_id(state: &DirectoryState) -> Option<String> {
     identity_id_for_keys(&keys).map(|id| base58_encode(&id))
 }
 
+/// The admin authorization rule for `update_state`:
+///
+/// - `current == None` (first publish): only the pinned [`ROOT_ADMIN_ID`] may
+///   seed the instance;
+/// - `current == Some(state)`: the signer must be listed in that state's
+///   `admins` (which always contains [`ROOT_ADMIN_ID`]).
+pub fn directory_update_is_authorized(current: Option<&DirectoryState>, signer: &str) -> bool {
+    match current {
+        None => signer == ROOT_ADMIN_ID,
+        Some(current) => current.admins.iter().any(|id| id == signer),
+    }
+}
+
 /// A state is well-formed and authentic iff [`directory_fields_are_valid`]
 /// holds and the signature verifies: `sig` decodes as a canonical
 /// `SignatureSet` and `verify_exact(REQUIRED_ALGS, DIRECTORY_DOMAIN, payload,
@@ -393,6 +428,13 @@ pub fn directory_signer_id(state: &DirectoryState) -> Option<String> {
 pub fn directory_is_valid(state: &DirectoryState) -> bool {
     if state.sig.is_empty() || !directory_fields_are_valid(state) {
         return false;
+    }
+    // Byte cap on the canonical encoding — the same single rule as
+    // `MAX_STATE_BYTES` checked on raw state bytes in `validate_state` and on
+    // re-encoded candidates in `update_state`.
+    match serde_json::to_vec(state) {
+        Ok(bytes) if bytes.len() <= MAX_STATE_BYTES => {}
+        _ => return false,
     }
     let (Some(pubkey_bytes), Some(sig_bytes)) = (hex_decode(&state.pubkey), hex_decode(&state.sig))
     else {
@@ -524,25 +566,27 @@ impl ContractInterface for EnteiDirectoryContract {
         let mut next = current.clone();
         for update in data {
             for bytes in update_payloads(update) {
+                // Fail-closed BEFORE serde: never parse an oversized payload
+                // (a hostile peer could otherwise make the replica allocate
+                // for a megabyte JSON blob that would be rejected anyway).
+                if bytes.len() > MAX_STATE_BYTES {
+                    return Err(ContractError::InvalidDelta);
+                }
                 for candidate in parse_candidates(&bytes)? {
                     if !directory_is_valid(&candidate) {
-                        return Err(ContractError::InvalidDelta);
-                    }
-                    if encode(&candidate)?.len() > MAX_STATE_BYTES {
                         return Err(ContractError::InvalidDelta);
                     }
                     let Some(signer) = directory_signer_id(&candidate) else {
                         return Err(ContractError::InvalidDelta);
                     };
-                    match next.as_ref() {
-                        // First publish: first-writer, but the signer must list
-                        // itself so the state is not born admin-less.
-                        None if candidate.admins.iter().any(|id| id == &signer) => {}
-                        None => return Err(ContractError::InvalidDelta),
-                        // Afterwards: only a signer in the admins of the state
-                        // being replaced may rewrite it (admins rotate here).
-                        Some(best) if best.admins.iter().any(|id| id == &signer) => {}
-                        Some(_) => return Err(ContractError::InvalidDelta),
+                    // First publish: only the pinned root admin may seed the
+                    // instance (a squatter can never take it over). Afterwards:
+                    // only a signer in the admins of the state being replaced
+                    // may rewrite it (admins rotate here). Root removal is
+                    // impossible because `directory_is_valid` requires
+                    // ROOT_ADMIN_ID in `admins`.
+                    if !directory_update_is_authorized(next.as_ref(), &signer) {
+                        return Err(ContractError::InvalidDelta);
                     }
                     // Last-write-wins with a STRICT increase (same rule as the
                     // profile contract): equal and lower versions are refused so
@@ -576,9 +620,12 @@ impl ContractInterface for EnteiDirectoryContract {
     /// Summary = the current `version` only, as 8 big-endian bytes (all zero
     /// when the instance has never been published to).
     fn summarize_state(
-        _parameters: Parameters<'static>,
+        parameters: Parameters<'static>,
         state: State<'static>,
     ) -> Result<StateSummary<'static>, ContractError> {
+        if !parameters.as_ref().is_empty() {
+            return Err(ContractError::InvalidState);
+        }
         let version = parse_directory(state.as_ref())?.map_or(0, |d| d.version);
         Ok(StateSummary::from(version.to_be_bytes().to_vec()))
     }
@@ -586,10 +633,13 @@ impl ContractInterface for EnteiDirectoryContract {
     /// Return the whole directory only when it is newer than the requester's
     /// summary; otherwise an empty delta ("converged").
     fn get_state_delta(
-        _parameters: Parameters<'static>,
+        parameters: Parameters<'static>,
         state: State<'static>,
         summary: StateSummary<'static>,
     ) -> Result<StateDelta<'static>, ContractError> {
+        if !parameters.as_ref().is_empty() {
+            return Err(ContractError::InvalidState);
+        }
         let known = match summary.as_ref() {
             [] => 0u64,
             bytes if bytes.len() == 8 => {

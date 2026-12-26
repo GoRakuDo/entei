@@ -21,36 +21,40 @@
 }
 ```
 
-- 固定 owner 鍵は無い。state 自身が `admins`（identity id の base58 一覧、
-  1..=8 件、各 32 バイト base58 にデコードできること）を持つ。identity id は
-  `base58(key_set_id(b"entei identity v1", keys))` で、他の Entei 契約と同じ
-  普通の Entei identity 鍵がそのまま使える（専用鍵は不要）。
+- 固定 owner 鍵は無いが、**root admin** は WASM 定数 `ROOT_ADMIN_ID` にピンされる:
+  Yosia の通常 Entei identity id `63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr`
+  （専用秘密鍵ではなく彼の通常アカウントの公開 id。秘密はリポジトリに無い）。
+- state 自身が `admins`（identity id の base58 一覧、1..=8 件、各 32 バイト
+  base58 にデコードできること・重複無し）を持ち、**常に `ROOT_ADMIN_ID` を含む**。
+  root 自身の除去は拒否。root 以外の admin は追加/削除/入替が自由（融通維持）。
 - 更新規則（`update_state`）:
-  - **初回 publish**（保存 state が `null`／空）: first-writer。誰でも書けるが、
-    署名者が自分自身を `admins` に含めていること（admin のいない state を作らない）。
-    他の admins は自由。
+  - **初回 publish**（保存 state が `null`／空）: 署名者が `ROOT_ADMIN_ID` で
+    あること（squatter は instance を取れない）。admins は root を含め自由。
   - **以降**: candidate の署名者（`identity_id(pubkey)`）が、置き換え対象の
-    state（保存済み state）の `admins` に含まれるときだけ受理。自分を `admins` から
-    外す更新も可能（admins の追加・入替・譲渡は signed update だけで行える）。
+    state（保存済み state）の `admins` に含まれるときだけ受理。自分自身の
+    admin 削除も可能（root は削除不可）。
   - 同じ update に複数 candidate がある場合、2件目以降は直前の candidate の
     `admins` に対して判定される。
 - `parameters` は空のみ許可（非空は validate で Invalid、update で InvalidState）。
 - `version` は単調 LWW（**厳密増加**のみ受理。同値・減少は拒否）。
   何も含まない update は no-op で既存バイト列をそのまま返す。
 - 上限（fail-closed）: state シリアライズ 16 KiB（`MAX_STATE_BYTES`）、
-  `admins` 1..=8（`MAX_ADMINS`）、`shards`/`retired` 各 64 件
-  （`MAX_TIMELINE_IDS`）、id 文字列は各 128 B（`MAX_ID_BYTES`）かつ base58 文字のみ。
+  `admins` 1..=8（`MAX_ADMINS`, 重複拒否, ROOT 必須）、`shards`/`retired` 各 64 件
+  （`MAX_TIMELINE_IDS`）、id 文字列は各 128 B（`MAX_ID_BYTES`）以下で base58
+  32 バイトにデコードできること。`directory_is_valid` も同じ 16 KiB を検査。
+  受信 Delta/State の raw bytes は serde パース前に 16 KiB 上限で拒否。
 - 署名 domain は `b"entei directory v1"`、Ed25519、`verify_exact`。
   payload は `directory_signing_payload`（長さ前置:
   `admins` 各要素, `default`, `shards` 各要素, `retired` 各要素,
   `presence.code`, `version`, `updated_at`）。
+- `summarize_state` / `get_state_delta` も parameters 空を検証（非空は拒否）。
 - 初期 state は `null`（未 publish）で valid。
 - 秘密鍵は一切保存しない（`pubkey` と `admins` の公開 id のみ）。
 
 ## キーの導出と固定値
 
-- code hash: `EaG8hsfscmpSnxehmRiFnkNshfeeAXFzirTiivAvP5PU`
-- **root instance id（parameters 空）**: `FLtKm2HFtY5aMnwHcKmwLAAayn1DFNKpcqPHeEogNwSW`
+- code hash: `HiaBeuVVUUR12m6AnwzpuD5SavRn66GNrambzVkkbvUL`
+- **root instance id（parameters 空）**: `AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp`
   - 導出: `base58(BLAKE3(code_hash ‖ parameters))`、parameters は空。
   - Rust 側実装: `crates/entei-freenet-directory-contract/src/lib.rs` の
     `directory_instance_id(code_hash, &[])`。

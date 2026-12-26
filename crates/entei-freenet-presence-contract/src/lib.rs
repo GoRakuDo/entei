@@ -269,6 +269,12 @@ pub fn presence_is_valid(state: &PresenceState, parameters: &[u8]) -> bool {
     if state.sig.is_empty() || !presence_fields_are_valid(state, parameters) {
         return false;
     }
+    // Byte cap on the canonical encoding — the same single rule as
+    // `MAX_STATE_BYTES` checked on raw state bytes in `validate_state`.
+    match serde_json::to_vec(state) {
+        Ok(bytes) if bytes.len() <= MAX_STATE_BYTES => {}
+        _ => return false,
+    }
     let (Some(pubkey_bytes), Some(sig_bytes)) = (hex_decode(&state.pubkey), hex_decode(&state.sig))
     else {
         return false;
@@ -400,11 +406,12 @@ impl ContractInterface for EnteiPresenceContract {
         let mut next = current.clone();
         for update in data {
             for bytes in update_payloads(update) {
+                // Fail-closed BEFORE serde: never parse an oversized payload.
+                if bytes.len() > MAX_STATE_BYTES {
+                    return Err(ContractError::InvalidDelta);
+                }
                 for candidate in parse_candidates(&bytes)? {
                     if !presence_is_valid(&candidate, parameters) {
-                        return Err(ContractError::InvalidDelta);
-                    }
-                    if encode(&candidate)?.len() > MAX_STATE_BYTES {
                         return Err(ContractError::InvalidDelta);
                     }
                     // One author, last-write-wins with a STRICT increase. Equal

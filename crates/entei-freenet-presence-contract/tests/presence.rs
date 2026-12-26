@@ -252,6 +252,21 @@ fn a_state_over_the_byte_cap_is_rejected() {
         Vec::new(),
     )
     .is_err());
+
+    // Oversized incoming delta/state payloads are refused BEFORE parsing.
+    let junk = vec![b'{'; MAX_STATE_BYTES + 1];
+    assert!(update(
+        None,
+        &params_of(SEED_A),
+        vec![UpdateData::Delta(StateDelta::from(junk.clone()))]
+    )
+    .is_err());
+    assert!(update(
+        None,
+        &params_of(SEED_A),
+        vec![UpdateData::State(State::from(junk))]
+    )
+    .is_err());
 }
 
 /* ------------------------------------------------------------------------ */

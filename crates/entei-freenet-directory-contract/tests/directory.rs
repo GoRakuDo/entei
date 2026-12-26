@@ -1,16 +1,20 @@
-//! Unit tests for the directory contract: admin rule (first-writer + admins),
-//! signature, the last-write-wins version rule, empty-parameters enforcement,
-//! and the caps.
+//! Unit tests for the directory contract: pinned root admin + flexible admin
+//! set, signature, the last-write-wins version rule, empty-parameters
+//! enforcement, the caps and the pre-parse size guards.
 //!
 //! These call `ContractInterface` directly against in-memory states; they do not
-//! need a WASM runtime.
+//! need a WASM runtime. Tests never hold the root admin's secret key (it is
+//! Yosia's real account key and stays on his device): the root path is covered
+//! through the exported `directory_update_is_authorized` rule, while all
+//! signature/update paths run with ordinary test identities as co-admins.
 
 use entei_freenet_directory_contract::{
     base58_decode, base58_encode, directory_instance_id, directory_is_valid, directory_signer_id,
-    directory_signing_payload, directory_state_payload, hex_encode, identity_id_for_keys,
-    DirectoryPresence, DirectoryState, DirectoryTimeline, EnteiDirectoryContract, AUTHOR_DOMAIN,
-    DIRECTORY_DOMAIN, MAX_ADMINS, MAX_ID_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES,
-    MAX_STATE_BYTES, MAX_TIMELINE_IDS, MIN_ADMINS, REQUIRED_ALGS, SCHEMA_VERSION,
+    directory_signing_payload, directory_state_payload, directory_update_is_authorized, hex_encode,
+    identity_id_for_keys, DirectoryPresence, DirectoryState, DirectoryTimeline,
+    EnteiDirectoryContract, AUTHOR_DOMAIN, DIRECTORY_DOMAIN, MAX_ADMINS, MAX_ID_BYTES,
+    MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, MAX_TIMELINE_IDS, MIN_ADMINS,
+    REQUIRED_ALGS, ROOT_ADMIN_ID, SCHEMA_VERSION,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -18,8 +22,6 @@ use freenet_stdlib::prelude::{
     UpdateData, ValidateResult,
 };
 
-/// Fixed seeds: signing is deterministic across runs and distinct seeds give us
-/// "different identities".
 const SEED_A: [u8; 32] = [0x11; 32];
 const SEED_B: [u8; 32] = [0x22; 32];
 const SEED_C: [u8; 32] = [0x33; 32];
@@ -34,7 +36,7 @@ fn id_of(seed: [u8; 32]) -> String {
     base58_encode(&identity_id_for_keys(&keys.verifying_keys()).expect("identity id must derive"))
 }
 
-/// A plausible contract id for timeline / presence fields (valid base58).
+/// A plausible contract id for timeline / presence fields (32-byte base58).
 const ID_A: &str = "CmEd5PWfCx5GdRKnuTamDqTV4jU4fhJxX2Ft7XukCZTp";
 const ID_B: &str = "8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz";
 
@@ -68,9 +70,16 @@ fn sign_with(seed: [u8; 32], mut state: DirectoryState) -> DirectoryState {
     state
 }
 
-/// Signed by A, A is the sole admin.
+/// Signed by A with admins = [ROOT, A].
 fn directory(version: u64) -> DirectoryState {
-    sign_with(SEED_A, unsigned(SEED_A, version, vec![id_of(SEED_A)]))
+    sign_with(
+        SEED_A,
+        unsigned(
+            SEED_A,
+            version,
+            vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)],
+        ),
+    )
 }
 
 fn parameters(bytes: &[u8]) -> Parameters<'static> {
@@ -114,8 +123,50 @@ fn update(
 }
 
 /* ------------------------------------------------------------------------ */
-/* Admin rule + signature                                                   */
+/* Root admin + authorization rule                                          */
 /* ------------------------------------------------------------------------ */
+
+#[test]
+fn the_root_admin_id_is_a_valid_identity_id() {
+    assert_eq!(
+        base58_decode(ROOT_ADMIN_ID).map(|b| b.len()),
+        Some(32),
+        "ROOT_ADMIN_ID must be a base58 32-byte identity id"
+    );
+    assert_ne!(ROOT_ADMIN_ID, id_of(SEED_A));
+    assert_eq!(
+        ROOT_ADMIN_ID,
+        "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr"
+    );
+}
+
+#[test]
+fn the_authorization_rule_pins_root_on_first_publish_and_admits_listed_admins_after() {
+    // First publish: only the root admin.
+    assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID));
+    assert!(!directory_update_is_authorized(None, &id_of(SEED_A)));
+    assert!(!directory_update_is_authorized(None, &id_of(SEED_B)));
+
+    // Afterwards: anyone listed in the stored state's admins (root is always
+    // listed there, so root stays authorized).
+    let current = directory(1); // admins = [ROOT, A]
+    assert!(directory_update_is_authorized(
+        Some(&current),
+        ROOT_ADMIN_ID
+    ));
+    assert!(directory_update_is_authorized(
+        Some(&current),
+        &id_of(SEED_A)
+    ));
+    assert!(!directory_update_is_authorized(
+        Some(&current),
+        &id_of(SEED_B)
+    ));
+    assert!(!directory_update_is_authorized(
+        Some(&current),
+        &id_of(SEED_C)
+    ));
+}
 
 #[test]
 fn a_correctly_signed_directory_is_valid() {
@@ -130,17 +181,16 @@ fn a_correctly_signed_directory_is_valid() {
 
 #[test]
 fn a_bad_signature_is_invalid() {
-    // Owner pubkey copied into a record signed by another key: fields are
+    // A's pubkey copied into a record signed by another key: fields are
     // structurally valid, the signature must fail.
     let other = keyset(SEED_B);
-    let mut state = unsigned(SEED_A, 1, vec![id_of(SEED_A)]);
+    let mut state = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     let payload = directory_state_payload(&state);
     let sig = other.sign(DIRECTORY_DOMAIN, &payload).unwrap();
     state.sig = hex_encode(&sig.to_bytes());
     assert!(!directory_is_valid(&state));
     assert_eq!(validate(&state, &[]), ValidateResult::Invalid);
 
-    // Empty and non-hex signatures.
     let mut empty_sig = directory(1);
     empty_sig.sig = String::new();
     assert!(!directory_is_valid(&empty_sig));
@@ -153,13 +203,13 @@ fn a_bad_signature_is_invalid() {
 fn tampering_with_any_signed_field_is_invalid() {
     let base = directory(1);
 
-    let mut changed_admins = base.clone();
-    changed_admins.admins = vec![id_of(SEED_B)];
-    assert!(!directory_is_valid(&changed_admins));
-
     let mut added_admin = base.clone();
     added_admin.admins.push(id_of(SEED_B));
     assert!(!directory_is_valid(&added_admin));
+
+    let mut removed_co_admin = base.clone();
+    removed_co_admin.admins = vec![ROOT_ADMIN_ID.to_string()];
+    assert!(!directory_is_valid(&removed_co_admin));
 
     let mut changed_default = base.clone();
     changed_default.timeline.default = ID_B.to_string();
@@ -188,17 +238,26 @@ fn tampering_with_any_signed_field_is_invalid() {
 
 #[test]
 fn non_empty_parameters_are_invalid() {
-    // The directory is a single instance: any parameters (even 32 bytes) are
-    // refused by both validate_state and update_state.
     let state = directory(1);
     assert_eq!(validate(&state, &[0u8; 32]), ValidateResult::Invalid);
     assert_eq!(validate(&state, &[1]), ValidateResult::Invalid);
     assert!(update(None, &[0u8; 32], vec![delta_of(&state)]).is_err());
+
+    // summarize_state / get_state_delta enforce the same rule.
+    assert!(
+        EnteiDirectoryContract::summarize_state(parameters(&[0u8; 32]), state_of(&state),).is_err()
+    );
+    assert!(EnteiDirectoryContract::get_state_delta(
+        parameters(&[0u8; 32]),
+        state_of(&state),
+        StateSummary::from(Vec::new()),
+    )
+    .is_err());
 }
 
 #[test]
 fn schema_version_must_be_one() {
-    let mut state = unsigned(SEED_A, 1, vec![id_of(SEED_A)]);
+    let mut state = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     state.schema_version = 2;
     let state = sign_with(SEED_A, state);
     assert!(!directory_is_valid(&state));
@@ -210,37 +269,80 @@ fn schema_version_must_be_one() {
 /* ------------------------------------------------------------------------ */
 
 #[test]
-fn admin_list_caps_are_enforced() {
-    // Empty admin list: never valid (state could never be updated).
-    let mut empty = unsigned(SEED_A, 1, Vec::new());
-    assert_eq!(empty.admins.len(), MIN_ADMINS - 1);
-    assert!(!directory_is_valid(&sign_with(SEED_A, empty.clone())));
-    empty.admins = vec![id_of(SEED_A)];
-    assert!(directory_is_valid(&sign_with(SEED_A, empty)));
+fn admin_list_rules_are_enforced() {
+    // Missing root admin: invalid.
+    let no_root = sign_with(SEED_A, unsigned(SEED_A, 1, vec![id_of(SEED_A)]));
+    assert!(!directory_is_valid(&no_root));
 
-    // Exactly MAX_ADMINS is fine; one more is refused.
-    let mut max = unsigned(SEED_A, 1, vec![id_of(SEED_A); MAX_ADMINS]);
-    assert!(directory_is_valid(&sign_with(SEED_A, max.clone())));
-    max.admins.push(id_of(SEED_B));
-    assert!(!directory_is_valid(&sign_with(SEED_A, max)));
+    // Empty admin list: invalid.
+    let empty = sign_with(SEED_A, unsigned(SEED_A, 1, Vec::new()));
+    assert_eq!(0, MIN_ADMINS - 1);
+    assert!(!directory_is_valid(&empty));
 
-    // Each admin must be a valid base58 32-byte identity id.
+    // Duplicates refused (even of root).
+    let dup_root = sign_with(
+        SEED_A,
+        unsigned(
+            SEED_A,
+            1,
+            vec![ROOT_ADMIN_ID.to_string(), ROOT_ADMIN_ID.to_string()],
+        ),
+    );
+    assert!(!directory_is_valid(&dup_root));
+    let dup_a = sign_with(
+        SEED_A,
+        unsigned(
+            SEED_A,
+            1,
+            vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A), id_of(SEED_A)],
+        ),
+    );
+    assert!(!directory_is_valid(&dup_a));
+
+    // Exactly MAX_ADMINS (root + distinct valid ids) is fine; one more is
+    // refused (even with all-distinct ids).
+    let mut eight: Vec<String> = vec![ROOT_ADMIN_ID.to_string()];
+    let mut n = 1u8;
+    while eight.len() < MAX_ADMINS {
+        let candidate = base58_encode(&[n; 32]);
+        if candidate != ROOT_ADMIN_ID && !eight.contains(&candidate) {
+            eight.push(candidate);
+        }
+        n = n.wrapping_add(1);
+    }
+    assert_eq!(eight.len(), MAX_ADMINS);
+    assert!(directory_is_valid(&sign_with(
+        SEED_A,
+        unsigned(SEED_A, 1, eight.clone()),
+    )));
+    let mut nine = eight;
+    nine.push(id_of(SEED_A));
+    assert!(!directory_is_valid(&sign_with(
+        SEED_A,
+        unsigned(SEED_A, 1, nine),
+    )));
+
+    // Each admin must be a valid base58 32-byte id.
     for bad in [
         String::new(),
         "not base58!".to_string(),
-        "abc".to_string(), // decodes to fewer than 32 bytes
-        "a".repeat(MAX_ID_BYTES + 1),
+        "abc".to_string(),
+        "a".repeat(MAX_ID_BYTES),
+        id_of(SEED_A) + "1",
     ] {
-        let mut state = unsigned(SEED_A, 1, vec![id_of(SEED_A), bad]);
-        assert!(!directory_is_valid(&sign_with(SEED_A, state.clone())));
-        state.admins = vec![id_of(SEED_A)];
-        assert!(directory_is_valid(&sign_with(SEED_A, state)));
+        let state = sign_with(
+            SEED_A,
+            unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), bad]),
+        );
+        assert!(!directory_is_valid(&state));
     }
 }
 
 #[test]
 fn field_caps_are_enforced() {
-    let admins = vec![id_of(SEED_A)];
+    let admins = vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)];
+    assert_eq!(base58_decode(ID_A).map(|b| b.len()), Some(32));
+    assert_eq!(base58_decode(ID_B).map(|b| b.len()), Some(32));
 
     let mut empty_default = unsigned(SEED_A, 1, admins.clone());
     empty_default.timeline.default = String::new();
@@ -254,11 +356,15 @@ fn field_caps_are_enforced() {
     non_base58.timeline.default = "not base58!".to_string();
     assert!(!directory_is_valid(&sign_with(SEED_A, non_base58)));
 
+    // base58 but not a 32-byte id (LOW fix: id must decode to 32 bytes).
+    let mut short_id = unsigned(SEED_A, 1, admins.clone());
+    short_id.timeline.default = "abc".to_string();
+    assert!(!directory_is_valid(&sign_with(SEED_A, short_id)));
+
     let mut too_many_shards = unsigned(SEED_A, 1, admins.clone());
     too_many_shards.timeline.shards = vec![ID_A.to_string(); MAX_TIMELINE_IDS + 1];
     assert!(!directory_is_valid(&sign_with(SEED_A, too_many_shards)));
 
-    // Exactly at the cap is fine.
     let mut max_shards = unsigned(SEED_A, 1, admins.clone());
     max_shards.timeline.shards = vec![ID_A.to_string(); MAX_TIMELINE_IDS];
     assert!(directory_is_valid(&sign_with(SEED_A, max_shards)));
@@ -279,7 +385,7 @@ fn field_caps_are_enforced() {
     long_presence.presence.code = "a".repeat(MAX_ID_BYTES + 1);
     assert!(!directory_is_valid(&sign_with(SEED_A, long_presence)));
 
-    let mut version_zero = unsigned(SEED_A, 0, vec![id_of(SEED_A)]);
+    let mut version_zero = unsigned(SEED_A, 0, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     assert!(!directory_is_valid(&sign_with(
         SEED_A,
         version_zero.clone()
@@ -287,68 +393,87 @@ fn field_caps_are_enforced() {
     version_zero.version = 1;
     assert!(directory_is_valid(&sign_with(SEED_A, version_zero)));
 
-    // Bibliographic caps on pubkey/sig hex keep their constants pinned.
     assert!(MAX_PUBKEY_HEX_BYTES < MAX_SIG_HEX_BYTES);
 }
 
 #[test]
-fn a_state_over_the_byte_cap_is_rejected() {
-    // 8 admins (44 chars) + 64 shards + 64 retired of 128 chars each: the
-    // ids alone are > 16 KiB, before JSON punctuation.
-    let long = "a".repeat(MAX_ID_BYTES);
-    let mut big = unsigned(SEED_A, 1, (0..MAX_ADMINS).map(|_| id_of(SEED_A)).collect());
-    big.timeline.shards = vec![long.clone(); MAX_TIMELINE_IDS];
-    big.timeline.retired = vec![long; MAX_TIMELINE_IDS];
-    let big = sign_with(SEED_A, big);
-    assert!(serde_json::to_vec(&big).unwrap().len() > MAX_STATE_BYTES);
-    assert!(directory_is_valid(&big), "fields alone are within caps");
-    assert_eq!(validate(&big, &[]), ValidateResult::Invalid);
-    assert!(update(None, &[], vec![delta_of(&big)]).is_err());
-}
-
-/* ------------------------------------------------------------------------ */
-/* Updates (first-writer + admins, last-write-wins)                         */
-/* ------------------------------------------------------------------------ */
-
-#[test]
-fn the_first_publish_is_accepted_from_any_signer_who_lists_itself() {
-    // Signer A, admins = [A].
-    let state_a = directory(1);
-    let out = update(None, &[], vec![delta_of(&state_a)]).expect("first publish must be accepted");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
-    assert_eq!(parsed, state_a);
-
-    // Signer B, admins = [A, B]: signer included, other admins free.
-    let state_b = sign_with(
-        SEED_B,
-        unsigned(SEED_B, 1, vec![id_of(SEED_A), id_of(SEED_B)]),
+fn oversized_raw_state_and_payloads_are_rejected_before_parsing() {
+    // Validate: raw state bytes over 16 KiB are refused before serde.
+    let mut raw = serde_json::to_vec(&directory(1)).unwrap();
+    raw.pop(); // remove '}'
+    raw.extend_from_slice(b",\"pad\":\"");
+    let pad = MAX_STATE_BYTES + 1 - raw.len() - 2;
+    raw.extend(std::iter::repeat(b'x').take(pad));
+    raw.extend_from_slice(b"\"}");
+    assert!(raw.len() > MAX_STATE_BYTES);
+    assert_eq!(
+        EnteiDirectoryContract::validate_state(
+            parameters(&[]),
+            State::from(raw.clone()),
+            RelatedContracts::new(),
+        )
+        .expect("validate_state must not error"),
+        ValidateResult::Invalid
     );
-    let out = update(None, &[], vec![delta_of(&state_b)]).expect("first publish must be accepted");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
-    assert_eq!(parsed, state_b);
+    // Update: oversized raw payload refused before parse (not even valid JSON).
+    let junk = vec![b'{'; MAX_STATE_BYTES + 1];
+    assert!(update(
+        None,
+        &[],
+        vec![UpdateData::Delta(StateDelta::from(junk.clone()))]
+    )
+    .is_err());
+    assert!(update(None, &[], vec![UpdateData::State(State::from(junk))]).is_err());
+
+    // A max-fields valid state still fits under the byte cap.
+    let big = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
+    let mut big = big;
+    big.timeline.shards = vec![ID_A.to_string(); MAX_TIMELINE_IDS];
+    big.timeline.retired = vec![ID_A.to_string(); MAX_TIMELINE_IDS];
+    let big = sign_with(SEED_A, big);
+    assert!(directory_is_valid(&big));
+    assert!(serde_json::to_vec(&big).unwrap().len() <= MAX_STATE_BYTES);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Updates (root first publish + admins, last-write-wins)                   */
+/* ------------------------------------------------------------------------ */
+
 #[test]
-fn a_first_publish_whose_signer_is_not_in_admins_is_rejected() {
-    let state = sign_with(SEED_B, unsigned(SEED_B, 1, vec![id_of(SEED_A)]));
-    assert!(directory_is_valid(&state), "structurally + signature valid");
+fn a_non_root_first_publish_is_rejected() {
+    // A's state is structurally + signature valid, but the first publish must
+    // be signed by the pinned ROOT_ADMIN_ID.
+    let state = directory(1);
+    assert!(directory_is_valid(&state));
     assert!(update(None, &[], vec![delta_of(&state)]).is_err());
+    // Even a state listing root in admins (signed by A) cannot seed.
+    assert!(update(
+        None,
+        &[],
+        vec![delta_of(&sign_with(
+            SEED_B,
+            unsigned(SEED_B, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_B)]),
+        ))]
+    )
+    .is_err());
+    // Root itself is authorized by the rule (signature layer separately).
+    assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID));
 }
 
 #[test]
 fn an_admin_can_update_and_the_version_must_strictly_increase() {
-    let first = directory(1);
-    let mut second_unsigned = unsigned(SEED_A, 2, vec![id_of(SEED_A)]);
+    let first = directory(1); // admins = [ROOT, A], signed by A
+    let mut second_unsigned = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     second_unsigned.timeline.default = ID_B.to_string();
     let second = sign_with(SEED_A, second_unsigned);
     let out = update(Some(&first), &[], vec![delta_of(&second)])
-        .expect("an admin update must be accepted");
+        .expect("a listed admin update must be accepted");
     let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
     assert_eq!(parsed, second);
 
     // Equal version (same or different body) is refused.
     let current = directory(2);
-    let mut fork_unsigned = unsigned(SEED_A, 2, vec![id_of(SEED_A)]);
+    let mut fork_unsigned = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     fork_unsigned.timeline.default = ID_B.to_string();
     let fork = sign_with(SEED_A, fork_unsigned);
     assert!(update(Some(&current), &[], vec![delta_of(&fork)]).is_err());
@@ -360,81 +485,67 @@ fn an_admin_can_update_and_the_version_must_strictly_increase() {
 
 #[test]
 fn a_non_admin_is_rejected() {
-    let current = directory(1); // admins = [A]
-                                // B tries to take over (listing itself), version 2.
-    let takeover = sign_with(SEED_B, unsigned(SEED_B, 2, vec![id_of(SEED_B)]));
+    let current = directory(1); // admins = [ROOT, A]
+
+    // B tries to take over (listing itself + root), version 2.
+    let takeover = sign_with(
+        SEED_B,
+        unsigned(SEED_B, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_B)]),
+    );
     assert!(update(Some(&current), &[], vec![delta_of(&takeover)]).is_err());
-    // B also fails if it keeps A in admins.
+
+    // B keeps A in admins: still not an admin.
     let polite = sign_with(
         SEED_B,
-        unsigned(SEED_B, 2, vec![id_of(SEED_A), id_of(SEED_B)]),
+        unsigned(
+            SEED_B,
+            2,
+            vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A), id_of(SEED_B)],
+        ),
     );
     assert!(update(Some(&current), &[], vec![delta_of(&polite)]).is_err());
-    // Unchanged state from a non-admin is refused as well.
-    let plain = sign_with(SEED_B, unsigned(SEED_B, 1, vec![id_of(SEED_A)]));
-    assert!(update(None, &[], vec![delta_of(&plain)]).is_err());
 }
 
 #[test]
-fn admins_can_be_swapped_and_self_removal_is_allowed() {
-    let current = directory(1); // admins = [A], signed by A
+fn admins_can_be_added_and_removed_but_root_can_never_be_removed() {
+    let current = directory(1); // admins = [ROOT, A], signed by A
 
-    // A hands over to B and removes itself in the same update.
-    let handover = sign_with(SEED_B, unsigned(SEED_B, 2, vec![id_of(SEED_B)]));
-    // ...signed by B is NOT allowed yet (B is not in current.admins).
-    assert!(update(Some(&current), &[], vec![delta_of(&handover)]).is_err());
+    // A adds C: accepted.
+    let add_c = sign_with(
+        SEED_A,
+        unsigned(
+            SEED_A,
+            2,
+            vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A), id_of(SEED_C)],
+        ),
+    );
+    let out =
+        update(Some(&current), &[], vec![delta_of(&add_c)]).expect("admin may add another admin");
+    let stored2: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    assert_eq!(stored2.admins.len(), 3);
 
-    // A signs the handover to admins = [B].
-    let handover_by_a = {
-        let mut s = unsigned(SEED_A, 2, vec![id_of(SEED_B)]);
-        s.sig = String::new();
-        sign_with(SEED_A, s)
-    };
-    let out = update(Some(&current), &[], vec![delta_of(&handover_by_a)])
-        .expect("admin may rotate the admin set");
-    let stored: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
-    assert_eq!(stored.admins, vec![id_of(SEED_B)]);
+    // C (new admin) can now update and remove itself + A (keeping root).
+    let c_updates = sign_with(SEED_C, unsigned(SEED_C, 3, vec![ROOT_ADMIN_ID.to_string()]));
+    let out = update(Some(&stored2), &[], vec![delta_of(&c_updates)])
+        .expect("a listed admin may rotate other admins");
+    let stored3: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    assert_eq!(stored3.admins, vec![ROOT_ADMIN_ID.to_string()]);
 
     // A is no longer admin: refused.
-    let by_a = sign_with(SEED_A, unsigned(SEED_A, 3, vec![id_of(SEED_A)]));
-    assert!(update(Some(&stored), &[], vec![delta_of(&by_a)]).is_err());
-
-    // B is admin: accepted, and B can add C alongside itself.
-    let by_b = sign_with(
-        SEED_B,
-        unsigned(SEED_B, 3, vec![id_of(SEED_B), id_of(SEED_C)]),
+    let by_a = sign_with(
+        SEED_A,
+        unsigned(SEED_A, 4, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]),
     );
-    let out = update(Some(&stored), &[], vec![delta_of(&by_b)]).expect("the new admin may update");
-    let stored2: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
-    assert_eq!(stored2.admins, vec![id_of(SEED_B), id_of(SEED_C)]);
+    assert!(update(Some(&stored3), &[], vec![delta_of(&by_a)]).is_err());
 
-    // C is admin now: accepted.
-    let by_c = sign_with(
-        SEED_C,
-        unsigned(SEED_C, 4, vec![id_of(SEED_B), id_of(SEED_C)]),
-    );
-    update(Some(&stored2), &[], vec![delta_of(&by_c)]).expect("a listed co-admin may update");
-}
-
-#[test]
-fn a_single_update_can_publish_and_then_update_by_an_admin() {
-    // The admin check is against the state being replaced: with no stored
-    // state the first candidate only needs to list its signer; the second
-    // candidate is checked against the first candidate's admins.
-    let first = directory(1); // signer A, admins [A]
-    let second = {
-        let mut s = unsigned(SEED_A, 2, vec![id_of(SEED_A)]);
-        s.timeline.default = ID_B.to_string();
-        sign_with(SEED_A, s)
-    };
-    let out = update(None, &[], vec![delta_of(&first), delta_of(&second)])
-        .expect("publish + admin update in one delta must be accepted");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
-    assert_eq!(parsed, second);
-
-    // A second candidate from a non-admin of the first is still refused.
-    let foreign = sign_with(SEED_B, unsigned(SEED_B, 2, vec![id_of(SEED_B)]));
-    assert!(update(None, &[], vec![delta_of(&first), delta_of(&foreign)]).is_err());
+    // Nobody can drop root: the candidate fails the fields check (and would
+    // also fail administration, since it is invalid on its own).
+    let drop_root = sign_with(SEED_C, unsigned(SEED_C, 4, vec![id_of(SEED_C)]));
+    assert!(!directory_is_valid(&drop_root));
+    assert!(update(Some(&stored3), &[], vec![delta_of(&drop_root)]).is_err());
+    let drop_root_by_a = sign_with(SEED_A, unsigned(SEED_A, 4, vec![id_of(SEED_A)]));
+    assert!(!directory_is_valid(&drop_root_by_a));
+    assert!(update(Some(&current), &[], vec![delta_of(&drop_root_by_a)]).is_err());
 }
 
 #[test]
@@ -445,7 +556,7 @@ fn a_tampered_delta_is_rejected() {
     tampered.presence.code = ID_A.to_string();
     assert!(update(Some(&current), &[], vec![delta_of(&tampered)]).is_err());
 
-    let mut bad_admin = unsigned(SEED_A, 2, vec![id_of(SEED_A)]);
+    let mut bad_admin = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     bad_admin.admins.push("bad".to_string());
     let bad_admin = sign_with(SEED_A, bad_admin);
     assert!(update(Some(&current), &[], vec![delta_of(&bad_admin)]).is_err());
@@ -571,8 +682,6 @@ fn the_signing_payload_is_length_prefixed_and_order_sensitive() {
             state.updated_at,
         )
     );
-    // Swapping shards vs retired must change the payload (each list carries
-    // its own count, so the two lists can never be confused).
     let swapped = directory_signing_payload(
         &state.admins,
         &state.timeline.default,
@@ -583,7 +692,6 @@ fn the_signing_payload_is_length_prefixed_and_order_sensitive() {
         state.updated_at,
     );
     assert_ne!(directory_state_payload(&state), swapped);
-    // Changing the admin list changes the payload.
     let mut admins = state.admins.clone();
     admins.push(id_of(SEED_B));
     let other_admins = directory_signing_payload(
@@ -596,7 +704,6 @@ fn the_signing_payload_is_length_prefixed_and_order_sensitive() {
         state.updated_at,
     );
     assert_ne!(directory_state_payload(&state), other_admins);
-    // Domain is fixed.
     assert_eq!(DIRECTORY_DOMAIN, b"entei directory v1");
     assert_eq!(AUTHOR_DOMAIN, b"entei identity v1");
 }
@@ -614,8 +721,6 @@ fn the_instance_id_is_blake3_of_code_hash_and_parameters_in_base58() {
 
 #[test]
 fn the_wasm_artifact_derives_the_documented_root_instance_id() {
-    // Pinned so a WASM rebuild that is not reflected in wasm/README.md (and
-    // later in src-tauri's host key) fails loudly.
     let bytes = include_bytes!("../wasm/entei_directory_contract.wasm");
     assert_eq!(
         &bytes[..4],
@@ -625,7 +730,7 @@ fn the_wasm_artifact_derives_the_documented_root_instance_id() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         directory_instance_id(&code_hash[..], &[]),
-        "FLtKm2HFtY5aMnwHcKmwLAAayn1DFNKpcqPHeEogNwSW"
+        "AjdDb392FCcBdfCkTr6st9pHe9r2nwc5MuP3M2pC82bp"
     );
 }
 
