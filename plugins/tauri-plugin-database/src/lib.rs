@@ -203,6 +203,75 @@ async fn db_get_freenet_profile_avatars(
         .map_err(|e| e.to_string()))
 }
 
+// --- Local activity record (docs FREENET_ACTIVITY_AND_DECAY.md §2.3) -------
+
+#[tauri::command]
+async fn db_record_timeline_view(
+    state: State<'_, DbState>,
+    post_id: String,
+) -> Result<TimelineViewRow, String> {
+    with_db!(state, |conn| store::record_timeline_view(conn, &post_id)
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_list_timeline_views(
+    state: State<'_, DbState>,
+) -> Result<Vec<TimelineViewRow>, String> {
+    with_db!(state, |conn| store::list_timeline_views(conn).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_record_reaction(
+    state: State<'_, DbState>,
+    target_wire_id: String,
+    kind: String,
+    direction: String,
+    author_id: Option<String>,
+    created_at: i64,
+) -> Result<TimelineReactionRow, String> {
+    with_db!(state, |conn| store::record_reaction(
+        conn,
+        &target_wire_id,
+        &kind,
+        &direction,
+        author_id.as_deref(),
+        created_at
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_list_reactions(
+    state: State<'_, DbState>,
+    limit: Option<u32>,
+) -> Result<Vec<TimelineReactionRow>, String> {
+    with_db!(state, |conn| store::list_reactions(conn, limit).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_upsert_wire_id_map(
+    state: State<'_, DbState>,
+    local_id: String,
+    wire_id: String,
+    author_id: Option<String>,
+) -> Result<WireIdMapRow, String> {
+    with_db!(state, |conn| store::upsert_wire_id_map(
+        conn,
+        &local_id,
+        &wire_id,
+        author_id.as_deref()
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_get_wire_id_map(
+    state: State<'_, DbState>,
+) -> Result<Vec<WireIdMapRow>, String> {
+    with_db!(state, |conn| store::get_wire_id_map(conn).map_err(|e| e.to_string()))
+}
+
 // --- Migration -------------------------------------------------------------
 
 #[tauri::command]
@@ -238,6 +307,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             db_get_freenet_profiles,
             db_upsert_freenet_profile,
             db_get_freenet_profile_avatars,
+            db_record_timeline_view,
+            db_list_timeline_views,
+            db_record_reaction,
+            db_list_reactions,
+            db_upsert_wire_id_map,
+            db_get_wire_id_map,
             db_migrate_v1
         ])
         .setup(|app, _api| {

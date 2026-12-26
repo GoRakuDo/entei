@@ -20,6 +20,12 @@ Default permissions for the database plugin: embedded SQLite persistence for tim
 - `allow-db-get-freenet-profiles`
 - `allow-db-upsert-freenet-profile`
 - `allow-db-get-freenet-profile-avatars`
+- `allow-db-record-timeline-view`
+- `allow-db-list-timeline-views`
+- `allow-db-record-reaction`
+- `allow-db-list-reactions`
+- `allow-db-upsert-wire-id-map`
+- `allow-db-get-wire-id-map`
 - `allow-db-migrate-v1`
 
 ## Permission Table
@@ -242,6 +248,32 @@ Denies the db_get_watch_sessions command without any pre-configured scope.
 <tr>
 <td>
 
+`database:allow-db-get-wire-id-map`
+
+</td>
+<td>
+
+Enables the db_get_wire_id_map command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-get-wire-id-map`
+
+</td>
+<td>
+
+Denies the db_get_wire_id_map command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `database:allow-db-kv-get`
 
 </td>
@@ -294,6 +326,58 @@ Denies the db_kv_set command without any pre-configured scope.
 <tr>
 <td>
 
+`database:allow-db-list-reactions`
+
+</td>
+<td>
+
+Enables the db_list_reactions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-list-reactions`
+
+</td>
+<td>
+
+Denies the db_list_reactions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-list-timeline-views`
+
+</td>
+<td>
+
+Enables the db_list_timeline_views command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-list-timeline-views`
+
+</td>
+<td>
+
+Denies the db_list_timeline_views command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `database:allow-db-migrate-v1`
 
 </td>
@@ -313,6 +397,58 @@ Enables the db_migrate_v1 command without any pre-configured scope.
 <td>
 
 Denies the db_migrate_v1 command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-record-reaction`
+
+</td>
+<td>
+
+Enables the db_record_reaction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-record-reaction`
+
+</td>
+<td>
+
+Denies the db_record_reaction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-record-timeline-view`
+
+</td>
+<td>
+
+Enables the db_record_timeline_view command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-record-timeline-view`
+
+</td>
+<td>
+
+Denies the db_record_timeline_view command without any pre-configured scope.
 
 </td>
 </tr>
@@ -469,6 +605,32 @@ Enables the db_upsert_watch_history command without any pre-configured scope.
 <td>
 
 Denies the db_upsert_watch_history command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-upsert-wire-id-map`
+
+</td>
+<td>
+
+Enables the db_upsert_wire_id_map command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-upsert-wire-id-map`
+
+</td>
+<td>
+
+Denies the db_upsert_wire_id_map command without any pre-configured scope.
 
 </td>
 </tr>

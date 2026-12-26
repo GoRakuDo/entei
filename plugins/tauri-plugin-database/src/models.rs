@@ -225,6 +225,44 @@ pub struct FreenetProfileInput {
     pub fetched_at: i64,
 }
 
+/// One locally recorded view of a post (docs `FREENET_ACTIVITY_AND_DECAY.md`
+/// §2.3). Local-only: nothing is ever pruned here, and only ID + timestamps are
+/// stored (no body text).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineViewRow {
+    pub post_id: String,
+    pub first_viewed_at: i64,
+    pub last_viewed_at: i64,
+}
+
+/// One locally recorded like/comment, given or received (§2.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineReactionRow {
+    /// Row id, generated Rust-side by `db_record_reaction`.
+    pub id: String,
+    /// Contract-side record id this reaction targets.
+    pub target_wire_id: String,
+    /// `like` or `comment` (enforced by a CHECK constraint).
+    pub kind: String,
+    /// `given` or `received` (enforced by a CHECK constraint).
+    pub direction: String,
+    /// The other party's author id, when known.
+    pub author_id: Option<String>,
+    pub created_at: i64,
+}
+
+/// One row of the local-id ↔ wire-id correspondence table (§2.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireIdMapRow {
+    pub local_id: String,
+    pub wire_id: String,
+    pub author_id: Option<String>,
+    pub updated_at: i64,
+}
+
 /// Batch payload for the one-shot `db_migrate_v1` import.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

@@ -19,5 +19,11 @@ permissions = [
   "allow-db-get-freenet-profiles",
   "allow-db-upsert-freenet-profile",
   "allow-db-get-freenet-profile-avatars",
+  "allow-db-record-timeline-view",
+  "allow-db-list-timeline-views",
+  "allow-db-record-reaction",
+  "allow-db-list-reactions",
+  "allow-db-upsert-wire-id-map",
+  "allow-db-get-wire-id-map",
   "allow-db-migrate-v1",
 ]

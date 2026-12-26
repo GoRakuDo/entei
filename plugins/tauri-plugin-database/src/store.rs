@@ -95,6 +95,32 @@ CREATE TABLE IF NOT EXISTS freenet_profiles (
     avatar BLOB,
     fetched_at INTEGER NOT NULL
 );
+
+-- Local activity record (docs FREENET_ACTIVITY_AND_DECAY.md §2.3): nothing is
+-- ever pruned locally, only the network claim stops. New tables rather than
+-- columns on existing ones because there is no ALTER migration path.
+CREATE TABLE IF NOT EXISTS timeline_views (
+    post_id TEXT PRIMARY KEY,
+    first_viewed_at INTEGER NOT NULL,
+    last_viewed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS timeline_reactions (
+    id TEXT PRIMARY KEY,
+    target_wire_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('like','comment')),
+    direction TEXT NOT NULL CHECK(direction IN ('given','received')),
+    author_id TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_timeline_reactions_created ON timeline_reactions(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS wire_id_map (
+    local_id TEXT PRIMARY KEY,
+    wire_id TEXT NOT NULL UNIQUE,
+    author_id TEXT,
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 /// Open (creating if needed) the on-disk database at `path`, enabling WAL and
@@ -135,12 +161,19 @@ fn now_ms() -> i64 {
 }
 
 /// Generate a reasonably unique id without pulling in `uuid`.
+///
+/// The monotonic counter matters for tight loops (bulk reaction recording):
+/// two calls inside the same clock tick would otherwise mint the same id and
+/// hit the `PRIMARY KEY` constraint.
 fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{prefix}_{nanos}")
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{nanos}_{seq}")
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +726,145 @@ pub fn kv_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()>
         params![key, value, now],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Local activity record (docs FREENET_ACTIVITY_AND_DECAY.md §2.3)
+// ---------------------------------------------------------------------------
+
+/// Record that a post was viewed. `first_viewed_at` is set once and never
+/// rewritten — only `last_viewed_at` moves on a repeat view.
+pub fn record_timeline_view(conn: &Connection, post_id: &str) -> rusqlite::Result<TimelineViewRow> {
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO timeline_views (post_id, first_viewed_at, last_viewed_at) \
+         VALUES (?1, ?2, ?2) \
+         ON CONFLICT(post_id) DO UPDATE SET last_viewed_at = excluded.last_viewed_at",
+        params![post_id, now],
+    )?;
+    conn.query_row(
+        "SELECT post_id, first_viewed_at, last_viewed_at FROM timeline_views WHERE post_id = ?1",
+        params![post_id],
+        row_to_timeline_view,
+    )
+}
+
+fn row_to_timeline_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineViewRow> {
+    Ok(TimelineViewRow {
+        post_id: row.get(0)?,
+        first_viewed_at: row.get(1)?,
+        last_viewed_at: row.get(2)?,
+    })
+}
+
+/// Every viewed post, most recently viewed first.
+pub fn list_timeline_views(conn: &Connection) -> rusqlite::Result<Vec<TimelineViewRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT post_id, first_viewed_at, last_viewed_at FROM timeline_views \
+         ORDER BY last_viewed_at DESC, post_id",
+    )?;
+    let rows = stmt.query_map([], row_to_timeline_view)?;
+    rows.collect()
+}
+
+/// Record a like/comment given or received. The row id is minted here so the
+/// client only supplies what it observed (ID · time · kind, never body text).
+pub fn record_reaction(
+    conn: &Connection,
+    target_wire_id: &str,
+    kind: &str,
+    direction: &str,
+    author_id: Option<&str>,
+    created_at: i64,
+) -> rusqlite::Result<TimelineReactionRow> {
+    let id = new_id("react");
+    conn.execute(
+        "INSERT INTO timeline_reactions (id, target_wire_id, kind, direction, author_id, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, target_wire_id, kind, direction, author_id, created_at],
+    )?;
+    conn.query_row(
+        "SELECT id, target_wire_id, kind, direction, author_id, created_at \
+         FROM timeline_reactions WHERE id = ?1",
+        params![id],
+        row_to_reaction,
+    )
+}
+
+fn row_to_reaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineReactionRow> {
+    Ok(TimelineReactionRow {
+        id: row.get(0)?,
+        target_wire_id: row.get(1)?,
+        kind: row.get(2)?,
+        direction: row.get(3)?,
+        author_id: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+/// Most recent reactions first. `limit` defaults to 100 and is clamped to 1..=1000.
+pub fn list_reactions(
+    conn: &Connection,
+    limit: Option<u32>,
+) -> rusqlite::Result<Vec<TimelineReactionRow>> {
+    let limit = limit.unwrap_or(100).clamp(1, 1000) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT id, target_wire_id, kind, direction, author_id, created_at \
+         FROM timeline_reactions ORDER BY created_at DESC, id LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit], row_to_reaction)?;
+    rows.collect()
+}
+
+fn row_to_wire_id_map(row: &rusqlite::Row<'_>) -> rusqlite::Result<WireIdMapRow> {
+    Ok(WireIdMapRow {
+        local_id: row.get(0)?,
+        wire_id: row.get(1)?,
+        author_id: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
+/// Bind a local id to its contract wire id. `local_id` is the key; `wire_id` is
+/// UNIQUE, so binding a wire id already owned by another local id fails fast
+/// instead of silently stealing the 1:1 pairing.
+pub fn upsert_wire_id_map(
+    conn: &Connection,
+    local_id: &str,
+    wire_id: &str,
+    author_id: Option<&str>,
+) -> rusqlite::Result<WireIdMapRow> {
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO wire_id_map (local_id, wire_id, author_id, updated_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(local_id) DO UPDATE SET \
+           wire_id=excluded.wire_id, author_id=excluded.author_id, updated_at=excluded.updated_at",
+        params![local_id, wire_id, author_id, now],
+    )?;
+    get_wire_id_map_row(conn, local_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+fn get_wire_id_map_row(
+    conn: &Connection,
+    local_id: &str,
+) -> rusqlite::Result<Option<WireIdMapRow>> {
+    conn.query_row(
+        "SELECT local_id, wire_id, author_id, updated_at FROM wire_id_map WHERE local_id = ?1",
+        params![local_id],
+        row_to_wire_id_map,
+    )
+    .optional()
+}
+
+/// The whole local-id ↔ wire-id correspondence table.
+pub fn get_wire_id_map(conn: &Connection) -> rusqlite::Result<Vec<WireIdMapRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT local_id, wire_id, author_id, updated_at FROM wire_id_map \
+         ORDER BY updated_at DESC, local_id",
+    )?;
+    let rows = stmt.query_map([], row_to_wire_id_map)?;
+    rows.collect()
 }
 
 // ---------------------------------------------------------------------------

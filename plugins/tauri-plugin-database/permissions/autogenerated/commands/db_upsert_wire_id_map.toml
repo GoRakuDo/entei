@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-upsert-wire-id-map"
+description = "Enables the db_upsert_wire_id_map command without any pre-configured scope."
+commands.allow = ["db_upsert_wire_id_map"]
+
+[[permission]]
+identifier = "deny-db-upsert-wire-id-map"
+description = "Denies the db_upsert_wire_id_map command without any pre-configured scope."
+commands.deny = ["db_upsert_wire_id_map"]

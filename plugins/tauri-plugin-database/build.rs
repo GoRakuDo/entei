@@ -15,6 +15,12 @@ const COMMANDS: &[&str] = &[
     "db_get_freenet_profiles",
     "db_upsert_freenet_profile",
     "db_get_freenet_profile_avatars",
+    "db_record_timeline_view",
+    "db_list_timeline_views",
+    "db_record_reaction",
+    "db_list_reactions",
+    "db_upsert_wire_id_map",
+    "db_get_wire_id_map",
     "db_migrate_v1",
 ];
 

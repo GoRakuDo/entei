@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-record-reaction"
+description = "Enables the db_record_reaction command without any pre-configured scope."
+commands.allow = ["db_record_reaction"]
+
+[[permission]]
+identifier = "deny-db-record-reaction"
+description = "Denies the db_record_reaction command without any pre-configured scope."
+commands.deny = ["db_record_reaction"]
