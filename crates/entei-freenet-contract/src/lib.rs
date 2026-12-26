@@ -232,8 +232,9 @@ pub struct ReplyToCopy {
 /// One timeline record (post, reply, or like), exactly as it travels.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TimelineRecord {
-    /// Canonical id: hex blake3 of `canonical_record_id(kind, author,
-    /// created_at, parent, message)` — 64 lowercase hex chars.
+    /// Canonical id: hex blake3 of `canonical_record_id` over the full signed
+    /// payload (kind, author, name, handle, message, created_at, parent,
+    /// reply_to_copy) — 64 lowercase hex chars.
     pub id: String,
     pub kind: RecordKind,
     /// Base58 `key_set_id(AUTHOR_DOMAIN, keys)`. Recomputed from `pubkey`.
@@ -589,7 +590,8 @@ fn parent_is_valid_for(record: &TimelineRecord, parent: &str) -> bool {
 ///      with valid shape;
 ///    - `like`: parent = 64-lower-hex id != own id, `message == "like"`, no
 ///      `reply_to_copy`;
-/// 3. `id == canonical_record_id(kind, author, created_at, parent, message)`;
+/// 3. `id == canonical_record_id(kind, author, name, handle, message,
+///    created_at, parent, reply_to_copy)`;
 /// 4. `pubkey` decodes canonically and `author == base58(key_set_id(...))`;
 /// 5. `sig` decodes canonically and `verify_exact(REQUIRED_ALGS,
 ///    RECORD_DOMAIN, record_signing_payload(record), sigs)` passes.
