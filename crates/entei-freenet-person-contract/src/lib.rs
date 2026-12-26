@@ -461,11 +461,39 @@ pub fn identity_id_for_keys(keys: &VerifyingKeySet) -> Option<[u8; 32]> {
     key_set_id(AUTHOR_DOMAIN, keys).ok()
 }
 
-fn post_fields_are_valid(post: &BundlePost) -> bool {
+/// The `author` string for a verifying-key set: base58 of
+/// `key_set_id(b"entei identity v1", keys)`.
+pub fn author_id_for_keys(keys: &VerifyingKeySet) -> Option<String> {
+    key_set_id(AUTHOR_DOMAIN, keys).ok().map(|id| base58_encode(&id))
+}
+
+fn decode_canonical_pubkey(pubkey: &str) -> Option<VerifyingKeySet> {
+    let bytes = hex_decode(pubkey)?;
+    let keys = VerifyingKeySet::from_bytes(&bytes).ok()?;
+    if hex_encode(&keys.to_bytes()) != pubkey {
+        return None;
+    }
+    Some(keys)
+}
+
+fn decode_canonical_sig(sig: &str) -> Option<SignatureSet> {
+    let bytes = hex_decode(sig)?;
+    let sigs = SignatureSet::from_bytes(&bytes).ok()?;
+    if hex_encode(&sigs.to_bytes()) != sig {
+        return None;
+    }
+    Some(sigs)
+}
+
+/// MIME types allowed for a shared avatar. `avatar` and `avatar_mime` must agree
+/// (`None` ⇔ empty mime, `Some` ⇒ one of these), fail-closed.
+pub const ALLOWED_AVATAR_MIMES: &[&str] = &["image/webp", "image/png", "image/jpeg"];
+
+fn post_fields_are_valid(post: &BundlePost, owner: &str) -> bool {
     if !is_canonical_post_id_hex(&post.id) {
         return false;
     }
-    if post.author.trim().is_empty() || post.author.len() > MAX_AUTHOR_BYTES {
+    if post.author != owner {
         return false;
     }
     if post.handle.trim().is_empty() || post.handle.len() > MAX_HANDLE_BYTES {
@@ -478,6 +506,16 @@ fn post_fields_are_valid(post: &BundlePost) -> bool {
         return false;
     }
     if post.sig.is_empty() || post.sig.len() > MAX_SIG_HEX_BYTES {
+        return false;
+    }
+    // Same canonical decoding the timeline v3 contract applies to a post.
+    let Some(keys) = decode_canonical_pubkey(&post.pubkey) else {
+        return false;
+    };
+    if author_id_for_keys(&keys).as_deref() != Some(post.author.as_str()) {
+        return false;
+    }
+    if decode_canonical_sig(&post.sig).is_none() {
         return false;
     }
     match post.parent.as_deref() {
@@ -530,30 +568,59 @@ pub fn bundle_fields_are_valid(state: &PersonBundleState, parameters: &[u8]) -> 
     if state.profile.avatar_mime.len() > MAX_AVATAR_MIME_BYTES {
         return false;
     }
-    if let Some(avatar) = state.profile.avatar.as_deref() {
-        if avatar.len() > MAX_AVATAR_B64_BYTES {
-            return false;
+    match state.profile.avatar.as_deref() {
+        None => {
+            // No avatar: the mime must be empty (fail-closed on a stale mime).
+            if !state.profile.avatar_mime.is_empty() {
+                return false;
+            }
         }
-        let Some(bytes) = base64_decode(avatar) else {
-            return false;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
-            return false;
+        Some(avatar) => {
+            if !ALLOWED_AVATAR_MIMES.contains(&state.profile.avatar_mime.as_str()) {
+                return false;
+            }
+            if avatar.len() > MAX_AVATAR_B64_BYTES {
+                return false;
+            }
+            let Some(bytes) = base64_decode(avatar) else {
+                return false;
+            };
+            if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+                return false;
+            }
         }
     }
     if state.likes.liked_post_ids.len() > MAX_LIKES_PER_SET {
         return false;
     }
+    // Strictly ascending == sorted + unique (same canonical form as the
+    // timeline v3 LikeSet); each id is a 64-lowercase-hex canonical post id.
+    let mut previous_like: Option<&str> = None;
     for id in &state.likes.liked_post_ids {
         if !is_canonical_post_id_hex(id) {
             return false;
         }
+        if let Some(prev) = previous_like {
+            if prev >= id.as_str() {
+                return false;
+            }
+        }
+        previous_like = Some(id.as_str());
     }
     if state.posts.len() > MAX_POSTS {
         return false;
     }
-    if !state.posts.iter().all(post_fields_are_valid) {
-        return false;
+    // Every post must belong to this owner, have a unique id, and pass the
+    // post-level caps/canonical checks.
+    let owner = base58_encode(parameters);
+    let mut seen_post_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for post in &state.posts {
+        if !seen_post_ids.insert(post.id.as_str()) {
+            return false;
+        }
+        if !post_fields_are_valid(post, &owner) {
+            return false;
+        }
     }
     if state.pubkey.is_empty() || state.pubkey.len() > MAX_PUBKEY_HEX_BYTES {
         return false;
@@ -571,8 +638,16 @@ pub fn bundle_fields_are_valid(state: &PersonBundleState, parameters: &[u8]) -> 
         return false;
     }
     match identity_id_for_keys(&keys) {
-        Some(id) if &id[..] == parameters => true,
-        _ => false,
+        Some(id) if &id[..] == parameters => {}
+        _ => return false,
+    }
+    // The signer uses this function BEFORE spending a signature, so the cap
+    // here must be the SAME JSON-byte cap the contract enforces on the wire: a
+    // JSON escape expansion (e.g. many `\uXXXX` or `\"`) can make an
+    // otherwise field-valid state exceed the cap. Check the serialized form.
+    match serde_json::to_vec(state) {
+        Ok(bytes) => bytes.len() <= MAX_BUNDLE_BYTES,
+        Err(_) => false,
     }
 }
 
@@ -672,18 +747,27 @@ fn encode(state: &PersonBundleState) -> Result<Vec<u8>, ContractError> {
     serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
-/// The payload bytes carried by one `UpdateData`, ignoring the variants that
-/// cannot carry a bundle (this contract has no related contracts).
+/// Apply one payload slice to `next`. The raw-size cap is checked on the
+/// borrowed slice BEFORE any copy or parse.
 #[cfg(feature = "freenet-main-contract")]
-fn update_payloads(update: UpdateData<'static>) -> Vec<Vec<u8>> {
-    match update {
-        UpdateData::State(s) => vec![s.as_ref().to_vec()],
-        UpdateData::Delta(d) => vec![d.as_ref().to_vec()],
-        UpdateData::StateAndDelta { state, delta } => {
-            vec![state.as_ref().to_vec(), delta.as_ref().to_vec()]
-        }
-        _ => Vec::new(),
+fn apply_payload(
+    bytes: &[u8],
+    parameters: &[u8],
+    next: &mut Option<PersonBundleState>,
+) -> Result<(), ContractError> {
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(ContractError::InvalidDelta);
     }
+    for candidate in parse_candidates(bytes)? {
+        if !bundle_is_valid(&candidate, parameters) {
+            return Err(ContractError::InvalidDelta);
+        }
+        if !bundle_update_is_acceptable(next.as_ref(), &candidate) {
+            return Err(ContractError::InvalidDelta);
+        }
+        *next = Some(candidate);
+    }
+    Ok(())
 }
 
 // The `#[contract]` macro exports four `#[no_mangle]` symbols with FIXED names
@@ -738,19 +822,18 @@ impl ContractInterface for EnteiPersonContract {
 
         let mut next = current.clone();
         for update in data {
-            for bytes in update_payloads(update) {
-                if bytes.len() > MAX_BUNDLE_BYTES {
-                    return Err(ContractError::InvalidDelta);
+            match update {
+                UpdateData::State(s) => {
+                    apply_payload(s.as_ref(), parameters, &mut next)?;
                 }
-                for candidate in parse_candidates(&bytes)? {
-                    if !bundle_is_valid(&candidate, parameters) {
-                        return Err(ContractError::InvalidDelta);
-                    }
-                    if !bundle_update_is_acceptable(next.as_ref(), &candidate) {
-                        return Err(ContractError::InvalidDelta);
-                    }
-                    next = Some(candidate);
+                UpdateData::Delta(d) => {
+                    apply_payload(d.as_ref(), parameters, &mut next)?;
                 }
+                UpdateData::StateAndDelta { state, delta } => {
+                    apply_payload(state.as_ref(), parameters, &mut next)?;
+                    apply_payload(delta.as_ref(), parameters, &mut next)?;
+                }
+                _ => {}
             }
         }
 

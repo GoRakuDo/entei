@@ -53,11 +53,15 @@
   （全セクション + `bundle_version` + `updated_at`）を長さ前置で連結。`pubkey` は payload に
   含めない（instance 束縛で担保）。詳細は `src/lib.rs` の `bundle_signing_payload`。
 - **上限（fail-closed）**: `handle<=64B` / `display_name<=64B` / `bio<=360B` /
-  `avatar<=64KiB`（base64 text <= `MAX_AVATAR_B64_BYTES`）/ `avatar_mime<=64B` /
+  `avatar<=64KiB`（base64 text <= `MAX_AVATAR_B64_BYTES`、`avatar_mime` は `None` の時は空、
+  `Some` の時は `image/webp` | `image/png` | `image/jpeg` の allowlist のみ）/ `avatar_mime<=64B` /
   `discord_id<=32B`（空可）/ `identity_backup` base64 text <= 8KiB / `likes<=200`（各 64
-  小文字 hex）/ `posts<=200`（`message<=360B`、`parent` は空 or 64 hex で自己参照不可、
-  `pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex / `version>=1`。
-  さらに生 wire バイトが `MAX_BUNDLE_BYTES`（512 KiB）を超えたら parse 前に拒否。
+  小文字 hex、**厳密昇順＝ソート済み・重複なし**）/ `posts<=200`（`id` は一意、`author` は
+  owner の identity id と一致、`message<=360B`、`parent` は空 or 64 hex で自己参照不可、
+  `pubkey` は canonical `VerifyingKeySet` かつ author を導出、`sig` は canonical
+  `SignatureSet`、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex /
+  `version>=1`。さらに生 wire バイトと JSON エンコード後の状態サイズが `MAX_BUNDLE_BYTES`
+  （512 KiB）を超えたら拒否（signer が使う `bundle_fields_are_valid` も同じ JSON 長を見る）。
 - `initial_state.json` は `null`（未 publish）。
 
 ## キーの導出と固定値
@@ -70,13 +74,13 @@
 このコミット済み WASM の固定値（`tests/person.rs` の
 `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め）:
 
-- WASM bytes: `408359`
-- code hash (hex): `e08b7fbb5ba4bd612d71e54c481e45abe341982368bcd240ff89b366ea71b9b3`
-- code hash (base58, params 無しのコード id): `G7XhUfeBeuQ8neQ9oS9uMjfxUzie2NJGRKW3LEevXrug`
+- WASM bytes: `419869`
+- code hash (hex): `1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5`
+- code hash (base58, params 無しのコード id): `2wCWzub9HZvSsnpUcB1GKo8DaNduG4L89Kjbw2UnWAcC`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `9h5egg11sAWCj8uZqVZ6ECuvF5tkjiaiKrYAMvTxrRUd`
+  `2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3`
 - instance id（parameters = `0x33` × 32）:
-  `EMG5JeHqhL49XKZMgM7xn6HKsFfzfgWsjYBBQvakJpak`
+  `Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa`
 
 **WASM を再ビルドすると全員の person instance id が変わる**（`code_hash` が変わるため）。
 既存の箱は新キーでは読めない。

@@ -106,9 +106,9 @@
 - **遷移**: ポストカードの head + body（`role="button"`、Enter/Space 対応）または `Comment` ボタンで `selectedPostId` を立てる。`window.history.pushState({ enteiTimelinePost })` を積むため、ブラウザの戻る/戻るジェスチャ（`popstate`）でもフィードへ戻る。
 - **レイアウト**: スティッキーヘッダー（`← 戻る` 36px ピル + タイトル `ポスト`）→ 親ポスト（48px 角丸六角形アバター + 著者名 + メタ行の `ハンドル · 相対時刻`・本文・アクション行は `Like` / `Share` の 2 つのみ。`Comment` ピルはフィード行専用で、詳細ビューでは返信コンポーザーが受け持つ）→ 返信コンポーザー（アバター + 入力 + `返信` 36px ピル、`--entei-btn-color`）→ 返信リスト（`--entei-touch-min` = 44px 角丸六角形アバター・名前・メタ行の `ハンドル · 相対時刻`・本文、`oklch(1 0 0 / 0.06)` の細い区切り線）。親ポスト・返信とも時刻は本文の外ではなく著者メタ行に入る。
 - **返信データ**: `TimelineComment { id, postId, author: TimelineAuthor, text, createdAt }`。シード返信は `TIMELINE_SEED_COMMENTS`（`SEED_BASE` 基準の相対時刻）としてコード側に置き、端末内で書いた返信のみ `entei.timeline.v1` の `comments` に保存する。`comments` を持たない旧ペイロードもそのまま読める（schemaVersion は 1 のまま）。
-- **スレッド順序**: `mergeTimelineComments(local, postId)` がシードとローカルを `createdAt` 昇順で結合するため、ローカル返信は配列位置ではなく実時刻で会話に挟まる。
+- **スレッド順序**: `TimelineFeed` の `threadCommentsFor` がローカル返信 + Freenet の `parent` 付き投稿 + シードを `createdAt` 昇順で結合するため、ローカル返信は配列位置ではなく実時刻で会話に挟まる。
 - **カード面とスティッキーヘッダー（レビュー反映）**: ポストのホバー面は `.entei-timeline-post`（カード全体）が持ち、`padding-inline: var(--entei-space-8)` + `margin-inline: calc(var(--entei-space-8) * -1)` で外側に広がるため、アクション行（Comment/Like/Share）も同じハイライト内に入る。この inline padding は `:hover` ではなく基本ルールに置き、ホバー時のテキストずれを防ぐ。詳細ビューの親ポスト `.entei-timeline-detail-post` も同じ 8px の inline inset（`padding: var(--entei-space-16) var(--entei-space-8) var(--entei-space-24)`）を持ち、アクション行の `-8px` 引き出しと打ち消し合って Comment アイコンが本文の左端に揃う。モバイル（`max-width: 767px`）ではピルの inline padding が 16px → 12px に縮むため、引き出しを `-4px`（`--entei-space-4`）にして `12px - 4px = 8px` となり、本文の 8px インセットと完全に一致して Comment アイコンの左端が揃う。スティッキーヘッダーは `linear-gradient(to bottom, var(--entei-bg) 80%, color-mix(in oklch, var(--entei-bg) 0%, transparent))` のグラデーションマスクで、スクロールした本文が戻るボタンに透けるのを防ぎつつページ背景と連続させる。padding は規約 #1804 に従い `--entei-space-8` 未満を使わない。
-- **Like数**: シード投稿のみ `TIMELINE_SEED_LIKE_COUNTS`（`seed-1`=5 / `seed-2`=12 / `seed-3`=42 / `seed-4`=8）のベースラインを持ち、端末内の投稿は 0 から自分の Like 分だけ増える。表示は `countTimelineLikes(postId, liked)` = ベースライン + Like状態。
+- **Like数**: シード投稿のみ `TIMELINE_SEED_LIKE_COUNTS`（`seed-1`=5 / `seed-2`=12 / `seed-3`=42 / `seed-4`=8）のベースラインを持ち、端末内の投稿は 0 から自分の Like 分だけ増える。表示は `TimelineFeed` の `derivedLikeState` = ベースライン + LikeSet 集計（v3 契約、v3 配線前の記述では `countTimelineLikes`）で導出する。
 - **i18n**: `back` / `backAriaLabel` / `postTitle` / `replyPlaceholder` / `replySubmit` / `replySubmitAriaLabel` / `noComments` を id/ja/en に追加。Like数のバッジは i18n キーを持たず、`formatMetricCount`（`1.2K` / `3M` のコンパクト表記）でボタン内にインライン整形する。ラベルはフィード行・詳細ビューとも1回だけ計算し、空文字（=0）のときはバッジ `<span>` 自体を描画しないため、左右の余白が偏らない（aria-label 用のラベルは空文字のまま `actionLabel` に渡す）。
 
 ### 2.5 InputGroup（block-end 一体型コンポーザー）（2026-11-08 追加）
@@ -1318,9 +1318,9 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 - 同梱 WASM: `crates/entei-freenet-person-contract/wasm/entei_person_contract.wasm`（`--release`、`\0asm` マジック）
 - `parameters` = 持ち主の 32 バイト identity id（`key_set_id(b"entei identity v1", keys)`）。**単一の固定公開キーは無く、1 identity = 1 instance**（プロフィール契約と同じ導出）。
 - instance id = `base58(BLAKE3(code_hash ‖ parameters))`
-  - code hash (hex): `e08b7fbb5ba4bd612d71e54c481e45abe341982368bcd240ff89b366ea71b9b3`
-  - code hash (base58, params 無し): `G7XhUfeBeuQ8neQ9oS9uMjfxUzie2NJGRKW3LEevXrug`
-  - 固定 instance id（parameters = `0x00..0x1f`）: `9h5egg11sAWCj8uZqVZ6ECuvF5tkjiaiKrYAMvTxrRUd`
+  - code hash (hex): `1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5`
+  - code hash (base58, params 無し): `2wCWzub9HZvSsnpUcB1GKo8DaNduG4L89Kjbw2UnWAcC`
+  - 固定 instance id（parameters = `0x00..0x1f`）: `2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3`
   - `tests/person.rs` の `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め。**WASM 再ビルドで全員の instance id が変わる**。
 
 #### 10.16.2 State / wire 形式
@@ -1357,7 +1357,7 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 ```
 
 - `posts[]` は既存タイムライン v3 `EnteiPost` とフィールド互換（`id/author/handle/message/created_at/parent/pubkey/sig`）。返信は `parent`（`None`/空 = トップレベル）。
-- `profile` は表示名・bio・アバター（base64）と MIME。`likes.liked_post_ids` は 64 小文字 hex の配列。
+- `profile` は表示名・bio・アバター（base64）と MIME。`avatar` と `avatar_mime` は整合必須（`avatar` が `null` なら `avatar_mime` は空、`Some` なら `image/webp` | `image/png` | `image/jpeg` の allowlist のみ）。`likes.liked_post_ids` は 64 小文字 hex の配列で、v3 `LikeSet` と同じ**厳密昇順（ソート済み・重複なし）**の正準形。
 - `identity_backup` は暗号化済み identity blob の base64（既存 identity-backup 契約と同じ blob）。`discord_id` は任意（空可）。
 - `handle` は現在の `@username` 文字列（プロフィール内に重複して持たない）。セクション別 version は持たず、単一 `bundle_version` のみ。
 
@@ -1376,9 +1376,9 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 1. `parameters` は 32 バイト。`pubkey` は canonical `VerifyingKeySet`、`identity_id(pubkey) == parameters`。
 2. `sig` は canonical `SignatureSet`、`verify_exact(REQUIRED_ALGS, BUNDLE_DOMAIN, payload, sigs)` が成功。
 3. `bundle_version >= 1`。更新は単一 version の単調増加（§10.16.5）。
-4. 上限: `handle<=64B` / `display_name<=64B` / `bio<=360B` / `avatar<=64KiB`（base64 text は `MAX_AVATAR_B64_BYTES`）/ `avatar_mime<=64B` / `discord_id<=32B`（空可）/ `identity_backup` base64 text <= 8KiB / `likes<=200`（各 64 小文字 hex）/ `posts<=200`（`message<=360B`、`parent` は空 or 64 小文字 hex で自己参照不可、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex。`avatar`/`identity_backup` は base64 が decode 可能かつ非空。
-5. 生 wire バイトが `MAX_BUNDLE_BYTES`（512 KiB）を超えたら parse 前に拒否（`validate_state` は Invalid、`update_state` は InvalidDelta）。
-- 上限超過・不正形式はすべて fail-closed（切り詰めない）。`bundle_fields_are_valid` は署名前に上限/owner だけを検証するための別関数（signer が署名を消費する前に拒否できる）。
+4. 上限/形状: `handle<=64B` / `display_name<=64B` / `bio<=360B` / `avatar<=64KiB`（base64 text は `MAX_AVATAR_B64_BYTES`）/ `avatar_mime<=64B`（`avatar` が `None` なら空、`Some` なら `image/webp` | `image/png` | `image/jpeg` のみ）/ `discord_id<=32B`（空可）/ `identity_backup` base64 text <= 8KiB / `likes<=200`（各 64 小文字 hex、**厳密昇順＝ソート済み・重複なし**）/ `posts<=200`（`id` は 64 小文字 hex かつ**一意**、`author` は owner の identity id と一致、`message<=360B`、`parent` は空 or 64 小文字 hex で自己参照不可、`pubkey` は canonical `VerifyingKeySet` かつ author を導出、`sig` は canonical `SignatureSet`、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex。`avatar`/`identity_backup` は base64 が decode 可能かつ非空。
+5. 生 wire バイト、および JSON エンコード後の状態サイズが `MAX_BUNDLE_BYTES`（512 KiB）を超えたら拒否（`validate_state` は Invalid、`update_state` は InvalidDelta）。JSON 長は `bundle_fields_are_valid` でも見るので、signer の事前検査と契約の判定は同じ（エスケープ膨張で食い違わない）。`update_state` は raw payload スライスを借用したまま長さ判定してから parse する。
+- 上限超過・不正形式はすべて fail-closed（切り詰めない）。`bundle_fields_are_valid` は署名前に上限/owner/JSON 長を検証するための別関数（signer が署名を消費する前に拒否できる）。post 単位の署名検証はしない（箱署名が全投稿内容を認証する）が、post の `pubkey`/`sig` は v3 と同じ canonical hex 検証を行う。
 
 #### 10.16.5 収束（LWW / 全体置換）
 
@@ -1388,6 +1388,7 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
   - 同一 state の再送 → no-op（保存バイトをそのまま返す）。
   - それ以外は `candidate.bundle_version > current.bundle_version` の時だけ受理。同 version 別内容・古い version の replay は拒否。
 - owner は `pubkey` から再計算され `parameters` に束縛されるので、他人は有効な更新を作れない（他人の上書き不可）。
+- **再インストール/復元時の復旧手順**: 端末を入れ替えた・ローカル state を失った場合は、まず person instance を GET して現在の箱（＝既知の最大 `bundle_version`）を取得する。取得できたら `bundle_version = max(取得値, ローカル既知値) + 1` で箱全体を再署名して publish する。取得できない（未 publish）なら `bundle_version = 1` から始める。既知の最大値より小さい/同値の署名を作ると LWW で拒否されるため、復元側は必ず GET → +1 で再署名する。
 - summary は `bundle_version` の 8 バイト big-endian のみ。`get_state_delta` は要求者の summary より新しければ箱全体を返し、そうでなければ空 delta。
 
 #### 10.16.6 索引（タイムライン v3）との関係・移行方針
@@ -1396,4 +1397,4 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 
 #### 10.16.7 テスト
 
-- `crates/entei-freenet-person-contract/tests/person.rs`: **31 pass**（owner 一致・他鍵/他 instance 拒否、全署名フィールド改ざん検知、パラメータ長、null avatar/backup、avatar/backup 上限の境界、各フィールド上限、likes/posts 件数・形状・parent 自己参照、生 wire サイズ上限の fail-closed、初回 publish・厳密増加の全体置換・同 version 別内容拒否・同一再送 no-op・旧 version replay 拒否・他人/改ざん/上限超過 delta 拒否、state ペイロード受理、空更新 no-op、未 publish 検証、summary/delta、instance id 導出、base58/base64 往復、WASM code hash/instance id ピン）。
+- `crates/entei-freenet-person-contract/tests/person.rs`: **36 pass**（owner 一致・他鍵/他 instance 拒否、全署名フィールド改ざん検知、パラメータ長、null avatar/backup、avatar/backup 上限の境界、各フィールド上限、likes/posts 件数・形状・parent 自己参照、likes の厳密昇順・重複拒否、avatar と avatar_mime の整合/allowlist、post の pubkey/sig canonical hex 検証と author==owner/鍵導出、post id 一意性、生 wire サイズ上限と signer の JSON 長一致の fail-closed、初回 publish・厳密増加の全体置換・同 version 別内容拒否・同一再送 no-op・旧 version replay 拒否・他人/改ざん/上限超過 delta 拒否、state ペイロード受理、空更新 no-op、未 publish 検証、summary/delta、instance id 導出、base58/base64 往復、WASM code hash/instance id ピン）。

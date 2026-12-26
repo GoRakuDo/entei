@@ -49,16 +49,20 @@ fn post_id(ch: char) -> String {
     ch.to_string().repeat(64)
 }
 
-fn sample_post(ch: char) -> BundlePost {
+fn sample_post(seed: [u8; 32], ch: char) -> BundlePost {
+    let keys = keyset(seed);
+    let sig = keys
+        .sign(BUNDLE_DOMAIN, b"sample post")
+        .expect("signing must succeed");
     BundlePost {
         id: post_id(ch),
-        author: "someone".to_string(),
+        author: owner_of(seed),
         handle: "@someone".to_string(),
         message: "hello timeline".to_string(),
         created_at: 1_700_000_000_000,
         parent: None,
-        pubkey: hex_encode(&keyset(SEED_A).verifying_keys().to_bytes()),
-        sig: "sig".to_string(),
+        pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+        sig: hex_encode(&sig.to_bytes()),
     }
 }
 
@@ -82,7 +86,7 @@ fn unsigned(seed: [u8; 32], version: u64, display_name: &str) -> PersonBundleSta
         likes: PersonLikes {
             liked_post_ids: vec![post_id('a')],
         },
-        posts: vec![sample_post('b')],
+        posts: vec![sample_post(seed, 'b')],
         pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
         sig: String::new(),
     }
@@ -352,7 +356,7 @@ fn like_and_post_caps_are_enforced() {
     too_many_posts.posts = (0..=MAX_POSTS)
         .map(|i| BundlePost {
             id: format!("{:064x}", i),
-            ..sample_post('a')
+            ..sample_post(SEED_A, 'a')
         })
         .collect();
     assert!(!bundle_is_valid(&sign_with(SEED_A, too_many_posts), &params));
@@ -425,7 +429,7 @@ fn the_first_publish_is_accepted() {
 fn a_strictly_newer_version_replaces_the_whole_state() {
     let first = bundle(SEED_A, 1);
     let mut second = unsigned(SEED_A, 2, "Yosia Renamed");
-    second.posts.push(sample_post('c'));
+    second.posts.push(sample_post(SEED_A, 'c'));
     second.likes.liked_post_ids = vec![post_id('a'), post_id('d')];
     let second = sign_with(SEED_A, second);
     let out = update(Some(&first), &params_of(SEED_A), vec![delta_of(&second)])
@@ -715,12 +719,12 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let ch = hash.as_bytes();
     assert_eq!(
         hex_encode(ch),
-        "e08b7fbb5ba4bd612d71e54c481e45abe341982368bcd240ff89b366ea71b9b3"
+        "1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5"
     );
     let params: Vec<u8> = (0u8..32).collect();
     assert_eq!(
         person_instance_id(ch, &params),
-        "9h5egg11sAWCj8uZqVZ6ECuvF5tkjiaiKrYAMvTxrRUd"
+        "2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3"
     );
     // A different identity is a different instance: one contract per person.
     assert_ne!(
@@ -740,4 +744,114 @@ fn fields_valid_helpers_agree_with_full_validation() {
     let unsigned_state = unsigned(SEED_A, 1, "Yosia");
     assert!(bundle_fields_are_valid(&unsigned_state, &params));
     assert!(!bundle_is_valid(&unsigned_state, &params));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Review follow-ups: post canonical hex, likes order, avatar/mime, size    */
+/* ------------------------------------------------------------------------ */
+
+#[test]
+fn post_pubkey_and_sig_must_be_canonical_and_owned() {
+    let params = params_of(SEED_A);
+
+    let mut bad_pubkey = unsigned(SEED_A, 1, "Yosia");
+    bad_pubkey.posts[0].pubkey = "not-hex".to_string();
+    assert!(!bundle_is_valid(&sign_with(SEED_A, bad_pubkey), &params));
+
+    let mut bad_sig = unsigned(SEED_A, 1, "Yosia");
+    bad_sig.posts[0].sig = "sig".to_string();
+    assert!(!bundle_is_valid(&sign_with(SEED_A, bad_sig), &params));
+
+    // A post authored by someone else does not belong in this person's box.
+    let mut foreign_author = unsigned(SEED_A, 1, "Yosia");
+    foreign_author.posts[0].author = owner_of(SEED_B);
+    assert!(!bundle_is_valid(&sign_with(SEED_A, foreign_author), &params));
+
+    // A post whose pubkey does not derive its author is rejected.
+    let mut wrong_key = unsigned(SEED_A, 1, "Yosia");
+    wrong_key.posts[0].pubkey = hex_encode(&keyset(SEED_B).verifying_keys().to_bytes());
+    assert!(!bundle_is_valid(&sign_with(SEED_A, wrong_key), &params));
+}
+
+#[test]
+fn post_ids_must_be_unique() {
+    let params = params_of(SEED_A);
+    let mut dup = unsigned(SEED_A, 1, "Yosia");
+    dup.posts.push(dup.posts[0].clone());
+    assert!(!bundle_is_valid(&sign_with(SEED_A, dup), &params));
+}
+
+#[test]
+fn liked_post_ids_must_be_strictly_ascending() {
+    let params = params_of(SEED_A);
+
+    let mut duplicate = unsigned(SEED_A, 1, "Yosia");
+    duplicate.likes.liked_post_ids = vec![post_id('a'), post_id('a')];
+    assert!(!bundle_is_valid(&sign_with(SEED_A, duplicate), &params));
+
+    let mut unsorted = unsigned(SEED_A, 1, "Yosia");
+    unsorted.likes.liked_post_ids = vec![post_id('b'), post_id('a')];
+    assert!(!bundle_is_valid(&sign_with(SEED_A, unsorted), &params));
+
+    let mut sorted = unsigned(SEED_A, 1, "Yosia");
+    sorted.likes.liked_post_ids = vec![post_id('a'), post_id('b')];
+    assert!(bundle_is_valid(&sign_with(SEED_A, sorted), &params));
+}
+
+#[test]
+fn avatar_and_mime_must_agree() {
+    let params = params_of(SEED_A);
+    let avatar_b64 = base64_encode(b"avatar-bytes");
+
+    // avatar present but mime empty -> rejected.
+    let mut no_mime = unsigned(SEED_A, 1, "Yosia");
+    no_mime.profile.avatar = Some(avatar_b64.clone());
+    no_mime.profile.avatar_mime = String::new();
+    assert!(!bundle_is_valid(&sign_with(SEED_A, no_mime), &params));
+
+    // avatar absent but mime set -> rejected.
+    let mut stale_mime = unsigned(SEED_A, 1, "Yosia");
+    stale_mime.profile.avatar = None;
+    stale_mime.profile.avatar_mime = "image/webp".to_string();
+    assert!(!bundle_is_valid(&sign_with(SEED_A, stale_mime), &params));
+
+    // mime outside the allowlist -> rejected.
+    let mut bad_mime = unsigned(SEED_A, 1, "Yosia");
+    bad_mime.profile.avatar = Some(avatar_b64.clone());
+    bad_mime.profile.avatar_mime = "image/gif".to_string();
+    assert!(!bundle_is_valid(&sign_with(SEED_A, bad_mime), &params));
+
+    // allowed mime with avatar -> valid.
+    for mime in ["image/webp", "image/png", "image/jpeg"] {
+        let mut ok = unsigned(SEED_A, 1, "Yosia");
+        ok.profile.avatar = Some(avatar_b64.clone());
+        ok.profile.avatar_mime = mime.to_string();
+        assert!(bundle_is_valid(&sign_with(SEED_A, ok), &params));
+    }
+}
+
+#[test]
+fn the_signer_size_check_matches_the_contracts_json_byte_cap() {
+    // 200 posts with 360 control chars each expand ~6x in JSON escaping and,
+    // with a 64 KiB avatar, push the serialized state over MAX_BUNDLE_BYTES
+    // even though every field is within its own cap. The signer's
+    // `bundle_fields_are_valid` must reject it exactly like the contract, so a
+    // signature is never spent on a state the contract would refuse.
+    let params = params_of(SEED_A);
+    let mut state = unsigned(SEED_A, 1, "Yosia");
+    let escaped_msg = "\u{0001}".repeat(MAX_MESSAGE_BYTES);
+    assert_eq!(escaped_msg.len(), MAX_MESSAGE_BYTES);
+    state.posts = (0..MAX_POSTS)
+        .map(|i| BundlePost {
+            id: format!("{:064x}", i),
+            message: escaped_msg.clone(),
+            ..sample_post(SEED_A, 'a')
+        })
+        .collect();
+    state.profile.avatar = Some(base64_encode(&vec![0x42u8; MAX_AVATAR_BYTES]));
+    state.profile.avatar_mime = "image/webp".to_string();
+    let encoded = serde_json::to_vec(&state).expect("state must encode");
+    assert!(encoded.len() > MAX_BUNDLE_BYTES);
+    assert!(!bundle_fields_are_valid(&state, &params));
+    assert!(!bundle_is_valid(&sign_with(SEED_A, state), &params));
 }
