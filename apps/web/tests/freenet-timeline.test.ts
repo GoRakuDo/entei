@@ -457,6 +457,7 @@ function makeHarness(options: {
         hexKey((req as unknown as { key: ContractKey }).key),
       );
       if (!target) throw new Error('unknown contract');
+      events.push(`${target.kind}-get:${target.id}`);
       if (target.kind === 'board') {
         if (options.boardErrorUntilPut && !boardPutDone) {
           throw new Error('host error: contract not yet hosted');
@@ -637,10 +638,15 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(updates).toHaveLength(0);
     expect(events).toEqual(['board-put:2026-12-26']);
+    // No Board GET (which would subscribe/read) before the PUT resolved.
+    expect(events.some((e) => e.startsWith('board-get'))).toBe(false);
     releasePut(true);
     expect(await publishing).toBe(true);
     expect(updates.some((u) => u.kind === 'board')).toBe(true);
     expect(events.indexOf('board-put:2026-12-26')).toBeLessThan(
+      events.indexOf('board-get:2026-12-26'),
+    );
+    expect(events.indexOf('board-get:2026-12-26')).toBeLessThan(
       events.indexOf('board-update:2026-12-26'),
     );
   });
@@ -660,6 +666,9 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     expect(events).toContain(`chunk-put:${label}`);
     expect(events.indexOf(`chunk-put:${label}`)).toBeLessThan(
       events.indexOf(`chunk-update:${label}`),
+    );
+    expect(events.indexOf(`chunk-put:${label}`)).toBeLessThan(
+      events.indexOf(`chunk-get:${label}`),
     );
     // First chunk update was rejected, the one-shot retry succeeded.
     expect(
@@ -704,9 +713,17 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     expect((await client.loadFullStateDetailed()).kind).toBe('error');
     expect(await client.publishRecord(rec)).toBe(true);
     expect(boards.get('2026-12-26')?.chunks).toEqual(['2026-12-26 00:00:00.000']);
-    expect(events.indexOf('board-put:2026-12-26')).toBeLessThan(
-      events.indexOf('board-update:2026-12-26'),
+    // The read above happened first; inside the write, PUT precedes its GET,
+    // and that GET precedes the Board update (the later GET is post-update
+    // verification).
+    const putIdx = events.indexOf('board-put:2026-12-26');
+    const updateIdx = events.indexOf('board-update:2026-12-26');
+    const getAfterPut = events.findIndex(
+      (event, index) => index > putIdx && event.startsWith('board-get:'),
     );
+    expect(putIdx).toBeGreaterThan(-1);
+    expect(getAfterPut).toBeGreaterThan(putIdx);
+    expect(getAfterPut).toBeLessThan(updateIdx);
     expect(boards.get('2026-12-26')?.chunks).toHaveLength(1);
     expect(updates.some((u) => u.kind === 'board')).toBe(true);
   });

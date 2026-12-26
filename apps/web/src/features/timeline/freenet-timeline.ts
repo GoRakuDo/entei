@@ -2292,6 +2292,12 @@ export class FreenetTimelineClient {
   private async resolveWriteChunk(
     day: string,
   ): Promise<{ labels: string[]; label: string } | null> {
+    // Host/PUT the Board BEFORE any read/subscribe/update: the node rejects a
+    // subscribe/update for an unhosted Board WASM ("originator missing contract
+    // code" / "Cannot subscribe to contract ..."). `appendBoardLabel` also
+    // awaits the same idempotent PUT before its update.
+    const prePutOk = await this.resolveContracts.requestBoardPut?.(day);
+    if (prePutOk === false) return null;
     const board = await this.readBoardDetailed(day);
     // An invalid Board state is fail-closed: never overwrite/append to it.
     if (board.kind === 'invalid') return null;
