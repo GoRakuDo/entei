@@ -154,6 +154,22 @@ describe('postDisplay', () => {
     });
   });
 
+  it('keeps the known account handle when the display name is a placeholder', () => {
+    // The post was signed with an old handle, but the profile map knows the
+    // account's current handle: use it rather than the stale signed handle.
+    const mine = {
+      authorId: AUTHOR,
+      authorName: '@old_signed',
+      authorHandle: '@old_signed',
+    };
+    expect(
+      postDisplay(
+        mine,
+        new Map([[AUTHOR, { name: 'Kitsune-LJSV', handle: '@current_handle' }]]),
+      ),
+    ).toEqual({ name: '@current_handle', handle: '@current_handle' });
+  });
+
   it('never renders a legacy placeholder display name as the author', () => {
     const mine = {
       authorId: AUTHOR,
@@ -197,13 +213,15 @@ describe('postDisplay', () => {
 });
 
 describe('profileDisplayFrom', () => {
-  it('adds the @ to a handle and falls back to it when the name is empty', () => {
+  it('adds the @ to a handle and falls back to the bare username when the name is empty', () => {
     expect(profileDisplayFrom(profile({ handle: 'yosia' }))).toEqual({
       name: 'Yosia',
       handle: '@yosia',
     });
+    // Empty display_name → username WITHOUT `@`: an `@`-prefixed name would be
+    // saved by hydration as a display name starting with `@`.
     expect(profileDisplayFrom(profile({ handle: '@yosia', display_name: '  ' }))).toEqual({
-      name: '@yosia',
+      name: 'yosia',
       handle: '@yosia',
     });
   });
@@ -244,10 +262,56 @@ describe('profile cache', () => {
       displayName: 'Yosia',
       fetchedAt: now - 1,
     };
-    // Older and equal versions change nothing: the contract would refuse them,
-    // so seeing one means this cache is ahead of the network.
+    // Older versions change nothing (the contract refuses them). An EQUAL
+    // version with the same content also changes nothing.
     expect(chooseNewerProfile(cached, profile({ version: 4 }), AUTHOR, now)).toBeNull();
     expect(chooseNewerProfile(cached, profile({ version: 5 }), AUTHOR, now)).toBeNull();
+  });
+
+  it('heals a same-version conflict when the content differs (concurrent save loser)', () => {
+    // Two devices saved version 3; the contract kept the other one. The loser's
+    // cache holds its rejected value at the same version, so ignoring every
+    // equal version would keep showing/publishing it forever.
+    const cached: CachedFreenetProfile = {
+      authorId: AUTHOR,
+      version: 3,
+      handle: '@loser',
+      displayName: 'Loser Name',
+      bio: 'loser bio',
+      avatarMime: '',
+      fetchedAt: now - 1,
+    };
+    const next = chooseNewerProfile(
+      cached,
+      profile({
+        version: 3,
+        handle: '@winner',
+        display_name: 'Winner Name',
+        bio: 'winner bio',
+      }),
+      AUTHOR,
+      now,
+    );
+    expect(next).toEqual({
+      authorId: AUTHOR,
+      version: 3,
+      handle: '@winner',
+      displayName: 'Winner Name',
+      fetchedAt: now,
+    });
+
+    // A bio-only difference at the same version is a conflict too.
+    const sameDisplay: CachedFreenetProfile = {
+      authorId: AUTHOR,
+      version: 3,
+      handle: '@yosia',
+      displayName: 'Yosia',
+      bio: 'old bio',
+      fetchedAt: now - 1,
+    };
+    expect(
+      chooseNewerProfile(sameDisplay, profile({ version: 3, bio: 'new bio' }), AUTHOR, now),
+    ).not.toBeNull();
   });
 
   it('writes a newer version with the display name the feed will use', () => {
@@ -366,6 +430,28 @@ describe('resolveFeedProfiles', () => {
     expect(h.getCalls).toHaveLength(0);
   });
 
+  it('GETs when the cache is empty or stale (own profile hydrate path)', async () => {
+    // Both cases must hit the node: no cached row, and a row past the TTL.
+    const empty = harness({ fetched: profile({ version: 1 }) });
+    expect((await resolveFeedProfiles([AUTHOR], empty.deps)).get(AUTHOR)?.handle).toBe('@yosia');
+    expect(empty.getCalls).toEqual([INSTANCE]);
+
+    const stale = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 1,
+          handle: '@old',
+          displayName: 'Old',
+          fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+        },
+      ],
+      fetched: profile({ version: 2, handle: '@new', display_name: 'New' }),
+    });
+    expect((await resolveFeedProfiles([AUTHOR], stale.deps)).get(AUTHOR)?.handle).toBe('@new');
+    expect(stale.getCalls).toEqual([INSTANCE]);
+  });
+
   it('fetches a missing author and stores NORMALIZED display values', async () => {
     // The regression this exists for: a signed `display_name` that is empty.
     // Storing it raw made the feed show a nameless card on the next launch, and
@@ -375,10 +461,10 @@ describe('resolveFeedProfiles', () => {
     });
     const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
     expect(h.getCalls).toEqual([INSTANCE]);
-    expect(resolved.get(AUTHOR)).toEqual({ name: '@yosia', handle: '@yosia' });
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'yosia', handle: '@yosia' });
     // What gets cached is the same normalized pair the live path shows.
     expect(h.stored).toHaveLength(1);
-    expect(h.stored[0]?.displayName).toBe('@yosia');
+    expect(h.stored[0]?.displayName).toBe('yosia');
     expect(h.stored[0]?.handle).toBe('@yosia');
     expect(h.stored[0]?.version).toBe(3);
   });
@@ -394,8 +480,32 @@ describe('resolveFeedProfiles', () => {
 
     const second = harness({ rows: [cachedRow] });
     const resolved = await resolveFeedProfiles([AUTHOR], second.deps);
-    expect(resolved.get(AUTHOR)).toEqual({ name: '@yosia', handle: '@yosia' });
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'yosia', handle: '@yosia' });
     expect(second.getCalls).toHaveLength(0);
+  });
+
+  it('converges on the contract value when the same version has different content', async () => {
+    // A concurrent save loser has its own value cached at version 3 while the
+    // contract kept the other device's version 3. A stale re-fetch must replace
+    // the cache and the displayed values with the contract's.
+    const h = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 3,
+          handle: '@loser',
+          displayName: 'Loser',
+          bio: 'loser bio',
+          fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+        },
+      ],
+      fetched: profile({ version: 3, handle: '@winner', display_name: 'Winner', bio: 'winner bio' }),
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'Winner', handle: '@winner' });
+    expect(h.stored).toHaveLength(1);
+    expect(h.stored[0]?.version).toBe(3);
+    expect(h.stored[0]?.handle).toBe('@winner');
   });
 
   it('keeps a cached display name when the profile has one', async () => {
@@ -424,24 +534,41 @@ describe('resolveFeedProfiles', () => {
     expect(h.stored[0]?.version).toBe(2);
   });
 
-  it('never downgrades: an equal or older fetched version keeps the cache', async () => {
-    for (const fetchedVersion of [3, 2]) {
-      const h = harness({
-        rows: [
-          {
-            authorId: AUTHOR,
-            version: 3,
-            handle: '@new',
-            displayName: 'New',
-            fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
-          },
-        ],
-        fetched: profile({ version: fetchedVersion, display_name: 'Stale' }),
-      });
-      const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
-      expect(resolved.get(AUTHOR)).toEqual({ name: 'New', handle: '@new' });
-      expect(h.stored).toHaveLength(0);
-    }
+  it('never downgrades: an older fetched version keeps the cache', async () => {
+    const h = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 3,
+          handle: '@new',
+          displayName: 'New',
+          fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+        },
+      ],
+      fetched: profile({ version: 2, handle: '@new', display_name: 'Stale' }),
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'New', handle: '@new' });
+    expect(h.stored).toHaveLength(0);
+  });
+
+  it('keeps the cache for an equal version with identical content', async () => {
+    const h = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 3,
+          handle: '@new',
+          displayName: 'New',
+          bio: 'bio',
+          fetchedAt: now - FREENET_PROFILE_CACHE_TTL_MS - 1,
+        },
+      ],
+      fetched: profile({ version: 3, handle: '@new', display_name: 'New', bio: 'bio' }),
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR], h.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: 'New', handle: '@new' });
+    expect(h.stored).toHaveLength(0);
   });
 
   it('leaves an author without a contract id or a readable profile out', async () => {

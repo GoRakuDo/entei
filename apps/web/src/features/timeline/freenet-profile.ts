@@ -96,6 +96,14 @@ export interface CachedFreenetProfile {
   version: number;
   handle: string;
   displayName: string;
+  /**
+   * Optional cached content fields, used to detect a same-version conflict
+   * (two devices publishing the same version: the contract keeps one, and the
+   * loser's cache holds the other). Absent when the caller only carries the
+   * display projection.
+   */
+  bio?: string;
+  avatarMime?: string;
   /** Epoch ms when the row was written. */
   fetchedAt: number;
 }
@@ -183,9 +191,12 @@ export function profileDisplayFrom(profile: FreenetProfile): ProfileDisplay {
   const handle = profile.handle.startsWith('@')
     ? profile.handle
     : `@${profile.handle}`;
-  // A profile without a display name falls back to its handle: an empty name
-  // would render as a nameless card.
-  const name = profile.display_name.trim().length > 0 ? profile.display_name : handle;
+  // A profile without a display name falls back to its USERNAME without the
+  // leading `@`: an empty name would render as a nameless card, while an
+  // `@handle` copied into the display name would be saved by hydration as a
+  // name that starts with `@` (and then published back as one).
+  const trimmedName = profile.display_name.trim();
+  const name = trimmedName.length > 0 ? trimmedName : handle.slice(1);
   return { name, handle };
 }
 
@@ -211,7 +222,15 @@ export function postDisplay(
   const authorId = post.authorId;
   if (typeof authorId === 'string') {
     const known = profiles.get(authorId);
-    if (known !== undefined && !isPlaceholderProfileName(known.name)) return known;
+    if (known !== undefined) {
+      if (!isPlaceholderProfileName(known.name)) return known;
+      // A known profile whose display name is a legacy placeholder still has
+      // the account's current handle. Keep it instead of falling back to the
+      // post's immutable (possibly old, pre-rename) signed handle.
+      const handle =
+        known.handle.trim().length > 0 ? known.handle.trim() : post.authorHandle;
+      if (handle.length > 0) return { name: handle, handle };
+    }
   }
   const handle = post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
   return { name: handle, handle };
@@ -257,7 +276,18 @@ export function chooseNewerProfile(
   authorId: string,
   nowMs: number,
 ): CachedFreenetProfile | null {
-  if (cached !== null && fetched.version <= cached.version) return null;
+  if (cached !== null) {
+    if (fetched.version < cached.version) return null;
+    // Same version: normally the contract rejects a duplicate, so seeing one
+    // means this cache is already at that version. WITHOUT comparing content
+    // a concurrent save loser (both devices signed version N, the contract
+    // kept the other one) would keep displaying and re-publishing its rejected
+    // value forever. When the content differs, the CONTRACT is the authority:
+    // return the fetched row so it overwrites the cache and the display heals.
+    if (fetched.version === cached.version && !profileContentDiffers(cached, fetched)) {
+      return null;
+    }
+  }
   const display = profileDisplayFrom(fetched);
   return {
     authorId,
@@ -266,6 +296,18 @@ export function chooseNewerProfile(
     displayName: display.name,
     fetchedAt: nowMs,
   };
+}
+
+/** Whether a fetched profile at the same version holds different content. */
+function profileContentDiffers(
+  cached: CachedFreenetProfile,
+  fetched: FreenetProfile,
+): boolean {
+  const display = profileDisplayFrom(fetched);
+  if (display.handle !== cached.handle || display.name !== cached.displayName) return true;
+  if (cached.bio !== undefined && fetched.bio !== cached.bio) return true;
+  if (cached.avatarMime !== undefined && fetched.avatar_mime !== cached.avatarMime) return true;
+  return false;
 }
 
 /**

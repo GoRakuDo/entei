@@ -20,6 +20,14 @@ import { ensureDatabaseMigrated } from '@/features/database/migration';
 
 export const PROFILE_STORAGE_KEY = 'entei.profile.v1';
 /**
+ * Whether the local profile holds edits that have not reached the account yet.
+ *
+ * Persisted separately so an offline edit survives an app restart: hydration
+ * must not roll a local change back to an older cache-first account value
+ * before it was published.
+ */
+export const PROFILE_SYNC_STORAGE_KEY = 'entei.profile.sync.v1';
+/**
  * Announced after every local profile save (name / `@username` / avatar).
  *
  * Signed posts carry an immutable handle, so a rename can only reach the screen
@@ -219,8 +227,67 @@ export function writeLocalProfile(profile: LocalProfile): void {
   }
   // Tell every mounted reader (the Home feed) to re-read the profile, so a
   // rename or a new picture reaches already-rendered rows immediately.
+  notifyProfileChanged();
+}
+
+/** Announce a profile change to mounted readers (the Home feed). */
+export function notifyProfileChanged(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(PROFILE_CHANGED_EVENT));
+  }
+}
+
+/** Whether this device has local profile edits that are not published yet. */
+export function hasUnpublishedLocalProfileChanges(): boolean {
+  try {
+    const raw = localStorage.getItem(PROFILE_SYNC_STORAGE_KEY);
+    if (raw === null) return false;
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== 'object' || parsed === null) return false;
+    return (parsed as Record<string, unknown>).dirty === true;
+  } catch {
+    return false;
+  }
+}
+
+function setProfileDirty(dirty: boolean): void {
+  try {
+    localStorage.setItem(
+      PROFILE_SYNC_STORAGE_KEY,
+      JSON.stringify({ dirty }),
+    );
+  } catch {
+    // Storage unavailable: the in-memory flow still works; only the cross-restart
+    // protection is lost.
+  }
+}
+
+/** Mark local profile edits as unpublished (protects them from hydration). */
+export function markLocalProfileDirty(): void {
+  setProfileDirty(true);
+}
+
+/**
+ * Clear the unpublished marker after a successful publish, but only if the
+ * local profile still matches what was published (an edit made while the
+ * publish was in flight must stay protected).
+ */
+export function markLocalProfileSynced(profile: {
+  name: string;
+  username?: string;
+  bio: string;
+  avatar: string;
+}): void {
+  const current = readLocalProfile();
+  const username =
+    normalizeProfileUsername(profile.username ?? '') || deriveProfileUsername(profile.name);
+  if (
+    current.name === profile.name &&
+    current.username === username &&
+    current.bio === truncateProfileBio(profile.bio) &&
+    current.avatar === profile.avatar
+  ) {
+    setProfileDirty(false);
   }
 }
 
@@ -329,6 +396,7 @@ function readCachedProfile(): LocalProfile | null {
 
 export function setLocalProfileName(name: string): LocalProfile {
   const next = { ...readLocalProfile(), name };
+  markLocalProfileDirty();
   writeLocalProfile(next);
   return next;
 }
@@ -351,6 +419,7 @@ export function setLocalProfileNameAndUsername(
     name,
     username: normalizeProfileUsername(username) || deriveProfileUsername(name),
   };
+  markLocalProfileDirty();
   writeLocalProfile(next);
   return next;
 }
@@ -361,20 +430,81 @@ export function setLocalProfileUsername(username: string): LocalProfile {
     ...current,
     username: normalizeProfileUsername(username) || deriveProfileUsername(current.name),
   };
+  markLocalProfileDirty();
   writeLocalProfile(next);
   return next;
 }
 
 export function setLocalProfileBio(bio: string): LocalProfile {
   const next = { ...readLocalProfile(), bio: truncateProfileBio(bio) };
+  markLocalProfileDirty();
   writeLocalProfile(next);
   return next;
 }
 
-export function setLocalProfileAvatar(avatar: LocalProfileAvatar): LocalProfile {
+/**
+ * Apply a hydrated account profile in ONE local/SQLite write.
+ *
+ * Separate name/bio/avatar setters meant three `writeLocalProfile` calls (and
+ * three fire-and-forget SQLite upserts) whose completion order was not
+ * guaranteed: a slow earlier upsert could overwrite a later one, leaving
+ * SQLite and localStorage disagreeing. Hydration also is NOT a local edit, so
+ * it clears the unpublished marker instead of setting it.
+ */
+export function applyHydratedLocalProfile(update: {
+  name: string;
+  username: string;
+  bio?: string;
+  avatar?: LocalProfileAvatar;
+}): LocalProfile {
+  const current = readCachedProfile() ?? createInitialProfile();
+  const avatar =
+    update.avatar !== undefined && isProfileAvatar(update.avatar)
+      ? update.avatar
+      : current.avatar;
+  const next: LocalProfile = {
+    ...current,
+    name: update.name,
+    username: normalizeProfileUsername(update.username) || deriveProfileUsername(update.name),
+    bio: update.bio === undefined ? current.bio : truncateProfileBio(update.bio),
+    avatar,
+  };
+  setProfileDirty(false);
+  writeLocalProfile(next);
+  return next;
+}
+
+/**
+ * When the reader last changed the avatar on THIS device (or published it).
+ *
+ * Hydration uses this to avoid clobbering a picture the reader just chose
+ * with an older account state (a just-published avatar can take a moment to
+ * reach the contract). Hydration's own writes pass `{ hydrated: true }` so
+ * mirroring the account never looks like a local edit.
+ */
+let lastLocalAvatarEditAt = 0;
+
+/** Record a local avatar edit/publish (extends the hydration grace window). */
+export function markLocalAvatarEdited(now: number = Date.now()): void {
+  lastLocalAvatarEditAt = now;
+}
+
+/** Epoch ms of the last local avatar edit/publish (`0` when none this session). */
+export function localAvatarEditedAt(): number {
+  return lastLocalAvatarEditAt;
+}
+
+export function setLocalProfileAvatar(
+  avatar: LocalProfileAvatar,
+  options: { hydrated?: boolean } = {},
+): LocalProfile {
   const current = readLocalProfile();
   if (!isProfileAvatar(avatar)) return current;
   const next = { ...current, avatar };
+  if (options.hydrated !== true) {
+    markLocalAvatarEdited();
+    markLocalProfileDirty();
+  }
   writeLocalProfile(next);
   return next;
 }
