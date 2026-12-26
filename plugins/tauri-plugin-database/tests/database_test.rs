@@ -715,13 +715,22 @@ fn local_activity_tables_exist_and_reopen_does_not_duplicate_create() {
     drop(c);
 
     // Restart-equivalent: open the same on-disk file twice. `IF NOT EXISTS`
-    // must make the second open a no-op that keeps the data.
-    let dir = std::env::temp_dir().join("entei_db_test_local_activity_reopen");
+    // must make the second open a no-op that keeps the data. The directory is
+    // per-process so parallel test runs never share a file.
+    let dir = std::env::temp_dir().join(format!(
+        "entei_db_test_local_activity_reopen_{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("reopen.db");
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(dir.join(format!("reopen.db{suffix}")));
-    }
+    let cleanup = |dir: &std::path::Path| {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("reopen.db{suffix}")));
+        }
+        let _ = std::fs::remove_dir(dir);
+    };
+    cleanup(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
     {
         let c = store::open(&path).unwrap();
         store::record_timeline_view(&c, "post-1").unwrap();
@@ -730,13 +739,11 @@ fn local_activity_tables_exist_and_reopen_does_not_duplicate_create() {
     }
     {
         let c = store::open(&path).expect("second open must not fail on CREATE TABLE IF NOT EXISTS");
-        assert_eq!(store::list_timeline_views(&c).unwrap().len(), 1);
+        assert_eq!(store::list_timeline_views(&c, None).unwrap().len(), 1);
         assert_eq!(store::list_reactions(&c, None).unwrap().len(), 1);
-        assert_eq!(store::get_wire_id_map(&c).unwrap().len(), 1);
+        assert_eq!(store::get_wire_id_map(&c, None).unwrap().len(), 1);
     }
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(dir.join(format!("reopen.db{suffix}")));
-    }
+    cleanup(&dir);
 }
 
 #[test]
@@ -754,10 +761,41 @@ fn timeline_view_upsert_keeps_first_and_moves_last() {
         "last must advance on a repeat view"
     );
 
-    let all = store::list_timeline_views(&c).unwrap();
+    let all = store::list_timeline_views(&c, None).unwrap();
     assert_eq!(all.len(), 1, "upsert must not duplicate the row");
     assert_eq!(all[0].first_viewed_at, first.first_viewed_at);
     assert_eq!(all[0].last_viewed_at, second.last_viewed_at);
+}
+
+#[test]
+fn timeline_view_last_viewed_never_regresses_when_the_clock_steps_back() {
+    let c = conn();
+    store::record_timeline_view(&c, "post-a").unwrap();
+    // Simulate a future stamp already stored (e.g. the device clock was ahead).
+    let future = 4_102_444_800_000_i64;
+    c.execute(
+        "UPDATE timeline_views SET first_viewed_at = ?1, last_viewed_at = ?1 WHERE post_id = 'post-a'",
+        [future],
+    )
+    .unwrap();
+
+    let after = store::record_timeline_view(&c, "post-a").unwrap();
+    assert_eq!(after.last_viewed_at, future, "MAX() must keep the newer stamp");
+    assert_eq!(after.first_viewed_at, future);
+    let rows = store::list_timeline_views(&c, None).unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn timeline_views_respect_limit_and_clamp() {
+    let c = conn();
+    for i in 0..150 {
+        store::record_timeline_view(&c, &format!("post-{i}")).unwrap();
+    }
+    assert_eq!(store::list_timeline_views(&c, None).unwrap().len(), 100, "default is 100");
+    assert_eq!(store::list_timeline_views(&c, Some(5)).unwrap().len(), 5);
+    assert_eq!(store::list_timeline_views(&c, Some(5000)).unwrap().len(), 150);
+    assert_eq!(store::list_timeline_views(&c, Some(0)).unwrap().len(), 1, "clamped to 1");
 }
 
 #[test]
@@ -781,6 +819,26 @@ fn reactions_record_and_list_newest_first() {
 }
 
 #[test]
+fn recording_the_same_reaction_twice_is_idempotent() {
+    let c = conn();
+    let first = store::record_reaction(&c, "wire-1", "like", "given", Some("bob"), 100).unwrap();
+    let again = store::record_reaction(&c, "wire-1", "like", "given", Some("bob"), 100).unwrap();
+    assert_eq!(again.id, first.id, "re-sync returns the existing row");
+    assert_eq!(store::list_reactions(&c, None).unwrap().len(), 1);
+
+    // Same identity with an unknown author (NULL) also dedupes.
+    let anon1 = store::record_reaction(&c, "wire-2", "comment", "received", None, 300).unwrap();
+    let anon2 = store::record_reaction(&c, "wire-2", "comment", "received", None, 300).unwrap();
+    assert_eq!(anon1.id, anon2.id);
+    assert_eq!(store::list_reactions(&c, None).unwrap().len(), 2);
+
+    // A different observation still adds a row.
+    store::record_reaction(&c, "wire-1", "like", "given", Some("bob"), 101).unwrap();
+    store::record_reaction(&c, "wire-1", "comment", "given", Some("bob"), 100).unwrap();
+    assert_eq!(store::list_reactions(&c, None).unwrap().len(), 4);
+}
+
+#[test]
 fn reactions_reject_unknown_kind_and_direction() {
     let c = conn();
     assert!(store::record_reaction(&c, "wire-1", "share", "given", None, 1).is_err());
@@ -796,15 +854,18 @@ fn wire_id_map_upsert_updates_and_wire_id_stays_unique() {
     assert_eq!(row.wire_id, "wire-1");
 
     std::thread::sleep(std::time::Duration::from_millis(15));
-    let updated =
-        store::upsert_wire_id_map(&c, "local-1", "wire-2", Some("carol")).unwrap();
+    let updated = store::upsert_wire_id_map(&c, "local-1", "wire-2", Some("carol")).unwrap();
     assert_eq!(updated.local_id, "local-1");
     assert_eq!(updated.wire_id, "wire-2");
     assert_eq!(updated.author_id.as_deref(), Some("carol"));
-    assert!(updated.updated_at >= row.updated_at);
+    assert!(updated.updated_at > row.updated_at, "updated_at must advance");
 
     // Rebinding the same local id must not duplicate rows.
-    assert_eq!(store::get_wire_id_map(&c).unwrap().len(), 1);
+    assert_eq!(store::get_wire_id_map(&c, None).unwrap().len(), 1);
+
+    // Omitting the author keeps the one already known.
+    let kept = store::upsert_wire_id_map(&c, "local-1", "wire-2", None).unwrap();
+    assert_eq!(kept.author_id.as_deref(), Some("carol"));
 
     // A wire id already owned by another local id is refused (1:1 pairing).
     store::upsert_wire_id_map(&c, "local-2", "wire-3", None).unwrap();
@@ -812,7 +873,19 @@ fn wire_id_map_upsert_updates_and_wire_id_stays_unique() {
         store::upsert_wire_id_map(&c, "local-2", "wire-2", None).is_err(),
         "wire_id UNIQUE must hold across local ids"
     );
-    assert_eq!(store::get_wire_id_map(&c).unwrap().len(), 2);
+    assert_eq!(store::get_wire_id_map(&c, None).unwrap().len(), 2);
+}
+
+#[test]
+fn wire_id_map_respects_limit_and_clamp() {
+    let c = conn();
+    for i in 0..150 {
+        store::upsert_wire_id_map(&c, &format!("local-{i}"), &format!("wire-{i}"), None).unwrap();
+    }
+    assert_eq!(store::get_wire_id_map(&c, None).unwrap().len(), 100, "default is 100");
+    assert_eq!(store::get_wire_id_map(&c, Some(5)).unwrap().len(), 5);
+    assert_eq!(store::get_wire_id_map(&c, Some(5000)).unwrap().len(), 150);
+    assert_eq!(store::get_wire_id_map(&c, Some(0)).unwrap().len(), 1, "clamped to 1");
 }
 
 #[test]
@@ -831,10 +904,11 @@ fn local_activity_handles_large_volume_without_collisions() {
         .unwrap();
         store::upsert_wire_id_map(&c, &format!("local-{i}"), &format!("wire-{i}"), None).unwrap();
     }
-    assert_eq!(store::list_timeline_views(&c).unwrap().len(), 1000);
+    // Every distinct identity is kept: 1000 rows, none lost to dedupe.
     let reactions = store::list_reactions(&c, Some(5000)).unwrap();
     assert_eq!(reactions.len(), 1000);
-    assert_eq!(store::get_wire_id_map(&c).unwrap().len(), 1000);
+    assert_eq!(store::list_timeline_views(&c, Some(5000)).unwrap().len(), 1000);
+    assert_eq!(store::get_wire_id_map(&c, Some(5000)).unwrap().len(), 1000);
 
     // Every minted reaction id is unique (tight-loop ids include a counter).
     let mut ids: Vec<_> = reactions.iter().map(|r| r.id.clone()).collect();

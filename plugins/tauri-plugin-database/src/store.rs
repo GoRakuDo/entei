@@ -114,6 +114,12 @@ CREATE TABLE IF NOT EXISTS timeline_reactions (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_timeline_reactions_created ON timeline_reactions(created_at DESC);
+-- Idempotency key for reaction recording: re-syncing the same observation must
+-- not add a second row. Declared as an expression index because a column-level
+-- UNIQUE treats every NULL `author_id` as distinct, which would defeat the
+-- dedupe for reactions whose other party is unknown.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_timeline_reactions_identity
+    ON timeline_reactions(target_wire_id, kind, direction, COALESCE(author_id, ''), created_at);
 
 CREATE TABLE IF NOT EXISTS wire_id_map (
     local_id TEXT PRIMARY KEY,
@@ -153,7 +159,7 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -737,9 +743,12 @@ pub fn kv_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()>
 pub fn record_timeline_view(conn: &Connection, post_id: &str) -> rusqlite::Result<TimelineViewRow> {
     let now = now_ms();
     conn.execute(
+        // MAX() (scalar, two args) keeps the newer stamp when the device clock
+        // steps backwards, so `last_viewed_at` never regresses.
         "INSERT INTO timeline_views (post_id, first_viewed_at, last_viewed_at) \
          VALUES (?1, ?2, ?2) \
-         ON CONFLICT(post_id) DO UPDATE SET last_viewed_at = excluded.last_viewed_at",
+         ON CONFLICT(post_id) DO UPDATE SET \
+           last_viewed_at = MAX(timeline_views.last_viewed_at, excluded.last_viewed_at)",
         params![post_id, now],
     )?;
     conn.query_row(
@@ -757,18 +766,27 @@ fn row_to_timeline_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineVie
     })
 }
 
-/// Every viewed post, most recently viewed first.
-pub fn list_timeline_views(conn: &Connection) -> rusqlite::Result<Vec<TimelineViewRow>> {
+/// Viewed posts, most recently viewed first. `limit` defaults to 100 and is
+/// clamped to 1..=1000 (same convention as the other list commands).
+pub fn list_timeline_views(
+    conn: &Connection,
+    limit: Option<u32>,
+) -> rusqlite::Result<Vec<TimelineViewRow>> {
+    let limit = limit.unwrap_or(100).clamp(1, 1000) as i64;
     let mut stmt = conn.prepare(
         "SELECT post_id, first_viewed_at, last_viewed_at FROM timeline_views \
-         ORDER BY last_viewed_at DESC, post_id",
+         ORDER BY last_viewed_at DESC, post_id LIMIT ?1",
     )?;
-    let rows = stmt.query_map([], row_to_timeline_view)?;
+    let rows = stmt.query_map(params![limit], row_to_timeline_view)?;
     rows.collect()
 }
 
 /// Record a like/comment given or received. The row id is minted here so the
 /// client only supplies what it observed (ID · time · kind, never body text).
+///
+/// Idempotent: re-recording the same observation (target · kind · direction ·
+/// author · created_at) hits `idx_timeline_reactions_identity` and returns the
+/// already-stored row instead of adding a duplicate.
 pub fn record_reaction(
     conn: &Connection,
     target_wire_id: &str,
@@ -780,13 +798,18 @@ pub fn record_reaction(
     let id = new_id("react");
     conn.execute(
         "INSERT INTO timeline_reactions (id, target_wire_id, kind, direction, author_id, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT DO NOTHING",
         params![id, target_wire_id, kind, direction, author_id, created_at],
     )?;
+    // `IS` is SQLite's NULL-safe equality, so an unknown author still matches.
     conn.query_row(
         "SELECT id, target_wire_id, kind, direction, author_id, created_at \
-         FROM timeline_reactions WHERE id = ?1",
-        params![id],
+         FROM timeline_reactions \
+         WHERE target_wire_id = ?1 AND kind = ?2 AND direction = ?3 \
+           AND author_id IS ?4 AND created_at = ?5 \
+         ORDER BY id LIMIT 1",
+        params![target_wire_id, kind, direction, author_id, created_at],
         row_to_reaction,
     )
 }
@@ -836,10 +859,13 @@ pub fn upsert_wire_id_map(
 ) -> rusqlite::Result<WireIdMapRow> {
     let now = now_ms();
     conn.execute(
+        // COALESCE keeps a previously known author when the new write omits it.
         "INSERT INTO wire_id_map (local_id, wire_id, author_id, updated_at) \
          VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT(local_id) DO UPDATE SET \
-           wire_id=excluded.wire_id, author_id=excluded.author_id, updated_at=excluded.updated_at",
+           wire_id=excluded.wire_id, \
+           author_id=COALESCE(excluded.author_id, wire_id_map.author_id), \
+           updated_at=excluded.updated_at",
         params![local_id, wire_id, author_id, now],
     )?;
     get_wire_id_map_row(conn, local_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
@@ -857,13 +883,18 @@ fn get_wire_id_map_row(
     .optional()
 }
 
-/// The whole local-id ↔ wire-id correspondence table.
-pub fn get_wire_id_map(conn: &Connection) -> rusqlite::Result<Vec<WireIdMapRow>> {
+/// The local-id ↔ wire-id correspondence table, most recently updated first.
+/// `limit` defaults to 100 and is clamped to 1..=1000.
+pub fn get_wire_id_map(
+    conn: &Connection,
+    limit: Option<u32>,
+) -> rusqlite::Result<Vec<WireIdMapRow>> {
+    let limit = limit.unwrap_or(100).clamp(1, 1000) as i64;
     let mut stmt = conn.prepare(
         "SELECT local_id, wire_id, author_id, updated_at FROM wire_id_map \
-         ORDER BY updated_at DESC, local_id",
+         ORDER BY updated_at DESC, local_id LIMIT ?1",
     )?;
-    let rows = stmt.query_map([], row_to_wire_id_map)?;
+    let rows = stmt.query_map(params![limit], row_to_wire_id_map)?;
     rows.collect()
 }
 

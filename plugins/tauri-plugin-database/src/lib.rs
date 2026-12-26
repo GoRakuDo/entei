@@ -217,8 +217,9 @@ async fn db_record_timeline_view(
 #[tauri::command]
 async fn db_list_timeline_views(
     state: State<'_, DbState>,
+    limit: Option<u32>,
 ) -> Result<Vec<TimelineViewRow>, String> {
-    with_db!(state, |conn| store::list_timeline_views(conn).map_err(|e| e.to_string()))
+    with_db!(state, |conn| store::list_timeline_views(conn, limit).map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
@@ -228,8 +229,11 @@ async fn db_record_reaction(
     kind: String,
     direction: String,
     author_id: Option<String>,
-    created_at: i64,
+    created_at: Option<i64>,
 ) -> Result<TimelineReactionRow, String> {
+    // A missing or negative timestamp means the caller did not observe one —
+    // stamp it now instead of recording a bogus 1970 value.
+    let created_at = created_at.filter(|t| *t >= 0).unwrap_or_else(store::now_ms);
     with_db!(state, |conn| store::record_reaction(
         conn,
         &target_wire_id,
@@ -268,8 +272,9 @@ async fn db_upsert_wire_id_map(
 #[tauri::command]
 async fn db_get_wire_id_map(
     state: State<'_, DbState>,
+    limit: Option<u32>,
 ) -> Result<Vec<WireIdMapRow>, String> {
-    with_db!(state, |conn| store::get_wire_id_map(conn).map_err(|e| e.to_string()))
+    with_db!(state, |conn| store::get_wire_id_map(conn, limit).map_err(|e| e.to_string()))
 }
 
 // --- Migration -------------------------------------------------------------
