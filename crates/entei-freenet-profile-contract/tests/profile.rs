@@ -5,16 +5,17 @@
 //! need a WASM runtime.
 
 use entei_freenet_profile_contract::{
-    base58_decode, base58_encode, base64_decode, base64_encode, hex_encode, identity_id_for_keys,
-    profile_instance_id, profile_is_valid, profile_signing_payload, profile_state_payload,
+    base58_decode, base58_encode, base64_decode, base64_encode, hex_encode, history_extends,
+    history_is_valid, identity_id_for_keys, profile_instance_id, profile_is_valid,
+    profile_signing_payload, profile_signing_payload_with_history, profile_state_payload,
     EnteiProfileContract, ProfileState, AUTHOR_DOMAIN, MAX_AVATAR_B64_BYTES, MAX_AVATAR_BYTES,
-    MAX_BIO_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES, PARAMETERS_LEN, PROFILE_DOMAIN,
-    REQUIRED_ALGS,
+    MAX_BIO_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES, MAX_HISTORY_BYTES,
+    MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_BYTES, PARAMETERS_LEN, PROFILE_DOMAIN, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
-    ContractInterface, Parameters, RelatedContracts, State, StateDelta, StateSummary, UpdateData,
-    ValidateResult,
+    CodeHash, ContractInterface, Parameters, RelatedContracts, State, StateDelta, StateSummary,
+    UpdateData, ValidateResult,
 };
 
 /// Fixed master seeds: signing must be deterministic across runs, and two
@@ -47,6 +48,7 @@ fn unsigned(seed: [u8; 32], version: u64, display_name: &str) -> ProfileState {
         avatar: None,
         avatar_mime: String::new(),
         updated_at: 1_700_000_000_000 + version,
+        history: Vec::new(),
         pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
         sig: String::new(),
     }
@@ -514,4 +516,262 @@ fn an_empty_avatar_shares_the_null_encoding_but_is_still_rejected() {
     let mut empty = unsigned(SEED_A, 1, "Yosia");
     empty.avatar = Some(String::new());
     assert!(!profile_is_valid(&sign_with(SEED_A, empty), &params_of(SEED_A)));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Presence (updated_at) + History                                          */
+/* ------------------------------------------------------------------------ */
+
+fn hex_id(n: usize) -> String {
+    format!("{:064x}", n)
+}
+
+fn with_history(seed: [u8; 32], version: u64, history: Vec<String>) -> ProfileState {
+    let mut state = unsigned(seed, version, "Yosia");
+    state.history = history;
+    sign_with(seed, state)
+}
+
+#[test]
+fn signed_history_is_valid_and_tampering_it_is_invalid() {
+    let params = params_of(SEED_A);
+    let state = with_history(SEED_A, 1, vec![hex_id(1), hex_id(2)]);
+    assert!(profile_is_valid(&state, &params));
+    assert_eq!(validate(&state, &params), ValidateResult::Valid);
+
+    // Removing an entry after signing breaks the signature.
+    let mut removed = state.clone();
+    removed.history.pop();
+    assert!(!profile_is_valid(&removed, &params));
+
+    // Rewriting an entry after signing breaks the signature.
+    let mut edited = state.clone();
+    edited.history[0] = hex_id(9);
+    assert!(!profile_is_valid(&edited, &params));
+
+    // Appending after signing breaks the signature too.
+    let mut appended = state;
+    appended.history.push(hex_id(3));
+    assert!(!profile_is_valid(&appended, &params));
+}
+
+#[test]
+fn history_is_append_only_across_updates() {
+    let params = params_of(SEED_A);
+    let first = with_history(SEED_A, 1, vec![hex_id(1), hex_id(2)]);
+    let out = update(None, &params, vec![delta_of(&first)]).expect("first publish accepted");
+
+    // Appending a new id with a strictly newer version is accepted.
+    let second = with_history(SEED_A, 2, vec![hex_id(1), hex_id(2), hex_id(3)]);
+    let out = update(
+        Some(&first),
+        &params,
+        vec![delta_of(&second)],
+    )
+    .expect("append must be accepted");
+    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    assert_eq!(parsed.history, second.history);
+
+    // Replacing a profile field without changing history is accepted.
+    let mut third = unsigned(SEED_A, 3, "Yosia Renamed");
+    third.history = second.history.clone();
+    let third = sign_with(SEED_A, third);
+    let out = update(Some(&second), &params, vec![delta_of(&third)])
+        .expect("a newer version with unchanged history must be accepted");
+    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    assert_eq!(parsed.display_name, "Yosia Renamed");
+    assert_eq!(parsed.history, second.history);
+
+    // Dropping an entry fails closed (it is never pruned silently).
+    let shrunk = with_history(SEED_A, 4, vec![hex_id(1), hex_id(2)]);
+    assert!(update(Some(&second), &params, vec![delta_of(&shrunk)]).is_err());
+
+    // Reordering or rewriting old entries is rejected.
+    let reordered = with_history(SEED_A, 4, vec![hex_id(2), hex_id(1), hex_id(3)]);
+    assert!(update(Some(&second), &params, vec![delta_of(&reordered)]).is_err());
+    let rewritten = with_history(SEED_A, 4, vec![hex_id(1), hex_id(9), hex_id(3)]);
+    assert!(update(Some(&second), &params, vec![delta_of(&rewritten)]).is_err());
+    assert!(!history_extends(
+        &[hex_id(1), hex_id(2), hex_id(3)],
+        &[hex_id(1), hex_id(2)]
+    ));
+}
+
+#[test]
+fn duplicate_history_entries_are_rejected() {
+    let params = params_of(SEED_A);
+    // A duplicated id inside one state is invalid at validation time.
+    let dup_state = with_history(SEED_A, 1, vec![hex_id(1), hex_id(1)]);
+    assert!(!profile_is_valid(&dup_state, &params));
+    assert_eq!(validate(&dup_state, &params), ValidateResult::Invalid);
+
+    // ...and therefore also refused as an update.
+    let current = with_history(SEED_A, 1, vec![hex_id(1)]);
+    let dup_next = with_history(SEED_A, 2, vec![hex_id(1), hex_id(1)]);
+    assert!(update(Some(&current), &params, vec![delta_of(&dup_next)]).is_err());
+
+    // Re-adding an existing id alongside a new one is a duplicate and refused.
+    let dup_append = with_history(SEED_A, 2, vec![hex_id(1), hex_id(2), hex_id(1)]);
+    assert!(update(Some(&current), &params, vec![delta_of(&dup_append)]).is_err());
+
+    assert!(!history_is_valid(&[hex_id(1), hex_id(1)]));
+    assert!(history_is_valid(&[hex_id(1), hex_id(2)]));
+}
+
+#[test]
+fn history_caps_are_enforced_fail_closed() {
+    let params = params_of(SEED_A);
+
+    // Exactly MAX_HISTORY_ENTRIES is valid; one more is not.
+    let at_cap: Vec<String> = (0..MAX_HISTORY_ENTRIES).map(hex_id).collect();
+    let at_cap_state = with_history(SEED_A, 1, at_cap.clone());
+    assert!(profile_is_valid(&at_cap_state, &params));
+
+    let mut over = at_cap.clone();
+    over.push(hex_id(MAX_HISTORY_ENTRIES));
+    let over_state = with_history(SEED_A, 1, over);
+    assert!(!profile_is_valid(&over_state, &params));
+    assert_eq!(validate(&over_state, &params), ValidateResult::Invalid);
+
+    // An update that would exceed the cap fails closed and keeps the old state.
+    let full = at_cap_state;
+    let mut over_update = full.history.clone();
+    over_update.push(hex_id(9999));
+    let candidate = with_history(SEED_A, 2, over_update);
+    assert!(update(Some(&full), &params, vec![delta_of(&candidate)]).is_err());
+
+    // An entry over MAX_HISTORY_ENTRY_BYTES is rejected.
+    let too_long = with_history(SEED_A, 1, vec!["x".repeat(MAX_HISTORY_ENTRY_BYTES + 1)]);
+    assert!(!profile_is_valid(&too_long, &params));
+    let just_ok = with_history(SEED_A, 1, vec!["x".repeat(MAX_HISTORY_ENTRY_BYTES)]);
+    assert!(profile_is_valid(&just_ok, &params));
+
+    // An empty entry is rejected.
+    let empty_entry = with_history(SEED_A, 1, vec![String::new()]);
+    assert!(!profile_is_valid(&empty_entry, &params));
+
+    // The byte budget covers the whole history, not just one entry.
+    assert_eq!(MAX_HISTORY_BYTES, MAX_HISTORY_ENTRIES * MAX_HISTORY_ENTRY_BYTES);
+    let at_cap_bytes: Vec<String> = (0..MAX_HISTORY_ENTRIES)
+        .map(|i| format!("{:0width$x}", i, width = MAX_HISTORY_ENTRY_BYTES))
+        .collect();
+    assert!(history_is_valid(&at_cap_bytes));
+}
+
+#[test]
+fn a_record_without_history_or_updated_at_still_decodes() {
+    // Backward compatibility: history and updated_at are #[serde(default)].
+    let legacy = r#"{
+        "version": 1,
+        "handle": "@yosia",
+        "display_name": "Yosia",
+        "bio": "legacy",
+        "avatar": null,
+        "avatar_mime": "",
+        "pubkey": "",
+        "sig": ""
+    }"#;
+    let parsed: ProfileState = serde_json::from_str(legacy).expect("legacy JSON must decode");
+    assert_eq!(parsed.updated_at, 0);
+    assert!(parsed.history.is_empty());
+    assert_eq!(parsed.version, 1);
+    assert_eq!(parsed.handle, "@yosia");
+
+    // A signed legacy state (updated_at = 0) still verifies with the new code
+    // because an empty history produces the original payload bytes.
+    let mut state = unsigned(SEED_A, 1, "Yosia");
+    state.updated_at = 0;
+    let state = sign_with(SEED_A, state);
+    assert_eq!(
+        profile_state_payload(&state),
+        profile_signing_payload(
+            &state.handle,
+            &state.display_name,
+            &state.bio,
+            None,
+            "",
+            state.version,
+            0
+        )
+    );
+    assert!(profile_is_valid(&state, &params_of(SEED_A)));
+}
+
+#[test]
+fn non_empty_history_changes_the_signing_payload() {
+    let empty = profile_signing_payload_with_history("@a", "A", "", None, "", 1, 2, &[]);
+    let with = profile_signing_payload_with_history(
+        "@a",
+        "A",
+        "",
+        None,
+        "",
+        1,
+        2,
+        &[hex_id(1)],
+    );
+    assert_ne!(empty, with);
+    // Non-empty history must not collide with the empty suffix.
+    let state = with_history(SEED_A, 1, vec![hex_id(1)]);
+    assert_eq!(profile_state_payload(&state), profile_signing_payload_with_history(
+        &state.handle,
+        &state.display_name,
+        &state.bio,
+        state.avatar.as_deref(),
+        &state.avatar_mime,
+        state.version,
+        state.updated_at,
+        &state.history,
+    ));
+    assert_eq!(profile_state_payload(&state).len(), profile_signing_payload(
+        &state.handle,
+        &state.display_name,
+        &state.bio,
+        state.avatar.as_deref(),
+        &state.avatar_mime,
+        state.version,
+        state.updated_at,
+    ).len() + 4 + 4 + hex_id(1).len());
+    assert!(profile_is_valid(&state, &params_of(SEED_A)));
+}
+
+#[test]
+fn presence_updated_at_is_signed_and_round_trips() {
+    let mut state = with_history(SEED_A, 1, vec![hex_id(1)]);
+    state.updated_at = 1_760_000_000_000;
+    let state = sign_with(SEED_A, state);
+    assert!(profile_is_valid(&state, &params_of(SEED_A)));
+    let encoded = serde_json::to_vec(&state).expect("state must encode");
+    let decoded: ProfileState = serde_json::from_slice(&encoded).expect("state must decode");
+    assert_eq!(decoded.updated_at, 1_760_000_000_000);
+    assert_eq!(decoded.history, vec![hex_id(1)]);
+}
+
+#[test]
+fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
+    // Pinned so a WASM rebuild that is not reflected in wasm/README.md fails
+    // loudly. Parameters = the raw identity id of the fixed test seed.
+    let bytes = include_bytes!("../wasm/entei_profile_contract.wasm");
+    assert_eq!(
+        &bytes[..4],
+        b"\0asm",
+        "must be a raw WASM module, not fdev output"
+    );
+    let code_hash = CodeHash::from_code(bytes);
+    assert_eq!(
+        hex_encode(&code_hash[..]),
+        "f6db67501ffdd3705bf8de486fe67f1317b913f2ac922feb96b80d94f10404f2"
+    );
+    assert_eq!(
+        base58_encode(&code_hash[..]),
+        "HcdLSsHwUicKZ1YPZqhUAhTVprcPaurCmm22eiWvZ2tH"
+    );
+    assert_eq!(
+        profile_instance_id(&code_hash[..], &params_of(SEED_A)),
+        "CqrbNzinpahD1BpM4QFvREFcvF7xDzxShxeNmjTvdjuj"
+    );
+    assert_eq!(
+        profile_instance_id(&code_hash[..], &(0u8..32).collect::<Vec<u8>>()),
+        "2Jp3md2fSfs6rqFgaSQv3uNNVQUyazDcHcR5PdXehdes"
+    );
 }

@@ -34,10 +34,20 @@
 //!   "avatar": "<base64 | null>",
 //!   "avatar_mime": "image/webp",
 //!   "updated_at": 1730000000000,
+//!   "history": ["<64 hex record id>", "..."],
 //!   "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
 //!   "sig": "<hex: SignatureSet::to_bytes()>"
 //! }
 //! ```
+//!
+//! ## Presence and History
+//!
+//! `updated_at` doubles as the identity's last-activity time (presence): there
+//! is no separate presence contract for this flow. `history` is the
+//! append-only list of record ids (posts, likes, comments) owned by this
+//! identity — it grows only, duplicates are rejected, and any over-cap update
+//! fails closed instead of pruning. Both fields are `#[serde(default)]` so a
+//! record written before they existed still decodes.
 //!
 //! ## Signing
 //!
@@ -102,6 +112,16 @@ pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
+/// Upper bound on the number of History entries.
+pub const MAX_HISTORY_ENTRIES: usize = 2000;
+
+/// Upper bound on one History entry (a record id), in UTF-8 bytes.
+pub const MAX_HISTORY_ENTRY_BYTES: usize = 128;
+
+/// Upper bound on the total UTF-8 bytes of all History entries (counted as part
+/// of the state size budget).
+pub const MAX_HISTORY_BYTES: usize = MAX_HISTORY_ENTRIES * MAX_HISTORY_ENTRY_BYTES;
+
 /// One identity's profile, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ProfileState {
@@ -118,7 +138,15 @@ pub struct ProfileState {
     /// MIME type of the decoded avatar (`image/webp`), empty when there is none.
     pub avatar_mime: String,
     /// Unix epoch **milliseconds** (client clock, for display only).
+    /// Also the identity's last-activity time (presence).
+    #[serde(default)]
     pub updated_at: u64,
+    /// Append-only History of record ids (posts, likes, comments), at most
+    /// [`MAX_HISTORY_ENTRIES`] entries, each at most
+    /// [`MAX_HISTORY_ENTRY_BYTES`] bytes, total at most [`MAX_HISTORY_BYTES`].
+    /// No duplicates; updates may only append.
+    #[serde(default)]
+    pub history: Vec<String>,
     /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding).
     pub pubkey: String,
     /// Hex of `SignatureSet::to_bytes()` over [`profile_signing_payload`].
@@ -313,15 +341,45 @@ pub fn profile_signing_payload(
     version: u64,
     updated_at: u64,
 ) -> Vec<u8> {
+    profile_signing_payload_with_history(
+        handle,
+        display_name,
+        bio,
+        avatar_b64,
+        avatar_mime,
+        version,
+        updated_at,
+        &[],
+    )
+}
+
+/// The canonical signing payload including History. When `history` is empty
+/// the bytes are IDENTICAL to the original 7-field payload, so a state written
+/// before History existed still verifies; a non-empty history appends
+/// `u32be count || each len-prefixed id`, which cannot collide with the empty
+/// suffix because the old payload has a fixed length.
+pub fn profile_signing_payload_with_history(
+    handle: &str,
+    display_name: &str,
+    bio: &str,
+    avatar_b64: Option<&str>,
+    avatar_mime: &str,
+    version: u64,
+    updated_at: u64,
+    history: &[String],
+) -> Vec<u8> {
     fn push(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(bytes);
     }
     let avatar = avatar_b64.unwrap_or("");
+    let history_bytes: usize = history.iter().map(|id| id.len() + 4).sum();
     let mut out = Vec::with_capacity(
         4 * 5 + handle.len() + display_name.len() + bio.len() + avatar.len()
             + avatar_mime.len()
-            + 16,
+            + 16
+            + 4
+            + history_bytes,
     );
     push(&mut out, handle.as_bytes());
     push(&mut out, display_name.as_bytes());
@@ -330,12 +388,18 @@ pub fn profile_signing_payload(
     push(&mut out, avatar_mime.as_bytes());
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&updated_at.to_be_bytes());
+    if !history.is_empty() {
+        out.extend_from_slice(&(history.len() as u32).to_be_bytes());
+        for id in history {
+            push(&mut out, id.as_bytes());
+        }
+    }
     out
 }
 
 /// The signing payload for a whole [`ProfileState`].
 pub fn profile_state_payload(state: &ProfileState) -> Vec<u8> {
-    profile_signing_payload(
+    profile_signing_payload_with_history(
         &state.handle,
         &state.display_name,
         &state.bio,
@@ -343,7 +407,38 @@ pub fn profile_state_payload(state: &ProfileState) -> Vec<u8> {
         &state.avatar_mime,
         state.version,
         state.updated_at,
+        &state.history,
     )
+}
+
+/// Structural check for History: bounded count, bounded entry size, bounded
+/// total bytes, and no duplicate record ids.
+pub fn history_is_valid(history: &[String]) -> bool {
+    if history.len() > MAX_HISTORY_ENTRIES {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(history.len());
+    let mut total = 0usize;
+    for id in history {
+        if id.is_empty() || id.len() > MAX_HISTORY_ENTRY_BYTES {
+            return false;
+        }
+        total += id.len();
+        if total > MAX_HISTORY_BYTES {
+            return false;
+        }
+        if !seen.insert(id.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `candidate` only appends to `current` (same prefix, no removals
+/// or reordering). Duplicates inside `candidate` are already refused by
+/// [`history_is_valid`], so the appended tail cannot repeat an old id either.
+pub fn history_extends(current: &[String], candidate: &[String]) -> bool {
+    candidate.len() >= current.len() && candidate[..current.len()] == *current
 }
 
 /// The identity id of a verifying-key set: `key_set_id(b"entei identity v1")`.
@@ -388,6 +483,9 @@ pub fn profile_fields_are_valid(state: &ProfileState, parameters: &[u8]) -> bool
         return false;
     }
     if state.sig.len() > MAX_SIG_HEX_BYTES {
+        return false;
+    }
+    if !history_is_valid(&state.history) {
         return false;
     }
     // 3 — pubkey decodes canonically and belongs to these parameters.
@@ -559,6 +657,9 @@ impl ContractInterface for EnteiProfileContract {
                     // (the attack this rule exists for) is exactly a lower one.
                     match next.as_ref() {
                         Some(best) if candidate.version <= best.version => {
+                            return Err(ContractError::InvalidDelta)
+                        }
+                        Some(best) if !history_extends(&best.history, &candidate.history) => {
                             return Err(ContractError::InvalidDelta)
                         }
                         _ => next = Some(candidate),

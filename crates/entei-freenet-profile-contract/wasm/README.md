@@ -5,7 +5,18 @@
 `src-tauri/build.rs` がこのファイルを `OUT_DIR` へコピーし、`freenet_node.rs` が
 `include_bytes!` で埋め込む。
 
-設計: `docs/FREENET_SOCIAL_TIMELINE.md` §10.5。
+設計: `docs/FREENET_DAILY_TIMELINE.md`（UserProfile 契約 = プロフィール + presence + History）。
+
+## 状態の追加フィールド
+
+- `updated_at`（`#[serde(default)]`）: クライアント時刻 ms。**presence の最終活動時刻を兼ねる**
+  （別途 presence 契約は使わない）。署名対象。
+- `history`（`#[serde(default)]`, `Vec<String>`）: その人の投稿・いいね・コメントの
+  レコード ID の追記専用リスト。更新は既存の前方一致（追記のみ）で、削除・並べ替え・
+  重複は拒否。上限は `MAX_HISTORY_ENTRIES = 2000` 件、1 件 `MAX_HISTORY_ENTRY_BYTES = 128` B、
+  合計 `MAX_HISTORY_BYTES = 256 KiB`。**上限超過は fail-closed で拒否（消さない）**。
+  署名 payload には空でない時だけ末尾に `u32be count || 各 id 長さ前置` が付く
+  （空の時は旧 payload とバイト同一なので旧 state の署名も有効なまま）。
 
 ## なぜ git に入れているのか
 
@@ -30,6 +41,20 @@ identity id なので、**instance id は利用者ごとに違う**。それで�
   `src-tauri` のテストが検証している。固定値は
   `the_profile_instance_id_matches_the_nodes_own_derivation` にピン留めしてある
   （parameters = `0x00..0x1f` の 32 バイト）。
+
+### このコミット済み WASM の固定値（History + presence 統合版）
+
+テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author`
+（`tests/profile.rs`）が以下をピン留めしている:
+
+- WASM bytes: `388914`
+- code hash (hex): `f6db67501ffdd3705bf8de486fe67f1317b913f2ac922feb96b80d94f10404f2`
+- code hash (base58, params 無しのコード id): `HcdLSsHwUicKZ1YPZqhUAhTVprcPaurCmm22eiWvZ2tH`
+- instance id（テスト author: seed `[0x11; 32]` の identity id
+  `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4`）:
+  `CqrbNzinpahD1BpM4QFvREFcvF7xDzxShxeNmjTvdjuj`
+- instance id（parameters = `0x00..0x1f` の 32 バイト）:
+  `2Jp3md2fSfs6rqFgaSQv3uNNVQUyazDcHcR5PdXehdes`
 
 **WASM を再ビルドすると全員の instance id が変わる**（`code_hash` が変わるため）。
 既存のプロフィールは新キーでは読めない。
