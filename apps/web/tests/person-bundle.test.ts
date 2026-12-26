@@ -25,7 +25,9 @@ import {
   canonicalBundleLikeIds,
   encodePersonBundleState,
   fetchOwnPersonBundleWith,
+  isPersonBundleSnapshotEmpty,
   mergeOwnSignedPosts,
+  mergePersonBundleSnapshot,
   nextBundleVersion,
   parsePersonBundle,
   parsePersonBundleState,
@@ -43,6 +45,10 @@ import {
   noteBundleProfileApplied,
 } from '@/features/timeline/freenet-profile-runtime';
 import type { FreenetPost } from '@/features/timeline/freenet-timeline';
+import {
+  noteOwnLikedPostIds,
+  resolveLastKnownOwnLikedPostIds,
+} from '@/features/timeline/person-bundle-runtime';
 
 const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
 const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
@@ -760,6 +766,88 @@ describe('publishOwnPersonBundleWith', () => {
       },
     });
     expect(await publishOwnPersonBundleWith(collectThrows.value)).toBe('state-unavailable');
+  });
+
+  it('merges the current box so another device posts, likes and backup survive', async () => {
+    const BACKUP = 'aGVsbG8=';
+    const OTHER_POST_ID = 'c'.repeat(64);
+    const currentBox = bundle({
+      bundle_version: 7,
+      identity_backup: BACKUP,
+      likes: { liked_post_ids: [POST_ID_A, POST_ID_B] },
+      posts: [
+        bundle().posts[0] as PersonBundleState['posts'][number],
+        {
+          ...(bundle().posts[0] as PersonBundleState['posts'][number]),
+          id: OTHER_POST_ID,
+          message: 'from the other device',
+          created_at: 1_730_000_000_002,
+        },
+      ],
+    });
+    const { value, signedInputs, publishedPayloads } = deps({
+      getState: async () => ({ ok: true, state: encodeText(currentBox) }),
+      // Partial local snapshot: no posts/likes/backup, empty handle/discord/bio.
+      collect: async () => ({
+        handle: '',
+        discordId: '',
+        identityBackup: null,
+        profile: { displayName: 'Yosia', bio: '', avatar: null, avatarMime: '' },
+        likedPostIds: [],
+        posts: [],
+      }),
+    });
+    expect(await publishOwnPersonBundleWith(value)).toBe('published');
+    const input = signedInputs[0] as PersonBundleSignInput;
+    expect(input.bundleVersion).toBe(8);
+    expect(input.posts.map((item) => item.id)).toEqual([OTHER_POST_ID, POST_ID_A]);
+    expect(input.likes.liked_post_ids).toEqual([POST_ID_A, POST_ID_B]);
+    expect(input.identityBackup).toBe(BACKUP);
+    expect(input.handle).toBe('@yosia');
+    expect(input.discordId).toBe('80351110224678912');
+    expect(input.profile.bio).toBe('learning Japanese');
+    expect(publishedPayloads).toHaveLength(1);
+  });
+
+  it('skips publishing when the local snapshot is empty (never overwrites the box)', async () => {
+    const currentBox = bundle({ bundle_version: 4 });
+    const emptySnapshot: PersonBundleLocalSnapshot = {
+      handle: '',
+      discordId: '',
+      identityBackup: null,
+      profile: { displayName: ' ', bio: '', avatar: null, avatarMime: '' },
+      likedPostIds: [],
+      posts: [],
+    };
+    expect(isPersonBundleSnapshotEmpty(emptySnapshot)).toBe(true);
+    expect(mergePersonBundleSnapshot(emptySnapshot, currentBox).posts).toHaveLength(1);
+    const { value, signedInputs, publishedPayloads, events } = deps({
+      getState: async () => ({ ok: true, state: encodeText(currentBox) }),
+      collect: async () => emptySnapshot,
+    });
+    expect(await publishOwnPersonBundleWith(value)).toBe('skipped-empty');
+    expect(signedInputs).toHaveLength(0);
+    expect(publishedPayloads).toHaveLength(0);
+    expect(events).toContain('person_bundle_publish_skipped_empty');
+  });
+});
+
+describe('own likes identity memory', () => {
+  const AUTHOR_B = '3cOo8C6lKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
+
+  it('discards the previous identity liked ids after an identity switch', () => {
+    noteOwnLikedPostIds([POST_ID_A], AUTHOR);
+    expect(resolveLastKnownOwnLikedPostIds(AUTHOR)).toEqual([POST_ID_A]);
+    // Identity switched: the old identity's likes must not leak into the new box.
+    expect(resolveLastKnownOwnLikedPostIds(AUTHOR_B)).toBeNull();
+    // The discarded value is gone for the old identity too.
+    expect(resolveLastKnownOwnLikedPostIds(AUTHOR)).toBeNull();
+  });
+
+  it('binds an unbound report to the first identity that asks for it, then isolates it', () => {
+    noteOwnLikedPostIds([POST_ID_B]);
+    expect(resolveLastKnownOwnLikedPostIds(AUTHOR_B)).toEqual([POST_ID_B]);
+    expect(resolveLastKnownOwnLikedPostIds(AUTHOR)).toBeNull();
   });
 });
 

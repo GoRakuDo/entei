@@ -391,6 +391,16 @@ export interface PersonBundleSignInput {
   updatedAt: number;
 }
 
+/** Validated identity backup base64, or `null` when absent/malformed/over cap. */
+function validIdentityBackup(value: string | null): string | null {
+  return typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= PERSON_BUNDLE_MAX_BACKUP_B64_BYTES &&
+    base64DecodedBytes(value) !== null
+    ? value
+    : null;
+}
+
 /** Canonical like id list: canonical 64-hex only, sorted unique, capped. */
 export function canonicalBundleLikeIds(ids: readonly string[]): string[] {
   return [...new Set(ids.filter((id) => isCanonicalPostIdHex(id)))]
@@ -479,13 +489,7 @@ export function buildPersonBundleSignInput(
     })();
   const avatar: string | null =
     avatarValid && typeof rawAvatar === 'string' ? rawAvatar : null;
-  const backup = snapshot.identityBackup;
-  const identityBackup =
-    typeof backup === 'string' &&
-    backup.length <= PERSON_BUNDLE_MAX_BACKUP_B64_BYTES &&
-    base64DecodedBytes(backup) !== null
-      ? backup
-      : null;
+  const identityBackup = validIdentityBackup(snapshot.identityBackup);
   const profile: PersonProfile = {
     display_name: truncateUtf8(
       snapshot.profile.displayName,
@@ -504,6 +508,77 @@ export function buildPersonBundleSignInput(
     posts,
     bundleVersion,
     updatedAt,
+  };
+}
+
+/**
+ * True when the local snapshot carries nothing worth signing (no posts, likes,
+ * profile text, avatar, handle, discord id or identity backup). Publishing is
+ * skipped for such a snapshot so an empty local state can never overwrite the
+ * existing box (which may hold another device's posts/likes/backup).
+ */
+export function isPersonBundleSnapshotEmpty(
+  snapshot: PersonBundleLocalSnapshot,
+): boolean {
+  return (
+    snapshot.posts.length === 0 &&
+    snapshot.likedPostIds.length === 0 &&
+    validIdentityBackup(snapshot.identityBackup) === null &&
+    snapshot.handle.trim().length === 0 &&
+    snapshot.discordId.trim().length === 0 &&
+    snapshot.profile.displayName.trim().length === 0 &&
+    snapshot.profile.bio.trim().length === 0 &&
+    (snapshot.profile.avatar === null || snapshot.profile.avatar.length === 0)
+  );
+}
+
+/**
+ * Merge the local snapshot with the CURRENT contract box before signing.
+ *
+ * The box is replaced as a whole, so publishing from a device whose local
+ * state is partial must not wipe what another device published:
+ * - `posts`: union by id (newest `MAX_POSTS` kept)
+ * - `likes`: union of the local canonical ids and the current box's likes
+ * - `identity_backup`: local value when valid, else the current box's value
+ * - `handle` / `discord_id` / `profile`: local value when non-empty, else the
+ *   current box's value (an empty local field never clears the box's field)
+ */
+export function mergePersonBundleSnapshot(
+  snapshot: PersonBundleLocalSnapshot,
+  current: PersonBundleState | null,
+): PersonBundleLocalSnapshot {
+  if (current === null) return snapshot;
+  const localAvatarPresent =
+    snapshot.profile.avatar !== null &&
+    snapshot.profile.avatar.length > 0 &&
+    snapshot.profile.avatarMime.length > 0;
+  return {
+    handle:
+      snapshot.handle.trim().length > 0 ? snapshot.handle : current.handle,
+    discordId:
+      snapshot.discordId.trim().length > 0
+        ? snapshot.discordId
+        : current.discord_id,
+    identityBackup:
+      validIdentityBackup(snapshot.identityBackup) ?? current.identity_backup,
+    profile: {
+      displayName:
+        snapshot.profile.displayName.trim().length > 0
+          ? snapshot.profile.displayName
+          : current.profile.display_name,
+      bio:
+        snapshot.profile.bio.trim().length > 0
+          ? snapshot.profile.bio
+          : current.profile.bio,
+      avatar: localAvatarPresent
+        ? snapshot.profile.avatar
+        : current.profile.avatar,
+      avatarMime: localAvatarPresent
+        ? snapshot.profile.avatarMime
+        : current.profile.avatar_mime,
+    },
+    likedPostIds: [...current.likes.liked_post_ids, ...snapshot.likedPostIds],
+    posts: mergeOwnSignedPosts(current.posts, snapshot.posts),
   };
 }
 
@@ -815,6 +890,7 @@ export type PersonBundlePublishOutcome =
   | 'skipped-no-identity'
   | 'skipped-locked'
   | 'skipped-no-contract'
+  | 'skipped-empty'
   | 'state-unavailable'
   | 'sign-failed'
   | 'publish-failed';
@@ -850,6 +926,7 @@ export async function publishOwnPersonBundleWith(
     return 'state-unavailable';
   }
   let contractVersion = 0;
+  let currentBundle: PersonBundleState | null = null;
   if (read.state !== null) {
     const parsed = parsePersonBundleState(read.state);
     if (parsed.kind === 'invalid') {
@@ -858,7 +935,10 @@ export async function publishOwnPersonBundleWith(
     }
     // Unpublished (`null` bytes) leaves the contract floor at 0 so the first
     // publish signs v1.
-    if (parsed.kind === 'published') contractVersion = parsed.bundle.bundle_version;
+    if (parsed.kind === 'published') {
+      currentBundle = parsed.bundle;
+      contractVersion = parsed.bundle.bundle_version;
+    }
   }
   const version = nextBundleVersion(contractVersion, deps.localVersion(instanceId));
   const now = deps.now ?? Date.now;
@@ -869,7 +949,17 @@ export async function publishOwnPersonBundleWith(
     deps.trace('person_bundle_collect_failed', { authorId: status.authorId });
     return 'state-unavailable';
   }
-  const input = buildPersonBundleSignInput(snapshot, version, now());
+  if (isPersonBundleSnapshotEmpty(snapshot)) {
+    // Explicit guard: an empty local snapshot must never replace the box with
+    // an empty one (another device's posts/likes/backup/identity stay intact).
+    deps.trace('person_bundle_publish_skipped_empty', {
+      authorId: status.authorId,
+      hasContractState: currentBundle !== null,
+    });
+    return 'skipped-empty';
+  }
+  const mergedSnapshot = mergePersonBundleSnapshot(snapshot, currentBundle);
+  const input = buildPersonBundleSignInput(mergedSnapshot, version, now());
   let signed: PersonBundleState | null = null;
   try {
     signed = await deps.signBundle(input);

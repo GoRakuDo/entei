@@ -267,15 +267,48 @@ export function recordOwnSignedPost(post: FreenetPost): void {
 /* ------------------------------------------------------------------------ */
 
 /**
- * The last known own canonical liked ids (own v3 LikeSet / box likes).
+ * The last known own canonical liked ids (own v3 LikeSet / box likes),
+ * BOUND to the identity that reported them so an identity switch never
+ * reuses the previous identity's likes for the new person box.
  * Preferred over the legacy `likedIds` store when collecting the box, so a
  * profile save never overwrites the box's likes with empty/stale legacy ids.
  */
-let lastKnownOwnLikedPostIds: readonly string[] | null = null;
+interface KnownOwnLikes {
+  /** Author id these ids belong to; `null` = reported before binding. */
+  authorId: string | null;
+  ids: readonly string[];
+}
+
+let lastKnownOwnLikes: KnownOwnLikes | null = null;
 
 /** Record the identity's current own liked canonical post ids (feed hook). */
-export function noteOwnLikedPostIds(ids: readonly string[]): void {
-  lastKnownOwnLikedPostIds = [...ids];
+export function noteOwnLikedPostIds(
+  ids: readonly string[],
+  authorId?: string,
+): void {
+  lastKnownOwnLikes = { authorId: authorId ?? null, ids: [...ids] };
+}
+
+/**
+ * The remembered likes for this author id, or `null` when the remembered
+ * value belongs to another identity (discarded, never reused).
+ */
+export function resolveLastKnownOwnLikedPostIds(
+  authorId: string,
+): readonly string[] | null {
+  const known = lastKnownOwnLikes;
+  if (known === null) return null;
+  if (known.authorId === null) {
+    // Bind the unbound report to the first identity that asks for it.
+    lastKnownOwnLikes = { authorId, ids: known.ids };
+    return known.ids;
+  }
+  if (known.authorId !== authorId) {
+    // Identity switched: drop the old identity's value.
+    lastKnownOwnLikes = null;
+    return null;
+  }
+  return known.ids;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -299,13 +332,16 @@ async function collectLocalBundleSnapshot(
   let likedPostIds: readonly string[];
   if (overrides?.likedPostIds !== undefined) {
     likedPostIds = overrides.likedPostIds;
-  } else if (lastKnownOwnLikedPostIds !== null) {
-    likedPostIds = lastKnownOwnLikedPostIds;
   } else {
-    try {
-      likedPostIds = (await loadTimelineState()).likedIds;
-    } catch {
-      likedPostIds = [];
+    const known = resolveLastKnownOwnLikedPostIds(authorId);
+    if (known !== null) {
+      likedPostIds = known;
+    } else {
+      try {
+        likedPostIds = (await loadTimelineState()).likedIds;
+      } catch {
+        likedPostIds = [];
+      }
     }
   }
   const posts = readOwnSignedPosts().filter((post) => post.author === authorId);
@@ -457,7 +493,7 @@ export async function syncOwnPersonBundle(
       });
       // A stale bundle returns `likes: null`; never adopt its likes either.
       if (applied.likes !== null) {
-        noteOwnLikedPostIds(applied.likes.liked_post_ids);
+        noteOwnLikedPostIds(applied.likes.liked_post_ids, resolvedAuthorId);
       }
       return applied;
     } catch (error) {
