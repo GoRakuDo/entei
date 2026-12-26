@@ -64,6 +64,25 @@ const GATEWAY_ADDRESS: &str = "192.168.100.46:33702";
 const GATEWAY_PUBLIC_KEY: &str =
     "389fba7964891209af885e0cf4a12de10a6119052b81a85c1a3a7de18c97c75d";
 
+/// Public keys of the gateways this build trusts as entry points, besides the
+/// built-in kasou entry.
+///
+/// The Supabase directory is a public table where anyone can insert a row with
+/// their own key and a valid self-signature, so a signature alone proves only
+/// "the row was written by the key in the row" — not that the gateway is one
+/// of ours. Only entries whose key appears here (kasou's [`GATEWAY_PUBLIC_KEY`]
+/// plus any future GoRakuDo gateway added to this list) are adopted; every
+/// other row is dropped before it can occupy one of the
+/// [`DIRECTORY_FETCH_LIMIT`] slots or reach freenet's `--gateway` list.
+const TRUSTED_GATEWAY_PUBKEYS: &[&str] = &[GATEWAY_PUBLIC_KEY];
+
+/// Whether `pubkey` is one of the trusted gateway keys.
+fn is_trusted_gateway_pubkey(pubkey: &str) -> bool {
+    TRUSTED_GATEWAY_PUBKEYS
+        .iter()
+        .any(|trusted| trusted.eq_ignore_ascii_case(pubkey))
+}
+
 /// `--gateway` entry in freenet's `ip:port,pubkey` format.
 fn gateway_entry() -> String {
     format!("{GATEWAY_ADDRESS},{GATEWAY_PUBLIC_KEY}")
@@ -262,6 +281,10 @@ fn gateway_ts_is_fresh(ts: u64, now_ms: u64) -> bool {
 /// [`GATEWAY_LIST_MAX`] (kasou included, so at most `MAX - 1` discovered
 /// entries are kept). Entries are `host:port,pubkeyHex` (freenet's
 /// `--gateway` format).
+///
+/// Only entries whose public key is in [`TRUSTED_GATEWAY_PUBKEYS`] survive:
+/// the directory rows are self-signed, so an untrusted key is an untrusted
+/// gateway no matter how valid its signature or how fresh its timestamp.
 fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut valid: Vec<String> = Vec::new();
@@ -271,7 +294,10 @@ fn merge_gateway_entries(primary: &str, discovered: &[(String, String)]) -> Vec<
         seen.insert(addr.trim().to_ascii_lowercase());
     }
     for (addr, pubkey) in discovered {
-        if !valid_gateway_addr(addr) || !valid_gateway_pubkey_hex(pubkey) {
+        if !valid_gateway_addr(addr)
+            || !valid_gateway_pubkey_hex(pubkey)
+            || !is_trusted_gateway_pubkey(pubkey)
+        {
             continue;
         }
         let key = addr.trim().to_ascii_lowercase();
@@ -483,7 +509,15 @@ fn is_lowercase_hex(text: &str, len: usize) -> bool {
 /// signatures server-side, so the client is the trust boundary: unsigned,
 /// stale, forged or tampered rows are skipped. Only the first
 /// [`DIRECTORY_FETCH_LIMIT`] survivors are adopted.
-fn parse_supabase_gateway_list(body: &str, now_ms: u64) -> Vec<GatewayEntry> {
+///
+/// `trusted` is the gateway public-key allowlist ([`TRUSTED_GATEWAY_PUBKEYS`]
+/// in production). Filtering happens BEFORE the [`DIRECTORY_FETCH_LIMIT`] cap
+/// so untrusted rows can never crowd a trusted entry out of the four slots.
+fn parse_supabase_gateway_list_with_allowlist(
+    body: &str,
+    now_ms: u64,
+    trusted: &[&str],
+) -> Vec<GatewayEntry> {
     let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(body)
     else {
         return Vec::new();
@@ -522,8 +556,19 @@ fn parse_supabase_gateway_list(body: &str, now_ms: u64) -> Vec<GatewayEntry> {
                 sig: sig.to_string(),
             })
         })
+        .filter(|entry: &GatewayEntry| {
+            trusted
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(&entry.pubkey_hex))
+        })
         .take(DIRECTORY_FETCH_LIMIT)
         .collect()
+}
+
+/// [`parse_supabase_gateway_list_with_allowlist`] with the built-in trusted
+/// gateway allowlist ([`TRUSTED_GATEWAY_PUBKEYS`]).
+fn parse_supabase_gateway_list(body: &str, now_ms: u64) -> Vec<GatewayEntry> {
+    parse_supabase_gateway_list_with_allowlist(body, now_ms, TRUSTED_GATEWAY_PUBKEYS)
 }
 
 /// Shared HTTP client for directory calls (one connection pool for the
@@ -1685,11 +1730,7 @@ fn supervise(app: AppHandle, root: PathBuf) {
                 // second would be noise on another process's port). `failures` is
                 // left untouched: a busy port is not this node's failure, so it
                 // must not inflate the ladder a real failure would climb later.
-                report(
-                    &app,
-                    "node_port_busy",
-                    serde_json::json!({ "port": NODE_PORT, "error": error }),
-                );
+                report(&app, "node_port_busy", port_busy_trace_fields(NODE_PORT, &error));
                 PORT_BUSY_REPROBE_SECS
             }
         };
@@ -1701,6 +1742,19 @@ fn supervise(app: AppHandle, root: PathBuf) {
         );
         std::thread::sleep(Duration::from_secs(delay_secs));
     }
+}
+
+/// Trace payload for `node_port_busy`: states explicitly that another process
+/// holds the loopback client-API port, so the journal reader does not have to
+/// decode the OS bind error. Never includes any credential/token (the bind
+/// error is an OS string about `127.0.0.1:<port>` only).
+fn port_busy_trace_fields(port: u16, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "port": port,
+        "cause": "port_occupied_by_other_process",
+        "detail": "127.0.0.1 client API port is already bound by another process; re-probing instead of starting a second node",
+        "error": error,
+    })
 }
 
 /// One start attempt. Returns only once the node has stopped serving (or never
@@ -1822,6 +1876,31 @@ async fn run(
         );
     }
 
+    let Some(node_token) = node_auth_token() else {
+        anyhow::bail!("os random unavailable for the node auth token");
+    };
+
+    // Start the loopback client-API server FIRST, before hosting contracts.
+    // The listener is already bound (see `attempt`), so serving it early makes
+    // the web layer's first WebSocket connection succeed immediately instead
+    // of connecting to a silent socket and timing out (5s per attempt, which
+    // escalates its reconnect backoff up to 150s). Requests that arrive while
+    // the contracts are still being hosted wait in the client channel and are
+    // answered once the node starts; nothing is processed against the store
+    // until `run_network_node` runs. The local token gates every client-API
+    // WebSocket: only this app (which knows the token) can update/put/subscribe.
+    let clients = freenet::server::serve_client_api_with_listener_and_token(
+        socket,
+        listener,
+        node_token.to_string(),
+    )
+    .await?;
+    report(
+        app,
+        "node_listening",
+        serde_json::json!({ "port": NODE_PORT, "mode": "network" }),
+    );
+
     // Seed the contracts this app hosts into the store the network node is
     // about to open. `Executor::from_config_local` only sets the executor's own
     // operation mode (local handling, no ring); its stores are resolved from
@@ -1840,28 +1919,13 @@ async fn run(
         // WASM blob are removed from this node's store. Idempotent (no-op on a
         // clean store).
         purge_retired_contracts(app, &mut executor).await;
-        // Host the timeline contract before the client API starts serving.
+        // Host the timeline contract before the node starts consuming requests.
         host_timeline_contract(app, &mut executor).await;
         // The profile instance belongs to this device's identity, so it can only be
         // hosted once an identity exists; a fresh install simply skips it and the
         // next start (or the first profile save) picks it up.
         host_profile_contract(app, &mut executor).await;
     }
-
-    let Some(node_token) = node_auth_token() else {
-        anyhow::bail!("os random unavailable for the node auth token");
-    };
-
-    // Serve the loopback client API on the pre-bound listener (same order as
-    // `freenet network`: the API exists before the node consumes from it).
-    // The local token gates every client-API WebSocket: only this app (which
-    // knows the token) can update/put/subscribe.
-    let clients = freenet::server::serve_client_api_with_listener_and_token(
-        socket,
-        listener,
-        node_token.to_string(),
-    )
-    .await?;
 
     let node_config = freenet::local_node::NodeConfig::new(config)
         .await
@@ -2492,7 +2556,7 @@ mod tests {
     #[test]
     fn gateway_list_puts_directory_entries_first_and_kasou_last() {
         let kasou = gateway_entry();
-        let pubkey = "a".repeat(64);
+        let pubkey = GATEWAY_PUBLIC_KEY.to_string();
 
         // No discovered gateways → kasou alone.
         assert_eq!(merge_gateway_entries(&kasou, &[]), vec![kasou.clone()]);
@@ -2518,7 +2582,7 @@ mod tests {
     #[test]
     fn gateway_list_is_deduplicated_validated_and_capped() {
         let kasou = gateway_entry();
-        let pubkey = "a".repeat(64);
+        let pubkey = GATEWAY_PUBLIC_KEY.to_string();
 
         let discovered: Vec<(String, String)> = vec![
             // Duplicate of kasou by address is dropped in favour of kasou.
@@ -2563,13 +2627,16 @@ mod tests {
         let dirs = NodeDirs::under(&root);
         let discovered = vec![(
             "entei-fn2.gorakudo.org:33702".to_string(),
-            "a".repeat(64),
+            GATEWAY_PUBLIC_KEY.to_string(),
         )];
         let gateways = merge_gateway_entries(&gateway_entry(), &discovered);
         let args = network_config_args(&dirs, 0.25, 0, &gateways);
         let configured = args.network_api.gateway.expect("gateway list must be set");
         assert_eq!(configured.len(), 2);
-        assert_eq!(configured[0], format!("entei-fn2.gorakudo.org:33702,{}", "a".repeat(64)));
+        assert_eq!(
+            configured[0],
+            format!("entei-fn2.gorakudo.org:33702,{GATEWAY_PUBLIC_KEY}")
+        );
         assert_eq!(configured[1], gateway_entry());
     }
 
@@ -2833,7 +2900,13 @@ mod tests {
         ])
         .to_string();
         let now_ms = ts + 1_000;
-        let parsed = parse_supabase_gateway_list(&body, now_ms);
+        // Parse with the row's key in the allowlist so only the signature/shape
+        // checks are exercised here; the allowlist itself is tested separately.
+        let parsed = parse_supabase_gateway_list_with_allowlist(
+            &body,
+            now_ms,
+            &[pubkey.as_str()],
+        );
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].addr, addr);
         assert_eq!(parsed[0].pubkey_hex, pubkey);
@@ -2849,7 +2922,8 @@ mod tests {
         let seed = [9u8; 32];
         let addr = "203.0.113.9:33702";
         let ts = 1_730_000_000_000u64;
-        let (_, valid) = signed_supabase_row(&seed, addr, ts);
+        let (pubkey, valid) = signed_supabase_row(&seed, addr, ts);
+        let trusted = [pubkey.as_str()];
         let now_ms = ts + 1_000;
 
         // last_seen pushed away from ts (anon UPDATE burying the row): dropped.
@@ -2860,32 +2934,31 @@ mod tests {
         let mut missing_last_seen = valid.clone();
         missing_last_seen["last_seen"] = serde_json::json!("yesterday");
         let body = serde_json::Value::Array(vec![shifted_last_seen, missing_last_seen]).to_string();
-        assert!(parse_supabase_gateway_list(&body, now_ms).is_empty());
+        assert!(parse_supabase_gateway_list_with_allowlist(&body, now_ms, &trusted).is_empty());
 
         // ts freshness window: 24h old (or older) and >5min in the future are dropped.
         let stale_ts = ts - GATEWAY_TS_MAX_AGE_MS - 1;
-        assert!(
-            parse_supabase_gateway_list(
-                &serde_json::Value::Array(vec![signed_supabase_row(&seed, addr, stale_ts).1])
-                    .to_string(),
-                ts,
-            )
-            .is_empty()
-        );
-        assert!(parse_supabase_gateway_list(
+        assert!(parse_supabase_gateway_list_with_allowlist(
+            &serde_json::Value::Array(vec![signed_supabase_row(&seed, addr, stale_ts).1])
+                .to_string(),
+            ts,
+            &trusted,
+        )
+        .is_empty());
+        assert!(parse_supabase_gateway_list_with_allowlist(
             &serde_json::Value::Array(vec![valid.clone()]).to_string(),
             ts + GATEWAY_TS_MAX_AGE_MS + 1,
+            &trusted,
         )
         .is_empty());
         let future_ts = ts + GATEWAY_TS_MAX_FUTURE_MS + 1;
-        assert!(
-            parse_supabase_gateway_list(
-                &serde_json::Value::Array(vec![signed_supabase_row(&seed, addr, future_ts).1])
-                    .to_string(),
-                ts,
-            )
-            .is_empty()
-        );
+        assert!(parse_supabase_gateway_list_with_allowlist(
+            &serde_json::Value::Array(vec![signed_supabase_row(&seed, addr, future_ts).1])
+                .to_string(),
+            ts,
+            &trusted,
+        )
+        .is_empty());
 
         // A flood of attacker rows ahead of the genuine ones cannot fill the
         // four slots: the genuine row still survives within the first four
@@ -2904,9 +2977,10 @@ mod tests {
             })
             .collect();
         rows.push(valid.clone());
-        let parsed = parse_supabase_gateway_list(
+        let parsed = parse_supabase_gateway_list_with_allowlist(
             &serde_json::Value::Array(rows).to_string(),
             now_ms,
+            &trusted,
         );
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].addr, addr);
@@ -2915,13 +2989,86 @@ mod tests {
         let verified: Vec<serde_json::Value> = (0..6)
             .map(|i| signed_supabase_row(&seed, &format!("203.0.113.{}:33702", i + 1), ts).1)
             .collect();
-        let parsed = parse_supabase_gateway_list(
+        let parsed = parse_supabase_gateway_list_with_allowlist(
             &serde_json::Value::Array(verified).to_string(),
             now_ms,
+            &trusted,
         );
         assert_eq!(parsed.len(), DIRECTORY_FETCH_LIMIT);
         assert_eq!(parsed[0].addr, "203.0.113.1:33702");
         assert_eq!(parsed[3].addr, "203.0.113.4:33702");
+    }
+
+    #[test]
+    fn untrusted_self_signed_rows_are_dropped_before_the_slot_cap_and_merge() {
+        // A forger can insert rows signed by their own key with a fresh ts and
+        // matching last_seen. The trust boundary is the gateway allowlist: those
+        // rows are dropped before `.take(4)`, so they cannot crowd out a
+        // trusted gateway, and the merge never passes them to freenet.
+        let attacker_seed = [21u8; 32];
+        let trusted_seed = [9u8; 32];
+        let ts = 1_730_000_000_000u64;
+        let (trusted_pubkey, trusted_row) =
+            signed_supabase_row(&trusted_seed, "203.0.113.50:33702", ts);
+        let mut rows: Vec<serde_json::Value> = (0..6)
+            .map(|i| {
+                signed_supabase_row(
+                    &attacker_seed,
+                    &format!("198.51.100.{}:33702", i + 1),
+                    ts,
+                )
+                .1
+            })
+            .collect();
+        rows.push(trusted_row);
+        let body = serde_json::Value::Array(rows).to_string();
+        let now_ms = ts + 1_000;
+
+        // Built-in allowlist: only kasou's key is trusted, so the attacker rows
+        // (and the seeded "trusted" row, which is not on the list) are dropped.
+        assert!(is_trusted_gateway_pubkey(GATEWAY_PUBLIC_KEY));
+        assert!(!is_trusted_gateway_pubkey(&trusted_pubkey));
+        assert!(parse_supabase_gateway_list(&body, now_ms).is_empty());
+
+        // With the trusted key allowlisted, the six attacker rows ahead of it
+        // do not consume the four slots: the trusted entry is adopted.
+        let parsed = parse_supabase_gateway_list_with_allowlist(
+            &body,
+            now_ms,
+            &[trusted_pubkey.as_str()],
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].addr, "203.0.113.50:33702");
+        assert_eq!(parsed[0].pubkey_hex, trusted_pubkey);
+
+        // Merge is the final boundary: untrusted keys never reach --gateway.
+        let attacker_pubkey = signed_supabase_row(&attacker_seed, "198.51.100.1:33702", ts).0;
+        let discovered = vec![
+            ("198.51.100.1:33702".to_string(), attacker_pubkey),
+            ("10.0.0.2:33702".to_string(), GATEWAY_PUBLIC_KEY.to_string()),
+        ];
+        assert_eq!(
+            merge_gateway_entries(&gateway_entry(), &discovered),
+            vec![
+                format!("10.0.0.2:33702,{GATEWAY_PUBLIC_KEY}"),
+                gateway_entry(),
+            ]
+        );
+    }
+
+    #[test]
+    fn port_busy_trace_names_the_other_process_cause() {
+        let fields = port_busy_trace_fields(7509, "Address already in use");
+        assert_eq!(fields["port"], 7509);
+        assert_eq!(fields["cause"], "port_occupied_by_other_process");
+        assert!(fields["detail"].as_str().unwrap().contains("another process"));
+        assert_eq!(fields["error"], "Address already in use");
+        // The busy-port trace must never leak the client-API token.
+        let serialized = fields.to_string();
+        if let Some(token) = node_auth_token() {
+            assert!(!serialized.contains(token));
+        }
+        assert!(!serialized.contains(&join_gate_credential()));
     }
 
     #[test]
@@ -3172,19 +3319,32 @@ mod tests {
             .map(|i| signed_supabase_row(&seed, &format!("203.0.113.{}:33702", i + 1), ts).1)
             .collect();
         let body = serde_json::Value::Array(rows).to_string();
-        let discovered = parse_supabase_gateway_list(&body, ts + 1_000);
+        // Allowlist the seed key so the parse/ordering/cap path is exercised
+        // with rows that are trusted by that list.
+        let seed_pubkey = signed_supabase_row(&seed, "203.0.113.1:33702", ts).0;
+        let discovered = parse_supabase_gateway_list_with_allowlist(
+            &body,
+            ts + 1_000,
+            &[seed_pubkey.as_str()],
+        );
         // Only the first 4 verified rows are adopted; the merge then caps the
         // discovered list at 4 + kasou = 5.
         assert_eq!(discovered.len(), DIRECTORY_FETCH_LIMIT);
-        let discovered_tuples = tuples(&discovered);
+        // The built-in allowlist rejects these rows (the key is not on it).
+        assert!(parse_supabase_gateway_list(&body, ts + 1_000).is_empty());
+        // Merge enforces the same allowlist; use the trusted pubkey to check
+        // the ordering/cap behaviour itself.
+        let discovered_tuples: Vec<(String, String)> = discovered
+            .iter()
+            .map(|gateway| (gateway.addr.clone(), GATEWAY_PUBLIC_KEY.to_string()))
+            .collect();
         let merged = merge_gateway_entries(&gateway_entry(), &discovered_tuples);
         assert_eq!(merged.len(), 5);
         assert_eq!(merged.last().unwrap(), &gateway_entry());
         let expected_first: Vec<String> = (0..4)
             .map(|i| {
                 let addr = format!("203.0.113.{}:33702", i + 1);
-                let (pubkey, _) = signed_supabase_row(&seed, &addr, ts);
-                format!("{addr},{pubkey}")
+                format!("{addr},{GATEWAY_PUBLIC_KEY}")
             })
             .collect();
         assert_eq!(&merged[..4], expected_first.as_slice());
