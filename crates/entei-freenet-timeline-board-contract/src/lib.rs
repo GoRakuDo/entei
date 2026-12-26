@@ -99,10 +99,10 @@ pub const MAX_STATE_BYTES: usize = 10 * 1024 * 1024;
 /// decompressing, so a brotli bomb is rejected before it can allocate more).
 pub const MAX_DECOMPRESSED_BYTES: usize = 50 * 1024 * 1024;
 
-/// One day's board: the ordered list of chunk-contract parameters labels.
+/// One day's board: the list of chunk-contract parameters labels.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BoardState {
-    /// Chunk labels (`YYYY-MM-DD HH:MM:SS.MS`), strictly increasing.
+    /// Chunk labels (`YYYY-MM-DD HH:MM:SS.MS`) in any order, no duplicates.
     pub chunks: Vec<String>,
 }
 
@@ -236,7 +236,7 @@ pub fn chunks_extend(current: &[String], candidate: &[String]) -> bool {
 ///
 /// No entry-count cap. The size bound is checked WITHOUT re-serializing: labels
 /// are fixed-width ASCII with no JSON escapes, so the canonical JSON is exactly
-/// `12 + 26 * chunks.len()` bytes; that must stay within
+/// `12 + 26 * chunks.len()` bytes (13 for the empty array); that must stay within
 /// [`MAX_DECOMPRESSED_BYTES`] (and `parse_board` already bounded the raw JSON).
 pub fn board_is_valid(board: &BoardState, parameters: &[u8]) -> bool {
     if !parameters_are_valid(parameters) {
