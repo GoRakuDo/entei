@@ -266,6 +266,9 @@ pub fn run() {
             // Decode a chunk's stored state bytes (`EB1` + brotli JSON, or
             // legacy JSON) to its JSON text; browsers have no brotli decoder.
             freenet_node::freenet_timeline_state_decode,
+            // Decode a Board's stored state bytes (`EB1` + brotli JSON, or
+            // legacy JSON) to its `{chunks}` JSON text (same brotli reason).
+            freenet_node::freenet_timeline_board_state_decode,
             // Per-day Board contract (the append-only list of chunk labels):
             // instance id for a `YYYY-MM-DD` date, network PUT, and the chunk
             // append (`Update` delta) command.

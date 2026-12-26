@@ -3069,12 +3069,34 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 /// fail-closed on anything invalid) and re-serializes the parsed
 /// `TimelineState`. Empty bytes / `null` (never published) decode to the empty
 /// timeline.
+///
+/// NOTE: this is the CHUNK contract format (`{schema_version, records}`). The
+/// Board's `{chunks}` state has its own command,
+/// [`freenet_timeline_board_state_decode`] — feeding a Board state here fails
+/// validation (no `records` field).
 #[tauri::command]
 pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
     let parsed = entei_freenet_contract::parse_state(&state)
         .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
     serde_json::to_string(&parsed)
         .map_err(|error| format!("timeline state encode failed: {error}"))
+}
+
+/// Decode a Board contract's stored state bytes to its JSON text.
+///
+/// Same problem as the chunk state: the Board stores `b"EB1"` + brotli JSON
+/// (legacy plain JSON accepted too) and browsers have no brotli decoder. The
+/// web layer hands the raw board state bytes here (`{ state: number[] }`) and
+/// receives `{"chunks":[...]}` (or `null` when the board was never published).
+/// Decoding goes through the board contract crate's own `parse_board` — the
+/// exact read path `validate_state` uses (10 MiB stored / 50 MiB decompressed,
+/// fail-closed on any undecodable payload).
+#[tauri::command]
+pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, String> {
+    let board = entei_freenet_timeline_board_contract::parse_board(&state)
+        .map_err(|error| format!("timeline board state could not be decoded: {error}"))?;
+    serde_json::to_string(&board)
+        .map_err(|error| format!("timeline board state encode failed: {error}"))
 }
 
 /// The network PUT for the timeline contract over the loopback client API.
@@ -5479,6 +5501,49 @@ mod tests {
         // Unrecognized bytes fail closed (the web layer treats null as invalid,
         // never as an empty timeline).
         assert!(freenet_timeline_state_decode(b"not a state".to_vec()).is_err());
+    }
+
+    #[test]
+    fn the_board_state_decode_command_returns_chunks_json_for_eb1_and_legacy_json() {
+        use entei_freenet_timeline_board_contract::{encode_state, BoardState};
+
+        let board = BoardState {
+            chunks: vec![
+                "2026-12-26 00:00:00.000".to_string(),
+                "2026-12-26 13:45:01.123".to_string(),
+            ],
+        };
+        // EB1 (`b"EB1"` + brotli JSON): the real Board GET answer path.
+        let eb1 = encode_state(&board).expect("encode");
+        assert!(eb1.starts_with(b"EB1"));
+        let decoded = freenet_timeline_board_state_decode(eb1).expect("EB1 board must decode");
+        let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
+        assert_eq!(
+            value["chunks"].as_array().map(Vec::len),
+            Some(2),
+            "the board JSON must carry the chunks list, got {decoded}"
+        );
+        assert_eq!(value["chunks"][0], "2026-12-26 00:00:00.000");
+        // Legacy plain JSON is accepted too.
+        let legacy = freenet_timeline_board_state_decode(
+            br#"{"chunks":["2026-12-26 00:00:00.000"]}"#.to_vec(),
+        )
+        .expect("legacy board JSON must decode");
+        let value: serde_json::Value = serde_json::from_str(&legacy).expect("JSON text");
+        assert_eq!(value["chunks"].as_array().map(Vec::len), Some(1));
+        // An unpublished board (`null` / empty) decodes to JSON `null`, not an error.
+        let null = freenet_timeline_board_state_decode(b"null".to_vec()).expect("null must decode");
+        assert_eq!(null, "null");
+        let empty = freenet_timeline_board_state_decode(Vec::new()).expect("empty must decode");
+        assert_eq!(empty, "null");
+        // A CHUNK state (`{schema_version, records}`) is NOT a board and must
+        // fail closed here (this was the real bug: feeding it to the wrong
+        // decoder dropped the board).
+        assert!(
+            freenet_timeline_board_state_decode(TIMELINE_INITIAL_STATE.to_vec()).is_err(),
+            "a chunk state must not decode as a board"
+        );
+        assert!(freenet_timeline_board_state_decode(b"not a state".to_vec()).is_err());
     }
 
     #[test]
