@@ -6,6 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { ContractKey, type ResponseHandler } from '@freenetorg/freenet-stdlib';
 import {
   FREENET_TIMELINE_CONTRACT_ID,
@@ -83,7 +84,7 @@ describe('timeline shards — pure helpers', () => {
     expect(FREENET_TIMELINE_SHARD_CAPACITY).toBe(200);
     expect(FREENET_TIMELINE_SHARD_IDS).toEqual({
       '': 'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-      '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8nLnicqJG',
+      '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
       '1': '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
     });
     expect(FREENET_TIMELINE_SHARD_LABELS).toEqual(['', '0', '1']);
@@ -94,6 +95,19 @@ describe('timeline shards — pure helpers', () => {
       ['1', SHARD1_ID],
     ]);
     expect(timelineShardContractId('nope')).toBeNull();
+  });
+
+  it('pinned shard ids match the Rust table in src-tauri/src/freenet_node.rs', () => {
+    const rustSource = readFileSync(
+      new URL('../../../src-tauri/src/freenet_node.rs', import.meta.url),
+      'utf8',
+    );
+    expect(rustSource).toContain(
+      `(Some("0"), "${FREENET_TIMELINE_SHARD_IDS['0'] as string}")`,
+    );
+    expect(rustSource).toContain(
+      `(Some("1"), "${FREENET_TIMELINE_SHARD_IDS['1'] as string}")`,
+    );
   });
 
   it('prefers runtime-resolved shard ids over the pinned fallback map', () => {

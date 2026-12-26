@@ -14,7 +14,7 @@
  * `crates/entei-freenet-contract/wasm/README.md`:
  *
  *   parameters `""`  (default) → DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk
- *   parameters `"0"`           → GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8nLnicqJG
+ *   parameters `"0"`           → GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG
  *   parameters `"1"`           → 2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ
  *
  * The map below is the pinned fallback. At runtime the client resolves each
@@ -35,7 +35,7 @@ export const FREENET_TIMELINE_SHARD_CAPACITY = 200;
 /** Known shard label → contract instance id (see module docs). */
 export const FREENET_TIMELINE_SHARD_IDS: Readonly<Record<string, string>> = {
   '': 'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-  '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtus8nLnicqJG',
+  '0': 'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
   '1': '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
 };
 
