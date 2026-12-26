@@ -22,12 +22,36 @@
  * ---------------------------------------------------------------------------
  */
 
-import { isCanonicalPostIdHex, type FreenetPost } from './freenet-timeline';
+import {
+  isCanonicalPostIdHex,
+  parseSignedFreenetLikeSet,
+  parseSignedFreenetPost,
+  type FreenetLikeSet,
+  type FreenetPost,
+} from './freenet-timeline';
 import type { TimelineComment, TimelinePost } from './timeline-store';
 import { trace } from '@/features/trace/trace-logger';
 
 /** localStorage key holding the migration marker. */
 export const FREENET_MIGRATION_KEY = 'entei.freenet.migration.v1';
+
+/** localStorage key holding the RETIRED-contract → current-contract marker. */
+export const FREENET_LEGACY_MIGRATION_KEY = 'entei.freenet.migration.legacy.v1';
+
+/**
+ * Retired timeline contract instances whose state is replayed into the current
+ * shard layout when the node can still serve them. E6Zh (previous v3) is the
+ * important one: it shares the v3 wire format and signing domain with the
+ * current contract, so its records are re-published verbatim. CLjr (v2) is
+ * read as a bare array; only this device's own posts can be re-signed for v3.
+ */
+export const FREENET_RETIRED_TIMELINE_CONTRACT_IDS: readonly string[] = [
+  'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
+  'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi',
+  '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+  '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby',
+  'E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu',
+];
 
 /** Which local posts were already handed to the publish queue, per contract. */
 export interface FreenetMigrationMarker {
@@ -49,6 +73,7 @@ export interface MigrationKeyValueStorage {
 
 export function createLocalStorageMigrationStore(
   storage?: MigrationKeyValueStorage | null,
+  storageKey: string = FREENET_MIGRATION_KEY,
 ): FreenetMigrationStore | null {
   const resolved =
     storage !== undefined
@@ -60,7 +85,7 @@ export function createLocalStorageMigrationStore(
   return {
     read() {
       try {
-        const raw = resolved.getItem(FREENET_MIGRATION_KEY);
+        const raw = resolved.getItem(storageKey);
         if (raw === null) return null;
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         if (
@@ -79,7 +104,7 @@ export function createLocalStorageMigrationStore(
     },
     write(marker) {
       try {
-        resolved.setItem(FREENET_MIGRATION_KEY, JSON.stringify(marker));
+        resolved.setItem(storageKey, JSON.stringify(marker));
       } catch {
         // Storage unavailable/full: the marker is lost and the next launch
         // retries (publishing the same signed post twice is idempotent).
@@ -316,6 +341,398 @@ export async function migrateLocalPostsToContract(
     }
   } catch (error) {
     trace('home', 'freenet_migrate_failed', {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return result;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Retired timeline contract → current contract (posts + LikeSets)           */
+/* ------------------------------------------------------------------------ */
+
+/** One legacy source: v3 envelope (same wire + signing domain as current). */
+type LegacyContractState =
+  | { form: 'v3'; posts: FreenetPost[]; likes: FreenetLikeSet[] }
+  | { form: 'v2'; posts: FreenetPost[] };
+
+function decodeStateText(bytes: readonly number[]): string {
+  const text = new TextDecoder().decode(Uint8Array.from(bytes));
+  return text.replace(/\x00/g, '').trim();
+}
+
+/**
+ * Parse bytes read from a retired contract. v3 (`{posts, likes}`) is parsed
+ * fail-closed with the same field validators as the current contract; v2 (bare
+ * `[...]` array, pre-reply/pre-like) is parsed with `parseSignedFreenetPost`
+ * (its records already carry handle/pubkey/sig). Anything else is `null`.
+ */
+export function parseLegacyContractState(
+  bytes: readonly number[] | null | undefined,
+): LegacyContractState | null {
+  if (bytes === null || bytes === undefined) return null;
+  const text = decodeStateText(bytes);
+  if (text.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+  if (Array.isArray(parsed)) {
+    const posts: FreenetPost[] = [];
+    for (const item of parsed) {
+      const post = parseSignedFreenetPost(item);
+      if (post !== null) posts.push(post);
+    }
+    return { form: 'v2', posts };
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const raw = parsed as Record<string, unknown>;
+  if (!Array.isArray(raw.posts) && !Array.isArray(raw.likes)) return null;
+  const posts: FreenetPost[] = [];
+  if (Array.isArray(raw.posts)) {
+    for (const item of raw.posts) {
+      const post = parseSignedFreenetPost(item);
+      if (post !== null) posts.push(post);
+    }
+  }
+  const likes: FreenetLikeSet[] = [];
+  if (Array.isArray(raw.likes)) {
+    for (const item of raw.likes) {
+      const likeSet = parseSignedFreenetLikeSet(item);
+      if (likeSet !== null) likes.push(likeSet);
+    }
+  }
+  return { form: 'v3', posts, likes };
+}
+
+/** Inputs for replaying retired timeline contracts into the current layout. */
+export interface MigrateLegacyContractsDeps {
+  /** Contract instance id of the CURRENT version (marker key). */
+  contractId: string;
+  /** Read the raw state bytes of a contract instance; `null` when unreadable. */
+  readContractBytes: (contractId: string) => Promise<number[] | null>;
+  /** Post ids already present in the current shards (dedupe target). */
+  readExistingPostIds?: () => Promise<readonly string[]>;
+  /** LikeSets already present in the current shards (LWW dedupe target). */
+  readExistingLikeSets?: () => Promise<readonly FreenetLikeSet[]>;
+  /** Publish a verbatim v3 post without queueing on failure. */
+  publishPost: (post: FreenetPost) => Promise<boolean>;
+  /** Publish a verbatim v3 like set (only called when legacy has likes). */
+  publishLikeSet?: (likeSet: FreenetLikeSet) => Promise<boolean>;
+  /** `freenet_identity_status` for re-signing this device's own v2 posts. */
+  fetchStatus: () => Promise<{ unlocked: boolean; authorId: string | null } | null>;
+  /** `signFreenetPost` — Rust signs v3 for the current contract. */
+  signPost: (input: {
+    created_at: number;
+    handle: string;
+    message: string;
+    parent?: string | null;
+    authorId: string | null;
+  }) => Promise<FreenetPost | null>;
+  markerStore: FreenetMigrationStore | null;
+  /** Override the retired contract list (tests); defaults to the pinned list. */
+  legacyContractIds?: readonly string[];
+}
+
+export interface MigrateLegacyContractsResult {
+  /** v3 records re-published (verbatim) or own v2 posts re-signed/published. */
+  migratedPosts: number;
+  /** Legacy LikeSets re-published. */
+  migratedLikes: number;
+  /** Records that could not be published (retried on the next run). */
+  failed: number;
+  /** Records already migrated/present, or legacy records that cannot migrate. */
+  skipped: number;
+  /** v2 posts by OTHER authors: readable but un-re-signable (lost on v2 → v3). */
+  v2LostOtherAuthors: number;
+}
+
+/** Whether `like` is already represented (same or newer) in `existing`. */
+function legacyLikeAlreadyPresent(
+  existing: readonly FreenetLikeSet[],
+  like: FreenetLikeSet,
+): boolean {
+  return existing.some(
+    (item) =>
+      item.author === like.author &&
+      (item.sig === like.sig ||
+        item.version > like.version ||
+        (item.version === like.version && item.updated_at >= like.updated_at)),
+  );
+}
+
+/**
+ * Replay retired timeline contract state into the current shard layout.
+ *
+ * - v3 retired contracts (previous v3 `E6Zh…`) share the current wire format
+ *   AND signing domain, so posts and LikeSets are re-published verbatim:
+ *   other people's posts are preserved too and the destination contract
+ *   re-verifies every signature. Records already present in the current shards
+ *   are skipped.
+ * - v2 retired contracts (`CLjr…`, bare array, v2 domain/id) cannot be
+ *   re-published verbatim. This device's OWN posts are re-signed for v3 and
+ *   published; posts by other authors are counted and traced as lost (we do
+ *   not hold their keys).
+ * - Unreadable contracts (offline / purged before the web layer could read
+ *   them) are traced and left unmarked so a later launch retries.
+ * - The marker is written only for records handed off successfully, so a
+ *   failure retries and a success is never migrated twice.
+ * Never throws (fail-soft, like the rest of the timeline).
+ */
+export async function migrateLegacyContractsToCurrent(
+  deps: MigrateLegacyContractsDeps,
+): Promise<MigrateLegacyContractsResult> {
+  const result: MigrateLegacyContractsResult = {
+    migratedPosts: 0,
+    migratedLikes: 0,
+    failed: 0,
+    skipped: 0,
+    v2LostOtherAuthors: 0,
+  };
+  try {
+    const stored = deps.markerStore?.read() ?? null;
+    const already =
+      stored !== null && stored.contractId === deps.contractId
+        ? new Set(stored.postIds)
+        : new Set<string>();
+    const doneIds: string[] = [];
+
+    let existingCache: {
+      postIds: Set<string>;
+      likeSets: FreenetLikeSet[];
+    } | null = null;
+    const loadExisting = async (): Promise<{
+      postIds: Set<string>;
+      likeSets: FreenetLikeSet[];
+    }> => {
+      if (existingCache !== null) return existingCache;
+      let ids: readonly string[] = [];
+      try {
+        ids = (await deps.readExistingPostIds?.()) ?? [];
+      } catch {
+        ids = [];
+      }
+      let likes: readonly FreenetLikeSet[] = [];
+      try {
+        likes = (await deps.readExistingLikeSets?.()) ?? [];
+      } catch {
+        likes = [];
+      }
+      existingCache = { postIds: new Set(ids), likeSets: [...likes] };
+      return existingCache;
+    };
+
+    const contractIds =
+      deps.legacyContractIds ?? FREENET_RETIRED_TIMELINE_CONTRACT_IDS;
+
+    let statusLoaded = false;
+    let status: { unlocked: boolean; authorId: string | null } | null = null;
+    const loadStatus = async (): Promise<{
+      unlocked: boolean;
+      authorId: string | null;
+    } | null> => {
+      if (statusLoaded) return status;
+      statusLoaded = true;
+      try {
+        status = await deps.fetchStatus();
+      } catch {
+        status = null;
+      }
+      return status;
+    };
+
+    for (const legacyId of contractIds) {
+      let bytes: number[] | null = null;
+      try {
+        bytes = await deps.readContractBytes(legacyId);
+      } catch {
+        bytes = null;
+      }
+      if (bytes === null || bytes.length === 0) {
+        result.skipped += 1;
+        trace('home', 'freenet_migrate_legacy_unreadable', {
+          legacyContractId: legacyId,
+        });
+        continue;
+      }
+      const legacy = parseLegacyContractState(bytes);
+      if (legacy === null) {
+        result.skipped += 1;
+        trace('home', 'freenet_migrate_legacy_unreadable', {
+          legacyContractId: legacyId,
+          reason: 'unparseable',
+        });
+        continue;
+      }
+      const existing = await loadExisting();
+
+      if (legacy.form === 'v3') {
+        for (const post of legacy.posts) {
+          const key = `legacy:${legacyId}:post:${post.id}`;
+          if (already.has(key)) {
+            result.skipped += 1;
+            continue;
+          }
+          if (existing.postIds.has(post.id)) {
+            result.skipped += 1;
+            doneIds.push(key);
+            continue;
+          }
+          let ok = false;
+          try {
+            ok = await deps.publishPost(post);
+          } catch {
+            ok = false;
+          }
+          if (!ok) {
+            result.failed += 1;
+            trace('home', 'freenet_migrate_legacy_post', {
+              legacyContractId: legacyId,
+              wireId: post.id,
+              ok: false,
+            });
+            continue;
+          }
+          existing.postIds.add(post.id);
+          doneIds.push(key);
+          result.migratedPosts += 1;
+          trace('home', 'freenet_migrate_legacy_post', {
+            legacyContractId: legacyId,
+            wireId: post.id,
+            ok: true,
+            form: 'v3',
+          });
+        }
+        for (const likeSet of legacy.likes) {
+          const key = `legacy:${legacyId}:like:${likeSet.author}`;
+          if (already.has(key)) {
+            result.skipped += 1;
+            continue;
+          }
+          if (legacyLikeAlreadyPresent(existing.likeSets, likeSet)) {
+            result.skipped += 1;
+            doneIds.push(key);
+            continue;
+          }
+          let ok = false;
+          if (deps.publishLikeSet !== undefined) {
+            try {
+              ok = await deps.publishLikeSet(likeSet);
+            } catch {
+              ok = false;
+            }
+          }
+          if (!ok) {
+            result.failed += 1;
+            trace('home', 'freenet_migrate_legacy_like', {
+              legacyContractId: legacyId,
+              author: likeSet.author,
+              ok: false,
+            });
+            continue;
+          }
+          existing.likeSets.push(likeSet);
+          doneIds.push(key);
+          result.migratedLikes += 1;
+          trace('home', 'freenet_migrate_legacy_like', {
+            legacyContractId: legacyId,
+            author: likeSet.author,
+            ok: true,
+          });
+        }
+        continue;
+      }
+
+      // v2 bare array: only THIS device's own posts can be re-signed for v3.
+      for (const post of legacy.posts) {
+        const key = `legacy:${legacyId}:post:${post.id}`;
+        if (already.has(key)) {
+          result.skipped += 1;
+          continue;
+        }
+        const identity = await loadStatus();
+        const own =
+          identity !== null &&
+          identity.unlocked &&
+          identity.authorId !== null &&
+          post.author === identity.authorId;
+        if (!own) {
+          if (identity !== null && identity.unlocked) {
+            // Another author's v2 post: we cannot re-sign it for v3.
+            result.v2LostOtherAuthors += 1;
+            result.skipped += 1;
+            doneIds.push(key);
+            trace('home', 'freenet_migrate_legacy_v2_lost', {
+              legacyContractId: legacyId,
+              wireId: post.id,
+            });
+          } else {
+            // Identity locked/unavailable: keep unmarked so a later run with
+            // the unlocked identity can migrate its own posts.
+            result.skipped += 1;
+          }
+          continue;
+        }
+        let signed: FreenetPost | null = null;
+        try {
+          signed = await deps.signPost({
+            created_at: post.created_at,
+            handle: post.handle,
+            message: post.message,
+            authorId: identity?.authorId ?? null,
+          });
+        } catch {
+          signed = null;
+        }
+        if (signed === null) {
+          result.failed += 1;
+          trace('home', 'freenet_migrate_legacy_post', {
+            legacyContractId: legacyId,
+            wireId: post.id,
+            ok: false,
+            reason: 'sign-failed',
+          });
+          continue;
+        }
+        let ok = false;
+        try {
+          ok = await deps.publishPost(signed);
+        } catch {
+          ok = false;
+        }
+        if (!ok) {
+          result.failed += 1;
+          trace('home', 'freenet_migrate_legacy_post', {
+            legacyContractId: legacyId,
+            wireId: signed.id,
+            ok: false,
+            reason: 'publish-failed',
+          });
+          continue;
+        }
+        existing.postIds.add(signed.id);
+        doneIds.push(key);
+        result.migratedPosts += 1;
+        trace('home', 'freenet_migrate_legacy_post', {
+          legacyContractId: legacyId,
+          wireId: signed.id,
+          ok: true,
+          form: 'v2-resigned',
+        });
+      }
+    }
+
+    if (doneIds.length > 0) {
+      deps.markerStore?.write({
+        contractId: deps.contractId,
+        postIds: [...already, ...doneIds],
+      });
+    }
+    trace('home', 'freenet_migrate_legacy_summary', { ...result });
+  } catch (error) {
+    trace('home', 'freenet_migrate_legacy_failed', {
       reason: error instanceof Error ? error.message : String(error),
     });
   }
