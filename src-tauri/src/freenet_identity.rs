@@ -1376,8 +1376,38 @@ pub fn freenet_profile_contract_id(author_id: String) -> Result<String, String> 
 /// has one WS client implementation instead of two, and it matches how a
 /// timeline post is published (`freenet_timeline_sign_post` → `publishPost`).
 ///
+/// Shared body of `freenet_profile_publish`: runs the `expected_author_id`
+/// TOCTOU guard BEFORE signing, so a locked/switch identity mismatch never
+/// produces a signed profile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_profile_with_seed(
+    seed: &[u8; SEED_LEN],
+    expected_author_id: Option<&str>,
+    handle: &str,
+    display_name: &str,
+    bio: &str,
+    avatar: Option<&str>,
+    avatar_mime: &str,
+    version: u64,
+    updated_at: u64,
+) -> Result<ProfileState, String> {
+    ensure_expected_author(seed, expected_author_id)?;
+    sign_profile_with_seed(
+        seed,
+        version,
+        handle,
+        display_name,
+        bio,
+        avatar,
+        avatar_mime,
+        updated_at,
+    )
+}
+
 /// A locked identity is an error here: the caller checks
 /// `freenet_identity_status` first and skips publishing when it is not unlocked.
+/// `expected_author_id` (when given) must equal the unlocked identity's author
+/// id, otherwise this returns `Err` before signing.
 #[tauri::command]
 pub fn freenet_profile_publish(
     handle: String,
@@ -1387,17 +1417,19 @@ pub fn freenet_profile_publish(
     avatar_mime: String,
     version: u64,
     updated_at: u64,
+    expected_author_id: Option<String>,
 ) -> Result<ProfileState, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
-    sign_profile_with_seed(
+    publish_profile_with_seed(
         seed,
-        version,
+        expected_author_id.as_deref(),
         &handle,
         &display_name,
         &bio,
         avatar.as_deref(),
         &avatar_mime,
+        version,
         updated_at,
     )
 }
@@ -2115,6 +2147,45 @@ mod tests {
             &state,
             &[0x11u8; 32]
         ));
+    }
+
+    #[test]
+    fn profile_publish_checks_expected_author_before_signing() {
+        let author = public_identity(&SEED).unwrap().0;
+        let other = public_identity(&[0x11; SEED_LEN]).unwrap().0;
+        assert_ne!(author, other);
+        // Omitted expected id → unchanged behaviour for older callers.
+        let state =
+            publish_profile_with_seed(&SEED, None, "@yosia", "Yosia", "", None, "", 1, 1)
+                .unwrap();
+        assert_eq!(state.handle, "@yosia");
+        // Matching expected author → signs normally.
+        assert!(publish_profile_with_seed(
+            &SEED,
+            Some(&author),
+            "@yosia",
+            "Yosia",
+            "",
+            None,
+            "",
+            1,
+            1
+        )
+        .is_ok());
+        // Mismatched identity (GET→sign TOCTOU) → refused before signing.
+        let err = publish_profile_with_seed(
+            &SEED,
+            Some(&other),
+            "@yosia",
+            "Yosia",
+            "",
+            None,
+            "",
+            1,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.contains("identity mismatch"), "{err}");
     }
 
     #[test]

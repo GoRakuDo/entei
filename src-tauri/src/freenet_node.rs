@@ -2468,6 +2468,28 @@ fn write_pending_purges(dirs: &NodeDirs, pending: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+/// Compute the queue to persist after a startup purge pass: every FAILED id
+/// plus any id enqueued while the pass was running — present in `current` but
+/// NOT in the startup `snapshot` — in order, deduplicated. This is
+/// `failed ∪ (current \ snapshot)`; ids from the snapshot are dropped because
+/// they were already processed by this pass.
+fn remaining_purge_ids(
+    failed: &[String],
+    snapshot: &[String],
+    current: &[String],
+) -> Vec<String> {
+    let mut out = failed.to_vec();
+    for id in current {
+        if snapshot.iter().any(|seen| seen == id) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// Queue an explicit purge request (deduplicated) under the module mutex, so
 /// concurrent callers cannot lose each other's read-modify-write. Returns the
 /// full queued list and the quarantine path when a corrupt file was moved
@@ -2594,12 +2616,38 @@ async fn retire_contracts_at_startup(
     let remaining: Vec<String> = outcome.failed.iter().map(|(id, _)| id.clone()).collect();
     {
         let _guard = purge_queue_guard();
-        if let Err(error) = write_pending_purges(dirs, &remaining) {
-            report(
-                app,
-                "retired_contract_purge_queue_failed",
-                serde_json::json!({ "error": error }),
-            );
+        // Re-read the queue under the lock so ids enqueued AFTER our snapshot
+        // (during the awaits above) are NOT overwritten and lost.
+        let merged = match read_pending_purges(dirs) {
+            Ok(queue) => {
+                if queue.corrupt_backup.is_some() {
+                    report(
+                        app,
+                        "retired_contract_purge_quarantined",
+                        serde_json::json!({}),
+                    );
+                }
+                Some(remaining_purge_ids(&remaining, &pending, &queue.ids))
+            }
+            Err(error) => {
+                // Cannot read the current queue: do NOT clobber it with a
+                // partial result; report and leave the file untouched.
+                report(
+                    app,
+                    "retired_contract_purge_queue_read_failed",
+                    serde_json::json!({ "error": error }),
+                );
+                None
+            }
+        };
+        if let Some(merged) = merged {
+            if let Err(error) = write_pending_purges(dirs, &merged) {
+                report(
+                    app,
+                    "retired_contract_purge_queue_failed",
+                    serde_json::json!({ "error": error }),
+                );
+            }
         }
     }
 }
@@ -3815,12 +3863,35 @@ fn mark_network_put_subscribed(instance_id: &str) {
         .insert(instance_id.to_string());
 }
 
-#[cfg(test)]
 fn forget_subscribed_instance(instance_id: &str) {
     subscribed_instances()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .remove(instance_id);
+}
+
+/// Process-wide lock serializing `ensure_network_present` so two concurrent
+/// callers cannot both observe "not recorded yet" and send duplicate 486 KB
+/// full PUTs for the same instance.
+static NETWORK_HOST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Record the outcome of a full PUT attempt: ONLY success records the instance;
+/// a failed PUT never does (so the next call retries the full PUT).
+fn record_full_put_result(instance_id: &str, succeeded: bool) {
+    if succeeded {
+        mark_network_put_subscribed(instance_id);
+    } else {
+        forget_subscribed_instance(instance_id);
+    }
+}
+
+/// Record the outcome of a lightweight re-subscribe attempt: a failure FORGETS
+/// the instance so the next step (and the next call) falls back to a full PUT
+/// instead of re-subscribing forever.
+fn record_resubscribe_result(instance_id: &str, succeeded: bool) {
+    if !succeeded {
+        forget_subscribed_instance(instance_id);
+    }
 }
 
 /// The client-API request used for the lightweight re-subscribe path: it
@@ -3876,25 +3947,41 @@ async fn subscribe_contract_over_ws(instance_id: &str) -> Result<(), String> {
 /// Ensure `instance_id` is distributed + subscribed on the running node.
 ///
 /// First call for an instance in this process → full `subscribe: true` PUT
-/// (carries the WASM bytes) and records the instance AFTER the node confirms.
-/// Later calls → lightweight `ContractRequest::Subscribe` only (no 486 KB WASM
-/// per shard write / reconnect), which re-registers the node-level
-/// subscription. A failed attempt is never recorded, so the next call retries
-/// the full PUT. Returns `Ok(true)` when a full PUT ran, `Ok(false)` when only
-/// a re-subscribe ran.
+/// (carries the WASM bytes) and the instance is recorded ONLY AFTER the node
+/// confirms (a failed PUT stays unrecorded). Later calls → lightweight
+/// `ContractRequest::Subscribe` only (no 486 KB WASM per shard write /
+/// reconnect). If the re-subscribe FAILS, the record is dropped and a full PUT
+/// is attempted IMMEDIATELY in the same call; if that also fails, the instance
+/// stays unrecorded so the next call starts with a full PUT again. Calls are
+/// serialized by [`NETWORK_HOST_LOCK`] so concurrent callers cannot double-PUT.
+/// Returns `Ok(true)` when a full PUT ran, `Ok(false)` when only a re-subscribe
+/// ran.
 async fn ensure_network_present(
     wasm: Vec<u8>,
     parameters: Vec<u8>,
     initial_state: Vec<u8>,
     instance_id: &str,
 ) -> Result<bool, String> {
+    let _host_guard = NETWORK_HOST_LOCK.lock().await;
     if needs_full_network_put(instance_id) {
-        put_contract_over_ws(wasm, parameters, initial_state, instance_id).await?;
-        mark_network_put_subscribed(instance_id);
+        let result = put_contract_over_ws(wasm, parameters, initial_state, instance_id).await;
+        record_full_put_result(instance_id, result.is_ok());
+        result?;
         Ok(true)
     } else {
-        subscribe_contract_over_ws(instance_id).await?;
-        Ok(false)
+        match subscribe_contract_over_ws(instance_id).await {
+            Ok(()) => Ok(false),
+            Err(_) => {
+                // The node lost the contract/subscription: forget and fall
+                // back to the full PUT now (same call).
+                record_resubscribe_result(instance_id, false);
+                let result =
+                    put_contract_over_ws(wasm, parameters, initial_state, instance_id).await;
+                record_full_put_result(instance_id, result.is_ok());
+                result?;
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -6892,6 +6979,66 @@ mod tests {
             }
             other => panic!("expected a Subscribe request, got {other:?}"),
         }
+    }
+
+    /// Registry transitions: a FAILED full PUT stays unrecorded (next call
+    /// retries the full PUT); a FAILED re-subscribe FORGETS the record (so the
+    /// next call / same-call fallback sends the full PUT again); a successful
+    /// re-subscribe keeps the record.
+    #[test]
+    fn network_put_failures_are_not_recorded_and_subscribe_failure_forgets() {
+        let id = "entei-test-instance-put-failure-1";
+        forget_subscribed_instance(id);
+
+        // Full PUT failed → still needs the full PUT.
+        record_full_put_result(id, false);
+        assert!(needs_full_network_put(id));
+
+        // Full PUT succeeded → recorded (next calls re-subscribe only).
+        record_full_put_result(id, true);
+        assert!(!needs_full_network_put(id));
+
+        // Re-subscribe succeeded → record kept.
+        record_resubscribe_result(id, true);
+        assert!(!needs_full_network_put(id));
+
+        // Re-subscribe failed → forgotten → next call must full-PUT again.
+        record_resubscribe_result(id, false);
+        assert!(needs_full_network_put(id));
+
+        forget_subscribed_instance(id);
+    }
+
+    /// Startup purge queue write must not lose ids enqueued while the pass was
+    /// awaiting: persisted = failed ∪ (current \ snapshot).
+    #[test]
+    fn startup_purge_write_unions_failed_with_ids_enqueued_during_the_pass() {
+        let a = "retired-a".to_string();
+        let b = "retired-b".to_string();
+        let new_id = "newly-enqueued".to_string();
+
+        // Nothing failed, but a new id arrived during the pass → kept.
+        assert_eq!(
+            remaining_purge_ids(&[], &[a.clone(), b.clone()], &[a.clone(), b.clone(), new_id.clone()]),
+            vec![new_id.clone()]
+        );
+        // A failed id plus a new id → both kept (failed first).
+        assert_eq!(
+            remaining_purge_ids(&[b.clone()], &[a.clone(), b.clone()], &[a.clone(), b.clone(), new_id.clone()]),
+            vec![b.clone(), new_id.clone()]
+        );
+        // Snapshot ids are dropped once processed; no new id → only failed.
+        assert_eq!(
+            remaining_purge_ids(&[b.clone()], &[a.clone(), b.clone()], &[a.clone(), b.clone()]),
+            vec![b.clone()]
+        );
+        // Deduplicated when a new id is also in failed.
+        assert_eq!(
+            remaining_purge_ids(&[new_id.clone()], &[a.clone()], &[a.clone(), new_id.clone()]),
+            vec![new_id.clone()]
+        );
+        // Empty everything → empty queue (file is removed).
+        assert!(remaining_purge_ids(&[], &[a.clone()], &[a]).is_empty());
     }
 
     /// Command-level purge guard: only retired ids are accepted; the current
