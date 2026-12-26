@@ -1,0 +1,560 @@
+//! Entei Freenet directory contract — the fixed-key bulletin board.
+//!
+//! Design: `docs/FREENET_ACTIVITY_AND_DECAY.md` §0 and §2.
+//!
+//! ## What this contract is
+//!
+//! One SINGLE instance on the network, with **empty parameters**, whose state
+//! points at everything else the activity/decay design uses:
+//!
+//! - `timeline.default` / `timeline.shards` / `timeline.retired`: which timeline
+//!   contract instances a client should read/write (and which old ones stay
+//!   readable until migration finishes);
+//! - `presence.code`: the base58 code hash of the presence contract WASM.
+//!   Presence instances are per-author (`parameters` = the author's identity id),
+//!   so the directory can only carry the code hash; a client derives each
+//!   author's instance id from it.
+//!
+//! Future design changes (new contracts, new shard layouts, new caps) are rolled
+//! out by updating this state — no app rebuild. That is why the instance key is
+//! frozen and the WASM never rotates in normal operation.
+//!
+//! ## Owner
+//!
+//! The writer is ONE identity, pinned in this crate as [`DIRECTORY_OWNER_ID`]
+//! (`identity_id(pubkey) = base58(key_set_id(b"entei identity v1", keys))`).
+//! `validate_state` / `update_state` refuse any state whose `pubkey` derives to
+//! anybody else. No secret key is ever stored here — only the public id.
+//!
+//! ## State
+//!
+//! One JSON object (or `null` / empty bytes before the first publish):
+//!
+//! ```json
+//! {
+//!   "schema_version": 1,
+//!   "version": 1,
+//!   "timeline": {"default": "<id>", "shards": ["<id>"], "retired": ["<id>"]},
+//!   "presence": {"code": "<base58 code hash>"},
+//!   "updated_at": 0,
+//!   "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
+//!   "sig": "<hex: SignatureSet::to_bytes()>"
+//! }
+//! ```
+//!
+//! ## Signing
+//!
+//! [`directory_signing_payload`] is the ONE canonicalization: this contract
+//! verifies with it and a Rust signing tool / verifier signs with it, so the
+//! two can never disagree. Domain: `b"entei directory v1"`.
+//!
+//! ## Updates
+//!
+//! Single-writer last-write-wins with a **strictly increasing** `version`
+//! (same rule as the profile contract). An update carrying nothing is a no-op
+//! that returns the stored bytes untouched.
+
+use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
+use freenet_stdlib::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// The signature algorithms this contract requires (v1: Ed25519 only).
+pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
+
+/// Domain for the author id (`key_set_id(this, keys)`), shared with every other
+/// Entei contract so one identity has one id everywhere.
+pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
+
+/// Domain for the directory signature (see [`directory_signing_payload`]).
+pub const DIRECTORY_DOMAIN: &[u8] = b"entei directory v1";
+
+/// The only `schema_version` this contract accepts.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// PLACEHOLDER owner identity id — replaced later with GoRakuDo's real public
+/// identity id (`base58(key_set_id(b"entei identity v1", keys))`). The value
+/// currently pinned here is the identity id of the fixed test seed in
+/// `tests/directory.rs`, so the owner path is exercised by tests without ever
+/// committing a secret key: only the PUBLIC id lives in this constant.
+pub const DIRECTORY_OWNER_ID: &str = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4";
+
+/// Upper bound on the serialized state, in bytes (fail-closed).
+pub const MAX_STATE_BYTES: usize = 16 * 1024;
+
+/// Upper bound on the number of entries in `timeline.shards` and
+/// `timeline.retired`, each.
+pub const MAX_TIMELINE_IDS: usize = 64;
+
+/// Upper bound on any single id string (`timeline.default`, shard/retired ids,
+/// `presence.code`), in UTF-8 bytes.
+pub const MAX_ID_BYTES: usize = 128;
+
+/// Upper bound on the hex-encoded verifying-key set (`pubkey`), in bytes.
+pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
+
+/// Upper bound on the hex-encoded signature set (`sig`), in bytes.
+pub const MAX_SIG_HEX_BYTES: usize = 512;
+
+/// Timeline pointers: the default contract, the shard list, and retired
+/// contracts that must stay readable until migration completes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryTimeline {
+    /// Contract instance id clients read/write by default.
+    pub default: String,
+    /// Additional timeline shard contract ids.
+    pub shards: Vec<String>,
+    /// Old timeline contract ids that stay readable during migration.
+    pub retired: Vec<String>,
+}
+
+/// Pointer to the presence contract (its WASM code hash, base58).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryPresence {
+    /// Base58 code hash of the presence contract WASM.
+    pub code: String,
+}
+
+/// The directory record, exactly as it travels over the wire.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryState {
+    /// Always [`SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Monotonic revision: an update is accepted only if this STRICTLY increases.
+    pub version: u64,
+    /// Timeline pointers.
+    pub timeline: DirectoryTimeline,
+    /// Presence contract pointer.
+    pub presence: DirectoryPresence,
+    /// Unix epoch **milliseconds** (owner clock, for display only).
+    pub updated_at: u64,
+    /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding).
+    pub pubkey: String,
+    /// Hex of `SignatureSet::to_bytes()` over [`directory_signing_payload`].
+    pub sig: String,
+}
+
+/// The directory contract. Stateless struct; all data lives in `State`.
+pub struct EnteiDirectoryContract;
+
+const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Base58 (Bitcoin alphabet) encode — self-contained so the contract graph
+/// stays exactly what `Cargo.lock` pins.
+pub fn base58_encode(bytes: &[u8]) -> String {
+    let zeros = bytes.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(bytes.len() * 138 / 100 + 1);
+    for &byte in bytes {
+        let mut carry = byte as u32;
+        for digit in digits.iter_mut() {
+            carry += (*digit as u32) << 8;
+            *digit = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(zeros + digits.len());
+    for _ in 0..zeros {
+        out.push('1');
+    }
+    for &digit in digits.iter().rev() {
+        out.push(BASE58_ALPHABET[digit as usize] as char);
+    }
+    out
+}
+
+/// Base58 (Bitcoin alphabet) decode; `None` on any non-alphabet byte.
+pub fn base58_decode(text: &str) -> Option<Vec<u8>> {
+    let mut zeros = 0usize;
+    let bytes = text.as_bytes();
+    while zeros < bytes.len() && bytes[zeros] == b'1' {
+        zeros += 1;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 733 / 1000 + 1);
+    for &byte in bytes {
+        let mut carry = BASE58_ALPHABET.iter().position(|&c| c == byte)? as u32;
+        for digit in out.iter_mut() {
+            carry += (*digit as u32) * 58;
+            *digit = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            out.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    out.extend(std::iter::repeat(0).take(zeros));
+    out.reverse();
+    Some(out)
+}
+
+/// Lowercase hex encode.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Hex decode (either case); `None` on odd length or a non-hex byte.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// A contract id / code hash string: non-empty, at most [`MAX_ID_BYTES`]
+/// bytes, and strictly base58 (no whitespace, no padding, no other alphabet —
+/// every id this contract points at is a base58 BLAKE3 hash).
+fn id_is_valid(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID_BYTES {
+        return false;
+    }
+    id.bytes().all(|b| BASE58_ALPHABET.contains(&b))
+}
+
+/// The canonical signing payload for the directory state:
+///
+/// ```text
+/// payload = u32be len(default)        || default
+///         || u32be len(shards)        || (u32be len(id) || id)*
+///         || u32be len(retired)       || (u32be len(id) || id)*
+///         || u32be len(presence_code) || presence_code
+///         || u64be version
+///         || u64be updated_at
+/// ```
+///
+/// `schema_version` is pinned to [`SCHEMA_VERSION`] by validation, so it needs
+/// no bytes here. `pubkey` is deliberately not in the payload: the contract
+/// recomputes the identity id from the key set and compares it with
+/// [`DIRECTORY_OWNER_ID`].
+pub fn directory_signing_payload(
+    timeline_default: &str,
+    timeline_shards: &[String],
+    timeline_retired: &[String],
+    presence_code: &str,
+    version: u64,
+    updated_at: u64,
+) -> Vec<u8> {
+    fn push_str(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    fn push_list(out: &mut Vec<u8>, list: &[String]) {
+        out.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        for id in list {
+            push_str(out, id.as_bytes());
+        }
+    }
+    let mut out = Vec::with_capacity(4 * 4 + timeline_default.len() + presence_code.len() + 16);
+    push_str(&mut out, timeline_default.as_bytes());
+    push_list(&mut out, timeline_shards);
+    push_list(&mut out, timeline_retired);
+    push_str(&mut out, presence_code.as_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&updated_at.to_be_bytes());
+    out
+}
+
+/// The signing payload for a whole [`DirectoryState`].
+pub fn directory_state_payload(state: &DirectoryState) -> Vec<u8> {
+    directory_signing_payload(
+        &state.timeline.default,
+        &state.timeline.shards,
+        &state.timeline.retired,
+        &state.presence.code,
+        state.version,
+        state.updated_at,
+    )
+}
+
+/// The identity id of a verifying-key set: `key_set_id(b"entei identity v1")`.
+pub fn identity_id_for_keys(keys: &VerifyingKeySet) -> Option<[u8; 32]> {
+    key_set_id(AUTHOR_DOMAIN, keys).ok()
+}
+
+/// The structural checks and the owner binding, WITHOUT the signature:
+/// schema version, caps, `pubkey` decodes canonically, and its identity id is
+/// [`DIRECTORY_OWNER_ID`].
+///
+/// Separate from [`directory_is_valid`] so a signing tool can refuse an
+/// over-cap or foreign record BEFORE spending a signature on it.
+pub fn directory_fields_are_valid(state: &DirectoryState) -> bool {
+    if state.schema_version != SCHEMA_VERSION {
+        return false;
+    }
+    if state.version == 0 {
+        return false;
+    }
+    if !id_is_valid(&state.timeline.default) {
+        return false;
+    }
+    if state.timeline.shards.len() > MAX_TIMELINE_IDS
+        || state.timeline.retired.len() > MAX_TIMELINE_IDS
+    {
+        return false;
+    }
+    if state
+        .timeline
+        .shards
+        .iter()
+        .chain(state.timeline.retired.iter())
+        .any(|id| !id_is_valid(id))
+    {
+        return false;
+    }
+    if !id_is_valid(&state.presence.code) {
+        return false;
+    }
+    if state.pubkey.is_empty() || state.pubkey.len() > MAX_PUBKEY_HEX_BYTES {
+        return false;
+    }
+    if state.sig.len() > MAX_SIG_HEX_BYTES {
+        return false;
+    }
+    let Some(pubkey_bytes) = hex_decode(&state.pubkey) else {
+        return false;
+    };
+    let Ok(keys) = VerifyingKeySet::from_bytes(&pubkey_bytes) else {
+        return false;
+    };
+    if hex_encode(&keys.to_bytes()) != state.pubkey {
+        return false;
+    }
+    match identity_id_for_keys(&keys) {
+        Some(id) => base58_encode(&id) == DIRECTORY_OWNER_ID,
+        None => false,
+    }
+}
+
+/// A state is well-formed and authentic iff [`directory_fields_are_valid`]
+/// holds and the signature verifies: `sig` decodes as a canonical
+/// `SignatureSet` and `verify_exact(REQUIRED_ALGS, DIRECTORY_DOMAIN, payload,
+/// sigs)` passes.
+pub fn directory_is_valid(state: &DirectoryState) -> bool {
+    if state.sig.is_empty() || !directory_fields_are_valid(state) {
+        return false;
+    }
+    let (Some(pubkey_bytes), Some(sig_bytes)) = (hex_decode(&state.pubkey), hex_decode(&state.sig))
+    else {
+        return false;
+    };
+    let (Ok(keys), Ok(sigs)) = (
+        VerifyingKeySet::from_bytes(&pubkey_bytes),
+        SignatureSet::from_bytes(&sig_bytes),
+    ) else {
+        return false;
+    };
+    if hex_encode(&sigs.to_bytes()) != state.sig {
+        return false;
+    }
+    keys.verify_exact(
+        REQUIRED_ALGS,
+        DIRECTORY_DOMAIN,
+        &directory_state_payload(state),
+        &sigs,
+    )
+    .is_ok()
+}
+
+/// The contract instance id for a set of parameters:
+/// `base58(BLAKE3(code_hash ‖ parameters))` — the exact derivation the Freenet
+/// node performs (`ContractKey::from_params_and_code`). The directory has no
+/// parameters, so callers pass `&[]`.
+pub fn directory_instance_id(code_hash: &[u8], parameters: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(code_hash);
+    hasher.update(parameters);
+    base58_encode(hasher.finalize().as_bytes())
+}
+
+/// Decode directory state bytes. Empty bytes and `null` both mean "this
+/// instance has not been published to yet", which is a valid (empty) state.
+pub fn parse_directory(bytes: &[u8]) -> Result<Option<DirectoryState>, ContractError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Option<DirectoryState> =
+        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+    Ok(parsed)
+}
+
+/// Decode an incoming update payload: a single directory object (the normal
+/// delta) or an array of them. `None` for an empty payload.
+#[cfg(feature = "freenet-main-contract")]
+fn parse_candidates(bytes: &[u8]) -> Result<Vec<DirectoryState>, ContractError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(list) = serde_json::from_slice::<Vec<DirectoryState>>(bytes) {
+        return Ok(list);
+    }
+    let single: Option<DirectoryState> =
+        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+    Ok(single.into_iter().collect())
+}
+
+#[cfg(feature = "freenet-main-contract")]
+fn encode(state: &DirectoryState) -> Result<Vec<u8>, ContractError> {
+    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
+}
+
+/// The payload bytes carried by one `UpdateData`, ignoring the variants that
+/// cannot carry a directory state (this contract has no related contracts).
+#[cfg(feature = "freenet-main-contract")]
+fn update_payloads(update: UpdateData<'static>) -> Vec<Vec<u8>> {
+    match update {
+        UpdateData::State(s) => vec![s.as_ref().to_vec()],
+        UpdateData::Delta(d) => vec![d.as_ref().to_vec()],
+        UpdateData::StateAndDelta { state, delta } => {
+            vec![state.as_ref().to_vec(), delta.as_ref().to_vec()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+// The `#[contract]` macro exports four `#[no_mangle]` symbols with FIXED names
+// (`validate_state`, `update_state`, `summarize_state`, `get_state_delta`).
+// Every contract crate exports the same four, so an application that links TWO
+// contract crates as libraries fails to link with `LNK2005`. The app therefore
+// depends on contract crates with `default-features = false` — it wants the
+// signing payload and the caps, not the WASM ABI. Only the WASM build
+// (`--release`, the default features) carries the ABI, and only the artifact's
+// bytes ever run in the node.
+#[cfg(feature = "freenet-main-contract")]
+#[contract]
+impl ContractInterface for EnteiDirectoryContract {
+    fn validate_state(
+        parameters: Parameters<'static>,
+        state: State<'static>,
+        _related: RelatedContracts<'static>,
+    ) -> Result<ValidateResult, ContractError> {
+        // The directory is a single instance: parameters MUST be empty.
+        if !parameters.as_ref().is_empty() {
+            return Ok(ValidateResult::Invalid);
+        }
+        if state.as_ref().len() > MAX_STATE_BYTES {
+            return Ok(ValidateResult::Invalid);
+        }
+        let directory = parse_directory(state.as_ref())?;
+        Ok(match directory {
+            None => ValidateResult::Valid,
+            Some(directory) if directory_is_valid(&directory) => ValidateResult::Valid,
+            Some(_) => ValidateResult::Invalid,
+        })
+    }
+
+    fn update_state(
+        parameters: Parameters<'static>,
+        state: State<'static>,
+        data: Vec<UpdateData<'static>>,
+    ) -> Result<UpdateModification<'static>, ContractError> {
+        if !parameters.as_ref().is_empty() {
+            return Err(ContractError::InvalidState);
+        }
+        if state.as_ref().len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidState);
+        }
+        let current = parse_directory(state.as_ref())?;
+        if let Some(current) = current.as_ref() {
+            if !directory_is_valid(current) {
+                return Err(ContractError::InvalidState);
+            }
+        }
+
+        let mut next = current.clone();
+        for update in data {
+            for bytes in update_payloads(update) {
+                for candidate in parse_candidates(&bytes)? {
+                    if !directory_is_valid(&candidate) {
+                        return Err(ContractError::InvalidDelta);
+                    }
+                    if encode(&candidate)?.len() > MAX_STATE_BYTES {
+                        return Err(ContractError::InvalidDelta);
+                    }
+                    // Single-writer last-write-wins with a STRICT increase
+                    // (same rule as the profile contract): equal and lower
+                    // versions are refused so a replay cannot roll the
+                    // directory back.
+                    match next.as_ref() {
+                        Some(best) if candidate.version <= best.version => {
+                            return Err(ContractError::InvalidDelta)
+                        }
+                        _ => next = Some(candidate),
+                    }
+                }
+            }
+        }
+
+        // An update that changed nothing (no data, or only empty payloads) is
+        // a NO-OP: the stored bytes are handed back rather than re-encoded.
+        let unchanged = |state: &State<'static>| {
+            Ok(UpdateModification::valid(State::from(
+                state.as_ref().to_vec(),
+            )))
+        };
+        let Some(next) = next else {
+            return unchanged(&state);
+        };
+        if current.as_ref() == Some(&next) {
+            return unchanged(&state);
+        }
+        Ok(UpdateModification::valid(State::from(encode(&next)?)))
+    }
+
+    /// Summary = the current `version` only, as 8 big-endian bytes (all zero
+    /// when the instance has never been published to).
+    fn summarize_state(
+        _parameters: Parameters<'static>,
+        state: State<'static>,
+    ) -> Result<StateSummary<'static>, ContractError> {
+        let version = parse_directory(state.as_ref())?.map_or(0, |d| d.version);
+        Ok(StateSummary::from(version.to_be_bytes().to_vec()))
+    }
+
+    /// Return the whole directory only when it is newer than the requester's
+    /// summary; otherwise an empty delta ("converged").
+    fn get_state_delta(
+        _parameters: Parameters<'static>,
+        state: State<'static>,
+        summary: StateSummary<'static>,
+    ) -> Result<StateDelta<'static>, ContractError> {
+        let known = match summary.as_ref() {
+            [] => 0u64,
+            bytes if bytes.len() == 8 => {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(bytes);
+                u64::from_be_bytes(buf)
+            }
+            _ => return Err(ContractError::Deser("summary must be 8 bytes".into())),
+        };
+        let Some(directory) = parse_directory(state.as_ref())? else {
+            return Ok(StateDelta::from(vec![]));
+        };
+        if directory.version > known {
+            return Ok(StateDelta::from(encode(&directory)?));
+        }
+        Ok(StateDelta::from(vec![]))
+    }
+}
