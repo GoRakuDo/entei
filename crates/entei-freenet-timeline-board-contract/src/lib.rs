@@ -24,10 +24,13 @@
 //! }
 //! ```
 //!
-//! `chunks` is the ordered list of chunk-contract `parameters` labels for that
-//! day. Each label is `YYYY-MM-DD HH:MM:SS.MS` (23 ASCII bytes), its leading date
-//! MUST equal `parameters`, and the list is strictly increasing in time
-//! (non-decreasing time plus no duplicate labels).
+//! `chunks` is the list of chunk-contract `parameters` labels for that day.
+//! Each label is `YYYY-MM-DD HH:MM:SS.MS` (23 ASCII bytes), its leading date
+//! MUST equal `parameters`, and the list must not contain duplicate labels.
+//! Ordering is otherwise FREE — the board is only a hint (the chunks carry the
+//! signed records). There is deliberately NO monotonic-order rule: with append
+//! only, a future label appended first would freeze every later legitimate
+//! chunk, so order is left to clients.
 //!
 //! ## No signature / no version on the board
 //!
@@ -40,8 +43,12 @@
 //!
 //! Append-only: a candidate is accepted only when its `chunks` array extends the
 //! current one by a matching prefix (`candidate[..current.len()] == current`).
-//! Deletion, reordering, rewriting and duplicates are rejected (`InvalidDelta`).
-//! An identical replay is a no-op that hands the stored bytes back unchanged.
+//! Deletion, rewriting, removing existing labels and duplicates are rejected
+//! (`InvalidDelta`). Appending anywhere after the existing prefix is allowed in
+//! any order (no monotonic-time rule — see above).
+//! An identical replay is a no-op; a legacy uncompressed stored state is
+//! canonicalized to the `EB1` form on that no-op so state bytes converge
+//! (`get_state_delta` / `summarize_state` also read legacy states).
 //!
 //! ## Size caps
 //!
@@ -222,31 +229,34 @@ pub fn chunks_extend(current: &[String], candidate: &[String]) -> bool {
 }
 
 /// Structural validity of a whole board against `parameters`: every label is a
-/// valid `YYYY-MM-DD HH:MM:SS.MS` with the parameters' date, and the list is
-/// strictly increasing in time (monotonic non-decreasing, no duplicate labels).
-/// No entry-count cap; bounded only by [`MAX_STATE_BYTES`] (fail-closed).
+/// valid `YYYY-MM-DD HH:MM:SS.MS` with the parameters' date, and no label is
+/// repeated. Ordering is FREE (no monotonic-time rule — the board is a hint and
+/// the chunks carry the signed records, so enforcing time order would let one
+/// future label freeze the day).
+///
+/// No entry-count cap. The size bound is checked WITHOUT re-serializing: labels
+/// are fixed-width ASCII with no JSON escapes, so the canonical JSON is exactly
+/// `12 + 26 * chunks.len()` bytes; that must stay within
+/// [`MAX_DECOMPRESSED_BYTES`] (and `parse_board` already bounded the raw JSON).
 pub fn board_is_valid(board: &BoardState, parameters: &[u8]) -> bool {
     if !parameters_are_valid(parameters) {
         return false;
     }
-    let mut previous: Option<&str> = None;
+    // Exact JSON length: `{"chunks":[` (11) + `25n + (n-1)` + `]}` (2).
+    match board.chunks.len().checked_mul(26) {
+        Some(n) if 12 + n <= MAX_DECOMPRESSED_BYTES => {}
+        _ => return false,
+    }
+    let mut seen = std::collections::HashSet::with_capacity(board.chunks.len());
     for label in &board.chunks {
         if !label_is_valid(label, parameters) {
             return false;
         }
-        if let Some(prev) = previous {
-            // Same fixed-width format ⇒ lexicographic order is time order.
-            // `<=` rejects both backwards time and duplicate labels.
-            if label.as_str() <= prev {
-                return false;
-            }
+        if !seen.insert(label.as_str()) {
+            return false;
         }
-        previous = Some(label.as_str());
     }
-    match serde_json::to_vec(board) {
-        Ok(bytes) if bytes.len() <= MAX_DECOMPRESSED_BYTES => true,
-        _ => false,
-    }
+    true
 }
 
 /// The contract instance id for a set of parameters:
@@ -290,26 +300,18 @@ pub fn brotli_decompress_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, 
 /// no timestamps). Callers must still check the output against
 /// [`MAX_STATE_BYTES`].
 pub fn encode_state(board: &BoardState) -> Result<Vec<u8>, ContractError> {
-    use std::io::Write;
     let json = serde_json::to_vec(board).map_err(|e| ContractError::Deser(e.to_string()))?;
     if json.len() > MAX_DECOMPRESSED_BYTES {
         return Err(ContractError::InvalidDelta);
     }
     let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 4 + 64);
     out.extend_from_slice(COMPRESSED_MAGIC);
-    {
-        let mut writer = brotli::CompressorWriter::new(
-            &mut out,
-            4096,
-            COMPRESSION_QUALITY,
-            COMPRESSION_LGWIN,
-        );
-        writer
-            .write_all(&json)
-            .map_err(|e| ContractError::Deser(e.to_string()))?;
-        // `into_inner` finishes the brotli stream (writes the final block).
-        let _ = writer.into_inner();
-    }
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = COMPRESSION_QUALITY as i32;
+    params.lgwin = COMPRESSION_LGWIN as i32;
+    let mut reader: &[u8] = &json;
+    brotli::enc::BrotliCompress(&mut reader, &mut out, &params)
+        .map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(out)
 }
 
@@ -340,12 +342,38 @@ pub fn parse_board(bytes: &[u8]) -> Result<Option<BoardState>, ContractError> {
     Ok(parsed)
 }
 
+/// The ONE read path shared by `validate_state`, `update_state`,
+/// `summarize_state` and `get_state_delta`: parameters valid → raw bytes within
+/// [`MAX_STATE_BYTES`] (checked BEFORE parsing) → parse (compressed or legacy)
+/// → [`board_is_valid`]. Any failure is `InvalidState` (or `Deser` from parsing).
+pub fn read_state(parameters: &[u8], bytes: &[u8]) -> Result<Option<BoardState>, ContractError> {
+    if !parameters_are_valid(parameters) {
+        return Err(ContractError::InvalidState);
+    }
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    let board = parse_board(bytes)?;
+    if let Some(board) = board.as_ref() {
+        if !board_is_valid(board, parameters) {
+            return Err(ContractError::InvalidState);
+        }
+    }
+    Ok(board)
+}
+
 /// Decode an incoming update payload: a single board object (the normal delta)
 /// or an array of them. `None` for an empty payload.
 #[cfg(feature = "freenet-main-contract")]
 fn parse_candidates(bytes: &[u8]) -> Result<Vec<BoardState>, ContractError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
+    }
+    // Reject an oversized incoming delta BEFORE allocating/parsing it. A delta
+    // carries the candidate board as plain JSON (same shape as the decompressed
+    // state), so the 50 MiB decompressed cap applies here too.
+    if bytes.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidDelta);
     }
     if let Ok(list) = serde_json::from_slice::<Vec<BoardState>>(bytes) {
         return Ok(list);
@@ -388,18 +416,9 @@ impl ContractInterface for EnteiTimelineBoardContract {
         state: State<'static>,
         _related: RelatedContracts<'static>,
     ) -> Result<ValidateResult, ContractError> {
-        let parameters = parameters.as_ref();
-        if !parameters_are_valid(parameters) {
-            return Ok(ValidateResult::Invalid);
-        }
-        if state.as_ref().len() > MAX_STATE_BYTES {
-            return Ok(ValidateResult::Invalid);
-        }
-        let board = parse_board(state.as_ref());
-        Ok(match board {
-            Ok(None) => ValidateResult::Valid,
-            Ok(Some(board)) if board_is_valid(&board, parameters) => ValidateResult::Valid,
-            _ => ValidateResult::Invalid,
+        Ok(match read_state(parameters.as_ref(), state.as_ref()) {
+            Ok(_) => ValidateResult::Valid,
+            Err(_) => ValidateResult::Invalid,
         })
     }
 
@@ -409,21 +428,11 @@ impl ContractInterface for EnteiTimelineBoardContract {
         data: Vec<UpdateData<'static>>,
     ) -> Result<UpdateModification<'static>, ContractError> {
         let parameters = parameters.as_ref();
-        if !parameters_are_valid(parameters) {
-            return Err(ContractError::InvalidState);
-        }
-        if state.as_ref().len() > MAX_STATE_BYTES {
-            return Err(ContractError::InvalidState);
-        }
-        let current = match parse_board(state.as_ref()) {
-            Ok(b) => b,
+        // Shared read path: parameters → raw size cap → parse → board_is_valid.
+        let current = match read_state(parameters, state.as_ref()) {
+            Ok(current) => current,
             Err(_) => return Err(ContractError::InvalidState),
         };
-        if let Some(current) = current.as_ref() {
-            if !board_is_valid(current, parameters) {
-                return Err(ContractError::InvalidState);
-            }
-        }
 
         let mut next = current.clone();
         for update in data {
@@ -436,35 +445,35 @@ impl ContractInterface for EnteiTimelineBoardContract {
                     if !board_is_valid(&candidate, parameters) {
                         return Err(ContractError::InvalidDelta);
                     }
-                    match next.as_ref() {
-                        // Deletion / reordering / rewrite / any non-prefix
-                        // change is refused. Duplicates inside the candidate
-                        // were already refused by `board_is_valid`.
-                        Some(best) if !chunks_extend(&best.chunks, &candidate.chunks) => {
-                            return Err(ContractError::InvalidDelta)
+                    if let Some(best) = next.as_ref() {
+                        // Deletion / rewrite of the existing prefix / any
+                        // non-prefix change is refused. Duplicates inside the
+                        // candidate were already refused by `board_is_valid`.
+                        // Appending anywhere after the prefix is allowed in any
+                        // order (no monotonic-time rule, so no frozen day).
+                        if !chunks_extend(&best.chunks, &candidate.chunks) {
+                            return Err(ContractError::InvalidDelta);
                         }
-                        // An identical replay changes nothing: keep the stored
-                        // state rather than re-encoding it.
-                        Some(best) if best.chunks == candidate.chunks => {}
-                        _ => next = Some(candidate),
                     }
+                    next = Some(candidate);
                 }
             }
         }
 
-        // An update that changed nothing (no data, or only empty payloads) is a
-        // NO-OP: the stored bytes are handed back rather than re-encoded, so an
-        // empty delta can never rewrite the state.
-        let unchanged = |state: &State<'static>| {
-            Ok(UpdateModification::valid(State::from(
-                state.as_ref().to_vec(),
-            )))
-        };
+        // Nothing published and nothing to publish: the stored bytes (empty or
+        // `null`) are handed back untouched.
         let Some(next) = next else {
-            return unchanged(&state);
+            return Ok(UpdateModification::valid(State::from(
+                state.as_ref().to_vec(),
+            )));
         };
-        if current.as_ref() == Some(&next) {
-            return unchanged(&state);
+        // An identical replay over an already-canonical EB1 state is a byte
+        // no-op; a legacy uncompressed stored state is canonicalized to EB1 on
+        // the no-op so every replica converges on the same bytes.
+        if current.as_ref() == Some(&next) && state.as_ref().starts_with(COMPRESSED_MAGIC) {
+            return Ok(UpdateModification::valid(State::from(
+                state.as_ref().to_vec(),
+            )));
         }
         let encoded = encode(&next)?;
         if encoded.len() > MAX_STATE_BYTES {
@@ -479,10 +488,11 @@ impl ContractInterface for EnteiTimelineBoardContract {
     /// and strictly grows on every real change. A state-sized summary would
     /// defeat delta computation, which the stdlib explicitly forbids.
     fn summarize_state(
-        _parameters: Parameters<'static>,
+        parameters: Parameters<'static>,
         state: State<'static>,
     ) -> Result<StateSummary<'static>, ContractError> {
-        let summary = parse_board(state.as_ref())?.map_or(0, |b| b.chunks.len() as u64 + 1);
+        let board = read_state(parameters.as_ref(), state.as_ref())?;
+        let summary = board.map_or(0, |b| b.chunks.len() as u64 + 1);
         Ok(StateSummary::from(summary.to_be_bytes().to_vec()))
     }
 
@@ -490,7 +500,7 @@ impl ContractInterface for EnteiTimelineBoardContract {
     /// summary; otherwise an empty delta, which the network reads as
     /// "converged".
     fn get_state_delta(
-        _parameters: Parameters<'static>,
+        parameters: Parameters<'static>,
         state: State<'static>,
         summary: StateSummary<'static>,
     ) -> Result<StateDelta<'static>, ContractError> {
@@ -503,7 +513,7 @@ impl ContractInterface for EnteiTimelineBoardContract {
             }
             _ => return Err(ContractError::Deser("summary must be 8 bytes".into())),
         };
-        let Some(board) = parse_board(state.as_ref())? else {
+        let Some(board) = read_state(parameters.as_ref(), state.as_ref())? else {
             return Ok(StateDelta::from(vec![]));
         };
         if board.chunks.len() as u64 + 1 > known {

@@ -157,13 +157,16 @@ fn board_accepts_strictly_increasing_labels_of_the_day() {
 }
 
 #[test]
-fn board_rejects_non_monotonic_and_duplicate_labels() {
+fn board_order_is_free_but_duplicates_and_bad_labels_are_rejected() {
+    // Ordering is free: backwards labels are still a structurally valid board
+    // (the board is a hint; the chunks carry the signed records).
     let backwards = board(&["2026-12-26 00:00:01.000", "2026-12-26 00:00:00.999"]);
-    assert!(!board_is_valid(&backwards, DAY.as_bytes()));
-    assert!(matches!(validate(DAY, state_of(&backwards)), ValidateResult::Invalid));
+    assert!(board_is_valid(&backwards, DAY.as_bytes()));
+    assert!(matches!(validate(DAY, state_of(&backwards)), ValidateResult::Valid));
 
     let duplicate = board(&["2026-12-26 00:00:00.000", "2026-12-26 00:00:00.000"]);
     assert!(!board_is_valid(&duplicate, DAY.as_bytes()));
+    assert!(matches!(validate(DAY, state_of(&duplicate)), ValidateResult::Invalid));
 
     let bad_label = board(&["2026-12-26 00:00:00.000", "2026-12-27 00:00:00.000"]);
     assert!(!board_is_valid(&bad_label, DAY.as_bytes()));
@@ -224,13 +227,6 @@ fn update_rejects_deletion_reorder_rewrite_and_duplicates() {
         "2026-12-26 13:45:01.123"
     ]))])
     .is_err());
-    // Appending an out-of-order (older) label.
-    assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
-        "2026-12-26 00:00:00.000",
-        "2026-12-26 13:45:01.123",
-        "2026-12-26 01:00:00.000"
-    ]))])
-    .is_err());
     // Label of another day.
     assert!(update_bytes(DAY, state_of(&current), vec![delta_of(&board(&[
         "2026-12-26 00:00:00.000",
@@ -246,21 +242,56 @@ fn update_rejects_deletion_reorder_rewrite_and_duplicates() {
 }
 
 #[test]
-fn identical_replay_is_a_noop_returning_the_stored_bytes() {
-    let current = board(&["2026-12-26 00:00:00.000"]);
-    let stored = state_of(&current);
-    let out = update_bytes(DAY, stored.clone(), vec![delta_of(&current)])
-        .expect("replay must be accepted as a no-op");
-    assert_eq!(out, stored.as_ref());
+fn appending_in_any_order_is_accepted_so_a_future_label_cannot_freeze_the_day() {
+    // A future label appended first must NOT block later legitimate chunks.
+    let future_first = board(&["2026-12-26 23:59:59.999"]);
+    let extended = board(&[
+        "2026-12-26 23:59:59.999",
+        "2026-12-26 13:45:01.123",
+        "2026-12-26 00:00:00.000",
+    ]);
+    assert!(board_is_valid(&extended, DAY.as_bytes()));
+    let out = update_bytes(DAY, state_of(&future_first), vec![delta_of(&extended)])
+        .expect("appending an older label after a future one must be accepted");
+    assert_eq!(parse_board(&out).unwrap().unwrap(), extended);
+
+    // The existing prefix itself still cannot be reordered or shrunk.
+    assert!(update_bytes(DAY, state_of(&future_first), vec![delta_of(&board(&[
+        "2026-12-26 00:00:00.000",
+        "2026-12-26 23:59:59.999",
+    ]))])
+    .is_err());
 }
 
 #[test]
-fn empty_update_payload_is_a_noop() {
+fn identical_replay_is_a_noop_and_canonicalizes_legacy_bytes_to_eb1() {
     let current = board(&["2026-12-26 00:00:00.000"]);
-    let stored = state_of(&current);
-    let out = update_bytes(DAY, stored.clone(), vec![UpdateData::Delta(StateDelta::from(vec![]))])
+    let legacy = state_of(&current); // uncompressed JSON (old format)
+    let canonical = encode_state(&current).unwrap();
+    let out = update_bytes(DAY, legacy.clone(), vec![delta_of(&current)])
+        .expect("replay must be accepted as a no-op");
+    assert!(out.starts_with(b"EB1"));
+    assert_eq!(out, canonical, "legacy state bytes must converge to EB1");
+
+    // Once canonical, a replay over the EB1 state returns the exact stored bytes.
+    let out2 = update_bytes(DAY, State::from(out.clone()), vec![delta_of(&current)])
+        .expect("replay over EB1 must be a no-op");
+    assert_eq!(out2, out);
+}
+
+#[test]
+fn empty_update_payload_is_a_noop_and_canonicalizes_legacy_bytes_to_eb1() {
+    let current = board(&["2026-12-26 00:00:00.000"]);
+    let legacy = state_of(&current);
+    let out = update_bytes(DAY, legacy, vec![UpdateData::Delta(StateDelta::from(vec![]))])
         .expect("empty delta must be a no-op");
-    assert_eq!(out, stored.as_ref());
+    assert!(out.starts_with(b"EB1"));
+    assert_eq!(out, encode_state(&current).unwrap());
+
+    // Unpublished state stays empty bytes on a no-op.
+    let out = update_bytes(DAY, State::from(vec![]), vec![])
+        .expect("empty update on unpublished state must be a no-op");
+    assert!(out.is_empty());
 }
 
 // ------------------------------------------------- brotli state compression
@@ -368,6 +399,19 @@ fn brotli_bomb_over_50_mib_decompressed_is_rejected_fail_closed() {
     assert!(update_bytes(DAY, State::from(payload), vec![]).is_err());
 }
 
+#[test]
+fn oversized_incoming_delta_is_rejected_before_parsing() {
+    // A delta over the decompressed cap is refused before any JSON parse/allocation.
+    let huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 1];
+    let err = update_bytes(DAY, State::from(vec![]), vec![UpdateData::Delta(StateDelta::from(huge))])
+        .expect_err("oversized delta must be rejected");
+    assert!(matches!(err, freenet_stdlib::prelude::ContractError::InvalidDelta));
+
+    // The same oversized bytes as a normal single candidate (State variant) too.
+    let huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 1];
+    assert!(update_bytes(DAY, State::from(vec![]), vec![UpdateData::State(State::from(huge))]).is_err());
+}
+
 // ------------------------------------------------------------- 10 MiB cap
 
 #[test]
@@ -451,6 +495,50 @@ fn summary_and_delta_track_the_append_only_chunk_count() {
     )
     .expect("delta must compute");
     assert!(delta.as_ref().is_empty());
+
+    // Legacy uncompressed state is readable by both summary and delta, and the
+    // delta is emitted in the canonical EB1 form.
+    let legacy = state_of(&current);
+    let summary = EnteiTimelineBoardContract::summarize_state(parameters(DAY), legacy.clone())
+        .expect("legacy summary must compute");
+    assert_eq!(summary.as_ref(), &known.to_be_bytes());
+    let delta = EnteiTimelineBoardContract::get_state_delta(
+        parameters(DAY),
+        legacy,
+        StateSummary::from(vec![]),
+    )
+    .expect("legacy delta must compute");
+    assert!(delta.as_ref().starts_with(b"EB1"));
+    assert_eq!(parse_board(delta.as_ref()).unwrap().unwrap(), current);
+
+    // Shared read path: invalid parameters and invalid states are errors here too.
+    assert!(EnteiTimelineBoardContract::summarize_state(
+        parameters("2026-13-01"),
+        state.clone(),
+    )
+    .is_err());
+    assert!(EnteiTimelineBoardContract::get_state_delta(
+        parameters("2026-13-01"),
+        state.clone(),
+        StateSummary::from(vec![]),
+    )
+    .is_err());
+    let invalid = state_of(&board(&["2026-12-26 00:00:00.000", "2026-12-26 00:00:00.000"]));
+    assert!(EnteiTimelineBoardContract::summarize_state(parameters(DAY), invalid.clone()).is_err());
+    assert!(EnteiTimelineBoardContract::get_state_delta(
+        parameters(DAY),
+        invalid,
+        StateSummary::from(vec![]),
+    )
+    .is_err());
+    let oversized = State::from(vec![b' '; MAX_STATE_BYTES + 1]);
+    assert!(EnteiTimelineBoardContract::summarize_state(parameters(DAY), oversized.clone()).is_err());
+    assert!(EnteiTimelineBoardContract::get_state_delta(
+        parameters(DAY),
+        oversized,
+        StateSummary::from(vec![]),
+    )
+    .is_err());
 }
 
 // ------------------------------------------------------------------- WASM pin
@@ -481,14 +569,27 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_day() {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
-        "97176e0ec35d13e8b3b7d0a28b530a2bf48d5eba15288ac479992ad2c3bf412d"
+        "4469b7aaa9c3665dd57bd2c27c5baa87dc91b18e797c0d19486ed1a54626bfe8"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "BAoHU2S9FdTHvW7XfDERHq4Ue9K2GdhWj6bxyRoSNpcC"
+        "5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs"
     );
     assert_eq!(
         board_instance_id(&code_hash[..], b"2026-12-26"),
-        "HiZR92o423nWndDAJTGFoW5WrseSDPqTfuGaToXqebNe"
+        "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT"
+    );
+
+    // The local derivation matches the Freenet node's own
+    // `ContractInstanceId::from_params_and_code` for the same WASM + parameters.
+    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId};
+    let node_id = ContractInstanceId::from_params_and_code(
+        Parameters::from(b"2026-12-26".to_vec()),
+        ContractCode::from(bytes.to_vec()),
+    );
+    assert_eq!(
+        board_instance_id(&code_hash[..], b"2026-12-26"),
+        node_id.to_string(),
+        "the local instance id derivation must match the node's own"
     );
 }

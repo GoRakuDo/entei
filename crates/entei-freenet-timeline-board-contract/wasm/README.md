@@ -17,9 +17,17 @@
 
 - 各ラベルは `YYYY-MM-DD HH:MM:SS.MS`（23 ASCII バイト）で、先頭日付が
   `parameters` と一致すること。
-- 時刻は単調非減少（実質的に厳密増加。重複ラベルは拒否）。
-- **追記のみ**: 既存配列の前方一致延長のみ許可。削除・並び替え・書き換え・重複は
-  拒否（`InvalidDelta`）。同一 state の再送は no-op（保存バイトをそのまま返す）。
+- 順序は自由（単調性は要求しない: Board はヒントで、未来ラベル先行による
+  日単位の凍結を防ぐため。真正性はチャンク側の署名で担保）。
+  ラベルの重複のみ拒否。
+- **追記のみ**: 既存配列の前方一致延長のみ許可。削除・前方一致の書き換え・重複は
+  拒否（`InvalidDelta`）。既存 prefix の後ろへの追記は順序自由。
+- 同一 state の再送（no-op）は EB1 正準形へ収束させる（legacy 非圧縮 state は
+  EB1 に正準化して返す）。
+- 受信 delta はパース前に 50 MiB 上限を検査（超過は `InvalidDelta`）。
+- `validate_state` / `update_state` / `summarize_state` / `get_state_delta` は
+  共通の読み取り経路（parameters 検証 → raw サイズ検査 → parse →
+  `board_is_valid`）を通る。
 - 署名・version は持たない（Board は読むべきチャンクの索引だけ。レコード本体の
   署名検証はチャンク契約側で行うため Board を信用しなくても安全）。
 - サイズ上限:
@@ -42,11 +50,11 @@
 テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_day`
 （`tests/board.rs`）が以下をピン留めしている:
 
-- WASM bytes: `1324495`
-- code hash (hex): `97176e0ec35d13e8b3b7d0a28b530a2bf48d5eba15288ac479992ad2c3bf412d`
-- code hash (base58, params 無しのコード id): `BAoHU2S9FdTHvW7XfDERHq4Ue9K2GdhWj6bxyRoSNpcC`
+- WASM bytes: `1313667`
+- code hash (hex): `4469b7aaa9c3665dd57bd2c27c5baa87dc91b18e797c0d19486ed1a54626bfe8`
+- code hash (base58, params 無しのコード id): `5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs`
 - instance id（テスト用 parameters `"2026-12-26"`）:
-  `HiZR92o423nWndDAJTGFoW5WrseSDPqTfuGaToXqebNe`
+  `T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT`
 
 **WASM を再ビルドすると全 instance id が変わる**（`code_hash` が変わるため）。
 
