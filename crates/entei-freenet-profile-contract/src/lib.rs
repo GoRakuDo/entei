@@ -45,9 +45,10 @@
 //! `updated_at` doubles as the identity's last-activity time (presence): there
 //! is no separate presence contract for this flow. `history` is the
 //! append-only list of record ids (posts, likes, comments) owned by this
-//! identity — it grows only, duplicates are rejected, and any over-cap update
-//! fails closed instead of pruning. Both fields are `#[serde(default)]` so a
-//! record written before they existed still decodes.
+//! identity — it grows only, duplicates are rejected, and the ONLY size bound
+//! is the whole-state byte cap [`MAX_STATE_BYTES`] (no entry-count cap); an
+//! over-cap update fails closed instead of pruning. Both fields are
+//! `#[serde(default)]` so a record written before they existed still decodes.
 //!
 //! ## Signing
 //!
@@ -112,15 +113,10 @@ pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
-/// Upper bound on the number of History entries.
-pub const MAX_HISTORY_ENTRIES: usize = 2000;
-
-/// Upper bound on one History entry (a record id), in UTF-8 bytes.
-pub const MAX_HISTORY_ENTRY_BYTES: usize = 128;
-
-/// Upper bound on the total UTF-8 bytes of all History entries (counted as part
-/// of the state size budget).
-pub const MAX_HISTORY_BYTES: usize = MAX_HISTORY_ENTRIES * MAX_HISTORY_ENTRY_BYTES;
+/// Upper bound on the canonical JSON state size, in bytes (512 KiB), the same
+/// budget as the timeline contract. History has no entry-count or per-entry
+/// cap; it is bounded solely by this state size, fail-closed.
+pub const MAX_STATE_BYTES: usize = 512 * 1024;
 
 /// One identity's profile, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -141,10 +137,9 @@ pub struct ProfileState {
     /// Also the identity's last-activity time (presence).
     #[serde(default)]
     pub updated_at: u64,
-    /// Append-only History of record ids (posts, likes, comments), at most
-    /// [`MAX_HISTORY_ENTRIES`] entries, each at most
-    /// [`MAX_HISTORY_ENTRY_BYTES`] bytes, total at most [`MAX_HISTORY_BYTES`].
-    /// No duplicates; updates may only append.
+    /// Append-only History of record ids (posts, likes, comments). No
+    /// duplicates; updates may only append. Bounded only by the whole-state
+    /// byte cap [`MAX_STATE_BYTES`] (no entry-count cap).
     #[serde(default)]
     pub history: Vec<String>,
     /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding).
@@ -411,20 +406,13 @@ pub fn profile_state_payload(state: &ProfileState) -> Vec<u8> {
     )
 }
 
-/// Structural check for History: bounded count, bounded entry size, bounded
-/// total bytes, and no duplicate record ids.
+/// Structural check for History: no empty entry and no duplicate record ids.
+/// There is NO entry-count or per-entry byte cap — size is bounded only by the
+/// whole-state byte cap [`MAX_STATE_BYTES`], checked in [`profile_fields_are_valid`].
 pub fn history_is_valid(history: &[String]) -> bool {
-    if history.len() > MAX_HISTORY_ENTRIES {
-        return false;
-    }
     let mut seen = std::collections::HashSet::with_capacity(history.len());
-    let mut total = 0usize;
     for id in history {
-        if id.is_empty() || id.len() > MAX_HISTORY_ENTRY_BYTES {
-            return false;
-        }
-        total += id.len();
-        if total > MAX_HISTORY_BYTES {
+        if id.is_empty() {
             return false;
         }
         if !seen.insert(id.as_str()) {
@@ -487,6 +475,11 @@ pub fn profile_fields_are_valid(state: &ProfileState, parameters: &[u8]) -> bool
     }
     if !history_is_valid(&state.history) {
         return false;
+    }
+    // Whole-state byte budget (fail-closed): History grows only up to this.
+    match serde_json::to_vec(state) {
+        Ok(bytes) if bytes.len() <= MAX_STATE_BYTES => {}
+        _ => return false,
     }
     // 3 — pubkey decodes canonically and belongs to these parameters.
     let Some(pubkey_bytes) = hex_decode(&state.pubkey) else {
@@ -619,6 +612,9 @@ impl ContractInterface for EnteiProfileContract {
         if parameters.len() != PARAMETERS_LEN {
             return Ok(ValidateResult::Invalid);
         }
+        if state.as_ref().len() > MAX_STATE_BYTES {
+            return Ok(ValidateResult::Invalid);
+        }
         let profile = parse_profile(state.as_ref())?;
         Ok(match profile {
             None => ValidateResult::Valid,
@@ -634,6 +630,9 @@ impl ContractInterface for EnteiProfileContract {
     ) -> Result<UpdateModification<'static>, ContractError> {
         let parameters = parameters.as_ref();
         if parameters.len() != PARAMETERS_LEN {
+            return Err(ContractError::InvalidState);
+        }
+        if state.as_ref().len() > MAX_STATE_BYTES {
             return Err(ContractError::InvalidState);
         }
         let current = parse_profile(state.as_ref())?;
@@ -684,7 +683,11 @@ impl ContractInterface for EnteiProfileContract {
         if current.as_ref() == Some(&next) {
             return unchanged(&state);
         }
-        Ok(UpdateModification::valid(State::from(encode(&next)?)))
+        let encoded = encode(&next)?;
+        if encoded.len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidDelta);
+        }
+        Ok(UpdateModification::valid(State::from(encoded)))
     }
 
     /// Summary = the current `version` only, as 8 big-endian bytes (all zero
