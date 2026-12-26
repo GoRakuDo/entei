@@ -15,20 +15,34 @@ const BUNDLED = '/avatars/7.webp';
 
 function harness(options: {
   authorId?: string | null;
-  display?: { name: string; handle: string; bio?: string; hasAvatar?: boolean } | null;
+  display?: {
+    name: string;
+    handle: string;
+    bio?: string;
+    hasAvatar?: boolean;
+    fetchedAt?: number;
+  } | null;
   avatar?: string | null;
   pinnedHandle?: string | null;
   shouldResetAvatar?: boolean;
-  unpublishedLocalEdits?: boolean;
+  unpublishedLocalEdits?: boolean | (() => boolean);
+  onResolveDisplay?: () => void;
 }) {
   const applied: Array<
     | { kind: 'profile'; name: string; username: string; bio?: string; avatar?: string }
     | { kind: 'handle'; handle: string }
   > = [];
   const traces: string[] = [];
+  const isUnpublished = (): boolean =>
+    typeof options.unpublishedLocalEdits === 'function'
+      ? options.unpublishedLocalEdits()
+      : (options.unpublishedLocalEdits ?? false);
   const deps = {
     readOwnAuthorId: async () => options.authorId ?? null,
-    resolveOwnDisplay: async () => options.display ?? null,
+    resolveOwnDisplay: async () => {
+      options.onResolveDisplay?.();
+      return options.display ?? null;
+    },
     resolveOwnAvatar: async () => options.avatar ?? null,
     applyHydratedProfile: (update: {
       name: string;
@@ -38,12 +52,12 @@ function harness(options: {
     }) => {
       applied.push({ kind: 'profile', ...update });
     },
-    hasUnpublishedLocalEdits: () => options.unpublishedLocalEdits ?? false,
+    hasUnpublishedLocalEdits: isUnpublished,
     readPinnedHandle: () => options.pinnedHandle ?? null,
     updatePinnedHandle: (_authorId: string, handle: string) => {
       applied.push({ kind: 'handle', handle });
     },
-    shouldResetAvatar: () => options.shouldResetAvatar ?? false,
+    shouldResetAvatar: (_accountFetchedAt?: number) => options.shouldResetAvatar ?? false,
     bundledAvatar: () => BUNDLED,
     trace: (event: string) => traces.push(event),
   };
@@ -216,5 +230,34 @@ describe('hydrateOwnLocalProfile', () => {
     expect(await hydrateOwnLocalProfile(deps)).toBe(false);
     expect(applied).toEqual([]);
     expect(traces).toEqual(['freenet_profile_hydration_skipped_unpublished']);
+  });
+
+  it('does not overwrite an edit that lands while hydration is awaiting (race)', async () => {
+    let dirty = false;
+    const { deps, applied, traces } = harness({
+      authorId: 'SELF',
+      display: { name: 'Old Account', handle: '@old', bio: 'old bio', hasAvatar: true },
+      avatar: 'data:image/png;base64,AAAA',
+      pinnedHandle: '@old',
+      unpublishedLocalEdits: () => dirty,
+      onResolveDisplay: () => {
+        // A local save happens while the account profile is being resolved.
+        dirty = true;
+      },
+    });
+    expect(await hydrateOwnLocalProfile(deps)).toBe(false);
+    expect(applied).toEqual([]);
+    expect(traces).toEqual(['freenet_profile_hydration_skipped_unpublished']);
+  });
+
+  it('normalizes the account username when syncing the pin', async () => {
+    const { deps, applied } = harness({
+      authorId: 'SELF',
+      display: { name: 'Yosia', handle: '@New_Name', bio: '', hasAvatar: true },
+      pinnedHandle: '@old',
+    });
+    expect(await hydrateOwnLocalProfile(deps)).toBe(true);
+    expect(applied).toContainEqual({ kind: 'handle', handle: '@new_name' });
+    expect(applied[0]).toMatchObject({ kind: 'profile', username: 'new_name' });
   });
 });

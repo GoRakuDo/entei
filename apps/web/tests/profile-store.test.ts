@@ -1,17 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'bun:test';
 import {
+  PROFILE_AVATAR_EDIT_STORAGE_KEY,
   PROFILE_AVATAR_MAX_BYTES,
   PROFILE_BIO_MAX_LENGTH,
   PROFILE_SCHEMA_VERSION,
   PROFILE_STORAGE_KEY,
+  PROFILE_SYNC_STORAGE_KEY,
+  adoptLocalProfileAvatar,
+  applyHydratedLocalProfile,
   dbToProfile,
   getProfileAvatarDataUrlBytes,
+  hasUnpublishedLocalProfileChanges,
   isPlaceholderProfileName,
   loadLocalProfile,
+  localAvatarEditedAt,
+  markLocalAvatarEdited,
+  markLocalProfileDirty,
+  markLocalProfileSynced,
   normalizeProfileUsername,
   profileToDb,
   readLocalProfile,
+  restoreLocalProfile,
   setLocalProfileAvatar,
+  setLocalProfileBio,
   setLocalProfileNameAndUsername,
   writeLocalProfile,
 } from '@/features/player/profile/profile-store';
@@ -138,6 +149,118 @@ describe('local profile store', () => {
     expect(recovered.bio).toBe('');
     expect(recovered.avatar).toMatch(/^\/avatars\/([1-9]|1[0-5])\.webp$/);
     expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!)).toEqual(recovered);
+  });
+
+  it('keeps local edits protected until a successful publish clears the marker', () => {
+    setLocalProfileNameAndUsername('Offline Name', 'offline_name');
+    setLocalProfileBio('offline bio');
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+
+    // A failed/skipped publish never calls `markLocalProfileSynced`, so the
+    // marker stays true and the edits remain protected across a restart.
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+
+    // A successful publish of exactly this content clears it.
+    markLocalProfileSynced(readLocalProfile());
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+  });
+
+  it('does not clear the marker when the profile changed while publishing', () => {
+    setLocalProfileNameAndUsername('Published Name', 'published_name');
+    const published = readLocalProfile();
+    // The reader edits again before the publish completes.
+    setLocalProfileBio('newer edit');
+    markLocalProfileSynced(published);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+  });
+
+  it('applies a hydrated profile in one local write', () => {
+    writeLocalProfile(bundledProfile);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const applied = applyHydratedLocalProfile({
+      name: 'Account Name',
+      username: 'account_name',
+      bio: 'account bio',
+      avatar: uploadedAvatar,
+    });
+    const profileWrites = setItemSpy.mock.calls.filter(
+      ([key]) => key === PROFILE_STORAGE_KEY,
+    );
+    expect(profileWrites).toHaveLength(1);
+    expect(applied).toMatchObject({
+      name: 'Account Name',
+      username: 'account_name',
+      bio: 'account bio',
+      avatar: uploadedAvatar,
+    });
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+    expect(localStorage.getItem(PROFILE_SYNC_STORAGE_KEY)).toBe('{"dirty":false}');
+  });
+
+  it('keeps an existing field when the hydrated update omits it', () => {
+    writeLocalProfile({ ...bundledProfile, name: 'Keep Name' });
+    const applied = applyHydratedLocalProfile({
+      name: 'New Name',
+      username: 'new_name',
+    });
+    expect(applied.bio).toBe('local profile');
+    expect(applied.avatar).toBe('/avatars/7.webp');
+  });
+
+  it('adoption (Discord avatar) does NOT mark the profile dirty', () => {
+    writeLocalProfile(bundledProfile);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+    adoptLocalProfileAvatar(uploadedAvatar);
+    expect(readLocalProfile().avatar).toBe(uploadedAvatar);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+  });
+
+  it('SSOT guard: applyHydratedLocalProfile does nothing while edits are unpublished (race)', () => {
+    writeLocalProfile(bundledProfile);
+    markLocalProfileDirty();
+    const before = readLocalProfile();
+    const result = applyHydratedLocalProfile({
+      name: 'Account Name',
+      username: 'account_name',
+      bio: 'account bio',
+      avatar: uploadedAvatar,
+    });
+    expect(result).toEqual(before);
+    expect(readLocalProfile()).toEqual(before);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+  });
+
+  it('restores the pre-edit snapshot and dirty marker on cancel', () => {
+    writeLocalProfile(bundledProfile);
+    const snapshot = readLocalProfile();
+    // Simulate an editing session: user picks an avatar/name, then cancels.
+    setLocalProfileNameAndUsername('Edited Name', 'edited_name');
+    const picked = setLocalProfileAvatar(uploadedAvatar);
+    markLocalProfileDirty();
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+
+    expect(restoreLocalProfile(snapshot, { dirty: false })).toEqual(snapshot);
+    expect(readLocalProfile()).toEqual(snapshot);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+    expect(picked.avatar).toBe(uploadedAvatar);
+  });
+
+  it('restores a pre-existing dirty state when cancelling keeps earlier edits', () => {
+    writeLocalProfile(bundledProfile);
+    markLocalProfileDirty();
+    const snapshot = readLocalProfile();
+    setLocalProfileAvatar(uploadedAvatar);
+    restoreLocalProfile(snapshot, { dirty: true });
+    expect(readLocalProfile().avatar).toBe('/avatars/7.webp');
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+  });
+
+  it('persists the local avatar edit timestamp across storage (not only memory)', () => {
+    markLocalAvatarEdited(1_730_000_000_000);
+    expect(localStorage.getItem(PROFILE_AVATAR_EDIT_STORAGE_KEY)).toBe('1730000000000');
+    expect(localAvatarEditedAt()).toBe(1_730_000_000_000);
   });
 });
 

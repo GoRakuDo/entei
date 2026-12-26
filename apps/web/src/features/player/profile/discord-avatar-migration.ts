@@ -19,9 +19,9 @@ import { tracedInvoke } from '@/features/trace/trace-logger';
 import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import {
+  adoptLocalProfileAvatar,
   isBundledProfileAvatar,
   readLocalProfile,
-  setLocalProfileAvatar,
   type LocalProfileAvatar,
 } from '@/features/player/profile/profile-store';
 
@@ -73,7 +73,9 @@ export async function adoptSavedDiscordAvatar(
   // flight must not be overwritten by the migration.
   if (!isBundledProfileAvatar(readLocalProfile().avatar)) return null;
 
-  setLocalProfileAvatar(avatar);
+  // Adoption is not a user edit: it must never mark the profile dirty (a dirty
+  // profile blocks hydration until a publish succeeds).
+  adoptLocalProfileAvatar(avatar);
   return avatar;
 }
 

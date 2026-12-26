@@ -67,6 +67,7 @@ mock.module('@/features/trace/trace-logger', () => ({
 }));
 
 const {
+  hydrateLocalProfileFromFreenet,
   invalidateFeedProfileAvatars,
   loadFeedProfileAvatars,
   readOwnSharedAvatar,
@@ -192,6 +193,36 @@ describe('loadFeedProfileAvatars', () => {
     const android = await loadFeedProfileAvatars(['author-a']);
     expect(android.urls.get('author-a')?.startsWith('blob:')).toBe(true);
     expect(state.reads).toHaveLength(1);
+  });
+});
+
+describe('hydrateLocalProfileFromFreenet dirty retry', () => {
+  it('attempts one publish retry and keeps local edits when the retry fails (fail-soft)', async () => {
+    localStorage.setItem(
+      'entei.profile.v1',
+      JSON.stringify({
+        schemaVersion: 1,
+        name: 'Offline Edit',
+        username: 'offline_edit',
+        bio: 'offline bio',
+        avatar: '/avatars/3.webp',
+      }),
+    );
+    localStorage.setItem('entei.profile.sync.v1', JSON.stringify({ dirty: true }));
+    try {
+      state.identityStatus = null; // no identity → publish retry cannot succeed
+      const hydrated = await hydrateLocalProfileFromFreenet('author-a');
+      expect(hydrated).toBe(false);
+      // The retry was attempted (publish path traced) and the local edit stays
+      // protected/dirty.
+      expect(state.traces).toContain('profile/freenet_profile_no_identity');
+      expect(state.traces).toContain('profile/freenet_profile_hydration_skipped_unpublished');
+      expect(localStorage.getItem('entei.profile.sync.v1')).toBe('{"dirty":true}');
+      expect(JSON.parse(localStorage.getItem('entei.profile.v1')!).name).toBe('Offline Edit');
+    } finally {
+      localStorage.removeItem('entei.profile.v1');
+      localStorage.removeItem('entei.profile.sync.v1');
+    }
   });
 });
 

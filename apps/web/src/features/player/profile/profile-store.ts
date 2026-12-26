@@ -27,6 +27,8 @@ export const PROFILE_STORAGE_KEY = 'entei.profile.v1';
  * before it was published.
  */
 export const PROFILE_SYNC_STORAGE_KEY = 'entei.profile.sync.v1';
+/** Epoch ms of the last local avatar edit/publish, persisted across launches. */
+export const PROFILE_AVATAR_EDIT_STORAGE_KEY = 'entei.profile.avatar-edit.v1';
 /**
  * Announced after every local profile save (name / `@username` / avatar).
  *
@@ -278,7 +280,8 @@ export function markLocalProfileSynced(profile: {
   bio: string;
   avatar: string;
 }): void {
-  const current = readLocalProfile();
+  const current = readCachedProfile();
+  if (current === null) return;
   const username =
     normalizeProfileUsername(profile.username ?? '') || deriveProfileUsername(profile.name);
   if (
@@ -289,6 +292,24 @@ export function markLocalProfileSynced(profile: {
   ) {
     setProfileDirty(false);
   }
+}
+
+/**
+ * Restore a pre-edit snapshot (the profile editor's cancel path).
+ *
+ * Restoring is not a new user edit: the dirty marker returns to whatever it
+ * was when editing started, so cancelling an edit leaves no stray dirty state
+ * that would block hydration forever.
+ */
+export function restoreLocalProfile(
+  snapshot: LocalProfile,
+  options: { dirty: boolean },
+): LocalProfile | null {
+  const parsed = parseLocalProfile(snapshot);
+  if (parsed === null) return null;
+  setProfileDirty(options.dirty);
+  writeLocalProfile(parsed);
+  return parsed;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -458,6 +479,10 @@ export function applyHydratedLocalProfile(update: {
   avatar?: LocalProfileAvatar;
 }): LocalProfile {
   const current = readCachedProfile() ?? createInitialProfile();
+  // SSOT guard: a local edit that landed while hydration was awaiting the
+  // network (or avatar decode) wins. Do not write over unpublished edits even
+  // if the caller checked earlier — the check and the write are not atomic.
+  if (hasUnpublishedLocalProfileChanges()) return current;
   const avatar =
     update.avatar !== undefined && isProfileAvatar(update.avatar)
       ? update.avatar
@@ -477,34 +502,53 @@ export function applyHydratedLocalProfile(update: {
 /**
  * When the reader last changed the avatar on THIS device (or published it).
  *
- * Hydration uses this to avoid clobbering a picture the reader just chose
- * with an older account state (a just-published avatar can take a moment to
- * reach the contract). Hydration's own writes pass `{ hydrated: true }` so
- * mirroring the account never looks like a local edit.
+ * Persisted in localStorage (not just module memory) so a relaunch still knows
+ * the local picture is newer than an old cache row and must not be reset by
+ * hydration. Hydration's own writes pass `{ hydrated: true }` so mirroring the
+ * account never looks like a local edit; adoption (Discord avatar) is a local
+ * value but NOT an unpublished user edit, so it never sets the dirty marker.
  */
-let lastLocalAvatarEditAt = 0;
-
-/** Record a local avatar edit/publish (extends the hydration grace window). */
 export function markLocalAvatarEdited(now: number = Date.now()): void {
-  lastLocalAvatarEditAt = now;
+  try {
+    localStorage.setItem(PROFILE_AVATAR_EDIT_STORAGE_KEY, String(now));
+  } catch {
+    // Storage unavailable: the grace cannot persist across launches.
+  }
 }
 
-/** Epoch ms of the last local avatar edit/publish (`0` when none this session). */
+/** Epoch ms of the last local avatar edit/publish (`0` when none). */
 export function localAvatarEditedAt(): number {
-  return lastLocalAvatarEditAt;
+  try {
+    const raw = localStorage.getItem(PROFILE_AVATAR_EDIT_STORAGE_KEY);
+    if (raw === null) return 0;
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Adopt a local avatar that is NOT a user edit (e.g. the saved Discord avatar
+ * migration or onboarding's Discord read-back). Adoption never sets the dirty
+ * marker — a dirty profile blocks hydration forever until a publish succeeds.
+ */
+export function adoptLocalProfileAvatar(avatar: LocalProfileAvatar): LocalProfile {
+  return setLocalProfileAvatar(avatar, { adopted: true });
 }
 
 export function setLocalProfileAvatar(
   avatar: LocalProfileAvatar,
-  options: { hydrated?: boolean } = {},
+  options: { hydrated?: boolean; adopted?: boolean } = {},
 ): LocalProfile {
   const current = readLocalProfile();
   if (!isProfileAvatar(avatar)) return current;
   const next = { ...current, avatar };
-  if (options.hydrated !== true) {
-    markLocalAvatarEdited();
-    markLocalProfileDirty();
-  }
+  // Default callers are user edits; hydration and adoption are not. Callers
+  // that write a user-chosen avatar through this setter explicitly mark dirty
+  // (the profile editor does), so the adoption path stays clean without
+  // needing to change onboarding.
+  if (options.hydrated !== true) markLocalAvatarEdited();
   writeLocalProfile(next);
   return next;
 }

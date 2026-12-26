@@ -167,7 +167,7 @@ describe('postDisplay', () => {
         mine,
         new Map([[AUTHOR, { name: 'Kitsune-LJSV', handle: '@current_handle' }]]),
       ),
-    ).toEqual({ name: '@current_handle', handle: '@current_handle' });
+    ).toEqual({ name: 'current_handle', handle: '@current_handle' });
   });
 
   it('never renders a legacy placeholder display name as the author', () => {
@@ -187,7 +187,7 @@ describe('postDisplay', () => {
         mine,
         new Map([[AUTHOR, { name: 'Kitsune-LJSV', handle: '@yosiakefas' }]]),
       ),
-    ).toEqual({ name: '@yosiakefas', handle: '@yosiakefas' });
+    ).toEqual({ name: 'yosiakefas', handle: '@yosiakefas' });
   });
 
   it('shows the same account profile for the same authorId on another device', () => {
@@ -297,6 +297,8 @@ describe('profile cache', () => {
       version: 3,
       handle: '@winner',
       displayName: 'Winner Name',
+      bio: 'winner bio',
+      avatarMime: '',
       fetchedAt: now,
     });
 
@@ -333,6 +335,8 @@ describe('profile cache', () => {
       version: 2,
       handle: '@new',
       displayName: 'New',
+      bio: 'learning Japanese',
+      avatarMime: '',
       fetchedAt: now,
     });
     // Nothing cached yet: the first fetch is always stored.

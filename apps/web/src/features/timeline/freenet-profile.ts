@@ -229,7 +229,11 @@ export function postDisplay(
       // post's immutable (possibly old, pre-rename) signed handle.
       const handle =
         known.handle.trim().length > 0 ? known.handle.trim() : post.authorHandle;
-      if (handle.length > 0) return { name: handle, handle };
+      if (handle.length > 0) {
+        // Keep the name aligned with the empty-display-name fallback (bare
+        // username, no `@`); the handle keeps its `@`.
+        return { name: handle.replace(/^@/, ''), handle };
+      }
     }
   }
   const handle = post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
@@ -294,6 +298,8 @@ export function chooseNewerProfile(
     version: fetched.version,
     handle: display.handle,
     displayName: display.name,
+    bio: fetched.bio,
+    avatarMime: fetched.avatar_mime,
     fetchedAt: nowMs,
   };
 }

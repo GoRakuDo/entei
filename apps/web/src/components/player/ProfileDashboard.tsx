@@ -40,9 +40,12 @@ import {
   PROFILE_AVATAR_MAX_BYTES,
   PROFILE_BIO_MAX_LENGTH,
   getProfileAvatarDataUrlBytes,
+  hasUnpublishedLocalProfileChanges,
   loadLocalProfile,
+  markLocalProfileDirty,
   normalizeProfileUsername,
   readLocalProfile,
+  restoreLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileBio,
   setLocalProfileNameAndUsername,
@@ -193,6 +196,10 @@ function ProfileHeader({
   const [saving, setSaving] = useState(false);
   const [bioDraft, setBioDraft] = useState(profile.bio);
   const [avatarDraft, setAvatarDraft] = useState(profile.avatar);
+  // Snapshot taken when editing starts: cancelling restores it (and the dirty
+  // marker to its pre-edit value), so a cancelled avatar pick leaves no stray
+  // unpublished state behind.
+  const editSnapshotRef = useRef<{ profile: LocalProfile; dirty: boolean } | null>(null);
   // The data URL this session last shared successfully, so a later failed
   // re-encode can publish it back instead of deleting the picture (review Q1).
   const sharedAvatarRef = useRef<string | null>(null);
@@ -213,12 +220,25 @@ function ProfileHeader({
     setUsernameError(null);
     setBioDraft(profile.bio);
     setAvatarDraft(profile.avatar);
+    editSnapshotRef.current = {
+      profile: readLocalProfile(),
+      dirty: hasUnpublishedLocalProfileChanges(),
+    };
     setIsEditing(true);
   };
 
   const closeEditing = () => {
+    const snapshot = editSnapshotRef.current;
+    editSnapshotRef.current = null;
+    let next = readLocalProfile();
+    if (snapshot !== null) {
+      // Cancel: roll back any avatar pick (written to the local store as soon as
+      // it was chosen) and restore the pre-edit dirty marker.
+      const restored = restoreLocalProfile(snapshot.profile, { dirty: snapshot.dirty });
+      if (restored !== null) next = restored;
+    }
     setIsEditing(false);
-    onProfileChange(readLocalProfile());
+    onProfileChange(next);
   };
 
   /**
@@ -399,6 +419,7 @@ function ProfileHeader({
         throw new Error('avatar-too-large');
       }
       const next = setLocalProfileAvatar(dataUrl);
+      markLocalProfileDirty();
       setAvatarDraft(next.avatar);
       onProfileChange(next);
     } catch (error) {

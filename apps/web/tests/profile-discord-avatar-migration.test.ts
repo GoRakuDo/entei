@@ -18,6 +18,7 @@ import {
 } from '@/features/player/profile/discord-avatar-migration';
 import {
   PROFILE_STORAGE_KEY,
+  hasUnpublishedLocalProfileChanges,
   isProfileAvatar,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
@@ -127,6 +128,9 @@ describe('adoptSavedDiscordAvatar', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy.mock.calls[0]?.[0]).toBe(AVATAR_SRC);
     expect(readLocalProfile().avatar).toBe(AVATAR_DATA_URL);
+    // Adoption is not a user edit: it must not mark the profile dirty (dirty
+    // would block hydration until a publish succeeds).
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
   });
 
   it('never overwrites an avatar that is already a data URL (and makes no IPC call)', async () => {

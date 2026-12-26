@@ -12,8 +12,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import ProfileDashboard from '@/components/player/ProfileDashboard';
 import {
+  hasUnpublishedLocalProfileChanges,
+  markLocalProfileDirty,
+  markLocalProfileSynced,
   readLocalProfile,
   setLocalProfileNameAndUsername,
+  setLocalProfileAvatar,
 } from '@/features/player/profile/profile-store';
 import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
 import {
@@ -109,6 +113,24 @@ afterEach(() => {
 });
 
 describe('profile username editing', () => {
+  it('rolls back a cancelled edit and clears the dirty marker', async () => {
+    // The seeded profile is the already-synced account state (clean).
+    markLocalProfileSynced(readLocalProfile());
+    const before = readLocalProfile();
+    render(<ProfileDashboard />);
+    openEditor();
+    // Simulate picking a new avatar while editing (written to the local store
+    // immediately), then cancelling instead of saving.
+    setLocalProfileAvatar('data:image/webp;base64,AAAA');
+    markLocalProfileDirty();
+    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: '編集を閉じる' }));
+
+    expect(readLocalProfile()).toEqual(before);
+    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
+  });
+
   it('caps the username field at the 24-byte handle cap', () => {
     render(<ProfileDashboard />);
     openEditor();

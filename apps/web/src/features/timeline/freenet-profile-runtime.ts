@@ -38,6 +38,8 @@ import {
   avatarDataUrl,
   decodeSharedAvatar,
   FreenetAvatarUrls,
+  shareLocalAvatar,
+  type AvatarShareResult,
 } from './freenet-avatar';
 import { deriveHandle } from './timeline-store';
 import {
@@ -49,6 +51,7 @@ import {
   localAvatarEditedAt,
   markLocalAvatarEdited,
   markLocalProfileSynced,
+  normalizeProfileUsername,
   notifyProfileChanged,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
@@ -351,6 +354,8 @@ export interface OwnProfileDisplay extends ProfileDisplay {
    * unknown state).
    */
   hasAvatar?: boolean;
+  /** Epoch ms when the cached account row was fetched (avatar-reset fresh check). */
+  fetchedAt?: number;
 }
 
 /** The account profile fields a hydration pass applies in one write. */
@@ -384,7 +389,7 @@ export interface OwnProfileHydrationDeps {
   /** Repin this identity's signed handle to the account username (`@name`). */
   updatePinnedHandle: (authorId: string, handle: string) => void;
   /** Whether the local avatar may be reset to the bundled default right now. */
-  shouldResetAvatar: () => boolean;
+  shouldResetAvatar: (accountFetchedAt?: number) => boolean;
   /** The bundled default avatar to reset to (the account shares none). */
   bundledAvatar: () => string;
   trace?: (event: string, data?: Record<string, unknown>) => void;
@@ -415,7 +420,8 @@ export async function hydrateOwnLocalProfile(
   }
   const display = await deps.resolveOwnDisplay(authorId);
   if (display === null) return false;
-  const username = display.handle.trim().replace(/^@/, '');
+  const rawUsername = display.handle.trim().replace(/^@/, '');
+  const username = normalizeProfileUsername(rawUsername) || rawUsername;
   // Never copy a legacy placeholder name from the account onto this device;
   // the username is a safe display name until the account fixes it. A display
   // name that is just the `@handle` (legacy cached rows) is stripped of its
@@ -428,11 +434,18 @@ export async function hydrateOwnLocalProfile(
   if (display.hasAvatar === false) {
     // The contract shares no avatar: a stale local picture must not survive.
     // `shouldResetAvatar` keeps a just-edited/just-published local picture from
-    // being clobbered before it reaches the contract.
-    if (deps.shouldResetAvatar()) avatar = deps.bundledAvatar();
+    // being clobbered until the account cache row is newer than that edit.
+    if (deps.shouldResetAvatar(display.fetchedAt)) avatar = deps.bundledAvatar();
   } else {
     const resolved = await deps.resolveOwnAvatar(authorId);
     if (resolved !== null) avatar = resolved;
+  }
+  // Re-check after the awaits: a local edit may have landed while the profile
+  // / avatar was being resolved. The SSOT write also guards this, but aborting
+  // here keeps the pin sync and the trace honest.
+  if (deps.hasUnpublishedLocalEdits()) {
+    deps.trace?.('freenet_profile_hydration_skipped_unpublished', { authorId });
+    return false;
   }
   deps.applyHydratedProfile({
     name,
@@ -455,30 +468,72 @@ export async function hydrateOwnLocalProfile(
   return true;
 }
 
-/** How long a just-edited local avatar is protected from a null-avatar reset. */
-const AVATAR_RESET_GRACE_MS = 5 * 60 * 1000;
-
 /**
- * The account fields hydration needs beyond the display pair: the cached bio
- * and whether the contract shares an avatar. Both are `undefined` when the
- * cache could not be read, so hydration fails soft instead of wiping local
- * values on a transient read failure.
+ * The account fields hydration needs beyond the display pair: the cached bio,
+ * whether the contract shares an avatar, and when the cache row was fetched.
+ * All are `undefined` when the cache could not be read, so hydration fails soft
+ * instead of wiping local values on a transient read failure.
  */
 async function readOwnAccountFields(
   authorId: string,
-): Promise<{ bio?: string; hasAvatar?: boolean }> {
+): Promise<{ bio?: string; hasAvatar?: boolean; fetchedAt?: number }> {
   if (!isTauri()) return {};
   try {
     const rows = await dbGetFreenetProfiles([authorId]);
     const row = rows[0];
     if (row === undefined) return {};
     const avatarRows = await dbGetFreenetProfileAvatars([authorId]);
-    return { bio: row.bio, hasAvatar: avatarRows.length > 0 };
+    return { bio: row.bio, hasAvatar: avatarRows.length > 0, fetchedAt: row.fetchedAt };
   } catch (error) {
     trace('profile', 'freenet_profile_account_fields_read_failed', {
       error: error instanceof Error ? error.message : String(error),
     });
     return {};
+  }
+}
+
+/** How long the startup dirty-profile publish retry waits before giving up. */
+const DIRTY_PUBLISH_RETRY_TIMEOUT_MS = 5000;
+
+let dirtyPublishRetry: Promise<boolean> | null = null;
+
+/**
+ * Retry publishing unpublished local edits once (startup / Home mount).
+ *
+ * Fail-soft and time-boxed: an offline device keeps its local edits and the
+ * dirty marker, so the next launch tries once again instead of hydrating them
+ * away. A failed avatar re-encode aborts the retry (publishing without the
+ * picture could wipe the account's shared avatar).
+ */
+async function retryUnpublishedLocalProfile(): Promise<boolean> {
+  if (dirtyPublishRetry !== null) return dirtyPublishRetry;
+  const attempt = (async () => {
+    try {
+      const profile = readLocalProfile();
+      let shared: AvatarShareResult;
+      try {
+        shared = await shareLocalAvatar(profile.avatar);
+      } catch {
+        return false;
+      }
+      if (shared.kind === 'failed') return false;
+      const publicAvatar = shared.kind === 'shared' ? shared.dataUrl : '';
+      const outcome = await Promise.race([
+        publishLocalProfileToFreenet(profile, publicAvatar),
+        new Promise<null>((resolve) => {
+          setTimeout(() => resolve(null), DIRTY_PUBLISH_RETRY_TIMEOUT_MS);
+        }),
+      ]);
+      return outcome === 'published';
+    } catch {
+      return false;
+    }
+  })();
+  dirtyPublishRetry = attempt;
+  try {
+    return await attempt;
+  } finally {
+    if (dirtyPublishRetry === attempt) dirtyPublishRetry = null;
   }
 }
 
@@ -494,6 +549,18 @@ export async function hydrateLocalProfileFromFreenet(
 ): Promise<boolean> {
   if (!profileRuntimeAvailable() || !isTauri()) return false;
   try {
+    // Unpublished local edits win over a cache-first account value: try to
+    // publish them once instead of rolling them back. If the retry fails
+    // (offline), skip hydration for this pass and keep the edits protected.
+    if (hasUnpublishedLocalProfileChanges()) {
+      const published = await retryUnpublishedLocalProfile();
+      if (!published) {
+        trace('profile', 'freenet_profile_hydration_skipped_unpublished', {
+          authorId: authorId ?? null,
+        });
+        return false;
+      }
+    }
     return await hydrateOwnLocalProfile({
       readOwnAuthorId: async () =>
         authorId !== undefined
@@ -522,11 +589,15 @@ export async function hydrateLocalProfileFromFreenet(
         updateIdentityHandle(id, handle);
         trace('profile', 'freenet_profile_identity_handle_synced', { authorId: id });
       },
-      shouldResetAvatar: () => {
+      shouldResetAvatar: (accountFetchedAt) => {
         const local = readLocalProfile();
         if (isBundledProfileAvatar(local.avatar)) return false;
         const editedAt = localAvatarEditedAt();
-        return editedAt === 0 || Date.now() - editedAt > AVATAR_RESET_GRACE_MS;
+        if (editedAt === 0) return true;
+        // Only reset when the account cache row is NEWER than the last local
+        // avatar edit/publish: an older null-avatar row predates the local
+        // picture and must not wipe it.
+        return accountFetchedAt !== undefined && accountFetchedAt > editedAt;
       },
       bundledAvatar: () => createInitialProfile().avatar,
       trace: (event, data) => trace('profile', event, data ?? {}),
