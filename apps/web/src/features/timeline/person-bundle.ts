@@ -298,17 +298,39 @@ export function parsePersonBundle(raw: unknown): PersonBundleState | null {
   };
 }
 
+/** Outcome of decoding raw person-bundle state bytes. */
+export type PersonBundleStateParse =
+  | { kind: 'published'; bundle: PersonBundleState }
+  | { kind: 'unpublished' }
+  | { kind: 'invalid' };
+
+/**
+ * Decode contract state bytes, keeping "unpublished" distinct from "invalid".
+ *
+ * Empty bytes, missing state and the literal JSON `null` (4 bytes `null` —
+ * what the node returns for a contract instance that has never been written)
+ * all mean "not published yet", which is an ordinary state rather than a parse
+ * failure. Anything else that fails `parsePersonBundle` is `invalid`.
+ */
+export function parsePersonBundleState(
+  bytes: number[] | Uint8Array | null | undefined,
+): PersonBundleStateParse {
+  const text = decodeBytes(bytes).trim();
+  if (text.length === 0 || text === 'null') return { kind: 'unpublished' };
+  try {
+    const bundle = parsePersonBundle(JSON.parse(text) as unknown);
+    return bundle === null ? { kind: 'invalid' } : { kind: 'published', bundle };
+  } catch {
+    return { kind: 'invalid' };
+  }
+}
+
 /** Decode contract state bytes; empty / `null` = unpublished (`null`). */
 export function parsePersonBundleStateBytes(
   bytes: number[] | Uint8Array | null | undefined,
 ): PersonBundleState | null {
-  const text = decodeBytes(bytes).trim();
-  if (text.length === 0 || text === 'null') return null;
-  try {
-    return parsePersonBundle(JSON.parse(text) as unknown);
-  } catch {
-    return null;
-  }
+  const parsed = parsePersonBundleState(bytes);
+  return parsed.kind === 'published' ? parsed.bundle : null;
 }
 
 /** Wire bytes of one bundle (the JSON the contract stores and verifies). */
@@ -745,11 +767,16 @@ export async function fetchOwnPersonBundleWith(
   if (read.state === null) {
     return { authorId: status.authorId, instanceId, bundle: null };
   }
-  const bundle = parsePersonBundleStateBytes(read.state);
-  if (bundle === null) {
+  const parsed = parsePersonBundleState(read.state);
+  if (parsed.kind === 'unpublished') {
+    // Not an error: a missing box is the ordinary state of a new identity.
+    return { authorId: status.authorId, instanceId, bundle: null };
+  }
+  if (parsed.kind === 'invalid') {
     deps.trace('person_bundle_invalid_state', { authorId: status.authorId });
     return { authorId: status.authorId, instanceId, bundle: null };
   }
+  const bundle = parsed.bundle;
   // The contract's version is the high-water mark the next publish must pass.
   deps.recordVersion(instanceId, bundle.bundle_version);
   deps.trace('person_bundle_fetched', {
@@ -824,12 +851,14 @@ export async function publishOwnPersonBundleWith(
   }
   let contractVersion = 0;
   if (read.state !== null) {
-    const current = parsePersonBundleStateBytes(read.state);
-    if (current === null) {
+    const parsed = parsePersonBundleState(read.state);
+    if (parsed.kind === 'invalid') {
       deps.trace('person_bundle_publish_invalid_state', { authorId: status.authorId });
       return 'state-unavailable';
     }
-    contractVersion = current.bundle_version;
+    // Unpublished (`null` bytes) leaves the contract floor at 0 so the first
+    // publish signs v1.
+    if (parsed.kind === 'published') contractVersion = parsed.bundle.bundle_version;
   }
   const version = nextBundleVersion(contractVersion, deps.localVersion(instanceId));
   const now = deps.now ?? Date.now;

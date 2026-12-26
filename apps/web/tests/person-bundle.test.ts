@@ -28,6 +28,7 @@ import {
   mergeOwnSignedPosts,
   nextBundleVersion,
   parsePersonBundle,
+  parsePersonBundleState,
   parsePersonBundleStateBytes,
   publishOwnPersonBundleWith,
   type PersonBundleLocalSnapshot,
@@ -123,6 +124,16 @@ describe('parsePersonBundle', () => {
     expect(parsePersonBundleStateBytes([])).toBeNull();
     expect(parsePersonBundleStateBytes(null)).toBeNull();
     expect(parsePersonBundleStateBytes(encodeText(null))).toBeNull();
+  });
+  it('keeps unpublished and invalid state apart', () => {
+    expect(parsePersonBundleState([])).toEqual({ kind: 'unpublished' });
+    expect(parsePersonBundleState(null)).toEqual({ kind: 'unpublished' });
+    expect(parsePersonBundleState(encodeText(null))).toEqual({ kind: 'unpublished' });
+    expect(parsePersonBundleState(encodeText({ bad: true }))).toEqual({ kind: 'invalid' });
+    expect(parsePersonBundleState(encodeText(bundle()))).toEqual({
+      kind: 'published',
+      bundle: bundle(),
+    });
   });
 
   it('drops a bundle with missing, malformed or over-cap fields', () => {
@@ -538,6 +549,23 @@ describe('fetchOwnPersonBundleWith', () => {
     expect(versions).toEqual([[INSTANCE, 3]]);
   });
 
+  it('returns a missing bundle for literal null state bytes without tracing invalid', async () => {
+    const events: string[] = [];
+    const result = await fetchOwnPersonBundleWith({
+      fetchStatus: async () => status,
+      instanceIdFor: async () => INSTANCE,
+      getState: async () => ({ ok: true, state: encodeText(null) }),
+      recordVersion: () => {
+        throw new Error('unpublished state must not record a version');
+      },
+      trace: (event) => events.push(event),
+    });
+    expect(result.authorId).toBe(AUTHOR);
+    expect(result.instanceId).toBe(INSTANCE);
+    expect(result.bundle).toBeNull();
+    expect(events).toEqual([]);
+  });
+
   it('returns null for unpublished, invalid, failed or locked reads', async () => {
     const base = {
       fetchStatus: async () => status,
@@ -647,6 +675,18 @@ describe('publishOwnPersonBundleWith', () => {
     expect(recorded).toEqual([[INSTANCE, 1]]);
     // The published box is recorded so a later GET of an older box cannot roll back.
     expect(publishedRecords).toEqual([[INSTANCE, 1, 1_730_000_000_500]]);
+    expect(events).toContain('person_bundle_publish');
+  });
+
+  it('signs version 1 on the first publish when the contract returns literal null bytes', async () => {
+    const { value, signedInputs, publishedPayloads, recorded, events } = deps({
+      getState: async () => ({ ok: true, state: encodeText(null) }),
+    });
+    expect(await publishOwnPersonBundleWith(value)).toBe('published');
+    expect(signedInputs[0]?.bundleVersion).toBe(1);
+    expect(publishedPayloads).toHaveLength(1);
+    expect(recorded).toEqual([[INSTANCE, 1]]);
+    expect(events).not.toContain('person_bundle_publish_invalid_state');
     expect(events).toContain('person_bundle_publish');
   });
 
@@ -769,6 +809,15 @@ describe('PersonBundleClient', () => {
     expect(read?.profile.display_name).toBe('Yosia');
     expect(await client.publishBundle(INSTANCE, bundle({ bundle_version: 4 }))).toBe(true);
     expect(sockets[0]?.updateCalls).toBe(1);
+  });
+
+  it('reports literal null bytes as an unpublished read and null bundle', async () => {
+    const literalNull = build(null);
+    expect(await literalNull.client.getBundle(INSTANCE)).toBeNull();
+    expect(await literalNull.client.getBundleState(INSTANCE)).toEqual({
+      ok: true,
+      state: encodeText(null),
+    });
   });
 
   it('reports an unpublished instance as null and a publish failure as false', async () => {
