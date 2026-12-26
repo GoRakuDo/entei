@@ -885,12 +885,10 @@ export function pruneMigratedLikedIds(
   legacyIds: readonly string[],
   canonicalIds: Readonly<Record<string, string>>,
 ): string[] {
-  const represented = new Set(canonicalLegacyLikeIds(legacyIds, canonicalIds));
   return legacyIds.filter((id) => {
     if (isCanonicalPostIdHex(id)) return false;
     const mapped = canonicalIds[id];
-    if (mapped !== undefined && isCanonicalPostIdHex(mapped)) return false;
-    return !represented.has(id);
+    return mapped === undefined || !isCanonicalPostIdHex(mapped);
   });
 }
 

@@ -1564,6 +1564,12 @@ export default function TimelineFeed({
           .then(async () => {
             const client = freenetRef.current;
             const liked = likeDesiredRef.current[postId] ?? nextLiked;
+            // Snapshot the legacy ids and the canonical-id map together so the
+            // fold and the prune below operate on EXACTLY the same set: an echo
+            // effect adding a mapping during the await must not make prune drop
+            // an id that was never folded.
+            const legacySnapshot = [...likedIdsRef.current];
+            const canonicalSnapshot = { ...canonicalIdsRef.current };
             const result =
               client === null
                 ? { likeSet: null, published: false, reason: 'offline' }
@@ -1572,11 +1578,10 @@ export default function TimelineFeed({
                       postId: canonicalId,
                       liked,
                       // Fold any not-yet-migrated legacy ids into the base using
-                      // the same canonicalization map as migration/pruning, so
-                      // a fallback press on a published local row is not lost.
+                      // the same canonicalization map as pruning.
                       legacyIds: canonicalLegacyLikeIds(
-                        likedIdsRef.current,
-                        canonicalIdsRef.current,
+                        legacySnapshot,
+                        canonicalSnapshot,
                       ),
                       likeSets: likeSetsRef.current,
                       now: Date.now(),
@@ -1591,14 +1596,24 @@ export default function TimelineFeed({
             if (result.published) {
               if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
               clearLikeOverride(postId);
-              // Prune exactly the legacy ids that were folded into the LikeSet
-              // above (canonical ids + mapped local rows) on both runtimes.
-              const remaining = pruneMigratedLikedIds(
-                likedIdsRef.current,
-                canonicalIdsRef.current,
+              // Remove only the legacy entries that were actually folded (the
+              // prune uses the SAME snapshot as the fold). New ids added while
+              // the publish was in flight are left untouched.
+              const remainingLegacy = pruneMigratedLikedIds(
+                legacySnapshot,
+                canonicalSnapshot,
               );
-              if (remaining.length !== likedIdsRef.current.length) {
-                applyLikedIds(remaining);
+              const kept = new Set(remainingLegacy);
+              const removed = new Set(
+                legacySnapshot.filter((id) => !kept.has(id)),
+              );
+              if (removed.size > 0) {
+                const next = likedIdsRef.current.filter(
+                  (id) => !removed.has(id),
+                );
+                if (next.length !== likedIdsRef.current.length) {
+                  applyLikedIds(next);
+                }
               }
               trace('home', 'freenet_like_publish', {
                 postId,
@@ -1817,19 +1832,26 @@ export default function TimelineFeed({
       return;
     }
     if (freenetRef.current === null) return;
-    const migratable = likedIds.filter(
-      (id) => isCanonicalPostIdHex(id) || canonicalIdsRef.current[id] !== undefined,
-    );
-    if (migratable.length === 0) return;
+    if (
+      canonicalLegacyLikeIds(likedIds, canonicalIdsRef.current).length === 0
+    ) {
+      return;
+    }
     legacyLikeMigratingRef.current = true;
     const run = likeQueueRef.current
       .then(async () => {
         const client = freenetRef.current;
         if (client === null) return;
+        // Snapshot the legacy ids + canonical map together so the migration
+        // folds and prunes exactly the same set (echo mappings that arrive
+        // during the await cannot make prune drop an unfolded id).
+        const legacySnapshot = [...likedIdsRef.current];
+        const canonicalSnapshot = { ...canonicalIdsRef.current };
         const canonicalLegacy = canonicalLegacyLikeIds(
-          likedIdsRef.current,
-          canonicalIdsRef.current,
+          legacySnapshot,
+          canonicalSnapshot,
         );
+        if (canonicalLegacy.length === 0) return;
         const result = await migrateLegacyLikeSet(
           {
             legacyIds: canonicalLegacy,
@@ -1845,12 +1867,21 @@ export default function TimelineFeed({
         );
         if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
         if (result.migrated) {
-          const remaining = pruneMigratedLikedIds(
-            likedIdsRef.current,
-            canonicalIdsRef.current,
+          const remainingLegacy = pruneMigratedLikedIds(
+            legacySnapshot,
+            canonicalSnapshot,
           );
-          if (remaining.length !== likedIdsRef.current.length) {
-            applyLikedIds(remaining);
+          const kept = new Set(remainingLegacy);
+          const removed = new Set(
+            legacySnapshot.filter((id) => !kept.has(id)),
+          );
+          if (removed.size > 0) {
+            const next = likedIdsRef.current.filter(
+              (id) => !removed.has(id),
+            );
+            if (next.length !== likedIdsRef.current.length) {
+              applyLikedIds(next);
+            }
           }
           trace('home', 'freenet_like_migrate', {
             migrated: canonicalLegacy.length,

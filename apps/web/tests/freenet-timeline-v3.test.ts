@@ -366,6 +366,19 @@ describe('legacy liked-id canonicalization (local row → canonical)', () => {
       'local-unmapped',
     ]);
   });
+
+  it('prunes only ids represented by the fold-time map snapshot', () => {
+    const foldTimeSnapshot = { 'local-42': POST_B };
+    const legacy = ['local-42', 'local-99'];
+    // An echo mapping for local-99 arrives while the publish is in flight.
+    const mapAfterEcho = { ...foldTimeSnapshot, 'local-99': POST_C };
+    // Pruning with the SAME snapshot as the fold keeps local-99 (it was never
+    // folded into the LikeSet); re-reading the grown map would drop it.
+    expect(pruneMigratedLikedIds(legacy, foldTimeSnapshot)).toEqual([
+      'local-99',
+    ]);
+    expect(pruneMigratedLikedIds(legacy, mapAfterEcho)).toEqual([]);
+  });
 });
 
 describe('publishTimelineReply (parent-signed, mocked)', () => {
