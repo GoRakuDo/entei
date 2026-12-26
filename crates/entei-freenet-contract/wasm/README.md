@@ -1,74 +1,83 @@
 # 同梱コントラクト WASM（`entei_freenet_contract.wasm`）
 
 アプリ（`src-tauri`）は起動時にこのファイルを自分の Freenet ノードへ PUT し、
-ホームのタイムラインコントラクトを常にホストした状態でクライアント API を開く。
-`src-tauri/build.rs` がこのファイルを `OUT_DIR` へコピーし、`freenet_node.rs` が
-`include_bytes!` で埋め込む。
+日別タイムラインコントラクトをホストする。`src-tauri/build.rs` がこのファイルを
+`OUT_DIR` へコピーし、`freenet_node.rs` が `include_bytes!` で埋め込む。
 
-## なぜ git に入れているのか
+## この契約の形（日別タイムライン契約・`docs/FREENET_DAILY_TIMELINE.md`）
 
-Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters）で決まる。
-つまり「アプリがホストするコントラクト」と「Web UI が読みに行くコントラクト ID」は、
-この 1 ファイルと定数 2 箇所が一致して初めて同じものになる。`target/` は
-`.gitignore` されているため、ビルド生成物をそのままでは同梱できず、追跡対象の
-このディレクトリに置いている。
+- **1日1契約（UTC）**。`parameters` は UTC 日付 `"YYYYMMDD"`（8 バイト ASCII、
+  実在する暦日のみ受理。不正な parameters は `validate_state` → `Invalid`、
+  `update_state` → `InvalidUpdate` で fail-closed）。**シャードは無い**。
+  別の日は同じ WASM から別のインスタンス id になる。
+- **state**:
+  `{"schema_version":1,"records":[...]}`
+  - record = `id / kind(post|reply|like) / author / name / handle / message /
+    created_at / parent / reply_to_copy / pubkey / sig`
+  - `post`: `parent` なし、`reply_to_copy` なし。
+  - `reply`: `parent` = 親レコード id（64 lowercase hex）、`reply_to_copy` 必須
+    （親のスナップショット `{id, author, name, handle, message, created_at}`、
+    検証は**形だけ**。親の実物照合はしない）。
+  - `like`: `parent` = 対象 id、`message` は固定文字列 `"like"`（署名対象）、
+    `reply_to_copy` なし。
+  - `id` 導出: `hex(blake3("entei timeline record id v1" ‖ kind ‖ author ‖
+    created_at_be ‖ u32be len(parent) ‖ parent ‖ message))`（64 lowercase hex）。
+    like も kind と parent を id に含む。
+- **署名検証**: 全レコードが `author` の鍵で `RECORD_DOMAIN = b"entei timeline
+  record v1"` により署名検証される。`author = base58(key_set_id(b"entei identity
+  v1", keys))` を `pubkey` から再計算して一致を要求。`name`/`handle` は署名対象の
+  表示フィールドだが、プロフィールとの一致までは求めない（クライアントが
+  UserProfile を参照する）。`reply_to_copy` も署名対象（改ざん不可）。
+- **上限は state のバイト上限のみ**: `MAX_STATE_BYTES = 50 * 1024 * 1024`
+  （Freenet 本体の `MAX_STATE_SIZE`、`crates/freenet-core/crates/core/src/
+  wasm_runtime/state_store.rs:40` に一致）。**件数上限の cap は無い**。
+  超過は fail-closed 拒否（切り捨てなし、既存 state 保持）。パース前サイズ拒否
+  （state/delta とも）と merge 後の正規化 state サイズ再検査を行う。
+- **過去日の締まりは契約では強制できない**: 決定的な WASM は現在時刻を持てず、
+  `parameters` が過去日か今日かを判定できない。よって契約は形式・署名・上限のみ
+  検証する。**新規トップレベル投稿を今日の UTC 契約にだけ書くのはクライアント
+  責務**（返信・いいねは過去日契約への追記を許可）。
+- **delta / convergence**: `update_state` は id で重複排除し `(created_at, id)`
+  降順に正規化する冪等・可換マージ。同一レコードの replay は no-op、同じ id を
+  別内容で再利用する delta は `InvalidDelta`、state/delta 内の重複 id は拒否。
+  `schema_version != 1` は拒否。`summarize_state` は `(id, digest)` を返し、
+  `get_state_delta` は不足または digest 不一致のレコードだけを返す（最新なら空）。
 
-> ディレクトリ名が `dist/` ではなく `wasm/` なのは、リポジトリ全体の
-> `.gitignore` が Astro のビルド出力用に `dist/` を無視しており、そこに置くと
-> アーティファクトが git に入らないため。
+旧 `EnteiPost` / `LikeSet` / shard 関連コードは削除済み。
 
 ## 現在のキー
 
 ```
-GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j
+code hash (hex): 939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c
 ```
 
-（v3 + `comments_enabled` 任意フィールド: `EnteiPost` に `#[serde(default)]
-pub comments_enabled: bool` を追加（docs/FREENET_ACTIVITY_AND_DECAY.md §3）。
-**署名 payload には含めない**ので旧 v3 署名はそのまま検証できる。replica 発散防止の
-ため `post_wins` の total order と `post_digest` には `comments_enabled` を含める
-（値の一致だけ、署名検証はしない）。返信（`parent` 非空）は `comments_enabled ==
-false` 必須で `true` は Invalid。さらに `update_state` は 1 つの delta を吸収する
-たびに正規化後の状態サイズを再検査し、上限超過の連鎖はループ内で即
-`InvalidState`（`post_digest` のドメインタグは `entei post digest v4`）。1 メッセージ
-の delta 吸収回数は `MAX_DELTAS_PER_UPDATE` (128、`StateAndDelta` は 2 と数える) が上限で、
-超過はループ前のガードで `InvalidDelta`（二次コストの防止）。
-これらは WASM バイト列を変えるので前世代のキー
-`AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6`、`CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo`
-（以下いずれも未 publish の途中ビルド）および v3 の
-`DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk` は retired。
+インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-前世代: v3 + fail-closed 修正: `normalize_posts` / `normalize_likes` の静かな切り捨てを廃止し、
-`MAX_POSTS` / `MAX_LIKE_SETS` / `MAX_LIKES_PER_SET` (200) 超過は fail-closed で
-更新拒否（既存 state 保持）。加えて state / delta の 512 KiB (`MAX_STATE_BYTES`)
-超過も fail-closed 拒否。**parameters をシャード番号として受理**するようになった
-（空 = デフォルトシャード。契約キーは `code hash + parameters` で導出されるため、
-シャード番号ごとに別インスタンス id になり、同じコードのまま 200 × N 件を扱える）。
-旧 v3 キー `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` も retired。v2 の
-`CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の
-`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、旧
-`2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` /
-`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も retired として起動時に purge される。
-ただし `E6Zh…` は web 側の自動移行が旧 state を読めるよう、現状
-`RETIRED_TIMELINE_CONTRACT_IDS` に追加していない（ノードに残置中）。
-移行完了を確認してから purge 追加を判断すること。同じ理由で、直前の `DYJf…` も
-web 側の自動移行（旧 state を読めるよう）が済むまでは `RETIRED_TIMELINE_CONTRACT_IDS`
-に追加しないこと。なお `AA18…` / `CW7m…` は実装途中のビルドで実契約には publish していない（履歴としてのみ記載）。
+- parameters `"20261226"` → `Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G`
+- parameters `"20261227"` → `Hgju6KYARDrxbgGMFweTguBFuWogS841sQd1wHmRXMxr`
+- parameters `"20240229"`（うるう日） → `B6JpU7DcTvhvEcVrZ4K4nJZUM9ADoV7yxfMaQM1m5YpE`
 
-デフォルトシャード（parameters = 空）の instance id が上のキー。シャード例:
+**retired**（旧 v3 世代の単一タイムライン契約・シャード keys）:
+`GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j` とそのシャード例
+`35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC` /
+`HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`、および旧世代の
+`AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6`、`CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo`、
+`DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk`、`E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ`、
+`CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、`97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、
+`2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby`、`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`。
 
-- parameters `"0"` → `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC`
-- parameters `"1"` → `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`
-- code hash (hex): `49c699b6f113cd5ce02d269b1f48a01cd294b929a8d0215903fd2b064fb531f5`
+## ピン留めしている箇所
 
-ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
+この crate だけでは完結しない。新しい日別契約へ切り替える際は、関連する
+ピン留め・呼び出し側を**同時に**更新する（本タスクではこの crate のみ変更し、
+以下は未更新）:
 
-1. `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — この WASM 自体（`--release` で再ビルドして差し替え）
-2. `src-tauri/src/freenet_node.rs` — `TIMELINE_CONTRACT_ID`
-3. 同上 — テストのピン留め値（`the_pinned_contract_id_is_valid_base58_and_matches_the_web_layer`）
-4. `apps/web/src/features/timeline/freenet-timeline.ts` — `FREENET_TIMELINE_CONTRACT_ID`
+1. `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — この WASM 自体（更新済み）
+2. `src-tauri/src/freenet_node.rs` — タイムライン契約 id（`TIMELINE_CONTRACT_ID` 等）
+3. 同上 — テストのピン留め値
+4. `apps/web/src/features/timeline/freenet-timeline.ts` — 契約 id 定数・レコード形式
 5. `apps/web/tests/freenet-timeline.test.ts` — 期待値
-6. `docs/FREENET_SOCIAL_TIMELINE.md` — §6.4 と §10.15（この README の「現在のキー」も含む）
+6. `docs/FREENET_SOCIAL_TIMELINE.md` — 契約仕様の該当節
 
 ## 再ビルド手順（`crates/entei-freenet-contract/src/lib.rs` を変更したら必須）
 
@@ -78,39 +87,28 @@ cargo test --manifest-path crates/entei-freenet-contract/Cargo.toml
 
 # 2. WASM をビルド（--release 必須。debug WASM はノードの PUT が拒否する）
 #    crate-type は rlib のみなので `cargo rustc --crate-type cdylib` を使う
-#    （src-tauri と共有する target/ の rlib 衝突を避けるため）。
 cargo rustc --target wasm32-unknown-unknown --release --crate-type cdylib \
-  --manifest-path crates/entei-freenet-contract/Cargo.toml
-
-# 2b. 反復中は速いプロファイルでもよい（フル1分強、出荷は --release のまま）
-#     ※ ビルド設定が変わると WASM のバイト列＝コントラクトキーも変わる。
-#     wasm-fast の成果物を wasm/ へコピーしてはいけない（別キーになる）。
-cargo build --profile wasm-fast --target wasm32-unknown-unknown \
   --manifest-path crates/entei-freenet-contract/Cargo.toml
 
 # 3. 同梱用に差し替え
 cp target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm \
    crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
 
-# 4. 新しいキーを算出
-fdev get-contract-id --code crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm
+# 4. 新しい code hash と日別インスタンス id を算出
+#    （parameters は文字列ではなくファイルパスを渡す）
+printf '20261226' > /tmp/params.bin
+fdev get-contract-id --code crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm \
+  --parameters /tmp/params.bin
 
-# 5. 上の「ピン留めしている箇所」3 つとこの README のキーを更新
-
-# 6. 検証（src-tauri 側はこのディレクトリのハッシュ == ピン留め id を検証する）
-cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
+# 5. tests/timeline.rs の
+#    `the_committed_wasm_code_hash_and_instance_id_are_pinned` とこの README を更新
 ```
-
-`cargo test --lib freenet_node` の
-`the_embedded_wasm_hashes_to_the_pinned_contract_id` が落ちた場合は、
-**WASM と ID のどちらかが古い**。上記 2〜5 をやり直す。
 
 ## 注意
 
 - `fdev build` の出力は使わない。あれは WASM の前に 8 バイトのバージョン +
   32 バイトのハッシュヘッダを付けるため、`include_bytes!` で埋め込むと wasmtime が
   opaque なエラーで拒否する（テストが `\0asm` マジックを検証している）。
-- このディレクトリの WASM を差し替えると**タイムラインのキーが変わる**。
-  既存の投稿は新キーでは読めない（旧キーのデータは切り離される）。
-  parameters を変えたシャード契約も、それぞれ別のインスタンス id になる
-  （コードは同じなので 1 つの WASM で全シャードをホストできる）。
+- このディレクトリの WASM を差し替えると code hash が変わり、全 days の
+  インスタンス id が変わる。旧キーのデータは切り離される。
+- `wasm-fast` プロファイルの成果物を `wasm/` へコピーしてはいけない（別キーになる）。
