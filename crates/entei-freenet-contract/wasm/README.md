@@ -20,7 +20,7 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 ## 現在のキー
 
 ```
-CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo
+AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6
 ```
 
 （v3 + `comments_enabled` 任意フィールド: `EnteiPost` に `#[serde(default)]
@@ -28,8 +28,12 @@ pub comments_enabled: bool` を追加（docs/FREENET_ACTIVITY_AND_DECAY.md §3�
 **署名 payload には含めない**ので旧 v3 署名はそのまま検証できる。replica 発散防止の
 ため `post_wins` の total order と `post_digest` には `comments_enabled` を含める
 （値の一致だけ、署名検証はしない）。返信（`parent` 非空）は `comments_enabled ==
-false` 必須で `true` は Invalid。これらは WASM バイト列を変えるので旧 v3 キー
-`DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk` は retired。
+false` 必須で `true` は Invalid。さらに `update_state` は 1 つの delta を吸収する
+たびに正規化後の状態サイズを再検査し、上限超過の連鎖はループ内で即
+`InvalidState`（`post_digest` のドメインタグは `entei post digest v4`）。
+これらは WASM バイト列を変えるので前世代のキー
+`CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo`（および v3 の
+`DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk`）は retired。
 
 前世代: v3 + fail-closed 修正: `normalize_posts` / `normalize_likes` の静かな切り捨てを廃止し、
 `MAX_POSTS` / `MAX_LIKE_SETS` / `MAX_LIKES_PER_SET` (200) 超過は fail-closed で
@@ -46,13 +50,13 @@ false` 必須で `true` は Invalid。これらは WASM バイト列を変える
 `RETIRED_TIMELINE_CONTRACT_IDS` に追加していない（ノードに残置中）。
 移行完了を確認してから purge 追加を判断すること。同じ理由で、直前の `DYJf…` も
 web 側の自動移行（旧 state を読めるよう）が済むまでは `RETIRED_TIMELINE_CONTRACT_IDS`
-に追加しないこと。
+に追加しないこと。なお `CW7m…` は実装途中のビルドで実契約には publish していない（履歴としてのみ記載）。
 
 デフォルトシャード（parameters = 空）の instance id が上のキー。シャード例:
 
-- parameters `"0"` → `2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH`
-- parameters `"1"` → `Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U`
-- code hash (hex): `ee9557e3cacf569cf21de4b22b6fd2c5bb005830fab093166feaaa80194031a5`
+- parameters `"0"` → `7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM`
+- parameters `"1"` → `5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX`
+- code hash (hex): `3987c99b7b8a49e1f76ac9316dd110c0779a1b861a0d481fe973261faf5929ab`
 
 ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
 

@@ -561,9 +561,15 @@ pub fn like_set_digest(like_set: &LikeSet) -> String {
 /// id while differing in `handle`, `sig` or `comments_enabled`. This digest
 /// covers every field that determines the winner, letting `summarize_state` /
 /// `get_state_delta` detect such divergence.
+///
+/// The domain tag is `entei post digest v4`: it moved from v3 when
+/// `comments_enabled` joined the digest, so a digest computed by the previous
+/// code can never be mistaken for one computed here. (Digests are only ever
+/// compared between replicas of the same WASM, so the bump costs nothing; it
+/// just keeps the two layouts apart on paper.)
 pub fn post_digest(post: &EnteiPost) -> String {
     let mut buf: Vec<u8> = Vec::new();
-    buf.extend_from_slice(b"entei post digest v3");
+    buf.extend_from_slice(b"entei post digest v4");
     push_len_prefixed(&mut buf, post.id.as_bytes());
     buf.extend_from_slice(&post.created_at.to_be_bytes());
     push_len_prefixed(&mut buf, post.author.as_bytes());
@@ -863,6 +869,37 @@ fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
     serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
+/// Absorb one validated delta into `merged` and re-check the byte budget
+/// IMMEDIATELY: normalize (dedup/sort, fail-closed over the entry caps) and
+/// reject as soon as the encoded state exceeds [`MAX_STATE_BYTES`].
+///
+/// Without this guard a single `update_state` call could chain an unbounded
+/// number of ≤ 512 KiB deltas and only be rejected after the whole working set
+/// had already been materialized. The check is per-delta but applied to the
+/// *normalized* state, so its verdict is identical to the final check ("a
+/// merge whose result exceeds the cap fails closed") — it just fails early.
+fn absorb_delta(
+    merged: &mut TimelineState,
+    delta: TimelineState,
+) -> Result<(), ContractError> {
+    let next = TimelineState {
+        posts: std::mem::take(&mut merged.posts)
+            .into_iter()
+            .chain(delta.posts)
+            .collect(),
+        likes: std::mem::take(&mut merged.likes)
+            .into_iter()
+            .chain(delta.likes)
+            .collect(),
+    };
+    let normalized = normalize_state(next)?;
+    if encode_state(&normalized)?.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    *merged = normalized;
+    Ok(())
+}
+
 /// Summary of the state: `(id, digest)` for every post + `(author, digest)` for
 /// every like set. A state-sized summary would defeat delta computation, which
 /// the stdlib explicitly forbids.
@@ -944,21 +981,17 @@ impl ContractInterface for EnteiTimelineContract {
             match update {
                 UpdateData::State(s) => {
                     let delta = validate_delta(s.as_ref())?;
-                    merged.posts.extend(delta.posts);
-                    merged.likes.extend(delta.likes);
+                    absorb_delta(&mut merged, delta)?;
                 }
                 UpdateData::Delta(d) => {
                     let delta = validate_delta(d.as_ref())?;
-                    merged.posts.extend(delta.posts);
-                    merged.likes.extend(delta.likes);
+                    absorb_delta(&mut merged, delta)?;
                 }
                 UpdateData::StateAndDelta { state, delta } => {
                     let from_state = validate_delta(state.as_ref())?;
                     let from_delta = validate_delta(delta.as_ref())?;
-                    merged.posts.extend(from_state.posts);
-                    merged.likes.extend(from_state.likes);
-                    merged.posts.extend(from_delta.posts);
-                    merged.likes.extend(from_delta.likes);
+                    absorb_delta(&mut merged, from_state)?;
+                    absorb_delta(&mut merged, from_delta)?;
                 }
                 _ => {}
             }

@@ -1389,7 +1389,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
     assert_eq!(
         hex_encode(hash.as_bytes()),
-        "ee9557e3cacf569cf21de4b22b6fd2c5bb005830fab093166feaaa80194031a5"
+        "3987c99b7b8a49e1f76ac9316dd110c0779a1b861a0d481fe973261faf5929ab"
     );
     let code = ContractCode::from(wasm);
     let default_id = ContractInstanceId::from_params_and_code(
@@ -1398,7 +1398,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         default_id.to_string(),
-        "CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo"
+        "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6"
     );
     let shard0 = ContractInstanceId::from_params_and_code(
         Parameters::from(b"0".to_vec()),
@@ -1406,7 +1406,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         shard0.to_string(),
-        "2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH"
+        "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM"
     );
     let shard1 = ContractInstanceId::from_params_and_code(
         Parameters::from(b"1".to_vec()),
@@ -1414,7 +1414,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     );
     assert_eq!(
         shard1.to_string(),
-        "Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U"
+        "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX"
     );
     assert_ne!(default_id, shard1, "shard 1 must be a distinct instance");
 }
@@ -1533,4 +1533,44 @@ fn comments_enabled_takes_part_in_the_total_order_and_digest() {
     .unwrap();
     let missing: TimelineState = serde_json::from_slice(delta.as_ref()).unwrap();
     assert_eq!(missing.posts, vec![opened]);
+}
+
+#[test]
+fn a_chain_of_deltas_over_the_state_cap_fails_early_with_invalid_state() {
+    // Each delta is small (4 maximal like sets ≈ 55 KiB, well under the
+    // 512 KiB cap), but the chain of 10 of them exceeds it. `update_state`
+    // must reject with `InvalidState` while still inside the loop — proven by
+    // the trailing FORGED delta: if the loop had kept going, that one would
+    // have reported `InvalidDelta` (or been the failure), not `InvalidState`.
+    use freenet_stdlib::prelude::ContractError;
+    let sets: Vec<LikeSet> = (0..40u64)
+        .map(|n| {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&n.to_be_bytes());
+            like_set_with_n_ids(&keyset(seed), MAX_LIKES_PER_SET, 1)
+        })
+        .collect();
+    let mut data: Vec<UpdateData<'static>> = Vec::new();
+    for chunk in sets.chunks(4) {
+        let delta = likes_state(chunk);
+        assert!(
+            serde_json::to_vec(&delta).unwrap().len() <= MAX_STATE_BYTES,
+            "every single delta must stay under the cap"
+        );
+        data.push(delta_of(&delta));
+    }
+    let mut forged = like_set(&keyset(SEED_B), &[&canonical_hex_id(1)], 100, 1);
+    forged.author = author_of(&keyset(SEED_A)); // author/pubkey mismatch → invalid
+    data.push(delta_of(&likes_state(&[forged])));
+
+    let err = EnteiTimelineContract::update_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+        data,
+    )
+    .expect_err("a chained merge over MAX_STATE_BYTES must fail closed");
+    assert!(
+        matches!(err, ContractError::InvalidState),
+        "the cap must trip inside the loop (before the trailing forged delta), got {err:?}"
+    );
 }
