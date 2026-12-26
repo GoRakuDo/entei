@@ -10,7 +10,7 @@ use entei_freenet_contract::{
     normalize_posts, post_digest, post_signing_payload, EnteiPost, EnteiTimelineContract, LikeSet,
     TimelineState, AUTHOR_DOMAIN, LIKE_SET_DOMAIN, MAX_AUTHOR_BYTES, MAX_HANDLE_BYTES,
     MAX_LIKES_PER_SET, MAX_LIKE_SETS, MAX_MESSAGE_BYTES, MAX_POSTS, MAX_PUBKEY_HEX_BYTES,
-    MAX_SIG_HEX_BYTES, POST_DOMAIN, REQUIRED_ALGS,
+    MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, POST_DOMAIN, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SignatureSet, SigningKeySet, VerifyingKeySet};
 use freenet_stdlib::prelude::{
@@ -141,7 +141,7 @@ fn delta_of(state: &TimelineState) -> UpdateData<'static> {
     UpdateData::Delta(StateDelta::from(serde_json::to_vec(state).unwrap()))
 }
 
-fn apply(state: &TimelineState, deltas: &[&TimelineState]) -> TimelineState {
+fn try_apply(state: &TimelineState, deltas: &[&TimelineState]) -> Result<TimelineState, String> {
     let mut data: Vec<UpdateData<'static>> = Vec::new();
     for delta in deltas {
         data.push(delta_of(delta));
@@ -151,20 +151,38 @@ fn apply(state: &TimelineState, deltas: &[&TimelineState]) -> TimelineState {
         State::from(serde_json::to_vec(state).unwrap()),
         data,
     )
-    .expect("update_state should succeed");
-    serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap()
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap())
+}
+
+fn apply(state: &TimelineState, deltas: &[&TimelineState]) -> TimelineState {
+    try_apply(state, deltas).expect("update_state should succeed")
 }
 
 fn apply_posts(state: &[EnteiPost], deltas: &[&[EnteiPost]]) -> Vec<EnteiPost> {
+    try_apply_posts(state, deltas).expect("update_state should succeed")
+}
+
+fn try_apply_posts(
+    state: &[EnteiPost],
+    deltas: &[&[EnteiPost]],
+) -> Result<Vec<EnteiPost>, String> {
     let wrapped: Vec<TimelineState> = deltas.iter().map(|d| posts_state(d)).collect();
     let refs: Vec<&TimelineState> = wrapped.iter().collect();
-    apply(&posts_state(state), &refs).posts
+    try_apply(&posts_state(state), &refs).map(|s| s.posts)
 }
 
 fn apply_likes(state: &[LikeSet], deltas: &[&[LikeSet]]) -> Vec<LikeSet> {
+    try_apply_likes(state, deltas).expect("update_state should succeed")
+}
+
+fn try_apply_likes(
+    state: &[LikeSet],
+    deltas: &[&[LikeSet]],
+) -> Result<Vec<LikeSet>, String> {
     let wrapped: Vec<TimelineState> = deltas.iter().map(|d| likes_state(d)).collect();
     let refs: Vec<&TimelineState> = wrapped.iter().collect();
-    apply(&likes_state(state), &refs).likes
+    try_apply(&likes_state(state), &refs).map(|s| s.likes)
 }
 
 /// Try to apply one post delta; `true` means it was rejected.
@@ -376,16 +394,32 @@ fn reapplying_a_delta_does_not_change_state() {
 }
 
 #[test]
-fn over_cap_drops_the_oldest_posts() {
-    let first: Vec<EnteiPost> = (0..(MAX_POSTS as u64)).map(post).collect();
-    let second: Vec<EnteiPost> = (MAX_POSTS as u64..(MAX_POSTS as u64 + 25)).map(post).collect();
-    let merged = apply_posts(&[], &[&first, &second]);
-
+fn posts_at_the_cap_are_all_kept_and_over_cap_is_rejected() {
+    // Up to MAX_POSTS (200) posts all survive (nothing is truncated or
+    // silently dropped).
+    let at_cap: Vec<EnteiPost> = (0..(MAX_POSTS as u64)).map(post).collect();
+    let merged = apply_posts(&[], &[&at_cap]);
     assert_eq!(merged.len(), MAX_POSTS);
-    assert_eq!(merged[0].id, post(MAX_POSTS as u64 + 24).id);
-    assert!(!ids(&merged).contains(&post(0).id.as_str()));
-    assert!(!ids(&merged).contains(&post(24).id.as_str()));
-    assert!(ids(&merged).contains(&post(25).id.as_str()));
+    assert_eq!(merged[0].id, post(MAX_POSTS as u64 - 1).id, "newest first");
+    assert!(
+        ids(&merged).contains(&post(0).id.as_str()),
+        "oldest post must survive"
+    );
+    assert_eq!(validate_state_of(&posts_state(&merged)), ValidateResult::Valid);
+
+    // One more post over the cap fails closed: the update is rejected and the
+    // existing state is kept intact.
+    let existing: Vec<EnteiPost> = (0..10u64).map(post).collect();
+    let overflow: Vec<EnteiPost> = (0..=(MAX_POSTS as u64)).map(post).collect();
+    assert!(overflow.len() > MAX_POSTS);
+    let result = try_apply_posts(&existing, &[&overflow]);
+    assert!(result.is_err(), "more than MAX_POSTS posts must fail closed");
+    assert_eq!(validate_state_of(&posts_state(&existing)), ValidateResult::Valid);
+    let untouched = apply_posts(&existing, &[]);
+    assert_eq!(untouched.len(), existing.len());
+    for original in &existing {
+        assert!(ids(&untouched).contains(&original.id.as_str()));
+    }
 }
 
 #[test]
@@ -395,8 +429,8 @@ fn same_id_with_different_body_picks_a_deterministic_winner() {
     newer.message = "edited".to_string();
     newer.created_at = 1_800_000_000_000;
 
-    let forward = normalize_posts([original.clone(), newer.clone()]);
-    let backward = normalize_posts([newer.clone(), original.clone()]);
+    let forward = normalize_posts([original.clone(), newer.clone()]).unwrap();
+    let backward = normalize_posts([newer.clone(), original.clone()]).unwrap();
 
     assert_eq!(forward, backward);
     assert_eq!(forward.len(), 1);
@@ -417,8 +451,8 @@ fn same_id_differing_only_in_handle_picks_a_deterministic_winner() {
     assert_ne!(low.sig, high.sig);
     assert_ne!(post_digest(&low), post_digest(&high));
 
-    let forward = normalize_posts([low.clone(), high.clone()]);
-    let backward = normalize_posts([high.clone(), low.clone()]);
+    let forward = normalize_posts([low.clone(), high.clone()]).unwrap();
+    let backward = normalize_posts([high.clone(), low.clone()]).unwrap();
     assert_eq!(forward, backward, "winner must not depend on arrival order");
     assert_eq!(forward.len(), 1);
     assert_eq!(forward[0].handle, "@zzz", "higher handle wins the tie-break");
@@ -957,35 +991,113 @@ fn like_set_over_the_entries_cap_is_rejected() {
     assert_eq!(apply_likes(&[], &[&[ok]]).len(), 1);
 }
 
-#[test]
-fn like_sets_over_the_store_cap_prune_the_oldest() {
-    // Two batches so each delta stays within MAX_LIKE_SETS; the merge window
-    // trims the oldest by (updated_at, version, author).
-    let make = |range: std::ops::Range<u64>| -> Vec<LikeSet> {
-        range
-            .map(|n| {
-                let mut seed = [0u8; 32];
-                seed[..8].copy_from_slice(&n.to_be_bytes());
-                let keys = keyset(seed);
-                // Same wall-clock value for everyone: pruning must follow the
-                // monotonic version, not the client clock.
-                like_set(&keys, &[], 1_700_000_000_000, n + 1)
-            })
-            .collect()
-    };
-    let first = make(0..(MAX_LIKE_SETS as u64));
-    let second = make((MAX_LIKE_SETS as u64)..(MAX_LIKE_SETS as u64 + 5));
-    let merged = apply_likes(&[], &[&first, &second]);
+fn like_sets_from(range: std::ops::Range<u64>) -> Vec<LikeSet> {
+    range
+        .map(|n| {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&n.to_be_bytes());
+            let keys = keyset(seed);
+            // Same wall-clock value for everyone: ordering follows the
+            // monotonic version, not the client clock.
+            like_set(&keys, &[], 1_700_000_000_000, n + 1)
+        })
+        .collect()
+}
 
+#[test]
+fn like_sets_at_the_cap_are_kept_and_over_cap_is_rejected() {
+    // Up to MAX_LIKE_SETS (200) identity records all survive, oldest included.
+    let at_cap = like_sets_from(0..(MAX_LIKE_SETS as u64));
+    let merged = apply_likes(&[], &[&at_cap]);
     assert_eq!(merged.len(), MAX_LIKE_SETS);
-    let oldest = first[0].author.as_str();
-    let evicted = first[4].author.as_str();
-    let kept = first[5].author.as_str();
-    let newest = second[4].author.as_str();
-    assert!(!merged.iter().any(|l| l.author == oldest));
-    assert!(!merged.iter().any(|l| l.author == evicted));
-    assert!(merged.iter().any(|l| l.author == kept));
-    assert_eq!(merged[0].author, newest);
+    let oldest = at_cap[0].author.as_str();
+    let newest = at_cap[MAX_LIKE_SETS - 1].author.as_str();
+    assert!(merged.iter().any(|l| l.author == oldest), "oldest like set must survive");
+    assert_eq!(merged[0].author, newest, "newest version first");
+    assert_eq!(validate_state_of(&likes_state(&merged)), ValidateResult::Valid);
+
+    // The next distinct identity would exceed the cap: fail closed.
+    let existing = like_sets_from(0..5);
+    let overflow = like_sets_from(0..(MAX_LIKE_SETS as u64 + 1));
+    assert!(overflow.len() > MAX_LIKE_SETS);
+    let result = try_apply_likes(&existing, &[&overflow]);
+    assert!(result.is_err(), "more than MAX_LIKE_SETS like sets must fail closed");
+    assert_eq!(validate_state_of(&likes_state(&existing)), ValidateResult::Valid);
+    let untouched = apply_likes(&existing, &[]);
+    assert_eq!(untouched.len(), existing.len());
+    for original in &existing {
+        assert!(untouched.iter().any(|l| l.author == original.author));
+    }
+}
+
+/// A validly signed like set holding `count` canonical liked ids (ascending).
+fn like_set_with_n_ids(keys: &SigningKeySet, count: usize, version: u64) -> LikeSet {
+    let author = author_of(keys);
+    let ids: Vec<String> = (0..count as u64).map(canonical_hex_id).collect();
+    let payload = like_set_signing_payload(&author, 1_700_000_000_000, version, &ids);
+    let sig = keys.sign(LIKE_SET_DOMAIN, &payload).unwrap();
+    LikeSet {
+        author,
+        liked_post_ids: ids,
+        updated_at: 1_700_000_000_000,
+        version,
+        pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+        sig: hex_encode(&sig.to_bytes()),
+    }
+}
+
+#[test]
+fn state_size_cap_is_enforced_fail_closed_on_merge_and_validation() {
+    // 40 maximal like sets (200 liked ids each, ~13.8 KiB each = ~552 KiB) stay
+    // under both entry caps (40 <= MAX_LIKE_SETS, 200 <= MAX_LIKES_PER_SET per
+    // set) but exceed MAX_STATE_BYTES (512 KiB): the byte budget rejects the
+    // merge instead of dropping data.
+    let sets: Vec<LikeSet> = (0..40u64)
+        .map(|n| {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&n.to_be_bytes());
+            like_set_with_n_ids(&keyset(seed), MAX_LIKES_PER_SET, 1)
+        })
+        .collect();
+    let oversized = likes_state(&sets);
+    let encoded = serde_json::to_vec(&oversized).unwrap();
+    assert!(
+        encoded.len() > MAX_STATE_BYTES,
+        "fixture must exceed the state cap: {} bytes",
+        encoded.len()
+    );
+
+    // update_state rejects the merge (previous state kept).
+    let existing = posts_state(&[post(1)]);
+    let result = try_apply(&existing, &[&oversized]);
+    assert!(result.is_err(), "a merge over MAX_STATE_BYTES must fail closed");
+    assert_eq!(validate_state_of(&existing), ValidateResult::Valid);
+
+    // validate_state rejects the oversized stored state.
+    assert_eq!(validate_state_of(&oversized), ValidateResult::Invalid);
+
+    // A single delta larger than the cap is rejected before parsing.
+    let huge_delta = UpdateData::Delta(StateDelta::from(vec![b' '; MAX_STATE_BYTES + 1]));
+    let out = EnteiTimelineContract::update_state(
+        Parameters::from(vec![]),
+        State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+        vec![huge_delta],
+    );
+    assert!(out.is_err(), "a delta over MAX_STATE_BYTES must be rejected");
+}
+
+#[test]
+fn maximal_like_set_just_under_the_state_cap_is_accepted() {
+    // One like set with MAX_LIKES_PER_SET (200) entries is ~14 KiB, well under
+    // the 512 KiB state cap.
+    let one = like_set_with_n_ids(&keyset(SEED_A), MAX_LIKES_PER_SET, 1);
+    let state = likes_state(&[one]);
+    let encoded = serde_json::to_vec(&state).unwrap();
+    assert!(encoded.len() <= MAX_STATE_BYTES);
+    let merged = apply_likes(&[], &[&state.likes]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].liked_post_ids.len(), MAX_LIKES_PER_SET);
+    assert_eq!(validate_state_of(&likes_state(&merged)), ValidateResult::Valid);
 }
 
 #[test]
@@ -1228,15 +1340,67 @@ fn like_set_digest_matches_canonical_id_of_its_fields() {
 }
 
 #[test]
-fn print_new_instance_id() {
-    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+fn shard_parameters_are_accepted_and_differentiate_instance_ids() {
+    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId};
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     let code = ContractCode::from(wasm);
-    for params in [b"".as_slice(), b"entei-timeline-v3".as_slice()] {
-        let id = ContractInstanceId::from_params_and_code(
+    let id_for = |params: &[u8]| {
+        ContractInstanceId::from_params_and_code(Parameters::from(params.to_vec()), code.clone())
+    };
+    let default_id = id_for(b"");
+    let shard0 = id_for(b"0");
+    let shard1 = id_for(b"1");
+    assert_ne!(default_id, shard0, "a shard parameter must rotate the instance id");
+    assert_ne!(shard0, shard1, "different shards are different instances");
+    assert_eq!(shard1, id_for(b"1"), "instance id derivation is deterministic");
+
+    // Validation is identical on every shard (parameters are not read).
+    let state = posts_state(&[post(1), post(2)]);
+    for params in [b"".as_slice(), b"0", b"1", b"42"] {
+        let result = EnteiTimelineContract::validate_state(
             Parameters::from(params.to_vec()),
-            code.clone(),
-        );
-        println!("PARAMS={:?} ID={}", core::str::from_utf8(params).unwrap(), id);
+            State::from(serde_json::to_vec(&state).unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(result, ValidateResult::Valid, "params {params:?}");
+        let out = EnteiTimelineContract::update_state(
+            Parameters::from(params.to_vec()),
+            State::from(serde_json::to_vec(&TimelineState::default()).unwrap()),
+            vec![delta_of(&state)],
+        )
+        .expect("update_state must succeed on any shard");
+        let merged: TimelineState = serde_json::from_slice(out.unwrap_valid().as_ref()).unwrap();
+        assert_eq!(merged.posts.len(), 2);
     }
+}
+
+#[test]
+fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
+    // The app embeds the committed WASM and derives the timeline contract id
+    // from its code hash (+ empty parameters for the default shard; a shard
+    // label in parameters gives that shard its own instance id). Pinning both
+    // means a rebuild forces this pin to be updated deliberately.
+    use freenet_stdlib::prelude::{ContractCode, ContractInstanceId};
+    let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
+    assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
+    let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
+    assert_eq!(
+        hex_encode(hash.as_bytes()),
+        "a135ee1ec69c5f47f792267c575c046eb3a3008eb6af4e57bfea39269cc3d8e8"
+    );
+    let code = ContractCode::from(wasm);
+    let default_id = ContractInstanceId::from_params_and_code(
+        Parameters::from(Vec::new()),
+        code.clone(),
+    );
+    assert_eq!(
+        default_id.to_string(),
+        "DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk"
+    );
+    let shard1 = ContractInstanceId::from_params_and_code(
+        Parameters::from(b"1".to_vec()),
+        code,
+    );
+    assert_ne!(default_id, shard1, "shard 1 must be a distinct instance");
 }

@@ -20,15 +20,27 @@ Freenet の contract key は **WASM バイト列のハッシュ**（+ parameters
 ## 現在のキー
 
 ```
-E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ
+DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk
 ```
 
-（v3: 返信 `parent` と LikeSet（LWW）を追加し、`POST_DOMAIN` を
-`entei timeline post v3` に上げてキー回転。v2 の
+（v3 + fail-closed 修正: `normalize_posts` / `normalize_likes` の静かな切り捨てを廃止し、
+`MAX_POSTS` / `MAX_LIKE_SETS` / `MAX_LIKES_PER_SET` (200) 超過は fail-closed で
+更新拒否（既存 state 保持）。加えて state / delta の 512 KiB (`MAX_STATE_BYTES`)
+超過も fail-closed 拒否。**parameters をシャード番号として受理**するようになった
+（空 = デフォルトシャード。契約キーは `code hash + parameters` で導出されるため、
+シャード番号ごとに別インスタンス id になり、同じコードのまま 200 × N 件を扱える）。
+これらは WASM バイト列を変えるので旧 v3 キー
+`E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` は retired。v2 の
 `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の
 `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、旧
 `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` /
-`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて retired として起動時に purge される。）
+`E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` も retired として起動時に purge される。）
+
+デフォルトシャード（parameters = 空）の instance id が上のキー。シャード例:
+
+- parameters `"0"` → `GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG`
+- parameters `"1"` → `2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ`
+- code hash (hex): `a135ee1ec69c5f47f792267c575c046eb3a3008eb6af4e57bfea39269cc3d8e8`
 
 ピン留めしている箇所（**すべて同時に更新する**、計 6 箇所 + テスト）:
 
@@ -81,3 +93,5 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
   opaque なエラーで拒否する（テストが `\0asm` マジックを検証している）。
 - このディレクトリの WASM を差し替えると**タイムラインのキーが変わる**。
   既存の投稿は新キーでは読めない（旧キーのデータは切り離される）。
+  parameters を変えたシャード契約も、それぞれ別のインスタンス id になる
+  （コードは同じなので 1 つの WASM で全シャードをホストできる）。

@@ -69,11 +69,27 @@
 //! 1. **posts**: dedup by `id` (deterministic winner `(created_at, author,
 //!    message, parent, handle, sig, pubkey)` when two bodies share an id —
 //!    including a differing `handle`/`sig`), sort by `(created_at, id)`
-//!    descending and truncate to [`MAX_POSTS`].
+//!    descending. Nothing is ever pruned: a merge whose result exceeds
+//!    [`MAX_POSTS`] entries fails closed ([`ContractError::InvalidState`]) and
+//!    the previous state is kept.
 //! 2. **likes**: dedup by `author` (LWW winner `(version, updated_at,
 //!    liked_post_ids, sig)` — `version` is the primary key, a pure function of
-//!    the two records), sort by `(version, updated_at, author)` descending and
-//!    truncate to [`MAX_LIKE_SETS`].
+//!    the two records), sort by `(version, updated_at, author)` descending.
+//!    Same rule: nothing is pruned, over [`MAX_LIKE_SETS`] fails closed.
+//! 3. **state size**: the canonical JSON state is capped at [`MAX_STATE_BYTES`]
+//!    (512 KiB). A merge whose encoded result exceeds it fails closed with
+//!    [`ContractError::InvalidState`] instead of dropping records.
+//!
+//! ## Sharding (parameters)
+//!
+//! One contract instance holds at most [`MAX_POSTS`] posts and [`MAX_LIKE_SETS`]
+//! like sets (200 each) — that is the per-contract capacity. Horizontal scale
+//! comes from **shard contracts**: the same code with different `parameters`
+//! (an opaque UTF-8 shard label such as `"0"`, `"1"`, …, empty = default
+//! shard) yields a different contract instance id, so a client can read/write
+//! N shards and hold 200 × N posts while every shard stays a simple append-only
+//! grow-set. The contract does not interpret `parameters` — each shard runs the
+//! exact same validation — and the empty parameters value keeps working.
 //!
 //! `summarize_state` carries a content digest for each post AND each like set,
 //! so `get_state_delta` also re-sends a record whose id matches but whose body
@@ -87,7 +103,10 @@ use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Retention window for posts (top-level + replies): the newest N survive.
+/// Upper bound on posts (top-level + replies) stored in one contract instance
+/// (one shard): 200. Over-cap merges are rejected fail-closed (nothing is
+/// pruned; the previous state is kept). Horizontal scale is via shard
+/// contracts (different `parameters`), not a larger per-contract window.
 pub const MAX_POSTS: usize = 200;
 
 /// Upper bound on a post body, in UTF-8 **bytes**.
@@ -120,12 +139,30 @@ pub const MAX_SIG_HEX_BYTES: usize = 512;
 /// match exactly this shape.
 pub const MAX_PARENT_BYTES: usize = 64;
 
-/// Upper bound on `liked_post_ids` entries in one [`LikeSet`].
+/// Upper bound on `liked_post_ids` entries in one [`LikeSet`]: 200.
+/// Over-cap like sets are rejected fail-closed (`like_set_is_valid`).
 pub const MAX_LIKES_PER_SET: usize = 200;
 
-/// Upper bound on [`LikeSet`] entries stored in state (one per identity).
-/// Older sets are pruned by `(updated_at, version, author)` when exceeded.
+/// Upper bound on [`LikeSet`] entries stored in one contract instance (one
+/// shard, one per identity): 200. Over-cap merges are rejected fail-closed
+/// (nothing is pruned; the previous state is kept).
 pub const MAX_LIKE_SETS: usize = 200;
+
+/// Hard cap on the serialized state (and any single incoming delta/state
+/// payload), in bytes: 512 KiB. Enforced fail-closed — `validate_state`
+/// returns `Invalid`, `update_state` returns [`ContractError::InvalidState`]
+/// (and keeps the previous state), `validate_delta` returns
+/// [`ContractError::InvalidDelta`].
+///
+/// Size estimate: a typical signed post ≈ 560 B (`id` 64 hex, `author` 44
+/// base58, short `handle`, ~100 B `message`, `pubkey` hex of a 38-byte Ed25519
+/// `VerifyingKeySet` = 76, `sig` hex of a 70-byte `SignatureSet` = 140, JSON
+/// field names/punctuation ≈ 110), so 200 posts ≈ 112 KiB; a like set with
+/// 200 liked ids ≈ 14 KiB (`"<64 hex>",` = 68 B per id + ~380 B frame). A
+/// pathological all-control-byte `message` (JSON escape up to 6×) can push
+/// 200 posts toward ~560 KiB, so this byte cap can still bind before the entry
+/// cap — and it too fails closed rather than dropping records.
+pub const MAX_STATE_BYTES: usize = 512 * 1024;
 
 /// Length of one canonical post id referenced by a [`LikeSet`], in bytes.
 pub const MAX_LIKED_POST_ID_BYTES: usize = 64;
@@ -287,7 +324,8 @@ fn like_set_wins(candidate: &LikeSet, current: &LikeSet) -> bool {
 }
 
 /// Descending order for like sets: newest `(version, updated_at)` first, with
-/// `author` as a total tie-break. Used for pruning to [`MAX_LIKE_SETS`].
+/// `author` as a total tie-break. Gives state a canonical, order-independent
+/// serialization (no pruning).
 fn like_newest_first(a: &LikeSet, b: &LikeSet) -> std::cmp::Ordering {
     b.version
         .cmp(&a.version)
@@ -712,8 +750,13 @@ pub fn parse_state(bytes: &[u8]) -> Result<TimelineState, ContractError> {
 /// `validate_state`, applied to the incoming side. A single invalid or forged
 /// entry fails the whole delta closed ([`ContractError::InvalidDelta`]) rather
 /// than being silently dropped: a peer sending it is misbehaving, and dropping
-/// would make two replicas disagree on what the delta meant.
+/// would make two replicas disagree on what the delta meant. A delta larger
+/// than [`MAX_STATE_BYTES`] is rejected before parsing (it could never merge
+/// into a valid state anyway).
 pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidDelta);
+    }
     let state = parse_state(bytes)?;
     if !posts_are_valid(&state.posts) || !likes_are_valid(&state.likes) {
         return Err(ContractError::InvalidDelta);
@@ -722,9 +765,14 @@ pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
 }
 
 /// Canonical post merge: dedup by `id` (deterministic body winner), normalize
-/// empty parents to `None`, sort newest-first, truncate to [`MAX_POSTS`]. Pure
-/// and idempotent, so fold order is irrelevant.
-pub fn normalize_posts(posts: impl IntoIterator<Item = EnteiPost>) -> Vec<EnteiPost> {
+/// empty parents to `None`, sort newest-first. Pure and idempotent, so fold
+/// order is irrelevant. **Never prunes**: if the merged set exceeds
+/// [`MAX_POSTS`] entries the merge fails closed with
+/// [`ContractError::InvalidState`] (the previous state is kept) instead of
+/// silently dropping the oldest posts.
+pub fn normalize_posts(
+    posts: impl IntoIterator<Item = EnteiPost>,
+) -> Result<Vec<EnteiPost>, ContractError> {
     let mut by_id: BTreeMap<String, EnteiPost> = BTreeMap::new();
     for mut post in posts {
         if matches!(post.parent.as_deref(), Some("")) {
@@ -739,13 +787,19 @@ pub fn normalize_posts(posts: impl IntoIterator<Item = EnteiPost>) -> Vec<EnteiP
     }
     let mut out: Vec<EnteiPost> = by_id.into_values().collect();
     out.sort_by(newest_first);
-    out.truncate(MAX_POSTS);
-    out
+    if out.len() > MAX_POSTS {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(out)
 }
 
 /// Canonical like-set merge: LWW per `author` (one record per identity), sort
-/// newest-first, truncate to [`MAX_LIKE_SETS`]. Pure and idempotent.
-pub fn normalize_likes(likes: impl IntoIterator<Item = LikeSet>) -> Vec<LikeSet> {
+/// newest-first. Pure and idempotent. **Never prunes**: if the merged map
+/// exceeds [`MAX_LIKE_SETS`] entries the merge fails closed with
+/// [`ContractError::InvalidState`] (the previous state is kept).
+pub fn normalize_likes(
+    likes: impl IntoIterator<Item = LikeSet>,
+) -> Result<Vec<LikeSet>, ContractError> {
     let mut by_author: BTreeMap<String, LikeSet> = BTreeMap::new();
     for like_set in likes {
         match by_author.get(&like_set.author) {
@@ -757,16 +811,19 @@ pub fn normalize_likes(likes: impl IntoIterator<Item = LikeSet>) -> Vec<LikeSet>
     }
     let mut out: Vec<LikeSet> = by_author.into_values().collect();
     out.sort_by(like_newest_first);
-    out.truncate(MAX_LIKE_SETS);
-    out
+    if out.len() > MAX_LIKE_SETS {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(out)
 }
 
-/// Canonical whole-state merge (posts and like sets independently).
-pub fn normalize_state(state: TimelineState) -> TimelineState {
-    TimelineState {
-        posts: normalize_posts(state.posts),
-        likes: normalize_likes(state.likes),
-    }
+/// Canonical whole-state merge (posts and like sets independently). Fails
+/// closed if either collection exceeds its entry cap.
+pub fn normalize_state(state: TimelineState) -> Result<TimelineState, ContractError> {
+    Ok(TimelineState {
+        posts: normalize_posts(state.posts)?,
+        likes: normalize_likes(state.likes)?,
+    })
 }
 
 fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
@@ -803,10 +860,16 @@ impl ContractInterface for EnteiTimelineContract {
         state: State<'static>,
         _related: RelatedContracts<'static>,
     ) -> Result<ValidateResult, ContractError> {
+        // `_parameters` is the optional shard label (see module docs): every
+        // shard instance validates identically, so it is not read here.
         let bytes = state.as_ref();
         // An unwritten contract has no state yet; that is valid, not an error.
         if bytes.is_empty() {
             return Ok(ValidateResult::Valid);
+        }
+        // Size cap first (cheap, before parsing): a state over 512 KiB is invalid.
+        if bytes.len() > MAX_STATE_BYTES {
+            return Ok(ValidateResult::Invalid);
         }
         let decoded = parse_state(bytes)?;
         if !posts_are_valid(&decoded.posts) || !likes_are_valid(&decoded.likes) {
@@ -834,6 +897,9 @@ impl ContractInterface for EnteiTimelineContract {
         state: State<'static>,
         data: Vec<UpdateData<'static>>,
     ) -> Result<UpdateModification<'static>, ContractError> {
+        if state.as_ref().len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidState);
+        }
         let mut merged = parse_state(state.as_ref())?;
         if !posts_are_valid(&merged.posts) || !likes_are_valid(&merged.likes) {
             return Err(ContractError::InvalidState);
@@ -865,8 +931,15 @@ impl ContractInterface for EnteiTimelineContract {
             }
         }
 
-        let normalized = normalize_state(merged);
-        let new_state = State::from(encode_state(&normalized)?);
+        // Entry caps are checked inside `normalize_state` (fail-closed, nothing
+        // pruned); the encoded byte budget is checked here the same way. On
+        // either rejection the caller keeps the previous state untouched.
+        let normalized = normalize_state(merged)?;
+        let encoded = encode_state(&normalized)?;
+        if encoded.len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidState);
+        }
+        let new_state = State::from(encoded);
         Ok(UpdateModification::valid(new_state))
     }
 
