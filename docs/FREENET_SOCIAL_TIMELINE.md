@@ -267,7 +267,7 @@ fdev get-contract-id --code \
 ### 8.2 コントラクトの自動 PUT
 
 - **同梱**: `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm`（git 追跡。`target/` は ignore されるため直接は同梱できない）。`src-tauri/build.rs` が `OUT_DIR` へコピーし cfg `entei_freenet_contract_wasm` を立てる。アーティファクトが無い場合も**ビルドは失敗させない**（アプリはローカル専用で動き続けるべき）が、起動時に `contract_not_bundled` を trace に残す。
-- **PUT の位置**: ノードのクライアント API が listen を開始する**前**に、エグゼキュータへ直接 PUT する（`freenet::local_node::put_contract`、submodule に追加した公開ヘルパ）。UI の最初の GET と競合しない。
+- **PUT の位置**: 先にクライアント API の listen を開始し（事前 bind 済みリスナーをそのまま serve）、その後にエグゼキュータへ直接 PUT する（`freenet::local_node::put_contract`、submodule に追加した公開ヘルパ）、最後に `NodeConfig::build` → run。listen → hosting → build の順にする理由: Web の初回 WebSocket 接続が無音ソケットで 5 秒タイムアウトして再接続バックオフを最大 150 秒まで押し上げるのを防ぐ。hosting 中のクライアントリクエストはチャネルに溜まり、ノード起動後に処理される（ストアへの並行アクセスは無い）。listen 開始直後に `node_listening` を trace に記録する。
 - **未ホストの判定**: 同じエグゼキュータへの GET が成功するかで決める（クライアントが見るものと必ず一致する）。ピン留めした id が parse できない場合（タイポ）は `contract_id_invalid` として区別する。
 - **既ホスト時**: 何もしない（`contract_present`）。`[]` の再 PUT 自体は安全（コントラクトが no-op マージする）が、wasmtime で全 state を再検証する無駄があるため。
 - **結果は trace journal**: `contract_present` / `contract_put`（実際のキーと `expected`）/ `contract_key_mismatch` / `contract_put_failed`（エラーメッセージと WASM バイト数）。`TimelineFeed.tsx` 側の `freenet_ready` / `freenet_offline` と合わせて追える。
@@ -279,7 +279,7 @@ fdev get-contract-id --code \
 
 ### 8.4 PortBusy の再プローブ
 
-`Attempt::PortBusy`（他のプロセスが 7509 を握っている）の待機を 30 分から **60 秒固定**（`PORT_BUSY_REPROBE_SECS`）に短縮した。ポートが空けば1分以内に拾えるようになり、それでも他プロセスのポートを毎秒叩くことはない。失敗ラダー（指数バックオフ、上限 1800 秒）は実失敗専用のまま変更していない。
+`Attempt::PortBusy`（他のプロセスが 7509 を握っている）の待機を 30 分から **60 秒固定**（`PORT_BUSY_REPROBE_SECS`）に短縮した。ポートが空けば1分以内に拾えるようになり、それでも他プロセスのポートを毎秒叩くことはない。失敗ラダー（指数バックオフ、上限 1800 秒）は実失敗専用のまま変更していない。trace の `node_port_busy` には `cause: "port_occupied_by_other_process"` と `detail`（他プロセスが 127.0.0.1:7509 を占有中）を明示し、OS の bind エラー文字列だけを添える（トークン・合言葉などの秘密は出さない）。
 
 ### 既知の指摘（Known issues / Low findings）
 
@@ -297,7 +297,7 @@ fdev get-contract-id --code \
 
 ## 9. 実装記録（バックオフ付き無限再接続・2026-12-22 追加）
 
-レビュー MED 指摘: `connect()` は5秒待って失敗したらそのセッション中リトライしなかった。内蔵ノードは listen 開始**前**にコントラクト PUT を行うため（§8.2）、Android 冷起動で wasmtime のコンパイルが5秒を超えると「無音オフライン」のまま復帰しない。SNS としてあり得ないので撤回し、常駐再接続にした。
+レビュー MED 指摘: `connect()` は5秒待って失敗したらそのセッション中リトライしなかった。内蔵ノードは listen → hosting → build の順（§8.2。以前は listen 前にコントラクト PUT を行っていた）で、Android 冷起動で wasmtime のコンパイルが5秒を超えると「無音オフライン」のまま復帰しない。SNS としてあり得ないので撤回し、常駐再接続にした。
 
 ### 9.1 スケジュール
 
@@ -1147,13 +1147,17 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
   （freenet-crypto フレーミング）。
 - **取得**: `GET {REST}/gateways?select=pubkey,addr,ts,sig,last_seen&order=last_seen.desc&limit=50`。
   headers は同じ（`apikey` / `Authorization` / `Accept-Encoding: gzip`）。
-  50 行取得し、検証を通った先頭 **4 件**だけを採用する（攻撃者の行で 4 枠が埋まらない）。
-- **クライアント側署名検証が信頼境界**: Supabase は anon 書込みをサーバー検証しないため、
+  50 行取得し、検証と許可リストを通った先頭 **4 件**だけを採用する（フィルタしてから 4 枠で打ち切るので、攻撃者の行が 4 枠を埋めて信頼済みエントリを押し出すことはできない）。
+- **信頼境界はゲートウェイ公開鍵の許可リスト**: Supabase は anon 書込みをサーバー検証しないため、
   取得した各行について (1) `pubkey` 64 小文字 hex・`sig` 128 小文字 hex・`addr` 形状、
   (2) **`ts` 鮮度窓**（`now - 24h <= ts <= now + 5min`、古い行は棄却）、
   (3) **`last_seen` と `ts` の整合**（RFC 3339 を ms に直して差 2 秒以内。announce は同じ ms から
   `last_seen` を書く）、(4) Ed25519 署名検証（`freenet_identity::verify_gateway_announcement`）を
   すべて通した行だけを採用する。不正な署名・鮮度外・`last_seen` 不一致・小文字 hex 以外はスキップ。
+  **ただし署名は自己署名であり「行を書いたのが行の中の鍵」しか証明しない**ため、最終的な信頼境界は
+  `TRUSTED_GATEWAY_PUBKEYS`（現状 kasou の `GATEWAY_PUBLIC_KEY` のみ、将来は追記）であり、
+  許可リスト外の pubkey の行は署名が正しくても破棄される。同じフィルタは採用上限（4 件）適用の
+  **前**と、`merge_gateway_entries`（キャッシュ経由を含む最終境界）の両方で適用する。
 - **24h ローカルキャッシュ**: 取得結果を `app_data_dir/freenet-gateway-cache.json` に
   永続化し（プロセス内メモリコピーも併用）、24h 以内はキャッシュを優先する
   （L0 キャッシュ）。キャッシュの各エントリには `ts` / `sig` も保存し、**読み出し時にも
@@ -1171,12 +1175,12 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 
 - **住所録の優先順位（L0 → L1 → stale → kasou）**: **L0 ローカルキャッシュ（メモリ→ディスク、24h TTL）をまず同期で即参照**し、期限内ならネットワークを一切叩かない。無い/期限切れなら **L1 Supabase（800ms タイムアウト）**、失敗または検証後 0 件なら **stale キャッシュ**、キャッシュも無ければ **kasou のみ**。**失敗はキャッシュしない**（次の機会に再取得）。HTTP クライアントはプロセス共有で `Accept-Encoding: gzip` を常時送信（reqwest の `gzip` feature で自動展開）、応答は 64 KiB 上限。
 - **起動をブロックしない取得**: ノード起動時は L0 キャッシュだけを同期で見て即座にゲートウェイ一覧を確定する。キャッシュ無し/期限切れなら stale キャッシュ（無ければ kasou のみ）で今回の起動を進め、**バックグラウンドで 1 回だけ** L1 Supabase の更新を走らせて L0 キャッシュへ永続化する。更新結果は次回接続（次回のノード起動試行）から使う。ユーザーを待たせない。
-- **順序（kasou は最後尾）**: `merge_gateway_entries` は **住所録のエントリ（最大 4 件）→ 最後尾に kasou** の順に並べる（kasou と同一 addr の住所録エントリは kasou に一本化、重複・不正エントリは除去、合計最大 **5 件**）。freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため **住所録に 3 件以上あると kasou はそのラウンドでは試されない** — 「アプリはオンラインなら常に自分を入口として宣言し、kasou は最後の助け役」という意図どおりの挙動。住所録が全滅なら kasou のみで従来どおり起動する。
+- **順序（kasou は最後尾）**: `merge_gateway_entries` は **住所録のエントリ（最大 4 件）→ 最後尾に kasou** の順に並べる（`TRUSTED_GATEWAY_PUBKEYS` に無い pubkey のエントリはここでも除外、kasou と同一 addr の住所録エントリは kasou に一本化、重複・不正エントリは除去、合計最大 **5 件**）。freenet の `maintenance_gateway_bootstrap` は先頭から **3 件同時**に接続を試み（`BASE_CONCURRENT_CONNECTIONS = 3`）、`select_bootstrap_gateway` は先頭の非除外を選ぶ。そのため **住所録に 3 件以上あると kasou はそのラウンドでは試されない** — 「アプリはオンラインなら常に自分を入口として宣言し、kasou は最後の助け役」という意図どおりの挙動。住所録が全滅なら kasou のみで従来どおり起動する。
 - **ハートビート（既定 ON・オンライン時のみ・5 分間隔維持）**: オンライン = ノードが loopback API に応答し、接続ピアが 1 以上（リングに参加済み）。オンラインの間は 5 分ごと（`HEARTBEAT_SECS = 300`）に **Supabase へ upsert**（`POST {REST}/gateways`）で **`reachable: true` の入口として自分を宣言**する（Worker フォールバックはしない：失敗は記録のみ）。オフライン（ノード未起動／ピア 0）、identity 無し、identity がロックされている（署名鍵がメモリに無い）間は送信せず、15 秒ごとにローカルで再確認してオンラインになったらすぐ宣言する（`HEARTBEAT_OFFLINE_RETRY_SECS`）。identity の Ed25519 公開鍵を `pubkey` にし、`ts` と署名を送る。**合言葉・秘密鍵・マスタシードは送らない**。失敗・成功は **状態が変わった時だけ** trace に 1 行（`gateway_announce_failed` / `gateway_announce_ok`）出し、UI には出ない。
 - **`addr` の決め方（届くか不明でも常に宣言）**: ノードが ObservedAddress で自分の公開 IPv4 を学習済みなら、その IPv4＋観測ポート（`NodeDiagnostics` の `listening_address`）。公開 IPv4 が得られない（プライベート／ループバック／IPv6 等）ときはそのティックを送らない。NAT 越しで実際には届かない `addr` でも「オンラインなら常に宣言」し、接続はハンドシェイク・合言葉ゲート（§11.2）で検証される。
 - **合言葉**: 入口が増えても同じ `join-gate` / `join-gate-credential` が全接続に効く（§11.2）。偽の入口は `JOIN_REFUSED` になるだけ。
 - **プライバシー**: 既定で ON。`pubkey`（= identity の Ed25519 公開鍵）、`addr`、タイムスタンプ、署名が Supabase に渡る。完全に止めたい場合は環境変数 `ENTEI_GATEWAY_DIRECTORY=off`（または空）を設定する（住所録機能を完全に無効化し kasou のみ）。
-- **kasou 全落ち時**: 公開ノード（`reachable: true` を宣言するオンライン端末や kasou/VPS など）の登録が残っていれば、端末はその入口へ接続できる。登録が無ければ kasou のみ＝接続不可（従来どおり）。
+- **kasou 全落ち時**: 住所録（Supabase）を引き続き使えるのは、**許可リストに載ったゲートウェイ**（現状は kasou のみ）の登録が生きている場合だけ。許可リスト外のオンライン端末は偽エントリ対策として接続先リストから破棄されるため、kasou が落ちて許可リストに追加のゲートウェイが無ければ接続不可（従来どおり）。将来、許可リストへ別ゲートウェイの公開鍵を追記すればその登録は使われる。
 
 #### kasou の入口自己申告（announcer）
 

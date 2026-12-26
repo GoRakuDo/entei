@@ -76,11 +76,15 @@ const GATEWAY_PUBLIC_KEY: &str =
 /// [`DIRECTORY_FETCH_LIMIT`] slots or reach freenet's `--gateway` list.
 const TRUSTED_GATEWAY_PUBKEYS: &[&str] = &[GATEWAY_PUBLIC_KEY];
 
+/// Whether `pubkey` appears in an allowlist of gateway keys (case-insensitive;
+/// canonical pubkeys are lowercase hex).
+fn is_in_allowlist(pubkey: &str, trusted: &[&str]) -> bool {
+    trusted.iter().any(|key| key.eq_ignore_ascii_case(pubkey))
+}
+
 /// Whether `pubkey` is one of the trusted gateway keys.
 fn is_trusted_gateway_pubkey(pubkey: &str) -> bool {
-    TRUSTED_GATEWAY_PUBKEYS
-        .iter()
-        .any(|trusted| trusted.eq_ignore_ascii_case(pubkey))
+    is_in_allowlist(pubkey, TRUSTED_GATEWAY_PUBKEYS)
 }
 
 /// `--gateway` entry in freenet's `ip:port,pubkey` format.
@@ -556,11 +560,7 @@ fn parse_supabase_gateway_list_with_allowlist(
                 sig: sig.to_string(),
             })
         })
-        .filter(|entry: &GatewayEntry| {
-            trusted
-                .iter()
-                .any(|key| key.eq_ignore_ascii_case(&entry.pubkey_hex))
-        })
+        .filter(|entry: &GatewayEntry| is_in_allowlist(&entry.pubkey_hex, trusted))
         .take(DIRECTORY_FETCH_LIMIT)
         .collect()
 }
@@ -2585,12 +2585,14 @@ mod tests {
         let pubkey = GATEWAY_PUBLIC_KEY.to_string();
 
         let discovered: Vec<(String, String)> = vec![
-            // Duplicate of kasou by address is dropped in favour of kasou.
-            (GATEWAY_ADDRESS.to_string(), "b".repeat(64)),
+            // Duplicate of kasou by address is dropped in favour of kasou (the
+            // pubkey is trusted, so only the address dedupe can drop this row).
+            (GATEWAY_ADDRESS.to_string(), pubkey.clone()),
             // Valid directory gateway.
             ("entei-fn2.gorakudo.org:33702".to_string(), pubkey.clone()),
-            // Duplicate by address (host case differs) is dropped.
-            ("ENTEI-FN2.gorakudo.org:33702".to_string(), "c".repeat(64)),
+            // Duplicate by address (host case differs) is dropped; the pubkey is
+            // trusted, so this only proves case-insensitive address dedupe.
+            ("ENTEI-FN2.gorakudo.org:33702".to_string(), pubkey.clone()),
             // Invalid entries are skipped, not fatal.
             ("not-a-host".to_string(), pubkey.clone()),
             ("10.0.0.2:33702".to_string(), "abc".to_string()),
@@ -2608,6 +2610,25 @@ mod tests {
                 format!("10.0.0.3:33702,{pubkey}"),
                 kasou.clone(),
             ]
+        );
+        // The duplicate rows used a trusted pubkey, so their absence is real
+        // address dedupe (including the case-insensitive host match), not the
+        // allowlist dropping them: each duplicated address appears exactly once.
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|entry| entry.starts_with(&format!("{GATEWAY_ADDRESS},")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|entry| entry
+                    .to_ascii_lowercase()
+                    .starts_with("entei-fn2.gorakudo.org"))
+                .count(),
+            1
         );
 
         // Cap: MAX - 1 discovered entries + kasou last = GATEWAY_LIST_MAX.
@@ -3063,7 +3084,9 @@ mod tests {
         assert_eq!(fields["cause"], "port_occupied_by_other_process");
         assert!(fields["detail"].as_str().unwrap().contains("another process"));
         assert_eq!(fields["error"], "Address already in use");
-        // The busy-port trace must never leak the client-API token.
+        // The busy-port trace must never leak the client-API token or the join
+        // gate: the real payload carries only the OS bind error string
+        // (`TcpListener::bind` on 127.0.0.1:7509), which has no secret path.
         let serialized = fields.to_string();
         if let Some(token) = node_auth_token() {
             assert!(!serialized.contains(token));
