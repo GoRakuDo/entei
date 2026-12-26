@@ -1274,6 +1274,18 @@ const IDENTITY_BACKUP_CONTRACT_WASM: &[u8] =
 #[cfg(test)]
 const IDENTITY_BACKUP_INITIAL_STATE: &[u8] = b"null";
 
+/// The bundled person bundle contract WASM (docs §10.16). ONE INSTANCE PER
+/// IDENTITY: `parameters` is the owner's 32-byte identity id, so the instance
+/// id is `base58(BLAKE3(code_hash ‖ parameters))` — the same per-identity shape
+/// as the profile, not a pinned key.
+#[cfg(entei_person_contract_wasm)]
+const PERSON_CONTRACT_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entei_person_contract.wasm"));
+
+/// Initial state of a person box instance: `null` = "this identity has not
+/// published a person box yet", which the contract reads as an empty state.
+const PERSON_INITIAL_STATE: &[u8] = b"null";
+
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
 
@@ -1925,6 +1937,10 @@ async fn run(
         // hosted once an identity exists; a fresh install simply skips it and the
         // next start (or the first profile save) picks it up.
         host_profile_contract(app, &mut executor).await;
+        // The person box is per identity as well (parameters = the 32-byte
+        // identity id), so it follows the same rule: host it once an identity
+        // file exists, skip on a fresh install.
+        host_person_contract(app, &mut executor).await;
     }
 
     let node_config = freenet::local_node::NodeConfig::new(config)
@@ -2199,6 +2215,30 @@ pub(crate) fn profile_contract_id(parameters: &[u8]) -> Option<String> {
     }
 }
 
+/// The person bundle contract instance id for a set of identity-id parameters,
+/// or `None` when the person WASM was not bundled at build time.
+///
+/// Same per-identity derivation as [`profile_contract_id`]: the instance id is
+/// `base58(BLAKE3(code_hash ‖ parameters))` with the owner's 32-byte identity id
+/// as `parameters`. It lives here because JavaScript has neither blake3 nor the
+/// code hash of the WASM this binary embeds.
+pub(crate) fn person_contract_id(parameters: &[u8]) -> Option<String> {
+    #[cfg(entei_person_contract_wasm)]
+    {
+        use freenet_stdlib::prelude::ContractCode;
+        let code = ContractCode::from(PERSON_CONTRACT_WASM.to_vec());
+        let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
+        Some(entei_freenet_person_contract::person_instance_id(
+            &hash, parameters,
+        ))
+    }
+    #[cfg(not(entei_person_contract_wasm))]
+    {
+        let _ = parameters;
+        None
+    }
+}
+
 /// The handle contract instance id for a canonical handle slug (`yosiakefas`),
 /// or `None` when the handle WASM was not bundled at build time.
 ///
@@ -2389,6 +2429,108 @@ async fn host_profile_contract(app: &AppHandle, executor: &mut freenet::local_no
             Err(error) => report(
                 app,
                 "profile_contract_probe_failed",
+                serde_json::json!({ "contract_id": instance_id, "error": error }),
+            ),
+        }
+    }
+}
+
+/// PUT this device's person bundle contract into the node unless it is already
+/// hosted.
+///
+/// Mirrors [`host_profile_contract`]: the instance id depends on `parameters`
+/// (the owner's 32-byte identity id), so it can only be derived once an
+/// identity file exists. The initial state is `null` ("nothing published
+/// yet"); the first signed whole-box update replaces it.
+async fn host_person_contract(app: &AppHandle, executor: &mut freenet::local_node::Executor) {
+    #[cfg(not(entei_person_contract_wasm))]
+    {
+        let _ = executor;
+        report(
+            app,
+            "person_contract_not_bundled",
+            serde_json::json!({
+                "reason": "entei_person_contract.wasm was absent at build time; see crates/entei-freenet-person-contract/wasm/README.md",
+            }),
+        );
+    }
+
+    #[cfg(entei_person_contract_wasm)]
+    {
+        let Some(author_id) = crate::freenet_identity::author_id_from_disk(app) else {
+            // No identity yet (fresh install, or a corrupt/unreadable file):
+            // there is nothing to host, and this is not a failure.
+            report(app, "person_contract_no_identity", serde_json::json!({}));
+            return;
+        };
+        let parameters = match entei_freenet_person_contract::base58_decode(&author_id) {
+            Some(bytes) if bytes.len() == IDENTITY_ID_LEN => bytes,
+            _ => {
+                report(
+                    app,
+                    "person_contract_author_id_invalid",
+                    serde_json::json!({ "author_id": author_id }),
+                );
+                return;
+            }
+        };
+        let Some(instance_id) = person_contract_id(&parameters) else {
+            report(app, "person_contract_not_bundled", serde_json::json!({}));
+            return;
+        };
+
+        match freenet::local_node::contract_is_hosted(executor, &instance_id).await {
+            Ok(true) => report(
+                app,
+                "person_contract_present",
+                serde_json::json!({ "contract_id": instance_id }),
+            ),
+            Ok(false) => {
+                match freenet::local_node::put_contract_with_params(
+                    executor,
+                    PERSON_CONTRACT_WASM.to_vec(),
+                    parameters,
+                    PERSON_INITIAL_STATE.to_vec(),
+                )
+                .await
+                {
+                    Ok(key) => {
+                        let hosted = key.id().to_string();
+                        report(
+                            app,
+                            "person_contract_put",
+                            serde_json::json!({
+                                "contract_id": hosted,
+                                "expected": instance_id,
+                                "wasm_bytes": PERSON_CONTRACT_WASM.len(),
+                            }),
+                        );
+                        if hosted != instance_id {
+                            report(
+                                app,
+                                "person_contract_key_mismatch",
+                                serde_json::json!({
+                                    "hosted": hosted,
+                                    "expected": instance_id,
+                                    "hint": "rebuild crates/entei-freenet-person-contract/wasm/entei_person_contract.wasm",
+                                }),
+                            );
+                        }
+                    }
+                    Err(error) => report(
+                        app,
+                        "person_contract_put_failed",
+                        serde_json::json!({
+                            "contract_id": instance_id,
+                            "error": error,
+                            "wasm_bytes": PERSON_CONTRACT_WASM.len(),
+                        }),
+                    ),
+                }
+            }
+            Err(error) => report(
+                app,
+                "person_contract_probe_failed",
                 serde_json::json!({ "contract_id": instance_id, "error": error }),
             ),
         }
@@ -4412,6 +4554,278 @@ mod tests {
             decode(after_replay.expect("GET must succeed")),
             Some(v2_a),
             "the stored backup must stay at version 2"
+        );
+    }
+
+    #[cfg(entei_person_contract_wasm)]
+    #[test]
+    fn the_person_wasm_is_a_raw_module_with_a_null_initial_state() {
+        assert!(
+            PERSON_CONTRACT_WASM.starts_with(b"\0asm"),
+            "the bundled person contract must start with the WASM magic"
+        );
+        // `null` is what the contract reads as "this identity has not published
+        // a person box yet".
+        assert_eq!(PERSON_INITIAL_STATE, b"null");
+    }
+
+    /// The app derives the person instance id itself (the web layer has no
+    /// blake3), so this checks it against the NODE's own derivation:
+    /// `base58(BLAKE3(code_hash ‖ identity_id))`. The frozen pins also catch a
+    /// committed WASM that drifted from its source.
+    #[cfg(entei_person_contract_wasm)]
+    #[test]
+    fn the_person_instance_id_matches_the_nodes_own_derivation() {
+        use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+
+        let parameters: Vec<u8> = (0u8..32).collect();
+        let derived = person_contract_id(&parameters).expect("the person WASM is bundled");
+
+        let code = ContractCode::from(PERSON_CONTRACT_WASM.to_vec());
+        let expected = ContractInstanceId::from_params_and_code(
+            Parameters::from(parameters.clone()),
+            code,
+        );
+        assert_eq!(
+            derived,
+            expected.to_string(),
+            "the app derives a different person instance id than the node"
+        );
+        // Frozen values over the committed WASM (wasm/README.md): they change
+        // only when the person WASM is rebuilt, and then every identity's box
+        // instance id moved.
+        assert_eq!(derived, "2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3");
+        let other = person_contract_id(&[0x33u8; IDENTITY_ID_LEN]).expect("bundled");
+        assert_eq!(other, "Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa");
+        assert_ne!(derived, other);
+    }
+
+    /// End-to-end proof for the person bundle contract (docs §10.16): a REAL
+    /// local-mode executor over a temp dir, the committed WASM and the
+    /// contract's own wasmtime validation — no mocks.
+    ///
+    /// publish(A, v1) → 別 identity(B) の上書き拒否 → A の v2 更新 → A の v1 replay
+    /// 拒否。One box per identity (parameters = identity id) is enforced by the
+    /// contract itself.
+    #[cfg(entei_person_contract_wasm)]
+    #[test]
+    fn puts_a_person_bundle_instance_then_rejects_a_foreign_identity_and_a_replay() {
+        use entei_freenet_person_contract::{identity_id_for_keys, PersonLikes, PersonProfile};
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+
+        const SEED_A: [u8; 32] = [0x5a; 32];
+        const SEED_B: [u8; 32] = [0x6b; 32];
+        let parameters_a = identity_id_for_keys(
+            &freenet_crypto::SigningKeySet::from_seed(
+                &SEED_A,
+                entei_freenet_person_contract::REQUIRED_ALGS,
+            )
+            .expect("seed A must derive")
+            .verifying_keys(),
+        )
+        .expect("identity id must derive")
+        .to_vec();
+        let instance_id = person_contract_id(&parameters_a).expect("the person WASM is bundled");
+
+        let profile = |name: &str| PersonProfile {
+            display_name: name.to_string(),
+            bio: String::new(),
+            avatar: None,
+            avatar_mime: String::new(),
+        };
+        let no_likes = || PersonLikes {
+            liked_post_ids: Vec::new(),
+        };
+
+        let v1_a = crate::freenet_identity::sign_person_bundle_with_seed(
+            &SEED_A,
+            "@yosiakefas",
+            "80351110224678912",
+            None,
+            profile("Yosia"),
+            no_likes(),
+            Vec::new(),
+            1,
+            1_730_000_000_001,
+        )
+        .expect("A must sign v1");
+        let v2_a = crate::freenet_identity::sign_person_bundle_with_seed(
+            &SEED_A,
+            "@yosiakefas",
+            "80351110224678912",
+            None,
+            profile("Yosia Renamed"),
+            no_likes(),
+            Vec::new(),
+            2,
+            1_730_000_000_002,
+        )
+        .expect("A must sign v2");
+        let v2_b = crate::freenet_identity::sign_person_bundle_with_seed(
+            &SEED_B,
+            "@intruder",
+            "",
+            None,
+            profile("Intruder"),
+            no_likes(),
+            Vec::new(),
+            2,
+            1_730_000_000_003,
+        )
+        .expect("B must sign");
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-person-e2e-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let outcome = tauri::async_runtime::block_on(async {
+            use freenet::local_node::{
+                get_contract_state, put_contract_with_params, update_contract,
+            };
+
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(NODE_PORT);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let mut executor =
+                freenet::local_node::Executor::from_config_local(std::sync::Arc::new(config))
+                    .await
+                    .expect("local executor must build");
+
+            let put = put_contract_with_params(
+                &mut executor,
+                PERSON_CONTRACT_WASM.to_vec(),
+                parameters_a.clone(),
+                PERSON_INITIAL_STATE.to_vec(),
+            )
+            .await;
+            let empty = get_contract_state(&mut executor, &instance_id).await;
+
+            let encode = |state: &entei_freenet_person_contract::PersonBundleState| {
+                serde_json::to_vec(state).expect("encodes")
+            };
+
+            let first = update_contract(
+                &mut executor,
+                PERSON_CONTRACT_WASM.to_vec(),
+                parameters_a.clone(),
+                encode(&v1_a),
+            )
+            .await;
+            let after_first = get_contract_state(&mut executor, &instance_id).await;
+
+            // Another identity cannot write into A's box: its signed pubkey
+            // does not derive parameters_a's identity id.
+            let intruder = update_contract(
+                &mut executor,
+                PERSON_CONTRACT_WASM.to_vec(),
+                parameters_a.clone(),
+                encode(&v2_b),
+            )
+            .await;
+            let after_intruder = get_contract_state(&mut executor, &instance_id).await;
+
+            let second = update_contract(
+                &mut executor,
+                PERSON_CONTRACT_WASM.to_vec(),
+                parameters_a.clone(),
+                encode(&v2_a),
+            )
+            .await;
+            let after_second = get_contract_state(&mut executor, &instance_id).await;
+
+            let replay = update_contract(
+                &mut executor,
+                PERSON_CONTRACT_WASM.to_vec(),
+                parameters_a.clone(),
+                encode(&v1_a),
+            )
+            .await;
+            let after_replay = get_contract_state(&mut executor, &instance_id).await;
+
+            (
+                put,
+                empty,
+                first,
+                after_first,
+                intruder,
+                after_intruder,
+                second,
+                after_second,
+                replay,
+                after_replay,
+            )
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (
+            put,
+            empty,
+            first,
+            after_first,
+            intruder,
+            after_intruder,
+            second,
+            after_second,
+            replay,
+            after_replay,
+        ) = outcome;
+
+        let decode = |bytes: Vec<u8>| -> Option<entei_freenet_person_contract::PersonBundleState> {
+            serde_json::from_slice(&bytes).expect("state must decode")
+        };
+
+        let key = put.expect("the parameterised PUT must succeed");
+        assert_eq!(key.id().to_string(), instance_id);
+        assert_eq!(
+            decode(empty.expect("GET must succeed")),
+            None,
+            "an unpublished person box must read back as empty"
+        );
+
+        first.expect("the first publish must be accepted");
+        assert_eq!(
+            decode(after_first.expect("GET must succeed")),
+            Some(v1_a.clone())
+        );
+
+        assert!(
+            intruder.is_err(),
+            "a different identity must not be able to write into this person box"
+        );
+        assert_eq!(
+            decode(after_intruder.expect("GET must succeed")),
+            Some(v1_a.clone()),
+            "the stored bundle must be untouched after the refused overwrite"
+        );
+
+        second.expect("the owner's newer bundle_version must be accepted");
+        assert_eq!(
+            decode(after_second.expect("GET must succeed")),
+            Some(v2_a.clone())
+        );
+
+        assert!(
+            replay.is_err(),
+            "a bundle_version 1 replay must be refused, got {replay:?}"
+        );
+        assert_eq!(
+            decode(after_replay.expect("GET must succeed")),
+            Some(v2_a),
+            "the stored bundle must stay at version 2"
         );
     }
 }

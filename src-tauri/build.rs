@@ -23,6 +23,12 @@ fn main() {
         "entei_identity_backup_contract_wasm",
         "freenet identity backup contract",
     );
+    embed_freenet_contract(
+        "entei_person_contract.wasm",
+        "crates/entei-freenet-person-contract/wasm/entei_person_contract.wasm",
+        "entei_person_contract_wasm",
+        "freenet person contract",
+    );
 
     // Load the Windows application manifest required by
     // tauri-plugin-window-controls: its native caption controls are layered

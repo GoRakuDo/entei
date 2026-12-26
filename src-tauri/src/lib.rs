@@ -231,6 +231,12 @@ pub fn run() {
             freenet_identity::freenet_identity_backup_sign,
             freenet_identity::freenet_identity_export_backup,
             freenet_identity::freenet_identity_import_backup,
+            // Person bundle contract (docs §10.16): one signed whole-person
+            // record per identity (backup + profile + likes + posts). Same
+            // split — instance id + signer here, the web layer sends the whole
+            // signed state over its one WebSocket client.
+            freenet_identity::freenet_person_instance_id,
+            freenet_identity::freenet_person_sign_bundle,
             // Local node diagnostics for the settings status row: online, peer
             // count, listening address, uptime (native-encoding probe).
             freenet_node::freenet_node_status,

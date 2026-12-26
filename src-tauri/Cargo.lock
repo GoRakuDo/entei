@@ -2021,6 +2021,7 @@ dependencies = [
  "entei-freenet-contract",
  "entei-freenet-handle-contract",
  "entei-freenet-identity-backup-contract",
+ "entei-freenet-person-contract",
  "entei-freenet-profile-contract",
  "freenet",
  "freenet-crypto",
@@ -2071,6 +2072,16 @@ dependencies = [
 
 [[package]]
 name = "entei-freenet-identity-backup-contract"
+version = "0.1.0"
+dependencies = [
+ "freenet-crypto",
+ "freenet-stdlib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "entei-freenet-person-contract"
 version = "0.1.0"
 dependencies = [
  "freenet-crypto",
@@ -2398,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "freenet"
-version = "0.2.178"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -2455,6 +2466,7 @@ dependencies = [
  "parking_lot",
  "pav_regression",
  "pin-project",
+ "psl",
  "rand 0.10.3",
  "rand 0.9.5",
  "rand_core 0.10.1",
@@ -5868,6 +5880,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "psl"
+version = "2.1.284"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
+dependencies = [
+ "psl-types",
 ]
 
 [[package]]

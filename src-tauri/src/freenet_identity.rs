@@ -73,6 +73,10 @@ use entei_freenet_identity_backup_contract::{
     identity_backup_state_payload, IdentityBackupState,
     IDENTITY_BACKUP_DOMAIN as IDENTITY_BACKUP_SIGN_DOMAIN,
 };
+use entei_freenet_person_contract::{
+    bundle_fields_are_valid, bundle_is_valid, bundle_signing_payload, BundlePost, PersonBundleState,
+    PersonLikes, PersonProfile, BUNDLE_DOMAIN as PERSON_BUNDLE_DOMAIN,
+};
 
 /// App-data subdirectory holding the identity file.
 const IDENTITY_DIR: &str = "freenet-identity";
@@ -532,6 +536,19 @@ fn profile_contract_id_for_author(author_id: &str) -> Option<String> {
         return None;
     }
     crate::freenet_node::profile_contract_id(&parameters)
+}
+
+/// The person bundle contract instance id for a base58 identity id, or `None`
+/// when the id is not 32 base58-decoded bytes or the person WASM was not bundled.
+///
+/// Same per-identity derivation as [`profile_contract_id_for_author`]: the
+/// parameters are the owner's 32-byte identity id.
+fn person_contract_id_for_author(author_id: &str) -> Option<String> {
+    let parameters = base58_decode(author_id)?;
+    if parameters.len() != entei_freenet_person_contract::PARAMETERS_LEN {
+        return None;
+    }
+    crate::freenet_node::person_contract_id(&parameters)
 }
 
 /// Write the identity file atomically: temp file in the same directory, then
@@ -1064,6 +1081,67 @@ pub(crate) fn sign_identity_backup_with_seed(
 }
 
 /* ------------------------------------------------------------------------ */
+/* Person bundle contract signing (docs §10.16)                             */
+/* ------------------------------------------------------------------------ */
+
+/// Sign one whole person box with the currently unlocked seed.
+///
+/// The payload comes from
+/// `entei_freenet_person_contract::bundle_signing_payload` and the caps/binding
+/// are checked with `bundle_fields_are_valid` — the same two functions the
+/// contract verifies with, so this signer cannot produce a record the network
+/// refuses. The signature covers the WHOLE box (all sections plus
+/// `bundle_version` and `updated_at`); `pubkey` is set from the signer's own
+/// verifying key set and is deliberately not part of the payload.
+///
+/// Over-cap or malformed input is an error, never a truncation: the caller
+/// decides what to drop, because silently shrinking a signed field would publish
+/// something the user did not write.
+pub(crate) fn sign_person_bundle_with_seed(
+    seed: &[u8; SEED_LEN],
+    handle: &str,
+    discord_id: &str,
+    identity_backup: Option<&str>,
+    profile: PersonProfile,
+    likes: PersonLikes,
+    posts: Vec<BundlePost>,
+    bundle_version: u64,
+    updated_at: u64,
+) -> Result<PersonBundleState, String> {
+    let keys = keyset_from_seed(seed)?;
+    let verifying = keys.verifying_keys();
+    let identity_id =
+        identity_id_for_keys(&verifying).ok_or_else(|| "identity id derivation failed".to_string())?;
+    let mut state = PersonBundleState {
+        bundle_version,
+        updated_at,
+        handle: handle.to_string(),
+        discord_id: discord_id.to_string(),
+        identity_backup: identity_backup.map(|value| value.to_string()),
+        profile,
+        likes,
+        posts,
+        pubkey: hex_encode(&verifying.to_bytes()),
+        sig: String::new(),
+    };
+    if !bundle_fields_are_valid(&state, &identity_id) {
+        return Err(
+            "person bundle is out of bounds (see the MAX_* caps in the person contract)"
+                .to_string(),
+        );
+    }
+    let payload = bundle_signing_payload(&state);
+    let sig = keys
+        .sign(PERSON_BUNDLE_DOMAIN, &payload)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    state.sig = hex_encode(&sig.to_bytes());
+    if !bundle_is_valid(&state, &identity_id) {
+        return Err("signed person bundle failed contract validation".to_string());
+    }
+    Ok(state)
+}
+
+/* ------------------------------------------------------------------------ */
 /* IPC commands                                                              */
 /* ------------------------------------------------------------------------ */
 
@@ -1370,6 +1448,57 @@ pub fn freenet_identity_backup_sign(
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     sign_identity_backup_with_seed(seed, &discord_id, &blob, version, updated_at)
+}
+
+/* ------------------------------------------------------------------------ */
+/* Person bundle contract IPC (docs §10.16)                                  */
+/* ------------------------------------------------------------------------ */
+
+/// The person bundle contract instance id for a base58 identity id.
+///
+/// Exists for the same reason as `freenet_profile_contract_id`: the derivation
+/// is `base58(BLAKE3(code_hash ‖ identity_id))` and the code hash belongs to
+/// the WASM this binary embeds, which JavaScript cannot compute.
+#[tauri::command]
+pub fn freenet_person_instance_id(author_id: String) -> Result<String, String> {
+    person_contract_id_for_author(&author_id)
+        .ok_or_else(|| "person contract id unavailable".to_string())
+}
+
+/// Sign the whole person box this device wants to publish (docs §10.16).
+///
+/// **Signs only.** The signed state is returned to the web layer, which sends it
+/// to the person contract over its own WebSocket client — the same split as the
+/// profile/handle/backup contracts. A locked identity is an error here.
+///
+/// `profile` (`display_name`, `bio`, `avatar`, `avatar_mime`), `likes`
+/// (`liked_post_ids`) and `posts` (`BundlePost[]`) are deserialized into the
+/// contract crate's own wire structs, so the JS shape and the signed state can
+/// never drift apart.
+#[tauri::command]
+pub fn freenet_person_sign_bundle(
+    handle: String,
+    discord_id: String,
+    identity_backup: Option<String>,
+    profile: PersonProfile,
+    likes: PersonLikes,
+    posts: Vec<BundlePost>,
+    bundle_version: u64,
+    updated_at: u64,
+) -> Result<PersonBundleState, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    sign_person_bundle_with_seed(
+        seed,
+        &handle,
+        &discord_id,
+        identity_backup.as_deref(),
+        profile,
+        likes,
+        posts,
+        bundle_version,
+        updated_at,
+    )
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2040,6 +2169,223 @@ mod tests {
         assert!(decode_identity_backup("not base64!!", "pw").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /* -------------------------------------------------------------------- */
+    /* Person bundle signing (docs §10.16)                                   */
+    /* -------------------------------------------------------------------- */
+
+    fn person_profile() -> PersonProfile {
+        PersonProfile {
+            display_name: "Yosia".to_string(),
+            bio: "learning Japanese".to_string(),
+            avatar: None,
+            avatar_mime: String::new(),
+        }
+    }
+
+    fn bundle_post_from(post: &EnteiPost) -> BundlePost {
+        BundlePost {
+            id: post.id.clone(),
+            author: post.author.clone(),
+            handle: post.handle.clone(),
+            message: post.message.clone(),
+            created_at: post.created_at,
+            parent: post.parent.clone(),
+            pubkey: post.pubkey.clone(),
+            sig: post.sig.clone(),
+        }
+    }
+
+    fn person_posts() -> Vec<BundlePost> {
+        let post = sign_post_with_seed(&SEED, 1_730_000_000_000, "@yosia", "hello box", None)
+            .expect("post must sign");
+        let reply =
+            sign_post_with_seed(&SEED, 1_730_000_000_001, "@yosia", "reply", Some(&post.id))
+                .expect("reply must sign");
+        vec![bundle_post_from(&post), bundle_post_from(&reply)]
+    }
+
+    fn person_likes() -> PersonLikes {
+        PersonLikes {
+            liked_post_ids: vec![format!("{:064x}", 1), format!("{:064x}", 2)],
+        }
+    }
+
+    #[test]
+    fn a_signed_person_bundle_passes_the_contracts_own_checks() {
+        let state = sign_person_bundle_with_seed(
+            &SEED,
+            "@yosia",
+            DISCORD_ID,
+            Some(BACKUP_BLOB),
+            person_profile(),
+            person_likes(),
+            person_posts(),
+            3,
+            1_730_000_000_000,
+        )
+        .expect("bundle must sign");
+        assert_eq!(state.bundle_version, 3);
+        assert_eq!(state.updated_at, 1_730_000_000_000);
+        assert_eq!(state.handle, "@yosia");
+        assert_eq!(state.discord_id, DISCORD_ID);
+        assert!(!state.sig.is_empty());
+        assert_eq!(
+            state.pubkey,
+            hex_encode(&keyset_from_seed(&SEED).unwrap().verifying_keys().to_bytes())
+        );
+        // The contract's own verifier accepts it — the whole point of sharing
+        // `bundle_signing_payload` between signer and verifier.
+        assert!(bundle_is_valid(&state, &identity_id()));
+        // …and it is bound to THIS identity, not to any other.
+        assert!(!bundle_is_valid(&state, &[0x11u8; 32]));
+        // Ed25519 is deterministic, so re-signing the same input is identical.
+        let again = sign_person_bundle_with_seed(
+            &SEED,
+            "@yosia",
+            DISCORD_ID,
+            Some(BACKUP_BLOB),
+            person_profile(),
+            person_likes(),
+            person_posts(),
+            3,
+            1_730_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(again.sig, state.sig);
+    }
+
+    #[test]
+    fn editing_a_signed_person_bundle_breaks_the_signature() {
+        let state = sign_person_bundle_with_seed(
+            &SEED,
+            "@yosia",
+            DISCORD_ID,
+            Some(BACKUP_BLOB),
+            person_profile(),
+            person_likes(),
+            person_posts(),
+            1,
+            1,
+        )
+        .unwrap();
+        // Every section is under the one whole-box signature.
+        let mut tampered = state.clone();
+        tampered.profile.display_name = "Impostor".to_string();
+        assert!(!bundle_is_valid(&tampered, &identity_id()));
+        let mut likes = state.clone();
+        likes.likes.liked_post_ids.pop();
+        assert!(!bundle_is_valid(&likes, &identity_id()));
+        let mut posts = state.clone();
+        posts.posts.pop();
+        assert!(!bundle_is_valid(&posts, &identity_id()));
+        let mut version = state.clone();
+        version.bundle_version += 1;
+        assert!(!bundle_is_valid(&version, &identity_id()));
+        let mut backup = state;
+        backup.identity_backup = Some("c2Vjb25kIGJsb2I=".to_string());
+        assert!(!bundle_is_valid(&backup, &identity_id()));
+    }
+
+    #[test]
+    fn signing_a_person_bundle_refuses_over_cap_or_malformed_fields() {
+        let sign = |handle: &str,
+                    discord_id: &str,
+                    backup: Option<&str>,
+                    profile: PersonProfile,
+                    likes: PersonLikes,
+                    bundle_version: u64| {
+            sign_person_bundle_with_seed(
+                &SEED,
+                handle,
+                discord_id,
+                backup,
+                profile,
+                likes,
+                Vec::new(),
+                bundle_version,
+                1,
+            )
+        };
+        // bundle_version 0 is not a revision.
+        assert!(sign("@yosia", "", None, person_profile(), person_likes(), 0).is_err());
+        // An empty handle is not a person box.
+        assert!(sign("  ", "", None, person_profile(), person_likes(), 1).is_err());
+        // A 361-byte bio is one past the contract's cap.
+        let over_bio = PersonProfile {
+            bio: "b".repeat(entei_freenet_person_contract::MAX_BIO_BYTES + 1),
+            ..person_profile()
+        };
+        assert!(sign("@yosia", "", None, over_bio, person_likes(), 1).is_err());
+        // Likes must be strictly ascending (sorted + unique).
+        let unsorted = PersonLikes {
+            liked_post_ids: vec![format!("{:064x}", 2), format!("{:064x}", 1)],
+        };
+        assert!(sign("@yosia", "", None, person_profile(), unsorted, 1).is_err());
+        let duplicate = PersonLikes {
+            liked_post_ids: vec![format!("{:064x}", 1), format!("{:064x}", 1)],
+        };
+        assert!(sign("@yosia", "", None, person_profile(), duplicate, 1).is_err());
+        // An empty backup string is not "no backup" (that is None).
+        assert!(sign("@yosia", "", Some(""), person_profile(), person_likes(), 1).is_err());
+        // A stale avatar mime with no avatar is refused.
+        let stale_mime = PersonProfile {
+            avatar_mime: "image/webp".to_string(),
+            ..person_profile()
+        };
+        assert!(sign("@yosia", "", None, stale_mime, person_likes(), 1).is_err());
+        // An over-cap Discord id.
+        assert!(
+            sign(
+                "@yosia",
+                &"9".repeat(entei_freenet_person_contract::MAX_DISCORD_ID_BYTES + 1),
+                None,
+                person_profile(),
+                person_likes(),
+                1
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn person_sign_command_refuses_a_locked_identity() {
+        *lock_slot() = None;
+        assert_eq!(
+            freenet_person_sign_bundle(
+                "@yosia".to_string(),
+                DISCORD_ID.to_string(),
+                Some(BACKUP_BLOB.to_string()),
+                person_profile(),
+                person_likes(),
+                Vec::new(),
+                1,
+                1,
+            )
+            .unwrap_err(),
+            "identity locked"
+        );
+    }
+
+    #[test]
+    fn the_person_instance_id_is_derived_from_the_identity_id() {
+        let author_id = public_identity(&SEED).unwrap().0;
+        // Deliberately NOT `#[cfg(entei_person_contract_wasm)]`: a build without
+        // the embedded WASM must fail here loudly rather than pass vacuously.
+        let id = freenet_person_instance_id(author_id)
+            .expect("the person contract WASM must be embedded — see crates/entei-freenet-person-contract/wasm/README.md");
+        assert!((43..=44).contains(&id.len()));
+        // A different identity is a different instance (one box per identity).
+        let other = public_identity(&[0x11; SEED_LEN]).unwrap().0;
+        assert_ne!(id, freenet_person_instance_id(other).unwrap());
+        // A malformed identity id (not base58, or not 32 bytes) has no instance.
+        for bad in ["", "1", "not base58!!", &"1".repeat(44)] {
+            assert!(
+                freenet_person_instance_id(bad.to_string()).is_err(),
+                "{bad:?} must not derive an instance id"
+            );
+        }
     }
 
     /// Silent startup auto-unlock, pinned through the pure helper: a stored

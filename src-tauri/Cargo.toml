@@ -118,6 +118,16 @@ entei-freenet-handle-contract = { path = "../crates/entei-freenet-handle-contrac
 # `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
 # linking two contracts with the ABI enabled fails with `LNK2005`.
 entei-freenet-identity-backup-contract = { path = "../crates/entei-freenet-identity-backup-contract", default-features = false }
+# The person bundle contract (docs §10.16): one signed whole-person record per
+# identity (encrypted backup + profile + likes + posts), replaced as a whole
+# under one monotonic `bundle_version`. Same split as the other contracts — the
+# app signs / derives the instance id here and the web layer sends the update
+# over its one WS client.
+#
+# `default-features = false` for the same reason as the other contracts: the
+# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
+# linking two contracts with the ABI enabled fails with `LNK2005`.
+entei-freenet-person-contract = { path = "../crates/entei-freenet-person-contract", default-features = false }
 
 # Contract/state types for the embedded contracts: `freenet_node.rs` needs them
 # to PUT the bundled WASM, to derive the profile instance id from the embedded
