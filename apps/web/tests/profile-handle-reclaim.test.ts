@@ -22,6 +22,8 @@ import {
 import { setLocalProfileNameAndUsername } from '@/features/player/profile/profile-store';
 import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
 
+const AUTO_ID = '20261226.000123';
+
 const SELF = 'SELF_OWNER';
 const OTHER = 'OTHER_OWNER';
 const HANDLE = 'yosiakefas';
@@ -175,6 +177,41 @@ describe('reclaimProfileHandle', () => {
     expect(result).toBe('skipped');
     expect(claim).not.toHaveBeenCalled();
     expect(traced('handle_reclaim_skipped')).toBe(true);
+  });
+
+  it('skips an automatic profile ID — it is never registered in the handle contract', async () => {
+    const ownershipOf = vi.fn(async () => null);
+    const claim = vi.fn(async (handle: string) => ({
+      status: 'claimed' as const,
+      owner: SELF,
+      state: { handle } as never,
+    }));
+
+    const result = await reclaimProfileHandle(
+      fakeDeps({ readUsername: () => AUTO_ID, ownershipOf, claim }),
+    );
+
+    expect(result).toBe('skipped');
+    expect(ownershipOf).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(
+      getTraceRecent().some(
+        (entry) =>
+          entry.event === 'handle_reclaim_skipped' && entry.data?.reason === 'auto-id',
+      ),
+    ).toBe(true);
+  });
+
+  it('still reclaims a non-automatic existing username', async () => {
+    const claim = vi.fn(async (handle: string) => ({
+      status: 'claimed' as const,
+      owner: SELF,
+      state: { handle } as never,
+    }));
+    expect(
+      await reclaimProfileHandle(fakeDeps({ readUsername: () => 'yosiakefas', claim })),
+    ).toBe('claimed');
+    expect(claim).toHaveBeenCalledWith('yosiakefas');
   });
 
   it('stays fail-soft when the claim throws or fails', async () => {

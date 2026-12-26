@@ -564,6 +564,7 @@ export const ja: Dictionary = {
     nameLabel: '名前',
     usernameLabel: 'ユーザー名',
     usernameHelp: '@から始まる半角英数字・_・. のユーザー名（24バイト以内）。',
+    usernameReadonlyHelp: 'ID はアカウント登録時に自動で決まります。変更はできません。',
     usernameErrorEmpty: 'ユーザー名を入力してください',
     usernameErrorInvalid: 'ユーザー名は半角英数字・_・.で24バイト以内にしてください',
     usernameErrorTaken: 'ユーザー名は既に使用されています',

@@ -15,6 +15,22 @@
 
 export const DISCORD_USER_ID_STORAGE_KEY = 'entei.discord.user-id.v1';
 
+/**
+ * Discord user id of the Discord OAuth application owner (Yosia).
+ *
+ * The owner is the Discord account that owns the Entei Discord OAuth app. When
+ * the OAuth sign-in user id matches this constant, the profile ID input stays
+ * editable and the owner-only handle claim is allowed; every other user gets a
+ * locked automatic profile ID.
+ */
+export const OWNER_DISCORD_USER_ID = '209310690643673088';
+
+/** True when `id` is the Discord OAuth application owner. */
+export function isOwnerDiscordUserId(id: string | null | undefined): boolean {
+  if (id === null || id === undefined) return false;
+  return normalizeDiscordUserId(id) === OWNER_DISCORD_USER_ID;
+}
+
 /** Contract cap on a canonical Discord id (`MAX_DISCORD_ID_BYTES`). */
 export const DISCORD_ID_MAX_BYTES = 32;
 

@@ -62,6 +62,7 @@ import {
 import type { Locale } from '@i18n/types';
 import {
   PROFILE_CHANGED_EVENT,
+  deriveAutoProfileUsername,
   isPlaceholderProfileName,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
@@ -86,7 +87,6 @@ import {
   createReplyDb,
   createTimelineComment,
   createTimelinePost,
-  deriveHandle,
   formatMetricCount,
   formatRelativeTime,
   loadTimelineState,
@@ -538,7 +538,10 @@ export default function TimelineFeed({
     const profile = readLocalProfile();
     setAuthor({
       name: profile.name,
-      handle: profile.username.length > 0 ? `@${profile.username}` : deriveHandle(profile.name),
+      handle:
+        profile.username.length > 0
+          ? `@${profile.username}`
+          : `@${deriveAutoProfileUsername()}`,
       avatar: profile.avatar,
     });
 
@@ -651,7 +654,7 @@ export default function TimelineFeed({
               handle:
                 profile.username.length > 0
                   ? `@${profile.username}`
-                  : deriveHandle(profile.name),
+                  : `@${deriveAutoProfileUsername()}`,
               avatar: profile.avatar,
             },
       );

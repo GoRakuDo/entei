@@ -24,17 +24,18 @@
  *                                       → red label `nicknameRequired`
  *       · password shorter than 8 chars → red label `passwordTooShort`
  *       · password empty (restore)      → red label `passwordEmpty`
- *       · username held by another identity → red label `usernameTaken`
- *       · the taken check is a REAL claim read (`fetchHandleOwnership`), not a
- *         mock constant; a node that cannot be reached is fail-soft (allowed
- *         through) and the contract itself refuses the claim on submit
+ *   - the username input is prefilled with the automatic profile ID
+ *     (`YYYYMMDD.NNNNNN`) and locked (readOnly) for general users (no claim);
+ *     only the Discord OAuth app owner (OWNER_DISCORD_USER_ID) gets an
+ *     editable input and the handle contract claim flow
+ *     (docs/FREENET_ACTIVITY_AND_DECAY.md §4)
  *   - the fresh-device backup probe is THREE-WAY (`probeIdentityBackup`):
  *       found → Welcome back (cloud restore), missing → new account,
  *       failed (offline / timeout) → a retry step (`backup-failed`) offering
  *       "try again" and "continue without a backup". A transient failure is
  *       never read as "no backup" (that would mint a second identity).
- *   - an identity already created by a failed attempt (handle `taken` race) is
- *     reused on the next submit instead of calling create again.
+ *   - an identity already created by a failed attempt is reused on the next
+ *     submit instead of calling create again.
  *   - after unlock/restore the account profile mirror is awaited with a bounded
  *     timeout; when it lands nowhere and this device has no real local profile
  *     either, the reader stays on the step (submit retryable) instead of
@@ -61,13 +62,16 @@ import {
   unlockFreenetIdentity,
   type FreenetIdentityStatus,
 } from '@/features/timeline/freenet-identity';
-import { readDiscordUserId, saveDiscordUserId } from '@/features/onboarding/discord-user-id';
+import {
+  isOwnerDiscordUserId,
+  readDiscordUserId,
+  saveDiscordUserId,
+} from '@/features/onboarding/discord-user-id';
 import {
   publishStoredIdentityBackup,
   restoreIdentityFromBackup,
 } from '@/features/timeline/freenet-identity-backup-runtime';
 import {
-  IDENTITY_HANDLE_STORAGE_KEY,
   pinIdentityHandle,
   updateIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
@@ -77,19 +81,19 @@ import {
   fetchHandleOwnership,
 } from '@/features/timeline/freenet-handle-runtime';
 import {
-  PROFILE_STORAGE_KEY,
-  createInitialProfile,
-  deriveProfileUsername,
-  hasUnpublishedLocalProfileChanges,
+  deriveAutoProfileUsername,
+  isAutoProfileId,
   isPlaceholderProfileName,
-  localAvatarEditedAt,
   normalizeProfileUsername,
   readLocalProfile,
-  restoreLocalProfile,
+  reserveAutoProfileUsername,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
-  type LocalProfile,
 } from '@/features/player/profile/profile-store';
+import {
+  FREENET_HANDLE_MAX_BYTES,
+  canonicalizeHandle,
+} from '@/features/timeline/freenet-handle';
 import {
   hydrateLocalProfileFromFreenet,
   publishLocalProfileToFreenet,
@@ -98,10 +102,6 @@ import {
   syncOwnPersonBundle,
 } from '@/features/timeline/person-bundle-runtime';
 import { shareLocalAvatar } from '@/features/timeline/freenet-avatar';
-import {
-  FREENET_HANDLE_MAX_BYTES,
-  canonicalizeHandle,
-} from '@/features/timeline/freenet-handle';
 import { readAvatarFileDataUrl } from '@/features/player/profile/avatar-file';
 import { getDictionary } from '@i18n/index';
 import type { Dictionary, Locale } from '@i18n/types';
@@ -130,61 +130,6 @@ const MIN_PASSWORD_LENGTH = 8;
  * reader has already been asked to retry or has moved on.
  */
 const PROFILE_SYNC_TIMEOUT_MS = 10_000;
-
-/**
- * Snapshot of the two local writes a create attempt makes before the handle
- * claim settles (profile row + pinned handle). Restored verbatim when the
- * claim loses the race (`taken`), so another identity's handle never stays
- * pinned locally and the reader's previous profile is not clobbered.
- */
-interface LocalProfileWriteSnapshot {
-  /** Whether a profile was already persisted BEFORE the attempt. */
-  stored: boolean;
-  profile: LocalProfile;
-  /** Unpublished-edits marker before the attempt. */
-  dirty: boolean;
-  /** Last local avatar edit timestamp before the attempt. */
-  avatarEditedAt: number;
-  handleStorage: string | null;
-}
-
-/**
- * Capture the rollback target WITHOUT writing: an already stored profile is
- * read as-is (valid JSON is not rewritten), and with nothing stored yet the
- * target is the empty initial profile (never materialized by reading it).
- */
-function snapshotLocalProfileWrite(): LocalProfileWriteSnapshot {
-  let stored = false;
-  try {
-    stored = localStorage.getItem(PROFILE_STORAGE_KEY) !== null;
-  } catch {
-    stored = false;
-  }
-  return {
-    stored,
-    profile: stored ? readLocalProfile() : createInitialProfile(),
-    dirty: hasUnpublishedLocalProfileChanges(),
-    avatarEditedAt: localAvatarEditedAt(),
-    handleStorage: readIdentityHandleStorage(),
-  };
-}
-
-function readIdentityHandleStorage(): string | null {
-  try {
-    return localStorage.getItem(IDENTITY_HANDLE_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function restoreIdentityHandleStorage(value: string | null): void {
-  try {
-    if (value === null) localStorage.removeItem(IDENTITY_HANDLE_STORAGE_KEY);
-    else localStorage.setItem(IDENTITY_HANDLE_STORAGE_KEY, value);
-  } catch {
-    // Storage unavailable: nothing was persisted, so there is nothing to roll back.
-  }
-}
 
 /** Resolve `fallback` when `promise` does not settle within `ms`. */
 function withTimeout<T>(promise: Promise<T>, fallback: T, ms: number): Promise<T> {
@@ -327,7 +272,14 @@ export function OnboardingApp({
    */
   const cloudRestoreOwnerRef = useRef<string | null>(null);
   const [nickname, setNickname] = useState('');
+  /** Profile ID input (auto ID for general users, editable for the owner). */
   const [username, setUsername] = useState('');
+  /** True when the profile ID input is locked to the automatic ID. */
+  const [usernameLocked, setUsernameLocked] = useState(true);
+  /** True when the signed-in Discord user is the Discord OAuth app owner. */
+  const [accountOwner, setAccountOwner] = useState(false);
+  /** Display-only handle on the restore step. */
+  const [restoreHandle, setRestoreHandle] = useState('');
   const [password, setPassword] = useState('');
   /** Mock-only password visibility toggle (mirrors the API-key field pattern). */
   const [passwordRevealed, setPasswordRevealed] = useState(false);
@@ -428,10 +380,25 @@ export function OnboardingApp({
     setAccountProcessing(false);
     setCloudRestore(fromBackup);
     if (profile !== null) {
-      setUsername(profile.username);
+      setRestoreHandle(profile.username);
       setNickname(profile.globalName ?? profile.username);
       setAvatarSrc(localAvatarSrc(profile.avatarPath));
       setDiscordAvatarPath(profile.avatarPath);
+    } else {
+      setRestoreHandle('');
+    }
+    // Owner check: the Discord OAuth application owner (Yosia) keeps an
+    // editable/claimable profile ID; everyone else gets the locked automatic ID.
+    const owner = isOwnerDiscordUserId(profile?.id ?? readDiscordUserId());
+    setAccountOwner(owner);
+    if (next === 'new') {
+      if (owner) {
+        setUsername(profile?.username ?? '');
+        setUsernameLocked(false);
+      } else {
+        setUsername(reserveAutoProfileUsername());
+        setUsernameLocked(true);
+      }
     }
     setMode(next);
     setStep(next === 'restore' ? 'restore' : 'account');
@@ -556,52 +523,25 @@ export function OnboardingApp({
    * a failure shows a toast and stays on the step. Only a plain browser keeps
    * the original mock advance (no identity runtime there).
    *
-   * `prepareProfile` runs BEFORE the identity call, for BOTH steps:
-   * - account: the signed timeline handle is fixed to the identity on first
-   *   publish (`freenet-identity-handle.ts`), so the profile must already carry
-   *   the name AND username the reader chose or they are silently lost — leaving
-   *   every later post attributed to the random placeholder profile name. It
-   *   returns the saved pair so the pin below uses exactly what was saved.
-   * - restore: only the Discord avatar is saved (the existing profile name and
-   *   username are kept — the reader is coming back, not naming a new account),
-   *   and it is saved before the unlock so a failed password does not lose it.
-   * Both are awaited because the avatar is read from disk into a data URL.
-   *
-   * Order on `create` (a new account):
-   *   1. **taken pre-check** (`fetchHandleOwnership`) — BEFORE any disk write:
-   *      a handle held by another identity stops here with the `taken` label, so
-   *      neither the profile row nor the avatar is touched and no key material
-   *      exists yet;
-   *   2. **snapshot** of the local profile + pinned handle (rollback target);
-   *   3. `prepareProfile()` — the chosen display name AND username are saved so
-   *      the pin below writes exactly what the reader sees;
-   *   4. **key material**: `createFreenetIdentity`, or the identity an earlier
-   *      failed attempt already created (reused; unlocked with the password if
-   *      it is locked);
-   *   5. **claim** (`claimFreenetHandle`) of the handle that was saved — signing
-   *      needs the seed step 4 created. `taken` here rolls the snapshot back
-   *      (local profile + handle pin) before showing the `taken` label;
-   *   6. `pinIdentityHandle` — only AFTER the claim settled, so a failed claim
-   *      never leaves another identity's handle pinned to this one.
-   * Steps 1 and 5 use the SAME value: the canonical handle the profile will
-   * actually hold (`handleToClaim`, already canonicalised by the caller and
-   * written as `saved.username`; `saved.username` is preferred at step 5 when
-   * present). A reader who types no username therefore still claims their
-   * `@handle` — otherwise the name they post under would stay unclaimed for
-   * anyone else to take first.
-   *
-   * A pre-check that cannot reach the node is fail-soft (it proceeds); the
-   * contract refuses a conflicting claim either way, and an unreachable node
-   * must not trap the reader in onboarding.
+   * General users get the locked automatic profile ID (`YYYYMMDD.000001`,
+   * docs/FREENET_ACTIVITY_AND_DECAY.md §4): no taken check and no claim. The
+   * Discord OAuth app owner (constant discord id) may edit the ID and use the
+   * existing handle contract claim flow (taken check + claim).
+   * Existing users keep their username (restore only saves the Discord avatar
+   * before unlocking; hydration mirrors the account profile).
    */
   const submitIdentity = (
     kind: 'create' | 'unlock',
-    prepareProfile?: () =>
-      | SavedProfileIdentity
-      | null
-      | void
-      | Promise<SavedProfileIdentity | null | void>,
-    handleToClaim?: string,
+    options: {
+      prepareProfile?: () =>
+        | SavedProfileIdentity
+        | null
+        | void
+        | Promise<SavedProfileIdentity | null | void>;
+      handle?: string;
+      /** Owner-only: check ownership and claim the handle in the contract. */
+      claim?: boolean;
+    } = {},
   ) => {
     if (!identityRuntimeAvailable()) return false;
     // A second press while the first is still in flight is a duplicate submit,
@@ -613,38 +553,23 @@ export function OnboardingApp({
     let unlockingExisting = false;
     void (async () => {
       try {
-        const precheckHandle = handleToClaim ?? '';
-        if (kind === 'create' && precheckHandle.length > 0) {
-          // 1. Pre-check BEFORE the profile write. `null` (node unreachable,
-          //    not hosted, unclaimed) is "unknown / free" and falls through.
-          const holder = await fetchHandleOwnership(precheckHandle);
-          const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
-          if (holder !== null && holder.claimed && holder.owner !== self) {
-            setFieldError('username');
-            setErrorKind('taken');
-            return;
-          }
-        }
-        // 2. Snapshot the local state a create attempt may write, so a claim
-        //    that loses the race can be rolled back exactly.
-        const snapshot: LocalProfileWriteSnapshot | null =
-          kind === 'create' ? snapshotLocalProfileWrite() : null;
-        // 3. Only now does anything touch the disk.
-        const prepared = await prepareProfile?.();
-        const saved = prepared ?? null;
         if (kind === 'create') {
-          // `persistChosenName` returns `null` for an empty or legacy
-          // placeholder display name: never create / pin / claim with one (it
-          // would leak as an author name and claim a derived fallback handle).
-          if (saved === null) {
-            setFieldError('nickname');
-            setErrorKind('empty');
-            return;
+          const handle = options.handle ?? '';
+          // 1. Owner-only taken pre-check BEFORE any disk write (identical to
+          //    the old onboarding flow). `null` is fail-soft (unknown/free).
+          if (options.claim === true && handle.length > 0) {
+            const holder = await fetchHandleOwnership(handle);
+            const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
+            if (holder !== null && holder.claimed && holder.owner !== self) {
+              setFieldError('username');
+              setErrorKind('taken');
+              return;
+            }
           }
-          // 4. Key material. An identity is created at most once: a previous
-          // submit that stopped at the handle claim (`taken`) already created
-          // it, so reuse that identity instead of calling create again (Rust
-          // refuses a second create and the reader would be stuck forever).
+          // 2. Key material. An identity is created at most once: a previous
+          // failed attempt already created it, so reuse that identity instead
+          // of calling create again (Rust refuses a second create and the
+          // reader would be stuck forever).
           const existing = await fetchFreenetIdentityStatus();
           let status: FreenetIdentityStatus;
           if (existing?.exists) {
@@ -668,48 +593,41 @@ export function OnboardingApp({
             null,
             PROFILE_SYNC_TIMEOUT_MS,
           );
-          if (status.authorId !== null) {
-            // 5. Claim exactly the handle that was saved. `taken` (a race:
-            // someone claimed between the pre-check and here) blocks the reader
-            // with the same label AND rolls the local profile / handle writes
-            // back so another identity's handle is never left pinned locally;
-            // any other failure (offline, locked, no bundled WASM) is fail-soft
-            // and traced, never a dead end.
-            const outcome = await claimFreenetHandle(saved.username);
+          // 3. Owner-only claim (needs the seed created/unlocked above).
+          //    General automatic IDs are never registered in the contract.
+          if (options.claim === true && handle.length > 0) {
+            const outcome = await claimFreenetHandle(handle);
             if (outcome.status === 'taken') {
-              if (snapshot !== null) {
-                // One rollback path (`restoreLocalProfile`): restores the local
-                // cache AND the durable SQLite `user_profile` row (it is what
-                // `loadLocalProfile` reads next launch), and puts the dirty /
-                // avatar-edit markers back. With nothing stored before the
-                // attempt, the target is the initial (empty) profile so the
-                // taken handle cannot survive in SQLite either.
-                restoreLocalProfile(snapshot.profile, {
-                  dirty: snapshot.dirty,
-                  avatarEditedAt: snapshot.avatarEditedAt,
-                });
-                restoreIdentityHandleStorage(snapshot.handleStorage);
-              }
               setFieldError('username');
               setErrorKind('taken');
               return;
             }
-            // 6. Claim settled: pin the identity's signed handle to exactly the
-            // chosen username. `pinIdentityHandle` never overwrites an existing
-            // pin (same authorId), so a pin left by an earlier attempt in this
-            // flow (e.g. claim succeeded, then the attempt stayed on the step
-            // and the reader changed the username) is explicitly updated to the
-            // handle that was just claimed.
+            if (outcome.status === 'failed') {
+              trace('profile', 'username_claim_failed', { reason: outcome.reason });
+            } else {
+              trace('profile', 'username_claimed', {});
+            }
+          }
+          // 4. Save the profile (name + ID + avatar).
+          const saved = persistChosenName(handle);
+          if (saved === null) {
+            setFieldError('nickname');
+            setErrorKind('empty');
+            return;
+          }
+          await persistDiscordAvatar();
+          // 5. Pin the identity's signed handle to the saved ID.
+          if (status.authorId !== null) {
             const chosen = `@${saved.username}`;
             const pinned = pinIdentityHandle(status.authorId, chosen);
             if (pinned !== chosen) updateIdentityHandle(status.authorId, chosen);
           }
           // The profile belongs to the ACCOUNT: publish the chosen profile to
           // Freenet so another device restoring this identity hydrates the same
-          // display name / @username / avatar. Fail-soft and BOUNDED: the
-          // stdlib request timeout is 30 s, so this tighter bound keeps a
-          // silent node from hanging onboarding (the local cache keeps the
-          // values either way).
+          // display name / @ID / avatar. Fail-soft and BOUNDED: the stdlib
+          // request timeout is 30 s, so this tighter bound keeps a silent node
+          // from hanging onboarding (the local cache keeps the values either
+          // way).
           const localProfile = readLocalProfile();
           let publicAvatar = '';
           try {
@@ -726,6 +644,7 @@ export function OnboardingApp({
             PROFILE_SYNC_TIMEOUT_MS,
           );
         } else {
+          await options.prepareProfile?.();
           const unlocked = await unlockFreenetIdentity(password);
           // Host this identity's per-identity instances (profile + person box)
           // after unlock (idempotent, fail-soft, bounded).
@@ -736,9 +655,10 @@ export function OnboardingApp({
           );
           // The account profile is the source of truth: after unlock, mirror it
           // into this device's local profile cache (overwrites a legacy random
-          // or stale local value). When the mirror cannot land and this device
-          // has no real local profile either, stay on the step (submit stays
-          // retryable) instead of landing on Home with the wrong/empty values.
+          // or stale local value). Existing usernames stay untouched when the
+          // account profile cannot be fetched. When the mirror cannot land and
+          // this device has no real local profile either, stay on the step
+          // (submit stays retryable) instead of landing on Home with empty values.
           const hydrated = await hydrateProfileAfterSignIn(unlocked.authorId);
           if (!hydrated) {
             toast.error(t.profileSyncFailed, {
@@ -778,24 +698,18 @@ export function OnboardingApp({
   };
 
   /**
-   * Persist the chosen display name AND username into the local profile.
-   *
-   * Kept next to the identity write on purpose: the timeline handle is the
-   * chosen username (`@username`), and it is signed into every post, so a
-   * profile that does not hold both at the moment the identity is pinned would
-   * leave the new identity stuck on a random placeholder (or a name-derived
-   * slug) the reader never chose. Bio is left as it is — the dashboard owns it.
+   * Persist the chosen display name AND the profile ID into the local profile.
+   * The ID is saved at the same moment the identity's signed handle is pinned,
+   * so both always carry the same `@ID`. Bio is left as it is — the dashboard
+   * owns it.
    */
-  const persistChosenName = (handle = ''): SavedProfileIdentity | null => {
+  const persistChosenName = (profileUsername: string): SavedProfileIdentity | null => {
     // The display name is required for a new account (empty and legacy
     // `Kitsune-XXXX` placeholders are refused, never silently replaced by the
-    // username). `handle` is the canonical slug we are about to claim — passing
-    // it here makes the profile store EXACTLY the claimed value (a Japanese-only
-    // display name would otherwise be saved as a non-canonical slug while a
-    // canonical fallback was what got claimed).
+    // username).
     const name = nickname.trim();
     if (isPlaceholderProfileName(name)) return null;
-    const saved = setLocalProfileNameAndUsername(name, handle.length > 0 ? handle : username);
+    const saved = setLocalProfileNameAndUsername(name, profileUsername);
     return { name: saved.name, username: saved.username };
   };
 
@@ -812,15 +726,6 @@ export function OnboardingApp({
   const persistDiscordAvatar = async (): Promise<void> => {
     const avatar = await readAvatarFileDataUrl(discordAvatarPath);
     if (avatar !== null) setLocalProfileAvatar(avatar);
-  };
-
-  /** The account step's profile write: chosen name + username first, then the avatar. */
-  const persistAccountProfile = async (
-    handle = '',
-  ): Promise<SavedProfileIdentity | null> => {
-    const saved = persistChosenName(handle);
-    await persistDiscordAvatar();
-    return saved;
   };
 
   /**
@@ -856,28 +761,22 @@ export function OnboardingApp({
 
 
   /**
-   * The handle a new account will actually hold: the typed username, else a
-   * slug derived from the display name — run through `canonicalizeHandle` so it
-   * is always a handle the contract accepts. Claiming THIS value (not the raw
-   * input) is what keeps "one handle per person" true when the reader leaves
-   * the username field empty; canonicalising it is what keeps the claim from
-   * silently never happening for a Japanese-only (or over-long) display name
-   * (`deriveProfileUsername` keeps `\p{L}`, which is not a canonical handle).
-   *
-   * `persistChosenName(handle)` writes the same value, so the profile's
-   * `@username` and the claimed handle cannot disagree.
+   * The handle a new account will hold: the locked automatic ID for general
+   * users; the (canonicalised) typed username for the Discord OAuth app owner,
+   * falling back to the automatic ID when left empty.
    */
   const effectiveAccountHandle = (): string => {
     const name = nickname.trim();
     if (isPlaceholderProfileName(name)) return '';
+    if (!accountOwner) {
+      return normalizeProfileUsername(username) || reserveAutoProfileUsername();
+    }
     const typed = normalizeProfileUsername(username);
-    const raw = typed.length > 0 ? typed : deriveProfileUsername(name);
+    const raw = typed.length > 0 ? typed : deriveAutoProfileUsername();
     const handle = canonicalizeHandle(raw);
     if (handle !== raw) {
-      // Never skip a claim silently: record WHY the handle was replaced
-      // (non-ASCII-only name → generated fallback, or over the 24-byte cap).
       trace('handle', 'onboarding_handle_canonicalized', {
-        source: typed.length > 0 ? 'username' : 'display-name',
+        source: typed.length > 0 ? 'username' : 'auto-id',
         raw,
         handle,
         truncated: raw.length > FREENET_HANDLE_MAX_BYTES,
@@ -888,8 +787,8 @@ export function OnboardingApp({
 
   const submitAccount = () => {
     // The display name is required for a new account: an empty name (or a
-    // legacy `Kitsune-XXXX` placeholder) must not create an identity or pin /
-    // claim a handle (it would leak as an author name).
+    // legacy `Kitsune-XXXX` placeholder) must not create an identity or pin an
+    // identity handle (it would leak as an author name).
     if (isPlaceholderProfileName(nickname)) {
       setFieldError('nickname');
       setErrorKind('empty');
@@ -900,14 +799,19 @@ export function OnboardingApp({
       setErrorKind('short');
       return;
     }
-    // The handle is the effective (canonical) account handle. It is checked
-    // against the real claim BEFORE the profile write and claimed right after
-    // the identity exists; the profile saves the same value.
     const handle = effectiveAccountHandle();
-    if (submitIdentity('create', () => persistAccountProfile(handle), handle)) return;
-    // No identity runtime (plain browser): no identity, no handle claim —
-    // the mock advance is unchanged.
-    persistChosenName(handle);
+    // Owner-only claim: automatic IDs are never registered in the handle
+    // contract (general users never even reach the ownership check).
+    const claim = accountOwner && handle.length > 0 && !isAutoProfileId(handle);
+    if (submitIdentity('create', { handle, claim })) return;
+    // No identity runtime (plain browser): save the mock profile with the
+    // resolved profile ID and advance as before.
+    const saved = persistChosenName(handle);
+    if (saved === null) {
+      setFieldError('nickname');
+      setErrorKind('empty');
+      return;
+    }
     finishMockSubmit();
   };
 
@@ -1020,8 +924,8 @@ export function OnboardingApp({
     }
     // Restore saves ONLY the Discord avatar: `profile.name` and
     // `profile.username` belong to the existing profile and are never rewritten
-    // by a returning sign-in.
-    if (submitIdentity('unlock', persistDiscordAvatar)) return;
+    // by a returning sign-in (the account hydration mirrors the real values).
+    if (submitIdentity('unlock', { prepareProfile: persistDiscordAvatar })) return;
     finishMockSubmit();
   };
 
@@ -1216,10 +1120,14 @@ export function OnboardingApp({
                   className="entei-onboarding-input"
                   type="text"
                   value={username}
+                  readOnly={usernameLocked}
+                  aria-readonly={usernameLocked}
+                  data-locked={usernameLocked ? 'true' : undefined}
                   maxLength={FREENET_HANDLE_MAX_BYTES}
                   autoComplete="username"
                   aria-invalid={usernameInvalid}
                   onChange={(e) => {
+                    if (usernameLocked) return;
                     setUsername(e.target.value);
                     if (fieldError === 'username') clearErrors();
                   }}
@@ -1337,7 +1245,7 @@ export function OnboardingApp({
                 {nickname.trim().length > 0 ? nickname : MOCK_DISPLAY_NAME}
               </span>
               <span className="entei-onboarding-handle">
-                {username.trim().length > 0 ? `@${username}` : MOCK_HANDLE}
+                {restoreHandle.trim().length > 0 ? `@${restoreHandle}` : MOCK_HANDLE}
               </span>
             </div>
 

@@ -16,10 +16,11 @@ import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
 import {
+  PROFILE_AUTO_ID_STORAGE_KEY,
   PROFILE_STORAGE_KEY,
+  isAutoProfileId,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
-import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
 
 const onboardingCss = readFileSync(
   resolve(process.cwd(), 'src/styles/onboarding.css'),
@@ -49,6 +50,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   localStorage.removeItem(PROFILE_STORAGE_KEY);
+  localStorage.removeItem(PROFILE_AUTO_ID_STORAGE_KEY);
   document.documentElement.lang = '';
 });
 
@@ -63,18 +65,13 @@ function labelText(text: string) {
 
 function fillAccount({
   nickname = '',
-  username = '',
   password = '',
 }: {
   nickname?: string;
-  username?: string;
   password?: string;
 }) {
   if (nickname) {
     fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: nickname } });
-  }
-  if (username) {
-    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: username } });
   }
   if (password) {
     fireEvent.change(screen.getByLabelText('パスワード'), { target: { value: password } });
@@ -96,25 +93,21 @@ describe('onboarding welcome step', () => {
     ).toBeInTheDocument();
   });
 
-  it('advances to the account step', () => {
+  it('advances to the account step with a locked automatic-ID username field', () => {
     render(<OnboardingApp />);
 
     clickDiscord();
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
     expect(screen.getByLabelText('ニックネーム')).toBeInTheDocument();
-    expect(screen.getByLabelText('ユーザー名')).toBeInTheDocument();
     expect(screen.getByLabelText('パスワード')).toBeInTheDocument();
-  });
-
-  it('caps the username field at the 24-byte handle cap', () => {
-    render(<OnboardingApp />);
-
-    clickDiscord();
-    expect(FREENET_HANDLE_MAX_BYTES).toBe(24);
-    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute(
-      'maxLength',
-      String(FREENET_HANDLE_MAX_BYTES),
-    );
+    const username = screen.getByLabelText('ユーザー名') as HTMLInputElement;
+    expect(username.readOnly).toBe(true);
+    expect(username).toHaveAttribute('data-locked', 'true');
+    expect(username.value).toMatch(/^\d{8}\.\d{6}$/);
+    // Editing a locked field does not change the value.
+    fireEvent.change(username, { target: { value: 'someone_else' } });
+    expect(username.value).toMatch(/^\d{8}\.\d{6}$/);
+    expect(username.value).not.toBe('someone_else');
   });
 
   it('exposes the wordmark as the page heading', () => {
@@ -155,14 +148,15 @@ describe('onboarding welcome step', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'password123' });
+    fillAccount({ nickname: 'Yosia', password: 'password123' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).toHaveBeenCalledWith('/');
-    // The typed username is what gets saved (not the display-name slug).
+    // A new account gets the locked automatic profile ID (plain browser: no identity).
     const profile = readLocalProfile();
     expect(profile.name).toBe('Yosia');
-    expect(profile.username).toBe('yosiakefas');
+    expect(profile.username).toMatch(/^\d{8}\.\d{6}$/);
+    expect(isAutoProfileId(profile.username)).toBe(true);
   });
 });
 
@@ -172,7 +166,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'short' });
+    fillAccount({ nickname: 'Yosia', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).not.toHaveBeenCalled();
@@ -189,7 +183,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'password123' });
+    fillAccount({ nickname: 'Yosia', password: 'password123' });
 
     const button = screen.getByTestId('onboarding-submit-account');
     const form = button.closest('form');
@@ -207,7 +201,7 @@ describe('onboarding account validation', () => {
     clickDiscord();
     expect(screen.getByRole('alert').textContent).toBe('');
 
-    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'short' });
+    fillAccount({ nickname: 'Yosia', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     const alert = screen.getByRole('alert');
@@ -215,27 +209,26 @@ describe('onboarding account validation', () => {
     expect(alert).toHaveClass('entei-sr-only');
   });
 
-  it('does not treat any username as taken without a Freenet identity runtime', () => {
-    // The old mock constant (`yosia`) is gone: the taken check reads the real
-    // handle contract, and a plain browser has no node to read it from. The
-    // submit therefore proceeds for ANY username (fail-soft — the contract is
-    // the authority and it is only reachable on desktop Tauri).
+  it('assigns the prefilled automatic profile ID in the plain-browser mock', () => {
     const navigate = vi.fn();
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ nickname: 'Yosia', username: 'yosia', password: 'password123' });
+    const username = screen.getByLabelText('ユーザー名') as HTMLInputElement;
+    const prefilled = username.value;
+    expect(isAutoProfileId(prefilled)).toBe(true);
+    fillAccount({ nickname: 'Yosia', password: 'password123' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).toHaveBeenCalledWith('/');
-    expect(readLocalProfile().username).toBe('yosia');
+    expect(readLocalProfile().username).toBe(prefilled);
   });
 
   it('clears the red state as soon as the field changes', () => {
     render(<OnboardingApp />);
 
     clickDiscord();
-    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'short' });
+    fillAccount({ nickname: 'Yosia', password: 'short' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
     expect(labelText('パスワードが短すぎます')).toBeInTheDocument();
 
@@ -250,7 +243,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ nickname: 'Yosia', username: 'yosiakefas', password: 'x' });
+    fillAccount({ nickname: 'Yosia', password: 'x' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(labelText('パスワードが短すぎます')).toBeInTheDocument();
@@ -262,7 +255,7 @@ describe('onboarding account validation', () => {
     render(<OnboardingApp onNavigate={navigate} />);
 
     clickDiscord();
-    fillAccount({ username: 'yosiakefas', password: 'password123' });
+    fillAccount({ password: 'password123' });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
     expect(navigate).not.toHaveBeenCalled();
@@ -424,8 +417,8 @@ describe('onboarding locale', () => {
     expect(screen.getByText('oleh GoRakuDo')).toBeInTheDocument();
     clickDiscord();
     expect(screen.getByLabelText('Nama Panggilan')).toBeInTheDocument();
-    expect(screen.getByLabelText('Nama Pengguna')).toBeInTheDocument();
     expect(screen.getByLabelText('Password')).toBeInTheDocument();
+    expect(screen.getByLabelText('Nama Pengguna')).toHaveAttribute('readonly');
     expect(screen.getByTestId('onboarding-submit-account')).toHaveTextContent('Lanjutkan');
   });
 });

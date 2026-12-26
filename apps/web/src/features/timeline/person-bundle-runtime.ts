@@ -37,7 +37,8 @@ import {
   localAvatarEditedAt,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
-import { deriveHandle, loadTimelineState } from './timeline-store';
+import { loadTimelineState } from './timeline-store';
+import { deriveAutoProfileUsername } from '@/features/player/profile/profile-store';
 import {
   parseSignedFreenetPost,
   type FreenetPost,
@@ -320,7 +321,11 @@ async function collectLocalBundleSnapshot(
   overrides?: { likedPostIds?: readonly string[] },
 ): Promise<PersonBundleLocalSnapshot> {
   const profile = readLocalProfile();
-  const handle = readIdentityHandle(authorId) ?? deriveHandle(profile.name);
+  const handle =
+    readIdentityHandle(authorId) ??
+    (profile.username.length > 0
+      ? `@${profile.username}`
+      : `@${deriveAutoProfileUsername()}`);
   const discordId = readDiscordUserId() ?? '';
   let identityBackup: string | null = null;
   try {

@@ -41,10 +41,10 @@ import {
   shareLocalAvatar,
   type AvatarShareResult,
 } from './freenet-avatar';
-import { deriveHandle } from './timeline-store';
 import {
   applyHydratedLocalProfile,
   createInitialProfile,
+  deriveAutoProfileUsername,
   hasUnpublishedLocalProfileChanges,
   isBundledProfileAvatar,
   localAvatarEditedAt,
@@ -742,7 +742,7 @@ let publishQueue: Promise<unknown> = Promise.resolve();
 export function publishLocalProfileToFreenet(
   profile: {
     name: string;
-    /** Stored handle slug without `@`; falls back to `deriveHandle(name)`. */
+    /** Stored handle slug without `@`; falls back to the automatic profile ID. */
     username?: string;
     bio: string;
     avatar: string;
@@ -795,7 +795,8 @@ async function publishProfileNow(
       // An empty string means "publish without a picture": `publicAvatarPayload`
       // then yields no bytes instead of shipping something over the cap.
       avatar: publicAvatar ?? profile.avatar,
-      handle: username.length > 0 ? `@${username}` : deriveHandle(profile.name),
+      handle:
+        username.length > 0 ? `@${username}` : `@${deriveAutoProfileUsername()}`,
     },
     {
       fetchStatus: fetchFreenetIdentityStatus,

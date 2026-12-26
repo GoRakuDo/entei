@@ -38,6 +38,9 @@ vi.mock('@/features/timeline/freenet-identity', () => ({
 
 const profileRuntime = vi.hoisted(() => ({
   hydrateLocalProfileFromFreenet: vi.fn(async (_authorId?: string | null) => false),
+  noteBundleProfileApplied: vi.fn(),
+  serializeProfileSync: vi.fn(<T,>(run: () => Promise<T>) => run()),
+  setProfilePublishedHook: vi.fn(),
   loadFeedProfiles: vi.fn(async (_authorIds: readonly string[]) =>
     new Map<string, { name: string; handle: string }>()),
   loadFeedProfileAvatars: vi.fn(async (_authorIds: readonly string[]) => ({

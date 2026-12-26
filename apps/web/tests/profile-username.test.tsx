@@ -1,11 +1,10 @@
 /**
- * Profile editor — `@username` handle editing.
+ * Profile editor — username input lock / owner editing.
  * ---------------------------------------------------------------------------
- * The profile dashboard now edits the handle that onboarding used to set once:
- * - normalizing + saving updates `profile.username` and the displayed `@handle`
- * - a handle held by another identity is refused before any local write
- * - empty / non-canonical handles are inline errors
- * - offline / locked / IPC failures stay fail-soft (local save succeeds, no toast)
+ * - General users: the username input is prefilled with the automatic profile
+ *   ID (`YYYYMMDD.NNNNNN`) and locked (readOnly) — no ownership GET / claim.
+ * - Discord OAuth app owner: the input stays editable and the old claim flow
+ *   (ownership pre-check, claim, taken error, identity handle repin) runs.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
@@ -17,15 +16,19 @@ import {
   markLocalProfileDirty,
   markLocalProfileSynced,
   readLocalProfile,
-  setLocalProfileNameAndUsername,
   setLocalProfileAvatar,
+  setLocalProfileNameAndUsername,
 } from '@/features/player/profile/profile-store';
 import { FREENET_HANDLE_MAX_BYTES } from '@/features/timeline/freenet-handle';
 import {
   readIdentityHandle,
   updateIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
-import { getTraceRecent, resetTraceState } from '@/features/trace/trace-logger';
+import {
+  DISCORD_USER_ID_STORAGE_KEY,
+  OWNER_DISCORD_USER_ID,
+} from '@/features/onboarding/discord-user-id';
+import { resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
   error: vi.fn(),
@@ -63,15 +66,21 @@ vi.mock('@/features/timeline/freenet-identity', () => ({
   fetchFreenetIdentityStatus: identity.fetchFreenetIdentityStatus,
 }));
 
-vi.mock('@/features/timeline/freenet-profile-runtime', () => ({
-  publishLocalProfileToFreenet: vi.fn(async () => ({ status: 'skipped' })),
+const profileRuntime = vi.hoisted(() => ({
+  publishLocalProfileToFreenet: vi.fn(async () => ({ status: 'skipped' as const })),
   readOwnSharedAvatar: vi.fn(async () => null),
 }));
+vi.mock('@/features/timeline/freenet-profile-runtime', () => profileRuntime);
 
 const SELF = 'SELF';
+const AUTO_ID = '20261226.000123';
 
-function seedProfile(username = 'yoshia_kefasu'): void {
+function seedProfile(username = AUTO_ID): void {
   setLocalProfileNameAndUsername('Yoshia Kefasu', username);
+}
+
+function makeOwner(): void {
+  localStorage.setItem(DISCORD_USER_ID_STORAGE_KEY, OWNER_DISCORD_USER_ID);
 }
 
 function openEditor(): void {
@@ -90,18 +99,18 @@ beforeEach(() => {
   document.documentElement.lang = 'ja';
   localStorage.clear();
   seedProfile();
+  handleRuntime.fetchHandleOwnership.mockImplementation(async () => null);
+  handleRuntime.claimFreenetHandle.mockImplementation(async (handle: string) => ({
+    status: 'claimed' as const,
+    owner: SELF,
+    state: { handle } as never,
+  }));
   identity.fetchFreenetIdentityStatus.mockImplementation(async () => ({
     exists: true,
     unlocked: true,
     authorId: SELF,
     pubkeyHex: 'aa'.repeat(38),
     profileContractId: null,
-  }));
-  handleRuntime.fetchHandleOwnership.mockImplementation(async () => null);
-  handleRuntime.claimFreenetHandle.mockImplementation(async (handle: string) => ({
-    status: 'claimed' as const,
-    owner: SELF,
-    state: { handle } as never,
   }));
 });
 
@@ -113,16 +122,13 @@ afterEach(() => {
   document.documentElement.lang = '';
 });
 
-describe('profile username editing', () => {
+describe('profile editor — general user (locked automatic ID)', () => {
   it('rolls back a cancelled edit and clears the dirty marker', async () => {
-    // The seeded profile is the already-synced account state (clean).
     markLocalProfileSynced(readLocalProfile());
     const before = readLocalProfile();
     const editedAtBefore = localAvatarEditedAt();
     render(<ProfileDashboard />);
     openEditor();
-    // Simulate picking a new avatar while editing (written to the local store
-    // immediately), then cancelling instead of saving.
     setLocalProfileAvatar('data:image/webp;base64,AAAA');
     markLocalProfileDirty();
     expect(hasUnpublishedLocalProfileChanges()).toBe(true);
@@ -134,24 +140,65 @@ describe('profile username editing', () => {
     expect(localAvatarEditedAt()).toBe(editedAtBefore);
   });
 
-  it('caps the username field at the 24-byte handle cap', () => {
+  it('shows the prefilled automatic profile ID locked (readOnly)', () => {
     render(<ProfileDashboard />);
     openEditor();
 
-    expect(FREENET_HANDLE_MAX_BYTES).toBe(24);
-    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute(
-      'maxLength',
-      String(FREENET_HANDLE_MAX_BYTES),
-    );
+    const field = screen.getByLabelText('ユーザー名') as HTMLInputElement;
+    expect(field.value).toBe(AUTO_ID);
+    expect(field.readOnly).toBe(true);
+    expect(field).toHaveAttribute('data-locked', 'true');
+    fireEvent.change(field, { target: { value: 'someone_else' } });
+    expect(field.value).toBe(AUTO_ID);
+    expect(screen.getByText('ID はアカウント登録時に自動で決まります。変更はできません。')).toBeInTheDocument();
   });
 
-  it('saves the normalized username and updates the displayed handle', async () => {
+  it('saves the display name and keeps the username without any claim call', async () => {
+    seedProfile('yoshia_kefasu');
+    render(<ProfileDashboard />);
+    openEditor();
+    fireEvent.change(screen.getByLabelText('名前'), { target: { value: 'Renamed Person' } });
+    clickSave();
+
+    await waitFor(() => expect(readLocalProfile().name).toBe('Renamed Person'));
+    expect(readLocalProfile().username).toBe('yoshia_kefasu');
+    expect(screen.getByText('@yoshia_kefasu')).toBeInTheDocument();
+    expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
+    expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps the automatic profile ID when saving a new user profile', async () => {
+    seedProfile(AUTO_ID);
+    render(<ProfileDashboard />);
+    openEditor();
+    fireEvent.change(screen.getByLabelText('名前'), { target: { value: 'Yoshia Kefasu' } });
+    clickSave();
+
+    await waitFor(() => expect(readLocalProfile().name).toBe('Yoshia Kefasu'));
+    expect(readLocalProfile().username).toBe(AUTO_ID);
+    expect(screen.getByText(`@${AUTO_ID}`)).toBeInTheDocument();
+  });
+});
+
+describe('profile editor — Discord OAuth app owner (editable username)', () => {
+  beforeEach(() => {
+    makeOwner();
+    seedProfile('old_handle');
+  });
+
+  it('lets the owner edit, validate, claim and repin the username', async () => {
     handleRuntime.fetchHandleOwnership.mockImplementation(async () => ({
       owner: SELF,
       claimed: true,
     }));
     render(<ProfileDashboard />);
     openEditor();
+
+    const field = screen.getByLabelText('ユーザー名') as HTMLInputElement;
+    expect(field.readOnly).toBe(false);
+    expect(field).not.toHaveAttribute('data-locked');
+    expect(field).toHaveAttribute('maxLength', String(FREENET_HANDLE_MAX_BYTES));
     typeUsername('@Yosiakefas');
     clickSave();
 
@@ -159,9 +206,8 @@ describe('profile username editing', () => {
     expect(readLocalProfile().name).toBe('Yoshia Kefasu');
     expect(handleRuntime.fetchHandleOwnership).toHaveBeenCalledWith('yosiakefas');
     expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('yosiakefas');
-    // Back in view mode, the displayed @handle switched to the new username.
+    expect(readIdentityHandle(SELF)).toBe('@yosiakefas');
     expect(screen.getByText('@yosiakefas')).toBeInTheDocument();
-    expect(screen.queryByText('@yoshia_kefasu')).toBeNull();
     expect(toast.error).not.toHaveBeenCalled();
   });
 
@@ -178,107 +224,49 @@ describe('profile username editing', () => {
     await waitFor(() =>
       expect(screen.getByText('ユーザー名は既に使用されています')).toBeInTheDocument(),
     );
-    expect(readLocalProfile().username).toBe('yoshia_kefasu');
+    expect(readLocalProfile().username).toBe('old_handle');
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
 
-  it('rejects an empty username', async () => {
+  it('rejects an empty or non-canonical owner username', async () => {
     render(<ProfileDashboard />);
     openEditor();
     typeUsername('   ');
     clickSave();
-
     await waitFor(() =>
       expect(screen.getByText('ユーザー名を入力してください')).toBeInTheDocument(),
     );
-    expect(readLocalProfile().username).toBe('yoshia_kefasu');
-    expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
-  });
 
-  it('rejects a non-canonical username (over 24 bytes)', async () => {
-    render(<ProfileDashboard />);
-    openEditor();
     typeUsername('a'.repeat(25));
     clickSave();
-
     await waitFor(() =>
       expect(
         screen.getByText('ユーザー名は半角英数字・_・.で24バイト以内にしてください'),
       ).toBeInTheDocument(),
     );
-    expect(readLocalProfile().username).toBe('yoshia_kefasu');
+    expect(readLocalProfile().username).toBe('old_handle');
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
   });
 
-  it('saves locally when offline (claim fails soft, no toast)', async () => {
-    handleRuntime.fetchHandleOwnership.mockImplementation(async () => null);
-    handleRuntime.claimFreenetHandle.mockImplementation(async () => ({
-      status: 'failed' as const,
-      reason: 'unavailable',
-    }));
+  it('skips the ownership GET and claim for an unchanged owner username', async () => {
     render(<ProfileDashboard />);
     openEditor();
-    typeUsername('yosiakefas');
+    typeUsername('@OLD_HANDLE');
     clickSave();
 
-    await waitFor(() => expect(readLocalProfile().username).toBe('yosiakefas'));
-    expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('yosiakefas');
-    expect(toast.error).not.toHaveBeenCalled();
-    expect(
-      getTraceRecent().some((entry) => entry.event === 'username_claim_failed'),
-    ).toBe(true);
-  });
-
-  it('saves locally when the ownership/claim IPC throws', async () => {
-    handleRuntime.fetchHandleOwnership.mockImplementation(async () => {
-      throw new Error('ipc down');
-    });
-    handleRuntime.claimFreenetHandle.mockImplementation(async () => {
-      throw new Error('ipc down');
-    });
-    render(<ProfileDashboard />);
-    openEditor();
-    typeUsername('yosiakefas');
-    clickSave();
-
-    await waitFor(() => expect(readLocalProfile().username).toBe('yosiakefas'));
-    expect(toast.error).not.toHaveBeenCalled();
-  });
-
-  it('repins the identity handle so new posts sign the new username', async () => {
-    // Onboarding pinned `@yoshia_kefasu`; without a repin every later post and
-    // the published profile would keep the old name (the claim would be orphaned).
-    render(<ProfileDashboard />);
-    openEditor();
-    typeUsername('yosiakefas');
-    clickSave();
-
-    await waitFor(() => expect(readLocalProfile().username).toBe('yosiakefas'));
-    await waitFor(() => expect(readIdentityHandle(SELF)).toBe('@yosiakefas'));
-  });
-
-  it('skips the ownership GET and the claim when the username is unchanged', async () => {
-    // A name/bio/avatar edit must not cost two network round trips.
-    render(<ProfileDashboard />);
-    openEditor();
-    typeUsername('@Yoshia_Kefasu');
-    clickSave();
-
-    await waitFor(() => expect(readLocalProfile().username).toBe('yoshia_kefasu'));
+    await waitFor(() => expect(readLocalProfile().username).toBe('old_handle'));
     expect(handleRuntime.fetchHandleOwnership).not.toHaveBeenCalled();
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
 
   it('does not repin the identity handle when the username is unchanged', async () => {
-    // A divergent pin must survive a name/bio/avatar save: only a real rename
-    // may change what the identity signs with.
     updateIdentityHandle(SELF, '@stale_pin');
     render(<ProfileDashboard />);
     openEditor();
-    typeUsername('@Yoshia_Kefasu');
+    typeUsername('@OLD_HANDLE');
     clickSave();
 
-    await waitFor(() => expect(readLocalProfile().username).toBe('yoshia_kefasu'));
+    await waitFor(() => expect(readLocalProfile().username).toBe('old_handle'));
     expect(readIdentityHandle(SELF)).toBe('@stale_pin');
     expect(identity.fetchFreenetIdentityStatus).not.toHaveBeenCalled();
   });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'bun:test';
 import {
   PROFILE_AVATAR_EDIT_STORAGE_KEY,
   PROFILE_AVATAR_MAX_BYTES,
+  PROFILE_AUTO_ID_STORAGE_KEY,
   PROFILE_BIO_MAX_LENGTH,
   PROFILE_SCHEMA_VERSION,
   PROFILE_STORAGE_KEY,
@@ -9,8 +10,11 @@ import {
   adoptLocalProfileAvatar,
   applyHydratedLocalProfile,
   dbToProfile,
+  deriveAutoProfileUsername,
+  formatAutoProfileId,
   getProfileAvatarDataUrlBytes,
   hasUnpublishedLocalProfileChanges,
+  isAutoProfileId,
   isPlaceholderProfileName,
   loadLocalProfile,
   localAvatarEditedAt,
@@ -19,7 +23,9 @@ import {
   markLocalProfileSynced,
   normalizeProfileUsername,
   profileToDb,
+  readActiveAutoProfileUsername,
   readLocalProfile,
+  reserveAutoProfileUsername,
   restoreLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileBio,
@@ -40,6 +46,42 @@ const uploadedAvatar = 'data:image/webp;base64,AAAA';
 afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
+});
+
+describe('automatic profile ID', () => {
+  it('formats YYYYMMDD.<6-digit sequence> in UTC', () => {
+    expect(formatAutoProfileId(Date.UTC(2026, 11, 26, 23, 59), 123)).toBe(
+      '20261226.000123',
+    );
+    expect(formatAutoProfileId(Date.UTC(2026, 0, 2), 1)).toBe('20260102.000001');
+  });
+
+  it('recognises the automatic ID shape and rejects claimed usernames', () => {
+    expect(isAutoProfileId('20261226.000123')).toBe(true);
+    expect(isAutoProfileId('20261226.97mroj')).toBe(true);
+    expect(isAutoProfileId('yosiakefas')).toBe(false);
+    expect(isAutoProfileId('20261226')).toBe(false);
+    expect(isAutoProfileId('20261226.000123.extra')).toBe(false);
+  });
+
+  it('reserves a daily sequence and persists the active ID', () => {
+    const day = Date.UTC(2026, 11, 26, 12);
+    expect(reserveAutoProfileUsername(day)).toBe('20261226.000001');
+    expect(reserveAutoProfileUsername(day)).toBe('20261226.000002');
+    expect(readActiveAutoProfileUsername()).toBe('20261226.000002');
+    expect(localStorage.getItem(PROFILE_AUTO_ID_STORAGE_KEY)).toContain('20261226.000002');
+    // Next UTC day restarts at 000001.
+    expect(reserveAutoProfileUsername(Date.UTC(2026, 11, 27, 0, 1))).toBe('20261227.000001');
+  });
+
+  it('derives a stable fallback ID when none was reserved yet', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 26, 12));
+    const first = deriveAutoProfileUsername();
+    const second = deriveAutoProfileUsername();
+    expect(first).toBe('20261226.000001');
+    expect(second).toBe(first);
+    expect(readActiveAutoProfileUsername()).toBe(first);
+  });
 });
 
 describe('local profile store', () => {
@@ -71,7 +113,8 @@ describe('local profile store', () => {
     expect(isPlaceholderProfileName('kitsune-ab12')).toBe(false);
   });
 
-  it('restores username from the display name for a legacy cached profile without one', () => {
+  it('gives a legacy cached profile without a username the automatic profile ID', () => {
+    reserveAutoProfileUsername(Date.UTC(2026, 11, 26, 12));
     localStorage.setItem(
       PROFILE_STORAGE_KEY,
       JSON.stringify({
@@ -84,9 +127,10 @@ describe('local profile store', () => {
 
     const profile = readLocalProfile();
 
-    expect(profile.username).toBe('yoshia_kefasu');
+    expect(profile.username).toBe('20261226.000001');
+    expect(isAutoProfileId(profile.username)).toBe(true);
     expect(JSON.parse(localStorage.getItem(PROFILE_STORAGE_KEY)!).username).toBe(
-      'yoshia_kefasu',
+      '20261226.000001',
     );
   });
 
@@ -305,11 +349,13 @@ describe('profile username', () => {
     expect(profileToDb(saved).handle).toBe('@yosiakefas');
   });
 
-  it('falls back to deriveHandle(name) when the username is empty', () => {
+  it('falls back to the automatic profile ID when the username is empty', () => {
+    reserveAutoProfileUsername(Date.UTC(2026, 11, 26, 12));
     const saved = setLocalProfileNameAndUsername('Yoshia Kefasu', '   ');
 
-    expect(saved.username).toBe('yoshia_kefasu');
-    expect(profileToDb(saved).handle).toBe('@yoshia_kefasu');
+    expect(saved.username).toBe('20261226.000001');
+    expect(isAutoProfileId(saved.username)).toBe(true);
+    expect(profileToDb(saved).handle).toBe('@20261226.000001');
   });
 
   it('restores username from an existing DB row handle', () => {
@@ -325,7 +371,8 @@ describe('profile username', () => {
     expect(restored.username).toBe('yoshia_kefasu');
   });
 
-  it('falls back to deriveHandle(displayName) when the DB handle is blank', () => {
+  it('falls back to the automatic profile ID when the DB handle is blank', () => {
+    reserveAutoProfileUsername(Date.UTC(2026, 11, 26, 12));
     const restored = dbToProfile({
       handle: '',
       displayName: 'Yoshia Kefasu',
@@ -334,7 +381,8 @@ describe('profile username', () => {
       updatedAt: 1,
     });
 
-    expect(restored.username).toBe('yoshia_kefasu');
+    expect(restored.username).toBe('20261226.000001');
+    expect(isAutoProfileId(restored.username)).toBe(true);
   });
 
   it('hydrates the profile from the SQLite row with its restored username', async () => {

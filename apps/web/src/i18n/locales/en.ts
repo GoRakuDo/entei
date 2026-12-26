@@ -567,6 +567,7 @@ export const en: Dictionary = {
     nameLabel: 'Name',
     usernameLabel: 'Username',
     usernameHelp: 'Your @handle: lowercase letters, numbers, dots and underscores (up to 24 bytes).',
+    usernameReadonlyHelp: 'Your ID is assigned automatically when the account is created and cannot be changed.',
     usernameErrorEmpty: 'Enter a username',
     usernameErrorInvalid: 'Username must use lowercase letters, numbers, dots or underscores, up to 24 bytes',
     usernameErrorTaken: 'Username already taken',

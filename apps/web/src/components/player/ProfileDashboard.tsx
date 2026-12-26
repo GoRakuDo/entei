@@ -58,6 +58,7 @@ import { claimFreenetHandle, fetchHandleOwnership } from '@/features/timeline/fr
 import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
 import { updateIdentityHandle } from '@/features/timeline/freenet-identity-handle';
 import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
+import { isOwnerDiscordUserId, readDiscordUserId } from '@/features/onboarding/discord-user-id';
 import {
   shareLocalAvatar,
   sharedAvatarForPublish,
@@ -189,6 +190,7 @@ function ProfileHeader({
   onProfileChange: (profile: LocalProfile) => void;
 }) {
   const [isEditing, setIsEditing] = useState(false);
+  const [owner] = useState<boolean>(() => isOwnerDiscordUserId(readDiscordUserId()));
   const [nameDraft, setNameDraft] = useState(profile.name);
   const [usernameDraft, setUsernameDraft] = useState(profile.username);
   const [usernameError, setUsernameError] = useState<
@@ -251,45 +253,34 @@ function ProfileHeader({
   };
 
   /**
-   * Save the profile, including the `@username` handle.
+   * Save the profile (display name / bio / avatar, and the username only for
+   * the Discord OAuth app owner).
    *
-   * The username follows the same canonical handle rules as onboarding
-   * (`normalizeProfileUsername` + `handleIsCanonical`): empty or non-canonical
-   * input is an inline error and saves nothing. Before any local write the
-   * handle contract is checked (`fetchHandleOwnership`) so a handle held by
-   * another identity stops the save with the `taken` error. The handle claimed
-   * on success is ONLY the new one — the previous handle is intentionally not
-   * released (releasing would let someone else take the old name and would
-   * make reverting impossible; a separate explicit action would be needed).
-   * Offline / locked identity / IPC failures are fail-soft: the local profile is
-   * still saved and only a trace entry records the skipped claim (no toast).
-   *
-   * Note: posts that were already signed carry the handle that was current when
-   * they were posted, and that signed value is never rewritten (the contract
-   * verifies it). The DISPLAY now resolves each author's current profile, so a
-   * rename updates every past post on screen; and the identity's pinned handle
-   * is updated here too, so new posts and the published profile sign the new
-   * handle instead of leaving the claimed one orphaned.
+   * General users: the username input is locked to the automatic profile ID
+   * (or their existing username) — no handle contract read or claim runs.
+   * Owner: the old editable-handle flow — canonical validation, ownership
+   * pre-check, claim (`taken` refuses the save), and identity handle repin.
    */
   const saveProfile = async () => {
     if (saving) return;
-    const normalizedUsername = normalizeProfileUsername(usernameDraft);
-    if (normalizedUsername.length === 0) {
-      setUsernameError('empty');
-      return;
+    let normalizedUsername = profile.username;
+    let usernameChanged = false;
+    if (owner) {
+      normalizedUsername = normalizeProfileUsername(usernameDraft);
+      if (normalizedUsername.length === 0) {
+        setUsernameError('empty');
+        return;
+      }
+      if (!handleIsCanonical(normalizedUsername)) {
+        setUsernameError('invalid');
+        return;
+      }
+      setUsernameError(null);
+      usernameChanged = normalizedUsername !== profile.username;
     }
-    if (!handleIsCanonical(normalizedUsername)) {
-      setUsernameError('invalid');
-      return;
-    }
-    setUsernameError(null);
     setSaving(true);
-    // An unchanged username needs neither the ownership GET nor the claim: the
-    // handle is already this identity's (a name/bio/avatar edit must not cost
-    // two network round trips).
-    const usernameChanged = normalizedUsername !== profile.username;
     try {
-      if (usernameChanged) {
+      if (owner && usernameChanged) {
         try {
           const holder = await fetchHandleOwnership(normalizedUsername);
           if (holder !== null && holder.claimed) {
@@ -300,7 +291,6 @@ function ProfileHeader({
             }
           }
         } catch (error) {
-          // Fail-soft: an unreachable node or failed IPC is "unknown / free".
           trace('profile', 'username_ownership_check_failed', {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -335,14 +325,7 @@ function ProfileHeader({
       };
       onProfileChange(next);
       setIsEditing(false);
-      // Repin AFTER the claim and the local save: a rename that was refused
-      // (taken / invalid) must never move the pin, and the publish below signs
-      // with whatever is pinned, so it has to land first. Only a real rename
-      // touches the pin — a name/bio/avatar save must never move it (that would
-      // silently change the signed handle if the pin and the profile had
-      // drifted apart). Fail-soft: no identity or a failed IPC leaves the old
-      // pin and is traced only.
-      if (usernameChanged) {
+      if (owner && usernameChanged) {
         try {
           const status = await fetchFreenetIdentityStatus();
           if (status !== null && status.authorId !== null) {
@@ -498,25 +481,29 @@ function ProfileHeader({
                   </span>
                   <Input
                     id="profile-username"
-                    value={usernameDraft}
+                    value={owner ? usernameDraft : profile.username}
+                    readOnly={!owner}
+                    aria-readonly={!owner}
+                    data-locked={!owner ? 'true' : undefined}
                     maxLength={FREENET_HANDLE_MAX_BYTES}
                     autoComplete="username"
-                    aria-invalid={usernameError !== null}
+                    aria-invalid={owner && usernameError !== null}
                     aria-describedby={
-                      usernameError === null
-                        ? 'profile-username-help'
-                        : 'profile-username-help profile-username-error'
+                      owner && usernameError !== null
+                        ? 'profile-username-help profile-username-error'
+                        : 'profile-username-help'
                     }
                     onChange={(event) => {
+                      if (!owner) return;
                       setUsernameDraft(event.target.value);
                       if (usernameError !== null) setUsernameError(null);
                     }}
                   />
                 </div>
                 <span id="profile-username-help" className="entei-profile-help">
-                  {t.usernameHelp}
+                  {owner ? t.usernameHelp : t.usernameReadonlyHelp}
                 </span>
-                {usernameError !== null && (
+                {owner && usernameError !== null && (
                   <p
                     id="profile-username-error"
                     className="entei-profile-field-error"

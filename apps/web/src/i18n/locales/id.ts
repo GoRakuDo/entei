@@ -566,6 +566,7 @@ export const id: Dictionary = {
     nameLabel: 'Nama',
     usernameLabel: 'Nama Pengguna',
     usernameHelp: 'Nama pengguna @ Anda: huruf kecil, angka, titik, dan garis bawah (maksimal 24 byte).',
+    usernameReadonlyHelp: 'ID ditetapkan otomatis saat akun dibuat dan tidak dapat diubah.',
     usernameErrorEmpty: 'Masukkan nama pengguna',
     usernameErrorInvalid: 'Nama pengguna harus memakai huruf kecil, angka, titik, atau garis bawah, maksimal 24 byte',
     usernameErrorTaken: 'Nama Pengguna telah digunakan',

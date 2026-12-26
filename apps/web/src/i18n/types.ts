@@ -639,6 +639,7 @@ export interface Dictionary {
     nameLabel: string;
     usernameLabel: string;
     usernameHelp: string;
+    usernameReadonlyHelp: string;
     usernameErrorEmpty: string;
     usernameErrorInvalid: string;
     usernameErrorTaken: string;

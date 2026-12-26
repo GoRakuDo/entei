@@ -189,7 +189,6 @@ describe('onboarding flow with the dictionary step', () => {
 
     fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     fireEvent.change(screen.getByLabelText('Nama Panggilan'), { target: { value: 'Agen' } });
-    fireEvent.change(screen.getByLabelText('Nama Pengguna'), { target: { value: 'agent' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
@@ -209,7 +208,6 @@ describe('onboarding flow with the dictionary step', () => {
 
     fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     fireEvent.change(screen.getByLabelText('Nama Panggilan'), { target: { value: 'Agen' } });
-    fireEvent.change(screen.getByLabelText('Nama Pengguna'), { target: { value: 'agent' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
@@ -225,7 +223,6 @@ describe('onboarding flow with the dictionary step', () => {
 
     fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     fireEvent.change(screen.getByLabelText('Nama Panggilan'), { target: { value: 'Agen' } });
-    fireEvent.change(screen.getByLabelText('Nama Pengguna'), { target: { value: 'agent' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 

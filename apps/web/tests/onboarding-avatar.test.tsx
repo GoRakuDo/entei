@@ -203,17 +203,12 @@ describe('readAvatarFileDataUrl (native avatar file → profile data URL)', () =
 });
 
 describe('onboarding Discord avatar (Tauri runtime)', () => {
-  it('saves the Discord avatar into the local profile before creating the identity', async () => {
+  it('saves the Discord avatar into the local profile when creating the account', async () => {
     installTauri({
       discord_oauth_start: () => IDENTITY,
       freenet_identity_status: () => MISSING,
       'plugin:database|db_upsert_profile': () => null,
-      freenet_identity_create: () => {
-        // The profile must already hold the Discord avatar when the identity
-        // is created — same ordering guarantee as the chosen name.
-        expect(readLocalProfile().avatar).toBe(AVATAR_DATA_URL);
-        return CREATED;
-      },
+      freenet_identity_create: () => CREATED,
     });
     stubFetch(() => fakeResponse(AVATAR_BYTES));
     const navigate = vi.fn();

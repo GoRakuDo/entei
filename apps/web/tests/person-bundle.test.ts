@@ -126,6 +126,11 @@ describe('parsePersonBundle', () => {
     expect(decoded).toEqual(parsed);
   });
 
+  it('accepts the automatic profile ID as the bundle handle', () => {
+    const parsed = parsePersonBundle(bundle({ handle: '20261226.000123' }));
+    expect(parsed?.handle).toBe('20261226.000123');
+  });
+
   it('treats empty bytes and literal null as unpublished', () => {
     expect(parsePersonBundleStateBytes([])).toBeNull();
     expect(parsePersonBundleStateBytes(null)).toBeNull();

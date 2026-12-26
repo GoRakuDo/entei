@@ -5,12 +5,17 @@
  * bundled contract WASM's code hash. Rebuilding that WASM (e.g. the handle cap
  * moving 64 → 24 bytes) rotates the instance id, and every existing reader's
  * signed claim stays behind in the OLD instance: the profile still says
- * `@yosiakefas`, but the new contract has never seen that name. Nothing else
- * re-claims it — onboarding claims on create and the profile dashboard claims
- * on a rename (and a rename with an unchanged username is deliberately skipped)
- * — so without this repair the name stays unclaimed for good.
+ * `@yosiakefas`, but the new contract has never seen that name. New accounts
+ * use the automatic profile ID (no claim) and the profile editor no longer
+ * renames a handle — so without this repair the name stays unclaimed for good.
+ *
+ * Automatic profile IDs (`YYYYMMDD.NNNNNN`) are NOT registered in the handle
+ * contract, so they must never be claimed here. Only a real claimed handle
+ * (an existing user's username, or the Discord OAuth app owner's chosen
+ * handle) is re-claimed.
  *
  * So on startup, once per session, with an UNLOCKED identity:
+ * - skip an automatic profile ID (nothing to reclaim);
  * - read the contract (`fetchHandleOwnership`) for the profile's own handle;
  * - claim it when it reads as free / unclaimed (`claimed: false`, or `null`,
  *   which is both "nothing stored" — exactly the rotated-instance case — and
@@ -18,7 +23,7 @@
  *   attempt costs one traced failure and nothing else);
  * - do NOT claim a handle another identity still holds — that is not something
  *   this device can fix, so it is traced as `handle_taken_on_startup` and left
- *   for the reader to rename (no toast: the existing UI already shows it).
+ *   as-is (no toast).
  *
  * Fail-soft on purpose, like the rest of the handle runtime: locked identity,
  * no runtime, offline node or a failing IPC end as a trace entry and never as a
@@ -34,7 +39,11 @@ import {
   type HandleClaimOutcome,
   type HandleOwnership,
 } from '@/features/timeline/freenet-handle';
-import { normalizeProfileUsername, readLocalProfile } from './profile-store';
+import {
+  isAutoProfileId,
+  normalizeProfileUsername,
+  readLocalProfile,
+} from './profile-store';
 import { trace } from '@/features/trace/trace-logger';
 
 /** What the startup repair ended as. */
@@ -86,6 +95,11 @@ export async function reclaimProfileHandle(
     const handle = normalizeProfileUsername(readUsername());
     if (!handleIsCanonical(handle)) {
       trace('profile', 'handle_reclaim_skipped', { reason: 'no-handle' });
+      return 'skipped';
+    }
+    if (isAutoProfileId(handle)) {
+      // Automatic IDs never live in the handle contract.
+      trace('profile', 'handle_reclaim_skipped', { reason: 'auto-id' });
       return 'skipped';
     }
 

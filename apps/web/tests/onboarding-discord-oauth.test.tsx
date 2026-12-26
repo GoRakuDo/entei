@@ -152,7 +152,8 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
       { command: 'discord_oauth_start', args: {} },
       { command: 'freenet_identity_status', args: {} },
     ]);
-    expect(fieldValue('ユーザー名')).toBe('yosia_id');
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('data-locked', 'true');
     expect(fieldValue('ニックネーム')).toBe('Yosia Kefas');
     expect(screen.getByAltText(AVATAR_ALT)).toHaveAttribute('src', AVATAR_SRC);
     expect(toast.error).not.toHaveBeenCalled();
@@ -241,7 +242,10 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     expect(fieldValue('ニックネーム')).toBe('yosia_id');
-    expect(fieldValue('ユーザー名')).toBe('yosia_id');
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('readonly');
+    expect((screen.getByLabelText('ユーザー名') as HTMLInputElement).value).toMatch(
+      /^\d{8}\.\d{6}$/,
+    );
   });
 
   it('shows the error toast and stays on welcome when the sign-in fails', async () => {
@@ -317,7 +321,7 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
 
     expect(await screen.findByTestId('onboarding-step-account')).toBeInTheDocument();
     expect(calls.filter((call) => call.command === 'discord_oauth_start')).toHaveLength(1);
-    expect(fieldValue('ユーザー名')).toBe('yosia_id');
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('readonly');
     expect(toast.error).not.toHaveBeenCalled();
   });
 
@@ -368,7 +372,7 @@ describe('onboarding Discord mock (plain browser)', () => {
     clickDiscord();
 
     expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument();
-    expect(fieldValue('ユーザー名')).toBe('');
+    expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('readonly');
     expect(screen.getByAltText(AVATAR_ALT)).toHaveAttribute('src', '/avatars/1.webp');
     expect(toast.error).not.toHaveBeenCalled();
   });

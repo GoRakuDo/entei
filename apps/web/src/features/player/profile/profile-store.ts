@@ -15,7 +15,6 @@ import {
   type DbUserProfile,
   type DbUserProfileInput,
 } from '@/features/player/tauri-bridge';
-import { deriveHandle } from '@/features/timeline/timeline-store';
 import { ensureDatabaseMigrated } from '@/features/database/migration';
 
 export const PROFILE_STORAGE_KEY = 'entei.profile.v1';
@@ -29,6 +28,16 @@ export const PROFILE_STORAGE_KEY = 'entei.profile.v1';
 export const PROFILE_SYNC_STORAGE_KEY = 'entei.profile.sync.v1';
 /** Epoch ms of the last local avatar edit/publish, persisted across launches. */
 export const PROFILE_AVATAR_EDIT_STORAGE_KEY = 'entei.profile.avatar-edit.v1';
+/**
+ * Device-local automatic profile ID and the daily sequence it came from.
+ *
+ * Automatic IDs are `YYYYMMDD.<6-digit daily sequence>` (e.g. `20261226.000123`).
+ * The date is the device-side registration date (onboarding reserves the ID
+ * before the Freenet identity exists; Rust exposes no `created_at`). The
+ * reserved ID is persisted so the onboarding prefill, the saved profile and a
+ * later launch all read the same value.
+ */
+export const PROFILE_AUTO_ID_STORAGE_KEY = 'entei.profile.auto-id.v1';
 /**
  * Announced after every local profile save (name / `@username` / avatar).
  *
@@ -49,8 +58,10 @@ export interface LocalProfile {
   schemaVersion: typeof PROFILE_SCHEMA_VERSION;
   name: string;
   /**
-   * Handle slug WITHOUT the leading `@` (e.g. `yosiakefas`). Chosen at
-   * onboarding; persisted as `@username` in SQLite `user_profile.handle`.
+   * Handle slug WITHOUT the leading `@`. New accounts get the automatic
+   * profile ID (`YYYYMMDD.<6-digit daily sequence>`); existing profiles keep
+   * the username they already had. Persisted as `@username` in SQLite
+   * `user_profile.handle`.
    */
   username: string;
   bio: string;
@@ -62,7 +73,7 @@ export interface LocalProfile {
  * Normalize a reader-typed username into the stored slug (`@` removed):
  * lowercase, whitespace → `_`, anything outside `[a-z0-9_.]` dropped, leading
  * and trailing `_`/`.` trimmed. Returns `''` when nothing survives — callers
- * fall back to the display name (`deriveProfileUsername`).
+ * fall back to the automatic profile ID (`deriveAutoProfileUsername`).
  */
 export function normalizeProfileUsername(value: string): string {
   return value
@@ -73,13 +84,92 @@ export function normalizeProfileUsername(value: string): string {
     .replace(/^[_.]+|[_.]+$/g, '');
 }
 
+/** Persisted automatic profile ID state (daily sequence + last reserved ID). */
+interface AutoProfileIdStore {
+  /** UTC date key `YYYYMMDD`. */
+  date: string;
+  /** Last sequence number issued on that date. */
+  next: number;
+  /** Last reserved automatic profile ID. */
+  id: string;
+}
+
+function utcDateKey(ms: number): string {
+  const date = new Date(Number.isFinite(ms) && ms > 0 ? ms : Date.now());
+  const yyyy = String(date.getUTCFullYear()).padStart(4, '0');
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  return `${yyyy}${mm}${dd}`;
+}
+
+function readAutoIdStore(): AutoProfileIdStore | null {
+  try {
+    const raw = localStorage.getItem(PROFILE_AUTO_ID_STORAGE_KEY);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.date !== 'string' || typeof record.id !== 'string') return null;
+    if (typeof record.next !== 'number' || !Number.isInteger(record.next) || record.next < 0) {
+      return null;
+    }
+    if (!isAutoProfileId(record.id)) return null;
+    return { date: record.date, next: record.next, id: record.id };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Legacy handle derivation from the display name, with the `@` stripped
- * (`Yoshia Kefasu` → `yoshia_kefasu`). Used whenever no username was stored —
- * the pre-username profiles keep behaving exactly as they did.
+ * Format the automatic profile ID: `YYYYMMDD.<6-digit daily sequence>` (UTC
+ * date so the value does not depend on the device timezone).
  */
-export function deriveProfileUsername(name: string): string {
-  return deriveHandle(name).replace(/^@/, '').toLowerCase();
+export function formatAutoProfileId(createdAtMs: number, sequence: number): string {
+  const seq = Number.isInteger(sequence) && sequence > 0 ? sequence : 1;
+  return `${utcDateKey(createdAtMs)}.${String(seq).padStart(6, '0').slice(-6)}`;
+}
+
+/** True when `value` has the automatic profile ID shape (not a claimed handle). */
+export function isAutoProfileId(value: string): boolean {
+  return /^\d{8}\.[a-z0-9]{6}$/.test(value.trim().toLowerCase());
+}
+
+/** The auto ID most recently reserved on this device, or `null` when none. */
+export function readActiveAutoProfileUsername(): string | null {
+  return readAutoIdStore()?.id ?? null;
+}
+
+/**
+ * Reserve the next automatic profile ID for today: `YYYYMMDD.000001`,
+ * `YYYYMMDD.000002`, ... (UTC day). The counter is device-local and persisted,
+ * so the onboarding prefill and the saved profile share the same value and the
+ * next registration on this device gets the next number.
+ *
+ * Note: the counter is per-device, not global; automatic IDs are not claimed in
+ * the handle contract, so a cross-device duplicate is possible but harmless
+ * (handles are display names; identity is the authorId).
+ */
+export function reserveAutoProfileUsername(now: number = Date.now()): string {
+  const date = utcDateKey(now);
+  const store = readAutoIdStore();
+  const next = store !== null && store.date === date ? store.next + 1 : 1;
+  const id = formatAutoProfileId(now, next);
+  const record: AutoProfileIdStore = { date, next, id };
+  try {
+    localStorage.setItem(PROFILE_AUTO_ID_STORAGE_KEY, JSON.stringify(record));
+  } catch {
+    // Storage unavailable: the returned ID still works for this session.
+  }
+  return id;
+}
+
+/**
+ * The automatic profile ID for the active profile: reuse the reserved ID when
+ * one exists, otherwise reserve (and persist) a new one so the fallback is
+ * stable across reads.
+ */
+export function deriveAutoProfileUsername(): string {
+  return readActiveAutoProfileUsername() ?? reserveAutoProfileUsername();
 }
 
 function randomInt(maxExclusive: number): number {
@@ -197,10 +287,10 @@ function parseLocalProfile(value: unknown): LocalProfile | null {
   ) {
     return null;
   }
-  // Legacy local cache written before `username` existed: recover the slug
-  // from the display name so those profiles keep loading unchanged.
+  // A profile with no stored username (legacy cache) gets the automatic ID
+  // instead of the old display-name-derived slug.
   const storedUsername = typeof profile.username === 'string' ? profile.username : '';
-  const derived = profile.name.trim().length > 0 ? deriveProfileUsername(profile.name) : '';
+  const derived = profile.name.trim().length > 0 ? deriveAutoProfileUsername() : '';
   const username = normalizeProfileUsername(storedUsername) || derived;
   return {
     schemaVersion: PROFILE_SCHEMA_VERSION,
@@ -283,7 +373,7 @@ export function markLocalProfileSynced(profile: {
   const current = readCachedProfile();
   if (current === null) return;
   const username =
-    normalizeProfileUsername(profile.username ?? '') || deriveProfileUsername(profile.name);
+    normalizeProfileUsername(profile.username ?? '') || deriveAutoProfileUsername();
   if (
     current.name === profile.name &&
     current.username === username &&
@@ -338,10 +428,9 @@ export function profileToDb(profile: LocalProfile): DbUserProfileInput {
 /**
  * SQLite `user_profile` row → local profile (falls back to a bundled avatar).
  *
- * The stored `@handle` is the chosen username; rows written before usernames
- * existed carry a name-derived handle, which restores to the same slug
- * (`@yoshia_kefasu` → `yoshia_kefasu`). A missing/blank handle falls back to
- * `deriveHandle(displayName)` so legacy data can never produce an empty slug.
+ * The stored `@handle` is the account username (existing users keep theirs; new
+ * accounts hold the automatic profile ID). A missing/blank handle falls back to
+ * the automatic profile ID so legacy data can never produce an empty slug.
  */
 export function dbToProfile(row: DbUserProfile): LocalProfile {
   const avatar = row.avatarUrl !== null && isProfileAvatar(row.avatarUrl)
@@ -352,7 +441,7 @@ export function dbToProfile(row: DbUserProfile): LocalProfile {
     name: row.displayName,
     username:
       normalizeProfileUsername(row.handle) ||
-      (row.displayName.trim().length > 0 ? deriveProfileUsername(row.displayName) : ''),
+      (row.displayName.trim().length > 0 ? deriveAutoProfileUsername() : ''),
     bio: row.bio ?? '',
     avatar,
   };
@@ -431,9 +520,9 @@ export function setLocalProfileName(name: string): LocalProfile {
 }
 
 /**
- * Save the display name AND the chosen username together (onboarding). The
- * username is normalized to the stored slug; an empty/invalid one falls back to
- * the name-derived handle so it matches the pre-username behavior.
+ * Save the display name AND username together (onboarding / profile save). The
+ * username is normalized to the stored slug; an empty one falls back to the
+ * automatic profile ID.
  */
 export function setLocalProfileNameAndUsername(
   name: string,
@@ -446,18 +535,7 @@ export function setLocalProfileNameAndUsername(
   const next: LocalProfile = {
     ...current,
     name,
-    username: normalizeProfileUsername(username) || deriveProfileUsername(name),
-  };
-  markLocalProfileDirty();
-  writeLocalProfile(next);
-  return next;
-}
-
-export function setLocalProfileUsername(username: string): LocalProfile {
-  const current = readLocalProfile();
-  const next: LocalProfile = {
-    ...current,
-    username: normalizeProfileUsername(username) || deriveProfileUsername(current.name),
+    username: normalizeProfileUsername(username) || deriveAutoProfileUsername(),
   };
   markLocalProfileDirty();
   writeLocalProfile(next);
@@ -499,7 +577,7 @@ export function applyHydratedLocalProfile(update: {
   const next: LocalProfile = {
     ...current,
     name: update.name,
-    username: normalizeProfileUsername(update.username) || deriveProfileUsername(update.name),
+    username: normalizeProfileUsername(update.username) || deriveAutoProfileUsername(),
     bio: update.bio === undefined ? current.bio : truncateProfileBio(update.bio),
     avatar,
   };
