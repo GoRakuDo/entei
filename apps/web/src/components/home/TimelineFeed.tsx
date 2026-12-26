@@ -77,11 +77,11 @@ import {
 import { HISTORY_CHANGED_EVENT } from '@/features/window/titlebar-binding';
 import {
   TIMELINE_POST_MAX_BYTES,
+  TIMELINE_SEED_COMMENTS,
+  TIMELINE_SEED_LIKE_COUNTS,
   clampTimelineComment,
   clampTimelineDraft,
   clampTimelineMessage,
-  countTimelineComments,
-  countTimelineLikes,
   createPostDb,
   createReplyDb,
   createTimelineComment,
@@ -91,10 +91,13 @@ import {
   formatRelativeTime,
   loadTimelineState,
   mergePostsById,
-  mergeTimelineComments,
   mergeTimelinePosts,
+  readCanonicalIdMap,
   readTimelineState,
-  toggleLikeDb,
+  rememberCanonicalId,
+  timelineSeedsEnabled,
+  upsertLocalTimelineComment,
+  writeLikedIdsDb,
   writeTimelineState,
   TIMELINE_STORAGE_KEY,
   type TimelineComment,
@@ -105,9 +108,18 @@ import {
   FreenetTimelineClient,
   createLocalStoragePendingStore,
   freenetPostToTimelinePost,
+  isCanonicalPostIdHex,
   mergeFeedPosts,
+  mergeLikeSets,
   mergeRemotePosts,
+  mergeThreadComments,
+  migrateLegacyLikeSet,
+  publishTimelineLike,
+  publishTimelineReply,
+  repliesForPost,
+  resolveWinningLikeSets,
   utf8Length,
+  type FreenetLikeSet,
   type FreenetPost,
 } from '@/features/timeline/freenet-timeline';
 import {
@@ -117,6 +129,7 @@ import {
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
   fetchFreenetIdentityStatus,
+  signFreenetLikeSet,
   signFreenetPost,
 } from '@/features/timeline/freenet-identity';
 import {
@@ -364,6 +377,23 @@ export default function TimelineFeed({
   const [localPosts, setLocalPosts] = useState<TimelinePost[]>([]);
   const [likedIds, setLikedIds] = useState<string[]>([]);
   const [comments, setComments] = useState<TimelineComment[]>([]);
+  // v3 LikeSets from the contract (LWW winners per author), plus the local
+  // legacy/fallback liked ids above (seeds, unpublished local posts, offline).
+  const [likeSets, setLikeSets] = useState<FreenetLikeSet[]>([]);
+  const likeSetsRef = useRef<FreenetLikeSet[]>([]);
+  const likedIdsRef = useRef<string[]>([]);
+  // Optimistic press state per feed post id until the LikeSet publish settles.
+  const [likeOverride, setLikeOverride] = useState<Record<string, boolean>>({});
+  // Serializes like-set publishes so rapid toggles bump `version` monotonically.
+  const likeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Local post id → canonical Freenet post id (v3 replies/likes address the
+  // canonical id, while local rows keep their SQLite/local id).
+  const [canonicalIds, setCanonicalIds] = useState<Record<string, string>>(
+    () => readCanonicalIdMap(),
+  );
+  const canonicalIdsRef = useRef<Record<string, string>>(canonicalIds);
+  const [freenetOnline, setFreenetOnline] = useState(false);
+  const legacyLikeMigratingRef = useRef(false);
   // Post detail view: `null` is the feed, an id is that post's thread.
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
@@ -602,6 +632,44 @@ export default function TimelineFeed({
   useEffect(() => {
     localPostsRef.current = localPosts;
   }, [localPosts]);
+  useEffect(() => {
+    likedIdsRef.current = likedIds;
+  }, [likedIds]);
+  useEffect(() => {
+    canonicalIdsRef.current = canonicalIds;
+  }, [canonicalIds]);
+
+  /** Canonical id for a feed post id: itself when already canonical, else the map. */
+  const canonicalIdFor = useCallback((postId: string): string | null => {
+    if (isCanonicalPostIdHex(postId)) return postId;
+    return canonicalIdsRef.current[postId] ?? null;
+  }, []);
+
+  /** Remember a local-row id → canonical post id mapping (state + storage). */
+  const rememberCanonical = useCallback(
+    (localId: string, canonicalId: string) => {
+      if (
+        localId === canonicalId ||
+        !isCanonicalPostIdHex(canonicalId) ||
+        canonicalIdsRef.current[localId] === canonicalId
+      ) {
+        return;
+      }
+      const next = { ...canonicalIdsRef.current, [localId]: canonicalId };
+      canonicalIdsRef.current = next;
+      setCanonicalIds(next);
+      rememberCanonicalId(localId, canonicalId);
+    },
+    [],
+  );
+
+  /** Fold incoming LikeSets into the known list with the contract LWW winner. */
+  const adoptLikeSets = useCallback((incoming: readonly FreenetLikeSet[]) => {
+    if (incoming.length === 0) return;
+    const next = mergeLikeSets(likeSetsRef.current, incoming);
+    likeSetsRef.current = next;
+    setLikeSets(next);
+  }, []);
 
   /**
    * Resolve display fields for the authors of newly arrived posts.
@@ -714,9 +782,10 @@ export default function TimelineFeed({
     [avatars, author?.authorId, author?.avatar],
   );
 
-  /** Fold remote wire posts into the rendered feed (id-deduped, newest first). */
+  /** Fold remote wire posts + LikeSets into the rendered feed (deduped, newest first). */
   const adoptRemotePosts = useCallback(
-    (incoming: readonly FreenetPost[]) => {
+    (incoming: readonly FreenetPost[], incomingLikes: readonly FreenetLikeSet[] = []) => {
+      if (incomingLikes.length > 0) adoptLikeSets(incomingLikes);
       if (incoming.length === 0) return;
       const mapped = incoming.map(freenetPostToTimelinePost);
       setRemotePosts((current) => mergeRemotePosts(current, mapped));
@@ -726,7 +795,7 @@ export default function TimelineFeed({
       // new bytes (review MED 2).
       void resolveProfiles(authorIds).then(() => resolveAvatars(authorIds));
     },
-    [resolveProfiles, resolveAvatars],
+    [adoptLikeSets, resolveProfiles, resolveAvatars],
   );
 
   // Freenet sync. Best effort by design: the client retries the connection
@@ -766,6 +835,7 @@ export default function TimelineFeed({
           status === 'online' ? 'freenet_ready' : 'freenet_offline',
           {},
         );
+        setFreenetOnline(status === 'online');
         if (status === 'online') startLocalPostMigration();
       },
       // Durable queue: a post made while the timeline client is offline (or
@@ -785,6 +855,12 @@ export default function TimelineFeed({
   }, [adoptRemotePosts]);
 
   const t = getDictionary(locale).timeline;
+  // Replies are thread entries, not top-level feed posts: `parent`-carrying
+  // wire posts are excluded from the feed and shown under their parent.
+  const remoteTopLevel = useMemo(
+    () => remotePosts.filter((post) => post.parentId === undefined),
+    [remotePosts],
+  );
   const feed = useMemo(
     // `selfAuthorId` lets an echo of our own post be recognised even when the
     // local row has no identity tag (it was written before the identity was
@@ -802,9 +878,9 @@ export default function TimelineFeed({
                 ? { ...post, authorId: selfAuthorId }
                 : post,
             );
-      return mergeFeedPosts(local, remotePosts, { selfAuthorId });
+      return mergeFeedPosts(local, remoteTopLevel, { selfAuthorId });
     },
-    [localPosts, remotePosts, author?.authorId],
+    [localPosts, remoteTopLevel, author?.authorId],
   );
   const canPublish = clampTimelineMessage(draft).length > 0;
   const visiblePosts = useMemo(
@@ -822,12 +898,28 @@ export default function TimelineFeed({
         : (feed.find((post) => post.id === selectedPostId) ?? null),
     [feed, selectedPostId],
   );
+  // Thread replies for a post: local replies + Freenet reply posts (`parent`
+  // set, matched by the post id or its canonical wire id) + dev seeds, oldest
+  // first. Shared by the detail thread and the feed's comment counts so both
+  // agree on every device.
+  const threadCommentsFor = useCallback(
+    (post: TimelinePost): TimelineComment[] => {
+      const canonicalId = canonicalIdFor(post.id);
+      const remoteReplies = repliesForPost(remotePosts, post.id, canonicalId);
+      const merged = mergeThreadComments(comments, remoteReplies, {
+        postId: post.id,
+        selfAuthorId: author?.authorId ?? null,
+      });
+      const seeds = timelineSeedsEnabled()
+        ? TIMELINE_SEED_COMMENTS.filter((comment) => comment.postId === post.id)
+        : [];
+      return [...merged, ...seeds].sort((a, b) => a.createdAt - b.createdAt);
+    },
+    [canonicalIdFor, comments, remotePosts, author?.authorId],
+  );
   const thread = useMemo(
-    () =>
-      selectedPostId === null
-        ? []
-        : mergeTimelineComments(comments, selectedPostId),
-    [comments, selectedPostId],
+    () => (selectedPost === null ? [] : threadCommentsFor(selectedPost)),
+    [selectedPost, threadCommentsFor],
   );
   // Replies written on this device live in the local store; the bundled seeds
   // do not. Only the local ones follow the current profile (a seeded reply
@@ -835,6 +927,61 @@ export default function TimelineFeed({
   const localCommentIds = useMemo(
     () => new Set(comments.map((comment) => comment.id)),
     [comments],
+  );
+  // Winning LikeSet per author (v3 LWW), derived once per render.
+  const winningLikeSets = useMemo(
+    () => resolveWinningLikeSets(likeSets),
+    [likeSets],
+  );
+  /**
+   * Derived like state for a post: the count is the number of winning LikeSets
+   * (one per identity) containing the post's canonical id, plus the dev seed
+   * baseline and any local-only fallback press (unmigrated legacy like or a
+   * post with no canonical id yet).
+   */
+  const derivedLikeState = useCallback(
+    (postId: string): { liked: boolean; count: number; canonicalId: string | null } => {
+      const canonicalId = canonicalIdFor(postId);
+      const selfAuthorId = author?.authorId ?? null;
+      const ownSet =
+        selfAuthorId === null
+          ? undefined
+          : winningLikeSets.find((item) => item.author === selfAuthorId);
+      const ownInSets =
+        canonicalId !== null &&
+        ownSet !== undefined &&
+        ownSet.liked_post_ids.includes(canonicalId);
+      const base = timelineSeedsEnabled()
+        ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
+        : 0;
+      const likeSetCount =
+        canonicalId === null
+          ? 0
+          : winningLikeSets.filter((item) =>
+              item.liked_post_ids.includes(canonicalId),
+            ).length;
+      const legacyLiked =
+        likedIds.includes(postId) ||
+        (canonicalId !== null && likedIds.includes(canonicalId));
+      const liked = ownInSets || legacyLiked;
+      const count =
+        base + likeSetCount + (legacyLiked && !ownInSets ? 1 : 0);
+      return { liked, count, canonicalId };
+    },
+    [canonicalIdFor, winningLikeSets, likedIds, author?.authorId],
+  );
+  /** Display like state: derived state with the optimistic press override. */
+  const postLikeState = useCallback(
+    (postId: string): { liked: boolean; count: number; canonicalId: string | null } => {
+      const derived = derivedLikeState(postId);
+      const override = likeOverride[postId];
+      if (override === undefined) return derived;
+      const count =
+        derived.count +
+        (override && !derived.liked ? 1 : !override && derived.liked ? -1 : 0);
+      return { ...derived, liked: override, count };
+    },
+    [derivedLikeState, likeOverride],
   );
   // The thread header's author block, resolved once per render (the same rule
   // as a feed row: the fetched profile wins, the signed `handle` is the
@@ -846,12 +993,10 @@ export default function TimelineFeed({
   // Computed once for the thread view, exactly like a feed row: the label
   // feeds both the aria-label and the badge, and an empty label hides the
   // badge so the pill never shows a dangling "0".
-  const detailLiked =
-    selectedPost !== null && likedIds.includes(selectedPost.id);
-  const detailLikeCountLabel =
-    selectedPost === null
-      ? ''
-      : formatMetricCount(countTimelineLikes(selectedPost.id, detailLiked));
+  const detailLikeState =
+    selectedPost === null ? null : postLikeState(selectedPost.id);
+  const detailLiked = detailLikeState?.liked ?? false;
+  const detailLikeCountLabel = formatMetricCount(detailLikeState?.count ?? 0);
 
   /** Release the pull indicator after a completed refresh. */
   useEffect(
@@ -1086,12 +1231,16 @@ export default function TimelineFeed({
         created_at: post.createdAt,
         handle: post.authorHandle,
         message: post.message,
+        parent: null,
         authorId: status.authorId,
       });
       if (signed === null) {
         trace('home', 'freenet_sign_failed', { postId: post.id });
         return;
       }
+      // Remember the canonical wire id so v3 replies/likes on this local row
+      // address the post the network knows.
+      rememberCanonical(post.id, signed.id);
       // Tag the local row with the signing identity so its network echo is
       // recognised as the same post instead of appearing a second time.
       setLocalPosts((current) =>
@@ -1102,7 +1251,62 @@ export default function TimelineFeed({
       const published = await client.publishPost(signed);
       trace('home', 'freenet_publish', { postId: post.id, published });
     })();
-  }, []);
+  }, [rememberCanonical]);
+
+  /**
+   * Best-effort v3 reply publish: signs with `parent = parent's canonical id`
+   * (Rust `freenet_timeline_sign_post`), publishes to the timeline contract and
+   * tags the local reply with its wire id so the network echo dedupes. A reply
+   * with no canonical parent yet stays local-only.
+   */
+  const publishReplyToFreenet = useCallback(
+    (
+      comment: TimelineComment,
+      parentCanonicalId: string | null,
+      handle: string,
+    ) => {
+      if (parentCanonicalId === null) {
+        trace('home', 'freenet_reply_local_only', { commentId: comment.id });
+        return;
+      }
+      void (async () => {
+        const result = await publishTimelineReply(
+          {
+            parentCanonicalId,
+            message: comment.text,
+            handle,
+            createdAt: comment.createdAt,
+          },
+          {
+            client: freenetRef.current,
+            fetchStatus: fetchFreenetIdentityStatus,
+            signPost: signFreenetPost,
+          },
+        );
+        if (result.signed !== null) {
+          const signed = result.signed;
+          const enriched: TimelineComment = {
+            ...comment,
+            authorId: signed.author,
+            wireId: signed.id,
+            sig: signed.sig,
+            pubkey: signed.pubkey,
+          };
+          setComments((current) =>
+            current.map((item) => (item.id === comment.id ? enriched : item)),
+          );
+          upsertLocalTimelineComment(enriched);
+        }
+        trace('home', 'freenet_reply_publish', {
+          commentId: comment.id,
+          wireId: result.signed?.id ?? null,
+          published: result.published,
+          reason: result.reason ?? null,
+        });
+      })();
+    },
+    [],
+  );
 
   const handlePublish = useCallback(
     (event: React.SyntheticEvent<HTMLFormElement>) => {
@@ -1164,14 +1368,24 @@ export default function TimelineFeed({
     [author, draft, localPosts, likedIds, comments, persist, publishToFreenet],
   );
 
-  const toggleLike = useCallback(
-    (postId: string) => {
+  /**
+   * Local-only like fallback (dev seeds, unpublished local posts, offline, or
+   * no identity). Updates the legacy liked-id store so the press is not lost;
+   * the v3 migration carries canonical ids into the LikeSet later.
+   */
+  const toggleFallbackLike = useCallback(
+    (postId: string, nextLiked: boolean) => {
       if (isTauri()) {
-        // Desktop: the liked-id array lives in the key/value store (it covers
-        // seed posts too, which have no row for a per-post flag).
         void (async () => {
-          const next = await toggleLikeDb(postId);
-          if (next === null) return;
+          const base = likedIdsRef.current;
+          const next = nextLiked
+            ? base.includes(postId)
+              ? base
+              : [...base, postId]
+            : base.filter((id) => id !== postId);
+          const saved = await writeLikedIdsDb(next);
+          if (!saved) return;
+          likedIdsRef.current = next;
           setLikedIds(next);
           pendingSnapshotRef.current = null;
           pendingLikesRef.current = [];
@@ -1185,13 +1399,16 @@ export default function TimelineFeed({
         return;
       }
       const state = readTimelineState();
-      const merged = mergeLikedIds(likedIds, state.likedIds);
-      const next = merged.includes(postId)
-        ? merged.filter((id) => id !== postId)
-        : [...merged, postId];
+      const merged = mergeLikedIds(likedIdsRef.current, state.likedIds);
+      const next = nextLiked
+        ? merged.includes(postId)
+          ? merged
+          : [...merged, postId]
+        : merged.filter((id) => id !== postId);
       // A like is a full-state write, so replies written in another tab have to
       // be merged in as well or they would be clobbered by the React copy.
       const replies = mergeCommentsById(comments, state.comments);
+      likedIdsRef.current = next;
       setLikedIds(next);
       setComments(replies);
       persist(mergePostsById(localPosts, state.posts), next, replies);
@@ -1206,7 +1423,89 @@ export default function TimelineFeed({
         likes: next.length,
       });
     },
-    [likedIds, localPosts, comments, persist],
+    [comments, localPosts, persist],
+  );
+
+  const clearLikeOverride = useCallback((postId: string) => {
+    setLikeOverride((current) => {
+      if (!(postId in current)) return current;
+      const next = { ...current };
+      delete next[postId];
+      return next;
+    });
+  }, []);
+
+  const toggleLike = useCallback(
+    (postId: string) => {
+      const canonicalId = canonicalIdFor(postId);
+      const selfAuthorId = author?.authorId ?? null;
+      const client = freenetRef.current;
+      if (canonicalId !== null && selfAuthorId !== null && client !== null) {
+        // v3 path: optimistic press, then sign + publish the full LikeSet.
+        const derived = derivedLikeState(postId);
+        const displayed = likeOverride[postId] ?? derived.liked;
+        const nextLiked = !displayed;
+        setLikeOverride((current) => ({ ...current, [postId]: nextLiked }));
+        likeQueueRef.current = likeQueueRef.current.then(async () => {
+          const result = await publishTimelineLike(
+            { postId: canonicalId, likeSets: likeSetsRef.current, now: Date.now() },
+            {
+              client,
+              fetchStatus: fetchFreenetIdentityStatus,
+              signLikeSet: signFreenetLikeSet,
+            },
+          );
+          if (result.published && result.likeSet !== null) {
+            adoptLikeSets([result.likeSet]);
+            clearLikeOverride(postId);
+            // Drop any legacy fallback entry now that the LikeSet is authoritative.
+            const cleaned = likedIdsRef.current.filter(
+              (id) => id !== postId && id !== canonicalId,
+            );
+            if (cleaned.length !== likedIdsRef.current.length) {
+              likedIdsRef.current = cleaned;
+              setLikedIds(cleaned);
+              if (isTauri()) void writeLikedIdsDb(cleaned);
+            }
+            trace('home', 'freenet_like_publish', {
+              postId,
+              liked: nextLiked,
+              version: result.likeSet.version,
+            });
+          } else {
+            // Could not publish (locked identity, offline, rejected): keep the
+            // press in the local fallback store instead of losing it.
+            trace('home', 'freenet_like_publish_failed', {
+              postId,
+              reason: result.reason ?? 'unknown',
+            });
+            clearLikeOverride(postId);
+            toggleFallbackLike(postId, nextLiked);
+          }
+        }).catch((error: unknown) => {
+          // Keep the queue usable after an unexpected failure and restore the UI.
+          trace('home', 'freenet_like_publish_failed', {
+            postId,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          clearLikeOverride(postId);
+          toggleFallbackLike(postId, nextLiked);
+        });
+        return;
+      }
+      const state = isTauri() ? null : readTimelineState();
+      const merged = mergeLikedIds(likedIdsRef.current, state?.likedIds ?? []);
+      toggleFallbackLike(postId, !merged.includes(postId));
+    },
+    [
+      author?.authorId,
+      canonicalIdFor,
+      clearLikeOverride,
+      derivedLikeState,
+      adoptLikeSets,
+      likeOverride,
+      toggleFallbackLike,
+    ],
   );
 
   // Note: replies live in the post detail view — the feed's "Comment" button
@@ -1285,11 +1584,25 @@ export default function TimelineFeed({
       event.preventDefault();
       if (author === null || selectedPostId === null) return;
       const replyAuthor = storableAuthor(author);
+      const parentCanonicalId = canonicalIdFor(selectedPostId);
       if (isTauri()) {
-        // Desktop: persist the reply (a post with a parentId) and adopt the
-        // DB-assigned id.
         void (async () => {
-          const comment = await createReplyDb(selectedPostId, replyDraft, replyAuthor);
+          let comment: TimelineComment | null = null;
+          if (isCanonicalPostIdHex(selectedPostId)) {
+            // Remote parent: there is no local `timeline_posts` row to hang a
+            // parent_id FK on, so the reply lives in the local-storage comments
+            // (merged into the state on every load) instead of failing the FK.
+            comment = createTimelineComment(selectedPostId, replyDraft, replyAuthor);
+            if (comment !== null) upsertLocalTimelineComment(comment);
+          } else {
+            comment = await createReplyDb(selectedPostId, replyDraft, replyAuthor);
+            if (comment === null) {
+              // Fallback when the parent row is not in SQLite (e.g. missing):
+              // keep the reply locally rather than dropping it.
+              comment = createTimelineComment(selectedPostId, replyDraft, replyAuthor);
+              if (comment !== null) upsertLocalTimelineComment(comment);
+            }
+          }
           if (comment === null) return;
           setComments((current) => mergeCommentsById(current, [], comment));
           setReplyDraft('');
@@ -1301,6 +1614,7 @@ export default function TimelineFeed({
             replies:
               comments.filter((item) => item.postId === selectedPostId).length + 1,
           });
+          publishReplyToFreenet(comment, parentCanonicalId, replyAuthor.handle);
         })();
         return;
       }
@@ -1319,9 +1633,106 @@ export default function TimelineFeed({
         length: comment.text.length,
         replies: next.filter((item) => item.postId === selectedPostId).length,
       });
+      publishReplyToFreenet(comment, parentCanonicalId, replyAuthor.handle);
     },
-    [author, selectedPostId, replyDraft, comments, localPosts, likedIds, persist],
+    [
+      author,
+      selectedPostId,
+      replyDraft,
+      comments,
+      localPosts,
+      likedIds,
+      persist,
+      canonicalIdFor,
+      publishReplyToFreenet,
+    ],
   );
+
+  // Learn local-row → canonical-id mappings from the network echo of our own
+  // posts (covers posts migrated or published in an earlier session).
+  useEffect(() => {
+    const selfAuthorId = author?.authorId;
+    if (selfAuthorId === undefined) return;
+    for (const remote of remoteTopLevel) {
+      if (remote.authorId !== selfAuthorId || !isCanonicalPostIdHex(remote.id)) {
+        continue;
+      }
+      const local = localPosts.find(
+        (post) =>
+          post.createdAt === remote.createdAt && post.message === remote.message,
+      );
+      if (local !== undefined && canonicalIdFor(local.id) === null) {
+        rememberCanonical(local.id, remote.id);
+      }
+    }
+  }, [remoteTopLevel, localPosts, author?.authorId, canonicalIdFor, rememberCanonical]);
+
+  // One-shot migration of the legacy local liked-id list into the v3 LikeSet:
+  // once the session is live and the identity is unlocked, union canonical ids
+  // into the signed LikeSet, publish, then prune the legacy entries.
+  useEffect(() => {
+    if (legacyLikeMigratingRef.current) return;
+    if (!freenetOnline || author?.authorId === undefined || likedIds.length === 0) {
+      return;
+    }
+    const client = freenetRef.current;
+    if (client === null) return;
+    const migratable = likedIds.filter(
+      (id) => isCanonicalPostIdHex(id) || canonicalIdsRef.current[id] !== undefined,
+    );
+    if (migratable.length === 0) return;
+    legacyLikeMigratingRef.current = true;
+    void (async () => {
+      const canonicalLegacy = migratable
+        .map((id) =>
+          isCanonicalPostIdHex(id) ? id : (canonicalIdsRef.current[id] ?? null),
+        )
+        .filter((id): id is string => id !== null);
+      const result = await migrateLegacyLikeSet(
+        {
+          legacyIds: canonicalLegacy,
+          likeSets: likeSetsRef.current,
+          now: Date.now(),
+        },
+        {
+          client,
+          fetchStatus: fetchFreenetIdentityStatus,
+          signLikeSet: signFreenetLikeSet,
+        },
+      );
+      if (result.likeSet !== null) adoptLikeSets([result.likeSet]);
+      if (result.migrated) {
+        const remaining = likedIdsRef.current.filter(
+          (id) =>
+            !isCanonicalPostIdHex(id) && canonicalIdsRef.current[id] === undefined,
+        );
+        likedIdsRef.current = remaining;
+        setLikedIds(remaining);
+        if (isTauri()) {
+          void writeLikedIdsDb(remaining);
+        } else {
+          const state = readTimelineState();
+          persist(state.posts, remaining, state.comments);
+        }
+        trace('home', 'freenet_like_migrate', {
+          migrated: canonicalLegacy.length,
+          dropped: result.dropped,
+        });
+      } else {
+        trace('home', 'freenet_like_migrate_failed', {
+          reason: result.reason ?? 'unknown',
+        });
+      }
+      legacyLikeMigratingRef.current = false;
+    })();
+  }, [
+    freenetOnline,
+    author?.authorId,
+    likedIds,
+    canonicalIds,
+    adoptLikeSets,
+    persist,
+  ]);
 
   const indicatorHeight = isRefreshing ? 44 : pullDistance;
   const pullState = isRefreshing
@@ -1512,15 +1923,20 @@ export default function TimelineFeed({
           {thread.length > 0 ? (
             <ul className="entei-timeline-comments" role="list">
               {thread.map((comment) => {
-                // A reply carries no identity id, so "ours" is decided by where
-                // it lives: the local store holds only this device's replies.
+                // "Ours" is either the local store (this device's replies) or a
+                // Freenet reply signed by this identity.
                 const own =
-                  author !== null && localCommentIds.has(comment.id)
+                  author !== null &&
+                  (localCommentIds.has(comment.id) ||
+                    (author.authorId !== undefined &&
+                      comment.authorId === author.authorId))
                     ? author
                     : null;
                 const commentDisplay = postDisplay(
                   {
-                    authorId: own !== null ? author?.authorId : undefined,
+                    authorId:
+                      comment.authorId ??
+                      (own !== null ? author?.authorId : undefined),
                     authorName: comment.author.name,
                     authorHandle: comment.author.handle,
                   },
@@ -1534,7 +1950,16 @@ export default function TimelineFeed({
                         bundled seed reply keeps its own author. */}
                     <HexAvatar
                       className="entei-timeline-avatar"
-                      src={own?.avatar ?? comment.author.avatar}
+                      src={
+                        own !== null
+                          ? own.avatar
+                          : comment.authorId !== undefined
+                            ? avatarFor({
+                                authorId: comment.authorId,
+                                avatar: comment.author.avatar,
+                              })
+                            : comment.author.avatar
+                      }
                     />
                     <div className="entei-timeline-comment-main">
                       <span className="entei-timeline-author">
@@ -1670,19 +2095,18 @@ export default function TimelineFeed({
 
           <ul className="entei-timeline-feed" role="list">
             {visiblePosts.map((post) => {
-              const liked = likedIds.includes(post.id);
+              const { liked, count: likeCount } = postLikeState(post.id);
               // Resolved once per row: the current profile wins (our own local
               // profile first, then the fetched/cached one), the signed `handle`
               // is the fallback (docs §10.5).
               const authorDisplay = postDisplay(post, profiles);
               // Computed once per post: the label feeds both the aria-label
-              // and the badge below.
+              // and the badge below. Replies (local + Freenet `parent` posts)
+              // share the detail thread's derivation so every device agrees.
               const commentCountLabel = formatMetricCount(
-                countTimelineComments(comments, post.id),
+                threadCommentsFor(post).length,
               );
-              const likeCountLabel = formatMetricCount(
-                countTimelineLikes(post.id, liked),
-              );
+              const likeCountLabel = formatMetricCount(likeCount);
               return (
                 <li
                   className="entei-timeline-post"

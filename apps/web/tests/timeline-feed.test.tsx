@@ -10,6 +10,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import TimelineFeed, {
   INITIAL_VISIBLE_POSTS,
@@ -1205,5 +1206,101 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
     expect(control.value).toBe('');
     expect(text?.textContent).toBe(`0/${TIMELINE_POST_MAX_BYTES}`);
     expect(readTimelineState().comments).toHaveLength(1);
+  });
+});
+
+describe('TimelineFeed — v3 LikeSets and remote replies', () => {
+  const POST_ID = 'b'.repeat(64);
+  const REPLY_ID = 'c'.repeat(64);
+  const PEER_A = 'd'.repeat(44);
+  const PEER_B = 'e'.repeat(44);
+  const PEER_C = 'f'.repeat(44);
+
+  const remotePost = {
+    id: POST_ID,
+    author: PEER_A,
+    handle: '@peer',
+    message: 'リモート投稿',
+    created_at: Date.now() - 5_000,
+    parent: null,
+    pubkey: 'ab'.repeat(32),
+    sig: 'cd'.repeat(32),
+  };
+  const remoteReply = {
+    id: REPLY_ID,
+    author: PEER_B,
+    handle: '@replyer',
+    message: 'リモート返信',
+    created_at: Date.now() - 1_000,
+    parent: POST_ID,
+    pubkey: 'ab'.repeat(32),
+    sig: 'ef'.repeat(32),
+  };
+  const likeSet = (author: string, version: number, ids: string[]) => ({
+    author,
+    liked_post_ids: ids,
+    updated_at: 1_000,
+    version,
+    pubkey: 'ab'.repeat(32),
+    sig: 'cd'.repeat(32),
+  });
+
+  function stubRemote(
+    posts: unknown[],
+    likes: unknown[],
+  ): void {
+    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
+      async (listener) => {
+        (listener as (p: unknown[], l: unknown[]) => void)(posts, likes);
+        return false;
+      },
+    );
+    vi.spyOn(FreenetTimelineClient.prototype, 'disconnect').mockImplementation(
+      () => undefined,
+    );
+  }
+
+  it('aggregates like counts across every identity LikeSet on the contract', async () => {
+    stubRemote([remotePost], [
+      likeSet(PEER_A, 1, [POST_ID]),
+      likeSet(PEER_B, 3, [POST_ID]),
+    ]);
+    renderFeed();
+    const button = await screen.findByRole('button', { name: 'Suka 2' });
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('ignores superseded LikeSet versions and counts a post once per author', async () => {
+    stubRemote([remotePost], [
+      likeSet(PEER_A, 1, [POST_ID]),
+      likeSet(PEER_A, 2, []),
+      likeSet(PEER_B, 4, [POST_ID]),
+      likeSet(PEER_B, 5, [POST_ID]),
+    ]);
+    renderFeed();
+    await screen.findByRole('button', { name: 'Suka 1' });
+  });
+
+  it('keeps remote replies out of the feed and shows them in the parent thread', async () => {
+    stubRemote([remotePost, remoteReply], []);
+    renderFeed();
+    await screen.findByText('リモート投稿');
+    // A `parent`-carrying wire post is a thread entry, not a top-level post.
+    expect(screen.queryByText('リモート返信')).toBeNull();
+
+    fireEvent.click(screen.getByText('リモート投稿'));
+    expect(await screen.findByText('リモート返信')).toBeTruthy();
+  });
+
+  it('counts remote replies on the feed card comment action', async () => {
+    stubRemote([remotePost, remoteReply], []);
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const item = postText.closest('li');
+    expect(item).not.toBeNull();
+    const commentButton = within(item as HTMLElement).getByRole('button', {
+      name: 'Komentar 1',
+    });
+    expect(commentButton).toBeTruthy();
   });
 });

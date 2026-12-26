@@ -24,6 +24,7 @@ import {
   FREENET_MAX_PARENT_BYTES,
   FREENET_MAX_PUBKEY_HEX_BYTES,
   FREENET_MAX_SIG_HEX_BYTES,
+  FREENET_PENDING_PUBLISHES_KEY,
   FREENET_REMOTE_AVATAR,
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
   FREENET_TIMELINE_CONTRACT_ID,
@@ -286,6 +287,7 @@ describe('freenetPostToTimelinePost', () => {
       avatar: FREENET_REMOTE_AVATAR,
       message: 'Freenet実証テスト',
       createdAt: 1_766_100_000_000,
+      wireHandle: '@yosia',
       sig: post().sig,
       pubkey: post().pubkey,
     });
@@ -382,6 +384,25 @@ describe('mergeRemotePosts', () => {
     };
     const merged = mergeRemotePosts([lowId], [highId]);
     expect(merged[0]?.authorId).toBe('ZZZ');
+  });
+
+  it('compares the RAW wire handle, not the @-normalized display handle', () => {
+    // Raw wire handles: 'a' (0x61) > '@b' (0x40), so the contract picks 'a'.
+    // After display normalization they become '@a' < '@b', which would pick the
+    // WRONG winner if postWins compared authorHandle instead of wireHandle.
+    const rawA = freenetPostToTimelinePost(
+      post({ id: 'same-id', handle: 'a', message: 'same body', sig: '11'.repeat(70) }),
+    );
+    const rawAtB = freenetPostToTimelinePost(
+      post({ id: 'same-id', handle: '@b', message: 'same body', sig: '22'.repeat(70) }),
+    );
+    expect(rawA.authorHandle).toBe('@a');
+    expect(rawAtB.authorHandle).toBe('@b');
+    const forward = mergeRemotePosts([rawA], [rawAtB]);
+    const backward = mergeRemotePosts([rawAtB], [rawA]);
+    expect(forward).toEqual(backward);
+    expect(forward).toHaveLength(1);
+    expect(forward[0]?.wireHandle).toBe('a');
   });
   const base: TimelinePost[] = [
     {
@@ -1142,6 +1163,20 @@ describe('FreenetTimelineClient — reconnect loop', () => {
     expect(sockets[1]?.updateCalls).toBe(2);
   });
 
+  it('fails verification when the node kept a same-id post with a different body', async () => {
+    // The node already holds a same-id post with a different handle; the
+    // scripted node keeps the existing one (like the contract's winner rule
+    // would when the incoming record loses). An id-only check would wrongly
+    // report saved: true, so verifySaved must compare the full content.
+    const stored = post({ id: 'same-id', handle: '@zzz', message: 'same body' });
+    const { client, posts } = build({ posts: [stored] });
+    expect(await client.subscribe(() => {})).toBe(true);
+    const loser = post({ id: 'same-id', handle: '@aaa', message: 'same body' });
+    expect(await client.publishPost(loser)).toBe(false);
+    expect(posts).toEqual([stored]);
+    expect(client.pendingPublishCount).toBe(1);
+  });
+
   it('publishes a like set and verifies the exact revision is stored', async () => {
     const { client, sockets, likes } = build();
     expect(await client.subscribe(() => {})).toBe(true);
@@ -1506,15 +1541,42 @@ describe('pending publish store and error reasons', () => {
 
     // A corrupt payload and an unsigned legacy post are both ignored.
     memory.set(
-      'entei.freenet.pending-publishes.v1',
+      'entei.freenet.pending-publishes.v2',
       JSON.stringify([
         { id: 'legacy', author: '@x', message: 'old', created_at: 1 },
         valid,
       ]),
     );
     expect(store?.load().map((item) => item.id)).toEqual(['pending-1']);
-    memory.set('entei.freenet.pending-publishes.v1', '{not json');
+    memory.set('entei.freenet.pending-publishes.v2', '{not json');
     expect(store?.load()).toEqual([]);
+  });
+
+  it('discards the legacy v1 queue (old v2-signed posts would wedge v3 flush)', () => {
+    const memory = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, value);
+      },
+    };
+    // The old key holds a v2-signed post that still looks shape-valid to the
+    // parser; the v3 contract would reject it forever and `flushPending` stops
+    // at the first failure, wedging every later post. Bumping the key means
+    // the store never reads the v1 payload at all.
+    memory.set(
+      'entei.freenet.pending-publishes.v1',
+      JSON.stringify([post({ id: 'v2-old', message: 'signed for v2' })]),
+    );
+    const store = createLocalStoragePendingStore(storage);
+    expect(store?.load()).toEqual([]);
+    expect(readPendingFreenetPublishes(store)).toEqual([]);
+    // Saving writes the new key and leaves the legacy one untouched.
+    const fresh = post({ id: 'v3-new' });
+    store?.save([fresh]);
+    expect(store?.load().map((item) => item.id)).toEqual(['v3-new']);
+    expect(memory.get('entei.freenet.pending-publishes.v1')).toContain('v2-old');
+    expect(FREENET_PENDING_PUBLISHES_KEY).toBe('entei.freenet.pending-publishes.v2');
   });
 
   it('returns null when no storage is available (memory-only queue)', () => {

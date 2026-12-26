@@ -1288,6 +1288,9 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 
 - 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。旧 v2 の投稿は v3 へ移行される（旧インスタンスは purge）。
 - 返信のローカル UI データ（`TimelineComment`）は v3 投稿への移行対象外（既存 migration はローカル posts のみ）。今後の UI 配線で返信を `parent` 付き post として署名・publish する経路を接続する。
+- **永続 publish キューは `entei.freenet.pending-publishes.v2` に更新**（旧 `.v1` は v2 署名投稿を含み、v3 契約で永久拒否されて `flushPending` の先頭詰まりを起こすため読み捨てる）。
+- **`verifySaved` は id だけでなく全 wire フィールドの一致を確認**（同 id 異内容の敗者を `saved: true` と誤判定しない）。
+- **`postWins` は生の wire handle（`wireHandle`）で比較**（`@` 付与・trim 後の表示用 `authorHandle` は契約と順序がズレるため）。
 
 ### 10.15.8 テスト
 

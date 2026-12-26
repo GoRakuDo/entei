@@ -79,6 +79,7 @@ import {
 import {
   mergePostsById,
   mergeTimelinePosts,
+  type TimelineComment,
   type TimelinePost,
 } from './timeline-store';
 import { invoke } from '@tauri-apps/api/core';
@@ -494,7 +495,9 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
     createdAt: post.created_at,
     // v3 reply link: only carried when this post is a reply.
     ...(post.parent !== null ? { parentId: post.parent } : {}),
-    // Wire fields so `postWins` matches the contract's total order exactly.
+    // Wire fields so `postWins` matches the contract's total order exactly:
+    // the raw wire handle is compared, NOT the display-normalized `@handle`.
+    wireHandle: post.handle,
     sig: post.sig,
     pubkey: post.pubkey,
   };
@@ -519,7 +522,9 @@ function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
     candidate.authorId ?? '',
     candidate.message,
     candidate.parentId ?? '',
-    candidate.authorHandle,
+    // Raw wire handle (contract compares `handle` verbatim); local rows have
+    // no wire handle, so fall back to the display handle.
+    candidate.wireHandle ?? candidate.authorHandle,
     candidate.sig ?? '',
     candidate.pubkey ?? '',
   ];
@@ -527,7 +532,7 @@ function postWins(candidate: TimelinePost, current: TimelinePost): boolean {
     current.authorId ?? '',
     current.message,
     current.parentId ?? '',
-    current.authorHandle,
+    current.wireHandle ?? current.authorHandle,
     current.sig ?? '',
     current.pubkey ?? '',
   ];
@@ -636,6 +641,420 @@ export function mergeFeedPosts(
 }
 
 /* ------------------------------------------------------------------------ */
+/* v3 replies and LikeSets                                                  */
+/* ------------------------------------------------------------------------ */
+
+/** Compare two string arrays lexicographically (UTF-8 order, then length). */
+function compareStringLists(
+  candidate: readonly string[],
+  current: readonly string[],
+): number {
+  const shared = Math.min(candidate.length, current.length);
+  for (let index = 0; index < shared; index += 1) {
+    const by = compareUtf8(candidate[index] as string, current[index] as string);
+    if (by !== 0) return by;
+  }
+  return candidate.length - current.length;
+}
+
+/**
+ * Contract LWW winner for two like sets of the SAME author: `version` is the
+ * primary key, `updated_at` the secondary, then `liked_post_ids` and `sig` as
+ * the total-order tie-break (docs §10.15.5).
+ */
+function likeSetWins(candidate: FreenetLikeSet, current: FreenetLikeSet): boolean {
+  if (candidate.version !== current.version) {
+    return candidate.version > current.version;
+  }
+  if (candidate.updated_at !== current.updated_at) {
+    return candidate.updated_at > current.updated_at;
+  }
+  const byIds = compareStringLists(candidate.liked_post_ids, current.liked_post_ids);
+  if (byIds !== 0) return byIds > 0;
+  return compareUtf8(candidate.sig, current.sig) > 0;
+}
+
+/** Resolve the winning LikeSet per author across a list of records. */
+export function resolveWinningLikeSets(
+  likes: readonly FreenetLikeSet[],
+): FreenetLikeSet[] {
+  const byAuthor = new Map<string, FreenetLikeSet>();
+  for (const candidate of likes) {
+    const current = byAuthor.get(candidate.author);
+    if (current === undefined || likeSetWins(candidate, current)) {
+      byAuthor.set(candidate.author, candidate);
+    }
+  }
+  return [...byAuthor.values()];
+}
+
+/** Merge incoming LikeSets into the known list, keeping the LWW winner per author. */
+export function mergeLikeSets(
+  current: readonly FreenetLikeSet[],
+  incoming: readonly FreenetLikeSet[],
+): FreenetLikeSet[] {
+  return resolveWinningLikeSets([...current, ...incoming]);
+}
+
+/** The winning LikeSet of one author, or `null` when that author has none. */
+export function winningLikeSetForAuthor(
+  likes: readonly FreenetLikeSet[],
+  authorId: string,
+): FreenetLikeSet | null {
+  return (
+    resolveWinningLikeSets(likes).find((item) => item.author === authorId) ?? null
+  );
+}
+
+/** Number of distinct authors whose winning LikeSet contains `postId`. */
+export function countLikeSetsForPost(
+  likes: readonly FreenetLikeSet[],
+  postId: string,
+): number {
+  return resolveWinningLikeSets(likes).filter((item) =>
+    item.liked_post_ids.includes(postId),
+  ).length;
+}
+
+/** Whether `authorId`'s winning LikeSet contains `postId`. */
+export function isPostLikedBy(
+  likes: readonly FreenetLikeSet[],
+  authorId: string,
+  postId: string,
+): boolean {
+  const own = winningLikeSetForAuthor(likes, authorId);
+  return own !== null && own.liked_post_ids.includes(postId);
+}
+
+/** Toggle one canonical post id in a LikeSet's sorted unique id list. */
+export function toggleLikedId(
+  ids: readonly string[],
+  postId: string,
+): string[] {
+  const next = ids.includes(postId)
+    ? ids.filter((id) => id !== postId)
+    : [...ids, postId];
+  return [...new Set(next)].sort();
+}
+
+/** Identity facts the publish helpers need (injected so they stay testable). */
+export interface TimelinePublishIdentity {
+  unlocked: boolean;
+  authorId: string | null;
+}
+
+/** Injected deps for publishing a like-set update. */
+export interface PublishTimelineLikeDeps {
+  client: Pick<FreenetTimelineClient, 'publishLikeSet'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signLikeSet: (input: {
+    liked_post_ids: string[];
+    updated_at: number;
+    version: number;
+  }) => Promise<FreenetLikeSet | null>;
+}
+
+/** Injected deps for publishing a reply post. */
+export interface PublishTimelineReplyDeps {
+  client: Pick<FreenetTimelineClient, 'publishPost'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signPost: (input: {
+    created_at: number;
+    handle: string;
+    message: string;
+    parent?: string | null;
+    authorId: string | null;
+  }) => Promise<FreenetPost | null>;
+}
+
+export interface PublishTimelineLikeResult {
+  likeSet: FreenetLikeSet | null;
+  published: boolean;
+  reason?: string;
+}
+
+/**
+ * Toggle one canonical post id in this identity's LikeSet and publish it.
+ *
+ * The full updated `liked_post_ids` list is signed by Rust
+ * (`signFreenetLikeSet` → contract canonicalization) and published as a v3
+ * like-set delta. `version` advances past the winning set already known for
+ * this author so the contract's version-primary LWW accepts the revision.
+ */
+export async function publishTimelineLike(
+  input: {
+    postId: string;
+    likeSets: readonly FreenetLikeSet[];
+    now: number;
+  },
+  deps: PublishTimelineLikeDeps,
+): Promise<PublishTimelineLikeResult> {
+  if (!isCanonicalPostIdHex(input.postId)) {
+    return { likeSet: null, published: false, reason: 'invalid-id' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { likeSet: null, published: false, reason: 'no-identity' };
+  }
+  const previous = winningLikeSetForAuthor(input.likeSets, status.authorId);
+  const nextIds = toggleLikedId(previous?.liked_post_ids ?? [], input.postId);
+  const version = (previous?.version ?? 0) + 1;
+  const updated_at = Math.max(input.now, previous?.updated_at ?? 0);
+  let signed: FreenetLikeSet | null = null;
+  try {
+    signed = await deps.signLikeSet({
+      liked_post_ids: nextIds,
+      updated_at,
+      version,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { likeSet: null, published: false, reason: 'sign-failed' };
+  }
+  if (deps.client === null) {
+    return { likeSet: signed, published: false, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishLikeSet(signed);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { likeSet: signed, published: true }
+    : { likeSet: signed, published: false, reason: 'publish-failed' };
+}
+
+export interface PublishTimelineReplyResult {
+  signed: FreenetPost | null;
+  published: boolean;
+  reason?: string;
+}
+
+/**
+ * Sign and publish one reply against its parent's canonical id (`parent` is
+ * part of the signed v3 payload, so it can never be re-parented).
+ */
+export async function publishTimelineReply(
+  input: {
+    parentCanonicalId: string;
+    message: string;
+    handle: string;
+    createdAt: number;
+  },
+  deps: PublishTimelineReplyDeps,
+): Promise<PublishTimelineReplyResult> {
+  if (!isCanonicalPostIdHex(input.parentCanonicalId)) {
+    return { signed: null, published: false, reason: 'invalid-parent' };
+  }
+  const message = input.message.trim();
+  if (message.length === 0) {
+    return { signed: null, published: false, reason: 'empty' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { signed: null, published: false, reason: 'no-identity' };
+  }
+  let signed: FreenetPost | null = null;
+  try {
+    signed = await deps.signPost({
+      created_at: input.createdAt,
+      handle: input.handle,
+      message,
+      parent: input.parentCanonicalId,
+      authorId: status.authorId,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { signed: null, published: false, reason: 'sign-failed' };
+  }
+  if (deps.client === null) {
+    return { signed, published: false, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishPost(signed);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { signed, published: true }
+    : { signed, published: false, reason: 'publish-failed' };
+}
+
+export interface MigrateLegacyLikeSetResult {
+  /** Signed/stored LikeSet to adopt, or `null` when nothing could be signed. */
+  likeSet: FreenetLikeSet | null;
+  /** True once the legacy ids are represented in the contract LikeSet. */
+  migrated: boolean;
+  /** Legacy ids that could not be placed in a LikeSet (non-canonical ids). */
+  dropped: number;
+  reason?: string;
+}
+
+/**
+ * Carry the legacy local `likedIds` into the v3 LikeSet: canonicalize, union
+ * with the author's winning set, sign and publish. Non-canonical ids (seeds,
+ * local row ids) cannot live in a LikeSet and are reported as `dropped`.
+ */
+export async function migrateLegacyLikeSet(
+  input: {
+    legacyIds: readonly string[];
+    likeSets: readonly FreenetLikeSet[];
+    now: number;
+  },
+  deps: PublishTimelineLikeDeps,
+): Promise<MigrateLegacyLikeSetResult> {
+  const canonical = [
+    ...new Set(input.legacyIds.filter((id) => isCanonicalPostIdHex(id))),
+  ].sort();
+  const dropped = input.legacyIds.length - canonical.length;
+  if (canonical.length === 0) {
+    return { likeSet: null, migrated: false, dropped };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { likeSet: null, migrated: false, dropped, reason: 'no-identity' };
+  }
+  const previous = winningLikeSetForAuthor(input.likeSets, status.authorId);
+  const existing = previous?.liked_post_ids ?? [];
+  const merged = [...new Set([...existing, ...canonical])].sort();
+  const unchanged =
+    merged.length === existing.length &&
+    merged.every((id, index) => id === existing[index]);
+  if (unchanged) {
+    return { likeSet: previous, migrated: true, dropped };
+  }
+  const version = (previous?.version ?? 0) + 1;
+  const updated_at = Math.max(input.now, previous?.updated_at ?? 0);
+  let signed: FreenetLikeSet | null = null;
+  try {
+    signed = await deps.signLikeSet({
+      liked_post_ids: merged,
+      updated_at,
+      version,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { likeSet: null, migrated: false, dropped, reason: 'sign-failed' };
+  }
+  if (deps.client === null) {
+    return { likeSet: signed, migrated: false, dropped, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishLikeSet(signed);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { likeSet: signed, migrated: true, dropped }
+    : { likeSet: signed, migrated: false, dropped, reason: 'publish-failed' };
+}
+
+/**
+ * Remote reply posts (wire posts with `parent` set) targeting `postId`, mapped
+ * to the feed's comment shape. `canonicalId` lets replies to a local row be
+ * matched when the parent post was published under its canonical id.
+ */
+export function repliesForPost(
+  remotePosts: readonly TimelinePost[],
+  postId: string,
+  canonicalId?: string | null,
+): TimelineComment[] {
+  const matches = (parentId: string | undefined): boolean =>
+    parentId !== undefined &&
+    (parentId === postId ||
+      (canonicalId !== undefined &&
+        canonicalId !== null &&
+        parentId === canonicalId));
+  const replies: TimelineComment[] = [];
+  for (const post of remotePosts) {
+    if (post.id === postId || !matches(post.parentId)) continue;
+    replies.push({
+      id: post.id,
+      postId,
+      author: {
+        name: post.authorName,
+        handle: post.authorHandle,
+        avatar: post.avatar,
+      },
+      text: post.message,
+      createdAt: post.createdAt,
+      ...(post.authorId !== undefined ? { authorId: post.authorId } : {}),
+      wireId: post.id,
+      ...(post.sig !== undefined ? { sig: post.sig } : {}),
+      ...(post.pubkey !== undefined ? { pubkey: post.pubkey } : {}),
+    });
+  }
+  return replies;
+}
+
+/**
+ * Merge this device's replies with remote reply posts, oldest first. A local
+ * reply's echo (same `wireId`, or same self author + time + text when the
+ * wire id has not been recorded yet) is deduped and the local copy enriched.
+ */
+export function mergeThreadComments(
+  localComments: readonly TimelineComment[],
+  remoteComments: readonly TimelineComment[],
+  options: { postId: string; selfAuthorId?: string | null },
+): TimelineComment[] {
+  const selfAuthorId = options.selfAuthorId ?? null;
+  const result: TimelineComment[] = localComments
+    .filter((comment) => comment.postId === options.postId)
+    .map((comment) => ({ ...comment }));
+  const claimedWireIds = new Set<string>();
+  for (const comment of result) {
+    if (comment.wireId !== undefined) claimedWireIds.add(comment.wireId);
+  }
+  for (const remote of remoteComments) {
+    if (claimedWireIds.has(remote.id)) continue;
+    if (
+      selfAuthorId !== null &&
+      remote.authorId === selfAuthorId &&
+      remote.wireId !== undefined
+    ) {
+      const echoIndex = result.findIndex(
+        (comment) =>
+          comment.wireId === undefined &&
+          comment.createdAt === remote.createdAt &&
+          comment.text === remote.text,
+      );
+      if (echoIndex !== -1) {
+        const local = result[echoIndex] as TimelineComment;
+        result[echoIndex] = {
+          ...local,
+          wireId: remote.id,
+          authorId: remote.authorId,
+          ...(remote.sig !== undefined ? { sig: remote.sig } : {}),
+          ...(remote.pubkey !== undefined ? { pubkey: remote.pubkey } : {}),
+        };
+        claimedWireIds.add(remote.id);
+        continue;
+      }
+    }
+    if (
+      result.some(
+        (comment) =>
+          comment.id === remote.id ||
+          (comment.wireId !== undefined && comment.wireId === remote.id),
+      )
+    ) {
+      continue;
+    }
+    result.push({ ...remote });
+  }
+  return result.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/* ------------------------------------------------------------------------ */
 /* Update payload extraction                                                 */
 /* ------------------------------------------------------------------------ */
 
@@ -718,8 +1137,15 @@ export interface FreenetPublishOutcome {
   saved?: boolean | null;
 }
 
-/** Key for the durable publish queue in localStorage. */
-export const FREENET_PENDING_PUBLISHES_KEY = 'entei.freenet.pending-publishes.v1';
+/** Key for the durable publish queue in localStorage.
+ *
+ * **v2**: the queue used to be `entei.freenet.pending-publishes.v1` and held
+ * v2-signed posts. The v3 contract (parent + new domain) permanently rejects
+ * those, and `flushPending` stops at the first failure — an old v2 entry at
+ * the head of the queue would wedge every later post. Bumping the key
+ * discards the stale v2 queue outright instead of replaying it into v3.
+ */
+export const FREENET_PENDING_PUBLISHES_KEY = 'entei.freenet.pending-publishes.v2';
 
 /** Minimal storage surface so tests can supply a fake without DOM globals. */
 export interface FreenetKeyValueStorage {
@@ -808,8 +1234,15 @@ export interface FreenetTimelineClientOptions {
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
   new FreenetWsApi(new URL(url), handler, '');
 
-/** Receives remote posts from the subscription (and the 60 s re-GET). */
-export type FreenetPostsListener = (posts: readonly FreenetPost[]) => void;
+/**
+ * Receives remote posts and like sets from the subscription (and the 60 s
+ * re-GET). `likes` is optional so older callers that only consume posts keep
+ * working unchanged.
+ */
+export type FreenetPostsListener = (
+  posts: readonly FreenetPost[],
+  likes?: readonly FreenetLikeSet[],
+) => void;
 
 /**
  * WebSocket client for the timeline contract.
@@ -954,10 +1387,11 @@ export class FreenetTimelineClient {
       onContractUpdate: () => {},
       onContractUpdateNotification: (notification) => {
         // Content, not session state: a notification from a socket we dropped
-        // is still a real post, and the caller merges by id.
+        // is still a real post or like set, and the caller merges by id/author.
         const extracted = extractUpdateBytes(notification.update);
         if (extracted === null) return;
-        this.emit(parseFreenetState(extracted.bytes));
+        const state = parseFreenetTimelineState(extracted.bytes);
+        this.emit(state.posts, state.likes);
       },
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
@@ -979,9 +1413,12 @@ export class FreenetTimelineClient {
     settle?.(opened);
   }
 
-  private emit(posts: FreenetPost[]): void {
-    if (posts.length === 0) return;
-    this.listener?.(posts);
+  private emit(
+    posts: FreenetPost[],
+    likes: FreenetLikeSet[] = [],
+  ): void {
+    if (posts.length === 0 && likes.length === 0) return;
+    this.listener?.(posts, likes);
   }
 
   /**
@@ -1085,24 +1522,33 @@ export class FreenetTimelineClient {
 
   /** Current contract state as posts; `[]` when offline or unreadable. */
   async loadState(): Promise<FreenetPost[]> {
-    if (!this.isConnected) return [];
+    return (await this.loadFullState()).posts;
+  }
+
+  /**
+   * Current contract state (posts + like sets) in one GET; empty collections
+   * when offline or unreadable.
+   */
+  async loadFullState(): Promise<FreenetTimelineState> {
+    if (!this.isConnected) return { posts: [], likes: [] };
     const startedAt = Date.now();
     try {
       const response = await this.enqueueGet();
-      const posts = parseFreenetState(response.state);
+      const state = parseFreenetTimelineState(response.state);
       trace('home', 'freenet_ws_get', {
         ok: true,
         ms: Date.now() - startedAt,
-        posts: posts.length,
+        posts: state.posts.length,
+        likes: state.likes.length,
       });
-      return posts;
+      return state;
     } catch (error) {
       trace('home', 'freenet_ws_get', {
         ok: false,
         ms: Date.now() - startedAt,
         reason: freenetErrorReason(error),
       });
-      return [];
+      return { posts: [], likes: [] };
     }
   }
 
@@ -1133,7 +1579,8 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    this.emit(await this.loadState());
+    const initial = await this.loadFullState();
+    this.emit(initial.posts, initial.likes);
     return true;
   }
 
@@ -1164,7 +1611,8 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    this.emit(await this.loadState());
+    const refreshed = await this.loadFullState();
+    this.emit(refreshed.posts, refreshed.likes);
     return true;
   }
 
@@ -1228,12 +1676,13 @@ export class FreenetTimelineClient {
       const fallbackStartedAt = Date.now();
       try {
         const response = await this.enqueueGet();
-        const posts = parseFreenetState(response.state);
+        const state = parseFreenetTimelineState(response.state);
         trace('home', 'freenet_ws_subscribe', {
           ok: true,
           ms: Date.now() - fallbackStartedAt,
           fallback: 'local-get',
-          localPosts: posts.length,
+          localPosts: state.posts.length,
+          localLikeSets: state.likes.length,
         });
       } catch (fallbackError) {
         trace('home', 'freenet_ws_subscribe', {
@@ -1324,7 +1773,8 @@ export class FreenetTimelineClient {
     // the whole state is read once (merges by id on the caller's side).
     await this.flushPending();
     if (this.disposed) return;
-    this.emit(await this.loadState());
+    const state = await this.loadFullState();
+    this.emit(state.posts, state.likes);
   }
 
   /**
@@ -1394,7 +1844,9 @@ export class FreenetTimelineClient {
   private startRefreshLoop(): void {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = setInterval(() => {
-      void this.loadState().then((posts) => this.emit(posts));
+      void this.loadFullState().then((state) =>
+        this.emit(state.posts, state.likes),
+      );
     }, FREENET_TIMELINE_REFRESH_MS);
   }
 
@@ -1431,10 +1883,31 @@ export class FreenetTimelineClient {
    * Confirm the post is in the contract state the node now serves. `null` means
    * the verification GET itself failed (the update was still acknowledged).
    */
-  private async verifySaved(postId: string): Promise<boolean | null> {
+  /**
+   * Confirm the EXACT post (not just its id) is in the state the node now
+   * serves. Two valid records can share an id while differing in `handle` or
+   * `sig`; if the node kept the losing body, an id-only check would report
+   * `saved: true` for a post that was actually replaced. Comparing every
+   * wire field is equivalent to matching the contract content digest.
+   * `null` means the verification GET itself failed.
+   */
+  private async verifySaved(post: FreenetPost): Promise<boolean | null> {
     try {
       const response = await this.enqueueGet();
-      return parseFreenetState(response.state).some((post) => post.id === postId);
+      const stored = parseFreenetState(response.state).find(
+        (item) => item.id === post.id,
+      );
+      if (stored === undefined) return false;
+      return (
+        stored.id === post.id &&
+        stored.author === post.author &&
+        stored.handle === post.handle &&
+        stored.message === post.message &&
+        stored.created_at === post.created_at &&
+        stored.parent === post.parent &&
+        stored.pubkey === post.pubkey &&
+        stored.sig === post.sig
+      );
     } catch {
       return null;
     }
@@ -1504,10 +1977,11 @@ export class FreenetTimelineClient {
       });
       return false;
     }
-    const saved = await this.verifySaved(post.id);
+    const saved = await this.verifySaved(post);
     if (saved === false) {
       // The node acknowledged the delta but its state does not contain the
-      // post: keep it queued rather than pretending the publish landed.
+      // post (or kept a different body with the same id): keep it queued
+      // rather than pretending the publish landed.
       this.rememberPending(post);
       this.scheduleReconnect();
       this.reportPublish({
@@ -1601,7 +2075,7 @@ export class FreenetTimelineClient {
         return;
       }
       this.forgetPending(post.id);
-      const saved = await this.verifySaved(post.id);
+      const saved = await this.verifySaved(post);
       if (saved === false) {
         this.rememberPending(post);
         this.reportPublish({

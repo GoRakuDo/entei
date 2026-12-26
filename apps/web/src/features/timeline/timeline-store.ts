@@ -74,6 +74,13 @@ export interface TimelinePost {
    */
   parentId?: string;
   /**
+   * Raw wire `handle` as signed by the author (trimmed/converted only into
+   * `authorHandle` for display). Present so `postWins` can mirror the
+   * contract's total order exactly (the contract compares the raw wire
+   * handle, not the display-normalized `@handle`). Absent for local rows.
+   */
+  wireHandle?: string;
+  /**
    * Wire signature / pubkey of a post that arrived over Freenet. Present so
    * `postWins` can mirror the contract's total order exactly (same-id records
    * that differ only in `handle`/`sig` still converge deterministically).
@@ -92,6 +99,13 @@ export interface TimelineComment {
   text: string;
   /** Creation time in epoch milliseconds. */
   createdAt: number;
+  /** Signing identity id once the reply was signed for the v3 contract. */
+  authorId?: string;
+  /** Canonical wire id of the signed reply post (`post.parent = parent id`). */
+  wireId?: string;
+  /** Wire signature / pubkey of a reply that arrived over Freenet. */
+  sig?: string;
+  pubkey?: string;
 }
 
 export interface TimelineState {
@@ -563,6 +577,77 @@ export function formatRelativeTime(
 /** Key/value store key holding the JSON array of liked post ids. */
 const LIKED_IDS_KV_KEY = 'timeline:likedIds';
 
+/** localStorage key mapping local post ids → canonical Freenet post ids. */
+export const CANONICAL_ID_MAP_KEY = 'entei.timeline.canonical-ids.v1';
+
+/**
+ * Read the local-id → canonical-post-id map (fail-soft, empty when absent).
+ * The local SQLite row keeps its own id, while v3 replies and LikeSets address
+ * posts by their canonical id, so the mapping bridges the two.
+ */
+export function readCanonicalIdMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(CANONICAL_ID_MAP_KEY);
+    if (raw === null) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key.length > 0 && typeof value === 'string' && value.length > 0) {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Persist one local-id → canonical-post-id mapping (fail-soft). */
+export function rememberCanonicalId(localId: string, canonicalId: string): void {
+  if (localId.length === 0 || canonicalId.length === 0 || localId === canonicalId) {
+    return;
+  }
+  try {
+    const current = readCanonicalIdMap();
+    if (current[localId] === canonicalId) return;
+    current[localId] = canonicalId;
+    localStorage.setItem(CANONICAL_ID_MAP_KEY, JSON.stringify(current));
+  } catch {
+    // Storage unavailable/full: the mapping is only an optimisation.
+  }
+}
+
+/**
+ * Upsert one reply into the local-storage timeline state without touching the
+ * other collections. Used on Tauri where replies to remote posts live only in
+ * localStorage (no SQLite row exists for the remote parent) and to enrich a
+ * local reply with its signed wire id.
+ */
+export function upsertLocalTimelineComment(comment: TimelineComment): void {
+  const state = readTimelineState();
+  const byId = new Map<string, TimelineComment>();
+  for (const item of state.comments) byId.set(item.id, item);
+  byId.set(comment.id, comment);
+  writeTimelineState({ ...state, comments: [...byId.values()] });
+}
+
+/**
+ * Replace the desktop liked-id array (legacy/v3 migration cleanup). Returns
+ * `false` outside Tauri or when the write failed.
+ */
+export async function writeLikedIdsDb(ids: readonly string[]): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    await dbKvSet(LIKED_IDS_KV_KEY, JSON.stringify([...ids]));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** SQLite post row → the web feed's post shape. */
 function dbRowToWebPost(row: DbTimelinePost): TimelinePost {
   return {
@@ -631,11 +716,20 @@ export async function loadTimelineState(): Promise<TimelineState> {
       for (const reply of replies) comments.push(dbRowToWebComment(reply));
     }
     const likedIds = await loadLikedIds();
+    // Replies to remote posts have no SQLite row to hang a parent_id on (the
+    // FK only accepts a local row), so they are kept in the local-storage
+    // comments. Merge both sources by id; the local copy wins so a reply
+    // enriched with its signed wire id survives a reload.
+    const mergedComments = new Map<string, TimelineComment>();
+    for (const comment of comments) mergedComments.set(comment.id, comment);
+    for (const comment of readTimelineState().comments) {
+      mergedComments.set(comment.id, comment);
+    }
     return {
       schemaVersion: TIMELINE_SCHEMA_VERSION,
       posts,
       likedIds,
-      comments,
+      comments: [...mergedComments.values()],
     };
   } catch {
     return readTimelineState();
