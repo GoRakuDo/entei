@@ -1316,12 +1316,28 @@ describe('TimelineFeed — comment opt-in (docs FREENET_ACTIVITY_AND_DECAY §3)'
 
     const toggle = screen.getByRole('button', { name: 'Komentar ditutup' });
     expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    // Icon-only: no text label, the state lives in aria-pressed/title.
+    expect(toggle.textContent).toBe('');
+    expect(toggle.querySelector('svg')).not.toBeNull();
+    expect(toggle.getAttribute('title')).toBe('Komentar ditutup');
+    expect(toggle.className).toContain('entei-timeline-comment-toggle');
+    // The vertical rule separates the counter from the icon button.
+    const addon = toggle.closest('.entei-timeline-input-group-addon');
+    expect(addon).not.toBeNull();
+    expect(
+      addon!.querySelector('.entei-timeline-comment-divider'),
+    ).not.toBeNull();
+    // The pill under the input is gone.
+    expect(document.querySelector('.entei-timeline-composer-options')).toBeNull();
 
     fireEvent.click(toggle);
     const open = screen.getByRole('button', {
       name: 'Komentar dibuka (silakan berkomentar!)',
     });
     expect(open.getAttribute('aria-pressed')).toBe('true');
+    expect(open.getAttribute('title')).toBe(
+      'Komentar dibuka (silakan berkomentar!)',
+    );
 
     fireEvent.change(
       screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
@@ -1334,11 +1350,9 @@ describe('TimelineFeed — comment opt-in (docs FREENET_ACTIVITY_AND_DECAY §3)'
     });
     expect(readTimelineState().posts[0]!.commentsEnabled).toBe(true);
     // The toggle resets to OFF after sending (never persisted).
-    expect(
-      screen.getByRole('button', { name: 'Komentar ditutup' }).getAttribute(
-        'aria-pressed',
-      ),
-    ).toBe('false');
+    const reset = screen.getByRole('button', { name: 'Komentar ditutup' });
+    expect(reset.getAttribute('aria-pressed')).toBe('false');
+    expect(reset.textContent).toBe('');
   });
 
   it('records commentsEnabled=false (closed) when the toggle is left OFF', async () => {

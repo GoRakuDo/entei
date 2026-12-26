@@ -88,31 +88,32 @@
   align-items: start;
 }
 
-/* Comment opt-in group button under the composer input (docs §3.1): aligned to
-   the content column (avatar + row gap), pill style identical to the action
-   pills so OFF/ON read as the same control family. */
-.entei-timeline-composer-options {
-  display: flex;
-  align-items: center;
-  margin-top: var(--entei-space-12);
-  padding-inline-start: calc(
-    var(--entei-timeline-avatar-column) + var(--entei-timeline-row-gap)
-  );
+/* Comment opt-in (docs §3.1): vertical rule + icon-only toggle beside the
+   character counter. OFF keeps the muted secondary tone, ON turns the icon
+   gold via --entei-status-locked (same accent as the active sidebar row). */
+.entei-timeline-comment-divider {
+  width: 1px;
+  height: 1rem;
+  flex-shrink: 0;
+  background-color: oklch(1 0 0 / 0.4);
 }
 
 .entei-timeline-comment-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--entei-space-8);
-  min-height: 2.25rem;
-  padding: 0 var(--entei-space-12);
+  /* Compact 36px square matching the Publish pill height. */
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  /* Auto inline-end margin absorbs the free space, so the counter, rule and
+     icon stay packed at the start while Publish sits at the end. */
+  margin-inline-end: auto;
   border: none;
   border-radius: var(--entei-radius-pill);
   background-color: transparent;
-  color: var(--entei-text-muted);
-  font-size: 0.875rem;
-  line-height: 1.25;
+  color: var(--entei-text-secondary);
+  cursor: pointer;
   transition:
     background-color var(--entei-duration-fast) var(--entei-ease-productive),
     color var(--entei-duration-fast) var(--entei-ease-productive);
@@ -127,6 +128,9 @@
 @media (hover: hover) and (min-width: 768px) {
   .entei-timeline-comment-toggle:hover {
     background-color: var(--entei-btn-color);
+  }
+
+  .entei-timeline-comment-toggle[aria-pressed='false']:hover {
     color: var(--entei-text);
   }
 }
@@ -136,7 +140,7 @@
 }
 
 .entei-timeline-comment-toggle[aria-pressed='true'] {
-  color: var(--entei-accent-light);
+  color: var(--entei-status-locked);
 }
 
 /* Rounded-hexagon avatar frame (pointy-top, per approved mockup). The avatar is
@@ -204,10 +208,9 @@
   padding: var(--entei-space-8) var(--entei-space-12);
 }
 
-/* The counter sits at the start and the action pill at the end — the `ml-auto`
-   of the official block-end sample, written as a logical property. */
+/* The counter sits at the start; the free-space push to the end moved to the
+   comment toggle's auto inline-end margin beside it. */
 .entei-timeline-input-group-text {
-  margin-inline-end: auto;
   color: var(--entei-text-muted);
   font-size: 0.8125rem;
   line-height: 1.25;

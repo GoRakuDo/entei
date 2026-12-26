@@ -2824,6 +2824,27 @@ export default function TimelineFeed({
                   >
                     {utf8Length(draft)}/{TIMELINE_POST_MAX_BYTES}
                   </span>
+                  {/* Comment opt-in (docs §3.1): icon-only toggle next to the
+                      counter, separated by a vertical rule. Default OFF, resets
+                      to OFF after sending, and is never persisted. */}
+                  <span
+                    className="entei-timeline-comment-divider"
+                    aria-hidden="true"
+                  />
+                  <button
+                    type="button"
+                    className="entei-timeline-comment-toggle"
+                    aria-pressed={commentsOptIn}
+                    aria-label={
+                      commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff
+                    }
+                    title={
+                      commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff
+                    }
+                    onClick={() => setCommentsOptIn((value) => !value)}
+                  >
+                    <MessageSquare size={14} aria-hidden="true" />
+                  </button>
                   <button
                     type="submit"
                     className="entei-timeline-publish"
@@ -2836,20 +2857,6 @@ export default function TimelineFeed({
                   </button>
                 </div>
               </div>
-            </div>
-            {/* Comment opt-in group (docs §3.1): default OFF, resets to OFF
-                after sending, and is never persisted. */}
-            <div className="entei-timeline-composer-options">
-              <button
-                type="button"
-                className="entei-timeline-comment-toggle"
-                aria-pressed={commentsOptIn}
-                aria-label={commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff}
-                onClick={() => setCommentsOptIn((value) => !value)}
-              >
-                <MessageSquare size={14} aria-hidden="true" />
-                <span>{commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff}</span>
-              </button>
             </div>
           </form>
 
