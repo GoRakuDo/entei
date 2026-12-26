@@ -1518,9 +1518,11 @@ describe('onboarding identity (desktop Tauri)', () => {
       expect(screen.getByLabelText('ユーザー名は既に使用されています')).toBeInTheDocument(),
     );
     expect(navigate).not.toHaveBeenCalled();
-    // Rolled back: the lost handle is NOT pinned or left in the local profile.
+    // Rolled back: the lost handle is NOT pinned or left in the local profile,
+    // and nothing was stored before the attempt, so the row is removed (no
+    // empty profile is persisted as a rollback artefact).
     expect(readIdentityHandle(STATUS.authorId)).toBeNull();
-    expect(readLocalProfile().username).not.toBe('agent');
+    expect(localStorage.getItem(PROFILE_STORAGE_KEY)).toBeNull();
 
     // Retry with another handle: the identity already exists and must be
     // reused (a second create would be refused by Rust and trap the reader).
@@ -1758,5 +1760,47 @@ describe('onboarding identity (desktop Tauri)', () => {
       calls.filter((call) => call.command === 'freenet_identity_unlock'),
     ).toHaveLength(2);
     expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledTimes(1);
+  });
+  it('updates the pinned handle when a claim succeeds for a different username than the existing pin', async () => {
+    // An earlier attempt in this flow pinned the first chosen handle (e.g. it
+    // claimed, then stayed on the step and the reader changed the username).
+    handleRuntime.fetchHandleOwnership.mockImplementation(async () => null);
+    handleRuntime.claimFreenetHandle.mockImplementation(async (handle: string) => ({
+      status: 'claimed' as const,
+      owner: 'OWNER',
+      state: { handle } as never,
+    }));
+    let identityOnDisk = false;
+    const { calls } = installTauri({
+      discord_oauth_start: () => DISCORD_IDENTITY,
+      // Fresh device at the probe; the identity exists by the time the reader
+      // re-submits (it was created and pinned by the earlier attempt).
+      freenet_identity_status: () => (identityOnDisk ? STATUS : MISSING),
+      ...ACCOUNT_PROFILE_HANDLERS,
+    });
+    const { pinIdentityHandle } = await import(
+      '@/features/timeline/freenet-identity-handle'
+    );
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} />);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    );
+    identityOnDisk = true;
+    pinIdentityHandle(STATUS.authorId, '@old_handle');
+    fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'Agent' } });
+    fireEvent.change(screen.getByLabelText('ユーザー名'), { target: { value: 'new_handle' } });
+    fireEvent.change(screen.getByLabelText('パスワード'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(handleRuntime.claimFreenetHandle).toHaveBeenCalledWith('new_handle');
+    expect(readIdentityHandle(STATUS.authorId)).toBe('@new_handle');
+    // The existing identity was reused, not recreated.
+    expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
   });
 });

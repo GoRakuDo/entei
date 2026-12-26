@@ -58,6 +58,7 @@ import {
   fetchFreenetIdentityStatus,
   identityRuntimeAvailable,
   unlockFreenetIdentity,
+  type FreenetIdentityStatus,
 } from '@/features/timeline/freenet-identity';
 import { readDiscordUserId, saveDiscordUserId } from '@/features/onboarding/discord-user-id';
 import {
@@ -67,6 +68,7 @@ import {
 import {
   IDENTITY_HANDLE_STORAGE_KEY,
   pinIdentityHandle,
+  updateIdentityHandle,
 } from '@/features/timeline/freenet-identity-handle';
 import { probeIdentityBackup } from '@/features/onboarding/identity-backup-probe';
 import {
@@ -130,6 +132,8 @@ const PROFILE_SYNC_TIMEOUT_MS = 10_000;
  * pinned locally and the reader's previous profile is not clobbered.
  */
 interface LocalProfileWriteSnapshot {
+  /** Whether a profile was already persisted BEFORE the attempt. */
+  stored: boolean;
   profile: LocalProfile;
   handleStorage: string | null;
 }
@@ -147,6 +151,7 @@ function snapshotLocalProfileWrite(): LocalProfileWriteSnapshot {
     stored = false;
   }
   return {
+    stored,
     profile: stored ? readLocalProfile() : createInitialProfile(),
     handleStorage: readIdentityHandleStorage(),
   };
@@ -626,7 +631,7 @@ export function OnboardingApp({
           // it, so reuse that identity instead of calling create again (Rust
           // refuses a second create and the reader would be stuck forever).
           const existing = await fetchFreenetIdentityStatus();
-          let status;
+          let status: FreenetIdentityStatus;
           if (existing?.exists) {
             if (existing.unlocked) {
               status = existing;
@@ -648,7 +653,17 @@ export function OnboardingApp({
             const outcome = await claimFreenetHandle(saved.username);
             if (outcome.status === 'taken') {
               if (snapshot !== null) {
-                writeLocalProfile(snapshot.profile);
+                if (snapshot.stored) {
+                  writeLocalProfile(snapshot.profile);
+                } else {
+                  // Nothing was stored before this attempt: drop the row this
+                  // attempt wrote instead of persisting an empty profile.
+                  try {
+                    localStorage.removeItem(PROFILE_STORAGE_KEY);
+                  } catch {
+                    // Storage unavailable: nothing was persisted to roll back.
+                  }
+                }
                 restoreIdentityHandleStorage(snapshot.handleStorage);
               }
               setFieldError('username');
@@ -657,9 +672,13 @@ export function OnboardingApp({
             }
             // 6. Claim settled: pin the identity's signed handle to exactly the
             // chosen username. `pinIdentityHandle` never overwrites an existing
-            // pin, and because the pin is written only after a successful claim
-            // there is no stale pin from a failed attempt to repin.
-            pinIdentityHandle(status.authorId, `@${saved.username}`);
+            // pin (same authorId), so a pin left by an earlier attempt in this
+            // flow (e.g. claim succeeded, then the attempt stayed on the step
+            // and the reader changed the username) is explicitly updated to the
+            // handle that was just claimed.
+            const chosen = `@${saved.username}`;
+            const pinned = pinIdentityHandle(status.authorId, chosen);
+            if (pinned !== chosen) updateIdentityHandle(status.authorId, chosen);
           }
           // The profile belongs to the ACCOUNT: publish the chosen profile to
           // Freenet so another device restoring this identity hydrates the same

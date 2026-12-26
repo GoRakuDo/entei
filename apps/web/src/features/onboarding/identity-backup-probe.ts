@@ -41,6 +41,9 @@ const textDecoder = new TextDecoder();
  * three-way probe exists to prevent).
  */
 function isAbsentBackupState(bytes: number[] | Uint8Array | null | undefined): boolean {
+  // Mirrors `decodeBytes` + `parseFreenetIdentityBackupStateBytes` in
+  // `freenet-identity-backup.ts` exactly: NUL padding stripped, trimmed, and
+  // empty / `null` are the contract's own "nothing published yet" values.
   if (bytes === null || bytes === undefined) return true;
   const view = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
   const text = textDecoder.decode(view).replace(/\x00/g, '').trim();
