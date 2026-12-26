@@ -487,9 +487,10 @@ export function applyHydratedLocalProfile(update: {
   avatar?: LocalProfileAvatar;
 }): LocalProfile {
   const current = readCachedProfile() ?? createInitialProfile();
-  // SSOT guard: a local edit that landed while hydration was awaiting the
-  // network (or avatar decode) wins. Do not write over unpublished edits even
-  // if the caller checked earlier — the check and the write are not atomic.
+  // SSOT guard (dirty only): a local user edit that landed while hydration
+  // was awaiting the network (or avatar decode) wins. Avatar freshness is a
+  // separate rule enforced by `hydrateOwnLocalProfile` via
+  // `accountAvatarSupersedesLocal` (which omits the avatar from the update).
   if (hasUnpublishedLocalProfileChanges()) return current;
   const avatar =
     update.avatar !== undefined && isProfileAvatar(update.avatar)

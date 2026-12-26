@@ -320,20 +320,33 @@ async function sharedAvatarDataUrlFor(authorId: string): Promise<string | null> 
  * the editor republishes this value instead. The source is the cache row our own
  * publish wrote — one IPC, and only on the failure path.
  */
-export async function readOwnSharedAvatar(): Promise<string | null> {
-  if (!profileRuntimeAvailable() || !isTauri()) return null;
+/** Result of reading this identity's previously shared avatar. */
+export type OwnSharedAvatarRead =
+  | { ok: true; avatar: string | null }
+  | { ok: false };
+
+/**
+ * Read the avatar this identity already published, distinguishing "no avatar"
+ * (`ok: true, avatar: null`) from a failed read (`ok: false`). The dirty retry
+ * must abort on a failed read instead of publishing an empty avatar.
+ */
+async function readOwnSharedAvatarResult(): Promise<OwnSharedAvatarRead> {
+  if (!profileRuntimeAvailable() || !isTauri()) return { ok: true, avatar: null };
   try {
     const status = await fetchFreenetIdentityStatus();
-    if (status === null || status.authorId === null) return null;
-    return await sharedAvatarDataUrlFor(status.authorId);
+    if (status === null || status.authorId === null) return { ok: true, avatar: null };
+    return { ok: true, avatar: await sharedAvatarDataUrlFor(status.authorId) };
   } catch (error) {
-    // Best effort: with no readable previous picture the editor publishes an
-    // empty avatar, which is the same outcome as before this helper existed.
     trace('profile', 'freenet_avatar_previous_read_failed', {
       error: error instanceof Error ? error.message : String(error),
     });
-    return null;
+    return { ok: false };
   }
+}
+
+export async function readOwnSharedAvatar(): Promise<string | null> {
+  const result = await readOwnSharedAvatarResult();
+  return result.ok ? result.avatar : null;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -544,23 +557,33 @@ async function retryUnpublishedLocalProfile(): Promise<boolean> {
         return false;
       }
       if (shared.kind === 'failed') return false;
-      let publicAvatar = '';
-      if (shared.kind === 'shared') {
-        publicAvatar = shared.dataUrl;
-      } else {
-        // Bundled local avatar: keep the already shared account picture instead
-        // of publishing an empty avatar (that would delete it everywhere).
-        publicAvatar = (await readOwnSharedAvatar()) ?? '';
-      }
+      // Everything after the local re-encode — including the previous-avatar
+      // read for a bundled avatar — runs inside ONE timeout race. A hanging IPC
+      // must not block startup indefinitely, and a failed read must abort the
+      // publish (publishing '' would delete the account's shared picture).
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const work = (async (): Promise<boolean> => {
+          let publicAvatar = '';
+          if (shared.kind === 'shared') {
+            publicAvatar = shared.dataUrl;
+          } else {
+            const previous = await readOwnSharedAvatarResult();
+            if (!previous.ok) return false;
+            // Keep the already shared account picture instead of publishing an
+            // empty avatar (that would delete it everywhere).
+            publicAvatar = previous.avatar ?? '';
+          }
+          const outcome = await publishLocalProfileToFreenet(profile, publicAvatar);
+          return outcome === 'published';
+        })();
         const outcome = await Promise.race([
-          publishLocalProfileToFreenet(profile, publicAvatar),
-          new Promise<null>((resolve) => {
-            timer = setTimeout(() => resolve(null), DIRTY_PUBLISH_RETRY_TIMEOUT_MS);
+          work,
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), DIRTY_PUBLISH_RETRY_TIMEOUT_MS);
           }),
         ]);
-        return outcome === 'published';
+        return outcome;
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }

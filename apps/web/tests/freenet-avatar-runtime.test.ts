@@ -224,6 +224,33 @@ describe('hydrateLocalProfileFromFreenet dirty retry', () => {
       localStorage.removeItem('entei.profile.sync.v1');
     }
   });
+  it('aborts a bundled dirty retry when the previous shared avatar read fails (does not publish empty)', async () => {
+    localStorage.setItem(
+      'entei.profile.v1',
+      JSON.stringify({
+        schemaVersion: 1,
+        name: 'Offline Edit',
+        username: 'offline_edit',
+        bio: 'offline bio',
+        avatar: '/avatars/3.webp',
+      }),
+    );
+    localStorage.setItem('entei.profile.sync.v1', JSON.stringify({ dirty: true }));
+    try {
+      state.identityStatus = { exists: true, unlocked: true, authorId: 'author-a' };
+      state.readFails = true; // previous-avatar read IPC fails
+      const hydrated = await hydrateLocalProfileFromFreenet('author-a');
+      expect(hydrated).toBe(false);
+      expect(state.traces).toContain('profile/freenet_avatar_previous_read_failed');
+      expect(state.traces).toContain('profile/freenet_profile_hydration_skipped_unpublished');
+      // Publish was not attempted with an empty avatar.
+      expect(state.traces.some((event) => event.includes('freenet_profile_publish'))).toBe(false);
+      expect(localStorage.getItem('entei.profile.sync.v1')).toBe('{"dirty":true}');
+    } finally {
+      localStorage.removeItem('entei.profile.v1');
+      localStorage.removeItem('entei.profile.sync.v1');
+    }
+  });
 });
 
 describe('readOwnSharedAvatar (review Q1)', () => {

@@ -347,6 +347,10 @@ describe('accountAvatarSupersedesLocal (avatar reset/adopt boundary)', () => {
     expect(accountAvatarSupersedesLocal(undefined, 2_000)).toBe(false);
   });
 
+  it('keeps the local avatar when fetchedAt equals the local edit time (not strictly newer)', () => {
+    expect(accountAvatarSupersedesLocal(2_000, 2_000)).toBe(false);
+  });
+
   it('applies the account row when there was never a local avatar edit', () => {
     expect(accountAvatarSupersedesLocal(undefined, 0)).toBe(true);
   });
