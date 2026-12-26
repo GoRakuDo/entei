@@ -1,0 +1,113 @@
+# 同梱コントラクト WASM（`entei_person_contract.wasm`）
+
+**1人（1アカウント）= 1つのコントラクト（人の箱）** を表す契約。
+`parameters` は持ち主の 32 バイト identity id（`key_set_id(b"entei identity v1", keys)`）で、
+`instance id = base58(BLAKE3(code_hash ‖ parameters))`。1 identity につき1インスタンス。
+
+その人のデータを1つの state に全部内包する:
+暗号化済み identity バックアップ、プロフィール、いいね一覧、全投稿（返信含む）、
+現在の `@handle`、任意の Discord id。公開タイムライン v3 は発見用ミラーとして残す。
+
+設計: `docs/FREENET_SOCIAL_TIMELINE.md` §10.16。
+
+## 状態とルール
+
+```json
+{
+  "bundle_version": 3,
+  "updated_at": 1730000000000,
+  "handle": "@yosia",
+  "discord_id": "80351110224678912",
+  "identity_backup": "<base64 | null>",
+  "profile": {
+    "display_name": "Yosia",
+    "bio": "...",
+    "avatar": "<base64 | null>",
+    "avatar_mime": "image/webp"
+  },
+  "likes": { "liked_post_ids": ["<64 lowercase hex>"] },
+  "posts": [{
+    "id": "<64 lowercase hex>",
+    "author": "<base58 identity id>",
+    "handle": "@yosia",
+    "message": "...",
+    "created_at": 1730000000000,
+    "parent": null,
+    "pubkey": "<hex VerifyingKeySet>",
+    "sig": "<hex SignatureSet>"
+  }],
+  "pubkey": "<hex VerifyingKeySet>",
+  "sig": "<hex SignatureSet>"
+}
+```
+
+- **単一 `bundle_version` の全体置換（LWW）**: 部分更新は現在 state を読んでマージ→
+  新しい `bundle_version` で箱ごと再署名する。セクション別 version や差分機構は持たない。
+  - 未 publish → 任意の有効 state を受理（先着）。
+  - 同一 state の再送 → no-op。
+  - それ以外は `bundle_version` が厳密に増加した時だけ受理。同 version 別内容・古い version の
+    replay は拒否。
+- **owner 束縛**: `pubkey` は canonical `VerifyingKeySet`、`parameters ==
+  key_set_id(b"entei identity v1", keys)` の 32 バイト。他人の鍵では有効な state を作れない。
+- **署名**: domain `b"entei person bundle v1"`、Ed25519、`verify_exact`。payload は箱全体
+  （全セクション + `bundle_version` + `updated_at`）を長さ前置で連結。`pubkey` は payload に
+  含めない（instance 束縛で担保）。詳細は `src/lib.rs` の `bundle_signing_payload`。
+- **上限（fail-closed）**: `handle<=64B` / `display_name<=64B` / `bio<=360B` /
+  `avatar<=64KiB`（base64 text <= `MAX_AVATAR_B64_BYTES`）/ `avatar_mime<=64B` /
+  `discord_id<=32B`（空可）/ `identity_backup` base64 text <= 8KiB / `likes<=200`（各 64
+  小文字 hex）/ `posts<=200`（`message<=360B`、`parent` は空 or 64 hex で自己参照不可、
+  `pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex / `version>=1`。
+  さらに生 wire バイトが `MAX_BUNDLE_BYTES`（512 KiB）を超えたら parse 前に拒否。
+- `initial_state.json` は `null`（未 publish）。
+
+## キーの導出と固定値
+
+- instance id = `base58(BLAKE3(code_hash ‖ parameters))`（parameters = identity id 32B）
+- 導出は Rust 側に 1 実装: `crates/entei-freenet-person-contract/src/lib.rs` の
+  `person_instance_id`
+- ノード自身の導出（`ContractInstanceId::from_params_and_code`）と同じ式。
+
+このコミット済み WASM の固定値（`tests/person.rs` の
+`the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め）:
+
+- WASM bytes: `408359`
+- code hash (hex): `e08b7fbb5ba4bd612d71e54c481e45abe341982368bcd240ff89b366ea71b9b3`
+- code hash (base58, params 無しのコード id): `G7XhUfeBeuQ8neQ9oS9uMjfxUzie2NJGRKW3LEevXrug`
+- instance id（parameters = `0x00..0x1f` の 32 バイト）:
+  `9h5egg11sAWCj8uZqVZ6ECuvF5tkjiaiKrYAMvTxrRUd`
+- instance id（parameters = `0x33` × 32）:
+  `EMG5JeHqhL49XKZMgM7xn6HKsFfzfgWsjYBBQvakJpak`
+
+**WASM を再ビルドすると全員の person instance id が変わる**（`code_hash` が変わるため）。
+既存の箱は新キーでは読めない。
+
+## 再ビルド手順（`crates/entei-freenet-person-contract/src/lib.rs` を変更したら必須）
+
+```bash
+# 1. コントラクトのテスト
+cargo test --manifest-path crates/entei-freenet-person-contract/Cargo.toml
+
+# 2. WASM をビルド（--release 必須。debug WASM はノードの PUT が拒否する）
+#    `cargo build` ではなく `cargo rustc --crate-type cdylib` を使う:
+#    crate-type に cdylib を書くと、この crate の rlib がハッシュ無しの名前で
+#    出力され、src-tauri のビルドと衝突する（Cargo.toml の [lib] のコメント参照）。
+cargo rustc --target wasm32-unknown-unknown --release --crate-type cdylib \
+  --manifest-path crates/entei-freenet-person-contract/Cargo.toml
+
+# 3. 同梱用に差し替え
+cp target/wasm32-unknown-unknown/release/entei_freenet_person_contract.wasm \
+   crates/entei-freenet-person-contract/wasm/entei_person_contract.wasm
+
+# 4. 検証（code hash / instance id のピン値が変わるので、落ちた値を新しい固定値にする）
+cargo test --manifest-path crates/entei-freenet-person-contract/Cargo.toml
+```
+
+## 注意
+
+- `fdev build` の出力は使わない（8 バイトのバージョン + 32 バイトのハッシュヘッダが付き、
+  `include_bytes!` で埋め込むと wasmtime が拒否する。テストが `\0asm` マジックを検証）。
+- この crate は `src-tauri` から `default-features = false` でリンクされる想定
+  （`#[contract]` の 4 つの `#[no_mangle]` シンボルが他コントラクトと衝突するため）。
+  署名 payload と上限は `default-features = false` でも使える。
+- `fdev get-contract-id --code …` は parameters 無しのコード id を出すので、person の
+  instance id には使えない（`person_instance_id` を使う）。

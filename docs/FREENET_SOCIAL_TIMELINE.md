@@ -1193,7 +1193,7 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 
 ### 10.15 実装記録（タイムライン契約 v3 — 返信と LikeSet 共有）
 
-v2 契約（`crates/entei-freenet-contract`）をベースに、**返信（コメント）といいねを端末間で共有**するための v3 を実装した。後方互換は持たない（wire 形式と署名ドメインが変わり、キーが回転する）。契約の実装・検証・WASM 同梱は完了し、Web の UI 配線（返信/いいねの送信ボタン連携）は既存の送信経路（`publishPost` / `publishLikeSet`）を用意した段階で、端末間の実機 E2E は未実施。
+v2 契約（`crates/entei-freenet-contract`）をベースに、**返信（コメント）といいねを端末間で共有**するための v3 を実装した。後方互換は持たない（wire 形式と署名ドメインが変わり、キーが回転する）。契約の実装・検証・WASM 同梱に加え、Web UI 配線（返信 = `parent` 付き署名投稿の publish とスレッド統合、いいね = LikeSet の更新→署名→publish と全 LikeSet からの件数/押下状態導出）まで完了している。端末間の実機 E2E は未実施。
 
 ### 10.15.1 新コントラクトキー
 
@@ -1291,8 +1291,12 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 ### 10.15.7 移行経路
 
 - 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。旧 v2 の投稿は v3 へ移行される（旧インスタンスは purge）。
-- 返信のローカル UI データ（`TimelineComment`）は v3 投稿への移行対象外（既存 migration はローカル posts のみ）。今後の UI 配線で返信を `parent` 付き post として署名・publish する経路を接続する。
-- **永続 publish キューは `entei.freenet.pending-publishes.v2` に更新**（旧 `.v1` は v2 署名投稿を含み、v3 契約で永久拒否されて `flushPending` の先頭詰まりを起こすため読み捨てる）。
+- 返信のローカル UI データ（`TimelineComment`）は v3 投稿への旧データ再署名対象外（既存 migration はローカル posts のみ）。新規返信は `publishTimelineReply` が `parent` = 親の canonical id で署名・publish し、ローカルにも保存する。リモート投稿（canonical id）への返信はローカル `timeline_posts` に行が無いため SQLite の `parent_id` FK を避け、localStorage の comments に保存して `loadTimelineState` が SQLite 分と id マージする。返信のスレッド表示はローカル返信 + 契約の `parent` 付き投稿 + dev seeds を統合し（自分返信の echo は `wireId`/自己author+時刻+本文で重複排除）、フィードのコメント件数も同じ導出を共有する。
+- **LikeSet の version 導出**: 署名前に契約の現行 LikeSet を GET（`fetchLikeSets`）し、契約側とローカルキャッシュの新しい方を採用して `version = max(contract, local) + 1`、`updated_at = max(now, previous.updated_at)` で署名する。GET 失敗時は publish を諦めてローカル fallback に戻す。
+- **LikeSet の押下状態**: UI の望む状態（`liked: boolean`）を `setLikedPostId` で add/clear する（盲目 toggle しない）。移行未完了の旧 `likedIds` のうち canonical な id は base に畳み込んでから適用し、publish 成功後にローカル fallback から剪定する。`MAX_LIKES_PER_SET` (200) 超過は `too-many-likes` で署名・publish せず拒否する。
+- **返信の durable queue**: クライアント不在（`client === null`）で署名した返信は `enqueuePendingFreenetPost` で永続 publish キュー（`entei.freenet.pending-publishes.v2`）に積む。`wireId` は publish 成功時のみローカル返信に刻み、queued 分はネットワーク echo で付与・重複排除される。
+- **新規永続キー**: `entei.timeline.canonical-ids.v1` に local post id → canonical post id のマップを保存する（返信・いいねが canonical id を要求するため。publish 署名時とネットワーク echo 検出時に学習）。旧ローカルいいね（`timeline:likedIds` kv / localStorage `likedIds`）は起動後オンライン + identity unlock 時に LikeSet へ移行し、canonical な移行済み id を剪定する。
+- **永続 publish キューは `entei.freenet.pending-publishes.v2` に更新**（旧 `.v1` は旧ドメイン署名投稿を含み、v3 契約で永久拒否されて `flushPending` の先頭詰まりを起こすため読み捨てる）。
 - **`verifySaved` は id だけでなく全 wire フィールドの一致を確認**（同 id 異内容の敗者を `saved: true` と誤判定しない）。
 - **`postWins` は生の wire handle（`wireHandle`）で比較**（`@` 付与・trim 後の表示用 `authorHandle` は契約と順序がズレるため）。
 
@@ -1303,3 +1307,93 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 - `src-tauri`: `cargo check` pass、`cargo test --manifest-path src-tauri/Cargo.toml --lib freenet` **85 pass**（実 executor E2E 含む）。
 - Web: `bun test --isolate tests/freenet-*.test.ts tests/timeline-*.test.ts*` **370 pass**、`bun run check` **0 errors**。
 - WASM の決定性: 同一ソース・同一 `--release` 設定で再ビルドし SHA-256 が一致することを確認（`1f8f24695803d8b55708b7d44224ccb4dda12bd91b0b0e7058507e645e462289`）。
+
+### 10.16 実装記録（人の箱＝1人1コントラクト・person bundle contract）
+
+**方針**: 「1人（1アカウント）= 1つのコントラクト（人の箱）」。その人のデータを全部1つの state に内包し、単一 `bundle_version` で丸ごと置換する。既存のタイムライン v3・プロフィール・ハンドル・identity バックアップの各コントラクトは**触らず残す**。実装は契約 crate と本ドキュメントのみ（`src-tauri` / `apps/web` は未配線）。
+
+#### 10.16.1 契約 crate / キー
+
+- 新 crate: `crates/entei-freenet-person-contract`（`crate-type=["rlib"]`、WASM は `cargo rustc --target wasm32-unknown-unknown --release --crate-type cdylib` で別途ビルド）
+- 同梱 WASM: `crates/entei-freenet-person-contract/wasm/entei_person_contract.wasm`（`--release`、`\0asm` マジック）
+- `parameters` = 持ち主の 32 バイト identity id（`key_set_id(b"entei identity v1", keys)`）。**単一の固定公開キーは無く、1 identity = 1 instance**（プロフィール契約と同じ導出）。
+- instance id = `base58(BLAKE3(code_hash ‖ parameters))`
+  - code hash (hex): `e08b7fbb5ba4bd612d71e54c481e45abe341982368bcd240ff89b366ea71b9b3`
+  - code hash (base58, params 無し): `G7XhUfeBeuQ8neQ9oS9uMjfxUzie2NJGRKW3LEevXrug`
+  - 固定 instance id（parameters = `0x00..0x1f`）: `9h5egg11sAWCj8uZqVZ6ECuvF5tkjiaiKrYAMvTxrRUd`
+  - `tests/person.rs` の `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め。**WASM 再ビルドで全員の instance id が変わる**。
+
+#### 10.16.2 State / wire 形式
+
+State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes）。セクション別 version や差分機構は持たない。
+
+```json
+{
+  "bundle_version": 3,
+  "updated_at": 1730000000000,
+  "handle": "@yosia",
+  "discord_id": "80351110224678912",
+  "identity_backup": "<base64 | null>",
+  "profile": {
+    "display_name": "Yosia",
+    "bio": "...",
+    "avatar": "<base64 | null>",
+    "avatar_mime": "image/webp"
+  },
+  "likes": { "liked_post_ids": ["<64 lowercase hex>"] },
+  "posts": [{
+    "id": "<64 lowercase hex>",
+    "author": "<base58 identity id>",
+    "handle": "@yosia",
+    "message": "...",
+    "created_at": 1730000000000,
+    "parent": null,
+    "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
+    "sig": "<hex: SignatureSet::to_bytes()>"
+  }],
+  "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
+  "sig": "<hex: SignatureSet::to_bytes()>"
+}
+```
+
+- `posts[]` は既存タイムライン v3 `EnteiPost` とフィールド互換（`id/author/handle/message/created_at/parent/pubkey/sig`）。返信は `parent`（`None`/空 = トップレベル）。
+- `profile` は表示名・bio・アバター（base64）と MIME。`likes.liked_post_ids` は 64 小文字 hex の配列。
+- `identity_backup` は暗号化済み identity blob の base64（既存 identity-backup 契約と同じ blob）。`discord_id` は任意（空可）。
+- `handle` は現在の `@username` 文字列（プロフィール内に重複して持たない）。セクション別 version は持たず、単一 `bundle_version` のみ。
+
+#### 10.16.3 署名対象（Rust 1 実装）
+
+- `bundle_signing_payload(state)`（domain `b"entei person bundle v1"`、Ed25519、`verify_exact`）
+  - 箱全体を長さ前置で連結: `handle` / `discord_id` / `identity_backup`（null は長さ0） / `display_name` / `bio` / `avatar`（null は長さ0） / `avatar_mime` / `n_likes` と各 id / `n_posts` と各 post（id, author, handle, message, created_at, parent, pubkey, sig） / `bundle_version` / `updated_at`。
+- `pubkey` は payload に含めない: 契約が `pubkey` から identity id を再計算し `parameters` と比較するため、鍵の差し替えは別 instance のものになる。
+- 署名は**箱全体に1つ**（セクション別署名なし）。各 post はインデックスミラー用に自身の v3 `pubkey`/`sig` を保持するが、契約は post 単位の署名検証はしない（箱署名が全投稿内容を認証している）。
+- 契約 crate のこの1関数が唯一の正準化で、`src-tauri` の署名コマンドも同じ関数を呼ぶ想定。JS は payload を組み立てない。
+
+#### 10.16.4 検証ルール（fail-closed）
+
+検証は「owner 一致・署名・version 単調・上限」だけ:
+
+1. `parameters` は 32 バイト。`pubkey` は canonical `VerifyingKeySet`、`identity_id(pubkey) == parameters`。
+2. `sig` は canonical `SignatureSet`、`verify_exact(REQUIRED_ALGS, BUNDLE_DOMAIN, payload, sigs)` が成功。
+3. `bundle_version >= 1`。更新は単一 version の単調増加（§10.16.5）。
+4. 上限: `handle<=64B` / `display_name<=64B` / `bio<=360B` / `avatar<=64KiB`（base64 text は `MAX_AVATAR_B64_BYTES`）/ `avatar_mime<=64B` / `discord_id<=32B`（空可）/ `identity_backup` base64 text <= 8KiB / `likes<=200`（各 64 小文字 hex）/ `posts<=200`（`message<=360B`、`parent` は空 or 64 小文字 hex で自己参照不可、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex。`avatar`/`identity_backup` は base64 が decode 可能かつ非空。
+5. 生 wire バイトが `MAX_BUNDLE_BYTES`（512 KiB）を超えたら parse 前に拒否（`validate_state` は Invalid、`update_state` は InvalidDelta）。
+- 上限超過・不正形式はすべて fail-closed（切り詰めない）。`bundle_fields_are_valid` は署名前に上限/owner だけを検証するための別関数（signer が署名を消費する前に拒否できる）。
+
+#### 10.16.5 収束（LWW / 全体置換）
+
+- **単一 `bundle_version` の全体置換**。部分更新は「現在 state を読む → メモリでマージ → 新 `bundle_version` で箱ごと再署名 → publish」。
+- 受理規則 `bundle_update_is_acceptable(current, candidate)`:
+  - 未 publish → 任意の有効 state（先着）。
+  - 同一 state の再送 → no-op（保存バイトをそのまま返す）。
+  - それ以外は `candidate.bundle_version > current.bundle_version` の時だけ受理。同 version 別内容・古い version の replay は拒否。
+- owner は `pubkey` から再計算され `parameters` に束縛されるので、他人は有効な更新を作れない（他人の上書き不可）。
+- summary は `bundle_version` の 8 バイト big-endian のみ。`get_state_delta` は要求者の summary より新しければ箱全体を返し、そうでなければ空 delta。
+
+#### 10.16.6 索引（タイムライン v3）との関係・移行方針
+
+公開タイムライン v3 は**発見用ミラー**として現行のまま残す。人の箱が正（source of truth）で、索引は投稿・いいねの公開集計用ミラー。箱の `posts[]` は v3 `EnteiPost` とフィールド互換、`likes.liked_post_ids` は v3 `LikeSet` の `liked_post_ids` と同じ id 空間なので、箱から索引へは同じ id/同じ署名のまま写せる。両者が矛盾した場合も投稿 id と署名は同一（同一 identity の署名）なので、索引側の既存 LWW（`post_wins` / `like_set_wins`）がそのまま決着させる。移行は、既存のローカルデータ・プロフィール・バックアップ・いいねを新しい person instance へ1つの `bundle_version=1` として初回 publish し、以降は箱→索引へミラーする経路を `src-tauri` / Web 側で配線する（本タスクでは未実施）。旧プロフィール/ハンドル/identity-backup 契約は残置し、person 契約が正になった後も参照用に読み取り可能。
+
+#### 10.16.7 テスト
+
+- `crates/entei-freenet-person-contract/tests/person.rs`: **31 pass**（owner 一致・他鍵/他 instance 拒否、全署名フィールド改ざん検知、パラメータ長、null avatar/backup、avatar/backup 上限の境界、各フィールド上限、likes/posts 件数・形状・parent 自己参照、生 wire サイズ上限の fail-closed、初回 publish・厳密増加の全体置換・同 version 別内容拒否・同一再送 no-op・旧 version replay 拒否・他人/改ざん/上限超過 delta 拒否、state ペイロード受理、空更新 no-op、未 publish 検証、summary/delta、instance id 導出、base58/base64 往復、WASM code hash/instance id ピン）。
