@@ -3064,11 +3064,13 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 /// The chunk contract stores `b"EB1"` + brotli-compressed JSON (legacy
 /// uncompressed JSON is accepted too), and browsers have no brotli decoder —
 /// so the web layer hands the raw state bytes here (`{ state: number[] }`) and
-/// receives the decoded JSON string. Decoding goes through the contract crate's
-/// own `parse_state` (same bounds: 10 MiB stored, 50 MiB decompressed,
-/// fail-closed on anything invalid) and re-serializes the parsed
-/// `TimelineState`. Empty bytes / `null` (never published) decode to the empty
-/// timeline.
+/// receives the decoded JSON string. Decoding enforces the same fail-closed
+/// validation as the contract's own `validate_state` (via `validate_delta`'s
+/// checks: bounded decode — 10 MiB stored / 50 MiB decompressed — schema_version
+/// == 1, every record valid, and NO duplicate ids), then canonicalizes with
+/// `normalize_state` (empty parent → `None`, newest-first order) before
+/// re-serializing the `TimelineState`. Empty bytes / legacy `null` (never
+/// published) decode to the empty timeline.
 ///
 /// NOTE: this is the CHUNK contract format (`{schema_version, records}`). The
 /// Board's `{chunks}` state has its own command,
@@ -3076,9 +3078,11 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 /// validation (no `records` field).
 #[tauri::command]
 pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
-    let parsed = entei_freenet_contract::parse_state(&state)
+    let parsed = entei_freenet_contract::validate_delta(&state)
         .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
-    serde_json::to_string(&parsed)
+    let normalized = entei_freenet_contract::normalize_state(parsed)
+        .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
+    serde_json::to_string(&normalized)
         .map_err(|error| format!("timeline state encode failed: {error}"))
 }
 
@@ -3088,11 +3092,22 @@ pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
 /// (legacy plain JSON accepted too) and browsers have no brotli decoder. The
 /// web layer hands the raw board state bytes here (`{ state: number[] }`) and
 /// receives `{"chunks":[...]}` (or `null` when the board was never published).
-/// Decoding goes through the board contract crate's own `parse_board` — the
-/// exact read path `validate_state` uses (10 MiB stored / 50 MiB decompressed,
-/// fail-closed on any undecodable payload).
+/// Enforced bounds: the stored bytes are rejected BEFORE parsing when they
+/// exceed the board contract's own [`MAX_STATE_BYTES`] (10 MiB) — the same cap
+/// `read_state` applies — and `parse_board` itself bounds the decompressed
+/// JSON to `MAX_DECOMPRESSED_BYTES` (50 MiB), failing closed on any undecodable
+/// payload. (`read_state`'s `board_is_valid` needs the date `parameters`,
+/// which this command does not take, so it is not run here.)
+///
+/// [`MAX_STATE_BYTES`]: entei_freenet_timeline_board_contract::MAX_STATE_BYTES
 #[tauri::command]
 pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, String> {
+    if state.len() > entei_freenet_timeline_board_contract::MAX_STATE_BYTES {
+        return Err(format!(
+            "timeline board state could not be decoded: stored state exceeds MAX_STATE_BYTES ({} MiB)",
+            entei_freenet_timeline_board_contract::MAX_STATE_BYTES / (1024 * 1024)
+        ));
+    }
     let board = entei_freenet_timeline_board_contract::parse_board(&state)
         .map_err(|error| format!("timeline board state could not be decoded: {error}"))?;
     serde_json::to_string(&board)
@@ -5544,6 +5559,72 @@ mod tests {
             "a chunk state must not decode as a board"
         );
         assert!(freenet_timeline_board_state_decode(b"not a state".to_vec()).is_err());
+    }
+
+    #[test]
+    fn the_board_state_decode_command_rejects_state_over_the_stored_cap() {
+        let cap = entei_freenet_timeline_board_contract::MAX_STATE_BYTES;
+        // One byte past the board contract's 10 MiB stored cap is rejected
+        // BEFORE parsing (the same cap `read_state` enforces).
+        let oversized = vec![b' '; cap + 1];
+        let error = freenet_timeline_board_state_decode(oversized)
+            .expect_err("over-cap board state must be rejected");
+        assert!(error.contains("MAX_STATE_BYTES"), "{error}");
+    }
+
+    #[test]
+    fn the_state_decode_command_rejects_bad_schema_and_duplicate_ids() {
+        // schema_version != 1 fails closed (full validation, not bare parse).
+        let wrong_schema = br#"{"schema_version":2,"records":[]}"#.to_vec();
+        assert!(
+            freenet_timeline_state_decode(wrong_schema).is_err(),
+            "schema_version 2 must be rejected"
+        );
+
+        // Two valid signed records sharing one id are rejected (identical
+        // duplicates are NOT silently collapsed, matching `validate_state`).
+        use entei_freenet_contract::{
+            author_id_for_keys, canonical_record_id, hex_encode, record_signing_payload,
+            RecordKind, TimelineRecord, TimelineState, RECORD_DOMAIN, REQUIRED_ALGS,
+        };
+        let keys = freenet_crypto::SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS)
+            .expect("fixed seed must derive a key set");
+        let author = author_id_for_keys(&keys.verifying_keys()).expect("author id");
+        let id = canonical_record_id(
+            RecordKind::Post,
+            &author,
+            "Yosia",
+            "@yosia",
+            "hello",
+            100,
+            "",
+            None,
+        );
+        let mut record = TimelineRecord {
+            id,
+            kind: RecordKind::Post,
+            author,
+            name: "Yosia".to_string(),
+            handle: "@yosia".to_string(),
+            message: "hello".to_string(),
+            created_at: 100,
+            parent: None,
+            reply_to_copy: None,
+            pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+            sig: String::new(),
+        };
+        let payload = record_signing_payload(&record);
+        let sig = keys.sign(RECORD_DOMAIN, &payload).expect("signing");
+        record.sig = hex_encode(&sig.to_bytes());
+        let state = TimelineState {
+            schema_version: entei_freenet_contract::SCHEMA_VERSION,
+            records: vec![record.clone(), record],
+        };
+        let bytes = serde_json::to_vec(&state).expect("state JSON");
+        assert!(
+            freenet_timeline_state_decode(bytes).is_err(),
+            "duplicate record ids must be rejected"
+        );
     }
 
     #[test]
