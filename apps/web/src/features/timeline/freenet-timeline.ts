@@ -1790,8 +1790,8 @@ export const publishDelete = publishTimelineDelete;
 export interface PublishTimelinePurgeInput {
   /** Id of the `delete` marker to purge. */
   deleteRecordId: string;
-  /** UTC day (`YYYY-MM-DD`) holding the marker; defaults to `createdAt`'s day. */
-  day?: string;
+  /** UTC day (`YYYY-MM-DD`) of the chunk that holds the marker (required). */
+  day: string;
   name: string;
   handle: string;
   createdAt: number;
@@ -1848,10 +1848,12 @@ export async function publishTimelinePurge(
   if (signed === null) {
     return { record: null, published: false, reason: 'sign-failed' };
   }
-  const day =
-    input.day !== undefined && isValidDayLabel(input.day)
-      ? input.day
-      : utcDayLabel(input.createdAt);
+  // The purge must land in the chunk that holds the delete marker — guessing
+  // today's day would leave an older marker pending forever.
+  const day = input.day;
+  if (day === undefined || !isValidDayLabel(day)) {
+    return { record: null, published: false, reason: 'missing-day' };
+  }
   if (deps.client === null) {
     const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
     return queued

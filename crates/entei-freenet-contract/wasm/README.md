@@ -164,8 +164,7 @@ EB1 圧縮前のチャンクラベル版（`code hash a2ef55950eeaded865018cdb6b
 ## ピン留めしている箇所
 
 この crate だけでは完結しない。新しいチャンク契約へ切り替える際は、関連する
-ピン留め・呼び出し側を**同時に**更新する（本タスクではこの crate のみ変更し、
-以下は未更新）:
+ピン留め・呼び出し側を**同時に**更新する（以下の各項目は今回の purge 対応で更新済み）:
 
 1. `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — この WASM 自体（更新済み）
 2. `src-tauri/src/freenet_node.rs` — タイムライン契約 id（`TIMELINE_CONTRACT_ID` 等）

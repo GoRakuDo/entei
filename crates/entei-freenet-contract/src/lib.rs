@@ -1286,9 +1286,10 @@ fn stored_state_is_valid(bytes: &[u8]) -> Result<(), ContractError> {
     // 1. blocks are in strictly ascending canonical order (blake3 of encoded
     //    bytes, encoded bytes as tie-break) — so no duplicates and no unsorted
     //    state can pass validation;
-    // 2. every block still holds at least one LIVE record: a block whose records
-    //    are all tombstoned targets or dropped (malicious) delete markers must
-    //    have been dropped by the merge.
+    // 2. every block still holds at least one RETAINED record (a live record, or
+    //    a delete marker that a purge removed from the live view but which must
+    //    stay in state): a block whose records are all tombstoned targets or
+    //    dropped (malicious) delete markers must have been dropped by the merge.
     // Note: a *mixed* block (live records + a tombstoned/dead record) keeps its
     // compressed bytes because the compression-free contract cannot rewrite a
     // block; no read path ever surfaces those records (parse_state / summarize /
