@@ -731,6 +731,30 @@ mod tests {
         );
     }
 
+    /// The Android OAuth callback contract: `onNewIntent` must exist and only
+    /// forward Entei's https App Link / `entei://oauth/callback` fallback as the
+    /// `discord-oauth-callback` plugin event the onboarding listener awaits.
+    #[test]
+    fn the_oauth_callback_intent_filter_is_forwarded_as_a_plugin_event() {
+        let source = kotlin_source();
+        assert!(
+            source.contains("override fun onNewIntent(intent: Intent)"),
+            "AnkiDroidModule.kt must override onNewIntent(intent: Intent)"
+        );
+        assert!(
+            source.contains("OAUTH_CALLBACK_EVENT = \"discord-oauth-callback\""),
+            "the plugin event name must match the onboarding listener"
+        );
+        assert!(
+            source.contains("OAUTH_CALLBACK_HOST = \"entei.gorakudo.org\""),
+            "the https App Link host must match the Discord redirect URI"
+        );
+        assert!(
+            source.contains("trigger(OAUTH_CALLBACK_EVENT, payload)"),
+            "onNewIntent must trigger the plugin event with the callback URL"
+        );
+    }
+
     /// `ContentUriHttpServer.kt` must exist and expose the `register` entry
     /// point the Kotlin `serve_content_uri` command calls. The URL it returns
     /// must be a loopback address.

@@ -149,6 +149,45 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
+     * Forward a Discord OAuth callback that reopened Entei to the Rust sign-in.
+     *
+     * The redirect URI registered on the Discord application is the https App
+     * Link `https://entei.gorakudo.org/oauth/callback`; when App Links
+     * verification is unavailable the static redirect page falls back to
+     * `entei://oauth/callback`. Both arrive here via `TauriActivity` →
+     * `PluginManager.onNewIntent` (singleTask activity, so the running instance
+     * gets `onNewIntent` instead of a second activity). Only those two Entei
+     * redirect shapes are forwarded — the raw intent URL is otherwise ignored.
+     *
+     * The URL (which carries the short-lived `code`) is handed to the web layer
+     * as the `discord-oauth-callback` plugin event; the onboarding listener
+     * immediately passes it to the Rust `discord_oauth_callback` command, where
+     * the awaiting sign-in verifies `state` and completes the token exchange.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val data = intent.data ?: return
+        if (!isOAuthCallbackUri(data)) return
+        val payload = JSObject()
+        payload.put("url", data.toString())
+        trigger(OAUTH_CALLBACK_EVENT, payload)
+    }
+
+    /** True only for Entei's https App Link or the `entei://oauth/callback` fallback. */
+    private fun isOAuthCallbackUri(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val path = uri.path ?: return false
+        if (scheme == "https") {
+            return host == OAUTH_CALLBACK_HOST && path == OAUTH_CALLBACK_PATH
+        }
+        if (scheme == "entei") {
+            return host == OAUTH_FALLBACK_HOST && path == OAUTH_CALLBACK_PATH
+        }
+        return false
+    }
+
+    /**
      * Route one decoded action to its API object.
      *
      * The API objects are created per request (they are thin ContentResolver
@@ -810,6 +849,18 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
 
         /** Authorize path the Discord app's https intent-filter registers. */
         const val CONNECT_AUTHORIZE_PATH = "/connect/authorize"
+
+        /** Plugin event carrying the Android OAuth callback URL to the web layer. */
+        const val OAUTH_CALLBACK_EVENT = "discord-oauth-callback"
+
+        /** Host of the https App Link redirect URI registered on Discord. */
+        const val OAUTH_CALLBACK_HOST = "entei.gorakudo.org"
+
+        /** Host of the `entei://oauth/callback` fallback deep link. */
+        const val OAUTH_FALLBACK_HOST = "oauth"
+
+        /** Path shared by both OAuth callback shapes. */
+        const val OAUTH_CALLBACK_PATH = "/callback"
     }
 }
 

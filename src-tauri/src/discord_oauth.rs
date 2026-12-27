@@ -5,11 +5,20 @@
 //!
 //! 1. mint a PKCE `code_verifier` (48 random bytes → 64 base64url chars, inside
 //!    RFC 7636's 43..=128 bound) plus its S256 `code_challenge`, and a `state`
-//! 2. bind `127.0.0.1:7878` — the ONE redirect URI registered on the Discord
-//!    application, matched byte for byte (`http://127.0.0.1:7878/callback`)
+//! 2. the ONE redirect URI registered on the Discord application is
+//!    `https://entei.gorakudo.org/oauth/callback` on BOTH platforms (Discord
+//!    rejects custom schemes, and the static page forwards the query string):
+//!    - desktop: the static page forwards to `http://127.0.0.1:7878/callback`,
+//!      where this process binds the loopback listener (the loopback URL is
+//!      NOT registered with Discord; only the https one is)
+//!    - Android: the https App Link opens the app directly (with the
+//!      `entei://oauth/callback` custom-scheme fallback when App Links is not
+//!      verified) and the callback URL is forwarded from Kotlin to
+//!      [`discord_oauth_callback`]
 //! 3. open the authorize URL in the user's browser (`open`)
-//! 4. serve the loopback callback, reject a `state` mismatch, and answer the
-//!    browser with a plain "you can go back to Entei" page
+//! 4. await the callback (loopback HTTP on desktop, forwarded URL on Android),
+//!    reject a `state` mismatch, and (desktop) answer the browser with a plain
+//!    "you can go back to Entei" page
 //! 5. exchange the `code` for an access token at `/oauth2/token`
 //! 6. read `/users/@me`, then DOWNLOAD the avatar and keep it on disk
 //!
@@ -49,17 +58,25 @@ use crate::trace;
 /// used — this flow is PKCE-only.
 pub const CLIENT_ID: &str = "1584517833034039358";
 
-/// The one redirect URI registered on the Discord application. Discord compares
-/// it byte for byte, so it is a constant rather than something assembled at
-/// runtime.
-pub const REDIRECT_URI: &str = "http://127.0.0.1:7878/callback";
+/// The one redirect URI registered on the Discord application (both platforms).
+/// Discord compares it byte for byte, so it is a constant rather than something
+/// assembled at runtime. It is an https page Entei controls (`apps/web/public/
+/// oauth/callback/index.html`) because Discord's portal rejects custom schemes.
+/// The page forwards the query string to the desktop loopback listener or, on
+/// Android, the https App Link already opened the app directly.
+pub const REDIRECT_URI: &str = "https://entei.gorakudo.org/oauth/callback";
+/// Android fallback deep link used when App Links verification did not happen:
+/// the static redirect page tries this scheme after the https App Link fails.
+pub const ANDROID_FALLBACK_REDIRECT_URI: &str = "entei://oauth/callback";
 
 const AUTHORIZE_ENDPOINT: &str = "https://discord.com/oauth2/authorize";
 const TOKEN_ENDPOINT: &str = "https://discord.com/api/oauth2/token";
 const USER_ENDPOINT: &str = "https://discord.com/api/users/@me";
 const CDN_AVATARS: &str = "https://cdn.discordapp.com/avatars";
 const CDN_DEFAULT_AVATARS: &str = "https://cdn.discordapp.com/embed/avatars";
-/// Loopback bind address; the port is the one in [`REDIRECT_URI`].
+/// Loopback bind address the desktop static redirect page forwards to. It is a
+/// LOCAL listener only — Discord never sees this URL (the registered redirect
+/// URI is [`REDIRECT_URI`], the https page).
 const CALLBACK_BIND: &str = "127.0.0.1:7878";
 /// How long the user may take inside the browser before the wait gives up.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -463,6 +480,19 @@ pub fn parse_callback_query(query: &str) -> Result<CallbackOutcome, String> {
     }
 }
 
+/// Parse a full callback URL forwarded from Android (the https App Link or the
+/// `entei://oauth/callback` fallback). Only Entei's two redirect shapes are
+/// accepted; anything else is refused without inspecting its query.
+pub fn parse_callback_url(url: &str) -> Result<CallbackOutcome, String> {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let is_entei_redirect = base.eq_ignore_ascii_case(REDIRECT_URI)
+        || base.eq_ignore_ascii_case(ANDROID_FALLBACK_REDIRECT_URI);
+    if !is_entei_redirect {
+        return Err("the callback URL is not an Entei redirect".to_string());
+    }
+    parse_callback_query(query)
+}
+
 /// Reject a callback whose `state` is not the one this sign-in minted — the
 /// defence against another page/process feeding us a code (RFC 6749 §10.12).
 pub fn verify_state(received: &str, expected: &str) -> Result<(), String> {
@@ -614,6 +644,89 @@ fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Result<Stri
     }
 }
 
+/// Pending Android callback slot: Kotlin forwards the callback URL through the
+/// `discord_oauth_callback` command, which sends it into the channel the running
+/// sign-in is waiting on. `None` when no Android sign-in is awaiting.
+static ANDROID_CALLBACK_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Install the channel the Android callback command sends into. Called BEFORE
+/// the authorize URL is opened so the callback can never race the waiter.
+fn install_android_callback() -> Result<std::sync::mpsc::Receiver<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut slot = ANDROID_CALLBACK_TX
+        .lock()
+        .map_err(|_| "the Discord callback slot is poisoned".to_string())?;
+    *slot = Some(tx);
+    Ok(rx)
+}
+
+/// Drop the pending Android callback sender once the wait is over.
+fn clear_android_callback() {
+    if let Ok(mut slot) = ANDROID_CALLBACK_TX.lock() {
+        *slot = None;
+    }
+}
+
+/// Forward one Android callback URL to the running sign-in.
+///
+/// The web layer calls this from the Tauri plugin event the Kotlin `onNewIntent`
+/// handler fires. The URL carries the short-lived `code` (and `state`), so this
+/// command never writes it to the trace journal; validation happens where the
+/// sign-in awaits (state check + PKCE).
+#[tauri::command]
+pub fn discord_oauth_callback(url: String) -> Result<(), String> {
+    let sender = ANDROID_CALLBACK_TX
+        .lock()
+        .map_err(|_| "the Discord callback slot is poisoned".to_string())?
+        .clone();
+    match sender {
+        Some(tx) => tx
+            .send(url)
+            .map_err(|_| "the Discord sign-in is no longer waiting".to_string()),
+        None => Err("no Discord sign-in is waiting for a callback".to_string()),
+    }
+}
+
+/// Wait for the Android callback URL, with the same hard deadline as the
+/// desktop loopback listener. A URL that is not an Entei redirect, carries no
+/// code, or carries a foreign `state` is IGNORED (the wait continues) — the
+/// same fail-closed rule as its loopback counterpart. A real refusal
+/// (`access_denied`) ends the wait with an error.
+fn wait_for_android_callback(
+    receiver: std::sync::mpsc::Receiver<String>,
+    expected_state: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for the Discord callback".to_string());
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(url) => match parse_callback_url(&url) {
+                Ok(CallbackOutcome::Denied { error }) => {
+                    return Err(format!("Discord refused the sign-in ({error})"));
+                }
+                Ok(CallbackOutcome::Code { code, state }) => {
+                    if verify_state(&state, expected_state).is_ok() {
+                        return Ok(code);
+                    }
+                }
+                // Malformed or foreign callback: ignore it and keep waiting.
+                Err(_) => {}
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("timed out waiting for the Discord callback".to_string());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("the Discord sign-in was cancelled".to_string());
+            }
+        }
+    }
+}
+
 /// The `access_token` half of Discord's token response.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
@@ -635,6 +748,7 @@ async fn complete_sign_in(
     app: &AppHandle,
     code: &str,
     verifier: &str,
+    redirect_uri: &str,
 ) -> Result<DiscordUser, String> {
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
@@ -651,7 +765,7 @@ async fn complete_sign_in(
             ("client_id", CLIENT_ID),
             ("grant_type", "authorization_code"),
             ("code", code),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", redirect_uri),
             ("code_verifier", verifier),
         ])
         .send()
@@ -755,22 +869,56 @@ async fn run(app: &AppHandle) -> Result<DiscordUser, String> {
     let url = authorize_url(&challenge, &state);
     let expected_state = state.clone();
 
-    // Bind the redirect listener BEFORE opening the browser so the callback can
-    // never race the listener (the same order on desktop and Android).
-    let listener = TcpListener::bind(CALLBACK_BIND).map_err(|error| {
-        format!("failed to bind the Discord callback listener on {CALLBACK_BIND}: {error}")
-    })?;
+    // The exact redirect URI the Discord portal must carry (a public constant,
+    // never a secret) is journaled so a misconfigured portal entry is
+    // diagnosable from the trace log.
+    trace::log_event(
+        app,
+        "onboarding",
+        "discord_oauth_redirect",
+        Some(serde_json::json!({ "redirectUri": REDIRECT_URI })),
+    );
+
+    let android = cfg!(target_os = "android");
+
+    // Prepare the callback receiver BEFORE opening the browser so the callback
+    // can never race the waiter. Desktop binds the local loopback listener the
+    // static redirect page forwards to; Android installs the channel Kotlin
+    // forwards the App Link / deep-link URL through.
+    let listener = if android {
+        None
+    } else {
+        Some(TcpListener::bind(CALLBACK_BIND).map_err(|error| {
+            format!("failed to bind the Discord callback listener on {CALLBACK_BIND}: {error}")
+        })?)
+    };
+    let android_receiver = if android {
+        Some(install_android_callback()?)
+    } else {
+        None
+    };
     open_authorize_url(app, &url).await?;
 
     // The blocking half (serve the redirect) runs on the blocking pool: a 180 s
     // accept loop must never occupy an async worker.
-    let code = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        wait_for_callback(listener, &expected_state)
-    })
-    .await
-    .map_err(|error| format!("the Discord sign-in task failed: {error}"))??;
+    let outcome = if let Some(receiver) = android_receiver {
+        let result = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            wait_for_android_callback(receiver, &expected_state, CALLBACK_TIMEOUT)
+        })
+        .await
+        .map_err(|error| format!("the Discord sign-in task failed: {error}"))?;
+        clear_android_callback();
+        result
+    } else {
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+            wait_for_callback(listener.expect("desktop listener"), &expected_state)
+        })
+        .await
+        .map_err(|error| format!("the Discord sign-in task failed: {error}"))?
+    };
+    let code = outcome?;
 
-    complete_sign_in(app, &code, &verifier).await
+    complete_sign_in(app, &code, &verifier, REDIRECT_URI).await
 }
 
 /// Discord sign-in for the onboarding screen.
@@ -936,7 +1084,7 @@ mod tests {
         assert!(url.contains("response_type=code"));
         assert!(url.contains("client_id=1584517833034039358"));
         assert!(url.contains("scope=identify"));
-        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A7878%2Fcallback"));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fentei.gorakudo.org%2Foauth%2Fcallback"));
         assert!(url.contains("state=state-value"));
         assert!(url.contains(&format!("code_challenge={RFC_CHALLENGE}")));
         assert!(url.contains("code_challenge_method=S256"));
@@ -1084,6 +1232,102 @@ mod tests {
         assert_eq!(latest_discord_avatar(&directory), Some(older));
 
         std::fs::remove_dir_all(&directory).expect("remove the temp avatar directory");
+    }
+
+    #[test]
+    fn callback_url_parses_the_https_redirect_and_the_android_fallback() {
+        let https = parse_callback_url(
+            "https://entei.gorakudo.org/oauth/callback?code=abc123&state=xyz",
+        )
+        .expect("https callback parsed");
+        assert_eq!(
+            https,
+            CallbackOutcome::Code {
+                code: "abc123".to_string(),
+                state: "xyz".to_string(),
+            }
+        );
+        let fallback =
+            parse_callback_url("entei://oauth/callback?code=abc123&state=xyz")
+                .expect("fallback callback parsed");
+        assert_eq!(fallback, https);
+        // A refusal on either shape is still a refusal.
+        assert_eq!(
+            parse_callback_url("entei://oauth/callback?error=access_denied&state=xyz")
+                .expect("fallback denial parsed"),
+            CallbackOutcome::Denied {
+                error: "access_denied".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn callback_url_rejects_foreign_redirects() {
+        for url in [
+            "https://evil.example/oauth/callback?code=abc&state=xyz",
+            "http://entei.gorakudo.org/oauth/callback?code=abc&state=xyz",
+            "https://entei.gorakudo.org/other?code=abc&state=xyz",
+            "entei://other/callback?code=abc&state=xyz",
+            "not a url",
+        ] {
+            assert!(parse_callback_url(url).is_err(), "{url} must be refused");
+        }
+    }
+
+    #[test]
+    fn android_callback_wait_returns_the_code_for_the_minted_state() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_for_android_callback(rx, "minted-state", Duration::from_secs(2))
+        });
+        tx.send(
+            "https://entei.gorakudo.org/oauth/callback?code=good-code&state=minted-state"
+                .to_string(),
+        )
+        .expect("send callback");
+        assert_eq!(handle.join().expect("wait thread"), Ok("good-code".to_string()));
+    }
+
+    #[test]
+    fn android_callback_wait_ignores_a_foreign_state_and_keeps_waiting() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_for_android_callback(rx, "minted-state", Duration::from_secs(2))
+        });
+        tx.send(
+            "https://entei.gorakudo.org/oauth/callback?code=stolen&state=other-state"
+                .to_string(),
+        )
+        .expect("send forged callback");
+        // A malformed or foreign callback must not end the sign-in: the
+        // genuine one after it still completes.
+        tx.send("https://entei.gorakudo.org/oauth/callback?foo=1".to_string())
+            .expect("send malformed callback");
+        tx.send(
+            "entei://oauth/callback?code=genuine&state=minted-state".to_string(),
+        )
+        .expect("send genuine callback");
+        assert_eq!(
+            handle.join().expect("wait thread"),
+            Ok("genuine".to_string())
+        );
+    }
+
+    #[test]
+    fn android_callback_wait_ends_on_a_refusal_and_on_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_for_android_callback(rx, "minted-state", Duration::from_secs(2))
+        });
+        tx.send("https://entei.gorakudo.org/oauth/callback?error=access_denied&state=minted-state".to_string())
+            .expect("send refusal");
+        assert!(handle.join().expect("wait thread").is_err());
+
+        // No callback at all: the bounded wait gives up instead of hanging.
+        let (_tx, rx) = std::sync::mpsc::channel::<String>();
+        let err = wait_for_android_callback(rx, "minted-state", Duration::from_millis(40))
+            .expect_err("must time out");
+        assert!(err.contains("timed out"), "{err}");
     }
 
     #[test]

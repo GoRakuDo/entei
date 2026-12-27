@@ -190,6 +190,10 @@ pub fn run() {
             // `plugin:` commands, for a remote origin, or when the app HAS a
             // permission manifest).
             discord_oauth::discord_oauth_start,
+        // Android callback delivery: Kotlin forwards the App Link / deep-link
+        // URL here after `onNewIntent`; never traced (the URL carries the
+        // short-lived authorization code).
+        discord_oauth::discord_oauth_callback,
             // Latest locally saved Discord avatar (one-time startup migration).
             // No arguments and no trace entry: the returned local path never
             // reaches the log file.

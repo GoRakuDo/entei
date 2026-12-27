@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Entei</title>
+    <style>
+      /* OKLCH only: Entei shipping colors use the OKLCH color space. */
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+      }
+      body {
+        display: grid;
+        place-items: center;
+        min-height: 100vh;
+        background: oklch(0.19 0.012 265);
+        color: oklch(0.95 0.01 95);
+        font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+        text-align: center;
+      }
+      main {
+        padding: 2rem;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.4rem;
+      }
+      p {
+        margin: 0 0 1.25rem;
+        color: oklch(0.72 0.012 265);
+      }
+      a {
+        display: inline-block;
+        padding: 0.65rem 1.25rem;
+        border-radius: 0.6rem;
+        background: oklch(0.78 0.12 85);
+        color: oklch(0.19 0.012 265);
+        font-weight: 600;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Entei に戻っています…</h1>
+      <p id="hint">自動で戻らない場合は下のボタンを押してください。</p>
+      <a id="return" href="#">Entei に戻る</a>
+    </main>
+    <script>
+      // Static Discord OAuth redirect page. Discord sends ?code&state here (the
+      // one redirect URI registered on the application for BOTH platforms).
+      //   - Desktop: forward to the local loopback listener Rust is awaiting.
+      //   - Android: the App Link should have opened Entei directly; reaching
+      //     this page means verification did not happen on the device, so try
+      //     the `entei://` fallback deep link with the same query string.
+      (function () {
+        var query = window.location.search || '';
+        var target = /android/i.test(navigator.userAgent || '')
+          ? 'entei://oauth/callback' + query
+          : 'http://127.0.0.1:7878/callback' + query;
+        var link = document.getElementById('return');
+        if (link) link.href = target;
+        // Delay one tick so the fallback link is rendered if navigation is blocked.
+        window.setTimeout(function () {
+          window.location.replace(target);
+        }, 0);
+      })();
+    </script>
+  </body>
+</html>

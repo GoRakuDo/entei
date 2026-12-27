@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "org.gorakudo.entei",
+      "sha256_cert_fingerprints": [
+        "85:7E:EA:B0:68:DB:69:F4:8A:BB:34:E5:C9:8E:A7:F2:3B:2B:B1:5C:AE:C4:12:A6:C3:65:76:C8:09:8A:76:00"
+      ]
+    }
+  }
+]

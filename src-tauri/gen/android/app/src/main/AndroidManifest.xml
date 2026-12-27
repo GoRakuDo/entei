@@ -23,6 +23,30 @@
                 <!-- AndroidTV support -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- Discord OAuth redirect: https App Link (verified via
+                 https://entei.gorakudo.org/.well-known/assetlinks.json). Opens
+                 Entei directly after Discord approval, with the ?code&state
+                 query preserved, so the callback never stays in the browser. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="entei.gorakudo.org"
+                    android:pathPrefix="/oauth/callback" />
+            </intent-filter>
+            <!-- Fallback deep link used by the static redirect page when App
+                 Links verification did not succeed on the device. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="entei"
+                    android:host="oauth"
+                    android:path="/callback" />
+            </intent-filter>
         </activity>
 
         <provider

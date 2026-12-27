@@ -49,9 +49,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleAlert, Eye, EyeOff } from 'lucide-react';
 import { toast } from 'sonner';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { addPluginListener, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
-import { isTauri } from '@/features/player/tauri-bridge';
+import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
 import { dispatchAppReady } from '@/features/boot/boot-cover';
 import {
@@ -926,8 +926,10 @@ export function OnboardingApp({
    * step — falling back to the mock would silently pretend a sign-in worked.
    *
    * Android runs the same native flow as desktop: the Rust command opens the
-   * authorize URL in the system browser (Intent on Android, `open::that` on
-   * desktop), so the web layer makes no platform split here.
+   * authorize URL (Intent on Android, `open::that` on desktop). The one
+   * platform difference lives here: on Android the redirect reopens Entei and
+   * the callback URL arrives as a plugin event, which this screen forwards to
+   * `discord_oauth_callback` while `discord_oauth_start` is still awaiting.
    */
   const startDiscordSignIn = () => {
     if (mode === 'restore') {
@@ -942,7 +944,31 @@ export function OnboardingApp({
     discordSignInRef.current = true;
     setDiscordPending(true);
     void (async () => {
+      let unregisterOAuthCallback: (() => Promise<void>) | null = null;
       try {
+        // Android: the Discord redirect reopens Entei (https App Link, or the
+        // `entei://` fallback) and Kotlin forwards the full callback URL as a
+        // plugin event. Hand it straight to Rust, which is awaiting it inside
+        // `discord_oauth_start`. Raw `invoke` (not `tracedInvoke`): the URL
+        // carries the short-lived authorization code and must not be journaled.
+        if (isAndroid()) {
+          try {
+            const listener = await addPluginListener<{ url?: unknown }>(
+              'modules',
+              'discord-oauth-callback',
+              (payload) => {
+                const url = payload?.url;
+                if (typeof url === 'string' && url.length > 0) {
+                  void invoke('discord_oauth_callback', { url }).catch(() => {});
+                }
+              },
+            );
+            unregisterOAuthCallback = () => listener.unregister();
+          } catch {
+            // No plugin listener bridge: let the native flow run; its own
+            // bounded timeout reports the failure instead of hanging here.
+          }
+        }
         const profile = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
         if (profile === null) throw new Error('discord_oauth_start returned no identity');
         // Remember which Discord account this device is linked to: it is the
@@ -958,6 +984,9 @@ export function OnboardingApp({
           icon: <CircleAlert aria-hidden="true" />,
         });
       } finally {
+        if (unregisterOAuthCallback !== null) {
+          await unregisterOAuthCallback().catch(() => {});
+        }
         discordSignInRef.current = false;
         setDiscordPending(false);
         setAccountProcessing(false);
