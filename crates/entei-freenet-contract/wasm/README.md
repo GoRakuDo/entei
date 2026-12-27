@@ -35,7 +35,7 @@
     読め、次回書き込みで `tag=0` ブロックとして保持する。出力は常に EB2。
 - **state の中身**:
   `{"schema_version":1,"records":[...]}`
-  - record = `id / kind(post|reply|like|delete) / author / name / handle /
+  - record = `id / kind(post|reply|like|delete|purge) / author / name / handle /
     message / created_at / parent / reply_to_copy / pubkey / sig`
   - `post`: `parent` なし、`reply_to_copy` なし。
   - `reply`: `parent` = 親レコード id（64 lowercase hex）、`reply_to_copy` 必須
@@ -58,6 +58,18 @@
     **削除は論理トゥームストーン**: 削除済みレコードは全読み取り経路から隠されるが、
     保存バイトが消えるのはそのブロックの生きた記録が 0 になったときだけ（混在
     ブロックは再圧縮できないためバイトは残る）。
+  - `purge`: `parent` = `delete` マーカー id、`message` は固定文字列 `"purge"`、
+    `reply_to_copy` なし。`purge` は対象の `delete` マーカーを**ライブビューから
+    消す**（全端末が「マーカーを落とす」ことを state 自体から学べる）が、`purge`
+    レコード自身は live のまま残る。認可は対象 `delete` の `author` または
+    `OWNER_AUTHOR_ID` のみ。第三者の `purge` や既存の非 `delete` レコードを指す
+    `purge` は**捨てる**（更新は拒否しない）。対象マーカー未着の `purge` は保留し、
+    マーカー到着時に評価する（到着順非依存）。対象マーカーが消えてもその
+    `delete` の対象レコードは削除されたまま（`delete` の評価はそのまま適用される）。
+    パージ済みマーカーのブロックは state に保持する（混在ブロックに残る対象の
+    生バイトを復活させないため。読み取り経路からは隠れる）。**既知の限界**:
+    古い端末が `delete` マーカーをまだ保持していて後から再マージするとマーカーが
+    再び現れるが、ライブな `purge` が再び落とす（収束する）。
   - `id` 導出: 署名対象の全フィールド（kind, author, name, handle, message,
     created_at, parent, reply_to_copy）で作るペイロードを
     `hex(blake3("entei timeline record id v3" ‖ payload))`（64 lowercase hex）。
@@ -98,9 +110,12 @@
       同じ記録集合でも delta の束ね方が違うと論理状態は同じだがブロック境界が
       異なることがある。
     - 既知の限界: 混在ブロック（生きた記録 + 削除済み記録）は再圧縮できないため
-      圧縮バイトを保持するが、読み取り経路（`parse_state` / `summarize_state` /
-      `get_state_delta` / `decode_state_canonical`）は常に削除済み記録と不正マーカーを
-      隠す。生きた記録が 0 のブロックは state からも消える。
+      圧縮バイトを保持するが、読み取り経路（`parse_state` /
+      `decode_state_canonical`）は常に削除済み記録・パージ済み `delete` マーカー・
+      不正マーカーを隠す。生きた記録（と保持対象のパージ済みマーカー）が 0 の
+      ブロックは state からも消える。`summarize_state` / `get_state_delta` は
+      パージ済み `delete` マーカーも「保持対象」として通知・送信する（マーカーを
+      まだ持たない遅れ端末が対象レコードを落とせるようにするため）。
   - `validate_state` は EB2 に対し上記の正準不変条件（ブロック順序・重複なし・
     生きた記録を持つブロックのみ）も強制する。
   - `schema_version != 1` は拒否。`summarize_state` は `(id, digest)` を返し、
@@ -112,18 +127,20 @@
 ## 現在のキー
 
 ```
-code hash (hex): bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba
+code hash (hex): 0bf8c045377480667ae0772afce3f16ed2f03639275a0b81b62d2b2ea0938e2d
 ```
 
 インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-- parameters `"2026-12-26 00:00:00.000"` → `E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8`
-- parameters `"2026-12-26 00:00:00.001"` → `Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm`
-- parameters `"2026-12-27 00:00:00.000"` → `HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy`
+- parameters `"2026-12-26 00:00:00.000"` → `AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7`
+- parameters `"2026-12-26 00:00:00.001"` → `64FaFRXQAL1kxPFhZdTpLNAL26bEKTxgzCUey9BJ88dV`
+- parameters `"2026-12-27 00:00:00.000"` → `3Hx5zi9gUpmDYEqLcHEac7oT8NEqVaEJP69Pic7S8XY9`
 
 **retired**（旧世代のキー・publish していない途中ビルドを含む）:
-削除意味論・共有予算の修正前 EB2 版（`code hash bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba` は現行。
-その前の `code hash 97305d168639acaf89c6c61c5355dfdc9bf2e83374a073b6d685eb32162d98b8`、例 `88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q` / `Gn4oaGnZFPCb12neRJHXqGmgDAKp16BjeBLZ4D94urd` /
+`purge` 追加前 EB2 版（`code hash bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba`、
+例 `E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8` / `Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm` /
+`HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy`）、
+削除意味論・共有予算の修正前 EB2 版（`code hash 97305d168639acaf89c6c61c5355dfdc9bf2e83374a073b6d685eb32162d98b8`、例 `88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q` / `Gn4oaGnZFPCb12neRJHXqGmgDAKp16BjeBLZ4D94urd` /
 `FJCCaZ1jkYXGuJPh3t1wcRhX7fbwS8gminHqiqwunp6X`）、
 EB1 ブロック化以前のチャンク版（`code hash 7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7`、
 例 `CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx` / `2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R` /

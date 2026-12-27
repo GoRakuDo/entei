@@ -178,9 +178,9 @@ export function isUnknownExpectedAuthorArg(error: unknown): boolean {
   );
 }
 
-/** Inputs for one signed daily timeline record (post / reply / like). */
+/** Inputs for one signed daily timeline record (post / reply / like / delete / purge). */
 export interface SignTimelineRecordInput {
-  kind: 'post' | 'reply' | 'like' | 'delete';
+  kind: 'post' | 'reply' | 'like' | 'delete' | 'purge';
   created_at: number;
   name: string;
   handle: string;

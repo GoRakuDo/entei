@@ -8,13 +8,17 @@
  * - **Chunk contract** (parameters = a 23-char UTC label): `{ schema_version: 1,
  *   records: [TimelineRecord, ...] }` (signed records, 10 MiB cap, no record
  *   count cap).
- * - A record is `post` | `reply` | `like` | `delete`:
+ * - A record is `post` | `reply` | `like` | `delete` | `purge`:
  *   - `post`: top-level, `parent: null`, no `reply_to_copy`;
  *   - `reply`: `parent` = parent record id + inline `reply_to_copy` snapshot;
  *   - `like`: `parent` = target record id, `message: "like"`, no copy;
  *   - `delete`: `parent` = deleted record id, `message: "delete"`, no copy.
  *     Authorized only for the target's author or the embedded owner identity;
- *     merging drops the target record from the live list (marker stays).
+ *     merging drops the target record from the live list (marker stays);
+ *   - `purge`: `parent` = `delete` marker id, `message: "purge"`, no copy.
+ *     Authorized only for the delete marker's author or the embedded owner
+ *     identity; merging removes the marker from the live list (the purge
+ *     record itself stays live and the deleted target stays hidden).
  *
  * Client responsibilities (the deterministic contract has no clock):
  * - top-level `post` records may only be written to TODAY's UTC day;
@@ -340,7 +344,7 @@ export function canPublishTopLevelPost(
 /* New daily record types                                                    */
 /* ------------------------------------------------------------------------ */
 
-export type FreenetRecordKind = 'post' | 'reply' | 'like' | 'delete';
+export type FreenetRecordKind = 'post' | 'reply' | 'like' | 'delete' | 'purge';
 
 /** Embedded app-owner (moderator) identity id; mirrors `OWNER_AUTHOR_ID` in the
  * timeline contract (same value as the directory contract's ROOT_ADMIN_ID). */
@@ -444,7 +448,8 @@ export function parseFreenetTimelineRecord(
     kind !== 'post' &&
     kind !== 'reply' &&
     kind !== 'like' &&
-    kind !== 'delete'
+    kind !== 'delete' &&
+    kind !== 'purge'
   ) {
     return null;
   }
@@ -486,8 +491,10 @@ export function parseFreenetTimelineRecord(
     }
   } else if (kind === 'like') {
     if (parent === null || replyToCopy !== null || message !== 'like') return null;
-  } else {
+  } else if (kind === 'delete') {
     if (parent === null || replyToCopy !== null || message !== 'delete') return null;
+  } else {
+    if (parent === null || replyToCopy !== null || message !== 'purge') return null;
   }
   return {
     id,
@@ -749,26 +756,63 @@ export function freenetDeleteIsAuthorized(
   );
 }
 
+/** True when `purgeAuthor` may purge a `delete` marker signed by `deleteAuthor`. */
+export function freenetPurgeIsAuthorized(
+  deleteAuthor: string,
+  purgeAuthor: string,
+): boolean {
+  return freenetDeleteIsAuthorized(deleteAuthor, purgeAuthor);
+}
+
 /**
- * Live view of a record list: records whose id is the `parent` of a `delete`
- * record signed by an authorized author are removed. `delete` markers stay so
- * a tombstone keeps propagating to peers (mirror of the contract's merge).
+ * Live view of a record list, mirroring the contract's delete + purge pass:
+ * - an unauthorized `delete` marker is dropped; an authorized one hides its
+ *   target (a `delete` marker is never tombstoned by a delete);
+ * - an authorized `purge` hides its target `delete` marker from the view while
+ *   the purge record itself stays; the deleted target stays hidden;
+ * - an unauthorized `purge` (or one naming an existing non-delete record) is
+ *   dropped; a purge whose marker is absent stays pending.
  */
 export function effectiveFreenetRecords(
   records: readonly FreenetTimelineRecord[],
 ): FreenetTimelineRecord[] {
-  const tombstones = new Map<string, string>();
+  const byId = new Map<string, FreenetTimelineRecord>();
+  for (const record of records) byId.set(record.id, record);
+  const dropped = new Set<string>();
+  const tombstoned = new Set<string>();
   for (const record of records) {
     if (record.kind !== 'delete' || record.parent === null) continue;
-    tombstones.set(record.parent, record.author);
+    const target = byId.get(record.parent);
+    if (target === undefined) continue;
+    if (!freenetDeleteIsAuthorized(target.author, record.author)) {
+      dropped.add(record.id);
+    } else if (target.kind !== 'delete') {
+      tombstoned.add(target.id);
+    }
   }
-  if (tombstones.size === 0) return [...records];
-  return records.filter((record) => {
-    if (record.kind === 'delete') return true;
-    const deleteAuthor = tombstones.get(record.id);
-    if (deleteAuthor === undefined) return true;
-    return !freenetDeleteIsAuthorized(record.author, deleteAuthor);
-  });
+  const purged = new Set<string>();
+  for (const record of records) {
+    if (record.kind !== 'purge' || record.parent === null) continue;
+    if (dropped.has(record.id) || tombstoned.has(record.id)) continue;
+    const target = byId.get(record.parent);
+    if (target === undefined) continue;
+    if (target.kind !== 'delete') {
+      dropped.add(record.id);
+    } else if (freenetPurgeIsAuthorized(target.author, record.author)) {
+      purged.add(target.id);
+    } else {
+      dropped.add(record.id);
+    }
+  }
+  if (dropped.size === 0 && tombstoned.size === 0 && purged.size === 0) {
+    return [...records];
+  }
+  return records.filter(
+    (record) =>
+      !dropped.has(record.id) &&
+      !tombstoned.has(record.id) &&
+      !purged.has(record.id),
+  );
 }
 
 /** Merge record lists, deduplicating by id; newest first. A valid `delete`
@@ -1742,6 +1786,88 @@ export async function publishTimelineDelete(
 
 /** Short alias requested by the client API (`publishDelete(id)`). */
 export const publishDelete = publishTimelineDelete;
+
+export interface PublishTimelinePurgeInput {
+  /** Id of the `delete` marker to purge. */
+  deleteRecordId: string;
+  /** UTC day (`YYYY-MM-DD`) holding the marker; defaults to `createdAt`'s day. */
+  day?: string;
+  name: string;
+  handle: string;
+  createdAt: number;
+}
+
+export interface PublishTimelinePurgeDeps {
+  client: Pick<FreenetTimelineClient, 'publishRecord'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signRecord: (input: SignTimelineRecordInput) => Promise<FreenetTimelineRecord | null>;
+  queueRecord?: (entry: PendingPublishEntry) => boolean;
+}
+
+export interface PublishTimelinePurgeResult {
+  record: FreenetTimelineRecord | null;
+  published: boolean;
+  queued?: boolean;
+  reason?: string;
+}
+
+/**
+ * Owner-only helper: sign and append one `purge` record for the `delete`
+ * marker `deleteRecordId`, removing the marker from every device's live view.
+ * Refuses when the unlocked identity is not the embedded owner identity.
+ */
+export async function publishTimelinePurge(
+  input: PublishTimelinePurgeInput,
+  deps: PublishTimelinePurgeDeps,
+): Promise<PublishTimelinePurgeResult> {
+  if (!isCanonicalIdHex(input.deleteRecordId)) {
+    return { record: null, published: false, reason: 'invalid-id' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { record: null, published: false, reason: 'no-identity' };
+  }
+  if (status.authorId !== FREENET_OWNER_AUTHOR_ID) {
+    return { record: null, published: false, reason: 'not-owner' };
+  }
+  let signed: FreenetTimelineRecord | null = null;
+  try {
+    signed = await deps.signRecord({
+      kind: 'purge',
+      created_at: input.createdAt,
+      name: input.name,
+      handle: input.handle,
+      message: 'purge',
+      parent: input.deleteRecordId,
+      reply_to_copy: null,
+      expectedAuthorId: status.authorId,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { record: null, published: false, reason: 'sign-failed' };
+  }
+  const day =
+    input.day !== undefined && isValidDayLabel(input.day)
+      ? input.day
+      : utcDayLabel(input.createdAt);
+  if (deps.client === null) {
+    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    return queued
+      ? { record: signed, published: false, queued: true, reason: 'queued' }
+      : { record: signed, published: false, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishRecord(signed, day);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { record: signed, published: true }
+    : { record: signed, published: false, reason: 'publish-failed' };
+}
 
 /* ------------------------------------------------------------------------ */
 /* Client                                                                    */

@@ -196,6 +196,24 @@ fn signed_delete(
     sign_record(keys, unsigned)
 }
 
+fn signed_purge(
+    keys: &SigningKeySet,
+    created_at: u64,
+    delete_id: &str,
+) -> TimelineRecord {
+    let unsigned = unsigned_record(
+        keys,
+        RecordKind::Purge,
+        created_at,
+        "Yosia",
+        "@yosia",
+        "purge",
+        Some(delete_id),
+        None,
+    );
+    sign_record(keys, unsigned)
+}
+
 fn delta_of(state: &TimelineState) -> UpdateData<'static> {
     UpdateData::Delta(StateDelta::from(serde_json::to_vec(state).unwrap()))
 }
@@ -1522,7 +1540,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba");
+    assert_eq!(hex_encode(hash.as_bytes()), "0bf8c045377480667ae0772afce3f16ed2f03639275a0b81b62d2b2ea0938e2d");
     let code = ContractCode::from(wasm);
     let id_for = |label: &[u8]| {
         ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
@@ -1530,15 +1548,15 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     };
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.000"),
-        "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8"
+        "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7"
     );
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.001"),
-        "Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm"
+        "64FaFRXQAL1kxPFhZdTpLNAL26bEKTxgzCUey9BJ88dV"
     );
     assert_eq!(
         id_for(b"2026-12-27 00:00:00.000"),
-        "HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy"
+        "3Hx5zi9gUpmDYEqLcHEac7oT8NEqVaEJP69Pic7S8XY9"
     );
 }
 
@@ -2347,4 +2365,304 @@ fn deleting_a_delete_marker_is_ignored_and_markers_stay_live() {
         .records
         .iter()
         .all(|r| r.id != post.id));
+}
+
+// ---------------------------------------------------------------------------
+// purge: removes a delete marker from the live view (the purge record stays)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn purge_hides_the_delete_marker_but_keeps_the_target_deleted() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "secret body");
+    let other = signed_post(&keys, 1_700_000_000_050, "stays");
+    let delete = signed_delete(&keys, 1_700_000_000_100, &post.id);
+    let purge = signed_purge(&keys, 1_700_000_000_200, &delete.id);
+    let state = state_of(vec![
+        post.clone(),
+        other.clone(),
+        delete.clone(),
+        purge.clone(),
+    ]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+
+    let merged = apply(&empty_state(), &[&state]);
+    let ids: Vec<&str> = merged.records.iter().map(|r| r.id.as_str()).collect();
+    assert!(!ids.contains(&delete.id.as_str()), "purged marker must be hidden");
+    assert!(!ids.contains(&post.id.as_str()), "target must stay deleted");
+    assert!(ids.contains(&other.id.as_str()), "other records stay");
+    assert!(ids.contains(&purge.id.as_str()), "the purge record itself stays live");
+    // The purge record is a real record with the fixed "purge" message.
+    let kept = merged.records.iter().find(|r| r.id == purge.id).unwrap();
+    assert_eq!(kept.kind, RecordKind::Purge);
+    assert_eq!(kept.message, "purge");
+    assert_eq!(kept.parent.as_deref(), Some(delete.id.as_str()));
+
+    // The stored state round-trips and validates.
+    let stored = encode_state(&merged).unwrap();
+    assert_eq!(parse_state(&stored).unwrap(), merged);
+    assert_eq!(validate_state_bytes(stored), ValidateResult::Valid);
+}
+
+#[test]
+fn purge_by_a_third_party_is_dropped_and_the_marker_stays() {
+    let owner_of_post = keyset(SEED_A);
+    let attacker = keyset(SEED_B);
+    let post = signed_post(&owner_of_post, 1_700_000_000_000, "post body");
+    let delete = signed_delete(&owner_of_post, 1_700_000_000_100, &post.id);
+    let forged_purge = signed_purge(&attacker, 1_700_000_000_200, &delete.id);
+    assert_eq!(forged_purge.kind, RecordKind::Purge);
+
+    // Structurally valid: validate_state accepts; the merge resolves auth.
+    let state = state_of(vec![post.clone(), delete.clone(), forged_purge.clone()]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+    let merged = apply(&empty_state(), &[&state]);
+    let ids: Vec<&str> = merged.records.iter().map(|r| r.id.as_str()).collect();
+    assert!(ids.contains(&delete.id.as_str()), "marker must survive");
+    assert!(!ids.contains(&forged_purge.id.as_str()), "forged purge must be dropped");
+    assert!(!ids.contains(&post.id.as_str()), "target stays deleted");
+
+    // The signer of the delete marker (here its own author) may purge it: the
+    // fabrication is dropped and the authorized purge hides the marker.
+    let authorized_purge = signed_purge(&owner_of_post, 1_700_000_000_300, &delete.id);
+    let authorized = apply(&merged, &[&state_of(vec![authorized_purge.clone()])]);
+    let ids: Vec<&str> = authorized.records.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec![authorized_purge.id.as_str()]);
+}
+
+#[test]
+fn the_owner_may_purge_a_delete_marker_signed_by_someone_else() {
+    let alice = keyset(SEED_A);
+    let post = signed_post(&alice, 1_700_000_000_000, "alice post");
+    let delete = signed_delete(&alice, 1_700_000_000_100, &post.id);
+    // Simulate the embedded owner: only OWNER_AUTHOR_ID passes the check, so
+    // verify the predicate directly (no signing key for the owner constant).
+    let alice_id = author_of(&alice);
+    assert!(delete_is_authorized(&alice_id, OWNER_AUTHOR_ID));
+    assert!(delete_is_authorized(OWNER_AUTHOR_ID, OWNER_AUTHOR_ID));
+    assert!(!delete_is_authorized(
+        &alice_id,
+        &author_of(&keyset(SEED_B))
+    ));
+    // The delete marker itself stays valid and is purged only by an authorized
+    // purge; here only the shape/auth predicate is exercised.
+    assert_eq!(delete.kind, RecordKind::Delete);
+}
+
+#[test]
+fn purge_arriving_before_its_delete_marker_converges() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "post body");
+    let delete = signed_delete(&keys, 1_700_000_000_100, &post.id);
+    let purge = signed_purge(&keys, 1_700_000_000_200, &delete.id);
+
+    // Purge alone: pending, the purge record stays live.
+    let purge_only = apply(&empty_state(), &[&state_of(vec![purge.clone()])]);
+    assert_eq!(purge_only.records, vec![purge.clone()]);
+
+    // Union in every arrival order gives the same live view.
+    let post_d = encode_state(&state_of(vec![post.clone()])).unwrap();
+    let delete_d = encode_state(&state_of(vec![delete.clone()])).unwrap();
+    let purge_d = encode_state(&state_of(vec![purge.clone()])).unwrap();
+
+    let (post_d_replay, delete_d_replay, purge_d_replay) =
+        (post_d.clone(), delete_d.clone(), purge_d.clone());
+    let mut order_a = update_state_bytes(vec![], Some(post_d.clone())).unwrap();
+    order_a = update_state_bytes(order_a, Some(delete_d.clone())).unwrap();
+    order_a = update_state_bytes(order_a, Some(purge_d.clone())).unwrap();
+
+    let mut order_b = update_state_bytes(vec![], Some(purge_d.clone())).unwrap();
+    order_b = update_state_bytes(order_b, Some(delete_d.clone())).unwrap();
+    order_b = update_state_bytes(order_b, Some(post_d.clone())).unwrap();
+
+    let mut order_c = update_state_bytes(vec![], Some(delete_d)).unwrap();
+    order_c = update_state_bytes(order_c, Some(purge_d)).unwrap();
+    order_c = update_state_bytes(order_c, Some(post_d)).unwrap();
+
+    assert_eq!(order_a, order_b, "purge-first must converge to purge-last");
+    assert_eq!(order_a, order_c, "delete-first must converge to purge-last");
+    let decoded = parse_state(&order_a).unwrap();
+    let ids: Vec<&str> = decoded.records.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec![purge.id.as_str()]);
+    assert_eq!(validate_state_bytes(order_a.clone()), ValidateResult::Valid);
+
+    // Replaying every delta again (same batching) is an idempotent no-op.
+    let mut replayed = update_state_bytes(order_a.clone(), Some(post_d_replay)).unwrap();
+    replayed = update_state_bytes(replayed, Some(delete_d_replay)).unwrap();
+    replayed = update_state_bytes(replayed, Some(purge_d_replay)).unwrap();
+    assert_eq!(replayed, order_a);
+}
+
+#[test]
+fn a_purge_in_a_mixed_block_does_not_resurrect_the_deleted_target() {
+    // `post` and `other` share one block (one delta), the delete marker and
+    // the purge are their own deltas. Dropping the purged marker's block would
+    // leave `post`'s raw bytes in the mixed block with nothing tombstoning it.
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "secret body");
+    let other = signed_post(&keys, 1_700_000_000_100, "stays");
+    let delete = signed_delete(&keys, 1_700_000_000_200, &post.id);
+    let purge = signed_purge(&keys, 1_700_000_000_300, &delete.id);
+
+    let mixed = encode_state(&state_of(vec![post.clone(), other.clone()])).unwrap();
+    assert_eq!(eb2_blocks(&mixed).len(), 1, "one mixed block");
+    let state = update_state_bytes(vec![], Some(mixed)).unwrap();
+    let state = update_state_bytes(state, Some(encode_state(&state_of(vec![delete.clone()])).unwrap()))
+        .unwrap();
+    let state = update_state_bytes(state, Some(encode_state(&state_of(vec![purge.clone()])).unwrap()))
+        .unwrap();
+
+    assert_eq!(validate_state_bytes(state.clone()), ValidateResult::Valid);
+    let decoded = parse_state(&state).unwrap();
+    let ids: Vec<&str> = decoded.records.iter().map(|r| r.id.as_str()).collect();
+    assert!(ids.contains(&other.id.as_str()), "other record stays");
+    assert!(ids.contains(&purge.id.as_str()), "purge stays");
+    assert!(!ids.contains(&post.id.as_str()), "mixed block target must stay dead");
+    assert_eq!(ids.len(), 2);
+
+    // Re-appending the post or the purge again does not resurrect it either.
+    let replayed = update_state_bytes(
+        state.clone(),
+        Some(encode_state(&state_of(vec![post.clone(), other.clone()])).unwrap()),
+    )
+    .unwrap();
+    let decoded = parse_state(&replayed).unwrap();
+    assert!(decoded.records.iter().all(|r| r.id != purge.id || r.kind == RecordKind::Purge));
+    assert_eq!(decoded.records.len(), 2);
+    assert!(decoded.records.iter().any(|r| r.id == other.id));
+}
+
+#[test]
+fn purge_shape_is_validated() {
+    let keys = keyset(SEED_A);
+    let target = canonical_hex_id(7);
+
+    // Wrong message.
+    let wrong_message = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Purge,
+            100,
+            "Yosia",
+            "@yosia",
+            "delete",
+            Some(&target),
+            None,
+        ),
+    );
+    assert!(apply_rejects(&wrong_message));
+
+    // No parent.
+    let no_parent = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Purge,
+            100,
+            "Yosia",
+            "@yosia",
+            "purge",
+            None,
+            None,
+        ),
+    );
+    assert!(apply_rejects(&no_parent));
+
+    // Malformed parent.
+    let bad_parent = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Purge,
+            100,
+            "Yosia",
+            "@yosia",
+            "purge",
+            Some("not-an-id"),
+            None,
+        ),
+    );
+    assert!(apply_rejects(&bad_parent));
+
+    // With reply_to_copy.
+    let with_copy = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Purge,
+            100,
+            "Yosia",
+            "@yosia",
+            "purge",
+            Some(&target),
+            Some(sample_copy(&keys, &target)),
+        ),
+    );
+    assert!(apply_rejects(&with_copy));
+
+    // Self-parent.
+    let good = signed_purge(&keys, 100, &target);
+    let mut self_parent = good;
+    self_parent.parent = Some(self_parent.id.clone());
+    assert!(apply_rejects(&self_parent));
+}
+
+#[test]
+fn a_purge_naming_an_existing_non_delete_record_is_dropped() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "post body");
+    let bogus_purge = signed_purge(&keys, 1_700_000_000_100, &post.id);
+    let state = state_of(vec![post.clone(), bogus_purge.clone()]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+    let merged = apply(&empty_state(), &[&state]);
+    assert_eq!(merged.records, vec![post.clone()]);
+
+    // A purge pending before a non-delete record arrives is dropped too.
+    let purged_first = apply(
+        &empty_state(),
+        &[&state_of(vec![bogus_purge]), &state_of(vec![post.clone()])],
+    );
+    assert_eq!(purged_first.records, vec![post]);
+}
+
+#[test]
+fn a_peer_holding_the_target_learns_the_delete_and_purge() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "post body");
+    let delete = signed_delete(&keys, 1_700_000_000_100, &post.id);
+    let purge = signed_purge(&keys, 1_700_000_000_200, &delete.id);
+    let mut full = update_state_bytes(vec![], Some(encode_state(&state_of(vec![post.clone()])).unwrap()))
+        .unwrap();
+    full = update_state_bytes(full, Some(encode_state(&state_of(vec![delete.clone()])).unwrap()))
+        .unwrap();
+    full = update_state_bytes(full, Some(encode_state(&state_of(vec![purge.clone()])).unwrap()))
+        .unwrap();
+    // A lagging peer still has only the post.
+    let peer = encode_state(&state_of(vec![post.clone()])).unwrap();
+    let summary = EnteiTimelineContract::summarize_state(
+        params(TEST_LABEL),
+        State::from(peer.clone()),
+    )
+    .unwrap();
+    let delta = EnteiTimelineContract::get_state_delta(
+        params(TEST_LABEL),
+        State::from(full.clone()),
+        summary,
+    )
+    .unwrap();
+    let merged = update_state_bytes(peer, Some(delta.as_ref().to_vec())).unwrap();
+    let decoded = parse_state(&merged).unwrap();
+    let ids: Vec<&str> = decoded.records.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec![purge.id.as_str()]);
+    // The purged marker stays hidden but its block is retained, so the
+    // anti-entropy summary still advertises it to peers that lack it.
+    let full_summary = EnteiTimelineContract::summarize_state(
+        params(TEST_LABEL),
+        State::from(full),
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(full_summary.as_ref()).to_string();
+    assert!(text.contains(&delete.id), "summary must still advertise the purged marker: {text}");
+    assert!(!text.contains(&post.id), "tombstoned target must not be advertised");
 }

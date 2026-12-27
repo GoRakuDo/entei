@@ -72,6 +72,21 @@
 //!   would resurrect its target on replay). Read paths (and `normalize_state`)
 //!   never surface tombstoned records.
 //!   Deleting an unknown or already-deleted id is an idempotent no-op.
+//! - `purge`: `parent` is the id of a `delete` record and `message` is the
+//!   fixed string `"purge"` (part of the signed payload), `reply_to_copy`
+//!   null. A purge removes the target `delete` marker from the live view, so
+//!   every device that sees the state learns to drop the marker too. It is
+//!   authorized only when its `author` is the delete marker's `author` or
+//!   [`OWNER_AUTHOR_ID`]; an unauthorized purge (or one naming an existing
+//!   non-`delete` record) is DROPPED like an unauthorized delete marker. A
+//!   purge whose delete marker is still absent stays pending and removes the
+//!   marker whenever it arrives (order independent). The purge record itself
+//!   stays live. The purged marker's target stays tombstoned (the marker is
+//!   still evaluated; it is only hidden from every read view), and the
+//!   marker's block is retained so a mixed block holding the target's raw
+//!   bytes cannot resurrect it. Known limit: an old peer that still holds the
+//!   delete marker can re-add it in a later merge; the live purge drops it
+//!   again.
 //!
 //! `id` derivation: `canonical_record_id(...)` is the blake3 hash of the full
 //! signed payload (kind, author, name, handle, message, created_at, parent,
@@ -127,12 +142,16 @@
 //! block *partitioning* is a function of the incoming deltas (each delta is
 //! encoded into blocks by the sender), so peers absorbing the same records
 //! batched into different deltas can end with different block boundaries —
-//! logically equal state, not byte-equal. Delete markers are records
+//! logically equal state, not byte-equal. Delete and purge markers are records
 //! themselves (appended as blocks). **Deletion is a logical tombstone**:
 //! tombstoned records are filtered from every read, and a block whose records
 //! are all tombstoned/unauthorized is dropped from stored state, but a *mixed*
 //! block keeps its compressed bytes (the contract cannot rewrite a block
-//! without compressing) — bytes are erased only when the whole block dies.
+//! without compressing) — bytes are erased only when the whole block dies. A
+//! purged `delete` marker is hidden from every read yet its block is retained
+//! (a retained record for the block-set invariant): it still suppresses its
+//! target, and a mixed block holding the target's raw bytes would otherwise
+//! resurrect it.
 //!
 //! ## Limits (fail-closed, never pruned)
 //!
@@ -167,8 +186,10 @@
 //! 3. `schema_version` must equal [`SCHEMA_VERSION`] (`1`).
 //! 4. A merge exceeding [`MAX_STATE_BYTES`] fails closed.
 //!
-//! `summarize_state` returns `(id, digest)` per record so `get_state_delta`
-//! resends records the requester lacks or holds with a different digest.
+//! `summarize_state` returns `(id, digest)` per retained record (the live view
+//! plus purged `delete` markers, so a lagging peer that still holds a purged
+//! marker's target learns it) so `get_state_delta` resends records the
+//! requester lacks or holds with a different digest.
 
 use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
@@ -275,7 +296,8 @@ pub const RECORD_DOMAIN: &[u8] = b"entei timeline record v3";
 /// contract's root admin).
 pub const OWNER_AUTHOR_ID: &str = "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr";
 
-/// Record kind. Serialized lowercase: `"post"`, `"reply"`, `"like"`, `"delete"`.
+/// Record kind. Serialized lowercase: `"post"`, `"reply"`, `"like"`,
+/// `"delete"`, `"purge"`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordKind {
@@ -283,6 +305,7 @@ pub enum RecordKind {
     Reply,
     Like,
     Delete,
+    Purge,
 }
 
 impl RecordKind {
@@ -292,6 +315,7 @@ impl RecordKind {
             RecordKind::Reply => "reply",
             RecordKind::Like => "like",
             RecordKind::Delete => "delete",
+            RecordKind::Purge => "purge",
         }
     }
 }
@@ -309,7 +333,8 @@ pub struct ReplyToCopy {
     pub created_at: u64,
 }
 
-/// One timeline record (post, reply, or like), exactly as it travels.
+/// One timeline record (post, reply, like, delete or purge), exactly as it
+/// travels.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TimelineRecord {
     /// Canonical id: hex blake3 of `canonical_record_id` over the full signed
@@ -672,6 +697,8 @@ fn parent_is_valid_for(record: &TimelineRecord, parent: &str) -> bool {
 ///      `reply_to_copy`;
 ///    - `delete`: parent = 64-lower-hex id != own id, `message == "delete"`,
 ///      no `reply_to_copy`;
+///    - `purge`: parent = 64-lower-hex id != own id, `message == "purge"`,
+///      no `reply_to_copy`;
 /// 3. `id == canonical_record_id(kind, author, name, handle, message,
 ///    created_at, parent, reply_to_copy)`;
 /// 4. `pubkey` decodes canonically and `author == base58(key_set_id(...))`;
@@ -742,6 +769,17 @@ pub fn record_is_valid(record: &TimelineRecord) -> bool {
                 return false;
             }
         }
+        RecordKind::Purge => {
+            if !parent_is_valid_for(record, parent) {
+                return false;
+            }
+            if record.message != "purge" {
+                return false;
+            }
+            if record.reply_to_copy.is_some() {
+                return false;
+            }
+        }
     }
     if record.id
         != canonical_record_id(
@@ -777,12 +815,28 @@ fn records_are_valid(records: &[TimelineRecord]) -> bool {
 
 /// True when `delete_author` may delete a record authored by `target_author`:
 /// either the record's own author, or the embedded app owner (moderator).
+/// The same rule authorizes a `purge` of a `delete` marker: the marker's own
+/// signer or the embedded owner.
 pub fn delete_is_authorized(target_author: &str, delete_author: &str) -> bool {
     delete_author == target_author || delete_author == OWNER_AUTHOR_ID
 }
 
-/// Canonical delete semantics: a pure, order-independent function of the
-/// record *set* (never of arrival order, and it never rejects a whole update).
+/// Result of the delete/purge pass: the live view plus the set of record ids
+/// whose stored block must be retained.
+///
+/// `retained` is the live view ids PLUS purged `delete` markers. A purged
+/// marker is hidden from every read path, but it is still what keeps its
+/// target tombstoned, so its block is retained while it exists in the merged
+/// record set (dropping it would resurrect a target whose raw bytes stay in a
+/// mixed block).
+struct DeletePass {
+    live: Vec<TimelineRecord>,
+    retained: std::collections::HashSet<String>,
+}
+
+/// Canonical delete + purge semantics: a pure, order-independent function of
+/// the record *set* (never of arrival order, and it never rejects a whole
+/// update).
 ///
 /// - A `delete` marker is **malicious** when its `parent` names a record that
 ///   is present in the set and whose `author` differs from the marker's
@@ -793,26 +847,37 @@ pub fn delete_is_authorized(target_author: &str, delete_author: &str) -> bool {
 ///   arrive later). When the target later arrives it is re-evaluated: an
 ///   authorized marker drops the target, an unauthorized marker is dropped and
 ///   the record is kept. Both arrival orders converge to the same state.
-/// - A record is tombstoned when ANY non-malicious `delete` marker names its
+/// - A record is tombstoned when ANY authorized `delete` marker names its
 ///   `id` as `parent` (not last-write-wins): an authorized delete always wins
 ///   over other markers for the same target.
-/// - **Delete markers are always live**: a delete whose target is itself a
-///   `delete` marker never removes that marker (otherwise deleting a marker
-///   would resurrect its target on replay, which is not order-independent).
+/// - **Delete markers are never tombstoned by a delete**: a delete whose
+///   target is itself a `delete` marker never removes that marker (otherwise
+///   deleting a marker would resurrect its target on replay, which is not
+///   order-independent). A delete marker IS removed from the live view by a
+///   `purge` (see below).
+/// - A `purge` marker is **malicious** (dropped) when its `parent` names an
+///   existing record that is not a `delete` marker, or when its `author` is
+///   neither the target marker's `author` nor [`OWNER_AUTHOR_ID`]. A purge
+///   whose delete marker is still absent stays pending and removes the marker
+///   when it arrives. An authorized purge removes the target `delete` marker
+///   from the live view but keeps the purge record itself live; the tombstoned
+///   target stays deleted (the marker is still evaluated, only hidden) and the
+///   marker's block is retained (see [`DeletePass`]).
 ///
 /// Deletion is a **logical tombstone**: the deleted record is filtered from
 /// every read view; its bytes are only erased from stored state when the whole
 /// block holding it becomes dead (the compression-free contract cannot rewrite
 /// a mixed block).
 ///
-/// Output: every record except malicious markers and tombstoned records.
-fn apply_deletes(records: impl IntoIterator<Item = TimelineRecord>) -> Vec<TimelineRecord> {
+/// Output: the live view (malicious markers, tombstoned records and purged
+/// delete markers removed) plus the retained-id set.
+fn apply_deletes_detailed(records: impl IntoIterator<Item = TimelineRecord>) -> DeletePass {
     let records: Vec<TimelineRecord> = records.into_iter().collect();
-    let authors: std::collections::HashMap<&str, (&str, RecordKind)> = records
+    let by_id: std::collections::HashMap<&str, (&str, RecordKind)> = records
         .iter()
         .map(|record| (record.id.as_str(), (record.author.as_str(), record.kind)))
         .collect();
-    let mut malicious: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dropped: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tombstoned: std::collections::HashSet<String> = std::collections::HashSet::new();
     for record in &records {
         if record.kind != RecordKind::Delete {
@@ -821,33 +886,80 @@ fn apply_deletes(records: impl IntoIterator<Item = TimelineRecord>) -> Vec<Timel
         let Some(parent) = record.parent.as_deref() else {
             continue;
         };
-        if let Some((target_author, target_kind)) = authors.get(parent) {
+        if let Some((target_author, target_kind)) = by_id.get(parent) {
             if !delete_is_authorized(target_author, record.author.as_str()) {
-                malicious.insert(record.id.clone());
+                dropped.insert(record.id.clone());
             } else if *target_kind != RecordKind::Delete {
-                // Delete markers are always live: never tombstone a marker.
+                // Delete markers are never tombstoned by a delete: purging a
+                // marker is the only way to remove it, so its target can never
+                // be resurrected on replay.
                 tombstoned.insert(parent.to_string());
             }
         }
     }
-    drop(authors);
-    records
-        .into_iter()
-        .filter(|record| {
-            !malicious.contains(record.id.as_str())
-                && !tombstoned.contains(record.id.as_str())
-        })
-        .collect()
+    let mut purged: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for record in &records {
+        if record.kind != RecordKind::Purge {
+            continue;
+        }
+        if dropped.contains(&record.id) || tombstoned.contains(&record.id) {
+            continue;
+        }
+        let Some(parent) = record.parent.as_deref() else {
+            continue;
+        };
+        match by_id.get(parent) {
+            // Marker still absent: keep the purge pending; it applies when the
+            // marker arrives (order independent).
+            None => {}
+            Some((_, target_kind)) if *target_kind != RecordKind::Delete => {
+                dropped.insert(record.id.clone());
+            }
+            Some((marker_author, _)) => {
+                if delete_is_authorized(marker_author, record.author.as_str()) {
+                    purged.insert(parent.to_string());
+                } else {
+                    dropped.insert(record.id.clone());
+                }
+            }
+        }
+    }
+    drop(by_id);
+    let mut live: Vec<TimelineRecord> = Vec::with_capacity(records.len());
+    let mut retained: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(records.len());
+    for record in records {
+        if dropped.contains(&record.id) || tombstoned.contains(&record.id) {
+            continue;
+        }
+        if purged.contains(&record.id) {
+            // Hidden from every read view, but the block is retained: the
+            // marker still suppresses its target.
+            retained.insert(record.id);
+            continue;
+        }
+        retained.insert(record.id.clone());
+        live.push(record);
+    }
+    DeletePass { live, retained }
+}
+
+/// The live view only (see [`apply_deletes_detailed`]).
+fn apply_deletes(records: impl IntoIterator<Item = TimelineRecord>) -> Vec<TimelineRecord> {
+    apply_deletes_detailed(records).live
 }
 
 /// The live view of a record list: [`apply_deletes`] applied after ignoring
-/// structurally invalid `delete` markers (defensive for legacy/tampered
+/// structurally invalid `delete`/`purge` markers (defensive for legacy/tampered
 /// states; validated states carry only valid records). Non-deleted records and
-/// surviving delete markers stay.
+/// surviving delete/purge markers stay.
 pub fn effective_records(records: &[TimelineRecord]) -> Vec<TimelineRecord> {
     let valid: Vec<TimelineRecord> = records
         .iter()
-        .filter(|record| record.kind != RecordKind::Delete || record_is_valid(record))
+        .filter(|record| {
+            !matches!(record.kind, RecordKind::Delete | RecordKind::Purge)
+                || record_is_valid(record)
+        })
         .cloned()
         .collect();
     apply_deletes(valid)
@@ -1051,10 +1163,9 @@ fn decode_blocks(bytes: &[u8]) -> Result<Vec<Block>, ContractError> {
     decode_blocks_with_budget(bytes, &mut budget)
 }
 
-/// Live logical view of decoded blocks: dedupe identical ids across blocks
-/// (conflicting reuse is an error), drop tombstoned targets, sort newest-first.
-/// All blocks must carry [`SCHEMA_VERSION`].
-fn blocks_live_state(blocks: &[Block]) -> Result<TimelineState, ContractError> {
+/// Deduplicated, normalized records from all decoded blocks (all blocks must
+/// carry [`SCHEMA_VERSION`]; conflicting id reuse is an error).
+fn blocks_records(blocks: &[Block]) -> Result<Vec<TimelineRecord>, ContractError> {
     if blocks.iter().any(|b| b.schema_version != SCHEMA_VERSION) {
         return Err(ContractError::Deser(
             "unsupported schema_version in state block".to_string(),
@@ -1078,13 +1189,33 @@ fn blocks_live_state(blocks: &[Block]) -> Result<TimelineState, ContractError> {
             }
         }
     }
-    let records: Vec<TimelineRecord> = by_id.into_values().collect();
+    Ok(by_id.into_values().collect())
+}
+
+/// Live logical view of decoded blocks: dedupe identical ids across blocks
+/// (conflicting reuse is an error), drop tombstoned targets and purged delete
+/// markers, sort newest-first. All blocks must carry [`SCHEMA_VERSION`].
+fn blocks_live_state(blocks: &[Block]) -> Result<TimelineState, ContractError> {
+    let records = blocks_records(blocks)?;
     let mut records = apply_deletes(records);
     records.sort_by(newest_first);
     Ok(TimelineState {
         schema_version: SCHEMA_VERSION,
         records,
     })
+}
+
+/// Records that still matter to anti-entropy: the live view plus purged
+/// `delete` markers. Purged markers are hidden from reads but a lagging peer
+/// that still holds the marker's target (or the marker itself) needs the
+/// marker's block so its own delete/purge pass converges.
+fn blocks_retained_records(blocks: &[Block]) -> Result<Vec<TimelineRecord>, ContractError> {
+    let records = blocks_records(blocks)?;
+    let pass = apply_deletes_detailed(records.iter().cloned());
+    Ok(records
+        .into_iter()
+        .filter(|record| pass.retained.contains(record.id.as_str()))
+        .collect())
 }
 
 /// Decode saved-state bytes (`EB2` blocks, legacy `EB1` or legacy plain JSON)
@@ -1172,10 +1303,8 @@ fn stored_state_is_valid(bytes: &[u8]) -> Result<(), ContractError> {
                 return Err(bad("EB2 blocks are not in canonical order"));
             }
         }
-        let live: std::collections::HashSet<String> = apply_deletes(unique.iter().cloned())
-            .into_iter()
-            .map(|record| record.id)
-            .collect();
+        let live: std::collections::HashSet<String> =
+            apply_deletes_detailed(unique.iter().cloned()).retained;
         for block in &blocks {
             if !block
                 .records
@@ -1672,17 +1801,17 @@ impl ContractInterface for EnteiTimelineContract {
             }
         }
 
-        // Final logical pass: canonical delete semantics over the merged record
-        // set ([`apply_deletes`] is a pure function of the set, so the result
-        // never depends on arrival order and is never rejected). Malicious
-        // (unauthorized) delete markers are simply dropped; targets of any
-        // authorized delete are tombstoned; a marker whose target is still
-        // absent stays; delete markers themselves are never tombstoned.
+        // Final logical pass: canonical delete + purge semantics over the
+        // merged record set ([`apply_deletes_detailed`] is a pure function of
+        // the set, so the result never depends on arrival order and is never
+        // rejected). Malicious (unauthorized) delete markers and purges are
+        // simply dropped; targets of any authorized delete are tombstoned; a
+        // marker whose target is still absent stays; delete markers themselves
+        // are never tombstoned — a `purge` hides one from the live view while
+        // its block is retained (it is what keeps the target tombstoned).
         let merged_records: Vec<TimelineRecord> = by_id.into_values().collect();
-        let live_ids: std::collections::HashSet<String> = apply_deletes(merged_records)
-            .into_iter()
-            .map(|record| record.id)
-            .collect();
+        let live_ids: std::collections::HashSet<String> =
+            apply_deletes_detailed(merged_records).retained;
         // Drop blocks with no live record left (all records tombstoned or
         // dropped malicious markers). A mixed block keeps its compressed bytes:
         // the compression-free contract cannot rewrite a block, and reads hide
@@ -1705,14 +1834,17 @@ impl ContractInterface for EnteiTimelineContract {
         Ok(UpdateModification::valid(State::from(encoded)))
     }
 
-    /// Summary = `(id, digest)` for the live (effective) records, sorted by
-    /// id. Tombstoned records are omitted so a deleted post is not advertised.
+    /// Summary = `(id, digest)` for the effective records (the live view plus
+    /// purged delete markers, which are hidden from reads but still needed by
+    /// lagging peers), sorted by id. Tombstoned records are omitted so a
+    /// deleted post is not advertised.
     fn summarize_state(
         _parameters: Parameters<'static>,
         state: State<'static>,
     ) -> Result<StateSummary<'static>, ContractError> {
-        let decoded = parse_state(state.as_ref())?;
-        let mut records: Vec<RecordSummary> = effective_records(&decoded.records)
+        let blocks = decode_blocks(state.as_ref())?;
+        let retained = blocks_retained_records(&blocks)?;
+        let mut records: Vec<RecordSummary> = retained
             .iter()
             .map(|record| RecordSummary {
                 id: record.id.clone(),
@@ -1740,14 +1872,14 @@ impl ContractInterface for EnteiTimelineContract {
         summary: StateSummary<'static>,
     ) -> Result<StateDelta<'static>, ContractError> {
         let blocks = decode_blocks(state.as_ref())?;
-        let decoded = blocks_live_state(&blocks)?;
+        let retained = blocks_retained_records(&blocks)?;
         let known = parse_summary(summary.as_ref())?;
         let known_records: std::collections::HashMap<String, String> = known
             .records
             .into_iter()
             .map(|item| (item.id, item.digest))
             .collect();
-        let missing: std::collections::HashSet<String> = effective_records(&decoded.records)
+        let missing: std::collections::HashSet<String> = retained
             .into_iter()
             .filter(|record| {
                 known_records.get(&record.id).map(String::as_str)

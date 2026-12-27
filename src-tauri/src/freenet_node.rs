@@ -1303,6 +1303,12 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 /// parameter, so they cannot share the old id; the day→chunk index is the
 /// per-day Board contract.
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
+    // Chunk contract generation before the `purge` record kind (code hash
+    // `bbca…`): the old `"2026-12-26 00:00:00.000"` / `"...001"` /
+    // `"2026-12-27 00:00:00.000"` instances. Read-only migration sources.
+    "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
+    "Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm",
+    "HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy",
     // EB2-block generation before the delete-semantics / shared-budget review
     // fixes: the old `"2026-12-26 00:00:00.000"` / `"...001"` /
     // `"2026-12-27 00:00:00.000"` instances.
@@ -5927,15 +5933,15 @@ mod tests {
 
     #[test]
     fn the_chunk_and_board_ids_match_the_contract_pins() {
-        // parameters `"2026-12-26 00:00:00.000"` → `E28Q…` (chunk contract
-        // WASM, code hash `bbca…`); `"2026-12-26"` → `D2GM…` (board contract
+        // parameters `"2026-12-26 00:00:00.000"` → `AhPk…` (chunk contract
+        // WASM, code hash `0bf8…`); `"2026-12-26"` → `D2GM…` (board contract
         // WASM, code hash `bc41…`). Both are derived from the WASM this binary
         // embeds — a rebuilt artifact changes them and this pin is the reminder
         // that the web layer must follow.
         #[cfg(entei_freenet_contract_wasm)]
         assert_eq!(
             freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
-            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8"
+            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7"
         );
         #[cfg(entei_timeline_board_contract_wasm)]
         assert_eq!(
@@ -5987,7 +5993,7 @@ mod tests {
         );
         assert_eq!(
             derived.to_string(),
-            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
+            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7",
             "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm does not match \
              the pinned code hash — rebuild it (see that directory's README)"
         );
@@ -6180,7 +6186,7 @@ mod tests {
             assert_eq!(node_id.to_string(), derived, "label {label}");
             ids.push(derived);
         }
-        assert_eq!(ids[0], "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8");
+        assert_eq!(ids[0], "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7");
         // Every distinct start time is a distinct contract.
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[0], ids[2]);
@@ -6231,7 +6237,7 @@ mod tests {
             TIMELINE_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
-            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
+            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7",
         )
         .is_err());
     }
@@ -6261,7 +6267,7 @@ mod tests {
             TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_BOARD_INITIAL_STATE.to_vec(),
-            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
+            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7",
         )
         .is_err());
     }

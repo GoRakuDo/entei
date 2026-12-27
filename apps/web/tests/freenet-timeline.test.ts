@@ -46,6 +46,8 @@ import {
   publishDelete,
   publishTimelineDelete,
   publishTimelineLike,
+  publishTimelinePurge,
+  freenetPurgeIsAuthorized,
   publishTimelineReply,
   readPendingFreenetPublishes,
   recentUtcDays,
@@ -127,6 +129,16 @@ function deleteRecord(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelin
     kind: 'delete',
     message: 'delete',
     parent: ID('a'),
+    ...over,
+  });
+}
+
+function purgeRecord(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelineRecord {
+  return record({
+    id: ID('f'),
+    kind: 'purge',
+    message: 'purge',
+    parent: ID('e'),
     ...over,
   });
 }
@@ -365,7 +377,8 @@ describe('merging, likes, replies', () => {
     expect(freenetDeleteIsAuthorized(AUTHOR, AUTHOR_B)).toBe(false);
     const merged = mergeTimelineRecords([post], [thirdParty]);
     expect(merged.map((r) => r.id)).toContain(ID('a'));
-    expect(merged.map((r) => r.id)).toContain(ID('e'));
+    // The unauthorized marker is dropped (mirror of the contract merge).
+    expect(merged.map((r) => r.id)).not.toContain(ID('e'));
 
     expect(FREENET_OWNER_AUTHOR_ID).toBe(
       '63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr',
@@ -416,6 +429,145 @@ describe('merging, likes, replies', () => {
     expect(published).toHaveLength(1);
     expect(published[0]?.day).toBe('2026-12-25');
     expect(publishDelete).toBe(publishTimelineDelete);
+  });
+
+
+  it('parses a purge record and validates its shape', () => {
+    const good = parseFreenetTimelineRecord(purgeRecord());
+    expect(good?.kind).toBe('purge');
+    expect(good?.message).toBe('purge');
+    expect(good?.parent).toBe(ID('e'));
+    expect(parseFreenetTimelineRecord(purgeRecord({ message: 'delete' }))).toBeNull();
+    expect(parseFreenetTimelineRecord(purgeRecord({ parent: null }))).toBeNull();
+    expect(
+      parseFreenetTimelineRecord(
+        purgeRecord({
+          reply_to_copy: {
+            id: ID('a'),
+            author: AUTHOR,
+            name: 'Yosia',
+            handle: '@yosia',
+            message: 'hello',
+            created_at: 1,
+          },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('purge removes the delete marker but keeps the target hidden and the purge live', () => {
+    const post = record({ id: ID('a'), message: 'secret body' });
+    const del = deleteRecord({ parent: ID('a'), author: AUTHOR });
+    const purge = purgeRecord({ parent: del.id, author: AUTHOR });
+    const merged = mergeTimelineRecords([post, del], [purge]);
+    expect(merged.map((r) => r.id)).toEqual([ID('f')]);
+    expect(merged.some((r) => r.message === 'secret body')).toBe(false);
+
+    // Order independence: purge arriving before delete converges.
+    const purgeFirst = mergeTimelineRecords([post, purge], [del]);
+    expect(purgeFirst.map((r) => r.id)).toEqual([ID('f')]);
+
+    // Raw effective view mirrors the contract.
+    expect(effectiveFreenetRecords([post, del, purge]).map((r) => r.id)).toEqual([
+      ID('f'),
+    ]);
+  });
+
+  it('a third party cannot purge a delete marker, the owner can', () => {
+    const post = record({ id: ID('a'), message: 'secret' });
+    const del = deleteRecord({ parent: ID('a'), author: AUTHOR });
+    const thirdParty = purgeRecord({ parent: del.id, author: AUTHOR_B });
+    expect(freenetPurgeIsAuthorized(AUTHOR, AUTHOR_B)).toBe(false);
+    expect(freenetPurgeIsAuthorized(AUTHOR, FREENET_OWNER_AUTHOR_ID)).toBe(true);
+    const merged = mergeTimelineRecords([post, del], [thirdParty]);
+    // Forged purge is dropped; the delete marker and its tombstone survive.
+    expect(merged.map((r) => r.id)).toEqual([ID('e')]);
+    expect(merged.some((r) => r.message === 'secret')).toBe(false);
+
+    const ownerPurge = purgeRecord({
+      parent: del.id,
+      author: FREENET_OWNER_AUTHOR_ID,
+    });
+    const ownerMerged = mergeTimelineRecords([post, del], [ownerPurge]);
+    expect(ownerMerged.map((r) => r.id)).toEqual([ID('f')]);
+  });
+
+  it('a purge naming an existing non-delete record is dropped', () => {
+    const post = record({ id: ID('a'), message: 'body' });
+    const bogus = purgeRecord({ parent: post.id, author: AUTHOR });
+    const merged = mergeTimelineRecords([post], [bogus]);
+    expect(merged.map((r) => r.id)).toEqual([ID('a')]);
+  });
+
+  it('publishTimelinePurge is owner-only and publishes to the given day', async () => {
+    const published: Array<{ record: FreenetTimelineRecord; day?: string }> = [];
+    const deps = {
+      client: {
+        async publishRecord(rec: FreenetTimelineRecord, day?: string) {
+          published.push({ record: rec, day });
+          return true;
+        },
+      } as unknown as Pick<FreenetTimelineClient, 'publishRecord'>,
+      fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+      signRecord: async (input: {
+        kind: string;
+        message: string;
+        parent?: string | null;
+        created_at: number;
+      }) =>
+        purgeRecord({
+          created_at: input.created_at,
+          message: input.message,
+          parent: input.parent ?? null,
+        }),
+    };
+    // Non-owner identity is refused before signing.
+    const denied = await publishTimelinePurge(
+      {
+        deleteRecordId: ID('e'),
+        day: '2026-12-25',
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: Date.UTC(2026, 11, 26, 10, 0, 0),
+      },
+      deps,
+    );
+    expect(denied.published).toBe(false);
+    expect(denied.reason).toBe('not-owner');
+    expect(published).toHaveLength(0);
+
+    const ownerDeps = {
+      ...deps,
+      fetchStatus: async () => ({
+        unlocked: true,
+        authorId: FREENET_OWNER_AUTHOR_ID,
+      }),
+      signRecord: async (input: {
+        kind: string;
+        message: string;
+        parent?: string | null;
+        created_at: number;
+      }) => {
+        expect(input.kind).toBe('purge');
+        expect(input.message).toBe('purge');
+        expect(input.parent).toBe(ID('e'));
+        return purgeRecord({ created_at: input.created_at, parent: ID('e') });
+      },
+    };
+    const result = await publishTimelinePurge(
+      {
+        deleteRecordId: ID('e'),
+        day: '2026-12-25',
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: Date.UTC(2026, 11, 26, 10, 0, 0),
+      },
+      ownerDeps,
+    );
+    expect(result.published).toBe(true);
+    expect(result.record?.kind).toBe('purge');
+    expect(published).toHaveLength(1);
+    expect(published[0]?.day).toBe('2026-12-25');
   });
 
   it('mergeFeedPosts keeps local copy and dedupes own echo', () => {

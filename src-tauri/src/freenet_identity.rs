@@ -37,7 +37,8 @@
 //!   layer through the RAW `invoke` (not `tracedInvoke`), and this module never
 //!   writes the password into the trace journal either.
 //! - `freenet_timeline_sign_post` / `freenet_timeline_sign_like` /
-//!   `freenet_timeline_sign_delete` build the
+//!   `freenet_timeline_sign_delete` (and `kind = "purge"` on sign_post,
+//!   owner-only) build the
 //!   record id and the canonical payload with `entei_freenet_contract`'s own
 //!   functions and re-verify the signed record with `record_is_valid`, so the
 //!   signer and the verifier can never disagree on what was signed.
@@ -60,7 +61,8 @@ use zeroize::Zeroizing;
 use entei_freenet_contract::{
     author_id_for_keys, canonical_record_id, hex_encode, is_canonical_id_hex, record_is_valid,
     record_signing_payload, reply_copy_is_valid, RecordKind, ReplyToCopy, TimelineRecord,
-    MAX_HANDLE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, RECORD_DOMAIN, REQUIRED_ALGS,
+    MAX_HANDLE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, OWNER_AUTHOR_ID, RECORD_DOMAIN,
+    REQUIRED_ALGS,
 };
 use entei_freenet_profile_contract::{
     profile_fields_are_valid, profile_state_payload, ProfileState,
@@ -847,6 +849,7 @@ pub(crate) fn sign_record_with_seed(
     let message = match kind {
         RecordKind::Like => "like",
         RecordKind::Delete => "delete",
+        RecordKind::Purge => "purge",
         _ => message,
     };
     if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
@@ -893,6 +896,14 @@ pub(crate) fn sign_record_with_seed(
             }
             if reply_to_copy.is_some() {
                 return Err("a delete must not carry reply_to_copy".to_string());
+            }
+        }
+        RecordKind::Purge => {
+            if !is_canonical_id_hex(parent_text) {
+                return Err("parent must be a 64-char lowercase hex record id".to_string());
+            }
+            if reply_to_copy.is_some() {
+                return Err("a purge must not carry reply_to_copy".to_string());
             }
         }
     }
@@ -1008,6 +1019,29 @@ pub(crate) fn sign_delete_with_seed(
         name,
         handle,
         "delete",
+        Some(parent),
+        None,
+    )
+}
+
+/// Sign a `purge` record (`parent` = the `delete` record id, message is the
+/// fixed `"purge"`). The contract accepts it only when the signer is the
+/// delete marker's author or the embedded owner identity; the app's signing
+/// command additionally requires the unlocked identity to be the owner.
+pub(crate) fn sign_purge_with_seed(
+    seed: &[u8; SEED_LEN],
+    created_at: u64,
+    name: &str,
+    handle: &str,
+    parent: &str,
+) -> Result<TimelineRecord, String> {
+    sign_record_with_seed(
+        seed,
+        RecordKind::Purge,
+        created_at,
+        name,
+        handle,
+        "purge",
         Some(parent),
         None,
     )
@@ -1314,6 +1348,21 @@ pub fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
     status_for(&app)
 }
 
+/// Owner-only guard: the unlocked seed's author id MUST be the embedded
+/// [`OWNER_AUTHOR_ID`]. Used for `purge` (removing a `delete` marker from every
+/// device's state).
+pub(crate) fn ensure_owner_author(seed: &[u8; SEED_LEN]) -> Result<(), String> {
+    let keys = keyset_from_seed(seed)?;
+    let author = author_id_for_keys(&keys.verifying_keys())
+        .ok_or_else(|| "author id derivation failed".to_string())?;
+    if author != OWNER_AUTHOR_ID {
+        return Err(format!(
+            "owner identity required to purge: unlocked author is {author}"
+        ));
+    }
+    Ok(())
+}
+
 /// Guard against a GET→sign TOCTOU on the identity: when the caller passes the
 /// author id it expects to be signing as, the currently unlocked seed's author
 /// id MUST match it. `None` skips the check (older callers). The comparison
@@ -1336,9 +1385,10 @@ pub(crate) fn ensure_expected_author(
     Ok(())
 }
 
-/// Sign a timeline record (`kind` = `"post"` | `"reply"` | `"like"`) with the
-/// unlocked identity and return the complete wire record (`TimelineRecord`)
-/// the timeline contract will verify.
+/// Sign a timeline record (`kind` = `"post"` | `"reply"` | `"like"` |
+/// `"delete"` | `"purge"`) with the unlocked identity and return the complete
+/// wire record (`TimelineRecord`) the timeline contract will verify. A `purge`
+/// record is owner-only: the unlocked author must equal [`OWNER_AUTHOR_ID`].
 ///
 /// `parent` is the parent record's canonical id for a reply/like; `null` or
 /// omitted means a top-level post. `reply_to_copy` is the parent snapshot a
@@ -1364,11 +1414,22 @@ pub fn freenet_timeline_sign_post(
         "reply" => RecordKind::Reply,
         "like" => RecordKind::Like,
         "delete" => RecordKind::Delete,
+        "purge" => RecordKind::Purge,
         other => return Err(format!("unknown record kind: {other}")),
     };
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     ensure_expected_author(seed, expected_author_id.as_deref())?;
+    if kind == RecordKind::Purge {
+        ensure_owner_author(seed)?;
+        let parent = parent
+            .as_deref()
+            .ok_or_else(|| "parent must be a 64-char lowercase hex record id".to_string())?;
+        if reply_to_copy.is_some() {
+            return Err("a purge must not carry reply_to_copy".to_string());
+        }
+        return sign_purge_with_seed(seed, created_at, &name, &handle, parent);
+    }
     sign_record_with_seed(
         seed,
         kind,
@@ -2023,6 +2084,80 @@ mod tests {
         let mut bad = delete.clone();
         bad.message = "delete!".to_string();
         assert!(!record_is_valid(&bad));
+    }
+
+    #[test]
+    fn a_signed_purge_record_satisfies_the_contract() {
+        let delete = TimelineRecord {
+            id: format!("{:064x}", 7),
+            kind: RecordKind::Delete,
+            author: "someone".to_string(),
+            name: "Yosia".to_string(),
+            handle: "@yosia".to_string(),
+            message: "delete".to_string(),
+            created_at: 1_730_000_000_100,
+            parent: Some(format!("{:064x}", 6)),
+            reply_to_copy: None,
+            pubkey: "00".to_string(),
+            sig: "00".to_string(),
+        };
+        let purge =
+            sign_purge_with_seed(&SEED, 1_730_000_000_200, "Yosia", "@yosia", &delete.id).unwrap();
+        assert!(record_is_valid(&purge), "signed purge must pass record_is_valid");
+        assert_eq!(purge.kind, RecordKind::Purge);
+        assert_eq!(purge.message, "purge");
+        assert_eq!(purge.parent.as_deref(), Some(delete.id.as_str()));
+        assert!(purge.reply_to_copy.is_none());
+        // Deterministic signature.
+        let again =
+            sign_purge_with_seed(&SEED, 1_730_000_000_200, "Yosia", "@yosia", &delete.id).unwrap();
+        assert_eq!(again.sig, purge.sig);
+        // A purge must point at a canonical record id.
+        assert!(sign_purge_with_seed(&SEED, 1, "Yosia", "@yosia", "nope").is_err());
+        // A purge must not carry reply_to_copy.
+        assert!(sign_record_with_seed(
+            &SEED,
+            RecordKind::Purge,
+            1,
+            "Yosia",
+            "@yosia",
+            "purge",
+            Some(&delete.id),
+            Some(copy_of(&make_post(&SEED, 1, "Yosia", "@yosia", "p"))),
+        )
+        .is_err());
+        // Wrong message is rejected by the contract.
+        let mut bad = purge.clone();
+        bad.message = "purge!".to_string();
+        assert!(!record_is_valid(&bad));
+    }
+
+    #[test]
+    fn purge_signing_is_owner_only() {
+        // The fixed test seed is not the embedded owner identity.
+        let keys = keyset_from_seed(&SEED).unwrap();
+        let author = author_id_for_keys(&keys.verifying_keys()).unwrap();
+        assert_ne!(author, OWNER_AUTHOR_ID);
+        let err = ensure_owner_author(&SEED).unwrap_err();
+        assert!(err.contains("owner identity required"), "{err}");
+        // The pure signer itself builds a valid record; the owner check is the
+        // command guard.
+        let purge = sign_purge_with_seed(&SEED, 1, "Yosia", "@yosia", &format!("{:064x}", 1));
+        assert!(purge.is_ok());
+        // A locked slot refuses a purge before any owner check.
+        *lock_slot() = None;
+        let err = freenet_timeline_sign_post(
+            "purge".to_string(),
+            1,
+            "Yosia".to_string(),
+            "@x".to_string(),
+            "purge".to_string(),
+            Some(format!("{:064x}", 1)),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "identity locked");
     }
 
     #[test]
