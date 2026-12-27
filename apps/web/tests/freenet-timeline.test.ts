@@ -17,6 +17,7 @@ import {
 import {
   FREENET_PENDING_PUBLISHES_KEY,
   FREENET_PENDING_PUBLISHES_QUARANTINE_KEY,
+  FREENET_TIMELINE_DEFAULT_RECENT_DAYS,
   FREENET_TIMELINE_MAX_STATE_BYTES,
   FreenetTimelineClient,
   canPublishTopLevelPost,
@@ -726,6 +727,31 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     expect(chunkFailed.updates.filter((u) => u.kind === 'chunk')).toHaveLength(0);
   });
 
+  it('defaults to reading today + the previous 6 UTC days (7-day window)', async () => {
+    expect(FREENET_TIMELINE_DEFAULT_RECENT_DAYS).toBe(7);
+    const boards = new Map<string, { chunks: string[] }>();
+    const chunks = new Map<string, FreenetTimelineRecord[]>();
+    const targetDays = [0, 6, 7];
+    targetDays.forEach((offset, index) => {
+      const day = utcDayLabel(NOW - offset * 24 * 60 * 60 * 1000);
+      const label = `${day} 00:00:00.000`;
+      boards.set(day, { chunks: [label] });
+      chunks.set(label, [
+        record({
+          id: ID(String(index + 1)),
+          created_at: NOW - offset * 24 * 60 * 60 * 1000,
+        }),
+      ]);
+    });
+    const { client } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    const state = await client.loadFullState();
+    // Today (offset 0) + day-6 are read; day-7 is outside the 7-day window.
+    expect(state.records.map((r) => r.id).sort()).toEqual(
+      [ID('1'), ID('2')].sort(),
+    );
+  });
+
   it('write path treats an unhosted Board read error as empty and creates the first chunk', async () => {
     const { client, boards, updates, events } = makeHarness({
       now: NOW,
@@ -803,6 +829,7 @@ describe('FreenetTimelineClient — Board + chunks', () => {
       },
       resolveContracts: resolver,
       now: () => NOW,
+      recentDays: 1,
       decodeBoardStateBytes: async (bytes) => {
         boardDecodeCalls.push(bytes.length);
         return JSON.stringify({ chunks: [label] });
@@ -856,6 +883,7 @@ describe('FreenetTimelineClient — Board + chunks', () => {
       },
       resolveContracts: resolver,
       now: () => NOW,
+      recentDays: 1,
       decodeStateBytes: async (bytes) => {
         decoded.push(bytes.length);
         return json;
@@ -899,6 +927,7 @@ describe('FreenetTimelineClient — Board + chunks', () => {
       },
       resolveContracts: resolver,
       now: () => NOW,
+      recentDays: 1,
       decodeStateBytes: async () => null,
     });
     await client.connect();

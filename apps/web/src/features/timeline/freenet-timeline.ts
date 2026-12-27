@@ -93,6 +93,9 @@ export const FREENET_TIMELINE_DEFAULT_WS_URL =
 /** How long one connection attempt waits for the socket's OPEN. */
 export const FREENET_TIMELINE_CONNECT_TIMEOUT_MS = 5_000;
 
+/** Default read window: today + the previous 6 UTC days (7 days total). */
+export const FREENET_TIMELINE_DEFAULT_RECENT_DAYS = 7;
+
 /** Reconciliation cadence for the re-GET fallback. */
 export const FREENET_TIMELINE_REFRESH_MS = 60_000;
 
@@ -1601,7 +1604,7 @@ export interface FreenetTimelineClientOptions {
   onPublish?: (outcome: FreenetPublishOutcome) => void;
   /** Contract id resolver (Board/chunk); tests inject a fake. */
   resolveContracts?: TimelineContractResolver;
-  /** How many UTC days (today + previous) are read and merged. Default 1. */
+  /** How many UTC days (today + previous) are read and merged. Default 7. */
   recentDays?: number;
   /** Clock injection for tests. */
   now?: () => number;
@@ -1657,7 +1660,7 @@ export class FreenetTimelineClient {
     this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
     this.resolveContracts = options.resolveContracts ?? defaultContractResolver;
-    this.recentDays = options.recentDays ?? 1;
+    this.recentDays = options.recentDays ?? FREENET_TIMELINE_DEFAULT_RECENT_DAYS;
     this.now = options.now ?? (() => Date.now());
     this.decodeStateBytes = options.decodeStateBytes ?? decodeFreenetTimelineStateBytes;
     this.decodeBoardStateBytes =
