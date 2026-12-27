@@ -679,7 +679,7 @@ export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
     message,
     created_at: createdAt,
     parent,
-    comments_enabled: raw.comments_enabled === true,
+    comments_enabled: raw.comments_enabled !== false,
     pubkey,
     sig,
   };
@@ -761,9 +761,9 @@ export function freenetRecordToTimelinePost(
     message: record.message,
     createdAt: record.created_at,
     ...(record.parent !== null ? { parentId: record.parent } : {}),
-    // The daily record contract has no comment opt-in field; legacy behavior
-    // (absent = closed) is kept so the UI stays consistent.
-    commentsEnabled: false,
+    // The daily record contract has no comment opt-in field; comments stay
+    // open by default (a post without an explicit `comments_enabled:false`).
+    commentsEnabled: true,
     wireHandle: record.handle,
     sig: record.sig,
     pubkey: record.pubkey,
@@ -783,7 +783,7 @@ export function freenetPostToTimelinePost(post: FreenetPost): TimelinePost {
     message: post.message,
     createdAt: post.created_at,
     ...(post.parent !== null ? { parentId: post.parent } : {}),
-    commentsEnabled: post.comments_enabled === true,
+    commentsEnabled: post.comments_enabled !== false,
     wireHandle: post.handle,
     sig: post.sig,
     pubkey: post.pubkey,
