@@ -551,6 +551,16 @@ describe('TimelineFeed — desktop new posts pill', () => {
     vi.useFakeTimers();
     try {
       stubDesktop(true);
+      // Fake timers freeze the Freenet connect timeout (5s), so the real
+      // subscribe would never settle and the first-load skeleton would stay
+      // up. Resolve the remote read immediately: this test is about the poll.
+      vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockResolvedValue(
+        false,
+      );
+      vi.spyOn(
+        FreenetTimelineClient.prototype,
+        'disconnect',
+      ).mockImplementation(() => undefined);
       const scrollTo = vi.fn();
       vi.stubGlobal('scrollTo', scrollTo);
 
@@ -1469,5 +1479,87 @@ describe('TimelineFeed — comments open by default (docs FREENET_ACTIVITY_AND_D
       'unknown',
       'active',
     ]);
+  });
+});
+
+describe('TimelineFeed — loading skeleton', () => {
+  /** Hold the first Freenet remote read open until `release()` is called. */
+  function stubPendingSubscribe(): { release: () => void } {
+    let release: (value: boolean) => void = () => undefined;
+    const pending = new Promise<boolean>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
+      () => pending,
+    );
+    vi.spyOn(
+      FreenetTimelineClient.prototype,
+      'disconnect',
+    ).mockImplementation(() => undefined);
+    return { release: () => release(false) };
+  }
+
+  it('shows the feed skeleton during the first load and swaps it out when the load resolves', async () => {
+    const remote = stubPendingSubscribe();
+    const { container } = renderFeed();
+
+    // Skeleton bones are decorative, no listitem is rendered, and the
+    // end-of-feed label never flashes while loading.
+    expect(await screen.findByText('Memuat timeline…')).toBeTruthy();
+    expect(container.querySelector('.entei-timeline-skeleton')).not.toBeNull();
+    expect(
+      container.querySelectorAll('.entei-timeline-skeleton-post'),
+    ).toHaveLength(3);
+    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
+    expect(screen.queryByText('Tidak ada pos lain')).toBeNull();
+
+    await act(async () => {
+      remote.release();
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+    });
+    expect(screen.queryByText('Memuat timeline…')).toBeNull();
+    // Real posts took the skeleton's place.
+    expect(screen.getAllByRole('listitem').length).toBeGreaterThan(0);
+  });
+
+  it('leaves no skeleton in the normal loaded state', async () => {
+    const { container } = renderFeed();
+    await screen.findAllByRole('listitem');
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+    expect(screen.queryByText('Memuat timeline…')).toBeNull();
+  });
+
+  it('shows comment skeleton rows in the post detail thread while it loads', async () => {
+    const remote = stubPendingSubscribe();
+    window.history.replaceState(
+      { index: 1, enteiTimelinePost: 'seed-1' },
+      '',
+    );
+    const { container } = renderFeed();
+
+    expect(await screen.findByRole('heading', { name: 'Komentar' })).toBeTruthy();
+    await waitFor(() => {
+      expect(
+        container.querySelector('.entei-timeline-skeleton--thread'),
+      ).not.toBeNull();
+    });
+    expect(
+      container.querySelectorAll('.entei-timeline-skeleton-comment'),
+    ).toHaveLength(2);
+    expect(screen.queryByText('Belum ada balasan')).toBeNull();
+
+    await act(async () => {
+      remote.release();
+    });
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('.entei-timeline-skeleton--thread'),
+      ).toBeNull();
+    });
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
   });
 });

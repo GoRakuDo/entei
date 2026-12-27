@@ -53,6 +53,10 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { HexAvatar } from '@/components/ui/hex-avatar';
+import {
+  TimelineFeedSkeleton,
+  TimelineThreadSkeleton,
+} from '@/components/home/TimelineSkeleton';
 
 import { getDictionary } from '@i18n/index';
 import {
@@ -490,6 +494,14 @@ export default function TimelineFeed({
   const [avatars, setAvatars] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
   );
+  // First-load gate (skeleton): the local store read AND the first Freenet
+  // remote read are both still in flight. The feed swaps the skeleton for the
+  // real list (or the empty end label) the moment both settle.
+  const [localLoaded, setLocalLoaded] = useState(false);
+  const [remoteFirstReadSettled, setRemoteFirstReadSettled] = useState(false);
+  // First load in progress: local DB read and the first Freenet read have not
+  // both settled yet. Drives both the feed skeleton and the thread skeleton.
+  const firstLoadPending = !(localLoaded && remoteFirstReadSettled);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
@@ -610,6 +622,8 @@ export default function TimelineFeed({
         setAuthor((current) => (current === null ? current : { ...current, authorId }));
       })();
       await syncFromStorage();
+      if (cancelled) return;
+      setLocalLoaded(true);
       const state = await loadTimelineState();
       if (cancelled) return;
       // Restore the view the CURRENT history entry describes. On a plain Home
@@ -1048,8 +1062,18 @@ export default function TimelineFeed({
       },
     });
     freenetRef.current = client;
-    void client.subscribe(adoptRemoteRecords);
+    // First remote read settles once the initial subscribe resolves (records
+    // arrived, the node is offline, or the connect timed out). Failures also
+    // count as settled: the feed must never stay on the skeleton forever.
+    let disposed = false;
+    void client
+      .subscribe(adoptRemoteRecords)
+      .catch(() => false)
+      .then(() => {
+        if (!disposed) setRemoteFirstReadSettled(true);
+      });
     return () => {
+      disposed = true;
       freenetRef.current = null;
       client.disconnect();
     };
@@ -1491,8 +1515,10 @@ export default function TimelineFeed({
     observer.observe(node);
     return () => observer.disconnect();
   // Same gate dependency as pull-to-refresh: the sentinel only exists once the
-  // feed renders.
-  }, [hasMore, visibleCount, onboardingGate]);
+  // feed renders. `firstLoadPending` matters too: while the skeleton is up the
+  // sentinel is not mounted, so the observer has to attach when the real list
+  // replaces it.
+  }, [hasMore, visibleCount, onboardingGate, firstLoadPending]);
 
   const persist = useCallback(
     (posts: TimelinePost[], likes: string[], replies: TimelineComment[]) => {
@@ -2377,7 +2403,9 @@ export default function TimelineFeed({
             </p>
           )}
 
-          {thread.length > 0 ? (
+          {firstLoadPending ? (
+            <TimelineThreadSkeleton statusLabel={t.loading} />
+          ) : thread.length > 0 ? (
             <ul className="entei-timeline-comments" role="list">
               {thread.map((comment) => {
                 // "Ours" is either the local store (this device's replies) or a
@@ -2571,7 +2599,14 @@ export default function TimelineFeed({
             </div>
           )}
 
-          <ul className="entei-timeline-feed" role="list">
+          {firstLoadPending ? (
+            /* First load: the skeleton replaces the list AND the terminal
+               "no more posts" label, so an empty store never flashes the end
+               of the feed before the real rows arrive. */
+            <TimelineFeedSkeleton statusLabel={t.loading} />
+          ) : (
+            <>
+              <ul className="entei-timeline-feed" role="list">
             {visiblePosts.map((post) => {
               const { liked, count: likeCount } = postLikeState(post.id);
               // Resolved once per row: the current profile wins (our own local
@@ -2707,18 +2742,20 @@ export default function TimelineFeed({
                 </li>
               );
             })}
-          </ul>
+              </ul>
 
-          {/* Infinite scroll: the sentinel is not a post, so it stays outside
-              the list (keeps `listitem` counts equal to the rendered posts). */}
-          {hasMore ? (
-            <div
-              className="entei-timeline-sentinel"
-              ref={sentinelRef}
-              aria-hidden="true"
-            />
-          ) : (
-            <p className="entei-timeline-end">{t.endOfFeed}</p>
+              {/* Infinite scroll: the sentinel is not a post, so it stays outside
+                  the list (keeps `listitem` counts equal to the rendered posts). */}
+              {hasMore ? (
+                <div
+                  className="entei-timeline-sentinel"
+                  ref={sentinelRef}
+                  aria-hidden="true"
+                />
+              ) : (
+                <p className="entei-timeline-end">{t.endOfFeed}</p>
+              )}
+            </>
           )}
         </>
       )}

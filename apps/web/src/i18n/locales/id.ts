@@ -699,6 +699,7 @@ export const id: Dictionary = {
     pullToRefresh: 'Tarik untuk memperbarui',
     refreshing: 'Memperbarui…',
     endOfFeed: 'Tidak ada pos lain',
+    loading: 'Memuat timeline…',
     showNewPosts: 'Tampilkan {count} pos baru',
     back: 'Kembali',
     backAriaLabel: 'Kembali ke lini masa',

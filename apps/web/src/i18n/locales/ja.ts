@@ -697,6 +697,7 @@ export const ja: Dictionary = {
     pullToRefresh: '引っ張って更新',
     refreshing: '更新中…',
     endOfFeed: 'これ以上ポストはありません',
+    loading: 'タイムラインを読み込み中…',
     showNewPosts: '新しいポストを{count}件表示',
     back: '戻る',
     backAriaLabel: 'タイムラインに戻る',

@@ -774,6 +774,8 @@ export interface Dictionary {
     refreshing: string;
     /** Terminal label once every post has been loaded. */
     endOfFeed: string;
+    /** Visually hidden status text announced while the skeleton is shown. */
+    loading: string;
     /** Desktop pill label; `{count}` is replaced with the number of new posts. */
     showNewPosts: string;
     /** Post detail view: back to the feed. */

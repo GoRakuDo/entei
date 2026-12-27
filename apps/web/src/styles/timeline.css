@@ -433,6 +433,168 @@
   font-size: 0.8125rem;
 }
 
+/* ===== LOADING SKELETON =====
+ * First load placeholder (local store + first Freenet read still settling).
+ * Muted, semi-transparent bones with a lighter shimmer sweeping across them —
+ * never an opaque grey block. Dividers use the same muted token so the
+ * skeleton reads as part of the feed, not a separate surface. */
+.entei-timeline-skeleton {
+  --entei-timeline-skeleton-avatar: 3.5rem; /* 56px, per the approved mockup */
+  --entei-timeline-skeleton-base: color-mix(
+    in oklch,
+    var(--entei-text-muted) 22%,
+    transparent
+  );
+  --entei-timeline-skeleton-shine: color-mix(
+    in oklch,
+    var(--entei-text-muted) 40%,
+    transparent
+  );
+  --entei-timeline-skeleton-divider: color-mix(
+    in oklch,
+    var(--entei-text-muted) 16%,
+    transparent
+  );
+
+  display: flex;
+  flex-direction: column;
+}
+
+/* Top divider once, then one bottom divider per block (never a doubled rule). */
+.entei-timeline-skeleton-list,
+.entei-timeline-skeleton-comments {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--entei-timeline-skeleton-divider);
+}
+
+/* Feed block: divider, avatar + author bars, 3 body lines, 3 action bars,
+   divider. Mirrors the real `.entei-timeline-post` block padding. */
+.entei-timeline-skeleton-post {
+  display: flex;
+  flex-direction: column;
+  gap: var(--entei-space-12);
+  padding-block: var(--entei-space-16);
+  border-bottom: 1px solid var(--entei-timeline-skeleton-divider);
+}
+
+.entei-timeline-skeleton-head {
+  display: grid;
+  grid-template-columns:
+    var(--entei-timeline-skeleton-avatar)
+    minmax(0, 1fr);
+  column-gap: var(--entei-space-16);
+  align-items: center;
+}
+
+.entei-timeline-skeleton-avatar,
+.entei-timeline-skeleton-bar {
+  display: block;
+  border-radius: var(--entei-radius-pill);
+  background-color: var(--entei-timeline-skeleton-base);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--entei-timeline-skeleton-shine) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  background-position: 200% 0;
+  animation: entei-timeline-skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+.entei-timeline-skeleton-avatar {
+  width: var(--entei-timeline-skeleton-avatar);
+  height: var(--entei-timeline-skeleton-avatar);
+  border-radius: var(--entei-radius-pill);
+}
+
+.entei-timeline-skeleton-bar {
+  height: 0.75rem;
+}
+
+.entei-timeline-skeleton-author {
+  display: flex;
+  flex-direction: column;
+  gap: var(--entei-space-8);
+  min-width: 0;
+}
+
+/* Name bar wider, handle bar slightly narrower. */
+.entei-timeline-skeleton-bar--name {
+  width: min(55%, 9rem);
+}
+
+.entei-timeline-skeleton-bar--handle {
+  width: min(38%, 6rem);
+}
+
+.entei-timeline-skeleton-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--entei-space-12);
+}
+
+/* Three full-width lines; the last one is full width too (mockup). */
+.entei-timeline-skeleton-bar--line {
+  width: 100%;
+}
+
+.entei-timeline-skeleton-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: var(--entei-space-8);
+  margin-top: var(--entei-space-4);
+}
+
+.entei-timeline-skeleton-bar--action {
+  width: 4.5rem;
+  max-width: 28%;
+}
+
+/* Thread (comment) block: shares the 36px avatar column of the real comment
+   rows so opening a post never shifts the grid. */
+.entei-timeline-skeleton-comment {
+  display: grid;
+  grid-template-columns:
+    var(--entei-timeline-avatar-column)
+    minmax(0, 1fr);
+  column-gap: var(--entei-timeline-row-gap);
+  align-items: start;
+  padding-block: var(--entei-space-16);
+  border-bottom: 1px solid var(--entei-timeline-skeleton-divider);
+}
+
+.entei-timeline-skeleton-comment:last-child {
+  border-bottom: none;
+}
+
+.entei-timeline-skeleton-comment .entei-timeline-skeleton-avatar {
+  width: var(--entei-timeline-avatar-column);
+  height: var(--entei-timeline-avatar-column);
+}
+
+@keyframes entei-timeline-skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+/* Reduced motion: freeze the sweep, keep the muted bones visible. */
+@media (prefers-reduced-motion: reduce) {
+  .entei-timeline-skeleton-avatar,
+  .entei-timeline-skeleton-bar {
+    animation: none;
+    background-image: none;
+  }
+}
+
 /* Feed card AND focused thread post are the same card: one flex column with
    block padding and a divider. The thread reuses the feed's inner
    `.entei-timeline-post-open` grid + `.entei-timeline-post-actions` row, so the
@@ -768,7 +930,9 @@
   .entei-timeline-post,
   .entei-timeline-detail-post,
   .entei-timeline-reply,
-  .entei-timeline-comment {
+  .entei-timeline-comment,
+  .entei-timeline-skeleton-post,
+  .entei-timeline-skeleton-comment {
     padding-inline: var(--entei-space-24);
   }
 

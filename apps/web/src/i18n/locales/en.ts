@@ -700,6 +700,7 @@ export const en: Dictionary = {
     pullToRefresh: 'Pull to refresh',
     refreshing: 'Refreshing…',
     endOfFeed: 'No more posts',
+    loading: 'Loading timeline…',
     showNewPosts: 'Show {count} new posts',
     back: 'Back',
     backAriaLabel: 'Back to timeline',
