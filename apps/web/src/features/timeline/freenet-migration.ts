@@ -135,6 +135,8 @@ async function canonicalOrNull(
 export interface MigrateLocalPostsDeps {
   /** Marker bucket (defaults to the daily timeline bucket). */
   contractId?: string;
+  /** Account display name and handle; the single source every signature uses. */
+  readOwnDisplay?: () => Promise<{ name: string; handle: string } | null>;
   readLocalPosts: () => Promise<readonly TimelinePost[]>;
   readLocalReplies?: () => Promise<readonly TimelineComment[]>;
   canonicalIds?: Readonly<Record<string, string>>;
@@ -222,8 +224,10 @@ export async function migrateLocalPostsToContract(
         result.skipped += 1;
         continue;
       }
-      const handle = post.authorHandle.trim() || '@unknown';
-      const name = post.authorName.trim() || handle;
+      const own = await deps.readOwnDisplay?.().catch(() => null);
+      const handle =
+        (own?.handle ?? '').trim() || post.authorHandle.trim() || '@unknown';
+      const name = (own?.name ?? '').trim() || post.authorName.trim() || handle;
       const parentCanonical = post.parentId
         ? await canonicalOrNull(post.parentId, deps.canonicalIds, deps.resolveCanonicalId)
         : null;
@@ -431,6 +435,13 @@ export function parseLegacyContractState(
 
 export interface MigrateLegacyContractsDeps {
   legacyContractIds?: readonly string[];
+  /**
+   * The account's current display name and handle (the single source every
+   * signed record uses). A legacy record only carries the handle it was
+   * signed with back then — signing with that instead of the profile gives
+   * the same post a different id and publishes a second copy of it.
+   */
+  readOwnDisplay: () => Promise<{ name: string; handle: string } | null>;
   readContractBytes: (contractId: string) => Promise<number[] | null>;
   /** Current chunk records (for id dedupe); `null` aborts without marking. */
   readExistingRecords: () => Promise<readonly FreenetTimelineRecord[] | null>;
@@ -542,6 +553,9 @@ export async function migrateLegacyContractsToCurrent(
       const postsById = new Map<string, FreenetPost>();
       for (const post of legacy.posts) postsById.set(post.id, post);
       const identity = await loadStatus();
+      const display = await deps.readOwnDisplay().catch(() => null);
+      const ownHandle = (display?.handle ?? '').trim();
+      const ownName = (display?.name ?? '').trim();
 
       for (const post of legacy.posts) {
         const key = `legacy:${legacyId}:post:${post.id}`;
@@ -574,15 +588,15 @@ export async function migrateLegacyContractsToCurrent(
             signed = await deps.signRecord({
               kind: 'reply',
               created_at: post.created_at,
-              name: post.handle,
-              handle: post.handle,
+              name: ownName || post.handle,
+              handle: ownHandle || post.handle,
               message: post.message,
               parent: post.parent,
               reply_to_copy: {
                 id: parentPost.id,
                 author: parentPost.author,
-                name: parentPost.handle,
-                handle: parentPost.handle,
+                name: ownName || parentPost.handle,
+                handle: ownHandle || parentPost.handle,
                 message: parentPost.message,
                 created_at: parentPost.created_at,
               },
@@ -592,8 +606,8 @@ export async function migrateLegacyContractsToCurrent(
             signed = await deps.signRecord({
               kind: 'post',
               created_at: post.created_at,
-              name: post.handle,
-              handle: post.handle,
+              name: ownName || post.handle,
+              handle: ownHandle || post.handle,
               message: post.message,
               parent: null,
               reply_to_copy: null,

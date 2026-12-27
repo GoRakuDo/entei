@@ -18,6 +18,7 @@ import {
 import type {
   FreenetPost,
   FreenetTimelineRecord,
+  SignTimelineRecordInput,
 } from '@/features/timeline/freenet-timeline';
 import type { TimelinePost } from '@/features/timeline/timeline-store';
 
@@ -246,6 +247,7 @@ describe('legacy contract parsing + replay', () => {
     const own = wirePost(ID('1'), { author: AUTHOR });
     const other = wirePost(ID('2'), { author: 'stranger' });
     const result = await migrateLegacyContractsToCurrent({
+    readOwnDisplay: async () => ({ name: 'Yoshia Kefasu', handle: '@yosiakefas' }),
       legacyContractIds: [legacyId],
       readContractBytes: async (id) =>
         id === legacyId ? encodeJson({ posts: [own, other], likes: [{ author: AUTHOR }] }) : null,
@@ -272,11 +274,35 @@ describe('legacy contract parsing + replay', () => {
     );
   });
 
+  it('signs legacy posts with the current profile display, not the old handle', async () => {
+    const store = memoryStore();
+    const legacyId = 'LEGACY';
+    const inputs: SignTimelineRecordInput[] = [];
+    const own = wirePost(ID('1'), { author: AUTHOR });
+    await migrateLegacyContractsToCurrent({
+      readOwnDisplay: async () => ({ name: 'Yoshia Kefasu', handle: '@yosiakefas' }),
+      legacyContractIds: [legacyId],
+      readContractBytes: async (id) =>
+        id === legacyId ? encodeJson({ posts: [own], likes: [] }) : null,
+      readExistingRecords: async () => [],
+      publishRecord: async () => true,
+      fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+      signRecord: async (input) => {
+        inputs.push(input);
+        return record(ID('f'), { created_at: input.created_at, message: input.message });
+      },
+      markerStore: store,
+    });
+    expect(inputs[0]?.name).toBe('Yoshia Kefasu');
+    expect(inputs[0]?.handle).toBe('@yosiakefas');
+  });
+
   it('skips posts already present and aborts unmarked when existing state is unreadable', async () => {
     const store = memoryStore();
     const legacyId = 'LEGACY';
     const existing = [record(ID('a'))];
     const skipped = await migrateLegacyContractsToCurrent({
+    readOwnDisplay: async () => ({ name: 'Yoshia Kefasu', handle: '@yosiakefas' }),
       legacyContractIds: [legacyId],
       readContractBytes: async (id) =>
         id === legacyId ? encodeJson([wirePost(ID('a'))]) : null,
@@ -291,6 +317,7 @@ describe('legacy contract parsing + replay', () => {
     expect(skipped.migratedPosts).toBe(0);
 
     const aborted = await migrateLegacyContractsToCurrent({
+    readOwnDisplay: async () => ({ name: 'Yoshia Kefasu', handle: '@yosiakefas' }),
       legacyContractIds: [legacyId],
       readContractBytes: async () => encodeJson([wirePost(ID('a'))]),
       readExistingRecords: async () => null,

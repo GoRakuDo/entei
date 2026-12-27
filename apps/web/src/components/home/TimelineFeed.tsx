@@ -972,12 +972,28 @@ export default function TimelineFeed({
      * persisted marker per contract id makes this a no-op after the first
      * successful hand-off.
      */
+    // One display source for every signature: the current profile. Signing a
+    // legacy record with the handle it carried back then would give the same
+    // post a second id and publish a twin of it.
+    const readOwnDisplay = async (): Promise<{
+      name: string;
+      handle: string;
+    } | null> => {
+      const profile = readLocalProfile();
+      const handle =
+        profile.username.length > 0
+          ? `@${profile.username}`
+          : `@${deriveAutoProfileUsername()}`;
+      const name = profile.name.trim() || handle;
+      return { name, handle };
+    };
     const startLocalPostMigration = () => {
       if (migrationStartedRef.current) return;
       migrationStartedRef.current = true;
       void (async () => {
         const live = freenetRef.current;
         await migrateLocalPostsToContract({
+          readOwnDisplay,
           readLocalPosts: async () => (await loadTimelineState()).posts,
           readLocalReplies: async () => (await loadTimelineState()).comments,
           canonicalIds: { ...canonicalIdsRef.current },
@@ -990,6 +1006,7 @@ export default function TimelineFeed({
           trace('home', 'freenet_migrate_local_posts', { ...result });
           if (live === null) return undefined;
           return migrateLegacyContractsToCurrent({
+            readOwnDisplay,
             legacyContractIds: FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
             readContractBytes: (id) => live.getContractStateBytes(id),
             readExistingRecords: async () => {
