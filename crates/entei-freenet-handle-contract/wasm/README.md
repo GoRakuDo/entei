@@ -40,6 +40,11 @@
 - `owner == base58(key_set_id(b"entei identity v1", keys))`。
   タイムラインの `author` / プロフィールの `parameters` と同じ id。
 
+- 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
+  決定的圧縮）。旧形式の非圧縮 JSON も読める（更新は常に EB1、no-op 更新でも
+  legacy state は EB1 に正準化）。保存時上限 `MAX_STATE_BYTES` = 50 MiB、
+  展開後上限 `MAX_DECOMPRESSED_BYTES` = 512 MiB（bomb guard）。署名 payload/domain は不変。
+
 ## キーの導出と固定値
 
 - instance id = `base58(BLAKE3(code_hash ‖ parameters))`（parameters = ハンドルのバイト列）
@@ -60,7 +65,7 @@
 初版は 64 バイトだった。**2026-12-23 に 24 バイトへ変更**した。この変更は WASM の
 code hash を変えるので、**既存の claim はすべて新コントラクトでは未 claim** になる
 （再 claim が必要）。`yosiakefas` のピン値は
-`8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz`。
+`DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ`。
 
 ## 再ビルド手順（`crates/entei-freenet-handle-contract/src/lib.rs` を変更したら必須）
 

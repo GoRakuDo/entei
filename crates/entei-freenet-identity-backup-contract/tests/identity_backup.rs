@@ -5,12 +5,13 @@
 //! need a WASM runtime.
 
 use entei_freenet_identity_backup_contract::{
-    base58_decode, base58_encode, discord_id_is_canonical, hex_encode,
+    base58_decode, base58_encode, discord_id_is_canonical, encode_state, hex_encode,
     identity_backup_fields_are_valid, identity_backup_instance_id,
     identity_backup_is_valid, identity_backup_signing_payload, identity_backup_state_payload,
-    identity_backup_update_is_acceptable, identity_id_for_keys, EnteiIdentityBackupContract,
-    IdentityBackupState, AUTHOR_DOMAIN, IDENTITY_BACKUP_DOMAIN, MAX_BLOB_B64_BYTES,
-    MAX_DISCORD_ID_BYTES, MAX_OWNER_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, REQUIRED_ALGS,
+    identity_backup_update_is_acceptable, identity_id_for_keys, parse_identity_backup,
+    EnteiIdentityBackupContract, IdentityBackupState, AUTHOR_DOMAIN, COMPRESSED_MAGIC,
+    IDENTITY_BACKUP_DOMAIN, MAX_BLOB_B64_BYTES, MAX_DECOMPRESSED_BYTES, MAX_DISCORD_ID_BYTES,
+    MAX_OWNER_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -73,6 +74,13 @@ fn parameters(bytes: &[u8]) -> Parameters<'static> {
 
 fn state_of(state: &IdentityBackupState) -> State<'static> {
     State::from(serde_json::to_vec(state).expect("state must encode"))
+}
+
+/// Decode a stored/returned state (`EB1` brotli JSON or legacy raw JSON).
+fn decode_state(bytes: &[u8]) -> IdentityBackupState {
+    parse_identity_backup(bytes)
+        .expect("state must decode")
+        .expect("state must be present")
 }
 
 fn delta_of(state: &IdentityBackupState) -> UpdateData<'static> {
@@ -278,7 +286,7 @@ fn the_signing_payload_is_length_prefixed_and_domain_separated() {
 fn the_first_publish_is_accepted() {
     let state = backup(SEED_A);
     let out = update(None, DISCORD, vec![delta_of(&state)]).expect("the first backup must land");
-    let parsed: IdentityBackupState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: IdentityBackupState = decode_state(&out);
     assert_eq!(parsed, state);
 }
 
@@ -294,7 +302,7 @@ fn a_different_owner_cannot_overwrite_a_backup() {
 fn the_same_owner_may_resend_the_identical_backup_as_a_no_op() {
     let first = backup(SEED_A);
     let out = update(Some(&first), DISCORD, vec![delta_of(&first)]).expect("idempotent re-send");
-    let parsed: IdentityBackupState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: IdentityBackupState = decode_state(&out);
     assert_eq!(parsed, first);
     assert!(identity_backup_update_is_acceptable(Some(&first), &first));
 }
@@ -305,7 +313,7 @@ fn the_owner_may_replace_the_backup_with_a_strictly_newer_version() {
     let next = sign_with(SEED_A, unsigned(SEED_A, BLOB_2, 2, 1_730_000_000_001));
     let out = update(Some(&first), DISCORD, vec![delta_of(&next)])
         .expect("a newer version from the same owner must land");
-    let parsed: IdentityBackupState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: IdentityBackupState = decode_state(&out);
     assert_eq!(parsed, next);
     assert!(identity_backup_update_is_acceptable(Some(&first), &next));
 }
@@ -359,7 +367,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
         ))],
     )
     .expect("a full state must be accepted like a delta");
-    let parsed: IdentityBackupState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: IdentityBackupState = decode_state(&out);
     assert_eq!(parsed, next);
 }
 
@@ -367,7 +375,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
 fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
     let current = backup(SEED_A);
     let out = update(Some(&current), DISCORD, Vec::new()).expect("an empty update must not fail");
-    let parsed: IdentityBackupState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: IdentityBackupState = decode_state(&out);
     assert_eq!(parsed, current);
 
     let empty_delta = update(
@@ -376,11 +384,58 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
         vec![UpdateData::Delta(StateDelta::from(Vec::new()))],
     )
     .expect("an empty delta must not fail");
-    let parsed: IdentityBackupState = serde_json::from_slice(&empty_delta).expect("state must decode");
+    let parsed: IdentityBackupState = decode_state(&empty_delta);
     assert_eq!(parsed, current);
 
     let untouched = update(None, DISCORD, Vec::new()).expect("must not fail");
     assert!(untouched.is_empty());
+}
+
+#[test]
+fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
+    let current = backup(SEED_A);
+    let legacy_json = serde_json::to_vec(&current).expect("encode");
+    assert!(!legacy_json.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&legacy_json), current);
+
+    let out = EnteiIdentityBackupContract::update_state(
+        parameters(DISCORD.as_bytes()),
+        State::from(legacy_json),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    let stored = out.new_state.expect("state present").as_ref().to_vec();
+    assert!(stored.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&stored), current);
+    assert_eq!(stored, encode_state(&current).expect("encode"));
+
+    let again = EnteiIdentityBackupContract::update_state(
+        parameters(DISCORD.as_bytes()),
+        State::from(stored.clone()),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
+}
+
+#[test]
+fn the_stored_state_size_cap_is_fail_closed() {
+    assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
+    let oversized = vec![b'x'; MAX_STATE_BYTES + 1];
+    let result = EnteiIdentityBackupContract::validate_state(
+        parameters(DISCORD.as_bytes()),
+        State::from(oversized.clone()),
+        RelatedContracts::new(),
+    )
+    .expect("validate_state must not error");
+    assert_eq!(result, ValidateResult::Invalid);
+    assert!(update(
+        None,
+        DISCORD,
+        vec![UpdateData::Delta(StateDelta::from(oversized))],
+    )
+    .is_err());
 }
 
 #[test]
@@ -438,7 +493,7 @@ fn the_delta_is_the_whole_state_only_when_the_summary_differs() {
         StateSummary::from(Vec::new()),
     )
     .expect("delta must build");
-    let parsed: IdentityBackupState = serde_json::from_slice(fresh.as_ref()).expect("delta decodes");
+    let parsed: IdentityBackupState = decode_state(fresh.as_ref());
     assert_eq!(parsed, state);
 
     let same = EnteiIdentityBackupContract::get_state_delta(

@@ -57,6 +57,7 @@ import {
   resolveFreenetTimelineWsUrl,
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
+import { decodeEb1StateBytes, isEb1State } from './freenet-eb1';
 import { discordIdIsCanonical, DISCORD_ID_MAX_BYTES } from '@/features/onboarding/discord-user-id';
 
 /** Contract cap on the base64 blob (`MAX_BLOB_B64_BYTES`), in bytes. */
@@ -352,6 +353,8 @@ export type FreenetIdentityBackupConnectionFactory = (
 export interface FreenetIdentityBackupClientOptions {
   url?: string;
   createConnection?: FreenetIdentityBackupConnectionFactory;
+  /** Decode EB1 stored state bytes to JSON bytes (default: backup decoder). */
+  decodeState?: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
 }
 
 const defaultConnectionFactory: FreenetIdentityBackupConnectionFactory = (url, handler) =>
@@ -367,6 +370,7 @@ const defaultConnectionFactory: FreenetIdentityBackupConnectionFactory = (url, h
 export class FreenetIdentityBackupClient {
   private readonly url: string;
   private readonly createConnection: FreenetIdentityBackupConnectionFactory;
+  private readonly decodeState: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
   private api: FreenetIdentityBackupConnection | null = null;
   private pendingSocket: FreenetIdentityBackupConnection | null = null;
   private settleOpen: ((opened: boolean) => void) | null = null;
@@ -377,6 +381,9 @@ export class FreenetIdentityBackupClient {
   constructor(options: FreenetIdentityBackupClientOptions = {}) {
     this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
+    this.decodeState =
+      options.decodeState ??
+      ((bytes) => decodeEb1StateBytes('freenet_identity_backup_state_decode', bytes));
   }
 
   /** True once the socket is open. */
@@ -567,7 +574,13 @@ export class FreenetIdentityBackupClient {
       api.get(new GetRequest(key, false)),
     );
     if (response === null) return null;
-    return parseFreenetIdentityBackupStateBytes(response.state);
+    let state = response.state;
+    if (isEb1State(state)) {
+      const decoded = await this.decodeState(state);
+      if (decoded === null) return null;
+      state = decoded;
+    }
+    return parseFreenetIdentityBackupStateBytes(state);
   }
 
   /**

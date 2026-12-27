@@ -57,6 +57,15 @@
 //!   another day or absent).
 //! - `like`: `parent` is the target post/reply id and `message` is the fixed
 //!   string `"like"` (part of the signed payload); `reply_to_copy` null.
+//! - `delete`: `parent` is the id of the record being deleted, `message` is
+//!   the fixed string `"delete"` (part of the signed payload), `reply_to_copy`
+//!   null. Only the author of the target record may delete it (the contract
+//!   rejects a delete whose `author` differs from the live target's `author`);
+//!   deleting an unknown or already-deleted id is an idempotent no-op.
+//!   Merging a valid `delete` DROPS the target record from `records` entirely
+//!   (its body is gone), keeping only the delete marker for convergence;
+//!   [`effective_records`] is the defensive live view for any legacy state
+//!   that still carries a tombstoned record.
 //!
 //! `id` derivation: `canonical_record_id(...)` is the blake3 hash of the full
 //! signed payload (kind, author, name, handle, message, created_at, parent,
@@ -195,15 +204,22 @@ pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
 pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
 
 /// Domain for the record signature (see [`record_signing_payload`]).
-pub const RECORD_DOMAIN: &[u8] = b"entei timeline record v2";
+pub const RECORD_DOMAIN: &[u8] = b"entei timeline record v3";
 
-/// Record kind. Serialized lowercase: `"post"`, `"reply"`, `"like"`.
+/// The app owner (moderator) identity id, embedded so a `delete` record is
+/// authorized when signed by the target's author OR by this owner. Same value
+/// as `entei_freenet_directory_contract::ROOT_ADMIN_ID` (the directory
+/// contract's root admin).
+pub const OWNER_AUTHOR_ID: &str = "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr";
+
+/// Record kind. Serialized lowercase: `"post"`, `"reply"`, `"like"`, `"delete"`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordKind {
     Post,
     Reply,
     Like,
+    Delete,
 }
 
 impl RecordKind {
@@ -212,6 +228,7 @@ impl RecordKind {
             RecordKind::Post => "post",
             RecordKind::Reply => "reply",
             RecordKind::Like => "like",
+            RecordKind::Delete => "delete",
         }
     }
 }
@@ -456,7 +473,7 @@ fn record_payload_fields(
 }
 
 /// The canonical record id:
-/// `hex(blake3("entei timeline record id v2" ‖ payload))`, where `payload` is
+/// `hex(blake3("entei timeline record id v3" ‖ payload))`, where `payload` is
 /// [`record_signing_payload`]'s full signed-field payload (kind, author, name,
 /// handle, message, created_at, parent, reply_to_copy).
 ///
@@ -484,7 +501,7 @@ pub fn canonical_record_id(
         reply_to_copy,
     );
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"entei timeline record id v2");
+    hasher.update(b"entei timeline record id v3");
     hasher.update(&payload);
     hex_encode(hasher.finalize().as_bytes())
 }
@@ -516,12 +533,12 @@ pub fn record_signing_payload(record: &TimelineRecord) -> Vec<u8> {
     )
 }
 
-/// Content digest of a record: `hex(blake3("entei timeline record digest v2"
+/// Content digest of a record: `hex(blake3("entei timeline record digest v3"
 /// ‖ signing_payload ‖ lp(pubkey) ‖ lp(sig)))`. Used by `summarize_state` /
 /// `get_state_delta` to detect any divergence for the same id.
 pub fn record_digest(record: &TimelineRecord) -> String {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"entei timeline record digest v2");
+    buf.extend_from_slice(b"entei timeline record digest v3");
     buf.extend_from_slice(&record_signing_payload(record));
     push_len_prefixed(&mut buf, record.pubkey.as_bytes());
     push_len_prefixed(&mut buf, record.sig.as_bytes());
@@ -590,6 +607,8 @@ fn parent_is_valid_for(record: &TimelineRecord, parent: &str) -> bool {
 ///      with valid shape;
 ///    - `like`: parent = 64-lower-hex id != own id, `message == "like"`, no
 ///      `reply_to_copy`;
+///    - `delete`: parent = 64-lower-hex id != own id, `message == "delete"`,
+///      no `reply_to_copy`;
 /// 3. `id == canonical_record_id(kind, author, name, handle, message,
 ///    created_at, parent, reply_to_copy)`;
 /// 4. `pubkey` decodes canonically and `author == base58(key_set_id(...))`;
@@ -649,6 +668,17 @@ pub fn record_is_valid(record: &TimelineRecord) -> bool {
                 return false;
             }
         }
+        RecordKind::Delete => {
+            if !parent_is_valid_for(record, parent) {
+                return false;
+            }
+            if record.message != "delete" {
+                return false;
+            }
+            if record.reply_to_copy.is_some() {
+                return false;
+            }
+        }
     }
     if record.id
         != canonical_record_id(
@@ -679,7 +709,67 @@ pub fn record_is_valid(record: &TimelineRecord) -> bool {
 }
 
 fn records_are_valid(records: &[TimelineRecord]) -> bool {
-    records.iter().all(record_is_valid)
+    records.iter().all(record_is_valid) && !delete_author_conflict(records)
+}
+
+/// True when `delete_author` may delete a record authored by `target_author`:
+/// either the record's own author, or the embedded app owner (moderator).
+pub fn delete_is_authorized(target_author: &str, delete_author: &str) -> bool {
+    delete_author == target_author || delete_author == OWNER_AUTHOR_ID
+}
+
+/// True when any `delete` record names a `parent` present in `records` and its
+/// `author` is neither the target's author nor [`OWNER_AUTHOR_ID`]. Deleting an
+/// unknown id stays allowed (idempotent).
+fn delete_author_conflict(records: &[TimelineRecord]) -> bool {
+    let authors: std::collections::HashMap<&str, &str> = records
+        .iter()
+        .map(|record| (record.id.as_str(), record.author.as_str()))
+        .collect();
+    records.iter().any(|record| {
+        if record.kind != RecordKind::Delete {
+            return false;
+        }
+        match record.parent.as_deref().and_then(|id| authors.get(id)) {
+            Some(target_author) => {
+                !delete_is_authorized(target_author, record.author.as_str())
+            }
+            None => false,
+        }
+    })
+}
+
+/// The live view of a record list: records whose `id` is the `parent` of a
+/// valid `delete` record authored by the same author are removed. Tombstone
+/// records themselves stay (they are the proof the deletion happened, and are
+/// what lets `get_state_delta` propagate a delete to peers). Storage stays
+/// append-only; this is the read/derived view.
+pub fn effective_records(records: &[TimelineRecord]) -> Vec<TimelineRecord> {
+    let mut tombstoned: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::new();
+    for record in records {
+        if record.kind != RecordKind::Delete || !record_is_valid(record) {
+            continue;
+        }
+        if let Some(parent) = record.parent.as_deref() {
+            tombstoned.insert(parent, record.author.as_str());
+        }
+    }
+    records
+        .iter()
+        .filter(|record| {
+            if record.kind == RecordKind::Delete {
+                return true;
+            }
+            match tombstoned.get(record.id.as_str()) {
+                Some(delete_author) => {
+                    !delete_is_authorized(record.author.as_str(), delete_author)
+                }
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 fn has_duplicate_ids(records: &[TimelineRecord]) -> bool {
@@ -858,9 +948,32 @@ pub fn normalize_records(
             }
         }
     }
-    let mut out: Vec<TimelineRecord> = by_id.into_values().collect();
+    let out: Vec<TimelineRecord> = by_id.into_values().collect();
+    if delete_author_conflict(&out) {
+        return Err(ContractError::InvalidState);
+    }
+    let mut out = drop_deleted_targets(out);
     out.sort_by(newest_first);
     Ok(out)
+}
+
+/// Canonical delete merge: remove every record whose `id` is the `parent` of a
+/// `delete` record, so a deleted post's body is actually gone from state and
+/// every peer converges to the same state (target absent, marker present).
+/// Callers must reject cross-author deletes ([`delete_author_conflict`]) first.
+fn drop_deleted_targets(records: Vec<TimelineRecord>) -> Vec<TimelineRecord> {
+    let tombstoned: std::collections::HashSet<String> = records
+        .iter()
+        .filter(|record| record.kind == RecordKind::Delete)
+        .filter_map(|record| record.parent.clone())
+        .collect();
+    if tombstoned.is_empty() {
+        return records;
+    }
+    records
+        .into_iter()
+        .filter(|record| !tombstoned.contains(&record.id))
+        .collect()
 }
 
 /// Canonical whole-state merge. Fails closed on schema mismatch or duplicate
@@ -903,7 +1016,11 @@ fn absorb_delta(
             }
         }
     }
-    let mut records: Vec<TimelineRecord> = by_id.into_values().collect();
+    let records: Vec<TimelineRecord> = by_id.into_values().collect();
+    if delete_author_conflict(&records) {
+        return Err(ContractError::InvalidDelta);
+    }
+    let mut records = drop_deleted_targets(records);
     records.sort_by(newest_first);
     let normalized = TimelineState {
         schema_version: SCHEMA_VERSION,
@@ -1032,14 +1149,14 @@ impl ContractInterface for EnteiTimelineContract {
         Ok(UpdateModification::valid(State::from(encoded)))
     }
 
-    /// Summary = `(id, digest)` for every record, sorted by id.
+    /// Summary = `(id, digest)` for the live (effective) records, sorted by
+    /// id. Tombstoned records are omitted so a deleted post is not advertised.
     fn summarize_state(
         _parameters: Parameters<'static>,
         state: State<'static>,
     ) -> Result<StateSummary<'static>, ContractError> {
         let decoded = parse_state(state.as_ref())?;
-        let mut records: Vec<RecordSummary> = decoded
-            .records
+        let mut records: Vec<RecordSummary> = effective_records(&decoded.records)
             .iter()
             .map(|record| RecordSummary {
                 id: record.id.clone(),
@@ -1068,8 +1185,7 @@ impl ContractInterface for EnteiTimelineContract {
             .into_iter()
             .map(|item| (item.id, item.digest))
             .collect();
-        let missing: Vec<TimelineRecord> = decoded
-            .records
+        let missing: Vec<TimelineRecord> = effective_records(&decoded.records)
             .into_iter()
             .filter(|record| {
                 known_records.get(&record.id).map(String::as_str)

@@ -136,10 +136,22 @@ pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
-/// Upper bound on the ENTIRE wire state, in bytes. A fail-closed guard on raw
-/// state/delta bytes before any JSON parse or allocation (all per-field caps sum
-/// to well under this).
-pub const MAX_BUNDLE_BYTES: usize = 512 * 1024;
+/// Magic prefix of the compressed stored state: `b"EB1"` + brotli(JSON).
+/// Shared format with the timeline/profile contracts.
+pub const COMPRESSED_MAGIC: &[u8; 3] = b"EB1";
+
+/// Brotli quality used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_QUALITY: u32 = 5;
+
+/// Brotli lgwin used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_LGWIN: u32 = 22;
+
+/// Upper bound on the STORED (compressed) state, in bytes: 50 MiB. Fail-closed
+/// guard on raw stored bytes before parse and on encoded update output.
+pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
+
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 512 MiB (bomb guard only).
+pub const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 
 /// One profile record inside the box (display fields only; no version, the
 /// whole-box `bundle_version` is the only revision).
@@ -646,7 +658,7 @@ pub fn bundle_fields_are_valid(state: &PersonBundleState, parameters: &[u8]) -> 
     // JSON escape expansion (e.g. many `\uXXXX` or `\"`) can make an
     // otherwise field-valid state exceed the cap. Check the serialized form.
     match serde_json::to_vec(state) {
-        Ok(bytes) => bytes.len() <= MAX_BUNDLE_BYTES,
+        Ok(bytes) => bytes.len() <= MAX_DECOMPRESSED_BYTES,
         Err(_) => false,
     }
 }
@@ -658,7 +670,7 @@ pub fn bundle_fields_are_valid(state: &PersonBundleState, parameters: &[u8]) -> 
 /// The cheap checks run first so a hostile peer cannot make a replica spend
 /// Ed25519 time on a malformed record.
 ///
-/// Note: the raw wire size cap ([`MAX_BUNDLE_BYTES`]) is enforced by the
+/// Note: the raw stored size cap ([`MAX_STATE_BYTES`]) is enforced by the
 /// contract entry points (`validate_state` / `update_state`) on the bytes before
 /// parsing; this function checks the structural/field caps.
 pub fn bundle_is_valid(state: &PersonBundleState, parameters: &[u8]) -> bool {
@@ -716,35 +728,114 @@ pub fn person_instance_id(code_hash: &[u8], parameters: &[u8]) -> String {
     base58_encode(hasher.finalize().as_bytes())
 }
 
-/// Decode person-box state bytes. Empty bytes and `null` both mean "this
-/// instance has not been published to yet", which is a valid (empty) state.
+/// Bounded brotli decompression: read at most `limit` bytes; exceeding the
+/// cap or a corrupt stream is an error (fail-closed).
+pub fn brotli_decompress_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, ContractError> {
+    use std::io::Read;
+    let mut decoder = brotli::Decompressor::new(input, 4096);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| ContractError::Deser(format!("brotli decompression failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Return the JSON bytes inside a stored state: `b"EB1"` + brotli(JSON), or
+/// legacy uncompressed JSON. Caps: stored bytes <= [`MAX_STATE_BYTES`],
+/// decompressed JSON <= [`MAX_DECOMPRESSED_BYTES`].
+fn state_json(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, ContractError> {
+    if bytes.starts_with(COMPRESSED_MAGIC) {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "stored state exceeds MAX_STATE_BYTES".into(),
+            ));
+        }
+        let json = brotli_decompress_bounded(
+            &bytes[COMPRESSED_MAGIC.len()..],
+            MAX_DECOMPRESSED_BYTES,
+        )?;
+        if json.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        Ok(std::borrow::Cow::Owned(json))
+    } else {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "legacy JSON state exceeds MAX_STATE_BYTES".into(),
+            ));
+        }
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
+/// Encode a person box as the stored wire form: `b"EB1"` + brotli(JSON).
+///
+/// Deterministic: same state ⇒ same bytes (fixed quality/window, single
+/// thread, no timestamps). Fails closed if the JSON exceeds
+/// [`MAX_DECOMPRESSED_BYTES`] or the compressed output exceeds
+/// [`MAX_STATE_BYTES`].
+pub fn encode_state(state: &PersonBundleState) -> Result<Vec<u8>, ContractError> {
+    let json = serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))?;
+    if json.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = COMPRESSION_QUALITY as i32;
+    params.lgwin = COMPRESSION_LGWIN as i32;
+    params.size_hint = json.len();
+    let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 2 + 64);
+    out.extend_from_slice(COMPRESSED_MAGIC);
+    let mut reader: &[u8] = &json;
+    brotli::BrotliCompress(&mut reader, &mut out, &params)
+        .map_err(|e| ContractError::Deser(format!("brotli compression failed: {e}")))?;
+    if out.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(out)
+}
+
+/// Decode person-box state bytes (`b"EB1"` + brotli JSON, or legacy raw JSON).
+/// Empty bytes and `null` both mean "this instance has not been published to
+/// yet", which is a valid (empty) state.
 pub fn parse_person_bundle(bytes: &[u8]) -> Result<Option<PersonBundleState>, ContractError> {
     if bytes.is_empty() {
         return Ok(None);
     }
+    let json = state_json(bytes)?;
     let parsed: Option<PersonBundleState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(parsed)
 }
 
 /// Decode an incoming update payload: a single state object (the normal delta)
-/// or an array of them. `None` for an empty payload.
+/// or an array of them, plain JSON or `EB1` brotli JSON. `None` for an empty
+/// payload.
 #[cfg(feature = "freenet-main-contract")]
 fn parse_candidates(bytes: &[u8]) -> Result<Vec<PersonBundleState>, ContractError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if let Ok(list) = serde_json::from_slice::<Vec<PersonBundleState>>(bytes) {
+    let json = state_json(bytes)?;
+    if let Ok(list) = serde_json::from_slice::<Vec<PersonBundleState>>(&json) {
         return Ok(list);
     }
     let single: Option<PersonBundleState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(single.into_iter().collect())
-}
-
-#[cfg(feature = "freenet-main-contract")]
-fn encode(state: &PersonBundleState) -> Result<Vec<u8>, ContractError> {
-    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
 /// Apply one payload slice to `next`. The raw-size cap is checked on the
@@ -755,7 +846,7 @@ fn apply_payload(
     parameters: &[u8],
     next: &mut Option<PersonBundleState>,
 ) -> Result<(), ContractError> {
-    if bytes.len() > MAX_BUNDLE_BYTES {
+    if bytes.len() > MAX_DECOMPRESSED_BYTES {
         return Err(ContractError::InvalidDelta);
     }
     for candidate in parse_candidates(bytes)? {
@@ -790,7 +881,7 @@ impl ContractInterface for EnteiPersonContract {
         if parameters.len() != PARAMETERS_LEN {
             return Ok(ValidateResult::Invalid);
         }
-        if state.as_ref().len() > MAX_BUNDLE_BYTES {
+        if state.as_ref().len() > MAX_STATE_BYTES {
             return Ok(ValidateResult::Invalid);
         }
         let bundle = parse_person_bundle(state.as_ref())?;
@@ -810,7 +901,7 @@ impl ContractInterface for EnteiPersonContract {
         if parameters.len() != PARAMETERS_LEN {
             return Err(ContractError::InvalidState);
         }
-        if state.as_ref().len() > MAX_BUNDLE_BYTES {
+        if state.as_ref().len() > MAX_STATE_BYTES {
             return Err(ContractError::InvalidState);
         }
         let current = parse_person_bundle(state.as_ref())?;
@@ -838,8 +929,9 @@ impl ContractInterface for EnteiPersonContract {
         }
 
         // An update that changed nothing (no data, only empty payloads, or an
-        // identical resend) is a NO-OP: the stored bytes are handed back rather
-        // than re-encoded.
+        // identical resend) is a NO-OP: an already-canonical EB1 state keeps its
+        // stored bytes, while a legacy raw JSON state is canonicalised to EB1
+        // so every replica converges on the same bytes.
         let unchanged = |state: &State<'static>| {
             Ok(UpdateModification::valid(State::from(
                 state.as_ref().to_vec(),
@@ -848,10 +940,14 @@ impl ContractInterface for EnteiPersonContract {
         let Some(next) = next else {
             return unchanged(&state);
         };
-        if current.as_ref() == Some(&next) {
+        if current.as_ref() == Some(&next) && state.as_ref().starts_with(COMPRESSED_MAGIC) {
             return unchanged(&state);
         }
-        Ok(UpdateModification::valid(State::from(encode(&next)?)))
+        let encoded = encode_state(&next)?;
+        if encoded.len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidDelta);
+        }
+        Ok(UpdateModification::valid(State::from(encoded)))
     }
 
     /// Summary = the current `bundle_version` only, as 8 big-endian bytes (all
@@ -885,7 +981,7 @@ impl ContractInterface for EnteiPersonContract {
             return Ok(StateDelta::from(vec![]));
         };
         if bundle.bundle_version > known {
-            return Ok(StateDelta::from(encode(&bundle)?));
+            return Ok(StateDelta::from(encode_state(&bundle)?));
         }
         Ok(StateDelta::from(vec![]))
     }

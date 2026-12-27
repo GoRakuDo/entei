@@ -36,7 +36,8 @@
 //! - Commands taking a password (`create` / `unlock`) are called by the web
 //!   layer through the RAW `invoke` (not `tracedInvoke`), and this module never
 //!   writes the password into the trace journal either.
-//! - `freenet_timeline_sign_post` / `freenet_timeline_sign_like` build the
+//! - `freenet_timeline_sign_post` / `freenet_timeline_sign_like` /
+//!   `freenet_timeline_sign_delete` build the
 //!   record id and the canonical payload with `entei_freenet_contract`'s own
 //!   functions and re-verify the signed record with `record_is_valid`, so the
 //!   signer and the verifier can never disagree on what was signed.
@@ -807,8 +808,8 @@ fn status_for(app: &AppHandle) -> IdentityStatus {
     }
 }
 
-/// Sign one timeline record (`post` / `reply` / `like`) with the currently
-/// unlocked seed.
+/// Sign one timeline record (`post` / `reply` / `like` / `delete`) with the
+/// currently unlocked seed.
 ///
 /// The record id and the canonical signing payload come from
 /// `entei_freenet_contract` (`canonical_record_id` / `record_signing_payload`),
@@ -822,7 +823,9 @@ fn status_for(app: &AppHandle) -> IdentityStatus {
 /// - `reply`: `parent` is a 64-lowercase-hex record id and `reply_to_copy` is
 ///   a shape-valid parent snapshot;
 /// - `like`: `parent` is a 64-lowercase-hex record id, `message == "like"` and
-///   no `reply_to_copy`.
+///   no `reply_to_copy`;
+/// - `delete`: `parent` is a 64-lowercase-hex record id, `message == "delete"`
+///   and no `reply_to_copy`.
 pub(crate) fn sign_record_with_seed(
     seed: &[u8; SEED_LEN],
     kind: RecordKind,
@@ -841,7 +844,11 @@ pub(crate) fn sign_record_with_seed(
             "handle must be 1..={MAX_HANDLE_BYTES} UTF-8 bytes"
         ));
     }
-    let message = if kind == RecordKind::Like { "like" } else { message };
+    let message = match kind {
+        RecordKind::Like => "like",
+        RecordKind::Delete => "delete",
+        _ => message,
+    };
     if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
         return Err(format!(
             "message must be 1..={MAX_MESSAGE_BYTES} UTF-8 bytes"
@@ -878,6 +885,14 @@ pub(crate) fn sign_record_with_seed(
             }
             if reply_to_copy.is_some() {
                 return Err("a like must not carry reply_to_copy".to_string());
+            }
+        }
+        RecordKind::Delete => {
+            if !is_canonical_id_hex(parent_text) {
+                return Err("parent must be a 64-char lowercase hex record id".to_string());
+            }
+            if reply_to_copy.is_some() {
+                return Err("a delete must not carry reply_to_copy".to_string());
             }
         }
     }
@@ -971,6 +986,28 @@ pub(crate) fn sign_like_with_seed(
         name,
         handle,
         "like",
+        Some(parent),
+        None,
+    )
+}
+
+/// Sign a `delete` tombstone record (`parent` = target record id, message is
+/// the fixed `"delete"`). The contract accepts it only when the signer is the
+/// target's author or the embedded owner identity.
+pub(crate) fn sign_delete_with_seed(
+    seed: &[u8; SEED_LEN],
+    created_at: u64,
+    name: &str,
+    handle: &str,
+    parent: &str,
+) -> Result<TimelineRecord, String> {
+    sign_record_with_seed(
+        seed,
+        RecordKind::Delete,
+        created_at,
+        name,
+        handle,
+        "delete",
         Some(parent),
         None,
     )
@@ -1326,6 +1363,7 @@ pub fn freenet_timeline_sign_post(
         "post" => RecordKind::Post,
         "reply" => RecordKind::Reply,
         "like" => RecordKind::Like,
+        "delete" => RecordKind::Delete,
         other => return Err(format!("unknown record kind: {other}")),
     };
     let guard = lock_slot();
@@ -1360,6 +1398,27 @@ pub fn freenet_timeline_sign_like(
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     ensure_expected_author(seed, expected_author_id.as_deref())?;
     sign_like_with_seed(seed, created_at, &name, &handle, &parent)
+}
+
+/// Sign a `delete` tombstone record (`parent` = target record id) with the
+/// unlocked identity. `message` is the fixed string `"delete"` the contract
+/// requires. **Signs only** — the web layer publishes it like a like/reply.
+/// The contract allows the delete only when the signer is the target's author
+/// or the embedded owner identity. `expected_author_id` (when given) must
+/// equal the unlocked identity's author id, otherwise this returns `Err`
+/// before signing.
+#[tauri::command]
+pub fn freenet_timeline_sign_delete(
+    created_at: u64,
+    parent: String,
+    name: String,
+    handle: String,
+    expected_author_id: Option<String>,
+) -> Result<TimelineRecord, String> {
+    let guard = lock_slot();
+    let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
+    ensure_expected_author(seed, expected_author_id.as_deref())?;
+    sign_delete_with_seed(seed, created_at, &name, &handle, &parent)
 }
 
 /// The profile contract instance id for an arbitrary base58 identity id.
@@ -1945,6 +2004,28 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_delete_record_satisfies_the_contract() {
+        let post = make_post(&SEED, 1_730_000_000_000, "Yosia", "@yosia", "p");
+        let delete =
+            sign_delete_with_seed(&SEED, 1_730_000_000_100, "Yosia", "@yosia", &post.id).unwrap();
+        assert!(record_is_valid(&delete), "signed delete must pass record_is_valid");
+        assert_eq!(delete.kind, RecordKind::Delete);
+        assert_eq!(delete.message, "delete");
+        assert_eq!(delete.parent.as_deref(), Some(post.id.as_str()));
+        assert!(delete.reply_to_copy.is_none());
+        // Determinstic signature.
+        let again =
+            sign_delete_with_seed(&SEED, 1_730_000_000_100, "Yosia", "@yosia", &post.id).unwrap();
+        assert_eq!(again.sig, delete.sig);
+        // A delete must point at a canonical record id.
+        assert!(sign_delete_with_seed(&SEED, 1, "Yosia", "@yosia", "nope").is_err());
+        // Wrong message is rejected by the contract.
+        let mut bad = delete.clone();
+        bad.message = "delete!".to_string();
+        assert!(!record_is_valid(&bad));
+    }
+
+    #[test]
     fn signing_refuses_over_cap_or_blank_inputs() {
         assert!(sign_post_with_seed(&SEED, 1, "", "@x", "ok", None, None).is_err());
         assert!(sign_post_with_seed(&SEED, 1, "Yosia", "", "ok", None, None).is_err());
@@ -2000,6 +2081,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "identity locked");
         let err = freenet_timeline_sign_like(
+            1,
+            format!("{:064x}", 1),
+            "Yosia".to_string(),
+            "@x".to_string(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "identity locked");
+        let err = freenet_timeline_sign_delete(
             1,
             format!("{:064x}", 1),
             "Yosia".to_string(),

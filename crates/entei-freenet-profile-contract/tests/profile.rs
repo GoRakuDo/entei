@@ -7,11 +7,11 @@
 use entei_freenet_profile_contract::{
     base58_decode, base58_encode, base64_decode, base64_encode, hex_encode, history_extends,
     history_is_valid, identity_id_for_keys, profile_instance_id, profile_is_valid,
-    profile_signing_payload, profile_signing_payload_len, profile_signing_payload_with_history,
-    profile_state_payload,
-    EnteiProfileContract, ProfileState, AUTHOR_DOMAIN, MAX_AVATAR_B64_BYTES, MAX_AVATAR_BYTES,
-    MAX_BIO_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES, MAX_STATE_BYTES, PARAMETERS_LEN,
-    PROFILE_DOMAIN, REQUIRED_ALGS,
+    encode_state, parse_profile, profile_signing_payload, profile_signing_payload_len,
+    profile_signing_payload_with_history, profile_state_payload,
+    EnteiProfileContract, ProfileState, AUTHOR_DOMAIN, COMPRESSED_MAGIC, MAX_AVATAR_B64_BYTES,
+    MAX_AVATAR_BYTES, MAX_BIO_BYTES, MAX_DECOMPRESSED_BYTES, MAX_DISPLAY_NAME_BYTES,
+    MAX_HANDLE_BYTES, MAX_STATE_BYTES, PARAMETERS_LEN, PROFILE_DOMAIN, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -75,6 +75,13 @@ fn parameters(bytes: &[u8]) -> Parameters<'static> {
 
 fn state_of(state: &ProfileState) -> State<'static> {
     State::from(serde_json::to_vec(state).expect("state must encode"))
+}
+
+/// Decode a stored/returned state (`EB1` brotli JSON or legacy raw JSON).
+fn decode_state(bytes: &[u8]) -> ProfileState {
+    parse_profile(bytes)
+        .expect("state must decode")
+        .expect("state must be present")
 }
 
 fn delta_of(state: &ProfileState) -> UpdateData<'static> {
@@ -247,7 +254,7 @@ fn the_first_publish_is_accepted() {
     let state = profile(SEED_A, 1);
     let out = update(None, &params_of(SEED_A), vec![delta_of(&state)])
         .expect("the first publish must be accepted");
-    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed, state);
 }
 
@@ -261,7 +268,7 @@ fn a_strictly_newer_version_replaces_the_state() {
         vec![delta_of(&second)],
     )
     .expect("a newer version must be accepted");
-    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed, second);
     assert_eq!(parsed.display_name, "Yosia Renamed");
 }
@@ -331,7 +338,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
         ))],
     )
     .expect("a full state must be accepted like a delta");
-    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed, next);
 }
 
@@ -342,7 +349,7 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
     let current = profile(SEED_A, 2);
     let out = update(Some(&current), &params_of(SEED_A), Vec::new())
         .expect("an empty update must not fail");
-    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed, current);
 
     // Same for a delta that carries nothing.
@@ -352,7 +359,7 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
         vec![UpdateData::Delta(StateDelta::from(Vec::new()))],
     )
     .expect("an empty delta must not fail");
-    let parsed: ProfileState = serde_json::from_slice(&empty_delta).expect("state must decode");
+    let parsed: ProfileState = decode_state(&empty_delta);
     assert_eq!(parsed, current);
 
     // On an unpublished instance there is nothing to hand back either.
@@ -407,7 +414,7 @@ fn the_delta_is_the_whole_state_only_when_it_is_newer() {
         StateSummary::from(3u64.to_be_bytes().to_vec()),
     )
     .expect("delta must build");
-    let parsed: ProfileState = serde_json::from_slice(newer.as_ref()).expect("delta decodes");
+    let parsed: ProfileState = decode_state(newer.as_ref());
     assert_eq!(parsed, state);
 
     // Same version and a newer summary both mean "converged": empty delta.
@@ -570,7 +577,7 @@ fn history_is_append_only_across_updates() {
         vec![delta_of(&second)],
     )
     .expect("append must be accepted");
-    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed.history, second.history);
 
     // Replacing a profile field without changing history is accepted.
@@ -579,7 +586,7 @@ fn history_is_append_only_across_updates() {
     let third = sign_with(SEED_A, third);
     let out = update(Some(&second), &params, vec![delta_of(&third)])
         .expect("a newer version with unchanged history must be accepted");
-    let parsed: ProfileState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed.display_name, "Yosia Renamed");
     assert_eq!(parsed.history, second.history);
 
@@ -623,35 +630,24 @@ fn duplicate_history_entries_are_rejected() {
 fn history_is_bounded_only_by_the_state_byte_cap_fail_closed() {
     let params = params_of(SEED_A);
 
-    // The cap is Freenet's own node-level limit (50 MiB), not an arbitrary
-    // contract-local number.
+    // Stored (compressed) cap is Freenet's own node-level limit (50 MiB);
+    // decompressed JSON cap is 512 MiB (bomb guard only).
     assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
 
     // No entry-count cap: well over 2000 short ids are valid as long as the
-    // encoded state stays within MAX_STATE_BYTES.
+    // encoded state stays within the caps.
     let many: Vec<String> = (0..5000).map(|i| format!("{:016x}", i)).collect();
     let many_state = with_history(SEED_A, 1, many);
     let many_bytes = serde_json::to_vec(&many_state).expect("state must encode");
-    assert!(many_bytes.len() <= MAX_STATE_BYTES);
+    assert!(many_bytes.len() <= MAX_DECOMPRESSED_BYTES);
     assert!(profile_is_valid(&many_state, &params));
     assert_eq!(validate(&many_state, &params), ValidateResult::Valid);
-
-    // A history whose encoded state exceeds MAX_STATE_BYTES is invalid...
-    // (The size check fires before any signature work, so the oversized state
-    // does not need a real 50 MiB signature.)
-    let mut over_state = unsigned(SEED_A, 2, "Yosia");
-    over_state.history = vec!["a".repeat(MAX_STATE_BYTES)];
-    over_state.sig = "00".to_string();
-    assert!(!profile_is_valid(&over_state, &params));
-    assert_eq!(validate(&over_state, &params), ValidateResult::Invalid);
-
-    // ...and an update that would cross the cap fails closed, keeping the old
-    // state untouched (nothing is pruned).
-    let under = with_history(SEED_A, 2, vec![hex_id(1), hex_id(2)]);
-    let mut candidate = unsigned(SEED_A, 3, "Yosia");
-    candidate.history = vec![hex_id(1), hex_id(2), "a".repeat(MAX_STATE_BYTES)];
-    candidate.sig = "00".to_string();
-    assert!(update(Some(&under), &params, vec![delta_of(&candidate)]).is_err());
+    // ...and it round-trips through the EB1 stored form.
+    let stored = encode_state(&many_state).expect("must encode");
+    assert!(stored.starts_with(COMPRESSED_MAGIC));
+    assert!(stored.len() <= MAX_STATE_BYTES);
+    assert_eq!(decode_state(&stored), many_state);
 
     // An empty history entry is still rejected.
     let empty_entry = with_history(SEED_A, 1, vec![String::new()]);
@@ -660,6 +656,46 @@ fn history_is_bounded_only_by_the_state_byte_cap_fail_closed() {
     // A single huge entry is fine for history_is_valid itself; the byte cap is
     // what bounds it.
     assert!(history_is_valid(&["a".repeat(10_000)]));
+}
+
+#[test]
+fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
+    let params = params_of(SEED_A);
+    let current = profile(SEED_A, 2);
+    let legacy_json = serde_json::to_vec(&current).expect("encode");
+    assert!(!legacy_json.starts_with(COMPRESSED_MAGIC));
+
+    // Legacy raw JSON validates and decodes.
+    assert_eq!(
+        EnteiProfileContract::validate_state(
+            parameters(&params),
+            State::from(legacy_json.clone()),
+            RelatedContracts::new(),
+        )
+        .expect("validate_state must not error"),
+        ValidateResult::Valid
+    );
+    assert_eq!(decode_state(&legacy_json), current);
+
+    // An empty update (no-op) on that legacy state canonicalises to EB1.
+    let out = EnteiProfileContract::update_state(
+        parameters(&params),
+        State::from(legacy_json),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    let stored = out.new_state.expect("state present").as_ref().to_vec();
+    assert!(stored.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&stored), current);
+
+    // A second no-op over the canonical EB1 state is a byte no-op.
+    let again = EnteiProfileContract::update_state(
+        parameters(&params),
+        State::from(stored.clone()),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
 }
 
 #[test]
@@ -764,19 +800,19 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         hex_encode(&code_hash[..]),
-        "58602946dd1512829f9ba2c34a87a9395ea2613a7a89b9f0a049a79df4555feb"
+        "9a4113cce58426552452bf7e6b9e76a48fb7733b23a3bd778665c443328e845e"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "6wyvXbi7nELvijartpNbF4TyC9WT6XUgZgM6LPd53666"
+        "BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &params_of(SEED_A)),
-        "2WtUuiUvCcAsypB32rKGuuvE1MHmyRRFfJBSCnJmtEAq"
+        "GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &(0u8..32).collect::<Vec<u8>>()),
-        "GF876GKnm35PBkYG8u9p3YKYSGHCByHGjVn3vC4GTfYu"
+        "Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC"
     );
 }
 

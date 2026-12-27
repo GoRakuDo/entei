@@ -180,7 +180,7 @@ export function isUnknownExpectedAuthorArg(error: unknown): boolean {
 
 /** Inputs for one signed daily timeline record (post / reply / like). */
 export interface SignTimelineRecordInput {
-  kind: 'post' | 'reply' | 'like';
+  kind: 'post' | 'reply' | 'like' | 'delete';
   created_at: number;
   name: string;
   handle: string;
@@ -282,6 +282,53 @@ export async function signFreenetLikeRecord(
   } catch {
     return null;
   }
+}
+
+/**
+ * `freenet_timeline_sign_delete` — signs a `delete` tombstone marker
+ * (`parent` = target record id, fixed message `"delete"`).
+ */
+export async function signFreenetDeleteRecord(
+  input: SignTimelineDeleteInput,
+): Promise<FreenetTimelineRecord | null> {
+  if (!identityRuntimeAvailable()) return null;
+  const name = input.name.trim();
+  const handle = input.handle.trim();
+  if (name.length === 0 || handle.length === 0) return null;
+  const baseArgs: Record<string, unknown> = {
+    createdAt: input.created_at,
+    parent: input.parent,
+    name,
+    handle,
+  };
+  if (
+    typeof input.expectedAuthorId === 'string' &&
+    input.expectedAuthorId.length > 0
+  ) {
+    try {
+      const raw = await tracedInvoke('freenet_timeline_sign_delete', {
+        ...baseArgs,
+        expectedAuthorId: input.expectedAuthorId,
+      });
+      return parseFreenetTimelineRecord(raw);
+    } catch (error) {
+      if (!isUnknownExpectedAuthorArg(error)) return null;
+    }
+  }
+  try {
+    const raw = await tracedInvoke('freenet_timeline_sign_delete', baseArgs);
+    return parseFreenetTimelineRecord(raw);
+  } catch {
+    return null;
+  }
+}
+
+export interface SignTimelineDeleteInput {
+  created_at: number;
+  parent: string;
+  name: string;
+  handle: string;
+  expectedAuthorId?: string;
 }
 
 /** Reply of `freenet_identity_host_contracts` (per-identity hosted instances). */

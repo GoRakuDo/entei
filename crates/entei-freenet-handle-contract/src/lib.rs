@@ -102,6 +102,23 @@ pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
+/// Magic prefix of the compressed stored state: `b"EB1"` + brotli(JSON).
+/// Shared format with the timeline/profile contracts.
+pub const COMPRESSED_MAGIC: &[u8; 3] = b"EB1";
+
+/// Brotli quality used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_QUALITY: u32 = 5;
+
+/// Brotli lgwin used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_LGWIN: u32 = 22;
+
+/// Upper bound on the STORED (compressed) state, in bytes: 50 MiB. Fail-closed
+/// guard on raw stored bytes before parse and on encoded update output.
+pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
+
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 512 MiB (bomb guard only).
+pub const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
 /// One handle claim (or release), exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct HandleState {
@@ -392,35 +409,114 @@ pub fn handle_instance_id(code_hash: &[u8], parameters: &[u8]) -> String {
     base58_encode(hasher.finalize().as_bytes())
 }
 
-/// Decode handle state bytes. Empty bytes and `null` both mean "this handle has
-/// not been claimed yet", which is a valid (empty) state.
+/// Bounded brotli decompression: read at most `limit` bytes; exceeding the
+/// cap or a corrupt stream is an error (fail-closed).
+pub fn brotli_decompress_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, ContractError> {
+    use std::io::Read;
+    let mut decoder = brotli::Decompressor::new(input, 4096);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| ContractError::Deser(format!("brotli decompression failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Return the JSON bytes inside a stored state: `b"EB1"` + brotli(JSON), or
+/// legacy uncompressed JSON. Caps: stored bytes <= [`MAX_STATE_BYTES`],
+/// decompressed JSON <= [`MAX_DECOMPRESSED_BYTES`].
+fn state_json(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, ContractError> {
+    if bytes.starts_with(COMPRESSED_MAGIC) {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "stored state exceeds MAX_STATE_BYTES".into(),
+            ));
+        }
+        let json = brotli_decompress_bounded(
+            &bytes[COMPRESSED_MAGIC.len()..],
+            MAX_DECOMPRESSED_BYTES,
+        )?;
+        if json.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        Ok(std::borrow::Cow::Owned(json))
+    } else {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "legacy JSON state exceeds MAX_STATE_BYTES".into(),
+            ));
+        }
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
+/// Encode a handle as the stored wire form: `b"EB1"` + brotli(JSON).
+///
+/// Deterministic: same state ⇒ same bytes (fixed quality/window, single
+/// thread, no timestamps). Fails closed if the JSON exceeds
+/// [`MAX_DECOMPRESSED_BYTES`] or the compressed output exceeds
+/// [`MAX_STATE_BYTES`].
+pub fn encode_state(state: &HandleState) -> Result<Vec<u8>, ContractError> {
+    let json = serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))?;
+    if json.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = COMPRESSION_QUALITY as i32;
+    params.lgwin = COMPRESSION_LGWIN as i32;
+    params.size_hint = json.len();
+    let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 2 + 64);
+    out.extend_from_slice(COMPRESSED_MAGIC);
+    let mut reader: &[u8] = &json;
+    brotli::BrotliCompress(&mut reader, &mut out, &params)
+        .map_err(|e| ContractError::Deser(format!("brotli compression failed: {e}")))?;
+    if out.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(out)
+}
+
+/// Decode handle state bytes (`b"EB1"` + brotli JSON, or legacy raw JSON).
+/// Empty bytes and `null` both mean "this handle has not been claimed yet",
+/// which is a valid (empty) state.
 pub fn parse_handle(bytes: &[u8]) -> Result<Option<HandleState>, ContractError> {
     if bytes.is_empty() {
         return Ok(None);
     }
+    let json = state_json(bytes)?;
     let parsed: Option<HandleState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(parsed)
 }
 
 /// Decode an incoming update payload: a single state object (the normal delta)
-/// or an array of them. `None` for an empty payload.
+/// or an array of them, plain JSON or `EB1` brotli JSON. `None` for an empty
+/// payload.
 #[cfg(feature = "freenet-main-contract")]
 fn parse_candidates(bytes: &[u8]) -> Result<Vec<HandleState>, ContractError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if let Ok(list) = serde_json::from_slice::<Vec<HandleState>>(bytes) {
+    let json = state_json(bytes)?;
+    if let Ok(list) = serde_json::from_slice::<Vec<HandleState>>(&json) {
         return Ok(list);
     }
     let single: Option<HandleState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(single.into_iter().collect())
-}
-
-#[cfg(feature = "freenet-main-contract")]
-fn encode(state: &HandleState) -> Result<Vec<u8>, ContractError> {
-    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
 /// The payload bytes carried by one `UpdateData`, ignoring the variants that
@@ -456,6 +552,9 @@ impl ContractInterface for EnteiHandleContract {
         if !handle_is_canonical(handle) {
             return Ok(ValidateResult::Invalid);
         }
+        if state.as_ref().len() > MAX_STATE_BYTES {
+            return Ok(ValidateResult::Invalid);
+        }
         let handle_state = parse_handle(state.as_ref())?;
         Ok(match handle_state {
             None => ValidateResult::Valid,
@@ -474,6 +573,9 @@ impl ContractInterface for EnteiHandleContract {
             return Err(ContractError::InvalidState);
         };
         if !handle_is_canonical(handle) {
+            return Err(ContractError::InvalidState);
+        }
+        if state.as_ref().len() > MAX_STATE_BYTES {
             return Err(ContractError::InvalidState);
         }
         let current = parse_handle(state.as_ref())?;
@@ -499,8 +601,10 @@ impl ContractInterface for EnteiHandleContract {
         }
 
         // An update that changed nothing (no data, only empty payloads, or a
-        // re-claim identical to the stored state) is a NO-OP: the stored bytes
-        // are handed back rather than re-encoded.
+        // re-claim identical to the stored state) is a NO-OP: an already-
+        // canonical EB1 state keeps its stored bytes, while a legacy raw JSON
+        // state is canonicalised to EB1 so every replica converges on the same
+        // bytes.
         let unchanged = |state: &State<'static>| {
             Ok(UpdateModification::valid(State::from(
                 state.as_ref().to_vec(),
@@ -509,10 +613,14 @@ impl ContractInterface for EnteiHandleContract {
         let Some(next) = next else {
             return unchanged(&state);
         };
-        if current.as_ref() == Some(&next) {
+        if current.as_ref() == Some(&next) && state.as_ref().starts_with(COMPRESSED_MAGIC) {
             return unchanged(&state);
         }
-        Ok(UpdateModification::valid(State::from(encode(&next)?)))
+        let encoded = encode_state(&next)?;
+        if encoded.len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidDelta);
+        }
+        Ok(UpdateModification::valid(State::from(encoded)))
     }
 
     /// Summary = BLAKE3 of the stored state bytes (empty when unclaimed). The
@@ -544,7 +652,7 @@ impl ContractInterface for EnteiHandleContract {
         // digest, so a fresh peer always receives the whole state.
         let known = blake3::hash(state.as_ref()).as_bytes().to_vec();
         if known.as_slice() != summary.as_ref() {
-            return Ok(StateDelta::from(encode(&handle_state)?));
+            return Ok(StateDelta::from(encode_state(&handle_state)?));
         }
         Ok(StateDelta::from(vec![]))
     }

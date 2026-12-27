@@ -62,6 +62,7 @@ import {
   resolveFreenetTimelineWsUrl,
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
+import { decodeEb1StateBytes, isEb1State } from './freenet-eb1';
 
 /** Contract cap on a canonical handle (`MAX_HANDLE_BYTES`), in UTF-8 bytes.
  *
@@ -389,6 +390,8 @@ export type FreenetHandleConnectionFactory = (
 export interface FreenetHandleClientOptions {
   url?: string;
   createConnection?: FreenetHandleConnectionFactory;
+  /** Decode EB1 stored state bytes to JSON bytes (default: handle decoder). */
+  decodeState?: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
 }
 
 const defaultConnectionFactory: FreenetHandleConnectionFactory = (url, handler) =>
@@ -409,6 +412,7 @@ const defaultConnectionFactory: FreenetHandleConnectionFactory = (url, handler) 
 export class FreenetHandleClient {
   private readonly url: string;
   private readonly createConnection: FreenetHandleConnectionFactory;
+  private readonly decodeState: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
   private api: FreenetHandleConnection | null = null;
   private pendingSocket: FreenetHandleConnection | null = null;
   private settleOpen: ((opened: boolean) => void) | null = null;
@@ -419,6 +423,9 @@ export class FreenetHandleClient {
   constructor(options: FreenetHandleClientOptions = {}) {
     this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
+    this.decodeState =
+      options.decodeState ??
+      ((bytes) => decodeEb1StateBytes('freenet_handle_state_decode', bytes));
   }
 
   /** True once the socket is open. */
@@ -607,7 +614,13 @@ export class FreenetHandleClient {
       api.get(new GetRequest(key, false)),
     );
     if (response === null) return null;
-    return parseFreenetHandleStateBytes(response.state);
+    let state = response.state;
+    if (isEb1State(state)) {
+      const decoded = await this.decodeState(state);
+      if (decoded === null) return null;
+      state = decoded;
+    }
+    return parseFreenetHandleStateBytes(state);
   }
 
   /**

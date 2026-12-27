@@ -34,6 +34,11 @@
   payload = `u32be len(owner) ‖ owner ‖ u32be len(blob) ‖ blob ‖ u64be version ‖ u64be updated_at`。
 - 上限: discord id ≤ 32B、owner ≤ 64B、pubkey hex ≤ 128B、sig hex ≤ 512B、
   blob base64 ≤ 8 KiB（`MAX_BLOB_B64_BYTES`）、`version >= 1`。
+  保存時（圧縮後）`MAX_STATE_BYTES` = 50 MiB、展開後 JSON `MAX_DECOMPRESSED_BYTES`
+  = 512 MiB（bomb guard）。
+- 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
+  決定的圧縮）。旧形式の非圧縮 JSON も読め、更新は常に EB1 を書く（no-op 更新でも
+  legacy state は EB1 に正準化する）。署名 payload/domain は不変。
 - `parameters`（Discord ユーザーID）は state に含めない。owner は pubkey から自己証明され、
   インスタンスは先着で決まる（同じ署名済み state は別 Discord id のインスタンスにも
   置けるが、それは同じ暗号化 blob を指すだけで他人の identity を開けない）。
@@ -46,7 +51,8 @@
   - `src-tauri/src/freenet_node.rs` の `identity_backup_contract_id`（埋め込み WASM の
     code hash と組み合わせて呼ぶ）→ IPC `freenet_identity_backup_instance_id`
 - ノード自身の導出（`ContractInstanceId::from_params_and_code`）と一致することを
-  `src-tauri` のテストが検証している。
+  `src-tauri` のテストが検証している（固定値: `80351110224678912` →
+  `CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP`）。
 
 **WASM を再ビルドすると全 Discord ユーザーの instance id が変わる**（`code_hash` が変わるため）。
 既存のバックアップは新キーでは読めない（未 publish 扱い）。

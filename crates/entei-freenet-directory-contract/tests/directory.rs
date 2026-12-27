@@ -10,11 +10,12 @@
 
 use entei_freenet_directory_contract::{
     base58_decode, base58_encode, directory_instance_id, directory_is_valid, directory_signer_id,
-    directory_signing_payload, directory_state_payload, directory_update_is_authorized, hex_encode,
-    identity_id_for_keys, DirectoryPresence, DirectoryState, DirectoryTimeline,
-    EnteiDirectoryContract, AUTHOR_DOMAIN, DIRECTORY_DOMAIN, MAX_ADMINS, MAX_ID_BYTES,
-    MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, MAX_TIMELINE_IDS, MIN_ADMINS,
-    REQUIRED_ALGS, ROOT_ADMIN_ID, SCHEMA_VERSION,
+    directory_signing_payload, directory_state_payload, directory_update_is_authorized,
+    encode_state, hex_encode, identity_id_for_keys, parse_directory, DirectoryPresence,
+    DirectoryState, DirectoryTimeline, EnteiDirectoryContract, AUTHOR_DOMAIN, COMPRESSED_MAGIC,
+    DIRECTORY_DOMAIN, MAX_ADMINS, MAX_DECOMPRESSED_BYTES, MAX_ID_BYTES, MAX_PUBKEY_HEX_BYTES,
+    MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, MAX_TIMELINE_IDS, MIN_ADMINS, REQUIRED_ALGS,
+    ROOT_ADMIN_ID, SCHEMA_VERSION,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -88,6 +89,13 @@ fn parameters(bytes: &[u8]) -> Parameters<'static> {
 
 fn state_of(state: &DirectoryState) -> State<'static> {
     State::from(serde_json::to_vec(state).expect("state must encode"))
+}
+
+/// Decode a stored/returned state (`EB1` brotli JSON or legacy raw JSON).
+fn decode_state(bytes: &[u8]) -> DirectoryState {
+    parse_directory(bytes)
+        .expect("state must decode")
+        .expect("state must be present")
 }
 
 fn delta_of(state: &DirectoryState) -> UpdateData<'static> {
@@ -480,7 +488,7 @@ fn the_first_publish_accepts_a_self_listing_signer_with_root_and_rejects_others(
     let state = directory(1); // signed by A, admins = [ROOT, A]
     assert!(directory_is_valid(&state));
     let out = update(None, &[], vec![delta_of(&state)]).expect("first publish must be accepted");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: DirectoryState = decode_state(&out);
     assert_eq!(parsed, state);
 
     // Signer B not listing itself (admins = [ROOT, A]): refused.
@@ -506,7 +514,7 @@ fn an_admin_can_update_and_the_version_must_strictly_increase() {
     let second = sign_with(SEED_A, second_unsigned);
     let out = update(Some(&first), &[], vec![delta_of(&second)])
         .expect("a listed admin update must be accepted");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: DirectoryState = decode_state(&out);
     assert_eq!(parsed, second);
 
     // Equal version (same or different body) is refused.
@@ -559,14 +567,14 @@ fn admins_can_be_added_and_removed_but_root_can_never_be_removed() {
     );
     let out =
         update(Some(&current), &[], vec![delta_of(&add_c)]).expect("admin may add another admin");
-    let stored2: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    let stored2: DirectoryState = decode_state(&out);
     assert_eq!(stored2.admins.len(), 3);
 
     // C (new admin) can now update and remove itself + A (keeping root).
     let c_updates = sign_with(SEED_C, unsigned(SEED_C, 3, vec![ROOT_ADMIN_ID.to_string()]));
     let out = update(Some(&stored2), &[], vec![delta_of(&c_updates)])
         .expect("a listed admin may rotate other admins");
-    let stored3: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    let stored3: DirectoryState = decode_state(&out);
     assert_eq!(stored3.admins, vec![ROOT_ADMIN_ID.to_string()]);
 
     // A is no longer admin: refused.
@@ -612,7 +620,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
         ))],
     )
     .expect("a full state must be accepted like a delta");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: DirectoryState = decode_state(&out);
     assert_eq!(parsed, next);
 }
 
@@ -620,7 +628,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
 fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
     let current = directory(2);
     let out = update(Some(&current), &[], Vec::new()).expect("an empty update must not fail");
-    let parsed: DirectoryState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: DirectoryState = decode_state(&out);
     assert_eq!(parsed, current);
 
     let empty_delta = update(
@@ -629,11 +637,39 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
         vec![UpdateData::Delta(StateDelta::from(Vec::new()))],
     )
     .expect("an empty delta must not fail");
-    let parsed: DirectoryState = serde_json::from_slice(&empty_delta).expect("state must decode");
+    let parsed: DirectoryState = decode_state(&empty_delta);
     assert_eq!(parsed, current);
 
     let untouched = update(None, &[], Vec::new()).expect("must not fail");
     assert!(untouched.is_empty());
+}
+
+#[test]
+fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
+    let current = directory(2);
+    let legacy_json = serde_json::to_vec(&current).expect("encode");
+    assert!(!legacy_json.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&legacy_json), current);
+
+    let out = EnteiDirectoryContract::update_state(
+        parameters(&[]),
+        State::from(legacy_json),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    let stored = out.new_state.expect("state present").as_ref().to_vec();
+    assert!(stored.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&stored), current);
+    assert_eq!(stored, encode_state(&current).expect("encode"));
+
+    let again = EnteiDirectoryContract::update_state(
+        parameters(&[]),
+        State::from(stored.clone()),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
 }
 
 #[test]
@@ -679,7 +715,7 @@ fn the_delta_is_the_whole_state_only_when_it_is_newer() {
         StateSummary::from(3u64.to_be_bytes().to_vec()),
     )
     .expect("delta must build");
-    let parsed: DirectoryState = serde_json::from_slice(newer.as_ref()).expect("delta decodes");
+    let parsed: DirectoryState = decode_state(newer.as_ref());
     assert_eq!(parsed, state);
 
     for known in [4u64, 5] {
@@ -768,7 +804,7 @@ fn the_wasm_artifact_derives_the_documented_root_instance_id() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         directory_instance_id(&code_hash[..], &[]),
-        "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2"
+        "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G"
     );
 }
 

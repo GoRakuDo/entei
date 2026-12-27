@@ -5,11 +5,12 @@
 //! need a WASM runtime.
 
 use entei_freenet_handle_contract::{
-    base58_decode, base58_encode, handle_fields_are_valid, handle_instance_id, handle_is_canonical,
-    handle_is_valid, handle_signing_payload, handle_state_payload, handle_update_is_acceptable,
-    hex_encode, identity_id_for_keys, EnteiHandleContract, HandleState, AUTHOR_DOMAIN,
-    HANDLE_DOMAIN, MAX_HANDLE_BYTES, MAX_OWNER_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES,
-    REQUIRED_ALGS,
+    base58_decode, base58_encode, encode_state, handle_fields_are_valid, handle_instance_id,
+    handle_is_canonical, handle_is_valid, handle_signing_payload, handle_state_payload,
+    handle_update_is_acceptable, hex_encode, identity_id_for_keys, parse_handle,
+    EnteiHandleContract, HandleState, AUTHOR_DOMAIN, COMPRESSED_MAGIC, HANDLE_DOMAIN,
+    MAX_DECOMPRESSED_BYTES, MAX_HANDLE_BYTES, MAX_OWNER_BYTES, MAX_PUBKEY_HEX_BYTES,
+    MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -73,6 +74,13 @@ fn parameters(bytes: &[u8]) -> Parameters<'static> {
 
 fn state_of(state: &HandleState) -> State<'static> {
     State::from(serde_json::to_vec(state).expect("state must encode"))
+}
+
+/// Decode a stored/returned state (`EB1` brotli JSON or legacy raw JSON).
+fn decode_state(bytes: &[u8]) -> HandleState {
+    parse_handle(bytes)
+        .expect("state must decode")
+        .expect("state must be present")
 }
 
 fn delta_of(state: &HandleState) -> UpdateData<'static> {
@@ -299,7 +307,7 @@ fn the_signing_payload_is_length_prefixed_and_domain_separated() {
 fn the_first_claim_is_accepted() {
     let state = claim(SEED_A, HANDLE);
     let out = update(None, HANDLE, vec![delta_of(&state)]).expect("the first claim must land");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: HandleState = decode_state(&out);
     assert_eq!(parsed, state);
 }
 
@@ -320,7 +328,7 @@ fn the_same_owner_may_re_send_the_identical_claim_but_not_move_claimed_at() {
     let first = claim(SEED_A, HANDLE);
     // Identical resend is a no-op that keeps the stored bytes.
     let out = update(Some(&first), HANDLE, vec![delta_of(&first)]).expect("idempotent re-claim");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: HandleState = decode_state(&out);
     assert_eq!(parsed, first);
     assert!(handle_update_is_acceptable(Some(&first), &first));
 
@@ -350,7 +358,7 @@ fn the_owner_can_release_and_another_identity_can_then_claim() {
     let freed = release(SEED_A, HANDLE, 1_730_000_001_000);
     let out = update(Some(&holder), HANDLE, vec![delta_of(&freed)])
         .expect("the current owner's release must land");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: HandleState = decode_state(&out);
     assert!(parsed.released);
     assert_eq!(parsed.owner, owner_of(SEED_A));
 
@@ -359,7 +367,7 @@ fn the_owner_can_release_and_another_identity_can_then_claim() {
     let taken = claim(SEED_B, HANDLE);
     let out = update(Some(&freed), HANDLE, vec![delta_of(&taken)])
         .expect("a released handle must be claimable by anyone");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: HandleState = decode_state(&out);
     assert_eq!(parsed, taken);
     assert_eq!(parsed.owner, owner_of(SEED_B));
 }
@@ -429,7 +437,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
         ))],
     )
     .expect("a full state must be accepted like a delta");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: HandleState = decode_state(&out);
     assert_eq!(parsed, next);
 }
 
@@ -437,7 +445,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
 fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
     let current = claim(SEED_A, HANDLE);
     let out = update(Some(&current), HANDLE, Vec::new()).expect("an empty update must not fail");
-    let parsed: HandleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: HandleState = decode_state(&out);
     assert_eq!(parsed, current);
 
     let empty_delta = update(
@@ -446,12 +454,59 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
         vec![UpdateData::Delta(StateDelta::from(Vec::new()))],
     )
     .expect("an empty delta must not fail");
-    let parsed: HandleState = serde_json::from_slice(&empty_delta).expect("state must decode");
+    let parsed: HandleState = decode_state(&empty_delta);
     assert_eq!(parsed, current);
 
     // On an unclaimed instance there is nothing to hand back either.
     let untouched = update(None, HANDLE, Vec::new()).expect("must not fail");
     assert!(untouched.is_empty());
+}
+
+#[test]
+fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
+    let current = claim(SEED_A, HANDLE);
+    let legacy_json = serde_json::to_vec(&current).expect("encode");
+    assert!(!legacy_json.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&legacy_json), current);
+
+    let out = EnteiHandleContract::update_state(
+        parameters(HANDLE.as_bytes()),
+        State::from(legacy_json),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    let stored = out.new_state.expect("state present").as_ref().to_vec();
+    assert!(stored.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&stored), current);
+    assert_eq!(stored, encode_state(&current).expect("encode"));
+
+    let again = EnteiHandleContract::update_state(
+        parameters(HANDLE.as_bytes()),
+        State::from(stored.clone()),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
+}
+
+#[test]
+fn the_stored_state_size_cap_is_fail_closed() {
+    assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
+    let oversized = vec![b'x'; MAX_STATE_BYTES + 1];
+    let result = EnteiHandleContract::validate_state(
+        parameters(HANDLE.as_bytes()),
+        State::from(oversized.clone()),
+        RelatedContracts::new(),
+    )
+    .expect("validate_state must not error");
+    assert_eq!(result, ValidateResult::Invalid);
+    assert!(update(
+        None,
+        HANDLE,
+        vec![UpdateData::Delta(StateDelta::from(oversized))],
+    )
+    .is_err());
 }
 
 #[test]
@@ -509,7 +564,7 @@ fn the_delta_is_the_whole_state_only_when_the_summary_differs() {
         StateSummary::from(Vec::new()),
     )
     .expect("delta must build");
-    let parsed: HandleState = serde_json::from_slice(fresh.as_ref()).expect("delta decodes");
+    let parsed: HandleState = decode_state(fresh.as_ref());
     assert_eq!(parsed, state);
 
     let same = EnteiHandleContract::get_state_delta(

@@ -60,8 +60,12 @@
   owner の identity id と一致、`message<=360B`、`parent` は空 or 64 hex で自己参照不可、
   `pubkey` は canonical `VerifyingKeySet` かつ author を導出、`sig` は canonical
   `SignatureSet`、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex /
-  `version>=1`。さらに生 wire バイトと JSON エンコード後の状態サイズが `MAX_BUNDLE_BYTES`
-  （512 KiB）を超えたら拒否（signer が使う `bundle_fields_are_valid` も同じ JSON 長を見る）。
+  `version>=1`。保存時（圧縮後）の生バイトは `MAX_STATE_BYTES`（50 MiB）、
+  展開後 JSON は `MAX_DECOMPRESSED_BYTES`（512 MiB、bomb guard）を超えたら拒否
+  （signer が使う `bundle_fields_are_valid` も同じ JSON 長を見る）。
+- 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
+  決定的圧縮）。旧形式の非圧縮 JSON も読め、更新は常に EB1 を書く（no-op 更新でも
+  legacy state は EB1 に正準化する）。署名 payload/domain は不変。
 - `initial_state.json` は `null`（未 publish）。
 
 ## キーの導出と固定値
@@ -74,13 +78,13 @@
 このコミット済み WASM の固定値（`tests/person.rs` の
 `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め）:
 
-- WASM bytes: `419869`
-- code hash (hex): `1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5`
-- code hash (base58, params 無しのコード id): `2wCWzub9HZvSsnpUcB1GKo8DaNduG4L89Kjbw2UnWAcC`
+- WASM bytes: `1579218`
+- code hash (hex): `8cc78e4f87657ce85e537c86a6d6f861997cefe953cf8e023a0c73f045956b39`
+- code hash (base58, params 無しのコード id): `AUYZpp7SSoE1UBg3mU54BTs4u7ffHh8mmXc2hFDBcZov`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3`
+  `45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm`
 - instance id（parameters = `0x33` × 32）:
-  `Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa`
+  `8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ`
 
 **WASM を再ビルドすると全員の person instance id が変わる**（`code_hash` が変わるため）。
 既存の箱は新キーでは読めない。

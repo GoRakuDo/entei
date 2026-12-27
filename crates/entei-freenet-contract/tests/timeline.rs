@@ -6,9 +6,10 @@
 //! runtime is needed.
 
 use entei_freenet_contract::{
-    author_id_for_keys, base58_encode, canonical_record_id, encode_state, hex_encode,
-    is_valid_chunk_label, normalize_records, parse_state, record_digest, record_signing_payload,
-    validate_delta, RecordKind, ReplyToCopy, TimelineRecord, TimelineState, AUTHOR_DOMAIN,
+    author_id_for_keys, base58_encode, canonical_record_id, delete_is_authorized,
+    effective_records, encode_state, hex_encode, is_valid_chunk_label, normalize_records,
+    parse_state, record_digest, record_signing_payload, validate_delta, RecordKind,
+    ReplyToCopy, TimelineRecord, TimelineState, AUTHOR_DOMAIN, OWNER_AUTHOR_ID,
     MAX_AUTHOR_BYTES, MAX_DECOMPRESSED_BYTES, MAX_HANDLE_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES,
     MAX_NAME_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, RECORD_DOMAIN,
     REQUIRED_ALGS, SCHEMA_VERSION, STATE_MAGIC,
@@ -172,6 +173,24 @@ fn signed_like(keys: &SigningKeySet, created_at: u64, parent_id: &str) -> Timeli
         "@yosia",
         "like",
         Some(parent_id),
+        None,
+    );
+    sign_record(keys, unsigned)
+}
+
+fn signed_delete(
+    keys: &SigningKeySet,
+    created_at: u64,
+    target_id: &str,
+) -> TimelineRecord {
+    let unsigned = unsigned_record(
+        keys,
+        RecordKind::Delete,
+        created_at,
+        "Yosia",
+        "@yosia",
+        "delete",
+        Some(target_id),
         None,
     );
     sign_record(keys, unsigned)
@@ -1484,7 +1503,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "e63a8e17c6b0656f4586b52136c2f9e43dd228ce93ff3f7de3eab90c112e0149");
+    assert_eq!(hex_encode(hash.as_bytes()), "7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7");
     let code = ContractCode::from(wasm);
     let id_for = |label: &[u8]| {
         ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
@@ -1492,15 +1511,15 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     };
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.000"),
-        "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F"
+        "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx"
     );
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.001"),
-        "8Wu9e2xebiepNo9LGAoUVq87gF5ehGokMTFyKTEovxmM"
+        "2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R"
     );
     assert_eq!(
         id_for(b"2026-12-27 00:00:00.000"),
-        "Wgs2fYAj2uRpUoePUVBqgysAcSTg9wcZXF22MCx7yKx"
+        "4GaWG4fhN5ppvx6reyF4Gobd4Kzwm3iPCtxWkBkiDavb"
     );
 }
 
@@ -1649,4 +1668,236 @@ fn hex_roundtrip_helper_is_consistent() {
     let bytes = keys.verifying_keys().to_bytes();
     assert_eq!(hex_to_bytes(&hex_encode(&bytes)), bytes);
     let _ = VerifyingKeySet::from_bytes(&bytes).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Delete (tombstone) records
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_own_record_hides_it_from_the_effective_view() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "to be deleted");
+    let other = signed_post(&keys, 1_700_000_000_100, "stays");
+    let delete = signed_delete(&keys, 1_700_000_000_200, &post.id);
+    let state = state_of(vec![post.clone(), other.clone(), delete.clone()]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+
+    // Merge DROPS the deleted record: the post body is really gone, only the
+    // delete marker (plus unrelated records) remains. Re-decoding the encoded
+    // stored state must not contain the deleted post's text.
+    let merged = apply(&empty_state(), &[&state]);
+    assert_eq!(merged.records.len(), 2);
+    assert!(merged.records.iter().all(|r| r.id != post.id));
+    let stored = encode_state(&merged).unwrap();
+    let decoded = parse_state(&stored).unwrap();
+    assert_eq!(decoded, merged);
+    let stored_json = serde_json::to_vec(&decoded).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&stored_json).contains("to be deleted"),
+        "deleted post text must be gone from state"
+    );
+
+    let live = effective_records(&merged.records);
+    let ids: Vec<&str> = live.iter().map(|r| r.id.as_str()).collect();
+    assert!(!ids.contains(&post.id.as_str()), "deleted post must be hidden");
+    assert!(ids.contains(&other.id.as_str()), "other posts stay");
+    assert!(ids.contains(&delete.id.as_str()), "the tombstone itself stays");
+
+    // summarize_state omits the tombstoned record.
+    let summary = summary_of(&merged);
+    let text = String::from_utf8(summary.as_ref().to_vec()).unwrap();
+    assert!(!text.contains(&post.id), "deleted post id must not be summarized");
+    assert!(text.contains(&other.id));
+}
+
+#[test]
+fn delete_cannot_remove_another_authors_record() {
+    let victim = keyset(SEED_A);
+    let attacker = keyset(SEED_B);
+    let post = signed_post(&victim, 1_700_000_000_000, "victim post");
+    let forged_delete = signed_delete(&attacker, 1_700_000_000_100, &post.id);
+    assert!(record_matches_kind(&forged_delete, RecordKind::Delete));
+
+    // In one state / delta: rejected by validate_state and update_state.
+    let state = state_of(vec![post.clone(), forged_delete.clone()]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Invalid);
+    assert!(matches!(
+        try_apply(&empty_state(), &[&state]).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+
+    // Delete arriving BEFORE the target is still rejected once the target joins.
+    let post_only = state_of(vec![post.clone()]);
+    assert!(try_apply(&empty_state(), &[&state_of(vec![forged_delete.clone()])]).is_ok());
+    let err = try_apply(
+        &state_of(vec![forged_delete]),
+        &[&post_only],
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidDelta));
+
+    // No effect on the effective view of an unrelated state.
+    assert_eq!(effective_records(&post_only.records), vec![post.clone()]);
+
+    // Attacker's delete alone (target absent) is legal, but once the victim's
+    // post is in state the conflicting delete is refused and the post stays.
+    let attack_then_post = try_apply(
+        &state_of(vec![signed_delete(&attacker, 1_700_000_000_100, &post.id)]),
+        &[&post_only],
+    );
+    assert!(attack_then_post.is_err());
+}
+
+fn record_matches_kind(record: &TimelineRecord, kind: RecordKind) -> bool {
+    record.kind == kind && record.message == "delete"
+}
+
+#[test]
+fn deleting_an_unknown_id_is_allowed_and_idempotent() {
+    let keys = keyset(SEED_A);
+    let unknown = canonical_hex_id(999);
+    let first = signed_delete(&keys, 1_700_000_000_000, &unknown);
+    let again = signed_delete(&keys, 1_700_000_000_001, &unknown);
+    assert_ne!(first.id, again.id);
+    let state = state_of(vec![first.clone(), again.clone()]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+    let merged = apply(&empty_state(), &[&state, &state]);
+    assert_eq!(merged.records.len(), 2);
+    // Replaying the exact same delete record is a no-op.
+    let replayed = apply(&merged, &[&state_of(vec![first.clone()])]);
+    assert_eq!(replayed, merged);
+}
+
+#[test]
+fn delete_record_shape_is_validated() {
+    let keys = keyset(SEED_A);
+    let target = canonical_hex_id(7);
+
+    // Wrong message.
+    let wrong_message = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Delete,
+            100,
+            "Yosia",
+            "@yosia",
+            "nope",
+            Some(&target),
+            None,
+        ),
+    );
+    assert!(apply_rejects(&wrong_message));
+
+    // No parent.
+    let no_parent = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Delete,
+            100,
+            "Yosia",
+            "@yosia",
+            "delete",
+            None,
+            None,
+        ),
+    );
+    assert!(apply_rejects(&no_parent));
+
+    // Malformed parent.
+    let bad_parent = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Delete,
+            100,
+            "Yosia",
+            "@yosia",
+            "delete",
+            Some("not-an-id"),
+            None,
+        ),
+    );
+    assert!(apply_rejects(&bad_parent));
+
+    // With reply_to_copy.
+    let with_copy = sign_record(
+        &keys,
+        unsigned_record(
+            &keys,
+            RecordKind::Delete,
+            100,
+            "Yosia",
+            "@yosia",
+            "delete",
+            Some(&target),
+            Some(sample_copy(&keys, &target)),
+        ),
+    );
+    assert!(apply_rejects(&with_copy));
+
+    // Self-parent.
+    let good = signed_delete(&keys, 100, &target);
+    let mut self_parent = good;
+    self_parent.parent = Some(self_parent.id.clone());
+    assert!(apply_rejects(&self_parent));
+}
+
+#[test]
+fn delta_propagates_the_delete_to_a_peer() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "hello");
+    let delete = signed_delete(&keys, 1_700_000_000_100, &post.id);
+    let full = apply(
+        &empty_state(),
+        &[&state_of(vec![post.clone()]), &state_of(vec![delete.clone()])],
+    );
+    let peer = state_of(vec![post]);
+    let delta: TimelineState = parse_state(&delta_from(&full, &summary_of(&peer))).unwrap();
+    assert_eq!(delta.records, vec![delete]);
+    // Up-to-date peer gets an empty delta (effected set matches on both sides).
+    assert!(delta_from(&full, &summary_of(&full)).is_empty());
+}
+
+#[test]
+fn the_owner_may_delete_other_peoples_records_but_a_third_party_may_not() {
+    let alice = keyset(SEED_A);
+    let bob = keyset(SEED_B);
+    let alice_id = author_of(&alice);
+    let bob_id = author_of(&bob);
+    // The embedded owner constant matches the directory root admin value.
+    assert_eq!(
+        OWNER_AUTHOR_ID,
+        "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr"
+    );
+    assert_ne!(OWNER_AUTHOR_ID, alice_id.as_str());
+    assert_ne!(OWNER_AUTHOR_ID, bob_id.as_str());
+
+    // Authorization rule: self OR owner; nobody else.
+    assert!(delete_is_authorized(&alice_id, &alice_id));
+    assert!(delete_is_authorized(&alice_id, OWNER_AUTHOR_ID));
+    assert!(!delete_is_authorized(&alice_id, &bob_id));
+    assert!(!delete_is_authorized(&alice_id, "some-random-third-party"));
+
+    // End-to-end with a real signed state: Bob's third-party delete of Alice's
+    // post is rejected; Alice's own delete is accepted and removes the body.
+    let post = signed_post(&alice, 1_700_000_000_000, "alice secret body");
+    let third_party_delete = signed_delete(&bob, 1_700_000_000_100, &post.id);
+    let rejected = state_of(vec![post.clone(), third_party_delete]);
+    assert_eq!(validate_state_of(&rejected), ValidateResult::Invalid);
+    assert!(matches!(
+        try_apply(&empty_state(), &[&rejected]).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+
+    let own_delete = signed_delete(&alice, 1_700_000_000_200, &post.id);
+    let accepted = apply(
+        &empty_state(),
+        &[&state_of(vec![post.clone()]), &state_of(vec![own_delete])],
+    );
+    assert!(accepted.records.iter().all(|r| r.id != post.id));
+    assert_eq!(accepted.records.len(), 1);
+    assert_eq!(accepted.records[0].kind, RecordKind::Delete);
 }

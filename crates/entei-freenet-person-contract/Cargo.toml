@@ -20,6 +20,14 @@ freenet-stdlib = { version = "0.12.4", features = ["contract"] }
 freenet-crypto = "=0.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Deterministic brotli compression of the stored state (EB1 envelope).
+# Pure Rust, builds for wasm32-unknown-unknown; `std` enables the streaming
+# interface. Pinned to the version already in the local cargo cache.
+brotli = { version = "9", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Same crate as above, for crafting decompression-limit fixtures in tests.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 [lib]
 # `rlib` only: a `cdylib` output here would also emit an unhashed

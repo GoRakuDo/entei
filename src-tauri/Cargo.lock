@@ -2103,6 +2103,7 @@ dependencies = [
 name = "entei-freenet-directory-contract"
 version = "0.1.0"
 dependencies = [
+ "brotli 9.1.1",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2113,6 +2114,7 @@ dependencies = [
 name = "entei-freenet-handle-contract"
 version = "0.1.0"
 dependencies = [
+ "brotli 9.1.1",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2123,6 +2125,7 @@ dependencies = [
 name = "entei-freenet-identity-backup-contract"
 version = "0.1.0"
 dependencies = [
+ "brotli 9.1.1",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2133,6 +2136,7 @@ dependencies = [
 name = "entei-freenet-person-contract"
 version = "0.1.0"
 dependencies = [
+ "brotli 9.1.1",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2143,6 +2147,7 @@ dependencies = [
 name = "entei-freenet-profile-contract"
 version = "0.1.0"
 dependencies = [
+ "brotli 9.1.1",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",

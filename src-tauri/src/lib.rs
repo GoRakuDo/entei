@@ -210,6 +210,7 @@ pub fn run() {
             freenet_identity::freenet_identity_lock,
             freenet_identity::freenet_timeline_sign_post,
             freenet_identity::freenet_timeline_sign_like,
+            freenet_identity::freenet_timeline_sign_delete,
             // Profile contract (docs §10.5): the instance id for any identity
             // (JS has no blake3) and the signer for this device's own profile.
             // `freenet_profile_publish` SIGNS ONLY — the web layer sends the
@@ -269,6 +270,13 @@ pub fn run() {
             // Decode a Board's stored state bytes (`EB1` + brotli JSON, or
             // legacy JSON) to its `{chunks}` JSON text (same brotli reason).
             freenet_node::freenet_timeline_board_state_decode,
+            // Decode the other contracts' stored state bytes (EB1 + brotli
+            // JSON, or legacy JSON) to JSON text for the web layer (same
+            // brotli reason as the timeline decoders).
+            freenet_node::freenet_profile_state_decode,
+            freenet_node::freenet_person_state_decode,
+            freenet_node::freenet_handle_state_decode,
+            freenet_node::freenet_identity_backup_state_decode,
             // Per-day Board contract (the append-only list of chunk labels):
             // instance id for a `YYYY-MM-DD` date, network PUT, and the chunk
             // append (`Update` delta) command.

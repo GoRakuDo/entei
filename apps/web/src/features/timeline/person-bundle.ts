@@ -33,6 +33,7 @@ import {
   type FreenetPost,
 } from './freenet-timeline';
 import { truncateUtf8, utf8Length } from './freenet-limits';
+import { decodeEb1StateBytes } from './freenet-eb1';
 
 /** Contract caps (`crates/entei-freenet-person-contract`), mirrored for fail-closed parsing. */
 export const PERSON_BUNDLE_MAX_HANDLE_BYTES = 64;
@@ -909,7 +910,12 @@ export class PersonBundleClient {
   private readonly transport: FreenetProfileClient;
 
   constructor(options: FreenetProfileClientOptions = {}) {
-    this.transport = new FreenetProfileClient(options);
+    this.transport = new FreenetProfileClient({
+      ...options,
+      decodeState:
+        options.decodeState ??
+        ((bytes) => decodeEb1StateBytes('freenet_person_state_decode', bytes)),
+    });
   }
 
   /** Raw GET outcome (ok:false = failed; ok:true + state:null = unpublished). */

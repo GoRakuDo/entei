@@ -58,6 +58,7 @@ import {
   utf8Length,
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
+import { decodeEb1StateBytes, isEb1State } from './freenet-eb1';
 import {
   isLegacyDerivedUsername,
   isPlaceholderProfileName,
@@ -567,6 +568,8 @@ export type FreenetProfileConnectionFactory = (
 export interface FreenetProfileClientOptions {
   url?: string;
   createConnection?: FreenetProfileConnectionFactory;
+  /** Decode EB1 stored state bytes to JSON bytes (default: profile decoder). */
+  decodeState?: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
 }
 
 const defaultConnectionFactory: FreenetProfileConnectionFactory = (url, handler) =>
@@ -584,6 +587,7 @@ const defaultConnectionFactory: FreenetProfileConnectionFactory = (url, handler)
 export class FreenetProfileClient {
   private readonly url: string;
   private readonly createConnection: FreenetProfileConnectionFactory;
+  private readonly decodeState: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
   private api: FreenetProfileConnection | null = null;
   private pendingSocket: FreenetProfileConnection | null = null;
   private settleOpen: ((opened: boolean) => void) | null = null;
@@ -594,6 +598,9 @@ export class FreenetProfileClient {
   constructor(options: FreenetProfileClientOptions = {}) {
     this.url = options.url ?? '';
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
+    this.decodeState =
+      options.decodeState ??
+      ((bytes) => decodeEb1StateBytes('freenet_profile_state_decode', bytes));
   }
 
   /** True once the socket is open. */
@@ -819,7 +826,12 @@ export class FreenetProfileClient {
     if (state === null || state === undefined || state.length === 0) {
       return { ok: true, state: null };
     }
-    return { ok: true, state };
+    // Stored contract state is `b"EB1"` + brotli JSON; legacy raw JSON parses
+    // locally. An undecodable EB1 state is a failed read, not "unpublished".
+    if (!isEb1State(state)) return { ok: true, state };
+    const decoded = await this.decodeState(state);
+    if (decoded === null) return { ok: false };
+    return { ok: true, state: decoded };
   }
 
   /** Send one JSON payload as a delta update. `false` means the write did not land. */

@@ -6,13 +6,14 @@
 //! need a WASM runtime.
 
 use entei_freenet_person_contract::{
-    base58_decode, base58_encode, base64_decode, base64_encode, hex_encode, identity_id_for_keys,
-    is_canonical_post_id_hex, parent_id_of, person_instance_id, bundle_fields_are_valid,
-    bundle_is_valid, bundle_signing_payload, bundle_update_is_acceptable, BundlePost,
-    EnteiPersonContract, PersonBundleState, PersonLikes, PersonProfile, AUTHOR_DOMAIN,
-    BUNDLE_DOMAIN, MAX_AVATAR_B64_BYTES, MAX_AVATAR_BYTES, MAX_BACKUP_B64_BYTES, MAX_BIO_BYTES,
-    MAX_BUNDLE_BYTES, MAX_DISCORD_ID_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES,
-    MAX_LIKES_PER_SET, MAX_MESSAGE_BYTES, MAX_POSTS, PARAMETERS_LEN, REQUIRED_ALGS,
+    base58_decode, base58_encode, base64_decode, base64_encode, encode_state, hex_encode,
+    identity_id_for_keys, is_canonical_post_id_hex, parent_id_of, parse_person_bundle,
+    person_instance_id, bundle_fields_are_valid, bundle_is_valid, bundle_signing_payload,
+    bundle_update_is_acceptable, BundlePost, EnteiPersonContract, PersonBundleState, PersonLikes,
+    PersonProfile, AUTHOR_DOMAIN, BUNDLE_DOMAIN, COMPRESSED_MAGIC, MAX_AVATAR_B64_BYTES,
+    MAX_AVATAR_BYTES, MAX_BACKUP_B64_BYTES, MAX_BIO_BYTES, MAX_DECOMPRESSED_BYTES,
+    MAX_DISCORD_ID_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES, MAX_LIKES_PER_SET,
+    MAX_MESSAGE_BYTES, MAX_POSTS, MAX_STATE_BYTES, PARAMETERS_LEN, REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::blake3;
@@ -112,6 +113,13 @@ fn parameters(bytes: &[u8]) -> Parameters<'static> {
 
 fn state_of(state: &PersonBundleState) -> State<'static> {
     State::from(serde_json::to_vec(state).expect("state must encode"))
+}
+
+/// Decode a stored/returned state (`EB1` brotli JSON or legacy raw JSON).
+fn decode_state(bytes: &[u8]) -> PersonBundleState {
+    parse_person_bundle(bytes)
+        .expect("state must decode")
+        .expect("state must be present")
 }
 
 fn delta_of(state: &PersonBundleState) -> UpdateData<'static> {
@@ -382,22 +390,20 @@ fn like_and_post_caps_are_enforced() {
 }
 
 #[test]
-fn the_raw_wire_size_cap_is_fail_closed() {
+fn the_stored_state_size_cap_is_fail_closed() {
     let state = bundle(SEED_A, 1);
     let params = params_of(SEED_A);
     let json = serde_json::to_string(&state).expect("state must encode");
-    assert!(json.len() <= MAX_BUNDLE_BYTES);
+    assert!(json.len() <= MAX_STATE_BYTES);
+    assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
     assert_eq!(validate(&state, &params), ValidateResult::Valid);
 
-    // Inject an unknown field that pushes the RAW bytes over the cap. serde
-    // ignores unknown fields, so without the size gate this would still parse
-    // as an otherwise-valid state; the gate must reject it before parsing.
-    let pad = "x".repeat(MAX_BUNDLE_BYTES + 1);
-    let padded = format!("{{\"pad\":\"{}\",{}", pad, &json[1..]);
-    assert!(padded.len() > MAX_BUNDLE_BYTES);
+    // Raw stored bytes over the cap are rejected before parsing.
+    let oversized = vec![b'x'; MAX_STATE_BYTES + 1];
     let result = EnteiPersonContract::validate_state(
         parameters(&params),
-        State::from(padded.clone().into_bytes()),
+        State::from(oversized.clone()),
         RelatedContracts::new(),
     )
     .expect("validate_state must not error");
@@ -407,7 +413,7 @@ fn the_raw_wire_size_cap_is_fail_closed() {
     assert!(update(
         Some(&state),
         &params,
-        vec![UpdateData::Delta(StateDelta::from(padded.into_bytes()))],
+        vec![UpdateData::Delta(StateDelta::from(oversized))],
     )
     .is_err());
 }
@@ -421,7 +427,7 @@ fn the_first_publish_is_accepted() {
     let state = bundle(SEED_A, 1);
     let out = update(None, &params_of(SEED_A), vec![delta_of(&state)])
         .expect("the first publish must be accepted");
-    let parsed: PersonBundleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: PersonBundleState = decode_state(&out);
     assert_eq!(parsed, state);
 }
 
@@ -434,7 +440,7 @@ fn a_strictly_newer_version_replaces_the_whole_state() {
     let second = sign_with(SEED_A, second);
     let out = update(Some(&first), &params_of(SEED_A), vec![delta_of(&second)])
         .expect("a newer version must be accepted");
-    let parsed: PersonBundleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: PersonBundleState = decode_state(&out);
     assert_eq!(parsed, second);
     assert_eq!(parsed.profile.display_name, "Yosia Renamed");
     assert_eq!(parsed.posts.len(), 2);
@@ -461,11 +467,11 @@ fn an_identical_resend_is_accepted_as_a_no_op() {
         vec![delta_of(&current)],
     )
     .expect("an identical resend must be a no-op, not an error");
-    let parsed: PersonBundleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: PersonBundleState = decode_state(&out);
     assert_eq!(parsed, current);
-    // The stored bytes are handed back unchanged.
-    let raw = serde_json::to_vec(&current).expect("state must encode");
-    assert_eq!(out, raw);
+    // The stored bytes are the canonical deterministic EB1 encoding.
+    assert!(out.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(out, encode_state(&current).expect("encode"));
 }
 
 #[test]
@@ -508,7 +514,7 @@ fn a_state_payload_is_accepted_like_a_delta() {
         ))],
     )
     .expect("a full state must be accepted like a delta");
-    let parsed: PersonBundleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: PersonBundleState = decode_state(&out);
     assert_eq!(parsed, next);
 }
 
@@ -517,7 +523,7 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
     let current = bundle(SEED_A, 2);
     let out = update(Some(&current), &params_of(SEED_A), Vec::new())
         .expect("an empty update must not fail");
-    let parsed: PersonBundleState = serde_json::from_slice(&out).expect("state must decode");
+    let parsed: PersonBundleState = decode_state(&out);
     assert_eq!(parsed, current);
 
     let empty_delta = update(
@@ -526,7 +532,7 @@ fn an_empty_update_is_a_no_op_that_keeps_the_stored_bytes() {
         vec![UpdateData::Delta(StateDelta::from(Vec::new()))],
     )
     .expect("an empty delta must not fail");
-    let parsed: PersonBundleState = serde_json::from_slice(&empty_delta).expect("state must decode");
+    let parsed: PersonBundleState = decode_state(&empty_delta);
     assert_eq!(parsed, current);
 
     let untouched = update(None, &params_of(SEED_A), Vec::new()).expect("must not fail");
@@ -587,7 +593,7 @@ fn the_delta_is_the_whole_state_only_when_it_is_newer() {
         StateSummary::from(3u64.to_be_bytes().to_vec()),
     )
     .expect("delta must build");
-    let parsed: PersonBundleState = serde_json::from_slice(newer.as_ref()).expect("delta decodes");
+    let parsed: PersonBundleState = decode_state(newer.as_ref());
     assert_eq!(parsed, state);
 
     for known in [4u64, 5] {
@@ -719,12 +725,12 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let ch = hash.as_bytes();
     assert_eq!(
         hex_encode(ch),
-        "1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5"
+        "8cc78e4f87657ce85e537c86a6d6f861997cefe953cf8e023a0c73f045956b39"
     );
     let params: Vec<u8> = (0u8..32).collect();
     assert_eq!(
         person_instance_id(ch, &params),
-        "2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3"
+        "45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm"
     );
     // A different identity is a different instance: one contract per person.
     assert_ne!(
@@ -851,7 +857,45 @@ fn the_signer_size_check_matches_the_contracts_json_byte_cap() {
     state.profile.avatar = Some(base64_encode(&vec![0x42u8; MAX_AVATAR_BYTES]));
     state.profile.avatar_mime = "image/webp".to_string();
     let encoded = serde_json::to_vec(&state).expect("state must encode");
-    assert!(encoded.len() > MAX_BUNDLE_BYTES);
-    assert!(!bundle_fields_are_valid(&state, &params));
-    assert!(!bundle_is_valid(&sign_with(SEED_A, state), &params));
+    // With the 512 MiB decompressed cap this expanded state is still valid.
+    assert!(encoded.len() <= MAX_DECOMPRESSED_BYTES);
+    assert!(bundle_fields_are_valid(&state, &params));
+    assert!(bundle_is_valid(&sign_with(SEED_A, state), &params));
+}
+
+#[test]
+fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
+    let params = params_of(SEED_A);
+    let current = bundle(SEED_A, 2);
+    let legacy_json = serde_json::to_vec(&current).expect("encode");
+    assert!(!legacy_json.starts_with(COMPRESSED_MAGIC));
+
+    assert_eq!(
+        EnteiPersonContract::validate_state(
+            parameters(&params),
+            State::from(legacy_json.clone()),
+            RelatedContracts::new(),
+        )
+        .expect("validate_state must not error"),
+        ValidateResult::Valid
+    );
+    assert_eq!(decode_state(&legacy_json), current);
+
+    let out = EnteiPersonContract::update_state(
+        parameters(&params),
+        State::from(legacy_json),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    let stored = out.new_state.expect("state present").as_ref().to_vec();
+    assert!(stored.starts_with(COMPRESSED_MAGIC));
+    assert_eq!(decode_state(&stored), current);
+
+    let again = EnteiPersonContract::update_state(
+        parameters(&params),
+        State::from(stored.clone()),
+        Vec::new(),
+    )
+    .expect("no-op update must succeed");
+    assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
 }

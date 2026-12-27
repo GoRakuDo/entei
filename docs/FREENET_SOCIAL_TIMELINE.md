@@ -810,7 +810,7 @@ tests/timeline-*.test.ts(x) tests/profile*.test.ts* tests/onboarding*.test.tsx` 
   （1 バイト増える＝別ハンドル）。2026-12-23 に 64B → **24B** へ変更した（`@yosia_kefasu`
   級の名前を収める上限）。この変更でコントラクトの code hash が変わり、**全ハンドルの
   instance id が変わる**ので、旧コントラクトの claim は新コントラクトでは未 claim 扱いに
-  なる（ピン値は `yosiakefas` → `8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz`）。
+  なる（ピン値は `yosiakefas` → `DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ`）。
 
 **更新ルール**（`handle_update_is_acceptable`、すべて契約 `update_state` が強制）:
 - 未 claim インスタンス → `released: false` の claim で開始（release では開始できない）。
@@ -834,7 +834,7 @@ tests/timeline-*.test.ts(x) tests/profile*.test.ts* tests/onboarding*.test.tsx` 
 | `crates/entei-freenet-handle-contract/wasm/entei_handle_contract.wasm`（新規） | `--release` ビルドの生 WASM（`\0asm` マジック、377,054 B）＋`wasm/README.md`（再ビルド手順・キー回転の注意） |
 | `src-tauri/build.rs` | `embed_freenet_contract(...)` で `entei_handle_contract.wasm` を `OUT_DIR` へコピー＋ cfg `entei_handle_contract_wasm` |
 | `src-tauri/Cargo.toml` | `entei-freenet-handle-contract`（`default-features = false`：`#[contract]` の `#[no_mangle]` 4 シンボル衝突を回避） |
-| `src-tauri/src/freenet_node.rs` | `HANDLE_CONTRACT_WASM` / `HANDLE_INITIAL_STATE`、`handle_contract_id(handle)`（`handle_instance_id` を埋め込みコードハッシュで呼ぶ。非正準は `None`）、`handle_contract_wasm()`。テスト: 生モジュール・**ノードの `from_params_and_code` と一致**・固定値（`yosiakefas` → `8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz`、WASM 再ビルドで更新）、実 executor E2E（PUT→claim(A)→別 owner(B) claim 拒否→A release→再 release 拒否→B claim 可） |
+| `src-tauri/src/freenet_node.rs` | `HANDLE_CONTRACT_WASM` / `HANDLE_INITIAL_STATE`、`handle_contract_id(handle)`（`handle_instance_id` を埋め込みコードハッシュで呼ぶ。非正準は `None`）、`handle_contract_wasm()`。テスト: 生モジュール・**ノードの `from_params_and_code` と一致**・固定値（`yosiakefas` → `DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ`、WASM 再ビルドで更新）、実 executor E2E（PUT→claim(A)→別 owner(B) claim 拒否→A release→再 release 拒否→B claim 可） |
 | `src-tauri/src/freenet_identity.rs` | `sign_handle_with_seed`（claim/release 共通、`handle_is_canonical` + `handle_fields_are_valid` を通してから署名）、`sign_handle_claim_with_seed` / `sign_handle_release_with_seed`、IPC `freenet_handle_instance_id` / `freenet_handle_contract_wasm`（base64）/ `freenet_handle_sign_claim` / `freenet_handle_sign_release`。テスト: 署名が契約の検証を通る、非正準拒否、locked 拒否、instance id 導出、WASM の base64 |
 | `src-tauri/src/lib.rs` | `generate_handler!` に上記 4 コマンドを登録（アプリコマンドは capability エントリ不要。`lib.rs` 176-216 行の注記どおり app ACL manifest を持たないため `COMMANDS`/permissions への追加は**不要**） |
 | `apps/web/src/features/timeline/freenet-handle.ts`（新規） | 純粋ルール（`handleIsCanonical`＝契約と同一、**`canonicalizeHandle`**（正準へ整形：24 バイト切り詰め＋末尾区切り除去、ASCII が何も残らない名前は生成フォールバック `entei_xxxx`）、`parseFreenetHandleState`/`parseFreenetHandleStateBytes`（fail-closed、空/`null` は未 claim）、`handleOwnershipOf`）、フロー（`claimHandleWith` / `releaseHandleWith`、注入ポート）、`FreenetHandleClient`（`FreenetProfileClient` と同じ直列化・fail-soft、**PUT を追加**：`putHandleInstance` は code + handle parameters + 初期状態 `null`）。自 owner の active claim は GET の結果をそのまま `claimed` として返し、署名も書込も行わない（`freenet_handle_already_owned` を trace）。非正準 handle の claim/release は `freenet_handle_claim_skipped` / `freenet_handle_release_skipped` を trace（黙って skip しない） |
@@ -918,7 +918,7 @@ backup は **parameters = 正規化した Discord ユーザーID**（ASCII 数�
 | `crates/entei-freenet-identity-backup-contract/`（新規） | `Cargo.toml` / `freenet.toml` / `initial_state.json`（`null`）/ `src/lib.rs`（`IdentityBackupState`、`discord_id_is_canonical`、`identity_backup_signing_payload` / `identity_backup_state_payload`、`identity_backup_fields_are_valid`、`identity_backup_is_valid`、`identity_backup_update_is_acceptable`、`identity_backup_instance_id`、`#[contract] ContractInterface`）/ `tests/identity_backup.rs`（**24 pass**）/ `wasm/entei_identity_backup_contract.wasm`（`--release`、`\0asm`、375,682 B）/ `wasm/README.md` |
 | `src-tauri/build.rs` | `embed_freenet_contract("entei_identity_backup_contract.wasm", …, "entei_identity_backup_contract_wasm", …)` |
 | `src-tauri/Cargo.toml` | `entei-freenet-identity-backup-contract`（`default-features = false`） |
-| `src-tauri/src/freenet_node.rs` | `IDENTITY_BACKUP_CONTRACT_WASM` / `IDENTITY_BACKUP_INITIAL_STATE`、`identity_backup_contract_id(discord_id)`（非正準は `None`）、`identity_backup_contract_wasm()`。テスト: 生モジュール、ノードの `from_params_and_code` と一致、固定値 `80351110224678912` → **`7gUuPBuiXD5nhAR9L1m7akU2LfAtFK7p7Xfa6Lmg4Vnp`**、実 executor E2E（PUT→publish(A v1)→B 上書き拒否→A v2→v1 replay 拒否） |
+| `src-tauri/src/freenet_node.rs` | `IDENTITY_BACKUP_CONTRACT_WASM` / `IDENTITY_BACKUP_INITIAL_STATE`、`identity_backup_contract_id(discord_id)`（非正準は `None`）、`identity_backup_contract_wasm()`。テスト: 生モジュール、ノードの `from_params_and_code` と一致、固定値 `80351110224678912` → **`CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP`**、実 executor E2E（PUT→publish(A v1)→B 上書き拒否→A v2→v1 replay 拒否） |
 | `src-tauri/src/freenet_identity.rs` | `write_identity_bytes`（既存 `write_identity_file` を共有）、`export_identity_blob`（暗号化済み `identity.json` の生バイトを base64）、`decode_identity_backup` / `import_identity_blob`（base64→identity file→`open_identity`、既存ファイルがあれば上書き拒否）、`sign_identity_backup_with_seed`。IPC: `freenet_identity_backup_instance_id` / `freenet_identity_backup_contract_wasm` (base64) / `freenet_identity_backup_sign` / `freenet_identity_export_backup`（解錠済みのみ） / `freenet_identity_import_backup`（**パスワード付き → raw invoke**、既存ファイル上書き拒否、成功でローカル保存＋解錠）。テスト: 署名が契約検証を通る、非正準 discord id 拒否、locked 拒否、instance id / WASM、export→import 往復（正パスワードで開く・誤パスワード拒否・既存ファイル拒否） |
 | `src-tauri/src/lib.rs` | 上記 5 コマンドを `generate_handler!` に登録（app ACL manifest が無いので capability 追加は不要） |
 | `apps/web/src/features/onboarding/discord-user-id.ts`（新規） | `entei.discord.user-id.v1`（localStorage）。`discordIdIsCanonical`（契約と同一）、`normalizeDiscordUserId`（trim・数字のみ・先頭 0 除去）、`saveDiscordUserId` / `readDiscordUserId` / `clearDiscordUserId` |
@@ -1310,10 +1310,10 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 - 同梱 WASM: `crates/entei-freenet-person-contract/wasm/entei_person_contract.wasm`（`--release`、`\0asm` マジック）
 - `parameters` = 持ち主の 32 バイト identity id（`key_set_id(b"entei identity v1", keys)`）。**単一の固定公開キーは無く、1 identity = 1 instance**（プロフィール契約と同じ導出）。
 - instance id = `base58(BLAKE3(code_hash ‖ parameters))`
-  - code hash (hex): `1cbe12bb5c34652d4a67a4a8a560f93479483078ba8a93712ee7f30689e2c3b5`
+  - code hash (hex): `8cc78e4f87657ce85e537c86a6d6f861997cefe953cf8e023a0c73f045956b39`
   - code hash (base58, params 無し): `2wCWzub9HZvSsnpUcB1GKo8DaNduG4L89Kjbw2UnWAcC`
-  - 固定 instance id（parameters = `0x00..0x1f`）: `2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3`
-  - 固定 instance id（parameters = `0x33` × 32）: `Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa`
+  - 固定 instance id（parameters = `0x00..0x1f`）: `45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm`
+  - 固定 instance id（parameters = `0x33` × 32）: `8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ`
   - `tests/person.rs` の `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め。**WASM 再ビルドで全員の instance id が変わる**。
 - `src-tauri` 配線: `freenet_node.rs` の `person_contract_id`（埋め込み WASM の code hash で導出）、起動時ホスト `host_person_contract`（profile と同じく identity file があれば `null` 初期 state で PUT）、`freenet_identity.rs` の `freenet_person_sign_bundle`（`bundle_fields_are_valid` で上限検証 → `bundle_signing_payload` で署名 → `bundle_is_valid` で自己検証）と `freenet_person_instance_id`。起動時ホストは起動前に identity file が存在する場合しか拾えないため、起動後に identity を作成/解錠したセッション向けに **`freenet_identity_host_contracts`**（起動中ノードの loopback WS API 経由で profile と person の両 instance を冪等に PUT、parameters は identity id）を追加。web の onboarding は create/unlock 後にこれを呼ぶ。
 
@@ -1371,7 +1371,7 @@ State は 1 つの JSON オブジェクト（未 publish は `null` / 空 bytes�
 2. `sig` は canonical `SignatureSet`、`verify_exact(REQUIRED_ALGS, BUNDLE_DOMAIN, payload, sigs)` が成功。
 3. `bundle_version >= 1`。更新は単一 version の単調増加（§10.16.5）。
 4. 上限/形状: `handle<=64B` / `display_name<=64B` / `bio<=360B` / `avatar<=64KiB`（base64 text は `MAX_AVATAR_B64_BYTES`）/ `avatar_mime<=64B`（`avatar` が `None` なら空、`Some` なら `image/webp` | `image/png` | `image/jpeg` のみ）/ `discord_id<=32B`（空可）/ `identity_backup` base64 text <= 8KiB / `likes<=200`（各 64 小文字 hex、**厳密昇順＝ソート済み・重複なし**）/ `posts<=200`（`id` は 64 小文字 hex かつ**一意**、`author` は owner の identity id と一致、`message<=360B`、`parent` は空 or 64 小文字 hex で自己参照不可、`pubkey` は canonical `VerifyingKeySet` かつ author を導出、`sig` は canonical `SignatureSet`、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex。`avatar`/`identity_backup` は base64 が decode 可能かつ非空。
-5. 生 wire バイト、および JSON エンコード後の状態サイズが `MAX_BUNDLE_BYTES`（512 KiB）を超えたら拒否（`validate_state` は Invalid、`update_state` は InvalidDelta）。JSON 長は `bundle_fields_are_valid` でも見るので、signer の事前検査と契約の判定は同じ（エスケープ膨張で食い違わない）。`update_state` は raw payload スライスを借用したまま長さ判定してから parse する。
+5. 保存時（圧縮後）の生バイトが `MAX_STATE_BYTES`（50 MiB）、展開後 JSON が `MAX_DECOMPRESSED_BYTES`（512 MiB、bomb guard）を超えたら拒否（`validate_state` は Invalid、`update_state` は InvalidDelta）。JSON 長は `bundle_fields_are_valid` でも見るので、signer の事前検査と契約の判定は同じ（エスケープ膨張で食い違わない）。`update_state` は raw payload スライスを借用したまま長さ判定してから parse する。保存形式は `b"EB1"` + brotli(JSON)（品質5/lgwin22）で、旧非圧縮 JSON も読める。
 - 上限超過・不正形式はすべて fail-closed（切り詰めない）。`bundle_fields_are_valid` は署名前に上限/owner/JSON 長を検証するための別関数（signer が署名を消費する前に拒否できる）。post 単位の署名検証はしない（箱署名が全投稿内容を認証する）が、post の `pubkey`/`sig` は v3 と同じ canonical hex 検証を行う。
 
 #### 10.16.5 収束（LWW / 全体置換）

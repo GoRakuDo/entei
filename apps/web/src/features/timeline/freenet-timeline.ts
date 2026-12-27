@@ -8,10 +8,13 @@
  * - **Chunk contract** (parameters = a 23-char UTC label): `{ schema_version: 1,
  *   records: [TimelineRecord, ...] }` (signed records, 10 MiB cap, no record
  *   count cap).
- * - A record is `post` | `reply` | `like`:
+ * - A record is `post` | `reply` | `like` | `delete`:
  *   - `post`: top-level, `parent: null`, no `reply_to_copy`;
  *   - `reply`: `parent` = parent record id + inline `reply_to_copy` snapshot;
- *   - `like`: `parent` = target record id, `message: "like"`, no copy.
+ *   - `like`: `parent` = target record id, `message: "like"`, no copy;
+ *   - `delete`: `parent` = deleted record id, `message: "delete"`, no copy.
+ *     Authorized only for the target's author or the embedded owner identity;
+ *     merging drops the target record from the live list (marker stays).
  *
  * Client responsibilities (the deterministic contract has no clock):
  * - top-level `post` records may only be written to TODAY's UTC day;
@@ -344,7 +347,12 @@ export function canPublishTopLevelPost(
 /* New daily record types                                                    */
 /* ------------------------------------------------------------------------ */
 
-export type FreenetRecordKind = 'post' | 'reply' | 'like';
+export type FreenetRecordKind = 'post' | 'reply' | 'like' | 'delete';
+
+/** Embedded app-owner (moderator) identity id; mirrors `OWNER_AUTHOR_ID` in the
+ * timeline contract (same value as the directory contract's ROOT_ADMIN_ID). */
+export const FREENET_OWNER_AUTHOR_ID =
+  '63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr';
 
 export interface FreenetReplyToCopy {
   id: string;
@@ -439,7 +447,14 @@ export function parseFreenetTimelineRecord(
   const sig = typeof raw.sig === 'string' ? raw.sig.trim() : '';
   const createdAt = raw.created_at;
   if (!isCanonicalIdHex(id)) return null;
-  if (kind !== 'post' && kind !== 'reply' && kind !== 'like') return null;
+  if (
+    kind !== 'post' &&
+    kind !== 'reply' &&
+    kind !== 'like' &&
+    kind !== 'delete'
+  ) {
+    return null;
+  }
   if (!nonEmptyWithin(author, FREENET_MAX_AUTHOR_BYTES)) return null;
   if (!nonEmptyWithin(name, FREENET_MAX_NAME_BYTES)) return null;
   if (!nonEmptyWithin(handle, FREENET_MAX_HANDLE_BYTES)) return null;
@@ -476,8 +491,10 @@ export function parseFreenetTimelineRecord(
     if (parent === null || replyToCopy === null || replyToCopy.id !== parent) {
       return null;
     }
-  } else {
+  } else if (kind === 'like') {
     if (parent === null || replyToCopy !== null || message !== 'like') return null;
+  } else {
+    if (parent === null || replyToCopy !== null || message !== 'delete') return null;
   }
   return {
     id,
@@ -728,7 +745,40 @@ function compareRecordsNewestFirst(
   return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
-/** Merge record lists, deduplicating by id; newest first. */
+/** True when `deleteAuthor` may delete a record authored by `targetAuthor`. */
+export function freenetDeleteIsAuthorized(
+  targetAuthor: string,
+  deleteAuthor: string,
+): boolean {
+  return (
+    deleteAuthor === targetAuthor || deleteAuthor === FREENET_OWNER_AUTHOR_ID
+  );
+}
+
+/**
+ * Live view of a record list: records whose id is the `parent` of a `delete`
+ * record signed by an authorized author are removed. `delete` markers stay so
+ * a tombstone keeps propagating to peers (mirror of the contract's merge).
+ */
+export function effectiveFreenetRecords(
+  records: readonly FreenetTimelineRecord[],
+): FreenetTimelineRecord[] {
+  const tombstones = new Map<string, string>();
+  for (const record of records) {
+    if (record.kind !== 'delete' || record.parent === null) continue;
+    tombstones.set(record.parent, record.author);
+  }
+  if (tombstones.size === 0) return [...records];
+  return records.filter((record) => {
+    if (record.kind === 'delete') return true;
+    const deleteAuthor = tombstones.get(record.id);
+    if (deleteAuthor === undefined) return true;
+    return !freenetDeleteIsAuthorized(record.author, deleteAuthor);
+  });
+}
+
+/** Merge record lists, deduplicating by id; newest first. A valid `delete`
+ *  removes its target record entirely (canonical state keeps only markers). */
 export function mergeTimelineRecords(
   current: readonly FreenetTimelineRecord[],
   incoming: readonly FreenetTimelineRecord[],
@@ -741,7 +791,8 @@ export function mergeTimelineRecords(
       if (existing === undefined) byId.set(record.id, record);
     }
   }
-  return [...byId.values()].sort(compareRecordsNewestFirst);
+  const merged = [...byId.values()];
+  return effectiveFreenetRecords(merged).sort(compareRecordsNewestFirst);
 }
 
 export const mergeRemoteRecords = mergeTimelineRecords;
@@ -1587,6 +1638,82 @@ export async function publishTimelineLike(
     ? { record: signed, published: true }
     : { record: signed, published: false, reason: 'publish-failed' };
 }
+
+export interface PublishTimelineDeleteInput {
+  targetId: string;
+  targetCreatedAt?: number;
+  name: string;
+  handle: string;
+  createdAt: number;
+}
+
+export interface PublishTimelineDeleteDeps {
+  client: Pick<FreenetTimelineClient, 'publishRecord'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signRecord: (input: SignTimelineRecordInput) => Promise<FreenetTimelineRecord | null>;
+  queueRecord?: (entry: PendingPublishEntry) => boolean;
+}
+
+export interface PublishTimelineDeleteResult {
+  record: FreenetTimelineRecord | null;
+  published: boolean;
+  queued?: boolean;
+  reason?: string;
+}
+
+/** Sign and append one `delete` marker for `targetId`. */
+export async function publishTimelineDelete(
+  input: PublishTimelineDeleteInput,
+  deps: PublishTimelineDeleteDeps,
+): Promise<PublishTimelineDeleteResult> {
+  if (!isCanonicalIdHex(input.targetId)) {
+    return { record: null, published: false, reason: 'invalid-id' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { record: null, published: false, reason: 'no-identity' };
+  }
+  let signed: FreenetTimelineRecord | null = null;
+  try {
+    signed = await deps.signRecord({
+      kind: 'delete',
+      created_at: input.createdAt,
+      name: input.name,
+      handle: input.handle,
+      message: 'delete',
+      parent: input.targetId,
+      reply_to_copy: null,
+      expectedAuthorId: status.authorId,
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { record: null, published: false, reason: 'sign-failed' };
+  }
+  const day =
+    input.targetCreatedAt !== undefined
+      ? utcDayLabel(input.targetCreatedAt)
+      : utcDayLabel(input.createdAt);
+  if (deps.client === null) {
+    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    return queued
+      ? { record: signed, published: false, queued: true, reason: 'queued' }
+      : { record: signed, published: false, reason: 'offline' };
+  }
+  let published = false;
+  try {
+    published = await deps.client.publishRecord(signed, day);
+  } catch {
+    published = false;
+  }
+  return published
+    ? { record: signed, published: true }
+    : { record: signed, published: false, reason: 'publish-failed' };
+}
+
+/** Short alias requested by the client API (`publishDelete(id)`). */
+export const publishDelete = publishTimelineDelete;
 
 /* ------------------------------------------------------------------------ */
 /* Client                                                                    */

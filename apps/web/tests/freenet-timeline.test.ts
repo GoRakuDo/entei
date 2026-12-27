@@ -40,6 +40,11 @@ import {
   parseFreenetTimelineRecord,
   parseFreenetTimelineStateDetailed,
   parseReplyToCopy,
+  effectiveFreenetRecords,
+  freenetDeleteIsAuthorized,
+  FREENET_OWNER_AUTHOR_ID,
+  publishDelete,
+  publishTimelineDelete,
   publishTimelineLike,
   publishTimelineReply,
   readPendingFreenetPublishes,
@@ -111,6 +116,16 @@ function likeRecord(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelineR
     id: ID('d'),
     kind: 'like',
     message: 'like',
+    parent: ID('a'),
+    ...over,
+  });
+}
+
+function deleteRecord(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelineRecord {
+  return record({
+    id: ID('e'),
+    kind: 'delete',
+    message: 'delete',
     parent: ID('a'),
     ...over,
   });
@@ -304,6 +319,103 @@ describe('merging, likes, replies', () => {
     const remote = repliesByParent([replyRecord({ created_at: 50 })]).get(ID('a')) ?? [];
     const merged = mergeThreadComments(local, remote, { postId: ID('a') });
     expect(merged.map((c) => c.text)).toEqual(['hello', 'mine']);
+  });
+
+  it('parses a delete marker and validates its shape', () => {
+    const good = parseFreenetTimelineRecord(deleteRecord());
+    expect(good?.kind).toBe('delete');
+    expect(good?.parent).toBe(ID('a'));
+    expect(parseFreenetTimelineRecord(deleteRecord({ message: 'bye' }))).toBeNull();
+    expect(parseFreenetTimelineRecord(deleteRecord({ parent: null }))).toBeNull();
+    expect(
+      parseFreenetTimelineRecord(
+        deleteRecord({
+          reply_to_copy: {
+            id: ID('a'),
+            author: AUTHOR,
+            name: 'Yosia',
+            handle: '@yosia',
+            message: 'hello',
+            created_at: 1,
+          },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('delete removes the target record from the merged feed (own author)', () => {
+    const post = record({ id: ID('a'), message: 'secret body' });
+    const other = record({ id: ID('b'), message: 'keep me' });
+    const del = deleteRecord({ parent: ID('a'), author: AUTHOR });
+    const merged = mergeTimelineRecords([post, other], [del]);
+    expect(merged.map((r) => r.id)).toEqual([ID('e'), ID('b')]);
+    expect(merged.some((r) => r.message === 'secret body')).toBe(false);
+    // A delete arriving before its target still hides the target.
+    const mergedReverse = mergeTimelineRecords([del], [post, other]);
+    expect(mergedReverse.some((r) => r.id === ID('a'))).toBe(false);
+    // Raw effective view mirrors the contract.
+    expect(
+      effectiveFreenetRecords([post, other, del]).map((r) => r.id),
+    ).toEqual([ID('b'), ID('e')]);
+  });
+
+  it('a third party cannot delete another author\'s record, the owner can', () => {
+    const post = record({ id: ID('a'), author: AUTHOR, message: 'secret' });
+    const thirdParty = deleteRecord({ parent: ID('a'), author: AUTHOR_B });
+    expect(freenetDeleteIsAuthorized(AUTHOR, AUTHOR_B)).toBe(false);
+    const merged = mergeTimelineRecords([post], [thirdParty]);
+    expect(merged.map((r) => r.id)).toContain(ID('a'));
+    expect(merged.map((r) => r.id)).toContain(ID('e'));
+
+    expect(FREENET_OWNER_AUTHOR_ID).toBe(
+      '63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr',
+    );
+    expect(freenetDeleteIsAuthorized(AUTHOR, FREENET_OWNER_AUTHOR_ID)).toBe(true);
+    const ownerDelete = deleteRecord({
+      parent: ID('a'),
+      author: FREENET_OWNER_AUTHOR_ID,
+    });
+    const ownerMerged = mergeTimelineRecords([post], [ownerDelete]);
+    expect(ownerMerged.map((r) => r.id)).toEqual([ID('e')]);
+    expect(ownerMerged.some((r) => r.message === 'secret')).toBe(false);
+  });
+
+  it('publishDelete signs a delete marker and publishes to the target day', async () => {
+    const published: Array<{ record: FreenetTimelineRecord; day?: string }> = [];
+    const result = await publishDelete(
+      {
+        targetId: ID('a'),
+        targetCreatedAt: Date.UTC(2026, 11, 25, 10, 0, 0),
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: Date.UTC(2026, 11, 26, 10, 0, 0),
+      },
+      {
+        client: {
+          async publishRecord(rec: FreenetTimelineRecord, day?: string) {
+            published.push({ record: rec, day });
+            return true;
+          },
+        } as unknown as Pick<FreenetTimelineClient, 'publishRecord'>,
+        fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+        signRecord: async (input) => {
+          expect(input.kind).toBe('delete');
+          expect(input.message).toBe('delete');
+          expect(input.parent).toBe(ID('a'));
+          return deleteRecord({
+            id: ID('e'),
+            created_at: input.created_at,
+            message: 'delete',
+            parent: ID('a'),
+          });
+        },
+      },
+    );
+    expect(result.published).toBe(true);
+    expect(result.record?.kind).toBe('delete');
+    expect(published).toHaveLength(1);
+    expect(published[0]?.day).toBe('2026-12-25');
+    expect(publishDelete).toBe(publishTimelineDelete);
   });
 
   it('mergeFeedPosts keeps local copy and dedupes own echo', () => {

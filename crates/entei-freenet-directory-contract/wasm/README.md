@@ -41,6 +41,10 @@
 - `parameters` は空のみ許可（非空は validate で Invalid、update で InvalidState）。
 - `version` は単調 LWW（**厳密増加**のみ受理。同値・減少は拒否）。
   何も含まない update は no-op で既存バイト列をそのまま返す。
+- 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
+  決定的圧縮）。旧形式の非圧縮 JSON も読め、更新は常に EB1 を書く（no-op 更新でも
+  legacy state は EB1 に正準化する）。展開後上限は `MAX_DECOMPRESSED_BYTES`（512 MiB、
+  bomb guard）だが、ディレクトリは小さいので保存時上限は 16 KiB のまま。
 - 上限（fail-closed）: state シリアライズ 16 KiB（`MAX_STATE_BYTES`）、
   `admins` 1..=8（`MAX_ADMINS`, 重複拒否, ROOT 必須）、`shards`/`retired` 各 64 件
   （`MAX_TIMELINE_IDS`）、id 文字列は各 128 B（`MAX_ID_BYTES`）以下で base58
@@ -56,8 +60,8 @@
 
 ## キーの導出と固定値
 
-- code hash: `7uaKZpCrgWF8kcdy8x2Fq1pKMuuEYbea7eGJ19ZNv9S8`
-- **root instance id（parameters 空）**: `6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2`
+- code hash: `AhXM1YEahWhsD5QciwW1zKFGs3BiCpap1H45wNZ9v5Bu`
+- **root instance id（parameters 空）**: `4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G`
   - 導出: `base58(BLAKE3(code_hash ‖ parameters))`、parameters は空。
   - Rust 側実装: `crates/entei-freenet-directory-contract/src/lib.rs` の
     `directory_instance_id(code_hash, &[])`。

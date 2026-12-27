@@ -26,8 +26,8 @@
   JSON として解釈、`null` は空 state。サイズ上限は 10MiB）。出力は常に EB1 圧縮。
 - **state の中身**:
   `{"schema_version":1,"records":[...]}`
-  - record = `id / kind(post|reply|like) / author / name / handle / message /
-    created_at / parent / reply_to_copy / pubkey / sig`
+  - record = `id / kind(post|reply|like|delete) / author / name / handle /
+    message / created_at / parent / reply_to_copy / pubkey / sig`
   - `post`: `parent` なし、`reply_to_copy` なし。
   - `reply`: `parent` = 親レコード id（64 lowercase hex）、`reply_to_copy` 必須
     （親のスナップショット `{id, author, name, handle, message, created_at}`）。
@@ -35,10 +35,16 @@
     フィールドは形のみ検証し、親の実物照合はしない。
   - `like`: `parent` = 対象 id、`message` は固定文字列 `"like"`（署名対象）、
     `reply_to_copy` なし。
+  - `delete`: `parent` = 削除対象 id、`message` は固定文字列 `"delete"`、
+    `reply_to_copy` なし。署名者は対象レコードの author か、組み込みの
+    オーナー id `OWNER_AUTHOR_ID`（`63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr`）
+    に限る。merge 時に削除対象レコードは state から除去され（本文は残らない）、
+    削除レコード（マーカー）だけが残る。未知 id・削除済み id への delete は冪等に許可。
   - `id` 導出: 署名対象の全フィールド（kind, author, name, handle, message,
     created_at, parent, reply_to_copy）で作るペイロードを
     `hex(blake3("entei timeline record id v2" ‖ payload))`（64 lowercase hex）。
-    全署名対象フィールドが id にコミットされるので衝突・分岐不可。
+    全署名対象フィールドが id にコミットされるので衝突・分岐不可。`kind` に
+    `delete` が加わり、署名ドメイン・id ドメイン・digest ドメインは v3 に更新された。
 - **署名検証**: 全レコードが `author` の鍵で `RECORD_DOMAIN = b"entei timeline
   record v2"` により署名検証される（署名ペイロードは id を除く全署名対象
   フィールド。id はそのペイロードのハッシュ）。`author = base58(key_set_id(b"entei identity
@@ -74,14 +80,14 @@
 ## 現在のキー
 
 ```
-code hash (hex): e63a8e17c6b0656f4586b52136c2f9e43dd228ce93ff3f7de3eab90c112e0149
+code hash (hex): 7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7
 ```
 
 インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-- parameters `"2026-12-26 00:00:00.000"` → `5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F`
-- parameters `"2026-12-26 00:00:00.001"` → `8Wu9e2xebiepNo9LGAoUVq87gF5ehGokMTFyKTEovxmM`
-- parameters `"2026-12-27 00:00:00.000"` → `Wgs2fYAj2uRpUoePUVBqgysAcSTg9wcZXF22MCx7yKx`
+- parameters `"2026-12-26 00:00:00.000"` → `CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx`
+- parameters `"2026-12-26 00:00:00.001"` → `2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R`
+- parameters `"2026-12-27 00:00:00.000"` → `4GaWG4fhN5ppvx6reyF4Gobd4Kzwm3iPCtxWkBkiDavb`
 
 **retired**（旧世代のキー・publish していない途中ビルドを含む）:
 初回 EB1 圧縮版（`code hash 4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032`、

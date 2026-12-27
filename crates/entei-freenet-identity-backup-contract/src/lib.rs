@@ -100,6 +100,23 @@ pub const MAX_SIG_HEX_BYTES: usize = 512;
 /// chars), so 8 KiB is generous while bounding a hostile peer's allocation.
 pub const MAX_BLOB_B64_BYTES: usize = 8 * 1024;
 
+/// Magic prefix of the compressed stored state: `b"EB1"` + brotli(JSON).
+/// Shared format with the timeline/profile contracts.
+pub const COMPRESSED_MAGIC: &[u8; 3] = b"EB1";
+
+/// Brotli quality used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_QUALITY: u32 = 5;
+
+/// Brotli lgwin used by [`encode_state`] (fixed for deterministic bytes).
+pub const COMPRESSION_LGWIN: u32 = 22;
+
+/// Upper bound on the STORED (compressed) state, in bytes: 50 MiB. Fail-closed
+/// guard on raw stored bytes before parse and on encoded update output.
+pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
+
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 512 MiB (bomb guard only).
+pub const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
 /// One identity backup, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct IdentityBackupState {
@@ -427,35 +444,114 @@ pub fn identity_backup_instance_id(code_hash: &[u8], parameters: &[u8]) -> Strin
     base58_encode(hasher.finalize().as_bytes())
 }
 
-/// Decode identity backup state bytes. Empty bytes and `null` both mean "no
-/// backup has been published yet", which is a valid (empty) state.
+/// Bounded brotli decompression: read at most `limit` bytes; exceeding the
+/// cap or a corrupt stream is an error (fail-closed).
+pub fn brotli_decompress_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, ContractError> {
+    use std::io::Read;
+    let mut decoder = brotli::Decompressor::new(input, 4096);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| ContractError::Deser(format!("brotli decompression failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Return the JSON bytes inside a stored state: `b"EB1"` + brotli(JSON), or
+/// legacy uncompressed JSON. Caps: stored bytes <= [`MAX_STATE_BYTES`],
+/// decompressed JSON <= [`MAX_DECOMPRESSED_BYTES`].
+fn state_json(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, ContractError> {
+    if bytes.starts_with(COMPRESSED_MAGIC) {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "stored state exceeds MAX_STATE_BYTES".into(),
+            ));
+        }
+        let json = brotli_decompress_bounded(
+            &bytes[COMPRESSED_MAGIC.len()..],
+            MAX_DECOMPRESSED_BYTES,
+        )?;
+        if json.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
+            ));
+        }
+        Ok(std::borrow::Cow::Owned(json))
+    } else {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ContractError::Deser(
+                "legacy JSON state exceeds MAX_STATE_BYTES".into(),
+            ));
+        }
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
+/// Encode an identity backup as the stored wire form: `b"EB1"` + brotli(JSON).
+///
+/// Deterministic: same state ⇒ same bytes (fixed quality/window, single
+/// thread, no timestamps). Fails closed if the JSON exceeds
+/// [`MAX_DECOMPRESSED_BYTES`] or the compressed output exceeds
+/// [`MAX_STATE_BYTES`].
+pub fn encode_state(state: &IdentityBackupState) -> Result<Vec<u8>, ContractError> {
+    let json = serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))?;
+    if json.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = COMPRESSION_QUALITY as i32;
+    params.lgwin = COMPRESSION_LGWIN as i32;
+    params.size_hint = json.len();
+    let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 2 + 64);
+    out.extend_from_slice(COMPRESSED_MAGIC);
+    let mut reader: &[u8] = &json;
+    brotli::BrotliCompress(&mut reader, &mut out, &params)
+        .map_err(|e| ContractError::Deser(format!("brotli compression failed: {e}")))?;
+    if out.len() > MAX_STATE_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(out)
+}
+
+/// Decode identity backup state bytes (`b"EB1"` + brotli JSON, or legacy raw
+/// JSON). Empty bytes and `null` both mean "no backup has been published yet",
+/// which is a valid (empty) state.
 pub fn parse_identity_backup(bytes: &[u8]) -> Result<Option<IdentityBackupState>, ContractError> {
     if bytes.is_empty() {
         return Ok(None);
     }
+    let json = state_json(bytes)?;
     let parsed: Option<IdentityBackupState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(parsed)
 }
 
 /// Decode an incoming update payload: a single state object (the normal delta)
-/// or an array of them. `None` for an empty payload.
+/// or an array of them, plain JSON or `EB1` brotli JSON. `None` for an empty
+/// payload.
 #[cfg(feature = "freenet-main-contract")]
 fn parse_candidates(bytes: &[u8]) -> Result<Vec<IdentityBackupState>, ContractError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if let Ok(list) = serde_json::from_slice::<Vec<IdentityBackupState>>(bytes) {
+    let json = state_json(bytes)?;
+    if let Ok(list) = serde_json::from_slice::<Vec<IdentityBackupState>>(&json) {
         return Ok(list);
     }
     let single: Option<IdentityBackupState> =
-        serde_json::from_slice(bytes).map_err(|e| ContractError::Deser(e.to_string()))?;
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(single.into_iter().collect())
-}
-
-#[cfg(feature = "freenet-main-contract")]
-fn encode(state: &IdentityBackupState) -> Result<Vec<u8>, ContractError> {
-    serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))
 }
 
 /// The payload bytes carried by one `UpdateData`, ignoring the variants that
@@ -491,6 +587,9 @@ impl ContractInterface for EnteiIdentityBackupContract {
         if !discord_id_is_canonical(discord_id) {
             return Ok(ValidateResult::Invalid);
         }
+        if state.as_ref().len() > MAX_STATE_BYTES {
+            return Ok(ValidateResult::Invalid);
+        }
         let backup = parse_identity_backup(state.as_ref())?;
         Ok(match backup {
             None => ValidateResult::Valid,
@@ -509,6 +608,9 @@ impl ContractInterface for EnteiIdentityBackupContract {
             return Err(ContractError::InvalidState);
         };
         if !discord_id_is_canonical(discord_id) {
+            return Err(ContractError::InvalidState);
+        }
+        if state.as_ref().len() > MAX_STATE_BYTES {
             return Err(ContractError::InvalidState);
         }
         let current = parse_identity_backup(state.as_ref())?;
@@ -534,8 +636,9 @@ impl ContractInterface for EnteiIdentityBackupContract {
         }
 
         // An update that changed nothing (no data, only empty payloads, or an
-        // identical resend) is a NO-OP: the stored bytes are handed back rather
-        // than re-encoded.
+        // identical resend) is a NO-OP: an already-canonical EB1 state keeps its
+        // stored bytes, while a legacy raw JSON state is canonicalised to EB1
+        // so every replica converges on the same bytes.
         let unchanged = |state: &State<'static>| {
             Ok(UpdateModification::valid(State::from(
                 state.as_ref().to_vec(),
@@ -544,10 +647,14 @@ impl ContractInterface for EnteiIdentityBackupContract {
         let Some(next) = next else {
             return unchanged(&state);
         };
-        if current.as_ref() == Some(&next) {
+        if current.as_ref() == Some(&next) && state.as_ref().starts_with(COMPRESSED_MAGIC) {
             return unchanged(&state);
         }
-        Ok(UpdateModification::valid(State::from(encode(&next)?)))
+        let encoded = encode_state(&next)?;
+        if encoded.len() > MAX_STATE_BYTES {
+            return Err(ContractError::InvalidDelta);
+        }
+        Ok(UpdateModification::valid(State::from(encoded)))
     }
 
     /// Summary = BLAKE3 of the stored state bytes (empty when no backup exists).
@@ -577,7 +684,7 @@ impl ContractInterface for EnteiIdentityBackupContract {
         };
         let known = blake3::hash(state.as_ref()).as_bytes().to_vec();
         if known.as_slice() != summary.as_ref() {
-            return Ok(StateDelta::from(encode(&backup)?));
+            return Ok(StateDelta::from(encode_state(&backup)?));
         }
         Ok(StateDelta::from(vec![]))
     }

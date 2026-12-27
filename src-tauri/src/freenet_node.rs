@@ -1413,7 +1413,7 @@ const DIRECTORY_INITIAL_STATE: &[u8] = b"null";
 
 /// The directory (案内板) contract instance this app hosts. ONE fixed instance
 /// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
-const DIRECTORY_CONTRACT_ID: &str = "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2";
+const DIRECTORY_CONTRACT_ID: &str = "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G";
 
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
@@ -3112,6 +3112,66 @@ pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, Str
         .map_err(|error| format!("timeline board state could not be decoded: {error}"))?;
     serde_json::to_string(&board)
         .map_err(|error| format!("timeline board state encode failed: {error}"))
+}
+
+/// Decode a profile contract's stored state bytes to its JSON text.
+///
+/// The profile stores `b"EB1"` + brotli JSON (legacy uncompressed JSON is
+/// accepted too) and browsers have no brotli decoder. Enforced bounds: the raw
+/// stored bytes must fit the contract's own [`MAX_STATE_BYTES`] (50 MiB) and
+/// the decompressed JSON its [`MAX_DECOMPRESSED_BYTES`] (512 MiB), both checked
+/// inside `parse_profile`. Empty / `null` decode to `null` (unpublished).
+///
+/// [`MAX_STATE_BYTES`]: entei_freenet_profile_contract::MAX_STATE_BYTES
+/// [`MAX_DECOMPRESSED_BYTES`]: entei_freenet_profile_contract::MAX_DECOMPRESSED_BYTES
+#[tauri::command]
+pub fn freenet_profile_state_decode(state: Vec<u8>) -> Result<String, String> {
+    if state.len() > entei_freenet_profile_contract::MAX_STATE_BYTES {
+        return Err("profile state could not be decoded: stored state exceeds MAX_STATE_BYTES".to_string());
+    }
+    let parsed = entei_freenet_profile_contract::parse_profile(&state)
+        .map_err(|error| format!("profile state could not be decoded: {error}"))?;
+    serde_json::to_string(&parsed)
+        .map_err(|error| format!("profile state encode failed: {error}"))
+}
+
+/// Decode a person bundle contract's stored state bytes to its JSON text.
+/// Same EB1/brotli reason and bounds as [`freenet_profile_state_decode`].
+#[tauri::command]
+pub fn freenet_person_state_decode(state: Vec<u8>) -> Result<String, String> {
+    if state.len() > entei_freenet_person_contract::MAX_STATE_BYTES {
+        return Err("person state could not be decoded: stored state exceeds MAX_STATE_BYTES".to_string());
+    }
+    let parsed = entei_freenet_person_contract::parse_person_bundle(&state)
+        .map_err(|error| format!("person state could not be decoded: {error}"))?;
+    serde_json::to_string(&parsed)
+        .map_err(|error| format!("person state encode failed: {error}"))
+}
+
+/// Decode a handle contract's stored state bytes to its JSON text.
+/// Same EB1/brotli reason and bounds as [`freenet_profile_state_decode`].
+#[tauri::command]
+pub fn freenet_handle_state_decode(state: Vec<u8>) -> Result<String, String> {
+    if state.len() > entei_freenet_handle_contract::MAX_STATE_BYTES {
+        return Err("handle state could not be decoded: stored state exceeds MAX_STATE_BYTES".to_string());
+    }
+    let parsed = entei_freenet_handle_contract::parse_handle(&state)
+        .map_err(|error| format!("handle state could not be decoded: {error}"))?;
+    serde_json::to_string(&parsed)
+        .map_err(|error| format!("handle state encode failed: {error}"))
+}
+
+/// Decode an identity backup contract's stored state bytes to its JSON text.
+/// Same EB1/brotli reason and bounds as [`freenet_profile_state_decode`].
+#[tauri::command]
+pub fn freenet_identity_backup_state_decode(state: Vec<u8>) -> Result<String, String> {
+    if state.len() > entei_freenet_identity_backup_contract::MAX_STATE_BYTES {
+        return Err("identity backup state could not be decoded: stored state exceeds MAX_STATE_BYTES".to_string());
+    }
+    let parsed = entei_freenet_identity_backup_contract::parse_identity_backup(&state)
+        .map_err(|error| format!("identity backup state could not be decoded: {error}"))?;
+    serde_json::to_string(&parsed)
+        .map_err(|error| format!("identity backup state encode failed: {error}"))
 }
 
 /// The network PUT for the timeline contract over the loopback client API.
@@ -5562,6 +5622,119 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_person_handle_backup_decode_commands_return_json_for_eb1_and_legacy() {
+        // Every non-timeline contract now stores `b"EB1"` + brotli JSON. The
+        // web layer hands the raw bytes to these commands; legacy raw JSON
+        // still parses, and `null`/empty decode to JSON `null`.
+        let profile = entei_freenet_profile_contract::ProfileState {
+            version: 1,
+            handle: "@yosia".to_string(),
+            display_name: "Yosia".to_string(),
+            bio: String::new(),
+            avatar: None,
+            avatar_mime: String::new(),
+            updated_at: 0,
+            history: Vec::new(),
+            pubkey: String::new(),
+            sig: String::new(),
+        };
+        let eb1 = entei_freenet_profile_contract::encode_state(&profile).expect("encode");
+        assert!(eb1.starts_with(b"EB1"));
+        let decoded = freenet_profile_state_decode(eb1).expect("profile EB1 must decode");
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
+        assert_eq!(parsed["handle"], "@yosia");
+        let legacy = serde_json::to_vec(&profile).expect("legacy JSON");
+        let decoded = freenet_profile_state_decode(legacy).expect("profile legacy must decode");
+        assert!(decoded.contains("@yosia"));
+        assert_eq!(
+            freenet_profile_state_decode(b"null".to_vec()).expect("null must decode"),
+            "null"
+        );
+        assert_eq!(
+            freenet_profile_state_decode(Vec::new()).expect("empty must decode"),
+            "null"
+        );
+        assert!(freenet_profile_state_decode(b"not a state".to_vec()).is_err());
+
+        let handle: entei_freenet_handle_contract::HandleState =
+            serde_json::from_value(serde_json::json!({
+                "handle": "yosiakefas",
+                "owner": "owner",
+                "pubkey": "",
+                "sig": "",
+                "claimed_at": 0,
+                "released": false
+            }))
+            .expect("handle fixture");
+        let eb1 = entei_freenet_handle_contract::encode_state(&handle).expect("encode");
+        let decoded = freenet_handle_state_decode(eb1).expect("handle EB1 must decode");
+        assert!(decoded.contains("yosiakefas"));
+        let legacy = serde_json::to_vec(&handle).expect("legacy JSON");
+        assert!(freenet_handle_state_decode(legacy)
+            .expect("handle legacy must decode")
+            .contains("yosiakefas"));
+        assert_eq!(
+            freenet_handle_state_decode(b"null".to_vec()).expect("null must decode"),
+            "null"
+        );
+
+        let backup: entei_freenet_identity_backup_contract::IdentityBackupState =
+            serde_json::from_value(serde_json::json!({
+                "owner": "owner",
+                "pubkey": "",
+                "sig": "",
+                "blob": "aGVsbG8=",
+                "version": 1,
+                "updated_at": 0
+            }))
+            .expect("backup fixture");
+        let eb1 =
+            entei_freenet_identity_backup_contract::encode_state(&backup).expect("encode");
+        let decoded =
+            freenet_identity_backup_state_decode(eb1).expect("backup EB1 must decode");
+        assert!(decoded.contains("aGVsbG8="));
+        let legacy = serde_json::to_vec(&backup).expect("legacy JSON");
+        assert!(freenet_identity_backup_state_decode(legacy)
+            .expect("backup legacy must decode")
+            .contains("aGVsbG8="));
+        assert_eq!(
+            freenet_identity_backup_state_decode(b"null".to_vec()).expect("null must decode"),
+            "null"
+        );
+
+        let person: entei_freenet_person_contract::PersonBundleState =
+            serde_json::from_value(serde_json::json!({
+                "bundle_version": 1,
+                "updated_at": 0,
+                "handle": "@yosia",
+                "discord_id": "",
+                "identity_backup": null,
+                "profile": {
+                    "display_name": "Yosia",
+                    "bio": "",
+                    "avatar": null,
+                    "avatar_mime": ""
+                },
+                "likes": { "liked_post_ids": [] },
+                "posts": [],
+                "pubkey": "",
+                "sig": ""
+            }))
+            .expect("person fixture");
+        let eb1 = entei_freenet_person_contract::encode_state(&person).expect("encode");
+        let decoded = freenet_person_state_decode(eb1).expect("person EB1 must decode");
+        assert!(decoded.contains("@yosia"));
+        let legacy = serde_json::to_vec(&person).expect("legacy JSON");
+        assert!(freenet_person_state_decode(legacy)
+            .expect("person legacy must decode")
+            .contains("@yosia"));
+        assert_eq!(
+            freenet_person_state_decode(b"null".to_vec()).expect("null must decode"),
+            "null"
+        );
+    }
+
+    #[test]
     fn the_board_state_decode_command_rejects_state_over_the_stored_cap() {
         let cap = entei_freenet_timeline_board_contract::MAX_STATE_BYTES;
         // One byte past the board contract's 10 MiB stored cap is rejected
@@ -5629,15 +5802,15 @@ mod tests {
 
     #[test]
     fn the_chunk_and_board_ids_match_the_contract_pins() {
-        // parameters `"2026-12-26 00:00:00.000"` → `5oysb…` (chunk contract
-        // WASM, code hash `e63a…`); `"2026-12-26"` → `T2AYV…` (board contract
+        // parameters `"2026-12-26 00:00:00.000"` → `CUUo…` (chunk contract
+        // WASM, code hash `7b7d…`); `"2026-12-26"` → `T2AYV…` (board contract
         // WASM, code hash `4469…`). Both are derived from the WASM this binary
         // embeds — a rebuilt artifact changes them and this pin is the reminder
         // that the web layer must follow.
         #[cfg(entei_freenet_contract_wasm)]
         assert_eq!(
             freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
-            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F"
+            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx"
         );
         #[cfg(entei_timeline_board_contract_wasm)]
         assert_eq!(
@@ -5689,7 +5862,7 @@ mod tests {
         );
         assert_eq!(
             derived.to_string(),
-            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
+            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
             "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm does not match \
              the pinned code hash — rebuild it (see that directory's README)"
         );
@@ -5748,7 +5921,7 @@ mod tests {
         // Frozen value: `base58(BLAKE3(code_hash ‖ parameters))` over the
         // committed WASM. It changes only when the profile WASM is rebuilt, and
         // then this pin is the reminder that every profile instance id moved.
-        assert_eq!(derived, "GF876GKnm35PBkYG8u9p3YKYSGHCByHGjVn3vC4GTfYu");
+        assert_eq!(derived, "Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC");
 
         // A different identity is a different instance: that is what makes the
         // contract single-writer per user.
@@ -5882,7 +6055,7 @@ mod tests {
             assert_eq!(node_id.to_string(), derived, "label {label}");
             ids.push(derived);
         }
-        assert_eq!(ids[0], "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F");
+        assert_eq!(ids[0], "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx");
         // Every distinct start time is a distinct contract.
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[0], ids[2]);
@@ -5933,7 +6106,7 @@ mod tests {
             TIMELINE_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
-            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
+            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
         )
         .is_err());
     }
@@ -5963,7 +6136,7 @@ mod tests {
             TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_BOARD_INITIAL_STATE.to_vec(),
-            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
+            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
         )
         .is_err());
     }
@@ -6638,7 +6811,7 @@ mod tests {
     fn puts_a_profile_instance_with_parameters_then_updates_it_and_rejects_a_replay() {
         use freenet::config::ConfigArgs;
         use freenet::local_node::OperationMode;
-        use entei_freenet_profile_contract::{identity_id_for_keys, ProfileState};
+        use entei_freenet_profile_contract::identity_id_for_keys;
 
         const SEED: [u8; 32] = [0x5a; 32];
         let keys = freenet_crypto::SigningKeySet::from_seed(
@@ -6765,20 +6938,26 @@ mod tests {
         // the contract reads as "nothing published yet".
         let empty = empty.expect("GET must succeed");
         assert_eq!(
-            serde_json::from_slice::<Option<ProfileState>>(&empty).expect("state must decode"),
+            entei_freenet_profile_contract::parse_profile(&empty).expect("state must decode"),
             None,
             "an unpublished profile instance must read back as empty, got {empty:?}"
         );
 
         first.expect("the first signed publish must be accepted");
-        let stored_v1: ProfileState =
-            serde_json::from_slice(&after_v1.expect("GET must succeed")).expect("v1 must decode");
+        let stored_v1 = entei_freenet_profile_contract::parse_profile(
+            &after_v1.expect("GET must succeed"),
+        )
+        .expect("v1 must decode")
+        .expect("v1 must be present");
         assert_eq!(stored_v1.version, 1);
         assert_eq!(stored_v1.display_name, "Yosia");
 
         second.expect("a newer version must be accepted");
-        let stored_v2: ProfileState =
-            serde_json::from_slice(&after_v2.expect("GET must succeed")).expect("v2 must decode");
+        let stored_v2 = entei_freenet_profile_contract::parse_profile(
+            &after_v2.expect("GET must succeed"),
+        )
+        .expect("v2 must decode")
+        .expect("v2 must be present");
         assert_eq!(stored_v2.version, 2);
         assert_eq!(stored_v2.display_name, "Yosia Renamed");
 
@@ -6788,9 +6967,11 @@ mod tests {
             "a version 1 replay must be refused, got {replay:?}"
         );
         // …and the stored state is still version 2.
-        let after_replay: ProfileState =
-            serde_json::from_slice(&after_replay.expect("GET must succeed"))
-                .expect("state must decode");
+        let after_replay = entei_freenet_profile_contract::parse_profile(
+            &after_replay.expect("GET must succeed"),
+        )
+        .expect("state must decode")
+        .expect("state must be present");
         assert_eq!(after_replay, v2);
     }
 
@@ -6829,7 +7010,7 @@ mod tests {
         );
         // Frozen value over the committed WASM: it changes only when the handle
         // WASM is rebuilt, and then every handle's instance id moved.
-        assert_eq!(derived, "8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz");
+        assert_eq!(derived, "DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ");
 
         // A different handle is a different instance (that is the uniqueness
         // key), and a non-canonical handle has no instance at all.
@@ -6999,7 +7180,7 @@ mod tests {
         ) = outcome;
 
         let decode = |bytes: Vec<u8>| -> Option<HandleState> {
-            serde_json::from_slice(&bytes).expect("state must decode")
+            entei_freenet_handle_contract::parse_handle(&bytes).expect("state must decode")
         };
 
         let key = put.expect("the parameterised PUT must succeed");
@@ -7078,7 +7259,7 @@ mod tests {
         );
         // Frozen value over the committed WASM: it changes only when the backup
         // WASM is rebuilt, and then every Discord id's instance id moved.
-        assert_eq!(derived, "7gUuPBuiXD5nhAR9L1m7akU2LfAtFK7p7Xfa6Lmg4Vnp");
+        assert_eq!(derived, "CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP");
 
         // A different Discord id is a different instance, and a non-canonical
         // one has no instance at all.
@@ -7234,7 +7415,8 @@ mod tests {
         ) = outcome;
 
         let decode = |bytes: Vec<u8>| -> Option<IdentityBackupState> {
-            serde_json::from_slice(&bytes).expect("state must decode")
+            entei_freenet_identity_backup_contract::parse_identity_backup(&bytes)
+                .expect("state must decode")
         };
 
         let key = put.expect("the parameterised PUT must succeed");
@@ -7315,9 +7497,9 @@ mod tests {
         // Frozen values over the committed WASM (wasm/README.md): they change
         // only when the person WASM is rebuilt, and then every identity's box
         // instance id moved.
-        assert_eq!(derived, "2ehmAhWJxDbfQWqWkmzwugba29X5FxMP5upQ3f7f52Y3");
+        assert_eq!(derived, "45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm");
         let other = person_contract_id(&[0x33u8; IDENTITY_ID_LEN]).expect("bundled");
-        assert_eq!(other, "Bv48zizPpKkmwtSQNmV8kkGfvcabVTcB8VaUhzbdJiRa");
+        assert_eq!(other, "8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ");
         assert_ne!(derived, other);
     }
 
@@ -7536,7 +7718,7 @@ mod tests {
         ) = outcome;
 
         let decode = |bytes: Vec<u8>| -> Option<entei_freenet_person_contract::PersonBundleState> {
-            serde_json::from_slice(&bytes).expect("state must decode")
+            entei_freenet_person_contract::parse_person_bundle(&bytes).expect("state must decode")
         };
 
         let key = put.expect("the parameterised PUT must succeed");
@@ -7791,11 +7973,11 @@ mod tests {
         let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
         assert_eq!(
             entei_freenet_directory_contract::base58_encode(&hash),
-            "7uaKZpCrgWF8kcdy8x2Fq1pKMuuEYbea7eGJ19ZNv9S8"
+            "AhXM1YEahWhsD5QciwW1zKFGs3BiCpap1H45wNZ9v5Bu"
         );
         assert_eq!(
             DIRECTORY_CONTRACT_ID,
-            "6ufSzbvM5yrtUU9Swp8gAwbd3BUk1tuo2pDUQwX5cAf2"
+            "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G"
         );
         assert_eq!(
             directory_contract_id().as_deref(),
