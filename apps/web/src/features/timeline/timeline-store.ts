@@ -657,6 +657,9 @@ export function createTimelinePost(
     avatar: author.avatar,
     message: text,
     createdAt: now,
+    // The daily contract has no comments field; locally created posts are
+    // open for comments by default.
+    commentsEnabled: true,
   };
 }
 
@@ -840,6 +843,9 @@ function dbRowToWebPost(
     avatar: row.authorAvatar,
     message: row.content,
     createdAt: row.createdAt,
+    // The SQLite post table has no comments column; DB-backed local rows are
+    // open for comments by default like every other local post.
+    commentsEnabled: true,
   };
 }
 

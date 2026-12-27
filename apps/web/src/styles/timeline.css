@@ -88,61 +88,6 @@
   align-items: start;
 }
 
-/* Comment opt-in (docs §3.1): vertical rule + icon-only toggle beside the
-   character counter. OFF keeps the muted secondary tone, ON turns the icon
-   gold via --entei-status-locked (same accent as the active sidebar row). */
-.entei-timeline-comment-divider {
-  width: 1px;
-  height: 1rem;
-  flex-shrink: 0;
-  background-color: oklch(1 0 0 / 0.4);
-}
-
-.entei-timeline-comment-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  /* Compact 36px square matching the Publish pill height. */
-  width: 2.25rem;
-  height: 2.25rem;
-  padding: 0;
-  /* Auto inline-end margin absorbs the free space, so the counter, rule and
-     icon stay packed at the start while Publish sits at the end. */
-  margin-inline-end: auto;
-  border: none;
-  border-radius: var(--entei-radius-pill);
-  background-color: transparent;
-  color: var(--entei-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--entei-duration-fast) var(--entei-ease-productive),
-    color var(--entei-duration-fast) var(--entei-ease-productive);
-}
-
-.entei-timeline-comment-toggle svg {
-  width: 0.875rem;
-  height: 0.875rem;
-  flex-shrink: 0;
-}
-
-@media (hover: hover) and (min-width: 768px) {
-  .entei-timeline-comment-toggle:hover {
-    background-color: var(--entei-btn-color);
-  }
-
-  .entei-timeline-comment-toggle[aria-pressed='false']:hover {
-    color: var(--entei-text);
-  }
-}
-
-.entei-timeline-comment-toggle:active {
-  color: var(--entei-accent-light);
-}
-
-.entei-timeline-comment-toggle[aria-pressed='true'] {
-  color: var(--entei-status-locked);
-}
-
 /* Rounded-hexagon avatar frame (pointy-top, per approved mockup). The avatar is
    always exactly one grid track wide; the contour itself (inline clipPath + img
    cover) comes from the shared `ui/hex-avatar` / `.entei-hex-avatar` in
@@ -208,9 +153,10 @@
   padding: var(--entei-space-8) var(--entei-space-12);
 }
 
-/* The counter sits at the start; the free-space push to the end moved to the
-   comment toggle's auto inline-end margin beside it. */
+/* The counter sits at the start; the auto inline-end margin pushes Publish to
+   the end of the addon row. */
 .entei-timeline-input-group-text {
+  margin-inline-end: auto;
   color: var(--entei-text-muted);
   font-size: 0.8125rem;
   line-height: 1.25;

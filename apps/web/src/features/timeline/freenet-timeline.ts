@@ -761,8 +761,8 @@ export function freenetRecordToTimelinePost(
     message: record.message,
     createdAt: record.created_at,
     ...(record.parent !== null ? { parentId: record.parent } : {}),
-    // The daily record contract has no comment opt-in field; comments stay
-    // open by default (a post without an explicit `comments_enabled:false`).
+    // The daily record contract has no comments field, so comments are
+    // always open.
     commentsEnabled: true,
     wireHandle: record.handle,
     sig: record.sig,
@@ -1653,8 +1653,6 @@ export class FreenetTimelineClient {
   private disposed = false;
   /** record id → { day, chunk label } learned by reading/publishing. */
   private readonly recordChunk = new Map<string, { day: string; label: string }>();
-  /** Known records by id (used to resolve reply/like target day). */
-  private readonly knownRecords = new Map<string, FreenetTimelineRecord>();
 
   constructor(options: FreenetTimelineClientOptions = {}) {
     this.url = options.url ?? '';
@@ -1765,7 +1763,6 @@ export class FreenetTimelineClient {
 
   private emit(records: readonly FreenetTimelineRecord[]): void {
     if (records.length === 0) return;
-    for (const record of records) this.knownRecords.set(record.id, record);
     this.listener?.(records);
   }
 
@@ -1965,7 +1962,6 @@ export class FreenetTimelineClient {
         if (chunk.kind === 'empty') continue;
         for (const record of chunk.records) {
           this.recordChunk.set(record.id, { day, label });
-          this.knownRecords.set(record.id, record);
           collected.push(record);
         }
       }
@@ -1975,13 +1971,21 @@ export class FreenetTimelineClient {
       schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
       records,
     };
+    const hadFailure = anyInvalid || anyError;
+    // Partial success: when at least one day/chunk produced records, emit them
+    // instead of aborting the whole read because another day failed. Failures
+    // are still never reported as an empty success (no records → invalid or
+    // error), and the write path keeps its own fail-closed reads.
+    const partial = hadFailure && records.length > 0;
     trace('home', 'freenet_ws_get', {
-      ok: !anyInvalid && !anyError,
+      ok: !hadFailure || partial,
+      partial,
       ms: Date.now() - startedAt,
       records: records.length,
       chunks: chunksRead,
       days: days.length,
     });
+    if (partial) return { kind: 'ok', state };
     if (anyInvalid) return { kind: 'invalid', state: EMPTY_STATE() };
     if (anyError) return { kind: 'error', state: EMPTY_STATE() };
     return {
@@ -2414,7 +2418,6 @@ export class FreenetTimelineClient {
       return { ok: false, reason: 'not persisted' };
     }
     this.recordChunk.set(record.id, { day, label: target });
-    this.knownRecords.set(record.id, record);
     return { ok: true, day, chunk: target, saved: result.saved };
   }
 

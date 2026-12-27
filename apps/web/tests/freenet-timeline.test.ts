@@ -206,7 +206,7 @@ describe('state + board parsing', () => {
     ).toBe('invalid');
   });
 
-  it('parses board state {chunks} and rejects non-increasing or wrong-day labels', () => {
+  it('parses board state {chunks} and rejects duplicate or wrong-day labels', () => {
     const bytes = encode({
       chunks: ['2026-12-26 00:00:00.000', '2026-12-26 13:45:01.123'],
     });
@@ -750,6 +750,34 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     expect(state.records.map((r) => r.id).sort()).toEqual(
       [ID('1'), ID('2')].sort(),
     );
+  });
+
+  it('partial success: emits records from ok days when another day is invalid', async () => {
+    const today = '2026-12-26';
+    const yesterday = '2026-12-25';
+    const label = `${today} 00:00:00.000`;
+    const boards = new Map([
+      [today, { chunks: [label] }],
+      [yesterday, { chunks: ['not-a-chunk-label'] }],
+    ]);
+    const chunks = new Map([
+      [label, [record({ id: ID('a'), created_at: NOW - 1_000 })]],
+    ]);
+    const { client } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    const result = await client.loadFullStateDetailed();
+    expect(result.kind).toBe('ok');
+    expect(result.state.records.map((r) => r.id)).toEqual([ID('a')]);
+  });
+
+  it('does not report a failed read with no ok records as empty success', async () => {
+    const boards = new Map([
+      ['2026-12-26', { chunks: [] }],
+      ['2026-12-25', { chunks: ['not-a-chunk-label'] }],
+    ]);
+    const { client } = makeHarness({ now: NOW, boards });
+    await client.connect();
+    expect((await client.loadFullStateDetailed()).kind).toBe('invalid');
   });
 
   it('write path treats an unhosted Board read error as empty and creates the first chunk', async () => {

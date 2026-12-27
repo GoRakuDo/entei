@@ -457,10 +457,6 @@ export default function TimelineFeed({
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const [draft, setDraft] = useState('');
-  // Per-post comment opt-in while composing (docs FREENET_ACTIVITY_AND_DECAY
-  // §3.1). Default OFF and never persisted: every post starts closed. The
-  // toggle resets to OFF after the post is sent.
-  const [commentsOptIn, setCommentsOptIn] = useState(false);
   const [now, setNow] = useState<number | null>(null);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_POSTS);
   const [pullDistance, setPullDistance] = useState(0);
@@ -1272,9 +1268,9 @@ export default function TimelineFeed({
     selectedPost === null ? null : postDisplay(selectedPost, profiles);
   const canReply = clampTimelineComment(replyDraft).length > 0;
   const isDetail = selectedPost !== null;
-  // Per-post comment opt-in (docs §3): a post without `commentsEnabled: true`
-  // (old posts, wire omissions, local defaults) is closed for new replies.
-  const selectedCommentsOpen = selectedPost?.commentsEnabled === true;
+  // Comments are open by default and closed only when a post explicitly
+  // carries `commentsEnabled: false`.
+  const selectedCommentsOpen = selectedPost?.commentsEnabled !== false;
   // Computed once for the thread view, exactly like a feed row: the label
   // feeds both the aria-label and the badge, and an empty label hides the
   // badge so the pill never shows a dangling "0".
@@ -1657,23 +1653,18 @@ export default function TimelineFeed({
         void (async () => {
           const created = await createPostDb(draft, postAuthor);
           if (created === null) return;
-          // Carried in-memory onto the row and into the signature: the SQLite
-          // post table has no comments_enabled column, so the local row holds
-          // the flag while this session lives and the wire post carries it.
-          const post: TimelinePost =
-            commentsOptIn === true ? { ...created, commentsEnabled: true } : created;
+          const post: TimelinePost = { ...created, commentsEnabled: true };
           setLocalPosts((current) => mergePostsById([post], current));
           pendingSnapshotRef.current = null;
           pendingLikesRef.current = [];
           setPendingCount(0);
           setDraft('');
-          setCommentsOptIn(false);
           setVisibleCount((count) => count + 1);
           trace('home', 'post_publish', {
             postId: post.id,
             length: post.message.length,
             author: post.authorName,
-            commentsEnabled: post.commentsEnabled === true,
+            commentsEnabled: post.commentsEnabled !== false,
             totalPosts: localPostsRef.current.length + 1,
           });
           publishToFreenet(post);
@@ -1682,8 +1673,7 @@ export default function TimelineFeed({
       }
       const created = createTimelinePost(draft, postAuthor);
       if (created === null) return;
-      const post: TimelinePost =
-        commentsOptIn === true ? { ...created, commentsEnabled: true } : created;
+      const post: TimelinePost = { ...created, commentsEnabled: true };
       // Fold in whatever the store holds (a cross-tab write parked behind the
       // pill, a like from another tab) so publishing never clobbers it.
       const state = readTimelineState();
@@ -1700,7 +1690,6 @@ export default function TimelineFeed({
       pendingLikesRef.current = [];
       setPendingCount(0);
       setDraft('');
-      setCommentsOptIn(false);
       // Keep every already-visible post on screen: the new one adds a row at
       // the top of the page window.
       setVisibleCount((count) => count + 1);
@@ -1708,12 +1697,12 @@ export default function TimelineFeed({
         postId: post.id,
         length: post.message.length,
         author: post.authorName,
-        commentsEnabled: post.commentsEnabled === true,
+        commentsEnabled: post.commentsEnabled !== false,
         totalPosts: next.length,
       });
       publishToFreenet(post);
     },
-    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet, commentsOptIn],
+    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet],
   );
 
   /**
@@ -2012,9 +2001,8 @@ export default function TimelineFeed({
       if (author === null || selectedPostId === null || selectedPost === null) {
         return;
       }
-      // Comments are per-post opt-in (docs §3): a closed post must not accept a
-      // reply through any path, not just the hidden form.
-      if (selectedPost.commentsEnabled !== true) return;
+      // Comments are open by default; only an explicit `false` closes a post.
+      if (selectedPost.commentsEnabled === false) return;
       const replyAuthor = storableAuthor(author);
       const parentCanonicalId = canonicalIdFor(selectedPostId);
       if (isTauri()) {
@@ -2504,27 +2492,6 @@ export default function TimelineFeed({
                   >
                     {utf8Length(draft)}/{TIMELINE_POST_MAX_BYTES}
                   </span>
-                  {/* Comment opt-in (docs §3.1): icon-only toggle next to the
-                      counter, separated by a vertical rule. Default OFF, resets
-                      to OFF after sending, and is never persisted. */}
-                  <span
-                    className="entei-timeline-comment-divider"
-                    aria-hidden="true"
-                  />
-                  <button
-                    type="button"
-                    className="entei-timeline-comment-toggle"
-                    aria-pressed={commentsOptIn}
-                    aria-label={
-                      commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff
-                    }
-                    title={
-                      commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff
-                    }
-                    onClick={() => setCommentsOptIn((value) => !value)}
-                  >
-                    <MessageSquare size={14} aria-hidden="true" />
-                  </button>
                   <button
                     type="submit"
                     className="entei-timeline-publish"
@@ -2569,10 +2536,9 @@ export default function TimelineFeed({
                 replyCountByPost.get(post.id) ?? 0,
               );
               const likeCountLabel = formatMetricCount(likeCount);
-              // Per-post comment opt-in: closed posts still open the read-only
-              // thread and keep their existing comment count, with a hint that
-              // new comments are off (docs §3).
-              const commentsClosed = post.commentsEnabled !== true;
+              // Closed posts still open the read-only thread and keep their
+              // existing comment count, with a hint that new comments are off.
+              const commentsClosed = post.commentsEnabled === false;
               return (
                 <li
                   className="entei-timeline-post"

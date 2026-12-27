@@ -788,10 +788,6 @@ export interface Dictionary {
     replySubmitAriaLabel: string;
     /** Shown when a post has no replies yet. */
     noComments: string;
-    /** Composer comment opt-in toggle, ON label (comments will be open). */
-    commentsOptInOn: string;
-    /** Composer comment opt-in toggle, OFF label (default state). */
-    commentsOptInOff: string;
     /** Detail view notice when the post is closed for new comments. */
     commentsClosedNotice: string;
   };

@@ -1310,6 +1310,8 @@ describe('TimelineFeed — daily like records and remote replies', () => {
 
     fireEvent.click(screen.getByText('リモート投稿'));
     expect(await screen.findByText('リモート返信')).toBeTruthy();
+    // Daily-contract records have no comments field: remote threads stay open.
+    expect(screen.getByPlaceholderText('Balas dengan pos')).toBeTruthy();
   });
 
   it('counts remote replies on the feed card comment action', async () => {
@@ -1325,35 +1327,12 @@ describe('TimelineFeed — daily like records and remote replies', () => {
   });
 });
 
-describe('TimelineFeed — comment opt-in (docs FREENET_ACTIVITY_AND_DECAY §3)', () => {
-  it('defaults OFF, toggles ON, sends commentsEnabled and resets to OFF', async () => {
+describe('TimelineFeed — comments open by default (docs FREENET_ACTIVITY_AND_DECAY §3)', () => {
+  it('has no comment toggle and creates posts with comments enabled by default', async () => {
     renderFeed();
     await screen.findAllByRole('listitem');
-
-    const toggle = screen.getByRole('button', { name: 'Komentar ditutup' });
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
-    // Icon-only: no text label, the state lives in aria-pressed/title.
-    expect(toggle.textContent).toBe('');
-    expect(toggle.querySelector('svg')).not.toBeNull();
-    expect(toggle.getAttribute('title')).toBe('Komentar ditutup');
-    expect(toggle.className).toContain('entei-timeline-comment-toggle');
-    // The vertical rule separates the counter from the icon button.
-    const addon = toggle.closest('.entei-timeline-input-group-addon');
-    expect(addon).not.toBeNull();
-    expect(
-      addon!.querySelector('.entei-timeline-comment-divider'),
-    ).not.toBeNull();
-    // The pill under the input is gone.
-    expect(document.querySelector('.entei-timeline-composer-options')).toBeNull();
-
-    fireEvent.click(toggle);
-    const open = screen.getByRole('button', {
-      name: 'Komentar dibuka (silakan berkomentar!)',
-    });
-    expect(open.getAttribute('aria-pressed')).toBe('true');
-    expect(open.getAttribute('title')).toBe(
-      'Komentar dibuka (silakan berkomentar!)',
-    );
+    expect(document.querySelector('.entei-timeline-comment-toggle')).toBeNull();
+    expect(document.querySelector('.entei-timeline-comment-divider')).toBeNull();
 
     fireEvent.change(
       screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
@@ -1365,24 +1344,14 @@ describe('TimelineFeed — comment opt-in (docs FREENET_ACTIVITY_AND_DECAY §3)'
       expect(readTimelineState().posts).toHaveLength(1);
     });
     expect(readTimelineState().posts[0]!.commentsEnabled).toBe(true);
-    // The toggle resets to OFF after sending (never persisted).
-    const reset = screen.getByRole('button', { name: 'Komentar ditutup' });
-    expect(reset.getAttribute('aria-pressed')).toBe('false');
-    expect(reset.textContent).toBe('');
   });
 
-  it('records commentsEnabled=false (closed) when the toggle is left OFF', async () => {
+  it('opens the reply composer on a post without an explicit commentsEnabled field', async () => {
     renderFeed();
     await screen.findAllByRole('listitem');
-    fireEvent.change(
-      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
-      { target: { value: '閉じたままの投稿' } },
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Terbitkan pos' }));
-    await waitFor(() => {
-      expect(readTimelineState().posts).toHaveLength(1);
-    });
-    expect(readTimelineState().posts[0]!.commentsEnabled).toBeUndefined();
+    // The seeded local posts carry no closed flag, so their threads are open.
+    fireEvent.click(screen.getByText(TIMELINE_SEED_POSTS[0]!.message));
+    expect(await screen.findByPlaceholderText('Balas dengan pos')).toBeTruthy();
   });
 
   it('hides the reply composer on a closed post but keeps existing comments read-only', async () => {
