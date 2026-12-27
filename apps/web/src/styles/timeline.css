@@ -439,7 +439,7 @@
  * never an opaque grey block. Dividers use the same muted token so the
  * skeleton reads as part of the feed, not a separate surface. */
 .entei-timeline-skeleton {
-  --entei-timeline-skeleton-avatar: 3.5rem; /* 56px, per the approved mockup */
+  --entei-timeline-skeleton-avatar: 3rem; /* 48px */
   --entei-timeline-skeleton-base: color-mix(
     in oklch,
     var(--entei-text-muted) 22%,
@@ -460,11 +460,20 @@
   flex-direction: column;
 }
 
-/* Top divider once, then one bottom divider per block (never a doubled rule). */
+/* One bottom divider per block (never a doubled rule). The composer already
+   paints the top rule for the feed; the thread view has none above it. */
 .entei-timeline-skeleton-list,
 .entei-timeline-skeleton-comments {
   display: flex;
   flex-direction: column;
+}
+
+/* Same bottom clearance as the real feed so the last block clears the dock. */
+.entei-timeline-skeleton-list {
+  padding-bottom: calc(var(--entei-space-32) + var(--entei-dock-height));
+}
+
+.entei-timeline-skeleton-comments {
   border-top: 1px solid var(--entei-timeline-skeleton-divider);
 }
 

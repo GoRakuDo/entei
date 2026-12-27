@@ -192,6 +192,9 @@ function storableAuthor(author: LocalAuthor): LocalAuthor {
 
 /** Posts rendered before the user scrolls (the feed grows from here). */
 export const INITIAL_VISIBLE_POSTS = 5;
+// Upper bound on how long the feed skeleton waits for the first remote read
+// before falling back to whatever is on screen (a silent node stalls it).
+const FIRST_REMOTE_READ_TIMEOUT_MS = 8000;
 
 /** Posts appended each time the scroll sentinel is reached. */
 export const LOAD_MORE_STEP = 5;
@@ -499,9 +502,13 @@ export default function TimelineFeed({
   // real list (or the empty end label) the moment both settle.
   const [localLoaded, setLocalLoaded] = useState(false);
   const [remoteFirstReadSettled, setRemoteFirstReadSettled] = useState(false);
-  // First load in progress: local DB read and the first Freenet read have not
-  // both settled yet. Drives both the feed skeleton and the thread skeleton.
-  const firstLoadPending = !(localLoaded && remoteFirstReadSettled);
+  // First load in progress: the local store read has not settled yet, or it
+  // came back empty and the first Freenet read is still in flight. When the
+  // cache already holds posts we show them at once — no skeleton, no waiting
+  // on the network.
+  const firstLoadPending =
+    !localLoaded || (localPosts.length === 0 && !remoteFirstReadSettled);
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
@@ -934,6 +941,9 @@ export default function TimelineFeed({
   const adoptRemoteRecords = useCallback(
     (incoming: readonly FreenetTimelineRecord[]) => {
       if (incoming.length === 0) return;
+      // Records just arrived from a peer: drop the skeleton now rather than
+      // waiting for the whole multi-day read to finish.
+      setRemoteFirstReadSettled(true);
       setRemoteRecords((current) => mergeRemoteRecords(current, incoming));
       const authorIds: string[] = [];
       for (const record of incoming) {
@@ -1066,10 +1076,17 @@ export default function TimelineFeed({
     // arrived, the node is offline, or the connect timed out). Failures also
     // count as settled: the feed must never stay on the skeleton forever.
     let disposed = false;
+    setRemoteFirstReadSettled(false);
+    // A silent node can stall the first read for a long time: bound the
+    // skeleton so an empty store never sits on it forever.
+    const settleTimer = window.setTimeout(() => {
+      if (!disposed) setRemoteFirstReadSettled(true);
+    }, FIRST_REMOTE_READ_TIMEOUT_MS);
     void client
       .subscribe(adoptRemoteRecords)
       .catch(() => false)
       .then(() => {
+        window.clearTimeout(settleTimer);
         if (!disposed) setRemoteFirstReadSettled(true);
       });
     return () => {
@@ -1247,6 +1264,10 @@ export default function TimelineFeed({
     () => (selectedPost === null ? [] : threadCommentsFor(selectedPost)),
     [selectedPost, threadCommentsFor],
   );
+  // Same rule for the thread: cached replies show at once; only an empty
+  // thread waits for the first remote read (then swaps the skeleton out).
+  const threadFirstLoadPending =
+    !localLoaded || (thread.length === 0 && !remoteFirstReadSettled);
   // Comment counts for the visible feed cards, derived once per render.
   const replyCountByPost = useMemo(() => {
     const counts = new Map<string, number>();
@@ -2403,7 +2424,7 @@ export default function TimelineFeed({
             </p>
           )}
 
-          {firstLoadPending ? (
+          {threadFirstLoadPending ? (
             <TimelineThreadSkeleton statusLabel={t.loading} />
           ) : thread.length > 0 ? (
             <ul className="entei-timeline-comments" role="list">

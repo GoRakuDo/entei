@@ -1534,8 +1534,29 @@ describe('TimelineFeed — loading skeleton', () => {
 
   it('shows comment skeleton rows in the post detail thread while it loads', async () => {
     const remote = stubPendingSubscribe();
+    // A post with no local replies: its thread can only come from Freenet, so
+    // it must hold the skeleton until the first remote read settles.
+    localStorage.setItem(
+      TIMELINE_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        posts: [
+          {
+            id: 'quiet-1',
+            authorName: 'Kitsune-A9K2',
+            authorHandle: '@kitsune_a9k2',
+            avatar: '/avatars/3.webp',
+            message: '返信のない投稿',
+            createdAt: Date.now(),
+            commentsEnabled: true,
+          },
+        ],
+        likedIds: [],
+        comments: [],
+      }),
+    );
     window.history.replaceState(
-      { index: 1, enteiTimelinePost: 'seed-1' },
+      { index: 1, enteiTimelinePost: 'quiet-1' },
       '',
     );
     const { container } = renderFeed();
