@@ -592,6 +592,7 @@ export default function TimelineFeed({
   const pendingSnapshotRef = useRef<TimelinePost[] | null>(null);
   const pendingLikesRef = useRef<string[]>([]);
   const localPostsRef = useRef<TimelinePost[]>([]);
+  const commentsRef = useRef<TimelineComment[]>([]);
   // Touch tracking lives in refs: the native listeners must see the current
   // values without being re-bound on every pointer move.
   const pullStartYRef = useRef<number | null>(null);
@@ -786,6 +787,7 @@ export default function TimelineFeed({
 
   useEffect(() => {
     localPostsRef.current = localPosts;
+    commentsRef.current = comments;
   }, [localPosts]);
   useEffect(() => {
     deletedIdsRef.current = deletedIds;
@@ -2119,9 +2121,25 @@ export default function TimelineFeed({
         ids: entry.ids,
         canonicalId: entry.canonicalId,
       });
-      // Local-only row: the local tombstone is the whole deletion.
+      // Local-only row: nothing to publish, so also drop it from the persisted
+      // local store (a tombstone alone would vanish with the storage quota or
+      // a cleared cache and the row would come back on reload).
       const targetId = entry.canonicalId;
-      if (targetId === null) return;
+      if (targetId === null) {
+        setLocalPosts((current) => {
+          const next = current.filter((p) => !tombstone.includes(p.id));
+          if (next.length === current.length) return current;
+          persist(next, likedIdsRef.current, commentsRef.current);
+          return next;
+        });
+        setComments((current) => {
+          const next = current.filter((c) => !tombstone.includes(c.id));
+          if (next.length === current.length) return current;
+          persist(localPostsRef.current, likedIdsRef.current, next);
+          return next;
+        });
+        return;
+      }
 
       const handle = author?.handle.trim() || '@unknown';
       const name = author?.name.trim() || handle;
@@ -2206,10 +2224,12 @@ export default function TimelineFeed({
             ? [comment.id, canonical]
             : [comment.id],
         canonicalId: canonical,
-        targetCreatedAt: comment.createdAt,
+        // Replies are stored on the PARENT post's UTC day (same rule as
+        // publishTimelineReply), so the delete marker must target that day.
+        targetCreatedAt: selectedPost?.createdAt ?? comment.createdAt,
       });
     },
-    [canonicalIdFor, deleteTimelineEntry],
+    [canonicalIdFor, deleteTimelineEntry, selectedPost],
   );
 
   // Note: replies live in the post detail view — the feed's "Comment" button

@@ -1907,6 +1907,22 @@ describe('TimelineFeed — owner-only delete menu', () => {
     );
   });
 
+  it('opens the delete menu without opening the post detail', async () => {
+    makeOwner();
+    stubRemote([remotePost]);
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const row = postText.closest('li') as HTMLElement;
+    const trigger = await within(row).findByRole('button', {
+      name: 'Opsi postingan',
+    });
+    // Radix opens on pointerdown; a real click on top of that must not bubble
+    // into the row's open-detail handler.
+    await openDeleteMenu(trigger);
+    fireEvent.click(trigger);
+    expect(document.querySelector('.entei-timeline-detail-post')).toBeNull();
+  });
+
   it('restores a reply and raises an error toast when its delete publish fails', async () => {
     makeOwner();
     unlockOwnerIdentity();
