@@ -131,10 +131,10 @@ pub const COMPRESSION_LGWIN: u32 = 22;
 /// by this whole-state byte limit, fail-closed.
 pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
 
-/// Upper bound on the DECOMPRESSED JSON, in bytes: 512 MiB (bomb guard only:
-/// the user said uncompressed state may be large). Enforced while decompressing
-/// so a brotli bomb is rejected before it can allocate more.
-pub const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 128 MiB (bomb guard only).
+/// Enforced while decompressing so a brotli bomb is rejected before it can
+/// allocate more, and keeps the worst case under the wasmtime 256 MiB ceiling.
+pub const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
 /// Allocation-free size probe for the canonical JSON encoding: counts bytes
 /// through `serde_json::to_writer` and aborts as soon as the limit is crossed.

@@ -114,8 +114,9 @@ pub const COMPRESSION_LGWIN: u32 = 22;
 /// guard on raw stored bytes before parse and on encoded update output.
 pub const MAX_STATE_BYTES: usize = 50 * 1024 * 1024;
 
-/// Upper bound on the DECOMPRESSED JSON, in bytes: 512 MiB (bomb guard only).
-pub const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 128 MiB (bomb guard only;
+/// keeps the worst case under the wasmtime 256 MiB memory ceiling).
+pub const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
 /// One identity backup, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -1303,6 +1303,18 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 /// parameter, so they cannot share the old id; the day→chunk index is the
 /// per-day Board contract.
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
+    // EB2-block generation before the delete-semantics / shared-budget review
+    // fixes: the old `"2026-12-26 00:00:00.000"` / `"...001"` /
+    // `"2026-12-27 00:00:00.000"` instances.
+    "88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q",
+    "Gn4oaGnZFPCb12neRJHXqGmgDAKp16BjeBLZ4D94urd",
+    "FJCCaZ1jkYXGuJPh3t1wcRhX7fbwS8gminHqiqwunp6X",
+    // EB1-compressed chunk contract generation (before EB2 blocks): the old
+    // `"2026-12-26 00:00:00.000"` / `"...001"` / `"2026-12-27 00:00:00.000"`
+    // instances. Read-only migration sources like every other retired id.
+    "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+    "2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R",
+    "4GaWG4fhN5ppvx6reyF4Gobd4Kzwm3iPCtxWkBkiDavb",
     "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j",
     "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
     "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby",
@@ -1320,6 +1332,35 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6",
     "7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM",
     "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX",
+];
+
+/// Retired instance ids / code ids of the OTHER Freenet contracts from the
+/// 2026-12 decompressed-cap rotation (512 MiB -> 128 MiB, directory -> 256 KiB).
+/// Kept as an explicit, documented record (each crate's `wasm/README.md` and
+/// `docs/FREENET_SOCIAL_TIMELINE.md` list the same values). These contracts are
+/// per-identity / per-day and were test-only at rotation time, so there is no
+/// automatic migration: old instances are simply abandoned. Pinned by
+/// `retired_non_timeline_contract_ids_are_recorded` (documentation record).
+#[allow(dead_code)]
+const RETIRED_NON_TIMELINE_CONTRACT_IDS: &[&str] = &[
+    // board: old code hash 4469b7… / base58 5c4Dnk… / example day instance.
+    "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT",
+    "5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs",
+    // directory: old base58 hash AhXM1Y… / old root instance.
+    "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G",
+    "AhXM1YEahWhsD5QciwW1zKFGs3BiCpap1H45wNZ9v5Bu",
+    // profile: old base58 hash BP9LjQ… / old test-author + 0x00..1f instances.
+    "Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC",
+    "GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK",
+    "BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw",
+    // person: old base58 hash AUYZpp… / old 0x00..1f + 0x33*32 instances.
+    "45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm",
+    "8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ",
+    "AUYZpp7SSoE1UBg3mU54BTs4u7ffHh8mmXc2hFDBcZov",
+    // handle: old "yosiakefas" instance.
+    "DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ",
+    // identity backup: old "80351110224678912" instance.
+    "CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP",
 ];
 
 /// The timeline chunk contract's initial state: an empty timeline
@@ -1413,7 +1454,7 @@ const DIRECTORY_INITIAL_STATE: &[u8] = b"null";
 
 /// The directory (案内板) contract instance this app hosts. ONE fixed instance
 /// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
-const DIRECTORY_CONTRACT_ID: &str = "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G";
+const DIRECTORY_CONTRACT_ID: &str = "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2";
 
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
@@ -3061,16 +3102,18 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 
 /// Decode a timeline chunk contract's stored state bytes to its JSON text.
 ///
-/// The chunk contract stores `b"EB1"` + brotli-compressed JSON (legacy
-/// uncompressed JSON is accepted too), and browsers have no brotli decoder —
-/// so the web layer hands the raw state bytes here (`{ state: number[] }`) and
-/// receives the decoded JSON string. Decoding enforces the same fail-closed
-/// validation as the contract's own `validate_state` (via `validate_delta`'s
-/// checks: bounded decode — 10 MiB stored / 50 MiB decompressed — schema_version
-/// == 1, every record valid, and NO duplicate ids), then canonicalizes with
-/// `normalize_state` (empty parent → `None`, newest-first order) before
-/// re-serializing the `TimelineState`. Empty bytes / legacy `null` (never
-/// published) decode to the empty timeline.
+/// The chunk contract stores `EB2` blocks (magic + brotli-compressed JSON
+/// blocks; legacy `EB1` single-stream and legacy uncompressed JSON are accepted
+/// too), and browsers have no brotli decoder — so the web layer hands the raw
+/// state bytes here (`{ state: number[] }`) and receives the decoded JSON
+/// string. Decoding enforces the same fail-closed validation as the contract's
+/// own `validate_state` (bounded decode — 10 MiB stored / 128 MiB decompressed
+/// — schema_version == 1, every record valid, no duplicate ids inside a block /
+/// no conflicting duplicate ids, canonical block order and no fully-dead block),
+/// then returns the canonical live state (delete semantics applied: tombstoned
+/// targets and unauthorized delete markers removed, empty parent → `None`,
+/// newest-first order) as `TimelineState` JSON. Empty bytes / legacy `null`
+/// (never published) decode to the empty timeline.
 ///
 /// NOTE: this is the CHUNK contract format (`{schema_version, records}`). The
 /// Board's `{chunks}` state has its own command,
@@ -3078,12 +3121,24 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 /// validation (no `records` field).
 #[tauri::command]
 pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
-    let parsed = entei_freenet_contract::validate_delta(&state)
-        .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
-    let normalized = entei_freenet_contract::normalize_state(parsed)
+    let normalized = entei_freenet_contract::decode_state_canonical(&state)
         .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
     serde_json::to_string(&normalized)
         .map_err(|error| format!("timeline state encode failed: {error}"))
+}
+
+/// Encode timeline chunk records as an `EB2` delta payload (a block list of
+/// brotli q5 blocks, records split into ~200 KB JSON chunks and compressed in
+/// parallel on all cores by the native contract crate). The contract never
+/// compresses: it decompresses the blocks only to validate them and appends
+/// them verbatim, so building the delta here keeps the contract WASM small and
+/// fast. Records that fail to serialize are refused fail-closed.
+#[tauri::command]
+pub fn freenet_timeline_delta_encode(
+    records: Vec<entei_freenet_contract::TimelineRecord>,
+) -> Result<Vec<u8>, String> {
+    entei_freenet_contract::build_delta_bytes(&records)
+        .map_err(|error| format!("timeline delta encode failed: {error}"))
 }
 
 /// Decode a Board contract's stored state bytes to its JSON text.
@@ -3095,7 +3150,7 @@ pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
 /// Enforced bounds: the stored bytes are rejected BEFORE parsing when they
 /// exceed the board contract's own [`MAX_STATE_BYTES`] (10 MiB) — the same cap
 /// `read_state` applies — and `parse_board` itself bounds the decompressed
-/// JSON to `MAX_DECOMPRESSED_BYTES` (50 MiB), failing closed on any undecodable
+/// JSON to `MAX_DECOMPRESSED_BYTES` (128 MiB), failing closed on any undecodable
 /// payload. (`read_state`'s `board_is_valid` needs the date `parameters`,
 /// which this command does not take, so it is not run here.)
 ///
@@ -3119,7 +3174,7 @@ pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, Str
 /// The profile stores `b"EB1"` + brotli JSON (legacy uncompressed JSON is
 /// accepted too) and browsers have no brotli decoder. Enforced bounds: the raw
 /// stored bytes must fit the contract's own [`MAX_STATE_BYTES`] (50 MiB) and
-/// the decompressed JSON its [`MAX_DECOMPRESSED_BYTES`] (512 MiB), both checked
+/// the decompressed JSON its [`MAX_DECOMPRESSED_BYTES`] (128 MiB), both checked
 /// inside `parse_profile`. Empty / `null` decode to `null` (unpublished).
 ///
 /// [`MAX_STATE_BYTES`]: entei_freenet_profile_contract::MAX_STATE_BYTES
@@ -5555,16 +5610,66 @@ mod tests {
     }
 
     #[test]
-    fn the_state_decode_command_returns_json_for_eb1_and_legacy_json() {
-        // EB1 (`b"EB1"` + brotli JSON): the browser has no brotli decoder, so
-        // the web layer hands the raw bytes to this command and gets JSON text.
+    fn the_state_decode_command_returns_json_for_eb2_eb1_and_legacy_json() {
+        // EB2 (block list): the browser has no brotli decoder, so the web layer
+        // hands the raw bytes to this command and gets JSON text.
         let empty = entei_freenet_contract::TimelineState::default();
-        let eb1 = entei_freenet_contract::encode_state(&empty).expect("encode");
-        assert!(eb1.starts_with(b"EB1"));
-        let decoded = freenet_timeline_state_decode(eb1).expect("EB1 must decode");
+        let eb2 = entei_freenet_contract::encode_state(&empty).expect("encode");
+        assert!(eb2.starts_with(b"EB2"), "encode_state must produce EB2");
+        let decoded = freenet_timeline_state_decode(eb2.clone()).expect("EB2 must decode");
         let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["records"].as_array().map(Vec::len), Some(0));
+        // Legacy EB1 (`b"EB1"` + one brotli stream of the whole state) is still
+        // accepted: an empty EB2 state has no blocks, so build an EB1 from a
+        // one-record state's block payload.
+        use entei_freenet_contract::{
+            canonical_record_id, author_id_for_keys, hex_encode, record_signing_payload,
+            RecordKind, TimelineRecord, RECORD_DOMAIN, REQUIRED_ALGS,
+        };
+        let keys = freenet_crypto::SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS)
+            .expect("fixed seed must derive a key set");
+        let author = author_id_for_keys(&keys.verifying_keys()).expect("author id");
+        let id = canonical_record_id(
+            RecordKind::Post,
+            &author,
+            "Yosia",
+            "@yosia",
+            "hello",
+            100,
+            "",
+            None,
+        );
+        let mut record = TimelineRecord {
+            id,
+            kind: RecordKind::Post,
+            author,
+            name: "Yosia".to_string(),
+            handle: "@yosia".to_string(),
+            message: "hello".to_string(),
+            created_at: 100,
+            parent: None,
+            reply_to_copy: None,
+            pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+            sig: String::new(),
+        };
+        let payload = record_signing_payload(&record);
+        let sig = keys.sign(RECORD_DOMAIN, &payload).expect("signing");
+        record.sig = hex_encode(&sig.to_bytes());
+        let one = entei_freenet_contract::TimelineState {
+            schema_version: entei_freenet_contract::SCHEMA_VERSION,
+            records: vec![record.clone()],
+        };
+        let eb2_one = entei_freenet_contract::encode_state(&one).expect("encode");
+        assert!(eb2_one.starts_with(b"EB2"));
+        // First block starts right after magic(3) + count(4): tag(1) + len(4).
+        let block_len =
+            u32::from_be_bytes([eb2_one[8], eb2_one[9], eb2_one[10], eb2_one[11]]) as usize;
+        let mut eb1 = b"EB1".to_vec();
+        eb1.extend_from_slice(&eb2_one[12..12 + block_len]);
+        let decoded_eb1 = freenet_timeline_state_decode(eb1).expect("legacy EB1 must decode");
+        let value: serde_json::Value = serde_json::from_str(&decoded_eb1).expect("JSON text");
+        assert_eq!(value["records"].as_array().map(Vec::len), Some(1));
         // Legacy plain JSON is accepted too.
         let legacy = freenet_timeline_state_decode(TIMELINE_INITIAL_STATE.to_vec())
             .expect("legacy JSON must decode");
@@ -5801,21 +5906,41 @@ mod tests {
     }
 
     #[test]
+    fn retired_non_timeline_contract_ids_are_recorded() {
+        // The 2026-12 cap rotation's previous ids stay listed explicitly (see
+        // each crate's wasm/README.md + docs/FREENET_SOCIAL_TIMELINE.md).
+        assert!(RETIRED_NON_TIMELINE_CONTRACT_IDS
+            .contains(&"4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G"));
+        assert!(RETIRED_NON_TIMELINE_CONTRACT_IDS
+            .contains(&"Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC"));
+        assert!(RETIRED_NON_TIMELINE_CONTRACT_IDS
+            .contains(&"T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT"));
+        assert!(RETIRED_NON_TIMELINE_CONTRACT_IDS
+            .contains(&"DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ"));
+        assert!(RETIRED_NON_TIMELINE_CONTRACT_IDS
+            .contains(&"CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP"));
+        assert!(RETIRED_NON_TIMELINE_CONTRACT_IDS
+            .contains(&"45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm"));
+        // None of them is the current directory instance.
+        assert!(!RETIRED_NON_TIMELINE_CONTRACT_IDS.contains(&DIRECTORY_CONTRACT_ID));
+    }
+
+    #[test]
     fn the_chunk_and_board_ids_match_the_contract_pins() {
-        // parameters `"2026-12-26 00:00:00.000"` → `CUUo…` (chunk contract
-        // WASM, code hash `7b7d…`); `"2026-12-26"` → `T2AYV…` (board contract
-        // WASM, code hash `4469…`). Both are derived from the WASM this binary
+        // parameters `"2026-12-26 00:00:00.000"` → `E28Q…` (chunk contract
+        // WASM, code hash `bbca…`); `"2026-12-26"` → `D2GM…` (board contract
+        // WASM, code hash `bc41…`). Both are derived from the WASM this binary
         // embeds — a rebuilt artifact changes them and this pin is the reminder
         // that the web layer must follow.
         #[cfg(entei_freenet_contract_wasm)]
         assert_eq!(
             freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
-            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx"
+            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8"
         );
         #[cfg(entei_timeline_board_contract_wasm)]
         assert_eq!(
             freenet_timeline_board_contract_id("2026-12-26".to_string()).unwrap(),
-            "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT"
+            "D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy"
         );
         // Both ids must parse as the node's own key type.
         for id in [
@@ -5862,7 +5987,7 @@ mod tests {
         );
         assert_eq!(
             derived.to_string(),
-            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
             "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm does not match \
              the pinned code hash — rebuild it (see that directory's README)"
         );
@@ -5921,7 +6046,7 @@ mod tests {
         // Frozen value: `base58(BLAKE3(code_hash ‖ parameters))` over the
         // committed WASM. It changes only when the profile WASM is rebuilt, and
         // then this pin is the reminder that every profile instance id moved.
-        assert_eq!(derived, "Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC");
+        assert_eq!(derived, "29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK");
 
         // A different identity is a different instance: that is what makes the
         // contract single-writer per user.
@@ -6055,7 +6180,7 @@ mod tests {
             assert_eq!(node_id.to_string(), derived, "label {label}");
             ids.push(derived);
         }
-        assert_eq!(ids[0], "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx");
+        assert_eq!(ids[0], "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8");
         // Every distinct start time is a distinct contract.
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[0], ids[2]);
@@ -6106,7 +6231,7 @@ mod tests {
             TIMELINE_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_INITIAL_STATE.to_vec(),
-            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
         )
         .is_err());
     }
@@ -6118,7 +6243,7 @@ mod tests {
     fn the_board_put_parts_carry_the_date_parameters_and_null_initial_state() {
         let parameters = timeline_board_parameters("2026-12-26").unwrap();
         let board_id = timeline_board_contract_id(&parameters).expect("bundled");
-        assert_eq!(board_id, "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT");
+        assert_eq!(board_id, "D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy");
 
         let (container, state) = contract_put_parts(
             TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
@@ -6136,7 +6261,7 @@ mod tests {
             TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
             parameters,
             TIMELINE_BOARD_INITIAL_STATE.to_vec(),
-            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
         )
         .is_err());
     }
@@ -7010,7 +7135,7 @@ mod tests {
         );
         // Frozen value over the committed WASM: it changes only when the handle
         // WASM is rebuilt, and then every handle's instance id moved.
-        assert_eq!(derived, "DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ");
+        assert_eq!(derived, "6fS1U4Xqd8g1dmGMTYsST81aDxrKRka8aYzte8pocax5");
 
         // A different handle is a different instance (that is the uniqueness
         // key), and a non-canonical handle has no instance at all.
@@ -7259,7 +7384,7 @@ mod tests {
         );
         // Frozen value over the committed WASM: it changes only when the backup
         // WASM is rebuilt, and then every Discord id's instance id moved.
-        assert_eq!(derived, "CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP");
+        assert_eq!(derived, "7kJL9RxdN2AzJc7W5aLFT2aErk13FAEEAXu1iyMPchz");
 
         // A different Discord id is a different instance, and a non-canonical
         // one has no instance at all.
@@ -7497,9 +7622,9 @@ mod tests {
         // Frozen values over the committed WASM (wasm/README.md): they change
         // only when the person WASM is rebuilt, and then every identity's box
         // instance id moved.
-        assert_eq!(derived, "45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm");
+        assert_eq!(derived, "4PbSceXCUThwECdcyxaHPdNJfoxSLHD5F8XNyJwp9J1E");
         let other = person_contract_id(&[0x33u8; IDENTITY_ID_LEN]).expect("bundled");
-        assert_eq!(other, "8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ");
+        assert_eq!(other, "vgoonTeUkppk23rJBcHXTJTu86grq21VU1aV6dRcPh4");
         assert_ne!(derived, other);
     }
 
@@ -7973,11 +8098,11 @@ mod tests {
         let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
         assert_eq!(
             entei_freenet_directory_contract::base58_encode(&hash),
-            "AhXM1YEahWhsD5QciwW1zKFGs3BiCpap1H45wNZ9v5Bu"
+            "HfufJGR81xT26nHqbxuXywt3tCpCZ6GXLS9DkBvSMhyG"
         );
         assert_eq!(
             DIRECTORY_CONTRACT_ID,
-            "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G"
+            "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2"
         );
         assert_eq!(
             directory_contract_id().as_deref(),

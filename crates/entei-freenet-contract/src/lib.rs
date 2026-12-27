@@ -59,13 +59,19 @@
 //!   string `"like"` (part of the signed payload); `reply_to_copy` null.
 //! - `delete`: `parent` is the id of the record being deleted, `message` is
 //!   the fixed string `"delete"` (part of the signed payload), `reply_to_copy`
-//!   null. Only the author of the target record may delete it (the contract
-//!   rejects a delete whose `author` differs from the live target's `author`);
-//!   deleting an unknown or already-deleted id is an idempotent no-op.
-//!   Merging a valid `delete` DROPS the target record from `records` entirely
-//!   (its body is gone), keeping only the delete marker for convergence;
-//!   [`effective_records`] is the defensive live view for any legacy state
-//!   that still carries a tombstoned record.
+//!   null. Delete semantics are a pure, order-independent function of the
+//!   record set ([`effective_records`] / the internal `apply_deletes`): a
+//!   delete marker is *authorized* when its `author` is the target's `author`
+//!   or [`OWNER_AUTHOR_ID`]. An **unauthorized** marker is DROPPED (never
+//!   rejected: rejecting would make the outcome depend on arrival order and
+//!   let a third party pre-emptively block any record id); a marker whose
+//!   target is still absent stays as a marker and is re-evaluated when the
+//!   target arrives; a record is tombstoned when ANY authorized marker names
+//!   it. Delete markers themselves are ALWAYS live (a delete whose target is a
+//!   `delete` marker never removes that marker — otherwise deleting a marker
+//!   would resurrect its target on replay). Read paths (and `normalize_state`)
+//!   never surface tombstoned records.
+//!   Deleting an unknown or already-deleted id is an idempotent no-op.
 //!
 //! `id` derivation: `canonical_record_id(...)` is the blake3 hash of the full
 //! signed payload (kind, author, name, handle, message, created_at, parent,
@@ -82,20 +88,51 @@
 //! client's job). `message`, `kind`, `parent` and `reply_to_copy` are all in
 //! the signed payload.
 //!
-//! ## State encoding (EB1 / brotli)
+//! ## State encoding (`EB2` / brotli blocks)
 //!
-//! The stored state bytes are [`STATE_MAGIC`] (`b"EB1"`) followed by the
-//! brotli-compressed JSON of [`TimelineState`]. Compression uses fixed
-//! parameters ([`BROTLI_QUALITY`], [`BROTLI_LGWIN`]) so encoding is fully
-//! deterministic across replicas. Decompression happens inside the contract:
-//! invalid brotli, a corrupt stream, or output above
-//! [`MAX_DECOMPRESSED_BYTES`] fails closed (`Invalid` / `InvalidState` /
-//! `InvalidDelta`).
+//! The stored state bytes are [`STATE_MAGIC`] (`b"EB2"`) + `u32be block_count`
+//! + `block_count` blocks; each block is
+//! `u8 tag ‖ u32be payload_len ‖ payload` where `tag = 1` means the payload is
+//! a brotli stream ([`BROTLI_QUALITY`], [`BROTLI_LGWIN`]) of a
+//! [`TimelineState`] JSON envelope ("compressed block") and `tag = 0` means the
+//! payload is that JSON envelope uncompressed (legacy-migration only, never
+//! produced by the plugin).
 //!
-//! Legacy uncompressed JSON state is still accepted on input (migration): if
-//! the bytes do not start with `EB1` and the first non-whitespace bytes are
-//! `{` or `null`, they are parsed as plain JSON (`null` = empty state). Output
-//! is always the `EB1` compressed form.
+//! **The contract never compresses.** Compression happens outside (native
+//! plugin, all cores); the contract decompresses blocks only to validate
+//! signatures / dedupe / delete rules, then appends incoming delta blocks
+//! **verbatim**. Deltas use the exact same `EB2` encoding (`UpdateData::Delta`
+//! bytes = an `EB2` block list), so `update_state` never re-compresses existing
+//! blocks. Update cost is one decompress-all plus validation, independent of
+//! the state size as far as compression is concerned.
+//!
+//! Legacy `EB1` (single brotli stream of the whole state) is still readable: its
+//! body *is* one `tag = 1` block, so on the next write it is carried over
+//! verbatim. Legacy uncompressed JSON (`{`/`null`, migration only) is readable
+//! too and upgrades on the next write as one `tag = 0` block. Output is always
+//! `EB2`. Decompression is bounded: invalid brotli, a corrupt stream, or total
+//! decompressed JSON above [`MAX_DECOMPRESSED_BYTES`] fails closed (`Invalid` /
+//! `InvalidState` / `InvalidDelta`).
+//!
+//! ### Convergence invariant (canonical block set)
+//!
+//! A stored `EB2` state is the canonical serialization of a *set* of blocks:
+//! blocks are deduplicated by their encoded bytes, sorted ascending by
+//! `blake3(encoded block bytes)`, empty blocks and blocks whose records are all
+//! tombstoned targets are dropped. A delta block is appended verbatim iff at
+//! least one of its records is not already present identically; a no-op update
+//! (nothing appended, nothing dropped) returns the existing state bytes
+//! unchanged. Therefore two peers that absorb the same set of deltas in any
+//! order (or with duplicates) end with byte-identical state. Known limit: the
+//! block *partitioning* is a function of the incoming deltas (each delta is
+//! encoded into blocks by the sender), so peers absorbing the same records
+//! batched into different deltas can end with different block boundaries —
+//! logically equal state, not byte-equal. Delete markers are records
+//! themselves (appended as blocks). **Deletion is a logical tombstone**:
+//! tombstoned records are filtered from every read, and a block whose records
+//! are all tombstoned/unauthorized is dropped from stored state, but a *mixed*
+//! block keeps its compressed bytes (the contract cannot rewrite a block
+//! without compressing) — bytes are erased only when the whole block dies.
 //!
 //! ## Limits (fail-closed, never pruned)
 //!
@@ -104,12 +141,15 @@
 //! - **stored (compressed) state** [`MAX_STATE_BYTES`] = 10 MiB: an
 //!   operational cap for this contract, deliberately below Freenet's 50 MiB
 //!   ceiling. Because the payload is brotli-compressed, more than 10 MiB of
-//!   JSON content fits. An `EB1` payload over 10 MiB (or a merge whose
-//!   compressed encoding exceeds 10 MiB) is rejected fail-closed.
-//! - **decompressed JSON** [`MAX_DECOMPRESSED_BYTES`] = 50 MiB: Freenet's own
-//!   `MAX_STATE_SIZE` (`crates/freenet-core/crates/core/src/wasm_runtime/
-//!   state_store.rs:40`). The bounded decompressor stops at this limit, so a
-//!   compression bomb cannot exhaust contract memory.
+//!   JSON content fits. An `EB2`/`EB1` payload over 10 MiB (or a merge whose
+//!   encoded state exceeds 10 MiB) is rejected fail-closed.
+//! - **decompressed JSON** [`MAX_DECOMPRESSED_BYTES`] = 128 MiB: keeps the
+//!   worst case under the wasmtime 256 MiB memory ceiling. The bounded
+//!   decompressor stops at this limit, so a compression bomb cannot exhaust
+//!   contract memory. In `update_state` ONE 128 MiB budget is shared by the
+//!   base state and ALL deltas of that update (the cap bounds the total, not
+//!   each payload separately); each standalone read/delta decode uses one
+//!   fresh 128 MiB budget.
 //! - **legacy raw JSON** is bounded by [`MAX_STATE_BYTES`] (10 MiB).
 //!
 //! Over-limit merges fail closed with [`ContractError::InvalidState`] — the
@@ -139,16 +179,33 @@ use std::io::Read;
 /// Schema version carried in state/delta envelopes. Only `1` is valid.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Magic prefix for the stored state encoding: `b"EB1"` followed by
-/// brotli-compressed JSON. Bytes not starting with this magic are treated as
-/// legacy uncompressed JSON if their first non-whitespace bytes are `{` or
-/// `null`.
-pub const STATE_MAGIC: &[u8; 3] = b"EB1";
+/// Magic prefix for the current stored state encoding: `b"EB2"` followed by a
+/// block list (see the module docs).
+pub const STATE_MAGIC: &[u8; 3] = b"EB2";
 
-/// Brotli quality used when encoding state (fixed for deterministic output).
+/// Magic prefix of the legacy whole-state encoding (`b"EB1"` + one brotli
+/// stream of the full `TimelineState` JSON). Still readable; upgraded to `EB2`
+/// verbatim on the next write.
+pub const LEGACY_EB1_MAGIC: &[u8; 3] = b"EB1";
+
+/// Block tag: payload is raw (uncompressed) `TimelineState` JSON. Only used
+/// when migrating a legacy uncompressed-JSON state/delta or when a client
+/// sends a plain-JSON delta; the plugin never produces it.
+pub const BLOCK_TAG_RAW: u8 = 0;
+
+/// Block tag: payload is a brotli stream of the `TimelineState` JSON envelope.
+pub const BLOCK_TAG_BROTLI: u8 = 1;
+
+/// Maximum uncompressed JSON size of one block ([`BLOCK_MAX_JSON_BYTES`] ≈
+/// 200 KB keeps one brotli q5 call at ~10-15 ms). Encoders split a record list
+/// into blocks of at most this size; a single larger record gets its own block.
+pub const BLOCK_MAX_JSON_BYTES: usize = 200 * 1024;
+
+/// Brotli quality used when encoding blocks (fixed for deterministic output).
+/// Only native encoders (plugin) compress; the contract never does.
 pub const BROTLI_QUALITY: i32 = 5;
 
-/// Brotli window size (log2) used when encoding state (fixed for determinism).
+/// Brotli window size (log2) used when encoding blocks (fixed for determinism).
 pub const BROTLI_LGWIN: i32 = 22;
 
 /// Hard cap on the **stored (compressed) state** bytes and any incoming `EB1`
@@ -161,12 +218,18 @@ pub const BROTLI_LGWIN: i32 = 22;
 /// deliberately NO record-count cap.
 pub const MAX_STATE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Hard cap on the **decompressed JSON** state, in bytes: 50 MiB. Mirrors
-/// Freenet's own `MAX_STATE_SIZE` (`crates/freenet-core/crates/core/src/
-/// wasm_runtime/state_store.rs:40`). The bounded brotli decompressor never
-/// produces more than this, so a decompression bomb is rejected fail-closed.
-/// Legacy uncompressed JSON input is also bounded by this limit.
-pub const MAX_DECOMPRESSED_BYTES: usize = 50 * 1024 * 1024;
+/// Hard cap on the **decompressed JSON** state, in bytes: 128 MiB. Freenet's
+/// own `MAX_STATE_SIZE` is 50 MiB on the wire, but a 50 MiB stored budget can
+/// expand far beyond the wasmtime 256 MiB memory ceiling if the cap were
+/// higher; 128 MiB keeps the worst case bounded across every Entei contract
+/// (directory is much smaller). The bounded brotli decompressor never produces
+/// more than this, so a decompression bomb is rejected fail-closed. Legacy
+/// uncompressed JSON input is also bounded by this limit.
+///
+/// In `update_state` this is a **per-update** budget: the base state and every
+/// delta share ONE mutable remaining-bytes counter, so their decompressed JSON
+/// sum cannot exceed 128 MiB even with 128 deltas.
+pub const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
 /// Upper bound on a record body (`message`), in UTF-8 **bytes** (360, same
 /// budget as the composer). Counts bytes, not characters.
@@ -709,7 +772,7 @@ pub fn record_is_valid(record: &TimelineRecord) -> bool {
 }
 
 fn records_are_valid(records: &[TimelineRecord]) -> bool {
-    records.iter().all(record_is_valid) && !delete_author_conflict(records)
+    records.iter().all(record_is_valid)
 }
 
 /// True when `delete_author` may delete a record authored by `target_author`:
@@ -718,63 +781,76 @@ pub fn delete_is_authorized(target_author: &str, delete_author: &str) -> bool {
     delete_author == target_author || delete_author == OWNER_AUTHOR_ID
 }
 
-/// True when any `delete` record names a `parent` present in `records` and its
-/// `author` is neither the target's author nor [`OWNER_AUTHOR_ID`]. Deleting an
-/// unknown id stays allowed (idempotent).
-fn delete_author_conflict(records: &[TimelineRecord]) -> bool {
-    let authors: std::collections::HashMap<&str, &str> = records
+/// Canonical delete semantics: a pure, order-independent function of the
+/// record *set* (never of arrival order, and it never rejects a whole update).
+///
+/// - A `delete` marker is **malicious** when its `parent` names a record that
+///   is present in the set and whose `author` differs from the marker's
+///   `author` and is not [`OWNER_AUTHOR_ID`]. A malicious marker is DROPPED
+///   (rejecting the update instead would make the outcome depend on arrival
+///   order and let a third party pre-emptively block any record id).
+/// - A `delete` marker whose target is absent stays as a marker (the target may
+///   arrive later). When the target later arrives it is re-evaluated: an
+///   authorized marker drops the target, an unauthorized marker is dropped and
+///   the record is kept. Both arrival orders converge to the same state.
+/// - A record is tombstoned when ANY non-malicious `delete` marker names its
+///   `id` as `parent` (not last-write-wins): an authorized delete always wins
+///   over other markers for the same target.
+/// - **Delete markers are always live**: a delete whose target is itself a
+///   `delete` marker never removes that marker (otherwise deleting a marker
+///   would resurrect its target on replay, which is not order-independent).
+///
+/// Deletion is a **logical tombstone**: the deleted record is filtered from
+/// every read view; its bytes are only erased from stored state when the whole
+/// block holding it becomes dead (the compression-free contract cannot rewrite
+/// a mixed block).
+///
+/// Output: every record except malicious markers and tombstoned records.
+fn apply_deletes(records: impl IntoIterator<Item = TimelineRecord>) -> Vec<TimelineRecord> {
+    let records: Vec<TimelineRecord> = records.into_iter().collect();
+    let authors: std::collections::HashMap<&str, (&str, RecordKind)> = records
         .iter()
-        .map(|record| (record.id.as_str(), record.author.as_str()))
+        .map(|record| (record.id.as_str(), (record.author.as_str(), record.kind)))
         .collect();
-    records.iter().any(|record| {
+    let mut malicious: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tombstoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for record in &records {
         if record.kind != RecordKind::Delete {
-            return false;
-        }
-        match record.parent.as_deref().and_then(|id| authors.get(id)) {
-            Some(target_author) => {
-                !delete_is_authorized(target_author, record.author.as_str())
-            }
-            None => false,
-        }
-    })
-}
-
-/// The live view of a record list: records whose `id` is the `parent` of a
-/// valid `delete` record authored by the same author are removed. Tombstone
-/// records themselves stay (they are the proof the deletion happened, and are
-/// what lets `get_state_delta` propagate a delete to peers). Storage stays
-/// append-only; this is the read/derived view.
-pub fn effective_records(records: &[TimelineRecord]) -> Vec<TimelineRecord> {
-    let mut tombstoned: std::collections::HashMap<&str, &str> =
-        std::collections::HashMap::new();
-    for record in records {
-        if record.kind != RecordKind::Delete || !record_is_valid(record) {
             continue;
         }
-        if let Some(parent) = record.parent.as_deref() {
-            tombstoned.insert(parent, record.author.as_str());
+        let Some(parent) = record.parent.as_deref() else {
+            continue;
+        };
+        if let Some((target_author, target_kind)) = authors.get(parent) {
+            if !delete_is_authorized(target_author, record.author.as_str()) {
+                malicious.insert(record.id.clone());
+            } else if *target_kind != RecordKind::Delete {
+                // Delete markers are always live: never tombstone a marker.
+                tombstoned.insert(parent.to_string());
+            }
         }
     }
+    drop(authors);
     records
-        .iter()
+        .into_iter()
         .filter(|record| {
-            if record.kind == RecordKind::Delete {
-                return true;
-            }
-            match tombstoned.get(record.id.as_str()) {
-                Some(delete_author) => {
-                    !delete_is_authorized(record.author.as_str(), delete_author)
-                }
-                None => true,
-            }
+            !malicious.contains(record.id.as_str())
+                && !tombstoned.contains(record.id.as_str())
         })
-        .cloned()
         .collect()
 }
 
-fn has_duplicate_ids(records: &[TimelineRecord]) -> bool {
-    let mut seen = std::collections::HashSet::with_capacity(records.len());
-    records.iter().any(|record| !seen.insert(record.id.as_str()))
+/// The live view of a record list: [`apply_deletes`] applied after ignoring
+/// structurally invalid `delete` markers (defensive for legacy/tampered
+/// states; validated states carry only valid records). Non-deleted records and
+/// surviving delete markers stay.
+pub fn effective_records(records: &[TimelineRecord]) -> Vec<TimelineRecord> {
+    let valid: Vec<TimelineRecord> = records
+        .iter()
+        .filter(|record| record.kind != RecordKind::Delete || record_is_valid(record))
+        .cloned()
+        .collect();
+    apply_deletes(valid)
 }
 
 /// True when `bytes` should be interpreted as legacy uncompressed JSON: the
@@ -790,7 +866,7 @@ fn is_legacy_json(bytes: &[u8]) -> bool {
 
 fn decode_legacy_json(bytes: &[u8]) -> Result<TimelineState, ContractError> {
     // Legacy uncompressed JSON is bounded by the same 10 MiB budget as the
-    // stored state (it is only accepted for migration; output is always EB1).
+    // stored state (it is only accepted for migration; output is always EB2).
     if bytes.len() > MAX_STATE_BYTES {
         return Err(ContractError::Deser(
             "legacy JSON state exceeds MAX_STATE_BYTES (10 MiB)".to_string(),
@@ -812,98 +888,538 @@ fn decode_legacy_json(bytes: &[u8]) -> Result<TimelineState, ContractError> {
         .map_err(|e| ContractError::Deser(e.to_string()))
 }
 
-/// Bounded brotli decompression: read at most [`MAX_DECOMPRESSED_BYTES`] + 1
-/// bytes; exceeding the limit or a corrupt stream is an error (fail-closed).
-fn brotli_decompress_bounded(payload: &[u8]) -> Result<Vec<u8>, ContractError> {
+/// Bounded brotli decompression: read at most `max` + 1 bytes; exceeding the
+/// limit or a corrupt stream is an error (fail-closed).
+fn brotli_decompress_bounded(payload: &[u8], max: usize) -> Result<Vec<u8>, ContractError> {
     let mut decoder = brotli::Decompressor::new(payload, 4096);
     let mut out = Vec::new();
-    let limit = MAX_DECOMPRESSED_BYTES as u64 + 1;
+    let limit = max as u64 + 1;
     decoder
         .by_ref()
         .take(limit)
         .read_to_end(&mut out)
         .map_err(|e| ContractError::Deser(format!("brotli decompression failed: {e}")))?;
-    if out.len() > MAX_DECOMPRESSED_BYTES {
+    if out.len() > max {
         return Err(ContractError::Deser(
-            "decompressed state exceeds MAX_DECOMPRESSED_BYTES (50 MiB)".to_string(),
+            "decompressed state exceeds MAX_DECOMPRESSED_BYTES (128 MiB)".to_string(),
         ));
     }
     Ok(out)
 }
 
-/// Decode saved-state bytes (`EB1` + brotli JSON, or legacy uncompressed JSON).
-/// Empty bytes decode to an empty state so an uninitialized contract can be
-/// updated in place.
+/// One decoded state block: the canonical encoded bytes
+/// (`tag ‖ u32be payload_len ‖ payload`) plus its decoded envelope.
+struct Block {
+    bytes: Vec<u8>,
+    records: Vec<TimelineRecord>,
+    schema_version: u32,
+}
+
+fn encode_block(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_single_block(
+    tag: u8,
+    payload: &[u8],
+    budget: &mut usize,
+) -> Result<Block, ContractError> {
+    let json: Vec<u8> = match tag {
+        BLOCK_TAG_RAW => payload.to_vec(),
+        BLOCK_TAG_BROTLI => brotli_decompress_bounded(payload, *budget)?,
+        _ => {
+            return Err(ContractError::Deser(format!(
+                "unknown state block tag {tag}"
+            )))
+        }
+    };
+    if json.len() > *budget {
+        return Err(ContractError::Deser(
+            "decompressed state exceeds MAX_DECOMPRESSED_BYTES (128 MiB)".to_string(),
+        ));
+    }
+    *budget -= json.len();
+    let state: TimelineState =
+        serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
+    Ok(Block {
+        bytes: encode_block(tag, payload),
+        records: state.records,
+        schema_version: state.schema_version,
+    })
+}
+
+/// Decode `EB2` blocks. Fail-closed on any truncation, unknown tag, out-of-bounds
+/// length, trailing bytes or decompression-budget overflow.
+fn decode_blocks_eb2(bytes: &[u8], budget: &mut usize) -> Result<Vec<Block>, ContractError> {
+    let bad = |msg: &str| ContractError::Deser(msg.to_string());
+    if bytes.len() < 3 + 4 {
+        return Err(bad("EB2 state header is truncated"));
+    }
+    let count = u32::from_be_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]) as usize;
+    // Each block's own header is 5 bytes, so a count larger than the remaining
+    // payload can hold is impossible: reject before allocating.
+    if count > (bytes.len() - 7) / 5 {
+        return Err(bad("EB2 block count exceeds payload"));
+    }
+    let mut offset = 7;
+    let mut blocks = Vec::with_capacity(count);
+    for _ in 0..count {
+        if offset + 5 > bytes.len() {
+            return Err(bad("truncated EB2 block header"));
+        }
+        let tag = bytes[offset];
+        let len = u32::from_be_bytes([
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+        ]) as usize;
+        offset += 5;
+        if len > bytes.len() - offset {
+            return Err(bad("truncated EB2 block payload"));
+        }
+        let block = decode_single_block(tag, &bytes[offset..offset + len], budget)?;
+        offset += len;
+        blocks.push(block);
+    }
+    if offset != bytes.len() {
+        return Err(bad("trailing bytes after EB2 blocks"));
+    }
+    Ok(blocks)
+}
+
+/// Decode any accepted stored-state / delta encoding into blocks:
+/// - empty bytes → no blocks (uninitialized contract);
+/// - `EB2` → its block list;
+/// - legacy `EB1` → one `tag = 1` block carrying the EB1 brotli body verbatim;
+/// - legacy plain JSON (`{`/`null`) → one `tag = 0` block (canonical JSON).
 ///
-/// Fail-closed bounds: `EB1` input and legacy raw JSON must be ≤
-/// [`MAX_STATE_BYTES`] (10 MiB); decompressed JSON must be ≤
-/// [`MAX_DECOMPRESSED_BYTES`] (50 MiB). Unknown magic and brotli/JSON decode
-/// failures are errors.
+/// Fail-closed bounds: input ≤ [`MAX_STATE_BYTES`] (10 MiB); decompressed JSON
+/// is charged against `budget` (in/out remaining bytes; ONE budget is shared by
+/// the base state and every delta of an update, so their *sum* cannot exceed
+/// [`MAX_DECOMPRESSED_BYTES`] = 128 MiB).
+fn decode_blocks_with_budget(
+    bytes: &[u8],
+    budget: &mut usize,
+) -> Result<Vec<Block>, ContractError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(ContractError::Deser(
+            "stored state exceeds MAX_STATE_BYTES (10 MiB)".to_string(),
+        ));
+    }
+    if bytes.starts_with(STATE_MAGIC) {
+        return decode_blocks_eb2(bytes, budget);
+    }
+    if bytes.starts_with(LEGACY_EB1_MAGIC) {
+        let payload = &bytes[LEGACY_EB1_MAGIC.len()..];
+        let block = decode_single_block(BLOCK_TAG_BROTLI, payload, budget)?;
+        return Ok(vec![block]);
+    }
+    if is_legacy_json(bytes) {
+        let state = decode_legacy_json(bytes)?;
+        let json = serde_json::to_vec(&state).map_err(|e| ContractError::Deser(e.to_string()))?;
+        if json.len() > *budget {
+            return Err(ContractError::Deser(
+                "decompressed state exceeds MAX_DECOMPRESSED_BYTES (128 MiB)".to_string(),
+            ));
+        }
+        *budget -= json.len();
+        let block = Block {
+            bytes: encode_block(BLOCK_TAG_RAW, &json),
+            schema_version: state.schema_version,
+            records: state.records,
+        };
+        return Ok(vec![block]);
+    }
+    Err(ContractError::Deser(
+        "unrecognized state encoding (expected EB2, EB1 or JSON object)".to_string(),
+    ))
+}
+
+/// Decode one self-contained payload (a state or a standalone delta) with its
+/// own fresh [`MAX_DECOMPRESSED_BYTES`] budget. `update_state` uses
+/// [`decode_blocks_with_budget`] instead so base + all deltas share ONE budget.
+fn decode_blocks(bytes: &[u8]) -> Result<Vec<Block>, ContractError> {
+    let mut budget = MAX_DECOMPRESSED_BYTES;
+    decode_blocks_with_budget(bytes, &mut budget)
+}
+
+/// Live logical view of decoded blocks: dedupe identical ids across blocks
+/// (conflicting reuse is an error), drop tombstoned targets, sort newest-first.
+/// All blocks must carry [`SCHEMA_VERSION`].
+fn blocks_live_state(blocks: &[Block]) -> Result<TimelineState, ContractError> {
+    if blocks.iter().any(|b| b.schema_version != SCHEMA_VERSION) {
+        return Err(ContractError::Deser(
+            "unsupported schema_version in state block".to_string(),
+        ));
+    }
+    let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
+    for block in blocks {
+        for record in &block.records {
+            let mut record = record.clone();
+            normalize_record_parent(&mut record);
+            match by_id.get(&record.id) {
+                Some(existing) if *existing == record => {}
+                Some(_) => {
+                    return Err(ContractError::Deser(
+                        "conflicting duplicate record id in state".to_string(),
+                    ))
+                }
+                None => {
+                    by_id.insert(record.id.clone(), record);
+                }
+            }
+        }
+    }
+    let records: Vec<TimelineRecord> = by_id.into_values().collect();
+    let mut records = apply_deletes(records);
+    records.sort_by(newest_first);
+    Ok(TimelineState {
+        schema_version: SCHEMA_VERSION,
+        records,
+    })
+}
+
+/// Decode saved-state bytes (`EB2` blocks, legacy `EB1` or legacy plain JSON)
+/// into the live logical state. Empty bytes decode to an empty state so an
+/// uninitialized contract can be updated in place.
+///
+/// Fail-closed bounds: stored bytes ≤ [`MAX_STATE_BYTES`] (10 MiB); total
+/// decompressed JSON ≤ [`MAX_DECOMPRESSED_BYTES`] (128 MiB). Unknown magic,
+/// corrupt brotli/JSON, conflicting duplicate ids and non-`1` schema versions
+/// are errors.
 pub fn parse_state(bytes: &[u8]) -> Result<TimelineState, ContractError> {
     if bytes.is_empty() {
         return Ok(TimelineState::default());
     }
-    if bytes.starts_with(STATE_MAGIC) {
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err(ContractError::Deser(
-                "stored state exceeds MAX_STATE_BYTES (10 MiB)".to_string(),
-            ));
-        }
-        let json = brotli_decompress_bounded(&bytes[STATE_MAGIC.len()..])?;
-        if json.len() > MAX_DECOMPRESSED_BYTES {
-            return Err(ContractError::Deser(
-                "decompressed state exceeds MAX_DECOMPRESSED_BYTES (50 MiB)".to_string(),
-            ));
-        }
-        return serde_json::from_slice::<TimelineState>(&json)
-            .map_err(|e| ContractError::Deser(e.to_string()));
-    }
-    if is_legacy_json(bytes) {
-        return decode_legacy_json(bytes);
-    }
-    Err(ContractError::Deser(
-        "unrecognized state encoding (expected EB1 or JSON object)".to_string(),
-    ))
+    let blocks = decode_blocks(bytes)?;
+    blocks_live_state(&blocks)
 }
 
-/// Encode a state to the stored form: `b"EB1"` + deterministic brotli JSON.
-/// Fails closed with [`ContractError::InvalidState`] if the JSON exceeds
-/// [`MAX_DECOMPRESSED_BYTES`] or the compressed output (including magic)
-/// exceeds [`MAX_STATE_BYTES`].
-pub fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
-    let json = serde_json::to_vec(state).map_err(|e| ContractError::Deser(e.to_string()))?;
-    if json.len() > MAX_DECOMPRESSED_BYTES {
-        return Err(ContractError::InvalidState);
+/// Validate saved-state bytes with the contract's full `validate_state` rules
+/// and return the canonical live state (`normalize_state` view). Identical
+/// duplicate ids across different blocks are tolerated (block appends can
+/// overlap); conflicting reuse, duplicates inside one block, invalid records,
+/// non-`1` schema and decode failures are rejected.
+///
+/// Used by the app's `freenet_timeline_state_decode` command (browsers have no
+/// brotli decoder).
+pub fn decode_state_canonical(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    if !bytes.is_empty() {
+        stored_state_is_valid(bytes)?;
     }
+    let blocks = decode_blocks(bytes)?;
+    normalize_state(blocks_live_state(&blocks)?)
+}
+
+/// Full fail-closed validation of stored state bytes (shared by
+/// `validate_state` and [`decode_state_canonical`]).
+fn stored_state_is_valid(bytes: &[u8]) -> Result<(), ContractError> {
+    let blocks = decode_blocks(bytes)?;
+    let bad = |msg: &str| ContractError::Deser(msg.to_string());
+    let mut unique: Vec<TimelineRecord> = Vec::new();
+    let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
+    for block in &blocks {
+        if block.schema_version != SCHEMA_VERSION {
+            return Err(bad("unsupported schema_version in state block"));
+        }
+        let mut seen_in_block: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for record in &block.records {
+            if !seen_in_block.insert(record.id.as_str()) {
+                return Err(bad("duplicate record id inside one block"));
+            }
+            let mut normalized = record.clone();
+            normalize_record_parent(&mut normalized);
+            match by_id.get(&normalized.id) {
+                Some(existing) if *existing == normalized => {}
+                Some(_) => return Err(bad("conflicting duplicate record id in state")),
+                None => {
+                    by_id.insert(normalized.id.clone(), normalized.clone());
+                    unique.push(normalized);
+                }
+            }
+        }
+    }
+    if !records_are_valid(&unique) {
+        return Err(bad("invalid record in state"));
+    }
+    // Canonical block-set invariant (enforced for `EB2`; legacy `EB1`/plain JSON
+    // are single-block encodings accepted as-is and upgraded on next write):
+    // 1. blocks are in strictly ascending canonical order (blake3 of encoded
+    //    bytes, encoded bytes as tie-break) — so no duplicates and no unsorted
+    //    state can pass validation;
+    // 2. every block still holds at least one LIVE record: a block whose records
+    //    are all tombstoned targets or dropped (malicious) delete markers must
+    //    have been dropped by the merge.
+    // Note: a *mixed* block (live records + a tombstoned/dead record) keeps its
+    // compressed bytes because the compression-free contract cannot rewrite a
+    // block; no read path ever surfaces those records (parse_state / summarize /
+    // delta / state_decode all apply [`apply_deletes`]).
+    if bytes.starts_with(STATE_MAGIC) {
+        for pair in blocks.windows(2) {
+            let order = blake3::hash(&pair[0].bytes)
+                .as_bytes()
+                .cmp(blake3::hash(&pair[1].bytes).as_bytes())
+                .then_with(|| pair[0].bytes.cmp(&pair[1].bytes));
+            if order != std::cmp::Ordering::Less {
+                return Err(bad("EB2 blocks are not in canonical order"));
+            }
+        }
+        let live: std::collections::HashSet<String> = apply_deletes(unique.iter().cloned())
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        for block in &blocks {
+            if !block
+                .records
+                .iter()
+                .any(|record| live.contains(record.id.as_str()))
+            {
+                return Err(bad("EB2 block has no live record left (must be dropped)"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate delta bytes and return the live records. A delta is an `EB2` block
+/// list (or legacy `EB1` / plain JSON); the same bounded decode limits as
+/// [`parse_state`] apply. Fail-closed: any decode failure, invalid or forged
+/// record, wrong `schema_version`, duplicate id inside one block, *conflicting*
+/// reuse of an id, or over-cap payload is rejected as
+/// [`ContractError::InvalidDelta`].
+///
+/// Identical duplicate ids ACROSS different blocks are tolerated (same rule as
+/// stored states): `get_state_delta` carries whole blocks verbatim, so two
+/// selected blocks can legitimately share a record. They collapse to one.
+pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
+    let blocks = decode_blocks(bytes).map_err(|_| ContractError::InvalidDelta)?;
+    if blocks.iter().any(|b| b.schema_version != SCHEMA_VERSION) {
+        return Err(ContractError::InvalidDelta);
+    }
+    let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
+    for block in &blocks {
+        let mut seen_in_block: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for record in &block.records {
+            if !seen_in_block.insert(record.id.as_str()) {
+                return Err(ContractError::InvalidDelta);
+            }
+            let mut normalized = record.clone();
+            normalize_record_parent(&mut normalized);
+            match by_id.get(&normalized.id) {
+                Some(existing) if *existing == normalized => {}
+                Some(_) => return Err(ContractError::InvalidDelta),
+                None => {
+                    by_id.insert(normalized.id.clone(), normalized);
+                }
+            }
+        }
+    }
+    let records: Vec<TimelineRecord> = by_id.into_values().collect();
+    if !records_are_valid(&records) {
+        return Err(ContractError::InvalidDelta);
+    }
+    let mut records = apply_deletes(records);
+    records.sort_by(newest_first);
+    Ok(TimelineState {
+        schema_version: SCHEMA_VERSION,
+        records,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// EB2 encoding (native only: the contract WASM never compresses)
+// ---------------------------------------------------------------------------
+
+/// Compress one block: `TimelineState` JSON envelope → brotli q5/lgwin22 →
+/// canonical `tag ‖ len ‖ payload` block bytes. Deterministic for a given JSON.
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_block(tag: u8, json: &[u8]) -> Result<Vec<u8>, String> {
     let mut params = brotli::enc::BrotliEncoderParams::default();
     params.quality = BROTLI_QUALITY;
     params.lgwin = BROTLI_LGWIN;
     params.size_hint = json.len();
-    let mut out = Vec::with_capacity(STATE_MAGIC.len() + json.len() / 2 + 64);
-    out.extend_from_slice(STATE_MAGIC);
-    let mut reader: &[u8] = &json;
-    brotli::BrotliCompress(&mut reader, &mut out, &params)
-        .map_err(|e| ContractError::Deser(format!("brotli compression failed: {e}")))?;
-    if out.len() > MAX_STATE_BYTES {
+    let mut compressed = Vec::with_capacity(json.len() / 2 + 64);
+    let mut reader: &[u8] = json;
+    brotli::BrotliCompress(&mut reader, &mut compressed, &params)
+        .map_err(|e| format!("brotli compression failed: {e}"))?;
+    Ok(encode_block(tag, &compressed))
+}
+
+/// Canonical order of blocks: ascending `blake3(encoded block bytes)` with the
+/// encoded bytes as a tie-break; identical blocks collapse.
+fn canonicalize_blocks(blocks: &mut Vec<Block>) {
+    blocks.sort_by(|a, b| {
+        blake3::hash(&a.bytes)
+            .as_bytes()
+            .cmp(blake3::hash(&b.bytes).as_bytes())
+            .then_with(|| a.bytes.cmp(&b.bytes))
+    });
+    blocks.dedup_by(|a, b| a.bytes == b.bytes);
+}
+
+/// Serialize decoded blocks as canonical `EB2` bytes: magic + `u32be count` +
+/// each block's encoded bytes (caller has already ordered/deduped). Fails
+/// closed with [`ContractError::InvalidState`] over [`MAX_STATE_BYTES`].
+fn serialize_blocks(blocks: &[Block]) -> Result<Vec<u8>, ContractError> {
+    let total: usize = blocks.iter().map(|b| b.bytes.len()).sum();
+    let len = STATE_MAGIC.len() + 4 + total;
+    if len > MAX_STATE_BYTES || blocks.len() > u32::MAX as usize {
         return Err(ContractError::InvalidState);
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(STATE_MAGIC);
+    out.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+    for block in blocks {
+        out.extend_from_slice(&block.bytes);
     }
     Ok(out)
 }
 
-/// Validate delta bytes and return the records. Accepts `EB1` brotli JSON or
-/// legacy plain JSON; enforces the same bounded decode limits as
-/// [`parse_state`]. Fail-closed: any decode failure, invalid or forged record,
-/// wrong `schema_version`, duplicate id, or over-cap payload is rejected as
-/// [`ContractError::InvalidDelta`].
-pub fn validate_delta(bytes: &[u8]) -> Result<TimelineState, ContractError> {
-    let state = parse_state(bytes).map_err(|_| ContractError::InvalidDelta)?;
-    if state.schema_version != SCHEMA_VERSION {
-        return Err(ContractError::InvalidDelta);
+/// Compress already-split block envelopes in parallel across `threads` worker
+/// threads (order of results is preserved; each block is independent and
+/// deterministic).
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_blocks_parallel(
+    envelopes: Vec<Vec<u8>>,
+    threads: usize,
+) -> Result<Vec<Vec<u8>>, ContractError> {
+    let threads = threads.max(1).min(envelopes.len().max(1));
+    if threads <= 1 || envelopes.len() <= 1 {
+        return envelopes
+            .iter()
+            .map(|json| compress_block(BLOCK_TAG_BROTLI, json))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ContractError::Deser);
     }
-    if !records_are_valid(&state.records) || has_duplicate_ids(&state.records) {
-        return Err(ContractError::InvalidDelta);
+    let per = envelopes.len().div_ceil(threads);
+    let mut results: Vec<Result<Vec<Vec<u8>>, String>> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = envelopes
+            .chunks(per)
+            .map(|slice| {
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|json| compress_block(BLOCK_TAG_BROTLI, json))
+                        .collect::<Result<Vec<_>, String>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            results.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("compression thread panicked".to_string())),
+            );
+        }
+    });
+    let mut blocks = Vec::with_capacity(envelopes.len());
+    for result in results {
+        blocks.extend(result.map_err(ContractError::Deser)?);
     }
-    Ok(state)
+    Ok(blocks)
+}
+
+/// Encode a state to canonical `EB2` bytes, compressing blocks in parallel on
+/// up to `threads` threads. Records are sorted newest-first and split into
+/// blocks of at most [`BLOCK_MAX_JSON_BYTES`] JSON (a single larger record gets
+/// its own block), then blocks are ordered canonically.
+///
+/// Native only (`#[cfg(not(target_arch = "wasm32"))]`): the contract WASM never
+/// compresses. Fails closed with [`ContractError::InvalidState`] if the JSON
+/// exceeds [`MAX_DECOMPRESSED_BYTES`] or the encoded state exceeds
+/// [`MAX_STATE_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_state_with_threads(
+    state: &TimelineState,
+    threads: usize,
+) -> Result<Vec<u8>, ContractError> {
+    let mut records = state.records.clone();
+    records.sort_by(newest_first);
+    let empty_len = serde_json::to_vec(&TimelineState {
+        schema_version: state.schema_version,
+        records: Vec::new(),
+    })
+    .map_err(|e| ContractError::Deser(e.to_string()))?
+    .len();
+    let mut envelopes: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<TimelineRecord> = Vec::new();
+    let mut current_len = empty_len;
+    for record in records {
+        let record_len = serde_json::to_vec(&record)
+            .map_err(|e| ContractError::Deser(e.to_string()))?
+            .len();
+        if !current.is_empty() {
+            let add = record_len + 1; // comma separator
+            if current_len + add > BLOCK_MAX_JSON_BYTES {
+                let json = serde_json::to_vec(&TimelineState {
+                    schema_version: state.schema_version,
+                    records: std::mem::take(&mut current),
+                })
+                .map_err(|e| ContractError::Deser(e.to_string()))?;
+                envelopes.push(json);
+                current_len = empty_len;
+            } else {
+                current_len += add;
+                current.push(record);
+                continue;
+            }
+        }
+        current_len += record_len;
+        current.push(record);
+    }
+    if !current.is_empty() {
+        let json = serde_json::to_vec(&TimelineState {
+            schema_version: state.schema_version,
+            records: current,
+        })
+        .map_err(|e| ContractError::Deser(e.to_string()))?;
+        envelopes.push(json);
+    }
+    let total_json: usize = envelopes.iter().map(Vec::len).sum();
+    if total_json > MAX_DECOMPRESSED_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    let block_bytes = compress_blocks_parallel(envelopes, threads)?;
+    let mut blocks: Vec<Block> = block_bytes
+        .into_iter()
+        .map(|bytes| Block {
+            bytes,
+            records: Vec::new(),
+            schema_version: state.schema_version,
+        })
+        .collect();
+    canonicalize_blocks(&mut blocks);
+    serialize_blocks(&blocks)
+}
+
+/// Encode a state to canonical `EB2` bytes using all available cores.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_state(state: &TimelineState) -> Result<Vec<u8>, ContractError> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    encode_state_with_threads(state, threads)
+}
+
+/// Encode records as `EB2` delta bytes (an `EB2` block list) using all
+/// available cores. This is what the app's plugin sends as `UpdateData::Delta`
+/// for the timeline chunk contract.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_delta_bytes(records: &[TimelineRecord]) -> Result<Vec<u8>, ContractError> {
+    encode_state(&TimelineState {
+        schema_version: SCHEMA_VERSION,
+        records: records.to_vec(),
+    })
 }
 
 /// Canonical record merge: dedup by `id`, normalize empty parent to `None`,
@@ -915,23 +1431,6 @@ fn normalize_record_parent(record: &mut TimelineRecord) {
     if matches!(record.parent.as_deref(), Some("")) {
         record.parent = None;
     }
-}
-
-/// Build an id map, normalizing `parent: ""` → `None` first and rejecting ANY
-/// duplicate id ([`ContractError::InvalidState`]) instead of silently dropping
-/// one.
-fn records_into_map(
-    records: impl IntoIterator<Item = TimelineRecord>,
-) -> Result<BTreeMap<String, TimelineRecord>, ContractError> {
-    let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
-    for mut record in records {
-        normalize_record_parent(&mut record);
-        if by_id.contains_key(&record.id) {
-            return Err(ContractError::InvalidState);
-        }
-        by_id.insert(record.id.clone(), record);
-    }
-    Ok(by_id)
 }
 
 pub fn normalize_records(
@@ -949,31 +1448,9 @@ pub fn normalize_records(
         }
     }
     let out: Vec<TimelineRecord> = by_id.into_values().collect();
-    if delete_author_conflict(&out) {
-        return Err(ContractError::InvalidState);
-    }
-    let mut out = drop_deleted_targets(out);
+    let mut out = apply_deletes(out);
     out.sort_by(newest_first);
     Ok(out)
-}
-
-/// Canonical delete merge: remove every record whose `id` is the `parent` of a
-/// `delete` record, so a deleted post's body is actually gone from state and
-/// every peer converges to the same state (target absent, marker present).
-/// Callers must reject cross-author deletes ([`delete_author_conflict`]) first.
-fn drop_deleted_targets(records: Vec<TimelineRecord>) -> Vec<TimelineRecord> {
-    let tombstoned: std::collections::HashSet<String> = records
-        .iter()
-        .filter(|record| record.kind == RecordKind::Delete)
-        .filter_map(|record| record.parent.clone())
-        .collect();
-    if tombstoned.is_empty() {
-        return records;
-    }
-    records
-        .into_iter()
-        .filter(|record| !tombstoned.contains(&record.id))
-        .collect()
 }
 
 /// Canonical whole-state merge. Fails closed on schema mismatch or duplicate
@@ -986,54 +1463,6 @@ pub fn normalize_state(state: TimelineState) -> Result<TimelineState, ContractEr
         schema_version: SCHEMA_VERSION,
         records: normalize_records(state.records)?,
     })
-}
-
-/// Absorb one validated delta into `merged`. An identical replay of an
-/// existing id is a no-op (parents normalized before comparison, so `""` and
-/// `null` compare equal); a conflicting reuse of an existing id rejects the
-/// delta ([`ContractError::InvalidDelta`]).
-///
-/// The per-absorb size guard is CHEAP: it only measures the uncompressed JSON
-/// length against [`MAX_DECOMPRESSED_BYTES`]; brotli compression/encoding runs
-/// exactly ONCE at the end of `update_state`. (A state whose compressed form is
-/// over [`MAX_STATE_BYTES`] is still rejected fail-closed at that final encode.)
-fn absorb_delta(
-    merged: &mut TimelineState,
-    delta: TimelineState,
-) -> Result<(), ContractError> {
-    let mut by_id: BTreeMap<String, TimelineRecord> = merged
-        .records
-        .drain(..)
-        .map(|record| (record.id.clone(), record))
-        .collect();
-    for mut record in delta.records {
-        normalize_record_parent(&mut record);
-        match by_id.get(&record.id) {
-            Some(existing) if *existing == record => {}
-            Some(_) => return Err(ContractError::InvalidDelta),
-            None => {
-                by_id.insert(record.id.clone(), record);
-            }
-        }
-    }
-    let records: Vec<TimelineRecord> = by_id.into_values().collect();
-    if delete_author_conflict(&records) {
-        return Err(ContractError::InvalidDelta);
-    }
-    let mut records = drop_deleted_targets(records);
-    records.sort_by(newest_first);
-    let normalized = TimelineState {
-        schema_version: SCHEMA_VERSION,
-        records,
-    };
-    let json_len = serde_json::to_vec(&normalized)
-        .map_err(|e| ContractError::Deser(e.to_string()))?
-        .len();
-    if json_len > MAX_DECOMPRESSED_BYTES {
-        return Err(ContractError::InvalidState);
-    }
-    *merged = normalized;
-    Ok(())
 }
 
 /// Summary entry: one `(id, digest)` per record.
@@ -1071,22 +1500,28 @@ impl ContractInterface for EnteiTimelineContract {
         if bytes.is_empty() {
             return Ok(ValidateResult::Valid);
         }
-        // Decode (EB1 brotli or legacy JSON) with bounded sizes. Any decode
-        // failure — corrupt brotli, decompression bomb, unknown magic — is
-        // Invalid fail-closed.
-        let decoded = match parse_state(bytes) {
-            Ok(decoded) => decoded,
-            Err(_) => return Ok(ValidateResult::Invalid),
-        };
-        if decoded.schema_version != SCHEMA_VERSION {
-            return Ok(ValidateResult::Invalid);
+        // Decode (EB2 blocks, legacy EB1, legacy JSON) with bounded sizes, then
+        // check schema, duplicate/conflicting ids and every record's signature.
+        // Any decode failure — corrupt brotli, decompression bomb, unknown
+        // magic — is Invalid fail-closed.
+        match stored_state_is_valid(bytes) {
+            Ok(()) => Ok(ValidateResult::Valid),
+            Err(_) => Ok(ValidateResult::Invalid),
         }
-        if !records_are_valid(&decoded.records) || has_duplicate_ids(&decoded.records) {
-            return Ok(ValidateResult::Invalid);
-        }
-        Ok(ValidateResult::Valid)
     }
 
+    /// Compression-free merge: decode the existing state blocks and each delta's
+    /// blocks (decompress only — validation), then append the delta's blocks
+    /// VERBATIM. Existing blocks are never re-compressed. Blocks are ordered by
+    /// `blake3(encoded block bytes)`, identical blocks collapse, empty blocks
+    /// and blocks whose records are all tombstoned/unauthorized are dropped. A
+    /// no-op update returns the existing state bytes unchanged. See the module
+    /// docs for the convergence invariant.
+    ///
+    /// ONE decompressed-JSON budget ([`MAX_DECOMPRESSED_BYTES`], 128 MiB) is
+    /// shared by the base state and EVERY delta in this update — the cap bounds
+    /// the total, not each payload separately. Records are moved (never cloned)
+    /// from the decoded blocks into the merge map; blocks keep only their ids.
     fn update_state(
         parameters: Parameters<'static>,
         state: State<'static>,
@@ -1095,16 +1530,46 @@ impl ContractInterface for EnteiTimelineContract {
         if !is_valid_chunk_label(parameters.as_ref()) {
             return Err(ContractError::InvalidUpdate);
         }
-        let mut merged =
-            parse_state(state.as_ref()).map_err(|_| ContractError::InvalidState)?;
-        if merged.schema_version != SCHEMA_VERSION {
+        let base_bytes = state.as_ref();
+        let base_is_v2 = base_bytes.starts_with(STATE_MAGIC);
+        let mut decompressed_budget = MAX_DECOMPRESSED_BYTES;
+        // Decode the base into blocks (`EB2`, legacy `EB1` body as one brotli
+        // block, legacy JSON as one raw block).
+        let mut blocks = decode_blocks_with_budget(base_bytes, &mut decompressed_budget)
+            .map_err(|_| ContractError::InvalidState)?;
+        if blocks.iter().any(|b| b.schema_version != SCHEMA_VERSION) {
             return Err(ContractError::InvalidState);
         }
         // Existing state is the node's already-validated stored state: do NOT
-        // re-verify all Ed25519 signatures here. Only reject duplicate ids
-        // (silently dropping one via BTreeMap would be wrong) and normalize
-        // `parent: ""` so replays compare equal.
-        merged.records = records_into_map(merged.records)?.into_values().collect();
+        // re-verify all Ed25519 signatures here. Records are MOVED out of the
+        // blocks into `by_id` (no double-storing); each block keeps only its
+        // record ids in `block_ids` (parallel to `blocks`) for the drop pass.
+        // Reject duplicates inside one block and conflicting reuse across
+        // blocks; identical overlap across blocks collapses. `parent: ""`
+        // normalizes to `None` so replays compare equal.
+        let mut by_id: BTreeMap<String, TimelineRecord> = BTreeMap::new();
+        let mut block_ids: Vec<Vec<String>> = Vec::with_capacity(blocks.len());
+        for block in &mut blocks {
+            let records = std::mem::take(&mut block.records);
+            let mut seen_in_block: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut ids: Vec<String> = Vec::with_capacity(records.len());
+            for mut record in records {
+                normalize_record_parent(&mut record);
+                if !seen_in_block.insert(record.id.clone()) {
+                    return Err(ContractError::InvalidState);
+                }
+                ids.push(record.id.clone());
+                match by_id.get(&record.id) {
+                    Some(existing) if *existing == record => {}
+                    Some(_) => return Err(ContractError::InvalidState),
+                    None => {
+                        by_id.insert(record.id.clone(), record);
+                    }
+                }
+            }
+            block_ids.push(ids);
+        }
 
         // Cheap pre-loop guard against quadratic merges from tiny deltas.
         let absorbs: usize = data
@@ -1122,29 +1587,120 @@ impl ContractInterface for EnteiTimelineContract {
         for update in data {
             // Related-contract variants carry no timeline data; this contract
             // has no dependencies, so ignoring them is correct rather than lossy.
-            match update {
-                UpdateData::State(s) => {
-                    let delta = validate_delta(s.as_ref())?;
-                    absorb_delta(&mut merged, delta)?;
-                }
-                UpdateData::Delta(d) => {
-                    let delta = validate_delta(d.as_ref())?;
-                    absorb_delta(&mut merged, delta)?;
-                }
+            let payloads: Vec<Vec<u8>> = match update {
+                UpdateData::State(s) => vec![s.as_ref().to_vec()],
+                UpdateData::Delta(d) => vec![d.as_ref().to_vec()],
                 UpdateData::StateAndDelta { state, delta } => {
-                    let from_state = validate_delta(state.as_ref())?;
-                    let from_delta = validate_delta(delta.as_ref())?;
-                    absorb_delta(&mut merged, from_state)?;
-                    absorb_delta(&mut merged, from_delta)?;
+                    vec![state.as_ref().to_vec(), delta.as_ref().to_vec()]
                 }
-                _ => {}
+                _ => Vec::new(),
+            };
+            for payload in payloads {
+                // Shares the ONE budget with the base and every other delta.
+                let mut delta_blocks = decode_blocks_with_budget(&payload, &mut decompressed_budget)
+                    .map_err(|_| ContractError::InvalidDelta)?;
+                if delta_blocks
+                    .iter()
+                    .any(|b| b.schema_version != SCHEMA_VERSION)
+                {
+                    return Err(ContractError::InvalidDelta);
+                }
+                // Take the records out (owned, no clone) and validate: duplicate
+                // id INSIDE one block is rejected; identical duplicates ACROSS
+                // blocks collapse; conflicting reuse of an id is rejected (both
+                // inside this delta and against the existing state). Delete
+                // authorization is not checked here — unauthorized markers are
+                // dropped by [`apply_deletes`], keeping the result
+                // order-independent.
+                let mut delta_records: Vec<Vec<TimelineRecord>> =
+                    Vec::with_capacity(delta_blocks.len());
+                for block in &mut delta_blocks {
+                    for record in &mut block.records {
+                        normalize_record_parent(record);
+                    }
+                    delta_records.push(std::mem::take(&mut block.records));
+                }
+                {
+                    let mut seen: std::collections::HashMap<&str, (usize, usize)> =
+                        std::collections::HashMap::new();
+                    for (bi, records) in delta_records.iter().enumerate() {
+                        let mut in_block: std::collections::HashSet<&str> =
+                            std::collections::HashSet::new();
+                        for (ri, record) in records.iter().enumerate() {
+                            if !in_block.insert(record.id.as_str()) {
+                                return Err(ContractError::InvalidDelta);
+                            }
+                            match seen.get(record.id.as_str()) {
+                                Some(&(bi2, ri2)) => {
+                                    if delta_records[bi2][ri2] != *record {
+                                        return Err(ContractError::InvalidDelta);
+                                    }
+                                }
+                                None => {
+                                    seen.insert(record.id.as_str(), (bi, ri));
+                                }
+                            }
+                            if let Some(existing) = by_id.get(&record.id) {
+                                if existing != record {
+                                    return Err(ContractError::InvalidDelta);
+                                }
+                            }
+                            if !record_is_valid(record) {
+                                return Err(ContractError::InvalidDelta);
+                            }
+                        }
+                    }
+                }
+                // Append each delta block VERBATIM unless every one of its
+                // records is already present identically (idempotent replay).
+                for (block, records) in delta_blocks.into_iter().zip(delta_records) {
+                    if records.is_empty() {
+                        continue;
+                    }
+                    let all_known = records
+                        .iter()
+                        .all(|record| by_id.get(&record.id) == Some(record));
+                    if !all_known {
+                        block_ids
+                            .push(records.iter().map(|record| record.id.clone()).collect());
+                        blocks.push(block);
+                    }
+                    for record in records {
+                        by_id.entry(record.id.clone()).or_insert(record);
+                    }
+                }
             }
         }
 
-        let normalized = normalize_state(merged)?;
-        let encoded = encode_state(&normalized)?;
-        if encoded.len() > MAX_STATE_BYTES {
-            return Err(ContractError::InvalidState);
+        // Final logical pass: canonical delete semantics over the merged record
+        // set ([`apply_deletes`] is a pure function of the set, so the result
+        // never depends on arrival order and is never rejected). Malicious
+        // (unauthorized) delete markers are simply dropped; targets of any
+        // authorized delete are tombstoned; a marker whose target is still
+        // absent stays; delete markers themselves are never tombstoned.
+        let merged_records: Vec<TimelineRecord> = by_id.into_values().collect();
+        let live_ids: std::collections::HashSet<String> = apply_deletes(merged_records)
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        // Drop blocks with no live record left (all records tombstoned or
+        // dropped malicious markers). A mixed block keeps its compressed bytes:
+        // the compression-free contract cannot rewrite a block, and reads hide
+        // its dead records via [`apply_deletes`] (deletion is a logical
+        // tombstone; bytes are erased only when the whole block dies).
+        let mut kept: Vec<Block> = Vec::with_capacity(blocks.len());
+        for (block, ids) in blocks.into_iter().zip(block_ids.into_iter()) {
+            if ids.iter().any(|id| live_ids.contains(id)) {
+                kept.push(block);
+            }
+        }
+        let mut blocks = kept;
+        canonicalize_blocks(&mut blocks);
+        let encoded = serialize_blocks(&blocks)?;
+        // No-op update: nothing appended or dropped and the base was already
+        // canonical `EB2` — return the existing state bytes unchanged.
+        if base_is_v2 && encoded.as_slice() == base_bytes {
+            return Ok(UpdateModification::valid(State::from(base_bytes.to_vec())));
         }
         Ok(UpdateModification::valid(State::from(encoded)))
     }
@@ -1173,32 +1729,45 @@ impl ContractInterface for EnteiTimelineContract {
 
     /// Return only records the requester's summary does not name (or holds a
     /// different digest of). Up-to-date peer gets a literally empty delta.
+    ///
+    /// Compression-free: the delta is the subset of the stored blocks that
+    /// contain a missing record, carried over VERBATIM as canonical `EB2` bytes
+    /// (a block may also contain records the peer already has; replay is an
+    /// idempotent no-op).
     fn get_state_delta(
         _parameters: Parameters<'static>,
         state: State<'static>,
         summary: StateSummary<'static>,
     ) -> Result<StateDelta<'static>, ContractError> {
-        let decoded = parse_state(state.as_ref())?;
+        let blocks = decode_blocks(state.as_ref())?;
+        let decoded = blocks_live_state(&blocks)?;
         let known = parse_summary(summary.as_ref())?;
         let known_records: std::collections::HashMap<String, String> = known
             .records
             .into_iter()
             .map(|item| (item.id, item.digest))
             .collect();
-        let missing: Vec<TimelineRecord> = effective_records(&decoded.records)
+        let missing: std::collections::HashSet<String> = effective_records(&decoded.records)
             .into_iter()
             .filter(|record| {
                 known_records.get(&record.id).map(String::as_str)
                     != Some(record_digest(record).as_str())
             })
+            .map(|record| record.id)
             .collect();
         if missing.is_empty() {
             return Ok(StateDelta::from(vec![]));
         }
-        let delta = TimelineState {
-            schema_version: SCHEMA_VERSION,
-            records: missing,
-        };
-        Ok(StateDelta::from(encode_state(&delta)?))
+        let mut selected: Vec<Block> = blocks
+            .into_iter()
+            .filter(|block| block.records.iter().any(|record| missing.contains(&record.id)))
+            .map(|block| Block {
+                bytes: block.bytes,
+                records: Vec::new(),
+                schema_version: block.schema_version,
+            })
+            .collect();
+        canonicalize_blocks(&mut selected);
+        Ok(StateDelta::from(serialize_blocks(&selected)?))
     }
 }

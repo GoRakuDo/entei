@@ -122,8 +122,9 @@ pub const COMPRESSION_LGWIN: u32 = 22;
 /// The directory is tiny, so it keeps its small 16 KiB cap.
 pub const MAX_STATE_BYTES: usize = 16 * 1024;
 
-/// Upper bound on the DECOMPRESSED JSON, in bytes: 512 MiB (bomb guard only).
-pub const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 256 KiB (bomb guard only;
+/// the directory is tiny and stays far under the 256 MiB wasmtime ceiling).
+pub const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024;
 
 /// Upper bound on the number of entries in `timeline.shards` and
 /// `timeline.retired`, each.

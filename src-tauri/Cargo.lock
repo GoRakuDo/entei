@@ -651,9 +651,9 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.1"
+version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627b7cfb0578f0eafce087a90fcd40add1231900b69e4d4de2d456260a4f5d81"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
 dependencies = [
  "alloc-no-stdlib 3.0.0",
  "alloc-stdlib 0.3.0",
@@ -1057,7 +1057,7 @@ version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "84f840cff84d10085260e460023934d0af699e71212b09b2a41452e8bd9cda43"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "compression-core",
  "flate2",
  "memchr",
@@ -2092,7 +2092,7 @@ dependencies = [
 name = "entei-freenet-contract"
 version = "0.1.0"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2103,7 +2103,7 @@ dependencies = [
 name = "entei-freenet-directory-contract"
 version = "0.1.0"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2114,7 +2114,7 @@ dependencies = [
 name = "entei-freenet-handle-contract"
 version = "0.1.0"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2125,7 +2125,7 @@ dependencies = [
 name = "entei-freenet-identity-backup-contract"
 version = "0.1.0"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2136,7 +2136,7 @@ dependencies = [
 name = "entei-freenet-person-contract"
 version = "0.1.0"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -2147,7 +2147,7 @@ dependencies = [
 name = "entei-freenet-profile-contract"
 version = "0.1.0"
 dependencies = [
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "freenet-crypto",
  "freenet-stdlib",
  "serde",
@@ -7584,7 +7584,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb37631cf71dab5e8ab55e1bdd701e18a52653d90b78e71d0e5598b1e0a61316"
 dependencies = [
  "base64 0.23.1",
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "ico",
  "json-patch",
  "plist",
@@ -7866,7 +7866,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "362ab21cd4cc713f2a02b1a9b5688198b1541cfb6907c4281e9190e0f0ef4aa3"
 dependencies = [
  "anyhow",
- "brotli 9.1.1",
+ "brotli 9.1.6",
  "cargo_metadata",
  "ctor",
  "dom_query",

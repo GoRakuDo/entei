@@ -135,6 +135,7 @@ export function freenetReconnectDelay(
   );
 }
 
+import { isEbCompressedState } from './freenet-eb1';
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
@@ -142,14 +143,6 @@ function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
   if (bytes === null || bytes === undefined) return '';
   const view = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
   return textDecoder.decode(view).replace(/\x00/g, '');
-}
-
-/** True for the brotli-compressed stored state (`b"EB1"` + brotli JSON). */
-export function isEb1CompressedState(
-  bytes: number[] | Uint8Array | null | undefined,
-): boolean {
-  if (bytes === null || bytes === undefined || bytes.length < 3) return false;
-  return bytes[0] === 0x45 && bytes[1] === 0x42 && bytes[2] === 0x31;
 }
 
 function isLowerHex(value: string): boolean {
@@ -536,9 +529,10 @@ export function parseFreenetTimelineStateDetailed(
   if (size > FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES) {
     return { kind: 'invalid', state: EMPTY_STATE() };
   }
-  // The stored state is `b"EB1"` + brotli JSON; browsers cannot decompress
-  // brotli here. Callers must decode through the Rust command before parsing.
-  if (isEb1CompressedState(bytes)) {
+  // The stored state is `EB2` blocks (`b"EB2"` + brotli JSON blocks; legacy
+  // `EB1` single stream is also possible). Browsers cannot decompress brotli
+  // here. Callers must decode through the Rust command before parsing.
+  if (isEbCompressedState(bytes)) {
     return { kind: 'invalid', state: EMPTY_STATE() };
   }
   const text = decodeBytes(bytes).trim();
@@ -615,7 +609,7 @@ export function parseFreenetBoardStateDetailed(
   if (size > FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES) {
     return { kind: 'invalid', state: { chunks: [] } };
   }
-  if (isEb1CompressedState(bytes)) {
+  if (isEbCompressedState(bytes)) {
     return { kind: 'invalid', state: { chunks: [] } };
   }
   const text = decodeBytes(bytes).trim();
@@ -1308,16 +1302,18 @@ export const FREENET_TIMELINE_COMMANDS = {
   chunkContractPut: 'freenet_timeline_contract_put',
   decodeState: 'freenet_timeline_state_decode',
   decodeBoardState: 'freenet_timeline_board_state_decode',
+  deltaEncode: 'freenet_timeline_delta_encode',
 } as const;
 
 /**
- * Decode EB1 (`b"EB1"` + brotli JSON) contract state bytes through Rust,
- * because browsers have no brotli decoder. Returns the decoded JSON text, or
- * `null` when the command is unavailable (fail-soft: legacy raw JSON still
- * parses; an undecodable EB1 state is treated as invalid, never as empty).
+ * Decode EB2 (`b"EB2"` + brotli blocks) / legacy EB1 (`b"EB1"` + brotli JSON)
+ * contract state bytes through Rust, because browsers have no brotli decoder.
+ * Returns the canonical JSON text, or `null` when the command is unavailable
+ * (fail-soft: legacy raw JSON still parses; an undecodable compressed state is
+ * treated as invalid, never as empty).
  *
  * Aligned with src-tauri `freenet_timeline_state_decode(state: Vec<u8>) ->
- * Result<String, String>` (returns decoded JSON for EB1 + legacy JSON).
+ * Result<String, String>` (returns decoded JSON for EB2 + EB1 + legacy JSON).
  * Accepts a string JSON reply, a UTF-8 byte array, or a parsed JSON value.
  */
 function normalizeDecodedStateReply(raw: unknown): string | null {
@@ -1329,7 +1325,7 @@ function normalizeDecodedStateReply(raw: unknown): string | null {
 }
 
 /**
- * Decode EB1 chunk state bytes through `freenet_timeline_state_decode`.
+ * Decode EB2/EB1 chunk state bytes through `freenet_timeline_state_decode`.
  * Returns decoded JSON text, or `null` when unavailable (fail-soft).
  */
 export async function decodeFreenetTimelineStateBytes(
@@ -1341,6 +1337,38 @@ export async function decodeFreenetTimelineStateBytes(
       state: Array.from(bytes),
     });
     return normalizeDecodedStateReply(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Normalize an IPC reply carrying raw delta bytes (number[] / Uint8Array).
+ * Returns `null` when the reply is unusable.
+ */
+function normalizeDeltaBytesReply(raw: unknown): number[] | null {
+  if (Array.isArray(raw)) return raw as number[];
+  if (raw instanceof Uint8Array) return Array.from(raw);
+  return null;
+}
+
+/**
+ * Encode timeline chunk records as an `EB2` delta payload (`b"EB2"` + brotli
+ * q5 blocks, compressed in parallel on all cores by the native Rust plugin).
+ * The contract decompresses the blocks only to validate them and appends them
+ * verbatim, so it never compresses. Returns `null` when unavailable (then the
+ * caller falls back to a legacy plain-JSON delta, which the contract still
+ * accepts as a raw block).
+ */
+export async function encodeFreenetTimelineDeltaBytes(
+  records: readonly FreenetTimelineRecord[],
+): Promise<number[] | null> {
+  if (!isTauri()) return null;
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.deltaEncode, {
+      records,
+    });
+    return normalizeDeltaBytesReply(raw);
   } catch {
     return null;
   }
@@ -1741,6 +1769,14 @@ export interface FreenetTimelineClientOptions {
   decodeBoardStateBytes?: (
     bytes: number[] | Uint8Array,
   ) => Promise<string | null>;
+  /**
+   * Chunk delta encoder override (tests); defaults to the Rust IPC command
+   * (`freenet_timeline_delta_encode`). `null` falls back to a legacy plain-JSON
+   * delta.
+   */
+  encodeDeltaBytes?: (
+    records: readonly FreenetTimelineRecord[],
+  ) => Promise<number[] | Uint8Array | null>;
 }
 
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
@@ -1758,6 +1794,9 @@ export class FreenetTimelineClient {
   private readonly decodeBoardStateBytes: (
     bytes: number[] | Uint8Array,
   ) => Promise<string | null>;
+  private readonly encodeDeltaBytes: (
+    records: readonly FreenetTimelineRecord[],
+  ) => Promise<number[] | Uint8Array | null>;
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
   private readonly pendingStore: FreenetPendingStore | null;
   private readonly onPublish: ((outcome: FreenetPublishOutcome) => void) | null;
@@ -1790,6 +1829,8 @@ export class FreenetTimelineClient {
     this.decodeStateBytes = options.decodeStateBytes ?? decodeFreenetTimelineStateBytes;
     this.decodeBoardStateBytes =
       options.decodeBoardStateBytes ?? decodeFreenetBoardStateBytes;
+    this.encodeDeltaBytes =
+      options.encodeDeltaBytes ?? encodeFreenetTimelineDeltaBytes;
     this.onStatus = options.onStatus ?? null;
     this.pendingStore = options.pendingStore ?? null;
     this.onPublish = options.onPublish ?? null;
@@ -2001,7 +2042,7 @@ export class FreenetTimelineClient {
       if (isContractMissingError(error)) return { kind: 'empty' };
       return { kind: 'error', reason: freenetErrorReason(error) };
     }
-    if (isEb1CompressedState(state)) {
+    if (isEbCompressedState(state)) {
       const text =
         stateKind === 'board'
           ? await this.decodeBoardStateBytes(state)
@@ -2478,12 +2519,25 @@ export class FreenetTimelineClient {
     if (putOk === false) {
       return { ok: false, cap: false, reason: 'chunk-put-failed' };
     }
+    // Chunk deltas are sent as `EB2` brotli blocks built by the native plugin
+    // (the contract never compresses; it validates and appends the blocks
+    // verbatim). If the encoder command is unavailable, fall back to a legacy
+    // plain-JSON delta (the contract stores it as one raw block).
+    const encoded = await this.encodeDeltaBytes([record]);
+    const payload =
+      encoded !== null
+        ? Array.from(encoded)
+        : Array.from(
+            textEncoder.encode(
+              JSON.stringify({
+                schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
+                records: [record],
+              }),
+            ),
+          );
     const request = new UpdateRequest(
       key,
-      this.encodeDelta({
-        schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
-        records: [record],
-      }),
+      new UpdateData(UpdateDataType.DeltaUpdate, new DeltaUpdate(payload)),
     );
     let lastError: unknown = null;
     let updated = false;
@@ -2528,7 +2582,18 @@ export class FreenetTimelineClient {
     const nowMs = this.now();
     const write = await this.resolveWriteChunk(day);
     if (write === null) return { ok: false, reason: 'board-unavailable' };
-    let target = write.label;
+    // Non-post records (delete / reply / like) target the chunk that HOLDS
+    // their parent record when it is known (`recordChunk`, learned from reads
+    // and publishes) — a day can have several chunks. Only when the parent's
+    // chunk is unknown do we fall back to the day's latest chunk.
+    const knownChunk =
+      record.kind === 'post' || record.parent === null
+        ? undefined
+        : this.recordChunk.get(record.parent);
+    let target =
+      knownChunk !== undefined && knownChunk.day === day
+        ? knownChunk.label
+        : write.label;
     let result = await this.updateChunkRecord(target, record);
     if (!result.ok && result.cap) {
       // 10 MiB overflow: start a new chunk at this moment's UTC time and

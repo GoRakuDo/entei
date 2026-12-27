@@ -44,8 +44,8 @@ export const FREENET_MAX_PARENT_BYTES = 64;
 /** Chunk/Board generated state byte cap (`MAX_STATE_BYTES`, stored EB1) = 10 MiB. */
 export const FREENET_TIMELINE_MAX_STATE_BYTES = 10 * 1024 * 1024;
 
-/** Decompressed JSON state cap (`MAX_DECOMPRESSED_BYTES`) = 50 MiB. */
-export const FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024;
+/** Decompressed JSON state cap (`MAX_DECOMPRESSED_BYTES`) = 128 MiB. */
+export const FREENET_TIMELINE_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
 
 /**
  * Contract cap for the DECODED avatar (`MAX_AVATAR_BYTES`) of a profile state.

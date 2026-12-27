@@ -12,9 +12,14 @@
 
 ## 1. 形（1日1契約・UTC）
 
-- **Board 契約**（UTC 日付ごと1本、parameters = `"YYYY-MM-DD"` UTC）: その日のタイムライン契約（チャンク）の一覧を持つ。state `{chunks:[label...]}`、chunks は順序自由・重複拒否・形式と日付一致のみ・追記のみ・署名なし、10MiBEB1+brotli（旧JSONも読む）。
+- **Board 契約**（UTC 日付ごと1本、parameters = `"YYYY-MM-DD"` UTC）: その日のタイムライン契約（チャンク）の一覧を持つ。state `{chunks:[label...]}`、chunks は順序自由・重複拒否・形式と日付一致のみ・追記のみ・署名なし、stored 10 MiB / decompressed 128 MiB、EB1+brotli（旧JSONも読む）。
 - **タイムライン契約（チャンク）**（parameters = `"YYYY-MM-DD HH:MM:SS.MS"` 開始時刻つき）: 実際のレコードが入るところ。
-  - **上限は 10MiB**（state は `b"EB1"`+brotli、旧JSONも読む）。超えたら新しいチャンク（`StartTime` をそのときの時刻にして）を**自動的に開始**し、Board に追記する。
+  - **上限は stored 10 MiB / decompressed 128 MiB**（state は `b"EB2"` + brotli q5 ブロック列、旧 `EB1`・旧JSONも読む）。超えたら新しいチャンク（`StartTime` をそのときの時刻にして）を**自動的に開始**し、Board に追記する。
+  - **EB2 ブロック（圧縮は契約の外）**: 1 ブロック = `tag(1) ‖ u32be len ‖ payload`（`tag=1` は `TimelineState` JSON の brotli q5/lgwin22 ストリーム、`tag=0` は旧JSON移行用の非圧縮）。state は `b"EB2"` + `u32be block_count` + ブロック列。
+    - 圧縮は **Tauri プラグイン側（ネイティブ Rust、全コア並列 `std::thread`）** が行い、契約 WASM（wasmtime はスレッド無効）は一切圧縮しない。クライアントは記録を ~200 KB JSON ごとのブロックに分割して brotli q5 で並列圧縮し、`EB2` ブロック列を delta として送る（`freenet_timeline_delta_encode`）。
+    - 契約は delta ブロックを **展開して検証**（署名・重複 id・schema）したうえで **そのまま（verbatim）追記** するだけ。既存ブロックは二度と再圧縮しないので、更新コストは「全ブロック展開 + 検証」で state の圧縮サイズに依存しない。
+    - ブロックは `blake3(encoded block bytes)` 昇順で正準化し、同一ブロックは重複排除。no-op 更新は既存 state バイトをそのまま返す（収束不変条件）。
+    - 削除（`delete`）は順序非依存の純関数: 対象が存在して削除者が対象の author でもオーナーでもない「不正マーカー」は**捨てる**（更新を拒否しない。到着順依存と第三者による事前ブロックを排除）。対象未着のマーカーは保留し、対象到着時に再評価。対象は**いずれかの正当な削除マーカー**があれば消える。空ブロック・生きた記録が0のブロックは state から落とす。**削除は論理トゥームストーン**であり、削除済みレコードは全読み取り経路から隠されるが、保存バイトが実際に消えるのはそのブロックの生きた記録が 0 になったときだけ（混在ブロックは再圧縮できないため圧縮バイトを保持する）。`delete` マーカー自体は常に live（マーカーを削除しても対象は復活しない）。
   - 0時（UTC）に Board と最初のチャンク（StartTime 00:00:00.000）を開始する（その日誰も投稿しなければ作られない）。
 - 端末の画面表示は**その端末のローカル時刻に変換**して見せる（契約キーは UTC 基準、表示だけ現地時間）。
 - 0時（UTC）に新しい日の契約へ切り替わる。**その日誰も投稿しなければその日の契約は作られない**。
@@ -25,7 +30,7 @@
 - 投稿・いいね・コメントはすべて**その人の UserProfile 契約の鍵（identity id）で署名**する。
 - レコードには **author（identity id）／名前／@handle** を全部埋める（誰が書いたか明明白白）。
 - レコードは `id/kind(post|reply|like)/author/name/handle/message/created_at/parent/reply_to_copy/pubkey/sig`。
-  署名ドメイン `entei timeline record v2`、`id` は全署名フィールドからの blake3。`reply` は `reply_to_copy.id == parent` 必須。
+  署名ドメイン `entei timeline record v3`、`id` は全署名フィールドからの blake3。`reply` は `reply_to_copy.id == parent` 必須。
 - `author`（identity id）から **UserProfile 契約を引ける**（author_id → profile instance 導出は決定論的）。
   表示は「埋まった名前・handle」＋「UserProfile 契約の画像など」を参照。
   → **どの投稿・いいね・コメントからも本人のプロフィールへ戻れる**（トレース可能）。
@@ -54,7 +59,7 @@
 
 ## 4. 検証（契約側）
 
-- チャンク契約の parameters = UTC 開始時刻ラベル `YYYY-MM-DD HH:MM:SS.MS`（23 ASCII）。**シャードは無し**。上限は state 全体 10MiB で fail-closed（切り捨てなし）。
+- チャンク契約の parameters = UTC 開始時刻ラベル `YYYY-MM-DD HH:MM:SS.MS`（23 ASCII）。**シャードは無し**。上限は stored 10 MiB / decompressed 128 MiB で fail-closed（切り捨てなし）。契約は圧縮せず、decompressed 上限は wasmtime の 256 MiB メモリ上限内に収める。
 - 契約は形式・署名・10MiB 上限のみ検証する（決定的 WASM は現在時刻を持てない）。
 - 今日の UTC 契約にだけトップレベル投稿を書くのは**クライアント責務**。過去日の返信・いいねは許可（その日の最後のチャンクを更新）。
 - 10MiB を超えたら新しいチャンク（そのときの UTC 時刻ラベル）を Board に追記して開始する。上限超過は fail-closed（消さない）。

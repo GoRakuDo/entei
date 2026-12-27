@@ -373,18 +373,18 @@ fn compression_is_deterministic() {
 }
 
 #[test]
-fn brotli_bomb_over_50_mib_decompressed_is_rejected_fail_closed() {
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 50 * 1024 * 1024);
+fn brotli_bomb_over_128_mib_decompressed_is_rejected_fail_closed() {
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 128 * 1024 * 1024);
     assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
 
-    // A tiny compressed payload that expands past the 50 MiB cap.
+    // A tiny compressed payload that expands past the 128 MiB cap.
     let mut payload = Vec::new();
     payload.extend_from_slice(COMPRESSED_MAGIC);
     {
         use std::io::Write;
         let mut w = brotli::CompressorWriter::new(&mut payload, 4096, 0, 22);
         let chunk = vec![b' '; 1024 * 1024];
-        for _ in 0..51 {
+        for _ in 0..129 {
             w.write_all(&chunk).unwrap();
         }
         let _ = w.into_inner();
@@ -417,7 +417,7 @@ fn oversized_incoming_delta_is_rejected_before_parsing() {
 #[test]
 fn states_over_10_mib_are_rejected_fail_closed() {
     assert_eq!(MAX_STATE_BYTES, 10 * 1024 * 1024);
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 128 * 1024 * 1024);
 
     // Raw (stored) bytes over the cap are rejected BEFORE parsing.
     let too_big_raw = State::from(vec![b' '; MAX_STATE_BYTES + 1]);
@@ -569,15 +569,15 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_day() {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
-        "4469b7aaa9c3665dd57bd2c27c5baa87dc91b18e797c0d19486ed1a54626bfe8"
+        "bc41b5778d1ddbd592888f0d2ad57a0e7ee229a68716c74a5430645b95d7e91f"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs"
+        "Dfsm74qyW5cp2Bx5fvsF842nGshBML89hnSEr27izZMY"
     );
     assert_eq!(
         board_instance_id(&code_hash[..], b"2026-12-26"),
-        "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT"
+        "D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy"
     );
 
     // The local derivation matches the Freenet node's own

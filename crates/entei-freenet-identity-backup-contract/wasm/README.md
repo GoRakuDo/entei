@@ -35,7 +35,7 @@
 - 上限: discord id ≤ 32B、owner ≤ 64B、pubkey hex ≤ 128B、sig hex ≤ 512B、
   blob base64 ≤ 8 KiB（`MAX_BLOB_B64_BYTES`）、`version >= 1`。
   保存時（圧縮後）`MAX_STATE_BYTES` = 50 MiB、展開後 JSON `MAX_DECOMPRESSED_BYTES`
-  = 512 MiB（bomb guard）。
+  = 128 MiB（bomb guard）。
 - 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
   決定的圧縮）。旧形式の非圧縮 JSON も読め、更新は常に EB1 を書く（no-op 更新でも
   legacy state は EB1 に正準化する）。署名 payload/domain は不変。
@@ -52,7 +52,7 @@
     code hash と組み合わせて呼ぶ）→ IPC `freenet_identity_backup_instance_id`
 - ノード自身の導出（`ContractInstanceId::from_params_and_code`）と一致することを
   `src-tauri` のテストが検証している（固定値: `80351110224678912` →
-  `CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP`）。
+  `7kJL9RxdN2AzJc7W5aLFT2aErk13FAEEAXu1iyMPchz`）。
 
 **WASM を再ビルドすると全 Discord ユーザーの instance id が変わる**（`code_hash` が変わるため）。
 既存のバックアップは新キーでは読めない（未 publish 扱い）。
@@ -87,3 +87,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
 - 署名と instance id 導出は **Rust 側だけ**（`freenet_identity_backup_sign` /
   `freenet_identity_backup_instance_id` / `freenet_identity_backup_contract_wasm`）。
   WebSocket の GET/PUT/UPDATE は Web 層の `freenet-identity-backup.ts` が行う。
+
+## retired（2026-12 cap 統一前のローテーション）
+
+旧世代（decompressed cap 512 MiB 時代）:
+- 例: `80351110224678912` → `CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP`
+
+`src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に同じ値を列挙している（自動移行なし）。

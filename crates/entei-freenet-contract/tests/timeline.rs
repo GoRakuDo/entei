@@ -1013,9 +1013,10 @@ fn encode_state_compressed_over_10_mib_fails_closed() {
 }
 
 #[test]
-fn decompressed_state_over_50_mib_is_rejected_fail_closed() {
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 50 * 1024 * 1024);
-    // Compression bomb: ~50 MiB of spaces compresses to a few KiB.
+fn decompressed_state_over_128_mib_is_rejected_fail_closed() {
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 128 * 1024 * 1024);
+    // Compression bomb: ~128 MiB of spaces compresses to a few KiB (well under
+    // the wasmtime 256 MiB memory ceiling).
     let huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 4096];
     let mut brotli_params = brotli::enc::BrotliEncoderParams::default();
     brotli_params.quality = 1;
@@ -1057,27 +1058,31 @@ fn legacy_json_over_10_mib_is_rejected_fail_closed() {
 }
 
 #[test]
-fn state_is_stored_as_eb1_brotli_and_round_trips() {
+fn state_is_stored_as_eb2_brotli_blocks_and_round_trips() {
     let keys = keyset(SEED_A);
     let post = signed_post(&keys, 100, &"repeat ".repeat(40));
-    let raw_delta = serde_json::to_vec(&state_of(vec![post.clone()])).unwrap();
-    let stored = update_state_bytes(
-        serde_json::to_vec(&empty_state()).unwrap(),
-        Some(raw_delta),
-    )
-    .unwrap();
+    // A compressed EB2 delta (what the plugin sends): its blocks are appended
+    // verbatim to the stored state.
+    let delta_bytes = encode_state(&state_of(vec![post.clone()])).unwrap();
+    assert!(delta_bytes.starts_with(STATE_MAGIC));
+    let stored = update_state_bytes(serde_json::to_vec(&empty_state()).unwrap(), Some(delta_bytes.clone())).unwrap();
     assert!(
         stored.starts_with(STATE_MAGIC),
-        "stored state must begin with EB1 magic"
+        "stored state must begin with EB2 magic"
     );
     assert_ne!(stored[0], b'{');
+    // The delta's block bytes appear VERBATIM inside the stored state (the
+    // contract appended them without re-compressing).
+    assert!(stored
+        .windows(delta_bytes.len() - 7)
+        .any(|w| w == &delta_bytes[7..]));
     let decoded = parse_state(&stored).unwrap();
     assert_eq!(decoded.schema_version, SCHEMA_VERSION);
     assert_eq!(decoded.records, vec![post.clone()]);
     assert_eq!(validate_state_bytes(stored.clone()), ValidateResult::Valid);
     // Compressed form is smaller than its JSON for repetitive content.
     assert!(stored.len() < serde_json::to_vec(&decoded).unwrap().len());
-    // Deltas returned by get_state_delta are EB1 compressed too and decode back.
+    // Deltas returned by get_state_delta are EB2 blocks too and decode back.
     let delta_bytes = delta_from(&state_of(vec![post.clone()]), &summary_of(&empty_state()));
     assert!(delta_bytes.starts_with(STATE_MAGIC));
     assert_eq!(parse_state(&delta_bytes).unwrap().records, vec![post]);
@@ -1091,12 +1096,26 @@ fn compressed_encoding_is_deterministic() {
     let state = state_of(vec![post.clone(), other.clone()]);
     assert_eq!(encode_state(&state).unwrap(), encode_state(&state).unwrap());
 
-    // Different arrival orders yield byte-identical stored state.
+    // Different arrival orders yield byte-identical stored state: the encoder
+    // sorts records canonically before splitting, and blocks are sorted by hash.
     let s1 = state_of(vec![post.clone(), other.clone()]);
-    let s2 = state_of(vec![other, post]);
-    let out1 = update_state_bytes(vec![], Some(serde_json::to_vec(&s1).unwrap())).unwrap();
-    let out2 = update_state_bytes(vec![], Some(serde_json::to_vec(&s2).unwrap())).unwrap();
+    let s2 = state_of(vec![other, post.clone()]);
+    let out1 = update_state_bytes(vec![], Some(encode_state(&s1).unwrap())).unwrap();
+    let out2 = update_state_bytes(vec![], Some(encode_state(&s2).unwrap())).unwrap();
     assert_eq!(out1, out2);
+
+    // Two peers absorbing the same compressed deltas in opposite order end up
+    // byte-identical.
+    let d1 = encode_state(&state_of(vec![post.clone()])).unwrap();
+    let d2 = encode_state(&state_of(vec![signed_post(&keys, 300, "third")])).unwrap();
+    let peer_a = update_state_bytes(vec![], Some(d1.clone())).unwrap();
+    let peer_a = update_state_bytes(peer_a, Some(d2.clone())).unwrap();
+    let peer_b = update_state_bytes(vec![], Some(d2)).unwrap();
+    let peer_b = update_state_bytes(peer_b, Some(d1)).unwrap();
+    assert_eq!(peer_a, peer_b);
+    // Replaying an already-absorbed delta is a byte-identical no-op.
+    let replay = update_state_bytes(peer_a.clone(), Some(encode_state(&state_of(vec![post])).unwrap())).unwrap();
+    assert_eq!(replay, peer_a);
 }
 
 #[test]
@@ -1503,7 +1522,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7");
+    assert_eq!(hex_encode(hash.as_bytes()), "bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba");
     let code = ContractCode::from(wasm);
     let id_for = |label: &[u8]| {
         ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
@@ -1511,15 +1530,15 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     };
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.000"),
-        "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx"
+        "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8"
     );
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.001"),
-        "2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R"
+        "Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm"
     );
     assert_eq!(
         id_for(b"2026-12-27 00:00:00.000"),
-        "4GaWG4fhN5ppvx6reyF4Gobd4Kzwm3iPCtxWkBkiDavb"
+        "HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy"
     );
 }
 
@@ -1559,10 +1578,28 @@ fn state_delta_returns_only_missing_records() {
     let keys = keyset(SEED_A);
     let post_a = signed_post(&keys, 100, "a");
     let post_b = signed_post(&keys, 200, "b");
-    let full = state_of(vec![post_a.clone(), post_b.clone()]);
+    // One record per block (one compressed delta each) so a block is atomic:
+    // the delta carries exactly the block holding the missing record.
+    let full = update_state_bytes(
+        vec![],
+        Some(encode_state(&state_of(vec![post_a.clone()])).unwrap()),
+    )
+    .unwrap();
+    let full = update_state_bytes(
+        full,
+        Some(encode_state(&state_of(vec![post_b.clone()])).unwrap()),
+    )
+    .unwrap();
     let peer = state_of(vec![post_a.clone()]);
     let summary = summary_of(&peer);
-    let delta_bytes = delta_from(&full, &summary);
+    let delta_bytes = EnteiTimelineContract::get_state_delta(
+        params(TEST_LABEL),
+        State::from(full),
+        summary,
+    )
+    .unwrap()
+    .as_ref()
+    .to_vec();
     let delta: TimelineState = parse_state(&delta_bytes).unwrap();
     assert_eq!(delta.schema_version, SCHEMA_VERSION);
     assert_eq!(delta.records, vec![post_b]);
@@ -1712,41 +1749,41 @@ fn delete_own_record_hides_it_from_the_effective_view() {
 }
 
 #[test]
-fn delete_cannot_remove_another_authors_record() {
+fn unauthorized_delete_marker_is_dropped_and_converges_regardless_of_order() {
     let victim = keyset(SEED_A);
     let attacker = keyset(SEED_B);
     let post = signed_post(&victim, 1_700_000_000_000, "victim post");
     let forged_delete = signed_delete(&attacker, 1_700_000_000_100, &post.id);
     assert!(record_matches_kind(&forged_delete, RecordKind::Delete));
 
-    // In one state / delta: rejected by validate_state and update_state.
+    // Structurally valid signature, so validate_state accepts the records;
+    // delete authorization is resolved by the merge, never by rejection.
     let state = state_of(vec![post.clone(), forged_delete.clone()]);
-    assert_eq!(validate_state_of(&state), ValidateResult::Invalid);
-    assert!(matches!(
-        try_apply(&empty_state(), &[&state]).unwrap_err(),
-        ContractError::InvalidDelta
-    ));
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+    let raw = serde_json::to_vec(&state).unwrap();
+    assert!(validate_delta(&raw).is_ok());
 
-    // Delete arriving BEFORE the target is still rejected once the target joins.
-    let post_only = state_of(vec![post.clone()]);
-    assert!(try_apply(&empty_state(), &[&state_of(vec![forged_delete.clone()])]).is_ok());
-    let err = try_apply(
-        &state_of(vec![forged_delete]),
-        &[&post_only],
-    )
-    .unwrap_err();
-    assert!(matches!(err, ContractError::InvalidDelta));
+    // Merging DROPS the unauthorized marker and keeps the victim's post.
+    let merged = apply(&empty_state(), &[&state]);
+    assert_eq!(merged.records, vec![post.clone()]);
+    assert_eq!(effective_records(&merged.records), vec![post.clone()]);
 
-    // No effect on the effective view of an unrelated state.
-    assert_eq!(effective_records(&post_only.records), vec![post.clone()]);
-
-    // Attacker's delete alone (target absent) is legal, but once the victim's
-    // post is in state the conflicting delete is refused and the post stays.
-    let attack_then_post = try_apply(
-        &state_of(vec![signed_delete(&attacker, 1_700_000_000_100, &post.id)]),
-        &[&post_only],
+    // Both arrival orders converge to byte-identical EB2 state.
+    let post_delta = encode_state(&state_of(vec![post.clone()])).unwrap();
+    let delete_delta = encode_state(&state_of(vec![forged_delete])).unwrap();
+    let post_first = update_state_bytes(vec![], Some(post_delta.clone())).unwrap();
+    let post_first = update_state_bytes(post_first, Some(delete_delta.clone())).unwrap();
+    let delete_first = update_state_bytes(vec![], Some(delete_delta)).unwrap();
+    let delete_first = update_state_bytes(delete_first, Some(post_delta)).unwrap();
+    assert_eq!(parse_state(&post_first).unwrap().records, vec![post.clone()]);
+    assert_eq!(parse_state(&delete_first).unwrap().records, vec![post]);
+    assert_eq!(
+        post_first, delete_first,
+        "delete order must not change the canonical state"
     );
-    assert!(attack_then_post.is_err());
+    // A third party cannot pre-emptively block a record id: the marker that
+    // arrived before its target waits, then is dropped once the target arrives.
+    assert_eq!(eb2_blocks(&delete_first).len(), 1);
 }
 
 fn record_matches_kind(record: &TimelineRecord, kind: RecordKind) -> bool {
@@ -1881,16 +1918,15 @@ fn the_owner_may_delete_other_peoples_records_but_a_third_party_may_not() {
     assert!(!delete_is_authorized(&alice_id, &bob_id));
     assert!(!delete_is_authorized(&alice_id, "some-random-third-party"));
 
-    // End-to-end with a real signed state: Bob's third-party delete of Alice's
-    // post is rejected; Alice's own delete is accepted and removes the body.
+    // End-to-end: Bob's third-party delete of Alice's post is acknowledged but
+    // has no effect (the forged marker is dropped, the post stays); Alice's own
+    // delete removes the body.
     let post = signed_post(&alice, 1_700_000_000_000, "alice secret body");
     let third_party_delete = signed_delete(&bob, 1_700_000_000_100, &post.id);
-    let rejected = state_of(vec![post.clone(), third_party_delete]);
-    assert_eq!(validate_state_of(&rejected), ValidateResult::Invalid);
-    assert!(matches!(
-        try_apply(&empty_state(), &[&rejected]).unwrap_err(),
-        ContractError::InvalidDelta
-    ));
+    let state = state_of(vec![post.clone(), third_party_delete]);
+    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
+    let merged = apply(&empty_state(), &[&state]);
+    assert_eq!(merged.records, vec![post.clone()]);
 
     let own_delete = signed_delete(&alice, 1_700_000_000_200, &post.id);
     let accepted = apply(
@@ -1900,4 +1936,415 @@ fn the_owner_may_delete_other_peoples_records_but_a_third_party_may_not() {
     assert!(accepted.records.iter().all(|r| r.id != post.id));
     assert_eq!(accepted.records.len(), 1);
     assert_eq!(accepted.records[0].kind, RecordKind::Delete);
+
+    // ANY authorized marker wins over other markers for the same target: an
+    // authorized delete plus an unauthorized one still removes the record.
+    let post2 = signed_post(&alice, 1_700_000_000_300, "second");
+    let own2 = signed_delete(&alice, 1_700_000_000_400, &post2.id);
+    let forged2 = signed_delete(&bob, 1_700_000_000_500, &post2.id);
+    let merged2 = apply(
+        &empty_state(),
+        &[&state_of(vec![post2.clone(), own2.clone()]), &state_of(vec![forged2])],
+    );
+    assert!(merged2.records.iter().all(|r| r.id != post2.id));
+    assert_eq!(merged2.records.len(), 1);
+    assert_eq!(merged2.records[0].id, own2.id);
+}
+
+// ---------------------------------------------------------------------------
+// EB2 block state: append-only blocks, compression-free updates, timings
+// ---------------------------------------------------------------------------
+
+/// Parse the EB2 header and return the raw encoded bytes of each block
+/// (`tag ‖ u32be len ‖ payload`).
+fn eb2_blocks(bytes: &[u8]) -> Vec<Vec<u8>> {
+    assert!(bytes.starts_with(STATE_MAGIC), "not an EB2 state");
+    let count = u32::from_be_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]) as usize;
+    let mut offset = 7;
+    let mut blocks = Vec::new();
+    for _ in 0..count {
+        let len = u32::from_be_bytes([
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+        ]) as usize;
+        blocks.push(bytes[offset..offset + 5 + len].to_vec());
+        offset += 5 + len;
+    }
+    assert_eq!(offset, bytes.len());
+    blocks
+}
+
+#[test]
+fn eb2_state_is_a_sorted_set_of_blocks_and_update_appends_verbatim() {
+    let keys = keyset(SEED_A);
+    let post_a = signed_post(&keys, 100, "a");
+    let post_b = signed_post(&keys, 200, "b");
+    let delta_a = encode_state(&state_of(vec![post_a.clone()])).unwrap();
+    let delta_b = encode_state(&state_of(vec![post_b.clone()])).unwrap();
+    let block_a = eb2_blocks(&delta_a).pop().unwrap();
+    let block_b = eb2_blocks(&delta_b).pop().unwrap();
+
+    let state = update_state_bytes(vec![], Some(delta_a.clone())).unwrap();
+    let state = update_state_bytes(state, Some(delta_b)).unwrap();
+    let blocks = eb2_blocks(&state);
+    assert_eq!(blocks.len(), 2);
+    // The contract appended the delta blocks VERBATIM (no re-compression).
+    assert!(blocks.contains(&block_a));
+    assert!(blocks.contains(&block_b));
+    // Canonical order: ascending blake3(encoded block bytes).
+    let hashes: Vec<_> = blocks
+        .iter()
+        .map(|b| *freenet_stdlib::prelude::blake3::hash(b).as_bytes())
+        .collect();
+    let mut sorted = hashes.clone();
+    sorted.sort();
+    assert_eq!(hashes, sorted);
+    // No-op replay returns the exact same stored bytes.
+    let replay = update_state_bytes(state.clone(), Some(delta_a)).unwrap();
+    assert_eq!(replay, state);
+}
+
+#[test]
+fn eb2_delete_drops_a_fully_tombstoned_block() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "to be deleted");
+    let other = signed_post(&keys, 1_700_000_000_100, "stays");
+    let delete = signed_delete(&keys, 1_700_000_000_200, &post.id);
+    // Separate blocks: one per record.
+    let state = update_state_bytes(
+        vec![],
+        Some(encode_state(&state_of(vec![post.clone()])).unwrap()),
+    )
+    .unwrap();
+    let state = update_state_bytes(
+        state,
+        Some(encode_state(&state_of(vec![other.clone()])).unwrap()),
+    )
+    .unwrap();
+    let state = update_state_bytes(
+        state,
+        Some(encode_state(&state_of(vec![delete.clone()])).unwrap()),
+    )
+    .unwrap();
+    // The single-record block holding the deleted post is dropped entirely.
+    assert_eq!(eb2_blocks(&state).len(), 2);
+    let decoded = parse_state(&state).unwrap();
+    assert!(decoded.records.iter().all(|r| r.id != post.id));
+    assert!(decoded.records.iter().any(|r| r.id == other.id));
+    assert!(decoded.records.iter().any(|r| r.id == delete.id));
+    // The stored state no longer carries the deleted post's block.
+    let post_block = eb2_blocks(&encode_state(&state_of(vec![post])).unwrap()).pop().unwrap();
+    assert!(!eb2_blocks(&state).contains(&post_block));
+}
+
+#[test]
+fn legacy_eb1_state_is_readable_and_upgrades_to_eb2_on_write() {
+    let keys = keyset(SEED_A);
+    let old = signed_post(&keys, 100, "old");
+    let new = signed_post(&keys, 200, "new");
+    // Build a legacy EB1 state (single brotli stream of the whole state).
+    let legacy_block = eb2_blocks(&encode_state(&state_of(vec![old.clone()])).unwrap())
+        .pop()
+        .unwrap();
+    let mut eb1 = b"EB1".to_vec();
+    eb1.extend_from_slice(&legacy_block[5..]); // strip the block header
+    // Readable by every read path.
+    assert_eq!(parse_state(&eb1).unwrap().records, vec![old.clone()]);
+    assert_eq!(validate_state_bytes(eb1.clone()), ValidateResult::Valid);
+    assert!(!summary_of(&parse_state(&eb1).unwrap()).as_ref().is_empty());
+    // Next write upgrades to EB2, keeping the old records as one block.
+    let upgraded = update_state_bytes(
+        eb1,
+        Some(encode_state(&state_of(vec![new.clone()])).unwrap()),
+    )
+    .unwrap();
+    assert!(upgraded.starts_with(STATE_MAGIC));
+    assert_eq!(eb2_blocks(&upgraded).len(), 2);
+    let decoded = parse_state(&upgraded).unwrap();
+    assert_eq!(decoded.records.len(), 2);
+    assert!(decoded.records.iter().any(|r| r.id == old.id));
+    assert!(decoded.records.iter().any(|r| r.id == new.id));
+    assert_eq!(validate_state_bytes(upgraded), ValidateResult::Valid);
+}
+
+#[test]
+fn legacy_json_state_upgrades_to_eb2_raw_block_on_write() {
+    let keys = keyset(SEED_A);
+    let old = signed_post(&keys, 100, "old");
+    let new = signed_post(&keys, 200, "new");
+    let legacy = serde_json::to_vec(&state_of(vec![old.clone()])).unwrap();
+    let upgraded = update_state_bytes(
+        legacy,
+        Some(encode_state(&state_of(vec![new.clone()])).unwrap()),
+    )
+    .unwrap();
+    assert!(upgraded.starts_with(STATE_MAGIC));
+    let decoded = parse_state(&upgraded).unwrap();
+    assert_eq!(decoded.records.len(), 2);
+    assert_eq!(validate_state_bytes(upgraded), ValidateResult::Valid);
+}
+
+#[test]
+fn encode_state_splits_records_into_blocks_of_at_most_200_kb_json() {
+    let keys = keyset(SEED_A);
+    // ~1.2 MB of JSON: must become several blocks, each at most 200 KB.
+    let records: Vec<TimelineRecord> = (0..1500u64)
+        .map(|n| {
+            signed_post(
+                &keys,
+                1_700_000_000_000 + n,
+                &format!("message {n} {}", "x".repeat(280)),
+            )
+        })
+        .collect();
+    let state = state_of(records.clone());
+    let json_len = serde_json::to_vec(&state).unwrap().len();
+    assert!(json_len > 1024 * 1024, "fixture must exceed 1 MiB JSON");
+    let encoded = encode_state(&state).unwrap();
+    let blocks = eb2_blocks(&encoded);
+    assert!(blocks.len() >= 6, "expected several 200 KB blocks");
+    for block in &blocks {
+        // tag=1 (brotli) and the payload decompresses to at most 200 KB JSON.
+        assert_eq!(block[0], 1);
+        let payload = &block[5..];
+        let mut decoder = brotli::Decompressor::new(payload, 4096);
+        let mut json = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut json).unwrap();
+        assert!(
+            json.len() <= entei_freenet_contract::BLOCK_MAX_JSON_BYTES,
+            "block JSON {} exceeds 200 KB",
+            json.len()
+        );
+    }
+    let decoded = parse_state(&encoded).unwrap();
+    assert_eq!(decoded.records.len(), records.len());
+    // Compression ratio with q5 blocks stays close to a single q5 stream.
+    assert!(encoded.len() < json_len / 2);
+}
+
+#[test]
+#[ignore = "timing measurement: run with `cargo test --release -- --ignored --nocapture`"]
+fn eb2_timings_parallel_compression_and_contract_update() {
+    use std::time::Instant;
+    let keys = keyset(SEED_A);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    // ~170 KB state (≈370 records) with a small delta.
+    let small_records: Vec<TimelineRecord> = (0..370u64)
+        .map(|n| signed_post(&keys, 1_700_000_000_000 + n, &format!("small post {n}")))
+        .collect();
+    let small_state = state_of(small_records.clone());
+    let small_json = serde_json::to_vec(&small_state).unwrap().len();
+    let small_bytes = encode_state(&small_state).unwrap();
+    let delta_one = encode_state(&state_of(vec![signed_post(
+        &keys,
+        1_800_000_000_000,
+        "one new post",
+    )]))
+    .unwrap();
+    let started = Instant::now();
+    let out = update_state_bytes(small_bytes.clone(), Some(delta_one.clone())).unwrap();
+    let small_update = started.elapsed();
+    assert!(out.len() > small_bytes.len());
+
+    // ~1.6 MB of records: parallel (N cores) vs single-thread compression.
+    let big_records: Vec<TimelineRecord> = (0..1700u64)
+        .map(|n| {
+            signed_post(
+                &keys,
+                1_700_000_000_000 + n,
+                &format!("big post {n} {}", "y".repeat(300)),
+            )
+        })
+        .collect();
+    let big_state = state_of(big_records.clone());
+    let big_json = serde_json::to_vec(&big_state).unwrap().len();
+    let started = Instant::now();
+    let big_parallel = entei_freenet_contract::encode_state_with_threads(&big_state, threads).unwrap();
+    let big_parallel_time = started.elapsed();
+    let started = Instant::now();
+    let big_serial = entei_freenet_contract::encode_state_with_threads(&big_state, 1).unwrap();
+    let big_serial_time = started.elapsed();
+    assert_eq!(big_parallel, big_serial, "parallel output must be deterministic");
+
+    // ~5 MB state built from 1.6 MB blocks; then update with a small delta and
+    // with a ~500 KB delta (both pre-compressed by the plugin).
+    let mut state_5mb = Vec::new();
+    let mut all_records: Vec<TimelineRecord> = big_records.clone();
+    for round in 0..3u64 {
+        let more: Vec<TimelineRecord> = (0..1700u64)
+            .map(|n| {
+                signed_post(
+                    &keys,
+                    1_700_100_000_000 + round * 10_000 + n,
+                    &format!("round {round} post {n} {}", "z".repeat(300)),
+                )
+            })
+            .collect();
+        all_records.extend(more.clone());
+        state_5mb = update_state_bytes(
+            state_5mb,
+            Some(entei_freenet_contract::encode_state(&state_of(more)).unwrap()),
+        )
+        .unwrap();
+    }
+    state_5mb = update_state_bytes(
+        state_5mb,
+        Some(entei_freenet_contract::encode_state(&state_of(big_records)).unwrap()),
+    )
+    .unwrap();
+    let state_5mb_json = serde_json::to_vec(&state_of(all_records.clone())).unwrap().len();
+    let started = Instant::now();
+    let out_small = update_state_bytes(state_5mb.clone(), Some(delta_one)).unwrap();
+    let update_5mb_small_delta = started.elapsed();
+    assert!(out_small.len() > state_5mb.len());
+
+    let delta_500k_records: Vec<TimelineRecord> = (0..520u64)
+        .map(|n| {
+            signed_post(
+                &keys,
+                1_800_100_000_000 + n,
+                &format!("delta post {n} {}", "w".repeat(300)),
+            )
+        })
+        .collect();
+    let delta_500k_json = serde_json::to_vec(&state_of(delta_500k_records.clone())).unwrap().len();
+    let delta_500k =
+        entei_freenet_contract::encode_state(&state_of(delta_500k_records)).unwrap();
+    let started = Instant::now();
+    let out_big_delta = update_state_bytes(state_5mb.clone(), Some(delta_500k)).unwrap();
+    let update_5mb_500k_delta = started.elapsed();
+    assert!(out_big_delta.len() > state_5mb.len());
+
+    // One ~200 KB block compressed at q5 (single thread).
+    let block_records: Vec<TimelineRecord> = (0..225u64)
+        .map(|n| signed_post(&keys, 1_700_200_000_000 + n, &format!("block post {n} {}", "q".repeat(300))))
+        .collect();
+    let block_state = state_of(block_records);
+    let block_json = serde_json::to_vec(&block_state).unwrap();
+    let started = Instant::now();
+    let block_encoded = entei_freenet_contract::encode_state_with_threads(&block_state, 1).unwrap();
+    let block_time = started.elapsed();
+
+    // Baseline "before" cost: one whole-state brotli q5 compression of the 5 MB
+    // JSON (what EB1 did on every update).
+    let full_json = serde_json::to_vec(&state_of(all_records.clone())).unwrap();
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = 5;
+    params.lgwin = 22;
+    params.size_hint = full_json.len();
+    let mut whole = Vec::new();
+    let started = Instant::now();
+    let mut reader: &[u8] = &full_json;
+    brotli::BrotliCompress(&mut reader, &mut whole, &params).unwrap();
+    let whole_state_q5 = started.elapsed();
+
+    eprintln!(
+        "EB2 timings: threads={threads}\n  small state: json={} B, stored={} B, update(+1 rec)={:?}\n  1.6 MB json={} B: parallel in {:?} -> {} B stored; serial in {:?}\n  ~200 KB block: json={} B -> {} B in {:?}\n  whole-state q5 (old EB1 baseline) {} B json -> {} B in {:?}\n  5 MB json={} B, stored={} B: update(+1 rec)={:?}; update(+{} B json delta)={:?}",
+        small_json,
+        small_bytes.len(),
+        small_update,
+        big_json,
+        big_parallel_time,
+        big_parallel.len(),
+        big_serial_time,
+        block_json.len(),
+        block_encoded.len(),
+        block_time,
+        full_json.len(),
+        whole.len(),
+        whole_state_q5,
+        state_5mb_json,
+        state_5mb.len(),
+        update_5mb_small_delta,
+        delta_500k_json,
+        update_5mb_500k_delta,
+    );
+}
+
+#[test]
+fn state_delta_with_overlapping_identical_records_across_blocks_is_accepted() {
+    let keys = keyset(SEED_A);
+    let a = signed_post(&keys, 100, "a");
+    let b = signed_post(&keys, 200, "b");
+    // State = block [A] + block [A, B] (identical A in two blocks).
+    let state = update_state_bytes(
+        vec![],
+        Some(encode_state(&state_of(vec![a.clone()])).unwrap()),
+    )
+    .unwrap();
+    let state = update_state_bytes(
+        state.clone(),
+        Some(encode_state(&state_of(vec![a.clone(), b.clone()])).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(eb2_blocks(&state).len(), 2);
+    // Delta from an empty peer carries BOTH blocks, so A appears identically in
+    // two blocks of one delta. It must be accepted (identical duplicates across
+    // blocks collapse), not rejected as InvalidDelta.
+    let delta_bytes = EnteiTimelineContract::get_state_delta(
+        params(TEST_LABEL),
+        State::from(state.clone()),
+        summary_of(&empty_state()),
+    )
+    .unwrap()
+    .as_ref()
+    .to_vec();
+    let delta_blocks = eb2_blocks(&delta_bytes);
+    assert_eq!(delta_blocks.len(), 2);
+    assert!(validate_delta(&delta_bytes).is_ok());
+    let peer = update_state_bytes(vec![], Some(delta_bytes)).unwrap();
+    // The overlapping delta is ACCEPTED (not InvalidDelta) and the peer sees
+    // the same logical state. Block partitioning may differ (known batching
+    // limit: a block whose records are all already known is not appended).
+    let decoded = parse_state(&peer).unwrap();
+    assert_eq!(decoded.records.len(), 2);
+    assert_eq!(parse_state(&state).unwrap(), decoded);
+    assert_eq!(validate_state_bytes(peer), ValidateResult::Valid);
+}
+
+#[test]
+fn deleting_a_delete_marker_is_ignored_and_markers_stay_live() {
+    let keys = keyset(SEED_A);
+    let post = signed_post(&keys, 1_700_000_000_000, "post body");
+    let delete = signed_delete(&keys, 1_700_000_000_100, &post.id);
+    let delete_the_delete = signed_delete(&keys, 1_700_000_000_200, &delete.id);
+
+    // A delete whose target is a delete marker never removes that marker, so
+    // the tombstoned post is not resurrected on replay.
+    let merged = apply(
+        &empty_state(),
+        &[
+            &state_of(vec![post.clone()]),
+            &state_of(vec![delete.clone()]),
+            &state_of(vec![delete_the_delete.clone()]),
+        ],
+    );
+    assert!(merged.records.iter().all(|r| r.id != post.id));
+    assert!(merged.records.iter().any(|r| r.id == delete.id));
+    assert!(merged.records.iter().any(|r| r.id == delete_the_delete.id));
+    // Replaying the post does not resurrect it either.
+    let replayed = apply(&merged, &[&state_of(vec![post.clone()])]);
+    assert!(replayed.records.iter().all(|r| r.id != post.id));
+
+    // Both arrival orders converge to byte-identical EB2 state.
+    let post_d = encode_state(&state_of(vec![post.clone()])).unwrap();
+    let del_d = encode_state(&state_of(vec![delete.clone()])).unwrap();
+    let del_del_d = encode_state(&state_of(vec![delete_the_delete])).unwrap();
+    let order_a = update_state_bytes(vec![], Some(post_d.clone())).unwrap();
+    let order_a = update_state_bytes(order_a, Some(del_d.clone())).unwrap();
+    let order_a = update_state_bytes(order_a, Some(del_del_d.clone())).unwrap();
+    let order_b = update_state_bytes(vec![], Some(del_del_d)).unwrap();
+    let order_b = update_state_bytes(order_b, Some(del_d)).unwrap();
+    let order_b = update_state_bytes(order_b, Some(post_d)).unwrap();
+    assert_eq!(order_a, order_b);
+    assert!(parse_state(&order_a)
+        .unwrap()
+        .records
+        .iter()
+        .all(|r| r.id != post.id));
 }

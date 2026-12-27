@@ -492,7 +492,7 @@ fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
 #[test]
 fn the_stored_state_size_cap_is_fail_closed() {
     assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 128 * 1024 * 1024);
     let oversized = vec![b'x'; MAX_STATE_BYTES + 1];
     let result = EnteiHandleContract::validate_state(
         parameters(HANDLE.as_bytes()),

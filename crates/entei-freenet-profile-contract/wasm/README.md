@@ -15,7 +15,7 @@
   レコード ID の追記専用リスト。更新は既存の前方一致（追記のみ）で、削除・並べ替え・
   重複は拒否。**件数上限・1件サイズ上限は無し**（`2000` 等の任意上限は撤去）。
   上限は保存時（圧縮後）`MAX_STATE_BYTES = 50 MiB`（Freenet 本体の `MAX_STATE_SIZE`）
-  と展開後 JSON `MAX_DECOMPRESSED_BYTES = 512 MiB`（bomb guard）。
+  と展開後 JSON `MAX_DECOMPRESSED_BYTES = 128 MiB`（bomb guard）。
   **超過は fail-closed で拒否（消さない）**。
 - 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)。圧縮は決定的
   （quality `5` / lgwin `22` / 単一スレッド / タイムスタンプ・乱数なし）。
@@ -54,13 +54,13 @@ identity id なので、**instance id は利用者ごとに違う**。それで�
 （`tests/profile.rs`）が以下をピン留めしている:
 
 - WASM bytes: `1553034`
-- code hash (hex): `9a4113cce58426552452bf7e6b9e76a48fb7733b23a3bd778665c443328e845e`
-- code hash (base58, params 無しのコード id): `BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw`
+- code hash (hex): `6f92e6dd5bfdc8e4b440218f116b04309ce4db9553840306fbe3412b1f3ca591`
+- code hash (base58, params 無しのコード id): `8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU`
 - instance id（テスト author: seed `[0x11; 32]` の identity id
   `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4`）:
-  `GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK`
+  `DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC`
+  `29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK`
 
 **WASM を再ビルドすると全員の instance id が変わる**（`code_hash` が変わるため）。
 既存のプロフィールは新キーでは読めない。
@@ -100,3 +100,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
 - このディレクトリの WASM を差し替えると**プロフィールの instance id が全員分変わる**。
   旧キーのプロフィールは新キーでは読めない（未取得扱いになり、署名済み `handle` 表示へ
   フォールバックする）。
+
+## retired（2026-12 cap 統一前のローテーション）
+
+旧世代（decompressed cap 512 MiB 時代）:
+- code hash (hex): `9a4113cce58426552452bf7e6b9e76a48fb7733b23a3bd778665c443328e845e`
+- code hash (base58): `BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw`
+- 例: parameters = `0x00..0x1f` → `Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC`、
+  SEED_A の identity → `GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK`
+
+`src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に同じ値を列挙している（自動移行なし）。

@@ -43,7 +43,7 @@
 - 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
   決定的圧縮）。旧形式の非圧縮 JSON も読める（更新は常に EB1、no-op 更新でも
   legacy state は EB1 に正準化）。保存時上限 `MAX_STATE_BYTES` = 50 MiB、
-  展開後上限 `MAX_DECOMPRESSED_BYTES` = 512 MiB（bomb guard）。署名 payload/domain は不変。
+  展開後上限 `MAX_DECOMPRESSED_BYTES` = 128 MiB（bomb guard）。署名 payload/domain は不変。
 
 ## キーの導出と固定値
 
@@ -65,7 +65,7 @@
 初版は 64 バイトだった。**2026-12-23 に 24 バイトへ変更**した。この変更は WASM の
 code hash を変えるので、**既存の claim はすべて新コントラクトでは未 claim** になる
 （再 claim が必要）。`yosiakefas` のピン値は
-`DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ`。
+`6fS1U4Xqd8g1dmGMTYsST81aDxrKRka8aYzte8pocax5`。
 
 ## 再ビルド手順（`crates/entei-freenet-handle-contract/src/lib.rs` を変更したら必須）
 
@@ -101,3 +101,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
   `freenet_handle_sign_release` / `freenet_handle_instance_id`）。
   WebSocket の GET/PUT/UPDATE は Web 層の `freenet-handle.ts` が行う
   （profile と同じ分担: Rust は署名のみ、WS クライアントは JS に1実装）。
+
+## retired（2026-12 cap 統一前のローテーション）
+
+旧世代（decompressed cap 512 MiB 時代）:
+- 例: `yosiakefas` → `DYzwu5xFW7oRAfFJJmzRB3ZWhYcZyn6CpELnsmtuN9jJ`
+
+`src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に同じ値を列挙している（自動移行なし）。

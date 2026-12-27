@@ -55,7 +55,7 @@
 //! - The stored (compressed) state is capped at [`MAX_STATE_BYTES`] = 10 MiB
 //!   (the same operating value as the chunk contract's cap), checked BEFORE
 //!   parsing on the raw bytes and after encoding an update.
-//! - The decompressed JSON is capped at [`MAX_DECOMPRESSED_BYTES`] = 50 MiB. A
+//! - The decompressed JSON is capped at [`MAX_DECOMPRESSED_BYTES`] = 128 MiB. A
 //!   payload that expands beyond it is rejected while reading, so a hostile
 //!   brotli bomb cannot make a replica allocate without bound.
 //! - There is NO entry-count cap. Over-cap states and updates fail closed
@@ -95,9 +95,10 @@ pub const COMPRESSION_LGWIN: u32 = 22;
 /// parsing and on encoded update output. Fail-closed.
 pub const MAX_STATE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Upper bound on the DECOMPRESSED JSON, in bytes: 50 MiB (fail-closed while
-/// decompressing, so a brotli bomb is rejected before it can allocate more).
-pub const MAX_DECOMPRESSED_BYTES: usize = 50 * 1024 * 1024;
+/// Upper bound on the DECOMPRESSED JSON, in bytes: 128 MiB (fail-closed while
+/// decompressing, so a brotli bomb is rejected before it can allocate more;
+/// stays under the wasmtime 256 MiB memory ceiling).
+pub const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
 /// One day's board: the list of chunk-contract parameters labels.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -371,7 +372,7 @@ fn parse_candidates(bytes: &[u8]) -> Result<Vec<BoardState>, ContractError> {
     }
     // Reject an oversized incoming delta BEFORE allocating/parsing it. A delta
     // carries the candidate board as plain JSON (same shape as the decompressed
-    // state), so the 50 MiB decompressed cap applies here too.
+    // state), so the 128 MiB decompressed cap applies here too.
     if bytes.len() > MAX_DECOMPRESSED_BYTES {
         return Err(ContractError::InvalidDelta);
     }

@@ -264,9 +264,14 @@ pub fn run() {
             // Timeline chunk instance id for a chunk label
             // (`base58(BLAKE3(code_hash ‖ parameters))`); JS has no blake3.
             freenet_node::freenet_timeline_chunk_contract_id,
-            // Decode a chunk's stored state bytes (`EB1` + brotli JSON, or
-            // legacy JSON) to its JSON text; browsers have no brotli decoder.
+            // Decode a chunk's stored state bytes (`EB2` brotli blocks,
+            // legacy `EB1` + brotli JSON, or legacy JSON) to its canonical
+            // JSON text; browsers have no brotli decoder.
             freenet_node::freenet_timeline_state_decode,
+            // Encode chunk records as an `EB2` delta payload (brotli q5 blocks,
+            // compressed in parallel on all cores); the contract stores the
+            // blocks verbatim and never compresses.
+            freenet_node::freenet_timeline_delta_encode,
             // Decode a Board's stored state bytes (`EB1` + brotli JSON, or
             // legacy JSON) to its `{chunks}` JSON text (same brotli reason).
             freenet_node::freenet_timeline_board_state_decode,

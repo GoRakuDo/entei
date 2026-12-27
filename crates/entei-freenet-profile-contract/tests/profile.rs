@@ -633,7 +633,7 @@ fn history_is_bounded_only_by_the_state_byte_cap_fail_closed() {
     // Stored (compressed) cap is Freenet's own node-level limit (50 MiB);
     // decompressed JSON cap is 512 MiB (bomb guard only).
     assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 128 * 1024 * 1024);
 
     // No entry-count cap: well over 2000 short ids are valid as long as the
     // encoded state stays within the caps.
@@ -800,19 +800,19 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         hex_encode(&code_hash[..]),
-        "9a4113cce58426552452bf7e6b9e76a48fb7733b23a3bd778665c443328e845e"
+        "6f92e6dd5bfdc8e4b440218f116b04309ce4db9553840306fbe3412b1f3ca591"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw"
+        "8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &params_of(SEED_A)),
-        "GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK"
+        "DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &(0u8..32).collect::<Vec<u8>>()),
-        "Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC"
+        "29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK"
     );
 }
 

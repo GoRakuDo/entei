@@ -24,7 +24,7 @@
   拒否（`InvalidDelta`）。既存 prefix の後ろへの追記は順序自由。
 - 同一 state の再送（no-op）は EB1 正準形へ収束させる（legacy 非圧縮 state は
   EB1 に正準化して返す）。
-- 受信 delta はパース前に 50 MiB 上限を検査（超過は `InvalidDelta`）。
+- 受信 delta はパース前に 128 MiB 上限を検査（超過は `InvalidDelta`）。
 - `validate_state` / `update_state` / `summarize_state` / `get_state_delta` は
   共通の読み取り経路（parameters 検証 → raw サイズ検査 → parse →
   `board_is_valid`）を通る。
@@ -33,7 +33,7 @@
 - サイズ上限:
   - **保存時（圧縮後）10 MiB**（`MAX_STATE_BYTES`、チャンク契約と同じ運用値、
     raw バイトはパース前に検査、更新エンコード後にも検査、fail-closed）。
-  - **展開後 50 MiB**（`MAX_DECOMPRESSED_BYTES`。展開しながら上限超過で即拒否し、
+  - **展開後 128 MiB**（`MAX_DECOMPRESSED_BYTES`。展開しながら上限超過で即拒否し、
     圧縮爆弾で無制限に展開しない）。
   - 件数上限なし。
 - 旧フォーマット（非圧縮 JSON）も読み取り互換で受理する（`EB1` マジックで
@@ -51,10 +51,10 @@
 （`tests/board.rs`）が以下をピン留めしている:
 
 - WASM bytes: `1313667`
-- code hash (hex): `4469b7aaa9c3665dd57bd2c27c5baa87dc91b18e797c0d19486ed1a54626bfe8`
-- code hash (base58, params 無しのコード id): `5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs`
+- code hash (hex): `bc41b5778d1ddbd592888f0d2ad57a0e7ee229a68716c74a5430645b95d7e91f`
+- code hash (base58, params 無しのコード id): `Dfsm74qyW5cp2Bx5fvsF842nGshBML89hnSEr27izZMY`
 - instance id（テスト用 parameters `"2026-12-26"`）:
-  `T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT`
+  `D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy`
 
 **WASM を再ビルドすると全 instance id が変わる**（`code_hash` が変わるため）。
 
@@ -84,3 +84,12 @@ cargo test --manifest-path crates/entei-freenet-timeline-board-contract/Cargo.to
   Board の instance id には使えない（`board_instance_id` を使う）。
 - この crate は `[lib] crate-type = ["rlib"]` のみ。cdylib は上のコマンドで明示
   ビルドする（ハッシュ無しの rlib が src-tauri のビルドと衝突するため）。
+
+## retired（2026-12 cap 統一前のローテーション）
+
+旧世代（decompressed cap 50 MiB 時代）:
+- code hash (hex): `4469b7aaa9c3665dd57bd2c27c5baa87dc91b18e797c0d19486ed1a54626bfe8`
+- code hash (base58): `5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs`
+- 例: parameters `2026-12-26` → `T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT`
+
+`src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に同じ値を列挙している（自動移行なし）。

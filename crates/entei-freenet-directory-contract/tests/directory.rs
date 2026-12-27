@@ -669,7 +669,7 @@ fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
     )
     .expect("no-op update must succeed");
     assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 256 * 1024);
 }
 
 #[test]
@@ -804,7 +804,7 @@ fn the_wasm_artifact_derives_the_documented_root_instance_id() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         directory_instance_id(&code_hash[..], &[]),
-        "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G"
+        "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2"
     );
 }
 

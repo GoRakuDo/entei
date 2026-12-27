@@ -1087,3 +1087,196 @@ describe('transport misc', () => {
     expect(freenetErrorReason('x')).toBe('x');
   });
 });
+
+describe('EB2 chunk deltas (plugin-encoded brotli blocks)', () => {
+  const NOW = Date.UTC(2026, 11, 26, 12, 0, 0);
+
+  it('publishes the plugin-encoded EB2 block bytes verbatim as the chunk delta', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const boardId = fakeInstanceId(`board:${day}`);
+    const chunkId = fakeInstanceId(`chunk:${label}`);
+    const keyToTarget = new Map<string, string>([
+      [hexKey(ContractKey.fromInstanceId(boardId)), 'board'],
+      [hexKey(ContractKey.fromInstanceId(chunkId)), 'chunk'],
+    ]);
+    const rec = record({ id: ID('e'), created_at: NOW });
+    const published: FreenetTimelineRecord[] = [];
+    const rawUpdates: number[][] = [];
+    const connection: FreenetConnection = {
+      async get(req: GetRequest) {
+        const target = keyToTarget.get(
+          hexKey((req as unknown as { key: ContractKey }).key),
+        );
+        if (target === 'board') {
+          return { state: encode({ chunks: [label] }) } as never;
+        }
+        return {
+          state: encode({ schema_version: 1, records: published }),
+        } as never;
+      },
+      async subscribe() {
+        return undefined as never;
+      },
+      async update(req: UpdateRequest) {
+        const rawReq = req as unknown as {
+          key: ContractKey;
+          updateData?: UpdateData;
+          data?: UpdateData;
+        };
+        const data = rawReq.updateData ?? rawReq.data;
+        const raw = extractUpdateBytes(data!)?.bytes ?? [];
+        rawUpdates.push(Array.from(raw));
+        const target = keyToTarget.get(hexKey(rawReq.key));
+        expect(target).toBe('chunk');
+        // The delta is the EB2 blob the encoder produced, sent verbatim.
+        expect(Array.from(raw).slice(0, 3)).toEqual([0x45, 0x42, 0x32]);
+        published.push(rec);
+        return undefined as never;
+      },
+      async disconnect() {},
+    } as FreenetConnection;
+    const resolver: TimelineContractResolver = {
+      async boardContractId(d) {
+        return d === day ? boardId : null;
+      },
+      async chunkContractId(l) {
+        return l === label ? chunkId : null;
+      },
+    };
+    const encodedInputs: number[] = [];
+    const eb2 = [0x45, 0x42, 0x32, 0, 0, 0, 1];
+    const client = new FreenetTimelineClient({
+      createConnection: (_u: string, handler: ResponseHandler) => {
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+      recentDays: 1,
+      encodeDeltaBytes: async (records) => {
+        encodedInputs.push(records.length);
+        return eb2;
+      },
+    });
+    await client.connect();
+    expect(await client.publishRecord(rec)).toBe(true);
+    expect(encodedInputs).toEqual([1]);
+    expect(rawUpdates).toEqual([eb2]);
+    expect(published.map((r) => r.id)).toEqual([rec.id]);
+  });
+
+  it('reads EB2 compressed chunk state through the injected decoder', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const boardId = fakeInstanceId(`board:${day}`);
+    const chunkId = fakeInstanceId(`chunk:${label}`);
+    const keyToTarget = new Map<string, string>([
+      [hexKey(ContractKey.fromInstanceId(boardId)), 'board'],
+      [hexKey(ContractKey.fromInstanceId(chunkId)), 'chunk'],
+    ]);
+    const eb2 = [0x45, 0x42, 0x32, 0, 0, 0, 0];
+    const json = JSON.stringify({
+      schema_version: 1,
+      records: [record({ id: ID('f'), created_at: NOW })],
+    });
+    const connection: FreenetConnection = {
+      async get(req: GetRequest) {
+        const target = keyToTarget.get(
+          hexKey((req as unknown as { key: ContractKey }).key),
+        );
+        if (target === 'board') {
+          return { state: encode({ chunks: [label] }) } as never;
+        }
+        return { state: eb2 } as never;
+      },
+      async subscribe() {
+        return undefined as never;
+      },
+      async update() {
+        return undefined as never;
+      },
+      async disconnect() {},
+    } as FreenetConnection;
+    const resolver: TimelineContractResolver = {
+      async boardContractId(d) {
+        return d === day ? boardId : null;
+      },
+      async chunkContractId(l) {
+        return l === label ? chunkId : null;
+      },
+    };
+    const decoded: number[] = [];
+    const client = new FreenetTimelineClient({
+      createConnection: (_u: string, handler: ResponseHandler) => {
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+      recentDays: 1,
+      decodeStateBytes: async (bytes) => {
+        decoded.push(bytes.length);
+        return json;
+      },
+    });
+    await client.connect();
+    const state = await client.loadFullState();
+    expect(decoded.length).toBeGreaterThan(0);
+    expect(new Set(decoded)).toEqual(new Set([eb2.length]));
+    expect(state.records.map((r) => r.id)).toEqual([ID('f')]);
+  });
+});
+
+describe('delete targets the chunk that holds the target record', () => {
+  const NOW = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const day = '2026-12-26';
+  const first = `${day} 00:00:00.000`;
+  const later = `${day} 01:00:00.000`;
+
+  it('publishes the delete into the target record chunk, not the latest chunk', async () => {
+    const target = record({ id: ID('a'), created_at: NOW - 60_000, message: 'to delete' });
+    const boards = new Map([[day, { chunks: [first, later] }]]);
+    const chunks = new Map<string, FreenetTimelineRecord[]>([
+      [first, [target]],
+      [later, [record({ id: ID('b'), created_at: NOW - 1_000 })]],
+    ]);
+    const { client, updates } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    // Reading the state learns `recordChunk` for every record.
+    await client.loadFullState();
+    const before = updates.length;
+    const del = record({
+      id: ID('d'),
+      kind: 'delete',
+      message: 'delete',
+      parent: target.id,
+      created_at: NOW,
+    });
+    expect(await client.publishRecord(del)).toBe(true);
+    const chunkUpdates = updates.slice(before).filter((u) => u.kind === 'chunk');
+    expect(chunkUpdates.map((u) => u.id)).toEqual([first]);
+    expect(chunks.get(first)?.some((r) => r.id === del.id)).toBe(true);
+    expect(chunks.get(later)?.some((r) => r.id === del.id)).toBe(false);
+  });
+
+  it('falls back to the latest chunk when the target chunk is unknown', async () => {
+    const boards = new Map([[day, { chunks: [first, later] }]]);
+    const chunks = new Map<string, FreenetTimelineRecord[]>([
+      [first, []],
+      [later, []],
+    ]);
+    const { client, updates } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    const del = record({
+      id: ID('e'),
+      kind: 'delete',
+      message: 'delete',
+      parent: ID('a'),
+      created_at: NOW,
+    });
+    expect(await client.publishRecord(del)).toBe(true);
+    const chunkUpdates = updates.filter((u) => u.kind === 'chunk');
+    expect(chunkUpdates.map((u) => u.id)).toEqual([later]);
+  });
+});

@@ -396,7 +396,7 @@ fn the_stored_state_size_cap_is_fail_closed() {
     let json = serde_json::to_string(&state).expect("state must encode");
     assert!(json.len() <= MAX_STATE_BYTES);
     assert_eq!(MAX_STATE_BYTES, 50 * 1024 * 1024);
-    assert_eq!(MAX_DECOMPRESSED_BYTES, 512 * 1024 * 1024);
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 128 * 1024 * 1024);
     assert_eq!(validate(&state, &params), ValidateResult::Valid);
 
     // Raw stored bytes over the cap are rejected before parsing.
@@ -725,12 +725,12 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let ch = hash.as_bytes();
     assert_eq!(
         hex_encode(ch),
-        "8cc78e4f87657ce85e537c86a6d6f861997cefe953cf8e023a0c73f045956b39"
+        "b04c0a27d11ed7842e6415236d26756dfccd30cde11a02e7b555cb39b72b6c40"
     );
     let params: Vec<u8> = (0u8..32).collect();
     assert_eq!(
         person_instance_id(ch, &params),
-        "45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm"
+        "4PbSceXCUThwECdcyxaHPdNJfoxSLHD5F8XNyJwp9J1E"
     );
     // A different identity is a different instance: one contract per person.
     assert_ne!(

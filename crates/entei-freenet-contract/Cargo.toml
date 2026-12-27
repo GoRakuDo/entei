@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 publish = false
-description = "Entei Freenet timeline chunk contract - EB1/brotli-compressed append-only post/reply/like records"
+description = "Entei Freenet timeline chunk contract - EB2 brotli blocks, compression-free append-only post/reply/like records"
 license = "Unlicense"
 repository = "https://github.com/GoRakuDo/entei"
 
@@ -20,14 +20,16 @@ freenet-stdlib = { version = "0.12.4", features = ["contract"] }
 freenet-crypto = "=0.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Deterministic brotli compression of the contract state (EB1 envelope).
-# Pure Rust, builds for wasm32-unknown-unknown; `std` enables the streaming
-# interface. Pinned to the version already in the local cargo cache.
-brotli = { version = "9", default-features = false, features = ["std"] }
+# Deterministic brotli for the contract's compression-free EB2 blocks: the
+# contract WASM only DECOMPRESSES; native code (the plugin) compresses with the
+# same fixed parameters. Exact pin: the contract key is the hash of the WASM and
+# the block bytes must stay byte-identical across replicas, so a new brotli
+# patch must never drift in silently.
+brotli = { version = "=9.1.6", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Same crate as above, for crafting decompression-limit fixtures in tests.
-brotli = { version = "9", default-features = false, features = ["std"] }
+brotli = { version = "=9.1.6", default-features = false, features = ["std"] }
 
 [lib]
 # `rlib` only: a `cdylib` output here would also emit an unhashed

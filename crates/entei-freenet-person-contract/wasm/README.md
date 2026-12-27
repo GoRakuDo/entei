@@ -61,7 +61,7 @@
   `pubkey` は canonical `VerifyingKeySet` かつ author を導出、`sig` は canonical
   `SignatureSet`、`pubkey<=128` hex、`sig<=512` hex）/ `pubkey<=128` hex / `sig<=512` hex /
   `version>=1`。保存時（圧縮後）の生バイトは `MAX_STATE_BYTES`（50 MiB）、
-  展開後 JSON は `MAX_DECOMPRESSED_BYTES`（512 MiB、bomb guard）を超えたら拒否
+  展開後 JSON は `MAX_DECOMPRESSED_BYTES`（128 MiB、bomb guard）を超えたら拒否
   （signer が使う `bundle_fields_are_valid` も同じ JSON 長を見る）。
 - 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)（品質 `5` / lgwin `22` の
   決定的圧縮）。旧形式の非圧縮 JSON も読め、更新は常に EB1 を書く（no-op 更新でも
@@ -79,12 +79,12 @@
 `the_committed_wasm_code_hash_and_instance_id_are_pinned` にピン留め）:
 
 - WASM bytes: `1579218`
-- code hash (hex): `8cc78e4f87657ce85e537c86a6d6f861997cefe953cf8e023a0c73f045956b39`
-- code hash (base58, params 無しのコード id): `AUYZpp7SSoE1UBg3mU54BTs4u7ffHh8mmXc2hFDBcZov`
+- code hash (hex): `b04c0a27d11ed7842e6415236d26756dfccd30cde11a02e7b555cb39b72b6c40`
+- code hash (base58, params 無しのコード id): `CsC1GjH15ACz34yvXDGqTNPtXZnvPiqwwmeCfujAcpwZ`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm`
+  `4PbSceXCUThwECdcyxaHPdNJfoxSLHD5F8XNyJwp9J1E`
 - instance id（parameters = `0x33` × 32）:
-  `8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ`
+  `vgoonTeUkppk23rJBcHXTJTu86grq21VU1aV6dRcPh4`
 
 **WASM を再ビルドすると全員の person instance id が変わる**（`code_hash` が変わるため）。
 既存の箱は新キーでは読めない。
@@ -119,3 +119,13 @@ cargo test --manifest-path crates/entei-freenet-person-contract/Cargo.toml
   署名 payload と上限は `default-features = false` でも使える。
 - `fdev get-contract-id --code …` は parameters 無しのコード id を出すので、person の
   instance id には使えない（`person_instance_id` を使う）。
+
+## retired（2026-12 cap 統一前のローテーション）
+
+旧世代（decompressed cap 512 MiB 時代）:
+- code hash (hex): `8cc78e4f87657ce85e537c86a6d6f861997cefe953cf8e023a0c73f045956b39`
+- code hash (base58): `AUYZpp7SSoE1UBg3mU54BTs4u7ffHh8mmXc2hFDBcZov`
+- 例: parameters = `0x00..0x1f` → `45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm`、
+  parameters = `0x33` × 32 → `8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ`
+
+`src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に同じ値を列挙している（自動移行なし）。
