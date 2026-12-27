@@ -46,13 +46,22 @@ import {
 } from 'react';
 import {
   ArrowLeft,
+  EllipsisVertical,
   MessageSquare,
   RefreshCw,
   Send,
   Share2,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { HexAvatar } from '@/components/ui/hex-avatar';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import {
   TimelineFeedSkeleton,
   TimelineThreadSkeleton,
@@ -96,11 +105,13 @@ import {
   mergePostsById,
   mergeTimelinePosts,
   readCanonicalIdMap,
+  readDeletedTimelineIds,
   readTimelineState,
   rememberCanonicalId,
   rememberLocalAuthorId,
   timelineSeedsEnabled,
   upsertLocalTimelineComment,
+  writeDeletedTimelineIds,
   writeLikedIdsDb,
   writeTimelineState,
   TIMELINE_STORAGE_KEY,
@@ -116,6 +127,7 @@ import {
   mergeFeedPosts,
   mergeRemoteRecords,
   mergeThreadComments,
+  publishTimelineDelete,
   publishTimelineLike,
   publishTimelineReply,
   recordOwnRecordId,
@@ -142,6 +154,10 @@ import {
   ONBOARDING_PATH,
   resolveOnboardingRedirect,
 } from '@/features/onboarding/first-run';
+import {
+  isOwnerDiscordUserId,
+  readDiscordUserId,
+} from '@/features/onboarding/discord-user-id';
 import {
   filterDormantAuthors,
   postDisplay,
@@ -232,6 +248,47 @@ function actionLabel(label: string, countLabel: string): string {
 /** Fill the `{count}` placeholder in the "show new posts" label. */
 export function formatNewPostsLabel(template: string, count: number): string {
   return template.replace('{count}', String(count));
+}
+
+/**
+ * Top-right overflow menu for one post or reply row (owner only).
+ *
+ * Generic shadcn DropdownMenu shell: today it carries the single destructive
+ * "Hapus" item, and more items can be added here later without touching the
+ * rows. The trigger stops click propagation so opening the menu on a feed card
+ * never opens that post's detail view.
+ */
+function PostOptionsMenu({
+  ariaLabel,
+  deleteLabel,
+  onDelete,
+}: {
+  ariaLabel: string;
+  deleteLabel: string;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="entei-timeline-menu">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            className="entei-timeline-menu-trigger"
+            aria-label={ariaLabel}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <EllipsisVertical size={18} aria-hidden="true" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem variant="destructive" onSelect={onDelete}>
+            <Trash2 size={14} aria-hidden="true" />
+            <span>{deleteLabel}</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
 }
 
 /**
@@ -429,8 +486,19 @@ export default function TimelineFeed({
   // different locale than the prerendered markup; the mount effect below
   // adopts the stored locale instead.
   const [locale, setLocale] = useState<Locale>('id');
+  // Owner-only moderation: the Discord-linked owner account is the single
+  // source (`isOwnerDiscordUserId` / `readDiscordUserId`). Resolved after mount
+  // (localStorage is browser-only) so prerendered HTML and hydration agree.
+  const [isOwner, setIsOwner] = useState(false);
   const [author, setAuthor] = useState<LocalAuthor | null>(null);
   const [localPosts, setLocalPosts] = useState<TimelinePost[]>([]);
+  // Ids this device deleted (posts and replies, local row id and/or canonical
+  // wire id). Tombstones hide the row immediately and survive a reload before
+  // the network delete marker round-trips.
+  const [deletedIds, setDeletedIds] = useState<string[]>(() =>
+    readDeletedTimelineIds(),
+  );
+  const deletedIdsRef = useRef<string[]>(deletedIds);
   const [likedIds, setLikedIds] = useState<string[]>([]);
   const [comments, setComments] = useState<TimelineComment[]>([]);
   // The own person box's likes (reflection-only view).
@@ -577,6 +645,7 @@ export default function TimelineFeed({
   useEffect(() => {
     const lang = document.documentElement.lang;
     if (lang === 'ja' || lang === 'en') setLocale(lang);
+    setIsOwner(isOwnerDiscordUserId(readDiscordUserId()));
 
     // The composer author is read synchronously from the profile cache so it is
     // ready the instant the feed mounts — awaiting a desktop DB read here would
@@ -718,6 +787,9 @@ export default function TimelineFeed({
   useEffect(() => {
     localPostsRef.current = localPosts;
   }, [localPosts]);
+  useEffect(() => {
+    deletedIdsRef.current = deletedIds;
+  }, [deletedIds]);
   useEffect(() => {
     likedIdsRef.current = likedIds;
   }, [likedIds]);
@@ -1110,6 +1182,18 @@ export default function TimelineFeed({
     () => remotePosts.filter((post) => post.parentId === undefined),
     [remotePosts],
   );
+  // Device-local delete tombstones as a set for O(1) row/comment filtering.
+  const deletedIdSet = useMemo(() => new Set(deletedIds), [deletedIds]);
+  /** True when the row (its own id or its canonical wire id) was deleted here. */
+  const isDeletedEntry = useCallback(
+    (id: string, wireId?: string): boolean => {
+      if (deletedIdSet.has(id)) return true;
+      if (wireId !== undefined && deletedIdSet.has(wireId)) return true;
+      const canonical = canonicalIds[id];
+      return canonical !== undefined && deletedIdSet.has(canonical);
+    },
+    [deletedIdSet, canonicalIds],
+  );
   const feed = useMemo(
     // `selfAuthorId` lets an echo of our own post be recognised even when the
     // local row has no identity tag (it was written before the identity was
@@ -1127,9 +1211,11 @@ export default function TimelineFeed({
                 ? { ...post, authorId: selfAuthorId }
                 : post,
             );
-      return mergeFeedPosts(local, remoteTopLevel, { selfAuthorId });
+      return mergeFeedPosts(local, remoteTopLevel, { selfAuthorId }).filter(
+        (post) => !isDeletedEntry(post.id),
+      );
     },
-    [localPosts, remoteTopLevel, author?.authorId],
+    [localPosts, remoteTopLevel, author?.authorId, isDeletedEntry],
   );
   const canPublish = clampTimelineMessage(draft).length > 0;
   const visiblePosts = useMemo(
@@ -1209,7 +1295,9 @@ export default function TimelineFeed({
         },
       );
       const seeds = seedCommentsByPost.get(post.id) ?? [];
-      return [...merged, ...seeds].sort((a, b) => a.createdAt - b.createdAt);
+      return [...merged, ...seeds]
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .filter((comment) => !isDeletedEntry(comment.id, comment.wireId));
     },
     [
       canonicalIdFor,
@@ -1219,6 +1307,7 @@ export default function TimelineFeed({
       author?.authorId,
       presenceLastActive,
       now,
+      isDeletedEntry,
     ],
   );
   // Fetch last-activity times for remote reply authors from their profile
@@ -1997,6 +2086,132 @@ export default function TimelineFeed({
     ],
   );
 
+  /**
+   * Delete one post or reply (owner-only moderation).
+   *
+   * 1. Tombstone the row on this device immediately (optimistic removal from
+   *    the feed / thread; persisted so a reload before the network marker lands
+   *    does not bring it back).
+   * 2. Publish a signed `delete` record to the SAME UTC day as the target (the
+   *    chunk that holds that record — exactly how likes/replies pick their day).
+   *    A local-only row (no canonical wire id yet) has nothing to publish.
+   * 3. On failure, roll the tombstone back (row returns) and raise an error toast.
+   */
+  const deleteTimelineEntry = useCallback(
+    (entry: {
+      ids: string[];
+      canonicalId: string | null;
+      targetCreatedAt: number;
+    }) => {
+      if (entry.ids.length === 0) return;
+      const tombstone = entry.ids;
+      const applyDeleted = (deleted: boolean) => {
+        const current = deletedIdsRef.current;
+        const next = deleted
+          ? [...current, ...tombstone.filter((id) => !current.includes(id))]
+          : current.filter((id) => !tombstone.includes(id));
+        deletedIdsRef.current = next;
+        setDeletedIds(next);
+        writeDeletedTimelineIds(next);
+      };
+      applyDeleted(true);
+      trace('home', 'timeline_delete', {
+        ids: entry.ids,
+        canonicalId: entry.canonicalId,
+      });
+      // Local-only row: the local tombstone is the whole deletion.
+      const targetId = entry.canonicalId;
+      if (targetId === null) return;
+
+      const handle = author?.handle.trim() || '@unknown';
+      const name = author?.name.trim() || handle;
+      void (async () => {
+        const result = await publishTimelineDelete(
+          {
+            targetId,
+            targetCreatedAt: entry.targetCreatedAt,
+            name,
+            handle,
+            createdAt: Date.now(),
+          },
+          {
+            client: freenetRef.current,
+            fetchStatus: fetchFreenetIdentityStatus,
+            signRecord: signFreenetTimelineRecord,
+            queueRecord: (pending) =>
+              enqueuePendingFreenetRecord(pending.record, pending.day),
+          },
+        );
+        if (result.record !== null) {
+          recordOwnRecordId(result.record.id);
+        }
+        // Published now, or durably queued for the pending flusher: the delete
+        // marker is on its way, so the optimistic removal stands.
+        if (result.published || result.queued === true) {
+          if (result.published && result.record !== null) {
+            const record = result.record;
+            setRemoteRecords((current) => mergeRemoteRecords(current, [record]));
+          }
+          trace('home', 'timeline_delete_publish', {
+            canonicalId: entry.canonicalId,
+            published: result.published,
+            queued: result.queued ?? false,
+          });
+          return;
+        }
+        trace('home', 'timeline_delete_failed', {
+          canonicalId: entry.canonicalId,
+          reason: result.reason ?? 'unknown',
+        });
+        applyDeleted(false);
+        toast.error(t.deleteFailed);
+      })().catch((error: unknown) => {
+        trace('home', 'timeline_delete_failed', {
+          canonicalId: entry.canonicalId,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        applyDeleted(false);
+        toast.error(t.deleteFailed);
+      });
+    },
+    [author, t.deleteFailed],
+  );
+
+  const handleDeletePost = useCallback(
+    (post: TimelinePost) => {
+      const canonical = canonicalIdFor(post.id);
+      deleteTimelineEntry({
+        ids:
+          canonical !== null && canonical !== post.id
+            ? [post.id, canonical]
+            : [post.id],
+        canonicalId: canonical,
+        targetCreatedAt: post.createdAt,
+      });
+    },
+    [canonicalIdFor, deleteTimelineEntry],
+  );
+
+  const handleDeleteComment = useCallback(
+    (comment: TimelineComment) => {
+      const canonical =
+        comment.wireId !== undefined && isCanonicalIdHex(comment.wireId)
+          ? comment.wireId
+          : isCanonicalIdHex(comment.id)
+            ? comment.id
+            : canonicalIdFor(comment.id);
+      deleteTimelineEntry({
+        ids:
+          canonical !== null && canonical !== comment.id
+            ? [comment.id, canonical]
+            : [comment.id],
+        canonicalId: canonical,
+        targetCreatedAt: comment.createdAt,
+      });
+    },
+    [canonicalIdFor, deleteTimelineEntry],
+  );
+
   // Note: replies live in the post detail view — the feed's "Comment" button
   // opens that post's thread, so the button never lands on a dead end.
   const openPost = useCallback(
@@ -2304,6 +2519,14 @@ export default function TimelineFeed({
               </div>
             </div>
 
+            {isOwner && (
+              <PostOptionsMenu
+                ariaLabel={t.postOptionsAriaLabel}
+                deleteLabel={t.deleteAction}
+                onDelete={() => handleDeletePost(selectedPost)}
+              />
+            )}
+
             <div className="entei-timeline-post-actions">
                 {/* Already inside the thread: show the comment count like the
                     feed card does, but inert — there is nowhere further to go. */}
@@ -2504,6 +2727,13 @@ export default function TimelineFeed({
                         {comment.text}
                       </p>
                     </div>
+                    {isOwner && (
+                      <PostOptionsMenu
+                        ariaLabel={t.commentOptionsAriaLabel}
+                        deleteLabel={t.deleteAction}
+                        onDelete={() => handleDeleteComment(comment)}
+                      />
+                    )}
                   </li>
                 );
               })}
@@ -2702,6 +2932,14 @@ export default function TimelineFeed({
                       </p>
                     </div>
                   </div>
+
+                  {isOwner && (
+                    <PostOptionsMenu
+                      ariaLabel={t.postOptionsAriaLabel}
+                      deleteLabel={t.deleteAction}
+                      onDelete={() => handleDeletePost(post)}
+                    />
+                  )}
 
                   <div className="entei-timeline-post-actions">
                     <button

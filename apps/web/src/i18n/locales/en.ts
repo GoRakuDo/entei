@@ -712,6 +712,10 @@ export const en: Dictionary = {
     commentsOptInOn: 'Comments open (please comment!)',
     commentsOptInOff: 'Comments closed',
     commentsClosedNotice: 'Comments are closed',
+    postOptionsAriaLabel: 'Post options',
+    commentOptionsAriaLabel: 'Comment options',
+    deleteAction: 'Delete',
+    deleteFailed: 'Could not delete. Please try again.',
   },
   onboarding: {
     brandCredit: 'by GoRakuDo',

@@ -789,6 +789,78 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* ===== OVERFLOW MENU (owner-only delete) =====
+ * A 3-dot trigger pinned to the top-right of the row it belongs to. It is a
+ * direct child of the row (NOT inside `.entei-timeline-post-open`), so it is
+ * never nested inside the post's `role="button"` click surface. */
+
+.entei-timeline-post,
+.entei-timeline-detail-post,
+.entei-timeline-comment {
+  position: relative;
+}
+
+.entei-timeline-menu {
+  position: absolute;
+  inset-block-start: var(--entei-space-12);
+  inset-inline-end: var(--entei-space-4);
+  z-index: 1;
+}
+
+/* Reserve the trigger's width on the author line only, so a long @handle never
+   slides under the button while the post body keeps the full column width. */
+.entei-timeline-post:has(.entei-timeline-menu) .entei-timeline-author,
+.entei-timeline-detail-post:has(.entei-timeline-menu) .entei-timeline-author,
+.entei-timeline-comment:has(.entei-timeline-menu) .entei-timeline-author {
+  padding-inline-end: var(--entei-space-36);
+}
+
+.entei-timeline-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border: none;
+  border-radius: var(--entei-radius-pill);
+  background-color: transparent;
+  color: var(--entei-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-timeline-menu-trigger svg {
+  width: 1.125rem;
+  height: 1.125rem;
+  flex-shrink: 0;
+}
+
+/* Desktop pointer only (rule #2695): no sticky wash on touch. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-timeline-menu-trigger:hover {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
+}
+
+/* Open state is not a hover: it stays legible on touch too. */
+.entei-timeline-menu-trigger[data-state='open'] {
+  background-color: var(--entei-btn-color);
+  color: var(--entei-text);
+}
+
+.entei-timeline-menu-trigger:active {
+  color: var(--entei-accent-light);
+}
+
+.entei-timeline-menu-trigger:focus-visible {
+  outline: 2px solid var(--entei-focus-ring);
+  outline-offset: 2px;
+}
+
 /* ===== POST DETAIL (thread) ===== */
 
 .entei-timeline-detail {

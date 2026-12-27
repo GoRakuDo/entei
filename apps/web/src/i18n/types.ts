@@ -796,6 +796,14 @@ export interface Dictionary {
     commentsOptInOff: string;
     /** Detail view notice when the post is closed for new comments. */
     commentsClosedNotice: string;
+    /** Accessible name for the post overflow menu trigger (owner only). */
+    postOptionsAriaLabel: string;
+    /** Accessible name for the reply overflow menu trigger (owner only). */
+    commentOptionsAriaLabel: string;
+    /** Destructive overflow-menu item: delete the post or reply. */
+    deleteAction: string;
+    /** Toast copy when a delete publish fails and the row is restored. */
+    deleteFailed: string;
   };
   onboarding: {
     /** "ENTEI" wordmark credit line under the logo. */

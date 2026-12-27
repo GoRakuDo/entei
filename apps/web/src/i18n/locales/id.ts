@@ -711,6 +711,10 @@ export const id: Dictionary = {
     commentsOptInOn: 'Komentar dibuka (silakan berkomentar!)',
     commentsOptInOff: 'Komentar ditutup',
     commentsClosedNotice: 'Komentar ditutup',
+    postOptionsAriaLabel: 'Opsi postingan',
+    commentOptionsAriaLabel: 'Opsi komentar',
+    deleteAction: 'Hapus',
+    deleteFailed: 'Gagal menghapus. Silakan coba lagi.',
   },
   onboarding: {
     brandCredit: 'oleh GoRakuDo',

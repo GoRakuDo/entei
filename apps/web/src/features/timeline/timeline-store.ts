@@ -802,6 +802,47 @@ export function rememberCanonicalId(localId: string, canonicalId: string): void 
 }
 
 /**
+ * localStorage key holding the ids this device deleted (local tombstones).
+ *
+ * A delete record is append-only on the daily contract, so the network state
+ * converges to "target gone" on its own. This device-local list closes the gap
+ * before that marker round-trips (offline, queued publish, a reload right after
+ * the press): the feed and thread hide any id listed here, so a deleted post or
+ * reply never flashes back. Both the local row id and its canonical wire id are
+ * listed when they differ.
+ */
+export const TIMELINE_DELETED_IDS_KEY = 'entei.timeline.deleted-ids.v1';
+
+/** Read the device-local deleted ids (fail-soft, empty when absent). */
+export function readDeletedTimelineIds(): string[] {
+  try {
+    const raw = localStorage.getItem(TIMELINE_DELETED_IDS_KEY);
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item !== 'string' || item.length === 0 || seen.has(item)) continue;
+      seen.add(item);
+      ids.push(item);
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+/** Replace the device-local deleted ids (fail-soft). */
+export function writeDeletedTimelineIds(ids: readonly string[]): void {
+  try {
+    localStorage.setItem(TIMELINE_DELETED_IDS_KEY, JSON.stringify([...new Set(ids)]));
+  } catch {
+    // Storage unavailable/full: the deletion still applies for this session.
+  }
+}
+
+/**
  * Upsert one reply into the local-storage timeline state without touching the
  * other collections. Used on Tauri where replies to remote posts live only in
  * localStorage (no SQLite row exists for the remote parent) and to enrich a

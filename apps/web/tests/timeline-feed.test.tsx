@@ -29,12 +29,57 @@ import {
   readTimelineState,
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
-import { FreenetTimelineClient } from '@/features/timeline/freenet-timeline';
+import {
+  FREENET_OWNER_AUTHOR_ID,
+  FreenetTimelineClient,
+  utcDayLabel,
+  type FreenetTimelineRecord,
+} from '@/features/timeline/freenet-timeline';
+import {
+  DISCORD_USER_ID_STORAGE_KEY,
+  OWNER_DISCORD_USER_ID,
+} from '@/features/onboarding/discord-user-id';
+import { TIMELINE_DELETED_IDS_KEY } from '@/features/timeline/timeline-store';
 import {
   HISTORY_INDEX_KEY,
   historyAvailability,
   readHistoryIndex,
 } from '@/features/window/titlebar-history';
+
+// The delete flow talks to sonner and the Freenet identity commands; both are
+// stubbed here so the UI flow (optimistic removal, publish call, restore on
+// failure) is what the tests pin. Defaults keep the real behaviour (no identity
+// outside Tauri → null) for every other test in this file.
+const toast = vi.hoisted(() => ({
+  error: vi.fn(),
+  success: vi.fn(),
+  info: vi.fn(),
+  warning: vi.fn(),
+}));
+vi.mock('sonner', () => ({ toast }));
+
+const identityStub = vi.hoisted(() => ({
+  status: null as {
+    exists: boolean;
+    unlocked: boolean;
+    authorId: string | null;
+    pubkeyHex: string | null;
+    profileContractId: string | null;
+  } | null,
+  signed: null as FreenetTimelineRecord | null,
+  signInputs: [] as Array<Record<string, unknown>>,
+}));
+vi.mock('@/features/timeline/freenet-identity', async () => {
+  const actual = await import('@/features/timeline/freenet-identity');
+  return {
+    ...actual,
+    fetchFreenetIdentityStatus: async () => identityStub.status,
+    signFreenetTimelineRecord: async (input: Record<string, unknown>) => {
+      identityStub.signInputs.push(input);
+      return identityStub.signed;
+    },
+  };
+});
 
 /** The one joined shadcn-style box of a composer, by its form class. */
 function inputGroup(container: HTMLElement, formClass: string) {
@@ -119,6 +164,10 @@ beforeEach(() => {
   document.documentElement.lang = 'id';
   FakeIntersectionObserver.instances = [];
   vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+  identityStub.status = null;
+  identityStub.signed = null;
+  identityStub.signInputs = [];
+  toast.error.mockClear();
   // Each test starts on a fresh FEED entry: the history is shared by the whole
   // file, and the island now restores the thread an entry points at, so a
   // marker left behind by an earlier test would open a thread on mount.
@@ -1582,5 +1631,309 @@ describe('TimelineFeed — loading skeleton', () => {
       ).toBeNull();
     });
     expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+  });
+});
+
+describe('TimelineFeed — owner-only delete menu', () => {
+  const POST_ID = 'a'.repeat(64);
+  const REPLY_ID = 'b'.repeat(64);
+  const OTHER_AUTHOR = 'c'.repeat(44);
+  const POST_AT = Date.now() - 5_000;
+  const REPLY_AT = Date.now() - 1_000;
+
+  const remotePost = {
+    id: POST_ID,
+    kind: 'post' as const,
+    author: OTHER_AUTHOR,
+    name: 'Peer',
+    handle: '@peer',
+    message: 'リモート投稿',
+    created_at: POST_AT,
+    parent: null,
+    reply_to_copy: null,
+    pubkey: 'ab'.repeat(32),
+    sig: 'cd'.repeat(32),
+  };
+  const remoteReply = {
+    id: REPLY_ID,
+    kind: 'reply' as const,
+    author: OTHER_AUTHOR,
+    name: 'Replyer',
+    handle: '@replyer',
+    message: 'リモート返信',
+    created_at: REPLY_AT,
+    parent: POST_ID,
+    reply_to_copy: {
+      id: POST_ID,
+      author: OTHER_AUTHOR,
+      name: 'Peer',
+      handle: '@peer',
+      message: 'リモート投稿',
+      created_at: POST_AT,
+    },
+    pubkey: 'ab'.repeat(32),
+    sig: 'ef'.repeat(32),
+  };
+
+  function stubRemote(records: unknown[]): void {
+    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
+      async (listener) => {
+        (listener as (r: unknown[]) => void)(records);
+        return false;
+      },
+    );
+    vi.spyOn(FreenetTimelineClient.prototype, 'disconnect').mockImplementation(
+      () => undefined,
+    );
+  }
+
+  /** Link this device to the owner Discord account (the single owner source). */
+  function makeOwner(): void {
+    localStorage.setItem(DISCORD_USER_ID_STORAGE_KEY, OWNER_DISCORD_USER_ID);
+  }
+
+  function unlockOwnerIdentity(): void {
+    identityStub.status = {
+      exists: true,
+      unlocked: true,
+      authorId: FREENET_OWNER_AUTHOR_ID,
+      pubkeyHex: 'aa'.repeat(32),
+      profileContractId: null,
+    };
+  }
+
+  function stubSignedDelete(parent: string): void {
+    identityStub.signed = {
+      id: 'd'.repeat(64),
+      kind: 'delete',
+      author: FREENET_OWNER_AUTHOR_ID,
+      name: 'Owner',
+      handle: '@owner',
+      message: 'delete',
+      created_at: Date.now(),
+      parent,
+      reply_to_copy: null,
+      pubkey: 'ab'.repeat(32),
+      sig: 'cd'.repeat(32),
+    };
+  }
+
+  async function openDeleteMenu(trigger: HTMLElement): Promise<HTMLElement> {
+    fireEvent.pointerDown(trigger, { pointerType: 'mouse', button: 0 });
+    return (await screen.findByRole('menuitem', { name: 'Hapus' })) as HTMLElement;
+  }
+
+  beforeEach(() => {
+    global.ResizeObserver = vi.fn(function () {
+      return { observe: vi.fn(), unobserve: vi.fn(), disconnect: vi.fn() };
+    }) as unknown as typeof ResizeObserver;
+    Element.prototype.scrollIntoView = vi.fn();
+    Element.prototype.hasPointerCapture = vi.fn(() => false);
+    Element.prototype.releasePointerCapture = vi.fn();
+    Element.prototype.setPointerCapture = vi.fn();
+  });
+
+  it('hides the trigger for a non-owner viewing someone else’s post and reply', async () => {
+    stubRemote([remotePost, remoteReply]);
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const row = postText.closest('li') as HTMLElement;
+    expect(
+      within(row).queryByRole('button', { name: 'Opsi postingan' }),
+    ).toBeNull();
+
+    // Nor in the detail thread, on the focused post or on the reply row.
+    fireEvent.click(postText);
+    await screen.findByText('リモート返信');
+    expect(screen.queryByRole('button', { name: 'Opsi postingan' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Opsi komentar' })).toBeNull();
+  });
+
+  it('never shows the trigger to a non-owner even on their own local post', async () => {
+    localStorage.setItem(
+      TIMELINE_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        posts: [
+          {
+            id: 'own-local',
+            authorName: 'Kitsune-A9K2',
+            authorHandle: '@kitsune_a9k2',
+            avatar: '/avatars/3.webp',
+            message: '自分のローカル投稿',
+            createdAt: Date.now(),
+          },
+        ],
+        likedIds: [],
+      }),
+    );
+    renderFeed();
+    const own = await screen.findByText('自分のローカル投稿');
+    const row = own.closest('li') as HTMLElement;
+    expect(
+      within(row).queryByRole('button', { name: 'Opsi postingan' }),
+    ).toBeNull();
+  });
+
+  it('shows the trigger for the owner on each post and in the detail header', async () => {
+    makeOwner();
+    stubRemote([remotePost, remoteReply]);
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const row = postText.closest('li') as HTMLElement;
+    expect(
+      await within(row).findByRole('button', { name: 'Opsi postingan' }),
+    ).toBeTruthy();
+
+    fireEvent.click(postText);
+    await screen.findByText('リモート返信');
+    const detail = document.querySelector(
+      '.entei-timeline-detail-post',
+    ) as HTMLElement;
+    expect(
+      within(detail).getByRole('button', { name: 'Opsi postingan' }),
+    ).toBeTruthy();
+    const reply = screen.getByText('リモート返信').closest('li') as HTMLElement;
+    expect(
+      within(reply).getByRole('button', { name: 'Opsi komentar' }),
+    ).toBeTruthy();
+  });
+
+  it('deletes a post immediately: removes the row and publishes the delete record with the post id', async () => {
+    makeOwner();
+    unlockOwnerIdentity();
+    stubSignedDelete(POST_ID);
+    stubRemote([remotePost]);
+    const publishSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
+      .mockResolvedValue(true);
+
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const row = postText.closest('li') as HTMLElement;
+    const trigger = await within(row).findByRole('button', {
+      name: 'Opsi postingan',
+    });
+    fireEvent.click(await openDeleteMenu(trigger));
+
+    await waitFor(() => {
+      expect(screen.queryByText('リモート投稿')).toBeNull();
+    });
+    await waitFor(() => {
+      expect(publishSpy).toHaveBeenCalledTimes(1);
+    });
+    // The signer was asked for a `delete` record targeting the post id, and the
+    // publish landed on the day (chunk) that holds the target record.
+    expect(
+      identityStub.signInputs.some(
+        (input) => input.kind === 'delete' && input.parent === POST_ID,
+      ),
+    ).toBe(true);
+    const [record, day] = publishSpy.mock.calls[0]!;
+    expect(record.parent).toBe(POST_ID);
+    expect(day).toBe(utcDayLabel(POST_AT));
+    // Persisted locally so a reload before the marker round-trips stays clean.
+    expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').toContain(
+      POST_ID,
+    );
+  });
+
+  it('restores the row and raises an error toast when the delete publish fails', async () => {
+    makeOwner();
+    unlockOwnerIdentity();
+    stubSignedDelete(POST_ID);
+    stubRemote([remotePost]);
+    const publishSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
+      .mockResolvedValue(false);
+
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const row = postText.closest('li') as HTMLElement;
+    const trigger = await within(row).findByRole('button', {
+      name: 'Opsi postingan',
+    });
+    fireEvent.click(await openDeleteMenu(trigger));
+
+    await waitFor(() => {
+      expect(publishSpy).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledTimes(1);
+    });
+    expect(toast.error).toHaveBeenCalledWith(
+      'Gagal menghapus. Silakan coba lagi.',
+    );
+    // The row is back and the tombstone was rolled back.
+    expect(await screen.findByText('リモート投稿')).toBeTruthy();
+    expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').not.toContain(
+      POST_ID,
+    );
+  });
+
+  it('deletes a reply from the thread: removes the comment row and publishes the delete for the reply id', async () => {
+    makeOwner();
+    unlockOwnerIdentity();
+    stubSignedDelete(REPLY_ID);
+    stubRemote([remotePost, remoteReply]);
+    const publishSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
+      .mockResolvedValue(true);
+
+    renderFeed();
+    fireEvent.click(await screen.findByText('リモート投稿'));
+    const replyText = await screen.findByText('リモート返信');
+    const row = replyText.closest('li') as HTMLElement;
+    const trigger = await within(row).findByRole('button', {
+      name: 'Opsi komentar',
+    });
+    fireEvent.click(await openDeleteMenu(trigger));
+
+    await waitFor(() => {
+      expect(screen.queryByText('リモート返信')).toBeNull();
+    });
+    await waitFor(() => {
+      expect(publishSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      identityStub.signInputs.some(
+        (input) => input.kind === 'delete' && input.parent === REPLY_ID,
+      ),
+    ).toBe(true);
+    const [, day] = publishSpy.mock.calls[0]!;
+    expect(day).toBe(utcDayLabel(REPLY_AT));
+    expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').toContain(
+      REPLY_ID,
+    );
+  });
+
+  it('restores a reply and raises an error toast when its delete publish fails', async () => {
+    makeOwner();
+    unlockOwnerIdentity();
+    stubSignedDelete(REPLY_ID);
+    stubRemote([remotePost, remoteReply]);
+    const publishSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
+      .mockResolvedValue(false);
+
+    renderFeed();
+    fireEvent.click(await screen.findByText('リモート投稿'));
+    const replyText = await screen.findByText('リモート返信');
+    const row = replyText.closest('li') as HTMLElement;
+    const trigger = await within(row).findByRole('button', {
+      name: 'Opsi komentar',
+    });
+    fireEvent.click(await openDeleteMenu(trigger));
+
+    await waitFor(() => {
+      expect(publishSpy).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText('リモート返信')).toBeTruthy();
+    expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').not.toContain(
+      REPLY_ID,
+    );
   });
 });

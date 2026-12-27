@@ -709,6 +709,10 @@ export const ja: Dictionary = {
     commentsOptInOn: 'コメントを開きます（ぜひコメントしてください）',
     commentsOptInOff: 'コメントは閉じています',
     commentsClosedNotice: 'コメントは閉じています',
+    postOptionsAriaLabel: '投稿のオプション',
+    commentOptionsAriaLabel: 'コメントのオプション',
+    deleteAction: '削除',
+    deleteFailed: '削除できませんでした。もう一度お試しください。',
   },
   onboarding: {
     brandCredit: 'GoRakuDo 作',
