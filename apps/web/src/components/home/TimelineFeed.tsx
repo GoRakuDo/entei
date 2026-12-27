@@ -121,7 +121,9 @@ import {
 import {
   FreenetTimelineClient,
   createLocalStoragePendingStore,
+  decodeRetiredTimelineStateBytes,
   enqueuePendingFreenetRecord,
+  fetchRetiredTimelineContractIds,
   freenetRecordToTimelinePost,
   isCanonicalIdHex,
   mergeFeedPosts,
@@ -135,15 +137,15 @@ import {
   summarizeRecordLikes,
   utcDayLabel,
   utf8Length,
+  verifyFreenetTimelineRecord,
   type FreenetReplyToCopy,
   type FreenetTimelineRecord,
 } from '@/features/timeline/freenet-timeline';
 import {
   FREENET_LEGACY_MIGRATION_KEY,
-  FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
   createLocalStorageMigrationStore,
-  migrateLegacyContractsToCurrent,
   migrateLocalPostsToContract,
+  migrateRetiredContractsToCurrent,
 } from '@/features/timeline/freenet-migration';
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
@@ -1100,13 +1102,24 @@ export default function TimelineFeed({
           publishRecord: (record, day) =>
             live?.publishRecordNow(record, day) ?? Promise.resolve(false),
           markerStore: createLocalStorageMigrationStore(),
-        }).then((result) => {
+        }).then(async (result) => {
           trace('home', 'freenet_migrate_local_posts', { ...result });
           if (live === null) return undefined;
-          return migrateLegacyContractsToCurrent({
+          // The retired id list comes from Rust (single source of truth): every
+          // retired contract is migrated generically, so a rotation only needs
+          // its new retired id appended there.
+          const retiredContractIds = await fetchRetiredTimelineContractIds();
+          if (retiredContractIds.length === 0) {
+            trace('home', 'freenet_migrate_retired_list_unavailable', {});
+            return undefined;
+          }
+          return migrateRetiredContractsToCurrent({
+            retiredContractIds,
             readOwnDisplay,
-            legacyContractIds: FREENET_RETIRED_TIMELINE_CONTRACT_IDS,
-            readContractBytes: (id) => live.getContractStateBytes(id),
+            readContractState: (id) => live.getContractRawState(id),
+            decodeRetiredStateBytes: (bytes) =>
+              decodeRetiredTimelineStateBytes(bytes),
+            isRecordValid: (record) => verifyFreenetTimelineRecord(record),
             readExistingRecords: async () => {
               const current = await live.loadFullStateDetailed();
               if (current.kind === 'ok' || current.kind === 'empty') {
@@ -1121,8 +1134,8 @@ export default function TimelineFeed({
               undefined,
               FREENET_LEGACY_MIGRATION_KEY,
             ),
-          }).then((legacy) => {
-            trace('home', 'freenet_migrate_legacy_done', { ...legacy });
+          }).then((retired) => {
+            trace('home', 'freenet_migrate_retired_done', { ...retired });
           });
         });
       })();

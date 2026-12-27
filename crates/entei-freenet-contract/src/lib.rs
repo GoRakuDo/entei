@@ -1250,6 +1250,40 @@ pub fn decode_state_canonical(bytes: &[u8]) -> Result<TimelineState, ContractErr
     normalize_state(blocks_live_state(&blocks)?)
 }
 
+/// Lenient decode for RETIRED timeline contract state (migration source ONLY).
+///
+/// Decompresses the stored `EB2` / legacy `EB1` / plain JSON state and returns
+/// every stored record WITHOUT the current generation's validation rules
+/// (`record_is_valid`: the signing domain and the canonical id derivation
+/// changed across generations, so a retired generation's records are rejected
+/// by `decode_state_canonical`) and WITHOUT applying delete/purge semantics —
+/// `delete` and `purge` markers are kept so the migration can carry them (a
+/// post deleted in the retired state must stay deleted in the current
+/// contract). Records are deduplicated by id (first occurrence wins) and sorted
+/// newest-first. Decode bounds are the same as [`parse_state`] (stored ≤ 10
+/// MiB, decompressed ≤ 128 MiB, fail-closed on corruption).
+///
+/// Used by the app's retired-contract migration command so ANY retired chunk
+/// generation can be read without a one-off parser per generation.
+pub fn decode_retired_state_records(
+    bytes: &[u8],
+) -> Result<Vec<TimelineRecord>, ContractError> {
+    let blocks = decode_blocks(bytes)?;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut records: Vec<TimelineRecord> = Vec::new();
+    for block in &blocks {
+        for record in &block.records {
+            let mut record = record.clone();
+            normalize_record_parent(&mut record);
+            if seen.insert(record.id.clone()) {
+                records.push(record);
+            }
+        }
+    }
+    records.sort_by(newest_first);
+    Ok(records)
+}
+
 /// Full fail-closed validation of stored state bytes (shared by
 /// `validate_state` and [`decode_state_canonical`]).
 fn stored_state_is_valid(bytes: &[u8]) -> Result<(), ContractError> {

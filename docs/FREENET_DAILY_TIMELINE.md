@@ -71,6 +71,13 @@
 
 - 既存の1本のタイムライン契約（現行 `GhEZ…` と旧世代）の投稿は、**投稿の created_at（UTC日付）の日別契約へ振り分けて移行**する。
   `GhEZ…` は retired 移行元リストに残し、`freenet_retired_contract_purge` でのみ（移行完了後に）削除する。
+- **retired 契約の移行は世代非依存の1本の経路**（`migrateRetiredContractsToCurrent`）:
+  - 対象となる retired 契約 id は Rust の `RETIRED_TIMELINE_CONTRACT_IDS` が唯一の定義で、`freenet_retired_timeline_contract_ids` で web に公開される（web 側にハードコードのコピーを持たない）。将来の rotation は新しい id をこのリストに追記するだけで移行対象になる。
+  - retired インスタンスの state は raw のまま取得し、Rust の緩和デコーダ `freenet_retired_timeline_state_records`（旧署名ドメイン/旧 id 導出を許容、delete/purge マーカーは保持）で読む。現行ルールの厳格デコーダは旧世代レコードを拒否してしまうため。
+  - 各レコードは `freenet_timeline_record_is_valid`（現行ルール）で判定し、有効なら **そのまま再公開**。無効でも自分のレコードなら現行 identity で**再署名**（parent ポインタは old→new の id へ追従）。他人の無効レコードは trace で数えてスキップ。like / reply / delete / purge マーカーもすべて運ぶ。
+  - 冪等・retired 契約 id 単位のマーカー（`retired:<id>:done`）付き。publish が成功したときだけ done にする（失敗・未読・空インスタンスは未マークで次回再試行）。
+  - retired id は**リストから永久に消さない**（fresh install / 新端末も移行できる）。移行完了後も読む必要があるのは done マーカーが付くまで。
+  - ガード: web テストが「ハードコードされた retired id リストが存在しないこと」「Rust 側の retired リストと3コマンドが存在すること」を検証し、Rust テストがリスト全件の公開と重複なしを検証する。
 
 ## 6. 残る元の決定
 

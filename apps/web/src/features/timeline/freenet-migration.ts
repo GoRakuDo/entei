@@ -1,21 +1,20 @@
 /**
- * One-time migration of local / retired timeline posts into the daily
- * Board+chunk timeline contracts.
+ * Migration of local / RETIRED timeline posts into the daily Board+chunk
+ * timeline contracts.
  * ---------------------------------------------------------------------------
- * The retired timeline contracts stored one flat `{posts, likes}` (v3) or bare
- * `[post]` (v2) array under a single contract id, signed with the old
- * `entei timeline post v1` domain. The current contract stores signed records
- * (`entei timeline record v2`) in per-UTC-day chunks indexed by a daily Board.
+ * There are two passes, both idempotent and marker-based:
  *
- * - Every post is routed to the UTC day of its `created_at`:
- *   `utcDayLabel(post.created_at)`.
- * - Only THIS device's own posts can be re-signed by Rust into the new record
- *   format (the old signature domain cannot be converted to a new record
- *   without the author's key). Other authors' posts are counted and traced as
- *   lost (they cannot be migrated).
- * - Old v3 LikeSet entries cannot be converted either (the new contract stores
- *   one append-only `like` record per press, while a LikeSet has no per-like
- *   timestamp); they are counted/traced as lost.
+ * 1. `migrateLocalPostsToContract` — this device's local store → current
+ *    contract (posts routed to the UTC day of `created_at`).
+ * 2. `migrateRetiredContractsToCurrent` — EVERY retired timeline contract id
+ *    (the full Rust `RETIRED_TIMELINE_CONTRACT_IDS` list, never a web-side
+ *    copy) → current contract. A retired instance is read raw, decoded
+ *    leniently (old signing domain / id derivation / EB compression accepted,
+ *    delete+purge markers KEPT) and each record is either republished VERBATIM
+ *    (valid under the current rules) or, when it is this identity's own
+ *    record, re-signed with the current identity. Other authors' invalid
+ *    records are counted/traced and skipped. The retired ids stay in the list
+ *    forever so a fresh install / new device can still migrate.
  * ---------------------------------------------------------------------------
  */
 
@@ -28,6 +27,7 @@ import {
   type FreenetTimelineRecord,
   type SignTimelineRecordInput,
 } from './freenet-timeline';
+import { isEbCompressedState } from './freenet-eb1';
 import type { TimelineComment, TimelinePost } from './timeline-store';
 import { trace } from '@/features/trace/trace-logger';
 
@@ -39,27 +39,6 @@ export const FREENET_LEGACY_MIGRATION_KEY = 'entei.freenet.migration.legacy.v1';
 
 /** Marker bucket name for the daily timeline migration. */
 export const FREENET_DAILY_MIGRATION_BUCKET = 'timeline-daily-v1';
-
-/** Retired single-contract timeline instances replayed into the daily layout. */
-export const FREENET_RETIRED_TIMELINE_CONTRACT_IDS: readonly string[] = [
-  'GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j',
-  '35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC',
-  'HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1',
-  'E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ',
-  'CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi',
-  '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
-  '2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby',
-  'E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu',
-  'DYJfGQ7sronPMfHedpuiZxMqUAZ7cMU8pXL3oRSiDNPk',
-  'GT7nQ346HtYWmco6G6wGXbHt6d6t4jhBtusn8LnicqJG',
-  '2cwE99ySSsdKpGc3WYVFwe3LtVBRH3CDZ4rmMCEnrrmZ',
-  'CW7mD8X23a9LiVLJXBrS2eT7Qd65ASE9HWxTJYgnQkVo',
-  '2FxSfNkzEdbLsHhWBzPwM71hoxNBmvW9Wb64N85FarUH',
-  'Eype2zDXb1EaTs1fcNjeqV9aisaC6qRnVJJrSswE8d3U',
-  'AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6',
-  '7f5jZExqDLhX3NLRfKrMxaUaqMLWbyehWFKV86qBShYM',
-  '5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX',
-];
 
 /** Which local posts were already handed to the publish queue, per bucket. */
 export interface FreenetMigrationMarker {
@@ -433,17 +412,47 @@ export function parseLegacyContractState(
   return { form: 'v3', posts, droppedPosts, likesCount };
 }
 
-export interface MigrateLegacyContractsDeps {
-  legacyContractIds?: readonly string[];
+/** Marker key recording that ONE retired contract instance was migrated. */
+export function retiredMigrationKey(retiredContractId: string): string {
+  return `retired:${retiredContractId}:done`;
+}
+
+/** Raw-state read result of one retired contract instance. */
+export type RetiredStateRead =
+  | { kind: 'ok'; bytes: number[] }
+  | { kind: 'empty' }
+  | { kind: 'error'; reason?: string };
+
+export interface MigrateRetiredContractsDeps {
+  /**
+   * EVERY retired timeline contract id. Always the Rust
+   * `RETIRED_TIMELINE_CONTRACT_IDS` list (via
+   * `freenet_retired_timeline_contract_ids`) — never a web-side copy, so a
+   * rotation that appends its new retired id is migrated automatically.
+   */
+  retiredContractIds: readonly string[];
   /**
    * The account's current display name and handle (the single source every
-   * signed record uses). A legacy record only carries the handle it was
+   * signed record uses). A retired record only carries the handle it was
    * signed with back then — signing with that instead of the profile gives
    * the same post a different id and publishes a second copy of it.
    */
   readOwnDisplay: () => Promise<{ name: string; handle: string } | null>;
-  readContractBytes: (contractId: string) => Promise<number[] | null>;
-  /** Current chunk records (for id dedupe); `null` aborts without marking. */
+  /**
+   * RAW (still encoded) state of one retired instance. `empty` (instance not
+   * hosted) and `error` never mark the instance done: a fresh device must
+   * still be able to migrate it once the node has it.
+   */
+  readContractState: (contractId: string) => Promise<RetiredStateRead>;
+  /**
+   * Lenient decode of a retired CHUNK-generation state (old signing domain /
+   * id derivation accepted, delete+purge markers kept) → `{records}` JSON
+   * text. `null` = unreadable (fail-closed: no marker).
+   */
+  decodeRetiredStateBytes: (bytes: readonly number[]) => Promise<string | null>;
+  /** Current-rules validity of one record: the "republish verbatim" test. */
+  isRecordValid: (record: FreenetTimelineRecord) => Promise<boolean>;
+  /** Current chunk records (id dedupe); `null` aborts without marking. */
   readExistingRecords: () => Promise<readonly FreenetTimelineRecord[] | null>;
   publishRecord: (record: FreenetTimelineRecord, day: string) => Promise<boolean>;
   fetchStatus: () => Promise<{ unlocked: boolean; authorId: string | null } | null>;
@@ -454,30 +463,109 @@ export interface MigrateLegacyContractsDeps {
   contractId?: string;
 }
 
-export interface MigrateLegacyContractsResult {
-  migratedPosts: number;
-  migratedLikes: number;
-  failed: number;
+export interface MigrateRetiredContractsResult {
+  /** Retired instances successfully read this pass. */
+  contractsRead: number;
+  /** Retired instances fully carried (marker written; never re-read). */
+  contractsDone: number;
+  /** Records/posts parsed out of the retired states. */
+  recordsRead: number;
+  /** Records valid under the current rules, republished unchanged. */
+  republishedVerbatim: number;
+  /** Own records re-signed with the current identity and republished. */
+  reSigned: number;
+  /** Records deliberately not carried (already present, other author, ...). */
   skipped: number;
-  /** Other authors' posts that cannot be re-signed into the new record format. */
+  /** Sign/publish/read failures (their instance stays unmarked → retried). */
+  failed: number;
+  /** Other authors' retired records that fail current validation. */
   lostOtherAuthors: number;
-  /** Old LikeSet entries that cannot be converted to append-only like records. */
+  /** Legacy v3 LikeSet entries (no per-like timestamp: unconvertible). */
   lostLikes: number;
 }
 
+interface ChunkSource {
+  contractId: string;
+  record: FreenetTimelineRecord;
+}
+
+interface LegacySource {
+  contractId: string;
+  post: FreenetPost;
+}
+
+interface RetiredPlan {
+  contractId: string;
+  record: FreenetTimelineRecord;
+  day: string;
+  mode: 'verbatim' | 'resigned';
+}
+
 /**
- * Replay retired single-contract posts into the UTC day of each post's
- * `created_at`. Only this identity's own posts can be re-signed; others are
- * counted/traced. Never throws.
+ * Parse a lenient-decoded retired chunk state `{schema_version, records}`.
+ * Shape only (no signature rules): the current signing domain rejects a
+ * retired generation's records, so validity is decided per record by
+ * `isRecordValid` and invalid own records are re-signed. Records that do not
+ * even have the wire shape are counted (`dropped`) and skipped.
  */
-export async function migrateLegacyContractsToCurrent(
-  deps: MigrateLegacyContractsDeps,
-): Promise<MigrateLegacyContractsResult> {
-  const result: MigrateLegacyContractsResult = {
-    migratedPosts: 0,
-    migratedLikes: 0,
-    failed: 0,
+export function parseRetiredChunkState(
+  text: string,
+): { records: FreenetTimelineRecord[]; dropped: number } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+  if (parsed === null) return { records: [], dropped: 0 };
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const raw = parsed as Record<string, unknown>;
+  if (!Array.isArray(raw.records)) return null;
+  const records: FreenetTimelineRecord[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const item of raw.records) {
+    const record = parseFreenetTimelineRecord(item);
+    if (record === null || seen.has(record.id)) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(record.id);
+    records.push(record);
+  }
+  return { records, dropped };
+}
+
+/**
+ * Carry EVERY retired timeline contract's records into the current daily
+ * Board+chunk contract. One generic pass over the full retired list:
+ *
+ * - A retired CHUNK-generation state is decoded leniently and each record is
+ *   either republished VERBATIM (valid under the current rules) or — when it is
+ *   THIS identity's own record — re-signed with the current identity (parent
+ *   pointers follow the old→new id rename). Other authors' invalid records are
+ *   counted/traced and skipped. Likes, replies and delete/purge markers are all
+ *   carried (a post deleted in the retired state stays deleted).
+ * - A retired FLAT v2/v3 state (`{posts, likes}` / `[post]`) is replayed the
+ *   same way (own posts only; old LikeSet entries are counted as unconvertible).
+ * - Idempotent and marker-based per retired contract id: an instance is marked
+ *   done ONLY after every record it produced was published (or already present),
+ *   and a finished instance is never read again. The retired ids stay in the
+ *   list forever so a fresh install / new device can still migrate.
+ *
+ * Never throws.
+ */
+export async function migrateRetiredContractsToCurrent(
+  deps: MigrateRetiredContractsDeps,
+): Promise<MigrateRetiredContractsResult> {
+  const result: MigrateRetiredContractsResult = {
+    contractsRead: 0,
+    contractsDone: 0,
+    recordsRead: 0,
+    republishedVerbatim: 0,
+    reSigned: 0,
     skipped: 0,
+    failed: 0,
     lostOtherAuthors: 0,
     lostLikes: 0,
   };
@@ -488,7 +576,7 @@ export async function migrateLegacyContractsToCurrent(
       stored !== null && stored.contractId === bucket
         ? new Set(stored.postIds)
         : new Set<string>();
-    const doneIds: string[] = [];
+    const newMarkerKeys: string[] = [];
 
     let existingRecords: readonly FreenetTimelineRecord[] | null = null;
     try {
@@ -497,171 +585,379 @@ export async function migrateLegacyContractsToCurrent(
       existingRecords = null;
     }
     if (existingRecords === null) {
-      trace('home', 'freenet_migrate_legacy_existing_unavailable', {});
+      trace('home', 'freenet_migrate_retired_existing_unavailable', {});
       return result;
     }
     const existingIds = new Set(existingRecords.map((record) => record.id));
 
-    let status: { unlocked: boolean; authorId: string | null } | null = null;
-    let statusLoaded = false;
-    const loadStatus = async () => {
-      if (statusLoaded) return status;
-      statusLoaded = true;
-      try {
-        status = await deps.fetchStatus();
-      } catch {
-        status = null;
-      }
-      return status;
-    };
+    let identity: { unlocked: boolean; authorId: string | null } | null = null;
+    try {
+      identity = await deps.fetchStatus();
+    } catch {
+      identity = null;
+    }
+    if (identity === null || !identity.unlocked || identity.authorId === null) {
+      // Locked identity: nothing can be validated as own or re-signed, and no
+      // instance may be marked done. Retry on a later launch.
+      trace('home', 'freenet_migrate_retired_locked', {});
+      return result;
+    }
+    const ownAuthorId = identity.authorId;
 
-    const contractIds =
-      deps.legacyContractIds ?? FREENET_RETIRED_TIMELINE_CONTRACT_IDS;
-    for (const legacyId of contractIds) {
-      let bytes: number[] | null = null;
-      try {
-        bytes = await deps.readContractBytes(legacyId);
-      } catch {
-        bytes = null;
-      }
-      if (bytes === null || bytes.length === 0) {
-        result.skipped += 1;
-        continue;
-      }
-      const legacy = parseLegacyContractState(bytes);
-      if (legacy === null) {
-        result.skipped += 1;
-        trace('home', 'freenet_migrate_legacy_unreadable', {
-          legacyContractId: legacyId,
-          reason: 'unparseable',
-        });
-        continue;
-      }
-      if (legacy.likesCount > 0) {
-        result.lostLikes += legacy.likesCount;
-        trace('home', 'freenet_migrate_legacy_likes_unconvertible', {
-          legacyContractId: legacyId,
-          count: legacy.likesCount,
-        });
-      }
-      if (legacy.droppedPosts > 0) {
-        trace('home', 'freenet_migrate_legacy_dropped', {
-          legacyContractId: legacyId,
-          droppedPosts: legacy.droppedPosts,
-        });
-      }
-      const postsById = new Map<string, FreenetPost>();
-      for (const post of legacy.posts) postsById.set(post.id, post);
-      const identity = await loadStatus();
-      const display = await deps.readOwnDisplay().catch(() => null);
-      const ownHandle = (display?.handle ?? '').trim();
-      const ownName = (display?.name ?? '').trim();
+    /* ---- read every not-yet-done retired instance ---- */
+    const chunkSources: ChunkSource[] = [];
+    const legacySources: LegacySource[] = [];
+    const readableContracts: string[] = [];
+    const failedContracts = new Set<string>();
 
-      for (const post of legacy.posts) {
-        const key = `legacy:${legacyId}:post:${post.id}`;
-        if (already.has(key)) {
-          result.skipped += 1;
-          continue;
-        }
-        const own =
-          identity !== null &&
-          identity.unlocked &&
-          identity.authorId !== null &&
-          post.author === identity.authorId;
-        if (!own) {
-          result.lostOtherAuthors += 1;
-          result.skipped += 1;
-          trace('home', 'freenet_migrate_legacy_other_author_lost', {
-            legacyContractId: legacyId,
-            wireId: post.id,
+    for (const retiredId of deps.retiredContractIds) {
+      if (already.has(retiredMigrationKey(retiredId))) continue;
+      let read: RetiredStateRead;
+      try {
+        read = await deps.readContractState(retiredId);
+      } catch (error) {
+        read = {
+          kind: 'error',
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (read.kind !== 'ok') {
+        // Missing / unreadable instance: never marked done, so a fresh device
+        // can still migrate it later.
+        result.skipped += 1;
+        if (read.kind === 'error') {
+          trace('home', 'freenet_migrate_retired_read_failed', {
+            retiredContractId: retiredId,
+            reason: read.reason ?? 'unknown',
           });
-          continue;
         }
-        const parentPost = post.parent ? postsById.get(post.parent) : undefined;
-        let signed: FreenetTimelineRecord | null = null;
-        try {
-          if (post.parent !== null) {
-            if (!parentPost) {
-              result.skipped += 1;
-              continue;
-            }
-            signed = await deps.signRecord({
-              kind: 'reply',
-              created_at: post.created_at,
-              name: ownName || post.handle,
-              handle: ownHandle || post.handle,
-              message: post.message,
-              parent: post.parent,
-              reply_to_copy: {
-                id: parentPost.id,
-                author: parentPost.author,
-                name: ownName || parentPost.handle,
-                handle: ownHandle || parentPost.handle,
-                message: parentPost.message,
-                created_at: parentPost.created_at,
-              },
-              expectedAuthorId: identity.authorId ?? undefined,
-            });
-          } else {
-            signed = await deps.signRecord({
-              kind: 'post',
-              created_at: post.created_at,
-              name: ownName || post.handle,
-              handle: ownHandle || post.handle,
-              message: post.message,
-              parent: null,
-              reply_to_copy: null,
-              expectedAuthorId: identity.authorId ?? undefined,
+        continue;
+      }
+      if (read.bytes.length === 0) {
+        result.skipped += 1;
+        continue;
+      }
+      result.contractsRead += 1;
+
+      // Flat legacy generation (v2 bare `[post]` / v3 `{posts, likes}`) is
+      // plain JSON and never EB-compressed.
+      if (!isEbCompressedState(read.bytes)) {
+        const legacy = parseLegacyContractState(read.bytes);
+        if (legacy !== null) {
+          readableContracts.push(retiredId);
+          if (legacy.likesCount > 0) {
+            result.lostLikes += legacy.likesCount;
+            trace('home', 'freenet_migrate_legacy_likes_unconvertible', {
+              retiredContractId: retiredId,
+              count: legacy.likesCount,
             });
           }
-        } catch {
-          signed = null;
-        }
-        if (signed === null) {
-          result.failed += 1;
+          if (legacy.droppedPosts > 0) {
+            trace('home', 'freenet_migrate_legacy_dropped', {
+              retiredContractId: retiredId,
+              droppedPosts: legacy.droppedPosts,
+            });
+          }
+          for (const post of legacy.posts) {
+            legacySources.push({ contractId: retiredId, post });
+          }
           continue;
         }
-        if (existingIds.has(signed.id)) {
+      }
+
+      // Chunk generation (EB2 blocks / EB1 / plain `{schema_version, records}`).
+      let text: string | null = null;
+      try {
+        text = await deps.decodeRetiredStateBytes(read.bytes);
+      } catch {
+        text = null;
+      }
+      const parsed = text === null ? null : parseRetiredChunkState(text);
+      if (parsed === null) {
+        result.failed += 1;
+        failedContracts.add(retiredId);
+        trace('home', 'freenet_migrate_retired_unreadable', {
+          retiredContractId: retiredId,
+        });
+        continue;
+      }
+      readableContracts.push(retiredId);
+      if (parsed.dropped > 0) {
+        result.skipped += parsed.dropped;
+        trace('home', 'freenet_migrate_retired_dropped', {
+          retiredContractId: retiredId,
+          dropped: parsed.dropped,
+        });
+      }
+      for (const record of parsed.records) {
+        chunkSources.push({ contractId: retiredId, record });
+      }
+    }
+
+    result.recordsRead = chunkSources.length + legacySources.length;
+
+    /* ---- classify chunk records ---- */
+    const dayById = new Map<string, string>();
+    const oldToNew = new Map<string, string>();
+    const needsResign = new Set<string>();
+    const plans: RetiredPlan[] = [];
+    const resignQueue: ChunkSource[] = [];
+
+    for (const source of chunkSources) {
+      const { record } = source;
+      if (existingIds.has(record.id)) {
+        result.skipped += 1;
+        dayById.set(record.id, utcDayLabel(record.created_at));
+        continue;
+      }
+      let valid = false;
+      try {
+        valid = await deps.isRecordValid(record);
+      } catch {
+        valid = false;
+      }
+      if (valid) {
+        const day = utcDayLabel(record.created_at);
+        if (record.kind === 'post') dayById.set(record.id, day);
+        plans.push({ contractId: source.contractId, record, day, mode: 'verbatim' });
+        continue;
+      }
+      needsResign.add(record.id);
+      resignQueue.push(source);
+    }
+
+    // Seed parent days from the top-level posts first.
+    for (const source of chunkSources) {
+      if (source.record.kind === 'post') {
+        dayById.set(source.record.id, utcDayLabel(source.record.created_at));
+      }
+    }
+    const dayFor = (record: FreenetTimelineRecord): string => {
+      if (record.kind === 'post' || record.parent === null) {
+        return utcDayLabel(record.created_at);
+      }
+      const mapped = oldToNew.get(record.parent) ?? record.parent;
+      return (
+        dayById.get(mapped) ??
+        dayById.get(record.parent) ??
+        utcDayLabel(record.created_at)
+      );
+    };
+
+    const ownDisplay = await deps.readOwnDisplay().catch(() => null);
+    const ownName = (ownDisplay?.name ?? '').trim();
+    const ownHandle = (ownDisplay?.handle ?? '').trim();
+
+    const resign = async (
+      record: FreenetTimelineRecord,
+      parentOut: string | null,
+    ): Promise<FreenetTimelineRecord | null> => {
+      const base = {
+        created_at: record.created_at,
+        name: ownName || record.name,
+        handle: ownHandle || record.handle,
+        expectedAuthorId: ownAuthorId,
+      };
+      try {
+        if (record.kind === 'post') {
+          return await deps.signRecord({
+            ...base,
+            kind: 'post',
+            message: record.message,
+            parent: null,
+            reply_to_copy: null,
+          });
+        }
+        if (parentOut === null) return null;
+        if (record.kind === 'reply') {
+          const copy = record.reply_to_copy;
+          if (copy === null) return null;
+          return await deps.signRecord({
+            ...base,
+            kind: 'reply',
+            message: record.message,
+            parent: parentOut,
+            reply_to_copy: { ...copy, id: parentOut },
+          });
+        }
+        // like / delete / purge: fixed message (= kind name), parent = target.
+        return await deps.signRecord({
+          ...base,
+          kind: record.kind,
+          message: record.kind,
+          parent: parentOut,
+          reply_to_copy: null,
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    // A record whose parent is itself a retired record being re-signed must
+    // wait for the parent's new id so the parent pointer follows the rename.
+    let pendingResign = resignQueue;
+    let progressed = true;
+    while (progressed && pendingResign.length > 0) {
+      progressed = false;
+      const next: ChunkSource[] = [];
+      for (const source of pendingResign) {
+        const { record } = source;
+        if (record.author !== ownAuthorId) {
+          result.lostOtherAuthors += 1;
           result.skipped += 1;
-          doneIds.push(key);
-          continue;
-        }
-        const day = utcDayLabel(post.created_at);
-        let ok = false;
-        try {
-          ok = await deps.publishRecord(signed, day);
-        } catch {
-          ok = false;
-        }
-        if (!ok) {
-          result.failed += 1;
-          trace('home', 'freenet_migrate_legacy_post', {
-            legacyContractId: legacyId,
-            wireId: signed.id,
-            ok: false,
+          trace('home', 'freenet_migrate_retired_other_author_lost', {
+            retiredContractId: source.contractId,
+            wireId: record.id,
+            kind: record.kind,
           });
           continue;
         }
-        existingIds.add(signed.id);
-        doneIds.push(key);
-        result.migratedPosts += 1;
-        trace('home', 'freenet_migrate_legacy_post', {
-          legacyContractId: legacyId,
-          wireId: signed.id,
-          ok: true,
-          day,
-        });
+        const parent = record.parent;
+        if (parent !== null && needsResign.has(parent) && !oldToNew.has(parent)) {
+          next.push(source);
+          continue;
+        }
+        const parentOut = parent === null ? null : (oldToNew.get(parent) ?? parent);
+        const signed = await resign(record, parentOut);
+        if (signed === null) {
+          result.failed += 1;
+          failedContracts.add(source.contractId);
+          trace('home', 'freenet_migrate_retired_resign_failed', {
+            retiredContractId: source.contractId,
+            wireId: record.id,
+            kind: record.kind,
+          });
+          continue;
+        }
+        oldToNew.set(record.id, signed.id);
+        const day = dayFor(record);
+        dayById.set(signed.id, day);
+        dayById.set(record.id, day);
+        plans.push({ contractId: source.contractId, record: signed, day, mode: 'resigned' });
+        progressed = true;
       }
+      pendingResign = next;
     }
-    if (doneIds.length > 0) {
+    for (const source of pendingResign) {
+      // Unresolvable parent chain: never mark the instance done (retry later).
+      result.failed += 1;
+      failedContracts.add(source.contractId);
+    }
+
+    /* ---- legacy flat posts (old wire domain → always re-signed, own only) ---- */
+    const legacyById = new Map<string, FreenetPost>();
+    for (const source of legacySources) legacyById.set(source.post.id, source.post);
+    for (const source of legacySources) {
+      const post = source.post;
+      if (post.author !== ownAuthorId) {
+        result.lostOtherAuthors += 1;
+        result.skipped += 1;
+        trace('home', 'freenet_migrate_legacy_other_author_lost', {
+          retiredContractId: source.contractId,
+          wireId: post.id,
+        });
+        continue;
+      }
+      let signed: FreenetTimelineRecord | null = null;
+      try {
+        if (post.parent !== null) {
+          const parentPost = legacyById.get(post.parent);
+          if (!parentPost) {
+            result.skipped += 1;
+            continue;
+          }
+          signed = await deps.signRecord({
+            kind: 'reply',
+            created_at: post.created_at,
+            name: ownName || post.handle,
+            handle: ownHandle || post.handle,
+            message: post.message,
+            parent: post.parent,
+            reply_to_copy: {
+              id: parentPost.id,
+              author: parentPost.author,
+              name: ownName || parentPost.handle,
+              handle: ownHandle || parentPost.handle,
+              message: parentPost.message,
+              created_at: parentPost.created_at,
+            },
+            expectedAuthorId: ownAuthorId,
+          });
+        } else {
+          signed = await deps.signRecord({
+            kind: 'post',
+            created_at: post.created_at,
+            name: ownName || post.handle,
+            handle: ownHandle || post.handle,
+            message: post.message,
+            parent: null,
+            reply_to_copy: null,
+            expectedAuthorId: ownAuthorId,
+          });
+        }
+      } catch {
+        signed = null;
+      }
+      if (signed === null) {
+        result.failed += 1;
+        failedContracts.add(source.contractId);
+        continue;
+      }
+      if (existingIds.has(signed.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      const day = utcDayLabel(post.created_at);
+      plans.push({ contractId: source.contractId, record: signed, day, mode: 'resigned' });
+    }
+
+    /* ---- publish (idempotent: an id already in the current state is skipped) ---- */
+    for (const plan of plans) {
+      if (existingIds.has(plan.record.id)) {
+        result.skipped += 1;
+        continue;
+      }
+      let ok = false;
+      try {
+        ok = await deps.publishRecord(plan.record, plan.day);
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        result.failed += 1;
+        failedContracts.add(plan.contractId);
+        trace('home', 'freenet_migrate_retired_publish', {
+          retiredContractId: plan.contractId,
+          wireId: plan.record.id,
+          kind: plan.record.kind,
+          ok: false,
+          day: plan.day,
+        });
+        continue;
+      }
+      existingIds.add(plan.record.id);
+      if (plan.mode === 'verbatim') result.republishedVerbatim += 1;
+      else result.reSigned += 1;
+    }
+
+    /* ---- per-retired-contract done markers (never on failure) ---- */
+    for (const retiredId of readableContracts) {
+      if (failedContracts.has(retiredId)) continue;
+      const key = retiredMigrationKey(retiredId);
+      if (already.has(key)) continue;
+      already.add(key);
+      newMarkerKeys.push(key);
+      result.contractsDone += 1;
+    }
+    if (newMarkerKeys.length > 0) {
       deps.markerStore?.write({
         contractId: bucket,
-        postIds: [...new Set([...already, ...doneIds])],
+        postIds: [...new Set([...already])],
       });
     }
-    trace('home', 'freenet_migrate_legacy_summary', { ...result });
+    trace('home', 'freenet_migrate_retired_summary', { ...result });
   } catch (error) {
-    trace('home', 'freenet_migrate_legacy_failed', {
+    trace('home', 'freenet_migrate_retired_failed', {
       reason: error instanceof Error ? error.message : String(error),
     });
   }

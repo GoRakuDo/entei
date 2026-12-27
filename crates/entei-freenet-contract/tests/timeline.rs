@@ -2666,3 +2666,42 @@ fn a_peer_holding_the_target_learns_the_delete_and_purge() {
     assert!(text.contains(&delete.id), "summary must still advertise the purged marker: {text}");
     assert!(!text.contains(&post.id), "tombstoned target must not be advertised");
 }
+
+/// Rotation guard: a RETIRED generation's records (old signing domain / old
+/// canonical id — invalid under the CURRENT `record_is_valid`) must still be
+/// readable by the one generic lenient decoder the migration uses, and that
+/// decoder must KEEP delete markers (delete semantics are not applied) so the
+/// migration can carry them and a deleted post never comes back.
+#[test]
+fn retired_state_lenient_decode_reads_old_generation_records_and_keeps_markers() {
+    use entei_freenet_contract::decode_retired_state_records;
+    let keys = keyset(SEED_A);
+    // An old-generation record: the id no longer matches the current
+    // canonical derivation (the id/domain changed between generations).
+    let mut old_post = signed_post(&keys, 1_700_000_000_000, "old generation post");
+    old_post.id = canonical_hex_id(0xdead);
+    old_post.sig = "00".repeat(4);
+    let delete = signed_delete(&keys, 1_700_000_000_100, &old_post.id);
+    let state = state_of(vec![old_post.clone(), delete.clone()]);
+    let bytes = serde_json::to_vec(&state).unwrap();
+    // The current strict rules reject it (this is what broke the migration).
+    assert!(
+        entei_freenet_contract::decode_state_canonical(&bytes).is_err(),
+        "an old-generation record must fail the current strict validation"
+    );
+    let records = decode_retired_state_records(&bytes).expect("lenient decode must succeed");
+    let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![delete.id.as_str(), old_post.id.as_str()],
+        "the old post AND its delete marker must both come back (newest-first)"
+    );
+    // The live view of the same state hides the deleted post.
+    let live = parse_state(&bytes).unwrap();
+    assert!(
+        live.records.iter().all(|r| r.id != old_post.id),
+        "the deleted post must stay hidden in the live view"
+    );
+    // Decode bounds stay fail-closed: garbage is an error, never empty success.
+    assert!(decode_retired_state_records(b"EB2\x00\x00\x00\x01garbage").is_err());
+}

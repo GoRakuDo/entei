@@ -272,6 +272,17 @@ pub fn run() {
             // legacy `EB1` + brotli JSON, or legacy JSON) to its canonical
             // JSON text; browsers have no brotli decoder.
             freenet_node::freenet_timeline_state_decode,
+            // The full retired timeline contract id list (single source of
+            // truth for retired-contract migration: the web layer keeps no
+            // hardcoded copy).
+            freenet_node::freenet_retired_timeline_contract_ids,
+            // Lenient decode of a RETIRED contract's state bytes (old signing
+            // domain / id rules accepted, delete+purge markers kept) for the
+            // retired-contract migration.
+            freenet_node::freenet_retired_timeline_state_records,
+            // Whether one record is valid under the CURRENT contract rules:
+            // the migration's "republish verbatim" test.
+            freenet_node::freenet_timeline_record_is_valid,
             // Encode chunk records as an `EB2` delta payload (brotli q5 blocks,
             // compressed in parallel on all cores); the contract stores the
             // blocks verbatim and never compresses.

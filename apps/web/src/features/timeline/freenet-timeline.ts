@@ -1346,6 +1346,9 @@ export const FREENET_TIMELINE_COMMANDS = {
   chunkContractPut: 'freenet_timeline_contract_put',
   decodeState: 'freenet_timeline_state_decode',
   decodeBoardState: 'freenet_timeline_board_state_decode',
+  decodeRetiredState: 'freenet_retired_timeline_state_records',
+  retiredContractIds: 'freenet_retired_timeline_contract_ids',
+  recordValid: 'freenet_timeline_record_is_valid',
   deltaEncode: 'freenet_timeline_delta_encode',
 } as const;
 
@@ -1434,6 +1437,65 @@ export async function decodeFreenetBoardStateBytes(
     return normalizeDecodedStateReply(raw);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Every RETIRED timeline contract instance id, read from Rust (single source
+ * of truth: the web layer keeps NO hardcoded retired list, so a rotation only
+ * appends its new retired id to `RETIRED_TIMELINE_CONTRACT_IDS` and the
+ * migration covers it automatically). Failed/unavailable command → `[]`.
+ */
+export async function fetchRetiredTimelineContractIds(): Promise<string[]> {
+  if (!isTauri()) return [];
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.retiredContractIds);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (item): item is string => typeof item === 'string' && item.length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Lenient decode of a RETIRED timeline contract's stored state to
+ * `{schema_version: 1, records: [...]}` JSON text. Unlike
+ * `decodeFreenetTimelineStateBytes` (current fail-closed rules) this accepts a
+ * retired generation's records (old signing domain / id derivation) and KEEPS
+ * delete+purge markers. `null` when unavailable (fail-closed).
+ */
+export async function decodeRetiredTimelineStateBytes(
+  bytes: readonly number[],
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.decodeRetiredState, {
+      state: Array.from(bytes),
+    });
+    return normalizeDecodedStateReply(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether one record is valid under the CURRENT contract rules (shape,
+ * canonical id, author derivation, current signing domain): the single
+ * authority for the migration's "republish verbatim" test.
+ */
+export async function verifyFreenetTimelineRecord(
+  record: FreenetTimelineRecord,
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.recordValid, {
+      record,
+    });
+    return raw === true;
+  } catch {
+    return false;
   }
 }
 
@@ -2312,6 +2374,31 @@ export class FreenetTimelineClient {
     if (!this.isConnected) return null;
     const read = await this.readContractBytes(contractId);
     return read.kind === 'ok' ? read.bytes : null;
+  }
+
+  /**
+   * RAW (still encoded) state of ANY contract instance, for the
+   * retired-contract migration. Unlike `getContractStateBytes` this does NOT
+   * run the current strict chunk decode: a retired generation's records fail
+   * the current rules, so the migration decodes leniently in Rust.
+   */
+  async getContractRawState(
+    contractId: string,
+  ): Promise<
+    | { kind: 'ok'; bytes: number[] }
+    | { kind: 'empty' }
+    | { kind: 'error'; reason: string }
+  > {
+    if (!this.isConnected) return { kind: 'error', reason: 'offline' };
+    const key = this.keyFor(contractId);
+    if (key === null) return { kind: 'error', reason: 'invalid contract id' };
+    try {
+      const response = await this.enqueueGet(key);
+      return { kind: 'ok', bytes: response.state };
+    } catch (error) {
+      if (isContractMissingError(error)) return { kind: 'empty' };
+      return { kind: 'error', reason: freenetErrorReason(error) };
+    }
   }
 
   async subscribe(onRecords: FreenetPostsListener): Promise<boolean> {

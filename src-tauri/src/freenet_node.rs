@@ -1293,8 +1293,15 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 /// pre-like wire format), the pre-`comments_enabled` v3 generation
 /// (`DYJf…` / `GT7n…` / `2cwE…`), the intermediate `CW7m…` / `2FxS…` /
 /// `Eype…` build and the `AA18…` / `7f5j…` / `5kK1…` build all stay here as
-/// read-only migration sources. `E6Zh…` (v3) is
-/// a migration source too but is not listed here (unchanged).
+/// read-only migration sources, together with the earlier `35ZF…` / `HLpt…`
+/// builds and `E6Zh…` (v3).
+///
+/// SINGLE SOURCE OF TRUTH: this list is exposed to the web layer by
+/// `freenet_retired_timeline_contract_ids` — the web migration reads EVERY id
+/// here (no hardcoded copy), so a future rotation only appends its new
+/// retired id to this list and the migration carries its records forward
+/// automatically. Entries are NEVER removed: a fresh install / new device
+/// must still be able to migrate from any older generation.
 ///
 /// The single pinned timeline contract of the pre-chunk generation
 /// (`GhEZ…`, default shard) is retired too: `docs/FREENET_DAILY_TIMELINE.md`
@@ -1309,6 +1316,11 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
     "Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm",
     "HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy",
+    // Earlier retired pinned builds (pre-chunk generations) that must stay
+    // migration sources too.
+    "35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC",
+    "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1",
+    "E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ",
     // EB2-block generation before the delete-semantics / shared-budget review
     // fixes: the old `"2026-12-26 00:00:00.000"` / `"...001"` /
     // `"2026-12-27 00:00:00.000"` instances.
@@ -3131,6 +3143,53 @@ pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
         .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
     serde_json::to_string(&normalized)
         .map_err(|error| format!("timeline state encode failed: {error}"))
+}
+
+/// Every RETIRED timeline contract instance id (migration sources), in one
+/// place. The web migration reads this list instead of keeping its own copy,
+/// so a future rotation only appends its new retired id to
+/// [`RETIRED_TIMELINE_CONTRACT_IDS`] and the migration carries its records
+/// forward automatically. Ids are never removed from the list: a fresh install
+/// / new device must still be able to migrate from any older generation.
+#[tauri::command]
+pub fn freenet_retired_timeline_contract_ids() -> Vec<String> {
+    RETIRED_TIMELINE_CONTRACT_IDS
+        .iter()
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Lenient decode of a RETIRED timeline contract's stored state bytes to its
+/// `{schema_version: 1, records: [...]}` JSON text (retired-contract migration
+/// only).
+///
+/// Unlike [`freenet_timeline_state_decode`] (which runs the CURRENT
+/// generation's fail-closed `record_is_valid` on every record), this accepts a
+/// retired generation's records: the signing domain and canonical id derivation
+/// changed across generations, so an old generation's records would be
+/// rejected by the current rules. Decode bounds stay fail-closed (stored ≤
+/// 10 MiB, decompressed ≤ 128 MiB), delete/purge markers are KEPT (so a post
+/// deleted in the retired state stays deleted after migration), and records
+/// are deduplicated by id, newest-first.
+#[tauri::command]
+pub fn freenet_retired_timeline_state_records(state: Vec<u8>) -> Result<String, String> {
+    let records = entei_freenet_contract::decode_retired_state_records(&state)
+        .map_err(|error| format!("retired timeline state could not be decoded: {error}"))?;
+    serde_json::to_string(&serde_json::json!({
+        "schema_version": 1,
+        "records": records,
+    }))
+    .map_err(|error| format!("retired timeline state encode failed: {error}"))
+}
+
+/// Whether one timeline record is valid under the CURRENT contract rules
+/// (shape, canonical id, author derivation and the current signing domain) —
+/// the single authority for the migration's "republish verbatim" test.
+#[tauri::command]
+pub fn freenet_timeline_record_is_valid(
+    record: entei_freenet_contract::TimelineRecord,
+) -> bool {
+    entei_freenet_contract::record_is_valid(&record)
 }
 
 /// Encode timeline chunk records as an `EB2` delta payload (a block list of
@@ -6719,6 +6778,41 @@ mod tests {
             assert_eq!(&parsed.to_string(), id);
         }
         assert_eq!(RETIRED_CONTRACTS_KEPT_EVENT, "retired_contracts_kept");
+    }
+
+    /// Rotation guard: the web migration must read the retired list from Rust
+    /// (single source of truth) and every entry must be a unique migration
+    /// source — so a rotation cannot ship a list the migration does not cover.
+    #[test]
+    fn retired_ids_are_exposed_to_web_and_never_repeat() {
+        let exposed = freenet_retired_timeline_contract_ids();
+        assert_eq!(
+            exposed,
+            RETIRED_TIMELINE_CONTRACT_IDS
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>(),
+            "the command must expose the full retired list verbatim"
+        );
+        assert!(
+            exposed.len() >= 26,
+            "the list must keep every retired generation, found {}",
+            exposed.len()
+        );
+        let mut unique = exposed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), exposed.len(), "retired ids must not repeat");
+        // The chunk-generation ids (the immediately-previous keys) are covered.
+        for id in [
+            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
+            "Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm",
+            "HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy",
+            "88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q",
+            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+        ] {
+            assert!(exposed.iter().any(|x| x == id), "{id}");
+        }
     }
 
     /// Startup keeps a hosted contract's state: with nothing queued, the local
