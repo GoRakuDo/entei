@@ -1328,22 +1328,40 @@ describe('TimelineFeed — daily like records and remote replies', () => {
 });
 
 describe('TimelineFeed — comments open by default (docs FREENET_ACTIVITY_AND_DECAY §3)', () => {
-  it('has no comment toggle and creates posts with comments enabled by default', async () => {
+  it('carries the comment opt-in toggle: OFF by default, resets after publishing', async () => {
     renderFeed();
     await screen.findAllByRole('listitem');
-    expect(document.querySelector('.entei-timeline-comment-toggle')).toBeNull();
-    expect(document.querySelector('.entei-timeline-comment-divider')).toBeNull();
+    const toggle = document.querySelector(
+      '.entei-timeline-comment-toggle',
+    ) as HTMLButtonElement | null;
+    expect(toggle).toBeTruthy();
+    expect(document.querySelector('.entei-timeline-comment-divider')).toBeTruthy();
+    expect(toggle!.getAttribute('aria-pressed')).toBe('false');
 
+    // Toggle OFF → the created post is closed for new comments.
+    fireEvent.change(
+      screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
+      { target: { value: 'コメント閉じの投稿' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Terbitkan pos' }));
+    await waitFor(() => {
+      expect(readTimelineState().posts).toHaveLength(1);
+    });
+    expect(readTimelineState().posts[0]!.commentsEnabled).toBe(false);
+
+    // Toggle ON → the created post is open, and the toggle resets to OFF.
+    fireEvent.click(toggle!);
+    expect(toggle!.getAttribute('aria-pressed')).toBe('true');
     fireEvent.change(
       screen.getByPlaceholderText('Tulis di sini untuk membuat pos!'),
       { target: { value: 'コメント歓迎の投稿' } },
     );
     fireEvent.click(screen.getByRole('button', { name: 'Terbitkan pos' }));
-
     await waitFor(() => {
-      expect(readTimelineState().posts).toHaveLength(1);
+      expect(readTimelineState().posts).toHaveLength(2);
     });
     expect(readTimelineState().posts[0]!.commentsEnabled).toBe(true);
+    expect(toggle!.getAttribute('aria-pressed')).toBe('false');
   });
 
   it('opens the reply composer on a post without an explicit commentsEnabled field', async () => {

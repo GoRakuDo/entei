@@ -457,6 +457,9 @@ export default function TimelineFeed({
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const [draft, setDraft] = useState('');
+  // Per-post comment opt-in while composing. Default OFF and never persisted:
+  // the toggle resets to OFF after the post is sent.
+  const [commentsOptIn, setCommentsOptIn] = useState(false);
   const [now, setNow] = useState<number | null>(null);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_POSTS);
   const [pullDistance, setPullDistance] = useState(0);
@@ -1653,12 +1656,16 @@ export default function TimelineFeed({
         void (async () => {
           const created = await createPostDb(draft, postAuthor);
           if (created === null) return;
-          const post: TimelinePost = { ...created, commentsEnabled: true };
+          const post: TimelinePost = {
+            ...created,
+            commentsEnabled: commentsOptIn === true,
+          };
           setLocalPosts((current) => mergePostsById([post], current));
           pendingSnapshotRef.current = null;
           pendingLikesRef.current = [];
           setPendingCount(0);
           setDraft('');
+          setCommentsOptIn(false);
           setVisibleCount((count) => count + 1);
           trace('home', 'post_publish', {
             postId: post.id,
@@ -1673,7 +1680,10 @@ export default function TimelineFeed({
       }
       const created = createTimelinePost(draft, postAuthor);
       if (created === null) return;
-      const post: TimelinePost = { ...created, commentsEnabled: true };
+      const post: TimelinePost = {
+        ...created,
+        commentsEnabled: commentsOptIn === true,
+      };
       // Fold in whatever the store holds (a cross-tab write parked behind the
       // pill, a like from another tab) so publishing never clobbers it.
       const state = readTimelineState();
@@ -1690,6 +1700,7 @@ export default function TimelineFeed({
       pendingLikesRef.current = [];
       setPendingCount(0);
       setDraft('');
+      setCommentsOptIn(false);
       // Keep every already-visible post on screen: the new one adds a row at
       // the top of the page window.
       setVisibleCount((count) => count + 1);
@@ -1702,7 +1713,7 @@ export default function TimelineFeed({
       });
       publishToFreenet(post);
     },
-    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet],
+    [author, draft, localPosts, likedIds, comments, persist, publishToFreenet, commentsOptIn],
   );
 
   /**
@@ -2492,6 +2503,27 @@ export default function TimelineFeed({
                   >
                     {utf8Length(draft)}/{TIMELINE_POST_MAX_BYTES}
                   </span>
+                  {/* Comment opt-in: icon-only toggle next to the counter,
+                      separated by a vertical rule. Default OFF, resets to OFF
+                      after sending, and is never persisted. */}
+                  <span
+                    className="entei-timeline-comment-divider"
+                    aria-hidden="true"
+                  />
+                  <button
+                    type="button"
+                    className="entei-timeline-comment-toggle"
+                    aria-pressed={commentsOptIn}
+                    aria-label={
+                      commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff
+                    }
+                    title={
+                      commentsOptIn ? t.commentsOptInOn : t.commentsOptInOff
+                    }
+                    onClick={() => setCommentsOptIn((value) => !value)}
+                  >
+                    <MessageSquare size={14} aria-hidden="true" />
+                  </button>
                   <button
                     type="submit"
                     className="entei-timeline-publish"

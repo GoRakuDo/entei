@@ -705,6 +705,8 @@ export const ja: Dictionary = {
     replySubmit: '返信',
     replySubmitAriaLabel: '返信をポスト',
     noComments: 'まだ返信はありません',
+    commentsOptInOn: 'コメントを開きます（ぜひコメントしてください）',
+    commentsOptInOff: 'コメントは閉じています',
     commentsClosedNotice: 'コメントは閉じています',
   },
   onboarding: {

@@ -153,14 +153,68 @@
   padding: var(--entei-space-8) var(--entei-space-12);
 }
 
-/* The counter sits at the start; the auto inline-end margin pushes Publish to
-   the end of the addon row. */
+/* The counter sits at the start with its own inline padding; the free-space
+   push to the end belongs to the comment toggle's auto inline-end margin. */
 .entei-timeline-input-group-text {
-  margin-inline-end: auto;
+  padding-inline: var(--entei-space-8);
   color: var(--entei-text-muted);
   font-size: 0.8125rem;
   line-height: 1.25;
   font-variant-numeric: tabular-nums;
+}
+
+/* Comment opt-in: vertical rule + icon-only toggle beside the character
+   counter. OFF is muted, ON turns the icon gold via --entei-status-locked. */
+.entei-timeline-comment-divider {
+  width: 1px;
+  height: 1rem;
+  flex-shrink: 0;
+  background-color: var(--entei-text-muted);
+}
+
+.entei-timeline-comment-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* Compact 36px square matching the Publish pill height. */
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  /* Auto inline-end margin absorbs the free space, so the counter, rule and
+     icon stay packed at the start while Publish sits at the end. */
+  margin-inline-end: auto;
+  border: none;
+  border-radius: var(--entei-radius-pill);
+  background-color: transparent;
+  color: var(--entei-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive);
+}
+
+.entei-timeline-comment-toggle svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex-shrink: 0;
+}
+
+@media (hover: hover) and (min-width: 768px) {
+  .entei-timeline-comment-toggle:hover {
+    background-color: var(--entei-btn-color);
+  }
+
+  .entei-timeline-comment-toggle[aria-pressed='false']:hover {
+    color: var(--entei-text);
+  }
+}
+
+.entei-timeline-comment-toggle:active {
+  color: var(--entei-accent-light);
+}
+
+.entei-timeline-comment-toggle[aria-pressed='true'] {
+  color: var(--entei-status-locked);
 }
 
 /* DESIGN.md 8.13: focus paints nothing (Yosia 2026-11). The wrapper keeps
