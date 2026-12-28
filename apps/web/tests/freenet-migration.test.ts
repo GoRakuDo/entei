@@ -260,6 +260,8 @@ interface RetiredHarnessOptions {
   validIds?: ReadonlySet<string>;
   publish?: (record: FreenetTimelineRecord, day: string) => Promise<boolean>;
   markerStore?: FreenetMigrationStore;
+  /** Own current display; `null` = unavailable (default: Yoshia Kefasu). */
+  ownDisplay?: { name: string; handle: string } | null;
 }
 
 function retiredHarness(options: RetiredHarnessOptions) {
@@ -271,7 +273,10 @@ function retiredHarness(options: RetiredHarnessOptions) {
   const store = (options.markerStore ?? memoryStore()) as ReturnType<typeof memoryStore>;
   const deps = {
     retiredContractIds: options.retiredContractIds ?? ['RETIRED_A'],
-    readOwnDisplay: async () => ({ name: 'Yoshia Kefasu', handle: '@yosiakefas' }),
+    readOwnDisplay: async () =>
+      options.ownDisplay === undefined
+        ? { name: 'Yoshia Kefasu', handle: '@yosiakefas' }
+        : options.ownDisplay,
     readContractState: async (id: string) => {
       readIds.push(id);
       const state = options.states[id];
@@ -543,9 +548,10 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(result.contractsDone).toBe(1);
     expect(h.published).toHaveLength(1);
     expect(h.published[0]?.day).toBe('2026-12-25');
-    // Legacy posts have only `handle`: preserved verbatim, not profile-rewritten.
-    expect(h.signedInputs[0]?.name).toBe('@yosia');
-    expect(h.signedInputs[0]?.handle).toBe('@yosia');
+    // Own legacy posts are carried with the CURRENT own display (never an old
+    // placeholder handle baked into the old record).
+    expect(h.signedInputs[0]?.name).toBe('Yoshia Kefasu');
+    expect(h.signedInputs[0]?.handle).toBe('@yosiakefas');
     expect(h.store.saved.at(-1)?.postIds ?? []).toContain(
       retiredMigrationKey('LEGACY', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
     );
@@ -657,15 +663,16 @@ describe('migrateRetiredContractsToCurrent', () => {
   it('publishes one v4 record when two old blocks share author/created_at/message', async () => {
     const sameCreatedAt = 1798052781116;
     const sameMessage = 'kasou duplicate proof';
+    // First in read order is the placeholder one: it must NEVER win.
     const blockA = record(newId(71), {
-      name: 'Yoshia Kefasu',
-      handle: '@yosiakefas',
+      name: 'Kitsune-LJSV',
+      handle: '@kitsune_ljsv',
       message: sameMessage,
       created_at: sameCreatedAt,
     });
     const blockB = record(newId(72), {
-      name: 'Kitsune-LJSV',
-      handle: '@kitsune_ljsv',
+      name: 'Yoshia Kefasu',
+      handle: '@yosiakefas',
       message: sameMessage,
       created_at: sameCreatedAt,
     });
@@ -698,16 +705,109 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(h.signedInputs).toHaveLength(2);
     expect(h.signedInputs[0]?.created_at).toBe(sameCreatedAt);
     expect(h.signedInputs[1]?.created_at).toBe(sameCreatedAt);
+    // Both re-sign with the CURRENT own display: the placeholder never returns.
     expect(h.signedInputs[0]?.name).toBe('Yoshia Kefasu');
-    expect(h.signedInputs[1]?.name).toBe('Kitsune-LJSV');
+    expect(h.signedInputs[0]?.handle).toBe('@yosiakefas');
+    expect(h.signedInputs[1]?.name).toBe('Yoshia Kefasu');
+    expect(h.signedInputs[1]?.handle).toBe('@yosiakefas');
     const idA = canonicalIdForTest(h.signedInputs[0]!);
     const idB = canonicalIdForTest(h.signedInputs[1]!);
     expect(idA).toBe(idB);
     expect(h.published).toHaveLength(1);
     expect(h.published[0]?.record.id).toBe(idA);
+    expect(h.published[0]?.record.name).toBe('Yoshia Kefasu');
+    expect(h.published[0]?.record.handle).toBe('@yosiakefas');
     expect(h.published[0]?.day).toBe('2026-12-23');
     expect(result.reSigned).toBe(1);
     expect(result.skipped).toBeGreaterThanOrEqual(1);
+  });
+
+  it('prefers a non-placeholder candidate when own display is unavailable', async () => {
+    const sameCreatedAt = 1798052781117;
+    const sameMessage = 'placeholder ordering proof';
+    const placeholder = record(newId(73), {
+      name: 'Kitsune-LJSV',
+      handle: '@kitsune_ljsv',
+      message: sameMessage,
+      created_at: sameCreatedAt,
+    });
+    const real = record(newId(74), {
+      name: 'Yoshia Kefasu',
+      handle: '@yosiakefas',
+      message: sameMessage,
+      created_at: sameCreatedAt,
+    });
+    const h = retiredHarness({
+      retiredContractIds: ['OLD_GEN_A', 'OLD_GEN_B'],
+      states: {
+        OLD_GEN_A: chunkState([placeholder]),
+        OLD_GEN_B: chunkState([real]),
+      },
+      ownDisplay: null,
+    });
+    await migrateRetiredContractsToCurrent({
+      ...h.deps,
+      signRecord: async (input) => {
+        h.signedInputs.push(input);
+        const id = canonicalIdForTest(input);
+        // The v4 id must not depend on the display fields (same id either way).
+        return record(id, {
+          kind: input.kind,
+          author: AUTHOR,
+          name: input.name,
+          handle: input.handle,
+          message: input.message,
+          created_at: input.created_at,
+          parent: input.parent ?? null,
+          reply_to_copy: input.reply_to_copy ?? null,
+        });
+      },
+    });
+    expect(h.signedInputs[0]?.name).toBe('Yoshia Kefasu');
+    expect(h.signedInputs[0]?.handle).toBe('@yosiakefas');
+    expect(h.published).toHaveLength(1);
+    expect(h.published[0]?.record.name).toBe('Yoshia Kefasu');
+    expect(h.published[0]?.record.handle).toBe('@yosiakefas');
+  });
+
+  it('re-signs an own record with placeholder display even when it is already valid', async () => {
+    const ownPlaceholderId = newId(75);
+    const otherValidId = newId(76);
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: {
+        R: chunkState([
+          record(ownPlaceholderId, {
+            name: 'Kitsune-LJSV',
+            handle: '@kitsune_ljsv',
+            message: 'placeholder own record',
+            created_at: T,
+          }),
+          record(otherValidId, {
+            author: 'stranger-author-id',
+            name: 'Other',
+            handle: '@other',
+            message: 'other author valid record',
+            created_at: T,
+          }),
+        ]),
+      },
+      validIds: new Set([ownPlaceholderId, otherValidId]),
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    // Own placeholder record is re-signed with the current own display.
+    const resigned = h.signedInputs.find((i) => i.message === 'placeholder own record');
+    expect(resigned?.name).toBe('Yoshia Kefasu');
+    expect(resigned?.handle).toBe('@yosiakefas');
+    expect(result.reSigned).toBe(1);
+    // Another author's valid record stays verbatim (never re-signed).
+    expect(result.republishedVerbatim).toBe(1);
+    expect(h.signedInputs.some((i) => i.message === 'other author valid record')).toBe(false);
+    const publishedNames = h.published.map(
+      (p) => `${p.record.message}:${p.record.name}:${p.record.handle}`,
+    );
+    expect(publishedNames).toContain('placeholder own record:Yoshia Kefasu:@yosiakefas');
+    expect(publishedNames).toContain('other author valid record:Other:@other');
   });
 
   it('never duplicates a post older than 7 days on a later pass', async () => {
@@ -999,17 +1099,40 @@ describe('Wave 2B-1 migration regressions', () => {
     });
     await migrateRetiredContractsToCurrent(h.deps);
     const postInput = h.signedInputs.find((i) => i.kind === 'post');
-    expect(postInput?.name).toBe('Old Name');
-    expect(postInput?.handle).toBe('@old_handle');
+    // Re-signed with the CURRENT own display (v4 ids exclude display fields,
+    // so the id is unchanged); message/commentsEnabled/extra are preserved.
+    expect(postInput?.name).toBe('Yoshia Kefasu');
+    expect(postInput?.handle).toBe('@yosiakefas');
     expect(postInput?.message).toBe('old body');
     expect(postInput?.commentsEnabled).toBe(false);
     expect(postInput?.extra).toEqual({ source: 'old' });
     const replyInput = h.signedInputs.find((i) => i.kind === 'reply');
-    expect(replyInput?.name).toBe('Old Replier');
-    expect(replyInput?.handle).toBe('@old_replier');
+    expect(replyInput?.name).toBe('Yoshia Kefasu');
+    expect(replyInput?.handle).toBe('@yosiakefas');
     expect(replyInput?.reply_to_copy?.name).toBe('Copy Parent');
     expect(replyInput?.reply_to_copy?.handle).toBe('@copy_parent');
     expect(replyInput?.reply_to_copy?.message).toBe('copy body');
+  });
+
+  it('keeps the record name/handle when own display is unavailable', async () => {
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: {
+        R: chunkState([
+          record(newId(23), {
+            name: 'Old Name',
+            handle: '@old_handle',
+            message: 'old body',
+            created_at: T,
+          }),
+        ]),
+      },
+      ownDisplay: null,
+    });
+    await migrateRetiredContractsToCurrent(h.deps);
+    expect(h.signedInputs[0]?.name).toBe('Old Name');
+    expect(h.signedInputs[0]?.handle).toBe('@old_handle');
+    expect(h.signedInputs[0]?.message).toBe('old body');
   });
 
   it('derives dynamic retired ids for target-day labels and migrates them', async () => {

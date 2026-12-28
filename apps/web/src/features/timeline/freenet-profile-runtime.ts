@@ -64,9 +64,12 @@ import {
   accountAvatarSupersedesLocal,
   accountProfileName,
   chooseAccountAvatar,
+  isPlaceholderHandle,
+  isPlaceholderName,
   migrateRetiredProfileWith,
   parseFreenetProfile,
   parseFreenetProfileState,
+  profileHandleSlug,
   profileLastActiveAt,
   publishOwnProfile,
   resolveFeedProfiles,
@@ -289,6 +292,41 @@ function markProfileRetiredMigrationDone(authorId: string): void {
   } catch {
     // Storage unavailable: the current contract being non-empty is itself the
     // idempotence guard on the next pass.
+  }
+}
+
+/**
+ * Self-heal an EMPTY current profile contract: when the current contract holds
+ * no published profile (`null` / unparseable) and this device has a valid
+ * non-placeholder local profile (real name + real handle), publish it once.
+ *
+ * Without this a new/rotated profile contract stayed empty forever on devices
+ * whose retired generations held nothing, so every reader kept falling back to
+ * the old handle signed on each post. Fail-soft and idempotent: a non-empty
+ * contract returns immediately, a failed publish retries on the next hydrate.
+ */
+async function ensureOwnProfilePublishedWhenCurrentEmpty(authorId: string): Promise<void> {
+  if (!profileRuntimeAvailable() || !isTauri()) return;
+  try {
+    const instanceId = await freenetProfileContractId(authorId);
+    if (instanceId === null) return;
+    const read = await profileClient().getState(instanceId, authorId);
+    if (!read.ok) return;
+    if (read.state !== null) {
+      // Fail-closed: a non-null state that cannot be parsed is NOT "empty";
+      // never overwrite unknown/corrupt data with this device's local profile.
+      if (parseFreenetProfileState(read.state) === null) {
+        trace('profile', 'freenet_profile_current_state_unparseable', { authorId });
+      }
+      return;
+    }
+    const local = readLocalProfile();
+    const name = local.name.trim();
+    const username = profileHandleSlug(local.username ?? '');
+    if (isPlaceholderName(name) || isPlaceholderHandle(username)) return;
+    await publishLocalProfileSafely();
+  } catch {
+    // Best effort: a failed publish is retried on the next hydrate.
   }
 }
 
@@ -823,6 +861,10 @@ async function hydrateLocalProfileFromFreenetNow(
         });
         return false;
       }
+    } else if (resolvedAuthorId !== null) {
+      // No local edits pending: make sure an EMPTY current profile contract
+      // still gets this device's valid local profile published.
+      await ensureOwnProfilePublishedWhenCurrentEmpty(resolvedAuthorId);
     }
     const resolvedDisplayRef: { current: OwnProfileDisplay | null } = {
       current: null,

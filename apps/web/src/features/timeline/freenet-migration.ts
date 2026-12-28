@@ -34,6 +34,7 @@ import {
   type SignTimelineRecordInput,
 } from './freenet-timeline';
 import { isEbCompressedState } from './freenet-eb1';
+import { isPlaceholderHandle, isPlaceholderName } from './freenet-profile';
 import type { TimelineComment, TimelinePost } from './timeline-store';
 import { trace } from '@/features/trace/trace-logger';
 
@@ -170,6 +171,20 @@ function snapshotFromRecord(record: FreenetTimelineRecord): FreenetReplyToCopy {
   };
 }
 
+/** A non-placeholder display value (trimmed), or `null` when empty/placeholder. */
+function realDisplayValue(value: string | null | undefined): string | null {
+  const trimmed = (value ?? '').trim();
+  if (trimmed.length === 0 || isPlaceholderName(trimmed) || isPlaceholderHandle(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/** True when a signed record's display fields still carry a legacy placeholder. */
+function hasPlaceholderDisplay(name: string, handle: string): boolean {
+  return realDisplayValue(name) === null || realDisplayValue(handle) === null;
+}
+
 /**
  * Re-sign and publish every local post/reply not yet migrated into its UTC
  * day's timeline chunk. Never throws; a post is marked only after hand-off.
@@ -249,8 +264,8 @@ export async function migrateLocalPostsToContract(
     }
 
     const own = await deps.readOwnDisplay?.().catch(() => null);
-    const ownHandle = (own?.handle ?? '').trim() || '@unknown';
-    const ownName = (own?.name ?? '').trim() || ownHandle;
+    const ownHandle = realDisplayValue(own?.handle) ?? '@unknown';
+    const ownName = realDisplayValue(own?.name) ?? ownHandle;
 
     const postAlreadyExists = async (post: TimelinePost): Promise<boolean> => {
       const candidates = new Set<string>();
@@ -289,8 +304,8 @@ export async function migrateLocalPostsToContract(
         result.skipped += 1;
         continue;
       }
-      const handle = post.authorHandle.trim() || ownHandle;
-      const name = post.authorName.trim() || ownName || handle;
+      const handle = realDisplayValue(post.authorHandle) ?? ownHandle;
+      const name = realDisplayValue(post.authorName) ?? (ownName || handle);
       let signed: FreenetTimelineRecord | null = null;
       let targetDay = day;
       try {
@@ -453,8 +468,8 @@ export async function migrateLocalPostsToContract(
         result.skipped += 1;
         continue;
       }
-      const name = comment.author.name.trim() || ownName || ownHandle;
-      const handle = comment.author.handle.trim() || ownHandle;
+      const name = realDisplayValue(comment.author.name) ?? (ownName || ownHandle);
+      const handle = realDisplayValue(comment.author.handle) ?? ownHandle;
       let signed: FreenetTimelineRecord | null = null;
       try {
         signed = await deps.signRecord({
@@ -623,10 +638,10 @@ export interface MigrateRetiredContractsDeps {
    */
   retiredContractIds: readonly string[];
   /**
-   * The account's current display name and handle (the single source every
-   * signed record uses). A retired record only carries the handle it was
-   * signed with back then — signing with that instead of the profile gives
-   * the same post a different id and publishes a second copy of it.
+   * This identity's current display name and handle: every record this device
+   * re-signs is signed with it. v4 ids exclude the display fields, so this
+   * never changes the canonical id while keeping a legacy placeholder
+   * (`Kitsune-LJSV` / `@kitsune_ljsv`) out of newly migrated records.
    */
   readOwnDisplay: () => Promise<{ name: string; handle: string } | null>;
   /**
@@ -843,6 +858,19 @@ export async function migrateRetiredContractsToCurrent(
     }
     const ownAuthorId = identity.authorId;
     const codeHash = deps.currentChunkCodeHash ?? FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH;
+    // This identity's CURRENT display: own retired records may carry an old
+    // placeholder name/handle (`Kitsune-LJSV`) baked in at signing time. v4 ids
+    // never commit to display fields, so re-signing with the current profile
+    // keeps the id byte-identical while never burning a placeholder into a
+    // migrated post. Absent/invalid display keeps the record's own values.
+    let ownDisplay: { name: string; handle: string } | null = null;
+    try {
+      ownDisplay = await deps.readOwnDisplay();
+    } catch {
+      ownDisplay = null;
+    }
+    const ownName = realDisplayValue(ownDisplay?.name);
+    const ownHandle = realDisplayValue(ownDisplay?.handle);
 
     // Dynamic retired derivation: every target-day label (plus explicit
     // candidates) resolves old chunk generations through Rust's code-hash list.
@@ -1088,13 +1116,30 @@ export async function migrateRetiredContractsToCurrent(
       } catch {
         valid = false;
       }
-      if (valid) {
+      // Even when valid under the current rules, an OWN record whose signed
+      // display is still a legacy placeholder (`Kitsune-LJSV`) is re-signed
+      // with the current display instead of republished verbatim (v4 id is
+      // unchanged because display fields are excluded from the id).
+      const ownPlaceholder =
+        record.author === ownAuthorId && hasPlaceholderDisplay(record.name, record.handle);
+      if (valid && !ownPlaceholder) {
         validQueue.push(source);
         continue;
       }
       needsResign.add(record.id);
       resignQueue.push(source);
     }
+
+    // Two old blocks can share the same immutable logical content for this
+    // identity (e.g. one signed while the name was still the placeholder
+    // `Kitsune-LJSV`). They collapse to ONE v4 id, so the first candidate in
+    // line wins: put non-placeholder display first so the placeholder can
+    // never be the one published.
+    resignQueue.sort(
+      (a, b) =>
+        Number(hasPlaceholderDisplay(a.record.name, a.record.handle)) -
+        Number(hasPlaceholderDisplay(b.record.name, b.record.handle)),
+    );
 
     // Forward-compatible parent resolution across authors: v4 record ids are
     // derived only from immutable logical content, so when another author's
@@ -1163,13 +1208,14 @@ export async function migrateRetiredContractsToCurrent(
       record: FreenetTimelineRecord,
       parentOut: string | null,
     ): Promise<FreenetTimelineRecord | null> => {
-      // Preserve the ORIGINAL name/handle/created_at/message/reply_to_copy:
-      // v4 ids are immutable logical ids, so re-signing must never rewrite the
-      // display fields to the current profile.
+      // v4 ids are immutable LOGICAL ids (kind/author/parent/created_at/message
+      // only; display fields are excluded), so signing with this identity's
+      // current name/handle keeps the id byte-identical and stops a legacy
+      // placeholder (`Kitsune-LJSV`) from being burned into the migrated post.
       const base = {
         created_at: record.created_at,
-        name: record.name,
-        handle: record.handle,
+        name: ownName ?? record.name,
+        handle: ownHandle ?? record.handle,
         expectedAuthorId: ownAuthorId,
         ...(record.comments_enabled !== undefined && record.comments_enabled !== null
           ? { commentsEnabled: record.comments_enabled }
@@ -1411,8 +1457,8 @@ export async function migrateRetiredContractsToCurrent(
           signed = await deps.signRecord({
             kind: 'reply',
             created_at: post.created_at,
-            name: post.handle,
-            handle: post.handle,
+            name: ownName ?? post.handle,
+            handle: ownHandle ?? post.handle,
             message: post.message,
             parent: post.parent,
             reply_to_copy: {
@@ -1429,8 +1475,8 @@ export async function migrateRetiredContractsToCurrent(
           signed = await deps.signRecord({
             kind: 'post',
             created_at: post.created_at,
-            name: post.handle,
-            handle: post.handle,
+            name: ownName ?? post.handle,
+            handle: ownHandle ?? post.handle,
             message: post.message,
             parent: null,
             reply_to_copy: null,

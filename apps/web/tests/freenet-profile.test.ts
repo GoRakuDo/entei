@@ -25,6 +25,8 @@ import {
   profileDisplayFrom,
   resolveAuthor,
   resolvePublishHandle,
+  isPlaceholderHandle,
+  isPlaceholderName,
   publicAvatarPayload,
   publishOwnProfile,
   resolveFeedProfiles,
@@ -88,6 +90,16 @@ describe('parseFreenetProfile', () => {
     expect(
       parseFreenetProfile(profile({ display_name: 'n'.repeat(65) })),
     ).toBeNull();
+  });
+
+  it('accepts a legacy profile without updated_at (contract serde default 0)', () => {
+    const legacy = { ...profile() } as Record<string, unknown>;
+    delete legacy.updated_at;
+    delete legacy.history;
+    const parsed = parseFreenetProfile(legacy);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.updated_at).toBe(0);
+    expect(parsed?.history).toEqual([]);
   });
 
   it('reads contract state bytes, treating empty bytes and null as "not published"', () => {
@@ -547,6 +559,30 @@ describe('resolveFeedProfiles', () => {
     expect(h.getCalls).toHaveLength(0);
   });
 
+  it('normalizes a cached placeholder row on read (never shows Kitsune-LJSV)', async () => {
+    const h = harness({
+      rows: [
+        {
+          authorId: AUTHOR,
+          version: 4,
+          handle: '@kitsune_ljsv',
+          displayName: 'Kitsune-LJSV',
+          fetchedAt: now - 1_000,
+        },
+        {
+          authorId: OTHER_AUTHOR,
+          version: 4,
+          handle: '@yosiakefas',
+          displayName: 'Kitsune-LJSV',
+          fetchedAt: now - 1_000,
+        },
+      ],
+    });
+    const resolved = await resolveFeedProfiles([AUTHOR, OTHER_AUTHOR], h.deps);
+    expect(resolved.get(AUTHOR)).toEqual({ name: '', handle: '' });
+    expect(resolved.get(OTHER_AUTHOR)).toEqual({ name: 'yosiakefas', handle: '@yosiakefas' });
+  });
+
   it('GETs when the cache is empty or stale (own profile hydrate path)', async () => {
     // Both cases must hit the node: no cached row, and a row past the TTL.
     const empty = harness({ fetched: profile({ version: 1 }) });
@@ -789,6 +825,54 @@ describe('publishOwnProfile', () => {
     expect(h.traces).toContain('freenet_profile_publish');
   });
 
+  it('refuses to publish a placeholder or empty handle (never signs it)', async () => {
+    const placeholder = harness();
+    expect(
+      await publishOwnProfile(
+        { ...input, name: 'Kitsune-LJSV', handle: '@kitsune_ljsv' },
+        placeholder.deps,
+      ),
+    ).toBe('skipped-no-handle');
+    expect(placeholder.signed).toHaveLength(0);
+    expect(placeholder.published).toHaveLength(0);
+    expect(placeholder.traces).toContain('freenet_profile_no_handle');
+
+    const barePlaceholder = harness();
+    expect(
+      await publishOwnProfile(
+        { ...input, name: 'Kitsune-LJSV', handle: 'kitsune_ljsv' },
+        barePlaceholder.deps,
+      ),
+    ).toBe('skipped-no-handle');
+    expect(barePlaceholder.signed).toHaveLength(0);
+
+    const emptyHandle = harness();
+    expect(
+      await publishOwnProfile({ ...input, handle: '   ' }, emptyHandle.deps),
+    ).toBe('skipped-no-handle');
+    expect(emptyHandle.signed).toHaveLength(0);
+  });
+
+  it('signs the normalized display name and handle, never raw placeholder input', async () => {
+    const h = harness();
+    // A placeholder name falls back to the bare handle username in the name.
+    expect(
+      await publishOwnProfile(
+        { ...input, name: 'Kitsune-LJSV', handle: '@yosiakefas' },
+        h.deps,
+      ),
+    ).toBe('published');
+    expect(h.signed[0]?.handle).toBe('@yosiakefas');
+    expect(h.signed[0]?.displayName).toBe('yosiakefas');
+
+    const leadingAt = harness();
+    expect(
+      await publishOwnProfile({ ...input, name: '@Yosia', handle: 'yosia' }, leadingAt.deps),
+    ).toBe('published');
+    expect(leadingAt.signed[0]?.handle).toBe('@yosia');
+    expect(leadingAt.signed[0]?.displayName).toBe('Yosia');
+  });
+
   it('publishes the profile handle it is given (the profile contract is the only handle source)', async () => {
     const h = harness();
     const signedInputs: Array<{ handle: string }> = [];
@@ -982,6 +1066,53 @@ describe('FreenetProfileClient', () => {
     expect(await build(null).client.getProfile(INSTANCE)).toBeNull();
   });
 
+  it('normalizes the 4-byte "null" state and a missing contract to unpublished (not invalid)', async () => {
+    // A never-published contract stores `b"null"` (4 bytes): it is EMPTY, not
+    // a corrupt/invalid profile (the retired-profile migration relies on that).
+    const rawNull = build(null);
+    expect(rawNull.sockets.length).toBe(0);
+    expect(await rawNull.client.getState(INSTANCE, AUTHOR)).toEqual({ ok: true, state: null });
+    expect(await rawNull.client.getProfile(INSTANCE, AUTHOR)).toBeNull();
+
+    // A node that does not host the instance (older retired generation) reports
+    // "not found": that is unpublished too, NOT a transport failure.
+    const missing = new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: ((_url: string, handler: { onOpen: () => void }) => {
+        handler.onOpen();
+        return {
+          get: async () => {
+            throw new Error('Contract not found');
+          },
+          update: async () => ({ summary: [] }),
+          disconnect: async () => undefined,
+        } as unknown as FreenetProfileConnection;
+      }) as never,
+    });
+    clients.push(missing);
+    expect(await missing.getState(INSTANCE, AUTHOR)).toEqual({ ok: true, state: null });
+
+    // A real transport error still stays a failed read.
+    const broken = new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: ((_url: string, handler: { onOpen: () => void }) => {
+        handler.onOpen();
+        return {
+          get: async () => {
+            throw new Error('connection reset by peer');
+          },
+          update: async () => ({ summary: [] }),
+          disconnect: async () => undefined,
+        } as unknown as FreenetProfileConnection;
+      }) as never,
+    });
+    clients.push(broken);
+    expect(await broken.getState(INSTANCE, AUTHOR)).toEqual({
+      ok: false,
+      reason: 'transport',
+    });
+  });
+
   it('returns null when the socket cannot even be created', async () => {
     // A node that is not listening surfaces as a construction failure; the
     // client reports "no profile" instead of throwing into the feed. (The
@@ -1075,6 +1206,29 @@ describe('FreenetProfileClient', () => {
     clients.push(rejecting);
     expect(await rejecting.getState(INSTANCE, AUTHOR)).toEqual({ ok: false, reason: 'invalid' });
     expect(await rejecting.getProfile(INSTANCE, AUTHOR)).toBeNull();
+  });
+
+  it('keeps a non-null unparseable state (never normalizes it to empty)', async () => {
+    const corrupt = Array.from(new TextEncoder().encode('{"corrupt":true}'));
+    const client = new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: ((_url: string, handler: { onOpen: () => void }) => {
+        handler.onOpen();
+        return {
+          get: async () => ({ state: corrupt }),
+          update: async () => ({ summary: [] }),
+          disconnect: async () => undefined,
+        } as unknown as FreenetProfileConnection;
+      }) as never,
+    });
+    clients.push(client);
+    const read = await client.getState(INSTANCE, AUTHOR);
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      // Non-null state: the runtime must NOT treat this as "empty to publish".
+      expect(read.state).not.toBeNull();
+      expect(parseFreenetProfileState(read.state)).toBeNull();
+    }
   });
 
   it('reports a publish failure instead of throwing', async () => {
@@ -1468,6 +1622,24 @@ describe('migrateRetiredProfileWith (contract rotation auto-migration)', () => {
     expect(invalid.marked).toHaveLength(0);
   });
 
+  it('treats a retired generation storing "null" bytes as empty (no retired_invalid)', async () => {
+    const h = harness({
+      retired: { [RETIRED_NEW]: null, [RETIRED_OLD]: null },
+      // `getState` normalizes literal `null` bytes to `state: null`; the
+      // migration sees the same contract as production.
+      readOverrides: {
+        [RETIRED_NEW]: { ok: true, state: null },
+        [RETIRED_OLD]: { ok: true, state: null },
+      },
+    });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('no-retired-profile');
+    expect(h.published).toHaveLength(0);
+    expect(h.marked).toHaveLength(0);
+    expect(h.traces.map((t) => t.event)).not.toContain(
+      'freenet_profile_retired_migration_retired_invalid',
+    );
+  });
+
   it('aborts WITHOUT falling through to an older generation when a retired GET has a transport failure', async () => {
     // The newest retired generation fails with a transport error while an OLDER
     // generation holds a valid profile: must NOT publish the older profile nor
@@ -1499,6 +1671,102 @@ describe('migrateRetiredProfileWith (contract rotation auto-migration)', () => {
     expect(h.traces.map((t) => t.event)).toContain(
       'freenet_profile_retired_migration_retired_invalid',
     );
+  });
+});
+
+describe('placeholder handles, latest identity and self display', () => {
+  it('isPlaceholderHandle matches legacy placeholder handles and empty', () => {
+    expect(isPlaceholderHandle('@kitsune_ljsv')).toBe(true);
+    expect(isPlaceholderHandle('kitsune-ljsv')).toBe(true);
+    expect(isPlaceholderHandle('Kitsune-AB12')).toBe(true);
+    expect(isPlaceholderHandle('')).toBe(true);
+    expect(isPlaceholderHandle('   ')).toBe(true);
+    expect(isPlaceholderHandle('@yosiakefas')).toBe(false);
+    expect(isPlaceholderHandle('kitsune')).toBe(false);
+    expect(isPlaceholderName('Kitsune-LJSV')).toBe(true);
+    expect(isPlaceholderName('@kitsune_ljsv')).toBe(true);
+    expect(isPlaceholderName('Yoshia Kefasu')).toBe(false);
+  });
+
+  it('normalizeProfileDisplay never emits a placeholder name or handle', () => {
+    expect(normalizeProfileDisplay('Kitsune-LJSV', '@kitsune_ljsv')).toEqual({
+      name: '',
+      handle: '',
+    });
+    expect(normalizeProfileDisplay('Kitsune-LJSV', '@yosiakefas')).toEqual({
+      name: 'yosiakefas',
+      handle: '@yosiakefas',
+    });
+    expect(normalizeProfileDisplay('Yoshia Kefasu', '@kitsune_ljsv')).toEqual({
+      name: 'Yoshia Kefasu',
+      handle: '',
+    });
+  });
+
+  it('resolvePublishHandle never publishes a placeholder handle', () => {
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', 'kitsune_ljsv', '@kitsune_ljsv', '20261226.000123'),
+    ).toBe('@20261226.000123');
+    expect(
+      resolvePublishHandle('Yoshia Kefasu', '', '@kitsune_ljsv', '20261226.000123'),
+    ).toBe('@20261226.000123');
+    expect(resolvePublishHandle('Yoshia Kefasu', 'yosiakefas', null, '20261226.000123')).toBe(
+      '@yosiakefas',
+    );
+  });
+
+  it('shows the latest own profile on old posts via the profiles map (placeholder never wins)', () => {
+    const post = {
+      authorId: AUTHOR,
+      authorName: 'Kitsune-LJSV',
+      authorHandle: '@kitsune_ljsv',
+    };
+    // The latest profile in the map beats the post's signed placeholder values.
+    expect(
+      postDisplay(post, new Map([[AUTHOR, { name: 'Yoshia Kefasu', handle: '@yosiakefas' }]])),
+    ).toEqual({ name: 'Yoshia Kefasu', handle: '@yosiakefas' });
+    // A placeholder profile entry is never adopted.
+    expect(
+      postDisplay(
+        post,
+        new Map([[AUTHOR, { name: 'Kitsune-LJSV', handle: '@kitsune_ljsv' }]]),
+      ),
+    ).toEqual({ name: '', handle: '' });
+    // Another author's profile never applies.
+    expect(
+      postDisplay(post, new Map([[OTHER_AUTHOR, { name: 'Not Me', handle: '@notme' }]])),
+    ).toEqual({ name: '', handle: '' });
+  });
+
+  it('keeps a known real name even when its handle degraded to a placeholder', () => {
+    const post = {
+      authorId: AUTHOR,
+      authorName: '@old_uid',
+      authorHandle: '@old_uid',
+    };
+    expect(
+      postDisplay(post, new Map([[AUTHOR, { name: 'Yoshia Kefasu', handle: '@kitsune_ljsv' }]])),
+    ).toEqual({ name: 'Yoshia Kefasu', handle: '' });
+  });
+
+  it('never rolls back to an old UID/name when a newer profile exists', () => {
+    const oldPost = {
+      authorId: AUTHOR,
+      authorName: 'Old Name',
+      authorHandle: '@old_uid',
+    };
+    const latest = new Map([[AUTHOR, { name: 'Yoshia Kefasu', handle: '@yosiakefas' }]]);
+    expect(postDisplay(oldPost, latest)).toEqual({
+      name: 'Yoshia Kefasu',
+      handle: '@yosiakefas',
+    });
+    // A post whose signed values are placeholders still resolves to latest.
+    expect(
+      postDisplay(
+        { authorId: AUTHOR, authorName: 'Kitsune-LJSV', authorHandle: '@kitsune_ljsv' },
+        latest,
+      ),
+    ).toEqual({ name: 'Yoshia Kefasu', handle: '@yosiakefas' });
   });
 });
 

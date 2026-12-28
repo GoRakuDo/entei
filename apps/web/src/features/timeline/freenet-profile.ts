@@ -54,6 +54,7 @@ import {
   FREENET_TIMELINE_CONNECT_TIMEOUT_MS,
   ensureFreenetNodeToken,
   freenetErrorReason,
+  isContractMissingError,
   resolveFreenetTimelineWsUrl,
   truncateUtf8,
   utf8Length,
@@ -148,6 +149,14 @@ function decodeBytes(bytes: number[] | Uint8Array | null | undefined): string {
   return textDecoder.decode(view).replace(/\x00/g, '');
 }
 
+/** Empty bytes or the JSON literal `null`: the contract's "unpublished" state. */
+export function isEmptyFreenetProfileState(
+  bytes: number[] | Uint8Array | null | undefined,
+): boolean {
+  const text = decodeBytes(bytes).trim();
+  return text.length === 0 || text === 'null';
+}
+
 function isLowerHex(value: string): boolean {
   return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
 }
@@ -236,7 +245,10 @@ export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
   if (avatar !== null && typeof avatar !== 'string') return null;
   if (typeof avatar_mime !== 'string') return null;
   if (!avatarPairIsValid(avatar, avatar_mime)) return null;
-  if (!isUnsignedInt(updated_at)) return null;
+  // Contract `#[serde(default)]`: a record written before `updated_at` existed
+  // decodes with 0, so a legacy profile must not be dropped here.
+  const updatedAtOut = updated_at === undefined ? 0 : updated_at;
+  if (!isUnsignedInt(updatedAtOut)) return null;
   if (typeof pubkey !== 'string' || !isLowerHex(pubkey) || pubkey.length > 128) return null;
   if (typeof sig !== 'string' || !isLowerHex(sig) || sig.length > 512) return null;
   const rawHistory = record.history;
@@ -257,7 +269,7 @@ export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
     bio,
     avatar,
     avatar_mime,
-    updated_at,
+    updated_at: updatedAtOut,
     history,
     pubkey,
     sig,
@@ -361,10 +373,9 @@ export function filterDormantAuthors<T extends { authorId?: string | null }>(
 export function parseFreenetProfileState(
   bytes: number[] | Uint8Array | null | undefined,
 ): FreenetProfile | null {
-  const text = decodeBytes(bytes).trim();
-  if (text.length === 0 || text === 'null') return null;
+  if (isEmptyFreenetProfileState(bytes)) return null;
   try {
-    return parseFreenetProfile(JSON.parse(text) as unknown);
+    return parseFreenetProfile(JSON.parse(decodeBytes(bytes).trim()) as unknown);
   } catch {
     return null;
   }
@@ -437,6 +448,25 @@ export async function decodeFreenetProfileStateBytes(
 /* Display + cache rules (pure)                                             */
 /* ------------------------------------------------------------------------ */
 
+/** Legacy placeholder handles (`@kitsune_ljsv`, `kitsune-ljsv`). */
+export const PLACEHOLDER_PROFILE_HANDLE_PATTERN = /^@?kitsune[-_][a-z0-9]{4,}$/i;
+
+/**
+ * True when `handle` is empty or a legacy placeholder handle (`@kitsune_xxxx`).
+ * Symmetric with `isPlaceholderProfileName` (`Kitsune-XXXX`); the ONE predicate
+ * for "this is not a real handle".
+ */
+export function isPlaceholderHandle(handle: string | null | undefined): boolean {
+  const trimmed = (handle ?? '').trim();
+  return trimmed.length === 0 || PLACEHOLDER_PROFILE_HANDLE_PATTERN.test(trimmed);
+}
+
+/** True when `name` is empty or a placeholder name/handle (`Kitsune-LJSV`, `@kitsune_ljsv`). */
+export function isPlaceholderName(name: string | null | undefined): boolean {
+  const trimmed = (name ?? '').trim();
+  return isPlaceholderProfileName(trimmed) || isPlaceholderHandle(trimmed);
+}
+
 /** `@handle` → bare handle text (trimmed, leading `@` removed, case kept). */
 function bareHandle(handle: string | null | undefined): string {
   return (handle ?? '').trim().replace(/^@+/, '');
@@ -467,11 +497,11 @@ export function resolvePublishHandle(
   autoUsername: string,
 ): string {
   const slug = profileHandleSlug(username);
-  if (slug.length > 0 && !isLegacyDerivedUsername(name, slug)) {
+  if (slug.length > 0 && !isPlaceholderHandle(slug) && !isLegacyDerivedUsername(name, slug)) {
     return `@${slug}`;
   }
   const fromContract = bareHandle(contractHandle);
-  if (fromContract.length > 0) return `@${fromContract}`;
+  if (fromContract.length > 0 && !isPlaceholderHandle(fromContract)) return `@${fromContract}`;
   return `@${autoUsername}`;
 }
 
@@ -487,8 +517,13 @@ export function normalizeProfileDisplay(
 ): ProfileDisplay {
   const bare = bareHandle(handle);
   const rawName = bareHandle(name);
-  const nameOut = !isPlaceholderProfileName(rawName) ? rawName : bare;
-  return { name: nameOut, handle: bare.length === 0 ? '' : `@${bare}` };
+  const placeholderHandle = isPlaceholderHandle(bare);
+  const nameOut = !isPlaceholderName(rawName)
+    ? rawName
+    : placeholderHandle
+      ? ''
+      : bare;
+  return { name: nameOut, handle: placeholderHandle ? '' : `@${bare}` };
 }
 
 /** The display fields a fetched profile contributes. */
@@ -522,7 +557,9 @@ export function postDisplay(
   profiles: ReadonlyMap<string, ProfileDisplay>,
 ): ProfileDisplay {
   const known = resolveAuthor(post.authorId, profiles);
-  if (known !== null && known.handle.length > 0) return known;
+  // A known profile whose handle degraded to a placeholder still keeps its
+  // real name; only a fully empty profile falls back to the signed post.
+  if (known !== null && (known.name.length > 0 || known.handle.length > 0)) return known;
   const handle =
     post.authorHandle.trim().length > 0 ? post.authorHandle : post.authorName;
   return normalizeProfileDisplay(post.authorName, handle);
@@ -702,7 +739,9 @@ export async function resolveFeedProfiles(
   // A cached row is displayed as stored: the row already holds the normalized
   // display values (see `chooseNewerProfile`), so both paths agree.
   for (const [authorId, row] of byAuthor) {
-    display.set(authorId, { name: row.displayName, handle: row.handle });
+    // Normalize on read too: an older cached row may still hold a placeholder
+    // name/handle (written before placeholders were filtered).
+    display.set(authorId, normalizeProfileDisplay(row.displayName, row.handle));
   }
 
   for (const authorId of unique) {
@@ -931,11 +970,14 @@ export class FreenetProfileClient {
    * Run one request on the serialized queue. The queue stays alive after a
    * failure so a later request still gets a turn. Every request is traced
    * (ok / ms / failure reason) so a silently swallowed failure stays visible.
+   *
+   * `ok: false` carries the original error so a caller can tell "contract not
+   * found" (an unpublished/absent instance) from a real transport failure.
    */
   private enqueue<T>(
     op: 'get' | 'update' | 'put',
     run: (api: FreenetProfileConnection) => Promise<T>,
-  ): Promise<T | null> {
+  ): Promise<{ ok: true; value: T } | { ok: false; error: unknown; reason: string }> {
     const startedAt = Date.now();
     const step = this.queue.then(async () => {
       const api = await this.connect();
@@ -945,7 +987,7 @@ export class FreenetProfileClient {
           ms: Date.now() - startedAt,
           reason: 'offline',
         });
-        return null;
+        return { ok: false as const, error: null, reason: 'offline' };
       }
       try {
         const value = await this.withRequestTimeout(run(api));
@@ -953,14 +995,15 @@ export class FreenetProfileClient {
           ok: true,
           ms: Date.now() - startedAt,
         });
-        return value;
+        return { ok: true as const, value };
       } catch (error) {
+        const reason = freenetErrorReason(error);
         trace('profile', `freenet_ws_${op}`, {
           ok: false,
           ms: Date.now() - startedAt,
-          reason: freenetErrorReason(error),
+          reason,
         });
-        return null;
+        return { ok: false as const, error, reason };
       }
     });
     this.queue = step.then(
@@ -1011,12 +1054,25 @@ export class FreenetProfileClient {
   ): Promise<FreenetContractStateRead> {
     const key = this.key(instanceId);
     if (key === null) return { ok: false, reason: 'invalid' };
-    const response = await this.enqueue('get', (api) =>
+    const result = await this.enqueue('get', (api) =>
       api.get(new GetRequest(key, false)),
     );
-    if (response === null) return { ok: false, reason: 'transport' };
-    const state = response.state;
+    if (!result.ok) {
+      // A contract the node does not host (older/never-published instance) is
+      // "unpublished", not a transport failure: the retired-profile migration
+      // must be able to tell it apart and not abort the whole pass.
+      if (isContractMissingError(result.error)) return { ok: true, state: null };
+      return { ok: false, reason: 'transport' };
+    }
+    const state = result.value?.state;
     if (state === null || state === undefined || state.length === 0) {
+      return { ok: true, state: null };
+    }
+    // The profile contract's stored unpublished state can be literal `null`
+    // bytes. Only normalize it on the default profile path (`decodeAllStates`);
+    // another contract sharing this transport (the person bundle, custom
+    // decoder) keeps its own raw-state semantics.
+    if (this.decodeAllStates && isEmptyFreenetProfileState(state)) {
       return { ok: true, state: null };
     }
     // Stored contract state is `b"EB1"` + brotli JSON; legacy raw JSON parses
@@ -1025,6 +1081,9 @@ export class FreenetProfileClient {
     if (!isEb1State(state) && !this.decodeAllStates) return { ok: true, state };
     const decoded = await this.decodeState(state, authorId);
     if (decoded === null) return { ok: false, reason: 'invalid' };
+    if (this.decodeAllStates && isEmptyFreenetProfileState(decoded)) {
+      return { ok: true, state: null };
+    }
     return { ok: true, state: decoded };
   }
 
@@ -1042,7 +1101,7 @@ export class FreenetProfileClient {
       await api.update(new UpdateRequest(key, update));
       return true;
     });
-    return done === true;
+    return done.ok && done.value === true;
   }
 
   /**
@@ -1162,6 +1221,7 @@ export type PublishOwnProfileOutcome =
   | 'skipped-no-identity'
   | 'skipped-locked'
   | 'skipped-no-contract'
+  | 'skipped-no-handle'
   | 'sign-failed'
   | 'publish-failed';
 
@@ -1267,14 +1327,17 @@ export async function publishOwnProfile(
     }
   }
   const avatar = publicAvatarPayload(input.avatar);
-  // The profile contract is the single source of truth for the handle: the
-  // caller passes the current profile handle (`@username`) verbatim.
-  const normalizedHandle = normalizeProfileDisplay(input.name, input.handle);
-  const handle = normalizedHandle.handle.length > 0 ? normalizedHandle.handle : input.handle.trim();
+  // ONE display rule: raw input can be a placeholder (`Kitsune-LJSV` /
+  // `@kitsune_ljsv`) or an empty handle. Never sign either — abort safely.
+  const display = normalizeProfileDisplay(input.name, input.handle);
+  if (display.handle.length === 0) {
+    deps.trace('freenet_profile_no_handle', { authorId: status.authorId });
+    return 'skipped-no-handle';
+  }
   const signed = await deps.signProfile(
     {
-      handle,
-      displayName: truncateUtf8(input.name, FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES),
+      handle: display.handle,
+      displayName: truncateUtf8(display.name, FREENET_PROFILE_MAX_DISPLAY_NAME_BYTES),
       bio: truncateUtf8(input.bio, FREENET_PROFILE_MAX_BIO_BYTES),
       avatar: avatar.base64,
       avatarMime: avatar.mime,
@@ -1297,13 +1360,13 @@ export async function publishOwnProfile(
     });
     return 'publish-failed';
   }
-  const display = profileDisplayFrom(signed);
+  const storedDisplay = profileDisplayFrom(signed);
   await deps.storeProfile(
     {
       authorId: status.authorId,
       version: signed.version,
-      handle: display.handle,
-      displayName: display.name,
+      handle: storedDisplay.handle,
+      displayName: storedDisplay.name,
       fetchedAt: now(),
     },
     signed,
