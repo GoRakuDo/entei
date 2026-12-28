@@ -93,7 +93,11 @@ A→B と B→A の更新が同じブロック集合・バイト列に収束す�
 ### INV-4 Board 契約（可換集合和 CRDT・split-brain 不可）
 
 - parameters は UTC 日付 `"YYYY-MM-DD"`（10 ASCII、実在日のみ）。
-- state は `{"schema_version":1,"chunks":[...]}`。`schema_version != 1` は fail-closed。
+- state は `{"schema_version":1,"chunks":[...]}`。契約 WASM の書き込み検証は `schema_version == 1` 固定のまま
+  （WASM 再ビルドなし＝キー回転ゼロ）。クライアント読み取りデコーダ（`src-tauri/src/freenet_node.rs` の
+  `freenet_timeline_board_state_decode` と web の `parseFreenetBoardStateDetailed`）は
+  `schema_version >= 1`（欠落は 1）を前方互換受理し、`0`・負数・非整数は fail-closed。
+  これにより将来の新版（`schema_version: 2` 等）で書かれた state もロールバック旧版が読める。
 - ラベルは `"YYYY-MM-DD HH:MM:SS.mmm"`（23 ASCII、区切りはスペースのみ）または
   同一ミリ秒枝番 `"...mmm-<N>"`（`N` は先頭ゼロなし `1..=9999`、`-0`/`-01`/`-10000` は拒否）。
 - **正準形**: `(時刻プレフィックス, 枝番数値)` 昇順・重複排除。数値順なので
@@ -114,6 +118,11 @@ A→B と B→A の更新が同じブロック集合・バイト列に収束す�
   1 ブロック = `u8 tag ‖ u32be payload_len ‖ payload`。
   **受理するのは `tag=1`（brotli q5/lgwin22 の `TimelineState` JSON）のみ**。
   旧非圧縮 JSON・旧 `EB1`・`tag=0` は現行契約では拒否（移行専用の緩和デコーダだけが読む）。
+- `schema_version` は契約 WASM の書き込み/検証では `== 1` 固定（WASM 再ビルドなし＝キー回転ゼロ）。
+  クライアント読み取りデコーダ（`src-tauri/src/freenet_node.rs` の `freenet_timeline_state_decode` と
+  web の `parseFreenetTimelineStateDetailed`）は `schema_version >= 1` を前方互換受理する
+  （ロールバック旧版でも将来版の state を読める）。上限・`records` 非配列・不正レコード・
+  ブロック内重複ID・`0`/負数/非整数は引き続き fail-closed。
 - 契約 WASM は圧縮しない。Tauri 側が ~200 KB JSON ごとにブロック化して並列 brotli 圧縮し、
   `freenet_timeline_delta_encode` で送る。契約は展開・検証後そのまま verbatim 追記する。
 - ブロックは `blake3(encoded block bytes)` 昇順・同一バイト重複排除。no-op 更新は既存バイトを返す。
@@ -308,8 +317,8 @@ Tauri デスクトップのユーザー作成データは SQLite が SSOT（ブ�
 
 | 契約 | 保存形式 | 保存上限 | 展開上限 | 署名ドメイン | 主な上限 |
 |---|---|---:|---:|---|---|---|
-| Board | `EB1` + brotli q5 | 10 MiB | 128 MiB | なし | ラベル23B＋枝番≤4桁、`schema_version=1`、summary 40B |
-| Chunk v4 | `EB2` + brotli blocks (`tag=1` のみ) | 10 MiB | 128 MiB | `entei timeline record v4` | message 360B、name/handle/author 64B、extra 4096B、pending markers 4096、duplicate slots 1024、delta ≤128 |
+| Board | `EB1` + brotli q5 | 10 MiB | 128 MiB | なし | ラベル23B＋枝番≤4桁、書き込み検証 `schema_version=1`／読み取りデコーダは `>=1` 前方互換、summary 40B |
+| Chunk v4 | `EB2` + brotli blocks (`tag=1` のみ) | 10 MiB | 128 MiB | `entei timeline record v4` | message 360B、name/handle/author 64B、extra 4096B、pending markers 4096、duplicate slots 1024、delta ≤128、書き込み検証 `schema_version=1`／読み取りデコーダは `>=1` 前方互換 |
 | Profile | `EB1` + brotli q5 | 50 MiB | 128 MiB | `entei profile v1` | handle 64B、display_name 64B、bio 360B、avatar 64 KiB (webp/png/jpeg)、mime 64B |
 | Directory v2 | `EB1` + brotli q5 | 16 KiB | 256 KiB | `entei directory v2` | admins 1..8（ROOT 必須）、retired 各≤64、id ≤128B |
 | Identity Backup | `EB1` + brotli q5 | 50 MiB | 128 MiB | `entei identity backup v1` | blob b64 ≤8 KiB、discord id ≤32B、version ≥1 |

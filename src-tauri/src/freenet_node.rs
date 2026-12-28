@@ -3285,20 +3285,378 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
         .ok_or_else(|| "timeline contract WASM was absent at build time".to_string())
 }
 
+/// True when `value` is a forward-compatible schema version: a JSON integer
+/// `>= 1` within the JS safe-integer range (`<= 2^53 - 1`, the exact rule the
+/// web parser's `isForwardCompatibleSchemaVersion` applies). `0`, negative,
+/// fractional, non-number and missing values stay fail-closed.
+///
+/// Used ONLY by the host-side READ decoders ([`freenet_timeline_state_decode`],
+/// [`freenet_timeline_board_state_decode`]). The contract WASM keeps its
+/// write/validate rule `schema_version == 1` untouched (no rebuild, no contract
+/// key rotation), while a rolled-back old client can still read a chunk/board
+/// written by a newer generation (`schema_version: 2`, ...).
+fn forward_compatible_schema_version(value: &serde_json::Value) -> bool {
+    const JS_MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
+    match value {
+        serde_json::Value::Number(number) => {
+            if let Some(unsigned) = number.as_u64() {
+                unsigned >= 1 && i128::from(unsigned) <= JS_MAX_SAFE_INTEGER
+            } else if let Some(signed) = number.as_i64() {
+                signed >= 1 && i128::from(signed) <= JS_MAX_SAFE_INTEGER
+            } else if let Some(float) = number.as_f64() {
+                float.is_finite()
+                    && float.fract() == 0.0
+                    && (1.0..=JS_MAX_SAFE_INTEGER as f64).contains(&float)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// False-closed error mapping for [`freenet_timeline_state_decode`]: keep the
+/// structured `CHUNK_CAPACITY_EXCEEDED` marker intact so the web layer can
+/// distinguish capacity overflow from malformed state.
+fn timeline_state_decode_error(error: impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    if message.contains(entei_freenet_contract::CAPACITY_EXCEEDED_CODE) {
+        message
+    } else {
+        format!("timeline state could not be decoded: {message}")
+    }
+}
+
+/// One decoded `EB2` block on the forward-compatible READ path: the raw
+/// encoded block bytes (`tag ‖ u32be len ‖ payload`, for the canonical-order
+/// guard) plus its validated records.
+struct ForwardCompatibleBlock {
+    bytes: Vec<u8>,
+    records: Vec<entei_freenet_contract::TimelineRecord>,
+}
+
+/// Forward-compatible READ decoder for the chunk contract: accepts a future
+/// `schema_version >= 1` while keeping every safety rule of the current
+/// contract's `decode_state_canonical` / `stored_state_is_valid`.
+///
+/// The contract's own `decode_state_canonical` rejects any
+/// `schema_version != 1`, so a rolled-back old client could not read a chunk
+/// written by a newer generation (`schema_version: 2`, ...) — the bytes were
+/// rejected here before the web parser (which already reads `>= 1`
+/// forward-compatibly) ever saw them. This fallback never relaxes:
+/// - stored cap 10 MiB, shared decompressed cap 128 MiB (bounded brotli);
+/// - `EB2` framing only (same truncation / trailing-byte / block-count checks)
+///   and `tag = 1` brotli blocks only (legacy `EB1`, plain JSON and `tag = 0`
+///   stay rejected, exactly like the current generation contract);
+/// - each block's `schema_version` must be a forward-compatible integer `>= 1`
+///   (missing reads as `1` like serde's contract default, but an explicit
+///   `"schema_version": null` is present and rejected); `records` must be an
+///   array; every record must pass `record_is_valid` (canonical id, author
+///   binding, Ed25519 signature); duplicate ids inside one block are rejected;
+/// - the four `stored_state_is_valid` invariants are enforced by
+///   [`validate_forward_compatible_blocks`] (see its guard/contract table);
+/// - cross-block same-id records fold deterministically via the contract's own
+///   `normalize_state`, which also applies the delete/purge pass, drops empty
+///   parents and returns newest-first order at canonical `schema_version: 1`.
+fn decode_state_forward_compatible(
+    state: &[u8],
+) -> Result<entei_freenet_contract::TimelineState, String> {
+    use entei_freenet_contract as contract;
+    let bad = |msg: &str| format!("timeline state could not be decoded: {msg}");
+    if state.len() > contract::MAX_STATE_BYTES {
+        return Err(format!(
+            "{}: stored state exceeds MAX_STATE_BYTES (10 MiB)",
+            contract::CAPACITY_EXCEEDED_CODE
+        ));
+    }
+    if !state.starts_with(contract::STATE_MAGIC) {
+        return Err(bad(
+            "unrecognized state encoding (this contract accepts EB2 brotli blocks only)",
+        ));
+    }
+    if state.len() < 7 {
+        return Err(bad("EB2 state header is truncated"));
+    }
+    let count = u32::from_be_bytes([state[3], state[4], state[5], state[6]]) as usize;
+    if count > (state.len() - 7) / 5 {
+        return Err(bad("EB2 block count exceeds payload"));
+    }
+    let mut budget = contract::MAX_DECOMPRESSED_BYTES;
+    let mut offset = 7usize;
+    let mut blocks: Vec<ForwardCompatibleBlock> = Vec::with_capacity(count);
+    for _ in 0..count {
+        if offset + 5 > state.len() {
+            return Err(bad("truncated EB2 block header"));
+        }
+        let block_start = offset;
+        let tag = state[offset];
+        let len = u32::from_be_bytes([
+            state[offset + 1],
+            state[offset + 2],
+            state[offset + 3],
+            state[offset + 4],
+        ]) as usize;
+        offset += 5;
+        if len > state.len() - offset {
+            return Err(bad("truncated EB2 block payload"));
+        }
+        let payload = &state[offset..offset + len];
+        offset += len;
+        if tag != contract::BLOCK_TAG_BROTLI {
+            return Err(bad("unknown state block tag or RAW block"));
+        }
+        let json =
+            entei_freenet_timeline_board_contract::brotli_decompress_bounded(payload, budget)
+                .map_err(|error| {
+                    let message = error.to_string();
+                    if message.contains("MAX_DECOMPRESSED_BYTES") {
+                        format!(
+                            "{}: decompressed state exceeds MAX_DECOMPRESSED_BYTES (128 MiB)",
+                            contract::CAPACITY_EXCEEDED_CODE
+                        )
+                    } else {
+                        bad(&format!("brotli decompression failed: {message}"))
+                    }
+                })?;
+        budget -= json.len();
+        let records = parse_forward_compatible_block(&json)?;
+        blocks.push(ForwardCompatibleBlock {
+            bytes: state[block_start..offset].to_vec(),
+            records,
+        });
+    }
+    if offset != state.len() {
+        return Err(bad("trailing bytes after EB2 blocks"));
+    }
+    validate_forward_compatible_blocks(&blocks)
+}
+
+/// The four `stored_state_is_valid` invariants on already-decoded blocks.
+///
+/// Guard ↔ contract correspondence table (`crates/entei-freenet-contract/src/lib.rs`
+/// — the contract crate / WASM is NOT changed, the contract key does NOT
+/// rotate):
+///
+/// | guard | contract (`stored_state_is_valid`, lib.rs:1645-1726) |
+/// |---|---|
+/// | 1. canonical block order: `blake3(encoded block bytes)` strictly ascending, encoded bytes as tie-break (identical blocks are NOT `Less` → rejected) | lib.rs:1688-1698 (`EB2 blocks are not in canonical order`) |
+/// | 2. duplicate slot budget: `total_slots - unique <= unique.max(MAX_DUPLICATE_RECORD_SLOTS)` | lib.rs:1700-1703 (`excessive duplicate record slots in state`) |
+/// | 3. every block keeps at least one RETAINED winning record (dead block rejected); winner order key = `record_signing_payload ‖ u32be(pubkey.len) ‖ pubkey` (content only, not sig bytes) | lib.rs:1704-1725 (`EB2 block has no retained winning record left (must be dropped)`, winner keys via `record_order_key` lib.rs:875-884) |
+/// | 4. pending delete/purge marker cap: markers whose `parent` is absent `<= MAX_PENDING_MARKERS` | lib.rs:1673 + `check_pending_marker_cap` lib.rs:1781-1796 |
+///
+/// The retained / dropped / tombstoned sets are the same pure delete/purge
+/// pass as `apply_deletes_detailed` (lib.rs:1140-1207), recomputed from the
+/// public `delete_is_authorized` rule. Record validity and duplicate ids
+/// inside one block were already enforced per block (lib.rs:1655-1672).
+fn validate_forward_compatible_blocks(
+    blocks: &[ForwardCompatibleBlock],
+) -> Result<entei_freenet_contract::TimelineState, String> {
+    use entei_freenet_contract as contract;
+    let bad = |msg: &str| format!("timeline state could not be decoded: {msg}");
+
+    // Guard 1 — canonical block order (contract lib.rs:1690-1698).
+    for pair in blocks.windows(2) {
+        let order = blake3::hash(&pair[0].bytes)
+            .as_bytes()
+            .cmp(blake3::hash(&pair[1].bytes).as_bytes())
+            .then_with(|| pair[0].bytes.cmp(&pair[1].bytes));
+        if order != std::cmp::Ordering::Less {
+            return Err(bad("EB2 blocks are not in canonical order"));
+        }
+    }
+
+    // Fold same-id records across blocks with the contract's own
+    // `record_wins` (contract `fold_record`, lib.rs:1531-1539).
+    let mut by_id: std::collections::BTreeMap<String, contract::TimelineRecord> =
+        std::collections::BTreeMap::new();
+    let mut total_slots: usize = 0;
+    for block in blocks {
+        for record in &block.records {
+            total_slots += 1;
+            match by_id.get(&record.id) {
+                Some(existing) if !contract::record_wins(record, existing) => {}
+                _ => {
+                    by_id.insert(record.id.clone(), record.clone());
+                }
+            }
+        }
+    }
+
+    // Guard 2 — duplicate slot redundancy budget (contract lib.rs:1700-1703).
+    let duplicates = total_slots.saturating_sub(by_id.len());
+    if duplicates > by_id.len().max(contract::MAX_DUPLICATE_RECORD_SLOTS) {
+        return Err(bad("excessive duplicate record slots in state"));
+    }
+
+    // Guard 4 — pending delete/purge marker cap (contract lib.rs:1673 + 1781).
+    let pending = by_id
+        .values()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                contract::RecordKind::Delete | contract::RecordKind::Purge
+            ) && record
+                .parent
+                .as_deref()
+                .map_or(true, |parent| !by_id.contains_key(parent))
+        })
+        .count();
+    if pending > contract::MAX_PENDING_MARKERS {
+        return Err(bad("too many pending delete/purge markers"));
+    }
+
+    // Guard 3 — every block keeps a RETAINED winning record. `retained` = ids
+    // that are neither dropped (malicious marker) nor tombstoned (authorized
+    // delete target), i.e. the `retained` set of `apply_deletes_detailed`
+    // (contract lib.rs:1140-1207).
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut tombstoned: HashSet<String> = HashSet::new();
+    for record in by_id.values() {
+        if record.kind != contract::RecordKind::Delete {
+            continue;
+        }
+        let Some(parent) = record.parent.as_deref() else {
+            continue;
+        };
+        if let Some(target) = by_id.get(parent) {
+            if !contract::delete_is_authorized(&target.author, record.author.as_str()) {
+                dropped.insert(record.id.clone());
+            } else if target.kind != contract::RecordKind::Delete {
+                tombstoned.insert(parent.to_string());
+            }
+        }
+    }
+    for record in by_id.values() {
+        if record.kind != contract::RecordKind::Purge {
+            continue;
+        }
+        if dropped.contains(&record.id) || tombstoned.contains(&record.id) {
+            continue;
+        }
+        let Some(parent) = record.parent.as_deref() else {
+            continue;
+        };
+        match by_id.get(parent) {
+            None => {}
+            Some(target) if target.kind != contract::RecordKind::Delete => {
+                dropped.insert(record.id.clone());
+            }
+            Some(target) => {
+                if !contract::delete_is_authorized(&target.author, record.author.as_str()) {
+                    dropped.insert(record.id.clone());
+                }
+            }
+        }
+    }
+    let retained: HashSet<String> = by_id
+        .keys()
+        .filter(|id| !dropped.contains(*id) && !tombstoned.contains(*id))
+        .cloned()
+        .collect();
+    // Winner order key = signing_payload ‖ u32be(pubkey.len) ‖ pubkey (contract
+    // `record_order_key`, lib.rs:875-884; `push_len_prefixed` lib.rs:683-686).
+    let order_key = |record: &contract::TimelineRecord| -> Vec<u8> {
+        let mut buf = contract::record_signing_payload(record);
+        let pubkey = record.pubkey.as_bytes();
+        buf.extend_from_slice(&(pubkey.len() as u32).to_be_bytes());
+        buf.extend_from_slice(pubkey);
+        buf
+    };
+    let winner_keys: HashMap<String, Vec<u8>> = by_id
+        .iter()
+        .map(|(id, record)| (id.clone(), order_key(record)))
+        .collect();
+    for block in blocks {
+        let has_winner = block.records.iter().any(|record| {
+            retained.contains(&record.id)
+                && winner_keys
+                    .get(&record.id)
+                    .map(|winner| winner == &order_key(record))
+                    .unwrap_or(false)
+        });
+        if !has_winner {
+            return Err(bad(
+                "EB2 block has no retained winning record left (must be dropped)",
+            ));
+        }
+    }
+
+    contract::normalize_state(contract::TimelineState {
+        schema_version: contract::SCHEMA_VERSION,
+        records: by_id.into_values().collect(),
+    })
+    .map_err(timeline_state_decode_error)
+}
+
+/// Parse one `EB2` block's JSON envelope for the forward-compatible read path:
+/// validates its `schema_version >= 1` (a missing key reads as `1`, an explicit
+/// `"schema_version": null` is present and rejected), requires a `records`
+/// array, rejects a duplicate id inside the block (like `stored_state_is_valid`)
+/// and requires every record to pass `record_is_valid`. An empty `parent` is
+/// normalized to `None` like the contract.
+fn parse_forward_compatible_block(
+    json: &[u8],
+) -> Result<Vec<entei_freenet_contract::TimelineRecord>, String> {
+    use entei_freenet_contract as contract;
+    let bad = |msg: &str| format!("timeline state could not be decoded: {msg}");
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(json).map_err(|error| bad(&format!("block JSON: {error}")))?;
+    // Key-presence check: a missing key reads as the contract default (1), but
+    // an explicit `null` is a present, invalid value and fails closed.
+    if let Some(version) = map.get("schema_version") {
+        if !forward_compatible_schema_version(version) {
+            return Err(bad("unsupported schema_version in state block"));
+        }
+    }
+    let records_value = map
+        .remove("records")
+        .ok_or_else(|| bad("state block has no records array"))?;
+    let block_records: Vec<contract::TimelineRecord> = serde_json::from_value(records_value)
+        .map_err(|error| bad(&format!("block JSON: {error}")))?;
+    let mut seen_in_block: HashSet<String> = HashSet::with_capacity(block_records.len());
+    let mut out: Vec<contract::TimelineRecord> = Vec::with_capacity(block_records.len());
+    for mut record in block_records {
+        if matches!(record.parent.as_deref(), Some("")) {
+            record.parent = None;
+        }
+        if !seen_in_block.insert(record.id.clone()) {
+            return Err(bad("duplicate record id inside one block"));
+        }
+        if !contract::record_is_valid(&record) {
+            return Err(bad("invalid record in state"));
+        }
+        out.push(record);
+    }
+    Ok(out)
+}
+
 /// Decode a timeline chunk contract's stored state bytes to its JSON text.
 ///
 /// The chunk contract stores `EB2` blocks (magic + brotli-compressed JSON
-/// blocks; legacy `EB1` single-stream and legacy uncompressed JSON are accepted
-/// too), and browsers have no brotli decoder — so the web layer hands the raw
+/// blocks) and browsers have no brotli decoder — so the web layer hands the raw
 /// state bytes here (`{ state: number[] }`) and receives the decoded JSON
 /// string. Decoding enforces the same fail-closed validation as the contract's
 /// own `validate_state` (bounded decode — 10 MiB stored / 128 MiB decompressed
-/// — schema_version == 1, every record valid, no duplicate ids inside a block /
-/// no conflicting duplicate ids, canonical block order and no fully-dead block),
-/// then returns the canonical live state (delete semantics applied: tombstoned
-/// targets and unauthorized delete markers removed, empty parent → `None`,
-/// newest-first order) as `TimelineState` JSON. Empty bytes / legacy `null`
-/// (never published) decode to the empty timeline.
+/// — schema_version >= 1 (forward-compatible READ), every record valid, no
+/// duplicate ids inside a block, canonical block order, duplicate slot budget,
+/// pending marker cap and no fully-dead block), then returns the canonical live
+/// state (delete semantics applied: tombstoned targets and unauthorized delete
+/// markers removed, empty parent → `None`, newest-first order) as
+/// `TimelineState` JSON. Empty bytes / legacy `null` (never published) decode
+/// to the empty timeline.
+///
+/// Forward compatibility: the current contract WASM stays `schema_version == 1`
+/// for writes/validation (no rebuild, no key rotation); a state whose ONLY
+/// canonical failure is a future `schema_version >= 1` is retried through
+/// [`decode_state_forward_compatible`] with the same caps, record validation
+/// and invariants, so a rolled-back old client never loses records written by a
+/// newer generation. Every other canonical failure (corrupt EB2, non-canonical
+/// block order, dead block, duplicate slot overflow, pending marker overflow,
+/// invalid record, duplicate id, capacity overflow) returns the canonical
+/// error untouched. `schema_version: 0`, `null`, negative, fractional,
+/// non-integer, non-array `records`, invalid records and duplicate ids inside
+/// one block stay fail-closed. Legacy `EB1` / plain JSON stay rejected (current
+/// generation format).
 ///
 /// NOTE: this is the CHUNK contract format (`{schema_version, records}`). The
 /// Board's `{chunks}` state has its own command,
@@ -3306,23 +3664,26 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 /// validation (no `records` field).
 #[tauri::command]
 pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
-    let normalized = entei_freenet_contract::decode_state_canonical(&state).map_err(|error| {
-        if entei_freenet_contract::is_capacity_exceeded_error(&error) {
-            // Keep the structured marker (`CHUNK_CAPACITY_EXCEEDED`) intact so the
-            // web layer can distinguish capacity overflow from malformed state.
-            let message = error.to_string();
-            if message.contains(entei_freenet_contract::CAPACITY_EXCEEDED_CODE) {
-                message
-            } else {
-                format!(
-                    "{}: {message}",
-                    entei_freenet_contract::CAPACITY_EXCEEDED_CODE
-                )
+    let normalized = match entei_freenet_contract::decode_state_canonical(&state) {
+        Ok(normalized) => normalized,
+        Err(error) => {
+            let original = error.to_string();
+            // Only a future-schema rejection may take the forward-compatible
+            // path. Everything else (including capacity overflow) keeps the
+            // contract's own error and its structured marker.
+            if !original.contains("unsupported schema_version") {
+                return Err(timeline_state_decode_error(error));
             }
-        } else {
-            format!("timeline state could not be decoded: {error}")
+            match decode_state_forward_compatible(&state) {
+                Ok(normalized) => normalized,
+                Err(forward_error) => {
+                    return Err(format!(
+                        "{forward_error} (decode_state_canonical: {original})"
+                    ));
+                }
+            }
         }
-    })?;
+    };
     serde_json::to_string(&normalized)
         .map_err(|error| format!("timeline state encode failed: {error}"))
 }
@@ -3503,6 +3864,82 @@ pub fn freenet_timeline_delta_encode(
     })
 }
 
+/// Forward-compatible READ decoder for the Board contract: same bounds and
+/// format rules as `parse_board` (stored cap checked by the caller, `EB1` +
+/// bounded brotli JSON or legacy plain JSON accepted, `null` = unpublished),
+/// except a present `schema_version` must be a forward-compatible integer
+/// `>= 1` (a missing key reads as `1` like the contract's serde default; an
+/// explicit `"schema_version": null` is present and rejected). `0`, negative,
+/// fractional and non-number versions stay fail-closed.
+///
+/// `chunks` is validated strictly here (the old `parse_board` relied on the
+/// web layer for this): every label must match the strict chunk-label format
+/// (`YYYY-MM-DD HH:MM:SS.mmm` or `-<N>` branch, via the chunk contract's
+/// `is_valid_chunk_label`), duplicates are rejected, and all labels must lie
+/// on the same day (first 10 bytes `YYYY-MM-DD` equal — `board_is_valid`'s
+/// date match needs the day `parameters`, which this IPC does not take, so
+/// the self-consistency of the list is the strongest check available here).
+/// The canonical output is always `schema_version: 1` (`BoardState::new`).
+fn parse_board_forward_compatible(
+    state: &[u8],
+) -> Result<Option<entei_freenet_timeline_board_contract::BoardState>, String> {
+    use entei_freenet_timeline_board_contract as board_contract;
+    let bad = |msg: &str| format!("timeline board state could not be decoded: {msg}");
+    if state.is_empty() {
+        return Ok(None);
+    }
+    let json: std::borrow::Cow<'_, [u8]> = if state.starts_with(board_contract::COMPRESSED_MAGIC) {
+        std::borrow::Cow::Owned(
+            board_contract::brotli_decompress_bounded(
+                &state[board_contract::COMPRESSED_MAGIC.len()..],
+                board_contract::MAX_DECOMPRESSED_BYTES,
+            )
+            .map_err(|error| bad(&error.to_string()))?,
+        )
+    } else {
+        std::borrow::Cow::Borrowed(state)
+    };
+    if json.len() > board_contract::MAX_DECOMPRESSED_BYTES {
+        return Err(bad("state exceeds MAX_DECOMPRESSED_BYTES"));
+    }
+    let parsed: Option<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_slice(&json).map_err(|error| bad(&error.to_string()))?;
+    let Some(mut map) = parsed else {
+        return Ok(None);
+    };
+    // Key-presence check: a missing key reads as the contract default (1), but
+    // an explicit `null` is a present, invalid value and fails closed.
+    if let Some(version) = map.get("schema_version") {
+        if !forward_compatible_schema_version(version) {
+            return Err(bad("unsupported schema_version"));
+        }
+    }
+    let chunks_value = map.remove("chunks").ok_or_else(|| bad("missing chunks"))?;
+    let chunks: Vec<String> = serde_json::from_value(chunks_value)
+        .map_err(|error| bad(&error.to_string()))?;
+    let mut seen: HashSet<&str> = HashSet::with_capacity(chunks.len());
+    let mut day: Option<&str> = None;
+    for label in &chunks {
+        // Strict label format + real calendar date/time/branch (the same rule
+        // the chunk contract applies to its parameters).
+        if !entei_freenet_contract::is_valid_chunk_label(label.as_bytes()) {
+            return Err(bad("invalid chunk label"));
+        }
+        let label_day = &label[..10];
+        match day {
+            None => day = Some(label_day),
+            Some(existing) if existing != label_day => {
+                return Err(bad("chunk labels span more than one day"));
+            }
+            _ => {}
+        }
+        if !seen.insert(label.as_str()) {
+            return Err(bad("duplicate chunk label"));
+        }
+    }
+    Ok(Some(board_contract::BoardState::new(chunks)))
+}
+
 /// Decode a Board contract's stored state bytes to its JSON text.
 ///
 /// Same problem as the chunk state: the Board stores `b"EB1"` + brotli JSON
@@ -3511,10 +3948,19 @@ pub fn freenet_timeline_delta_encode(
 /// receives `{"chunks":[...]}` (or `null` when the board was never published).
 /// Enforced bounds: the stored bytes are rejected BEFORE parsing when they
 /// exceed the board contract's own [`MAX_STATE_BYTES`] (10 MiB) — the same cap
-/// `read_state` applies — and `parse_board` itself bounds the decompressed
-/// JSON to `MAX_DECOMPRESSED_BYTES` (128 MiB), failing closed on any undecodable
+/// `read_state` applies — and parsing bounds the decompressed JSON to
+/// `MAX_DECOMPRESSED_BYTES` (128 MiB), failing closed on any undecodable
 /// payload. (`read_state`'s `board_is_valid` needs the date `parameters`,
 /// which this command does not take, so it is not run here.)
+///
+/// Forward compatibility: the contract WASM stays `schema_version == 1` for
+/// writes/validation (no rebuild, no key rotation). Only a `parse_board`
+/// failure caused by `unsupported schema_version` is retried through
+/// [`parse_board_forward_compatible`], so a rolled-back old client never drops
+/// a newer generation's chunks; every other failure keeps the original
+/// `parse_board` error (and a failed forward retry concatenates both errors so
+/// the original `parse_board` cause is never lost). `schema_version: 0` /
+/// `null` / negative / fractional / non-integer stays fail-closed.
 ///
 /// [`MAX_STATE_BYTES`]: entei_freenet_timeline_board_contract::MAX_STATE_BYTES
 #[tauri::command]
@@ -3525,8 +3971,27 @@ pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, Str
             entei_freenet_timeline_board_contract::MAX_STATE_BYTES / (1024 * 1024)
         ));
     }
-    let board = entei_freenet_timeline_board_contract::parse_board(&state)
-        .map_err(|error| format!("timeline board state could not be decoded: {error}"))?;
+    let board = match entei_freenet_timeline_board_contract::parse_board(&state) {
+        Ok(board) => board,
+        Err(error) => {
+            let original = error.to_string();
+            // Only a schema-version rejection may take the forward-compatible
+            // path; anything else keeps the original `parse_board` error.
+            if !original.contains("unsupported schema_version") {
+                return Err(format!(
+                    "timeline board state could not be decoded: {original}"
+                ));
+            }
+            match parse_board_forward_compatible(&state) {
+                Ok(board) => board,
+                Err(forward_error) => {
+                    return Err(format!(
+                        "{forward_error} (parse_board: {original})"
+                    ));
+                }
+            }
+        }
+    };
     serde_json::to_string(&board)
         .map_err(|error| format!("timeline board state encode failed: {error}"))
 }
@@ -6357,29 +6822,17 @@ mod tests {
 
     #[test]
     fn the_state_decode_command_rejects_bad_schema_and_duplicate_ids() {
-        // schema_version != 1 fails closed (full validation, not bare parse).
-        let wrong_schema = br#"{"schema_version":2,"records":[]}"#.to_vec();
-        assert!(
-            freenet_timeline_state_decode(wrong_schema).is_err(),
-            "schema_version 2 must be rejected"
-        );
-
         // Two valid signed records sharing one id are rejected (identical
         // duplicates are NOT silently collapsed, matching `validate_state`).
         use entei_freenet_contract::{
-            author_id_for_keys, canonical_record_id, hex_encode, record_signing_payload,
-            RecordKind, TimelineRecord, TimelineState, RECORD_DOMAIN, REQUIRED_ALGS,
+            author_id_for_keys, canonical_record_id, encode_state_with_threads, hex_encode,
+            record_signing_payload, RecordKind, TimelineRecord, TimelineState, RECORD_DOMAIN,
+            REQUIRED_ALGS,
         };
         let keys = freenet_crypto::SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS)
             .expect("fixed seed must derive a key set");
         let author = author_id_for_keys(&keys.verifying_keys()).expect("author id");
-        let id = canonical_record_id(
-            RecordKind::Post,
-            &author,
-            "hello",
-            100,
-            "",
-        );
+        let id = canonical_record_id(RecordKind::Post, &author, "hello", 100, "");
         let mut record = TimelineRecord {
             id,
             kind: RecordKind::Post,
@@ -6398,15 +6851,499 @@ mod tests {
         let payload = record_signing_payload(&record);
         let sig = keys.sign(RECORD_DOMAIN, &payload).expect("signing");
         record.sig = hex_encode(&sig.to_bytes());
+
+        // schema_version 0 fails closed (forward-compatible reads accept >= 1
+        // only; see `the_state_decode_command_reads_future_schema_versions_forward_compatibly`).
+        // A record is included so the encoder actually emits a block envelope
+        // carrying the schema_version (an empty record list emits no block).
+        let wrong_schema = encode_state_with_threads(
+            &TimelineState {
+                schema_version: 0,
+                records: vec![record.clone()],
+            },
+            1,
+        )
+        .expect("encode schema v0");
+        let error = freenet_timeline_state_decode(wrong_schema)
+            .expect_err("schema_version 0 must be rejected");
+        assert!(error.contains("unsupported schema_version"), "{error}");
+
         let state = TimelineState {
             schema_version: entei_freenet_contract::SCHEMA_VERSION,
             records: vec![record.clone(), record],
         };
-        let bytes = serde_json::to_vec(&state).expect("state JSON");
-        assert!(
-            freenet_timeline_state_decode(bytes).is_err(),
-            "duplicate record ids must be rejected"
+        let bytes = encode_state_with_threads(&state, 1).expect("encode EB2");
+        let error = freenet_timeline_state_decode(bytes)
+            .expect_err("duplicate record ids must be rejected");
+        assert!(error.contains("duplicate record id inside one block"), "{error}");
+    }
+
+    #[test]
+    fn the_state_decode_command_reads_future_schema_versions_forward_compatibly() {
+        // Rollback safety: the contract WASM stays `schema_version == 1` (no
+        // rebuild, no key rotation), but the host READ decoder accepts a future
+        // `schema_version >= 1` so a rolled-back old client keeps the records
+        // written by a newer generation — with every safety rule intact.
+        use entei_freenet_contract::{
+            author_id_for_keys, canonical_record_id, encode_state_with_threads, hex_encode,
+            record_signing_payload, RecordKind, TimelineRecord, TimelineState, RECORD_DOMAIN,
+            REQUIRED_ALGS,
+        };
+        let keys = freenet_crypto::SigningKeySet::from_seed(&[0x11u8; 32], REQUIRED_ALGS)
+            .expect("fixed seed must derive a key set");
+        let author = author_id_for_keys(&keys.verifying_keys()).expect("author id");
+        let sign = |mut record: TimelineRecord| -> TimelineRecord {
+            let payload = record_signing_payload(&record);
+            let sig = keys.sign(RECORD_DOMAIN, &payload).expect("signing");
+            record.sig = hex_encode(&sig.to_bytes());
+            record
+        };
+        let post_id = canonical_record_id(RecordKind::Post, &author, "hello", 100, "");
+        let post = sign(TimelineRecord {
+            id: post_id.clone(),
+            kind: RecordKind::Post,
+            author: author.clone(),
+            name: "Yosia".to_string(),
+            handle: "@yosia".to_string(),
+            message: "hello".to_string(),
+            created_at: 100,
+            parent: None,
+            reply_to_copy: None,
+            comments_enabled: None,
+            extra: None,
+            pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+            sig: String::new(),
+        });
+        let delete_id = canonical_record_id(RecordKind::Delete, &author, "delete", 200, &post_id);
+        let delete = sign(TimelineRecord {
+            id: delete_id.clone(),
+            kind: RecordKind::Delete,
+            author: author.clone(),
+            name: "Yosia".to_string(),
+            handle: "@yosia".to_string(),
+            message: "delete".to_string(),
+            created_at: 200,
+            parent: Some(post_id.clone()),
+            reply_to_copy: None,
+            comments_enabled: None,
+            extra: None,
+            pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
+            sig: String::new(),
+        });
+
+        // schema_version 2 EB2: decoded with the delete pass applied (post
+        // tombstoned, authorized delete marker live) as canonical v1 JSON.
+        let future = encode_state_with_threads(
+            &TimelineState {
+                schema_version: 2,
+                records: vec![post.clone(), delete],
+            },
+            1,
+        )
+        .expect("encode schema v2");
+        assert!(future.starts_with(b"EB2"));
+        let decoded = freenet_timeline_state_decode(future).expect("schema v2 EB2 must decode");
+        let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
+        assert_eq!(value["schema_version"], 1);
+        let ids: Vec<&str> = value["records"]
+            .as_array()
+            .expect("records array")
+            .iter()
+            .map(|record| record["id"].as_str().expect("record id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![delete_id.as_str()],
+            "the post must be tombstoned and only the delete marker live"
         );
+
+        // An invalid (forged) record inside a schema_version 2 block stays
+        // rejected (signed over a message that does not match its canonical id).
+        let mut forged = post.clone();
+        forged.message = "tampered".to_string();
+        let forged = sign(forged);
+        let invalid_future = encode_state_with_threads(
+            &TimelineState {
+                schema_version: 2,
+                records: vec![forged],
+            },
+            1,
+        )
+        .expect("encode forged schema v2");
+        let error = freenet_timeline_state_decode(invalid_future)
+            .expect_err("an invalid record in schema v2 must be rejected");
+        assert!(error.contains("invalid record in state"), "{error}");
+
+        // Duplicate ids inside one schema_version 2 block stay rejected.
+        let duplicate_future = encode_state_with_threads(
+            &TimelineState {
+                schema_version: 2,
+                records: vec![post.clone(), post],
+            },
+            1,
+        )
+        .expect("encode duplicate schema v2");
+        let error = freenet_timeline_state_decode(duplicate_future)
+            .expect_err("duplicate ids inside one block must be rejected");
+        assert!(error.contains("duplicate record id inside one block"), "{error}");
+    }
+
+    #[test]
+    fn the_board_state_decode_command_reads_future_schema_versions_forward_compatibly() {
+        use entei_freenet_timeline_board_contract::{encode_state, BoardState};
+        let chunks = vec!["2026-12-26 00:00:00.000".to_string()];
+        // schema_version 2 (future generation) decodes forward-compatibly to the
+        // canonical `schema_version: 1` board JSON.
+        let future = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "chunks": chunks,
+        }))
+        .expect("board JSON");
+        let decoded =
+            freenet_timeline_board_state_decode(future).expect("schema v2 board must decode");
+        let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["chunks"][0], "2026-12-26 00:00:00.000");
+
+        // The EB1 (brotli) branch of the forward-compatible reader decodes the
+        // contract's EB1 bytes identically.
+        let eb1 = encode_state(&BoardState::new(chunks.clone())).expect("encode EB1");
+        assert!(eb1.starts_with(b"EB1"));
+        let parsed = parse_board_forward_compatible(&eb1)
+            .expect("EB1 must decode forward-compatibly")
+            .expect("board present");
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.chunks, chunks);
+
+        // schema_version 0 / negative / fractional / non-number fail closed.
+        for bad in [
+            serde_json::json!({ "schema_version": 0, "chunks": chunks }),
+            serde_json::json!({ "schema_version": -1, "chunks": chunks }),
+            serde_json::json!({ "schema_version": 1.5, "chunks": chunks }),
+            serde_json::json!({ "schema_version": "2", "chunks": chunks }),
+        ] {
+            let bytes = serde_json::to_vec(&bad).expect("JSON");
+            let error = freenet_timeline_board_state_decode(bytes)
+                .expect_err("non-forward-compatible schema must be rejected");
+            assert!(
+                error.contains("timeline board state could not be decoded"),
+                "{error}"
+            );
+        }
+        // schema_version 0 triggers the forward-compatible fallback (parse_board
+        // rejects it as `unsupported schema_version`) and is rejected there too.
+        let zero = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 0,
+            "chunks": chunks,
+        }))
+        .expect("JSON");
+        let error = freenet_timeline_board_state_decode(zero)
+            .expect_err("schema_version 0 must be rejected");
+        assert!(error.contains("unsupported schema_version"), "{error}");
+    }
+
+    /// Splits an `EB2` byte stream into its individual encoded block slices
+    /// (`tag ‖ u32be len ‖ payload`).
+    fn eb2_blocks(bytes: &[u8]) -> Vec<Vec<u8>> {
+        assert!(bytes.starts_with(b"EB2"));
+        let count = u32::from_be_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]) as usize;
+        let mut offset = 7usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u32::from_be_bytes([
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+                bytes[offset + 4],
+            ]) as usize;
+            let end = offset + 5 + len;
+            out.push(bytes[offset..end].to_vec());
+            offset = end;
+        }
+        assert_eq!(offset, bytes.len());
+        out
+    }
+
+    /// Rebuilds an `EB2` stream from encoded block slices (caller orders them).
+    fn eb2_from_blocks(blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"EB2".to_vec();
+        out.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+        for block in blocks {
+            out.extend_from_slice(block);
+        }
+        out
+    }
+
+    /// Sorts blocks by the contract's canonical order (blake3 asc, bytes tie).
+    fn eb2_canonical_from_blocks(mut blocks: Vec<Vec<u8>>) -> Vec<u8> {
+        blocks.sort_by(|a, b| {
+            blake3::hash(a)
+                .as_bytes()
+                .cmp(blake3::hash(b).as_bytes())
+                .then_with(|| a.cmp(b))
+        });
+        eb2_from_blocks(&blocks)
+    }
+
+    #[test]
+    fn the_state_decode_command_rejects_broken_v1_and_v2_state_invariants() {
+        // The forward-compatible path must enforce the same four invariants as
+        // the contract's `stored_state_is_valid` — both for current v1 states
+        // (rejected by `decode_state_canonical` before any fallback) and for
+        // future v2 states (rejected by the fallback guards).
+        use entei_freenet_contract::{
+            author_id_for_keys, canonical_record_id, encode_state_with_threads, hex_encode,
+            record_signing_payload, RecordKind, TimelineRecord, TimelineState, RECORD_DOMAIN,
+            REQUIRED_ALGS,
+        };
+        let keys = freenet_crypto::SigningKeySet::from_seed(&[0x22u8; 32], REQUIRED_ALGS)
+            .expect("fixed seed must derive a key set");
+        let author = author_id_for_keys(&keys.verifying_keys()).expect("author id");
+        let pubkey = hex_encode(&keys.verifying_keys().to_bytes());
+        let sign = |mut record: TimelineRecord| -> TimelineRecord {
+            let payload = record_signing_payload(&record);
+            let sig = keys.sign(RECORD_DOMAIN, &payload).expect("signing");
+            record.sig = hex_encode(&sig.to_bytes());
+            record
+        };
+        let post = |created_at: u64, name: &str, extra_len: usize| -> TimelineRecord {
+            let id = canonical_record_id(RecordKind::Post, &author, "hello", created_at, "");
+            let extra = if extra_len == 0 {
+                None
+            } else {
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "x".to_string(),
+                    serde_json::Value::String("a".repeat(extra_len)),
+                );
+                Some(map)
+            };
+            sign(TimelineRecord {
+                id,
+                kind: RecordKind::Post,
+                author: author.clone(),
+                name: name.to_string(),
+                handle: "@yosia".to_string(),
+                message: "hello".to_string(),
+                created_at,
+                parent: None,
+                reply_to_copy: None,
+                comments_enabled: None,
+                extra,
+                pubkey: pubkey.clone(),
+                sig: String::new(),
+            })
+        };
+        let encode = |schema_version: u32, records: &[TimelineRecord]| -> Vec<u8> {
+            encode_state_with_threads(
+                &TimelineState {
+                    schema_version,
+                    records: records.to_vec(),
+                },
+                1,
+            )
+            .expect("encode")
+        };
+
+        // Invariant 1 — non-canonical block order (two blocks, reversed).
+        let a = post(100, "a", 0);
+        let b = post(200, "b", 0);
+        for schema_version in [1u32, 2] {
+            let mut blocks = eb2_blocks(&encode(schema_version, std::slice::from_ref(&a)));
+            blocks.extend(eb2_blocks(&encode(schema_version, std::slice::from_ref(&b))));
+            assert_eq!(blocks.len(), 2);
+            blocks.sort_by(|x, y| {
+                blake3::hash(x)
+                    .as_bytes()
+                    .cmp(blake3::hash(y).as_bytes())
+                    .then_with(|| x.cmp(y))
+            });
+            blocks.reverse();
+            let error = freenet_timeline_state_decode(eb2_from_blocks(&blocks))
+                .expect_err("non-canonical block order must be rejected");
+            assert!(
+                error.contains("EB2 blocks are not in canonical order"),
+                "v{schema_version}: {error}"
+            );
+        }
+
+        // Invariant 3 — dead block: 50 large posts (all deleted by authorized
+        // markers with older `created_at`) fill the first block(s) entirely;
+        // that block has no retained winning record left.
+        let mut dead_records = Vec::new();
+        let mut markers = Vec::new();
+        for i in 0..50u64 {
+            let post = post(1000 + i, "Yosia", 4000);
+            let delete_created = 1 + i;
+            let delete_id = canonical_record_id(
+                RecordKind::Delete,
+                &author,
+                "delete",
+                delete_created,
+                &post.id,
+            );
+            let marker = sign(TimelineRecord {
+                id: delete_id,
+                kind: RecordKind::Delete,
+                author: author.clone(),
+                name: "Yosia".to_string(),
+                handle: "@yosia".to_string(),
+                message: "delete".to_string(),
+                created_at: delete_created,
+                parent: Some(post.id.clone()),
+                reply_to_copy: None,
+                comments_enabled: None,
+                extra: None,
+                pubkey: pubkey.clone(),
+                sig: String::new(),
+            });
+            dead_records.push(post);
+            markers.push(marker);
+        }
+        dead_records.extend(markers);
+        for schema_version in [1u32, 2] {
+            let bytes = encode(schema_version, &dead_records);
+            assert!(
+                eb2_blocks(&bytes).len() >= 2,
+                "fixture must spill into >= 2 blocks"
+            );
+            let error = freenet_timeline_state_decode(bytes)
+                .expect_err("dead block must be rejected");
+            assert!(
+                error.contains("EB2 block has no retained winning record left"),
+                "v{schema_version}: {error}"
+            );
+        }
+
+        // Invariant 2 — duplicate slot redundancy budget: 1026 blocks each with
+        // one valid record sharing the SAME id but a different signed `name`
+        // (mutable, excluded from the canonical id) → 1025 duplicate slots >
+        // max(1 unique, MAX_DUPLICATE_RECORD_SLOTS = 1024).
+        let mut variants = Vec::with_capacity(1026);
+        for i in 0..1026u64 {
+            variants.push(post(100, &format!("user{i}"), 0));
+        }
+        for schema_version in [1u32, 2] {
+            let mut blocks = Vec::with_capacity(variants.len());
+            for record in &variants {
+                let mut parts =
+                    eb2_blocks(&encode(schema_version, std::slice::from_ref(record)));
+                assert_eq!(parts.len(), 1);
+                blocks.push(parts.remove(0));
+            }
+            let error = freenet_timeline_state_decode(eb2_canonical_from_blocks(blocks))
+                .expect_err("duplicate slot overflow must be rejected");
+            assert!(
+                error.contains("excessive duplicate record slots in state"),
+                "v{schema_version}: {error}"
+            );
+        }
+
+        // Invariant 4 — pending delete/purge marker cap: 4097 valid delete
+        // markers whose parent id is absent (> MAX_PENDING_MARKERS = 4096).
+        let mut pending = Vec::with_capacity(4097);
+        for i in 0..4097u64 {
+            let created_at = 20_000 + i;
+            let parent = format!("{:064x}", 0xdead_0000_0000u64 + i);
+            let id = canonical_record_id(
+                RecordKind::Delete,
+                &author,
+                "delete",
+                created_at,
+                &parent,
+            );
+            pending.push(sign(TimelineRecord {
+                id,
+                kind: RecordKind::Delete,
+                author: author.clone(),
+                name: "Yosia".to_string(),
+                handle: "@yosia".to_string(),
+                message: "delete".to_string(),
+                created_at,
+                parent: Some(parent),
+                reply_to_copy: None,
+                comments_enabled: None,
+                extra: None,
+                pubkey: pubkey.clone(),
+                sig: String::new(),
+            }));
+        }
+        for schema_version in [1u32, 2] {
+            let bytes = encode(schema_version, &pending);
+            let error = freenet_timeline_state_decode(bytes)
+                .expect_err("pending marker overflow must be rejected");
+            assert!(
+                error.contains("too many pending delete/purge markers"),
+                "v{schema_version}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_state_decode_forward_paths_reject_explicit_null_schema_version() {
+        // An explicit `"schema_version": null` is a PRESENT invalid value and
+        // fails closed; a missing key still reads as the contract default (1).
+        let error = parse_forward_compatible_block(br#"{"schema_version":null,"records":[]}"#)
+            .expect_err("explicit null schema_version must be rejected");
+        assert!(error.contains("unsupported schema_version"), "{error}");
+        assert!(
+            parse_forward_compatible_block(br#"{"records":[]}"#)
+                .expect("missing schema_version reads as 1")
+                .is_empty()
+        );
+        // Board: the command rejects explicit null fail-closed, and the
+        // forward-compatible helper rejects it with the schema-version error.
+        assert!(freenet_timeline_board_state_decode(
+            br#"{"schema_version":null,"chunks":[]}"#.to_vec()
+        )
+        .is_err());
+        let error = parse_board_forward_compatible(
+            br#"{"schema_version":null,"chunks":[]}"#.as_slice(),
+        )
+        .expect_err("explicit null schema_version must be rejected");
+        assert!(error.contains("unsupported schema_version"), "{error}");
+    }
+
+    #[test]
+    fn the_board_state_decode_forward_path_rejects_bad_duplicate_or_cross_day_labels() {
+        let board = |chunks: Vec<&str>| -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "chunks": chunks,
+            }))
+            .expect("board JSON")
+        };
+        // Invalid label format (hour 25).
+        let error = freenet_timeline_board_state_decode(board(vec!["2026-12-26 25:00:00.000"]))
+            .expect_err("invalid chunk label must be rejected");
+        assert!(error.contains("invalid chunk label"), "{error}");
+        // Non-date label.
+        let error = freenet_timeline_board_state_decode(board(vec!["2026-13-01 00:00:00.000"]))
+            .expect_err("invalid calendar date label must be rejected");
+        assert!(error.contains("invalid chunk label"), "{error}");
+        // Duplicate label.
+        let error = freenet_timeline_board_state_decode(board(vec![
+            "2026-12-26 00:00:00.000",
+            "2026-12-26 00:00:00.000",
+        ]))
+        .expect_err("duplicate chunk label must be rejected");
+        assert!(error.contains("duplicate chunk label"), "{error}");
+        // Cross-day labels (must all be on the same day).
+        let error = freenet_timeline_board_state_decode(board(vec![
+            "2026-12-26 00:00:00.000",
+            "2026-12-27 00:00:00.000",
+        ]))
+        .expect_err("cross-day chunk labels must be rejected");
+        assert!(error.contains("chunk labels span more than one day"), "{error}");
+        // Same-day branch-suffix labels are accepted (canonical order kept).
+        let decoded = freenet_timeline_board_state_decode(board(vec![
+            "2026-12-26 00:00:00.000-2",
+            "2026-12-26 00:00:00.000",
+        ]))
+        .expect("same-day branch labels must decode");
+        let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["chunks"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]
