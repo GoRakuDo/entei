@@ -202,13 +202,40 @@ describe('TimelineFeed — first-run gate (desktop Tauri)', () => {
   });
 
   it('keeps the desktop feed usable after onboarding completed', async () => {
-    installTauri({ freenet_identity_status: () => EXISTS });
-    storeLocalPost();
+    // Desktop reads SQLite (the SSOT). Model a database row directly — the
+    // fake runtime must answer the database commands the feed now calls; a
+    // missing command is a read failure (fail-closed error state), not an
+    // empty feed.
+    const postRow = {
+      id: 'local-1',
+      authorHandle: '@yosia',
+      authorName: 'Yosia',
+      authorAvatar: '/avatars/1.webp',
+      content: 'ローカル投稿',
+      createdAt: Date.now(),
+      likes: 0,
+      likedByMe: false,
+      replyCount: 0,
+      parentId: null,
+      authorId: null,
+      wireId: null,
+      commentsEnabled: true,
+    };
+    installTauri({
+      freenet_identity_status: () => EXISTS,
+      'plugin:database|db_get_timeline_posts': (args) =>
+        typeof args.parentId === 'string' ? [] : [postRow],
+      'plugin:database|db_kv_get': () => null,
+      'plugin:database|db_kv_set': () => undefined,
+      'plugin:database|db_migrate_v1': () => undefined,
+      'plugin:database|db_get_profile': () => null,
+      'plugin:database|db_get_wire_id_map': () => [],
+      'plugin:database|db_list_timeline_tombstones': () => [],
+      'plugin:database|db_list_timeline_likes': () => [],
+    });
     const redirect = vi.fn();
     render(<TimelineFeed onRedirectToOnboarding={redirect} />);
 
-    // Desktop reads SQLite (unavailable in the fake runtime → fail-soft to the
-    // localStorage store), so the local post still renders.
     expect(await screen.findByText('ローカル投稿')).toBeTruthy();
     expect(redirect).not.toHaveBeenCalled();
   });
