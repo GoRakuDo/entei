@@ -102,6 +102,13 @@ const AVATAR_FORMATS: [(&str, &str); 3] = [
     ("image/jpeg", "jpg"),
     ("image/webp", "webp"),
 ];
+/// Structured error prefix returned by [`discord_oauth_callback`] when a
+/// callback arrives with no sign-in awaiting it: the OS killed/recreated the
+/// process mid-flow, so the PKCE `verifier` and `state` that the callback would
+/// have to match no longer exist. Continuing would be a CSRF/PKCE violation, so
+/// the callback is refused immediately (never a silent 180 s wait) with a code
+/// the web layer and the trace journal can tell apart from a plain failure.
+pub const OAUTH_SESSION_INTERRUPTED: &str = "OAUTH_SESSION_INTERRUPTED";
 
 /// The signed-in Discord identity handed to the web layer.
 ///
@@ -129,8 +136,13 @@ pub struct DiscordUser {
 pub enum CallbackOutcome {
     /// The user approved the app and Discord handed back an authorization code.
     Code { code: String, state: String },
-    /// The user (or Discord) refused; no code was issued.
-    Denied { error: String },
+    /// The user (or Discord) refused; no code was issued. The `state` is kept so
+    /// the caller can verify it before letting a refusal end the wait — a forged
+    /// `access_denied` with a foreign state must not abort someone's sign-in.
+    Denied {
+        error: String,
+        state: Option<String>,
+    },
 }
 
 /// `BASE64URL(SHA256(verifier))`, unpadded — the PKCE S256 challenge
@@ -469,7 +481,7 @@ pub fn parse_callback_query(query: &str) -> Result<CallbackOutcome, String> {
     // Discord reports a refusal (`access_denied`) as `?error=…&state=…`, so the
     // error branch is checked first: a denied sign-in never carries a code.
     if let Some(error) = error {
-        return Ok(CallbackOutcome::Denied { error });
+        return Ok(CallbackOutcome::Denied { error, state });
     }
 
     match (code, state) {
@@ -594,9 +606,21 @@ fn handle_connection(stream: &mut TcpStream, expected_state: &str) -> Result<Opt
     };
 
     match outcome {
-        CallbackOutcome::Denied { error } => {
-            let _ = write_page(stream, "200 OK", FAILURE_PAGE);
-            Err(format!("Discord refused the sign-in ({error})"))
+        CallbackOutcome::Denied { error, state } => {
+            // A refusal only ends the wait when it carries the state this
+            // sign-in minted: an external `?error=access_denied` probe must not
+            // be able to abort someone's wait.
+            if state
+                .as_deref()
+                .map(|received| verify_state(received, expected_state).is_ok())
+                .unwrap_or(false)
+            {
+                let _ = write_page(stream, "200 OK", FAILURE_PAGE);
+                Err(format!("Discord refused the sign-in ({error})"))
+            } else {
+                let _ = write_page(stream, "400 Bad Request", FAILURE_PAGE);
+                Ok(None)
+            }
         }
         CallbackOutcome::Code { code, state } => {
             // Verified BEFORE the success page is written, so a forged callback
@@ -647,45 +671,115 @@ fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Result<Stri
 /// Pending Android callback slot: Kotlin forwards the callback URL through the
 /// `discord_oauth_callback` command, which sends it into the channel the running
 /// sign-in is waiting on. `None` when no Android sign-in is awaiting.
-static ANDROID_CALLBACK_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>> =
+///
+/// The sender is tagged with the generation of the sign-in that installed it: a
+/// second `discord_oauth_start` replaces the slot, and the older sign-in's drop
+/// guard must not clear the newer slot out from under it.
+type AndroidCallbackSlot = Option<(u64, std::sync::mpsc::Sender<String>)>;
+static ANDROID_CALLBACK_TX: std::sync::Mutex<AndroidCallbackSlot> =
     std::sync::Mutex::new(None);
+
+/// Monotonic id minted per Android sign-in so a slot clear only removes its own
+/// entry. Starts at 1; 0 is never assigned.
+static NEXT_CALLBACK_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 /// Install the channel the Android callback command sends into. Called BEFORE
 /// the authorize URL is opened so the callback can never race the waiter.
-fn install_android_callback() -> Result<std::sync::mpsc::Receiver<String>, String> {
+fn install_android_callback() -> Result<(u64, std::sync::mpsc::Receiver<String>), String> {
+    let generation =
+        NEXT_CALLBACK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let receiver = install_android_callback_into(&ANDROID_CALLBACK_TX, generation)?;
+    Ok((generation, receiver))
+}
+
+/// Split out of [`install_android_callback`] so slot replacement is testable
+/// against a local slot without touching the global one.
+fn install_android_callback_into(
+    slot: &std::sync::Mutex<AndroidCallbackSlot>,
+    generation: u64,
+) -> Result<std::sync::mpsc::Receiver<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut slot = ANDROID_CALLBACK_TX
+    let mut guard = slot
         .lock()
         .map_err(|_| "the Discord callback slot is poisoned".to_string())?;
-    *slot = Some(tx);
+    *guard = Some((generation, tx));
     Ok(rx)
 }
 
-/// Drop the pending Android callback sender once the wait is over.
-fn clear_android_callback() {
-    if let Ok(mut slot) = ANDROID_CALLBACK_TX.lock() {
-        *slot = None;
+/// Clear the slot only when it still belongs to `generation` — a newer sign-in
+/// that replaced the slot keeps its sender.
+fn clear_android_callback_generation(
+    slot: &std::sync::Mutex<AndroidCallbackSlot>,
+    generation: u64,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        if matches!(guard.as_ref(), Some((current, _)) if *current == generation) {
+            *guard = None;
+        }
+    }
+}
+
+/// Drop this sign-in's Android callback sender once the wait is over.
+fn clear_android_callback(generation: u64) {
+    clear_android_callback_generation(&ANDROID_CALLBACK_TX, generation);
+}
+
+/// Clears THIS sign-in's Android callback slot entry when the sign-in ends,
+/// however it ends — success, timeout, a failed browser launch, or a cancelled
+/// task — so a late or duplicate callback can never be delivered to a stale
+/// channel. A newer sign-in that already replaced the slot is left untouched.
+struct AndroidCallbackGuard {
+    generation: u64,
+}
+
+impl Drop for AndroidCallbackGuard {
+    fn drop(&mut self) {
+        clear_android_callback(self.generation);
+    }
+}
+
+/// Route one Android callback URL to the waiting sign-in.
+///
+/// Split out of [`discord_oauth_callback`] so the no-waiter and duplicate-event
+/// paths are directly unit-testable without touching the global slot. A
+/// callback that has nobody to arrive at (cold-start process killed mid sign-in,
+/// or a duplicate arriving after the sign-in already finished) is refused with
+/// [`OAUTH_SESSION_INTERRUPTED`] instead of a generic message.
+fn deliver_android_callback(
+    sender: Option<std::sync::mpsc::Sender<String>>,
+    url: &str,
+) -> Result<(), String> {
+    match sender {
+        Some(tx) => tx.send(url.to_string()).map_err(|_| {
+            format!(
+                "{OAUTH_SESSION_INTERRUPTED}: the Discord sign-in already ended before the callback arrived"
+            )
+        }),
+        None => Err(format!(
+            "{OAUTH_SESSION_INTERRUPTED}: the Discord sign-in was interrupted; reopen Entei and try again"
+        )),
     }
 }
 
 /// Forward one Android callback URL to the running sign-in.
 ///
-/// The web layer calls this from the Tauri plugin event the Kotlin `onNewIntent`
-/// handler fires. The URL carries the short-lived `code` (and `state`), so this
-/// command never writes it to the trace journal; validation happens where the
-/// sign-in awaits (state check + PKCE).
+/// The web layer calls this from the Tauri plugin event the Kotlin
+/// `onNewIntent` / cold-start handler fires. The URL carries the short-lived
+/// `code` (and `state`), so this command never writes it to the trace journal;
+/// validation happens where the sign-in awaits (state check + PKCE).
+///
+/// A callback with no awaiting sign-in (the OS killed the process during the
+/// browser approval, so the PKCE verifier/state are gone) is refused immediately
+/// with [`OAUTH_SESSION_INTERRUPTED`]; the token exchange never runs.
 #[tauri::command]
 pub fn discord_oauth_callback(url: String) -> Result<(), String> {
     let sender = ANDROID_CALLBACK_TX
         .lock()
         .map_err(|_| "the Discord callback slot is poisoned".to_string())?
-        .clone();
-    match sender {
-        Some(tx) => tx
-            .send(url)
-            .map_err(|_| "the Discord sign-in is no longer waiting".to_string()),
-        None => Err("no Discord sign-in is waiting for a callback".to_string()),
-    }
+        .as_ref()
+        .map(|(_, tx)| tx.clone());
+    deliver_android_callback(sender, &url)
 }
 
 /// Wait for the Android callback URL, with the same hard deadline as the
@@ -706,8 +800,16 @@ fn wait_for_android_callback(
         }
         match receiver.recv_timeout(remaining) {
             Ok(url) => match parse_callback_url(&url) {
-                Ok(CallbackOutcome::Denied { error }) => {
-                    return Err(format!("Discord refused the sign-in ({error})"));
+                Ok(CallbackOutcome::Denied { error, state }) => {
+                    // Only a refusal that carries our own state ends the wait; a
+                    // forged `access_denied` with a foreign state is ignored.
+                    if state
+                        .as_deref()
+                        .map(|received| verify_state(received, expected_state).is_ok())
+                        .unwrap_or(false)
+                    {
+                        return Err(format!("Discord refused the sign-in ({error})"));
+                    }
                 }
                 Ok(CallbackOutcome::Code { code, state }) => {
                     if verify_state(&state, expected_state).is_ok() {
@@ -897,18 +999,25 @@ async fn run(app: &AppHandle) -> Result<DiscordUser, String> {
     } else {
         None
     };
+    // Clears THIS sign-in's Android slot entry on every exit path (failed
+    // browser launch, join error, cancellation) — and only its own generation,
+    // so a newer sign-in's slot is never wiped.
+    let _android_callback_guard = android_receiver
+        .as_ref()
+        .map(|(generation, _)| AndroidCallbackGuard {
+            generation: *generation,
+        });
+
     open_authorize_url(app, &url).await?;
 
     // The blocking half (serve the redirect) runs on the blocking pool: a 180 s
     // accept loop must never occupy an async worker.
-    let outcome = if let Some(receiver) = android_receiver {
-        let result = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let outcome = if let Some((_, receiver)) = android_receiver {
+        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
             wait_for_android_callback(receiver, &expected_state, CALLBACK_TIMEOUT)
         })
         .await
-        .map_err(|error| format!("the Discord sign-in task failed: {error}"))?;
-        clear_android_callback();
-        result
+        .map_err(|error| format!("the Discord sign-in task failed: {error}"))?
     } else {
         tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
             wait_for_callback(listener.expect("desktop listener"), &expected_state)
@@ -1036,6 +1145,7 @@ mod tests {
             outcome,
             CallbackOutcome::Denied {
                 error: "access_denied".to_string(),
+                state: Some("xyz".to_string()),
             }
         );
     }
@@ -1251,12 +1361,13 @@ mod tests {
             parse_callback_url("entei://oauth/callback?code=abc123&state=xyz")
                 .expect("fallback callback parsed");
         assert_eq!(fallback, https);
-        // A refusal on either shape is still a refusal.
+        // A refusal on either shape is still a refusal (keeping its state).
         assert_eq!(
             parse_callback_url("entei://oauth/callback?error=access_denied&state=xyz")
                 .expect("fallback denial parsed"),
             CallbackOutcome::Denied {
                 error: "access_denied".to_string(),
+                state: Some("xyz".to_string()),
             }
         );
     }
@@ -1303,6 +1414,12 @@ mod tests {
         // genuine one after it still completes.
         tx.send("https://entei.gorakudo.org/oauth/callback?foo=1".to_string())
             .expect("send malformed callback");
+        // A forged refusal with a foreign state must not end the wait either.
+        tx.send(
+            "https://entei.gorakudo.org/oauth/callback?error=access_denied&state=other-state"
+                .to_string(),
+        )
+        .expect("send forged refusal");
         tx.send(
             "entei://oauth/callback?code=genuine&state=minted-state".to_string(),
         )
@@ -1437,5 +1554,74 @@ mod tests {
         let response = request(addr, "/callback?code=late&state=minted-state");
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert_eq!(handle.join().expect("server thread"), Ok("late".to_string()));
+    }
+
+    #[test]
+    fn a_previous_session_guard_does_not_clear_the_newer_slot() {
+        let slot: std::sync::Mutex<AndroidCallbackSlot> = std::sync::Mutex::new(None);
+        let _rx_a = install_android_callback_into(&slot, 1).expect("install A");
+        let rx_b = install_android_callback_into(&slot, 2).expect("install B");
+
+        // Session A finishes (or is cancelled) after B already replaced the slot.
+        clear_android_callback_generation(&slot, 1);
+
+        // B's slot must still be alive and reachable.
+        let sender = slot
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .map(|(_, tx)| tx.clone());
+        let url = "https://entei.gorakudo.org/oauth/callback?code=b&state=s";
+        deliver_android_callback(sender, url).expect("deliver to B");
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(1)).expect("B receives"),
+            url
+        );
+
+        // Clearing B's own generation removes it.
+        clear_android_callback_generation(&slot, 2);
+        assert!(slot.lock().expect("slot").is_none());
+    }
+
+    #[test]
+    fn a_callback_with_no_waiting_sign_in_reports_the_interrupted_code() {
+        // Cold start after the OS killed Entei: the PKCE verifier/state are gone,
+        // so the callback must be refused immediately with the structured code.
+        let error = deliver_android_callback(
+            None,
+            "https://entei.gorakudo.org/oauth/callback?code=c&state=s",
+        )
+        .expect_err("no waiter must be refused");
+        assert!(
+            error.starts_with(&format!("{OAUTH_SESSION_INTERRUPTED}:")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_callback_is_delivered_to_a_waiting_sign_in() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = "https://entei.gorakudo.org/oauth/callback?code=c&state=s";
+        assert!(deliver_android_callback(Some(tx), url).is_ok());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).expect("callback url"),
+            url
+        );
+    }
+
+    #[test]
+    fn a_duplicate_callback_after_the_sign_in_ended_is_interrupted_not_a_panic() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // The waiting sign-in already returned and dropped its receiver.
+        drop(rx);
+        let error = deliver_android_callback(
+            Some(tx),
+            "https://entei.gorakudo.org/oauth/callback?code=c&state=s",
+        )
+        .expect_err("a duplicate must be refused");
+        assert!(
+            error.starts_with(&format!("{OAUTH_SESSION_INTERRUPTED}:")),
+            "unexpected error: {error}"
+        );
     }
 }

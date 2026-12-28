@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.SystemClock
 import android.view.View
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
@@ -65,6 +66,24 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      * call can never keep the process alive.
      */
     private var work: ExecutorService = newWorker()
+
+    /** Guards [pendingOAuthCallback]. */
+    private val oauthCallbackLock = Any()
+
+    /** OAuth callback URL captured before the web listener could receive it. */
+    private data class PendingOAuthCallback(val url: String, val capturedAtMs: Long)
+
+    /**
+     * OAuth callback URL captured before the web listener could receive it.
+     *
+     * On a cold start (the OS killed Entei while the browser was approving) the
+     * App Link only reaches `onCreate`; `onNewIntent` is never called and
+     * `trigger` would drop the event because no listener exists yet. The URL is
+     * buffered here instead and flushed as soon as the listener registers; an
+     * entry older than [OAUTH_PENDING_TTL_MS] is discarded instead of being
+     * delivered hours later.
+     */
+    private var pendingOAuthCallback: PendingOAuthCallback? = null
 
     private fun newWorker(): ExecutorService =
         Executors.newSingleThreadExecutor { task ->
@@ -131,6 +150,19 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         super.load(webView)
         webView.overScrollMode = View.OVER_SCROLL_NEVER
+        // Cold start: the App Link that launched Entei arrives only on the
+        // activity's launch intent, never through onNewIntent. Read and mark
+        // the launch intent on the UI thread so it cannot race the activity.
+        activity.runOnUiThread {
+            takeOAuthCallbackUrl(activity.intent)?.let { url ->
+                synchronized(oauthCallbackLock) {
+                    pendingOAuthCallback = PendingOAuthCallback(
+                        url,
+                        SystemClock.elapsedRealtime(),
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -166,10 +198,58 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val data = intent.data ?: return
-        if (!isOAuthCallbackUri(data)) return
+        val url = takeOAuthCallbackUrl(intent) ?: return
+        synchronized(oauthCallbackLock) {
+            pendingOAuthCallback = PendingOAuthCallback(url, SystemClock.elapsedRealtime())
+        }
+        flushPendingOAuthCallback()
+    }
+
+    /**
+     * Deliver a buffered OAuth callback as soon as the web layer attaches the
+     * `discord-oauth-callback` listener. `trigger` silently drops events when no
+     * listener is registered, so a cold-start callback captured in [load] waits
+     * here instead of disappearing.
+     */
+    @Command
+    override fun registerListener(invoke: Invoke) {
+        super.registerListener(invoke)
+        activity.runOnUiThread { flushPendingOAuthCallback() }
+    }
+
+    /**
+     * Read the OAuth callback URL out of [intent] and mark it consumed, so the
+     * same Intent (restored after a rotation or activity recreation) is never
+     * delivered twice.
+     */
+    private fun takeOAuthCallbackUrl(intent: Intent?): String? {
+        val data = intent?.data ?: return null
+        if (!isOAuthCallbackUri(data)) return null
+        if (intent.getBooleanExtra(OAUTH_CALLBACK_CONSUMED_EXTRA, false)) return null
+        intent.putExtra(OAUTH_CALLBACK_CONSUMED_EXTRA, true)
+        return data.toString()
+    }
+
+    /**
+     * Send the buffered callback URL once the web layer has a listener.
+     *
+     * Listener check, TTL check and buffer take happen in one locked section:
+     * an unregistered listener leaves the buffer intact, and a stale entry
+     * (older than [OAUTH_PENDING_TTL_MS]) is discarded rather than delivered.
+     */
+    private fun flushPendingOAuthCallback() {
+        val url = synchronized(oauthCallbackLock) {
+            if (!hasListener(OAUTH_CALLBACK_EVENT)) return
+            val pending = pendingOAuthCallback ?: return
+            if (SystemClock.elapsedRealtime() - pending.capturedAtMs >= OAUTH_PENDING_TTL_MS) {
+                pendingOAuthCallback = null
+                return
+            }
+            pendingOAuthCallback = null
+            pending.url
+        }
         val payload = JSObject()
-        payload.put("url", data.toString())
+        payload.put("url", url)
         trigger(OAUTH_CALLBACK_EVENT, payload)
     }
 
@@ -861,6 +941,13 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
 
         /** Path shared by both OAuth callback shapes. */
         const val OAUTH_CALLBACK_PATH = "/callback"
+
+        /** Intent extra marking an OAuth callback intent as already consumed. */
+        const val OAUTH_CALLBACK_CONSUMED_EXTRA =
+            "org.gorakudo.entei.modules.ankidroid.OAUTH_CALLBACK_CONSUMED"
+
+        /** How long a buffered cold-start callback stays deliverable (3 minutes). */
+        const val OAUTH_PENDING_TTL_MS = 180_000L
     }
 }
 
