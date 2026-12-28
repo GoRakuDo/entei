@@ -220,6 +220,7 @@ describe('hybrid store selection', () => {
         if (args?.key === 'timeline:likedIds') return JSON.stringify(['seed-1']);
         return null;
       }
+      if (command === `${DB}db_list_timeline_likes`) return [];
       if (command === `${DB}db_get_timeline_posts`) {
         return args?.parentId ? [replyRow] : [topRow];
       }
@@ -235,6 +236,7 @@ describe('hybrid store selection', () => {
       avatar: '/avatars/3.webp',
       message: 'top',
       createdAt: 200,
+      commentsEnabled: true,
     });
     expect(state.comments).toHaveLength(1);
     expect(state.comments[0]).toMatchObject({ id: 'post_2', postId: 'post_1', text: 'reply' });

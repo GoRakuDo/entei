@@ -26,7 +26,23 @@ mock.module('@/features/player/tauri-bridge', () => ({
     if (state.fail) throw new Error('sqlite busy');
     return state.kv.get(key) ?? null;
   },
-  dbKvSet: async () => true,
+  dbKvSet: async () => {
+    if (state.fail) throw new Error('sqlite busy');
+  },
+  dbDeleteTimelineEntry: async () => {
+    throw new Error('not used');
+  },
+  dbRollbackTombstone: async () => false,
+  dbListTimelineTombstones: async () => [],
+  dbGetWireIdMap: async () => [],
+  dbUpsertWireIdMap: async () => ({}),
+  dbListTimelineLikes: async () => [],
+  dbUpsertTimelineLike: async () => ({}),
+  dbOutboxEnqueue: async () => ({}),
+  dbOutboxList: async () => [],
+  dbOutboxUpdateState: async () => ({}),
+  dbOutboxRemove: async () => false,
+  dbOutboxCancelByTarget: async () => 0,
 }));
 
 mock.module('@/features/database/migration', () => ({
@@ -69,7 +85,7 @@ describe('loadTimelineState failure handling', () => {
   it('reports ok:false/null on a SQLite read failure instead of empty state', async () => {
     state.fail = true;
     const result = await loadTimelineStateResult();
-    expect(result).toEqual({ ok: false, state: null });
+    expect(result).toEqual({ ok: false, state: null, error: 'sqlite busy' });
     expect(isTimelineReadFailed()).toBe(true);
   });
 
@@ -82,7 +98,7 @@ describe('loadTimelineState failure handling', () => {
 
     state.fail = true;
     const failed = await loadTimelineStateResult();
-    expect(failed).toEqual({ ok: false, state: null });
+    expect(failed).toEqual({ ok: false, state: null, error: 'sqlite busy' });
     expect(isTimelineReadFailed()).toBe(true);
 
     // Existing contract still returns a TimelineState; it must be the last

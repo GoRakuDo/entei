@@ -113,10 +113,19 @@ function timelinePostToDb(post: TimelinePost): DbTimelinePost {
     likedByMe: false,
     replyCount: 0,
     parentId: null,
+    authorId: post.authorId ?? null,
+    wireId: post.wireId ?? null,
+    commentsEnabled: post.commentsEnabled ?? true,
   };
 }
 
-/** A stored reply becomes a `timeline_posts` row carrying its parent id. */
+/**
+ * A stored reply becomes a `timeline_posts` row carrying its parent id.
+ *
+ * `parentId` may be a remote canonical id with no local `timeline_posts` row:
+ * Wave 1E dropped the `parent_id` foreign key precisely so these replies import
+ * without being skipped or failing the batch.
+ */
 function commentToDb(comment: TimelineComment): DbTimelinePost {
   return {
     id: comment.id,
@@ -129,6 +138,9 @@ function commentToDb(comment: TimelineComment): DbTimelinePost {
     likedByMe: false,
     replyCount: 0,
     parentId: comment.postId,
+    authorId: comment.authorId ?? null,
+    wireId: comment.wireId ?? null,
+    commentsEnabled: true,
   };
 }
 
@@ -204,12 +216,23 @@ async function gatherAndImport(): Promise<boolean> {
   const posts: DbTimelinePost[] = [];
   const kv: Array<{ key: string; value: string }> = [];
   if (timeline) {
+    // `timeline_posts.wire_id` has a UNIQUE index; a duplicate wire id in the
+    // legacy localStorage data would abort the whole batch transaction. Keep
+    // the first occurrence (first-wins) and skip later duplicates.
+    const seenWireIds = new Set<string>();
+    const addPost = (row: DbTimelinePost): void => {
+      if (typeof row.wireId === 'string' && row.wireId.length > 0) {
+        if (seenWireIds.has(row.wireId)) return;
+        seenWireIds.add(row.wireId);
+      }
+      posts.push(row);
+    };
     for (const post of timeline.posts ?? []) {
-      if (typeof post?.id === 'string') posts.push(timelinePostToDb(post));
+      if (typeof post?.id === 'string') addPost(timelinePostToDb(post));
     }
     for (const comment of timeline.comments ?? []) {
       if (typeof comment?.id === 'string' && typeof comment?.postId === 'string') {
-        posts.push(commentToDb(comment));
+        addPost(commentToDb(comment));
       }
     }
     if (Array.isArray(timeline.likedIds)) {

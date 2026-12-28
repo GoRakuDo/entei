@@ -2750,6 +2750,10 @@ export interface DbTimelinePost {
   likedByMe: boolean;
   replyCount: number;
   parentId: string | null;
+  authorId?: string | null;
+  wireId?: string | null;
+  commentsEnabled?: boolean;
+  deletedAt?: number | null;
 }
 
 /** Input for `dbCreateTimelinePost` (the Rust side owns `id` / counters). */
@@ -2760,6 +2764,9 @@ export interface DbTimelinePostInput {
   content: string;
   createdAt: number;
   parentId: string | null;
+  authorId?: string | null;
+  wireId?: string | null;
+  commentsEnabled?: boolean;
 }
 
 /** Mirror of the plugin's `WatchHistoryItem` / `WatchHistoryInput`. */
@@ -2833,6 +2840,54 @@ export interface DbUserProfile {
   displayName: string;
   bio: string | null;
   avatarUrl: string | null;
+  updatedAt: number;
+  revision?: number;
+  authorId?: string | null;
+}
+
+/** Delivery states stored in `timeline_outbox.state`. */
+export type DbOutboxState =
+  | 'pending'
+  | 'sent'
+  | 'stored'
+  | 'failed_permanent';
+
+/** Mirror of the plugin's `OutboxRow` (serde camelCase). */
+export interface DbOutboxRow {
+  recordId: string;
+  wireId: string | null;
+  kind: string;
+  authorId: string;
+  targetDay: string;
+  payloadJson: string;
+  state: DbOutboxState;
+  attempts: number;
+  lastError: string | null;
+  nextRetryAt: number;
+  createdAt: number;
+}
+
+/** Mirror of the plugin's `TimelineTombstoneRow` (serde camelCase). */
+export interface DbTimelineTombstoneRow {
+  recordId: string;
+  wireId: string | null;
+  authorId: string;
+  deletedAt: number;
+  published: boolean;
+}
+
+/** Mirror of the plugin's `TimelineLikeRow` (serde camelCase). */
+export interface DbTimelineLikeRow {
+  targetWireId: string;
+  authorId: string;
+  createdAt: number;
+}
+
+/** Mirror of the plugin's `WireIdMapRow` (serde camelCase). */
+export interface DbWireIdMapRow {
+  localId: string;
+  wireId: string;
+  authorId: string | null;
   updatedAt: number;
 }
 
@@ -2911,15 +2966,42 @@ async function invokeDatabaseCommand<T>(
   return (await tracedInvoke(`plugin:database|${command}`, args)) as T;
 }
 
+/**
+ * Build an args object dropping `undefined` entries only. Tauri passes command
+ * arguments verbatim: unknown keys are ignored and a missing `Option<T>` is
+ * read as `None`, so callers must supply the exact camelCase Rust parameter
+ * names (a snake_case key silently becomes `None`).
+ */
+function withDefinedArgs(
+  entries: ReadonlyArray<readonly [string, unknown]>,
+): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    if (value !== undefined) args[key] = value;
+  }
+  return args;
+}
+
 /** List top-level posts (newest first) or, with `parentId`, that post's replies. */
 export function dbGetTimelinePosts(
-  opts: { limit?: number; offset?: number; parentId?: string | null } = {},
+  opts: {
+    limit?: number;
+    offset?: number;
+    parentId?: string | null;
+    beforeCreatedAt?: number;
+    beforeId?: string;
+  } = {},
 ): Promise<DbTimelinePost[]> {
-  const args: Record<string, unknown> = {};
-  if (opts.limit !== undefined) args.limit = opts.limit;
-  if (opts.offset !== undefined) args.offset = opts.offset;
-  if (opts.parentId != null) args.parentId = opts.parentId;
-  return invokeDatabaseCommand<DbTimelinePost[]>('db_get_timeline_posts', args);
+  return invokeDatabaseCommand<DbTimelinePost[]>(
+    'db_get_timeline_posts',
+    withDefinedArgs([
+      ['limit', opts.limit],
+      ['offset', opts.offset],
+      ['parentId', opts.parentId ?? undefined],
+      ['beforeCreatedAt', opts.beforeCreatedAt],
+      ['beforeId', opts.beforeId],
+    ]),
+  );
 }
 
 /** Create a post or reply; the plugin generates and returns the row with its id. */
@@ -2997,8 +3079,17 @@ export function dbGetProfile(): Promise<DbUserProfile | null> {
 /** Upsert the single-user profile row. */
 export function dbUpsertProfile(
   profile: DbUserProfileInput,
+  allowEmptyOverwrite?: boolean,
+  authorId?: string,
 ): Promise<DbUserProfile> {
-  return invokeDatabaseCommand<DbUserProfile>('db_upsert_profile', { profile });
+  return invokeDatabaseCommand<DbUserProfile>(
+    'db_upsert_profile',
+    withDefinedArgs([
+      ['profile', profile],
+      ['allowEmptyOverwrite', allowEmptyOverwrite],
+      ['authorId', authorId],
+    ]),
+  );
 }
 
 /** Read one key from the generic key/value store (null when absent). */
@@ -3047,6 +3138,205 @@ export function dbGetFreenetProfileAvatars(
 /** One-shot batch import of the browser-exported data (single transaction). */
 export function dbMigrateV1(payload: DbMigrationPayloadV1): Promise<void> {
   return invokeDatabaseCommand<void>('db_migrate_v1', { payload });
+}
+
+/* --- Send queue (`timeline_outbox`) --------------------------------------- */
+
+/** Enqueue one outbound record idempotently (same semantics as `outbox_enqueue`). */
+export function dbOutboxEnqueue(input: {
+  recordId: string;
+  wireId?: string | null;
+  kind: string;
+  authorId: string;
+  targetDay: string;
+  payloadJson: string;
+  createdAt?: number;
+}): Promise<DbOutboxRow> {
+  return invokeDatabaseCommand<DbOutboxRow>(
+    'db_outbox_enqueue',
+    withDefinedArgs([
+      ['recordId', input.recordId],
+      ['wireId', input.wireId],
+      ['kind', input.kind],
+      ['authorId', input.authorId],
+      ['targetDay', input.targetDay],
+      ['payloadJson', input.payloadJson],
+      ['createdAt', input.createdAt],
+    ]),
+  );
+}
+
+/** List outbox rows in queue order (oldest first). */
+export function dbOutboxList(
+  opts: {
+    authorId?: string;
+    includeFailedPermanent?: boolean;
+    dueBefore?: number;
+    limit?: number;
+  } = {},
+): Promise<DbOutboxRow[]> {
+  return invokeDatabaseCommand<DbOutboxRow[]>(
+    'db_outbox_list',
+    withDefinedArgs([
+      ['authorId', opts.authorId],
+      ['includeFailedPermanent', opts.includeFailedPermanent],
+      ['dueBefore', opts.dueBefore],
+      ['limit', opts.limit],
+    ]),
+  );
+}
+
+/** Update one outbox row's delivery state. */
+export function dbOutboxUpdateState(input: {
+  recordId: string;
+  state: DbOutboxState;
+  attempts: number;
+  lastError?: string | null;
+  nextRetryAt: number;
+}): Promise<DbOutboxRow> {
+  return invokeDatabaseCommand<DbOutboxRow>(
+    'db_outbox_update_state',
+    withDefinedArgs([
+      ['recordId', input.recordId],
+      ['state', input.state],
+      ['attempts', input.attempts],
+      ['lastError', input.lastError],
+      ['nextRetryAt', input.nextRetryAt],
+    ]),
+  );
+}
+
+/** Remove one outbox row; resolves `true` when a row was deleted. */
+export function dbOutboxRemove(recordId: string): Promise<boolean> {
+  return invokeDatabaseCommand<boolean>('db_outbox_remove', { recordId });
+}
+
+/** Cancel every unsent outbox row targeting `targetId` (record id or wire id). */
+export function dbOutboxCancelByTarget(
+  targetId: string,
+  kinds?: string[],
+): Promise<number> {
+  return invokeDatabaseCommand<number>(
+    'db_outbox_cancel_by_target',
+    withDefinedArgs([
+      ['targetId', targetId],
+      ['kinds', kinds],
+    ]),
+  );
+}
+
+/* --- Delete ledger (`timeline_tombstones`) -------------------------------- */
+
+/** Atomically soft-delete a post/reply, write a tombstone, cancel unsent outbox. */
+export function dbDeleteTimelineEntry(input: {
+  recordId: string;
+  wireId?: string | null;
+  authorId: string;
+  deletedAt?: number;
+}): Promise<DbTimelineTombstoneRow> {
+  return invokeDatabaseCommand<DbTimelineTombstoneRow>(
+    'db_delete_timeline_entry',
+    withDefinedArgs([
+      ['recordId', input.recordId],
+      ['wireId', input.wireId],
+      ['authorId', input.authorId],
+      ['deletedAt', input.deletedAt],
+    ]),
+  );
+}
+
+/** Mark a tombstone as published to the network. */
+export function dbMarkTombstonePublished(
+  recordId: string,
+): Promise<DbTimelineTombstoneRow> {
+  return invokeDatabaseCommand<DbTimelineTombstoneRow>(
+    'db_mark_tombstone_published',
+    { recordId },
+  );
+}
+
+/** Roll back an unpublished tombstone owned by `authorId` (restores the row). */
+export function dbRollbackTombstone(
+  recordId: string,
+  authorId: string,
+): Promise<boolean> {
+  return invokeDatabaseCommand<boolean>('db_rollback_tombstone', {
+    recordId,
+    authorId,
+  });
+}
+
+/** List tombstones (newest deletion first), optionally filtered by author. */
+export function dbListTimelineTombstones(
+  authorId?: string | null,
+): Promise<DbTimelineTombstoneRow[]> {
+  return invokeDatabaseCommand<DbTimelineTombstoneRow[]>(
+    'db_list_timeline_tombstones',
+    withDefinedArgs([['authorId', authorId ?? undefined]]),
+  );
+}
+
+/* --- Normalized likes (`timeline_likes`) ---------------------------------- */
+
+/** Idempotent like insert (re-liking never overwrites the original `createdAt`). */
+export function dbUpsertTimelineLike(input: {
+  targetWireId: string;
+  authorId: string;
+  createdAt?: number;
+}): Promise<DbTimelineLikeRow> {
+  return invokeDatabaseCommand<DbTimelineLikeRow>(
+    'db_upsert_timeline_like',
+    withDefinedArgs([
+      ['targetWireId', input.targetWireId],
+      ['authorId', input.authorId],
+      ['createdAt', input.createdAt],
+    ]),
+  );
+}
+
+/** List normalized likes, optionally filtered by author and/or target wire ids. */
+export function dbListTimelineLikes(
+  opts: { authorId?: string; targetWireIds?: readonly string[] } = {},
+): Promise<DbTimelineLikeRow[]> {
+  // De-duplicate the id filter before it crosses IPC: a long feed page repeats
+  // ids and would otherwise waste bind slots (SQLite caps parameters at 999).
+  const targetWireIds =
+    opts.targetWireIds === undefined
+      ? undefined
+      : Array.from(new Set(opts.targetWireIds));
+  return invokeDatabaseCommand<DbTimelineLikeRow[]>(
+    'db_list_timeline_likes',
+    withDefinedArgs([
+      ['authorId', opts.authorId],
+      ['targetWireIds', targetWireIds],
+    ]),
+  );
+}
+
+/* --- Local id ↔ wire id map (`wire_id_map`) ------------------------------- */
+
+/** List the local-id ↔ wire-id correspondence table, most recently updated first. */
+export function dbGetWireIdMap(limit?: number): Promise<DbWireIdMapRow[]> {
+  return invokeDatabaseCommand<DbWireIdMapRow[]>(
+    'db_get_wire_id_map',
+    withDefinedArgs([['limit', limit]]),
+  );
+}
+
+/** Upsert one local-id ↔ wire-id mapping. */
+export function dbUpsertWireIdMap(
+  localId: string,
+  wireId: string,
+  authorId?: string | null,
+): Promise<DbWireIdMapRow> {
+  return invokeDatabaseCommand<DbWireIdMapRow>(
+    'db_upsert_wire_id_map',
+    withDefinedArgs([
+      ['localId', localId],
+      ['wireId', wireId],
+      ['authorId', authorId ?? undefined],
+    ]),
+  );
 }
 
 /**

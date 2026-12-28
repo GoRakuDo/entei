@@ -21,7 +21,23 @@ import {
   dbCreateTimelinePost,
   dbKvGet,
   dbKvSet,
+  dbDeleteTimelineEntry,
+  dbRollbackTombstone,
+  dbListTimelineTombstones,
+  dbGetWireIdMap,
+  dbUpsertWireIdMap,
+  dbListTimelineLikes,
+  dbUpsertTimelineLike,
+  dbOutboxEnqueue,
+  dbOutboxList,
+  dbOutboxUpdateState,
+  dbOutboxRemove,
+  dbOutboxCancelByTarget,
   type DbTimelinePost,
+  type DbTimelineTombstoneRow,
+  type DbTimelineLikeRow,
+  type DbOutboxRow,
+  type DbOutboxState,
 } from '@/features/player/tauri-bridge';
 import { ensureDatabaseMigrated } from '@/features/database/migration';
 import { FREENET_MAX_MESSAGE_BYTES, truncateUtf8 } from './freenet-limits';
@@ -142,6 +158,11 @@ export interface TimelinePost {
    * Absent for top-level posts and for local-only rows.
    */
   parentId?: string;
+  /**
+   * Canonical wire id bound to this local post once it was signed for the v3
+   * contract. Absent until the record is published.
+   */
+  wireId?: string;
   /**
    * Per-post comment opt-in carried from the wire (`comments_enabled`).
    * Absent = false (old local rows and pre-flag posts).
@@ -409,6 +430,7 @@ function parseTimelineState(value: unknown): TimelineState | null {
   const posts = state.posts.filter(isTimelinePost).map((post) => {
     const raw = post as unknown as Record<string, unknown>;
     const authorId = optionalStringField(raw, 'authorId');
+    const wireId = optionalStringField(raw, 'wireId');
     const parentId = optionalStringField(raw, 'parentId');
     const commentsEnabled =
       typeof raw.commentsEnabled === 'boolean' ? raw.commentsEnabled : undefined;
@@ -423,6 +445,7 @@ function parseTimelineState(value: unknown): TimelineState | null {
       message: clampTimelineMessage(post.message),
       createdAt: post.createdAt,
       ...(authorId !== undefined ? { authorId } : {}),
+      ...(wireId !== undefined ? { wireId } : {}),
       ...(parentId !== undefined ? { parentId } : {}),
       ...(commentsEnabled !== undefined ? { commentsEnabled } : {}),
       ...(sig !== undefined ? { sig } : {}),
@@ -545,6 +568,7 @@ export function isTimelineReadFailed(): boolean {
 /** Marker for tests: reset the desktop read-failure latch. */
 export function resetTimelineReadFailedForTest(): void {
   timelineReadFailed = false;
+  likedIdsCorrupt = false;
   lastGoodDesktopState = null;
 }
 
@@ -786,18 +810,55 @@ export function readCanonicalIdMap(): Record<string, string> {
   }
 }
 
+/**
+ * Load the local-id → canonical-post-id map across both stores (SQLite
+ * `wire_id_map` wins over localStorage). On Tauri the SQLite table is the
+ * durable copy, so a cleared localStorage still restores every mapping; in the
+ * browser / if SQLite is unavailable the localStorage map is returned. The
+ * Rust `get_wire_id_map` command caps its reply at 1000 rows, so we request
+ * that upper bound explicitly instead of the 100-row default.
+ */
+export async function loadCanonicalIdMap(): Promise<Record<string, string>> {
+  const local = readCanonicalIdMap();
+  if (!isTauri()) return local;
+  try {
+    const rows = await dbGetWireIdMap(1000);
+    const merged: Record<string, string> = { ...local };
+    for (const row of rows) {
+      if (row.localId.length > 0 && row.wireId.length > 0) {
+        merged[row.localId] = row.wireId;
+      }
+    }
+    return merged;
+  } catch {
+    return local;
+  }
+}
+
 /** Persist one local-id → canonical-post-id mapping (fail-soft). */
-export function rememberCanonicalId(localId: string, canonicalId: string): void {
+export function rememberCanonicalId(
+  localId: string,
+  canonicalId: string,
+  authorId?: string,
+): void {
   if (localId.length === 0 || canonicalId.length === 0 || localId === canonicalId) {
     return;
   }
   try {
     const current = readCanonicalIdMap();
-    if (current[localId] === canonicalId) return;
-    current[localId] = canonicalId;
-    localStorage.setItem(CANONICAL_ID_MAP_KEY, JSON.stringify(current));
+    if (current[localId] !== canonicalId) {
+      current[localId] = canonicalId;
+      localStorage.setItem(CANONICAL_ID_MAP_KEY, JSON.stringify(current));
+    }
   } catch {
     // Storage unavailable/full: the mapping is only an optimisation.
+  }
+  if (isTauri()) {
+    void Promise.resolve()
+      .then(() => dbUpsertWireIdMap(localId, canonicalId, authorId))
+      .catch(() => {
+        // SQLite unavailable: localStorage still carries the mapping.
+      });
   }
 }
 
@@ -843,6 +904,94 @@ export function writeDeletedTimelineIds(ids: readonly string[]): void {
 }
 
 /**
+ * Read the device deleted ids, merging the SQLite `timeline_tombstones` ledger
+ * with the localStorage fallback. SQLite is authoritative and comes first;
+ * localStorage-only ids (older browsers / pre-migration rows) are appended so
+ * no tombstone is lost. On Tauri a SQLite read failure rejects so the caller
+ * can fail closed rather than treating the ledger as empty.
+ */
+export async function loadDeletedTimelineIds(): Promise<string[]> {
+  const local = readDeletedTimelineIds();
+  if (!isTauri()) return local;
+  const rows = await dbListTimelineTombstones();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string | null | undefined): void => {
+    if (typeof id === 'string' && id.length > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  };
+  for (const row of rows) {
+    push(row.recordId);
+    push(row.wireId);
+  }
+  for (const id of local) push(id);
+  return out;
+}
+
+/**
+ * Delete one local post or reply in SQLite (soft-delete + tombstone + cancel
+ * unsent outbox rows in one transaction) and mirror the tombstone ids into the
+ * localStorage list so the existing UI filter keeps hiding the row. Rejects on
+ * a SQLite failure so the caller can roll back instead of faking success.
+ */
+export async function deleteLocalTimelineEntry(input: {
+  recordId: string;
+  wireId?: string | null;
+  authorId: string;
+  deletedAt?: number;
+}): Promise<DbTimelineTombstoneRow> {
+  if (!isTauri()) throw new Error('tauri runtime unavailable');
+  const row = await dbDeleteTimelineEntry(input);
+  const current = readDeletedTimelineIds();
+  const next = [...current];
+  for (const id of [row.recordId, row.wireId]) {
+    if (typeof id === 'string' && id.length > 0 && !next.includes(id)) {
+      next.push(id);
+    }
+  }
+  if (next.length !== current.length) writeDeletedTimelineIds(next);
+  return row;
+}
+
+/**
+ * Roll back an unpublished tombstone (explicit network rejection). Returns
+ * `true` when the tombstone was removed, and drops both its record id and its
+ * wire id from the local deleted-id list so the row reappears immediately.
+ * When `wireId` is not supplied it is looked up from the tombstone ledger
+ * BEFORE the rollback deletes the row.
+ */
+export async function rollbackLocalTimelineTombstone(
+  recordId: string,
+  authorId: string,
+  wireId?: string | null,
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  let resolvedWireId = wireId ?? null;
+  if (resolvedWireId === null) {
+    try {
+      const rows = await dbListTimelineTombstones(authorId);
+      const match = rows.find((row) => row.recordId === recordId);
+      resolvedWireId = match?.wireId ?? null;
+    } catch {
+      // Ledger unreadable: still attempt the rollback and remove recordId.
+    }
+  }
+  const rolledBack = await dbRollbackTombstone(recordId, authorId);
+  if (rolledBack) {
+    const current = readDeletedTimelineIds();
+    const idsToDrop = new Set<string>([recordId]);
+    if (resolvedWireId !== null && resolvedWireId.length > 0) {
+      idsToDrop.add(resolvedWireId);
+    }
+    const next = current.filter((id) => !idsToDrop.has(id));
+    if (next.length !== current.length) writeDeletedTimelineIds(next);
+  }
+  return rolledBack;
+}
+
+/**
  * Upsert one reply into the local-storage timeline state without touching the
  * other collections. Used on Tauri where replies to remote posts live only in
  * localStorage (no SQLite row exists for the remote parent) and to enrich a
@@ -858,10 +1007,12 @@ export function upsertLocalTimelineComment(comment: TimelineComment): void {
 
 /**
  * Replace the desktop liked-id array (legacy/v3 migration cleanup). Returns
- * `false` outside Tauri or when the write failed.
+ * `false` outside Tauri, when the write failed, or while the KV value is
+ * quarantined as corrupt (so a partial/empty list can never erase likes).
  */
 export async function writeLikedIdsDb(ids: readonly string[]): Promise<boolean> {
   if (!isTauri()) return false;
+  if (likedIdsCorrupt || timelineReadFailed) return false;
   try {
     await dbKvSet(LIKED_IDS_KV_KEY, JSON.stringify([...ids]));
     return true;
@@ -870,23 +1021,92 @@ export async function writeLikedIdsDb(ids: readonly string[]): Promise<boolean> 
   }
 }
 
+/**
+ * Quarantine prefix for a corrupt `timeline:likedIds` KV value. The raw payload
+ * is copied here before the load fails closed, so a later repair never loses
+ * the evidence.
+ */
+export const TIMELINE_LIKED_IDS_QUARANTINE_PREFIX =
+  'entei.timeline.liked-ids.quarantine';
+
+/** Set when the `timeline:likedIds` KV value could not be parsed. */
+let likedIdsCorrupt = false;
+
+/** True while the last load found a corrupt `timeline:likedIds` payload. */
+export function isTimelineLikedIdsCorrupt(): boolean {
+  return likedIdsCorrupt;
+}
+
+async function quarantineLikedIdsRaw(raw: string): Promise<void> {
+  try {
+    await dbKvSet(`${TIMELINE_LIKED_IDS_QUARANTINE_PREFIX}.${Date.now()}`, raw);
+  } catch {
+    // Best effort: refusing the load already keeps the corrupt payload intact.
+  }
+}
+
+/**
+ * Read the normalized liked wire ids from `timeline_likes` (optionally scoped
+ * to one author). Rejects on a SQLite failure so the caller can fail closed.
+ */
+export async function loadLikedIdsFromTimelineLikes(
+  authorId?: string,
+): Promise<string[]> {
+  if (!isTauri()) return [];
+  const rows = await dbListTimelineLikes(
+    authorId === undefined ? {} : { authorId },
+  );
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (row.targetWireId.length > 0 && !seen.has(row.targetWireId)) {
+      seen.add(row.targetWireId);
+      out.push(row.targetWireId);
+    }
+  }
+  return out;
+}
+
+/** Upsert one normalized like into `timeline_likes` (Tauri only, fail-soft). */
+export async function rememberTimelineLike(input: {
+  targetWireId: string;
+  authorId: string;
+  createdAt?: number;
+}): Promise<DbTimelineLikeRow | null> {
+  if (!isTauri()) return null;
+  try {
+    return await dbUpsertTimelineLike(input);
+  } catch {
+    return null;
+  }
+}
+
 /** SQLite post row → the web feed's post shape. */
 function dbRowToWebPost(
   row: DbTimelinePost,
   authorIds: Readonly<Record<string, string>>,
 ): TimelinePost {
-  const authorId = localAuthorIdFor(row.id, authorIds);
+  const authorId = row.authorId ?? localAuthorIdFor(row.id, authorIds);
+  const wireId = row.wireId ?? undefined;
   return {
     id: row.id,
     authorName: row.authorName,
     authorHandle: row.authorHandle,
-    ...(authorId !== undefined ? { authorId } : {}),
+    ...(authorId !== undefined && authorId !== null && authorId.length > 0
+      ? { authorId }
+      : {}),
+    ...(wireId !== undefined && wireId !== null && wireId.length > 0
+      ? { wireId }
+      : {}),
     avatar: row.authorAvatar,
     message: row.content,
     createdAt: row.createdAt,
-    // The SQLite post table has no comments column; DB-backed local rows are
-    // open for comments by default like every other local post.
-    commentsEnabled: true,
+    ...(row.parentId !== null && row.parentId !== undefined && row.parentId.length > 0
+      ? { parentId: row.parentId }
+      : {}),
+    // The SQLite column defaults to open (1), but a wire post may opt out;
+    // preserve the DB value instead of hard-coding `true`.
+    commentsEnabled: row.commentsEnabled ?? true,
   };
 }
 
@@ -895,7 +1115,8 @@ function dbRowToWebComment(
   row: DbTimelinePost,
   authorIds: Readonly<Record<string, string>>,
 ): TimelineComment {
-  const authorId = localAuthorIdFor(row.id, authorIds);
+  const authorId = row.authorId ?? localAuthorIdFor(row.id, authorIds);
+  const wireId = row.wireId ?? undefined;
   return {
     id: row.id,
     postId: row.parentId ?? '',
@@ -906,23 +1127,47 @@ function dbRowToWebComment(
     },
     text: row.content,
     createdAt: row.createdAt,
-    ...(authorId !== undefined ? { authorId } : {}),
+    ...(authorId !== undefined && authorId !== null && authorId.length > 0
+      ? { authorId }
+      : {}),
+    ...(wireId !== undefined && wireId !== null && wireId.length > 0
+      ? { wireId }
+      : {}),
   };
 }
 
-/** Read the liked-id array from the key/value store. A read failure throws so
- * the whole load reports `ok: false` instead of an empty liked list. */
-async function loadLikedIds(): Promise<string[]> {
+/**
+ * Read the liked-id array from the KV store and merge the normalized
+ * `timeline_likes` table. When `authorId` is supplied the normalized read is
+ * scoped to that author so other identities' likes never leak into the list.
+ * A corrupt KV value is quarantined and fails closed (throws) instead of
+ * silently returning `[]`, which a later write would turn into total loss.
+ */
+export async function loadLikedIds(authorId?: string): Promise<string[]> {
   const raw = await dbKvGet(LIKED_IDS_KV_KEY);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((id): id is string => typeof id === 'string')
-      : [];
-  } catch {
-    return [];
+  let legacy: string[] = [];
+  if (raw !== null && raw !== '') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      await quarantineLikedIdsRaw(raw);
+      likedIdsCorrupt = true;
+      throw new Error('timeline:likedIds value is corrupt');
+    }
+    if (!Array.isArray(parsed)) {
+      await quarantineLikedIdsRaw(raw);
+      likedIdsCorrupt = true;
+      throw new Error('timeline:likedIds value is not an array');
+    }
+    legacy = parsed.filter(
+      (id): id is string => typeof id === 'string' && id.length > 0,
+    );
   }
+  const normalized = await loadLikedIdsFromTimelineLikes(authorId);
+  const merged = new Set<string>(legacy);
+  for (const id of normalized) merged.add(id);
+  return [...merged];
 }
 
 /** Last successfully loaded desktop state (memory only, never persisted). */
@@ -931,14 +1176,110 @@ let lastGoodDesktopState: TimelineState | null = null;
 /** Outcome of one timeline load: distinguishes "loaded" from "read failed". */
 export type TimelineLoadResult =
   | { ok: true; state: TimelineState }
-  | { ok: false; state: null };
+  | { ok: false; state: null; error: string };
+
+/** Page size for the keyset post/reply loader (matches the Rust clamp upper bound). */
+export const TIMELINE_POSTS_PAGE_LIMIT = 200;
+
+/** Options for one keyset page read of `timeline_posts`. */
+export interface TimelinePostsPageOptions {
+  beforeCreatedAt?: number;
+  beforeId?: string;
+  limit?: number;
+  parentId?: string | null;
+}
+
+/**
+ * Read one keyset page of live timeline posts (newest-first for top-level,
+ * oldest-first for replies). Outside Tauri there is no SQLite table and it
+ * resolves to an empty page.
+ */
+export async function loadTimelinePostsPage(
+  opts: TimelinePostsPageOptions = {},
+): Promise<DbTimelinePost[]> {
+  if (!isTauri()) return [];
+  return dbGetTimelinePosts({
+    ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    ...(opts.parentId !== undefined && opts.parentId !== null
+      ? { parentId: opts.parentId }
+      : {}),
+    ...(opts.beforeCreatedAt !== undefined
+      ? { beforeCreatedAt: opts.beforeCreatedAt }
+      : {}),
+    ...(opts.beforeId !== undefined ? { beforeId: opts.beforeId } : {}),
+  });
+}
+
+/**
+ * Walk every keyset page for one parent (or top-level when `parentId` is null)
+ * so a first load is never silently truncated at one page. A page that yields
+ * no new ids ends the walk, which also protects against a backend that ignores
+ * the cursor.
+ */
+async function loadAllTimelinePosts(
+  parentId: string | null,
+): Promise<DbTimelinePost[]> {
+  const collected: DbTimelinePost[] = [];
+  const seen = new Set<string>();
+  let beforeCreatedAt: number | undefined;
+  let beforeId: string | undefined;
+  for (;;) {
+    const page = await loadTimelinePostsPage({
+      parentId,
+      limit: TIMELINE_POSTS_PAGE_LIMIT,
+      ...(beforeCreatedAt !== undefined ? { beforeCreatedAt } : {}),
+      ...(beforeId !== undefined ? { beforeId } : {}),
+    });
+    let added = 0;
+    for (const row of page) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      collected.push(row);
+      added += 1;
+    }
+    if (page.length < TIMELINE_POSTS_PAGE_LIMIT || added === 0) break;
+    const last = page[page.length - 1]!;
+    beforeCreatedAt = last.createdAt;
+    beforeId = last.id;
+  }
+  return collected;
+}
+
+/**
+ * Load the local replies hanging off a set of parent ids (remote canonical
+ * post ids included) directly from SQLite, walking every keyset page per
+ * parent. Outside Tauri there is no SQLite table and it resolves to `[]`.
+ */
+export async function loadTimelineCommentsForParents(
+  parentIds: readonly string[],
+): Promise<TimelineComment[]> {
+  if (!isTauri()) return [];
+  const localAuthorIds = readLocalAuthorIdMap();
+  const comments: TimelineComment[] = [];
+  const seenParents = new Set<string>();
+  const seenReplies = new Set<string>();
+  for (const parentId of parentIds) {
+    if (parentId.length === 0 || seenParents.has(parentId)) continue;
+    seenParents.add(parentId);
+    const rows = await loadAllTimelinePosts(parentId);
+    for (const row of rows) {
+      if (seenReplies.has(row.id)) continue;
+      seenReplies.add(row.id);
+      comments.push(dbRowToWebComment(row, localAuthorIds));
+    }
+  }
+  return comments;
+}
 
 /**
  * Load the full timeline state with an explicit success flag. On ANY read
- * failure the result is `{ ok: false, state: null }` so the caller can keep the
- * state it already shows instead of replacing it with empty collections.
+ * failure the result is `{ ok: false, state: null, error }` so the caller can
+ * keep the state it already shows instead of replacing it with empty
+ * collections. `lastGoodDesktopState` is preserved across failures.
  */
-export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
+export async function loadTimelineStateResult(
+  authorId?: string,
+): Promise<TimelineLoadResult> {
   if (!isTauri()) {
     return { ok: true, state: readTimelineState() };
   }
@@ -946,7 +1287,7 @@ export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
     // Ensure the one-shot browser→SQLite import has landed before the first
     // read, so a freshly migrated database is visible immediately.
     await ensureDatabaseMigrated();
-    const topRows = await dbGetTimelinePosts({ limit: 200 });
+    const topRows = await loadAllTimelinePosts(null);
     // Read the local row → authorId map ONCE for the whole load (per-row
     // localStorage parsing would cost one JSON parse per row).
     const localAuthorIds = readLocalAuthorIdMap();
@@ -954,18 +1295,15 @@ export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
     const comments: TimelineComment[] = [];
     for (const row of topRows) {
       posts.push(dbRowToWebPost(row, localAuthorIds));
-      const replies = await dbGetTimelinePosts({
-        parentId: row.id,
-        limit: 200,
-      });
+      const replies = await loadAllTimelinePosts(row.id);
       for (const reply of replies) {
         comments.push(dbRowToWebComment(reply, localAuthorIds));
       }
     }
-    const likedIds = await loadLikedIds();
-    // Replies to remote posts have no SQLite row to hang a parent_id on (the
-    // FK only accepts a local row), so they are kept in the local-storage
-    // comments. Merge both sources by id; the local copy wins so a reply
+    const likedIds = await loadLikedIds(authorId);
+    // Replies to remote posts now live in SQLite too (Wave 1E removed the
+    // parent_id FK), but older desktop rows and wire enrichment still have a
+    // localStorage copy. Merge both by id; the local copy wins so a reply
     // enriched with its signed wire id survives a reload.
     const mergedComments = new Map<string, TimelineComment>();
     for (const comment of comments) mergedComments.set(comment.id, comment);
@@ -979,11 +1317,16 @@ export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
       comments: [...mergedComments.values()],
     };
     timelineReadFailed = false;
+    likedIdsCorrupt = false;
     lastGoodDesktopState = state;
     return { ok: true, state };
-  } catch {
+  } catch (error) {
     timelineReadFailed = true;
-    return { ok: false, state: null };
+    return {
+      ok: false,
+      state: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -996,8 +1339,8 @@ export async function loadTimelineStateResult(): Promise<TimelineLoadResult> {
  * load succeeds again. Callers that can handle the failure use
  * `loadTimelineStateResult()` instead.
  */
-export async function loadTimelineState(): Promise<TimelineState> {
-  const result = await loadTimelineStateResult();
+export async function loadTimelineState(authorId?: string): Promise<TimelineState> {
+  const result = await loadTimelineStateResult(authorId);
   if (result.ok) return result.state;
   return lastGoodDesktopState ?? readTimelineState();
 }
@@ -1011,6 +1354,7 @@ export async function createPostDb(
   message: string,
   author: { name: string; handle: string; avatar: string; authorId?: string },
   now: number = Date.now(),
+  commentsEnabled: boolean = true,
 ): Promise<TimelinePost | null> {
   const text = clampTimelineMessage(message);
   if (text.length === 0 || !isTauri()) return null;
@@ -1022,9 +1366,10 @@ export async function createPostDb(
       content: text,
       createdAt: now,
       parentId: null,
+      authorId: author.authorId ?? null,
+      commentsEnabled,
     });
-    // The SQLite row has no author_id column: keep the identity tag locally so
-    // a DB read-back still knows this row is ours.
+    // Keep the legacy localStorage tag as well: older builds still read it.
     if (author.authorId !== undefined) rememberLocalAuthorId(row.id, author.authorId);
     return dbRowToWebPost(row, readLocalAuthorIdMap());
   } catch {
@@ -1049,6 +1394,8 @@ export async function createReplyDb(
       content: body,
       createdAt: now,
       parentId: postId,
+      authorId: author.authorId ?? null,
+      commentsEnabled: true,
     });
     if (author.authorId !== undefined) rememberLocalAuthorId(row.id, author.authorId);
     return dbRowToWebComment(row, readLocalAuthorIdMap());
@@ -1056,4 +1403,176 @@ export async function createReplyDb(
     return null;
   }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Outbox bridge (`timeline_outbox` SSOT on Tauri, localStorage in browser) */
+/* ------------------------------------------------------------------------ */
+
+/** localStorage fallback key for the browser dev outbox (Tauri uses SQLite). */
+export const TIMELINE_OUTBOX_FALLBACK_KEY = 'entei.timeline.outbox.v1';
+
+/** Input accepted by `enqueueTimelineOutbox` (mirrors `outbox_enqueue`). */
+export interface TimelineOutboxEnqueueInput {
+  recordId: string;
+  wireId?: string | null;
+  kind: string;
+  authorId: string;
+  targetDay: string;
+  payloadJson: string;
+  createdAt?: number;
+}
+
+/** Options accepted by `listTimelineOutbox` (mirrors `outbox_list`). */
+export interface TimelineOutboxListOptions {
+  authorId?: string;
+  includeFailedPermanent?: boolean;
+  dueBefore?: number;
+  limit?: number;
+}
+
+function readOutboxFallback(): DbOutboxRow[] {
+  try {
+    const raw = localStorage.getItem(TIMELINE_OUTBOX_FALLBACK_KEY);
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is DbOutboxRow =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).recordId === 'string' &&
+        typeof (item as Record<string, unknown>).kind === 'string' &&
+        typeof (item as Record<string, unknown>).state === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeOutboxFallback(records: readonly DbOutboxRow[]): void {
+  try {
+    localStorage.setItem(TIMELINE_OUTBOX_FALLBACK_KEY, JSON.stringify(records));
+  } catch {
+    // Storage unavailable/full: the in-memory caller still sees the row.
+  }
+}
+
+/**
+ * Enqueue one outbound timeline record. On Tauri SQLite `timeline_outbox` is
+ * the single source of truth; in the browser dev build a localStorage array
+ * with the same conflict rules stands in.
+ */
+export async function enqueueTimelineOutbox(
+  input: TimelineOutboxEnqueueInput,
+): Promise<DbOutboxRow> {
+  if (isTauri()) return dbOutboxEnqueue(input);
+  const createdAt = input.createdAt ?? Date.now();
+  const records = readOutboxFallback();
+  const index = records.findIndex((row) => row.recordId === input.recordId);
+  if (index >= 0) {
+    const existing = records[index]!;
+    if (existing.state !== 'pending') return existing;
+    const updated: DbOutboxRow = {
+      ...existing,
+      wireId: input.wireId ?? existing.wireId,
+      payloadJson: input.payloadJson,
+      targetDay: input.targetDay,
+    };
+    records[index] = updated;
+    writeOutboxFallback(records);
+    return updated;
+  }
+  const created: DbOutboxRow = {
+    recordId: input.recordId,
+    wireId: input.wireId ?? null,
+    kind: input.kind,
+    authorId: input.authorId,
+    targetDay: input.targetDay,
+    payloadJson: input.payloadJson,
+    state: 'pending',
+    attempts: 0,
+    lastError: null,
+    nextRetryAt: 0,
+    createdAt,
+  };
+  records.push(created);
+  writeOutboxFallback(records);
+  return created;
+}
+
+/** List outbox rows in queue order (oldest first). */
+export async function listTimelineOutbox(
+  opts: TimelineOutboxListOptions = {},
+): Promise<DbOutboxRow[]> {
+  if (isTauri()) return dbOutboxList(opts);
+  const includeFailed = opts.includeFailedPermanent ?? false;
+  const limit = Math.min(1000, Math.max(1, opts.limit ?? 100));
+  return readOutboxFallback()
+    .filter((row) => opts.authorId === undefined || row.authorId === opts.authorId)
+    .filter((row) => includeFailed || row.state !== 'failed_permanent')
+    .filter(
+      (row) => opts.dueBefore === undefined || row.nextRetryAt <= opts.dueBefore,
+    )
+    .sort(
+      (a, b) =>
+        a.createdAt - b.createdAt ||
+        (a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0),
+    )
+    .slice(0, limit);
+}
+
+/** Update one outbox row's delivery state. */
+export async function updateTimelineOutboxState(input: {
+  recordId: string;
+  state: DbOutboxState;
+  attempts: number;
+  lastError?: string | null;
+  nextRetryAt: number;
+}): Promise<DbOutboxRow> {
+  if (isTauri()) return dbOutboxUpdateState(input);
+  const records = readOutboxFallback();
+  const index = records.findIndex((row) => row.recordId === input.recordId);
+  if (index < 0) throw new Error('timeline outbox record not found');
+  const updated: DbOutboxRow = {
+    ...records[index]!,
+    state: input.state,
+    attempts: Math.max(0, input.attempts),
+    lastError: input.lastError ?? null,
+    nextRetryAt: input.nextRetryAt,
+  };
+  records[index] = updated;
+  writeOutboxFallback(records);
+  return updated;
+}
+
+/** Remove one outbox row; resolves `true` when a row was deleted. */
+export async function removeTimelineOutbox(recordId: string): Promise<boolean> {
+  if (isTauri()) return dbOutboxRemove(recordId);
+  const records = readOutboxFallback();
+  const next = records.filter((row) => row.recordId !== recordId);
+  if (next.length === records.length) return false;
+  writeOutboxFallback(next);
+  return true;
+}
+
+/** Cancel every unsent outbox row targeting `targetId` (record id or wire id). */
+export async function cancelTimelineOutboxByTarget(
+  targetId: string,
+  kinds?: string[],
+): Promise<number> {
+  if (isTauri()) return dbOutboxCancelByTarget(targetId, kinds);
+  const wantedKinds = kinds ?? ['post', 'reply'];
+  if (wantedKinds.length === 0) return 0;
+  const records = readOutboxFallback();
+  const next = records.filter(
+    (row) =>
+      row.state === 'sent' ||
+      row.state === 'stored' ||
+      !wantedKinds.includes(row.kind) ||
+      (row.recordId !== targetId && row.wireId !== targetId),
+  );
+  writeOutboxFallback(next);
+  return records.length - next.length;
+}
+
 
