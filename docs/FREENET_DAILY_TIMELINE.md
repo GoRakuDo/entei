@@ -1,21 +1,27 @@
 # Entei 日別タイムライン契約・プロフィール参照 設計
 
-状態: src-tauri 配線済み（chunk + Board + profile）。`FREENET_ACTIVITY_AND_DECAY.md` の上位設計。
+> **⚠️ 本書は履歴・検討資料です。** 現行の本番仕様の正本（SSOT）は
+> [`docs/FREENET_PRODUCTION_ARCHITECTURE.md`](./FREENET_PRODUCTION_ARCHITECTURE.md) です。
+> 現行は Chunk v4（不変論理ID・EB2 brotli のみ）＋ Board（集合和 CRDT）＋ Profile ＋
+> Identity Backup ＋ Directory v2 の構成です。
+>
+> **状態:** src-tauri 配線済み（Board + Chunk v4 + Profile + Backup + Directory v2）。
 
 ## 0. 契約は単位だけの 3 つに集約
 
-1. **UserProfile 契約**（identity ごと）: プロフィール（画像/名前/@handle）＋ **presence（最終活動）を統合** ＋ History（自分の投稿・いいね・コメントの ID）＋ identity backup。
-   - presence は別契約にしない。UserProfile の `updated_at` をそのまま最終活動として使う（publish 時は `max(now, 前値)` で時計巻き戻しでも過去に戻さない）。
-   - `history` は append-only（重複・空要素・縮小は契約が fail-closed）。
-2. **タイムライン契約**（1日1契約・UTC）: 本文テキストだけなので**大きくても良い**（シャード分割しない）。
-3. **案内板契約**（1本）: 日別タイムラインの作り方／プロフィールの code hash を指す。
+1. **UserProfile 契約**（identity ごと）: プロフィール（画像/名前/@handle）＋ History（自分の投稿・いいね・コメントの ID）。
+   - 最終活動は `max(profile.updated_at, タイムラインの post/reply/like 最新 created_at)` で導出する（旧 presence 専用契約は廃止済み。Directory v2 は presence を指さない）。
+   - `history` は重複・空要素を拒否するが、**append-only（縮小拒否）はもう強制しない**（`history_extends` 撤廃。GET 失敗による永久ロック回避のため）。更新は version と署名だけで決まる。
+   - identity backup は別契約（Discord ユーザーID ごと1インスタンス）であり、Profile 契約には含まれない。
+2. **タイムライン契約**（1日1 Board + 1チャンク1契約・UTC）: 本文テキストだけなので**大きくても良い**（シャード分割しない）。
+3. **案内板契約（Directory v2）**（1本・固定キー）: 日別 Board/Chunk・Profile・Identity Backup の code hash と retired 一覧を指す。
 
 ## 1. 形（1日1契約・UTC）
 
-- **Board 契約**（UTC 日付ごと1本、parameters = `"YYYY-MM-DD"` UTC）: その日のタイムライン契約（チャンク）の一覧を持つ。state `{chunks:[label...]}`、chunks は順序自由・重複拒否・形式と日付一致のみ・追記のみ・署名なし、stored 10 MiB / decompressed 128 MiB、EB1+brotli（旧JSONも読む）。
+- **Board 契約**（UTC 日付ごと1本、parameters = `"YYYY-MM-DD"` UTC）: その日のタイムライン契約（チャンク）の一覧を持つ。state `{"schema_version":1,"chunks":[label...]}`、Delta は加算ラベルの**可換集合和 CRDT**（State は既存の上位集合のみ受理）、ラベルは `YYYY-MM-DD HH:MM:SS.mmm[-N]`（数値枝番昇順）、署名なし、stored 10 MiB / decompressed 128 MiB、EB1+brotli（旧JSONも読む）、summary 40B（件数 u64be + BLAKE3）。
 - **タイムライン契約（チャンク）**（parameters = `"YYYY-MM-DD HH:MM:SS.MS"` 開始時刻つき）: 実際のレコードが入るところ。
-  - **上限は stored 10 MiB / decompressed 128 MiB**（state は `b"EB2"` + brotli q5 ブロック列、旧 `EB1`・旧JSONも読む）。超えたら新しいチャンク（`StartTime` をそのときの時刻にして）を**自動的に開始**し、Board に追記する。
-  - **EB2 ブロック（圧縮は契約の外）**: 1 ブロック = `tag(1) ‖ u32be len ‖ payload`（`tag=1` は `TimelineState` JSON の brotli q5/lgwin22 ストリーム、`tag=0` は旧JSON移行用の非圧縮）。state は `b"EB2"` + `u32be block_count` + ブロック列。
+  - **上限は stored 10 MiB / decompressed 128 MiB**。現行 Chunk v4 の state は `b"EB2"` + `u32be block_count` + `tag=1`（brotli q5/lgwin22）ブロック列**のみ**を受理する（旧 `EB1`・旧非圧縮 JSON・`tag=0` は現行契約では拒否。移行専用の緩和デコーダだけが読む）。超えたら新しいチャンク（`StartTime` をそのときの時刻にして）を**自動的に開始**し、Board に追記する。
+  - **EB2 ブロック（圧縮は契約の外）**: 1 ブロック = `tag(1) ‖ u32be len ‖ payload`（`tag=1` は `TimelineState` JSON の brotli q5/lgwin22 ストリーム。`tag=0` は旧世代の非圧縮 JSON で、**現行契約は拒否する**）。state は `b"EB2"` + `u32be block_count` + ブロック列。
     - 圧縮は **Tauri プラグイン側（ネイティブ Rust、全コア並列 `std::thread`）** が行い、契約 WASM（wasmtime はスレッド無効）は一切圧縮しない。クライアントは記録を ~200 KB JSON ごとのブロックに分割して brotli q5 で並列圧縮し、`EB2` ブロック列を delta として送る（`freenet_timeline_delta_encode`）。
     - 契約は delta ブロックを **展開して検証**（署名・重複 id・schema）したうえで **そのまま（verbatim）追記** するだけ。既存ブロックは二度と再圧縮しないので、更新コストは「全ブロック展開 + 検証」で state の圧縮サイズに依存しない。
     - ブロックは `blake3(encoded block bytes)` 昇順で正準化し、同一ブロックは重複排除。no-op 更新は既存 state バイトをそのまま返す（収束不変条件）。
@@ -24,14 +30,14 @@
   - 0時（UTC）に Board と最初のチャンク（StartTime 00:00:00.000）を開始する（その日誰も投稿しなければ作られない）。
 - 端末の画面表示は**その端末のローカル時刻に変換**して見せる（契約キーは UTC 基準、表示だけ現地時間）。
 - 0時（UTC）に新しい日の契約へ切り替わる。**その日誰も投稿しなければその日の契約は作られない**。
-- 過去日の契約は**締まる**: 新しいトップレベル投稿は拒否。ただし**いいね・コメント（返信）は許可**（その過去日契約を更新する）。
+- **過去日へのトップレベル投稿も拒否しない**: 契約は現在時刻を持てずラベルの妥当性しか見ないため、トップレベル投稿を現在日チャンクに限るのはクライアント責務だが、現行の publish 経路は `created_at` の UTC 日へ書く（過去日破棄なし）。返信・いいね・delete/purge も対象の日へ追記できる。
 
 ## 2. 署名とトレーサビリティ
 
 - 投稿・いいね・コメントはすべて**その人の UserProfile 契約の鍵（identity id）で署名**する。
 - レコードには **author（identity id）／名前／@handle** を全部埋める（誰が書いたか明明白白）。
-- レコードは `id/kind(post|reply|like|delete|purge)/author/name/handle/message/created_at/parent/reply_to_copy/pubkey/sig`。
-  署名ドメイン `entei timeline record v3`、`id` は全署名フィールドからの blake3。`reply` は `reply_to_copy.id == parent` 必須。
+- レコードは `id/kind(post|reply|like|delete|purge)/author/name/handle/message/created_at/parent/reply_to_copy/comments_enabled/extra/pubkey/sig`。
+  署名ドメインは `entei timeline record v4`。`id` は **不変論理ID v4**（`post`/`reply` は `kind/author/parent/created_at/message`、`like`/`delete`/`purge` は `kind/author/parent` のみから導出し、`name`/`handle`/`reply_to_copy`/`comments_enabled`/`extra` は署名 payload で保護しつつ ID からは除外）。`reply` は `reply_to_copy.id == parent` 必須。詳細は正本 INV-1/INV-3。
 - `author`（identity id）から **UserProfile 契約を引ける**（author_id → profile instance 導出は決定論的）。
   表示は「埋まった名前・handle」＋「UserProfile 契約の画像など」を参照。
   → **どの投稿・いいね・コメントからも本人のプロフィールへ戻れる**（トレース可能）。
@@ -62,17 +68,17 @@
 
 ## 4. 検証（契約側）
 
-- チャンク契約の parameters = UTC 開始時刻ラベル `YYYY-MM-DD HH:MM:SS.MS`（23 ASCII）。**シャードは無し**。上限は stored 10 MiB / decompressed 128 MiB で fail-closed（切り捨てなし）。契約は圧縮せず、decompressed 上限は wasmtime の 256 MiB メモリ上限内に収める。
-- 契約は形式・署名・10MiB 上限のみ検証する（決定的 WASM は現在時刻を持てない）。
-- 今日の UTC 契約にだけトップレベル投稿を書くのは**クライアント責務**。過去日の返信・いいねは許可（その日の最後のチャンクを更新）。
+- チャンク契約の parameters = UTC 開始時刻ラベル `YYYY-MM-DD HH:MM:SS.MS`（23 ASCII）または同ミリ秒枝番 `...-1..-9999`。**シャードは無し**。上限は stored 10 MiB / decompressed 128 MiB で fail-closed（切り捨てなし）。契約は圧縮せず、decompressed 上限は wasmtime の 256 MiB メモリ上限内に収める。
+- 契約は形式・署名・容量上限（保存 10MiB / 展開 128MiB）を検証する（決定的 WASM は現在時刻を持てない）。
+- トップレベル投稿を現在の UTC 日に書くのは**クライアント責務**（契約はラベルの妥当性だけを見る）。
 - 10MiB を超えたら新しいチャンク（そのときの UTC 時刻ラベル）を Board に追記して開始する。上限超過は fail-closed（消さない）。
 
 ## 5. 移行
 
-- 既存の1本のタイムライン契約（現行 `GhEZ…` と旧世代）の投稿は、**投稿の created_at（UTC日付）の日別契約へ振り分けて移行**する。
+- 既存の1本のタイムライン契約（旧 `GhEZ…` など）の投稿は、**投稿の created_at（UTC日付）の日別契約へ振り分けて移行**する。
   `GhEZ…` は retired 移行元リストに残し、`freenet_retired_contract_purge` でのみ（移行完了後に）削除する。
 - **retired 契約の移行は世代非依存の1本の経路**（`migrateRetiredContractsToCurrent`）:
-  - 対象となる retired 契約 id は Rust の `RETIRED_TIMELINE_CONTRACT_IDS` が唯一の定義で、`freenet_retired_timeline_contract_ids` で web に公開される（web 側にハードコードのコピーを持たない）。将来の rotation は新しい id をこのリストに追記するだけで移行対象になる。
+  - 対象となる retired 契約 id は Rust の `RETIRED_TIMELINE_CONTRACT_IDS` と `RETIRED_TIMELINE_CODE_HASHES`（8世代の code hash から任意の日付/枝番ラベルを動的に導出、`freenet_timeline_retired_ids_for_labels`）が唯一の定義で、web 側にハードコードのコピーを持たない。
   - retired インスタンスの state は raw のまま取得し、Rust の緩和デコーダ `freenet_retired_timeline_state_records`（旧署名ドメイン/旧 id 導出を許容、delete/purge マーカーは保持）で読む。現行ルールの厳格デコーダは旧世代レコードを拒否してしまうため。
   - 各レコードは `freenet_timeline_record_is_valid`（現行ルール）で判定し、有効なら **そのまま再公開**。無効でも自分のレコードなら現行 identity で**再署名**（parent ポインタは old→new の id へ追従）。他人の無効レコードは trace で数えてスキップ。like / reply / delete / purge マーカーもすべて運ぶ。
   - 冪等・retired 契約 id 単位のマーカー（`retired:<id>:done`）付き。publish が成功したときだけ done にする（失敗・未読・空インスタンスは未マークで次回再試行）。

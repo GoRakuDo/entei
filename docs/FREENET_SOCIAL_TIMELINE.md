@@ -1,5 +1,9 @@
 # FREENET_SOCIAL_TIMELINE — 分散型イマージョンSNS ＆ プラットフォーム計画
 
+> **⚠️ 本書は履歴・検討資料です。** 現行の本番仕様の正本（SSOT）は
+> [`docs/FREENET_PRODUCTION_ARCHITECTURE.md`](./FREENET_PRODUCTION_ARCHITECTURE.md) です。
+> 現行の契約ピン値・不変条件・同期/減衰仕様はそちらを参照してください。
+>
 > **状態:** 第1フェーズ設計確定
 > **対象:** Entei ホーム（`/`）、Freenet P2P分散ネットワーク連携、および全4フェーズ計画
 > **方針:** 中央集権サーバーを一切持たず、P2P（Freenet）上で世界中の学習者が学習記録・採掘成果・感想を共有できる検閲耐性SNSプラットフォームを構築する。
@@ -140,7 +144,7 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 ```
 
 - **Delta** は 1 件の post オブジェクト、または post 配列。`parse_posts` が両方を受け付けるため、単発投稿と全状態同期が同じ経路を通る。
-- **`id`** はクライアントが算出する（author + message + created_at の blake3 hex を想定）。コントラクトは id を計算しないため、post の同一性は作者が入れた id そのもの。
+- **`id`** はクライアントが算出する（この最小版当時は author + message + created_at の blake3 hex を想定していたが、**現在は不変論理ID v4** が正: `post`/`reply` は `kind/author/parent/created_at/message`、`like`/`delete`/`purge` は `kind/author/parent` のみから導出し、`name`/`handle`/`reply_to_copy`/`comments_enabled`/`extra` は署名で保護しつつ ID からは除外する。詳細は `docs/FREENET_PRODUCTION_ARCHITECTURE.md` INV-1）。
 - **`created_at`** は **Unix ミリ秒**（クライアント時計）。順序付けにのみ使い、信頼には使わない。
   （以前のこの節は「Unix 秒」と書いていたが、クライアントも `TimelinePost.createdAt` も最初からミリ秒だった。実装は変えずドキュメント側の誤記を訂正した。）
 - **サイズ上限**: `message` は **360 UTF-8 バイト**（`MAX_MESSAGE_BYTES`）、`author` は **64 バイト**（`MAX_AUTHOR_BYTES`）。`MAX_POSTS` が「何件」を制限するのに対し、この2つが「1件あたり何バイト」を制限する。
@@ -167,11 +171,13 @@ State は `EnteiPost` の裸の JSON 配列（新しい順、最大 `MAX_POSTS =
 
 Freenet の contract key は **WASM コードハッシュ + parameters** から決まる。タイムラインは parameters をシャード番号（空 = デフォルトシャード、`"0"`, `"1"` …）として使い、同じ WASM のまま複数インスタンス（シャード）に分散できる（`timeline-shards.ts` / §10.15）。
 
-**現在のキー（デフォルトシャード、parameters 空）: `GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j`（shards: `0` = `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC`, `1` = `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`。旧 `DYJf…`/`GT7n…`/`2cwE…`、`CW7m…`/`2FxSf…`/`Eype2…`、`AA18…`/`7f5j…`/`5kK1…` は retired。）**
+**⚠️ この `GhEZ…` とシャード `35ZF…`/`HLpt…` はすでに retired（旧世代）であり現行キーではありません。** 現行は 1日1 Board（`YYYY-MM-DD`）＋1チャンク1契約（`YYYY-MM-DD HH:MM:SS.mmm[-N]`）で、code hash と実例 instance id は `docs/FREENET_PRODUCTION_ARCHITECTURE.md` のピン値表を正としてください。
+
+（履歴当時のデフォルトシャード: `GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j`、shards: `0` = `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC`, `1` = `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`。旧 `DYJf…`/`GT7n…`/`2cwE…`、`CW7m…`/`2FxSf…`/`Eype2…`、`AA18…`/`7f5j…`/`5kK1…` も retired。）
 
 シャード例: parameters `"0"` → `35ZFQWLV5xKncXm8SZwg4Y88n1zdtTfHCSjCFaUoUYeC`、`"1"` → `HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1`（実際の id は Rust の `freenet_timeline_shard_id` が返す値が正）。
 
-（v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` はすべて廃止済みだが、起動時には削除せず移行元の読み取り専用データとしてローカルノードストアに残す。削除は web が移行成功後に `freenet_retired_contract_purge` で明示的に要求したものだけを次回起動時に適用する。直前 v3 の `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` は移行元だが `RETIRED_TIMELINE_CONTRACT_IDS` には未登録で、現状もノードに残置されている。）
+（v2 の `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`、v1 の `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C`、それ以前の `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu`、直前 v3 の `E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ` はすべて `RETIRED_TIMELINE_CONTRACT_IDS` に登録済みの廃止契約だが、起動時には削除せず移行元の読み取り専用データとしてローカルノードストアに残す。削除は web が移行成功後に `freenet_retired_contract_purge` で明示的に要求したものだけを次回起動時に適用する。）
 
 ```bash
 # WASM をビルドしてキーを確認する
@@ -184,7 +190,7 @@ fdev get-contract-id --code \
 - 生成物: `target/wasm32-unknown-unknown/release/entei_freenet_contract.wasm`（v3 は約 483 KB）。
 - **コードを1バイトでも変えるとキーが変わる**ため、公開後の変更はコントラクトキーのローテーション（＝別タイムライン）になる。依存バージョン（`freenet-stdlib`）もキーに影響するので、意図的な移行として扱う。
 - `initial_state.json` は `{"posts":[],"likes":[]}`（空タイムライン、v3 の封筒形式）。
-- キーの更新箇所は**3つ**（＋テスト）: `crates/entei-freenet-contract/wasm/` の WASM、`src-tauri/src/freenet_node.rs` の `TIMELINE_CONTRACT_ID`、`apps/web/src/features/timeline/freenet-timeline.ts` の `FREENET_TIMELINE_CONTRACT_ID`。`src-tauri` のテストが「埋め込み WASM のハッシュ == ピン留めした id」を検証するので、ずれると `cargo test --lib freenet_node` が落ちる。
+- キーの更新箇所（**現行**）: `crates/entei-freenet-contract/wasm/` の WASM、`src-tauri/src/freenet_node.rs` のピン値テスト、`apps/web/src/features/timeline/freenet-timeline.ts` の `FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH` / `FREENET_TIMELINE_CURRENT_BOARD_CODE_HASH`。旧 `TIMELINE_CONTRACT_ID` / `FREENET_TIMELINE_CONTRACT_ID` という固定キー定数はもう存在しない（現行は parameters から per-day/per-label に instance id を導出する）。`src-tauri` のテストが「埋め込み WASM のハッシュ == ピン留めした id」を検証するので、ずれると `cargo test --lib freenet_node` が落ちる。
 
 ### 6.5 コントラクト WASM の更新手順（ソースを変えたら必ず実行）
 
@@ -210,6 +216,8 @@ fdev get-contract-id --code \
 7. 検証: `cargo test --lib freenet_node`（src-tauri）が緑であること
 
 ### 6.6 未実装（意図的・将来課題）
+
+> **⚠️ 履歴注記:** この最小版当時の「署名・認証は省略」はすでに解消済みです。現行は Ed25519 署名・author 束縛・不変論理ID v4 が Chunk v4 契約で強制されています。
 
 **署名・認証は省略している。** `author` と鍵の対応を検証しないため、現状は誰でも任意の `author` 文字列で投稿でき、なりすましを防げない。順序・件数・dedup は保護されているが、 authorship（誰が書いたか）は保護されていない。将来は parameters に公開鍵を載せる（または `EnteiPost` に署名バイト列を追加する）方式で、`validate_delta` で署名検証を強制する。これは post の wire 形式を変えるため、コントラクトキーのローテーションを伴う意図的な変更になる。
 
@@ -273,7 +281,7 @@ fdev get-contract-id --code \
 - **未ホストの判定**: 同じエグゼキュータへの GET が成功するかで決める（クライアントが見るものと必ず一致する）。ピン留めした id が parse できない場合（タイポ）は `contract_id_invalid` として区別する。
 - **既ホスト時**: 何もしない（`contract_present`）。`[]` の再 PUT 自体は安全（コントラクトが no-op マージする）が、wasmtime で全 state を再検証する無駄があるため。
 - **結果は trace journal**: `contract_present` / `contract_put`（実際のキーと `expected`）/ `contract_key_mismatch` / `contract_put_failed`（エラーメッセージと WASM バイト数）。`TimelineFeed.tsx` 側の `freenet_ready` / `freenet_offline` と合わせて追える。
-- **実測**: `puts_the_bundled_contract_into_a_real_local_node_and_then_finds_it_hosted`（`cargo test --lib freenet_node`）が、**モック無しの実際のローカルエグゼキュータ**（一時ディレクトリ）に対して①未ホスト → PUT が成功しキーが `TIMELINE_CONTRACT_ID` と一致、②直後のプローブが `AlreadyHosted` を返す、を検証する。`fdev build` のヘッダ付き WASM はハッシュは合うが wasmtime が拒否するので、この経路でしか捕まえられない。
+- **実測**: `puts_the_bundled_contract_into_a_real_local_node_and_then_finds_it_hosted`（`cargo test --lib freenet_node`）が、**モック無しの実際のローカルエグゼキュータ**（一時ディレクトリ）に対して①未ホスト → PUT が成功しキーが（当時の）`TIMELINE_CONTRACT_ID` と一致、②直後のプローブが `AlreadyHosted` を返す、を検証する。現行は固定キー定数を持たず、ラベル/日付から導出した instance id をピン留めテストで検証する。
 
 ### 8.3 ノードのログ
 
@@ -338,9 +346,9 @@ fdev get-contract-id --code \
 
 リトライは UI をブロックしない・トーストを出さない・エラー表示もしない。記録は `freenet_ready` / `freenet_offline` / `freenet_pull_refresh` の trace のみで、`onStatus` は同一状態の連続を抑制する（フラップでログを溢れさせない）。`disconnect()` は明示的な停止で、タイマー・wake リスナー・refresh ループをすべて解除する。
 
-## 10. 本人性とプロフィール（① 実装済み・②③ 設計のみ）
+## 10. 本人性とプロフィール（①②③ 実装済み・本節は履歴）
 
-> **状態:** ①（鍵生成＋署名付き投稿＋キー回転）を実装済み（§10.9 に実装記録）。② プロフィールコントラクトも実装済み（§10.11 に実装記録）。③ アバター共有は設計のみ（state とキャッシュに `avatar`/`avatar_mime` と 64 KiB 検証だけを先に入れてある）。
+> **状態:** ①（鍵生成＋署名付き投稿＋キー回転）を実装済み（§10.9 に実装記録）。② プロフィールコントラクトも実装済み（§10.11 に実装記録）。③ アバター共有も**実装済み**（Profile 契約の `avatar`/`avatar_mime` を厳密検証: `image/webp`/`image/png`/`image/jpeg` のみ、正準 base64、展開後 1..=64 KiB、`None` は mime 空必須。詳細は `FREENET_PRODUCTION_ARCHITECTURE.md` INV-6）。
 > **根拠:** すべて実ファイルで確認。行番号は本節追記時点のもの。
 
 ### 10.1 現状の穴（再確認）
@@ -395,7 +403,7 @@ Freenet 側の専用クレートは **`freenet-crypto = "=0.1.0"`**（`crates/fr
 
 ```json
 {
-  "id": "<hex: blake3(author || created_at_be || message)>",
+  "id": "<hex: 履歴 v2 式 blake3(author || created_at_be || message)。現行 v4 は INV-1 の不変論理ID>",
   "author": "<base58(key_set_id(\"entei identity v1\", keys))>",
   "handle": "@yosia",
   "message": "...",
@@ -429,7 +437,7 @@ payload = u32be len(id)      || id
 1. `pubkey` が `VerifyingKeySet::from_bytes` で復号できる（正準エンコード）。
 2. `author == base58(key_set_id(b"entei identity v1", &keys))`。
 3. `sig` が `SignatureSet::from_bytes` で復号でき、`keys.verify_exact(&REQUIRED_ALGS, b"entei timeline post v2", &payload, &sigs)` が通る。
-4. `id == hex(blake3(author ‖ created_at_be ‖ message))`（id を正準化）。
+4. `id == canonical_record_id(...)`（履歴 v2 は `hex(blake3(author ‖ created_at_be ‖ message))`、現行 v4 は `FREENET_PRODUCTION_ARCHITECTURE.md` INV-1 の不変論理ID式。`id` を正準化）。
 5. バイト上限: `message <= 360`、`handle <= 64`、`author <= 64`、`pubkey_hex <= 128`、`sig_hex <= 512`。
 6. 既存の `MAX_POSTS` / id 一意性 / 非空チェックはそのまま。
 
@@ -527,9 +535,9 @@ payload = u32be len(id)      || id
 | # | ファイル | 行 | 内容 |
 | --- | --- | --- | --- |
 | 1 | `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | — | 再ビルドして差し替え（必ず `--release`） |
-| 2 | `src-tauri/src/freenet_node.rs` | `:46` | `TIMELINE_CONTRACT_ID` |
-| 3 | 同上 | `:536` | テストのピン留め値 |
-| 4 | `apps/web/src/features/timeline/freenet-timeline.ts` | `:77-78` | `FREENET_TIMELINE_CONTRACT_ID` |
+| 2 | `src-tauri/src/freenet_node.rs` | — | 当時 `TIMELINE_CONTRACT_ID`（**現行は固定キー定数なし。ピン値テストと code hash 定数**） |
+| 3 | 同上 | — | テストのピン留め値 |
+| 4 | `apps/web/src/features/timeline/freenet-timeline.ts` | — | 当時 `FREENET_TIMELINE_CONTRACT_ID`（**現行は `FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH` / `FREENET_TIMELINE_CURRENT_BOARD_CODE_HASH`**） |
 | 5 | `apps/web/tests/freenet-timeline.test.ts` | `:599` | 期待値 |
 | 6 | `docs/FREENET_SOCIAL_TIMELINE.md` | §6.4 | キー記載 |
 
@@ -601,7 +609,7 @@ payload = u32be len(id)      || id
 | `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` | `--release` で再ビルドして差し替え（約 420 KB） |
 | `src-tauri/src/freenet_identity.rs`（新規） | 32B seed の Argon2id + XChaCha20-Poly1305 封入保存、解錠 seed の `Zeroizing` Mutex、IPC 5 コマンド |
 | `src-tauri/src/lib.rs` / `src-tauri/Cargo.toml` | モジュール登録・コマンド登録・依存宣言（すべて既存 lock 内） |
-| `src-tauri/src/freenet_node.rs` | `TIMELINE_CONTRACT_ID` とテストのピン値を新キーへ |
+| `src-tauri/src/freenet_node.rs` | 当時の `TIMELINE_CONTRACT_ID` とテストのピン値を新キーへ（現行は固定キー定数なし） |
 | `apps/web/src/features/timeline/freenet-identity.ts`（新規） | 5 コマンドの IPC ラッパー（パスワード系は素の `invoke`、他は `tracedInvoke`） |
 | `apps/web/src/features/timeline/freenet-timeline.ts` / `freenet-limits.ts` | `FreenetPost` に 3 フィールド、`parseSignedFreenetPost`（fail-closed）、`freenetPostToTimelinePost` は `handle` 表示、キー更新、`mergeFeedPosts` に自己投稿エコー重複除去 |
 | `apps/web/src/components/onboarding/OnboardingApp.tsx` | `submitAccount`→`freenet_identity_create`、`submitRestore`→`freenet_identity_unlock`（デスクトップ Tauri のみ。失敗はトースト） |
@@ -1184,6 +1192,8 @@ Freenet のプロトコルにはアプリ識別が無いため、フォーク側
 
 ### 10.15 実装記録（タイムライン契約 v3 — 返信と LikeSet 共有）
 
+> **⚠️ この節は履歴（v3 世代）です。** 現行のタイムラインは不変論理ID v4・`comments_enabled`/`extra` 封筒・EB2 ブロック・Board/Chunk 日別構成へ移行済みです。正本は `docs/FREENET_PRODUCTION_ARCHITECTURE.md`。
+
 v2 契約（`crates/entei-freenet-contract`）をベースに、**返信（コメント）といいねを端末間で共有**するための v3 を実装した。後方互換は持たない（wire 形式と署名ドメインが変わり、キーが回転する）。契約の実装・検証・WASM 同梱に加え、Web UI 配線（返信 = `parent` 付き署名投稿の publish とスレッド統合、いいね = LikeSet の更新→署名→publish と全 LikeSet からの件数/押下状態導出）まで完了している。端末間の実機 E2E は未実施。
 
 ### 10.15.1 新コントラクトキー
@@ -1193,12 +1203,12 @@ E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ
 ```
 
 - `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm`（`--release`、`cargo rustc --crate-type cdylib`）
-- `src-tauri/src/freenet_node.rs` `TIMELINE_CONTRACT_ID` ＋テストのピン値
-- `apps/web/src/features/timeline/freenet-timeline.ts` `FREENET_TIMELINE_CONTRACT_ID`
+- `src-tauri/src/freenet_node.rs` 当時の `TIMELINE_CONTRACT_ID` ＋テストのピン値（現行は固定キー定数なし）
+- `apps/web/src/features/timeline/freenet-timeline.ts` 当時の `FREENET_TIMELINE_CONTRACT_ID`（現行は `FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH` / `FREENET_TIMELINE_CURRENT_BOARD_CODE_HASH`）
 - `apps/web/tests/freenet-timeline.test.ts` 期待値
 - `crates/entei-freenet-contract/wasm/README.md`
 
-**retired（起動時は保持し、移行元として残す）**: `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` / `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` / `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`（v2）。`RETIRED_TIMELINE_CONTRACT_IDS` に全件を列挙してある。起動時は削除しない（`retired_contracts_kept` trace のみ）。削除は `freenet_retired_contract_purge(contract_id)` で明示的に要求された id のみ、次回起動時に適用される。
+**retired（当時のリスト。現行はさらに8世代分の chunk code hash と固定インスタンス一覧を保持）**: `E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu` / `2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby` / `97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C` / `CLjrNoEsQjCZTwnxDVk8iArfBhCCxxP4yXW9ydUEQbPi`（v2）。現行の `RETIRED_TIMELINE_CONTRACT_IDS` / `RETIRED_TIMELINE_CODE_HASHES` に全世代が列挙されている。起動時は削除しない（`retired_contracts_kept` trace のみ）。削除は `freenet_retired_contract_purge(contract_id)` で明示的に要求された id のみ、次回起動時に適用される。
 
 ### 10.15.2 State / wire 形式
 
@@ -1207,7 +1217,7 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 ```json
 {
   "posts": [{
-    "id": "<hex: blake3(author ‖ created_at_be ‖ u32be len(parent) ‖ parent ‖ message)>",
+    "id": "<hex: 履歴 v3 式 blake3(author ‖ created_at_be ‖ u32be len(parent) ‖ parent ‖ message)。現行 v4 は INV-1 の不変論理ID>",
     "author": "<base58(key_set_id(\"entei identity v1\", keys))>",
     "handle": "@yosia",
     "message": "...",
@@ -1260,9 +1270,7 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 
 **超過時の扱い**
 - delta / state の検証で上限超過は **fail-closed で拒否**（`ContractError::InvalidDelta` / `ValidateResult::Invalid`）。
-- 複数 delta を畳んだ結果の件数超過は **古いものから剪定**（決定的）:
-  - posts: `(created_at, id)` 降順で上位 `MAX_POSTS`
-  - likes: `(version, updated_at, author)` 降順で上位 `MAX_LIKE_SETS`
+- 複数 delta を畳んだ結果の件数超過は、現行 v4 Chunk 契約では **fail-closed で拒否**する（切り捨て・剪定はしない）。これは履歴 v3 の「古いものから剪定」記述を撤回したもの（`FREENET_PRODUCTION_ARCHITECTURE.md` INV-5）。
 
 ### 10.15.5 収束（LWW / winner 規則）
 
@@ -1281,7 +1289,7 @@ State は 1 つの JSON オブジェクト（v2 の裸の配列は廃止。`pars
 
 ### 10.15.7 移行経路
 
-- 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。旧 v2 の投稿は v3 へ移行される（旧インスタンスの削除は移行成功後に `freenet_retired_contract_purge` で明示要求した場合のみ、次回起動時に適用）。
+- 既存の `apps/web/src/features/timeline/freenet-migration.ts` をそのまま踏襲: ローカル投稿を現在の契約 id 向けに Rust で再署名し、永続 publish キューへ渡す。marker は `contractId` 単位なので、（当時の）`FREENET_TIMELINE_CONTRACT_ID` が v3 に変わった時点で全ローカル投稿が一度だけ再署名・再 publish される。現行は固定キーではなく code hash（`FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH` / `..._BOARD_CODE_HASH`）と日付ラベルから導出する。
 - **旧契約の自動移行**（`migrateLegacyContractsToCurrent`）: オンライン時に retired 契約（`E6Zh…` v3 / `CLjr…` v2 等）の state を読み、旧 v3 の post/LikeSet は同一署名ドメイン・形式のまま現行シャードへ verbatim 再 publish（既存 id/author はスキップ、他者の投稿も保持）。旧 v2（裸配列）は自端末の投稿のみ v3 再署名して移行し、他者投稿は再署名不可のため lost として trace する。成功分だけ `entei.freenet.migration.legacy.v1` marker に記録し、失敗・未読は未記録で次回起動に再試行する。注: Rust の起動時は旧契約を削除せず保持するため、web からは全 retired 契約（`E6Zh…` を含む）が読み取り可能（削除は上記の明示 purge のみ）。
 - 返信のローカル UI データ（`TimelineComment`）は v3 投稿への旧データ再署名対象外（既存 migration はローカル posts のみ）。新規返信は `publishTimelineReply` が `parent` = 親の canonical id で署名・publish し、ローカルにも保存する。リモート投稿（canonical id）への返信はローカル `timeline_posts` に行が無いため SQLite の `parent_id` FK を避け、localStorage の comments に保存して `loadTimelineState` が SQLite 分と id マージする。返信のスレッド表示はローカル返信 + 契約の `parent` 付き投稿 + dev seeds を統合し（自分返信の echo は `wireId`/自己author+時刻+本文で重複排除）、フィードのコメント件数も同じ導出を共有する。
 - **LikeSet の version 導出**: 署名前に契約の現行 LikeSet を GET（`fetchLikeSets`）し、契約側とローカルキャッシュの新しい方を採用して `version = max(contract, local) + 1`、`updated_at = max(now, previous.updated_at)` で署名する。GET 失敗時は publish を諦めてローカル fallback に戻す。
