@@ -764,8 +764,35 @@ export async function resolveFeedProfiles(
 
 /** Outcome of one raw contract state GET (see [`FreenetProfileClient.getState`]). */
 export type FreenetContractStateRead =
-  | { ok: true; state: number[] | null }
+  | {
+      ok: true;
+      state: number[] | null;
+      /**
+       * Why `state` is `null` (unpublished): `'null-state'` = hosted and
+       * literally unpublished; `'not-found'` = the node does not have the
+       * instance yet (possibly just not propagated — cold start, 0 peers).
+       */
+      emptyReason?: 'null-state' | 'not-found';
+    }
   | { ok: false; reason?: 'transport' | 'invalid' };
+
+/**
+ * Whether this device may auto-publish its local profile into an empty current
+ * profile contract without an older local UID overwriting a newer remote one.
+ *
+ * - `'null-state'` (hosted and genuinely unpublished) → yes.
+ * - `'not-found'` (may simply not have propagated yet, e.g. cold start with 0
+ *   peers) → only when this device has NO cached profile history (version >= 1).
+ *   Once a remote profile row exists, that newest remote state is authoritative.
+ */
+export function canAutoPublishIntoEmptyContract(
+  read: FreenetContractStateRead,
+  hasCachedRemoteProfile: boolean,
+): boolean {
+  if (!read.ok || read.state !== null) return false;
+  if (read.emptyReason === 'null-state') return true;
+  return !hasCachedRemoteProfile;
+}
 
 /** The subset of `FreenetWsApi` this client drives (injectable for tests). */
 export type FreenetProfileConnection = Pick<FreenetWsApi, 'get' | 'update' | 'disconnect'>;
@@ -1060,20 +1087,28 @@ export class FreenetProfileClient {
     if (!result.ok) {
       // A contract the node does not host (older/never-published instance) is
       // "unpublished", not a transport failure: the retired-profile migration
-      // must be able to tell it apart and not abort the whole pass.
-      if (isContractMissingError(result.error)) return { ok: true, state: null };
+      // must be able to tell it apart and not abort the whole pass. The profile
+      // path keeps WHY it was empty so auto-publish can refuse to push a stale
+      // local profile over a newer remote one that has not propagated yet.
+      if (isContractMissingError(result.error)) {
+        return this.decodeAllStates
+          ? { ok: true, state: null, emptyReason: 'not-found' }
+          : { ok: true, state: null };
+      }
       return { ok: false, reason: 'transport' };
     }
     const state = result.value?.state;
     if (state === null || state === undefined || state.length === 0) {
-      return { ok: true, state: null };
+      return this.decodeAllStates
+        ? { ok: true, state: null, emptyReason: 'null-state' }
+        : { ok: true, state: null };
     }
     // The profile contract's stored unpublished state can be literal `null`
     // bytes. Only normalize it on the default profile path (`decodeAllStates`);
     // another contract sharing this transport (the person bundle, custom
     // decoder) keeps its own raw-state semantics.
     if (this.decodeAllStates && isEmptyFreenetProfileState(state)) {
-      return { ok: true, state: null };
+      return { ok: true, state: null, emptyReason: 'null-state' };
     }
     // Stored contract state is `b"EB1"` + brotli JSON; legacy raw JSON parses
     // locally unless the strict decoder is active. An undecodable/invalid
@@ -1082,7 +1117,7 @@ export class FreenetProfileClient {
     const decoded = await this.decodeState(state, authorId);
     if (decoded === null) return { ok: false, reason: 'invalid' };
     if (this.decodeAllStates && isEmptyFreenetProfileState(decoded)) {
-      return { ok: true, state: null };
+      return { ok: true, state: null, emptyReason: 'null-state' };
     }
     return { ok: true, state: decoded };
   }

@@ -63,6 +63,7 @@ import {
   FreenetProfileClient,
   accountAvatarSupersedesLocal,
   accountProfileName,
+  canAutoPublishIntoEmptyContract,
   chooseAccountAvatar,
   isPlaceholderHandle,
   isPlaceholderName,
@@ -318,6 +319,18 @@ async function ensureOwnProfilePublishedWhenCurrentEmpty(authorId: string): Prom
       if (parseFreenetProfileState(read.state) === null) {
         trace('profile', 'freenet_profile_current_state_unparseable', { authorId });
       }
+      return;
+    }
+    // A `not-found` on a cold start (peers: 0) may simply mean another device's
+    // newer profile has not propagated yet: if THIS device already cached a
+    // remote profile row (version >= 1), never push an older local UID over it.
+    const cached = (await readCachedProfiles([authorId])).get(authorId);
+    const hasCachedRemoteProfile = (cached?.version ?? 0) >= 1;
+    if (!canAutoPublishIntoEmptyContract(read, hasCachedRemoteProfile)) {
+      trace('profile', 'freenet_profile_autopublish_skipped_remote_cache', {
+        authorId,
+        emptyReason: read.emptyReason ?? 'unknown',
+      });
       return;
     }
     const local = readLocalProfile();

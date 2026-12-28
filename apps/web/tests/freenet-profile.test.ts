@@ -25,6 +25,7 @@ import {
   profileDisplayFrom,
   resolveAuthor,
   resolvePublishHandle,
+  canAutoPublishIntoEmptyContract,
   isPlaceholderHandle,
   isPlaceholderName,
   publicAvatarPayload,
@@ -1071,7 +1072,11 @@ describe('FreenetProfileClient', () => {
     // a corrupt/invalid profile (the retired-profile migration relies on that).
     const rawNull = build(null);
     expect(rawNull.sockets.length).toBe(0);
-    expect(await rawNull.client.getState(INSTANCE, AUTHOR)).toEqual({ ok: true, state: null });
+    expect(await rawNull.client.getState(INSTANCE, AUTHOR)).toEqual({
+      ok: true,
+      state: null,
+      emptyReason: 'null-state',
+    });
     expect(await rawNull.client.getProfile(INSTANCE, AUTHOR)).toBeNull();
 
     // A node that does not host the instance (older retired generation) reports
@@ -1090,7 +1095,11 @@ describe('FreenetProfileClient', () => {
       }) as never,
     });
     clients.push(missing);
-    expect(await missing.getState(INSTANCE, AUTHOR)).toEqual({ ok: true, state: null });
+    expect(await missing.getState(INSTANCE, AUTHOR)).toEqual({
+      ok: true,
+      state: null,
+      emptyReason: 'not-found',
+    });
 
     // A real transport error still stays a failed read.
     const broken = new FreenetProfileClient({
@@ -1767,6 +1776,32 @@ describe('placeholder handles, latest identity and self display', () => {
         latest,
       ),
     ).toEqual({ name: 'Yoshia Kefasu', handle: '@yosiakefas' });
+  });
+});
+
+describe('auto-publish into an empty profile contract', () => {
+  it('allows null-state always, but not-found only without a cached remote profile', () => {
+    const nullState = { ok: true as const, state: null, emptyReason: 'null-state' as const };
+    const notFound = { ok: true as const, state: null, emptyReason: 'not-found' as const };
+    // Hosted & genuinely unpublished: safe to publish from the local profile.
+    expect(canAutoPublishIntoEmptyContract(nullState, false)).toBe(true);
+    expect(canAutoPublishIntoEmptyContract(nullState, true)).toBe(true);
+    // Cold-start NotFound with a cached remote profile (v2 @latest_uid): the
+    // node may simply not have received the newer remote state yet — never
+    // push over it with an older local UID.
+    expect(canAutoPublishIntoEmptyContract(notFound, true)).toBe(false);
+    // NotFound with NO cache history: still a genuinely empty identity.
+    expect(canAutoPublishIntoEmptyContract(notFound, false)).toBe(true);
+    // A readable profile or a failed read never triggers auto-publish.
+    expect(
+      canAutoPublishIntoEmptyContract({ ok: true, state: [123] }, false),
+    ).toBe(false);
+    expect(
+      canAutoPublishIntoEmptyContract({ ok: false, reason: 'transport' }, false),
+    ).toBe(false);
+    expect(canAutoPublishIntoEmptyContract({ ok: false, reason: 'invalid' }, false)).toBe(
+      false,
+    );
   });
 });
 
