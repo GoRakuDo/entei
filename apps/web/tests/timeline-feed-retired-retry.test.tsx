@@ -60,6 +60,7 @@ const fake = vi.hoisted(() => ({
   fetchCalls: 0,
   readIds: [] as string[],
   published: [] as FreenetTimelineRecord[],
+  publishedDays: [] as string[],
   currentRecords: [] as FreenetTimelineRecord[],
   retiredStates: {} as Record<string, number[]>,
   dynamicIdsByLabel: {} as Record<string, string[]>,
@@ -162,6 +163,7 @@ vi.mock('@/features/player/profile/discord-avatar-migration', () => ({
 
 const identityStub = vi.hoisted(() => ({
   signed: null as FreenetTimelineRecord | null,
+  signInputs: [] as Array<Record<string, unknown>>,
   status: null as {
     exists: boolean;
     unlocked: boolean;
@@ -173,7 +175,10 @@ const identityStub = vi.hoisted(() => ({
 vi.mock('@/features/timeline/freenet-identity', () => ({
   identityRuntimeAvailable: () => false,
   fetchFreenetIdentityStatus: async () => identityStub.status,
-  signFreenetTimelineRecord: async () => identityStub.signed,
+  signFreenetTimelineRecord: async (input: Record<string, unknown>) => {
+    identityStub.signInputs.push(input);
+    return identityStub.signed;
+  },
 }));
 
 function oldRetiredRecord(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelineRecord {
@@ -232,11 +237,13 @@ beforeEach(() => {
   fake.fetchCalls = 0;
   fake.readIds = [];
   fake.published = [];
+  fake.publishedDays = [];
   fake.currentRecords = [];
   fake.retiredStates = { DYN_2026_12_23: encodeState([oldRetiredRecord()]) };
   fake.dynamicIdsByLabel = { [RETIRED_LABEL]: ['DYN_2026_12_23'] };
   fake.listener = null;
   identityStub.signed = resignedRecord();
+  identityStub.signInputs = [];
   identityStub.status = {
     exists: true,
     unlocked: true,
@@ -291,8 +298,9 @@ beforeEach(() => {
     },
   );
   vi.spyOn(FreenetTimelineClient.prototype, 'publishRecordNow').mockImplementation(
-    async (record: FreenetTimelineRecord) => {
+    async (record: FreenetTimelineRecord, day: string) => {
       fake.published.push(record);
+      fake.publishedDays.push(day);
       fake.currentRecords = [...fake.currentRecords, record];
       return true;
     },
@@ -605,5 +613,100 @@ describe('TimelineFeed retired migration retry (Android peers:0 bug)', () => {
     });
     expect(screen.getAllByText(OLD_MESSAGE)).toHaveLength(1);
     expect(fake.published).toHaveLength(1);
+  });
+});
+
+describe('TimelineFeed retired migration across the 7-day window (readExistingDayRecords wiring)', () => {
+  it('resolves an other-author v4 parent outside the 7-day window via loadDay and migrates own reply', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW);
+    const OTHER_AUTHOR = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+    const OLD_LABEL = '2026-12-15 00:00:00.000';
+    const OLD_CREATED_AT = Date.UTC(2026, 11, 15, 8, 0, 0);
+    const REPLY_CREATED_AT = Date.UTC(2026, 11, 28, 10, 0, 0);
+    const OLD_B_POST_ID = 'a'.repeat(64);
+    const B_V4_ID = 'b'.repeat(64);
+    const NEW_REPLY_ID = 'c'.repeat(64);
+    const B_MESSAGE = 'B old-day parent post';
+    const REPLY_MESSAGE = 'my reply on old-day B post';
+    const parentV4 = oldRetiredRecord({
+      id: B_V4_ID,
+      author: OTHER_AUTHOR,
+      name: 'Alice',
+      handle: '@alice',
+      message: B_MESSAGE,
+      created_at: OLD_CREATED_AT,
+    });
+    const oldBPost = oldRetiredRecord({
+      id: OLD_B_POST_ID,
+      author: OTHER_AUTHOR,
+      name: 'Alice Old',
+      handle: '@alice_old',
+      message: B_MESSAGE,
+      created_at: OLD_CREATED_AT,
+    });
+    const oldReply = oldRetiredRecord({
+      id: 'e'.repeat(64),
+      kind: 'reply',
+      author: OWNER,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: REPLY_MESSAGE,
+      created_at: REPLY_CREATED_AT,
+      parent: OLD_B_POST_ID,
+      reply_to_copy: {
+        id: OLD_B_POST_ID,
+        author: OTHER_AUTHOR,
+        name: 'Alice Old',
+        handle: '@alice_old',
+        message: B_MESSAGE,
+        created_at: OLD_CREATED_AT,
+      },
+    });
+    fake.peersJoined = true;
+    fake.currentRecords = [];
+    fake.dynamicIdsByLabel = { [OLD_LABEL]: ['DYN_REPLY_OLD'] };
+    fake.retiredStates = { DYN_REPLY_OLD: encodeState([oldBPost, oldReply]) };
+    identityStub.signed = resignedRecord({
+      id: NEW_REPLY_ID,
+      kind: 'reply',
+      author: OWNER,
+      message: REPLY_MESSAGE,
+      created_at: REPLY_CREATED_AT,
+      parent: B_V4_ID,
+      reply_to_copy: {
+        id: B_V4_ID,
+        author: OTHER_AUTHOR,
+        name: 'Alice Old',
+        handle: '@alice_old',
+        message: B_MESSAGE,
+        created_at: OLD_CREATED_AT,
+      },
+    });
+    const loadDaySpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'loadDay')
+      .mockImplementation(async (day: string) =>
+        day === '2026-12-15' ? [parentV4] : [],
+      );
+
+    render(<TimelineFeed />);
+    await waitFor(() => {
+      expect(fake.published).toHaveLength(1);
+    });
+
+    expect(loadDaySpy).toHaveBeenCalledWith('2026-12-15');
+    const replySign = identityStub.signInputs.find(
+      (input) => input.kind === 'reply',
+    );
+    expect(replySign?.parent).toBe(B_V4_ID);
+    expect(
+      (replySign?.reply_to_copy as { id?: string } | undefined)?.id,
+    ).toBe(B_V4_ID);
+    expect(fake.published[0]?.id).toBe(NEW_REPLY_ID);
+    expect(fake.published[0]?.parent).toBe(B_V4_ID);
+    expect(fake.publishedDays).toEqual(['2026-12-15']);
+    const done = retiredDoneEvents().at(-1)!;
+    expect(done.reSigned).toBe(1);
+    expect(done.lostOtherAuthors).toBe(0);
+    expect(done.failed).toBe(0);
   });
 });

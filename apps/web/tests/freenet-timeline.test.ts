@@ -286,9 +286,29 @@ describe('state + board parsing', () => {
         encode({ schema_version: 1, records: [record(), record()] }),
       ).kind,
     ).toBe('invalid');
-    expect(
-      parseFreenetTimelineStateDetailed(encode({ schema_version: 2, records: [] })).kind,
-    ).toBe('invalid');
+    // Forward-compatible envelope: a future positive schema_version keeps its
+    // valid records readable (rollback resilience).
+    const future = parseFreenetTimelineStateDetailed(
+      encode({ schema_version: 2, records: [record()] }),
+    );
+    expect(future.kind).toBe('ok');
+    expect(future.state.records).toHaveLength(1);
+    // Corrupt explicit envelopes stay fail-closed (0, negative, fractional,
+    // string, null).
+    for (const bad of [0, -1, 1.5, '1', null]) {
+      expect(
+        parseFreenetTimelineStateDetailed(
+          encode({ schema_version: bad, records: [] }),
+        ).kind,
+      ).toBe('invalid');
+    }
+    // Missing schema_version is legacy-compatible and defaults to 1 (mirrors
+    // Rust #[serde(default = "default_schema_version")]).
+    const legacy = parseFreenetTimelineStateDetailed(
+      encode({ records: [record()] }),
+    );
+    expect(legacy.kind).toBe('ok');
+    expect(legacy.state.records).toHaveLength(1);
   });
 
   it('parses board state {chunks} and rejects duplicate or wrong-day labels', () => {
@@ -313,6 +333,28 @@ describe('state + board parsing', () => {
       ).kind,
     ).toBe('ok');
     expect(parseFreenetBoardStateDetailed([], '2026-12-26').kind).toBe('empty');
+    // Board schema_version: absent is legacy-valid, future positive integer is
+    // read forward-compatibly, corrupt values fail closed.
+    expect(
+      parseFreenetBoardStateDetailed(
+        encode({ schema_version: 2, chunks: ['2026-12-26 00:00:00.000'] }),
+        '2026-12-26',
+      ).kind,
+    ).toBe('ok');
+    expect(
+      parseFreenetBoardStateDetailed(
+        encode({ schema_version: 1, chunks: ['2026-12-26 00:00:00.000'] }),
+        '2026-12-26',
+      ).kind,
+    ).toBe('ok');
+    for (const bad of [0, -1, 1.5, '1', null]) {
+      expect(
+        parseFreenetBoardStateDetailed(
+          encode({ schema_version: bad, chunks: [] }),
+          '2026-12-26',
+        ).kind,
+      ).toBe('invalid');
+    }
     // Board PUT initial state is `null` → empty.
     expect(
       parseFreenetBoardStateDetailed(

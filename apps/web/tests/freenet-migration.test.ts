@@ -380,8 +380,10 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(result.reSigned).toBe(3);
     expect(result.lostOtherAuthors).toBe(1);
     expect(result.failed).toBe(0);
-    // Other-author invalid record remains unmigrated -> NOT marked done.
-    expect(result.contractsDone).toBe(0);
+    // Other-author invalid record cannot be re-signed by this device, but it
+    // must NOT block this author's own done marker (author-scoped markers let
+    // each author migrate independently).
+    expect(result.contractsDone).toBe(1);
 
     // Nothing is lost: verbatim record + all three own records were published.
     const ids = h.published.map((p) => p.record.id);
@@ -400,8 +402,9 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(del?.parent).toBe(newPostId);
     expect(newPostId).not.toBe(newId(1));
 
-    // Unmigrated other-author record prevents the done marker.
-    expect(h.store.saved.at(-1)?.postIds ?? []).not.toContain(
+    // Own records are all carried; the retired instance is marked done for
+    // this author (other authors migrate via their own author-scoped marker).
+    expect(h.store.saved.at(-1)?.postIds ?? []).toContain(
       retiredMigrationKey(RETIRED, AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
     );
   });
@@ -536,13 +539,14 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(result.reSigned).toBe(1);
     expect(result.lostOtherAuthors).toBe(1);
     expect(result.lostLikes).toBe(1);
-    expect(result.contractsDone).toBe(0);
+    // Own legacy posts are carried; other-author loss does not block done.
+    expect(result.contractsDone).toBe(1);
     expect(h.published).toHaveLength(1);
     expect(h.published[0]?.day).toBe('2026-12-25');
     // Legacy posts have only `handle`: preserved verbatim, not profile-rewritten.
     expect(h.signedInputs[0]?.name).toBe('@yosia');
     expect(h.signedInputs[0]?.handle).toBe('@yosia');
-    expect(h.store.saved.at(-1)?.postIds ?? []).not.toContain(
+    expect(h.store.saved.at(-1)?.postIds ?? []).toContain(
       retiredMigrationKey('LEGACY', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
     );
   });
@@ -1144,5 +1148,403 @@ describe('Wave 2B-1 migration regressions', () => {
       markerStore: store,
     });
     expect(result).toEqual({ migrated: 0, failed: 0, skipped: 1 });
+  });
+});
+
+describe('review fixes: cross-author parent resolution and done semantics', () => {
+  const OTHER_A = 'authorA';
+  const OTHER_B = 'authorB';
+
+  function replyTo(
+    parentId: string,
+    author: string,
+    name: string,
+    handle: string,
+    message: string,
+    createdAt: number,
+  ) {
+    return {
+      id: parentId,
+      author,
+      name,
+      handle,
+      message,
+      created_at: createdAt,
+    };
+  }
+
+  it('remaps an own old-id reply to an other-author v4 post already present in existing', async () => {
+    const bPostV4 = record(newId(200), {
+      author: OTHER_B,
+      name: 'B',
+      handle: '@b',
+      message: 'B post',
+      created_at: T,
+    });
+    const bPostOld = record(newId(2), {
+      author: OTHER_B,
+      name: 'B old',
+      handle: '@b_old',
+      message: 'B post',
+      created_at: T,
+    });
+    const cReplyOld = record(newId(3), {
+      kind: 'reply',
+      author: AUTHOR,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'C reply on B',
+      parent: newId(2),
+      created_at: T + 1000,
+      reply_to_copy: replyTo(newId(2), OTHER_B, 'B old', '@b_old', 'B post', T),
+    });
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: { R: chunkState([bPostOld, cReplyOld]) },
+      existing: [bPostV4],
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    expect(result.reSigned).toBe(1);
+    expect(result.lostOtherAuthors).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.contractsDone).toBe(1);
+    const replyInput = h.signedInputs.find((input) => input.kind === 'reply');
+    expect(replyInput?.parent).toBe(newId(200));
+    expect(replyInput?.reply_to_copy?.id).toBe(newId(200));
+    expect(h.published).toHaveLength(1);
+    expect(h.published[0]?.record.parent).toBe(newId(200));
+    expect(h.published[0]?.record.reply_to_copy?.id).toBe(newId(200));
+    expect(h.published[0]?.day).toBe('2026-12-25');
+  });
+
+  it('keeps the contract unmarked while the parent author has not migrated, then resolves on retry', async () => {
+    const store = memoryStore();
+    const bPostV4 = record(newId(200), {
+      author: OTHER_B,
+      name: 'B',
+      handle: '@b',
+      message: 'B post',
+      created_at: T,
+    });
+    const bPostOld = record(newId(2), {
+      author: OTHER_B,
+      name: 'B old',
+      handle: '@b_old',
+      message: 'B post',
+      created_at: T,
+    });
+    const cReplyOld = record(newId(3), {
+      kind: 'reply',
+      author: AUTHOR,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'C reply on B',
+      parent: newId(2),
+      created_at: T + 1000,
+      reply_to_copy: replyTo(newId(2), OTHER_B, 'B old', '@b_old', 'B post', T),
+    });
+    const states = { R: chunkState([bPostOld, cReplyOld]) };
+
+    // Pass 1: User B has NOT migrated yet -> C's reply parent is unresolved.
+    const first = retiredHarness({
+      retiredContractIds: ['R'],
+      states,
+      existing: [],
+      markerStore: store,
+    });
+    const firstResult = await migrateRetiredContractsToCurrent(first.deps);
+    expect(first.published).toEqual([]);
+    expect(firstResult.failed).toBe(1);
+    expect(firstResult.contractsDone).toBe(0);
+    expect(store.saved).toEqual([]);
+
+    // Pass 2: User B's v4 post now exists in the current contract state.
+    const second = retiredHarness({
+      retiredContractIds: ['R'],
+      states,
+      existing: [bPostV4],
+      markerStore: store,
+    });
+    const secondResult = await migrateRetiredContractsToCurrent(second.deps);
+    expect(secondResult.reSigned).toBe(1);
+    expect(secondResult.failed).toBe(0);
+    expect(secondResult.contractsDone).toBe(1);
+    const replyInput = second.signedInputs.find((input) => input.kind === 'reply');
+    expect(replyInput?.parent).toBe(newId(200));
+    expect(second.published[0]?.record.parent).toBe(newId(200));
+    expect(store.saved.at(-1)?.postIds ?? []).toContain(
+      retiredMigrationKey('R', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
+  });
+
+  it('resolves a transitive chain and publishes a cross-midnight grandchild reply to the root post UTC day', async () => {
+    const day1 = Date.UTC(2026, 11, 24, 23, 50, 0); // 2026-12-24
+    const day2 = Date.UTC(2026, 11, 25, 0, 10, 0); // 2026-12-25
+    const rootV4 = record(newId(300), {
+      author: OTHER_A,
+      name: 'A',
+      handle: '@a',
+      message: 'root post',
+      created_at: day1,
+    });
+    const bReplyV4 = record(newId(301), {
+      kind: 'reply',
+      author: OTHER_B,
+      name: 'B',
+      handle: '@b',
+      message: 'B reply',
+      parent: newId(300),
+      created_at: day2,
+      reply_to_copy: replyTo(newId(300), OTHER_A, 'A', '@a', 'root post', day1),
+    });
+    const rootOld = record(newId(310), {
+      author: OTHER_A,
+      name: 'A old',
+      handle: '@a_old',
+      message: 'root post',
+      created_at: day1,
+    });
+    const bReplyOld = record(newId(311), {
+      kind: 'reply',
+      author: OTHER_B,
+      name: 'B old',
+      handle: '@b_old',
+      message: 'B reply',
+      parent: newId(310),
+      created_at: day2,
+      reply_to_copy: replyTo(newId(310), OTHER_A, 'A old', '@a_old', 'root post', day1),
+    });
+    const cGrandchildOld = record(newId(312), {
+      kind: 'reply',
+      author: AUTHOR,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'C grandchild',
+      parent: newId(311),
+      created_at: day2 + 60_000,
+      reply_to_copy: replyTo(newId(311), OTHER_B, 'B old', '@b_old', 'B reply', day2),
+    });
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: { R: chunkState([rootOld, bReplyOld, cGrandchildOld]) },
+      existing: [rootV4, bReplyV4],
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    expect(result.reSigned).toBe(1);
+    expect(result.contractsDone).toBe(1);
+    expect(h.published).toHaveLength(1);
+    const replyInput = h.signedInputs.find((input) => input.kind === 'reply');
+    expect(replyInput?.parent).toBe(newId(301));
+    expect(h.published[0]?.record.parent).toBe(newId(301));
+    // Root post (day1) UTC day, NOT the parent reply / grandchild created_at
+    // day (day2).
+    expect(h.published[0]?.day).toBe('2026-12-24');
+  });
+
+  it('matches like/delete/purge by (kind, author, parent) even when created_at differs', async () => {
+    const targetV4 = record(newId(401), {
+      author: OTHER_A,
+      name: 'A',
+      handle: '@a',
+      message: 'target post',
+      created_at: T,
+    });
+    const targetOld = record(newId(400), {
+      author: OTHER_A,
+      name: 'A old',
+      handle: '@a_old',
+      message: 'target post',
+      created_at: T,
+    });
+    const oldLike = record(newId(402), {
+      kind: 'like',
+      author: 'authorL',
+      name: 'L',
+      handle: '@l',
+      message: 'like',
+      parent: newId(400),
+      created_at: T + 1111,
+    });
+    const oldDelete = record(newId(403), {
+      kind: 'delete',
+      author: OTHER_A,
+      name: 'A',
+      handle: '@a',
+      message: 'delete',
+      parent: newId(400),
+      created_at: T + 2222,
+    });
+    const oldPurge = record(newId(404), {
+      kind: 'purge',
+      author: 'authorL',
+      name: 'L',
+      handle: '@l',
+      message: 'purge',
+      parent: newId(403),
+      created_at: T + 3333,
+    });
+    const likeV4 = record(newId(412), {
+      kind: 'like',
+      author: 'authorL',
+      name: 'L',
+      handle: '@l',
+      message: 'like',
+      parent: newId(401),
+      created_at: T + 7777,
+    });
+    const deleteV4 = record(newId(413), {
+      kind: 'delete',
+      author: OTHER_A,
+      name: 'A',
+      handle: '@a',
+      message: 'delete',
+      parent: newId(401),
+      created_at: T + 9999,
+    });
+    const purgeV4 = record(newId(414), {
+      kind: 'purge',
+      author: 'authorL',
+      name: 'L',
+      handle: '@l',
+      message: 'purge',
+      parent: newId(413),
+      created_at: T + 8888,
+    });
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: { R: chunkState([targetOld, oldLike, oldDelete, oldPurge]) },
+      existing: [targetV4, likeV4, deleteV4, purgeV4],
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    expect(result.lostOtherAuthors).toBe(0);
+    expect(result.skipped).toBeGreaterThanOrEqual(4);
+    expect(result.failed).toBe(0);
+    expect(result.contractsDone).toBe(1);
+    expect(h.published).toEqual([]);
+  });
+
+  it('terminates safely on circular parent references without publishing', async () => {
+    const loopA = record(newId(500), {
+      kind: 'reply',
+      author: AUTHOR,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'loop 1',
+      parent: newId(501),
+      created_at: T,
+      reply_to_copy: replyTo(newId(501), AUTHOR, 'Yosia', '@yosia', 'loop 2', T),
+    });
+    const loopB = record(newId(501), {
+      kind: 'reply',
+      author: AUTHOR,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'loop 2',
+      parent: newId(500),
+      created_at: T,
+      reply_to_copy: replyTo(newId(500), AUTHOR, 'Yosia', '@yosia', 'loop 1', T),
+    });
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: { R: chunkState([loopA, loopB]) },
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    expect(result.failed).toBe(2);
+    expect(result.contractsDone).toBe(0);
+    expect(result.lostOtherAuthors).toBe(0);
+    expect(h.published).toEqual([]);
+  });
+
+  it('does not keep failing a contract whose only remaining records are other authors unmigrated posts', async () => {
+    const store = memoryStore();
+    const ownPost = record(newId(600), {
+      author: AUTHOR,
+      message: 'mine',
+      created_at: T,
+    });
+    const otherPost = record(newId(601), {
+      author: OTHER_B,
+      message: 'theirs',
+      created_at: T,
+    });
+    const states = { R: chunkState([ownPost, otherPost]) };
+    const first = retiredHarness({
+      retiredContractIds: ['R'],
+      states,
+      existing: [],
+      markerStore: store,
+    });
+    const firstResult = await migrateRetiredContractsToCurrent(first.deps);
+    expect(firstResult.lostOtherAuthors).toBe(1);
+    expect(firstResult.failed).toBe(0);
+    expect(firstResult.contractsDone).toBe(1);
+    expect(first.published).toHaveLength(1);
+    expect(first.published[0]?.record.message).toBe('mine');
+    expect(store.saved.at(-1)?.postIds ?? []).toContain(
+      retiredMigrationKey('R', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
+
+    // Next pass: the done marker stops re-reading the retired contract forever.
+    const second = retiredHarness({
+      retiredContractIds: ['R'],
+      states,
+      existing: first.published.map((entry) => entry.record),
+      markerStore: store,
+    });
+    const secondResult = await migrateRetiredContractsToCurrent(second.deps);
+    expect(second.readIds).toEqual([]);
+    expect(secondResult.contractsDone).toBe(0);
+    expect(secondResult.lostOtherAuthors).toBe(0);
+    expect(second.published).toEqual([]);
+  });
+
+  it('uses readExistingDayRecords to match an other-author v4 parent outside the default window', async () => {
+    const oldT = Date.UTC(2026, 11, 15, 10, 0, 0); // 2026-12-15 (10 days ago)
+    const bPostV4 = record(newId(700), {
+      author: OTHER_B,
+      name: 'B',
+      handle: '@b',
+      message: 'B old-day post',
+      created_at: oldT,
+    });
+    const bPostOld = record(newId(702), {
+      author: OTHER_B,
+      name: 'B old',
+      handle: '@b_old',
+      message: 'B old-day post',
+      created_at: oldT,
+    });
+    const cReplyOld = record(newId(703), {
+      kind: 'reply',
+      author: AUTHOR,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'C reply on old-day B post',
+      parent: newId(702),
+      created_at: T,
+      reply_to_copy: replyTo(newId(702), OTHER_B, 'B old', '@b_old', 'B old-day post', oldT),
+    });
+    const requestedDays: string[] = [];
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: { R: chunkState([bPostOld, cReplyOld]) },
+      existing: [],
+    });
+    const result = await migrateRetiredContractsToCurrent({
+      ...h.deps,
+      readExistingDayRecords: async (day) => {
+        requestedDays.push(day);
+        return day === '2026-12-15' ? [bPostV4] : [];
+      },
+    });
+    expect(requestedDays).toContain('2026-12-15');
+    expect(result.reSigned).toBe(1);
+    expect(result.lostOtherAuthors).toBe(0);
+    expect(result.contractsDone).toBe(1);
+    const replyInput = h.signedInputs.find((input) => input.kind === 'reply');
+    expect(replyInput?.parent).toBe(newId(700));
+    expect(h.published).toHaveLength(1);
+    expect(h.published[0]?.record.parent).toBe(newId(700));
+    expect(h.published[0]?.day).toBe('2026-12-15');
   });
 });

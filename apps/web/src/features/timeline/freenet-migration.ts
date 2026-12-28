@@ -645,6 +645,15 @@ export interface MigrateRetiredContractsDeps {
   isRecordValid: (record: FreenetTimelineRecord) => Promise<boolean>;
   /** Current chunk records (id dedupe); `null` aborts without marking. */
   readExistingRecords: () => Promise<readonly FreenetTimelineRecord[] | null>;
+  /**
+   * Optional past-day current-contract reader. When provided, retired
+   * records whose `created_at` day is outside the caller's default display
+   * window (e.g. 8–14 days ago) are fetched too, so cross-author content
+   * matching can resolve parents that live outside the 7-day window.
+   */
+  readExistingDayRecords?: (
+    day: string,
+  ) => Promise<readonly FreenetTimelineRecord[] | null>;
   publishRecord: (record: FreenetTimelineRecord, day: string) => Promise<boolean>;
   fetchStatus: () => Promise<{ unlocked: boolean; authorId: string | null } | null>;
   signRecord: (
@@ -986,6 +995,35 @@ export async function migrateRetiredContractsToCurrent(
 
     result.recordsRead = chunkSources.length + legacySources.length;
 
+    // Optionally extend the current-state view with past days referenced by
+    // retired records (outside the 7-day display window) before content
+    // matching, so migrated cross-author parents are still found.
+    const existingRecordList: FreenetTimelineRecord[] = [...existingRecords];
+    if (deps.readExistingDayRecords !== undefined && chunkSources.length > 0) {
+      const coveredDays = new Set(
+        existingRecordList.map((record) => utcDayLabel(record.created_at)),
+      );
+      const neededDays = new Set<string>();
+      for (const source of chunkSources) {
+        neededDays.add(utcDayLabel(source.record.created_at));
+      }
+      for (const day of neededDays) {
+        if (coveredDays.has(day)) continue;
+        let dayRecords: readonly FreenetTimelineRecord[] | null = null;
+        try {
+          dayRecords = await deps.readExistingDayRecords(day);
+        } catch {
+          dayRecords = null;
+        }
+        if (dayRecords === null) continue;
+        for (const record of dayRecords) {
+          if (existingIds.has(record.id)) continue;
+          existingIds.add(record.id);
+          existingRecordList.push(record);
+        }
+      }
+    }
+
     /* ---- classify chunk records ---- */
     const dayById = new Map<string, string>();
     const recordsById = new Map<string, FreenetTimelineRecord>();
@@ -995,9 +1033,15 @@ export async function migrateRetiredContractsToCurrent(
     const resignQueue: ChunkSource[] = [];
     const validQueue: ChunkSource[] = [];
 
-    for (const record of existingRecords) {
+    // Only root posts seed `dayById`. Replies are resolved by following parent
+    // links back to the root post's UTC day (never the reply's own created_at
+    // day), so a reply whose created_at crosses UTC midnight still lands on
+    // its root post's day.
+    for (const record of existingRecordList) {
       recordsById.set(record.id, record);
-      dayById.set(record.id, utcDayLabel(record.created_at));
+      if (record.kind === 'post' && record.parent === null) {
+        dayById.set(record.id, utcDayLabel(record.created_at));
+      }
     }
     for (const source of chunkSources) {
       const { record } = source;
@@ -1019,10 +1063,12 @@ export async function migrateRetiredContractsToCurrent(
       const mapped = oldToNew.get(record.parent) ?? record.parent;
       const known = dayById.get(mapped) ?? dayById.get(record.parent);
       if (known !== undefined) return known;
-      const parentRecord = recordsById.get(record.parent);
+      const parentRecord =
+        recordsById.get(mapped) ?? recordsById.get(record.parent);
       if (parentRecord !== undefined) {
         const parentDay = resolveDay(parentRecord, seen);
         if (parentDay !== null) {
+          dayById.set(mapped, parentDay);
           dayById.set(record.parent, parentDay);
           return parentDay;
         }
@@ -1048,6 +1094,69 @@ export async function migrateRetiredContractsToCurrent(
       }
       needsResign.add(record.id);
       resignQueue.push(source);
+    }
+
+    // Forward-compatible parent resolution across authors: v4 record ids are
+    // derived only from immutable logical content, so when another author's
+    // device has already migrated an old record into the current contract we
+    // can map its old id to the existing v4 id without that author's secret
+    // key. Keys mirror the Rust `canonical_record_id` exactly: post/reply use
+    // (kind, author, parent, created_at, message); like/delete/purge use only
+    // (kind, author, parent) — their id does not commit to created_at or
+    // message. Display fields are excluded so renamed records still match.
+    // Repeat to a fixpoint so reply chains resolve transitively.
+    const contentKey = (
+      kind: string,
+      author: string,
+      parent: string | null,
+      createdAt: number,
+      message: string,
+    ): string => {
+      if (kind === 'post' || kind === 'reply') {
+        return `${kind}\u0000${author}\u0000${parent ?? ''}\u0000${createdAt}\u0000${message}`;
+      }
+      return `${kind}\u0000${author}\u0000${parent ?? ''}`;
+    };
+    const existingByContent = new Map<string, FreenetTimelineRecord>();
+    for (const record of existingRecordList) {
+      existingByContent.set(
+        contentKey(
+          record.kind,
+          record.author,
+          record.parent,
+          record.created_at,
+          record.message,
+        ),
+        record,
+      );
+    }
+    let matchedExisting = true;
+    while (matchedExisting) {
+      matchedExisting = false;
+      for (const source of chunkSources) {
+        const { record } = source;
+        if (oldToNew.has(record.id) || existingIds.has(record.id)) continue;
+        let mappedParent: string | null = null;
+        if (record.parent !== null) {
+          const mapped = oldToNew.get(record.parent);
+          if (mapped !== undefined) mappedParent = mapped;
+          else if (!needsResign.has(record.parent)) mappedParent = record.parent;
+          else continue;
+        }
+        const existing = existingByContent.get(
+          contentKey(
+            record.kind,
+            record.author,
+            mappedParent,
+            record.created_at,
+            record.message,
+          ),
+        );
+        if (existing !== undefined) {
+          oldToNew.set(record.id, existing.id);
+          matchedExisting = true;
+        }
+      }
     }
 
     const resign = async (
@@ -1114,10 +1223,19 @@ export async function migrateRetiredContractsToCurrent(
       for (const source of pendingResign) {
         const { record } = source;
         if (record.author !== ownAuthorId) {
+          if (oldToNew.has(record.id)) {
+            // Another author's device already migrated this record into the
+            // current contract (content-matched above): nothing to re-sign
+            // and nothing lost.
+            result.skipped += 1;
+            continue;
+          }
           result.lostOtherAuthors += 1;
           result.skipped += 1;
-          // Other-author invalid records stay unmigrated: do NOT mark done.
-          failedContracts.add(source.contractId);
+          // Other-author invalid records cannot be re-signed by this device
+          // (no secret key): count/trace only. Their own author's device
+          // migrates them independently via the author-scoped marker, so this
+          // must NOT keep this author's retired contract permanently undone.
           trace('home', 'freenet_migrate_retired_other_author_lost', {
             retiredContractId: source.contractId,
             wireId: record.id,
@@ -1272,8 +1390,8 @@ export async function migrateRetiredContractsToCurrent(
       if (post.author !== ownAuthorId) {
         result.lostOtherAuthors += 1;
         result.skipped += 1;
-        // Unmigrated other-author record stays behind: never mark done.
-        failedContracts.add(source.contractId);
+        // Unmigrated other-author record is their own device's responsibility
+        // (author-scoped marker): count/trace only, never block done here.
         trace('home', 'freenet_migrate_legacy_other_author_lost', {
           retiredContractId: source.contractId,
           wireId: post.id,
@@ -1285,7 +1403,9 @@ export async function migrateRetiredContractsToCurrent(
         if (post.parent !== null) {
           const parentPost = legacyById.get(post.parent);
           if (!parentPost) {
-            result.skipped += 1;
+            // Own reply with an unresolved parent: retry later, never mark done.
+            result.failed += 1;
+            failedContracts.add(source.contractId);
             continue;
           }
           signed = await deps.signRecord({

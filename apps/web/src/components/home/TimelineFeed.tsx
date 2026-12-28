@@ -1258,6 +1258,10 @@ export default function TimelineFeed({
                 }
                 return null;
               },
+              // Resolve cross-author parents/records outside the default 7-day
+              // window (e.g. 8–14 days ago) by reading that UTC day from the
+              // current contract on demand.
+              readExistingDayRecords: (day) => live.loadDay(day),
               publishRecord: (record, day) => live.publishRecordNow(record, day),
               fetchStatus: fetchFreenetIdentityStatus,
               signRecord: signFreenetTimelineRecord,

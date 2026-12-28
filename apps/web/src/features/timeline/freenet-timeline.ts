@@ -670,6 +670,18 @@ const EMPTY_STATE = (): FreenetTimelineState => ({
   records: [],
 });
 
+/**
+ * Forward-compatible envelope schema check: any positive safe integer is
+ * accepted, so a rolled-back / older client can still read a chunk written by
+ * a newer generation (`schema_version: 2`, ...) instead of losing every
+ * record. Corrupt explicit values (0, negative, fractional, non-number, null)
+ * fail closed; an absent field is legacy-compatible and defaults to 1 (mirrors
+ * Rust `#[serde(default = "default_schema_version")]`).
+ */
+function isForwardCompatibleSchemaVersion(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
 /** Parse chunk state/delta bytes fail-closed (mirrors the contract). */
 export function parseFreenetTimelineStateDetailed(
   bytes: number[] | Uint8Array | null | undefined,
@@ -707,8 +719,12 @@ export function parseFreenetTimelineStateDetailed(
     return { kind: 'invalid', state: EMPTY_STATE() };
   }
   const raw = parsed as Record<string, unknown>;
-  const schema = raw.schema_version;
-  if (schema !== undefined && schema !== FREENET_TIMELINE_SCHEMA_VERSION) {
+  // Absent schema_version is legacy-compatible (defaults to 1); an explicit
+  // corrupt value stays fail-closed.
+  if (
+    raw.schema_version !== undefined &&
+    !isForwardCompatibleSchemaVersion(raw.schema_version)
+  ) {
     return { kind: 'invalid', state: EMPTY_STATE() };
   }
   if (!Array.isArray(raw.records)) {
@@ -784,6 +800,14 @@ export function parseFreenetBoardStateDetailed(
     return { kind: 'invalid', state: { chunks: [] } };
   }
   const raw = parsed as Record<string, unknown>;
+  // Board states historically omit schema_version; when present it must be a
+  // positive safe integer (a future value is read forward-compatibly).
+  if (
+    raw.schema_version !== undefined &&
+    !isForwardCompatibleSchemaVersion(raw.schema_version)
+  ) {
+    return { kind: 'invalid', state: { chunks: [] } };
+  }
   if (!Array.isArray(raw.chunks)) {
     return { kind: 'invalid', state: { chunks: [] } };
   }
