@@ -1,6 +1,7 @@
-//! Unit tests for the directory contract: pinned root admin + flexible admin
-//! set, signature, the last-write-wins version rule, empty-parameters
-//! enforcement, the caps and the pre-parse size guards.
+//! Unit tests for the directory contract (schema v2): pinned root admin +
+//! flexible admin set, signature, the last-write-wins version rule,
+//! empty-parameters enforcement, the pointer code hashes, the retired lists,
+//! the caps and the pre-parse size guards.
 //!
 //! These call `ContractInterface` directly against in-memory states; they do not
 //! need a WASM runtime. Tests never hold the root admin's secret key (it is
@@ -11,11 +12,11 @@
 use entei_freenet_directory_contract::{
     base58_decode, base58_encode, directory_instance_id, directory_is_valid, directory_signer_id,
     directory_signing_payload, directory_state_payload, directory_update_is_authorized,
-    encode_state, hex_encode, identity_id_for_keys, parse_directory, DirectoryPresence,
-    DirectoryState, DirectoryTimeline, EnteiDirectoryContract, AUTHOR_DOMAIN, COMPRESSED_MAGIC,
-    DIRECTORY_DOMAIN, MAX_ADMINS, MAX_DECOMPRESSED_BYTES, MAX_ID_BYTES, MAX_PUBKEY_HEX_BYTES,
-    MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, MAX_TIMELINE_IDS, MIN_ADMINS, REQUIRED_ALGS,
-    ROOT_ADMIN_ID, SCHEMA_VERSION,
+    encode_state, hex_encode, identity_id_for_keys, parse_directory, DirectoryState,
+    EnteiDirectoryContract, AUTHOR_DOMAIN, COMPRESSED_MAGIC, DIRECTORY_DOMAIN, MAX_ADMINS,
+    MAX_DECOMPRESSED_BYTES, MAX_ID_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_RETIRED_IDS,
+    MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, REQUIRED_ALGS, ROOT_ADMIN_ID,
+    SCHEMA_VERSION,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -37,9 +38,23 @@ fn id_of(seed: [u8; 32]) -> String {
     base58_encode(&identity_id_for_keys(&keys.verifying_keys()).expect("identity id must derive"))
 }
 
-/// A plausible contract id for timeline / presence fields (32-byte base58).
+/// Plausible contract ids for the pointer / retired fields (32-byte base58).
 const ID_A: &str = "CmEd5PWfCx5GdRKnuTamDqTV4jU4fhJxX2Ft7XukCZTp";
 const ID_B: &str = "8u2AQ6qkiSmv5CGZfQ37F1WaUHM5YXMUiBNbMDp4CHCz";
+const ID_C: &str = "5F7kM8bQwYfZJ3nT1vRc2dHs4eLgU6pXaK9mNqW7yBzD";
+
+/// `n` distinct base58 32-byte ids, offset so separate lists never collide.
+fn distinct_ids(n: usize, offset: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let v = offset + i;
+            let mut bytes = [0u8; 32];
+            bytes[0] = v as u8;
+            bytes[1] = (v >> 8) as u8;
+            base58_encode(&bytes)
+        })
+        .collect()
+}
 
 fn unsigned(seed: [u8; 32], version: u64, admins: Vec<String>) -> DirectoryState {
     let keys = keyset(seed);
@@ -47,15 +62,15 @@ fn unsigned(seed: [u8; 32], version: u64, admins: Vec<String>) -> DirectoryState
         schema_version: SCHEMA_VERSION,
         version,
         admins,
-        timeline: DirectoryTimeline {
-            default: ID_A.to_string(),
-            shards: vec![ID_A.to_string(), ID_B.to_string()],
-            retired: vec![ID_B.to_string()],
-        },
-        presence: DirectoryPresence {
-            code: ID_B.to_string(),
-        },
-        updated_at: 1_790_000_000_000 + version,
+        timeline_board_code: ID_A.to_string(),
+        timeline_chunk_code: ID_B.to_string(),
+        profile_code: ID_C.to_string(),
+        identity_backup_code: ID_A.to_string(),
+        retired_timeline_codes: vec![ID_C.to_string()],
+        retired_board_codes: vec![ID_B.to_string()],
+        retired_timeline_instances: vec![ID_A.to_string()],
+        retired_profile_codes: vec![ID_C.to_string()],
+        updated_at: 1_790_000_000_000 + version as i64,
         pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
         sig: String::new(),
     }
@@ -149,41 +164,28 @@ fn the_root_admin_id_is_a_valid_identity_id() {
 }
 
 #[test]
-fn the_authorization_rule_requires_a_self_listing_signer_with_root_on_first_publish() {
+fn the_authorization_rule_allows_only_root_on_first_publish() {
     let root = vec![ROOT_ADMIN_ID.to_string()];
     let root_a = vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)];
     let root_b = vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_B)];
 
-    // First publish: signer lists itself AND root is present.
+    // First publish: ONLY the root admin may write. A self-listing co-admin
+    // candidate is refused so nobody else can plant an initial state.
     assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID, &root));
-    assert!(directory_update_is_authorized(
-        None,
-        &id_of(SEED_A),
-        &root_a
-    ));
-    assert!(directory_update_is_authorized(
-        None,
-        &id_of(SEED_B),
-        &root_b
-    ));
-    // Signer not listed in its own candidate admins: refused.
-    assert!(!directory_update_is_authorized(
-        None,
-        &id_of(SEED_A),
-        &root_b
-    ));
+    assert!(directory_update_is_authorized(None, ROOT_ADMIN_ID, &root_a));
+    assert!(!directory_update_is_authorized(None, &id_of(SEED_A), &root_a));
+    assert!(!directory_update_is_authorized(None, &id_of(SEED_B), &root_b));
+    assert!(!directory_update_is_authorized(None, &id_of(SEED_A), &root_b));
     assert!(!directory_update_is_authorized(None, &id_of(SEED_A), &root));
-    // Root missing from candidate admins: refused even for root itself.
-    assert!(!directory_update_is_authorized(
-        None,
-        &id_of(SEED_A),
-        &[id_of(SEED_A)]
-    ));
-    assert!(!directory_update_is_authorized(
+    // Root missing from candidate admins is rejected by the fields check
+    // (`directory_fields_are_valid`), not by the authorization rule itself.
+    assert!(directory_update_is_authorized(
         None,
         ROOT_ADMIN_ID,
         &[id_of(SEED_A)]
     ));
+    let no_root = sign_with(SEED_A, unsigned(SEED_A, 1, vec![id_of(SEED_A)]));
+    assert!(!directory_is_valid(&no_root));
 
     // Afterwards: anyone listed in the stored state's admins (root is always
     // listed there, so root stays authorized).
@@ -211,6 +213,42 @@ fn the_authorization_rule_requires_a_self_listing_signer_with_root_on_first_publ
 }
 
 #[test]
+fn a_non_root_cannot_first_publish_from_null_and_a_co_admin_can_update_after_root() {
+    // Non-root A (even self-listing in admins with root present) is refused on
+    // a null state: only root can plant the initial state.
+    let state = directory(2); // signed by A, admins = [ROOT, A], schema v2
+    assert_eq!(state.schema_version, 2);
+    assert!(directory_is_valid(&state));
+    assert!(
+        update(None, &[], vec![delta_of(&state)]).is_err(),
+        "non-root first publish must be refused"
+    );
+
+    // Once root has planted v1 (admins = [ROOT, A]), A — listed in the stored
+    // admins — may publish v2.
+    let planted = directory(1); // admins = [ROOT, A]
+    let out = update(Some(&planted), &[], vec![delta_of(&state)])
+        .expect("a listed co-admin update after root's state must be accepted");
+    assert_eq!(decode_state(&out), state);
+}
+
+#[test]
+fn version_u64_max_is_rejected() {
+    let max = sign_with(
+        SEED_A,
+        unsigned(
+            SEED_A,
+            u64::MAX,
+            vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)],
+        ),
+    );
+    assert!(!directory_is_valid(&max));
+    assert_eq!(validate(&max, &[]), ValidateResult::Invalid);
+    let current = directory(1);
+    assert!(update(Some(&current), &[], vec![delta_of(&max)]).is_err());
+}
+
+#[test]
 fn a_correctly_signed_directory_is_valid() {
     let state = directory(1);
     assert!(directory_is_valid(&state));
@@ -223,8 +261,8 @@ fn a_correctly_signed_directory_is_valid() {
 
 #[test]
 fn a_bad_signature_is_invalid() {
-    // A's pubkey copied into a record signed by another key: fields are
-    // structurally valid, the signature must fail.
+    // A's record signed by another key: fields are structurally valid, the
+    // signature must fail.
     let other = keyset(SEED_B);
     let mut state = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     let payload = directory_state_payload(&state);
@@ -253,21 +291,37 @@ fn tampering_with_any_signed_field_is_invalid() {
     removed_co_admin.admins = vec![ROOT_ADMIN_ID.to_string()];
     assert!(!directory_is_valid(&removed_co_admin));
 
-    let mut changed_default = base.clone();
-    changed_default.timeline.default = ID_B.to_string();
-    assert!(!directory_is_valid(&changed_default));
+    let mut changed_board = base.clone();
+    changed_board.timeline_board_code = ID_B.to_string();
+    assert!(!directory_is_valid(&changed_board));
 
-    let mut added_shard = base.clone();
-    added_shard.timeline.shards.push(ID_B.to_string());
-    assert!(!directory_is_valid(&added_shard));
+    let mut changed_chunk = base.clone();
+    changed_chunk.timeline_chunk_code = ID_A.to_string();
+    assert!(!directory_is_valid(&changed_chunk));
 
-    let mut changed_retired = base.clone();
-    changed_retired.timeline.retired.clear();
-    assert!(!directory_is_valid(&changed_retired));
+    let mut changed_profile = base.clone();
+    changed_profile.profile_code = ID_A.to_string();
+    assert!(!directory_is_valid(&changed_profile));
 
-    let mut changed_presence = base.clone();
-    changed_presence.presence.code = ID_A.to_string();
-    assert!(!directory_is_valid(&changed_presence));
+    let mut changed_backup = base.clone();
+    changed_backup.identity_backup_code = ID_B.to_string();
+    assert!(!directory_is_valid(&changed_backup));
+
+    let mut changed_retired_chunk = base.clone();
+    changed_retired_chunk.retired_timeline_codes.clear();
+    assert!(!directory_is_valid(&changed_retired_chunk));
+
+    let mut changed_retired_board = base.clone();
+    changed_retired_board.retired_board_codes.clear();
+    assert!(!directory_is_valid(&changed_retired_board));
+
+    let mut changed_retired_instance = base.clone();
+    changed_retired_instance.retired_timeline_instances.clear();
+    assert!(!directory_is_valid(&changed_retired_instance));
+
+    let mut changed_retired_profile = base.clone();
+    changed_retired_profile.retired_profile_codes.clear();
+    assert!(!directory_is_valid(&changed_retired_profile));
 
     let mut reversioned = base.clone();
     reversioned.version = 2;
@@ -298,12 +352,17 @@ fn non_empty_parameters_are_invalid() {
 }
 
 #[test]
-fn schema_version_must_be_one() {
+fn schema_version_must_be_two() {
     let mut state = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
-    state.schema_version = 2;
+    state.schema_version = 1;
     let state = sign_with(SEED_A, state);
     assert!(!directory_is_valid(&state));
     assert_eq!(validate(&state, &[]), ValidateResult::Invalid);
+
+    let mut state = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
+    state.schema_version = 3;
+    let state = sign_with(SEED_A, state);
+    assert!(!directory_is_valid(&state));
 }
 
 /* ------------------------------------------------------------------------ */
@@ -318,7 +377,6 @@ fn admin_list_rules_are_enforced() {
 
     // Empty admin list: invalid.
     let empty = sign_with(SEED_A, unsigned(SEED_A, 1, Vec::new()));
-    assert_eq!(0, MIN_ADMINS - 1);
     assert!(!directory_is_valid(&empty));
 
     // Duplicates refused (even of root).
@@ -385,47 +443,103 @@ fn field_caps_are_enforced() {
     let admins = vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)];
     assert_eq!(base58_decode(ID_A).map(|b| b.len()), Some(32));
     assert_eq!(base58_decode(ID_B).map(|b| b.len()), Some(32));
+    assert_eq!(base58_decode(ID_C).map(|b| b.len()), Some(32));
 
-    let mut empty_default = unsigned(SEED_A, 1, admins.clone());
-    empty_default.timeline.default = String::new();
-    assert!(!directory_is_valid(&sign_with(SEED_A, empty_default)));
+    // Each pointer code hash must be a valid base58 32-byte id.
+    for bad in [
+        String::new(),
+        "not base58!".to_string(),
+        "abc".to_string(),
+        "a".repeat(MAX_ID_BYTES + 1),
+    ] {
+        let mut s = unsigned(SEED_A, 1, admins.clone());
+        s.timeline_board_code = bad.clone();
+        assert!(!directory_is_valid(&sign_with(SEED_A, s)));
+        let mut s = unsigned(SEED_A, 1, admins.clone());
+        s.timeline_chunk_code = bad.clone();
+        assert!(!directory_is_valid(&sign_with(SEED_A, s)));
+        let mut s = unsigned(SEED_A, 1, admins.clone());
+        s.profile_code = bad.clone();
+        assert!(!directory_is_valid(&sign_with(SEED_A, s)));
+        let mut s = unsigned(SEED_A, 1, admins.clone());
+        s.identity_backup_code = bad;
+        assert!(!directory_is_valid(&sign_with(SEED_A, s)));
+    }
 
-    let mut long_id = unsigned(SEED_A, 1, admins.clone());
-    long_id.timeline.default = "a".repeat(MAX_ID_BYTES + 1);
-    assert!(!directory_is_valid(&sign_with(SEED_A, long_id)));
+    // Retired lists: MAX_RETIRED_IDS accepted, one more rejected, invalid
+    // characters / non-32-byte ids / duplicates rejected — for all four lists.
+    for which in 0..4 {
+        let mut max = unsigned(SEED_A, 1, admins.clone());
+        let mut over = unsigned(SEED_A, 1, admins.clone());
+        let mut bad_char = unsigned(SEED_A, 1, admins.clone());
+        let mut short_id = unsigned(SEED_A, 1, admins.clone());
+        let list_max = distinct_ids(MAX_RETIRED_IDS, 0);
+        let mut list_over = list_max.clone();
+        list_over.push(base58_encode(&[0xfe; 32]));
+        match which {
+            0 => {
+                max.retired_timeline_codes = list_max;
+                over.retired_timeline_codes = list_over;
+                bad_char.retired_timeline_codes = vec!["bad id".to_string()];
+                short_id.retired_timeline_codes = vec!["abc".to_string()];
+            }
+            1 => {
+                max.retired_board_codes = list_max;
+                over.retired_board_codes = list_over;
+                bad_char.retired_board_codes = vec!["bad id".to_string()];
+                short_id.retired_board_codes = vec!["abc".to_string()];
+            }
+            2 => {
+                max.retired_timeline_instances = list_max;
+                over.retired_timeline_instances = list_over;
+                bad_char.retired_timeline_instances = vec!["bad id".to_string()];
+                short_id.retired_timeline_instances = vec!["abc".to_string()];
+            }
+            _ => {
+                max.retired_profile_codes = list_max;
+                over.retired_profile_codes = list_over;
+                bad_char.retired_profile_codes = vec!["bad id".to_string()];
+                short_id.retired_profile_codes = vec!["abc".to_string()];
+            }
+        }
+        assert!(
+            directory_is_valid(&sign_with(SEED_A, max)),
+            "list {which} must accept MAX_RETIRED_IDS entries"
+        );
+        assert!(
+            !directory_is_valid(&sign_with(SEED_A, over)),
+            "list {which} must reject MAX_RETIRED_IDS + 1 entries"
+        );
+        assert!(
+            !directory_is_valid(&sign_with(SEED_A, bad_char)),
+            "list {which} must reject invalid characters"
+        );
+        assert!(
+            !directory_is_valid(&sign_with(SEED_A, short_id)),
+            "list {which} must reject non-32-byte ids"
+        );
+        // Duplicate entries are refused, same as `admins`.
+        let mut dup = unsigned(SEED_A, 1, admins.clone());
+        let dup_list = vec![ID_A.to_string(), ID_A.to_string()];
+        match which {
+            0 => dup.retired_timeline_codes = dup_list,
+            1 => dup.retired_board_codes = dup_list,
+            2 => dup.retired_timeline_instances = dup_list,
+            _ => dup.retired_profile_codes = dup_list,
+        }
+        assert!(
+            !directory_is_valid(&sign_with(SEED_A, dup)),
+            "list {which} must reject duplicate entries"
+        );
+    }
 
-    let mut non_base58 = unsigned(SEED_A, 1, admins.clone());
-    non_base58.timeline.default = "not base58!".to_string();
-    assert!(!directory_is_valid(&sign_with(SEED_A, non_base58)));
-
-    // base58 but not a 32-byte id (LOW fix: id must decode to 32 bytes).
-    let mut short_id = unsigned(SEED_A, 1, admins.clone());
-    short_id.timeline.default = "abc".to_string();
-    assert!(!directory_is_valid(&sign_with(SEED_A, short_id)));
-
-    let mut too_many_shards = unsigned(SEED_A, 1, admins.clone());
-    too_many_shards.timeline.shards = vec![ID_A.to_string(); MAX_TIMELINE_IDS + 1];
-    assert!(!directory_is_valid(&sign_with(SEED_A, too_many_shards)));
-
-    let mut max_shards = unsigned(SEED_A, 1, admins.clone());
-    max_shards.timeline.shards = vec![ID_A.to_string(); MAX_TIMELINE_IDS];
-    assert!(directory_is_valid(&sign_with(SEED_A, max_shards)));
-
-    let mut too_many_retired = unsigned(SEED_A, 1, admins.clone());
-    too_many_retired.timeline.retired = vec![ID_A.to_string(); MAX_TIMELINE_IDS + 1];
-    assert!(!directory_is_valid(&sign_with(SEED_A, too_many_retired)));
-
-    let mut bad_shard = unsigned(SEED_A, 1, admins.clone());
-    bad_shard.timeline.shards = vec!["bad id".to_string()];
-    assert!(!directory_is_valid(&sign_with(SEED_A, bad_shard)));
-
-    let mut empty_presence = unsigned(SEED_A, 1, admins.clone());
-    empty_presence.presence.code = String::new();
-    assert!(!directory_is_valid(&sign_with(SEED_A, empty_presence)));
-
-    let mut long_presence = unsigned(SEED_A, 1, admins);
-    long_presence.presence.code = "a".repeat(MAX_ID_BYTES + 1);
-    assert!(!directory_is_valid(&sign_with(SEED_A, long_presence)));
+    // A retired list may also be empty.
+    let mut empty_retired = unsigned(SEED_A, 1, admins.clone());
+    empty_retired.retired_timeline_codes = Vec::new();
+    empty_retired.retired_board_codes = Vec::new();
+    empty_retired.retired_timeline_instances = Vec::new();
+    empty_retired.retired_profile_codes = Vec::new();
+    assert!(directory_is_valid(&sign_with(SEED_A, empty_retired)));
 
     let mut version_zero = unsigned(SEED_A, 0, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     assert!(!directory_is_valid(&sign_with(
@@ -435,7 +549,30 @@ fn field_caps_are_enforced() {
     version_zero.version = 1;
     assert!(directory_is_valid(&sign_with(SEED_A, version_zero)));
 
-    assert!(MAX_PUBKEY_HEX_BYTES < MAX_SIG_HEX_BYTES);
+    const { assert!(MAX_PUBKEY_HEX_BYTES < MAX_SIG_HEX_BYTES) };
+    assert_eq!(MAX_DECOMPRESSED_BYTES, 256 * 1024);
+}
+
+#[test]
+fn retired_lists_are_all_signed_and_survive_an_update() {
+    let current = directory(1);
+    let mut next_unsigned = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
+    next_unsigned.timeline_board_code = ID_B.to_string();
+    next_unsigned.timeline_chunk_code = ID_C.to_string();
+    next_unsigned.retired_timeline_codes = vec![ID_B.to_string(), ID_C.to_string()];
+    next_unsigned.retired_board_codes = vec![ID_A.to_string(), ID_B.to_string()];
+    next_unsigned.retired_timeline_instances =
+        vec![ID_A.to_string(), ID_B.to_string(), ID_C.to_string()];
+    next_unsigned.retired_profile_codes = vec![ID_A.to_string()];
+    let next = sign_with(SEED_A, next_unsigned);
+    let out = update(Some(&current), &[], vec![delta_of(&next)])
+        .expect("retired lists must be accepted");
+    let parsed: DirectoryState = decode_state(&out);
+    assert_eq!(parsed, next);
+    assert_eq!(
+        parsed.retired_timeline_instances,
+        vec![ID_A.to_string(), ID_B.to_string(), ID_C.to_string()]
+    );
 }
 
 #[test]
@@ -459,22 +596,27 @@ fn oversized_raw_state_and_payloads_are_rejected_before_parsing() {
     );
     // Update: oversized raw payload refused before parse (not even valid JSON).
     let junk = vec![b'{'; MAX_STATE_BYTES + 1];
-    assert!(update(
-        None,
-        &[],
-        vec![UpdateData::Delta(StateDelta::from(junk.clone()))]
-    )
-    .is_err());
+    assert!(
+        update(
+            None,
+            &[],
+            vec![UpdateData::Delta(StateDelta::from(junk.clone()))]
+        )
+        .is_err()
+    );
     assert!(update(None, &[], vec![UpdateData::State(State::from(junk))]).is_err());
 
     // A max-fields valid state still fits under the byte cap.
-    let big = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
-    let mut big = big;
-    big.timeline.shards = vec![ID_A.to_string(); MAX_TIMELINE_IDS];
-    big.timeline.retired = vec![ID_A.to_string(); MAX_TIMELINE_IDS];
+    let mut big = unsigned(SEED_A, 1, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
+    big.retired_timeline_codes = distinct_ids(MAX_RETIRED_IDS, 0);
+    big.retired_board_codes = distinct_ids(MAX_RETIRED_IDS, 100);
+    big.retired_timeline_instances = distinct_ids(MAX_RETIRED_IDS, 200);
+    big.retired_profile_codes = distinct_ids(MAX_RETIRED_IDS, 300);
     let big = sign_with(SEED_A, big);
-    assert!(directory_is_valid(&big));
-    assert!(serde_json::to_vec(&big).unwrap().len() <= MAX_STATE_BYTES);
+    assert!(directory_is_valid(&big), "max-filled state must be valid");
+    let json = serde_json::to_vec(&big).unwrap();
+    assert!(json.len() <= MAX_STATE_BYTES);
+    assert!(encode_state(&big).unwrap().len() <= MAX_STATE_BYTES);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -482,14 +624,12 @@ fn oversized_raw_state_and_payloads_are_rejected_before_parsing() {
 /* ------------------------------------------------------------------------ */
 
 #[test]
-fn the_first_publish_accepts_a_self_listing_signer_with_root_and_rejects_others() {
-    // Non-root signer A listing itself and root: accepted (a fresh node
-    // starting from null must accept a co-admin's later version).
+fn the_first_publish_accepts_only_root_and_rejects_non_root() {
+    // Any non-root signer — even listing itself and root — is refused on a
+    // null state (the root is the single first writer).
     let state = directory(1); // signed by A, admins = [ROOT, A]
     assert!(directory_is_valid(&state));
-    let out = update(None, &[], vec![delta_of(&state)]).expect("first publish must be accepted");
-    let parsed: DirectoryState = decode_state(&out);
-    assert_eq!(parsed, state);
+    assert!(update(None, &[], vec![delta_of(&state)]).is_err());
 
     // Signer B not listing itself (admins = [ROOT, A]): refused.
     let not_self = sign_with(
@@ -510,7 +650,7 @@ fn the_first_publish_accepts_a_self_listing_signer_with_root_and_rejects_others(
 fn an_admin_can_update_and_the_version_must_strictly_increase() {
     let first = directory(1); // admins = [ROOT, A], signed by A
     let mut second_unsigned = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
-    second_unsigned.timeline.default = ID_B.to_string();
+    second_unsigned.timeline_board_code = ID_B.to_string();
     let second = sign_with(SEED_A, second_unsigned);
     let out = update(Some(&first), &[], vec![delta_of(&second)])
         .expect("a listed admin update must be accepted");
@@ -520,7 +660,7 @@ fn an_admin_can_update_and_the_version_must_strictly_increase() {
     // Equal version (same or different body) is refused.
     let current = directory(2);
     let mut fork_unsigned = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
-    fork_unsigned.timeline.default = ID_B.to_string();
+    fork_unsigned.timeline_board_code = ID_B.to_string();
     let fork = sign_with(SEED_A, fork_unsigned);
     assert!(update(Some(&current), &[], vec![delta_of(&fork)]).is_err());
     assert!(update(Some(&current), &[], vec![delta_of(&current)]).is_err());
@@ -599,8 +739,12 @@ fn a_tampered_delta_is_rejected() {
     let current = directory(1);
 
     let mut tampered = directory(2);
-    tampered.presence.code = ID_A.to_string();
+    tampered.timeline_board_code = ID_B.to_string();
     assert!(update(Some(&current), &[], vec![delta_of(&tampered)]).is_err());
+
+    let mut tampered_retired = directory(2);
+    tampered_retired.retired_timeline_instances.push(ID_B.to_string());
+    assert!(update(Some(&current), &[], vec![delta_of(&tampered_retired)]).is_err());
 
     let mut bad_admin = unsigned(SEED_A, 2, vec![ROOT_ADMIN_ID.to_string(), id_of(SEED_A)]);
     bad_admin.admins.push("bad".to_string());
@@ -668,7 +812,10 @@ fn a_legacy_raw_json_state_parses_and_a_noop_update_canonicalises_to_eb1() {
         Vec::new(),
     )
     .expect("no-op update must succeed");
-    assert_eq!(again.new_state.expect("state present").as_ref(), stored.as_slice());
+    assert_eq!(
+        again.new_state.expect("state present").as_ref(),
+        stored.as_slice()
+    );
     assert_eq!(MAX_DECOMPRESSED_BYTES, 256 * 1024);
 }
 
@@ -692,6 +839,41 @@ fn an_unwritten_contract_validates_as_empty() {
         .expect("null state must validate"),
         ValidateResult::Valid
     );
+}
+
+/* ------------------------------------------------------------------------ */
+/* Compression caps                                                         */
+/* ------------------------------------------------------------------------ */
+
+#[test]
+fn brotli_decompression_is_bounded_to_256_kib() {
+    use entei_freenet_directory_contract::brotli_decompress_bounded;
+
+    // 300 KiB of zeros compresses tiny but expands past MAX_DECOMPRESSED_BYTES.
+    let big = vec![0u8; MAX_DECOMPRESSED_BYTES + 64 * 1024];
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 5,
+        ..Default::default()
+    };
+    let mut compressed = Vec::new();
+    let mut reader: &[u8] = &big;
+    brotli::BrotliCompress(&mut reader, &mut compressed, &params).unwrap();
+    assert!(compressed.len() < MAX_STATE_BYTES);
+    assert!(brotli_decompress_bounded(&compressed, MAX_DECOMPRESSED_BYTES).is_err());
+    // Under the cap it succeeds.
+    assert_eq!(
+        brotli_decompress_bounded(&compressed, big.len()).unwrap().len(),
+        big.len()
+    );
+
+    // Stored EB1 state over 16 KiB is refused by parse_directory.
+    let mut oversized = COMPRESSED_MAGIC.to_vec();
+    oversized.extend(std::iter::repeat(b'x').take(MAX_STATE_BYTES));
+    assert!(parse_directory(&oversized).is_err());
+
+    // Legacy raw JSON over 16 KiB is refused by parse_directory.
+    let raw = vec![b' '; MAX_STATE_BYTES + 1];
+    assert!(parse_directory(&raw).is_err());
 }
 
 /* ------------------------------------------------------------------------ */
@@ -748,20 +930,28 @@ fn the_signing_payload_is_length_prefixed_and_order_sensitive() {
         directory_state_payload(&state),
         directory_signing_payload(
             &state.admins,
-            &state.timeline.default,
-            &state.timeline.shards,
-            &state.timeline.retired,
-            &state.presence.code,
+            &state.timeline_board_code,
+            &state.timeline_chunk_code,
+            &state.profile_code,
+            &state.identity_backup_code,
+            &state.retired_timeline_codes,
+            &state.retired_board_codes,
+            &state.retired_timeline_instances,
+            &state.retired_profile_codes,
             state.version,
             state.updated_at,
         )
     );
     let swapped = directory_signing_payload(
         &state.admins,
-        &state.timeline.default,
-        &state.timeline.retired,
-        &state.timeline.shards,
-        &state.presence.code,
+        &state.timeline_chunk_code,
+        &state.timeline_board_code,
+        &state.profile_code,
+        &state.identity_backup_code,
+        &state.retired_timeline_codes,
+        &state.retired_board_codes,
+        &state.retired_timeline_instances,
+        &state.retired_profile_codes,
         state.version,
         state.updated_at,
     );
@@ -770,15 +960,35 @@ fn the_signing_payload_is_length_prefixed_and_order_sensitive() {
     admins.push(id_of(SEED_B));
     let other_admins = directory_signing_payload(
         &admins,
-        &state.timeline.default,
-        &state.timeline.shards,
-        &state.timeline.retired,
-        &state.presence.code,
+        &state.timeline_board_code,
+        &state.timeline_chunk_code,
+        &state.profile_code,
+        &state.identity_backup_code,
+        &state.retired_timeline_codes,
+        &state.retired_board_codes,
+        &state.retired_timeline_instances,
+        &state.retired_profile_codes,
         state.version,
         state.updated_at,
     );
     assert_ne!(directory_state_payload(&state), other_admins);
-    assert_eq!(DIRECTORY_DOMAIN, b"entei directory v1");
+    // Each retired list is included in the payload independently: swapping
+    // two lists' contents changes the payload.
+    let swapped_retired = directory_signing_payload(
+        &state.admins,
+        &state.timeline_board_code,
+        &state.timeline_chunk_code,
+        &state.profile_code,
+        &state.identity_backup_code,
+        &state.retired_board_codes,
+        &state.retired_timeline_codes,
+        &state.retired_timeline_instances,
+        &state.retired_profile_codes,
+        state.version,
+        state.updated_at,
+    );
+    assert_ne!(directory_state_payload(&state), swapped_retired);
+    assert_eq!(DIRECTORY_DOMAIN, b"entei directory v2");
     assert_eq!(AUTHOR_DOMAIN, b"entei identity v1");
 }
 
@@ -802,10 +1012,10 @@ fn the_wasm_artifact_derives_the_documented_root_instance_id() {
         "must be a raw WASM module, not fdev output"
     );
     let code_hash = CodeHash::from_code(bytes);
-    assert_eq!(
-        directory_instance_id(&code_hash[..], &[]),
-        "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2"
-    );
+    let code_hash_b58 = base58_encode(&code_hash[..]);
+    let instance = directory_instance_id(&code_hash[..], &[]);
+    assert_eq!(code_hash_b58, "F1zMCSKaDi1QYcRrEwJTAp9svivNBYYhz1A38yMgN9zw");
+    assert_eq!(instance, "AZrTqkUeo3Kk1JqWB4fPDRtCpSYCKNA521a6B4m85UEJ");
 }
 
 #[test]

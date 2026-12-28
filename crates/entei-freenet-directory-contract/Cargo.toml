@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 publish = false
-description = "Entei Freenet directory contract - single fixed-key bulletin board pointing at timeline shards and the presence contract"
+description = "Entei Freenet directory contract (v2) - single fixed-key bulletin board pointing at the daily timeline Board/Chunk, Profile and Identity Backup contracts plus retired code/instance lists"
 license = "Unlicense"
 repository = "https://github.com/GoRakuDo/entei"
 
@@ -23,11 +23,11 @@ serde_json = "1"
 # Deterministic brotli compression of the stored state (EB1 envelope).
 # Pure Rust, builds for wasm32-unknown-unknown; `std` enables the streaming
 # interface. Pinned to the version already in the local cargo cache.
-brotli = { version = "9", default-features = false, features = ["std"] }
+brotli = { version = "=9.1.6", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Same crate as above, for crafting decompression-limit fixtures in tests.
-brotli = { version = "9", default-features = false, features = ["std"] }
+brotli = { version = "=9.1.6", default-features = false, features = ["std"] }
 
 [lib]
 # `rlib` only: a `cdylib` output here would also emit an unhashed

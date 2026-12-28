@@ -1,22 +1,26 @@
-//! Entei Freenet directory contract — the fixed-key bulletin board.
-//!
-//! Design: `docs/FREENET_ACTIVITY_AND_DECAY.md` §0 and §2.
+//! Entei Freenet directory contract — the fixed-key bulletin board (v2).
 //!
 //! ## What this contract is
 //!
 //! One SINGLE instance on the network, with **empty parameters**, whose state
-//! points at everything else the activity/decay design uses:
+//! points at everything else the current Entei Freenet architecture uses:
 //!
-//! - `timeline.default` / `timeline.shards` / `timeline.retired`: which timeline
-//!   contract instances a client should read/write (and which old ones stay
-//!   readable until migration finishes);
-//! - `presence.code`: the base58 code hash of the presence contract WASM.
-//!   Presence instances are per-author (`parameters` = the author's identity id),
-//!   so the directory can only carry the code hash; a client derives each
-//!   author's instance id from it.
+//! - `timeline_board_code`: the code hash of the per-day timeline **Board**
+//!   contract;
+//! - `timeline_chunk_code`: the code hash of the per-day timeline **Chunk**
+//!   contract;
+//! - `profile_code`: the code hash of the **Profile** contract;
+//! - `identity_backup_code`: the code hash of the **Identity Backup** contract;
+//! - `retired_*`: the code hashes and instance ids of previous generations so a
+//!   fresh client can dynamically derive where past days live (no hard-coded
+//!   history in the app).
 //!
-//! Future design changes (new contracts, new shard layouts, new caps) are rolled
-//! out by updating this state — no app rebuild. That is why the instance key is
+//! A client derives any per-author / per-day / per-instance contract id from
+//! the code hashes above plus its own parameters; the directory only carries
+//! code hashes and retired instance ids.
+//!
+//! Future design changes (new contracts, new layouts, new caps) are rolled out
+//! by updating this state — no app rebuild. That is why the instance key is
 //! frozen and the WASM never rotates in normal operation.
 //!
 //! ## Admins (root admin + flexible co-admins)
@@ -34,17 +38,17 @@
 //!
 //! Update rule (`update_state`):
 //!
-//! - **first publish** (stored state is `null` / empty): the candidate is
-//!   accepted if its signer (`identity_id(pubkey)`) lists itself in `admins`
-//!   AND `admins` contains [`ROOT_ADMIN_ID`] (the fields check also requires
-//!   root). A squatter can never drop the root, the root can always overwrite
-//!   later, and a fresh node starting from `null` accepts a co-admin's later
-//!   version.
+//! - **first publish** (stored state is `null` / empty): ONLY a signer whose
+//!   identity id equals [`ROOT_ADMIN_ID`] is accepted. Nobody else can plant an
+//!   initial state (even with a self-listing candidate), so the root is the
+//!   only first writer and the root can always overwrite later.
 //! - **afterwards**: a candidate is accepted only if its signer
 //!   (`identity_id(pubkey)`) is in the `admins` of the state being replaced.
 //!   `admins` must still contain [`ROOT_ADMIN_ID`] (fields check), so the root
 //!   can never be dropped; any admin may rotate the non-root admins or remove
-//!   itself.
+//!   itself. Co-admin updates keep working from the root's first state.
+//! - `version` must be neither `0` nor `u64::MAX` (the latter would freeze the
+//!   contract forever).
 //! - every accept also requires a **strictly increasing** `version` (same LWW
 //!   rule as the profile contract). An update carrying nothing is a no-op that
 //!   returns the stored bytes untouched.
@@ -57,11 +61,17 @@
 //!
 //! ```json
 //! {
-//!   "schema_version": 1,
+//!   "schema_version": 2,
 //!   "version": 1,
 //!   "admins": ["<base58 identity id>"],
-//!   "timeline": {"default": "<id>", "shards": ["<id>"], "retired": ["<id>"]},
-//!   "presence": {"code": "<base58 code hash>"},
+//!   "timeline_board_code": "<base58 code hash>",
+//!   "timeline_chunk_code": "<base58 code hash>",
+//!   "profile_code": "<base58 code hash>",
+//!   "identity_backup_code": "<base58 code hash>",
+//!   "retired_timeline_codes": ["<base58 code hash>"],
+//!   "retired_board_codes": ["<base58 code hash>"],
+//!   "retired_timeline_instances": ["<base58 instance id>"],
+//!   "retired_profile_codes": ["<base58 code hash>"],
 //!   "updated_at": 0,
 //!   "pubkey": "<hex: VerifyingKeySet::to_bytes()>",
 //!   "sig": "<hex: SignatureSet::to_bytes()>"
@@ -72,13 +82,13 @@
 //!
 //! [`directory_signing_payload`] is the ONE canonicalization: this contract
 //! verifies with it and a Rust signing tool / verifier signs with it, so the
-//! two can never disagree. Domain: `b"entei directory v1"`.
+//! two can never disagree. Domain: `b"entei directory v2"`.
 
 use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// The signature algorithms this contract requires (v1: Ed25519 only).
+/// The signature algorithms this contract requires (Ed25519 only).
 pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
 
 /// Domain for the author id (`key_set_id(this, keys)`), shared with every other
@@ -86,10 +96,10 @@ pub const REQUIRED_ALGS: &[AlgId] = &[AlgId::ED25519];
 pub const AUTHOR_DOMAIN: &[u8] = b"entei identity v1";
 
 /// Domain for the directory signature (see [`directory_signing_payload`]).
-pub const DIRECTORY_DOMAIN: &[u8] = b"entei directory v1";
+pub const DIRECTORY_DOMAIN: &[u8] = b"entei directory v2";
 
 /// The only `schema_version` this contract accepts.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Minimum number of admins a state must list (the state is never admin-less,
 /// otherwise it could never be updated again).
@@ -126,12 +136,11 @@ pub const MAX_STATE_BYTES: usize = 16 * 1024;
 /// the directory is tiny and stays far under the 256 MiB wasmtime ceiling).
 pub const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024;
 
-/// Upper bound on the number of entries in `timeline.shards` and
-/// `timeline.retired`, each.
-pub const MAX_TIMELINE_IDS: usize = 64;
+/// Upper bound on the number of entries in each `retired_*` list.
+pub const MAX_RETIRED_IDS: usize = 64;
 
-/// Upper bound on any single id string (`timeline.default`, shard/retired ids,
-/// `presence.code`), in UTF-8 bytes.
+/// Upper bound on any single id string (code hash / retired id), in UTF-8
+/// bytes.
 pub const MAX_ID_BYTES: usize = 128;
 
 /// Upper bound on the hex-encoded verifying-key set (`pubkey`), in bytes.
@@ -140,41 +149,34 @@ pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
 /// Upper bound on the hex-encoded signature set (`sig`), in bytes.
 pub const MAX_SIG_HEX_BYTES: usize = 512;
 
-/// Timeline pointers: the default contract, the shard list, and retired
-/// contracts that must stay readable until migration completes.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DirectoryTimeline {
-    /// Contract instance id clients read/write by default.
-    pub default: String,
-    /// Additional timeline shard contract ids.
-    pub shards: Vec<String>,
-    /// Old timeline contract ids that stay readable during migration.
-    pub retired: Vec<String>,
-}
-
-/// Pointer to the presence contract (its WASM code hash, base58).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DirectoryPresence {
-    /// Base58 code hash of the presence contract WASM.
-    pub code: String,
-}
-
-/// The directory record, exactly as it travels over the wire.
+/// The directory record (schema v2), exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryState {
-    /// Always [`SCHEMA_VERSION`].
+    /// Always [`SCHEMA_VERSION`] (`2`).
     pub schema_version: u32,
     /// Monotonic revision: an update is accepted only if this STRICTLY increases.
     pub version: u64,
     /// Trusted writer identities (base58 identity ids), [`MIN_ADMINS`]..=[`MAX_ADMINS`].
     /// Only a signer listed in the stored state's `admins` may replace it.
     pub admins: Vec<String>,
-    /// Timeline pointers.
-    pub timeline: DirectoryTimeline,
-    /// Presence contract pointer.
-    pub presence: DirectoryPresence,
+    /// Code hash (base58) of the current per-day timeline Board contract.
+    pub timeline_board_code: String,
+    /// Code hash (base58) of the current per-day timeline Chunk contract.
+    pub timeline_chunk_code: String,
+    /// Code hash (base58) of the current Profile contract.
+    pub profile_code: String,
+    /// Code hash (base58) of the current Identity Backup contract.
+    pub identity_backup_code: String,
+    /// Retired timeline Chunk code hashes (past days stay readable/migratable).
+    pub retired_timeline_codes: Vec<String>,
+    /// Retired timeline Board code hashes.
+    pub retired_board_codes: Vec<String>,
+    /// Retired timeline instance ids (fixed-key era and v1/v2/v3 instances).
+    pub retired_timeline_instances: Vec<String>,
+    /// Retired Profile code hashes.
+    pub retired_profile_codes: Vec<String>,
     /// Unix epoch **milliseconds** (owner clock, for display only).
-    pub updated_at: u64,
+    pub updated_at: i64,
     /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding).
     pub pubkey: String,
     /// Hex of `SignatureSet::to_bytes()` over [`directory_signing_payload`].
@@ -286,29 +288,41 @@ fn id_is_valid(id: &str) -> bool {
     matches!(base58_decode(id), Some(bytes) if bytes.len() == 32)
 }
 
-/// The canonical signing payload for the directory state:
+/// The canonical signing payload for the directory state (v2):
 ///
 /// ```text
-/// payload = u32be len(admins)         || (u32be len(id) || id)*
-///         || u32be len(default)       || default
-///         || u32be len(shards)        || (u32be len(id) || id)*
-///         || u32be len(retired)       || (u32be len(id) || id)*
-///         || u32be len(presence_code) || presence_code
+/// payload = u32be len(admins)                    || (u32be len(id) || id)*
+///         || u32be len(timeline_board_code)      || timeline_board_code
+///         || u32be len(timeline_chunk_code)      || timeline_chunk_code
+///         || u32be len(profile_code)             || profile_code
+///         || u32be len(identity_backup_code)     || identity_backup_code
+///         || u32be len(retired_timeline_codes)   || (u32be len(id) || id)*
+///         || u32be len(retired_board_codes)      || (u32be len(id) || id)*
+///         || u32be len(retired_timeline_instances) || (u32be len(id) || id)*
+///         || u32be len(retired_profile_codes)    || (u32be len(id) || id)*
 ///         || u64be version
-///         || u64be updated_at
+///         || i64be updated_at
 /// ```
 ///
 /// `schema_version` is pinned to [`SCHEMA_VERSION`] by validation, so it needs
 /// no bytes here. `pubkey` is deliberately not in the payload: the contract
 /// recomputes the identity id from the key set to check the admin rule.
+// Flat list of fields mirrors the wire state 1:1 so callers can never
+// disagree with the canonical field order; grouping into a struct would only
+// duplicate `DirectoryState`.
+#[allow(clippy::too_many_arguments)]
 pub fn directory_signing_payload(
     admins: &[String],
-    timeline_default: &str,
-    timeline_shards: &[String],
-    timeline_retired: &[String],
-    presence_code: &str,
+    timeline_board_code: &str,
+    timeline_chunk_code: &str,
+    profile_code: &str,
+    identity_backup_code: &str,
+    retired_timeline_codes: &[String],
+    retired_board_codes: &[String],
+    retired_timeline_instances: &[String],
+    retired_profile_codes: &[String],
     version: u64,
-    updated_at: u64,
+    updated_at: i64,
 ) -> Vec<u8> {
     fn push_str(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
@@ -320,12 +334,23 @@ pub fn directory_signing_payload(
             push_str(out, id.as_bytes());
         }
     }
-    let mut out = Vec::with_capacity(4 * 5 + timeline_default.len() + presence_code.len() + 16);
+    let mut out = Vec::with_capacity(
+        4 * 9
+            + timeline_board_code.len()
+            + timeline_chunk_code.len()
+            + profile_code.len()
+            + identity_backup_code.len()
+            + 24,
+    );
     push_list(&mut out, admins);
-    push_str(&mut out, timeline_default.as_bytes());
-    push_list(&mut out, timeline_shards);
-    push_list(&mut out, timeline_retired);
-    push_str(&mut out, presence_code.as_bytes());
+    push_str(&mut out, timeline_board_code.as_bytes());
+    push_str(&mut out, timeline_chunk_code.as_bytes());
+    push_str(&mut out, profile_code.as_bytes());
+    push_str(&mut out, identity_backup_code.as_bytes());
+    push_list(&mut out, retired_timeline_codes);
+    push_list(&mut out, retired_board_codes);
+    push_list(&mut out, retired_timeline_instances);
+    push_list(&mut out, retired_profile_codes);
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&updated_at.to_be_bytes());
     out
@@ -335,10 +360,14 @@ pub fn directory_signing_payload(
 pub fn directory_state_payload(state: &DirectoryState) -> Vec<u8> {
     directory_signing_payload(
         &state.admins,
-        &state.timeline.default,
-        &state.timeline.shards,
-        &state.timeline.retired,
-        &state.presence.code,
+        &state.timeline_board_code,
+        &state.timeline_chunk_code,
+        &state.profile_code,
+        &state.identity_backup_code,
+        &state.retired_timeline_codes,
+        &state.retired_board_codes,
+        &state.retired_timeline_instances,
+        &state.retired_profile_codes,
         state.version,
         state.updated_at,
     )
@@ -351,9 +380,9 @@ pub fn identity_id_for_keys(keys: &VerifyingKeySet) -> Option<[u8; 32]> {
 
 /// The structural checks, WITHOUT the signature: schema version, caps,
 /// `admins` ([`MIN_ADMINS`]..=[`MAX_ADMINS`] valid base58 32-byte identity
-/// ids), and `pubkey` decodes canonically. The admin authorization is a
-/// relation to the *stored* state, so it is enforced in `update_state`, not
-/// here.
+/// ids), the pointer code hashes, the retired lists, and `pubkey` decodes
+/// canonically. The admin authorization is a relation to the *stored* state, so
+/// it is enforced in `update_state`, not here.
 ///
 /// Separate from [`directory_is_valid`] so a signing tool can refuse an
 /// over-cap record BEFORE spending a signature on it.
@@ -361,7 +390,7 @@ pub fn directory_fields_are_valid(state: &DirectoryState) -> bool {
     if state.schema_version != SCHEMA_VERSION {
         return false;
     }
-    if state.version == 0 {
+    if state.version == 0 || state.version == u64::MAX {
         return false;
     }
     if state.admins.len() < MIN_ADMINS || state.admins.len() > MAX_ADMINS {
@@ -381,25 +410,34 @@ pub fn directory_fields_are_valid(state: &DirectoryState) -> bool {
     if !state.admins.iter().any(|id| id == ROOT_ADMIN_ID) {
         return false;
     }
-    if !id_is_valid(&state.timeline.default) {
-        return false;
+    for code in [
+        &state.timeline_board_code,
+        &state.timeline_chunk_code,
+        &state.profile_code,
+        &state.identity_backup_code,
+    ] {
+        if !id_is_valid(code) {
+            return false;
+        }
     }
-    if state.timeline.shards.len() > MAX_TIMELINE_IDS
-        || state.timeline.retired.len() > MAX_TIMELINE_IDS
-    {
-        return false;
-    }
-    if state
-        .timeline
-        .shards
-        .iter()
-        .chain(state.timeline.retired.iter())
-        .any(|id| !id_is_valid(id))
-    {
-        return false;
-    }
-    if !id_is_valid(&state.presence.code) {
-        return false;
+    for list in [
+        &state.retired_timeline_codes,
+        &state.retired_board_codes,
+        &state.retired_timeline_instances,
+        &state.retired_profile_codes,
+    ] {
+        if list.len() > MAX_RETIRED_IDS {
+            return false;
+        }
+        if list.iter().any(|id| !id_is_valid(id)) {
+            return false;
+        }
+        // No duplicates: retired history is a set of distinct ids.
+        for (i, id) in list.iter().enumerate() {
+            if list[i + 1..].contains(id) {
+                return false;
+            }
+        }
     }
     if state.pubkey.is_empty() || state.pubkey.len() > MAX_PUBKEY_HEX_BYTES {
         return false;
@@ -429,23 +467,19 @@ pub fn directory_signer_id(state: &DirectoryState) -> Option<String> {
 
 /// The admin authorization rule for `update_state`:
 ///
-/// - `current == None` (first publish): the signer must list itself in
-///   `candidate_admins`, and `candidate_admins` must contain
-///   [`ROOT_ADMIN_ID`] (so a squatter can never drop the root; the root can
-///   always overwrite later, and a fresh node starting from `null` accepts a
-///   co-admin's later version);
+/// - `current == None` (first publish): the signer MUST be [`ROOT_ADMIN_ID`].
+///   Nobody else can plant an initial state at all (not even with a
+///   self-listing `admins = [ROOT, attacker]` candidate), so the root is the
+///   only first writer. Co-admin operation continues from `Some(current)`:
 /// - `current == Some(state)`: the signer must be listed in that state's
 ///   `admins` (which always contains [`ROOT_ADMIN_ID`]).
 pub fn directory_update_is_authorized(
     current: Option<&DirectoryState>,
     signer: &str,
-    candidate_admins: &[String],
+    _candidate_admins: &[String],
 ) -> bool {
     match current {
-        None => {
-            candidate_admins.iter().any(|id| id == ROOT_ADMIN_ID)
-                && candidate_admins.iter().any(|id| id == signer)
-        }
+        None => signer == ROOT_ADMIN_ID,
         Some(current) => current.admins.iter().any(|id| id == signer),
     }
 }
@@ -498,8 +532,6 @@ pub fn directory_instance_id(code_hash: &[u8], parameters: &[u8]) -> String {
     base58_encode(hasher.finalize().as_bytes())
 }
 
-/// Decode directory state bytes. Empty bytes and `null` both mean "this
-/// instance has not been published to yet", which is a valid (empty) state.
 /// Bounded brotli decompression: read at most `limit` bytes; exceeding the
 /// cap or a corrupt stream is an error (fail-closed).
 pub fn brotli_decompress_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, ContractError> {
@@ -534,10 +566,8 @@ fn state_json(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, ContractError>
                 "stored state exceeds MAX_STATE_BYTES".into(),
             ));
         }
-        let json = brotli_decompress_bounded(
-            &bytes[COMPRESSED_MAGIC.len()..],
-            MAX_DECOMPRESSED_BYTES,
-        )?;
+        let json =
+            brotli_decompress_bounded(&bytes[COMPRESSED_MAGIC.len()..], MAX_DECOMPRESSED_BYTES)?;
         if json.len() > MAX_DECOMPRESSED_BYTES {
             return Err(ContractError::Deser(
                 "decompressed state exceeds MAX_DECOMPRESSED_BYTES".into(),
@@ -565,10 +595,12 @@ pub fn encode_state(state: &DirectoryState) -> Result<Vec<u8>, ContractError> {
     if json.len() > MAX_DECOMPRESSED_BYTES {
         return Err(ContractError::InvalidState);
     }
-    let mut params = brotli::enc::BrotliEncoderParams::default();
-    params.quality = COMPRESSION_QUALITY as i32;
-    params.lgwin = COMPRESSION_LGWIN as i32;
-    params.size_hint = json.len();
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: COMPRESSION_QUALITY as i32,
+        lgwin: COMPRESSION_LGWIN as i32,
+        size_hint: json.len(),
+        ..Default::default()
+    };
     let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 2 + 64);
     out.extend_from_slice(COMPRESSED_MAGIC);
     let mut reader: &[u8] = &json;
@@ -610,15 +642,17 @@ fn parse_candidates(bytes: &[u8]) -> Result<Vec<DirectoryState>, ContractError> 
     Ok(single.into_iter().collect())
 }
 
-/// The payload bytes carried by one `UpdateData`, ignoring the variants that
+/// The payload slices carried by one `UpdateData`, ignoring the variants that
 /// cannot carry a directory state (this contract has no related contracts).
+/// Borrowed (no copy) so the caller can enforce the size cap BEFORE any
+/// allocation or parsing.
 #[cfg(feature = "freenet-main-contract")]
-fn update_payloads(update: UpdateData<'static>) -> Vec<Vec<u8>> {
+fn update_payloads<'a>(update: &'a UpdateData<'static>) -> Vec<&'a [u8]> {
     match update {
-        UpdateData::State(s) => vec![s.as_ref().to_vec()],
-        UpdateData::Delta(d) => vec![d.as_ref().to_vec()],
+        UpdateData::State(s) => vec![s.as_ref()],
+        UpdateData::Delta(d) => vec![d.as_ref()],
         UpdateData::StateAndDelta { state, delta } => {
-            vec![state.as_ref().to_vec(), delta.as_ref().to_vec()]
+            vec![state.as_ref(), delta.as_ref()]
         }
         _ => Vec::new(),
     }
@@ -674,28 +708,30 @@ impl ContractInterface for EnteiDirectoryContract {
         }
 
         let mut next = current.clone();
-        for update in data {
+        for update in &data {
             for bytes in update_payloads(update) {
                 // Fail-closed BEFORE serde: never parse an oversized payload
                 // (a hostile peer could otherwise make the replica allocate
                 // for a megabyte JSON blob that would be rejected anyway).
+                // Threshold: MAX_DECOMPRESSED_BYTES (256 KiB) on the raw
+                // payload; `state_json` then enforces the 16 KiB stored cap /
+                // 256 KiB decompressed cap before parsing.
                 if bytes.len() > MAX_DECOMPRESSED_BYTES {
                     return Err(ContractError::InvalidDelta);
                 }
-                for candidate in parse_candidates(&bytes)? {
+                for candidate in parse_candidates(bytes)? {
                     if !directory_is_valid(&candidate) {
                         return Err(ContractError::InvalidDelta);
                     }
                     let Some(signer) = directory_signer_id(&candidate) else {
                         return Err(ContractError::InvalidDelta);
                     };
-                    // First publish: signer lists itself and root stays in
-                    // admins (so a fresh node accepts a co-admin's later
-                    // version, a squatter cannot drop root, and root can always
-                    // overwrite). Afterwards: only a signer in the admins of
-                    // the state being replaced may rewrite it. Root removal is
-                    // impossible because `directory_is_valid` requires
-                    // ROOT_ADMIN_ID in `admins`.
+                    // First publish: ONLY the root admin may write (a squatter
+                    // or co-admin can never plant an initial state, even with a
+                    // self-listing candidate). Afterwards: only a signer in the
+                    // admins of the state being replaced may rewrite it. Root
+                    // removal is impossible because `directory_is_valid`
+                    // requires ROOT_ADMIN_ID in `admins`.
                     if !directory_update_is_authorized(next.as_ref(), &signer, &candidate.admins) {
                         return Err(ContractError::InvalidDelta);
                     }
