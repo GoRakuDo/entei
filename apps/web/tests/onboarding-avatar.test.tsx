@@ -29,7 +29,7 @@ import {
   readLocalProfile,
   setLocalProfileName,
 } from '@/features/player/profile/profile-store';
-import { bytesToBase64 } from '@/features/timeline/freenet-avatar';
+import { bytesToBase64 } from '@/features/player/profile/avatar-image';
 
 const toast = vi.hoisted(() => ({
   error: vi.fn(),
@@ -38,18 +38,6 @@ const toast = vi.hoisted(() => ({
   warning: vi.fn(),
 }));
 vi.mock('sonner', () => ({ toast }));
-
-/**
- * The fresh-device identity backup probe is scripted here: these suites drive
- * the Discord sign-in / avatar wiring, not the node probe. "missing" is the
- * no-backup answer that opens the new-account form.
- */
-const backupProbe = vi.hoisted(() => ({
-  probeIdentityBackup: vi.fn(async (_discordId: string) => ({
-    status: 'missing' as const,
-  })),
-}));
-vi.mock('@/features/onboarding/identity-backup-probe', () => backupProbe);
 
 const AVATAR_PATH =
   'C:\\Users\\yosia\\AppData\\Roaming\\org.gorakudo.entei\\avatars\\discord-80351110224678912.png';

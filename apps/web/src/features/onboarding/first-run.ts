@@ -1,16 +1,16 @@
 /**
  * First-run onboarding gate (Tauri: desktop and Android).
  * ---------------------------------------------------------------------------
- * A desktop launch with no Freenet identity has nothing to show on Home: the
- * timeline is a Freenet social surface, so the reader is sent to `/onboarding/`
- * before the feed ever paints. The guard is the same on every Home mount, so
- * leaving onboarding without completing it (browser Back, a typed URL) simply
- * lands on onboarding again. There is no skip, no first-run flag, and no
- * storage involved: the identity file on disk IS the completion state.
+ * A desktop launch with no local identity has nothing to show on Home: the
+ * timeline is an identity-backed social surface, so the reader is sent to
+ * `/onboarding/` before the feed ever paints. The guard is the same on every
+ * Home mount, so leaving onboarding without completing it (browser Back, a
+ * typed URL) simply lands on onboarding again. There is no skip, no first-run
+ * flag, and no storage involved: the identity file on disk IS the completion
+ * state.
  *
- * Android is Tauri too (Rule #2694) and runs the same Freenet identity
- * runtime, so the gate applies there as well; plain browsers keep their dev
- * feed untouched.
+ * Android is Tauri too (Rule #2694) and runs the same identity runtime, so the
+ * gate applies there as well; plain browsers keep their dev feed untouched.
  */
 import {
   fetchFreenetIdentityStatus,

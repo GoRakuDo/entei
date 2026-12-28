@@ -510,15 +510,7 @@ export const id: Dictionary = {
     title: 'Berbagi Freenet',
     sizeLabel: 'Ukuran berbagi Freenet',
     sizeDescription:
-      'Persentase ruang penyimpanan kosong yang dibagikan ke Freenet. Minimal 0,1%, bawaan 0,25%. Berlaku saat node Freenet dimulai berikutnya.',
-    statusTitle: 'Status jaringan',
-    statusOnline: 'Online',
-    statusOffline: 'Offline',
-    statusPeers: 'Peer',
-    statusPending: 'Post tertunda',
-    statusLastPublish: 'Publikasi terakhir',
-    statusNever: 'belum',
-    statusFailed: 'gagal',
+      'Persentase ruang penyimpanan kosong yang dibagikan ke jaringan P2P. Minimal 0,1%, bawaan 0,25%.',
   },
   playerPage: {
     title: 'Player — Tahap berikutnya',

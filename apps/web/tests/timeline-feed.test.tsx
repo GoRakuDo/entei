@@ -29,17 +29,8 @@ import {
   readTimelineState,
   type TimelinePost,
 } from '@/features/timeline/timeline-store';
-import {
-  FREENET_OWNER_AUTHOR_ID,
-  FreenetTimelineClient,
-  utcDayLabel,
-  type FreenetTimelineRecord,
-} from '@/features/timeline/freenet-timeline';
-import {
-  DISCORD_USER_ID_STORAGE_KEY,
-  OWNER_DISCORD_USER_ID,
-} from '@/features/onboarding/discord-user-id';
-import { TIMELINE_DELETED_IDS_KEY, CANONICAL_ID_MAP_KEY } from '@/features/timeline/timeline-store';
+import { OWNER_AUTHOR_ID } from '@/features/onboarding/discord-user-id';
+import { TIMELINE_DELETED_IDS_KEY } from '@/features/timeline/timeline-store';
 import {
   HISTORY_INDEX_KEY,
   historyAvailability,
@@ -66,18 +57,12 @@ const identityStub = vi.hoisted(() => ({
     pubkeyHex: string | null;
     profileContractId: string | null;
   } | null,
-  signed: null as FreenetTimelineRecord | null,
-  signInputs: [] as Array<Record<string, unknown>>,
 }));
 vi.mock('@/features/timeline/freenet-identity', async () => {
   const actual = await import('@/features/timeline/freenet-identity');
   return {
     ...actual,
     fetchFreenetIdentityStatus: async () => identityStub.status,
-    signFreenetTimelineRecord: async (input: Record<string, unknown>) => {
-      identityStub.signInputs.push(input);
-      return identityStub.signed;
-    },
   };
 });
 
@@ -165,8 +150,6 @@ beforeEach(() => {
   FakeIntersectionObserver.instances = [];
   vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
   identityStub.status = null;
-  identityStub.signed = null;
-  identityStub.signInputs = [];
   toast.error.mockClear();
   // Each test starts on a fresh FEED entry: the history is shared by the whole
   // file, and the island now restores the thread an entry points at, so a
@@ -540,39 +523,6 @@ describe('TimelineFeed — pull to refresh', () => {
     expect(screen.queryByText('引っ張り不足')).toBeNull();
   });
 
-  it('retries the Freenet node when the feed is pulled', async () => {
-    // The transport is stubbed at the prototype: the gesture is what is under
-    // test here, not the socket.
-    const subscribeSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'subscribe')
-      .mockResolvedValue(false);
-    const refreshSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'refresh')
-      .mockResolvedValue(false);
-    vi.spyOn(
-      FreenetTimelineClient.prototype,
-      'disconnect',
-    ).mockImplementation(() => undefined);
-
-    const { container } = renderFeed();
-    await screen.findAllByRole('listitem');
-    // The mount already started following the contract.
-    expect(subscribeSpy).toHaveBeenCalledTimes(1);
-    expect(refreshSpy).not.toHaveBeenCalled();
-
-    const root = pullSection(container);
-    fireEvent.touchStart(root, { touches: [{ clientY: 0 }] });
-    fireEvent.touchMove(root, {
-      touches: [{ clientY: PULL_REFRESH_THRESHOLD + 10 }],
-    });
-    fireEvent.touchEnd(root);
-
-    // A pull is also "try the node again" — a disconnected client retries now.
-    await waitFor(() => {
-      expect(refreshSpy).toHaveBeenCalledTimes(1);
-    });
-  });
-
   it('ignores a pull that starts while the page is already scrolled', async () => {
     const { container } = renderFeed();
     await screen.findAllByRole('listitem');
@@ -609,16 +559,6 @@ describe('TimelineFeed — desktop new posts pill', () => {
     vi.useFakeTimers();
     try {
       stubDesktop(true);
-      // Fake timers freeze the Freenet connect timeout (5s), so the real
-      // subscribe would never settle and the first-load skeleton would stay
-      // up. Resolve the remote read immediately: this test is about the poll.
-      vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockResolvedValue(
-        false,
-      );
-      vi.spyOn(
-        FreenetTimelineClient.prototype,
-        'disconnect',
-      ).mockImplementation(() => undefined);
       const scrollTo = vi.fn();
       vi.stubGlobal('scrollTo', scrollTo);
 
@@ -1284,118 +1224,6 @@ describe('TimelineFeed — block-end InputGroup composer', () => {
   });
 });
 
-describe('TimelineFeed — daily like records and remote replies', () => {
-  const POST_ID = 'b'.repeat(64);
-  const REPLY_ID = 'c'.repeat(64);
-  const PEER_A = 'd'.repeat(44);
-  const PEER_B = 'e'.repeat(44);
-
-  const remotePost = {
-    id: POST_ID,
-    kind: 'post' as const,
-    author: PEER_A,
-    name: 'Peer',
-    handle: '@peer',
-    message: 'リモート投稿',
-    created_at: Date.now() - 5_000,
-    parent: null,
-    reply_to_copy: null,
-    pubkey: 'ab'.repeat(32),
-    sig: 'cd'.repeat(32),
-  };
-  const remoteReply = {
-    id: REPLY_ID,
-    kind: 'reply' as const,
-    author: PEER_B,
-    name: 'Replyer',
-    handle: '@replyer',
-    message: 'リモート返信',
-    created_at: Date.now() - 1_000,
-    parent: POST_ID,
-    reply_to_copy: {
-      id: POST_ID,
-      author: PEER_A,
-      name: 'Peer',
-      handle: '@peer',
-      message: 'リモート投稿',
-      created_at: Date.now() - 5_000,
-    },
-    pubkey: 'ab'.repeat(32),
-    sig: 'ef'.repeat(32),
-  };
-  const likeRecord = (id: string, author: string, target: string) => ({
-    id,
-    kind: 'like' as const,
-    author,
-    name: author === PEER_A ? 'Peer' : 'Replyer',
-    handle: author === PEER_A ? '@peer' : '@replyer',
-    message: 'like',
-    created_at: Date.now() - 500,
-    parent: target,
-    reply_to_copy: null,
-    pubkey: 'ab'.repeat(32),
-    sig: 'cd'.repeat(32),
-  });
-
-  function stubRemote(records: unknown[]): void {
-    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
-      async (listener) => {
-        (listener as (r: unknown[]) => void)(records);
-        return false;
-      },
-    );
-    vi.spyOn(FreenetTimelineClient.prototype, 'disconnect').mockImplementation(
-      () => undefined,
-    );
-  }
-
-  it('aggregates like counts across unique authors from like records', async () => {
-    stubRemote([
-      remotePost,
-      likeRecord('1'.repeat(64), PEER_A, POST_ID),
-      likeRecord('2'.repeat(64), PEER_B, POST_ID),
-    ]);
-    renderFeed();
-    const button = await screen.findByRole('button', { name: 'Suka 2' });
-    expect(button.getAttribute('aria-pressed')).toBe('false');
-  });
-
-  it('counts duplicate like records by the same author once', async () => {
-    stubRemote([
-      remotePost,
-      likeRecord('1'.repeat(64), PEER_A, POST_ID),
-      likeRecord('3'.repeat(64), PEER_A, POST_ID),
-      likeRecord('2'.repeat(64), PEER_B, POST_ID),
-      likeRecord('4'.repeat(64), PEER_B, POST_ID),
-    ]);
-    renderFeed();
-    await screen.findByRole('button', { name: 'Suka 2' });
-  });
-
-  it('keeps remote replies out of the feed and shows them in the parent thread', async () => {
-    stubRemote([remotePost, remoteReply]);
-    renderFeed();
-    await screen.findByText('リモート投稿');
-    expect(screen.queryByText('リモート返信')).toBeNull();
-
-    fireEvent.click(screen.getByText('リモート投稿'));
-    expect(await screen.findByText('リモート返信')).toBeTruthy();
-    // Daily-contract records have no comments field: remote threads stay open.
-    expect(screen.getByPlaceholderText('Balas dengan pos')).toBeTruthy();
-  });
-
-  it('counts remote replies on the feed card comment action', async () => {
-    stubRemote([remotePost, remoteReply]);
-    renderFeed();
-    const postText = await screen.findByText('リモート投稿');
-    const item = postText.closest('li');
-    expect(item).not.toBeNull();
-    const commentButton = within(item as HTMLElement).getByRole('button', {
-      name: 'Komentar 1',
-    });
-    expect(commentButton).toBeTruthy();
-  });
-});
 
 describe('TimelineFeed — comments open by default (docs FREENET_ACTIVITY_AND_DECAY §3)', () => {
   it('carries the comment opt-in toggle: OFF by default, resets after publishing', async () => {
@@ -1480,252 +1308,53 @@ describe('TimelineFeed — comments open by default (docs FREENET_ACTIVITY_AND_D
     expect(screen.getByRole('status').textContent).toContain('Komentar ditutup');
     expect(screen.getByText('既存のコメント')).toBeTruthy();
   });
-
-  it('keeps the decay filter conservative: local/self/unknown kept, dormant dropped', async () => {
-    const { filterThreadCommentsForDecay } = await import(
-      '@/components/home/TimelineFeed'
-    );
-    const NOW = 1_800_000_000_000;
-    const comments = [
-      {
-        id: 'local',
-        postId: 'p',
-        author: { name: 'A', handle: '@a', avatar: '/avatars/3.webp' },
-        text: 'local',
-        createdAt: NOW,
-      },
-      {
-        id: 'unknown',
-        postId: 'p',
-        author: { name: 'B', handle: '@b', avatar: '/avatars/3.webp' },
-        text: 'unknown',
-        createdAt: NOW,
-        authorId: 'never-fetched',
-      },
-      {
-        id: 'self',
-        postId: 'p',
-        author: { name: 'C', handle: '@c', avatar: '/avatars/3.webp' },
-        text: 'self',
-        createdAt: NOW,
-        authorId: 'me',
-      },
-      {
-        id: 'dormant',
-        postId: 'p',
-        author: { name: 'D', handle: '@d', avatar: '/avatars/3.webp' },
-        text: 'dormant',
-        createdAt: NOW,
-        authorId: 'sleepy',
-      },
-      {
-        id: 'active',
-        postId: 'p',
-        author: { name: 'E', handle: '@e', avatar: '/avatars/3.webp' },
-        text: 'active',
-        createdAt: NOW,
-        authorId: 'awake',
-      },
-    ];
-    const lastActive = new Map<string, number>([
-      ['me', NOW - 1],
-      ['sleepy', NOW - 31 * 24 * 60 * 60 * 1000],
-      ['awake', NOW - 1_000],
-    ]);
-    const kept = filterThreadCommentsForDecay(comments, lastActive, NOW, 'me');
-    expect(kept.map((comment) => comment.id)).toEqual([
-      'local',
-      'self',
-      'unknown',
-      'active',
-    ]);
-  });
-});
-
-describe('TimelineFeed — loading skeleton', () => {
-  /** Hold the first Freenet remote read open until `release()` is called. */
-  function stubPendingSubscribe(): { release: () => void } {
-    let release: (value: boolean) => void = () => undefined;
-    const pending = new Promise<boolean>((resolve) => {
-      release = resolve;
-    });
-    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
-      () => pending,
-    );
-    vi.spyOn(
-      FreenetTimelineClient.prototype,
-      'disconnect',
-    ).mockImplementation(() => undefined);
-    return { release: () => release(false) };
-  }
-
-  it('shows the feed skeleton during the first load and swaps it out when the load resolves', async () => {
-    const remote = stubPendingSubscribe();
-    const { container } = renderFeed();
-
-    // Skeleton bones are decorative, no listitem is rendered, and the
-    // end-of-feed label never flashes while loading.
-    expect(await screen.findByText('Memuat timeline…')).toBeTruthy();
-    expect(container.querySelector('.entei-timeline-skeleton')).not.toBeNull();
-    expect(
-      container.querySelectorAll('.entei-timeline-skeleton-post'),
-    ).toHaveLength(3);
-    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
-    expect(screen.queryByText('Tidak ada pos lain')).toBeNull();
-
-    await act(async () => {
-      remote.release();
-    });
-
-    await waitFor(() => {
-      expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
-    });
-    expect(screen.queryByText('Memuat timeline…')).toBeNull();
-    // Real posts took the skeleton's place.
-    expect(screen.getAllByRole('listitem').length).toBeGreaterThan(0);
-  });
-
-  it('leaves no skeleton in the normal loaded state', async () => {
-    const { container } = renderFeed();
-    await screen.findAllByRole('listitem');
-    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
-    expect(screen.queryByText('Memuat timeline…')).toBeNull();
-  });
-
-  it('shows comment skeleton rows in the post detail thread while it loads', async () => {
-    const remote = stubPendingSubscribe();
-    // A post with no local replies: its thread can only come from Freenet, so
-    // it must hold the skeleton until the first remote read settles.
-    localStorage.setItem(
-      TIMELINE_STORAGE_KEY,
-      JSON.stringify({
-        schemaVersion: 1,
-        posts: [
-          {
-            id: 'quiet-1',
-            authorName: 'Kitsune-A9K2',
-            authorHandle: '@kitsune_a9k2',
-            avatar: '/avatars/3.webp',
-            message: '返信のない投稿',
-            createdAt: Date.now(),
-            commentsEnabled: true,
-          },
-        ],
-        likedIds: [],
-        comments: [],
-      }),
-    );
-    window.history.replaceState(
-      { index: 1, enteiTimelinePost: 'quiet-1' },
-      '',
-    );
-    const { container } = renderFeed();
-
-    expect(await screen.findByRole('heading', { name: 'Komentar' })).toBeTruthy();
-    await waitFor(() => {
-      expect(
-        container.querySelector('.entei-timeline-skeleton--thread'),
-      ).not.toBeNull();
-    });
-    expect(
-      container.querySelectorAll('.entei-timeline-skeleton-comment'),
-    ).toHaveLength(2);
-    expect(screen.queryByText('Belum ada balasan')).toBeNull();
-
-    await act(async () => {
-      remote.release();
-    });
-
-    await waitFor(() => {
-      expect(
-        container.querySelector('.entei-timeline-skeleton--thread'),
-      ).toBeNull();
-    });
-    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
-  });
 });
 
 describe('TimelineFeed — owner-only delete menu', () => {
-  const POST_ID = 'a'.repeat(64);
-  const REPLY_ID = 'b'.repeat(64);
-  const OTHER_AUTHOR = 'c'.repeat(44);
   const POST_AT = Date.now() - 5_000;
   const REPLY_AT = Date.now() - 1_000;
 
-  const remotePost = {
-    id: POST_ID,
-    kind: 'post' as const,
-    author: OTHER_AUTHOR,
-    name: 'Peer',
-    handle: '@peer',
-    message: 'リモート投稿',
-    created_at: POST_AT,
-    parent: null,
-    reply_to_copy: null,
-    pubkey: 'ab'.repeat(32),
-    sig: 'cd'.repeat(32),
-  };
-  const remoteReply = {
-    id: REPLY_ID,
-    kind: 'reply' as const,
-    author: OTHER_AUTHOR,
-    name: 'Replyer',
-    handle: '@replyer',
-    message: 'リモート返信',
-    created_at: REPLY_AT,
-    parent: POST_ID,
-    reply_to_copy: {
-      id: POST_ID,
-      author: OTHER_AUTHOR,
-      name: 'Peer',
-      handle: '@peer',
-      message: 'リモート投稿',
-      created_at: POST_AT,
-    },
-    pubkey: 'ab'.repeat(32),
-    sig: 'ef'.repeat(32),
-  };
-
-  function stubRemote(records: unknown[]): void {
-    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
-      async (listener) => {
-        (listener as (r: unknown[]) => void)(records);
-        return false;
-      },
-    );
-    vi.spyOn(FreenetTimelineClient.prototype, 'disconnect').mockImplementation(
-      () => undefined,
-    );
-  }
-
-  /** Link this device to the owner Discord account (the single owner source). */
-  function makeOwner(): void {
-    localStorage.setItem(DISCORD_USER_ID_STORAGE_KEY, OWNER_DISCORD_USER_ID);
+  function seedLocal(comments = false): void {
+    const state = {
+      schemaVersion: 1,
+      posts: [
+        {
+          id: 'own-local',
+          authorName: 'Yoshia',
+          authorHandle: '@yoshiakefas',
+          avatar: '/avatars/3.webp',
+          message: '自分のローカル投稿',
+          createdAt: POST_AT,
+          commentsEnabled: true,
+        },
+      ],
+      likedIds: [],
+      comments: comments
+        ? [
+            {
+              id: 'own-reply',
+              postId: 'own-local',
+              author: {
+                name: 'Yoshia',
+                handle: '@yoshiakefas',
+                avatar: '/avatars/3.webp',
+              },
+              text: 'ローカル返信',
+              createdAt: REPLY_AT,
+            },
+          ]
+        : [],
+    };
+    localStorage.setItem(TIMELINE_STORAGE_KEY, JSON.stringify(state));
   }
 
   function unlockOwnerIdentity(): void {
     identityStub.status = {
       exists: true,
       unlocked: true,
-      authorId: FREENET_OWNER_AUTHOR_ID,
+      authorId: OWNER_AUTHOR_ID,
       pubkeyHex: 'aa'.repeat(32),
       profileContractId: null,
-    };
-  }
-
-  function stubSignedDelete(parent: string): void {
-    identityStub.signed = {
-      id: 'd'.repeat(64),
-      kind: 'delete',
-      author: FREENET_OWNER_AUTHOR_ID,
-      name: 'Owner',
-      handle: '@owner',
-      message: 'delete',
-      created_at: Date.now(),
-      parent,
-      reply_to_copy: null,
-      pubkey: 'ab'.repeat(32),
-      sig: 'cd'.repeat(32),
     };
   }
 
@@ -1744,40 +1373,8 @@ describe('TimelineFeed — owner-only delete menu', () => {
     Element.prototype.setPointerCapture = vi.fn();
   });
 
-  it('hides the trigger for a non-owner viewing someone else’s post and reply', async () => {
-    stubRemote([remotePost, remoteReply]);
-    renderFeed();
-    const postText = await screen.findByText('リモート投稿');
-    const row = postText.closest('li') as HTMLElement;
-    expect(
-      within(row).queryByRole('button', { name: 'Opsi postingan' }),
-    ).toBeNull();
-
-    // Nor in the detail thread, on the focused post or on the reply row.
-    fireEvent.click(postText);
-    await screen.findByText('リモート返信');
-    expect(screen.queryByRole('button', { name: 'Opsi postingan' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Opsi komentar' })).toBeNull();
-  });
-
-  it('never shows the trigger to a non-owner even on their own local post', async () => {
-    localStorage.setItem(
-      TIMELINE_STORAGE_KEY,
-      JSON.stringify({
-        schemaVersion: 1,
-        posts: [
-          {
-            id: 'own-local',
-            authorName: 'Kitsune-A9K2',
-            authorHandle: '@kitsune_a9k2',
-            avatar: '/avatars/3.webp',
-            message: '自分のローカル投稿',
-            createdAt: Date.now(),
-          },
-        ],
-        likedIds: [],
-      }),
-    );
+  it('hides the trigger for a non-owner even on their own local post', async () => {
+    seedLocal();
     renderFeed();
     const own = await screen.findByText('自分のローカル投稿');
     const row = own.closest('li') as HTMLElement;
@@ -1786,42 +1383,52 @@ describe('TimelineFeed — owner-only delete menu', () => {
     ).toBeNull();
   });
 
-  it('shows the trigger for the owner on each post and in the detail header', async () => {
-    makeOwner();
-    unlockOwnerIdentity();
-    stubRemote([remotePost, remoteReply]);
+  it('hides the trigger when the identity is not the owner', async () => {
+    identityStub.status = {
+      exists: true,
+      unlocked: true,
+      authorId: 'c'.repeat(44),
+      pubkeyHex: 'aa'.repeat(32),
+      profileContractId: null,
+    };
+    seedLocal();
     renderFeed();
-    const postText = await screen.findByText('リモート投稿');
+    const own = await screen.findByText('自分のローカル投稿');
+    const row = own.closest('li') as HTMLElement;
+    expect(
+      within(row).queryByRole('button', { name: 'Opsi postingan' }),
+    ).toBeNull();
+  });
+
+  it('shows the trigger for the owner on the post and in the detail thread', async () => {
+    unlockOwnerIdentity();
+    seedLocal(true);
+    renderFeed();
+    const postText = await screen.findByText('自分のローカル投稿');
     const row = postText.closest('li') as HTMLElement;
     expect(
       await within(row).findByRole('button', { name: 'Opsi postingan' }),
     ).toBeTruthy();
 
     fireEvent.click(postText);
-    await screen.findByText('リモート返信');
+    await screen.findByText('ローカル返信');
     const detail = document.querySelector(
       '.entei-timeline-detail-post',
     ) as HTMLElement;
     expect(
       within(detail).getByRole('button', { name: 'Opsi postingan' }),
     ).toBeTruthy();
-    const reply = screen.getByText('リモート返信').closest('li') as HTMLElement;
+    const reply = screen.getByText('ローカル返信').closest('li') as HTMLElement;
     expect(
       within(reply).getByRole('button', { name: 'Opsi komentar' }),
     ).toBeTruthy();
   });
 
-  it('deletes a post immediately: removes the row and publishes the delete record with the post id', async () => {
-    makeOwner();
+  it('deletes a post immediately: removes the row and tombstones it', async () => {
     unlockOwnerIdentity();
-    stubSignedDelete(POST_ID);
-    stubRemote([remotePost]);
-    const publishSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
-      .mockResolvedValue(true);
-
+    seedLocal();
     renderFeed();
-    const postText = await screen.findByText('リモート投稿');
+    const postText = await screen.findByText('自分のローカル投稿');
     const row = postText.closest('li') as HTMLElement;
     const trigger = await within(row).findByRole('button', {
       name: 'Opsi postingan',
@@ -1829,72 +1436,19 @@ describe('TimelineFeed — owner-only delete menu', () => {
     fireEvent.click(await openDeleteMenu(trigger));
 
     await waitFor(() => {
-      expect(screen.queryByText('リモート投稿')).toBeNull();
+      expect(screen.queryByText('自分のローカル投稿')).toBeNull();
     });
-    await waitFor(() => {
-      expect(publishSpy).toHaveBeenCalledTimes(1);
-    });
-    // The signer was asked for a `delete` record targeting the post id, and the
-    // publish landed on the day (chunk) that holds the target record.
-    expect(
-      identityStub.signInputs.some(
-        (input) => input.kind === 'delete' && input.parent === POST_ID,
-      ),
-    ).toBe(true);
-    const [record, day] = publishSpy.mock.calls[0]!;
-    expect(record.parent).toBe(POST_ID);
-    expect(day).toBe(utcDayLabel(POST_AT));
-    // Persisted locally so a reload before the marker round-trips stays clean.
     expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').toContain(
-      POST_ID,
+      'own-local',
     );
   });
 
-  it('restores the row and raises an error toast when the delete publish fails', async () => {
-    makeOwner();
+  it('deletes a reply from the thread: removes the comment row and tombstones it', async () => {
     unlockOwnerIdentity();
-    stubSignedDelete(POST_ID);
-    stubRemote([remotePost]);
-    const publishSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
-      .mockResolvedValue(false);
-
+    seedLocal(true);
     renderFeed();
-    const postText = await screen.findByText('リモート投稿');
-    const row = postText.closest('li') as HTMLElement;
-    const trigger = await within(row).findByRole('button', {
-      name: 'Opsi postingan',
-    });
-    fireEvent.click(await openDeleteMenu(trigger));
-
-    await waitFor(() => {
-      expect(publishSpy).toHaveBeenCalledTimes(1);
-    });
-    await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledTimes(1);
-    });
-    expect(toast.error).toHaveBeenCalledWith(
-      'Gagal menghapus. Silakan coba lagi.',
-    );
-    // The row is back and the tombstone was rolled back.
-    expect(await screen.findByText('リモート投稿')).toBeTruthy();
-    expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').not.toContain(
-      POST_ID,
-    );
-  });
-
-  it('deletes a reply from the thread: removes the comment row and publishes the delete for the reply id', async () => {
-    makeOwner();
-    unlockOwnerIdentity();
-    stubSignedDelete(REPLY_ID);
-    stubRemote([remotePost, remoteReply]);
-    const publishSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
-      .mockResolvedValue(true);
-
-    renderFeed();
-    fireEvent.click(await screen.findByText('リモート投稿'));
-    const replyText = await screen.findByText('リモート返信');
+    fireEvent.click(await screen.findByText('自分のローカル投稿'));
+    const replyText = await screen.findByText('ローカル返信');
     const row = replyText.closest('li') as HTMLElement;
     const trigger = await within(row).findByRole('button', {
       name: 'Opsi komentar',
@@ -1902,184 +1456,24 @@ describe('TimelineFeed — owner-only delete menu', () => {
     fireEvent.click(await openDeleteMenu(trigger));
 
     await waitFor(() => {
-      expect(screen.queryByText('リモート返信')).toBeNull();
+      expect(screen.queryByText('ローカル返信')).toBeNull();
     });
-    await waitFor(() => {
-      expect(publishSpy).toHaveBeenCalledTimes(1);
-    });
-    expect(
-      identityStub.signInputs.some(
-        (input) => input.kind === 'delete' && input.parent === REPLY_ID,
-      ),
-    ).toBe(true);
-    const [, day] = publishSpy.mock.calls[0]!;
-    expect(day).toBe(utcDayLabel(REPLY_AT));
     expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').toContain(
-      REPLY_ID,
+      'own-reply',
     );
   });
 
   it('opens the delete menu without opening the post detail', async () => {
-    makeOwner();
     unlockOwnerIdentity();
-    stubRemote([remotePost]);
+    seedLocal();
     renderFeed();
-    const postText = await screen.findByText('リモート投稿');
+    const postText = await screen.findByText('自分のローカル投稿');
     const row = postText.closest('li') as HTMLElement;
     const trigger = await within(row).findByRole('button', {
       name: 'Opsi postingan',
     });
-    // Radix opens on pointerdown; a real click on top of that must not bubble
-    // into the row's open-detail handler.
     await openDeleteMenu(trigger);
     fireEvent.click(trigger);
     expect(document.querySelector('.entei-timeline-detail-post')).toBeNull();
-  });
-
-  it('restores a reply and raises an error toast when its delete publish fails', async () => {
-    makeOwner();
-    unlockOwnerIdentity();
-    stubSignedDelete(REPLY_ID);
-    stubRemote([remotePost, remoteReply]);
-    const publishSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'publishRecord')
-      .mockResolvedValue(false);
-
-    renderFeed();
-    fireEvent.click(await screen.findByText('リモート投稿'));
-    const replyText = await screen.findByText('リモート返信');
-    const row = replyText.closest('li') as HTMLElement;
-    const trigger = await within(row).findByRole('button', {
-      name: 'Opsi komentar',
-    });
-    fireEvent.click(await openDeleteMenu(trigger));
-
-    await waitFor(() => {
-      expect(publishSpy).toHaveBeenCalledTimes(1);
-    });
-    await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledTimes(1);
-    });
-    expect(await screen.findByText('リモート返信')).toBeTruthy();
-    expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').not.toContain(
-      REPLY_ID,
-    );
-  });
-
-  it('hides the trigger when the Discord owner flag is set but the identity is not the contract owner', async () => {
-    makeOwner();
-    identityStub.status = {
-      exists: true,
-      unlocked: true,
-      authorId: OTHER_AUTHOR,
-      pubkeyHex: 'aa'.repeat(32),
-      profileContractId: null,
-    };
-    stubRemote([remotePost]);
-    renderFeed();
-    const postText = await screen.findByText('リモート投稿');
-    const row = postText.closest('li') as HTMLElement;
-    expect(
-      within(row).queryByRole('button', { name: 'Opsi postingan' }),
-    ).toBeNull();
-  });
-});
-
-describe('TimelineFeed — Wave 2D-2 wiring (offline reply / older days)', () => {
-  const POST_ID = 'b'.repeat(64);
-  const REPLY_WIRE_ID = 'f'.repeat(64);
-  const PEER_A = 'd'.repeat(44);
-  const SELF_AUTHOR = 'g'.repeat(44);
-  const remotePost = {
-    id: POST_ID,
-    kind: 'post' as const,
-    author: PEER_A,
-    name: 'Peer',
-    handle: '@peer',
-    message: '古いリモート投稿',
-    created_at: Date.now() - 5_000,
-    parent: null,
-    reply_to_copy: null,
-    pubkey: 'ab'.repeat(32),
-    sig: 'cd'.repeat(32),
-  };
-
-  function stubRemote(records: unknown[]): void {
-    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
-      async (listener) => {
-        (listener as (r: unknown[]) => void)(records);
-        return false;
-      },
-    );
-    vi.spyOn(FreenetTimelineClient.prototype, 'disconnect').mockImplementation(
-      () => undefined,
-    );
-  }
-
-  it('stores the wireId and canonical mapping immediately for a queued reply', async () => {
-    identityStub.status = {
-      exists: true,
-      unlocked: true,
-      authorId: SELF_AUTHOR,
-      pubkeyHex: 'aa'.repeat(32),
-      profileContractId: null,
-    };
-    identityStub.signed = {
-      id: REPLY_WIRE_ID,
-      kind: 'reply',
-      author: SELF_AUTHOR,
-      name: 'Me',
-      handle: '@me',
-      message: 'オフライン返信',
-      created_at: Date.now(),
-      parent: POST_ID,
-      reply_to_copy: {
-        id: POST_ID,
-        author: PEER_A,
-        name: 'Peer',
-        handle: '@peer',
-        message: '古いリモート投稿',
-        created_at: remotePost.created_at,
-      },
-      pubkey: 'ab'.repeat(32),
-      sig: 'cd'.repeat(32),
-    };
-    stubRemote([remotePost]);
-    vi.spyOn(FreenetTimelineClient.prototype, 'publishRecord').mockResolvedValue({
-      published: false,
-      queued: true,
-      reason: 'queued',
-    });
-
-    renderFeed();
-    fireEvent.click(await screen.findByText('古いリモート投稿'));
-    const replyInput = await screen.findByPlaceholderText('Balas dengan pos');
-    fireEvent.change(replyInput, { target: { value: 'オフライン返信' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Kirim balasan' }));
-
-    await waitFor(() => {
-      const comments = readTimelineState().comments;
-      expect(comments.some((c) => c.text === 'オフライン返信' && c.wireId === REPLY_WIRE_ID)).toBe(true);
-    });
-    const map = JSON.parse(localStorage.getItem(CANONICAL_ID_MAP_KEY) ?? '{}') as Record<string, string>;
-    const localId = readTimelineState().comments.find((c) => c.text === 'オフライン返信')!.id;
-    expect(map[localId]).toBe(REPLY_WIRE_ID);
-  });
-
-  it('never renders the removed manual load-older-posts pill and does not fetch older days', async () => {
-    stubRemote([]);
-    const loadDaysSpy = vi
-      .spyOn(FreenetTimelineClient.prototype, 'loadDays')
-      .mockResolvedValue([]);
-
-    renderFeed();
-    await screen.findAllByRole('listitem');
-
-    expect(
-      screen.queryByRole('button', { name: 'Muat pos yang lebih lama' }),
-    ).toBeNull();
-    expect(screen.queryByText('Muat pos yang lebih lama')).toBeNull();
-    expect(screen.getByText('Tidak ada pos lain')).toBeTruthy();
-    expect(loadDaysSpy).not.toHaveBeenCalled();
   });
 });

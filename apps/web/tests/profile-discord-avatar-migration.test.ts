@@ -22,7 +22,7 @@ import {
   isProfileAvatar,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
-import { bytesToBase64 } from '@/features/timeline/freenet-avatar';
+import { bytesToBase64 } from '@/features/player/profile/avatar-image';
 
 const AVATAR_PATH =
   'C:\\Users\\yosia\\AppData\\Roaming\\org.gorakudo.entei\\avatars\\discord-209310690643673088.png';

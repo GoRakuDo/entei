@@ -39,7 +39,9 @@ import {
 import {
   PROFILE_AVATAR_MAX_BYTES,
   PROFILE_BIO_MAX_LENGTH,
+  PROFILE_HANDLE_MAX_BYTES,
   getProfileAvatarDataUrlBytes,
+  handleIsCanonical,
   hasUnpublishedLocalProfileChanges,
   loadLocalProfile,
   localAvatarEditedAt,
@@ -54,25 +56,10 @@ import {
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
 import {
-  hydrateLocalProfileFromFreenet,
-  loadFeedProfiles,
-  publishLocalProfileToFreenet,
-  readOwnSharedAvatar,
-} from '@/features/timeline/freenet-profile-runtime';
-import {
   normalizeProfileDisplay,
-  postDisplay,
   type ProfileDisplay,
-} from '@/features/timeline/freenet-profile';
-import { renameFreenetHandle } from '@/features/timeline/freenet-handle-runtime';
-import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
-import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
+} from '@/features/timeline/profile-display';
 import { isOwnerDiscordUserId, readDiscordUserId } from '@/features/onboarding/discord-user-id';
-import {
-  shareLocalAvatar,
-  sharedAvatarForPublish,
-  type AvatarShareResult,
-} from '@/features/timeline/freenet-avatar';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -192,20 +179,14 @@ function ProfileAvatar({
 function ProfileHeader({
   profile,
   display,
-  ownAuthorId,
   t,
   onProfileChange,
-  onProfilePublished,
 }: {
   profile: LocalProfile;
-  /** Resolved author display (the same `resolveAuthor`/`postDisplay` rule the feed uses). */
+  /** Resolved local display (the same display rule the feed uses). */
   display: ProfileDisplay;
-  /** This device's unlocked identity id (sign guard for a handle rename). */
-  ownAuthorId: string | null;
   t: Dictionary['profile'];
   onProfileChange: (profile: LocalProfile) => void;
-  /** Called only after the profile contract publish actually landed. */
-  onProfilePublished: () => void;
 }) {
   const [isEditing, setIsEditing] = useState(false);
   const [owner] = useState<boolean>(() => isOwnerDiscordUserId(readDiscordUserId()));
@@ -225,9 +206,6 @@ function ProfileHeader({
     dirty: boolean;
     avatarEditedAt: number;
   } | null>(null);
-  // The data URL this session last shared successfully, so a later failed
-  // re-encode can publish it back instead of deleting the picture (review Q1).
-  const sharedAvatarRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isEditing) {
@@ -274,21 +252,16 @@ function ProfileHeader({
    * Save the profile (display name / bio / avatar, and the username only for
    * the Discord OAuth app owner).
    *
-   * General users: the username input is locked to the profile contract's
-   * handle (or the automatic profile ID) — no handle contract read or claim
-   * runs. Owner: the old editable-handle flow — canonical validation,
-   * ownership pre-check, claim (`taken` refuses the save). The profile
-   * contract is the only handle source: the save publishes it.
+   * General users: the username input is locked to the automatic profile ID.
+   * Owner: the input stays editable; canonical validation runs before saving.
    */
   const saveProfile = async () => {
     if (saving) return;
     setSaving(true);
     try {
-      // The local `username` is the display cache of the profile contract's
-      // handle (synced at hydration). The owner's draft is the rename.
+      // The local `username` is the display value of the device profile.
       const baselineUsername = profile.username;
       let normalizedUsername = baselineUsername;
-      let usernameChanged = false;
       if (owner) {
         normalizedUsername = normalizeProfileUsername(usernameDraft);
         if (normalizedUsername.length === 0) {
@@ -300,42 +273,6 @@ function ProfileHeader({
           return;
         }
         setUsernameError(null);
-        usernameChanged = normalizedUsername !== baselineUsername;
-      }
-      if (owner && usernameChanged) {
-        // Claim the NEW handle first and release the OLD one only after the
-        // claim lands (`renameFreenetHandle`). A taken/failed claim keeps the
-        // old handle and never reaches the profile publish below.
-        const authorId =
-          ownAuthorId ?? (await fetchFreenetIdentityStatus())?.authorId ?? null;
-        try {
-          const outcome = await renameFreenetHandle(
-            baselineUsername,
-            normalizedUsername,
-            authorId,
-          );
-          if (outcome.status === 'taken') {
-            setUsernameError('taken');
-            return;
-          }
-          if (outcome.status !== 'renamed') {
-            trace('profile', 'username_rename_failed', {
-              reason: outcome.reason,
-              ...(outcome.claimedHandle !== undefined
-                ? { claimedHandle: outcome.claimedHandle }
-                : {}),
-            });
-            setUsernameError('renameFailed');
-            return;
-          }
-          trace('profile', 'username_renamed', {});
-        } catch (error) {
-          trace('profile', 'username_rename_failed', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          setUsernameError('renameFailed');
-          return;
-        }
       }
       const namedProfile = setLocalProfileNameAndUsername(
         nameDraft,
@@ -350,68 +287,8 @@ function ProfileHeader({
       };
       onProfileChange(next);
       setIsEditing(false);
-      void shareProfile(next);
     } finally {
       setSaving(false);
-    }
-  };
-
-  /**
-   * Share the saved profile on Freenet (docs §10.5 + §10.7 ③).
-   *
-   * The picture is re-encoded into the contract's 64 KiB budget first
-   * (`shareLocalAvatar`), because the local profile allows 200 KiB. Three
-   * outcomes, and none of them can lose the user's local picture:
-   *
-   * - **shared** → publish the re-encoded data URL.
-   * - **failed** → publish the picture that was shared BEFORE, and tell the user
-   *   in a toast. A failed re-encode is not a request to delete the avatar, and
-   *   the contract is last-write-wins: publishing an empty avatar would destroy
-   *   the old one everywhere with no way back (review Q1).
-   * - **bundled** → publish without a picture (a bundled `/avatars/N.webp` path
-   *   holds no bytes) and stay silent: nothing failed (review Q2).
-   *
-   * Every failure is contained here: `shareLocalAvatar` runs the browser's own
-   * canvas encoder, and a rejected `toBlob` / detached bitmap / `drawImage`
-   * failure must cost the PICTURE, never the profile save (review MED 1).
-   *
-   * Rust signs and the web layer sends; every other outcome (no identity, locked
-   * identity, unreachable node) is a silent trace entry, exactly like a timeline
-   * post that stays local.
-   */
-  const shareProfile = async (next: LocalProfile) => {
-    let shared: AvatarShareResult;
-    try {
-      shared = await shareLocalAvatar(next.avatar);
-    } catch (error) {
-      trace('profile', 'freenet_avatar_share_threw', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      shared = { kind: 'failed', reason: 'decode' };
-    }
-    // The previously shared picture, so `failed` keeps it instead of wiping it.
-    // In-session the ref already knows it; otherwise it is read back from the
-    // cache row this identity published (one IPC, on the failure path only).
-    const previous =
-      shared.kind === 'failed'
-        ? (sharedAvatarRef.current ?? (await readOwnSharedAvatar()))
-        : null;
-    const plan = sharedAvatarForPublish(shared, previous);
-    if (shared.kind === 'shared') sharedAvatarRef.current = shared.dataUrl;
-    trace('profile', 'freenet_avatar_share', {
-      kind: shared.kind,
-      ...(shared.kind === 'shared' ? { edge: shared.edge, bytes: shared.bytes } : {}),
-      ...(shared.kind === 'failed' ? { kept: plan.publish.length > 0 } : {}),
-    });
-    // Toast only (rule #2445: a dialog carries no inline error text).
-    if (plan.report) toast.error(t.avatarShareFailed);
-    try {
-      const outcome = await publishLocalProfileToFreenet(next, plan.publish);
-      // Only a landed publish may re-resolve the contract display: while the
-      // publish is skipped/failed the local save stays the displayed value.
-      if (outcome === 'published') onProfilePublished();
-    } catch {
-      // Publishing is best effort; `publishLocalProfileToFreenet` traces.
     }
   };
 
@@ -500,7 +377,7 @@ function ProfileHeader({
                     readOnly={!owner}
                     aria-readonly={!owner}
                     data-locked={!owner ? 'true' : undefined}
-                    maxLength={FREENET_HANDLE_MAX_BYTES}
+                    maxLength={PROFILE_HANDLE_MAX_BYTES}
                     autoComplete="username"
                     aria-invalid={owner && usernameError !== null}
                     aria-describedby={
@@ -952,79 +829,29 @@ function ContentHistoryGrid({
 export default function ProfileDashboard() {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [profile, setProfile] = useState<LocalProfile>(() => readLocalProfile());
-  // Own author id + the profile contract's resolved display (the same
-  // `postDisplay`/`resolveAuthor` rule the feed cards use).
-  const [ownAuthorId, setOwnAuthorId] = useState<string | null>(null);
-  const [ownContractDisplay, setOwnContractDisplay] = useState<ProfileDisplay | null>(null);
   const [selectedHistoryRecord, setSelectedHistoryRecord] =
     useState<WatchHistoryRecord | null>(null);
-
-  // Sequence token for the own contract-display resolution: a late answer from
-  // an earlier request (or from before a local save) is dropped instead of
-  // overwriting the current display.
-  const displayRequestSeqRef = useRef(0);
-
-  const resolveContractDisplay = useCallback(async (authorId: string) => {
-    const seq = displayRequestSeqRef.current + 1;
-    displayRequestSeqRef.current = seq;
-    try {
-      const resolved = await loadFeedProfiles([authorId]);
-      if (displayRequestSeqRef.current !== seq) return;
-      setOwnContractDisplay(resolved.get(authorId) ?? null);
-    } catch {
-      // Keep the current display on a failed read.
-    }
-  }, []);
+  // A local save happened: a late mount-time hydration must not overwrite it.
+  const localEditedRef = useRef(false);
 
   // Desktop: prefer the SQLite-backed profile row on mount. The synchronous
   // initializer above reads the localStorage cache so the first paint is
-  // instant; this hydration then reconciles to the profile contract value
-  // (the single source of truth for display name / @handle). The local
-  // username is only a cache and is synced from the contract handle here.
+  // instant; this hydration then reconciles to the durable SQLite profile.
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       const hydrated = await loadLocalProfile();
-      if (!cancelled) setProfile(hydrated);
-      try {
-        const status = await fetchFreenetIdentityStatus();
-        const authorId = status?.authorId ?? null;
-        if (cancelled) return;
-        setOwnAuthorId(authorId);
-        if (authorId === null) return;
-        await hydrateLocalProfileFromFreenet(authorId);
-        if (cancelled) return;
-        setProfile(readLocalProfile());
-        await resolveContractDisplay(authorId);
-      } catch {
-        // Identity/profile unavailable: keep the local cache as it is.
-      }
+      if (!cancelled && !localEditedRef.current) setProfile(hydrated);
     })();
     return () => {
       cancelled = true;
     };
-  }, [resolveContractDisplay]);
-
-  // A local save is reflected optimistically (the freshly saved values are the
-  // displayed ones) and invalidates any in-flight contract resolution; the
-  // contract display is re-resolved only once a publish actually landed
-  // (`onProfilePublished`), because before that the contract cache still holds
-  // the previous row.
-  const handleProfileChange = useCallback((next: LocalProfile) => {
-    displayRequestSeqRef.current += 1;
-    setProfile(next);
-    setOwnContractDisplay(
-      normalizeProfileDisplay(
-        next.name,
-        next.username.length > 0 ? `@${next.username}` : '',
-      ),
-    );
   }, []);
 
-  const handleProfilePublished = useCallback(() => {
-    if (ownAuthorId === null) return;
-    void resolveContractDisplay(ownAuthorId);
-  }, [ownAuthorId, resolveContractDisplay]);
+  const handleProfileChange = useCallback((next: LocalProfile) => {
+    localEditedRef.current = true;
+    setProfile(next);
+  }, []);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -1036,20 +863,10 @@ export default function ProfileDashboard() {
   }, []);
 
   const t = getDictionary(locale).profile;
-  // The SAME resolver the feed cards use: the profile contract's display wins,
-  // otherwise the local cache (which is synced from the contract) normalised
-  // through the same rule.
-  const profiles = new Map<string, ProfileDisplay>();
-  if (ownAuthorId !== null && ownContractDisplay !== null) {
-    profiles.set(ownAuthorId, ownContractDisplay);
-  }
-  const display = postDisplay(
-    {
-      authorId: ownAuthorId,
-      authorName: profile.name,
-      authorHandle: profile.username.length > 0 ? `@${profile.username}` : '',
-    },
-    profiles,
+  // The local profile is the single source for the dashboard display.
+  const display = normalizeProfileDisplay(
+    profile.name,
+    profile.username.length > 0 ? `@${profile.username}` : '',
   );
 
   return (
@@ -1057,10 +874,8 @@ export default function ProfileDashboard() {
       <ProfileHeader
         profile={profile}
         display={display}
-        ownAuthorId={ownAuthorId}
         t={t}
         onProfileChange={handleProfileChange}
-        onProfilePublished={handleProfilePublished}
       />
 
       <Tabs

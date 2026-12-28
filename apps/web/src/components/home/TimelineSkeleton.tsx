@@ -2,8 +2,8 @@
  * Timeline loading skeletons (feed + comment thread).
  * ---------------------------------------------------------------------------
  * Pure presentation: no data, no effects. The island decides WHEN they show
- * (first load of the local store + the Freenet read has not settled yet) and
- * renders them in place of the feed list / the thread replies.
+ * (while the local store is still loading) and renders them in place of the
+ * feed list / the thread replies.
  *
  * Geometry mirrors the real rows so nothing jumps when the data lands:
  * - feed block: muted divider, 56px avatar circle + two author bars, three

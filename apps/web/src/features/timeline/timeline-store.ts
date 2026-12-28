@@ -689,8 +689,7 @@ export function createTimelinePost(
 
 /**
  * Union two post lists by id. `primary` wins on conflict, so a local write is
- * never replaced by an older copy of the same post. Shared with
- * `freenet-timeline.ts`, which merges remote posts into the rendered feed.
+ * never replaced by an older copy of the same post.
  */
 export function mergePostsById(
   primary: readonly TimelinePost[],

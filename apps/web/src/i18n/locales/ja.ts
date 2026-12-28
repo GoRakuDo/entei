@@ -508,15 +508,7 @@ export const ja: Dictionary = {
     title: 'Freenet 共有',
     sizeLabel: 'Freenet 共有サイズ',
     sizeDescription:
-      'ストレージの空き容量のうち Freenet と共有する割合（%）。最小 0.1%、デフォルト 0.25%。次回の Freenet ノード起動時に反映されます。',
-    statusTitle: 'ネットワーク状態',
-    statusOnline: 'オンライン',
-    statusOffline: 'オフライン',
-    statusPeers: 'ピア',
-    statusPending: '未送信',
-    statusLastPublish: '最終投稿',
-    statusNever: 'なし',
-    statusFailed: '失敗',
+      'ストレージの空き容量のうち P2P ネットワークと共有する割合（%）。最小 0.1%、デフォルト 0.25%。',
   },
   playerPage: {
     title: 'Player — 次のPhase',

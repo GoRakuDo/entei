@@ -38,9 +38,9 @@ export type TraceArea =
   | 'app'
   | 'home'
   | 'profile'
-  /** Handle names (claim/release/ownership on the handle contract). */
+  /** Handle names (claim/release/ownership). */
   | 'handle'
-  /** Freenet identity backup (encrypted identity blob on the backup contract). */
+  /** Local identity lifecycle (create / unlock / backup). */
   | 'identity'
   | 'modules'
   /**

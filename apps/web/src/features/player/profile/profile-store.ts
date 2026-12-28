@@ -1,11 +1,10 @@
 /**
  * Local device profile store.
  *
- * The profile is a local CACHE/MIRROR of the account (Freenet identity)
- * profile: the account is the source of truth and other devices hydrate this
- * store from it (`freenet-profile-runtime.ts` → `hydrateLocalProfileFromFreenet`).
- * The store itself never sends profile data anywhere; it follows the defensive
- * localStorage pattern used by the other Entei preference stores.
+ * The local profile is stored in SQLite on desktop (with a synchronous
+ * localStorage cache) and in localStorage in the plain browser. The store
+ * never sends profile data anywhere; it follows the defensive localStorage
+ * pattern used by the other Entei preference stores.
  */
 
 import {
@@ -96,6 +95,37 @@ export function normalizeProfileUsername(value: string): string {
     .replace(/\s+/g, '_')
     .replace(/[^a-z0-9_.]/g, '')
     .replace(/^[_.]+|[_.]+$/g, '');
+}
+
+/** Cap on the stored username slug, in bytes. */
+export const PROFILE_HANDLE_MAX_BYTES = 24;
+
+/** True when `handle` is a canonical slug: `[a-z0-9_.]`, 1..24 bytes, no edge separators. */
+export function handleIsCanonical(handle: string): boolean {
+  if (handle.length === 0 || handle.length > PROFILE_HANDLE_MAX_BYTES) return false;
+  if (!/^[a-z0-9_.]+$/.test(handle)) return false;
+  return !/^[_.]|[_.]$/.test(handle);
+}
+
+/**
+ * The canonical slug for any candidate, guaranteed to pass [`handleIsCanonical`].
+ * Over-cap values are cut (stripping any exposed trailing separator); when
+ * nothing canonical survives an `entei_<4 base36>` fallback is generated.
+ */
+export function canonicalizeHandle(candidate: string): string {
+  const slug = clampHandleSlug(candidate.trim().toLowerCase());
+  if (handleIsCanonical(slug)) return slug;
+  return generateFallbackHandle();
+}
+
+function clampHandleSlug(slug: string): string {
+  if (slug.length <= PROFILE_HANDLE_MAX_BYTES) return slug;
+  return slug.slice(0, PROFILE_HANDLE_MAX_BYTES).replace(/[_.]+$/g, '');
+}
+
+function generateFallbackHandle(): string {
+  const suffix = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 4);
+  return `entei_${suffix.padEnd(4, '0')}`;
 }
 
 /** Persisted automatic profile ID state (daily sequence + last reserved ID). */
@@ -618,31 +648,6 @@ export function markLocalProfileDirty(): void {
 }
 
 /**
- * Clear the unpublished marker after a successful publish, but only if the
- * local profile still matches what was published (an edit made while the
- * publish was in flight must stay protected).
- */
-export function markLocalProfileSynced(profile: {
-  name: string;
-  username?: string;
-  bio: string;
-  avatar: string;
-}): void {
-  const current = readCachedProfile();
-  if (current === null) return;
-  const username =
-    normalizeProfileUsername(profile.username ?? '') || deriveAutoProfileUsername();
-  if (
-    current.name === profile.name &&
-    current.username === username &&
-    current.bio === truncateProfileBio(profile.bio) &&
-    current.avatar === profile.avatar
-  ) {
-    setProfileDirty(false);
-  }
-}
-
-/**
  * Restore a pre-edit snapshot (the profile editor's cancel path).
  *
  * Restoring is not a new user edit: the dirty marker and avatar-edit timestamp
@@ -807,145 +812,6 @@ export function setLocalProfileBio(bio: string): LocalProfile {
   return next;
 }
 
-/**
- * Apply a hydrated account profile in ONE local/SQLite write.
- *
- * Separate name/bio/avatar setters meant three `writeLocalProfile` calls (and
- * three fire-and-forget SQLite upserts) whose completion order was not
- * guaranteed: a slow earlier upsert could overwrite a later one, leaving
- * SQLite and localStorage disagreeing. Hydration also is NOT a local edit, so
- * it clears the unpublished marker instead of setting it.
- */
-export function applyHydratedLocalProfile(update: {
-  name: string;
-  username: string;
-  bio?: string;
-  avatar?: LocalProfileAvatar;
-}): LocalProfile {
-  const current = readCachedProfile() ?? createInitialProfile();
-  // SSOT guard (dirty only): a local user edit that landed while hydration
-  // was awaiting the network (or avatar decode) wins. Avatar freshness is a
-  // separate rule enforced by `hydrateOwnLocalProfile` via
-  // `accountAvatarSupersedesLocal` (which omits the avatar from the update).
-  if (hasUnpublishedLocalProfileChanges()) return current;
-  const avatar =
-    update.avatar !== undefined && isProfileAvatar(update.avatar)
-      ? update.avatar
-      : current.avatar;
-  const next: LocalProfile = {
-    ...current,
-    name: update.name,
-    username: normalizeProfileUsername(update.username) || deriveAutoProfileUsername(),
-    bio: update.bio === undefined ? current.bio : truncateProfileBio(update.bio),
-    avatar,
-  };
-  setProfileDirty(false);
-  writeLocalProfile(next);
-  return next;
-}
-
-/**
- * Retired device-local handle pin key (pre profile-contract-as-source builds).
- * Read ONCE by `migrateLegacyIdentityHandlePin`; never written again.
- */
-export const LEGACY_IDENTITY_HANDLE_STORAGE_KEY = 'entei.freenet.identity-handle.v1';
-
-/**
- * Whether `username` is the slug an older build DERIVED from the display name
- * (`Yoshia Kefasu` → `yoshia_kefasu`). Such a value is not a handle the reader
- * ever claimed — it must never be published or claimed as one.
- */
-export function isLegacyDerivedUsername(name: string, username: string): boolean {
-  const slug = normalizeProfileUsername(username);
-  if (slug.length === 0 || isAutoProfileId(slug)) return false;
-  const derived = normalizeProfileUsername(name);
-  return derived.length > 0 && slug === derived;
-}
-
-/**
- * Mirror an authoritative `@username` (the profile contract's handle) into the
- * local profile cache. Only the username changes; the unpublished-edits marker
- * is NOT set (this is not a local edit). Returns the updated profile, or `null`
- * when there was nothing to sync.
- */
-export function syncLocalProfileUsername(username: string): LocalProfile | null {
-  const slug = normalizeProfileUsername(username);
-  if (slug.length === 0) return null;
-  const current = readCachedProfile();
-  if (current === null || current.username === slug) return null;
-  const next: LocalProfile = { ...current, username: slug };
-  writeLocalProfile(next);
-  return next;
-}
-
-/**
- * One-time migration of the retired handle pin into the local profile cache.
- *
- * The old build kept `{ authorId, handle }` under
- * `entei.freenet.identity-handle.v1`. The profile contract is the only handle
- * source now, so when the pin belongs to THIS identity and names a different
- * handle than the local profile cache, the cache adopts it (the next profile
- * contract publish carries it) and the legacy key is deleted. A pin belonging
- * to another identity — or a device with no local profile cache yet — leaves
- * the key untouched so the migration can still land later.
- *
- * Returns the adopted username slug, or `null` when nothing changed.
- */
-export function migrateLegacyIdentityHandlePin(
-  authorId: string | null,
-): string | null {
-  if (authorId === null || authorId.length === 0) return null;
-  let raw: string | null = null;
-  try {
-    raw = localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-  if (raw === null) return null;
-  let stored: { authorId?: unknown; handle?: unknown };
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== 'object' || parsed === null) return null;
-    stored = parsed as { authorId?: unknown; handle?: unknown };
-  } catch {
-    return null;
-  }
-  if (typeof stored.authorId !== 'string' || stored.authorId !== authorId) {
-    return null;
-  }
-  // Without a local profile cache there is nowhere to adopt the value yet:
-  // keep the legacy key so a later hydration (after the profile exists) can
-  // still migrate it.
-  if (readCachedProfile() === null) return null;
-  const handle = typeof stored.handle === 'string' ? stored.handle : '';
-  // The pin belongs to this identity: retire the key once it was adopted.
-  const synced = syncLocalProfileUsername(handle);
-  try {
-    localStorage.removeItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY);
-  } catch {
-    // Storage unavailable: the migrated cache value still stands.
-  }
-  return synced?.username ?? null;
-}
-
-/**
- * Replace a legacy display-name-derived local username with the automatic
- * profile ID. Used when the profile contract holds no handle: the derived slug
- * is not a handle, so it must not remain the published/displayed one.
- */
-export function replaceLegacyDerivedUsername(): LocalProfile | null {
-  if (hasUnpublishedLocalProfileChanges()) return null;
-  const current = readCachedProfile();
-  if (current === null) return null;
-  if (!isLegacyDerivedUsername(current.name, current.username)) return null;
-  const next: LocalProfile = {
-    ...current,
-    username: deriveAutoProfileUsername(),
-  };
-  writeLocalProfile(next);
-  return next;
-}
-
 function writeAvatarEditedAt(now: number): void {
   try {
     if (now > 0) {
@@ -961,10 +827,6 @@ function writeAvatarEditedAt(now: number): void {
   } catch {
     // Storage unavailable: the grace cannot persist across launches.
   }
-}
-
-export function markLocalAvatarEdited(now: number = Date.now()): void {
-  writeAvatarEditedAt(now);
 }
 
 /** Epoch ms of the last local avatar edit/publish (`0` when none). */
@@ -1006,7 +868,7 @@ export function setLocalProfileAvatar(
   // user-chosen avatar through this setter explicitly mark dirty (the profile
   // editor does), so the adoption path stays clean without needing to change
   // onboarding.
-  if (options.hydrated !== true) markLocalAvatarEdited();
+  if (options.hydrated !== true) writeAvatarEditedAt(Date.now());
   writeLocalProfile(next);
   return next;
 }

@@ -24,7 +24,7 @@ import {
   avatarDataUrl,
   bytesToBase64,
   shareLocalAvatar,
-} from '@/features/timeline/freenet-avatar';
+} from '@/features/player/profile/avatar-image';
 
 /** The raster formats the native side saves (`AVATAR_FORMATS` in discord_oauth.rs). */
 const AVATAR_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {

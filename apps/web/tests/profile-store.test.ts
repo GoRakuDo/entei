@@ -9,7 +9,6 @@ import {
   PROFILE_STORAGE_KEY,
   PROFILE_SYNC_STORAGE_KEY,
   adoptLocalProfileAvatar,
-  applyHydratedLocalProfile,
   bindLocalProfileAuthor,
   dbToProfile,
   deriveAutoProfileUsername,
@@ -19,19 +18,13 @@ import {
   isAutoProfileId,
   isPlaceholderProfileName,
   loadLocalProfile,
-  LEGACY_IDENTITY_HANDLE_STORAGE_KEY,
-  isLegacyDerivedUsername,
   localAvatarEditedAt,
-  markLocalAvatarEdited,
   markLocalProfileDirty,
-  markLocalProfileSynced,
-  migrateLegacyIdentityHandlePin,
   normalizeProfileUsername,
   peekAutoProfileUsername,
   profileToDb,
   readActiveAutoProfileUsername,
   readLocalProfile,
-  replaceLegacyDerivedUsername,
   reserveAutoProfileUsername,
   restoreLocalProfile,
   setLocalProfileAvatar,
@@ -248,62 +241,10 @@ describe('local profile store', () => {
     expect(localStorage.getItem(PROFILE_STORAGE_KEY)).toBe(raw);
   });
 
-  it('keeps local edits protected until a successful publish clears the marker', () => {
+  it('keeps local edits marked dirty until the editor clears the marker', () => {
     setLocalProfileNameAndUsername('Offline Name', 'offline_name');
     setLocalProfileBio('offline bio');
     expect(hasUnpublishedLocalProfileChanges()).toBe(true);
-
-    // A failed/skipped publish never calls `markLocalProfileSynced`, so the
-    // marker stays true and the edits remain protected across a restart.
-    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
-
-    // A successful publish of exactly this content clears it.
-    markLocalProfileSynced(readLocalProfile());
-    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
-  });
-
-  it('does not clear the marker when the profile changed while publishing', () => {
-    setLocalProfileNameAndUsername('Published Name', 'published_name');
-    const published = readLocalProfile();
-    // The reader edits again before the publish completes.
-    setLocalProfileBio('newer edit');
-    markLocalProfileSynced(published);
-    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
-  });
-
-  it('applies a hydrated profile in one local write', () => {
-    writeLocalProfile(bundledProfile);
-    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
-
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    const applied = applyHydratedLocalProfile({
-      name: 'Account Name',
-      username: 'account_name',
-      bio: 'account bio',
-      avatar: uploadedAvatar,
-    });
-    const profileWrites = setItemSpy.mock.calls.filter(
-      ([key]) => key === PROFILE_STORAGE_KEY,
-    );
-    expect(profileWrites).toHaveLength(1);
-    expect(applied).toMatchObject({
-      name: 'Account Name',
-      username: 'account_name',
-      bio: 'account bio',
-      avatar: uploadedAvatar,
-    });
-    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
-    expect(localStorage.getItem(PROFILE_SYNC_STORAGE_KEY)).toBe('{"dirty":false}');
-  });
-
-  it('keeps an existing field when the hydrated update omits it', () => {
-    writeLocalProfile({ ...bundledProfile, name: 'Keep Name' });
-    const applied = applyHydratedLocalProfile({
-      name: 'New Name',
-      username: 'new_name',
-    });
-    expect(applied.bio).toBe('local profile');
-    expect(applied.avatar).toBe('/avatars/7.webp');
   });
 
   it('adoption (Discord avatar) does NOT mark the profile dirty', () => {
@@ -312,21 +253,6 @@ describe('local profile store', () => {
     adoptLocalProfileAvatar(uploadedAvatar);
     expect(readLocalProfile().avatar).toBe(uploadedAvatar);
     expect(hasUnpublishedLocalProfileChanges()).toBe(false);
-  });
-
-  it('SSOT guard: applyHydratedLocalProfile does nothing while edits are unpublished (race)', () => {
-    writeLocalProfile(bundledProfile);
-    markLocalProfileDirty();
-    const before = readLocalProfile();
-    const result = applyHydratedLocalProfile({
-      name: 'Account Name',
-      username: 'account_name',
-      bio: 'account bio',
-      avatar: uploadedAvatar,
-    });
-    expect(result).toEqual(before);
-    expect(readLocalProfile()).toEqual(before);
-    expect(hasUnpublishedLocalProfileChanges()).toBe(true);
   });
 
   it('restores the pre-edit snapshot and dirty marker on cancel', () => {
@@ -354,34 +280,15 @@ describe('local profile store', () => {
     expect(hasUnpublishedLocalProfileChanges()).toBe(true);
   });
 
-  it('restores the avatar edit timestamp on cancel', () => {
-    writeLocalProfile(bundledProfile);
-    markLocalAvatarEdited(1_000);
-    const snapshot = readLocalProfile();
-    setLocalProfileAvatar(uploadedAvatar); // stamps a newer edit time
-    expect(localAvatarEditedAt()).toBeGreaterThan(1_000);
-
-    restoreLocalProfile(snapshot, { dirty: false, avatarEditedAt: 1_000 });
-    expect(localAvatarEditedAt()).toBe(1_000);
-    expect(readLocalProfile()).toEqual(snapshot);
-  });
-
   it('restoreLocalProfile is a no-op when the snapshot is identical (no write/notify)', () => {
     writeLocalProfile(bundledProfile);
-    markLocalAvatarEdited(1_000);
     const snapshot = readLocalProfile();
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    const restored = restoreLocalProfile(snapshot, { dirty: false, avatarEditedAt: 1_000 });
+    const restored = restoreLocalProfile(snapshot, { dirty: false });
     expect(restored).toEqual(snapshot);
     expect(
       setItemSpy.mock.calls.filter(([key]) => key === PROFILE_STORAGE_KEY),
     ).toHaveLength(0);
-  });
-
-  it('persists the local avatar edit timestamp across storage (not only memory)', () => {
-    markLocalAvatarEdited(1_730_000_000_000);
-    expect(localStorage.getItem(PROFILE_AVATAR_EDIT_STORAGE_KEY)).toBe('1730000000000');
-    expect(localAvatarEditedAt()).toBe(1_730_000_000_000);
   });
 
   it('serializes SQLite profile upserts in edit order (no out-of-order rollback)', async () => {
@@ -421,7 +328,7 @@ describe('local profile store', () => {
     bindLocalProfileAuthor('AUTHOR-A');
     setLocalProfileNameAndUsername('Alice', 'alice');
     markLocalProfileDirty();
-    markLocalAvatarEdited(2_000);
+    setLocalProfileAvatar(uploadedAvatar);
     expect(hasUnpublishedLocalProfileChanges()).toBe(true);
     expect(JSON.parse(localStorage.getItem(PROFILE_SYNC_STORAGE_KEY)!)).toEqual({
       dirty: true,
@@ -623,95 +530,5 @@ describe('profile username', () => {
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }
-  });
-});
-
-describe('legacy identity handle pin migration (one-time)', () => {
-  function seedPin(authorId: string, handle: string): void {
-    localStorage.setItem(
-      LEGACY_IDENTITY_HANDLE_STORAGE_KEY,
-      JSON.stringify({ authorId, handle }),
-    );
-  }
-
-  it('adopts the old pin handle into the local profile cache and deletes the old key', () => {
-    // The real-device shape: legacy derived local username `yoshia_kefasu`,
-    // old pin holding `@yosiakefas`.
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
-    seedPin('SELF', '@yosiakefas');
-
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBe('yosiakefas');
-    const profile = readLocalProfile();
-    expect(profile.username).toBe('yosiakefas');
-    expect(profile.name).toBe('Yoshia Kefasu');
-    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).toBeNull();
-    // One-time: the key is gone, a second call is a no-op.
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
-    expect(readLocalProfile().username).toBe('yosiakefas');
-  });
-
-  it('leaves a pin belonging to another identity untouched', () => {
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
-    seedPin('OTHER', '@someone_else');
-
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
-    expect(readLocalProfile().username).toBe('yoshia_kefasu');
-    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).not.toBeNull();
-  });
-
-  it('keeps the legacy key when there is no local profile to adopt into yet', () => {
-    // No local profile cache exists: the migration cannot land, so the key is
-    // retained for a later hydration instead of being deleted.
-    seedPin('SELF', '@yosiakefas');
-
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
-    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).not.toBeNull();
-
-    // Once a local profile exists the same pin migrates and the key retires.
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBe('yosiakefas');
-    expect(readLocalProfile().username).toBe('yosiakefas');
-    expect(localStorage.getItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY)).toBeNull();
-  });
-
-  it('is a no-op without a pin, an identity or a readable payload', () => {
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
-    expect(migrateLegacyIdentityHandlePin(null)).toBeNull();
-
-    localStorage.setItem(LEGACY_IDENTITY_HANDLE_STORAGE_KEY, '{bad');
-    expect(migrateLegacyIdentityHandlePin('SELF')).toBeNull();
-    expect(readLocalProfile().username).toBe('yoshia_kefasu');
-  });
-});
-
-describe('legacy derived username fallback', () => {
-  it('recognises only the display-name slug (never an auto ID or a chosen handle)', () => {
-    expect(isLegacyDerivedUsername('Yoshia Kefasu', 'yoshia_kefasu')).toBe(true);
-    expect(isLegacyDerivedUsername('Yoshia Kefasu', 'yosiakefas')).toBe(false);
-    expect(isLegacyDerivedUsername('Yoshia Kefasu', '20261226.000123')).toBe(false);
-  });
-
-  it('replaces a legacy derived username with the automatic profile ID when the contract has no handle', () => {
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
-    markLocalProfileSynced(readLocalProfile());
-
-    const replaced = replaceLegacyDerivedUsername();
-
-    expect(replaced).not.toBeNull();
-    expect(isAutoProfileId(readLocalProfile().username)).toBe(true);
-    expect(hasUnpublishedLocalProfileChanges()).toBe(false);
-  });
-
-  it('keeps a non-derived username and never touches unpublished edits', () => {
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yosiakefas');
-    markLocalProfileSynced(readLocalProfile());
-    expect(replaceLegacyDerivedUsername()).toBeNull();
-    expect(readLocalProfile().username).toBe('yosiakefas');
-
-    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
-    markLocalProfileDirty();
-    expect(replaceLegacyDerivedUsername()).toBeNull();
-    expect(readLocalProfile().username).toBe('yoshia_kefasu');
   });
 });

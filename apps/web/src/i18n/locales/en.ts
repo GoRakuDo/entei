@@ -511,15 +511,7 @@ export const en: Dictionary = {
     title: 'Freenet sharing',
     sizeLabel: 'Freenet share size',
     sizeDescription:
-      'Percentage of free storage shared with Freenet. Minimum 0.1%, default 0.25%. Takes effect the next time the Freenet node starts.',
-    statusTitle: 'Network status',
-    statusOnline: 'Online',
-    statusOffline: 'Offline',
-    statusPeers: 'Peers',
-    statusPending: 'Pending posts',
-    statusLastPublish: 'Last publish',
-    statusNever: 'never',
-    statusFailed: 'failed',
+      'Percentage of free storage shared with the P2P network. Minimum 0.1%, default 0.25%.',
   },
   playerPage: {
     title: 'Player — Next phase',
