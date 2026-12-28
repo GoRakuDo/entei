@@ -1401,6 +1401,9 @@ const RETIRED_TIMELINE_CODE_HASHES: &[&str] = &[
     "97305d168639acaf89c6c61c5355dfdc9bf2e83374a073b6d685eb32162d98b8",
     // Before EB1 blocks.
     "7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7",
+    // EB1 timeline chunk generation from 12/27 17:22 (base58
+    // `GViZJJi5zEvGX4dnK6YoBKLnqAHTHc6RVpboUeqo9BP6`).
+    "e63a8e17c6b0656f4586b52136c2f9e43dd228ce93ff3f7de3eab90c112e0149",
     // First EB1-compressed generation.
     "4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032",
     // Chunk-label generation before EB1 compression.
@@ -3356,8 +3359,8 @@ const MAX_RETIRED_LABEL_QUERY: usize = 1024;
 ///
 /// Every label is validated with the current chunk-label rules (invalid labels
 /// are ignored fail-closed); inputs over [`MAX_RETIRED_LABEL_QUERY`] are
-/// refused fail-closed. All eight retired generations are covered:
-/// - six space-separated generations use the label as-is;
+/// refused fail-closed. All nine retired generations are covered:
+/// - seven space-separated generations use the label as-is;
 /// - the old `T`-separated generation receives the label with the space at
 ///   index 10 replaced by `T`;
 /// - the old `YYYYMMDD` generation receives the leading date with hyphens
@@ -8683,11 +8686,11 @@ mod tests {
 
     /// Dynamic retired chunk ids are derived for ANY valid label from the
     /// retired code-hash list, validating labels strictly and deduplicating both
-    /// repeated labels and repeated derived ids. All eight retired generations
+    /// repeated labels and repeated derived ids. All nine retired generations
     /// (including the old T-separated and YYYYMMDD parameter formats) match the
     /// README example ids exactly.
     #[test]
-    fn retired_timeline_ids_for_labels_derives_all_eight_generations_from_code_hashes() {
+    fn retired_timeline_ids_for_labels_derives_all_nine_generations_from_code_hashes() {
         let label = "2026-12-26 00:00:00.000".to_string();
         let ids = freenet_timeline_retired_ids_for_labels(vec![label.clone()]);
         assert_eq!(ids.len(), RETIRED_TIMELINE_CODE_HASHES.len());
@@ -8704,6 +8707,8 @@ mod tests {
             "88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q",
             // 7b7d8bab (pre-EB1-blocks)
             "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+            // e63a8e17 (EB1 chunk generation 12/27 17:22)
+            "5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F",
             // 4279d244 (old T-separated label)
             "AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C",
             // a2ef5595 (pre-EB1 chunk label)
@@ -8715,7 +8720,23 @@ mod tests {
         .map(str::to_string)
         .collect();
         expected.sort();
-        assert_eq!(actual, expected, "all eight README example ids must match");
+        assert_eq!(actual, expected, "all nine README example ids must match");
+        // The kasou 12/27 17:22 EB1 chunk generation and the other space-
+        // separated generations derive for an older day label too.
+        let old_day = freenet_timeline_retired_ids_for_labels(vec![
+            "2026-12-23 00:00:00.000".to_string(),
+        ]);
+        assert_eq!(old_day.len(), RETIRED_TIMELINE_CODE_HASHES.len());
+        for must in [
+            // 0bf8c045 (base58 code hash ojUvL9…)
+            "G9tpUPGLhjaKGWFnVpWPGdfuY1KeMzzcLXfMz6U2kNKq",
+            // bbca6ea2 (base58 code hash De4GkQ…)
+            "A9t6s58rtiz4Q6Kn1PEYq4aAMwvRnGKx61RcALgVRyZt",
+            // e63a8e17 (base58 code hash GViZJJi5…)
+            "Dszt6W2dHnYBTH6dMe4zDDJQ66HvffAhW4DiGgGEPMYW",
+        ] {
+            assert!(old_day.contains(&must.to_string()), "missing {must}");
+        }
         // Duplicate labels and invalid labels never add or change output.
         let same = freenet_timeline_retired_ids_for_labels(vec![
             label.clone(),

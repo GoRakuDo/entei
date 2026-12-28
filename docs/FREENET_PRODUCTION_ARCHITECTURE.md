@@ -257,8 +257,9 @@ Tauri デスクトップのユーザー作成データは SQLite が SSOT（ブ�
   既存 state があれば購読のみ、転送エラー/タイムアウトは fail-closed で PUT しない。
 - **per-key ロック**: 同じ instance id への host/更新はインスタンス単位のロックで直列化し、
   次回 `network_host_lock_for` 取得時に `Arc::strong_count == 1` の未使用ロックを掃除する。
-- **動的8世代 retired 導出**: タイムライン chunk の retired code hash は8世代を Rust の
-  `RETIRED_TIMELINE_CODE_HASHES` が持ち、任意の日付/枝番ラベルから
+- **動的9世代 retired 導出**: タイムライン chunk の retired code hash は9世代を Rust の
+  `RETIRED_TIMELINE_CODE_HASHES` が持ち（12/27 17:22 EB1 世代の `e63a8e17…` / base58
+  `GViZJJi5…` を含む）、任意の日付/枝番ラベルから
   `freenet_timeline_retired_ids_for_labels` が instance id を導出する（最大1024ラベル）。
   web 側にハードコードのコピーを持たない。
 - **30日減衰**: 最終活動 = `max(profile.updated_at, タイムラインの post/reply/like の最新 created_at)`。
@@ -294,7 +295,7 @@ Tauri デスクトップのユーザー作成データは SQLite が SSOT（ブ�
 - Directory v2 の code hash は `F1zMCSKa…`、root instance は `AZrTqkUe…`（別物）。
 - **retired の記録場所**:
   - Rust `RETIRED_TIMELINE_CONTRACT_IDS`（過去の固定インスタンスID一覧）と
-    `RETIRED_TIMELINE_CODE_HASHES`（8世代の code hash、動的導出用）。
+    `RETIRED_TIMELINE_CODE_HASHES`（9世代の code hash、動的導出用）。
   - Rust `RETIRED_PROFILE_CODE_HASHES`（2世代）。
   - Rust `RETIRED_NON_TIMELINE_CONTRACT_IDS`（Board/Directory/Profile/Person/Handle/Backup の
     旧世代の記録）。

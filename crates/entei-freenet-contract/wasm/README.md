@@ -213,6 +213,10 @@ v4 不変論理ID 化・ラベル厳密検証前 EB2 版（`code hash 0bf8c04537
 EB1 ブロック化以前のチャンク版（`code hash 7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7`、
 例 `CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx` / `2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R` /
 `4GaWG4fhN5ppvx6reyF4Gobd4Kzwm3iPCtxWkBkiDavb`）、
+EB1 タイムライン 12/27 17:22 の旧チャンク版（`code hash e63a8e17c6b0656f4586b52136c2f9e43dd228ce93ff3f7de3eab90c112e0149`、
+base58 `GViZJJi5zEvGX4dnK6YoBKLnqAHTHc6RVpboUeqo9BP6`、
+例 `"2026-12-26 00:00:00.000"` → `5oysbxG9rbU6PFToze3ZTHC7SpfZwsGCNdLcBvr4JT8F` /
+`"2026-12-23 00:00:00.000"` → `Dszt6W2dHnYBTH6dMe4zDDJQ66HvffAhW4DiGgGEPMYW`）、
 初回 EB1 圧縮版（`code hash 4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032`、
 例 `22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7` / `FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q` /
 `AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C`（旧 T 区切りラベル）、
