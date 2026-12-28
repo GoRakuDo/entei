@@ -64,7 +64,7 @@ import {
   postDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
-import { claimFreenetHandle, fetchHandleOwnership } from '@/features/timeline/freenet-handle-runtime';
+import { renameFreenetHandle } from '@/features/timeline/freenet-handle-runtime';
 import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
 import { FREENET_HANDLE_MAX_BYTES, handleIsCanonical } from '@/features/timeline/freenet-handle';
 import { isOwnerDiscordUserId, readDiscordUserId } from '@/features/onboarding/discord-user-id';
@@ -192,6 +192,7 @@ function ProfileAvatar({
 function ProfileHeader({
   profile,
   display,
+  ownAuthorId,
   t,
   onProfileChange,
   onProfilePublished,
@@ -199,6 +200,8 @@ function ProfileHeader({
   profile: LocalProfile;
   /** Resolved author display (the same `resolveAuthor`/`postDisplay` rule the feed uses). */
   display: ProfileDisplay;
+  /** This device's unlocked identity id (sign guard for a handle rename). */
+  ownAuthorId: string | null;
   t: Dictionary['profile'];
   onProfileChange: (profile: LocalProfile) => void;
   /** Called only after the profile contract publish actually landed. */
@@ -209,7 +212,7 @@ function ProfileHeader({
   const [nameDraft, setNameDraft] = useState(profile.name);
   const [usernameDraft, setUsernameDraft] = useState(profile.username);
   const [usernameError, setUsernameError] = useState<
-    'empty' | 'invalid' | 'taken' | null
+    'empty' | 'invalid' | 'taken' | 'renameFailed' | null
   >(null);
   const [saving, setSaving] = useState(false);
   const [bioDraft, setBioDraft] = useState(profile.bio);
@@ -300,35 +303,38 @@ function ProfileHeader({
         usernameChanged = normalizedUsername !== baselineUsername;
       }
       if (owner && usernameChanged) {
+        // Claim the NEW handle first and release the OLD one only after the
+        // claim lands (`renameFreenetHandle`). A taken/failed claim keeps the
+        // old handle and never reaches the profile publish below.
+        const authorId =
+          ownAuthorId ?? (await fetchFreenetIdentityStatus())?.authorId ?? null;
         try {
-          const holder = await fetchHandleOwnership(normalizedUsername);
-          if (holder !== null && holder.claimed) {
-            const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
-            if (holder.owner !== self) {
-              setUsernameError('taken');
-              return;
-            }
-          }
-        } catch (error) {
-          trace('profile', 'username_ownership_check_failed', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        try {
-          const outcome = await claimFreenetHandle(normalizedUsername);
+          const outcome = await renameFreenetHandle(
+            baselineUsername,
+            normalizedUsername,
+            authorId,
+          );
           if (outcome.status === 'taken') {
             setUsernameError('taken');
             return;
           }
-          if (outcome.status === 'failed') {
-            trace('profile', 'username_claim_failed', { reason: outcome.reason });
-          } else {
-            trace('profile', 'username_claimed', {});
+          if (outcome.status !== 'renamed') {
+            trace('profile', 'username_rename_failed', {
+              reason: outcome.reason,
+              ...(outcome.claimedHandle !== undefined
+                ? { claimedHandle: outcome.claimedHandle }
+                : {}),
+            });
+            setUsernameError('renameFailed');
+            return;
           }
+          trace('profile', 'username_renamed', {});
         } catch (error) {
-          trace('profile', 'username_claim_failed', {
+          trace('profile', 'username_rename_failed', {
             error: error instanceof Error ? error.message : String(error),
           });
+          setUsernameError('renameFailed');
+          return;
         }
       }
       const namedProfile = setLocalProfileNameAndUsername(
@@ -522,7 +528,9 @@ function ProfileHeader({
                       ? t.usernameErrorEmpty
                       : usernameError === 'invalid'
                         ? t.usernameErrorInvalid
-                        : t.usernameErrorTaken}
+                        : usernameError === 'taken'
+                          ? t.usernameErrorTaken
+                          : t.usernameErrorRenameFailed}
                   </p>
                 )}
               </div>
@@ -1049,6 +1057,7 @@ export default function ProfileDashboard() {
       <ProfileHeader
         profile={profile}
         display={display}
+        ownAuthorId={ownAuthorId}
         t={t}
         onProfileChange={handleProfileChange}
         onProfilePublished={handleProfilePublished}

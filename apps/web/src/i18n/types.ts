@@ -643,6 +643,7 @@ export interface Dictionary {
     usernameErrorEmpty: string;
     usernameErrorInvalid: string;
     usernameErrorTaken: string;
+    usernameErrorRenameFailed: string;
     saveProfile: string;
     closeEdit: string;
     editProfileShort: string;
@@ -804,6 +805,12 @@ export interface Dictionary {
     deleteAction: string;
     /** Toast copy when a delete publish fails and the row is restored. */
     deleteFailed: string;
+    /** Shown when the first timeline read failed (offline / unreadable store). */
+    loadFailed: string;
+    /** Retry control for a failed timeline read. */
+    retry: string;
+    /** Load posts older than the default read window. */
+    loadOlderPosts: string;
   };
   onboarding: {
     /** "ENTEI" wordmark credit line under the logo. */

@@ -39,7 +39,7 @@ import {
   DISCORD_USER_ID_STORAGE_KEY,
   OWNER_DISCORD_USER_ID,
 } from '@/features/onboarding/discord-user-id';
-import { TIMELINE_DELETED_IDS_KEY } from '@/features/timeline/timeline-store';
+import { TIMELINE_DELETED_IDS_KEY, CANONICAL_ID_MAP_KEY } from '@/features/timeline/timeline-store';
 import {
   HISTORY_INDEX_KEY,
   historyAvailability,
@@ -374,7 +374,7 @@ describe('TimelineFeed', () => {
     expect(writeText).not.toHaveBeenCalled();
   });
 
-  it('toggles the like state and persists it', async () => {
+  it('likes once (append-only): the active button stays Like/gold and a second press is a no-op', async () => {
     renderFeed();
     const likeButtons = await screen.findAllByRole('button', { name: /^Suka/ });
     const first = likeButtons[0]!;
@@ -382,17 +382,26 @@ describe('TimelineFeed', () => {
 
     fireEvent.click(first);
     await waitFor(() => {
-      expect(
-        screen.getAllByRole('button', { name: /^Batalkan suka/ }).length,
-      ).toBe(1);
+      expect(readTimelineState().likedIds).toHaveLength(1);
     });
-    expect(readTimelineState().likedIds).toHaveLength(1);
-
-    fireEvent.click(screen.getAllByRole('button', { name: /^Batalkan suka/ })[0]!);
+    // Append-only contract: no Unlike label; the active state is aria-pressed.
+    expect(
+      screen.queryAllByRole('button', { name: /^Batalkan suka/ }),
+    ).toHaveLength(0);
     await waitFor(() => {
-      expect(screen.queryAllByRole('button', { name: /^Batalkan suka/ })).toHaveLength(0);
+      expect(
+        screen.getAllByRole('button', { name: /^Suka/ })[0]!.getAttribute(
+          'aria-pressed',
+        ),
+      ).toBe('true');
     });
-    expect(readTimelineState().likedIds).toHaveLength(0);
+    const active = screen.getAllByRole('button', { name: /^Suka/ })[0]!;
+    // Pressing an already-active like does nothing (no toggle-off, no error).
+    fireEvent.click(active);
+    await waitFor(() => {
+      expect(readTimelineState().likedIds).toHaveLength(1);
+      expect(active.getAttribute('aria-pressed')).toBe('true');
+    });
   });
 });
 
@@ -839,7 +848,9 @@ describe('TimelineFeed — post detail', () => {
 
     // The like action stops propagation, so the card's open handler never runs.
     expect(screen.queryByRole('heading', { name: 'Komentar' })).toBeNull();
-    expect(readTimelineState().likedIds).toHaveLength(1);
+    await waitFor(() => {
+      expect(readTimelineState().likedIds).toHaveLength(1);
+    });
   });
 
   it('opens the detail view when the card itself is clicked', async () => {
@@ -1777,6 +1788,7 @@ describe('TimelineFeed — owner-only delete menu', () => {
 
   it('shows the trigger for the owner on each post and in the detail header', async () => {
     makeOwner();
+    unlockOwnerIdentity();
     stubRemote([remotePost, remoteReply]);
     renderFeed();
     const postText = await screen.findByText('リモート投稿');
@@ -1909,6 +1921,7 @@ describe('TimelineFeed — owner-only delete menu', () => {
 
   it('opens the delete menu without opening the post detail', async () => {
     makeOwner();
+    unlockOwnerIdentity();
     stubRemote([remotePost]);
     renderFeed();
     const postText = await screen.findByText('リモート投稿');
@@ -1951,5 +1964,132 @@ describe('TimelineFeed — owner-only delete menu', () => {
     expect(localStorage.getItem(TIMELINE_DELETED_IDS_KEY) ?? '').not.toContain(
       REPLY_ID,
     );
+  });
+
+  it('hides the trigger when the Discord owner flag is set but the identity is not the contract owner', async () => {
+    makeOwner();
+    identityStub.status = {
+      exists: true,
+      unlocked: true,
+      authorId: OTHER_AUTHOR,
+      pubkeyHex: 'aa'.repeat(32),
+      profileContractId: null,
+    };
+    stubRemote([remotePost]);
+    renderFeed();
+    const postText = await screen.findByText('リモート投稿');
+    const row = postText.closest('li') as HTMLElement;
+    expect(
+      within(row).queryByRole('button', { name: 'Opsi postingan' }),
+    ).toBeNull();
+  });
+});
+
+describe('TimelineFeed — Wave 2D-2 wiring (offline reply / older days)', () => {
+  const POST_ID = 'b'.repeat(64);
+  const REPLY_WIRE_ID = 'f'.repeat(64);
+  const PEER_A = 'd'.repeat(44);
+  const SELF_AUTHOR = 'g'.repeat(44);
+  const remotePost = {
+    id: POST_ID,
+    kind: 'post' as const,
+    author: PEER_A,
+    name: 'Peer',
+    handle: '@peer',
+    message: '古いリモート投稿',
+    created_at: Date.now() - 5_000,
+    parent: null,
+    reply_to_copy: null,
+    pubkey: 'ab'.repeat(32),
+    sig: 'cd'.repeat(32),
+  };
+
+  function stubRemote(records: unknown[]): void {
+    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
+      async (listener) => {
+        (listener as (r: unknown[]) => void)(records);
+        return false;
+      },
+    );
+    vi.spyOn(FreenetTimelineClient.prototype, 'disconnect').mockImplementation(
+      () => undefined,
+    );
+  }
+
+  it('stores the wireId and canonical mapping immediately for a queued reply', async () => {
+    identityStub.status = {
+      exists: true,
+      unlocked: true,
+      authorId: SELF_AUTHOR,
+      pubkeyHex: 'aa'.repeat(32),
+      profileContractId: null,
+    };
+    identityStub.signed = {
+      id: REPLY_WIRE_ID,
+      kind: 'reply',
+      author: SELF_AUTHOR,
+      name: 'Me',
+      handle: '@me',
+      message: 'オフライン返信',
+      created_at: Date.now(),
+      parent: POST_ID,
+      reply_to_copy: {
+        id: POST_ID,
+        author: PEER_A,
+        name: 'Peer',
+        handle: '@peer',
+        message: '古いリモート投稿',
+        created_at: remotePost.created_at,
+      },
+      pubkey: 'ab'.repeat(32),
+      sig: 'cd'.repeat(32),
+    };
+    stubRemote([remotePost]);
+    vi.spyOn(FreenetTimelineClient.prototype, 'publishRecord').mockResolvedValue({
+      published: false,
+      queued: true,
+      reason: 'queued',
+    });
+
+    renderFeed();
+    fireEvent.click(await screen.findByText('古いリモート投稿'));
+    const replyInput = await screen.findByPlaceholderText('Balas dengan pos');
+    fireEvent.change(replyInput, { target: { value: 'オフライン返信' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Kirim balasan' }));
+
+    await waitFor(() => {
+      const comments = readTimelineState().comments;
+      expect(comments.some((c) => c.text === 'オフライン返信' && c.wireId === REPLY_WIRE_ID)).toBe(true);
+    });
+    const map = JSON.parse(localStorage.getItem(CANONICAL_ID_MAP_KEY) ?? '{}') as Record<string, string>;
+    const localId = readTimelineState().comments.find((c) => c.text === 'オフライン返信')!.id;
+    expect(map[localId]).toBe(REPLY_WIRE_ID);
+  });
+
+  it('loads older UTC days when the load-older-posts button is pressed', async () => {
+    stubRemote([]);
+    const olderDay = utcDayLabel(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const olderPost = {
+      ...remotePost,
+      id: '9'.repeat(64),
+      message: '10日前の投稿',
+      created_at: Date.now() - 10 * 24 * 60 * 60 * 1000,
+    };
+    const loadDaysSpy = vi
+      .spyOn(FreenetTimelineClient.prototype, 'loadDays')
+      .mockResolvedValue([olderPost]);
+
+    renderFeed();
+    await screen.findAllByRole('listitem');
+    fireEvent.click(screen.getByRole('button', { name: 'Muat pos yang lebih lama' }));
+
+    await waitFor(() => {
+      expect(loadDaysSpy).toHaveBeenCalledTimes(1);
+    });
+    const days = loadDaysSpy.mock.calls[0]![0] as string[];
+    expect(days.length).toBeGreaterThan(0);
+    for (const day of days) expect(day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(olderDay).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(await screen.findByText('10日前の投稿')).toBeTruthy();
   });
 });

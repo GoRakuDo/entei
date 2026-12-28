@@ -570,6 +570,7 @@ export const id: Dictionary = {
     usernameErrorEmpty: 'Masukkan nama pengguna',
     usernameErrorInvalid: 'Nama pengguna harus memakai huruf kecil, angka, titik, atau garis bawah, maksimal 24 byte',
     usernameErrorTaken: 'Nama Pengguna telah digunakan',
+    usernameErrorRenameFailed: 'Gagal mengubah nama pengguna. Silakan coba lagi.',
     saveProfile: 'Simpan profil',
     closeEdit: 'Tutup editor',
     editProfileShort: 'Ubah',
@@ -715,6 +716,9 @@ export const id: Dictionary = {
     commentOptionsAriaLabel: 'Opsi komentar',
     deleteAction: 'Hapus',
     deleteFailed: 'Gagal menghapus. Silakan coba lagi.',
+    loadFailed: 'Gagal memuat timeline.',
+    retry: 'Coba lagi',
+    loadOlderPosts: 'Muat pos yang lebih lama',
   },
   onboarding: {
     brandCredit: 'oleh GoRakuDo',

@@ -568,6 +568,7 @@ export const ja: Dictionary = {
     usernameErrorEmpty: 'ユーザー名を入力してください',
     usernameErrorInvalid: 'ユーザー名は半角英数字・_・.で24バイト以内にしてください',
     usernameErrorTaken: 'ユーザー名は既に使用されています',
+    usernameErrorRenameFailed: 'ユーザー名を変更できませんでした。もう一度お試しください。',
     saveProfile: 'プロフィールを保存',
     closeEdit: '編集を閉じる',
     editProfileShort: '編集',
@@ -713,6 +714,9 @@ export const ja: Dictionary = {
     commentOptionsAriaLabel: 'コメントのオプション',
     deleteAction: '削除',
     deleteFailed: '削除できませんでした。もう一度お試しください。',
+    loadFailed: 'タイムラインを取得できませんでした。',
+    retry: '再試行',
+    loadOlderPosts: 'さらに前の投稿を読み込む',
   },
   onboarding: {
     brandCredit: 'GoRakuDo 作',

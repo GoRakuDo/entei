@@ -34,6 +34,7 @@ vi.mock('@/features/timeline/freenet-identity', () => ({
   }),
   identityRuntimeAvailable: () => false,
   signFreenetPost: async () => null,
+  signFreenetTimelineRecord: async () => null,
 }));
 
 const profileRuntime = vi.hoisted(() => ({

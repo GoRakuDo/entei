@@ -75,8 +75,10 @@ import {
 import type { Locale } from '@i18n/types';
 import {
   PROFILE_CHANGED_EVENT,
+  bindLocalProfileAuthor,
   deriveAutoProfileUsername,
   isPlaceholderProfileName,
+  loadLocalProfile,
   readLocalProfile,
 } from '@/features/player/profile/profile-store';
 import { adoptSavedDiscordAvatarOnce } from '@/features/player/profile/discord-avatar-migration';
@@ -99,9 +101,14 @@ import {
   createReplyDb,
   createTimelineComment,
   createTimelinePost,
+  deleteLocalTimelineEntry,
   formatMetricCount,
   formatRelativeTime,
+  loadCanonicalIdMap,
+  loadDeletedTimelineIds,
+  loadTimelineCommentsForParents,
   loadTimelineState,
+  loadTimelineStateResult,
   mergePostsById,
   mergeTimelinePosts,
   readCanonicalIdMap,
@@ -109,6 +116,8 @@ import {
   readTimelineState,
   rememberCanonicalId,
   rememberLocalAuthorId,
+  rememberTimelineLike,
+  rollbackLocalTimelineTombstone,
   timelineSeedsEnabled,
   upsertLocalTimelineComment,
   writeDeletedTimelineIds,
@@ -117,8 +126,11 @@ import {
   TIMELINE_STORAGE_KEY,
   type TimelineComment,
   type TimelinePost,
+  type TimelineState,
 } from '@/features/timeline/timeline-store';
 import {
+  FREENET_OWNER_AUTHOR_ID,
+  FREENET_TIMELINE_DEFAULT_RECENT_DAYS,
   FreenetTimelineClient,
   createLocalStoragePendingStore,
   decodeRetiredTimelineStateBytes,
@@ -131,7 +143,9 @@ import {
   mergeThreadComments,
   publishTimelineDelete,
   publishTimelineLike,
+  publishTimelinePost,
   publishTimelineReply,
+  recentUtcDays,
   recordOwnRecordId,
   repliesByParent,
   summarizeRecordLikes,
@@ -157,10 +171,6 @@ import {
   resolveOnboardingRedirect,
 } from '@/features/onboarding/first-run';
 import {
-  isOwnerDiscordUserId,
-  readDiscordUserId,
-} from '@/features/onboarding/discord-user-id';
-import {
   filterDormantAuthors,
   postDisplay,
   type ProfileDisplay,
@@ -183,7 +193,6 @@ import { publishStoredIdentityBackup } from '@/features/timeline/freenet-identit
 import {
   recordTimelineReactionDb,
   recordTimelineViewDb,
-  recordWireIdMapDb,
 } from '@/features/timeline/freenet-activity';
 
 interface LocalAuthor {
@@ -234,6 +243,10 @@ export const NEW_POSTS_POLL_INTERVAL_MS = 30_000;
 
 /** Retry delay for the durable pending-like queue after a failed flush. */
 export const PENDING_LIKE_FLUSH_RETRY_MS = 30_000;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Days read per "load older posts" batch outside the default window. */
+const PAST_LOAD_BATCH_DAYS = 5;
 
 /** Matches the `(min-width: 768px)` desktop breakpoint in `styles/timeline.css`. */
 const DESKTOP_MEDIA_QUERY = '(min-width: 768px)';
@@ -488,10 +501,9 @@ export default function TimelineFeed({
   // different locale than the prerendered markup; the mount effect below
   // adopts the stored locale instead.
   const [locale, setLocale] = useState<Locale>('id');
-  // Owner-only moderation: the Discord-linked owner account is the single
-  // source (`isOwnerDiscordUserId` / `readDiscordUserId`). Resolved after mount
-  // (localStorage is browser-only) so prerendered HTML and hydration agree.
-  const [isOwner, setIsOwner] = useState(false);
+  // Owner-only moderation is keyed on the embedded contract owner identity
+  // (`authorId === FREENET_OWNER_AUTHOR_ID`), matching the contract's delete
+  // authorization rule.
   const [author, setAuthor] = useState<LocalAuthor | null>(null);
   const [localPosts, setLocalPosts] = useState<TimelinePost[]>([]);
   // Ids this device deleted (posts and replies, local row id and/or canonical
@@ -571,7 +583,10 @@ export default function TimelineFeed({
   // remote read are both still in flight. The feed swaps the skeleton for the
   // real list (or the empty end label) the moment both settle.
   const [localLoaded, setLocalLoaded] = useState(false);
+  const [localLoadFailed, setLocalLoadFailed] = useState(false);
   const [remoteFirstReadSettled, setRemoteFirstReadSettled] = useState(false);
+  const [remoteLoadFailed, setRemoteLoadFailed] = useState(false);
+  const [pastLoading, setPastLoading] = useState(false);
   // First load in progress: the local store read has not settled yet, or it
   // came back empty and the first Freenet read is still in flight. When the
   // cache already holds posts we show them at once — no skeleton, no waiting
@@ -583,9 +598,20 @@ export default function TimelineFeed({
   // Freenet session for this mount. `null` until the first connect resolves,
   // and left null when no local node answers (the feed stays local).
   const freenetRef = useRef<FreenetTimelineClient | null>(null);
-  // One migration attempt per mount; the persisted marker makes a second
-  // launch a no-op for the posts already carried over.
-  const migrationStartedRef = useRef(false);
+  // Last known remote parent ids, so `syncFromStorage` can re-merge local
+  // replies hanging off remote parents from SQLite after replacing comments.
+  const remoteParentIdsRef = useRef<Set<string>>(new Set());
+  // Guards a retried migration: never two migrations at once, but a failed or
+  // deferred attempt (locked identity / offline) may retry on unlock/online.
+  const migrationInFlightRef = useRef(false);
+  const startMigrationRef = useRef<(() => void) | null>(null);
+  // Cursor for "load older posts": starts just before the default read window.
+  const pastCursorMsRef = useRef<number>(
+    Date.now() - (FREENET_TIMELINE_DEFAULT_RECENT_DAYS - 1) * DAY_MS,
+  );
+  const loadedPastDaysRef = useRef<Set<string>>(new Set());
+  // Serializes local fallback like writes so rapid presses cannot race.
+  const fallbackLikeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const rootRef = useRef<HTMLElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   // Posts the reader has not accepted yet. The snapshot is the parked payload;
@@ -604,16 +630,37 @@ export default function TimelineFeed({
   /** Boot cover release signal: sent once after identity + first feed paint. */
   const appReadySentRef = useRef(false);
 
-  /** Re-sync the feed from storage and reset the clock behind the time labels. */
-  const syncFromStorage = useCallback(async () => {
-    // Desktop reads SQLite (user posts/replies + kv likedIds); browser reads
-    // localStorage. Both return the same TimelineState shape, seeds excluded.
-    const state = await loadTimelineState();
-    setLocalPosts(state.posts);
-    setLikedIds(state.likedIds);
-    setComments(state.comments);
+  /** Re-sync the feed from SQLite/localStorage; keep the shown list on failure. */
+  const syncFromStorage = useCallback(async (): Promise<TimelineState | null> => {
+    const result = await loadTimelineStateResult(authorIdRef.current);
+    if (!result.ok) {
+      setLocalLoadFailed(true);
+      trace('home', 'timeline_load_failed', { reason: result.error });
+      return null;
+    }
+    setLocalLoadFailed(false);
+    setLocalPosts(result.state.posts);
+    setLikedIds(result.state.likedIds);
+    let comments = result.state.comments;
+    // `loadTimelineStateResult` only walks replies under local top-level rows;
+    // replies hanging off REMOTE parents live in SQLite too and must survive
+    // this wholesale replacement.
+    if (isTauri() && remoteParentIdsRef.current.size > 0) {
+      try {
+        const remoteReplies = await loadTimelineCommentsForParents([
+          ...remoteParentIdsRef.current,
+        ]);
+        if (remoteReplies.length > 0) {
+          comments = mergeCommentsById(comments, remoteReplies);
+        }
+      } catch {
+        // Keep the loaded local comments on a failed reply read.
+      }
+    }
+    setComments(comments);
     setNow(Date.now());
     setVisibleCount(INITIAL_VISIBLE_POSTS);
+    return result.state;
   }, []);
 
   // First-run gate (Tauri: desktop and Android): resolve the gate once per
@@ -648,7 +695,6 @@ export default function TimelineFeed({
   useEffect(() => {
     const lang = document.documentElement.lang;
     if (lang === 'ja' || lang === 'en') setLocale(lang);
-    setIsOwner(isOwnerDiscordUserId(readDiscordUserId()));
 
     // The composer author is read synchronously from the profile cache so it is
     // ready the instant the feed mounts — awaiting a desktop DB read here would
@@ -687,43 +733,88 @@ export default function TimelineFeed({
         if (cancelled) return;
         const outcome = await publishStoredIdentityBackup();
         if (outcome.status === 'published' || outcome.status === 'unchanged') return;
+        // Permanent states: retrying cannot change the outcome, so stop the
+        // timer chain instead of waking up for nothing.
+        if (outcome.status === 'local-only') return;
+        if (
+          outcome.status === 'failed' &&
+          (outcome.reason === 'unbound-discord' ||
+            outcome.reason === 'binding-changed')
+        ) {
+          return;
+        }
       }
     })();
     void (async () => {
-      // The identity id is resolved here (one IPC round trip) rather than in the
-      // synchronous read above: it is only needed when publishing, and until it
-      // arrives the author is already complete for composing and rendering.
-      void (async () => {
-        const status = await fetchFreenetIdentityStatus();
+      // The identity id is resolved first so the SQLite reads below can be
+      // scoped to this identity and the local profile cache is bound before a
+      // cleared-localStorage device reads SQLite.
+      const status = await fetchFreenetIdentityStatus();
+      if (cancelled) return;
+      const authorId = status?.authorId ?? undefined;
+      if (authorId !== undefined) {
+        bindLocalProfileAuthor(authorId);
+        authorIdRef.current = authorId;
+        let hydrated = profile;
+        try {
+          hydrated = await loadLocalProfile();
+        } catch {
+          hydrated = profile;
+        }
         if (cancelled) return;
-        const authorId = status?.authorId ?? undefined;
-        if (authorId === undefined) return;
-        setAuthor((current) => (current === null ? current : { ...current, authorId }));
-      })();
-      await syncFromStorage();
+        setAuthor((current) =>
+          current === null
+            ? current
+            : {
+                ...current,
+                authorId,
+                name: hydrated.name,
+                handle:
+                  hydrated.username.length > 0
+                    ? `@${hydrated.username}`
+                    : `@${deriveAutoProfileUsername()}`,
+                avatar: hydrated.avatar,
+              },
+        );
+        startMigrationRef.current?.();
+      }
+      try {
+        const canonicalMap = await loadCanonicalIdMap();
+        if (cancelled) return;
+        canonicalIdsRef.current = canonicalMap;
+        setCanonicalIds(canonicalMap);
+      } catch {
+        trace('home', 'timeline_canonical_map_load_failed', {});
+      }
+      try {
+        const deleted = await loadDeletedTimelineIds();
+        if (cancelled) return;
+        deletedIdsRef.current = deleted;
+        setDeletedIds(deleted);
+      } catch {
+        trace('home', 'timeline_deleted_ids_load_failed', {});
+      }
+      const state = await syncFromStorage();
       if (cancelled) return;
       setLocalLoaded(true);
-      const state = await loadTimelineState();
-      if (cancelled) return;
       // Restore the view the CURRENT history entry describes. On a plain Home
       // load the entry is the feed (no marker); a remount on a thread entry (a
       // ClientRouter return, a reload) must show that thread instead of
       // silently dropping to the feed while the entry still says "thread".
       // The marker only counts when the post still exists in the store — one
-      // another tab removed falls back to the feed. Remote (Freenet) posts are
-      // not consulted: they arrive after this read, and a thread entry is only
-      // ever written for a post that was on screen when it was opened.
+      // another tab removed falls back to the feed.
       const marker = readTimelinePostMarker();
       if (
         marker !== null &&
+        state !== null &&
         mergeTimelinePosts(state.posts).some((post) => post.id === marker)
       ) {
         setSelectedPostId(marker);
       }
       trace('home', 'feed_ready', {
-        posts: state.posts.length,
-        likes: state.likedIds.length,
-        comments: state.comments.length,
+        posts: state?.posts.length ?? 0,
+        likes: state?.likedIds.length ?? 0,
+        comments: state?.comments.length ?? 0,
         hasProfileName: profile.name.trim().length > 0,
       });
     })();
@@ -879,20 +970,23 @@ export default function TimelineFeed({
 
   /** Remember a local-row id → canonical post id mapping (state + storage). */
   const rememberCanonical = useCallback(
-    (localId: string, canonicalId: string) => {
-      if (
-        localId === canonicalId ||
-        !isCanonicalIdHex(canonicalId) ||
-        canonicalIdsRef.current[localId] === canonicalId
-      ) {
+    (localId: string, canonicalId: string, authorId?: string) => {
+      if (localId === canonicalId || !isCanonicalIdHex(canonicalId)) {
         return;
       }
-      const next = { ...canonicalIdsRef.current, [localId]: canonicalId };
-      canonicalIdsRef.current = next;
-      setCanonicalIds(next);
-      rememberCanonicalId(localId, canonicalId);
-      // Mirror the learned pairing into the local DB wire-id map (fail-soft).
-      void recordWireIdMapDb(localId, canonicalId, authorIdRef.current ?? null);
+      if (canonicalIdsRef.current[localId] !== canonicalId) {
+        const next = { ...canonicalIdsRef.current, [localId]: canonicalId };
+        canonicalIdsRef.current = next;
+        setCanonicalIds(next);
+      }
+      // Single write path: localStorage + SQLite `wire_id_map` with the author.
+      // Called even when localStorage already matches so a Tauri install still
+      // backfills a missing SQLite row.
+      rememberCanonicalId(
+        localId,
+        canonicalId,
+        authorId ?? authorIdRef.current ?? undefined,
+      );
     },
     [],
   );
@@ -1088,58 +1182,63 @@ export default function TimelineFeed({
       return { name, handle };
     };
     const startLocalPostMigration = () => {
-      if (migrationStartedRef.current) return;
-      migrationStartedRef.current = true;
+      if (migrationInFlightRef.current) return;
+      migrationInFlightRef.current = true;
       void (async () => {
-        const live = freenetRef.current;
-        await migrateLocalPostsToContract({
-          readOwnDisplay,
-          readLocalPosts: async () => (await loadTimelineState()).posts,
-          readLocalReplies: async () => (await loadTimelineState()).comments,
-          canonicalIds: { ...canonicalIdsRef.current },
-          fetchStatus: fetchFreenetIdentityStatus,
-          signRecord: signFreenetTimelineRecord,
-          publishRecord: (record, day) =>
-            live?.publishRecordNow(record, day) ?? Promise.resolve(false),
-          markerStore: createLocalStorageMigrationStore(),
-        }).then(async (result) => {
-          trace('home', 'freenet_migrate_local_posts', { ...result });
-          if (live === null) return undefined;
-          // The retired id list comes from Rust (single source of truth): every
-          // retired contract is migrated generically, so a rotation only needs
-          // its new retired id appended there.
-          const retiredContractIds = await fetchRetiredTimelineContractIds();
-          if (retiredContractIds.length === 0) {
-            trace('home', 'freenet_migrate_retired_list_unavailable', {});
-            return undefined;
-          }
-          return migrateRetiredContractsToCurrent({
-            retiredContractIds,
+        try {
+          const live = freenetRef.current;
+          await migrateLocalPostsToContract({
             readOwnDisplay,
-            readContractState: (id) => live.getContractRawState(id),
-            decodeRetiredStateBytes: (bytes) =>
-              decodeRetiredTimelineStateBytes(bytes),
-            isRecordValid: (record) => verifyFreenetTimelineRecord(record),
-            readExistingRecords: async () => {
-              const current = await live.loadFullStateDetailed();
-              if (current.kind === 'ok' || current.kind === 'empty') {
-                return current.state.records;
-              }
-              return null;
-            },
-            publishRecord: (record, day) => live.publishRecordNow(record, day),
+            readLocalPosts: async () => (await loadTimelineState()).posts,
+            readLocalReplies: async () => (await loadTimelineState()).comments,
+            canonicalIds: { ...canonicalIdsRef.current },
             fetchStatus: fetchFreenetIdentityStatus,
             signRecord: signFreenetTimelineRecord,
-            markerStore: createLocalStorageMigrationStore(
-              undefined,
-              FREENET_LEGACY_MIGRATION_KEY,
-            ),
-          }).then((retired) => {
-            trace('home', 'freenet_migrate_retired_done', { ...retired });
+            publishRecord: (record, day) =>
+              live?.publishRecordNow(record, day) ?? Promise.resolve(false),
+            markerStore: createLocalStorageMigrationStore(),
+          }).then(async (result) => {
+            trace('home', 'freenet_migrate_local_posts', { ...result });
+            if (live === null) return undefined;
+            // The retired id list comes from Rust (single source of truth): every
+            // retired contract is migrated generically, so a rotation only needs
+            // its new retired id appended there.
+            const retiredContractIds = await fetchRetiredTimelineContractIds();
+            if (retiredContractIds.length === 0) {
+              trace('home', 'freenet_migrate_retired_list_unavailable', {});
+              return undefined;
+            }
+            return migrateRetiredContractsToCurrent({
+              retiredContractIds,
+              readOwnDisplay,
+              readContractState: (id) => live.getContractRawState(id),
+              decodeRetiredStateBytes: (bytes) =>
+                decodeRetiredTimelineStateBytes(bytes),
+              isRecordValid: (record) => verifyFreenetTimelineRecord(record),
+              readExistingRecords: async () => {
+                const current = await live.loadFullStateDetailed();
+                if (current.kind === 'ok' || current.kind === 'empty') {
+                  return current.state.records;
+                }
+                return null;
+              },
+              publishRecord: (record, day) => live.publishRecordNow(record, day),
+              fetchStatus: fetchFreenetIdentityStatus,
+              signRecord: signFreenetTimelineRecord,
+              markerStore: createLocalStorageMigrationStore(
+                undefined,
+                FREENET_LEGACY_MIGRATION_KEY,
+              ),
+            }).then((retired) => {
+              trace('home', 'freenet_migrate_retired_done', { ...retired });
+            });
           });
-        });
+        } finally {
+          migrationInFlightRef.current = false;
+        }
       })();
     };
+    startMigrationRef.current = startLocalPostMigration;
     const client = new FreenetTimelineClient({
       onStatus: (status) => {
         trace(
@@ -1148,7 +1247,10 @@ export default function TimelineFeed({
           {},
         );
         setFreenetOnline(status === 'online');
-        if (status === 'online') startLocalPostMigration();
+        if (status === 'online') {
+          setRemoteLoadFailed(false);
+          startLocalPostMigration();
+        }
       },
       // Durable queue: a post made while the timeline client is offline (or
       // the node has not joined the ring yet) is signed already and survives
@@ -1164,20 +1266,27 @@ export default function TimelineFeed({
     // count as settled: the feed must never stay on the skeleton forever.
     let disposed = false;
     setRemoteFirstReadSettled(false);
+    setRemoteLoadFailed(false);
     // A silent node can stall the first read for a long time: bound the
-    // skeleton so an empty store never sits on it forever.
+    // skeleton so an empty store never sits on it forever. A timeout is a
+    // failed read (offline/retry UI), never a true "0 posts".
     const settleTimer = window.setTimeout(() => {
-      if (!disposed) setRemoteFirstReadSettled(true);
+      if (disposed) return;
+      setRemoteLoadFailed(true);
+      setRemoteFirstReadSettled(true);
     }, FIRST_REMOTE_READ_TIMEOUT_MS);
     void client
       .subscribe(adoptRemoteRecords)
       .catch(() => false)
-      .then(() => {
+      .then((connected) => {
         window.clearTimeout(settleTimer);
-        if (!disposed) setRemoteFirstReadSettled(true);
+        if (disposed) return;
+        setRemoteLoadFailed(!connected);
+        setRemoteFirstReadSettled(true);
       });
     return () => {
       disposed = true;
+      startMigrationRef.current = null;
       freenetRef.current = null;
       client.disconnect();
     };
@@ -1218,19 +1327,27 @@ export default function TimelineFeed({
     // the bundled seeds come from `mergeTimelinePosts` (never from the store).
     () => {
       const selfAuthorId = author?.authorId ?? null;
-      const local =
-        selfAuthorId === null
-          ? localPosts
-          : localPosts.map((post) =>
-              post.authorId === undefined
-                ? { ...post, authorId: selfAuthorId }
-                : post,
-            );
-      return mergeFeedPosts(local, remoteTopLevel, { selfAuthorId }).filter(
-        (post) => !isDeletedEntry(post.id),
+      // Canonical wire ids are the highest-priority dedupe key: a remote echo
+      // whose id matches a local row's wire id (or learned canonical mapping)
+      // is dropped before merging, without ever rewriting an undefined
+      // `authorId` to the current identity (identity-switch misattribution).
+      const localIds = new Set<string>();
+      const localCanonical = new Set<string>();
+      for (const post of localPosts) {
+        localIds.add(post.id);
+        const canonical = post.wireId ?? canonicalIds[post.id];
+        if (canonical !== undefined && canonical.length > 0) {
+          localCanonical.add(canonical);
+        }
+      }
+      const remoteDeduped = remoteTopLevel.filter(
+        (post) => !localIds.has(post.id) && !localCanonical.has(post.id),
+      );
+      return mergeFeedPosts(localPosts, remoteDeduped, { selfAuthorId }).filter(
+        (post) => !isDeletedEntry(post.id, post.wireId),
       );
     },
-    [localPosts, remoteTopLevel, author?.authorId, isDeletedEntry],
+    [localPosts, remoteTopLevel, canonicalIds, author?.authorId, isDeletedEntry],
   );
   const canPublish = clampTimelineMessage(draft).length > 0;
   const visiblePosts = useMemo(
@@ -1325,30 +1442,61 @@ export default function TimelineFeed({
       isDeletedEntry,
     ],
   );
-  // Fetch last-activity times for remote reply authors from their profile
-  // `updated_at` (presence is integrated into the profile contract). Authors
-  // that could not be fetched stay absent = Active (never hidden as dormant).
+  // Restore local replies hanging off REMOTE parents from SQLite (their parent
+  // is not a local top-level row, so `loadTimelineStateResult` does not walk
+  // them). Survives a cleared localStorage.
+  useEffect(() => {
+    if (!isTauri() || remoteRecords.length === 0) return;
+    const parentIds = new Set<string>();
+    for (const record of remoteRecords) {
+      if (record.kind === 'post') parentIds.add(record.id);
+      else if (record.kind === 'reply' && record.parent !== null) {
+        parentIds.add(record.parent);
+      }
+    }
+    remoteParentIdsRef.current = parentIds;
+    if (parentIds.size === 0) return;
+    let cancelled = false;
+    void loadTimelineCommentsForParents([...parentIds])
+      .then((fetched) => {
+        if (cancelled || fetched.length === 0) return;
+        setComments((current) => mergeCommentsById(current, fetched));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [remoteRecords]);
+
+  // Fetch last-activity times for remote authors from their profile
+  // `updated_at` combined with the newest remote record (post / reply / like),
+  // so an author who posts or replies daily never decays. Authors that could
+  // not be fetched stay absent = Active (never hidden as dormant).
   useEffect(() => {
     if (!isTauri()) return;
     const selfAuthorId = author?.authorId ?? null;
     const batch: string[] = [];
-    for (const replies of remoteRepliesByParent.values()) {
-      for (const reply of replies) {
-        const authorId = reply.authorId;
-        if (
-          typeof authorId !== 'string' ||
-          authorId.length === 0 ||
-          authorId === selfAuthorId ||
-          presenceRequestedRef.current.has(authorId)
-        ) {
-          continue;
-        }
-        presenceRequestedRef.current.add(authorId);
-        batch.push(authorId);
+    const consider = (authorId: string | undefined | null): void => {
+      if (
+        typeof authorId !== 'string' ||
+        authorId.length === 0 ||
+        authorId === selfAuthorId ||
+        presenceRequestedRef.current.has(authorId)
+      ) {
+        return;
       }
+      presenceRequestedRef.current.add(authorId);
+      batch.push(authorId);
+    };
+    for (const replies of remoteRepliesByParent.values()) {
+      for (const reply of replies) consider(reply.authorId);
+    }
+    for (const record of remoteRecords) {
+      if (record.kind === 'delete' || record.kind === 'purge') continue;
+      consider(record.author);
     }
     if (batch.length === 0) return;
-    void loadFeedProfileLastActive(batch)
+    void loadFeedProfileLastActive(batch, remoteRecords)
       .then((map) => {
         for (const authorId of batch) {
           if (!map.has(authorId)) presenceRequestedRef.current.delete(authorId);
@@ -1363,7 +1511,7 @@ export default function TimelineFeed({
       .catch(() => {
         for (const authorId of batch) presenceRequestedRef.current.delete(authorId);
       });
-  }, [remoteRepliesByParent, author?.authorId]);
+  }, [remoteRepliesByParent, remoteRecords, author?.authorId]);
   const thread = useMemo(
     () => (selectedPost === null ? [] : threadCommentsFor(selectedPost)),
     [selectedPost, threadCommentsFor],
@@ -1401,18 +1549,26 @@ export default function TimelineFeed({
         targetId,
         author?.authorId ?? null,
       );
+      const selfAuthorId = author?.authorId ?? null;
       const localLiked =
         likedIds.includes(postId) ||
         (canonicalId !== null && likedIds.includes(canonicalId));
       const seedBaseline = timelineSeedsEnabled()
         ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
         : 0;
+      // While `selfAuthorId` is unresolved the remote like summary already
+      // counts the self record as one anonymous author; adding a +1 bonus then
+      // would double count. Only add the local-only bonus when the self is
+      // known (or when no remote like exists at all).
+      const localBonus =
+        localLiked &&
+        !summary.active &&
+        (selfAuthorId !== null || summary.count === 0)
+          ? 1
+          : 0;
       return {
         liked: summary.active || localLiked,
-        count:
-          seedBaseline +
-          summary.count +
-          (localLiked && !summary.active ? 1 : 0),
+        count: seedBaseline + summary.count + localBonus,
       };
     },
     [canonicalIdFor, remoteRecords, likedIds, author?.authorId],
@@ -1460,7 +1616,7 @@ export default function TimelineFeed({
    * Diff the store against what is on screen and park anything new behind the
    * pill. Desktop only — on mobile the pull gesture owns the refresh.
    */
-  const checkForNewPosts = useCallback(() => {
+  const checkForNewPosts = useCallback(async () => {
     if (typeof window === 'undefined') return;
     const isDesktop =
       typeof window.matchMedia === 'function'
@@ -1468,7 +1624,10 @@ export default function TimelineFeed({
         : true;
     if (!isDesktop) return;
 
-    const state = readTimelineState();
+    const result = await loadTimelineStateResult(authorIdRef.current);
+    // A failed read must never wipe the parked state or fake "no new posts".
+    if (!result.ok) return;
+    const state = result.state;
     const known = new Set(localPostsRef.current.map((post) => post.id));
     const fresh = state.posts.filter((post) => !known.has(post.id));
     if (fresh.length === 0) {
@@ -1489,10 +1648,12 @@ export default function TimelineFeed({
   // Desktop poll + cross-tab sync. Neither touches the scroll position: new
   // posts wait behind the pill until the reader asks for them.
   useEffect(() => {
-    const timer = setInterval(checkForNewPosts, NEW_POSTS_POLL_INTERVAL_MS);
+    const timer = setInterval(() => {
+      void checkForNewPosts();
+    }, NEW_POSTS_POLL_INTERVAL_MS);
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== TIMELINE_STORAGE_KEY) return;
-      checkForNewPosts();
+      void checkForNewPosts();
     };
     window.addEventListener('storage', onStorage);
     return () => {
@@ -1518,22 +1679,29 @@ export default function TimelineFeed({
     setPendingCount(0);
     if (snapshot === null) return;
 
-    const state = readTimelineState();
-    const parked = state.posts.length > 0 ? state.posts : snapshot;
-    const likes = state.likedIds.length > 0 ? state.likedIds : snapshotLikes;
+    void (async () => {
+      const result = await loadTimelineStateResult(authorIdRef.current);
+      const state = result.ok ? result.state : null;
+      const parked =
+        state !== null && state.posts.length > 0 ? state.posts : snapshot;
+      const likes =
+        state !== null && state.likedIds.length > 0
+          ? state.likedIds
+          : snapshotLikes;
 
-    setLocalPosts((current) => mergePostsById(current, parked));
-    setLikedIds((current) => mergeLikedIds(likes, current));
-    setNow(Date.now());
-    setVisibleCount((count) => Math.max(count, INITIAL_VISIBLE_POSTS) + added);
-    trace('home', 'new_posts_click', { added, total: parked.length });
+      setLocalPosts((current) => mergePostsById(current, parked));
+      setLikedIds((current) => mergeLikedIds(likes, current));
+      setNow(Date.now());
+      setVisibleCount((count) => Math.max(count, INITIAL_VISIBLE_POSTS) + added);
+      trace('home', 'new_posts_click', { added, total: parked.length });
 
-    // Smooth scroll to the top so the newest post lands in view.
-    try {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch {
-      // Environments without smooth scrolling (jsdom included) simply stay put.
-    }
+      // Smooth scroll to the top so the newest post lands in view.
+      try {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {
+        // Environments without smooth scrolling (jsdom included) simply stay put.
+      }
+    })();
   }, [pendingCount]);
 
   const triggerRefresh = useCallback(() => {
@@ -1547,6 +1715,8 @@ export default function TimelineFeed({
     const client = freenetRef.current;
     if (client !== null) {
       void client.refresh().then((connected) => {
+        setRemoteLoadFailed(!connected);
+        setRemoteFirstReadSettled(true);
         trace('home', 'freenet_pull_refresh', { connected });
       });
     }
@@ -1558,6 +1728,55 @@ export default function TimelineFeed({
       setIsRefreshing(false);
     }, REFRESH_SETTLE_MS);
   }, [syncFromStorage]);
+
+  /** Load one older batch of UTC days (past the default 7-day window). */
+  const loadOlderPosts = useCallback(() => {
+    const client = freenetRef.current;
+    if (client === null || pastLoading) return;
+    const days = recentUtcDays(
+      pastCursorMsRef.current - 2 * DAY_MS,
+      PAST_LOAD_BATCH_DAYS,
+    );
+    setPastLoading(true);
+    void client
+      .loadDays(days)
+      .then((records) => {
+        // Advance only after a successful batch so a failed read never skips
+        // those 5 days permanently.
+        pastCursorMsRef.current -= PAST_LOAD_BATCH_DAYS * DAY_MS;
+        if (records.length > 0) adoptRemoteRecords(records);
+        trace('home', 'load_older_posts', {
+          days: days.length,
+          records: records.length,
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => setPastLoading(false));
+  }, [adoptRemoteRecords, pastLoading]);
+
+  // Opening a thread for a post older than the default window fetches that
+  // UTC day on demand so its remote replies/parent load too.
+  useEffect(() => {
+    if (selectedPost === null || !freenetOnline) return;
+    const day = utcDayLabel(selectedPost.createdAt);
+    const recent = recentUtcDays(
+      Date.now(),
+      FREENET_TIMELINE_DEFAULT_RECENT_DAYS,
+    );
+    if (recent.includes(day) || loadedPastDaysRef.current.has(day)) return;
+    const client = freenetRef.current;
+    if (client === null) return;
+    loadedPastDaysRef.current.add(day);
+    void client
+      .loadDay(day)
+      .then((records) => {
+        if (records.length > 0) adoptRemoteRecords(records);
+        else loadedPastDaysRef.current.delete(day);
+      })
+      .catch(() => {
+        loadedPastDaysRef.current.delete(day);
+      });
+  }, [selectedPost, adoptRemoteRecords, freenetOnline]);
 
   // Pull to refresh. Native (non-passive) touch listeners so the drag can call
   // `preventDefault()` and stop the browser's own overscroll/refresh gesture.
@@ -1672,36 +1891,37 @@ export default function TimelineFeed({
   const publishToFreenet = useCallback(
     (post: TimelinePost) => {
       void (async () => {
-        // Client-side past-day guard: top-level posts may only be written to
-        // TODAY's UTC day contract. Anything older stays local-only.
-        if (utcDayLabel(post.createdAt) !== utcDayLabel(Date.now())) {
-          trace('home', 'freenet_publish_past_day', { postId: post.id });
-          return;
-        }
-        const status = await fetchFreenetIdentityStatus();
-        if (status === null || !status.unlocked) {
-          trace('home', 'freenet_publish_no_identity', { postId: post.id });
-          return;
-        }
         const handle = post.authorHandle.trim() || '@unknown';
         const name = post.authorName.trim() || handle;
-        const signed = await signFreenetTimelineRecord({
-          kind: 'post',
-          created_at: post.createdAt,
-          name,
-          handle,
-          message: post.message,
-          parent: null,
-          reply_to_copy: null,
-          ...(status.authorId !== null
-            ? { expectedAuthorId: status.authorId }
-            : {}),
-        });
+        const result = await publishTimelinePost(
+          {
+            message: post.message,
+            name,
+            handle,
+            createdAt: post.createdAt,
+            localId: post.id,
+            commentsEnabled: post.commentsEnabled === true,
+          },
+          {
+            client: freenetRef.current,
+            fetchStatus: fetchFreenetIdentityStatus,
+            signRecord: signFreenetTimelineRecord,
+            queueRecord: (entry) =>
+              enqueuePendingFreenetRecord(entry.record, entry.day),
+          },
+        );
+        const signed = result.record;
         if (signed === null) {
-          trace('home', 'freenet_sign_failed', { postId: post.id });
+          trace(
+            'home',
+            result.reason === 'no-identity'
+              ? 'freenet_publish_no_identity'
+              : 'freenet_sign_failed',
+            { postId: post.id, reason: result.reason ?? null },
+          );
           return;
         }
-        rememberCanonical(post.id, signed.id);
+        rememberCanonical(post.id, signed.id, signed.author);
         recordOwnSignedPost(signed);
         recordOwnRecordId(signed.id);
         setLocalPosts((current) =>
@@ -1711,19 +1931,14 @@ export default function TimelineFeed({
         );
         rememberLocalAuthorId(post.id, signed.author);
         const day = utcDayLabel(signed.created_at);
-        const client = freenetRef.current;
-        if (client === null) {
-          const queued = enqueuePendingFreenetRecord(signed, day);
-          trace('home', 'freenet_publish', {
-            postId: post.id,
-            published: false,
-            queued,
-          });
-          return;
-        }
-        const published = await client.publishRecord(signed, day);
-        trace('home', 'freenet_publish', { postId: post.id, published, day });
-        if (published) {
+        trace('home', 'freenet_publish', {
+          postId: post.id,
+          published: result.published,
+          queued: result.queued ?? false,
+          day,
+          reason: result.reason ?? null,
+        });
+        if (result.published) {
           void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
         }
       })();
@@ -1771,6 +1986,7 @@ export default function TimelineFeed({
             name: comment.author.name.trim() || handle,
             handle,
             createdAt: comment.createdAt,
+            localId: comment.id,
           },
           {
             client: freenetRef.current,
@@ -1783,7 +1999,13 @@ export default function TimelineFeed({
         if (result.signed !== null) {
           recordOwnRecordId(result.signed.id);
         }
-        if (result.published && result.signed !== null) {
+        // Published now OR durably queued: the reply is persisted, so the
+        // wire id / canonical map must be saved immediately (an offline reply
+        // would otherwise lose its wire id and duplicate after a restart).
+        const persisted =
+          result.signed !== null &&
+          (result.published || result.queued === true);
+        if (persisted && result.signed !== null) {
           const signed = result.signed;
           const enriched: TimelineComment = {
             ...comment,
@@ -1797,19 +2019,22 @@ export default function TimelineFeed({
           );
           upsertLocalTimelineComment(enriched);
           rememberLocalAuthorId(comment.id, signed.author);
+          rememberCanonical(comment.id, signed.id, signed.author);
           recordOwnSignedPost(signed);
-          void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
+          if (result.published) {
+            void publishOwnPersonBundle({ likedPostIds: ownLikedPostIds() });
+          }
         }
         trace('home', 'freenet_reply_publish', {
           commentId: comment.id,
-          wireId: result.published ? (result.signed?.id ?? null) : null,
+          wireId: persisted ? (result.signed?.id ?? null) : null,
           published: result.published,
           queued: result.queued ?? false,
           reason: result.reason ?? null,
         });
       })();
     },
-    [ownLikedPostIds],
+    [ownLikedPostIds, rememberCanonical],
   );
 
   const handlePublish = useCallback(
@@ -1822,7 +2047,12 @@ export default function TimelineFeed({
         // the detail view stay keyed to the persisted row. No cross-tab merge
         // is needed (a single desktop window has no second tab writing).
         void (async () => {
-          const created = await createPostDb(draft, postAuthor);
+          const created = await createPostDb(
+            draft,
+            postAuthor,
+            Date.now(),
+            commentsOptIn === true,
+          );
           if (created === null) return;
           const post: TimelinePost = {
             ...created,
@@ -1891,17 +2121,59 @@ export default function TimelineFeed({
    */
   const toggleFallbackLike = useCallback(
     async (postId: string, nextLiked: boolean): Promise<void> => {
-      if (isTauri()) {
-        const base = likedIdsRef.current;
+      const run = fallbackLikeQueueRef.current.then(async () => {
+        if (isTauri()) {
+          const selfAuthorId = authorIdRef.current ?? null;
+          const canonical =
+            canonicalIdFor(postId) ?? (isCanonicalIdHex(postId) ? postId : null);
+          const base = likedIdsRef.current;
+          const next = nextLiked
+            ? base.includes(postId)
+              ? base
+              : [...base, postId]
+            : base.filter((id) => id !== postId);
+          // Normalized like table: survives a corrupt/blocked legacy KV value.
+          if (selfAuthorId !== null && canonical !== null) {
+            await rememberTimelineLike({
+              targetWireId: canonical,
+              authorId: selfAuthorId,
+              createdAt: Date.now(),
+            });
+          }
+          const saved = await writeLikedIdsDb(next);
+          if (!saved) {
+            // Corrupt/quarantined KV: keep the like in memory + timeline_likes
+            // instead of silently dropping the press.
+            trace('home', 'like_kv_write_skipped', { postId });
+          }
+          likedIdsRef.current = next;
+          setLikedIds(next);
+          pendingSnapshotRef.current = null;
+          pendingLikesRef.current = [];
+          setPendingCount(0);
+          trace('home', 'like_toggle', {
+            postId,
+            liked: next.includes(postId),
+            likes: next.length,
+          });
+          return;
+        }
+        const state = readTimelineState();
+        const merged = mergeLikedIds(likedIdsRef.current, state.likedIds);
         const next = nextLiked
-          ? base.includes(postId)
-            ? base
-            : [...base, postId]
-          : base.filter((id) => id !== postId);
-        const saved = await writeLikedIdsDb(next);
-        if (!saved) return;
+          ? merged.includes(postId)
+            ? merged
+            : [...merged, postId]
+          : merged.filter((id) => id !== postId);
+        // A like is a full-state write, so replies written in another tab have
+        // to be merged in as well or they would be clobbered by the React copy.
+        const replies = mergeCommentsById(comments, state.comments);
         likedIdsRef.current = next;
         setLikedIds(next);
+        setComments(replies);
+        persist(mergePostsById(localPosts, state.posts), next, replies);
+        // Same reason as publishing: a like is a write, so the parked snapshot
+        // would no longer match the store.
         pendingSnapshotRef.current = null;
         pendingLikesRef.current = [];
         setPendingCount(0);
@@ -1910,34 +2182,11 @@ export default function TimelineFeed({
           liked: next.includes(postId),
           likes: next.length,
         });
-        return;
-      }
-      const state = readTimelineState();
-      const merged = mergeLikedIds(likedIdsRef.current, state.likedIds);
-      const next = nextLiked
-        ? merged.includes(postId)
-          ? merged
-          : [...merged, postId]
-        : merged.filter((id) => id !== postId);
-      // A like is a full-state write, so replies written in another tab have to
-      // be merged in as well or they would be clobbered by the React copy.
-      const replies = mergeCommentsById(comments, state.comments);
-      likedIdsRef.current = next;
-      setLikedIds(next);
-      setComments(replies);
-      persist(mergePostsById(localPosts, state.posts), next, replies);
-      // Same reason as publishing: a like is a write, so the parked snapshot
-      // would no longer match the store.
-      pendingSnapshotRef.current = null;
-      pendingLikesRef.current = [];
-      setPendingCount(0);
-      trace('home', 'like_toggle', {
-        postId,
-        liked: next.includes(postId),
-        likes: next.length,
       });
+      fallbackLikeQueueRef.current = run.catch(() => undefined);
+      await run;
     },
-    [comments, localPosts, persist],
+    [canonicalIdFor, comments, localPosts, persist],
   );
 
   /** Replace the local liked-id fallback list and persist it on both runtimes. */
@@ -1994,6 +2243,12 @@ export default function TimelineFeed({
       const selfAuthorId = author?.authorId ?? null;
       const targetPost = feed.find((post) => post.id === postId) ?? null;
       const targetAuthorId = targetPost?.authorId ?? null;
+      // Append-only likes: an already-active like cannot be retracted, so a
+      // press is a no-op (no toggle, no error, the button stays gold).
+      if (derivedLikeState(postId).liked) {
+        trace('home', 'like_already_active', { postId });
+        return;
+      }
       if (
         canonicalId !== null &&
         selfAuthorId !== null &&
@@ -2067,6 +2322,7 @@ export default function TimelineFeed({
               reason: error instanceof Error ? error.message : String(error),
             });
             clearLikeOverride(postId);
+            await toggleFallbackLike(postId, true);
           })
           .finally(() => {
             markLikeBusy(postId, false);
@@ -2115,11 +2371,22 @@ export default function TimelineFeed({
   const deleteTimelineEntry = useCallback(
     (entry: {
       ids: string[];
+      localId: string | null;
       canonicalId: string | null;
       targetCreatedAt: number;
     }) => {
       if (entry.ids.length === 0) return;
+      const selfAuthorId = author?.authorId ?? authorIdRef.current ?? null;
+      // Contract moderation is keyed on the embedded owner identity. Never
+      // enqueue a delete the contract would reject.
+      if (selfAuthorId !== FREENET_OWNER_AUTHOR_ID) {
+        trace('home', 'timeline_delete_unauthorized', { ids: entry.ids });
+        return;
+      }
       const tombstone = entry.ids;
+      const localId = entry.localId;
+      const wireId = entry.canonicalId;
+      const recordId = localId ?? wireId;
       const applyDeleted = (deleted: boolean) => {
         const current = deletedIdsRef.current;
         const next = deleted
@@ -2134,88 +2401,141 @@ export default function TimelineFeed({
         ids: entry.ids,
         canonicalId: entry.canonicalId,
       });
-      // Local-only row: nothing to publish, so also drop it from the persisted
-      // local store (a tombstone alone would vanish with the storage quota or
-      // a cleared cache and the row would come back on reload).
-      const targetId = entry.canonicalId;
-      if (targetId === null) {
-        setLocalPosts((current) => {
-          const next = current.filter((p) => !tombstone.includes(p.id));
-          if (next.length === current.length) return current;
-          persist(next, likedIdsRef.current, commentsRef.current);
-          return next;
-        });
-        setComments((current) => {
-          const next = current.filter((c) => !tombstone.includes(c.id));
-          if (next.length === current.length) return current;
-          persist(localPostsRef.current, likedIdsRef.current, next);
-          return next;
-        });
-        return;
-      }
-
       const handle = author?.handle.trim() || '@unknown';
       const name = author?.name.trim() || handle;
+      const client = freenetRef.current;
       void (async () => {
-        const result = await publishTimelineDelete(
-          {
-            targetId,
-            targetCreatedAt: entry.targetCreatedAt,
-            name,
-            handle,
-            createdAt: Date.now(),
-          },
-          {
-            client: freenetRef.current,
-            fetchStatus: fetchFreenetIdentityStatus,
-            signRecord: signFreenetTimelineRecord,
-            queueRecord: (pending) =>
-              enqueuePendingFreenetRecord(pending.record, pending.day),
-          },
-        );
-        if (result.record !== null) {
-          recordOwnRecordId(result.record.id);
-        }
-        // Published now, or durably queued for the pending flusher: the delete
-        // marker is on its way, so the optimistic removal stands.
-        if (result.published || result.queued === true) {
-          if (result.published && result.record !== null) {
-            const record = result.record;
-            setRemoteRecords((current) => mergeRemoteRecords(current, [record]));
+        // Local row: SQLite soft delete + tombstone + outbox cancel in one tx.
+        if (isTauri() && localId !== null && selfAuthorId !== null) {
+          try {
+            await deleteLocalTimelineEntry({
+              recordId: localId,
+              wireId,
+              authorId: selfAuthorId,
+            });
+          } catch (error) {
+            trace('home', 'timeline_delete_local_failed', {
+              recordId: localId,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+            applyDeleted(false);
+            toast.error(t.deleteFailed);
+            return;
           }
-          trace('home', 'timeline_delete_publish', {
-            canonicalId: entry.canonicalId,
-            published: result.published,
-            queued: result.queued ?? false,
+          setLocalPosts((current) => current.filter((p) => p.id !== localId));
+          setComments((current) => current.filter((c) => c.id !== localId));
+        }
+        // Cancel any unsent queued publish so it cannot resurrect as a ghost.
+        for (const id of [localId, wireId]) {
+          if (typeof id !== 'string' || id.length === 0) continue;
+          try {
+            await client?.cancelPendingRecord(id);
+          } catch {
+            // Best effort: the local tombstone already hides the row.
+          }
+        }
+        // Local-only row: nothing to publish, so also drop it from the persisted
+        // local store (a tombstone alone would vanish with the storage quota or
+        // a cleared cache and the row would come back on reload).
+        if (wireId === null) {
+          setLocalPosts((current) => {
+            const next = current.filter((p) => !tombstone.includes(p.id));
+            if (next.length === current.length) return current;
+            persist(next, likedIdsRef.current, commentsRef.current);
+            return next;
+          });
+          setComments((current) => {
+            const next = current.filter((c) => !tombstone.includes(c.id));
+            if (next.length === current.length) return current;
+            persist(localPostsRef.current, likedIdsRef.current, next);
+            return next;
           });
           return;
         }
-        trace('home', 'timeline_delete_failed', {
-          canonicalId: entry.canonicalId,
-          reason: result.reason ?? 'unknown',
-        });
-        applyDeleted(false);
-        toast.error(t.deleteFailed);
-      })().catch((error: unknown) => {
-        trace('home', 'timeline_delete_failed', {
-          canonicalId: entry.canonicalId,
-          reason: error instanceof Error ? error.message : String(error),
-        });
-        applyDeleted(false);
-        toast.error(t.deleteFailed);
-      });
+
+        const rollback = async () => {
+          if (isTauri() && recordId !== null && selfAuthorId !== null) {
+            try {
+              await rollbackLocalTimelineTombstone(recordId, selfAuthorId, wireId);
+            } catch {
+              // Tombstone rollback failed: the local deleted-id list still drops it.
+            }
+          }
+          applyDeleted(false);
+          // The optimistic filter removed the local row from state; reload the
+          // restored SQLite row so it reappears immediately.
+          if (isTauri()) {
+            await syncFromStorage();
+          }
+        };
+        try {
+          const result = await publishTimelineDelete(
+            {
+              targetId: wireId,
+              targetCreatedAt: entry.targetCreatedAt,
+              name,
+              handle,
+              createdAt: Date.now(),
+              ...(localId !== null ? { localId } : {}),
+            },
+            {
+              client,
+              fetchStatus: fetchFreenetIdentityStatus,
+              signRecord: signFreenetTimelineRecord,
+              queueRecord: (pending) =>
+                enqueuePendingFreenetRecord(pending.record, pending.day),
+            },
+          );
+          if (result.record !== null) {
+            recordOwnRecordId(result.record.id);
+          }
+          // Published now, or durably queued for the pending flusher: the delete
+          // marker is on its way, so the optimistic removal stands.
+          if (result.published || result.queued === true) {
+            if (result.published && result.record !== null) {
+              const record = result.record;
+              setRemoteRecords((current) => mergeRemoteRecords(current, [record]));
+            }
+            trace('home', 'timeline_delete_publish', {
+              canonicalId: entry.canonicalId,
+              published: result.published,
+              queued: result.queued ?? false,
+            });
+            return;
+          }
+          // Explicit rejection: roll the tombstone back so the row returns.
+          trace('home', 'timeline_delete_failed', {
+            canonicalId: entry.canonicalId,
+            reason: result.reason ?? 'unknown',
+          });
+          await rollback();
+          toast.error(t.deleteFailed);
+        } catch (error: unknown) {
+          trace('home', 'timeline_delete_failed', {
+            canonicalId: entry.canonicalId,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          await rollback();
+          toast.error(t.deleteFailed);
+        }
+      })();
     },
-    [author, t.deleteFailed],
+    [author, syncFromStorage, t.deleteFailed],
   );
 
   const handleDeletePost = useCallback(
     (post: TimelinePost) => {
-      const canonical = canonicalIdFor(post.id);
+      const canonical =
+        post.wireId !== undefined && isCanonicalIdHex(post.wireId)
+          ? post.wireId
+          : canonicalIdFor(post.id);
+      const localId = isCanonicalIdHex(post.id) ? null : post.id;
       deleteTimelineEntry({
         ids:
           canonical !== null && canonical !== post.id
             ? [post.id, canonical]
             : [post.id],
+        localId,
         canonicalId: canonical,
         targetCreatedAt: post.createdAt,
       });
@@ -2231,15 +2551,20 @@ export default function TimelineFeed({
           : isCanonicalIdHex(comment.id)
             ? comment.id
             : canonicalIdFor(comment.id);
+      const localId = isCanonicalIdHex(comment.id) ? null : comment.id;
       deleteTimelineEntry({
         ids:
           canonical !== null && canonical !== comment.id
             ? [comment.id, canonical]
             : [comment.id],
+        localId,
         canonicalId: canonical,
         // Replies are stored on the PARENT post's UTC day (same rule as
         // publishTimelineReply), so the delete marker must target that day.
-        targetCreatedAt: selectedPost?.createdAt ?? comment.createdAt,
+        targetCreatedAt:
+          selectedPost?.createdAt ??
+          comment.replyToCopy?.created_at ??
+          comment.createdAt,
       });
     },
     [canonicalIdFor, deleteTimelineEntry, selectedPost],
@@ -2330,21 +2655,14 @@ export default function TimelineFeed({
       const parentCanonicalId = canonicalIdFor(selectedPostId);
       if (isTauri()) {
         void (async () => {
-          let comment: TimelineComment | null = null;
-          if (isCanonicalIdHex(selectedPostId)) {
-            // Remote parent: there is no local `timeline_posts` row to hang a
-            // parent_id FK on, so the reply lives in the local-storage comments
-            // (merged into the state on every load) instead of failing the FK.
+          // Wave 1E removed the parent_id FK: replies to remote (canonical)
+          // parents persist in SQLite too, so a cleared localStorage still
+          // restores them via `loadTimelineCommentsForParents`.
+          let comment = await createReplyDb(selectedPostId, replyDraft, replyAuthor);
+          if (comment === null) {
+            // Fallback when SQLite is unavailable: keep the reply locally.
             comment = createTimelineComment(selectedPostId, replyDraft, replyAuthor);
             if (comment !== null) upsertLocalTimelineComment(comment);
-          } else {
-            comment = await createReplyDb(selectedPostId, replyDraft, replyAuthor);
-            if (comment === null) {
-              // Fallback when the parent row is not in SQLite (e.g. missing):
-              // keep the reply locally rather than dropping it.
-              comment = createTimelineComment(selectedPostId, replyDraft, replyAuthor);
-              if (comment !== null) upsertLocalTimelineComment(comment);
-            }
           }
           if (comment === null) return;
           setComments((current) => mergeCommentsById(current, [], comment));
@@ -2470,6 +2788,7 @@ export default function TimelineFeed({
     : pullDistance >= PULL_REFRESH_THRESHOLD
       ? 'ready'
       : 'idle';
+  const isContractOwner = author?.authorId === FREENET_OWNER_AUTHOR_ID;
 
   // Never paint the feed (or the Home chrome inside it) while the first-run
   // probe is in flight or a redirect is underway: no flash of Home before
@@ -2552,7 +2871,7 @@ export default function TimelineFeed({
               </div>
             </div>
 
-            {isOwner && (
+            {isContractOwner && (
               <PostOptionsMenu
                 ariaLabel={t.postOptionsAriaLabel}
                 deleteLabel={t.deleteAction}
@@ -2594,14 +2913,14 @@ export default function TimelineFeed({
                   className="entei-timeline-action"
                   aria-pressed={detailLiked}
                   aria-label={actionLabel(
-                    detailLiked ? t.actionUnlike : t.actionLike,
+                    t.actionLike,
                     detailLikeCountLabel,
                   )}
                   disabled={likeBusy[selectedPost.id] ?? false}
                   onClick={() => toggleLike(selectedPost.id)}
                 >
                   <Sparkles size={14} aria-hidden="true" />
-                  <span>{detailLiked ? t.actionUnlike : t.actionLike}</span>
+                  <span>{t.actionLike}</span>
                   {detailLikeCountLabel !== '' && (
                     <span className="entei-timeline-action-count">
                       {detailLikeCountLabel}
@@ -2760,7 +3079,7 @@ export default function TimelineFeed({
                         {comment.text}
                       </p>
                     </div>
-                    {isOwner && (
+                    {isContractOwner && (
                       <PostOptionsMenu
                         ariaLabel={t.commentOptionsAriaLabel}
                         deleteLabel={t.deleteAction}
@@ -2888,6 +3207,20 @@ export default function TimelineFeed({
                "no more posts" label, so an empty store never flashes the end
                of the feed before the real rows arrive. */
             <TimelineFeedSkeleton statusLabel={t.loading} />
+          ) : feed.length === 0 && (localLoadFailed || remoteLoadFailed) ? (
+            /* A failed read (offline node, timeout, unreadable store) is not a
+               true empty feed: show a retry state instead of "no posts". */
+            <div className="entei-timeline-new-posts-wrap" role="status">
+              <p className="entei-timeline-end">{t.loadFailed}</p>
+              <button
+                type="button"
+                className="entei-timeline-new-posts"
+                onClick={triggerRefresh}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                <span>{t.retry}</span>
+              </button>
+            </div>
           ) : (
             <>
               <ul className="entei-timeline-feed" role="list">
@@ -2966,7 +3299,7 @@ export default function TimelineFeed({
                     </div>
                   </div>
 
-                  {isOwner && (
+                  {isContractOwner && (
                     <PostOptionsMenu
                       ariaLabel={t.postOptionsAriaLabel}
                       deleteLabel={t.deleteAction}
@@ -3003,10 +3336,7 @@ export default function TimelineFeed({
                       type="button"
                       className="entei-timeline-action"
                       aria-pressed={liked}
-                      aria-label={actionLabel(
-                        liked ? t.actionUnlike : t.actionLike,
-                        likeCountLabel,
-                      )}
+                      aria-label={actionLabel(t.actionLike, likeCountLabel)}
                       disabled={likeBusy[post.id] ?? false}
                       onClick={(event) => {
                         event.stopPropagation();
@@ -3014,7 +3344,7 @@ export default function TimelineFeed({
                       }}
                     >
                       <Sparkles size={14} aria-hidden="true" />
-                      <span>{liked ? t.actionUnlike : t.actionLike}</span>
+                      <span>{t.actionLike}</span>
                       {likeCountLabel !== '' && (
                         <span className="entei-timeline-action-count">
                           {likeCountLabel}
@@ -3045,7 +3375,20 @@ export default function TimelineFeed({
                   aria-hidden="true"
                 />
               ) : (
-                <p className="entei-timeline-end">{t.endOfFeed}</p>
+                <>
+                  <p className="entei-timeline-end">{t.endOfFeed}</p>
+                  <div className="entei-timeline-new-posts-wrap">
+                    <button
+                      type="button"
+                      className="entei-timeline-new-posts"
+                      onClick={loadOlderPosts}
+                      disabled={pastLoading}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      <span>{t.loadOlderPosts}</span>
+                    </button>
+                  </div>
+                </>
               )}
             </>
           )}

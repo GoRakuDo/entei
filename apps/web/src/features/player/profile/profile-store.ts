@@ -549,7 +549,7 @@ function enqueueProfileDbUpsert(profile: LocalProfile): void {
   const author = currentProfileAuthorId();
   profileDbQueue = profileDbQueue.then(async () => {
     try {
-      await dbUpsertProfile(input);
+      await dbUpsertProfile(input, undefined, author ?? undefined);
       // Record which identity owns the durable SQLite row so another identity
       // on this device can never adopt the old owner's row via hydration.
       if (author !== null) await dbKvSet(DB_PROFILE_AUTHOR_KEY, author);

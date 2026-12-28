@@ -571,6 +571,7 @@ export const en: Dictionary = {
     usernameErrorEmpty: 'Enter a username',
     usernameErrorInvalid: 'Username must use lowercase letters, numbers, dots or underscores, up to 24 bytes',
     usernameErrorTaken: 'Username already taken',
+    usernameErrorRenameFailed: 'Could not change username. Please try again.',
     saveProfile: 'Save profile',
     closeEdit: 'Close editor',
     editProfileShort: 'Edit',
@@ -716,6 +717,9 @@ export const en: Dictionary = {
     commentOptionsAriaLabel: 'Comment options',
     deleteAction: 'Delete',
     deleteFailed: 'Could not delete. Please try again.',
+    loadFailed: 'Could not load the timeline.',
+    retry: 'Retry',
+    loadOlderPosts: 'Load older posts',
   },
   onboarding: {
     brandCredit: 'by GoRakuDo',
