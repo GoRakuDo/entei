@@ -7,12 +7,15 @@
 
 use entei_freenet_contract::{
     author_id_for_keys, base58_encode, canonical_record_id, delete_is_authorized,
-    effective_records, encode_state, hex_encode, is_valid_chunk_label, normalize_records,
-    parse_state, record_digest, record_signing_payload, validate_delta, RecordKind,
-    ReplyToCopy, TimelineRecord, TimelineState, AUTHOR_DOMAIN, OWNER_AUTHOR_ID,
-    MAX_AUTHOR_BYTES, MAX_DECOMPRESSED_BYTES, MAX_HANDLE_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES,
-    MAX_NAME_BYTES, MAX_PUBKEY_HEX_BYTES, MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, RECORD_DOMAIN,
-    REQUIRED_ALGS, SCHEMA_VERSION, STATE_MAGIC,
+    decode_retired_state_records, effective_records, encode_state, hex_encode,
+    is_capacity_exceeded_error, is_valid_chunk_label, normalize_records, parse_state,
+    record_digest, record_is_valid, record_signing_payload, record_wins, validate_delta,
+    RecordKind, ReplyToCopy, TimelineRecord, TimelineState, AUTHOR_DOMAIN,
+    CAPACITY_EXCEEDED_CODE, MAX_AUTHOR_BYTES, MAX_DECOMPRESSED_BYTES,
+    MAX_DUPLICATE_RECORD_SLOTS, MAX_EXTRA_BYTES, MAX_HANDLE_BYTES, MAX_ID_BYTES,
+    MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_PENDING_MARKERS, MAX_PUBKEY_HEX_BYTES,
+    MAX_SIG_HEX_BYTES, MAX_STATE_BYTES, OWNER_AUTHOR_ID, RECORD_DOMAIN, REQUIRED_ALGS,
+    SCHEMA_VERSION, STATE_MAGIC,
 };
 use entei_freenet_contract::EnteiTimelineContract;
 use freenet_crypto::{SignatureSet, SigningKeySet, VerifyingKeySet};
@@ -64,6 +67,7 @@ fn sample_copy(keys: &SigningKeySet, parent_id: &str) -> ReplyToCopy {
 }
 
 /// Build an unsigned record with canonical id and pubkey, empty `sig`.
+#[allow(clippy::too_many_arguments)]
 fn unsigned_record(
     keys: &SigningKeySet,
     kind: RecordKind,
@@ -76,16 +80,7 @@ fn unsigned_record(
 ) -> TimelineRecord {
     let author = author_of(keys);
     let parent_text = parent.unwrap_or("");
-    let id = canonical_record_id(
-        kind,
-        &author,
-        name,
-        handle,
-        message,
-        created_at,
-        parent_text,
-        reply_to_copy.as_ref(),
-    );
+    let id = canonical_record_id(kind, &author, message, created_at, parent_text);
     TimelineRecord {
         id,
         kind,
@@ -96,6 +91,8 @@ fn unsigned_record(
         created_at,
         parent: parent.map(str::to_string),
         reply_to_copy,
+        comments_enabled: None,
+        extra: None,
         pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
         sig: String::new(),
     }
@@ -215,7 +212,7 @@ fn signed_purge(
 }
 
 fn delta_of(state: &TimelineState) -> UpdateData<'static> {
-    UpdateData::Delta(StateDelta::from(serde_json::to_vec(state).unwrap()))
+    UpdateData::Delta(StateDelta::from(encode_state(state).unwrap()))
 }
 
 fn try_apply_on(
@@ -229,7 +226,7 @@ fn try_apply_on(
     }
     let out = EnteiTimelineContract::update_state(
         params(day),
-        State::from(serde_json::to_vec(state).unwrap()),
+        State::from(encode_state(state).unwrap()),
         data,
     )?;
     Ok(parse_state(out.unwrap_valid().as_ref()).unwrap())
@@ -253,7 +250,7 @@ fn apply_rejects(record: &TimelineRecord) -> bool {
 fn validate_state_on(day: &str, state: &TimelineState) -> ValidateResult {
     EnteiTimelineContract::validate_state(
         params(day),
-        State::from(serde_json::to_vec(state).unwrap()),
+        State::from(encode_state(state).unwrap()),
         Default::default(),
     )
     .unwrap()
@@ -284,69 +281,128 @@ fn base58_matches_the_bitcoin_test_vectors() {
 }
 
 #[test]
-fn canonical_record_id_commits_to_every_signed_field() {
-    let id = |kind, author, name, handle, message, created_at, parent, copy: Option<&ReplyToCopy>| {
-        canonical_record_id(kind, author, name, handle, message, created_at, parent, copy)
+fn canonical_record_id_v4_commits_only_to_immutable_fields() {
+    let id = |kind, author: &str, message: &str, created_at: u64, parent: &str| {
+        canonical_record_id(kind, author, message, created_at, parent)
     };
-    let base = id(
-        RecordKind::Post,
-        "author",
-        "Name",
-        "@h",
-        "hello",
-        1_700_000_000_000,
-        "",
-        None,
-    );
+    let base = id(RecordKind::Post, "author", "hello", 1_700_000_000_000, "");
     assert_eq!(base.len(), MAX_ID_BYTES);
     assert!(base.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
 
-    assert_ne!(base, id(RecordKind::Post, "author", "Name", "@h", "hello", 1_700_000_000_001, "", None));
-    assert_ne!(base, id(RecordKind::Post, "other", "Name", "@h", "hello", 1_700_000_000_000, "", None));
-    assert_ne!(base, id(RecordKind::Post, "author", "Name", "@h", "other", 1_700_000_000_000, "", None));
-    assert_ne!(base, id(RecordKind::Post, "author", "OtherName", "@h", "hello", 1_700_000_000_000, "", None));
-    assert_ne!(base, id(RecordKind::Post, "author", "Name", "@other", "hello", 1_700_000_000_000, "", None));
+    // Immutable fields are committed.
+    assert_ne!(base, id(RecordKind::Post, "author", "hello", 1_700_000_000_001, ""));
+    assert_ne!(base, id(RecordKind::Post, "other", "hello", 1_700_000_000_000, ""));
+    assert_ne!(base, id(RecordKind::Post, "author", "other", 1_700_000_000_000, ""));
     assert_ne!(
         base,
-        id(RecordKind::Reply, "author", "Name", "@h", "hello", 1_700_000_000_000, "", None),
+        id(RecordKind::Reply, "author", "hello", 1_700_000_000_000, ""),
         "kind is committed"
     );
-
     let parent = canonical_hex_id(7);
     assert_ne!(
-        id(RecordKind::Post, "author", "Name", "@h", "like", 1_700_000_000_000, &parent, None),
-        id(RecordKind::Like, "author", "Name", "@h", "like", 1_700_000_000_000, &parent, None),
-        "like id commits to kind and parent"
+        id(RecordKind::Reply, "author", "reply", 100, &parent),
+        id(RecordKind::Reply, "author", "reply", 100, ""),
+        "parent is committed"
     );
     let parent8 = canonical_hex_id(8);
     assert_ne!(
-        id(RecordKind::Like, "author", "Name", "@h", "like", 1_700_000_000_000, &parent, None),
-        id(RecordKind::Like, "author", "Name", "@h", "like", 1_700_000_000_000, &parent8, None)
+        id(RecordKind::Like, "author", "like", 1_700_000_000_000, &parent),
+        id(RecordKind::Like, "author", "like", 1_700_000_000_000, &parent8)
     );
 
-    // reply_to_copy is committed to the id too.
-    let copy_a = ReplyToCopy {
-        id: parent.clone(),
-        author: "pa".to_string(),
-        name: "Parent".to_string(),
-        handle: "@p".to_string(),
-        message: "parent text".to_string(),
-        created_at: 123,
+    // like / delete / purge ids ignore created_at and message entirely:
+    // repeating the action at any time collapses to ONE id.
+    for kind in [RecordKind::Like, RecordKind::Delete, RecordKind::Purge] {
+        let label = kind.as_str();
+        assert_eq!(
+            id(kind, "author", label, 100, &parent),
+            id(kind, "author", label, 999_999, &parent),
+            "{label} id must ignore created_at"
+        );
+        assert_eq!(
+            id(kind, "author", "different message", 100, &parent),
+            id(kind, "author", label, 100, &parent),
+            "{label} id must ignore message"
+        );
+    }
+    assert_ne!(
+        id(RecordKind::Like, "author", "like", 100, &parent),
+        id(RecordKind::Like, "author", "like", 100, &parent8)
+    );
+    assert_ne!(
+        id(RecordKind::Like, "author", "like", 100, &parent),
+        id(RecordKind::Delete, "author", "delete", 100, &parent),
+    );
+}
+
+#[test]
+fn mutable_metadata_is_excluded_from_the_id_and_converges_via_record_wins() {
+    let keys = keyset(SEED_A);
+    let parent = signed_post(&keys, 1_700_000_000_000, "parent");
+
+    // Same post, renamed + handle changed: SAME id, both authentic, fold to 1.
+    let original = signed_post_by(&keys, 1_700_000_000_100, "Yosia", "@yosia", "hello world");
+    let renamed = signed_post_by(&keys, 1_700_000_000_100, "Renamed", "@renamed", "hello world");
+    assert_eq!(original.id, renamed.id, "rename must not change the id");
+    assert!(record_is_valid(&original) && record_is_valid(&renamed));
+
+    let (winner, loser) = if record_wins(&renamed, &original) {
+        (renamed.clone(), original.clone())
+    } else {
+        (original.clone(), renamed.clone())
     };
+    assert!(!record_wins(&loser, &winner));
+
+    // Order independent: both arrival orders converge to the same winner.
+    let a = apply(&empty_state(), &[&state_of(vec![original.clone()])]);
+    let a = apply(&a, &[&state_of(vec![renamed.clone()])]);
+    let b = apply(&empty_state(), &[&state_of(vec![renamed])]);
+    let b = apply(&b, &[&state_of(vec![original])]);
+    assert_eq!(a.records, b.records);
+    assert_eq!(a.records.len(), 1);
+    assert_eq!(a.records[0], winner);
+
+    // Reply with different reply_to_copy snapshots: same id, folds to 1.
+    let mut copy_a = sample_copy(&keys, &parent.id);
     let mut copy_b = copy_a.clone();
-    copy_b.message = "different parent text".to_string();
-    assert_ne!(
-        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_a)),
-        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_b)),
-        "reply_to_copy is committed to the id"
+    copy_b.message = "different snapshot text".to_string();
+    copy_b.created_at = 42;
+    copy_a.message = "parent message".to_string();
+    let reply_a = signed_reply(&keys, 1_700_000_000_200, "reply body", &parent.id, copy_a);
+    let reply_b = signed_reply(&keys, 1_700_000_000_200, "reply body", &parent.id, copy_b);
+    assert_eq!(reply_a.id, reply_b.id, "reply_to_copy must not change the id");
+    assert!(record_is_valid(&reply_a) && record_is_valid(&reply_b));
+    let r1 = apply(
+        &a,
+        &[&state_of(vec![reply_a.clone()]), &state_of(vec![reply_b.clone()])],
     );
-    // Same copy with/without whitespace/name changes also forks.
-    let mut copy_c = copy_a.clone();
-    copy_c.created_at = 124;
-    assert_ne!(
-        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_a)),
-        id(RecordKind::Reply, "author", "Name", "@h", "reply", 100, &parent, Some(&copy_c)),
+    let r2 = apply(
+        &a,
+        &[&state_of(vec![reply_b]), &state_of(vec![reply_a])],
     );
+    assert_eq!(r1.records, r2.records);
+    assert_eq!(r1.records.iter().filter(|r| r.kind == RecordKind::Reply).count(), 1);
+
+    // Likes from different times / display metadata collapse to ONE record.
+    let like_old = signed_like(&keys, 100, &parent.id);
+    let mut like_new = signed_like(&keys, 999, &parent.id);
+    like_new.name = "Renamed".to_string();
+    like_new.handle = "@renamed".to_string();
+    like_new = sign_record(&keys, like_new);
+    assert_eq!(like_old.id, like_new.id, "like id ignores created_at/name/handle");
+    assert!(record_is_valid(&like_old) && record_is_valid(&like_new));
+    let lm1 = apply(&a, &[&state_of(vec![like_old.clone()]), &state_of(vec![like_new.clone()])]);
+    let lm2 = apply(&a, &[&state_of(vec![like_new]), &state_of(vec![like_old])]);
+    assert_eq!(lm1.records, lm2.records);
+    assert_eq!(lm1.records.iter().filter(|r| r.kind == RecordKind::Like).count(), 1);
+
+    // Deletes from different times collapse to ONE idempotent marker.
+    let del_a = signed_delete(&keys, 100, &parent.id);
+    let del_b = signed_delete(&keys, 999, &parent.id);
+    assert_eq!(del_a.id, del_b.id, "delete id must be idempotent");
+    let d = apply(&a, &[&state_of(vec![del_a]), &state_of(vec![del_b])]);
+    assert_eq!(d.records.iter().filter(|r| r.kind == RecordKind::Delete).count(), 1);
+    assert!(d.records.iter().all(|r| r.id != parent.id));
 }
 
 #[test]
@@ -417,6 +473,7 @@ fn state_json_matches_the_documented_wire_shape() {
             "created_at",
             "parent",
             "reply_to_copy",
+            "comments_enabled",
             "pubkey",
             "sig",
         ] {
@@ -522,12 +579,9 @@ fn another_seed_cannot_claim_someone_elses_author() {
     forged.id = canonical_record_id(
         forged.kind,
         &forged.author,
-        &forged.name,
-        &forged.handle,
         &forged.message,
         forged.created_at,
         "",
-        None,
     );
     assert!(apply_rejects(&forged));
 }
@@ -550,12 +604,9 @@ fn a_valid_signature_over_a_wrong_author_id_is_rejected() {
     unsigned.id = canonical_record_id(
         unsigned.kind,
         &unsigned.author,
-        &unsigned.name,
-        &unsigned.handle,
         &unsigned.message,
         unsigned.created_at,
         "",
-        None,
     );
     let signed = sign_record(&keys, unsigned);
     assert!(apply_rejects(&signed), "author must be derived from pubkey");
@@ -947,7 +998,7 @@ fn blank_required_fields_are_rejected() {
     t.author = String::new();
     assert!(apply_rejects(&t));
 
-    assert!(MAX_PUBKEY_HEX_BYTES > 0 && MAX_SIG_HEX_BYTES > 0);
+    const { assert!(MAX_PUBKEY_HEX_BYTES > 0 && MAX_SIG_HEX_BYTES > 0) };
 }
 
 fn validate_state_bytes(bytes: Vec<u8>) -> ValidateResult {
@@ -981,20 +1032,19 @@ fn stored_eb1_state_over_10_mib_is_rejected_fail_closed() {
     assert_eq!(validate_state_bytes(oversize.clone()), ValidateResult::Invalid);
     assert!(matches!(
         update_state_bytes(oversize.clone(), None).unwrap_err(),
-        ContractError::InvalidState
+        ref err if is_capacity_exceeded_error(err)
     ));
-    assert!(matches!(
-        validate_delta(&oversize).unwrap_err(),
-        ContractError::InvalidDelta
+    assert!(is_capacity_exceeded_error(
+        &validate_delta(&oversize).unwrap_err()
     ));
     // Same via a delta wrapped in an update message.
     let err = EnteiTimelineContract::update_state(
         params(TEST_LABEL),
-        State::from(serde_json::to_vec(&empty_state()).unwrap()),
+        State::from(vec![]),
         vec![UpdateData::Delta(StateDelta::from(oversize))],
     )
     .unwrap_err();
-    assert!(matches!(err, ContractError::InvalidDelta));
+    assert!(is_capacity_exceeded_error(&err), "got {err:?}");
 }
 
 #[test]
@@ -1022,12 +1072,16 @@ fn encode_state_compressed_over_10_mib_fails_closed() {
         created_at: 0,
         parent: None,
         reply_to_copy: None,
+        comments_enabled: None,
+        extra: None,
         pubkey: String::new(),
         sig: String::new(),
     };
     let state = state_of(vec![record]);
     assert!(serde_json::to_vec(&state).unwrap().len() < MAX_DECOMPRESSED_BYTES);
-    assert!(matches!(encode_state(&state).unwrap_err(), ContractError::InvalidState));
+    assert!(is_capacity_exceeded_error(
+        &encode_state(&state).unwrap_err()
+    ));
 }
 
 #[test]
@@ -1036,9 +1090,11 @@ fn decompressed_state_over_128_mib_is_rejected_fail_closed() {
     // Compression bomb: ~128 MiB of spaces compresses to a few KiB (well under
     // the wasmtime 256 MiB memory ceiling).
     let huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 4096];
-    let mut brotli_params = brotli::enc::BrotliEncoderParams::default();
-    brotli_params.quality = 1;
-    brotli_params.lgwin = 22;
+    let brotli_params = brotli::enc::BrotliEncoderParams {
+        quality: 1,
+        lgwin: 22,
+        ..Default::default()
+    };
     let mut compressed = Vec::new();
     let mut input: &[u8] = &huge;
     brotli::BrotliCompress(&mut input, &mut compressed, &brotli_params).unwrap();
@@ -1067,11 +1123,10 @@ fn legacy_json_over_10_mib_is_rejected_fail_closed() {
     assert_eq!(validate_state_bytes(huge.clone()), ValidateResult::Invalid);
     assert!(matches!(
         update_state_bytes(huge.clone(), None).unwrap_err(),
-        ContractError::InvalidState
+        ref err if is_capacity_exceeded_error(err)
     ));
-    assert!(matches!(
-        validate_delta(&huge).unwrap_err(),
-        ContractError::InvalidDelta
+    assert!(is_capacity_exceeded_error(
+        &validate_delta(&huge).unwrap_err()
     ));
 }
 
@@ -1083,7 +1138,7 @@ fn state_is_stored_as_eb2_brotli_blocks_and_round_trips() {
     // verbatim to the stored state.
     let delta_bytes = encode_state(&state_of(vec![post.clone()])).unwrap();
     assert!(delta_bytes.starts_with(STATE_MAGIC));
-    let stored = update_state_bytes(serde_json::to_vec(&empty_state()).unwrap(), Some(delta_bytes.clone())).unwrap();
+    let stored = update_state_bytes(vec![], Some(delta_bytes.clone())).unwrap();
     assert!(
         stored.starts_with(STATE_MAGIC),
         "stored state must begin with EB2 magic"
@@ -1137,34 +1192,40 @@ fn compressed_encoding_is_deterministic() {
 }
 
 #[test]
-fn legacy_uncompressed_json_state_and_delta_are_accepted() {
+fn legacy_plain_json_is_rejected_except_null_initial_state() {
     let keys = keyset(SEED_A);
     let post = signed_post(&keys, 100, "legacy");
     let legacy = serde_json::to_vec(&state_of(vec![post.clone()])).unwrap();
     assert_eq!(legacy[0], b'{');
 
-    // Plain JSON state is valid input.
-    assert_eq!(validate_state_bytes(legacy.clone()), ValidateResult::Valid);
-    assert_eq!(validate_delta(&legacy).unwrap().records, vec![post.clone()]);
-
-    // Plain JSON state as the base state of update_state; output becomes EB1.
-    let out =
-        update_state_bytes(legacy.clone(), Some(serde_json::to_vec(&empty_state()).unwrap()))
-            .unwrap();
-    assert!(out.starts_with(STATE_MAGIC));
-    assert_eq!(parse_state(&out).unwrap().records, vec![post.clone()]);
-
-    // Leading whitespace before `{` is still legacy JSON.
+    // Plain JSON state is NOT accepted by this generation (state/delta/read).
+    assert_eq!(validate_state_bytes(legacy.clone()), ValidateResult::Invalid);
+    assert!(parse_state(&legacy).is_err());
+    assert!(matches!(
+        validate_delta(&legacy).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+    assert!(matches!(
+        update_state_bytes(legacy.clone(), None).unwrap_err(),
+        ContractError::InvalidState
+    ));
+    // Leading whitespace does not smuggle it in either.
     let padded = format!(" \n\t{}", String::from_utf8(legacy).unwrap());
-    assert!(parse_state(padded.as_bytes()).is_ok());
+    assert!(parse_state(padded.as_bytes()).is_err());
+    assert_eq!(validate_state_bytes(padded.into_bytes()), ValidateResult::Invalid);
 
-    // `null` legacy state means empty state.
+    // `null` (trimmed) is the legacy initial-empty state and stays accepted.
     assert_eq!(
         validate_state_bytes(b"null".to_vec()),
         ValidateResult::Valid
     );
     assert!(parse_state(b"null").unwrap().records.is_empty());
     assert!(parse_state(b"  null \n").unwrap().records.is_empty());
+    // And an empty `null` delta is a no-op accepted update.
+    let out = update_state_bytes(vec![], Some(b"null".to_vec())).unwrap();
+    assert!(out.starts_with(STATE_MAGIC));
+    assert!(parse_state(&out).unwrap().records.is_empty());
+    assert!(parse_state(b"").unwrap().records.is_empty());
 }
 
 #[test]
@@ -1227,7 +1288,7 @@ fn update_state_rejects_duplicate_ids_in_the_existing_state() {
     let keys = keyset(SEED_A);
     let post = signed_post(&keys, 100, "hello");
     // Identical duplicate: must be rejected, not silently collapsed.
-    let base = serde_json::to_vec(&state_of(vec![post.clone(), post.clone()])).unwrap();
+    let base = encode_state(&state_of(vec![post.clone(), post.clone()])).unwrap();
     let delta = delta_of(&state_of(vec![signed_post(&keys, 200, "new")]));
     let err = EnteiTimelineContract::update_state(
         params(TEST_LABEL),
@@ -1240,7 +1301,7 @@ fn update_state_rejects_duplicate_ids_in_the_existing_state() {
     // Same id, different signed body: also rejected.
     let mut other = signed_post(&keys, 101, "different");
     other.id = post.id.clone();
-    let base = serde_json::to_vec(&state_of(vec![post, other])).unwrap();
+    let base = encode_state(&state_of(vec![post, other])).unwrap();
     let err = EnteiTimelineContract::update_state(
         params(TEST_LABEL),
         State::from(base),
@@ -1263,8 +1324,8 @@ fn empty_string_parent_replay_is_idempotent() {
     let merged = apply(&base, &[&state_of(vec![respelled])]);
     assert_eq!(merged, base);
 
-    // And an existing state storing `parent: Some("")` merges cleanly too.
-    let raw_existing = serde_json::to_vec(&state_of(vec![{
+    // And an existing EB2 block storing `parent: Some("")` merges cleanly too.
+    let raw_existing = encode_state(&state_of(vec![{
         let mut r = post.clone();
         r.parent = Some(String::new());
         r
@@ -1272,7 +1333,7 @@ fn empty_string_parent_replay_is_idempotent() {
     .unwrap();
     let out = update_state_bytes(
         raw_existing,
-        Some(serde_json::to_vec(&state_of(vec![post])).unwrap()),
+        Some(encode_state(&state_of(vec![post])).unwrap()),
     )
     .unwrap();
     let decoded = parse_state(&out).unwrap();
@@ -1297,11 +1358,10 @@ fn wrong_schema_version_is_rejected() {
         ContractError::InvalidDelta
     ));
     // Wrong schema_version in the existing state passed to update_state.
-    let mut data = Vec::new();
-    data.push(delta_of(&state_of(vec![signed_post(&keys, 200, "ok")])));
+    let data = vec![delta_of(&state_of(vec![signed_post(&keys, 200, "ok")]))];
     let err = EnteiTimelineContract::update_state(
         params(TEST_LABEL),
-        State::from(serde_json::to_vec(&state).unwrap()),
+        State::from(encode_state(&state).unwrap()),
         data,
     )
     .unwrap_err();
@@ -1330,7 +1390,8 @@ fn legacy_v3_shaped_state_is_rejected() {
             "sig": "00"
         }]
     });
-    let bytes = serde_json::to_vec(&legacy).unwrap();
+    let state: TimelineState = serde_json::from_value(legacy).unwrap();
+    let bytes = encode_state(&state).unwrap();
     let state = State::from(bytes);
     assert_eq!(
         EnteiTimelineContract::validate_state(params(TEST_LABEL), state, Default::default()).unwrap(),
@@ -1451,9 +1512,14 @@ fn chunk_label_validation() {
         "2026-12-26 00:00:00.000",
         "2026-12-26 23:59:59.999",
         "1999-01-01 00:00:00.000",
-        // Shape-only: calendar-range checks are deliberately NOT performed.
-        "0000-00-00 00:00:00.000",
-        "2026-99-99 99:99:99.999",
+        // Leap years honored (400-divisible and 4-divisible).
+        "2024-02-29 12:34:56.789",
+        "2000-02-29 00:00:00.000",
+        // Same-millisecond branch suffix: 1..=9999, no leading zeros.
+        "2026-12-26 00:00:00.000-1",
+        "2026-12-26 00:00:00.000-9999",
+        "2026-12-26 23:59:59.999-1",
+        "2026-12-26 23:59:59.999-42",
     ] {
         assert!(is_valid_chunk_label(good.as_bytes()), "{good}");
     }
@@ -1474,6 +1540,26 @@ fn chunk_label_validation() {
         " 2026-12-26 00:00:00.00",
         "2026-12-26 00:00:00.000 ",
         "2026/12/26 00:00:00.000",
+        // Strict calendar / time range.
+        "0000-01-01 00:00:00.000",
+        "2026-00-01 00:00:00.000",
+        "2026-13-01 00:00:00.000",
+        "2026-02-29 00:00:00.000",
+        "2026-02-30 00:00:00.000",
+        "1900-02-29 00:00:00.000",
+        "2026-04-31 00:00:00.000",
+        "2026-12-00 00:00:00.000",
+        "2026-12-26 24:00:00.000",
+        "2026-12-26 25:00:00.000",
+        "2026-12-26 00:60:00.000",
+        "2026-12-26 00:00:60.000",
+        // Branch suffix rules: -0, -01, -10000, missing digits, extra dashes.
+        "2026-12-26 00:00:00.000-0",
+        "2026-12-26 00:00:00.000-01",
+        "2026-12-26 00:00:00.000-10000",
+        "2026-12-26 00:00:00.000-",
+        "2026-12-26 00:00:00.000-1a",
+        "2026-12-26 00:00:00.000-1-2",
     ] {
         assert!(!is_valid_chunk_label(bad.as_bytes()), "{bad:?}");
     }
@@ -1512,6 +1598,12 @@ fn validate_and_update_reject_invalid_parameters() {
         validate_state_on("2026-12-27 00:00:00.000", &state),
         ValidateResult::Valid
     );
+    // Same-millisecond branch labels are valid parameters too.
+    assert_eq!(
+        validate_state_on("2026-12-26 00:00:00.000-1", &state),
+        ValidateResult::Valid
+    );
+    assert!(try_apply_on("2026-12-26 00:00:00.000-9999", &empty_state(), &[&state]).is_ok());
 }
 
 #[test]
@@ -1540,7 +1632,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     let wasm = include_bytes!("../wasm/entei_freenet_contract.wasm").to_vec();
     assert_eq!(&wasm[..4], b"\0asm", "WASM magic (no fdev header)");
     let hash = freenet_stdlib::prelude::blake3::hash(&wasm);
-    assert_eq!(hex_encode(hash.as_bytes()), "0bf8c045377480667ae0772afce3f16ed2f03639275a0b81b62d2b2ea0938e2d");
+    assert_eq!(hex_encode(hash.as_bytes()), "1bf56d444b3d6c2fa393ecdd939bd8e70c50efc8b21eba837ecae5642a2aaaa4");
     let code = ContractCode::from(wasm);
     let id_for = |label: &[u8]| {
         ContractInstanceId::from_params_and_code(Parameters::from(label.to_vec()), code.clone())
@@ -1548,15 +1640,15 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
     };
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.000"),
-        "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7"
+        "C3SnLm9ZiJHDp5S4XkRezFEmTYHVdM86oFGDZ5pZzxP8"
     );
     assert_eq!(
         id_for(b"2026-12-26 00:00:00.001"),
-        "64FaFRXQAL1kxPFhZdTpLNAL26bEKTxgzCUey9BJ88dV"
+        "21g7GCSyXS6BmWQ8Y7reHoE7BvxN2Y32WZqaYCVTHPzk"
     );
     assert_eq!(
         id_for(b"2026-12-27 00:00:00.000"),
-        "3Hx5zi9gUpmDYEqLcHEac7oT8NEqVaEJP69Pic7S8XY9"
+        "A8SUZzYZe93Qm4UjYpAcapA6wUm3dbSG75MpyKb8QUG"
     );
 }
 
@@ -1567,7 +1659,7 @@ fn the_committed_wasm_code_hash_and_instance_id_are_pinned() {
 fn summary_of(state: &TimelineState) -> StateSummary<'static> {
     EnteiTimelineContract::summarize_state(
         params(TEST_LABEL),
-        State::from(serde_json::to_vec(state).unwrap()),
+        State::from(encode_state(state).unwrap()),
     )
     .unwrap()
 }
@@ -1575,7 +1667,7 @@ fn summary_of(state: &TimelineState) -> StateSummary<'static> {
 fn delta_from(state: &TimelineState, summary: &StateSummary<'static>) -> Vec<u8> {
     EnteiTimelineContract::get_state_delta(
         params(TEST_LABEL),
-        State::from(serde_json::to_vec(state).unwrap()),
+        State::from(encode_state(state).unwrap()),
         summary.clone(),
     )
     .unwrap()
@@ -1636,7 +1728,7 @@ fn summary_digest_detects_same_id_with_a_different_body() {
     let fake_state = state_of(vec![real.clone()]);
     let stale_summary = EnteiTimelineContract::summarize_state(
         params(TEST_LABEL),
-        State::from(serde_json::to_vec(&state_of(vec![fake])).unwrap()),
+        State::from(encode_state(&state_of(vec![fake])).unwrap()),
     )
     .unwrap();
     let delta_bytes = delta_from(&fake_state, &stale_summary);
@@ -1698,7 +1790,7 @@ fn too_many_deltas_in_one_message_are_rejected_before_merging() {
     assert!(
         EnteiTimelineContract::update_state(
             params(TEST_LABEL),
-            State::from(serde_json::to_vec(&empty_state()).unwrap()),
+            State::from(vec![]),
             std::mem::take(&mut up_to_cap),
         )
         .is_ok()
@@ -1709,7 +1801,7 @@ fn too_many_deltas_in_one_message_are_rejected_before_merging() {
             .collect();
     let err = EnteiTimelineContract::update_state(
         params(TEST_LABEL),
-        State::from(serde_json::to_vec(&empty_state()).unwrap()),
+        State::from(vec![]),
         over_cap,
     )
     .unwrap_err();
@@ -1778,7 +1870,7 @@ fn unauthorized_delete_marker_is_dropped_and_converges_regardless_of_order() {
     // delete authorization is resolved by the merge, never by rejection.
     let state = state_of(vec![post.clone(), forged_delete.clone()]);
     assert_eq!(validate_state_of(&state), ValidateResult::Valid);
-    let raw = serde_json::to_vec(&state).unwrap();
+    let raw = encode_state(&state).unwrap();
     assert!(validate_delta(&raw).is_ok());
 
     // Merging DROPS the unauthorized marker and keeps the victim's post.
@@ -1814,13 +1906,19 @@ fn deleting_an_unknown_id_is_allowed_and_idempotent() {
     let unknown = canonical_hex_id(999);
     let first = signed_delete(&keys, 1_700_000_000_000, &unknown);
     let again = signed_delete(&keys, 1_700_000_000_001, &unknown);
-    assert_ne!(first.id, again.id);
-    let state = state_of(vec![first.clone(), again.clone()]);
-    assert_eq!(validate_state_of(&state), ValidateResult::Valid);
-    let merged = apply(&empty_state(), &[&state, &state]);
-    assert_eq!(merged.records.len(), 2);
+    // v4: the delete id ignores created_at, so both collapse to ONE id.
+    assert_eq!(first.id, again.id);
+    // They arrive in separate blocks (a single block with duplicate ids is
+    // rejected as malformed) and fold via record_wins to one record.
+    let merged = apply(
+        &empty_state(),
+        &[&state_of(vec![first.clone()]), &state_of(vec![again.clone()])],
+    );
+    assert_eq!(merged.records.len(), 1);
+    let winner = merged.records[0].clone();
+    assert!(winner == first || winner == again);
     // Replaying the exact same delete record is a no-op.
-    let replayed = apply(&merged, &[&state_of(vec![first.clone()])]);
+    let replayed = apply(&merged, &[&state_of(vec![winner])]);
     assert_eq!(replayed, merged);
 }
 
@@ -2058,7 +2156,7 @@ fn eb2_delete_drops_a_fully_tombstoned_block() {
 }
 
 #[test]
-fn legacy_eb1_state_is_readable_and_upgrades_to_eb2_on_write() {
+fn legacy_eb1_and_plain_json_are_rejected_by_current_contract_but_read_by_retired_decode() {
     let keys = keyset(SEED_A);
     let old = signed_post(&keys, 100, "old");
     let new = signed_post(&keys, 200, "new");
@@ -2068,40 +2166,66 @@ fn legacy_eb1_state_is_readable_and_upgrades_to_eb2_on_write() {
         .unwrap();
     let mut eb1 = b"EB1".to_vec();
     eb1.extend_from_slice(&legacy_block[5..]); // strip the block header
-    // Readable by every read path.
-    assert_eq!(parse_state(&eb1).unwrap().records, vec![old.clone()]);
-    assert_eq!(validate_state_bytes(eb1.clone()), ValidateResult::Valid);
-    assert!(!summary_of(&parse_state(&eb1).unwrap()).as_ref().is_empty());
-    // Next write upgrades to EB2, keeping the old records as one block.
-    let upgraded = update_state_bytes(
-        eb1,
-        Some(encode_state(&state_of(vec![new.clone()])).unwrap()),
-    )
-    .unwrap();
-    assert!(upgraded.starts_with(STATE_MAGIC));
-    assert_eq!(eb2_blocks(&upgraded).len(), 2);
-    let decoded = parse_state(&upgraded).unwrap();
-    assert_eq!(decoded.records.len(), 2);
-    assert!(decoded.records.iter().any(|r| r.id == old.id));
-    assert!(decoded.records.iter().any(|r| r.id == new.id));
-    assert_eq!(validate_state_bytes(upgraded), ValidateResult::Valid);
+    let plain = serde_json::to_vec(&state_of(vec![old.clone()])).unwrap();
+
+    // EB1 is NOT accepted by any current-contract path.
+    assert!(parse_state(&eb1).is_err());
+    assert_eq!(validate_state_bytes(eb1.clone()), ValidateResult::Invalid);
+    assert!(matches!(
+        validate_delta(&eb1).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+    assert!(matches!(
+        update_state_bytes(eb1.clone(), None).unwrap_err(),
+        ContractError::InvalidState
+    ));
+    assert!(matches!(
+        update_state_bytes(
+            eb1.clone(),
+            Some(encode_state(&state_of(vec![new.clone()])).unwrap()),
+        )
+        .unwrap_err(),
+        ContractError::InvalidState
+    ));
+    assert!(parse_state(&plain).is_err());
+    assert_eq!(validate_state_bytes(plain), ValidateResult::Invalid);
+
+    // Retired-generation migration decode still reads BOTH generations.
+    assert_eq!(decode_retired_state_records(&eb1).unwrap(), vec![old.clone()]);
+    let plain = serde_json::to_vec(&state_of(vec![old.clone()])).unwrap();
+    assert_eq!(decode_retired_state_records(&plain).unwrap(), vec![old]);
 }
 
 #[test]
-fn legacy_json_state_upgrades_to_eb2_raw_block_on_write() {
+fn raw_eb2_block_is_rejected_as_state_and_delta_but_read_by_retired_decode() {
     let keys = keyset(SEED_A);
-    let old = signed_post(&keys, 100, "old");
-    let new = signed_post(&keys, 200, "new");
-    let legacy = serde_json::to_vec(&state_of(vec![old.clone()])).unwrap();
-    let upgraded = update_state_bytes(
-        legacy,
-        Some(encode_state(&state_of(vec![new.clone()])).unwrap()),
-    )
-    .unwrap();
-    assert!(upgraded.starts_with(STATE_MAGIC));
-    let decoded = parse_state(&upgraded).unwrap();
-    assert_eq!(decoded.records.len(), 2);
-    assert_eq!(validate_state_bytes(upgraded), ValidateResult::Valid);
+    let old = signed_post(&keys, 100, "raw");
+    let json = serde_json::to_vec(&state_of(vec![old.clone()])).unwrap();
+    let raw_state = eb2_from_blocks(&[raw_block(&json)]);
+
+    // Current contract rejects RAW (tag=0) in EVERY role: base state, delta,
+    // read, validate. No "readable but unserveable" state can exist.
+    assert!(parse_state(&raw_state).is_err());
+    assert_eq!(validate_state_bytes(raw_state.clone()), ValidateResult::Invalid);
+    assert!(matches!(
+        validate_delta(&raw_state).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+    assert!(matches!(
+        update_state_bytes(raw_state.clone(), None).unwrap_err(),
+        ContractError::InvalidState
+    ));
+    assert!(matches!(
+        update_state_bytes(vec![], Some(raw_state.clone())).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+    assert!(matches!(
+        update_state_bytes(vec![], Some(json)).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+
+    // Retired migration decode still reads the RAW block.
+    assert_eq!(decode_retired_state_records(&raw_state).unwrap(), vec![old]);
 }
 
 #[test]
@@ -2251,10 +2375,12 @@ fn eb2_timings_parallel_compression_and_contract_update() {
     // Baseline "before" cost: one whole-state brotli q5 compression of the 5 MB
     // JSON (what EB1 did on every update).
     let full_json = serde_json::to_vec(&state_of(all_records.clone())).unwrap();
-    let mut params = brotli::enc::BrotliEncoderParams::default();
-    params.quality = 5;
-    params.lgwin = 22;
-    params.size_hint = full_json.len();
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 5,
+        lgwin: 22,
+        size_hint: full_json.len(),
+        ..Default::default()
+    };
     let mut whole = Vec::new();
     let started = Instant::now();
     let mut reader: &[u8] = &full_json;
@@ -2696,12 +2822,679 @@ fn retired_state_lenient_decode_reads_old_generation_records_and_keeps_markers()
         vec![delete.id.as_str(), old_post.id.as_str()],
         "the old post AND its delete marker must both come back (newest-first)"
     );
-    // The live view of the same state hides the deleted post.
-    let live = parse_state(&bytes).unwrap();
+    // The current contract no longer reads legacy plain JSON directly, but an
+    // EB2 carrier of the same records still shows the live view hides the
+    // deleted post (delete semantics stay valid across generations).
+    let eb2 = encode_state(&state).unwrap();
+    let live = parse_state(&eb2).unwrap();
     assert!(
         live.records.iter().all(|r| r.id != old_post.id),
         "the deleted post must stay hidden in the live view"
     );
     // Decode bounds stay fail-closed: garbage is an error, never empty success.
     assert!(decode_retired_state_records(b"EB2\x00\x00\x00\x01garbage").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// v4 forward-compatible envelope: comments_enabled + extra
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn signed_with(
+    keys: &SigningKeySet,
+    kind: RecordKind,
+    created_at: u64,
+    message: &str,
+    parent: Option<&str>,
+    reply_to_copy: Option<ReplyToCopy>,
+    comments_enabled: Option<bool>,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) -> TimelineRecord {
+    let mut record = unsigned_record(
+        keys,
+        kind,
+        created_at,
+        "Yosia",
+        "@yosia",
+        message,
+        parent,
+        reply_to_copy,
+    );
+    record.comments_enabled = comments_enabled;
+    record.extra = extra;
+    sign_record(keys, record)
+}
+
+#[test]
+fn comments_enabled_is_accepted_on_posts_and_rejected_as_true_elsewhere() {
+    let keys = keyset(SEED_A);
+    for value in [None, Some(true), Some(false)] {
+        let post = signed_with(
+            &keys,
+            RecordKind::Post,
+            1_700_000_000_000 + value.unwrap_or(false) as u64,
+            "post with comments flag",
+            None,
+            None,
+            value,
+            None,
+        );
+        assert!(record_is_valid(&post), "post comments_enabled={value:?}");
+        assert!(try_apply(&empty_state(), &[&state_of(vec![post.clone()])]).is_ok());
+        assert_eq!(validate_state_of(&state_of(vec![post])), ValidateResult::Valid);
+    }
+
+    let parent = signed_post(&keys, 1_700_000_000_000, "parent");
+    let copy = sample_copy(&keys, &parent.id);
+    // Reply Some(true) is rejected; None / Some(false) are accepted.
+    for (value, ok) in [(None, true), (Some(false), true), (Some(true), false)] {
+        let reply = signed_with(
+            &keys,
+            RecordKind::Reply,
+            1_700_000_000_100,
+            "reply",
+            Some(&parent.id),
+            Some(copy.clone()),
+            value,
+            None,
+        );
+        assert_eq!(record_is_valid(&reply), ok, "reply comments_enabled={value:?}");
+        assert_eq!(apply_rejects(&reply), !ok, "reply comments_enabled={value:?}");
+    }
+    for (kind, message) in [
+        (RecordKind::Like, "like"),
+        (RecordKind::Delete, "delete"),
+        (RecordKind::Purge, "purge"),
+    ] {
+        let bad = signed_with(
+            &keys,
+            kind,
+            1_700_000_000_200,
+            message,
+            Some(&parent.id),
+            None,
+            Some(true),
+            None,
+        );
+        assert!(!record_is_valid(&bad), "{kind:?} Some(true) must be rejected");
+        assert!(apply_rejects(&bad));
+        let ok = signed_with(
+            &keys,
+            kind,
+            1_700_000_000_200,
+            message,
+            Some(&parent.id),
+            None,
+            Some(false),
+            None,
+        );
+        assert!(record_is_valid(&ok), "{kind:?} Some(false) is accepted");
+    }
+}
+
+#[test]
+fn extra_is_signed_size_bounded_and_optional() {
+    let keys = keyset(SEED_A);
+    let map = |pairs: &[(&str, serde_json::Value)]| -> serde_json::Map<String, serde_json::Value> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    };
+    let extra = map(&[
+        ("z", serde_json::json!(1)),
+        ("a", serde_json::json!("hello")),
+    ]);
+    let post = signed_with(
+        &keys,
+        RecordKind::Post,
+        1_700_000_000_000,
+        "with extra",
+        None,
+        None,
+        None,
+        Some(extra),
+    );
+    assert!(record_is_valid(&post));
+    assert!(try_apply(&empty_state(), &[&state_of(vec![post.clone()])]).is_ok());
+
+    // Tampering with extra breaks the signature.
+    let mut tampered = post.clone();
+    tampered
+        .extra
+        .as_mut()
+        .unwrap()
+        .insert("a".to_string(), serde_json::json!("evil"));
+    assert!(!record_is_valid(&tampered));
+    assert!(apply_rejects(&tampered));
+
+    // Tampering with comments_enabled breaks the signature too.
+    let plain = signed_post(&keys, 1_700_000_000_100, "plain");
+    let mut tampered_flag = plain.clone();
+    tampered_flag.comments_enabled = Some(true);
+    assert!(!record_is_valid(&tampered_flag));
+    assert!(apply_rejects(&tampered_flag));
+
+    // Same extra inserted in a different order serializes byte-identically in
+    // the signing payload (canonical sorted keys).
+    let extra_rev = map(&[
+        ("a", serde_json::json!("hello")),
+        ("z", serde_json::json!(1)),
+    ]);
+    let post_rev = signed_with(
+        &keys,
+        RecordKind::Post,
+        1_700_000_000_000,
+        "with extra",
+        None,
+        None,
+        None,
+        Some(extra_rev),
+    );
+    assert_eq!(post.id, post_rev.id);
+    assert_eq!(record_signing_payload(&post), record_signing_payload(&post_rev));
+    assert!(record_is_valid(&post_rev));
+
+    // Oversized extra is rejected.
+    let huge_extra = map(&[("blob", serde_json::json!("x".repeat(MAX_EXTRA_BYTES + 1)))]);
+    let huge = signed_with(
+        &keys,
+        RecordKind::Post,
+        1_700_000_000_200,
+        "huge extra",
+        None,
+        None,
+        None,
+        Some(huge_extra),
+    );
+    assert!(!record_is_valid(&huge));
+    assert!(apply_rejects(&huge));
+
+    // `extra: None` is omitted from JSON and from the signing payload; a post
+    // without extra keeps a stable signature.
+    let value = serde_json::to_value(&plain).unwrap();
+    assert!(value.get("extra").is_none(), "extra must be omitted when None");
+    assert_eq!(value["comments_enabled"], serde_json::Value::Null);
+    assert_ne!(record_signing_payload(&plain), record_signing_payload(&post));
+
+    // Digest is content-based, not sig-based: changing sig leaves it equal,
+    // changing mutable content changes it.
+    let mut resig = plain.clone();
+    resig.sig = format!("00{}", &plain.sig[2..]);
+    assert_eq!(record_digest(&plain), record_digest(&resig));
+    let mut renamed = plain.clone();
+    renamed.name = "Other".to_string();
+    assert_ne!(record_digest(&plain), record_digest(&renamed));
+}
+
+// ---------------------------------------------------------------------------
+// EB2 hardening: RAW delta rejection, overlap allowance, guards, capacity
+// ---------------------------------------------------------------------------
+
+fn raw_block(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![entei_freenet_contract::BLOCK_TAG_RAW];
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn eb2_from_blocks(blocks: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = STATE_MAGIC.to_vec();
+    out.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+    for block in blocks {
+        out.extend_from_slice(block);
+    }
+    out
+}
+
+#[test]
+fn eb2_is_the_only_accepted_state_and_delta_encoding() {
+    // Every current-contract encoding must be EB2 brotli blocks; RAW and
+    // legacy EB1/plain JSON are rejected above. Also verify a mixed EB2 state
+    // (one valid brotli block + one RAW block) is rejected entirely.
+    let keys = keyset(SEED_A);
+    let a = signed_post(&keys, 100, "a");
+    let b = signed_post(&keys, 200, "b");
+    let brotli_block = eb2_blocks(&encode_state(&state_of(vec![a])).unwrap())
+        .pop()
+        .unwrap();
+    let raw = raw_block(&serde_json::to_vec(&state_of(vec![b])).unwrap());
+    let mixed = eb2_from_blocks(&[brotli_block, raw]);
+    assert!(parse_state(&mixed).is_err());
+    assert_eq!(validate_state_bytes(mixed.clone()), ValidateResult::Invalid);
+    assert!(matches!(
+        update_state_bytes(vec![], Some(mixed.clone())).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+    assert!(matches!(
+        validate_delta(&mixed).unwrap_err(),
+        ContractError::InvalidDelta
+    ));
+}
+
+#[test]
+fn anti_entropy_block_with_99_known_and_1_new_record_is_accepted() {
+    let keys = keyset(SEED_A);
+    let records: Vec<TimelineRecord> = (0..100u64)
+        .map(|n| signed_post(&keys, 1_700_000_000_000 + n, &format!("post {n}")))
+        .collect();
+    // Sender holds all 100 in ONE block; receiver already has the first 99.
+    let sender = update_state_bytes(
+        vec![],
+        Some(encode_state(&state_of(records.clone())).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(eb2_blocks(&sender).len(), 1, "fixture must be one block");
+    let receiver = update_state_bytes(
+        vec![],
+        Some(encode_state(&state_of(records[..99].to_vec())).unwrap()),
+    )
+    .unwrap();
+    let summary = EnteiTimelineContract::summarize_state(
+        params(TEST_LABEL),
+        State::from(receiver.clone()),
+    )
+    .unwrap();
+    let delta = EnteiTimelineContract::get_state_delta(
+        params(TEST_LABEL),
+        State::from(sender.clone()),
+        summary,
+    )
+    .unwrap()
+    .as_ref()
+    .to_vec();
+    let merged = update_state_bytes(receiver, Some(delta)).unwrap();
+    let decoded = parse_state(&merged).unwrap();
+    assert_eq!(decoded.records.len(), 100);
+    let mut ids: Vec<&str> = decoded.records.iter().map(|r| r.id.as_str()).collect();
+    ids.sort();
+    let mut expected: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert_eq!(validate_state_bytes(merged), ValidateResult::Valid);
+}
+
+fn brotli_encoded_block(json_with_trailing_ws: &[u8]) -> Vec<u8> {
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 1,
+        lgwin: 22,
+        ..Default::default()
+    };
+    let mut compressed = Vec::new();
+    let mut input: &[u8] = json_with_trailing_ws;
+    brotli::BrotliCompress(&mut input, &mut compressed, &params).unwrap();
+    let mut block = vec![entei_freenet_contract::BLOCK_TAG_BROTLI];
+    block.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    block.extend_from_slice(&compressed);
+    block
+}
+
+#[test]
+fn partial_duplicate_block_inflation_beyond_the_redundancy_budget_is_rejected() {
+    let keys = keyset(SEED_A);
+    let a = signed_post(&keys, 100, "same record recycled");
+    let json = serde_json::to_vec(&state_of(vec![a.clone()])).unwrap();
+    // MAX_DUPLICATE_RECORD_SLOTS + 2 distinct brotli blocks carrying the same
+    // record (distinct trailing whitespace changes the compressed bytes), as a
+    // crafted EB2 base state.
+    let inflated_blocks = MAX_DUPLICATE_RECORD_SLOTS + 2;
+    let blocks: Vec<Vec<u8>> = (0..inflated_blocks)
+        .map(|i| {
+            let mut bytes = json.clone();
+            bytes.extend(std::iter::repeat(b'\n').take(i + 1));
+            brotli_encoded_block(&bytes)
+        })
+        .collect();
+    let base = eb2_from_blocks(&blocks);
+    let new = signed_post(&keys, 200, "new one");
+    let err = update_state_bytes(base, Some(encode_state(&state_of(vec![new])).unwrap()))
+        .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidDelta), "got {err:?}");
+}
+
+#[test]
+fn pending_marker_flood_over_the_cap_is_rejected() {
+    let keys = keyset(SEED_A);
+    let markers: Vec<TimelineRecord> = (0..=MAX_PENDING_MARKERS as u64)
+        .map(|n| signed_delete(&keys, 1_700_000_000_000, &format!("{n:064x}")))
+        .collect();
+    let delta = encode_state(&state_of(markers)).unwrap();
+    let err = update_state_bytes(vec![], Some(delta)).unwrap_err();
+    assert!(matches!(err, ContractError::InvalidDelta), "got {err:?}");
+
+    // Just below the cap is still accepted (order-reversal handling works).
+    let below: Vec<TimelineRecord> = (0..2u64)
+        .map(|n| signed_delete(&keys, 1_700_000_000_000, &format!("{n:064x}")))
+        .collect();
+    let ok = update_state_bytes(vec![], Some(encode_state(&state_of(below)).unwrap())).unwrap();
+    assert_eq!(parse_state(&ok).unwrap().records.len(), 2);
+}
+
+#[test]
+fn decompressed_capacity_overflow_is_a_structured_discriminable_error() {
+    // Compression bomb: > 128 MiB of spaces inside a compressed legacy EB1
+    // delta payload (a single EB2 BROTLI block whose decompressed bytes exceed
+    // 128 MiB).
+    let huge = vec![b' '; MAX_DECOMPRESSED_BYTES + 4096];
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 1,
+        lgwin: 22,
+        ..Default::default()
+    };
+    let mut compressed = Vec::new();
+    let mut input: &[u8] = &huge;
+    brotli::BrotliCompress(&mut input, &mut compressed, &params).unwrap();
+    let mut block = vec![entei_freenet_contract::BLOCK_TAG_BROTLI];
+    block.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    block.extend_from_slice(&compressed);
+    let bomb = eb2_from_blocks(&[block]);
+    assert!(bomb.len() < MAX_STATE_BYTES);
+
+    let delta_err = validate_delta(&bomb).unwrap_err();
+    assert!(is_capacity_exceeded_error(&delta_err), "got {delta_err:?}");
+    let ContractError::Other(message) = &delta_err else {
+        panic!("capacity error must be ContractError::Other");
+    };
+    assert!(message.contains(CAPACITY_EXCEEDED_CODE));
+
+    let update_err = update_state_bytes(vec![], Some(bomb.clone())).unwrap_err();
+    assert!(is_capacity_exceeded_error(&update_err), "got {update_err:?}");
+    let base_err = update_state_bytes(bomb, None).unwrap_err();
+    assert!(is_capacity_exceeded_error(&base_err), "got {base_err:?}");
+
+    // Non-capacity malformed deltas remain distinguishable.
+    let bad_err = validate_delta(b"EB2").unwrap_err();
+    assert!(!is_capacity_exceeded_error(&bad_err));
+}
+
+// ---------------------------------------------------------------------------
+// Retired generation lenient decode across v1/v2/v3 records and EB1/EB2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn retired_decode_reads_all_generations_and_folds_collisions_deterministically() {
+    let keys = keyset(SEED_A);
+    // Old-generation post (id/sig do not match v4 validation).
+    let mut old_post = signed_post(&keys, 1_700_000_000_000, "old generation post");
+    old_post.id = canonical_hex_id(0xdead);
+    old_post.sig = "00".repeat(4);
+    // Retired records may also omit the new fields entirely in JSON.
+    let mut old_json = serde_json::to_value(&old_post).unwrap();
+    old_json.as_object_mut().unwrap().remove("comments_enabled");
+    old_json.as_object_mut().unwrap().remove("extra");
+    let old_post: TimelineRecord = serde_json::from_value(old_json).unwrap();
+    let delete = signed_delete(&keys, 1_700_000_000_100, &old_post.id);
+    let state = state_of(vec![old_post.clone(), delete.clone()]);
+    let bytes = serde_json::to_vec(&state).unwrap();
+
+    // Plain JSON and EB1 both decode every record including delete markers.
+    let records = decode_retired_state_records(&bytes).unwrap();
+    assert_eq!(records.len(), 2);
+    let mut eb1 = b"EB1".to_vec();
+    let brotli_params = brotli::enc::BrotliEncoderParams {
+        quality: 5,
+        lgwin: 22,
+        ..Default::default()
+    };
+    let mut compressed = Vec::new();
+    let mut input: &[u8] = &bytes;
+    brotli::BrotliCompress(&mut input, &mut compressed, &brotli_params).unwrap();
+    eb1.extend_from_slice(&compressed);
+    assert_eq!(decode_retired_state_records(&eb1).unwrap().len(), 2);
+
+    // EB2 with two blocks holding the same old id with different mutable
+    // metadata: folds deterministically (record_wins), never first-wins.
+    let mut old_a = old_post.clone();
+    old_a.handle = "@old_a".to_string();
+    let mut old_b = old_post.clone();
+    old_b.handle = "@old_b".to_string();
+    let want_winner = if record_wins(&old_a, &old_b) { old_a.clone() } else { old_b.clone() };
+    let block_a = raw_block(&serde_json::to_vec(&state_of(vec![old_a.clone()])).unwrap());
+    let block_b = raw_block(&serde_json::to_vec(&state_of(vec![old_b.clone()])).unwrap());
+    let eb2_ab = eb2_from_blocks(&[block_a.clone(), block_b.clone()]);
+    let eb2_ba = eb2_from_blocks(&[block_b, block_a]);
+    let got_ab = decode_retired_state_records(&eb2_ab).unwrap();
+    let got_ba = decode_retired_state_records(&eb2_ba).unwrap();
+    assert_eq!(got_ab, got_ba);
+    assert_eq!(got_ab.len(), 1);
+    assert_eq!(got_ab[0].id, old_post.id);
+    assert_eq!(got_ab[0], want_winner);
+
+    // EB2 brotli blocks from the current encoder also decode (current v4
+    // records plus a retired record).
+    let current = signed_post(&keys, 1_700_000_000_200, "current v4");
+    let eb2 = encode_state(&state_of(vec![current.clone(), old_post.clone()])).unwrap();
+    let got = decode_retired_state_records(&eb2).unwrap();
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().any(|r| r.id == current.id));
+    assert!(got.iter().any(|r| r.id == old_post.id));
+}
+
+// ---------------------------------------------------------------------------
+// MED #2: losing winner blocks are retired; A→B and B→A converge byte-equal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loser_winner_block_retirement_converges_byte_identically_in_both_orders() {
+    let keys = keyset(SEED_A);
+    let created = 1_700_000_000_000u64;
+    let one = signed_post_by(&keys, created, "Alpha", "@alpha", "same post");
+    let two = signed_post_by(&keys, created, "Beta", "@beta", "same post");
+    assert_eq!(one.id, two.id, "mutable metadata must not change the id");
+    assert!(record_is_valid(&one) && record_is_valid(&two));
+    let (winner, loser) = if record_wins(&two, &one) {
+        (two, one)
+    } else {
+        (one, two)
+    };
+
+    let d_loser = encode_state(&state_of(vec![loser.clone()])).unwrap();
+    let d_winner = encode_state(&state_of(vec![winner.clone()])).unwrap();
+    let winner_only = encode_state(&state_of(vec![winner.clone()])).unwrap();
+
+    // Order A (loser) → B (winner): loser block is retired on the second write.
+    let ab = update_state_bytes(vec![], Some(d_loser.clone())).unwrap();
+    assert_eq!(eb2_blocks(&ab).len(), 1);
+    let ab = update_state_bytes(ab, Some(d_winner.clone())).unwrap();
+    // Order B (winner) → A (loser): loser delta contributes nothing (no-op).
+    let ba = update_state_bytes(vec![], Some(d_winner.clone())).unwrap();
+    let ba = update_state_bytes(ba, Some(d_loser.clone())).unwrap();
+
+    assert_eq!(ab, ba, "both arrival orders must converge to identical bytes");
+    assert_eq!(ab, winner_only, "converged state holds only the winner block");
+    assert_eq!(eb2_blocks(&ab).len(), 1);
+    assert_eq!(parse_state(&ab).unwrap().records, vec![winner.clone()]);
+    assert_eq!(validate_state_bytes(ab.clone()), ValidateResult::Valid);
+
+    // Single update carrying loser-block + winner-block deltas: the loser
+    // block is dropped before serialize.
+    let single = EnteiTimelineContract::update_state(
+        params(TEST_LABEL),
+        State::from(vec![]),
+        vec![
+            UpdateData::Delta(StateDelta::from(d_loser.clone())),
+            UpdateData::Delta(StateDelta::from(d_winner.clone())),
+        ],
+    )
+    .unwrap()
+    .unwrap_valid()
+    .as_ref()
+    .to_vec();
+    assert_eq!(single, winner_only);
+
+    // A legacy/crafted EB2 base that still holds the losing block: the next
+    // update retires it and converges to the winner-only canonical bytes.
+    let loser_block = eb2_blocks(&d_loser).pop().unwrap();
+    let winner_block = eb2_blocks(&d_winner).pop().unwrap();
+    let mut blocks = vec![loser_block.clone(), winner_block.clone()];
+    blocks.sort_by(|a, b| {
+        freenet_stdlib::prelude::blake3::hash(a)
+            .as_bytes()
+            .cmp(freenet_stdlib::prelude::blake3::hash(b).as_bytes())
+            .then_with(|| a.cmp(b))
+    });
+    let crafted = eb2_from_blocks(&blocks);
+    assert_eq!(
+        validate_state_bytes(crafted.clone()),
+        ValidateResult::Invalid,
+        "validate_state must reject a stored dead-loser block"
+    );
+    let retired = update_state_bytes(crafted, None).unwrap();
+    assert_eq!(retired, winner_only);
+    assert_eq!(validate_state_bytes(retired), ValidateResult::Valid);
+}
+
+// ---------------------------------------------------------------------------
+// MED #3 / LOW #1 / LOW #2 / LOW #3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn record_wins_ignores_sig_and_matches_record_digest_content_basis() {
+    let keys = keyset(SEED_A);
+    let a = signed_post(&keys, 100, "content");
+    // Same content, different sig bytes: neither wins and digests are equal.
+    let mut b = a.clone();
+    b.sig = if b.sig.starts_with('0') {
+        format!("1{}", &b.sig[1..])
+    } else {
+        format!("0{}", &b.sig[1..])
+    };
+    assert_ne!(a.sig, b.sig);
+    assert!(!record_wins(&b, &a), "sig bytes must not break the fold tie");
+    assert!(!record_wins(&a, &b));
+    assert_eq!(record_digest(&a), record_digest(&b));
+    // Different content: order key and digest both distinguish it.
+    let mut c = a.clone();
+    c.name = "Different".to_string();
+    assert_eq!(record_digest(&a), record_digest(&b));
+    assert_ne!(record_digest(&a), record_digest(&c));
+    assert_ne!(record_wins(&c, &a), record_wins(&a, &c));
+}
+
+#[test]
+fn extra_keys_must_be_printable_ascii_recursively() {
+    let keys = keyset(SEED_A);
+    let extra_with = |pairs: Vec<(String, serde_json::Value)>| -> serde_json::Map<String, serde_json::Value> {
+        pairs.into_iter().collect()
+    };
+    let make = |extra: serde_json::Map<String, serde_json::Value>| {
+        signed_with(
+            &keys,
+            RecordKind::Post,
+            1_700_000_000_000,
+            "ascii key test",
+            None,
+            None,
+            None,
+            Some(extra),
+        )
+    };
+    // Printable non-space ASCII keys are accepted (incl. boundaries).
+    for good_key in ["a", "A-1_2", "!", "~", "k.v[0]"] {
+        let record = make(extra_with(vec![(
+            good_key.to_string(),
+            serde_json::json!({"nested": 1}),
+        )]));
+        assert!(record_is_valid(&record), "key {good_key:?} must be accepted");
+    }
+    // Non-ASCII and whitespace/control keys are rejected at top level...
+    for bad_key in ["é", "日本語", "a b", "a\tb", "\u{0001}"] {
+        let record = make(extra_with(vec![(
+            bad_key.to_string(),
+            serde_json::json!(1),
+        )]));
+        assert!(!record_is_valid(&record), "key {bad_key:?} must be rejected");
+        assert!(apply_rejects(&record));
+    }
+    // ...and nested inside objects / arrays of objects.
+    let nested = make(extra_with(vec![(
+        "ok".to_string(),
+        serde_json::json!([{"inner": {"é": 1}}]),
+    )]));
+    assert!(!record_is_valid(&nested));
+    assert!(apply_rejects(&nested));
+}
+
+#[test]
+fn record_signing_payload_golden_byte_order() {
+    let keys = keyset(SEED_A);
+    let parent_id = canonical_hex_id(7);
+    let copy = ReplyToCopy {
+        id: parent_id.clone(),
+        author: "pa".to_string(),
+        name: "Parent".to_string(),
+        handle: "@p".to_string(),
+        message: "parent text".to_string(),
+        created_at: 123,
+    };
+    let extra: serde_json::Map<String, serde_json::Value> =
+        [("z".to_string(), serde_json::json!(1)), ("a".to_string(), serde_json::json!("hello"))]
+            .into_iter()
+            .collect();
+    let record = signed_with(
+        &keys,
+        RecordKind::Reply,
+        1_700_000_000_000,
+        "reply body",
+        Some(&parent_id),
+        Some(copy.clone()),
+        Some(true),
+        Some(extra),
+    );
+    let lp = |out: &mut Vec<u8>, text: &str| {
+        out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+    };
+    let mut want: Vec<u8> = Vec::new();
+    lp(&mut want, &record.id);
+    lp(&mut want, "reply");
+    lp(&mut want, &record.author);
+    lp(&mut want, &record.name);
+    lp(&mut want, &record.handle);
+    lp(&mut want, &record.message);
+    want.extend_from_slice(&record.created_at.to_be_bytes());
+    lp(&mut want, &parent_id);
+    // reply_to_copy comes BEFORE comments_enabled and extra.
+    want.push(1);
+    lp(&mut want, &copy.id);
+    lp(&mut want, &copy.author);
+    lp(&mut want, &copy.name);
+    lp(&mut want, &copy.handle);
+    lp(&mut want, &copy.message);
+    want.extend_from_slice(&copy.created_at.to_be_bytes());
+    want.push(2); // comments_enabled = Some(true)
+    want.push(1); // has_extra
+    lp(&mut want, r#"{"a":"hello","z":1}"#);
+    assert_eq!(record_signing_payload(&record), want);
+
+    // Minimal record: None reply_to_copy (0), comments None (0), extra None (0).
+    let plain = signed_post(&keys, 100, "plain");
+    let bytes = record_signing_payload(&plain);
+    let mut want_plain: Vec<u8> = Vec::new();
+    lp(&mut want_plain, &plain.id);
+    lp(&mut want_plain, "post");
+    lp(&mut want_plain, &plain.author);
+    lp(&mut want_plain, &plain.name);
+    lp(&mut want_plain, &plain.handle);
+    lp(&mut want_plain, &plain.message);
+    want_plain.extend_from_slice(&plain.created_at.to_be_bytes());
+    lp(&mut want_plain, "");
+    want_plain.push(0);
+    want_plain.push(0);
+    want_plain.push(0);
+    assert_eq!(bytes, want_plain);
+}
+
+#[test]
+fn capacity_error_predicate_matches_node_side_prefix_wrapping() {
+    let wrapped = ContractError::Other(format!(
+        "host[node]: update failed: {CAPACITY_EXCEEDED_CODE}: stored state exceeds MAX_STATE_BYTES (10 MiB)"
+    ));
+    assert!(is_capacity_exceeded_error(&wrapped));
+    let direct = ContractError::Other(format!("{CAPACITY_EXCEEDED_CODE}: x"));
+    assert!(is_capacity_exceeded_error(&direct));
+    assert!(!is_capacity_exceeded_error(&ContractError::Other(
+        "some other error".to_string()
+    )));
+    assert!(!is_capacity_exceeded_error(&ContractError::InvalidDelta));
+    assert!(!is_capacity_exceeded_error(&ContractError::Deser(format!(
+        "{CAPACITY_EXCEEDED_CODE} inside a Deser variant must not match"
+    ))));
 }

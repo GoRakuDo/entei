@@ -7,19 +7,29 @@
 ## この契約の形（タイムライン・チャンク契約・`docs/FREENET_DAILY_TIMELINE.md`）
 
 - **1チャンク1契約（UTC 開始時刻ラベル）**。`parameters` は
-  `"YYYY-MM-DD HH:MM:SS.MS"` 形式のラベル（23 バイト ASCII、区切りは**スペースのみ**、
-  例: `"2026-12-26 00:00:00.000"`。`T` 区切りは拒否）。
-  **ラベル形式は `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$` の体裁
-  チェックのみ**（全ラベル受理はせず、暦日の妥当性チェックもしない）。不正な
-  parameters は `validate_state` → `Invalid`、`update_state` → `InvalidUpdate`
-  で fail-closed。**シャードは無い**。別ラベルは同じ WASM から別インスタンス
-  id になる。
+  `"YYYY-MM-DD HH:MM:SS.mmm"` 形式のラベル（23 バイト ASCII、区切りは**スペースのみ**、
+  例: `"2026-12-26 00:00:00.000"`。`T` 区切りは拒否）か、その同一ミリ秒枝番
+  形式 `"YYYY-MM-DD HH:MM:SS.mmm-<N>"`（`N` は先頭ゼロなしの `1..=9999` 正整数、
+  `-0` / `-01` / `-10000` は拒否）。**Board 契約と完全同一の厳密検証**を行う:
+  実在する暦日（うるう年考慮、年 0 拒否）と時刻範囲（`00..=23`, `00..=59`,
+  `00..=59`, `000..=999`）。不正な parameters は `validate_state` → `Invalid`、
+  `update_state` → `InvalidUpdate` で fail-closed。**シャードは無い**。別ラベルは
+  同じ WASM から別インスタンス id になる。
 - 日ごとの**チャンク一覧**は別の小契約 **Board 契約**（後で追加）が持つ。Board
   に載るのはこのチャンクのラベル文字列。この契約自身は Board を知らない。
 - **state の保存形式（EB2 / brotli ブロック）**: 保存バイト = `b"EB2"`（3 バイトマジック）
   ＋ `u32be block_count` ＋ ブロック列。1 ブロック = `u8 tag ‖ u32be payload_len ‖ payload`
-  （`tag=1` は `TimelineState` JSON の brotli q5/lgwin22 ストリーム、`tag=0` は
-  旧 JSON 移行用の非圧縮 JSON）。
+  （`tag=1` は `TimelineState` JSON の brotli q5/lgwin22 ストリーム。`tag=0` は
+  旧世代の非圧縮 JSON で、本契約は拒否する）。
+  - **本契約が受理する state / delta は EB2 の `BLOCK_TAG_BROTLI`（`tag=1`）のみ**
+    （空バイトとトリム後の `null` は従来通り初期空 state として受理）。
+    旧非圧縮 JSON オブジェクト・旧 `EB1`・`BLOCK_TAG_RAW`（`tag=0`）は
+    `validate_state` / `update_state` / `validate_delta` / 全読取経路
+    （`parse_state`, `summarize_state`, `get_state_delta`, `decode_state_canonical`）
+    で拒否する。新 WASM は新コードハッシュ・新インスタンスなので移行形式を
+    読む必要がなく、「読めるが `get_state_delta` で配信不能な state」を構造的に
+    消滅させる。旧世代の読取は移行専用の `decode_retired_state_records` のみ
+    （plain JSON / EB1 / EB2 (RAW 含む) 全対応を維持）。
   - **契約は一切圧縮しない**。圧縮は Tauri プラグイン側（ネイティブ Rust、全コアで
     `std::thread` 並列）が行い、クライアントは記録を ~200 KB JSON ごとのブロックに
     分割して brotli q5 で並列圧縮し、`EB2` ブロック列を delta として送る
@@ -28,15 +38,24 @@
   - 契約はブロックを**展開して検証**（署名・重複 id・schema）し、**そのまま
     (verbatim) 追記**する。既存ブロックは再圧縮しないので、更新コストは
     「全ブロック展開 + 検証」で圧縮サイズに依存しない。
-  - 展開失敗・上限超過・未知マジックは `Invalid` / `InvalidState` / `InvalidDelta`
-    で fail-closed。**旧 EB1**（`b"EB1"` + 単一 brotli JSON）はその本体を 1 個の
-    `tag=1` ブロックとしてそのまま引き継ぎ、次回書き込みで EB2 に昇格する。
-    **旧非圧縮 JSON**（先頭非空白が `{` または `null`、`null` は空 state）も
-    読め、次回書き込みで `tag=0` ブロックとして保持する。出力は常に EB2。
+  - 展開失敗・上限超過・未知マジック・RAW/旧形式は `Invalid` / `InvalidState` /
+    `InvalidDelta` で fail-closed。出力は常に EB2。
 - **state の中身**:
   `{"schema_version":1,"records":[...]}`
   - record = `id / kind(post|reply|like|delete|purge) / author / name / handle /
-    message / created_at / parent / reply_to_copy / pubkey / sig`
+    message / created_at / parent / reply_to_copy / comments_enabled / extra /
+    pubkey / sig`
+  - `comments_enabled`: `Option<bool>`（`#[serde(default)]`）。`post` は
+    `None`（既定オープン）/ `Some(true)` / `Some(false)` を受理。
+    `reply`/`like`/`delete`/`purge` は `Some(true)` を拒否（`None` か
+    `Some(false)` のみ）。
+  - `extra`: 将来拡張用の任意 `Map<String, Value>`（`serde(default,
+    skip_serializing_if = "Option::is_none")`、正準 JSON で ≤ `MAX_EXTRA_BYTES`
+    （4096 bytes））。全 object キー（ネスト含む）は印刷可能非空白 ASCII
+    (`0x21..=0x7E`) に限定（Rust UTF-8 順と JS UTF-16 順の食い違いを構造的に
+    防止）。`None` なら JSON にも署名 payload にも入らない（将来の
+    フィールド追加で旧署名が壊れない）；存在すれば key ソート済み正準 JSON を
+    署名に含める（改ざん不可）。
   - `post`: `parent` なし、`reply_to_copy` なし。
   - `reply`: `parent` = 親レコード id（64 lowercase hex）、`reply_to_copy` 必須
     （親のスナップショット `{id, author, name, handle, message, created_at}`）。
@@ -70,18 +89,33 @@
     生バイトを復活させないため。読み取り経路からは隠れる）。**既知の限界**:
     古い端末が `delete` マーカーをまだ保持していて後から再マージするとマーカーが
     再び現れるが、ライブな `purge` が再び落とす（収束する）。
-  - `id` 導出: 署名対象の全フィールド（kind, author, name, handle, message,
-    created_at, parent, reply_to_copy）で作るペイロードを
-    `hex(blake3("entei timeline record id v3" ‖ payload))`（64 lowercase hex）。
-    全署名対象フィールドが id にコミットされるので衝突・分岐不可。`kind` に
-    `delete` が加わり、署名ドメイン・id ドメイン・digest ドメインは v3 に更新された。
+  - `id` 導出（**v4・不変論理ID**）: `name`, `handle`, `reply_to_copy`,
+    `comments_enabled`, `extra` などの可変・表示・スナップショット属性を
+    **完全に除外**する（duplicate 根絶）:
+    - `post` / `reply`: `hex(blake3("entei timeline id v4" ‖ lp(kind) ‖ lp(author)
+      ‖ lp(parent) ‖ u64be(created_at) ‖ lp(message)))`
+    - `like`: `hex(blake3("entei timeline id v4" ‖ lp("like") ‖ lp(author)
+      ‖ lp(parent)))`（`created_at` も除外。何度・再送・別端末でも 1 個に潰れる）
+    - `delete`: `blake3("entei timeline id v4" ‖ lp("delete") ‖ lp(author) ‖ lp(parent))`
+    - `purge`: `blake3("entei timeline id v4" ‖ lp("purge") ‖ lp(author) ‖ lp(parent))`
+    （`lp` = u32be 長さプレフィックス + bytes；`parent` は無しなら `""`）
+  - 同一 id・異なる可変メタの**決定的収束**: 両方とも本人の有効署名なら
+    `record_wins`（署名 payload ‖ pubkey の全順序、`sig` を含まない =
+    `record_digest` と同じ内容基準）で 1 件に畳み込む（`InvalidDelta` 拒否に
+    よる詰まりを廃止・ダブりゼロ・到着順非依存）。全レコードが敗者になった
+    ブロックは自動退役（破棄）され、A→B と B→A の更新が同一のブロック集合・
+    バイト列に収束する。
 - **署名検証**: 全レコードが `author` の鍵で `RECORD_DOMAIN = b"entei timeline
-  record v3"` により署名検証される（署名ペイロードは id を除く全署名対象
-  フィールド。id はそのペイロードのハッシュ）。`author = base58(key_set_id(b"entei identity
+  record v4"` により署名検証される。署名 payload は `id` に加え `kind`, `author`,
+  `name`, `handle`, `message`, `created_at`, `parent`, `reply_to_copy`,
+  `comments_enabled`（と存在時のみ正準 `extra`）をすべて含む — 改ざん不可・
+  署名時点の名前/ハンドルを完全に追跡可能。`author = base58(key_set_id(b"entei identity
   v1", keys))` を `pubkey` から再計算して一致を要求。`name`/`handle` は署名対象の
   表示フィールドだが、プロフィールとの一致までは求めない（クライアントが
-  UserProfile を参照する）。`reply_to_copy` も署名対象（改ざん不可）。
-- **上限はバイト上限のみ**: **件数上限の cap は無い**。
+  UserProfile を参照する）。
+  `record_digest` は `hex(blake3("entei timeline record digest v4" ‖ signing payload
+  ‖ lp(pubkey)))` で、署名バイト列（`sig`）を含まない（ランダム化署名でも収束）。
+- **上限はバイト上限のみ**: **件数上限の cap は無い**（下記 DoS ガードの安全不変条件は除く）。
   - **保存（圧縮後）上限** `MAX_STATE_BYTES = 10 * 1024 * 1024`（10 MiB、
     この契約の運用上限。Freenet 天井より意図的に低い）。EB2 の state/delta
     入力と merge 後の圧縮結果がこれを超えたら fail-closed 拒否（切り捨てなし、
@@ -92,18 +126,40 @@
   - **展開後上限** `MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024`（128 MiB。
     wasmtime の 256 MiB メモリ上限内に収める。全契約で 128 MiB 統一、directory
     のみ 256 KiB）。ブロック合計の有界展開でデコードし、超過・破損は fail-closed
-    拒否（圧縮爆弾対策）。旧非圧縮 JSON 入力は `MAX_STATE_BYTES`（10MiB）で判定。
+    拒否（圧縮爆弾対策）。旧非圧縮 JSON 入力は移行専用デコーダでのみ
+    `MAX_STATE_BYTES`（10MiB）で判定する。
+    `update_state` では base が専用の 128 MiB 予算、全 delta が別の 128 MiB 予算を
+    共有し、かつ最終的に保持されるブロックの展開後合計も 128 MiB 以内に制限する
+    （base が 100MiB 近くても小 delta で更新可能、かつ出力は `validate_state` を
+    通る整合を保つ）。
+  - **構造化容量エラー**: 保存 10 MiB / 展開 128 MiB の超過は
+    `ContractError::Other("CHUNK_CAPACITY_EXCEEDED: ...")`（公開定数
+    `CAPACITY_EXCEEDED_CODE`、判別関数 `is_capacity_exceeded_error` は
+    部分一致 `contains` なのでノード側のプレフィックスラップにも耐える）で返す
+    （`freenet-stdlib 0.12.4` に専用 variant は無く `Other(String)` /
+    `InvalidUpdateWithInfo` のみのため、判別可能な接頭辞付き `Other` を採用）。
+    不正 delta（`InvalidDelta`）とは区別可能。
+  - **DoS ガード（件数上限ではなく安全不変条件）**:
+    - 保留マーカー上限 `MAX_PENDING_MARKERS = 4096`: `by_id` に対象が存在しない
+      `delete`/`purge` マーカー数が上限を超えたら `InvalidDelta`（偽 parent 大量
+      投下によるチャンク埋め尽くしを防止。正常な順序逆転は十分カバー）。
+    - 重複スロット予算 `MAX_DUPLICATE_RECORD_SLOTS = 1024`: state 全体の記録
+      スロット数 ≤ `unique + max(unique, 1024)`。anti-entropy の正当な部分重複
+      ブロック（99 既知 + 1 新規など）は許容し、部分重複ブロックによる膨張のみ
+      拒否する。
 - **過去/現在の締まりは契約では強制できない**: 決定的な WASM は現在時刻を持てず、
-  `parameters` が過去か現在かを判定できない。よって契約は形式・署名・上限のみ
+  `parameters` が過去か現在かを判定できない。よって契約はラベル・署名・上限のみ
   検証する。**新規トップレベル投稿を現在のチャンク契約にだけ書くのはクライアント
   責務**（返信・いいねは過去チャンク契約への追記を許可）。
 - **delta / convergence**: `update_state` は id で重複排除し `(created_at, id)`
   降順に正規化する冪等・可換マージ。同一レコードの replay は no-op（`parent:""`
-  と `null` は比較前に正規化）、同じ id を別内容で再利用する delta は
-  `InvalidDelta`、delta 内の重複 id は拒否。
+  と `null` は比較前に正規化）。同じ id で可変メタが違うレコードは、両方とも
+  本人の有効署名なら `record_wins` で 1 件に収束（拒否しない）。delta 内の
+  1 ブロック内の重複 id は拒否。
   - **EB2 正準ブロック集合**: ブロックは `blake3(encoded block bytes)` 昇順に
     ソートし、同一バイトは重複排除。空ブロックおよび生きた記録が 0 のブロック
-    （削除・不正マーカーで全部落ちた）は state から落とす。no-op 更新は既存の
+    （削除・不正マーカーで全部落ちた）と、全レコードが `record_wins` の敗者に
+    なったブロックは state から落とす。no-op 更新は既存の
     state バイトをそのまま返す。同じ delta 集合をどの順で・重複して取り込んでも
     バイト一致に収束する。
     - 既知の限界: ブロック分割は送信側の delta 単位（~200 KB JSON ごと）なので、
@@ -117,7 +173,13 @@
       パージ済み `delete` マーカーも「保持対象」として通知・送信する（マーカーを
       まだ持たない遅れ端末が対象レコードを落とせるようにするため）。
   - `validate_state` は EB2 に対し上記の正準不変条件（ブロック順序・重複なし・
-    生きた記録を持つブロックのみ）も強制する。
+    生きた retained な勝者レコードを持つブロックのみ（敗者ブロック・死んだブロックは
+    拒否）・重複スロット予算・保留マーカー上限・全 distinct
+    レコード内容の有効性検証）も強制する。
+  - `decode_retired_state_records`（旧世代移行用 lenient decode）は v1/v2/v3 の
+    旧 id/署名レコード・EB1/EB2/旧 JSON をすべて読み、delete/purge マーカーも
+    保持する。同一 id の衝突は `record_wins` で決定的に収束（first-wins の黙殺を
+    しない）。
   - `schema_version != 1` は拒否。`summarize_state` は `(id, digest)` を返し、
     `get_state_delta` は不足または digest 不一致のレコードを含む**ブロックを
     そのまま**返す（契約は圧縮しないため。既知記録が混ざっても replay は no-op）。
@@ -127,16 +189,22 @@
 ## 現在のキー
 
 ```
-code hash (hex): 0bf8c045377480667ae0772afce3f16ed2f03639275a0b81b62d2b2ea0938e2d
+code hash (hex): 1bf56d444b3d6c2fa393ecdd939bd8e70c50efc8b21eba837ecae5642a2aaaa4
 ```
 
 インスタンス id は `code hash + parameters` で決まる（テスト用の例）:
 
-- parameters `"2026-12-26 00:00:00.000"` → `AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7`
-- parameters `"2026-12-26 00:00:00.001"` → `64FaFRXQAL1kxPFhZdTpLNAL26bEKTxgzCUey9BJ88dV`
-- parameters `"2026-12-27 00:00:00.000"` → `3Hx5zi9gUpmDYEqLcHEac7oT8NEqVaEJP69Pic7S8XY9`
+- parameters `"2026-12-26 00:00:00.000"` → `C3SnLm9ZiJHDp5S4XkRezFEmTYHVdM86oFGDZ5pZzxP8`
+- parameters `"2026-12-26 00:00:00.001"` → `21g7GCSyXS6BmWQ8Y7reHoE7BvxN2Y32WZqaYCVTHPzk`
+- parameters `"2026-12-27 00:00:00.000"` → `A8SUZzYZe93Qm4UjYpAcapA6wUm3dbSG75MpyKb8QUG`
 
 **retired**（旧世代のキー・publish していない途中ビルドを含む）:
+v4 初回 EB2 版（全形式受理・敗者ブロック存置、`code hash ec46d97107b7f325ece96eedd07a9001cfe0f966bf358c5035ae182350fe2cad`、
+例 `9CuQuBYan5reLycoUwtyGPH8qV4yGMrMvJocn125GWae` / `6BcKxCLSPnLiQ7ouGiWe8ZvSokJN2Cwd3hTiZjz3pinu` /
+`4mtZALbmindBfpEF4vpNZdbrM3bmBuQrfL9kQLEpnZY8`）、
+v4 不変論理ID 化・ラベル厳密検証前 EB2 版（`code hash 0bf8c045377480667ae0772afce3f16ed2f03639275a0b81b62d2b2ea0938e2d`、
+例 `AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7` / `64FaFRXQAL1kxPFhZdTpLNAL26bEKTxgzCUey9BJ88dV` /
+`3Hx5zi9gUpmDYEqLcHEac7oT8NEqVaEJP69Pic7S8XY9`）、
 `purge` 追加前 EB2 版（`code hash bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba`、
 例 `E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8` / `Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm` /
 `HgRqCAkAV3iXC1QJyq9PuJ16dDWCTtzzwNjd5ppFe8jy`）、
@@ -164,14 +232,17 @@ EB1 圧縮前のチャンクラベル版（`code hash a2ef55950eeaded865018cdb6b
 ## ピン留めしている箇所
 
 この crate だけでは完結しない。新しいチャンク契約へ切り替える際は、関連する
-ピン留め・呼び出し側を**同時に**更新する（以下の各項目は今回の purge 対応で更新済み）:
+ピン留め・呼び出し側を**同時に**更新する（以下の各項目は今回の v4 対応で更新済み）:
 
 1. `crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm` — この WASM 自体（更新済み）
 2. `src-tauri/src/freenet_node.rs` — タイムライン契約 id（`TIMELINE_CONTRACT_ID` 等）
 3. 同上 — テストのピン留め値
-4. `apps/web/src/features/timeline/freenet-timeline.ts` — 契約 id 定数・レコード形式・EB2 delta エンコード（`freenet_timeline_delta_encode`）
-5. `apps/web/tests/freenet-timeline.test.ts` — 期待値
-6. `docs/FREENET_SOCIAL_TIMELINE.md` — 契約仕様の該当節
+4. `src-tauri/src/freenet_identity.rs` — `canonical_record_id` は v4 で
+   `(kind, author, message, created_at, parent)` の 5 引数に変更。
+   `TimelineRecord` に `comments_enabled` / `extra` が追加された。
+5. `apps/web/src/features/timeline/freenet-timeline.ts` — 契約 id 定数・レコード形式・v4 id/署名 payload・EB2 delta エンコード（`freenet_timeline_delta_encode`）
+6. `apps/web/tests/freenet-timeline.test.ts` — 期待値
+7. `docs/FREENET_SOCIAL_TIMELINE.md` — 契約仕様の該当節
 
 ## 再ビルド手順（`crates/entei-freenet-contract/src/lib.rs` を変更したら必須）
 
