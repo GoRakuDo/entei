@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import TimelineFeed from '@/components/home/TimelineFeed';
 import {
+  markLocalProfileSynced,
   readLocalProfile,
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
@@ -195,8 +196,8 @@ describe('TimelineFeed — author display resolves the account profile', () => {
   it('does not repeat the @handle on the name line when an own post has no fetched profile', async () => {
     setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
     // Wire echo of our own post (signed authorName is the handle) and no profile
-    // resolved yet: the name line must be the bare username, not `@handle`
-    // duplicated above the `@handle` meta line.
+    // resolved yet: the local profile (SSOT) fills name + @UID immediately so
+    // the name line is the display name and never duplicates `@handle`.
     storePost({
       authorId: SELF,
       authorName: '@yosiakefas',
@@ -211,16 +212,18 @@ describe('TimelineFeed — author display resolves the account profile', () => {
       const row = rowFor('自分の投稿');
       expect(
         row.querySelector('.entei-timeline-author-name')?.textContent,
-      ).toBe('yosiakefas');
+      ).toBe('Yoshia Kefasu');
       expect(
         row.querySelector('.entei-timeline-author-handle')?.textContent,
-      ).toBe('@yosiakefas');
+      ).toBe('@yoshia_kefasu');
       expect(row.textContent).not.toContain('@@');
     });
   });
 
   it('shows the own display name and handle without duplication when the profile is unresolved', async () => {
     setLocalProfileNameAndUsername('Yoshia Kefasu', 'yoshia_kefasu');
+    // Own post signed with an older handle: with no fetched contract profile,
+    // the latest local profile (SSOT) wins immediately.
     storePost({
       authorId: SELF,
       authorName: 'Yoshia Kefasu',
@@ -238,7 +241,7 @@ describe('TimelineFeed — author display resolves the account profile', () => {
       ).toBe('Yoshia Kefasu');
       expect(
         row.querySelector('.entei-timeline-author-handle')?.textContent,
-      ).toBe('@yosiakefas');
+      ).toBe('@yoshia_kefasu');
     });
   });
 
@@ -289,6 +292,98 @@ describe('TimelineFeed — author display resolves the account profile', () => {
       const row = rowFor('プロフィール未取得の投稿');
       expect(row.textContent).toContain('@yosiakefas');
       expect(row.textContent).not.toContain('Kitsune');
+    });
+  });
+
+  it('prefers the fetched Freenet profile contract over a clean local profile (cross-device UID)', async () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'old_local_uid');
+    const current = readLocalProfile();
+    markLocalProfileSynced({
+      name: current.name,
+      username: current.username,
+      bio: current.bio,
+      avatar: current.avatar,
+    });
+    profileRuntime.loadFeedProfiles.mockImplementation(
+      async (authorIds: readonly string[]) =>
+        new Map(
+          authorIds.map((id: string) => [
+            id,
+            { name: 'Yoshia Kefasu', handle: '@device_a_uid' },
+          ]),
+        ),
+    );
+    storePost({ authorId: SELF, authorHandle: '@old_local_uid' });
+
+    render(<TimelineFeed />);
+    await screen.findByText('過去の投稿');
+    await waitFor(() => {
+      expect(rowFor('過去の投稿').textContent).toContain('@device_a_uid');
+    });
+  });
+
+  it('lets an unpublished local edit override the fetched contract (dirty)', async () => {
+    profileRuntime.loadFeedProfiles.mockImplementation(
+      async (authorIds: readonly string[]) =>
+        new Map(
+          authorIds.map((id: string) => [
+            id,
+            { name: 'Yoshia Kefasu', handle: '@device_a_uid' },
+          ]),
+        ),
+    );
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'fresh_local_uid');
+    storePost({ authorId: SELF, authorHandle: '@device_a_uid' });
+
+    render(<TimelineFeed />);
+    await screen.findByText('過去の投稿');
+    await waitFor(() => {
+      expect(rowFor('過去の投稿').textContent).toContain('@fresh_local_uid');
+    });
+  });
+
+  it('does not treat a legitimate @kitsuneacademy handle as a placeholder', async () => {
+    setLocalProfileNameAndUsername('Kitsune Academy', 'kitsuneacademy');
+    storePost({ authorId: SELF, authorHandle: '@old_handle' });
+
+    render(<TimelineFeed />);
+    await screen.findByText('過去の投稿');
+    await waitFor(() => {
+      const row = rowFor('過去の投稿');
+      expect(row.textContent).toContain('Kitsune Academy');
+      expect(row.textContent).toContain('@kitsuneacademy');
+    });
+  });
+
+  it('falls back to the local profile when the fetched contract entry normalizes to empty', async () => {
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yosiakefas');
+    const current = readLocalProfile();
+    markLocalProfileSynced({
+      name: current.name,
+      username: current.username,
+      bio: current.bio,
+      avatar: current.avatar,
+    });
+    // Remote entry exists but carries placeholders only (normalizes to empty).
+    profileRuntime.loadFeedProfiles.mockImplementation(
+      async (authorIds: readonly string[]) =>
+        new Map(
+          authorIds.map((id: string) => [
+            id,
+            { name: 'Kitsune-LJSV', handle: '@kitsune_ljsv' },
+          ]),
+        ),
+    );
+    storePost({ authorId: SELF, authorHandle: '@kitsune_ljsv' });
+
+    render(<TimelineFeed />);
+    await screen.findByText('過去の投稿');
+    await waitFor(() => {
+      const row = rowFor('過去の投稿');
+      expect(row.textContent).toContain('Yoshia Kefasu');
+      expect(row.textContent).toContain('@yosiakefas');
+      expect(row.textContent).not.toContain('Kitsune');
+      expect(row.textContent).not.toContain('kitsune_ljsv');
     });
   });
 });

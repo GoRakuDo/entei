@@ -2191,6 +2191,201 @@ describe('Wave 2B-1 regressions', () => {
   });
 });
 
+describe('FreenetTimelineClient — progressive read + startup speed', () => {
+  const NOW = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const TODAY = '2026-12-26';
+
+  type GetGate = { release: () => void; promise: Promise<void> };
+  function makeGatedClient(options: {
+    todayRecords: FreenetTimelineRecord[];
+    invalidDay?: string;
+    gateNonToday: boolean;
+  }) {
+    const resolver: TimelineContractResolver = {
+      async boardContractId(day) {
+        return fakeInstanceId(`board:${day}`);
+      },
+      async chunkContractId(label) {
+        return fakeInstanceId(`chunk:${label}`);
+      },
+    };
+    const todayLabel = `${TODAY} 00:00:00.000`;
+    const getsByTarget = new Map<string, number>();
+    let gate: GetGate | null = null;
+    if (options.gateNonToday) {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      gate = { release, promise };
+    }
+    const keyKind = new Map<string, { kind: 'board' | 'chunk'; id: string }>();
+    const register = (kind: 'board' | 'chunk', id: string) => {
+      keyKind.set(hexKey(ContractKey.fromInstanceId(fakeInstanceId(`${kind}:${id}`))), {
+        kind,
+        id,
+      });
+    };
+    register('board', TODAY);
+    register('chunk', todayLabel);
+    for (const day of recentUtcDays(NOW, FREENET_TIMELINE_DEFAULT_RECENT_DAYS)) {
+      register('board', day);
+    }
+    if (options.invalidDay !== undefined) register('board', options.invalidDay);
+    const connection: FreenetConnection = {
+      async get(req: GetRequest) {
+        const target = keyKind.get(
+          hexKey((req as unknown as { key: ContractKey }).key),
+        );
+        if (!target) throw new Error('not found');
+        const targetKey = `${target.kind}:${target.id}`;
+        getsByTarget.set(targetKey, (getsByTarget.get(targetKey) ?? 0) + 1);
+        if (target.kind === 'board') {
+          if (target.id === TODAY) {
+            return { state: encode({ chunks: [todayLabel] }) } as never;
+          }
+          if (target.id === options.invalidDay) {
+            return { state: encode({ chunks: ['not-a-chunk-label'] }) } as never;
+          }
+          if (gate !== null) await gate.promise;
+          throw new Error('Contract not found');
+        }
+        if (target.id === todayLabel) {
+          return {
+            state: encode({ schema_version: 1, records: options.todayRecords }),
+          } as never;
+        }
+        throw new Error('Contract not found');
+      },
+      async subscribe() {
+        return undefined as never;
+      },
+      async update() {
+        return undefined as never;
+      },
+      async disconnect() {},
+    } as FreenetConnection;
+    const client = new FreenetTimelineClient({
+      createConnection: (_url, handler) => {
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+    });
+    return {
+      client,
+      getsByTarget,
+      releaseGate: () => gate?.release(),
+    };
+  }
+
+  it('emits the first valid day before the remaining 7 days finish (progressive)', async () => {
+    const { client, releaseGate } = makeGatedClient({
+      todayRecords: [record({ id: ID('a'), created_at: NOW - 1_000 })],
+      invalidDay: '2026-12-25',
+      gateNonToday: true,
+    });
+    await client.connect();
+    const emitted: Array<readonly FreenetTimelineRecord[]> = [];
+    // Attach the live listener the same way subscribe does internally.
+    (client as unknown as {
+      listener: (records: readonly FreenetTimelineRecord[]) => void;
+    }).listener = (records) => emitted.push(records);
+    const pending = client.loadFullStateDetailed();
+    // Wait for the first progressive emission while other days are still gated.
+    for (let i = 0; i < 100 && emitted.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(emitted.length).toBeGreaterThan(0);
+    expect(emitted[0]?.map((r) => r.id)).toEqual([ID('a')]);
+    // Every progressive emission is non-empty (a failed read never wipes).
+    for (const snapshot of emitted) expect(snapshot.length).toBeGreaterThan(0);
+    releaseGate();
+    const result = await pending;
+    expect(result.kind).toBe('ok');
+    expect(result.state.records.map((r) => r.id)).toEqual([ID('a')]);
+  });
+
+  it('fails closed on a per-GET timeout (error, never empty) and dedupes same-key in-flight GETs', async () => {
+    const resolver: TimelineContractResolver = {
+      async boardContractId(day) {
+        return fakeInstanceId(`board:${day}`);
+      },
+      async chunkContractId(label) {
+        return fakeInstanceId(`chunk:${label}`);
+      },
+    };
+    let getCalls = 0;
+    const connection: FreenetConnection = {
+      async get() {
+        getCalls += 1;
+        // Never resolves: only the per-GET timeout can finish the read.
+        return await new Promise<never>(() => undefined);
+      },
+      async subscribe() {
+        return undefined as never;
+      },
+      async update() {
+        return undefined as never;
+      },
+      async disconnect() {},
+    } as FreenetConnection;
+    const client = new FreenetTimelineClient({
+      createConnection: (_url, handler) => {
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+      recentDays: 1,
+      getTimeoutMs: 15,
+    });
+    await client.connect();
+    const startedAt = Date.now();
+    const result = await client.loadFullStateDetailed();
+    // A timeout is an error, never a fake "empty" result.
+    expect(result.kind).toBe('error');
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+
+    // Same contract key shares ONE in-flight GET (no retry race after timeout).
+    getCalls = 0;
+    const [a, b] = await Promise.all([
+      client.getContractRawState(fakeInstanceId('raw-timeout-key')),
+      client.getContractRawState(fakeInstanceId('raw-timeout-key')),
+    ]);
+    expect(a.kind).toBe('error');
+    expect(b.kind).toBe('error');
+    expect(getCalls).toBe(1);
+  });
+
+  it('emits published records immediately without a full-window re-read', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const { client, events } = makeHarness({
+      now: NOW,
+      boards: new Map([[day, { chunks: [label] }]]),
+      chunks: new Map([[label, []]]),
+    });
+    await client.connect();
+    const emitted: Array<readonly FreenetTimelineRecord[]> = [];
+    (client as unknown as {
+      listener: (records: readonly FreenetTimelineRecord[]) => void;
+    }).listener = (records) => emitted.push(records);
+    events.length = 0;
+    const published = await client.publishRecord(
+      record({ id: ID('e'), created_at: NOW }),
+    );
+    expect(isPublished(published)).toBe(true);
+    expect(emitted.at(-1)?.map((r) => r.id)).toEqual([ID('e')]);
+    expect(client.getKnownRecords().map((r) => r.id)).toEqual([ID('e')]);
+    // No full-window board re-read was issued by publishing.
+    expect(
+      events.filter((event) => event.startsWith('board-get:')),
+    ).toHaveLength(1);
+  });
+});
+
 function memoryStorage() {
   const map = new Map<string, string>();
   return {

@@ -18,6 +18,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import TimelineFeed from '@/components/home/TimelineFeed';
+import { setLocalProfileNameAndUsername } from '@/features/player/profile/profile-store';
 import {
   FREENET_OWNER_AUTHOR_ID,
   FreenetTimelineClient,
@@ -302,6 +303,8 @@ beforeEach(() => {
       fake.published.push(record);
       fake.publishedDays.push(day);
       fake.currentRecords = [...fake.currentRecords, record];
+      // Mirror the real client: publishRecordToDay merges + emits the record.
+      fake.listener?.([...fake.currentRecords]);
       return true;
     },
   );
@@ -708,5 +711,93 @@ describe('TimelineFeed retired migration across the 7-day window (readExistingDa
     expect(done.reSigned).toBe(1);
     expect(done.lostOtherAuthors).toBe(0);
     expect(done.failed).toBe(0);
+  });
+});
+
+describe('TimelineFeed startup priority + own profile SSOT', () => {
+  it('does not start the retired migration until the first live timeline read settles', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW);
+    fake.peersJoined = true;
+    let releaseSubscribe!: (ok: boolean) => void;
+    let captured: ((records: readonly FreenetTimelineRecord[]) => void) | null =
+      null;
+    vi.spyOn(FreenetTimelineClient.prototype, 'subscribe').mockImplementation(
+      async function (this: FreenetTimelineClient, listener) {
+        captured = listener as typeof captured;
+        return await new Promise<boolean>((resolve) => {
+          releaseSubscribe = resolve;
+        });
+      },
+    );
+    render(<TimelineFeed />);
+    await waitFor(() => expect(captured).not.toBeNull());
+
+    // Live records paint while the retired sweep has not started at all.
+    await act(async () => {
+      captured?.([oldRetiredRecord()]);
+    });
+    expect(await screen.findAllByText(RESTORED_MESSAGE)).toHaveLength(1);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(
+      ipc.calls.some(
+        (call) => call.command === 'freenet_retired_timeline_contract_ids',
+      ),
+    ).toBe(false);
+    expect(fake.readIds).toEqual([]);
+    expect(fake.fetchCalls).toBe(0);
+
+    // Only after the live first read settles does the retired migration run.
+    await act(async () => {
+      releaseSubscribe(true);
+    });
+    await waitFor(() => {
+      expect(
+        ipc.calls.some(
+          (call) => call.command === 'freenet_retired_timeline_contract_ids',
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it('renders own past posts with the latest local profile (never a Kitsune alias) and follows UID edits', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW);
+    fake.peersJoined = true;
+    setLocalProfileNameAndUsername('Yoshia Kefasu', 'yosiakefas');
+    const OLD_MESSAGE = 'posta lama dengan nama kitsune';
+    render(<TimelineFeed />);
+    await waitFor(() => expect(fake.listener).not.toBeNull());
+
+    // Remote record signed with the stale Kitsune alias and no contract profile.
+    await act(async () => {
+      fake.listener?.([
+        oldRetiredRecord({
+          id: 'a'.repeat(64),
+          name: 'Kitsune-LJSV',
+          handle: '@kitsune_ljsv',
+          message: OLD_MESSAGE,
+          created_at: FIXED_NOW - 5_000,
+        }),
+      ]);
+    });
+    const message = await screen.findByText(OLD_MESSAGE);
+    const row = message.closest('li');
+    expect(row).not.toBeNull();
+    await waitFor(() => {
+      expect(row?.textContent).toContain('Yoshia Kefasu');
+      expect(row?.textContent).toContain('@yosiakefas');
+      expect(row?.textContent).not.toContain('Kitsune');
+      expect(row?.textContent).not.toContain('kitsune_ljsv');
+    });
+
+    // Editing the UID updates every past own post immediately.
+    await act(async () => {
+      setLocalProfileNameAndUsername('Yoshia Kefasu', 'new_uid');
+    });
+    await waitFor(() => {
+      expect(row?.textContent).toContain('@new_uid');
+      expect(row?.textContent).not.toContain('@yosiakefas');
+    });
   });
 });

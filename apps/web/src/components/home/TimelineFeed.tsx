@@ -77,6 +77,7 @@ import {
   PROFILE_CHANGED_EVENT,
   bindLocalProfileAuthor,
   deriveAutoProfileUsername,
+  hasUnpublishedLocalProfileChanges,
   isPlaceholderProfileName,
   loadLocalProfile,
   readLocalProfile,
@@ -173,6 +174,7 @@ import {
 } from '@/features/onboarding/first-run';
 import {
   filterDormantAuthors,
+  normalizeProfileDisplay,
   postDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/freenet-profile';
@@ -594,7 +596,10 @@ export default function TimelineFeed({
   // cache already holds posts we show them at once — no skeleton, no waiting
   // on the network.
   const firstLoadPending =
-    !localLoaded || (localPosts.length === 0 && !remoteFirstReadSettled);
+    !localLoaded ||
+    (localPosts.length === 0 &&
+      remoteRecords.length === 0 &&
+      !remoteFirstReadSettled);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Freenet session for this mount. `null` until the first connect resolves,
@@ -788,7 +793,6 @@ export default function TimelineFeed({
         // budget, and this is a fresh chance to run the retired migration.
         retiredMigrationAttemptsRef.current = 0;
         retiredMigrationExhaustedRef.current = false;
-        startMigrationRef.current?.();
       }
       try {
         const canonicalMap = await loadCanonicalIdMap();
@@ -1252,6 +1256,11 @@ export default function TimelineFeed({
                 decodeRetiredTimelineStateBytes(bytes),
               isRecordValid: (record) => verifyFreenetTimelineRecord(record),
               readExistingRecords: async () => {
+                // Reuse the live client's already-read records: the startup
+                // read already fetched the current window, so no duplicate
+                // 8-day GET is needed (falls back to the shared in-flight read).
+                const known = live.getKnownRecords();
+                if (known.length > 0) return known;
                 const current = await live.loadFullStateDetailed();
                 if (current.kind === 'ok' || current.kind === 'empty') {
                   return current.state.records;
@@ -1313,11 +1322,9 @@ export default function TimelineFeed({
               // any future (reconnect / explicit refresh) migration chain.
               retiredMigrationAttemptsRef.current = 0;
               retiredMigrationExhaustedRef.current = false;
-              if (retired.republishedVerbatim + retired.reSigned > 0) {
-                // Recovered records now live in the current contract: re-read
-                // so the feed shows them without waiting for the next poll.
-                void live.refresh();
-              }
+              // Recovered records are emitted by `publishRecordNow` itself
+              // (publishRecordToDay merges + emits), so no full-window re-read
+              // (8 days, ~8 s) is needed here.
             });
           });
         } finally {
@@ -1336,7 +1343,6 @@ export default function TimelineFeed({
         setFreenetOnline(status === 'online');
         if (status === 'online') {
           setRemoteLoadFailed(false);
-          startLocalPostMigration();
         }
       },
       // Durable queue: a post made while the timeline client is offline (or
@@ -1370,6 +1376,9 @@ export default function TimelineFeed({
         if (disposed) return;
         setRemoteLoadFailed(!connected);
         setRemoteFirstReadSettled(true);
+        // The live feed's first read is done: only now run the migration
+        // (its retired sweep must never compete with the startup fetch).
+        if (connected) startLocalPostMigration();
       });
     return () => {
       disposed = true;
@@ -1677,11 +1686,35 @@ export default function TimelineFeed({
     },
     [derivedLikeState, likeOverride],
   );
+  // Own account display follows the local profile immediately, exactly like
+  // the own avatar path (`resolvePostAvatar`): even while the Freenet profile
+  // contract is still loading / null / retired_invalid, every own post and
+  // reply renders the latest local name + @UID (never a stale placeholder).
+  const effectiveProfiles = useMemo<Map<string, ProfileDisplay>>(() => {
+    const selfId = author?.authorId;
+    if (author === null || selfId === undefined) return profiles;
+    // Cross-device rule: a fetched Freenet profile contract wins when local is
+    // clean (not dirty) AND that entry actually carries a display value.
+    if (!hasUnpublishedLocalProfileChanges()) {
+      const remote = profiles.get(selfId);
+      if (remote !== undefined) {
+        const display = normalizeProfileDisplay(remote.name, remote.handle);
+        if (display.name.length > 0 || display.handle.length > 0) {
+          return profiles;
+        }
+      }
+    }
+    const local = normalizeProfileDisplay(author.name, author.handle);
+    if (local.name.length === 0 && local.handle.length === 0) return profiles;
+    const next = new Map(profiles);
+    next.set(selfId, local);
+    return next;
+  }, [profiles, author, profileRevision]);
   // The thread header's author block, resolved once per render (the same rule
   // as a feed row: the fetched profile wins, the signed `handle` is the
   // fallback).
   const selectedPostDisplay =
-    selectedPost === null ? null : postDisplay(selectedPost, profiles);
+    selectedPost === null ? null : postDisplay(selectedPost, effectiveProfiles);
   const canReply = clampTimelineComment(replyDraft).length > 0;
   const isDetail = selectedPost !== null;
   // Comments are open by default and closed only when a post explicitly
@@ -3092,7 +3125,7 @@ export default function TimelineFeed({
                     authorName: comment.author.name,
                     authorHandle: comment.author.handle,
                   },
-                  profiles,
+                  effectiveProfiles,
                 );
                 return (
                   <li className="entei-timeline-comment" key={comment.id}>
@@ -3300,7 +3333,7 @@ export default function TimelineFeed({
               // Resolved once per row: the current profile wins (our own local
               // profile first, then the fetched/cached one), the signed `handle`
               // is the fallback (docs §10.5).
-              const authorDisplay = postDisplay(post, profiles);
+              const authorDisplay = postDisplay(post, effectiveProfiles);
               // Computed once per post: the label feeds both the aria-label
               // and the badge below. Replies (local + Freenet `parent` posts)
               // share the detail thread's derivation so every device agrees.

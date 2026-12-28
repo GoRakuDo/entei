@@ -111,6 +111,22 @@ export const FREENET_TIMELINE_DEFAULT_RECENT_DAYS = 7;
 /** Reconciliation cadence for the re-GET fallback. */
 export const FREENET_TIMELINE_REFRESH_MS = 60_000;
 
+/**
+ * Upper bound for ONE contract GET before that read fails closed.
+ * The stdlib socket has its own 30 s timeout; waiting that long on an empty
+ * Board stalls the whole startup read. A timeout is an ERROR (never `empty`),
+ * so previously known records are retained and `partial: true` is reported.
+ */
+export const FREENET_TIMELINE_GET_TIMEOUT_MS = 6_000;
+
+/**
+ * Parallel day pipelines per full read. `FreenetWsApi` matches GET responses
+ * by contract instance key (`pendingGets` keyed by instance id), so reads of
+ * DIFFERENT days' Boards/chunks can be in flight together; the same-key chain
+ * (Board → its chunks) stays sequential per day.
+ */
+const FREENET_TIMELINE_READ_CONCURRENCY = 3;
+
 /** First reconnect delay (1 s), doubling per failed attempt. */
 export const FREENET_TIMELINE_RECONNECT_BASE_MS = 1_000;
 
@@ -2495,6 +2511,8 @@ export interface FreenetTimelineClientOptions {
   encodeDeltaBytes?: (
     records: readonly FreenetTimelineRecord[],
   ) => Promise<number[] | Uint8Array | null>;
+  /** Per-contract GET timeout (ms); defaults to `FREENET_TIMELINE_GET_TIMEOUT_MS`. */
+  getTimeoutMs?: number;
 }
 
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
@@ -2559,6 +2577,12 @@ export class FreenetTimelineClient {
   private readonly onStatus: ((status: FreenetConnectionStatus) => void) | null;
   private readonly pendingStore: FreenetPendingStore | null;
   private readonly onPublish: ((outcome: FreenetPublishOutcome) => void) | null;
+  private readonly getTimeoutMs: number;
+  /** Shared in-flight full-window read so concurrent callers never double-GET. */
+  private recentReadInFlight: Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    state: FreenetTimelineState;
+  }> | null = null;
   private pendingPublishes: PendingPublishEntry[] = [];
   private api: FreenetConnection | null = null;
   private pendingSocket: FreenetConnection | null = null;
@@ -2567,7 +2591,9 @@ export class FreenetTimelineClient {
   private settleOpen: ((opened: boolean) => void) | null = null;
   private connectPromise: Promise<boolean> | null = null;
   private subscribing: Promise<boolean> | null = null;
-  private getQueue: Promise<unknown> = Promise.resolve();
+  private subscribeQueue: Promise<unknown> = Promise.resolve();
+  /** In-flight GET per contract key (dedupes retries after a timeout). */
+  private readonly inFlightGets = new Map<string, Promise<{ state: number[] }>>();
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeListeners: Array<() => void> = [];
@@ -2605,6 +2631,7 @@ export class FreenetTimelineClient {
     this.onStatus = options.onStatus ?? null;
     this.pendingStore = options.pendingStore ?? null;
     this.onPublish = options.onPublish ?? null;
+    this.getTimeoutMs = options.getTimeoutMs ?? FREENET_TIMELINE_GET_TIMEOUT_MS;
     this.pendingPublishes = this.dedupePending(this.pendingStore?.load() ?? []);
   }
 
@@ -3047,19 +3074,46 @@ export class FreenetTimelineClient {
   private enqueueGet(key: ContractKey): Promise<{ state: number[] }> {
     const api = this.api;
     if (api === null) return Promise.reject(new Error('offline'));
-    const run = this.getQueue.then(() => api.get(new GetRequest(key, false)));
-    this.getQueue = run.then(
-      () => undefined,
-      () => undefined,
-    );
+    // FreenetWsApi resolves GET responses by contract instance key, so
+    // concurrent reads of different contracts are safe (and parallel day
+    // reads depend on it). Same-key callers share ONE in-flight request, so a
+    // retry after a 6 s timeout never races a stale response.
+    const keyHex = keyBytesToHex(key);
+    if (keyHex !== null) {
+      const existing = this.inFlightGets.get(keyHex);
+      if (existing !== undefined) return existing;
+    }
+    const run = api.get(new GetRequest(key, false));
+    if (keyHex !== null) {
+      this.inFlightGets.set(keyHex, run);
+      const clear = () => {
+        if (this.inFlightGets.get(keyHex) === run) this.inFlightGets.delete(keyHex);
+      };
+      void run.then(clear, clear);
+    }
     return run;
+  }
+
+  /** Bounded wait for one GET; a timeout rejects (fail-closed, never empty). */
+  private async withGetTimeout<T>(promise: Promise<T>): Promise<T> {
+    const timeoutMs = this.getTimeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<T>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('get timeout')), timeoutMs);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   private enqueueSubscribe(key: ContractKey): Promise<unknown> {
     const api = this.api;
     if (api === null) return Promise.reject(new Error('offline'));
-    const run = this.getQueue.then(() => api.subscribe(new SubscribeRequest(key, [])));
-    this.getQueue = run.then(
+    const run = this.subscribeQueue.then(() => api.subscribe(new SubscribeRequest(key, [])));
+    this.subscribeQueue = run.then(
       () => undefined,
       () => undefined,
     );
@@ -3079,7 +3133,7 @@ export class FreenetTimelineClient {
     if (key === null) return { kind: 'error', reason: 'invalid contract id' };
     let state: number[];
     try {
-      const response = await this.enqueueGet(key);
+      const response = await this.withGetTimeout(this.enqueueGet(key));
       state = response.state;
     } catch (error) {
       if (isContractMissingError(error)) return { kind: 'empty' };
@@ -3135,7 +3189,10 @@ export class FreenetTimelineClient {
     return { kind: 'ok', records: parsed.state.records };
   }
 
-  private async readDayIntoKnown(day: string): Promise<{
+  private async readDayIntoKnown(
+    day: string,
+    options: { progressive?: boolean } = {},
+  ): Promise<{
     kind: 'ok' | 'empty' | 'invalid' | 'error';
     records: FreenetTimelineRecord[];
     chunksRead: number;
@@ -3157,6 +3214,7 @@ export class FreenetTimelineClient {
     let anyError = false;
     let chunksRead = 0;
     const collected: FreenetTimelineRecord[] = [];
+    const progressive = options.progressive === true;
     for (const label of board.chunks) {
       chunksRead += 1;
       const chunk = await this.readChunkDetailed(label);
@@ -3174,6 +3232,13 @@ export class FreenetTimelineClient {
         this.recordChunk.set(record.id, { day, label });
         collected.push(record);
       }
+      // Progressive display: emit the moment the first chunk yields records,
+      // without waiting for the remaining days to finish.
+      if (progressive && collected.length > 0) {
+        this.mergeKnownDay(day, collected);
+        collected.length = 0;
+        this.emit(this.allKnownRecords());
+      }
     }
     const merged = this.mergeKnownDay(day, collected);
     if (merged.length > 0) {
@@ -3184,22 +3249,59 @@ export class FreenetTimelineClient {
     return { kind: 'empty', records: [], chunksRead };
   }
 
-  private async readRecentStateDetailed(): Promise<{
+  private async readRecentStateDetailed(options: { force?: boolean } = {}): Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    state: FreenetTimelineState;
+  }> {
+    const force = options.force === true;
+    if (!force && this.recentReadInFlight !== null) return this.recentReadInFlight;
+    const run = this.readRecentStateDetailedInternal();
+    if (force) return run;
+    const tracked = run.finally(() => {
+      if (this.recentReadInFlight === tracked) this.recentReadInFlight = null;
+    });
+    this.recentReadInFlight = tracked;
+    return tracked;
+  }
+
+  private async readRecentStateDetailedInternal(): Promise<{
     kind: 'ok' | 'empty' | 'invalid' | 'error';
     state: FreenetTimelineState;
   }> {
     if (!this.isConnected) return { kind: 'error', state: EMPTY_STATE() };
     const startedAt = Date.now();
     const days = recentUtcDays(this.now(), this.recentDays);
-    let anyOk = false;
     let anyInvalid = false;
     let anyError = false;
     let chunksRead = 0;
-    for (const day of days) {
-      const dayResult = await this.readDayIntoKnown(day);
+    const results: Array<{
+      kind: 'ok' | 'empty' | 'invalid' | 'error';
+      records: FreenetTimelineRecord[];
+      chunksRead: number;
+    }> = new Array(days.length);
+    let cursor = 0;
+    const workerCount = Math.min(FREENET_TIMELINE_READ_CONCURRENCY, days.length);
+    const workers: Array<Promise<void>> = [];
+    for (let i = 0; i < workerCount; i += 1) {
+      workers.push(
+        (async () => {
+          while (cursor < days.length) {
+            const index = cursor;
+            cursor += 1;
+            const day = days[index];
+            if (day === undefined) continue;
+            results[index] = await this.readDayIntoKnown(day, {
+              progressive: true,
+            });
+          }
+        })(),
+      );
+    }
+    await Promise.all(workers);
+    for (const dayResult of results) {
+      if (dayResult === undefined) continue;
       chunksRead += dayResult.chunksRead;
-      if (dayResult.kind === 'ok' || dayResult.kind === 'empty') anyOk = true;
-      else if (dayResult.kind === 'invalid') anyInvalid = true;
+      if (dayResult.kind === 'invalid') anyInvalid = true;
       else if (dayResult.kind === 'error') anyError = true;
     }
     const records = this.allKnownRecords();
@@ -3220,7 +3322,12 @@ export class FreenetTimelineClient {
     if (records.length > 0) return { kind: 'ok', state };
     if (anyInvalid) return { kind: 'invalid', state: EMPTY_STATE() };
     if (anyError) return { kind: 'error', state: EMPTY_STATE() };
-    return { kind: anyOk ? 'empty' : 'empty', state };
+    return { kind: 'empty', state };
+  }
+
+  /** Records currently known to this client (no network read). */
+  getKnownRecords(): FreenetTimelineRecord[] {
+    return this.allKnownRecords();
   }
 
   /**
@@ -3289,7 +3396,7 @@ export class FreenetTimelineClient {
     const key = this.keyFor(contractId);
     if (key === null) return { kind: 'error', reason: 'invalid contract id' };
     try {
-      const response = await this.enqueueGet(key);
+      const response = await this.withGetTimeout(this.enqueueGet(key));
       return { kind: 'ok', bytes: response.state };
     } catch (error) {
       if (isContractMissingError(error)) return { kind: 'empty' };
@@ -3335,7 +3442,7 @@ export class FreenetTimelineClient {
     }
     await this.flushPending();
     if (this.disposed) return false;
-    const refreshed = await this.readRecentStateDetailed();
+    const refreshed = await this.readRecentStateDetailed({ force: true });
     if (refreshed.kind === 'ok' || refreshed.kind === 'empty') {
       this.emit(refreshed.state.records);
     }
@@ -3758,6 +3865,9 @@ export class FreenetTimelineClient {
     this.readChunkLabels.add(target);
     this.mergeKnownDay(day, [record]);
     void this.subscribeChunkLabel(day, target);
+    // Published records are already in the client's known state: notify the
+    // live listener immediately so callers never need a full-window re-read.
+    this.emit(this.allKnownRecords());
     return { ok: true, day, chunk: target, saved: true };
   }
 
