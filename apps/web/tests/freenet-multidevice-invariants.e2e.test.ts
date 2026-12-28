@@ -22,11 +22,14 @@ import {
   runChaosScan,
   parseCliArgs,
   scanWorldInvariants,
+  COLD_LOAD_BUDGET_MS,
+  scenarioColdCacheFreshFetchBudget,
   scenarioConcurrentChunkRollover,
   scenarioCoreMultiUser,
   scenarioDeleteAndNoResurrection,
   scenarioLikesUniqueness,
   scenarioOfflineUtcBoundaryAndFreshDevice,
+  scenarioProfileChurnAndVersionRollback,
   scenarioPurgeAndMarkerMigration,
   scenarioRealTenMiBCapRollover,
   scenarioRetiredMigrationValidV4,
@@ -261,6 +264,85 @@ describe('intentional rollback resilience (v4.2 → v4.1 → v4.0 → v4.2)', ()
   });
 });
 
+describe('invariant 11: cold-cache fresh fetch × 10s budget × all app versions', () => {
+  it(
+    'boots 18 brand-new devices (2 latency rounds × v4.0/v4.1/v4.2 × A/B/C) and loads every post/comment/like progressively inside the 10s budget',
+    async () => {
+      const result = await scenarioColdCacheFreshFetchBudget();
+      expectClean(result);
+      expect(result.details?.budgetMs).toBe(COLD_LOAD_BUDGET_MS);
+      expect(result.details?.emptyDays).toHaveLength(6);
+      expect(result.details?.expectedPosts).toBe(5);
+      expect(result.details?.expectedReplies).toBe(5);
+      expect(result.details?.expectedLikes).toBe(3);
+      const loads = (result.details?.coldLoads ?? []) as Array<{
+        round: string;
+        device: string;
+        user: string;
+        version: string;
+        elapsedMs: number;
+        simulatedDelayMs: number;
+        maxConcurrentRequests: number;
+        progressive: boolean;
+        emits: number;
+        firstEmitMs: number | null;
+        completionMs: number;
+        firstEmitRecords: number;
+        totalVisible: number;
+        totalRequests: number;
+        completedRequestsAtFirstEmit: number | null;
+        visiblePosts: number;
+        visibleReplies: number;
+        visibleLikes: number;
+      }>;
+      expect(loads).toHaveLength(18);
+      expect(new Set(loads.map((load) => load.version)).size).toBe(3);
+      expect(new Set(loads.map((load) => load.user)).size).toBe(3);
+      expect(new Set(loads.map((load) => load.round))).toEqual(new Set(['lan', 'wan']));
+      for (const load of loads) {
+        expect(load.progressive).toBe(true);
+        expect(load.firstEmitMs).not.toBeNull();
+        expect(Number(load.firstEmitMs)).toBeLessThan(load.completionMs);
+        expect(load.completedRequestsAtFirstEmit).not.toBeNull();
+        expect(Number(load.completedRequestsAtFirstEmit)).toBeLessThan(load.totalRequests);
+        expect(load.emits).toBeGreaterThanOrEqual(2);
+        expect(load.firstEmitRecords).toBeLessThan(load.totalVisible);
+        expect(load.elapsedMs).toBeLessThanOrEqual(COLD_LOAD_BUDGET_MS);
+        expect(load.simulatedDelayMs).toBeLessThanOrEqual(COLD_LOAD_BUDGET_MS);
+        expect(load.maxConcurrentRequests).toBeGreaterThanOrEqual(2);
+        expect(load.visiblePosts).toBe(5);
+        expect(load.visibleReplies).toBe(5);
+        expect(load.visibleLikes).toBe(3);
+      }
+    },
+    30_000,
+  );
+});
+
+describe('invariant 12: mock profile churn × placeholder eradication × version rollback', () => {
+  it(
+    'rotates A/B/C profiles 6 times across v4.2→v4.1→v4.0→v4.2 with zero placeholder leaks, latest-profile convergence and zero duplicate/loss',
+    async () => {
+      const result = await scenarioProfileChurnAndVersionRollback();
+      expectClean(result);
+      expect(result.details?.profileUpdates).toBe(18);
+      expect(result.details?.cycles).toBe(6);
+      expect(result.details?.postIds).toBe(11);
+      expect(result.details?.replyIds).toBe(8);
+      expect(result.details?.likeIds).toBe(3);
+      expect(result.details?.nullContractTolerated).toBe(true);
+      const devices = perDevice(result);
+      expect(Object.keys(devices).sort()).toEqual(['A1', 'A2', 'B1', 'B2', 'C1']);
+      for (const snapshot of Object.values(devices)) {
+        expect(snapshot.posts).toBe(11);
+        expect(snapshot.replies).toBe(8);
+        expect(snapshot.readKind).toBe('ok');
+      }
+    },
+    30_000,
+  );
+});
+
 describe('honest forward-compat / migration gap probes', () => {
   it('reads a higher schema_version chunk forward-compatibly on every app version (rollback resilience)', async () => {
     const gap = await probeFutureSchemaVersion();
@@ -268,6 +350,10 @@ describe('honest forward-compat / migration gap probes', () => {
     expect(gap.detected).toBe(false);
     expect(gap.severity).toBe('info');
     // Structural verdict (no evidence-string parsing).
+    expect(gap.observed.eb2Compressed).toBe(true);
+    expect(gap.observed.blockSchemaVersion).toBe(2);
+    expect(gap.observed.eb2ReadKind).toBe('ok');
+    expect(gap.observed.eb2ReadRecords).toBe(1);
     expect(gap.observed.parseKind).toBe('ok');
     expect(gap.observed.parsedRecords).toBe(1);
     expect(gap.observed.unknownFieldAccepted).toBe(true);
@@ -320,7 +406,7 @@ describe('aggregate runner report', () => {
     expect(report.totalViolations).toBe(0);
     expect(report.ok).toBe(true);
     expect(report.gapsDetected).toBe(0);
-    expect(report.scenarios.length).toBe(10);
+    expect(report.scenarios.length).toBe(12);
     expect(report.chaos.every((entry) => entry.ok)).toBe(true);
     expect(report.gaps.filter((gap) => gap.detected)).toEqual([]);
       expect(report.gaps.map((gap) => gap.id).sort()).toEqual([

@@ -63,6 +63,7 @@ import {
   parseFreenetBoardStateDetailed,
   parseFreenetTimelineRecord,
   parseFreenetTimelineStateDetailed,
+  recentUtcDays,
   publishTimelineDelete,
   publishTimelineLike,
   publishTimelinePost,
@@ -91,6 +92,20 @@ import {
   type MigrateRetiredContractsResult,
   type RetiredStateRead,
 } from '../src/features/timeline/freenet-migration';
+import {
+  FreenetProfileClient,
+  isEmptyFreenetProfileState,
+  isPlaceholderHandle,
+  isPlaceholderName,
+  normalizeProfileDisplay,
+  parseFreenetProfileState,
+  postDisplay,
+  profileDisplayFrom,
+  resolveFeedProfiles,
+  type CachedFreenetProfile,
+  type FreenetProfile,
+  type ProfileDisplay,
+} from '../src/features/timeline/freenet-profile';
 import { utf8Length } from '../src/features/timeline/freenet-limits';
 
 /* ------------------------------------------------------------------------ */
@@ -551,7 +566,12 @@ export function decodeEb2BlocksStrict(
       if (schema !== 1) {
         throw new Error('InvalidDelta: block schema_version must be 1');
       }
-    } else if (typeof schema !== 'number' || !Number.isSafeInteger(schema) || schema < 1) {
+    } else if (
+      schema !== undefined &&
+      (typeof schema !== 'number' || !Number.isSafeInteger(schema) || schema < 1)
+    ) {
+      // Absent schema_version defaults to 1 (Rust `#[serde(default)]`); an
+      // explicit null/0/negative/fractional value stays fail-closed.
       throw new Error('InvalidDelta: block schema_version is invalid');
     }
     if (!Array.isArray(raw.records)) {
@@ -637,8 +657,11 @@ export function encodeEb2DeltaBytes(
 
 /**
  * Native-equivalent stored state decoder (`freenet_timeline_state_decode`):
- * strict EB2/tag-1/schema 1 decode, fold duplicate ids by `freenetRecordWins`,
- * apply delete/purge + newest-first order, return JSON text.
+ * strict EB2/tag-1 block decode with forward-compatible `schema_version >= 1`
+ * (a missing key reads as 1; explicit null/0/negative/fractional rejected — the
+ * current contract still writes/validates schema 1), fold duplicate ids by
+ * `freenetRecordWins`, apply delete/purge + newest-first order, and return
+ * canonical `schema_version: 1` JSON text.
  */
 export function decodeEb2StateToJsonText(
   input: readonly number[] | Uint8Array,
@@ -648,7 +671,11 @@ export function decodeEb2StateToJsonText(
     if (bytes.length === 0 || isLegacyNullState(bytes)) {
       return JSON.stringify({ schema_version: 1, records: [] });
     }
-    const blocks = decodeEb2BlocksStrict(bytes, { requireSchemaOne: true });
+    // Mirrors the host-side READ decoder (`freenet_timeline_state_decode`): it
+    // accepts a forward-compatible `schema_version >= 1` per block and returns
+    // canonical `schema_version: 1` JSON, so an older client can still read a
+    // chunk written by a newer generation.
+    const blocks = decodeEb2BlocksStrict(bytes, { requireSchemaOne: false });
     const records = blocks.flatMap((block) => block.records);
     const merged = mergeTimelineRecords([], records);
     return JSON.stringify({ schema_version: 1, records: merged });
@@ -787,6 +814,16 @@ export class MockNetwork {
   readonly cells = new Map<string, ContractCell>();
   nowMs: number;
   defaultChunkCapBytes: number = FREENET_TIMELINE_MAX_STATE_BYTES;
+  /**
+   * Simulated per-request network latency (cold-cache budget scenario):
+   * - `latencyModelMs` is the REALISTIC LAN/WAN latency each GET/UPDATE pays
+   *   on a real Freenet node; it is accumulated per device as the modeled
+   *   delay sum (budget check).
+   * - `latencyRealMs` is the wall-clock delay actually slept so the mock runs
+   *   in milliseconds while keeping real concurrency/ordering behavior.
+   */
+  latencyModelMs = 0;
+  latencyRealMs = 0;
 
   constructor(nowMs: number) {
     this.nowMs = nowMs;
@@ -1146,6 +1183,15 @@ export class MockDevice {
   client: FreenetTimelineClient;
   lastView: FreenetTimelineRecord[] = [];
   lastReadKind: 'ok' | 'empty' | 'invalid' | 'error' = 'empty';
+  /** Modeled network delay paid by this device's requests (cold-load budget). */
+  simulatedDelayMs = 0;
+  /** Number of GET/UPDATE requests issued through this device's connection. */
+  requestCount = 0;
+  /** Peak number of in-flight requests (parallel day pipeline evidence). */
+  maxConcurrentRequests = 0;
+  /** Requests whose simulated network round-trip has completed so far. */
+  completedRequests = 0;
+  private inFlightRequests = 0;
 
   constructor(network: MockNetwork, options: MockDeviceOptions) {
     this.network = network;
@@ -1211,9 +1257,26 @@ export class MockDevice {
         throw new Error('EmptyRing: peer has not joined the network yet');
       }
     };
+    const simulateLatency = async (): Promise<void> => {
+      this.requestCount += 1;
+      this.simulatedDelayMs += network.latencyModelMs;
+      this.inFlightRequests += 1;
+      if (this.inFlightRequests > this.maxConcurrentRequests) {
+        this.maxConcurrentRequests = this.inFlightRequests;
+      }
+      try {
+        if (network.latencyRealMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, network.latencyRealMs));
+        }
+      } finally {
+        this.inFlightRequests -= 1;
+        this.completedRequests += 1;
+      }
+    };
     return {
       async get(req: GetRequest) {
         assertReachable();
+        await simulateLatency();
         const key = (req as unknown as { key?: ContractKey }).key;
         const hex = contractKeyHex(key);
         const meta = hex === null ? undefined : network.metaByKeyHex.get(hex);
@@ -1228,6 +1291,7 @@ export class MockDevice {
       },
       async update(req: UpdateRequest) {
         assertReachable();
+        await simulateLatency();
         const rawReq = req as unknown as {
           key?: ContractKey;
           updateData?: UpdateData;
@@ -1378,6 +1442,411 @@ export function signRecordFor(
     device.signMode === 'old-id' ? SIGN_DOMAIN_LEGACY : SIGN_DOMAIN_CURRENT;
   record.sig = signatureForDomain(domain, record);
   return record;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Mock profile contracts (real FreenetProfileClient over in-memory network) */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * In-memory profile contracts + a fake Freenet node connection factory that
+ * drives the REAL `FreenetProfileClient` (serialized queue, GET/UPDATE, strict
+ * state decode, publish read-back acceptance).
+ *
+ * Contract-faithful rules:
+ * - a never-published profile contract serves the 4-byte state `"null"`;
+ * - an absent instance is reported as `not found` (treated as unpublished);
+ * - an UPDATE is accepted only when the profile parses via
+ *   `parseFreenetProfileState` and strictly increases `version` (monotonicity),
+ *   and never moves `updated_at` backwards.
+ */
+export class MockProfileNetwork {
+  readonly cells = new Map<string, number[]>();
+  private readonly keyToInstance = new Map<string, string>();
+  private readonly instanceByAuthor = new Map<string, string>();
+
+  registerAuthor(authorId: string, initialBytes?: readonly number[]): string {
+    const existing = this.instanceByAuthor.get(authorId);
+    if (existing !== undefined) return existing;
+    const instanceId = fakeInstanceId(`profile:${authorId}`);
+    this.instanceByAuthor.set(authorId, instanceId);
+    this.keyToInstance.set(instanceKeyHex(instanceId), instanceId);
+    const seed = initialBytes ?? Array.from(textEncoder.encode('null'));
+    this.cells.set(instanceId, [...seed]);
+    return instanceId;
+  }
+
+  instanceFor(authorId: string): string {
+    return this.registerAuthor(authorId);
+  }
+
+  rawBytes(instanceId: string): number[] {
+    return [...(this.cells.get(instanceId) ?? [])];
+  }
+
+  private resolveKey(key: unknown): string | null {
+    const hex = contractKeyHex(key);
+    if (hex === null) return null;
+    return this.keyToInstance.get(hex) ?? null;
+  }
+
+  applyUpdate(instanceId: string, bytes: readonly number[]): void {
+    const incoming = parseFreenetProfileState(bytes);
+    if (incoming === null) {
+      throw new Error('InvalidDelta: invalid profile state');
+    }
+    const current = parseFreenetProfileState(this.cells.get(instanceId));
+    if (current !== null) {
+      if (incoming.version <= current.version) {
+        throw new Error('InvalidDelta: profile version must strictly increase');
+      }
+      if (incoming.updated_at < current.updated_at) {
+        throw new Error('InvalidDelta: profile updated_at cannot move backwards');
+      }
+    }
+    this.cells.set(instanceId, [...bytes]);
+  }
+
+  createClient(): FreenetProfileClient {
+    return new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: (_url, handler) => {
+        handler.onOpen();
+        return {
+          get: async (req: GetRequest) => {
+            const instanceId = this.resolveKey(
+              (req as unknown as { key?: unknown }).key,
+            );
+            if (instanceId === null) throw new Error('Contract not found');
+            const bytes = this.cells.get(instanceId);
+            if (bytes === undefined) throw new Error('Contract not found');
+            return { state: [...bytes] } as never;
+          },
+          update: async (req: UpdateRequest) => {
+            const raw = req as unknown as {
+              key?: unknown;
+              updateData?: UpdateData;
+              data?: UpdateData;
+            };
+            const instanceId = this.resolveKey(raw.key);
+            if (instanceId === null) throw new Error('Contract not found');
+            const data = raw.updateData ?? raw.data;
+            const extracted = data === undefined ? null : extractUpdateBytes(data);
+            if (extracted === null) {
+              throw new Error('InvalidDelta: missing update bytes');
+            }
+            this.applyUpdate(instanceId, extracted.bytes);
+            return { summary: [] } as never;
+          },
+          disconnect: async () => undefined,
+        } as never;
+      },
+    });
+  }
+
+  async readProfile(
+    client: FreenetProfileClient,
+    authorId: string,
+  ): Promise<FreenetProfile | null> {
+    const instanceId = this.registerAuthor(authorId);
+    return client.getProfile(instanceId, authorId);
+  }
+
+  async publishProfile(
+    client: FreenetProfileClient,
+    authorId: string,
+    profile: FreenetProfile,
+  ): Promise<boolean> {
+    const instanceId = this.registerAuthor(authorId);
+    return client.publishProfile(instanceId, profile, authorId);
+  }
+}
+
+/** Build a contract-valid wire profile with a canonical base64 avatar. */
+export function makeMockProfile(
+  user: UserId,
+  version: number,
+  name: string,
+  handle: string,
+  updatedAt: number,
+): FreenetProfile {
+  const persona = USERS[user];
+  const avatar = Buffer.from(`avatar-${user}-v${version}`, 'utf8').toString(
+    'base64',
+  );
+  return {
+    version,
+    handle,
+    display_name: name,
+    bio: `${name} bio v${version}`,
+    avatar,
+    avatar_mime: 'image/webp',
+    updated_at: updatedAt,
+    history: [],
+    pubkey: persona.pubkey,
+    sig: 'bb'.repeat(70),
+  };
+}
+
+/** Latest expected profile for one author, compared across every device. */
+export interface ExpectedProfileTarget {
+  version: number;
+  display: ProfileDisplay;
+  avatar: string;
+}
+
+/** Shared per-device profile client cache used by the verification pass. */
+export interface ProfileVerificationContext {
+  network: MockProfileNetwork;
+  clients: Map<string, FreenetProfileClient>;
+  caches: Map<string, Map<string, CachedFreenetProfile>>;
+}
+
+function ensureProfileClient(
+  context: ProfileVerificationContext,
+  deviceId: string,
+): FreenetProfileClient {
+  let client = context.clients.get(deviceId);
+  if (client === undefined) {
+    client = context.network.createClient();
+    context.clients.set(deviceId, client);
+  }
+  if (!context.caches.has(deviceId)) {
+    context.caches.set(deviceId, new Map());
+  }
+  return client;
+}
+
+/** Broad placeholder matcher (`Kitsune-XXXX`, `@kitsune_xxxx`, `kitsune-ljsv`). */
+export const PLACEHOLDER_LEAK_PATTERN = /kitsune[-_][a-z0-9]{4,}/i;
+
+export function containsPlaceholderLeak(text: string): boolean {
+  return PLACEHOLDER_LEAK_PATTERN.test(text);
+}
+
+/**
+ * Drive the REAL profile read/display path on every device and assert:
+ * - the fetched profile (via `FreenetProfileClient` + `resolveFeedProfiles`) is
+ *   the latest version/name/UID/avatar;
+ * - every post card and comment shows the latest profile name/UID via the real
+ *   `postDisplay(post, profiles)` (2-arg, own profile inside the map);
+ * - no placeholder (`Kitsune-XXXX` / `@kitsune_xxxx`) leaks in any display or
+ *   raw visible record.
+ */
+export async function verifyProfileDisplays(
+  world: InvariantWorld,
+  context: ProfileVerificationContext,
+  expectedByAuthor: ReadonlyMap<string, ExpectedProfileTarget>,
+  options: {
+    deviceIds?: readonly string[];
+    stage: string;
+    /** Skip the raw wire-record placeholder check (pre-repair state only). */
+    allowRawPlaceholderRecords?: boolean;
+  },
+): Promise<Violation[]> {
+  const violations: Violation[] = [];
+  const authorIds = [...expectedByAuthor.keys()];
+  const deviceIds = options.deviceIds ?? world.deviceIds();
+  const add = (
+    invariant: string,
+    device: string,
+    detail: string,
+  ): void => {
+    violations.push({
+      invariant: `${invariant}@${options.stage}`,
+      device,
+      detail,
+    });
+  };
+  for (const deviceId of deviceIds) {
+    const device = world.device(deviceId);
+    if (!device.online || !device.ringReady) continue;
+    const client = ensureProfileClient(context, deviceId);
+    const cache = context.caches.get(deviceId) ?? new Map<string, CachedFreenetProfile>();
+    const fetched = new Map<string, FreenetProfile | null>();
+    const effective = await resolveFeedProfiles(authorIds, {
+      readCache: async (ids) => {
+        const rows: CachedFreenetProfile[] = [];
+        for (const id of ids) {
+          const row = cache.get(id);
+          if (row !== undefined) rows.push(row);
+        }
+        return rows;
+      },
+      contractIdFor: async (authorId) => context.network.instanceFor(authorId),
+      getProfile: async (instanceId, authorId) => {
+        const profile = await client.getProfile(instanceId, authorId);
+        if (authorId !== undefined) fetched.set(authorId, profile);
+        return profile;
+      },
+      storeProfile: (row) => {
+        cache.set(row.authorId, row);
+      },
+      now: () => world.now(),
+      // ttlMs -1 forces a fresh contract GET on every verification pass even
+      // when the clock has not advanced since the cached row was stored.
+      ttlMs: -1,
+    });
+    context.caches.set(deviceId, cache);
+
+    for (const authorId of authorIds) {
+      const expected = expectedByAuthor.get(authorId);
+      if (expected === undefined) continue;
+      const profile = fetched.get(authorId) ?? null;
+      if (profile === null) {
+        add('profile-fetch-null', deviceId, `author ${authorId.slice(0, 8)} profile unreadable`);
+      } else {
+        const display = profileDisplayFrom(profile);
+        if (profile.version !== expected.version) {
+          add(
+            'profile-version-stale',
+            deviceId,
+            `author ${authorId.slice(0, 8)} version ${profile.version} != latest ${expected.version}`,
+          );
+        }
+        if (
+          display.name !== expected.display.name ||
+          display.handle !== expected.display.handle
+        ) {
+          add(
+            'profile-display-stale',
+            deviceId,
+            `author ${authorId.slice(0, 8)} profile screen shows "${display.name}" ${display.handle}, expected "${expected.display.name}" ${expected.display.handle}`,
+          );
+        }
+        if (profile.avatar !== expected.avatar) {
+          add(
+            'profile-avatar-stale',
+            deviceId,
+            `author ${authorId.slice(0, 8)} avatar version mismatch`,
+          );
+        }
+        if (
+          containsPlaceholderLeak(display.name) ||
+          containsPlaceholderLeak(display.handle)
+        ) {
+          add(
+            'placeholder-in-profile-screen',
+            deviceId,
+            `author ${authorId.slice(0, 8)} profile screen leaks placeholder (${display.name} ${display.handle})`,
+          );
+        }
+      }
+      const effectiveDisplay = effective.get(authorId);
+      if (effectiveDisplay === undefined) {
+        add('effective-profile-missing', deviceId, `author ${authorId.slice(0, 8)} missing from effectiveProfiles`);
+      } else {
+        const normalized = normalizeProfileDisplay(
+          effectiveDisplay.name,
+          effectiveDisplay.handle,
+        );
+        if (
+          normalized.name !== expected.display.name ||
+          normalized.handle !== expected.display.handle
+        ) {
+          add(
+            'effective-profile-stale',
+            deviceId,
+            `author ${authorId.slice(0, 8)} effectiveProfiles shows "${normalized.name}" ${normalized.handle}, expected "${expected.display.name}" ${expected.display.handle}`,
+          );
+        }
+      }
+    }
+
+    const visible = device.lastView;
+    const remotePosts = visible
+      .filter((record) => record.kind === 'post')
+      .map(freenetRecordToTimelinePost);
+    const feed = mergeFeedPosts([], remotePosts, {
+      selfAuthorId: device.identity.authorId,
+    });
+    const feedKeys = feed.map((post) =>
+      entryKeyOf('post', post.authorId ?? '', post.createdAt, post.message),
+    );
+    if (new Set(feedKeys).size !== feedKeys.length) {
+      add('feed-duplicate', deviceId, 'mergeFeedPosts produced a duplicate post');
+    }
+    for (const post of feed) {
+      const shown = postDisplay(post, effective);
+      const expected =
+        post.authorId !== undefined ? expectedByAuthor.get(post.authorId) : undefined;
+      if (
+        expected !== undefined &&
+        (shown.name !== expected.display.name ||
+          shown.handle !== expected.display.handle)
+      ) {
+        add(
+          'post-card-stale',
+          deviceId,
+          `post "${post.message.slice(0, 24)}" card shows "${shown.name}" ${shown.handle}, expected "${expected.display.name}" ${expected.display.handle}`,
+        );
+      }
+      if (containsPlaceholderLeak(shown.name) || containsPlaceholderLeak(shown.handle)) {
+        add(
+          'placeholder-in-post-card',
+          deviceId,
+          `post "${post.message.slice(0, 24)}" card leaks placeholder (${shown.name} ${shown.handle})`,
+        );
+      }
+    }
+    const commentsByParent = repliesByParent(visible);
+    for (const [postId, comments] of commentsByParent) {
+      const merged = mergeThreadComments([], comments, {
+        postId,
+        selfAuthorId: device.identity.authorId,
+      });
+      for (const comment of merged) {
+        const shown = postDisplay(
+          {
+            authorId: comment.authorId ?? null,
+            authorName: comment.author.name,
+            authorHandle: comment.author.handle,
+          },
+          effective,
+        );
+        const expected =
+          comment.authorId !== undefined
+            ? expectedByAuthor.get(comment.authorId)
+            : undefined;
+        if (
+          expected !== undefined &&
+          (shown.name !== expected.display.name ||
+            shown.handle !== expected.display.handle)
+        ) {
+          add(
+            'comment-display-stale',
+            deviceId,
+            `comment "${comment.text.slice(0, 24)}" shows "${shown.name}" ${shown.handle}, expected "${expected.display.name}" ${expected.display.handle}`,
+          );
+        }
+        if (
+          containsPlaceholderLeak(shown.name) ||
+          containsPlaceholderLeak(shown.handle)
+        ) {
+          add(
+            'placeholder-in-comment',
+            deviceId,
+            `comment "${comment.text.slice(0, 24)}" leaks placeholder (${shown.name} ${shown.handle})`,
+          );
+        }
+      }
+    }
+    if (options.allowRawPlaceholderRecords === true) continue;
+    for (const record of visible) {
+      if (record.kind !== 'post' && record.kind !== 'reply') continue;
+      if (
+        containsPlaceholderLeak(record.name) ||
+        containsPlaceholderLeak(record.handle)
+      ) {
+        add(
+          'placeholder-in-visible-record',
+          deviceId,
+          `${record.kind} "${record.message.slice(0, 24)}" raw record leaks placeholder (${record.name} ${record.handle})`,
+        );
+      }
+    }
+  }
+  return violations;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1819,7 +2288,7 @@ export async function publishDeleteAs(
   deviceId: string,
   target: FreenetTimelineRecord,
   options: { forceLastChunk?: boolean; createdAt?: number } = {},
-): Promise<FreenetTimelineRecord | null> {
+): Promise<FreenetTimelineRecord> {
   const device = world.device(deviceId);
   const authorized = freenetDeleteIsAuthorized(
     target.author,
@@ -1838,7 +2307,23 @@ export async function publishDeleteAs(
       parent: target.id,
       reply_to_copy: null,
     });
-    await device.client.publishRecord(signed, utcDayLabel(target.created_at));
+    const outcome = await device.client.publishRecord(
+      signed,
+      utcDayLabel(target.created_at),
+    );
+    const delivered =
+      typeof outcome === 'boolean'
+        ? outcome
+        : outcome.published === true || outcome.queued === true;
+    if (!delivered) {
+      throw new Error(
+        `delete failed on ${deviceId}: ${
+          typeof outcome === 'boolean'
+            ? 'publish-failed'
+            : (outcome.reason ?? 'publish-failed')
+        }`,
+      );
+    }
     if (authorized) {
       world.ledger.markDeleted(
         entryKeyOf(target.kind, target.author, target.created_at, target.message),
@@ -1866,7 +2351,13 @@ export async function publishDeleteAs(
         enqueuePendingFreenetRecord(entry.record, entry.day, device.pendingStore),
     },
   );
-  if (result.record !== null && authorized) {
+  if (
+    result.record === null ||
+    (result.published !== true && result.queued !== true)
+  ) {
+    throw new Error(`delete failed on ${deviceId}: ${result.reason ?? 'unknown'}`);
+  }
+  if (authorized) {
     world.ledger.markDeleted(
       entryKeyOf(target.kind, target.author, target.created_at, target.message),
     );
@@ -3044,7 +3535,20 @@ export async function scenarioDeleteAndNoResurrection(): Promise<ScenarioResult>
 
     // Unauthorized delete: B1 tries to delete C1's legit comment. Must be
     // dropped by the real merge authorization rule; nothing vanishes.
-    await publishDeleteAs(world, 'B1', cGood, { createdAt: nowMs + 5000 });
+    const unauthorizedMarker = await publishDeleteAs(world, 'B1', cGood, {
+      createdAt: nowMs + 5000,
+    });
+    if (unauthorizedMarker.kind !== 'delete') {
+      violations.push({
+        invariant: 'delete-unauthorized-marker',
+        detail: 'publishDeleteAs did not return the signed delete marker',
+      });
+    } else if (world.ledger.deleted.size !== 0) {
+      violations.push({
+        invariant: 'delete-unauthorized-ledger',
+        detail: 'unauthorized delete marked the target deleted in the expected ledger',
+      });
+    }
 
     // Owner A deletes ONLY C1's spam comment from a fresh device (no parent
     // chunk map) so the delete marker lands in the last chunk of the day.
@@ -3055,7 +3559,7 @@ export async function scenarioDeleteAndNoResurrection(): Promise<ScenarioResult>
       forceLastChunk: true,
       createdAt: nowMs + 5000,
     });
-    if (deleteMarker === null) {
+    if (deleteMarker.kind !== 'delete') {
       violations.push({
         invariant: 'delete-marker',
         detail: 'owner delete marker was not created',
@@ -3082,6 +3586,17 @@ export async function scenarioDeleteAndNoResurrection(): Promise<ScenarioResult>
     await resyncDevices(world);
     const scan = await scanWorldInvariants(world);
     violations.push(...scan.violations);
+    // The unauthorized marker (returned by publishDeleteAs) must stay dropped
+    // from every device's visible view and never hide its target.
+    for (const snap of scan.snapshots) {
+      if (snap.visible.some((record) => record.id === unauthorizedMarker.id)) {
+        violations.push({
+          invariant: 'delete-unauthorized-visible',
+          device: snap.deviceId,
+          detail: 'unauthorized delete marker is visible after read-time authorization filter',
+        });
+      }
+    }
 
     // Delayed stale-block re-merge: the raw spam record still physically lives
     // in its original chunk (append-only blocks). Re-merging all raw chunk
@@ -3166,7 +3681,7 @@ export async function scenarioPurgeAndMarkerMigration(): Promise<ScenarioResult>
     const deleteMarker = await publishDeleteAs(world, 'A1', cSpam, {
       createdAt: nowMs + 1000,
     });
-    if (deleteMarker === null) {
+    if (deleteMarker.kind !== 'delete') {
       violations.push({
         invariant: 'purge-delete-marker',
         detail: 'owner delete marker was not created',
@@ -4075,6 +4590,991 @@ export async function scenarioRollbackResilience(): Promise<ScenarioResult> {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Scenario 11: cold-cache fresh fetch × 10s budget × all versions           */
+/* ------------------------------------------------------------------------ */
+
+/** Strict per-device load budget (real measured elapsed AND modeled latency). */
+export const COLD_LOAD_BUDGET_MS = 10_000;
+
+/** Count of placeholders (`Kitsune-XXXX` / `@kitsune_xxxx`) anywhere in a view. */
+function countPlaceholderLeaks(
+  records: readonly FreenetTimelineRecord[],
+): number {
+  let leaks = 0;
+  for (const record of records) {
+    if (containsPlaceholderLeak(record.name) || containsPlaceholderLeak(record.handle)) {
+      leaks += 1;
+    }
+  }
+  return leaks;
+}
+
+export async function scenarioColdCacheFreshFetchBudget(): Promise<ScenarioResult> {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const t25 = Date.UTC(2026, 11, 25, 10, 0, 0);
+  const day25 = utcDayLabel(t25);
+  const world = new InvariantWorld(nowMs);
+  const violations: Violation[] = [];
+  const findings: string[] = [];
+  const coldLoads: Array<Record<string, unknown>> = [];
+  try {
+    addStandardDevices(world);
+    for (const user of ['A', 'B', 'C'] as const) {
+      world.setDisplayForUser(user, {
+        name: USERS[user].latestName,
+        handle: USERS[user].latestHandle,
+      });
+    }
+    await connectAll(world);
+
+    // Data across two active days (yesterday + today) from A/B/C, including
+    // v4.2 `extra` records and a real EB2 brotli schema_version 2 chunk.
+    const aPost = await publishPostAs(
+      world,
+      'A1',
+      'cold fetch: A post yesterday (v4.2 extra)',
+      {
+        createdAt: t25,
+        label: 'cold-A-d25',
+        extra: { client_ver: 5, future_flag: true, schema_ver_future: 99 },
+      },
+    );
+    await publishReplyAs(world, 'B1', aPost, 'cold fetch: B reply yesterday', {
+      createdAt: t25 + 5 * 60_000,
+      label: 'cold-B-reply-d25',
+    });
+    await publishLikeAs(world, 'C1', aPost, t25 + 10 * 60_000);
+    const bPost = await publishPostAs(world, 'B1', 'cold fetch: B post today', {
+      createdAt: nowMs,
+      label: 'cold-B-d26',
+    });
+    await publishReplyAs(world, 'A1', bPost, 'cold fetch: A reply today', {
+      createdAt: nowMs + 60_000,
+      label: 'cold-A-reply-d26',
+    });
+    await publishReplyAs(world, 'C1', bPost, 'cold fetch: C reply today (v4.0)', {
+      createdAt: nowMs + 120_000,
+      label: 'cold-C-reply-d26',
+    });
+    await publishLikeAs(world, 'A2', bPost, nowMs + 180_000);
+    const cPost = await publishPostAs(world, 'C1', 'cold fetch: C post today (v4.0)', {
+      createdAt: nowMs + 240_000,
+      label: 'cold-C-d26',
+    });
+    await publishReplyAs(world, 'B2', cPost, 'cold fetch: B2 reply today (v4.2 extra)', {
+      createdAt: nowMs + 300_000,
+      label: 'cold-B2-reply-d26',
+      extra: { client_ver: 5, future_flag: true },
+    });
+    await publishLikeAs(world, 'A1', cPost, nowMs + 360_000);
+    const bExtraPost = await publishPostAs(
+      world,
+      'B2',
+      'cold fetch: B2 v4.2 extra post today',
+      {
+        createdAt: nowMs + 420_000,
+        label: 'cold-B2-extra-d26',
+        extra: { client_ver: 5, future_flag: true, nested: { k: ['v'] } },
+      },
+    );
+    await publishReplyAs(world, 'A1', bExtraPost, 'cold fetch: A1 v4.2 extra reply today', {
+      createdAt: nowMs + 480_000,
+      label: 'cold-A1-extra-reply-d26',
+      extra: { client_ver: 5, future_flag: true },
+    });
+
+    // Real EB2 brotli-compressed chunk whose block envelope is schema_version 2
+    // on yesterday's board, so every cold device version must read it.
+    const b2 = world.device('B2');
+    const schemaV2Extra: Record<string, unknown> = {
+      client_ver: 5,
+      schema_ver_future: 99,
+    };
+    const schemaV2Record = b2.signRecord({
+      kind: 'post',
+      created_at: t25 + 20 * 60_000,
+      name: b2.display.name,
+      handle: b2.display.handle,
+      message: 'cold fetch: schema_version 2 chunk post',
+      parent: null,
+      reply_to_copy: null,
+      extra: schemaV2Extra,
+    });
+    const schemaV2Label = `${day25} 10:20:00.000`;
+    world.network.seedChunkBlocks(
+      'current',
+      schemaV2Label,
+      buildEb2Blocks([schemaV2Record], 2),
+    );
+    world.network.appendBoard('current', day25, [schemaV2Label]);
+    world.ledger.registerPost('cold-B-schema-v2', schemaV2Record, schemaV2Extra);
+
+    // Window topology: 8 days, 6 empty (NotFound) + 2 active.
+    const windowDays = recentUtcDays(nowMs, 7);
+    const emptyDays = windowDays.filter(
+      (day) => world.network.boardChunks('current', day) === null,
+    );
+    if (windowDays.length !== 8) {
+      violations.push({
+        invariant: 'cold-window-size',
+        detail: `read window has ${windowDays.length} days (expected 8)`,
+      });
+    }
+    if (emptyDays.length < 6 || emptyDays.length > 7) {
+      violations.push({
+        invariant: 'cold-window-empty-days',
+        detail: `${emptyDays.length} empty (NotFound) days in the 8-day window (expected 6-7)`,
+      });
+    }
+
+    let expectedPosts = 0;
+    let expectedReplies = 0;
+    for (const [, entry] of world.ledger.activeEntries()) {
+      if (entry.kind === 'post') expectedPosts += 1;
+      else expectedReplies += 1;
+    }
+    let expectedLikes = 0;
+    for (const authors of world.ledger.likes.values()) expectedLikes += authors.size;
+
+    // Two rounds: LAN-ish and WAN-ish modeled latency. Every round boots 9
+    // brand-new devices (3 versions × 3 users) with empty memory/KV/localStorage.
+    const rounds: ReadonlyArray<{ name: string; modelMs: number; realMs: number }> = [
+      { name: 'lan', modelMs: 120, realMs: 5 },
+      { name: 'wan', modelMs: 800, realMs: 25 },
+    ];
+    const versions: readonly VersionTag[] = ['v4.0', 'v4.1', 'v4.2'];
+    const users: readonly UserId[] = ['A', 'B', 'C'];
+    for (const round of rounds) {
+      world.network.latencyModelMs = round.modelMs;
+      world.network.latencyRealMs = round.realMs;
+      const coldIds: string[] = [];
+      const boots: Array<Promise<void>> = [];
+      for (const version of versions) {
+        for (const user of users) {
+          const deviceId = `cold-${round.name}-${version}-${user}`;
+          const device = world.addDevice({ id: deviceId, user, version });
+          coldIds.push(deviceId);
+          if (device.kv.map.size !== 0) {
+            violations.push({
+              invariant: 'cold-cache-kv-not-empty',
+              device: deviceId,
+              detail: `brand-new device KV already holds ${device.kv.map.size} key(s)`,
+            });
+          }
+          if (device.client.getKnownRecords().length !== 0) {
+            violations.push({
+              invariant: 'cold-cache-memory-not-empty',
+              device: deviceId,
+              detail: 'brand-new client already knows records before any read',
+            });
+          }
+          boots.push(
+            (async () => {
+              const startedAt = performance.now();
+              let firstEmitAt: number | null = null;
+              let firstEmitRecords = 0;
+              let completedRequestsAtFirstEmit: number | null = null;
+              let lastRecords: FreenetTimelineRecord[] = [];
+              let emits = 0;
+              const subscribed = await device.client.subscribe((records) => {
+                emits += 1;
+                const at = performance.now() - startedAt;
+                if (firstEmitAt === null && records.length > 0) {
+                  firstEmitAt = at;
+                  firstEmitRecords = records.length;
+                  completedRequestsAtFirstEmit = device.completedRequests;
+                }
+                lastRecords = records.slice();
+              });
+              const completionAt = performance.now() - startedAt;
+              device.lastView = lastRecords;
+              device.lastReadKind = lastRecords.length > 0 ? 'ok' : 'empty';
+              const elapsedMs = Math.round(completionAt);
+              const simulatedDelayMs = device.simulatedDelayMs;
+              if (!subscribed) {
+                violations.push({
+                  invariant: 'cold-subscribe-failed',
+                  device: deviceId,
+                  detail: 'subscribe() returned false on a fresh device',
+                });
+              }
+              const totalRequests = device.requestCount;
+              const totalVisible = lastRecords.length;
+              if (firstEmitAt === null) {
+                violations.push({
+                  invariant: 'cold-progressive-no-emit',
+                  device: deviceId,
+                  detail: 'no records were emitted to the live listener',
+                });
+              } else {
+                if (!(firstEmitAt < completionAt)) {
+                  violations.push({
+                    invariant: 'cold-progressive-first-emit-not-before-complete',
+                    device: deviceId,
+                    detail: `first emit ${firstEmitAt.toFixed(1)}ms was not before completion ${completionAt.toFixed(1)}ms`,
+                  });
+                }
+                if (
+                  completedRequestsAtFirstEmit === null ||
+                  !(completedRequestsAtFirstEmit < totalRequests)
+                ) {
+                  violations.push({
+                    invariant: 'cold-progressive-first-emit-not-early-requests',
+                    device: deviceId,
+                    detail: `completed requests at first emit ${completedRequestsAtFirstEmit ?? 'n/a'} of ${totalRequests}: first emit must fire before the remaining days' empty GETs finish`,
+                  });
+                }
+                if (!(firstEmitRecords < totalVisible)) {
+                  violations.push({
+                    invariant: 'cold-progressive-first-emit-partial-records',
+                    device: deviceId,
+                    detail: `first emit carried ${firstEmitRecords} of ${totalVisible} records: active days must arrive progressively`,
+                  });
+                }
+              }
+              if (emits < 2) {
+                violations.push({
+                  invariant: 'cold-progressive-emits-too-few',
+                  device: deviceId,
+                  detail: `only ${emits} emit(s) fired (expected >= 2 progressive updates)`,
+                });
+              }
+              if (elapsedMs > COLD_LOAD_BUDGET_MS) {
+                violations.push({
+                  invariant: 'cold-load-budget-elapsed',
+                  device: deviceId,
+                  detail: `measured load ${elapsedMs}ms exceeds ${COLD_LOAD_BUDGET_MS}ms`,
+                });
+              }
+              if (simulatedDelayMs > COLD_LOAD_BUDGET_MS) {
+                violations.push({
+                  invariant: 'cold-load-budget-simulated',
+                  device: deviceId,
+                  detail: `modeled simulated delay ${simulatedDelayMs}ms exceeds ${COLD_LOAD_BUDGET_MS}ms`,
+                });
+              }
+              if (device.maxConcurrentRequests < 2) {
+                violations.push({
+                  invariant: 'cold-load-not-parallel',
+                  device: deviceId,
+                  detail: `peak in-flight requests ${device.maxConcurrentRequests} (expected >= 2 parallel day reads)`,
+                });
+              }
+              const posts = lastRecords.filter((r) => r.kind === 'post').length;
+              const replies = lastRecords.filter((r) => r.kind === 'reply').length;
+              const likes = lastRecords.filter((r) => r.kind === 'like').length;
+              if (posts !== expectedPosts) {
+                violations.push({
+                  invariant: 'cold-post-count',
+                  device: deviceId,
+                  detail: `visible posts ${posts} != ledger ${expectedPosts}`,
+                });
+              }
+              if (replies !== expectedReplies) {
+                violations.push({
+                  invariant: 'cold-reply-count',
+                  device: deviceId,
+                  detail: `visible replies ${replies} != ledger ${expectedReplies}`,
+                });
+              }
+              if (likes !== expectedLikes) {
+                violations.push({
+                  invariant: 'cold-like-count',
+                  device: deviceId,
+                  detail: `visible likes ${likes} != ledger ${expectedLikes}`,
+                });
+              }
+              const leaks = countPlaceholderLeaks(lastRecords);
+              if (leaks > 0) {
+                violations.push({
+                  invariant: 'cold-placeholder-leak',
+                  device: deviceId,
+                  detail: `${leaks} visible record(s) leak a placeholder handle/name`,
+                });
+              }
+              coldLoads.push({
+                round: round.name,
+                device: deviceId,
+                user,
+                version,
+                elapsedMs,
+                simulatedDelayMs,
+                requestCount: device.requestCount,
+                maxConcurrentRequests: device.maxConcurrentRequests,
+                firstEmitMs: firstEmitAt === null ? null : Math.round(firstEmitAt * 10) / 10,
+                completionMs: Math.round(completionAt * 10) / 10,
+                progressive: firstEmitAt !== null && firstEmitAt < completionAt,
+                emits,
+                firstEmitRecords,
+                totalVisible,
+                totalRequests,
+                completedRequestsAtFirstEmit,
+                visiblePosts: posts,
+                visibleReplies: replies,
+                visibleLikes: likes,
+              });
+            })(),
+          );
+        }
+      }
+      await Promise.all(boots);
+      // Full ledger/duplicate/phantom/divergence scan over all 9 fresh devices.
+      const scan = await scanWorldInvariants(world, {
+        pull: false,
+        deviceIds: coldIds,
+        checkExtra: true,
+      });
+      violations.push(...scan.violations);
+    }
+
+    const maxElapsed = coldLoads.reduce(
+      (max, load) => Math.max(max, Number(load.elapsedMs)),
+      0,
+    );
+    const maxSimulated = coldLoads.reduce(
+      (max, load) => Math.max(max, Number(load.simulatedDelayMs)),
+      0,
+    );
+    findings.push(
+      `cold boots=${coldLoads.length} (2 rounds × 3 versions × 3 users), emptyDays=${emptyDays.length}/8, maxElapsedMs=${maxElapsed}, maxSimulatedDelayMs=${maxSimulated}, budget=${COLD_LOAD_BUDGET_MS}ms`,
+    );
+    return makeResult('cold-cache-fresh-fetch-budget', violations, findings, [], {
+      budgetMs: COLD_LOAD_BUDGET_MS,
+      windowDays,
+      emptyDays,
+      expectedPosts,
+      expectedReplies,
+      expectedLikes,
+      maxElapsedMs: maxElapsed,
+      maxSimulatedDelayMs: maxSimulated,
+      coldLoads,
+    });
+  } finally {
+    world.dispose();
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Scenario 12: mock profile churn × placeholder eradication × version roll  */
+/* ------------------------------------------------------------------------ */
+
+/** Adjacent entries are always distinct; the last equals USERS[*].latest*. */
+const PROFILE_CHURN_DISPLAYS: Record<
+  UserId,
+  ReadonlyArray<{ name: string; handle: string }>
+> = {
+  A: [
+    { name: 'Yoshia Kefasu', handle: '@yosiakefas' },
+    { name: 'Yoshia K. Kei', handle: '@yosia_kei' },
+    { name: 'Yosi Kefasu', handle: '@yosi_k' },
+    { name: 'Yoshia Kefasu JP', handle: '@yosiakefas_jp' },
+    { name: 'Yoshia Kei', handle: '@yoshia_kei' },
+    { name: 'Yoshia Kefasu', handle: '@yosiakefas' },
+  ],
+  B: [
+    { name: 'Alice Sato', handle: '@alice_sato' },
+    { name: 'Alice S.', handle: '@alice_s' },
+    { name: 'Alicia Sato', handle: '@alicia_sato' },
+    { name: 'Alice Tanaka', handle: '@alice_tanaka' },
+    { name: 'Alice S. Ito', handle: '@alice_s_ito' },
+    { name: 'Alice Sato', handle: '@alice_sato' },
+  ],
+  C: [
+    { name: 'Bob', handle: '@bob' },
+    { name: 'Bob Suzuki', handle: '@bob_suzuki' },
+    { name: 'Bobby S.', handle: '@bob_s' },
+    { name: 'Robert Bob', handle: '@robert_bob' },
+    { name: 'Bob T.', handle: '@bob_t' },
+    { name: 'Bob', handle: '@bob' },
+  ],
+};
+
+/** Highest-version writable device of a user (mirrors reSignAllOwnedBy). */
+export function pickWritableDeviceForUser(
+  world: InvariantWorld,
+  user: UserId,
+): MockDevice | null {
+  const rank: Record<VersionTag, number> = { 'v4.0': 0, 'v4.1': 1, 'v4.2': 2 };
+  const candidates = [...world.devices.values()].filter(
+    (device) => device.user === user && device.canWrite(),
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort(
+    (a, b) =>
+      rank[b.version] - rank[a.version] ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
+  return candidates[0] ?? null;
+}
+
+/** Refresh the expected ledger's record objects (new ids/parents) from a view. */
+export function refreshLedgerRecordsFromView(
+  world: InvariantWorld,
+  deviceId: string,
+): void {
+  const device = world.device(deviceId);
+  for (const record of device.lastView) {
+    if (record.kind !== 'post' && record.kind !== 'reply') continue;
+    world.ledger.updateRecord(record);
+  }
+}
+
+function visibleIdSets(device: MockDevice): {
+  posts: string[];
+  replies: string[];
+  likes: string[];
+  rawPosts: number;
+  rawReplies: number;
+  rawLikes: number;
+} {
+  const collect = (kind: string): string[] =>
+    device.lastView
+      .filter((record) => record.kind === kind)
+      .map((record) => record.id)
+      .sort();
+  const rawPosts = collect('post');
+  const rawReplies = collect('reply');
+  const rawLikes = collect('like');
+  return {
+    posts: [...new Set(rawPosts)].sort(),
+    replies: [...new Set(rawReplies)].sort(),
+    likes: [...new Set(rawLikes)].sort(),
+    rawPosts: rawPosts.length,
+    rawReplies: rawReplies.length,
+    rawLikes: rawLikes.length,
+  };
+}
+
+export async function scenarioProfileChurnAndVersionRollback(): Promise<ScenarioResult> {
+  const nowMs = Date.UTC(2026, 11, 26, 14, 0, 0);
+  const T = Date.UTC(2026, 11, 25, 8, 0, 0);
+  const world = new InvariantWorld(nowMs);
+  const violations: Violation[] = [];
+  const findings: string[] = [];
+  const profileNetwork = new MockProfileNetwork();
+  const profileContext: ProfileVerificationContext = {
+    network: profileNetwork,
+    clients: new Map(),
+    caches: new Map(),
+  };
+  const expectations = new Map<string, ExpectedProfileTarget>();
+  const likeIds: string[] = [];
+  let finalPerDevice: Record<string, unknown> = {};
+  let profileUpdates = 0;
+  try {
+    addStandardDevices(world);
+    await connectAll(world);
+    const allUsers: readonly UserId[] = ['A', 'B', 'C'];
+    for (const user of allUsers) {
+      profileNetwork.registerAuthor(USERS[user].authorId);
+    }
+
+    // ---- 4-byte "null" empty profile contract tolerance ----
+    for (const user of allUsers) {
+      const instanceId = profileNetwork.instanceFor(USERS[user].authorId);
+      const raw = profileNetwork.rawBytes(instanceId);
+      if (raw.length !== 4 || decodeText(raw).trim() !== 'null') {
+        violations.push({
+          invariant: 'profile-null-4byte-state',
+          detail: `author ${user} contract seed is ${raw.length}B "${decodeText(raw)}" (expected 4B "null")`,
+        });
+      }
+      if (!isEmptyFreenetProfileState(raw)) {
+        violations.push({
+          invariant: 'profile-empty-state-predicate',
+          detail: `isEmptyFreenetProfileState rejected the 4-byte "null" state for author ${user}`,
+        });
+      }
+    }
+    if (parseFreenetProfileState(encodeJson(null)) !== null) {
+      violations.push({
+        invariant: 'profile-parse-null-state',
+        detail: 'parseFreenetProfileState(4-byte null) must be null (unpublished)',
+      });
+    }
+    if (
+      !isPlaceholderHandle('@kitsune_ljsv') ||
+      !isPlaceholderName('Kitsune-LJSV') ||
+      !isPlaceholderName('@kitsune_ljsv')
+    ) {
+      violations.push({
+        invariant: 'placeholder-predicate',
+        detail: 'isPlaceholderHandle / isPlaceholderName did not recognise @kitsune_ljsv / Kitsune-LJSV',
+      });
+    }
+    const placeholderNorm = normalizeProfileDisplay('Kitsune-LJSV', '@kitsune_ljsv');
+    if (placeholderNorm.name !== '' || placeholderNorm.handle !== '') {
+      violations.push({
+        invariant: 'placeholder-normalize-display',
+        detail: `legacy placeholder normalized to "${placeholderNorm.name}" ${placeholderNorm.handle} (expected empty)`,
+      });
+    }
+    const placeholderCard = postDisplay(
+      {
+        authorId: USERS.A.authorId,
+        authorName: 'Kitsune-LJSV',
+        authorHandle: '@kitsune_ljsv',
+      },
+      new Map(),
+    );
+    if (placeholderCard.name !== '' || placeholderCard.handle !== '') {
+      violations.push({
+        invariant: 'placeholder-post-display',
+        detail: `postDisplay leaked placeholder "${placeholderCard.name}" ${placeholderCard.handle}`,
+      });
+    }
+    for (const device of world.devices.values()) {
+      const client = ensureProfileClient(profileContext, device.id);
+      for (const user of allUsers) {
+        const instanceId = profileNetwork.instanceFor(USERS[user].authorId);
+        const read = await client.getState(instanceId, USERS[user].authorId);
+        if (!read.ok || read.state !== null) {
+          violations.push({
+            invariant: 'profile-null-state-read',
+            device: device.id,
+            detail: `4-byte "null" profile contract read as ${JSON.stringify(read)} (expected ok/unpublished)`,
+          });
+        }
+        const profile = await client.getProfile(instanceId, USERS[user].authorId);
+        if (profile !== null) {
+          violations.push({
+            invariant: 'profile-null-profile-read',
+            device: device.id,
+            detail: '4-byte "null" profile contract parsed as a profile',
+          });
+        }
+      }
+    }
+    {
+      const missingInstance = fakeInstanceId('profile:missing-instance');
+      const read = await ensureProfileClient(profileContext, 'A1').getState(
+        missingInstance,
+        USERS.A.authorId,
+      );
+      if (!read.ok || read.state !== null) {
+        violations.push({
+          invariant: 'profile-missing-state-read',
+          detail: 'absent profile contract must read as unpublished (ok/state null), not invalid',
+        });
+      }
+    }
+
+    // ---- Initial content: old placeholder posts/comments + B/C posts + likes ----
+    world.setNow(T);
+    const aPastPlaceholder = await publishPostAs(
+      world,
+      'A1',
+      'profile churn: A past post signed with old placeholder',
+      { createdAt: T, label: 'A-past-placeholder' },
+    );
+    await publishReplyAs(
+      world,
+      'A1',
+      aPastPlaceholder,
+      'profile churn: A past comment signed with old placeholder',
+      { createdAt: T + 30_000, label: 'A-past-comment-placeholder' },
+    );
+    const bPast = await publishPostAs(world, 'B1', 'profile churn: B past post', {
+      createdAt: T + 60_000,
+      label: 'B-past',
+    });
+    const cPast = await publishPostAs(world, 'C1', 'profile churn: C past post', {
+      createdAt: T + 90_000,
+      label: 'C-past',
+    });
+    likeIds.push((await publishLikeAs(world, 'B1', aPastPlaceholder, T + 120_000)).id);
+    likeIds.push((await publishLikeAs(world, 'C1', bPast, T + 150_000)).id);
+    likeIds.push((await publishLikeAs(world, 'A1', cPast, T + 180_000)).id);
+
+    // ---- Retired old-id generation with placeholder A records (incl. twin) ----
+    const signerA = personaSigner('A', 'old-id');
+    const signerB = personaSigner('B', 'old-id');
+    const signerC = personaSigner('C', 'old-id');
+    const twinOld = signerA.signRecord({
+      kind: 'post',
+      created_at: T - 180_000,
+      name: 'Kitsune-LJSV',
+      handle: '@kitsune_ljsv',
+      message: 'retired: A old-contract placeholder twin',
+      parent: null,
+      reply_to_copy: null,
+    });
+    const twinReal = signerA.signRecord({
+      kind: 'post',
+      created_at: T - 180_000,
+      name: 'Yoshia Kefasu',
+      handle: '@yosiakefas',
+      message: 'retired: A old-contract placeholder twin',
+      parent: null,
+      reply_to_copy: null,
+    });
+    const aRetPost = signerA.signRecord({
+      kind: 'post',
+      created_at: T - 120_000,
+      name: 'Kitsune-LJSV',
+      handle: '@kitsune_ljsv',
+      message: 'retired: A old-contract post (placeholder)',
+      parent: null,
+      reply_to_copy: null,
+    });
+    const aRetReply = signerA.signRecord({
+      kind: 'reply',
+      created_at: T - 90_000,
+      name: 'Kitsune-LJSV',
+      handle: '@kitsune_ljsv',
+      message: 'retired: A old-contract comment (placeholder)',
+      parent: aRetPost.id,
+      reply_to_copy: {
+        id: aRetPost.id,
+        author: aRetPost.author,
+        name: aRetPost.name,
+        handle: aRetPost.handle,
+        message: aRetPost.message,
+        created_at: aRetPost.created_at,
+      },
+    });
+    const bRetPost = signerB.signRecord({
+      kind: 'post',
+      created_at: T - 60_000,
+      name: USERS.B.initialName,
+      handle: USERS.B.initialHandle,
+      message: 'retired: B old-contract post',
+      parent: null,
+      reply_to_copy: null,
+    });
+    const cRetReply = signerC.signRecord({
+      kind: 'reply',
+      created_at: T - 30_000,
+      name: USERS.C.initialName,
+      handle: USERS.C.initialHandle,
+      message: 'retired: C old-contract comment on B',
+      parent: bRetPost.id,
+      reply_to_copy: {
+        id: bRetPost.id,
+        author: bRetPost.author,
+        name: bRetPost.name,
+        handle: bRetPost.handle,
+        message: bRetPost.message,
+        created_at: bRetPost.created_at,
+      },
+    });
+    const retiredId = seedRetiredContract(world.network, 'profile-churn-old-id', [
+      twinOld,
+      twinReal,
+      aRetPost,
+      aRetReply,
+      bRetPost,
+      cRetReply,
+    ]);
+    world.ledger.registerPost('retired-A-twin', twinOld);
+    const aRetKey = world.ledger.registerPost('retired-A-post', aRetPost);
+    world.ledger.registerReply('retired-A-comment', aRetKey, aRetReply);
+    const bRetKey = world.ledger.registerPost('retired-B-post', bRetPost);
+    world.ledger.registerReply('retired-C-reply', bRetKey, cRetReply);
+
+    // ---- Profile publication helper (real FreenetProfileClient) ----
+    const applyProfileCycle = async (cycle: number): Promise<void> => {
+      world.setNow(nowMs + cycle * 60_000);
+      for (const user of allUsers) {
+        const display = PROFILE_CHURN_DISPLAYS[user][cycle];
+        if (display === undefined) {
+          violations.push({
+            invariant: 'profile-cycle-missing',
+            detail: `no display fixture for ${user} cycle ${cycle}`,
+          });
+          continue;
+        }
+        profileUpdates += 1;
+        const profile = makeMockProfile(
+          user,
+          profileUpdates,
+          display.name,
+          display.handle,
+          world.now() + profileUpdates,
+        );
+        const writer = pickWritableDeviceForUser(world, user);
+        if (writer === null) {
+          violations.push({
+            invariant: 'profile-publisher-missing',
+            detail: `no writable device for ${user}`,
+          });
+          continue;
+        }
+        const client = ensureProfileClient(profileContext, writer.id);
+        const published = await profileNetwork.publishProfile(
+          client,
+          USERS[user].authorId,
+          profile,
+        );
+        if (!published) {
+          violations.push({
+            invariant: 'profile-publish-failed',
+            detail: `${user} profile v${profile.version} was not accepted`,
+          });
+        }
+        expectations.set(USERS[user].authorId, {
+          version: profile.version,
+          display: profileDisplayFrom(profile),
+          avatar: profile.avatar ?? '',
+        });
+        world.setDisplayForUser(user, {
+          name: display.name,
+          handle: display.handle,
+        });
+      }
+    };
+
+    await applyProfileCycle(0);
+    // Stale (non-increasing) profile version must be refused by the contract
+    // and must never overwrite the latest profile.
+    {
+      const latestA = expectations.get(USERS.A.authorId);
+      if (latestA !== undefined) {
+        const staleProfile = makeMockProfile(
+          'A',
+          latestA.version,
+          'Stale Name',
+          '@stale_name',
+          world.now() + 999_999,
+        );
+        const staleClient = ensureProfileClient(profileContext, 'A2');
+        const accepted = await profileNetwork.publishProfile(
+          staleClient,
+          USERS.A.authorId,
+          staleProfile,
+        );
+        if (accepted) {
+          violations.push({
+            invariant: 'profile-stale-publish',
+            detail: 'non-increasing profile version was accepted',
+          });
+        }
+        const still = await profileNetwork.readProfile(staleClient, USERS.A.authorId);
+        const stillDisplay = still === null ? null : profileDisplayFrom(still);
+        if (
+          stillDisplay === null ||
+          stillDisplay.name !== latestA.display.name ||
+          stillDisplay.handle !== latestA.display.handle
+        ) {
+          violations.push({
+            invariant: 'profile-stale-overwrote',
+            detail: 'a rejected stale profile replaced the latest profile',
+          });
+        }
+      }
+    }
+
+    // Immediately after the first publish from 4-byte "null" contracts, every
+    // device must already see the latest profile (no stale cache).
+    await resyncDevices(world);
+    violations.push(
+      ...(await verifyProfileDisplays(world, profileContext, expectations, {
+        stage: 'immediate-after-publish',
+        allowRawPlaceholderRecords: true,
+      })),
+    );
+
+    // ---- Retired migration driving readOwnDisplay + placeholder-first sort ----
+    const migrateA = await runRetiredMigration(world, 'A1', [retiredId]);
+    const migrateB = await runRetiredMigration(world, 'B2', [retiredId]);
+    const migrateC = await runRetiredMigration(world, 'C1', [retiredId]);
+    if (migrateA.failed + migrateB.failed + migrateC.failed > 0) {
+      violations.push({
+        invariant: 'profile-migration-failed',
+        detail: `migrated failed counts A=${migrateA.failed} B=${migrateB.failed} C=${migrateC.failed}`,
+      });
+    }
+    const migrateAgain = await runRetiredMigration(world, 'A1', [retiredId]);
+    if (migrateAgain.reSigned + migrateAgain.republishedVerbatim > 0) {
+      violations.push({
+        invariant: 'profile-migration-idempotent',
+        detail: `second migration pass republished ${migrateAgain.reSigned + migrateAgain.republishedVerbatim} record(s)`,
+      });
+    }
+    await resyncDevices(world);
+    refreshLedgerRecordsFromView(world, 'A1');
+    // Re-sign every own post/comment with the latest profile display.
+    for (const user of allUsers) await reSignAllOwnedBy(world, user);
+
+    const expectedLedgerIdSets = (): {
+      posts: string[];
+      replies: string[];
+      likes: string[];
+    } => {
+      const posts: string[] = [];
+      const replies: string[] = [];
+      for (const [key, entry] of world.ledger.activeEntries()) {
+        const record = world.ledger.recordsByEntryKey.get(key);
+        if (record === undefined) continue;
+        if (entry.kind === 'post') posts.push(record.id);
+        else replies.push(record.id);
+      }
+      return {
+        posts: [...new Set(posts)].sort(),
+        replies: [...new Set(replies)].sort(),
+        likes: [...new Set(likeIds)].sort(),
+      };
+    };
+
+    const verifyStage = async (stage: string): Promise<void> => {
+      await resyncDevices(world);
+      const scan = await scanWorldInvariants(world);
+      violations.push(...scan.violations);
+      finalPerDevice = countByDevice(scan.snapshots);
+      const expectedIds = expectedLedgerIdSets();
+      for (const device of world.devices.values()) {
+        const sets = visibleIdSets(device);
+        if (
+          canonicalJson(sets.posts) !== canonicalJson(expectedIds.posts) ||
+          sets.rawPosts !== expectedIds.posts.length
+        ) {
+          violations.push({
+            invariant: `post-id-drift@${stage}`,
+            device: device.id,
+            detail: `visible post ids (${sets.rawPosts} raw / ${sets.posts.length} unique) != expected ${expectedIds.posts.length} (duplicate or loss)`,
+          });
+        }
+        if (
+          canonicalJson(sets.replies) !== canonicalJson(expectedIds.replies) ||
+          sets.rawReplies !== expectedIds.replies.length
+        ) {
+          violations.push({
+            invariant: `reply-id-drift@${stage}`,
+            device: device.id,
+            detail: `visible reply ids (${sets.rawReplies} raw / ${sets.replies.length} unique) != expected ${expectedIds.replies.length} (duplicate or loss)`,
+          });
+        }
+        if (
+          canonicalJson(sets.likes) !== canonicalJson(expectedIds.likes) ||
+          sets.rawLikes !== expectedIds.likes.length
+        ) {
+          violations.push({
+            invariant: `like-id-drift@${stage}`,
+            device: device.id,
+            detail: `visible like ids (${sets.rawLikes} raw / ${sets.likes.length} unique) != expected ${expectedIds.likes.length} (duplicate or loss)`,
+          });
+        }
+      }
+      // Current-generation raw post/reply records must never carry a
+      // placeholder again (like markers are not display content).
+      for (const record of world.network.allGenerationRecords('current')) {
+        if (record.kind !== 'post' && record.kind !== 'reply') continue;
+        if (
+          containsPlaceholderLeak(record.name) ||
+          containsPlaceholderLeak(record.handle)
+        ) {
+          violations.push({
+            invariant: `placeholder-in-current-record@${stage}`,
+            detail: `${record.kind} "${record.message.slice(0, 32)}" (${record.name} / ${record.handle})`,
+          });
+        }
+      }
+      violations.push(
+        ...(await verifyProfileDisplays(world, profileContext, expectations, {
+          stage,
+        })),
+      );
+    };
+
+    await verifyStage('cycle-0-migration');
+
+    const setDeviceVersion = async (deviceId: string, version: VersionTag): Promise<void> => {
+      const device = world.device(deviceId);
+      if (device.version === version) return;
+      device.version = version;
+      device.restart();
+      await device.client.connect();
+    };
+
+    const CHURN_DEVICES = ['A1', 'B2', 'C1'] as const;
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      let phaseLabel = 'baseline-v42';
+      if (cycle === 2) {
+        phaseLabel = 'rollback-v41';
+        for (const id of CHURN_DEVICES) await setDeviceVersion(id, 'v4.1');
+      } else if (cycle === 3) {
+        phaseLabel = 'rollback-v40';
+        for (const id of CHURN_DEVICES) await setDeviceVersion(id, 'v4.0');
+      } else if (cycle === 4) {
+        phaseLabel = 'upgrade-v42';
+        for (const id of CHURN_DEVICES) await setDeviceVersion(id, 'v4.2');
+      }
+      await applyProfileCycle(cycle);
+
+      // New post + new comment signed with the latest profile display.
+      const postUser = allUsers[(cycle - 1) % allUsers.length] as UserId;
+      const replyUser = allUsers[cycle % allUsers.length] as UserId;
+      world.setNow(nowMs + cycle * 60_000 + 500);
+      const postWriter = pickWritableDeviceForUser(world, postUser);
+      const replyWriter = pickWritableDeviceForUser(world, replyUser);
+      if (postWriter === null || replyWriter === null) {
+        violations.push({
+          invariant: 'churn-writer-missing',
+          detail: `missing writer for post ${postUser} / reply ${replyUser}`,
+        });
+        continue;
+      }
+      const newPost = await publishPostAs(
+        world,
+        postWriter.id,
+        `profile churn: ${postUser} new post cycle ${cycle}`,
+        { createdAt: world.now(), label: `${postUser}-new-post-c${cycle}` },
+      );
+      const expPost = expectations.get(USERS[postUser].authorId);
+      if (
+        expPost !== undefined &&
+        (newPost.name !== expPost.display.name ||
+          newPost.handle !== expPost.display.handle)
+      ) {
+        violations.push({
+          invariant: `new-post-not-latest@${phaseLabel}`,
+          detail: `${postUser} new post signed "${newPost.name}" ${newPost.handle}, expected "${expPost.display.name}" ${expPost.display.handle}`,
+        });
+      }
+      world.setNow(world.now() + 500);
+      const newReply = await publishReplyAs(
+        world,
+        replyWriter.id,
+        newPost,
+        `profile churn: ${replyUser} new comment cycle ${cycle}`,
+        { createdAt: world.now(), label: `${replyUser}-new-comment-c${cycle}` },
+      );
+      const expReply = expectations.get(USERS[replyUser].authorId);
+      if (
+        expReply !== undefined &&
+        (newReply.name !== expReply.display.name ||
+          newReply.handle !== expReply.display.handle)
+      ) {
+        violations.push({
+          invariant: `new-comment-not-latest@${phaseLabel}`,
+          detail: `${replyUser} new comment signed "${newReply.name}" ${newReply.handle}, expected "${expReply.display.name}" ${expReply.display.handle}`,
+        });
+      }
+      // Re-sign every own post/comment with the latest display again.
+      for (const user of allUsers) await reSignAllOwnedBy(world, user);
+      await verifyStage(`cycle-${cycle}-${phaseLabel}`);
+    }
+
+    const finalExpected = expectedLedgerIdSets();
+    findings.push(
+      `profile updates=${profileUpdates}, posts=${finalExpected.posts.length}, replies=${finalExpected.replies.length}, likes=${finalExpected.likes.length}, per-device=${JSON.stringify(finalPerDevice)}`,
+    );
+    return makeResult('profile-churn-version-rollback', violations, findings, [], {
+      profileUpdates,
+      cycles: 6,
+      postIds: finalExpected.posts.length,
+      replyIds: finalExpected.replies.length,
+      likeIds: finalExpected.likes.length,
+      nullContractTolerated: true,
+      perDevice: finalPerDevice,
+    });
+  } finally {
+    for (const client of profileContext.clients.values()) client.disconnect();
+    world.dispose();
+  }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Gap probes (honest forward-compat / migration audits)                     */
 /* ------------------------------------------------------------------------ */
 
@@ -4107,13 +5607,30 @@ export async function probeFutureSchemaVersion(): Promise<GapFinding> {
     });
     const label = initialChunkLabel(day);
     const futureState = { schema_version: 2, records: [record] };
+    // Real EB2 brotli-compressed chunk carrying `schema_version: 2` in the
+    // decompressed block envelope (not plain JSON): the network serves these
+    // exact stored bytes, and every app version must decode + read them.
+    const futureBlocks = buildEb2Blocks([record], 2);
+    const futureBytes = serializeEb2Blocks(futureBlocks);
     world.network.seedBoard('current', day, [label]);
-    world.network.seedChunk('current', label, [], {
-      rawStateOverride: encodeJson(futureState),
-    });
+    world.network.seedChunkBlocks('current', label, futureBlocks);
     const parsed = parseFreenetTimelineStateDetailed(
       Uint8Array.from(encodeJson(futureState)),
     );
+    // The host-side read decoder path (Rust `freenet_timeline_state_decode`
+    // mirror) must accept the compressed block's forward schema too.
+    const decodedText = decodeEb2StateToJsonText(futureBytes);
+    const decodedParse =
+      decodedText === null
+        ? { kind: 'invalid' as const, count: 0 }
+        : {
+            kind: parseFreenetTimelineStateDetailed(
+              Array.from(textEncoder.encode(decodedText)),
+            ).kind,
+            count: parseFreenetTimelineStateDetailed(
+              Array.from(textEncoder.encode(decodedText)),
+            ).state.records.length,
+          };
     const versions = ['C1', 'B1', 'A1'] as const;
     const readKinds: Record<string, string> = {};
     const visibleCounts: Record<string, number> = {};
@@ -4131,20 +5648,27 @@ export async function probeFutureSchemaVersion(): Promise<GapFinding> {
       future_edited_at: 12345,
     });
     const parseOk = parsed.kind === 'ok' && parsed.state.records.length === 1;
+    const eb2ReadOk = decodedParse.kind === 'ok' && decodedParse.count === 1;
     const allVersionsRead = versions.every(
       (deviceId) =>
         readKinds[deviceId] === 'ok' && visibleCounts[deviceId] === 1,
     );
     const unknownFieldAccepted = recordLevelUnknown !== null;
-    const regressed = !parseOk || !allVersionsRead || !unknownFieldAccepted;
+    const regressed =
+      !parseOk || !eb2ReadOk || !allVersionsRead || !unknownFieldAccepted;
     return {
       id: 'future-schema-version-rejected',
       title:
         'Rollback forward-compat monitor: future chunk schema_version (2) and unknown record fields stay readable by v4.0/v4.1/v4.2 clients',
       severity: regressed ? 'high' : 'info',
       detected: regressed,
-      evidence: `parse kind=${parsed.kind}, parsed records=${parsed.state.records.length}; read kinds=${JSON.stringify(readKinds)}, visible record counts=${JSON.stringify(visibleCounts)}; unknown top-level record field=${unknownFieldAccepted ? 'accepted' : 'rejected'}`,
+      evidence: `block schema_version=2 real EB2 brotli bytes=${futureBytes.length}B, host read decode kind=${decodedParse.kind} records=${decodedParse.count}; parse kind=${parsed.kind}, parsed records=${parsed.state.records.length}; read kinds=${JSON.stringify(readKinds)}, visible record counts=${JSON.stringify(visibleCounts)}; unknown top-level record field=${unknownFieldAccepted ? 'accepted' : 'rejected'}`,
       observed: {
+        eb2Compressed: true,
+        blockSchemaVersion: 2,
+        storedBytes: futureBytes.length,
+        eb2ReadKind: decodedParse.kind,
+        eb2ReadRecords: decodedParse.count,
         parseKind: parsed.kind,
         parsedRecords: parsed.state.records.length,
         readKinds,
@@ -4376,14 +5900,83 @@ export async function runChaosScan(
   const violations: Violation[] = [];
   const findings: string[] = [];
   let messageCounter = 0;
+  let coldCounter = 0;
+  const profileNetwork = new MockProfileNetwork();
+  const profileContext: ProfileVerificationContext = {
+    network: profileNetwork,
+    clients: new Map(),
+    caches: new Map(),
+  };
+  const expectedProfiles = new Map<string, ExpectedProfileTarget>();
   try {
     addStandardDevices(world);
     await connectAll(world);
     const ids = world.deviceIds();
+    const allUsers: readonly UserId[] = ['A', 'B', 'C'];
+    let profileVersionCounter = 0;
+    for (const user of allUsers) {
+      profileNetwork.registerAuthor(USERS[user].authorId);
+    }
+    // Bootstrap real (non-placeholder) profiles for every user before any
+    // chaos write, so no step can ever emit a legacy placeholder.
+    for (const user of allUsers) {
+      profileVersionCounter += 1;
+      const persona = USERS[user];
+      const profile = makeMockProfile(
+        user,
+        profileVersionCounter,
+        persona.latestName,
+        persona.latestHandle,
+        world.now() + profileVersionCounter,
+      );
+      const bootstrapDeviceId = world.device(
+        STANDARD_DEVICE_IDS.find((id) => world.device(id).user === user) ?? 'A1',
+      ).id;
+      const client = ensureProfileClient(profileContext, bootstrapDeviceId);
+      const published = await profileNetwork.publishProfile(
+        client,
+        persona.authorId,
+        profile,
+      );
+      if (!published) {
+        violations.push({
+          invariant: 'chaos-profile-bootstrap-failed',
+          detail: `${user} bootstrap profile was not accepted`,
+        });
+      }
+      expectedProfiles.set(persona.authorId, {
+        version: profile.version,
+        display: profileDisplayFrom(profile),
+        avatar: profile.avatar ?? '',
+      });
+      world.setDisplayForUser(user, {
+        name: persona.latestName,
+        handle: persona.latestHandle,
+      });
+    }
 
     const nextMessage = (prefix: string): string => {
       messageCounter += 1;
       return `${prefix} #${messageCounter} (${seed})`;
+    };
+
+    const verifyProfilesAndPlaceholders = async (stage: string): Promise<Violation[]> => {
+      const out = await verifyProfileDisplays(world, profileContext, expectedProfiles, {
+        stage,
+      });
+      for (const record of world.network.allGenerationRecords('current')) {
+        if (record.kind !== 'post' && record.kind !== 'reply') continue;
+        if (
+          containsPlaceholderLeak(record.name) ||
+          containsPlaceholderLeak(record.handle)
+        ) {
+          out.push({
+            invariant: `chaos-placeholder-in-current-record@${stage}`,
+            detail: `${record.kind} "${record.message.slice(0, 32)}" (${record.name} / ${record.handle})`,
+          });
+        }
+      }
+      return out;
     };
 
     for (let step = 0; step < steps; step += 1) {
@@ -4432,11 +6025,50 @@ export async function runChaosScan(
               await publishLikeAs(world, deviceId, target, world.now());
             }
           }
-        } else if (roll < 0.63) {
-          // Rename A or B and re-sign all own records (same logical ids).
-          const user: UserId = rng() < 0.5 ? 'A' : 'B';
+        } else if (roll < 0.58) {
+          // Mock profile churn: random name/UID/avatar update for A/B/C through
+          // the real FreenetProfileClient, then re-sign own records when a v4.2
+          // writer exists (preserves future `extra` keys).
+          const user = pick(rng, allUsers);
           const persona = USERS[user];
-          const display = { name: persona.latestName, handle: persona.latestHandle };
+          profileVersionCounter += 1;
+          const baseName = pick(rng, [
+            persona.latestName,
+            `${persona.latestName} Kei`,
+            `Prof ${persona.latestName}`,
+            `${persona.latestName} JP`,
+          ]);
+          const nextName = `${baseName} ${profileVersionCounter}`;
+          const nextHandle = `@${persona.latestHandle.replace(/^@/, '')}_u${profileVersionCounter}`;
+          const profile = makeMockProfile(
+            user,
+            profileVersionCounter,
+            nextName,
+            nextHandle,
+            world.now() + profileVersionCounter,
+          );
+          const writer = pickWritableDeviceForUser(world, user);
+          if (writer !== null) {
+            const client = ensureProfileClient(profileContext, writer.id);
+            const published = await profileNetwork.publishProfile(
+              client,
+              persona.authorId,
+              profile,
+            );
+            if (!published) {
+              throw new Error(`profile publish rejected for ${user} v${profile.version}`);
+            }
+            expectedProfiles.set(persona.authorId, {
+              version: profile.version,
+              display: profileDisplayFrom(profile),
+              avatar: profile.avatar ?? '',
+            });
+            world.setDisplayForUser(user, {
+              name: nextName,
+              handle: nextHandle,
+            });
+            world.logOp(`profile ${deviceId} ${user} v${profile.version}`);
+          }
           // Rename/re-sign only through the user's current v4.2 device: an
           // older version cannot know future `extra` keys (its write profile
           // strips them), which would look like extra loss for reasons
@@ -4445,10 +6077,9 @@ export async function runChaosScan(
             (d) => d.user === user && d.version === 'v4.2' && d.canWrite(),
           );
           if (hasCurrentDevice) {
-            world.setDisplayForUser(user, display);
             await reSignAllOwnedBy(world, user);
           }
-        } else if (roll < 0.7) {
+        } else if (roll < 0.64) {
           // Delete: own record, or owner A deleting C's record.
           const active = world.ledger.activeEntries().filter(([key]) =>
             world.ledger.recordsByEntryKey.has(key),
@@ -4467,7 +6098,7 @@ export async function runChaosScan(
               }
             }
           }
-        } else if (roll < 0.78) {
+        } else if (roll < 0.71) {
           // Partition toggling: offline ↔ online (queued records flush on return).
           if (device.online) {
             device.online = false;
@@ -4477,7 +6108,7 @@ export async function runChaosScan(
             world.logOp(`online ${deviceId}`);
             await device.resync();
           }
-        } else if (roll < 0.88) {
+        } else if (roll < 0.80) {
           // Refresh a random online device (delivery order shuffle effect).
           const onlineIds = ids.filter((id) => {
             const d = world.device(id);
@@ -4486,6 +6117,43 @@ export async function runChaosScan(
           if (onlineIds.length > 0) {
             await world.device(pick(rng, onlineIds)).resync();
           }
+        } else if (roll < 0.85) {
+          // Version升降: downgrade/upgrade a device among v4.0/v4.1/v4.2*/
+          // v4.2 and restart it on the new version.
+          const nextVersion = pick(rng, ['v4.0', 'v4.1', 'v4.2'] as const);
+          if (device.client.pendingPublishCount > 0) {
+            if (device.online) await device.resync();
+            world.logOp(`skip-version-with-pending ${deviceId}`);
+          } else if (device.version !== nextVersion) {
+            device.version = nextVersion;
+            device.restart();
+            await device.client.connect();
+            await device.resync();
+            world.logOp(`version ${deviceId} -> ${nextVersion}`);
+          }
+        } else if (roll < 0.889) {
+          // Cold-cache join: a brand-new device (empty memory/KV/localStorage)
+          // joins mid-run with a random version and pulls the whole window.
+          const user = pick(rng, allUsers);
+          const coldVersion = pick(rng, ['v4.0', 'v4.1', 'v4.2'] as const);
+          const coldId = `cold-${seed}-${coldCounter}`;
+          coldCounter += 1;
+          const cold = world.addDevice({ id: coldId, user, version: coldVersion });
+          if (cold.kv.map.size !== 0) {
+            throw new Error(`cold device ${coldId} KV is not empty`);
+          }
+          const expected = expectedProfiles.get(USERS[user].authorId);
+          if (expected !== undefined) {
+            cold.display = {
+              name: expected.display.name,
+              handle: expected.display.handle,
+            };
+          }
+          ids.push(coldId);
+          ensureProfileClient(profileContext, coldId);
+          await cold.client.connect();
+          await cold.resync();
+          world.logOp(`cold-join ${coldId} ${user} ${coldVersion}`);
         } else if (roll < 0.94) {
           // Concurrent batch: two devices post at the same instant.
           const secondId = pick(rng, ids);
@@ -4530,8 +6198,9 @@ export async function runChaosScan(
         }
         await resyncDevices(world);
         const midScan = await scanWorldInvariants(world, { checkExtra: true });
-        if (!midScan.ok) {
-          violations.push(...midScan.violations);
+        violations.push(...midScan.violations);
+        violations.push(...(await verifyProfilesAndPlaceholders(`mid-${step}`)));
+        if (midScan.violations.length > 0) {
           break;
         }
       }
@@ -4546,8 +6215,9 @@ export async function runChaosScan(
     await resyncDevices(world);
     const finalScan = await scanWorldInvariants(world, { checkExtra: true });
     violations.push(...finalScan.violations);
+    violations.push(...(await verifyProfilesAndPlaceholders('final')));
     findings.push(
-      `seed=${seed} steps=${steps} entries=${world.ledger.entries.size} deleted=${world.ledger.deleted.size} likes=${world.ledger.likes.size}`,
+      `seed=${seed} steps=${steps} entries=${world.ledger.entries.size} deleted=${world.ledger.deleted.size} likes=${world.ledger.likes.size} profiles=${profileVersionCounter} devices=${ids.length}`,
     );
     return makeResult(
       `chaos-seed-${seed}`,
@@ -4563,6 +6233,7 @@ export async function runChaosScan(
       },
     );
   } finally {
+    for (const client of profileContext.clients.values()) client.disconnect();
     world.dispose();
   }
 }
@@ -4604,6 +6275,8 @@ export async function runAllScenarios(
     scenarios.push(await scenarioRetiredMigrationValidV4());
     scenarios.push(await scenarioUpgradeMixedVersions());
     scenarios.push(await scenarioRollbackResilience());
+    scenarios.push(await scenarioColdCacheFreshFetchBudget());
+    scenarios.push(await scenarioProfileChurnAndVersionRollback());
   }
 
   // Honest gap probes (reported separately; they demonstrate known limits of
