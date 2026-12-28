@@ -114,6 +114,12 @@ fn gateway_entries_from(resolved: &[SocketAddr]) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut addrs: Vec<String> = Vec::new();
     for addr in resolved {
+        // Cap the resolved public entries at 2 so the LAN fallback always
+        // lands inside freenet's first-3 concurrent bootstrap slots even when
+        // DNS returns several A records.
+        if addrs.len() >= GATEWAY_RESOLVED_MAX {
+            break;
+        }
         let text = addr.to_string();
         if seen.insert(text.clone()) {
             addrs.push(text);
@@ -125,6 +131,12 @@ fn gateway_entries_from(resolved: &[SocketAddr]) -> Vec<String> {
     }
     addrs.iter().map(|addr| gateway_entry_for(addr)).collect()
 }
+
+/// Maximum resolved public gateway addresses kept before the LAN fallback.
+/// freenet connects to at most 3 gateways per bootstrap round from the front
+/// of the list, so `2 resolved + LAN = 3` keeps both the public address and
+/// the LAN gateway inside the first round.
+const GATEWAY_RESOLVED_MAX: usize = 2;
 
 /// Resolve the public gateway host to its IPv4 socket addresses (order kept,
 /// duplicates dropped). Empty on DNS failure so the LAN fallback still works.
@@ -141,15 +153,17 @@ fn resolve_gateway_ipv4(host_port: &str) -> Vec<SocketAddr> {
     addrs
 }
 
-/// Bound on each public-gateway DNS resolver attempt at node start.
-const GATEWAY_DNS_TIMEOUT: Duration = Duration::from_secs(2);
-/// Number of resolver attempts per node start (2 attempts × 2 s = 4 s max).
-const GATEWAY_DNS_ATTEMPTS: u8 = 2;
+/// Bound on the public-gateway DNS resolver attempt at node start. The LAN
+/// entry is always present regardless of the DNS result, so the node start
+/// waits at most this long for the public name before proceeding.
+const GATEWAY_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Number of resolver attempts per node start (1 attempt × 1.5 s = 1.5 s max).
+const GATEWAY_DNS_ATTEMPTS: u8 = 1;
 
-/// Resolve the public gateway host on the blocking pool, retrying once before
-/// falling back to the LAN entry. Each attempt is bounded by
-/// [`GATEWAY_DNS_TIMEOUT`]. Empty on timeout/failure so the LAN fallback still
-/// works. Never cached: every node (re)start resolves the current public IP.
+/// Resolve the public gateway host on the blocking pool before falling back to
+/// the LAN entry. The single attempt is bounded by [`GATEWAY_DNS_TIMEOUT`].
+/// Empty on timeout/failure so the LAN fallback still works. Never cached:
+/// every node (re)start resolves the current public IP.
 async fn resolve_gateway_ipv4_async(host_port: &str) -> Vec<SocketAddr> {
     for _ in 0..GATEWAY_DNS_ATTEMPTS {
         let host = host_port.to_string();
@@ -349,19 +363,18 @@ fn gateway_ts_is_fresh(ts: u64, now_ms: u64) -> bool {
 
 /// Merge discovered gateways with the built-in kasou gateway entries.
 ///
-/// Layout: every discovered entry first, then kasou **last** — the directory
-/// is the primary entry-point list (online app nodes declare themselves
-/// reachable) and kasou is only the last-resort fallback. freenet's
+/// Layout: the built-in kasou entries FIRST (resolved public address(es),
+/// then the LAN address), then any verified directory entries. freenet's
 /// `maintenance_gateway_bootstrap` connects to at most
 /// `BASE_CONCURRENT_CONNECTIONS` (3) gateways per round from the front of
-/// this list, so with 3+ directory entries kasou is not tried in that round
-/// — the intended "kasou is the last help" behaviour (see
-/// docs/FREENET_SOCIAL_TIMELINE.md §11.8). A discovered entry with a kasou
-/// address is dropped in favour of kasou, duplicates by address are removed,
-/// invalid entries are skipped, and the result is capped at
-/// [`GATEWAY_LIST_MAX`] (kasou entries included, so at most `MAX - kasou len`
-/// discovered entries are kept). Entries are `ip:port,pubkeyHex` (freenet's
-/// `--gateway` format).
+/// this list, so keeping both the public address and the LAN gateway at the
+/// front guarantees a same-LAN device handshakes with kasou in the first
+/// round instead of being pushed behind directory rows (kasou's own announce
+/// is the only trusted directory key today). A discovered entry matching a
+/// kasou address is dropped in favour of kasou, duplicates by address are
+/// removed, invalid entries are skipped, and the result is capped at
+/// [`GATEWAY_LIST_MAX`] (primary included). Entries are
+/// `ip:port,pubkeyHex` (freenet's `--gateway` format).
 ///
 /// Only entries whose public key is in [`TRUSTED_GATEWAY_PUBKEYS`] survive:
 /// the directory rows are self-signed, so an untrusted key is an untrusted
@@ -370,11 +383,16 @@ fn merge_gateway_entries(primary: &[String], discovered: &[(String, String)]) ->
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut valid: Vec<String> = Vec::new();
 
-    // Reserve kasou's addresses so the directory cannot shadow them.
+    // Built-in entries occupy the front of the list (trimmed to the cap).
+    let mut merged: Vec<String> = Vec::new();
     for entry in primary {
+        if merged.len() >= GATEWAY_LIST_MAX {
+            break;
+        }
         if let Some((addr, _)) = entry.split_once(',') {
             seen.insert(addr.trim().to_ascii_lowercase());
         }
+        merged.push(entry.clone());
     }
     for (addr, pubkey) in discovered {
         if !valid_gateway_addr(addr)
@@ -390,14 +408,12 @@ fn merge_gateway_entries(primary: &[String], discovered: &[(String, String)]) ->
         valid.push(format!("{},{}", addr.trim(), pubkey));
     }
 
-    // Cap the TOTAL at [`GATEWAY_LIST_MAX`], even when `primary` alone exceeds
-    // it: discovered entries take only what primary leaves, and primary itself
-    // is trimmed from the tail when it is over the cap (never left unbounded).
-    let primary_kept = primary.len().min(GATEWAY_LIST_MAX);
-    valid.truncate(GATEWAY_LIST_MAX.saturating_sub(primary_kept));
-    let room = GATEWAY_LIST_MAX.saturating_sub(valid.len());
-    valid.extend(primary.iter().take(room).cloned());
-    valid
+    // Cap the TOTAL at [`GATEWAY_LIST_MAX`]: discovered entries take only what
+    // primary leaves.
+    let room = GATEWAY_LIST_MAX.saturating_sub(merged.len());
+    valid.truncate(room);
+    merged.extend(valid);
+    merged
 }
 
 /// Unix epoch milliseconds now.
@@ -1276,6 +1292,25 @@ fn join_gate_credential() -> String {
 /// only when it changes, so an idle node writes nothing after the first one.
 const PEER_POLL_SECS: u64 = 30;
 
+/// Fast peer-count probe interval used right after node start. The node is
+/// started once and asks the real question only a few seconds later, so a
+/// 30 s first interval hid an already-connected peer behind the poll and made
+/// `node_peers: 1` look 28 s late. First [`PEER_POLL_FAST_WINDOW_SECS`] poll
+/// every 2 s, then fall back to [`PEER_POLL_SECS`] for power saving.
+const PEER_POLL_FAST_SECS: u64 = 2;
+const PEER_POLL_FAST_WINDOW_SECS: u64 = 30;
+
+/// Interval until the next peer-count probe, given how long the node has been
+/// running since `peer_telemetry` started. Pure so the fast-startup window is
+/// unit-testable without sleeping.
+fn peer_poll_interval(elapsed_since_start: Duration) -> Duration {
+    if elapsed_since_start < Duration::from_secs(PEER_POLL_FAST_WINDOW_SECS) {
+        Duration::from_secs(PEER_POLL_FAST_SECS)
+    } else {
+        Duration::from_secs(PEER_POLL_SECS)
+    }
+}
+
 /// Upper bound on one peer-count round trip (connect + query + answer).
 const PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -2124,6 +2159,11 @@ async fn run(
     listener: std::net::TcpListener,
     dirs: NodeDirs,
 ) -> anyhow::Result<()> {
+    // A fresh node run has no subscriptions yet. Clear the registry on entry
+    // and on every exit path (Ok/Err) so a contract is always re-asserted
+    // against the current node.
+    reset_subscribed_instances();
+    let _subscription_reset_guard = SubscriptionResetGuard;
     let share_pct = read_share_pct(app);
     let available_bytes = available_disk_bytes(&dirs.data);
     let hosting_budget = hosting_budget_bytes(available_bytes, share_pct);
@@ -2311,6 +2351,7 @@ fn node_ws_native_url() -> String {
 /// is visible in the trace journal instead of being silently retried.
 async fn peer_telemetry(app: AppHandle) {
     let url = node_ws_native_url();
+    let started = Instant::now();
     let mut last: Option<usize> = None;
     let mut probe_ok: Option<bool> = None;
     loop {
@@ -2328,7 +2369,7 @@ async fn peer_telemetry(app: AppHandle) {
                 last = Some(peers);
             }
         }
-        tokio::time::sleep(Duration::from_secs(PEER_POLL_SECS)).await;
+        tokio::time::sleep(peer_poll_interval(started.elapsed())).await;
     }
 }
 
@@ -2955,7 +2996,7 @@ pub async fn freenet_timeline_contract_put(app: AppHandle, label: String) -> ser
                 report(
                     &app,
                     if skipped {
-                        "timeline_contract_resubscribed"
+                        "timeline_contract_already_subscribed"
                     } else {
                         "timeline_contract_network_put"
                     },
@@ -3159,8 +3200,8 @@ pub async fn freenet_directory_get() -> Result<DirectoryGetReply, String> {
 
 /// PUT the bundled directory contract into the RUNNING node over its loopback
 /// client API (network PUT, same shape as `freenet_timeline_contract_put`).
-/// First call per instance in this process → full `subscribe: true` PUT; later
-/// calls → lightweight re-subscribe only (`skipped: true`, `wasm_bytes: 0`).
+/// First call per instance in this node run → full `subscribe: true` PUT;
+/// later calls within the TTL → skipped (`skipped: true`, `wasm_bytes: 0`).
 /// Fixed key, empty parameters.
 #[tauri::command]
 pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value {
@@ -3201,7 +3242,7 @@ pub async fn freenet_directory_contract_put(app: AppHandle) -> serde_json::Value
                 report(
                     &app,
                     if skipped {
-                        "directory_contract_resubscribed"
+                        "directory_contract_already_subscribed"
                     } else {
                         "directory_contract_network_put"
                     },
@@ -4012,6 +4053,133 @@ pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, Str
 /// Ed25519 signature) before returning the state. The legacy call shape
 /// `{ state }` (without `author_id`) keeps the previous parse-only behaviour so
 /// the existing web caller continues to work until it switches.
+/// Decode a 64/128-char hex string (either case) for the legacy profile
+/// compatibility check. Canonical form is re-checked with the contract's own
+/// lowercase `hex_encode`.
+fn legacy_hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.is_ascii() || text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let value = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        out.push((value(pair[0])? << 4) | value(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Host-side compatibility decode for a RETIRED profile generation's state.
+///
+/// Only tried after the strict `decode_and_validate_profile_state` rejects the
+/// bytes. The older profile contract generations (see
+/// `RETIRED_PROFILE_CODE_HASHES`) predate the strict avatar/MIME pair rule:
+/// they allowed `avatar: null` with a non-empty `avatar_mime` and stored
+/// avatar MIME types outside today's `ALLOWED_AVATAR_MIMES`. Those states are
+/// authentic owner-signed profiles and must stay readable so the web migration
+/// can re-publish them to the current contract (without rotating any WASM).
+///
+/// Only the legacy avatar/MIME allowlist rule is relaxed here. Everything else
+/// stays fail-closed: bytes must parse (EB1 / raw JSON / empty→`null`),
+/// `history` must pass `history_is_valid`, the whole state must fit
+/// `state_size_is_valid`, `avatar: Some(_)` requires a non-empty
+/// `avatar_mime`, the `pubkey` must decode canonically and hash to
+/// `parameters`, and the Ed25519 `SignatureSet` must verify EXACTLY over
+/// [`entei_freenet_profile_contract::profile_state_payload`] under
+/// `PROFILE_DOMAIN` / `REQUIRED_ALGS`. Forged, tampered or foreign-key data
+/// still fails here, exactly like the strict validator.
+fn legacy_profile_state_decode(
+    data: &[u8],
+    parameters: &[u8],
+) -> Result<Option<entei_freenet_profile_contract::ProfileState>, String> {
+    use entei_freenet_profile_contract as profile;
+    use freenet_crypto::{SignatureSet, VerifyingKeySet};
+
+    let Some(state) = profile::parse_profile(data)
+        .map_err(|error| format!("profile state could not be decoded: {error}"))?
+    else {
+        return Ok(None);
+    };
+    if parameters.len() != profile::PARAMETERS_LEN {
+        return Err("invalid parameters length".to_string());
+    }
+    if state.version == 0 {
+        return Err("version must be >= 1".to_string());
+    }
+    if state.handle.trim().is_empty() || state.handle.len() > profile::MAX_HANDLE_BYTES {
+        return Err("handle out of bounds".to_string());
+    }
+    if state.display_name.len() > profile::MAX_DISPLAY_NAME_BYTES {
+        return Err("display_name out of bounds".to_string());
+    }
+    if state.bio.len() > profile::MAX_BIO_BYTES {
+        return Err("bio out of bounds".to_string());
+    }
+    if !profile::history_is_valid(&state.history) {
+        return Err("history is invalid".to_string());
+    }
+    if !profile::state_size_is_valid(&state) {
+        return Err("state exceeds the size budget".to_string());
+    }
+    if state.avatar_mime.len() > profile::MAX_AVATAR_MIME_BYTES {
+        return Err("avatar_mime out of bounds".to_string());
+    }
+    if state.avatar.is_some() && state.avatar_mime.is_empty() {
+        return Err("avatar requires a non-empty avatar_mime".to_string());
+    }
+    if let Some(text) = state.avatar.as_deref() {
+        if text.is_empty() || text.len() > profile::MAX_AVATAR_B64_BYTES {
+            return Err("avatar out of bounds".to_string());
+        }
+        let Some(bytes) = profile::base64_decode(text) else {
+            return Err("avatar base64 is not canonical".to_string());
+        };
+        if bytes.is_empty() || bytes.len() > profile::MAX_AVATAR_BYTES {
+            return Err("avatar decoded size out of bounds".to_string());
+        }
+    }
+    if state.pubkey.is_empty() || state.pubkey.len() > profile::MAX_PUBKEY_HEX_BYTES {
+        return Err("pubkey out of bounds".to_string());
+    }
+    if state.sig.is_empty() || state.sig.len() > profile::MAX_SIG_HEX_BYTES {
+        return Err("sig out of bounds".to_string());
+    }
+    let Some(pubkey_bytes) = legacy_hex_decode(&state.pubkey) else {
+        return Err("pubkey is not hex".to_string());
+    };
+    let keys = VerifyingKeySet::from_bytes(&pubkey_bytes)
+        .map_err(|_| "pubkey is not a valid key set".to_string())?;
+    if profile::hex_encode(&keys.to_bytes()) != state.pubkey {
+        return Err("pubkey is not canonical".to_string());
+    }
+    if !matches!(profile::identity_id_for_keys(&keys), Some(id) if &id[..] == parameters) {
+        return Err("pubkey does not match author parameters".to_string());
+    }
+    let Some(sig_bytes) = legacy_hex_decode(&state.sig) else {
+        return Err("sig is not hex".to_string());
+    };
+    let sigs = SignatureSet::from_bytes(&sig_bytes)
+        .map_err(|_| "sig is not a valid signature set".to_string())?;
+    if profile::hex_encode(&sigs.to_bytes()) != state.sig {
+        return Err("sig is not canonical".to_string());
+    }
+    keys.verify_exact(
+        profile::REQUIRED_ALGS,
+        profile::PROFILE_DOMAIN,
+        &profile::profile_state_payload(&state),
+        &sigs,
+    )
+    .map_err(|error| format!("signature verification failed: {error}"))?;
+    Ok(Some(state))
+}
+
 #[tauri::command]
 pub fn freenet_profile_state_decode(
     bytes: Option<Vec<u8>>,
@@ -4034,14 +4202,30 @@ pub fn freenet_profile_state_decode(
             .ok_or_else(|| {
                 "profile state author_id must be a base58 32-byte identity id".to_string()
             })?;
-        let validated =
-            entei_freenet_profile_contract::decode_and_validate_profile_state(&data, &parameters)
-                .map_err(|error| format!("profile state failed validation: {error}"))?;
-        return match validated {
-            None => Ok("null".to_string()),
-            Some(profile) => serde_json::to_string(&profile.state)
-                .map_err(|error| format!("profile state encode failed: {error}")),
-        };
+        match entei_freenet_profile_contract::decode_and_validate_profile_state(&data, &parameters) {
+            Ok(validated) => {
+                return match validated {
+                    None => Ok("null".to_string()),
+                    Some(profile) => serde_json::to_string(&profile.state)
+                        .map_err(|error| format!("profile state encode failed: {error}")),
+                };
+            }
+            Err(strict_error) => {
+                // Old profile generations are authentic but predate today's
+                // strict avatar/MIME rules. The legacy path keeps the full
+                // signature + pubkey→parameters + size checks and only relaxes
+                // those legacy formatting rules; tampered/forged data still
+                // fails closed.
+                return match legacy_profile_state_decode(&data, &parameters) {
+                    Ok(None) => Ok("null".to_string()),
+                    Ok(Some(profile)) => serde_json::to_string(&profile)
+                        .map_err(|error| format!("profile state encode failed: {error}")),
+                    Err(legacy_error) => Err(format!(
+                        "profile state failed validation: {strict_error}; legacy decode: {legacy_error}"
+                    )),
+                };
+            }
+        }
     }
     let parsed = entei_freenet_profile_contract::parse_profile(&data)
         .map_err(|error| format!("profile state could not be decoded: {error}"))?;
@@ -4089,9 +4273,9 @@ pub fn freenet_identity_backup_state_decode(state: Vec<u8>) -> Result<String, St
 }
 
 /// The network PUT for the timeline contract over the loopback client API.
-/// First call per instance in this process → full `subscribe: true` PUT; later
-/// calls → lightweight re-subscribe only (`skipped: true`, `wasm_bytes: 0`).
-/// A new process starts empty, so after a restart the full PUT is sent again.
+/// First call per instance in this node run → full `subscribe: true` PUT;
+/// later calls within the TTL → skipped (`skipped: true`, `wasm_bytes: 0`).
+/// A new node run starts empty, so after a restart the full PUT is sent again.
 #[cfg(entei_freenet_contract_wasm)]
 async fn timeline_contract_put_over_ws(
     parameters: Vec<u8>,
@@ -4158,8 +4342,8 @@ pub fn freenet_timeline_board_contract_id(date: String) -> Result<String, String
 
 /// PUT one day's Board contract into the RUNNING node over its loopback client
 /// API (network PUT, the same `ensure_network_present` path as the chunk and
-/// directory contracts): first call per instance per process → full
-/// `subscribe: true` PUT, later → lightweight re-subscribe (`skipped: true`).
+/// directory contracts): first call per instance per node run → full
+/// `subscribe: true` PUT; later calls within the TTL → skipped (`skipped: true`).
 /// Returns the same JSON shape as `freenet_timeline_contract_put`.
 #[tauri::command]
 pub async fn freenet_timeline_board_contract_put(
@@ -4239,7 +4423,7 @@ pub async fn freenet_timeline_board_contract_put(
                 report(
                     &app,
                     if skipped {
-                        "timeline_board_contract_resubscribed"
+                        "timeline_board_contract_already_subscribed"
                     } else {
                         "timeline_board_contract_network_put"
                     },
@@ -4336,8 +4520,8 @@ async fn update_contract_delta_over_ws(
 /// (existing labels are never deleted, so concurrent appends converge without
 /// the ordering dependency of a whole-state payload).
 /// The Board is ensured present + subscribed first (full `subscribe: true` PUT
-/// once per process, lightweight re-subscribe after). Returns the same JSON
-/// shape as the other network commands; never throws.
+/// on the first call in this node run; later calls within the TTL skip it).
+/// Returns the same JSON shape as the other network commands; never throws.
 #[tauri::command]
 pub async fn freenet_timeline_board_append_chunks(
     app: AppHandle,
@@ -4413,7 +4597,8 @@ pub async fn freenet_timeline_board_append_chunks(
             }
         };
         // Ensure the Board is hosted + subscribed before the update; the first
-        // call in this process carries the WASM (`subscribe: true`).
+        // call in this node run carries the WASM (`subscribe: true`).
+        let ensure_started = Instant::now();
         if let Err(error) = ensure_network_present(
             TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
             parameters.clone(),
@@ -4422,12 +4607,14 @@ pub async fn freenet_timeline_board_append_chunks(
         )
         .await
         {
+            let ensure_ms = ensure_started.elapsed().as_millis() as u64;
             report(
                 &app,
                 "timeline_board_contract_network_put_failed",
                 serde_json::json!({
                     "contract_id": contract_id,
                     "error": error,
+                    "ensure_ms": ensure_ms,
                     "wasm_bytes": TIMELINE_BOARD_CONTRACT_WASM.len(),
                 }),
             );
@@ -4438,6 +4625,7 @@ pub async fn freenet_timeline_board_append_chunks(
                 "error": error,
             });
         }
+        let ensure_ms = ensure_started.elapsed().as_millis() as u64;
         // A delta payload is plain JSON (the contract's `parse_candidates` reads
         // candidate boards as JSON, not EB1); only the stored state is EB1.
         let payload = match serde_json::to_vec(&board) {
@@ -4457,6 +4645,7 @@ pub async fn freenet_timeline_board_append_chunks(
                 });
             }
         };
+        let update_started = Instant::now();
         match update_contract_delta_over_ws(
             TIMELINE_BOARD_CONTRACT_WASM,
             &contract_id,
@@ -4466,6 +4655,7 @@ pub async fn freenet_timeline_board_append_chunks(
         .await
         {
             Ok(summary_bytes) => {
+                let update_ms = update_started.elapsed().as_millis() as u64;
                 report(
                     &app,
                     "timeline_board_chunks_appended",
@@ -4473,6 +4663,8 @@ pub async fn freenet_timeline_board_append_chunks(
                         "contract_id": contract_id,
                         "chunks": chunks.len(),
                         "summary_bytes": summary_bytes,
+                        "ensure_ms": ensure_ms,
+                        "update_ms": update_ms,
                     }),
                 );
                 serde_json::json!({
@@ -4484,10 +4676,20 @@ pub async fn freenet_timeline_board_append_chunks(
                 })
             }
             Err(error) => {
+                let update_ms = update_started.elapsed().as_millis() as u64;
+                // A failed update may mean the node dropped the contract or
+                // its subscription: forget the record so the next call
+                // re-asserts presence through the GET-guarded path.
+                forget_subscribed_instance(&contract_id);
                 report(
                     &app,
                     "timeline_board_append_failed",
-                    serde_json::json!({ "contract_id": contract_id, "error": error }),
+                    serde_json::json!({
+                        "contract_id": contract_id,
+                        "error": error,
+                        "ensure_ms": ensure_ms,
+                        "update_ms": update_ms,
+                    }),
                 );
                 serde_json::json!({
                     "ok": false,
@@ -5008,33 +5210,58 @@ async fn put_contract_over_ws_at(
 }
 
 /// The per-identity network host path used to have its own name; the shared
-/// [`ensure_network_present`] now handles PUT-then-resubscribe for all kinds.
+/// [`ensure_network_present`] now handles GET-guarded PUT for all kinds.
 
-/// Instances this PROCESS has already PUT to the running node with
-/// `subscribe: true` (and confirmed). Process-local on purpose: a new node
-/// process starts with an empty set, so the first call per instance after a
-/// restart sends the full PUT again — which is what re-establishes the node's
-/// ring distribution and subscription after a restart.
-fn subscribed_instances() -> &'static Mutex<HashSet<String>> {
-    static SUBSCRIBED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SUBSCRIBED.get_or_init(|| Mutex::new(HashSet::new()))
+/// How long a recorded subscription is trusted without re-checking. Within
+/// the TTL consecutive calls skip the network round trip (0 ms); after it the
+/// instance is re-asserted through the GET-guarded path, so a long-lived node
+/// that lost a subscription still self-heals (and a board-append failure
+/// forgets the entry immediately).
+const SUBSCRIBED_INSTANCE_TTL: Duration = Duration::from_secs(300);
+
+/// Instances this NODE RUN has already PUT/subscribed on the running node
+/// (with the time it was confirmed). Cleared on node-run entry AND exit (via
+/// [`SubscriptionResetGuard`]) and entries expire after
+/// [`SUBSCRIBED_INSTANCE_TTL`].
+fn subscribed_instances() -> &'static Mutex<HashMap<String, Instant>> {
+    static SUBSCRIBED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    SUBSCRIBED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `true` when this process has not yet confirmed a full `subscribe: true` PUT
-/// for `instance_id` (so the next call must send the WASM PUT).
+/// Whether a recorded confirmation is still within the TTL.
+fn subscription_is_fresh(recorded_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(recorded_at) < SUBSCRIBED_INSTANCE_TTL
+}
+
+/// `true` when this node run has not confirmed a subscription for
+/// `instance_id` within the TTL (so the next call must run the GET-guarded
+/// path). An expired record is dropped so the next call re-asserts presence.
 fn needs_full_network_put(instance_id: &str) -> bool {
-    !subscribed_instances()
+    let now = Instant::now();
+    let mut guard = subscribed_instances()
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .contains(instance_id)
+        .unwrap_or_else(|poison| poison.into_inner());
+    match guard.get(instance_id).copied() {
+        Some(recorded_at) if subscription_is_fresh(recorded_at, now) => false,
+        Some(_) => {
+            guard.remove(instance_id);
+            true
+        }
+        None => true,
+    }
 }
 
-/// Record a confirmed full PUT for `instance_id` in this process.
-fn mark_network_put_subscribed(instance_id: &str) {
+/// Record a confirmed subscription for `instance_id` at `recorded_at`.
+fn mark_network_put_subscribed_at(instance_id: &str, recorded_at: Instant) {
     subscribed_instances()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .insert(instance_id.to_string());
+        .insert(instance_id.to_string(), recorded_at);
+}
+
+/// Record a confirmed subscription for `instance_id` now.
+fn mark_network_put_subscribed(instance_id: &str) {
+    mark_network_put_subscribed_at(instance_id, Instant::now());
 }
 
 fn forget_subscribed_instance(instance_id: &str) {
@@ -5042,6 +5269,24 @@ fn forget_subscribed_instance(instance_id: &str) {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .remove(instance_id);
+}
+
+/// Clear every recorded subscription (a new node run starts unsubscribed).
+fn reset_subscribed_instances() {
+    subscribed_instances()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+}
+
+/// Clears the subscription registry on every exit path (Ok/Err) of [`run`],
+/// so the window right after a node stops never leaves stale records behind.
+struct SubscriptionResetGuard;
+
+impl Drop for SubscriptionResetGuard {
+    fn drop(&mut self) {
+        reset_subscribed_instances();
+    }
 }
 
 /// Per-instance locks serializing `ensure_network_present` for the SAME
@@ -5082,18 +5327,9 @@ fn record_full_put_result(instance_id: &str, succeeded: bool) {
     }
 }
 
-/// Record the outcome of a lightweight re-subscribe attempt: a failure FORGETS
-/// the instance so the next step (and the next call) falls back to a full PUT
-/// instead of re-subscribing forever.
-fn record_resubscribe_result(instance_id: &str, succeeded: bool) {
-    if !succeeded {
-        forget_subscribed_instance(instance_id);
-    }
-}
-
-/// The client-API request used for the lightweight re-subscribe path: it
-/// re-registers the node-level subscription WITHOUT transferring the WASM
-/// bytes (used after the first full PUT in this process).
+/// The client-API request used when a GET finds an already-hosted contract:
+/// it re-registers the node-level subscription WITHOUT transferring the WASM
+/// bytes.
 fn contract_subscribe_request(
     key: freenet_stdlib::prelude::ContractInstanceId,
 ) -> freenet_stdlib::client_api::ClientRequest<'static> {
@@ -5143,19 +5379,18 @@ async fn subscribe_contract_over_ws_at(url: &str, instance_id: &str) -> Result<(
 
 /// Ensure `instance_id` is distributed + subscribed on the running node.
 ///
-/// First call for an instance in this process → check via GET whether the
+/// First call for an instance in this node run → check via GET whether the
 /// contract ALREADY exists. ONLY an explicit `NotFound` sends the initial-state
 /// `subscribe: true` PUT (carrying the WASM bytes). If GET returns an existing
 /// state or any transport/timeout error, the initial PUT is NEVER sent: the
 /// existing state is protected from being overwritten by a cold initial state,
-/// and the caller gets a subscribe retry or an error instead. Later calls →
-/// lightweight `ContractRequest::Subscribe` only. If the re-subscribe fails,
-/// the record is dropped and the same GET-guarded path is attempted immediately;
-/// if that also fails, the instance stays unrecorded so the next call retries.
+/// and the caller gets a subscribe retry or an error instead. Later calls in
+/// the same node run → no extra network round trip: the node already holds the
+/// subscription (the registry is cleared when a new node run starts).
 /// Calls for the SAME instance id are serialized by its per-instance lock so
 /// concurrent callers cannot double-PUT, while different instances proceed in
-/// parallel. Returns `Ok(true)` when a full PUT ran, `Ok(false)` when only a
-/// re-subscribe/GET-confirm ran.
+/// parallel. Returns `Ok(true)` when a full PUT ran, `Ok(false)` when the
+/// instance was already present/subscribed.
 async fn ensure_network_present(
     wasm: Vec<u8>,
     parameters: Vec<u8>,
@@ -5191,33 +5426,24 @@ async fn ensure_network_present_at(
 ) -> Result<bool, String> {
     let host_lock = network_host_lock_for(instance_id);
     let _host_guard = host_lock.lock().await;
-    if needs_full_network_put(instance_id) {
-        return ensure_network_present_get_guarded_at(
-            url,
-            wasm,
-            parameters,
-            initial_state,
-            instance_id,
-        )
-        .await;
+    if !needs_full_network_put(instance_id) {
+        // Already confirmed hosted + subscribed on THIS node run (the full
+        // `subscribe: true` PUT or the GET-guarded subscribe ran earlier).
+        // A `ContractRequest::Subscribe` drives a full network SUBSCRIBE op
+        // (round trips, retries, body fetch) before SubscribeResponse, so
+        // re-sending it on every append/put added multi-second latency for a
+        // subscription the node already holds. The registry is cleared when a
+        // new node starts, so a restarted node still re-asserts every contract.
+        return Ok(false);
     }
-    match subscribe_contract_over_ws_at(url, instance_id).await {
-        Ok(()) => Ok(false),
-        Err(_) => {
-            // The node lost the contract/subscription: forget and run the
-            // GET-guarded path now (same call). It will NOT send an initial
-            // PUT unless the node explicitly answers NotFound.
-            record_resubscribe_result(instance_id, false);
-            ensure_network_present_get_guarded_at(
-                url,
-                wasm,
-                parameters,
-                initial_state,
-                instance_id,
-            )
-            .await
-        }
-    }
+    ensure_network_present_get_guarded_at(
+        url,
+        wasm,
+        parameters,
+        initial_state,
+        instance_id,
+    )
+    .await
 }
 
 /// Decision for the GET-first presence guard: ONLY `Ok(None)` (explicit
@@ -5306,7 +5532,7 @@ pub struct HostedIdentityContracts {
 /// has no hosted instance yet, and the first publish would fail. The web layer
 /// calls this command after create/unlock; it hosts over the running node's
 /// loopback client API. First call per instance in this process → full
-/// `subscribe: true` PUT; later calls → lightweight re-subscribe only. Fails
+/// `subscribe: true` PUT; later calls within the TTL are skipped. Fails
 /// with `"no identity"` when there is no identity file yet.
 #[tauri::command]
 pub async fn freenet_identity_host_contracts(
@@ -5570,15 +5796,15 @@ mod tests {
     }
 
     #[test]
-    fn gateway_list_puts_directory_entries_first_and_kasou_last() {
+    fn gateway_list_puts_builtin_kasou_first_and_keeps_lan_in_top_three() {
         let kasou = test_kasou_entries();
         let pubkey = GATEWAY_PUBLIC_KEY.to_string();
 
         // No discovered gateways → kasou entries alone, public first.
         assert_eq!(merge_gateway_entries(&kasou, &[]), kasou.clone());
 
-        // Discovered entries keep their order and kasou is LAST: the directory
-        // is the primary entry list, kasou is the last-resort fallback.
+        // Built-in kasou (resolved public + LAN) always occupies the front of
+        // the list; discovered entries follow within the total cap.
         let three: Vec<(String, String)> = (0..3)
             .map(|i| (format!("10.0.0.{}:33702", i + 2), pubkey.clone()))
             .collect();
@@ -5586,14 +5812,29 @@ mod tests {
         assert_eq!(
             merged,
             vec![
+                kasou[0].clone(),
+                kasou[1].clone(),
                 format!("10.0.0.2:33702,{pubkey}"),
                 format!("10.0.0.3:33702,{pubkey}"),
                 format!("10.0.0.4:33702,{pubkey}"),
-                kasou[0].clone(),
-                kasou[1].clone(),
             ]
         );
-        assert_eq!(&merged[merged.len() - kasou.len()..], kasou.as_slice());
+        assert_eq!(&merged[..kasou.len()], kasou.as_slice());
+        // Both the public address and the LAN gateway stay in freenet's
+        // first-3 concurrent bootstrap slots.
+        assert!(merged[..3].iter().any(|entry| entry.starts_with(GATEWAY_LAN_ADDRESS)));
+        assert!(merged[..3].iter().any(|entry| entry.starts_with("203.0.113.10:33702,")));
+
+        // Multiple resolved DNS addresses are capped at 2 public entries so the
+        // LAN gateway still lands inside the first 3 slots.
+        let resolved: Vec<SocketAddr> = vec![
+            "203.0.113.10:33702".parse().unwrap(),
+            "203.0.113.11:33702".parse().unwrap(),
+            "203.0.113.12:33702".parse().unwrap(),
+        ];
+        let entries = gateway_entries_from(&resolved);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[2].starts_with(GATEWAY_LAN_ADDRESS));
     }
 
     #[test]
@@ -5624,10 +5865,10 @@ mod tests {
         assert_eq!(
             merged,
             vec![
-                format!("entei-fn2.gorakudo.org:33702,{pubkey}"),
-                format!("10.0.0.3:33702,{pubkey}"),
                 kasou[0].clone(),
                 kasou[1].clone(),
+                format!("entei-fn2.gorakudo.org:33702,{pubkey}"),
+                format!("10.0.0.3:33702,{pubkey}"),
             ]
         );
         // The duplicate rows used a trusted pubkey, so their absence is real
@@ -5650,25 +5891,22 @@ mod tests {
             1
         );
 
-        // Cap: MAX - kasou len discovered entries + kasou last = GATEWAY_LIST_MAX.
+        // Cap: kasou entries first, then discovered entries up to GATEWAY_LIST_MAX.
         let many: Vec<(String, String)> = (0..150)
             .map(|i| (format!("10.{}.{}.{}:33702", i / 250, i % 250, (i % 250) + 1), pubkey.clone()))
             .collect();
         let capped = merge_gateway_entries(&kasou, &many);
         assert_eq!(GATEWAY_LIST_MAX, 5);
         assert_eq!(capped.len(), GATEWAY_LIST_MAX);
+        assert_eq!(&capped[..kasou.len()], kasou.as_slice());
         assert_eq!(
-            &capped[capped.len() - kasou.len()..],
-            kasou.as_slice()
-        );
-        assert_eq!(
-            capped[GATEWAY_LIST_MAX - kasou.len() - 1],
+            capped[GATEWAY_LIST_MAX - 1],
             format!("10.0.2.3:33702,{pubkey}")
         );
     }
 
     #[test]
-    fn configured_gateway_list_reaches_network_args_with_kasou_last() {
+    fn configured_gateway_list_reaches_network_args_with_kasou_first() {
         let root = Path::new("app-data").join("freenet-node");
         let dirs = NodeDirs::under(&root);
         let kasou = test_kasou_entries();
@@ -5680,12 +5918,12 @@ mod tests {
         let args = network_config_args(&dirs, 0.25, 0, &gateways);
         let configured = args.network_api.gateway.expect("gateway list must be set");
         assert_eq!(configured.len(), 3);
+        assert_eq!(configured[0], kasou[0]);
+        assert_eq!(configured[1], kasou[1]);
         assert_eq!(
-            configured[0],
+            configured[2],
             format!("entei-fn2.gorakudo.org:33702,{GATEWAY_PUBLIC_KEY}")
         );
-        assert_eq!(configured[1], kasou[0]);
-        assert_eq!(configured[2], kasou[1]);
     }
 
     #[test]
@@ -6099,8 +6337,8 @@ mod tests {
         assert_eq!(
             merge_gateway_entries(&kasou, &discovered),
             vec![
-                format!("10.0.0.2:33702,{GATEWAY_PUBLIC_KEY}"),
                 kasou[0].clone(),
+                format!("10.0.0.2:33702,{GATEWAY_PUBLIC_KEY}"),
             ]
         );
     }
@@ -6362,7 +6600,7 @@ mod tests {
     }
 
     #[test]
-    fn supabase_entries_keep_order_with_kasou_last_and_total_at_most_five() {
+    fn supabase_entries_keep_order_after_builtin_kasou_and_total_at_most_five() {
         let seed = [9u8; 32];
         let ts = 1_730_000_000_000u64;
         // More than the limit: the merge keeps at most 4 entries + kasou = 5.
@@ -6392,15 +6630,15 @@ mod tests {
         let kasou = test_kasou_entries();
         let merged = merge_gateway_entries(&kasou, &discovered_tuples);
         assert_eq!(merged.len(), 5);
-        assert_eq!(&merged[merged.len() - kasou.len()..], kasou.as_slice());
+        assert_eq!(&merged[..kasou.len()], kasou.as_slice());
         let kept = GATEWAY_LIST_MAX - kasou.len();
-        let expected_first: Vec<String> = (0..kept)
+        let expected_tail: Vec<String> = (0..kept)
             .map(|i| {
                 let addr = format!("203.0.113.{}:33702", i + 1);
                 format!("{addr},{GATEWAY_PUBLIC_KEY}")
             })
             .collect();
-        assert_eq!(&merged[..kept], expected_first.as_slice());
+        assert_eq!(&merged[kasou.len()..], expected_tail.as_slice());
     }
 
     #[test]
@@ -9502,11 +9740,18 @@ mod tests {
         }
     }
 
-    /// Process-local PUT registry: the first call per instance in a process
-    /// needs the full PUT; afterwards only a re-subscribe is needed. Clearing
-    /// the registry is the “restart” case and requires the full PUT again.
+    /// Serializes tests that touch the shared subscription registry so their
+    /// `forget`/`reset` calls cannot interleave with each other.
+    fn subscription_registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Process-local PUT registry: the first call per instance in a node run
+    /// needs the GET-guarded path; afterwards within the TTL it is skipped.
     #[test]
-    fn network_put_is_full_once_per_process_then_resubscribe_only() {
+    fn network_put_is_full_once_per_run_then_skipped_within_ttl() {
+        let _guard = subscription_registry_test_lock();
         let id = "entei-test-instance-subscribe-registry-1";
         forget_subscribed_instance(id);
         assert!(needs_full_network_put(id));
@@ -9514,12 +9759,26 @@ mod tests {
         assert!(!needs_full_network_put(id));
         // A different instance is unaffected.
         assert!(needs_full_network_put("entei-test-instance-subscribe-registry-2"));
-        // Forget = fresh process after restart → full PUT again.
+        // TTL boundaries: fresh inside, expired at/after 300 s.
+        let t0 = Instant::now();
+        assert!(subscription_is_fresh(t0, t0));
+        assert!(subscription_is_fresh(t0, t0 + Duration::from_secs(299)));
+        assert!(!subscription_is_fresh(t0, t0 + Duration::from_secs(300)));
+        assert!(!subscription_is_fresh(t0, t0 + Duration::from_secs(301)));
+        // An expired record is treated as absent and pruned.
+        let expired = "entei-test-instance-subscribe-registry-expired";
+        mark_network_put_subscribed_at(
+            expired,
+            Instant::now() - (SUBSCRIBED_INSTANCE_TTL + Duration::from_secs(1)),
+        );
+        assert!(needs_full_network_put(expired));
+        // Forget forces re-check immediately (used on board-append failure).
         forget_subscribed_instance(id);
         assert!(needs_full_network_put(id));
+        forget_subscribed_instance(expired);
     }
 
-    /// The lightweight re-subscribe carries NO WASM: it is a
+    /// The existing-contract subscribe carries NO WASM: it is a
     /// `ContractRequest::Subscribe` for the instance id with `summary: None`.
     #[test]
     fn the_resubscribe_request_is_a_lightweight_subscribe() {
@@ -9537,28 +9796,29 @@ mod tests {
     }
 
     /// Registry transitions: a FAILED full PUT stays unrecorded (next call
-    /// retries the full PUT); a FAILED re-subscribe FORGETS the record (so the
-    /// next call / same-call fallback sends the full PUT again); a successful
-    /// re-subscribe keeps the record.
+    /// retries the full GET-guarded path); a successful record is skipped
+    /// within the TTL; a new node run clears the whole registry (entry and
+    /// exit guard) so every contract is re-asserted.
     #[test]
-    fn network_put_failures_are_not_recorded_and_subscribe_failure_forgets() {
+    fn network_put_failures_are_not_recorded_and_new_node_run_clears_registry() {
+        let _guard = subscription_registry_test_lock();
         let id = "entei-test-instance-put-failure-1";
         forget_subscribed_instance(id);
 
-        // Full PUT failed → still needs the full PUT.
+        // Full PUT failed → still needs the GET-guarded path.
         record_full_put_result(id, false);
         assert!(needs_full_network_put(id));
 
-        // Full PUT succeeded → recorded (next calls re-subscribe only).
+        // Full PUT succeeded → recorded (later calls within the TTL skip).
         record_full_put_result(id, true);
         assert!(!needs_full_network_put(id));
 
-        // Re-subscribe succeeded → record kept.
-        record_resubscribe_result(id, true);
-        assert!(!needs_full_network_put(id));
-
-        // Re-subscribe failed → forgotten → next call must full-PUT again.
-        record_resubscribe_result(id, false);
+        // A new node run starts with an empty registry; the exit guard clears
+        // the same way.
+        reset_subscribed_instances();
+        assert!(needs_full_network_put(id));
+        mark_network_put_subscribed(id);
+        drop(SubscriptionResetGuard);
         assert!(needs_full_network_put(id));
 
         forget_subscribed_instance(id);
@@ -9818,6 +10078,160 @@ mod tests {
         let bad_bytes = entei_freenet_profile_contract::encode_state(&bad_avatar).expect("encode");
         assert!(freenet_profile_state_decode(Some(bad_bytes), Some(author_id), None).is_err());
         assert!(freenet_profile_state_decode(Some(Vec::new()), Some("bad".to_string()), None).is_err());
+    }
+
+    /// Old-generation profile states signed under legacy avatar/MIME rules
+    /// decode through the host compatibility path (EB1, raw JSON, missing
+    /// optional fields), while tampered or foreign-signed bytes stay refused.
+    #[test]
+    fn legacy_profile_state_decodes_old_generations_and_stays_fail_closed() {
+        const SEED: [u8; 32] = [0x5b; 32];
+        let keys = freenet_crypto::SigningKeySet::from_seed(
+            &SEED,
+            entei_freenet_profile_contract::REQUIRED_ALGS,
+        )
+        .unwrap();
+        let author = entei_freenet_profile_contract::identity_id_for_keys(&keys.verifying_keys())
+            .expect("identity id");
+        let author_id = entei_freenet_profile_contract::base58_encode(&author);
+
+        // Legacy rule: avatar None with a non-empty avatar_mime used to be
+        // accepted by older generations; the current strict validator rejects
+        // it, but the owner-signed record must still be readable for
+        // migration. Sign it directly (the current signer enforces the strict
+        // rules before signing).
+        let legacy_state = |updated_at: u64| -> entei_freenet_profile_contract::ProfileState {
+            entei_freenet_profile_contract::ProfileState {
+                version: 2,
+                handle: "@legacy".to_string(),
+                display_name: "Legacy".to_string(),
+                bio: String::new(),
+                avatar: None,
+                avatar_mime: "image/png".to_string(),
+                updated_at,
+                history: Vec::new(),
+                pubkey: String::new(),
+                sig: String::new(),
+            }
+        };
+        let sign_state = |mut state: entei_freenet_profile_contract::ProfileState| {
+            state.pubkey = entei_freenet_profile_contract::hex_encode(
+                &keys.verifying_keys().to_bytes(),
+            );
+            let payload = entei_freenet_profile_contract::profile_state_payload(&state);
+            let signature = keys
+                .sign(entei_freenet_profile_contract::PROFILE_DOMAIN, &payload)
+                .expect("legacy signature");
+            state.sig = entei_freenet_profile_contract::hex_encode(&signature.to_bytes());
+            state
+        };
+        let sign_legacy = |updated_at: u64| sign_state(legacy_state(updated_at));
+        let legacy = sign_legacy(1_700_000_000_000);
+        let legacy_raw = serde_json::to_vec(&legacy).expect("raw JSON");
+        // Model the older generation whose JSON lacked `updated_at` and
+        // `history`: `serde(default)` restores them as 0 / empty, which are the
+        // exact values the signature covers when those fields were absent.
+        let legacy_old = sign_legacy(0);
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&legacy_old).expect("old JSON"))
+                .expect("JSON value");
+        let object = legacy_json.as_object_mut().expect("object");
+        object.remove("updated_at");
+        object.remove("history");
+        let legacy_min = serde_json::to_vec(&legacy_json).expect("stripped JSON");
+        let decoded = freenet_profile_state_decode(
+            Some(legacy_raw.clone()),
+            Some(author_id.clone()),
+            None,
+        )
+        .expect("legacy profile must decode");
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).expect("JSON");
+        assert_eq!(parsed["handle"], "@legacy");
+        assert_eq!(parsed["updated_at"], 1_700_000_000_000u64);
+        let decoded_old = freenet_profile_state_decode(
+            Some(legacy_min),
+            Some(author_id.clone()),
+            None,
+        )
+        .expect("old-generation profile without updated_at/history must decode");
+        let parsed_old: serde_json::Value = serde_json::from_str(&decoded_old).expect("JSON");
+        assert_eq!(parsed_old["handle"], "@legacy");
+        assert_eq!(parsed_old["updated_at"], 0);
+        assert_eq!(parsed_old["history"].as_array().map(Vec::len), Some(0));
+        // EB1 compressed legacy state decodes too.
+        let legacy_eb1 = entei_freenet_profile_contract::encode_state(&legacy).expect("encode");
+        assert!(freenet_profile_state_decode(Some(legacy_eb1), Some(author_id.clone()), None).is_ok());
+
+        // Tampered body (handle changed, signature kept) fails closed.
+        let mut tampered = legacy_json.clone();
+        tampered["handle"] = serde_json::json!("@attacker");
+        let tampered_bytes = serde_json::to_vec(&tampered).expect("tampered JSON");
+        assert!(
+            freenet_profile_state_decode(Some(tampered_bytes), Some(author_id.clone()), None)
+                .is_err()
+        );
+        // Foreign author binding fails closed.
+        let other = entei_freenet_profile_contract::base58_encode(&[0x33u8; 32]);
+        assert!(
+            freenet_profile_state_decode(Some(legacy_raw), Some(other), None).is_err()
+        );
+        // Legacy path still refuses avatar Some with an empty avatar_mime.
+        let mut empty_mime = legacy_state(1);
+        empty_mime.avatar = Some("aGVsbG8=".to_string());
+        empty_mime.avatar_mime = String::new();
+        let empty_mime = sign_state(empty_mime);
+        assert!(
+            freenet_profile_state_decode(
+                Some(serde_json::to_vec(&empty_mime).expect("JSON")),
+                Some(author_id.clone()),
+                None,
+            )
+            .is_err()
+        );
+        // Legacy path also rejects an invalid history (duplicate entries)
+        // even though the signature verifies over it.
+        let mut bad_history = legacy_state(1);
+        bad_history.history = vec!["dup".to_string(), "dup".to_string()];
+        let bad_history = sign_state(bad_history);
+        assert!(
+            freenet_profile_state_decode(
+                Some(serde_json::to_vec(&bad_history).expect("JSON")),
+                Some(author_id.clone()),
+                None,
+            )
+            .is_err()
+        );
+        // Unpublished `null` / empty still decode to JSON null.
+        assert_eq!(
+            freenet_profile_state_decode(Some(b"null".to_vec()), Some(author_id.clone()), None)
+                .expect("null must decode"),
+            "null"
+        );
+        assert_eq!(
+            freenet_profile_state_decode(Some(Vec::new()), Some(author_id), None)
+                .expect("empty must decode"),
+            "null"
+        );
+    }
+
+    #[test]
+    fn peer_poll_runs_fast_for_the_first_30s_then_falls_back_to_30s() {
+        assert_eq!(
+            peer_poll_interval(Duration::from_secs(0)),
+            Duration::from_secs(PEER_POLL_FAST_SECS)
+        );
+        assert_eq!(
+            peer_poll_interval(Duration::from_secs(29)),
+            Duration::from_secs(PEER_POLL_FAST_SECS)
+        );
+        assert_eq!(
+            peer_poll_interval(Duration::from_secs(30)),
+            Duration::from_secs(PEER_POLL_SECS)
+        );
+        assert_eq!(
+            peer_poll_interval(Duration::from_secs(300)),
+            Duration::from_secs(PEER_POLL_SECS)
+        );
     }
 
     /// `merge_gateway_entries` caps the TOTAL at [`GATEWAY_LIST_MAX`] even when
