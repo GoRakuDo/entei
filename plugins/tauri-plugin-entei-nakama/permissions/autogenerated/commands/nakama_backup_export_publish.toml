@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nakama-backup-export-publish"
+description = "Enables the nakama_backup_export_publish command without any pre-configured scope."
+commands.allow = ["nakama_backup_export_publish"]
+
+[[permission]]
+identifier = "deny-nakama-backup-export-publish"
+description = "Denies the nakama_backup_export_publish command without any pre-configured scope."
+commands.deny = ["nakama_backup_export_publish"]

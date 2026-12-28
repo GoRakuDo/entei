@@ -1,0 +1,18 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = """Default permissions for the Entei Nakama plugin: P2P profiles, daily timeline boards, avatar blob sharing, MasterControl physical drop and Discord identity backup."""
+permissions = [
+  "allow-nakama-status",
+  "allow-nakama-list-timeline",
+  "allow-nakama-publish-post",
+  "allow-nakama-publish-comment",
+  "allow-nakama-toggle-like",
+  "allow-nakama-get-profile",
+  "allow-nakama-publish-profile",
+  "allow-nakama-get-blob",
+  "allow-nakama-master-drop",
+  "allow-nakama-backup-export-publish",
+  "allow-nakama-backup-fetch",
+  "allow-nakama-sync-now",
+]

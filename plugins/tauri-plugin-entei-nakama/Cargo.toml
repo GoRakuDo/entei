@@ -1,0 +1,33 @@
+[package]
+name = "tauri-plugin-entei-nakama"
+links = "tauri-plugin-entei-nakama"
+version = "0.1.0"
+description = "Entei Nakama P2P social plugin: 3-tier profiles, daily timeline boards, P2P avatar blobs, MasterControl physical drop and Discord identity backup"
+authors = ["GoRakuDo"]
+edition = "2021"
+
+[lib]
+name = "tauri_plugin_entei_nakama"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+# Generic P2P network & 3-tier nestable container engine (no Entei schema lives
+# in the core crate; the Entei rules live in `src/schema.rs` as a FileValidator).
+nakama = { path = "../../../nakama/crates/nakama" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0"
+ed25519-dalek = "2.2.0"
+blake3 = "1.8.9"
+hex = "0.4.3"
+base64 = "0.23"
+# iroh is used directly for `RelayMode` / `EndpointAddr` in the service config
+# and IPC-facing peer registration (same version as the nakama core).
+iroh = "1.7.0"
+tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

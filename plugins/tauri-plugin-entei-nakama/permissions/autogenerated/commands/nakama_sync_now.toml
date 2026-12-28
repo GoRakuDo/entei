@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nakama-sync-now"
+description = "Enables the nakama_sync_now command without any pre-configured scope."
+commands.allow = ["nakama_sync_now"]
+
+[[permission]]
+identifier = "deny-nakama-sync-now"
+description = "Denies the nakama_sync_now command without any pre-configured scope."
+commands.deny = ["nakama_sync_now"]
