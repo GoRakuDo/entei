@@ -1,7 +1,7 @@
-// No console window at all: in debug builds the node's tracing subscriber
+// No console window at all: in debug builds the app's logging
 // attaches a console layer whenever stdout is a terminal, which floods the
-// launching terminal with DEBUG lines. The trace journal + freenet.log remain
-// the logging surfaces on every platform.
+// launching terminal with DEBUG lines. The trace journal remains
+// the logging surface on every platform.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 // The MSVC linker prints "Creating library … .dll.lib and … .dll.exp" for the
 // contract cdylib dependencies; Rust surfaces stdout as a warning by default.

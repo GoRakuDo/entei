@@ -4,13 +4,7 @@
 
 mod discord_oauth;
 mod freenet_identity;
-mod freenet_node;
 mod trace;
-
-/// Canonical signing payload for a directory (案内板) state, shared with the
-/// directory contract. Re-exported for an EXTERNAL signing tool — the app holds
-/// no directory signing key and deliberately exposes no signing command.
-pub use freenet_node::directory_signing_payload;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -198,132 +192,25 @@ pub fn run() {
             // No arguments and no trace entry: the returned local path never
             // reaches the log file.
             discord_oauth::discord_latest_avatar_path,
-            // Freenet identity (docs/FREENET_SOCIAL_TIMELINE.md §10.4): the
-            // local signing key used by the timeline. `create`/`unlock` take a
-            // password, so the web layer calls them through the RAW `invoke`
-            // (never `tracedInvoke`) and these commands never journal args.
+            // Local identity: the encrypted seed on this device. `create`,
+            // `unlock` and `import_backup` take a password, so the web layer
+            // calls them through the RAW `invoke` (never `tracedInvoke`) and
+            // these commands never journal args.
             //
             // No capability entry today (this crate declares no app ACL
             // manifest). REVISIT IF THAT EVER CHANGES: an app permission
             // manifest would make these ACL-gated, and a missing entry would
-            // break signing silently — check every command below against
+            // break unlocking silently — check every command below against
             // `capabilities/*.json` at that point.
             freenet_identity::freenet_identity_status,
             freenet_identity::freenet_identity_create,
             freenet_identity::freenet_identity_unlock,
             freenet_identity::freenet_identity_lock,
-            freenet_identity::freenet_timeline_sign_post,
-            freenet_identity::freenet_timeline_sign_like,
-            freenet_identity::freenet_timeline_sign_delete,
-            // Profile contract (docs §10.5): the instance id for any identity
-            // (JS has no blake3) and the signer for this device's own profile.
-            // `freenet_profile_publish` SIGNS ONLY — the web layer sends the
-            // result over its profile WebSocket client.
-            freenet_identity::freenet_profile_contract_id,
-            freenet_identity::freenet_profile_publish,
-            // Handle contract (docs §10.13): one signed claim per handle. Same
-            // split as the profile — `sign_claim` / `sign_release` SIGN ONLY,
-            // the web layer PUTs/UPDATEs/GETs over its one WebSocket client,
-            // and the instance id + bundled WASM come from this binary because
-            // JavaScript has neither blake3 nor the contract code.
-            freenet_identity::freenet_handle_instance_id,
-            freenet_identity::freenet_handle_contract_wasm,
-            freenet_identity::freenet_handle_sign_claim,
-            freenet_identity::freenet_handle_sign_release,
-            // Identity backup contract (Discord-keyed encrypted identity blob):
-            // same split — instance id + bundled WASM + signer here, the web
-            // layer GETs/PUTs/UPDATEs over its one WebSocket client.
-            // `freenet_identity_export_backup` / `freenet_identity_import_backup`
-            // carry the encrypted identity file; `import` takes the password and
-            // is therefore called through the RAW `invoke` (never traced).
-            freenet_identity::freenet_identity_backup_instance_id,
-            freenet_identity::freenet_identity_backup_contract_wasm,
-            freenet_identity::freenet_identity_backup_sign,
+            // Portable backup of the encrypted identity file. `export` requires
+            // an unlocked identity; `import` takes the password and is
+            // therefore called through the RAW `invoke` (never traced).
             freenet_identity::freenet_identity_export_backup,
             freenet_identity::freenet_identity_import_backup,
-            // Person bundle contract (docs §10.16): one signed whole-person
-            // record per identity (backup + profile + likes + posts). Same
-            // split — instance id + signer here, the web layer sends the whole
-            // signed state over its one WebSocket client.
-            freenet_identity::freenet_person_instance_id,
-            freenet_identity::freenet_person_sign_bundle,
-            // Presence no longer has its own contract (docs
-            // FREENET_DAILY_TIMELINE.md §0): presence is the profile's
-            // `updated_at`, so nothing is hosted or signed for it here.
-            // Directory (案内板) contract (docs FREENET_ACTIVITY_AND_DECAY.md §0):
-            // one fixed-key bulletin board. `freenet_directory_get` returns its
-            // state ONLY after `directory_is_valid` accepts it (JS never
-            // validates); `freenet_directory_contract_put` does the network
-            // host (first call per process: full PUT; later: lightweight
-            // re-subscribe). The app holds NO directory signing key — there is
-            // deliberately no signing command.
-            freenet_node::freenet_directory_get,
-            freenet_node::freenet_directory_contract_put,
-            // Network PUT of one timeline CHUNK contract over the running
-            // node's loopback client API. The chunk is addressed by its
-            // `YYYY-MM-DD HH:MM:SS.MS` label (parameters). Idempotent (first
-            // call per process: full PUT; later: lightweight re-subscribe),
-            // fail-soft (trace + `error` field, never blocks the UI).
-            freenet_node::freenet_timeline_contract_put,
-            // Timeline chunk instance id for a chunk label
-            // (`base58(BLAKE3(code_hash ‖ parameters))`); JS has no blake3.
-            freenet_node::freenet_timeline_chunk_contract_id,
-            // Decode a chunk's stored state bytes (`EB2` brotli blocks,
-            // legacy `EB1` + brotli JSON, or legacy JSON) to its canonical
-            // JSON text; browsers have no brotli decoder.
-            freenet_node::freenet_timeline_state_decode,
-            // The full retired timeline contract id list (single source of
-            // truth for retired-contract migration: the web layer keeps no
-            // hardcoded copy).
-            freenet_node::freenet_retired_timeline_contract_ids,
-            // Structural retired-id derivation from retired code-hash lists:
-            // any past-day chunk labels -> old chunk instances, and any author
-            // identity -> old profile instances (Wave 2 auto-migration).
-            freenet_node::freenet_timeline_retired_ids_for_labels,
-            freenet_node::freenet_profile_retired_instance_ids,
-            // Lenient decode of a RETIRED contract's state bytes (old signing
-            // domain / id rules accepted, delete+purge markers kept) for the
-            // retired-contract migration.
-            freenet_node::freenet_retired_timeline_state_records,
-            // Whether one record is valid under the CURRENT contract rules:
-            // the migration's "republish verbatim" test.
-            freenet_node::freenet_timeline_record_is_valid,
-            // Encode chunk records as an `EB2` delta payload (brotli q5 blocks,
-            // compressed in parallel on all cores); the contract stores the
-            // blocks verbatim and never compresses.
-            freenet_node::freenet_timeline_delta_encode,
-            // Decode a Board's stored state bytes (`EB1` + brotli JSON, or
-            // legacy JSON) to its `{chunks}` JSON text (same brotli reason).
-            freenet_node::freenet_timeline_board_state_decode,
-            // Decode the other contracts' stored state bytes (EB1 + brotli
-            // JSON, or legacy JSON) to JSON text for the web layer (same
-            // brotli reason as the timeline decoders).
-            freenet_node::freenet_profile_state_decode,
-            freenet_node::freenet_person_state_decode,
-            freenet_node::freenet_handle_state_decode,
-            freenet_node::freenet_identity_backup_state_decode,
-            // Per-day Board contract (the append-only list of chunk labels):
-            // instance id for a `YYYY-MM-DD` date, network PUT, and the chunk
-            // append (`Update` delta) command.
-            freenet_node::freenet_timeline_board_contract_id,
-            freenet_node::freenet_timeline_board_contract_put,
-            freenet_node::freenet_timeline_board_append_chunks,
-            // Host the device identity's profile + person instances in the
-            // RUNNING node after create/unlock (startup hosting only sees an
-            // identity that already existed). Idempotent; web calls it from
-            // onboarding after `freenet_identity_create` / `_unlock`.
-            freenet_node::freenet_identity_host_contracts,
-            // Local node diagnostics for the settings status row: online, peer
-            // count, listening address, uptime (native-encoding probe).
-            freenet_node::freenet_node_status,
-            // Explicit request to remove a retired timeline contract instance
-            // after a successful migration. Queued and applied on the next
-            // node start (the running node holds the store open); only ids in
-            // `RETIRED_TIMELINE_CONTRACT_IDS` are accepted.
-            freenet_node::freenet_retired_contract_purge,
-            // Local client-API token for the web layer's node WebSocket URLs.
-            // Raw `invoke` only: the token must never reach the trace journal.
-            freenet_node::freenet_node_ws_token,
             // App-local command (no capability entry: this crate declares no
             // app permission manifest, so `generate_handler!` commands are
             // callable as-is — same as `trace_log` above).
@@ -341,12 +228,6 @@ pub fn run() {
             // password screen), and it runs before the window is built so
             // the first status probe already sees `unlocked: true`.
             freenet_identity::auto_unlock(app.handle());
-
-            // The Freenet local node runs for the whole app lifetime: the Home
-            // timeline's P2P half dials its WebSocket API. Started here (not
-            // lazily from a command) so the socket is up before the first
-            // timeline read, and non-blocking so startup never waits on it.
-            freenet_node::start(app.handle());
 
             // Build the main window in code so the window-controls plugin's
             // `WebviewWindowBuilder` extension can run: tauri.conf.json only

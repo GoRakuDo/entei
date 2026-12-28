@@ -36,19 +36,6 @@ open = "5.4"
 # rendered in Win32 child windows above WebView2. Used with the borderless
 # (`decorations: false`) main window so Entei draws its own title bar.
 tauri-plugin-window-controls = "0.2.1"
-# In-process Freenet local node, started for the whole life of the app. The
-# Home timeline talks to it over `ws://127.0.0.1:7509/v1/contract/command`
-# (see apps/web/src/features/timeline/freenet-timeline.ts), so the node has to
-# run inside this process: Android forbids exec'ing a bundled binary from app
-# data (see project rule on Chaquopy), and a child process would not follow the
-# app's data dir or its lifetime.
-#
-# Local mode only uses the `redb` + `wasmtime-backend` defaults; it never joins
-# the ring, so no transport is started. The `freenet` crate's own binary
-# (`freenet local`) is NOT built by this dependency, only the library.
-freenet = { path = "../crates/freenet-core/crates/core" }
-anyhow = "1"
-
 # Discord OAuth2 (Authorization Code + PKCE) for the onboarding screen. Every
 # crate below is ALREADY in Cargo.lock — the plugins pull `reqwest`/`sha2`/
 # `base64`/`getrandom` today — so declaring them here only pins the versions
@@ -67,11 +54,10 @@ base64 = "0.22"
 # OS CSPRNG for the verifier/state (no PRNG state to seed or keep).
 getrandom = "0.3"
 
-# Freenet identity (src/freenet_identity.rs): Argon2id + XChaCha20-Poly1305
-# sealing of the 32-byte master seed, and the shared signing payload / wire
-# types of the timeline contract. Every crate below is ALREADY in
-# src-tauri/Cargo.lock (`freenet` pulls them today) — declaring them only pins
-# the versions this crate compiles against and adds no new dependency.
+# Local identity (src/freenet_identity.rs): Argon2id + XChaCha20-Poly1305
+# sealing of the 32-byte master seed, plus the pure-Rust Ed25519 / BLAKE3 /
+# base58 derivation of `author_id` from that seed (backward compatible with the
+# shipped identity.json format).
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = [
     "alloc",
@@ -81,91 +67,17 @@ zeroize = "1.9"
 # Windows Credential Manager / macOS Keychain. Android is bridged through
 # `tauri-plugin-modules`' Kotlin AndroidKeyStore store instead (the keyring
 # crate has no Android backend and falls back to an in-memory mock there).
-# Same version/features as the `freenet` dependency, so no new crates enter
-# the graph.
 keyring = { version = "3.6", default-features = false, features = [
     "apple-native",
     "windows-native",
 ] }
-entei-freenet-contract = { path = "../crates/entei-freenet-contract" }
-# Same version as the `freenet` dependency below, so the signer and the
-# contract verifier share one wire format (`KeySetId`, `VerifyingKeySet`).
-freenet-crypto = "=0.1.0"
-# Instance-id derivation for RETIRED contract code hashes (`base58(BLAKE3(code
-# hash ‖ parameters))`). Already in Cargo.lock (pulled by `freenet`), so this
-# only pins the version this crate compiles against.
+# Pure-Rust identity derivation (see src/freenet_identity.rs): BLAKE3
+# `derive_key` for the per-algorithm Ed25519 seed and the 32-byte key-set id,
+# `ed25519-dalek` for the key, and `bs58` for the base58 author id. Versions are
+# already present in Cargo.lock.
 blake3 = "1"
-# The profile contract (docs §10.5): its signing payload, caps and instance-id
-# derivation are shared between this crate and the WASM, so a signer can never
-# produce a record the network refuses.
-#
-# `default-features = false` is REQUIRED: the `#[contract]` macro exports four
-# `#[no_mangle]` symbols with fixed names (`validate_state`, `update_state`,
-# `summarize_state`, `get_state_delta`), and `entei-freenet-contract` above
-# exports the same four. Linking both with the ABI enabled fails with `LNK2005`.
-# The app only needs the pure functions; the ABI lives in the WASM artifact.
-entei-freenet-profile-contract = { path = "../crates/entei-freenet-profile-contract", default-features = false }
-# The handle contract (docs §10.13): one signed claim per handle. Same split as
-# the profile — the app signs / derives the instance id here and the web layer
-# sends the update over its one WS client.
-#
-# `default-features = false` for the same reason as the profile contract: the
-# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
-# linking two contracts with the ABI enabled fails with `LNK2005`.
-entei-freenet-handle-contract = { path = "../crates/entei-freenet-handle-contract", default-features = false }
-# The identity backup contract: one encrypted identity blob per Discord user id,
-# first-come-first-served with owner-only overwrite. Same split as the handle —
-# the app signs / derives the instance id here and the web layer sends the
-# update over its one WS client.
-#
-# `default-features = false` for the same reason as the other contracts: the
-# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
-# linking two contracts with the ABI enabled fails with `LNK2005`.
-entei-freenet-identity-backup-contract = { path = "../crates/entei-freenet-identity-backup-contract", default-features = false }
-# The person bundle contract (docs §10.16): one signed whole-person record per
-# identity (encrypted backup + profile + likes + posts), replaced as a whole
-# under one monotonic `bundle_version`. Same split as the other contracts — the
-# app signs / derives the instance id here and the web layer sends the update
-# over its one WS client.
-#
-# `default-features = false` for the same reason as the other contracts: the
-# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
-# linking two contracts with the ABI enabled fails with `LNK2005`.
-entei-freenet-person-contract = { path = "../crates/entei-freenet-person-contract", default-features = false }
-# The timeline Board contract (docs FREENET_DAILY_TIMELINE.md §1): one per UTC
-# day (parameters = "YYYY-MM-DD"), holding the append-only list of chunk
-# labels. Same split as the other contracts.
-#
-# `default-features = false` for the same reason as the other contracts: the
-# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
-# linking two contracts with the ABI enabled fails with `LNK2005`.
-entei-freenet-timeline-board-contract = { path = "../crates/entei-freenet-timeline-board-contract", default-features = false }
-# The directory contract (docs FREENET_ACTIVITY_AND_DECAY.md §0): one fixed-key
-# bulletin board pointing at the timeline shards and the presence code hash.
-# Same split as the other contracts — the app hosts/reads it; it holds NO
-# signing key (an external tool signs directory updates with an admin key).
-#
-# `default-features = false` for the same reason as the other contracts: the
-# `#[contract]` macro exports four `#[no_mangle]` symbols with fixed names, and
-# linking two contracts with the ABI enabled fails with `LNK2005`.
-entei-freenet-directory-contract = { path = "../crates/entei-freenet-directory-contract", default-features = false }
-
-# Contract/state types for the embedded contracts: `freenet_node.rs` needs them
-# to PUT the bundled WASM, to derive the profile instance id from the embedded
-# code hash, and to assert (in tests) that a committed artifact still hashes to
-# the contract id the web layer dials. Same version as the `freenet` dependency
-# above (0.12.4), so there is exactly one copy of these types in the build.
-# `net` enables the native WebSocket client (`WebApi`), used to read the
-# network node's connected-peer count over the loopback API.
-freenet-stdlib = { version = "0.12.4", features = ["net"] }
-
-# Loopback peer-count probe: the native client API's transport (0.27.0 is the
-# exact version `freenet-stdlib`'s `net` feature pulls, already in Cargo.lock)
-# and its timers/`spawn` (also already in the graph via `freenet`/Tauri).
-# Declaring them here only pins the versions this crate compiles against.
-# `sync` backs the gateway-directory single-flight cache (`tokio::sync::OnceCell`).
-tokio = { version = "1", features = ["time", "sync"] }
-tokio-tungstenite = "0.27.0"
+ed25519-dalek = "2"
+bs58 = "0.5"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app
 # and its plugins emit) to logcat, so `adb logcat -s EnteiTrace` shows the
@@ -173,12 +85,6 @@ tokio-tungstenite = "0.27.0"
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = { version = "0.15", default-features = false }
 log = "0.4"
-
-# Free-space query behind the Freenet share-size setting (`statvfs`). Windows
-# asks kernel32 directly and needs nothing here; libc is already in the graph
-# on every Unix-shaped build (Android/Linux/macOS).
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [profile.release]
 opt-level = "s"
