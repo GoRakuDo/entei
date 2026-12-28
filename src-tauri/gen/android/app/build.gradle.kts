@@ -43,6 +43,13 @@ android {
                enable = true
             }
             isMinifyEnabled = true
+            isShrinkResources = true
+            packaging {
+                // Compress .so in the APK (DEFLATE) for direct-APK/adb installs:
+                // Android extracts them at install time, so System.loadLibrary works
+                // on Android 8-16. Halves the download/transfer size.
+                jniLibs.useLegacyPackaging = true
+            }
             proguardFiles(
                 *fileTree(".") {
                   include("**/*.pro")

@@ -181,6 +181,7 @@ log = "0.4"
 libc = "0.2"
 
 [profile.release]
+opt-level = "s"
 strip = true
 lto = "thin"
 # Parallel codegen: 16 units keeps every core busy (CGU=1 left the build on
