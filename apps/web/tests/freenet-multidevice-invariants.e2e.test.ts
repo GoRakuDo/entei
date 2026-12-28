@@ -8,6 +8,9 @@
  * node, network or database is touched.
  */
 import { describe, expect, it } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   InvariantWorld,
   addStandardDevices,
@@ -17,6 +20,7 @@ import {
   publishPostAs,
   runAllScenarios,
   runChaosScan,
+  parseCliArgs,
   scanWorldInvariants,
   scenarioConcurrentChunkRollover,
   scenarioCoreMultiUser,
@@ -326,4 +330,52 @@ describe('aggregate runner report', () => {
     },
     30_000,
   );
+});
+
+describe('strict single-shot build gate contract', () => {
+  it('rejects removed watch/interval and bypass flags as unknown options', () => {
+    expect(() => parseCliArgs(['--watch'])).toThrow(/unknown option/);
+    expect(() => parseCliArgs(['--interval', '30'])).toThrow(/unknown option/);
+    expect(() => parseCliArgs(['--allow-gaps'])).toThrow(/unknown option/);
+  });
+
+  it('accepts the remaining strict flags', () => {
+    expect(parseCliArgs([])).toEqual({
+      seeds: 5,
+      seedStart: 1,
+      steps: 60,
+      json: false,
+      chaosOnly: false,
+    });
+    expect(parseCliArgs(['--json', '--seeds', '3', '--steps', '10'])).toEqual({
+      seeds: 3,
+      seedStart: 1,
+      steps: 10,
+      json: true,
+      chaosOnly: false,
+    });
+  });
+
+  it('wires the invariant scan before astro build with && in package.json', () => {
+    const pkgText = readFileSync(
+      new URL('../package.json', import.meta.url),
+      'utf8',
+    );
+    const pkg = JSON.parse(pkgText) as { scripts: Record<string, string> };
+    // Exact script string: catches `|| true` bypasses and weakened scan args
+    // like `--seeds 1`; the scan must run strictly before astro via &&.
+    expect((pkg.scripts.build ?? '').trim()).toBe(
+      'bun scripts/verify-freenet-invariants.ts && bun ../../node_modules/astro/bin/astro.mjs build',
+    );
+  });
+
+  it('exits non-zero (2) as a real process when passed a removed flag', () => {
+    const webDir = fileURLToPath(new URL('..', import.meta.url));
+    const result = spawnSync(
+      'bun',
+      ['scripts/verify-freenet-invariants.ts', '--watch'],
+      { cwd: webDir, encoding: 'utf8' },
+    );
+    expect(result.status).toBe(2);
+  });
 });

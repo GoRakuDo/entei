@@ -19,14 +19,12 @@
  * Usage:
  *   bun scripts/verify-freenet-invariants.ts
  *   bun scripts/verify-freenet-invariants.ts --json
- *   bun scripts/verify-freenet-invariants.ts --watch
- *   bun scripts/verify-freenet-invariants.ts --interval 30
+ *   bun scripts/verify-freenet-invariants.ts --chaos-only --seed 3 --seeds 1 --steps 50
  *   bun scripts/verify-freenet-invariants.ts --seeds 20 --steps 120
- *   bun scripts/verify-freenet-invariants.ts --allow-gaps
  *
- * Exit code is 1 when any invariant violation OR any detected known gap is
- * present (one-shot or watch mode), printing the seed and reproducible command.
- * `--allow-gaps` relaxes ONLY the gap gate: invariant violations still exit 1.
+ * Single-shot build gate: exit code is 1 when any invariant violation OR any
+ * detected known gap is present, printing the seed and reproducible command.
+ * There is no watch mode and no bypass flag; unknown options exit 2.
  */
 
 import { createHash } from 'node:crypto';
@@ -1167,8 +1165,7 @@ export class MockDevice {
     this.pendingStore = createLocalStoragePendingStore(this.kv) as FreenetPendingStore;
     this.markerStore = createLocalStorageMigrationStore(
       this.kv,
-      FREENET_DAILY_MIGRATION_BUCKET,
-  FREENET_LEGACY_MIGRATION_KEY,
+      FREENET_LEGACY_MIGRATION_KEY,
     );
     this.client = this.buildClient();
   }
@@ -1497,7 +1494,7 @@ export class InvariantWorld {
   readonly ledger = new ExpectedLedger();
   readonly opLog: string[] = [];
 
-  /** Bounded operation log (long --watch runs must not grow unbounded). */
+  /** Bounded operation log (long runs must not grow unbounded). */
   logOp(entry: string): void {
     this.opLog.push(entry);
     if (this.opLog.length > 400) {
@@ -4561,7 +4558,7 @@ export async function runChaosScan(
         seed,
         steps,
         perDevice: countByDevice(finalScan.snapshots),
-        reproduction: `bun scripts/verify-freenet-invariants.ts --seed ${seed} --seeds 1 --steps ${steps}`,
+        reproduction: `bun run --cwd=apps/web verify:freenet-invariants --chaos-only --seed ${seed} --seeds 1 --steps ${steps}`,
         opLog: violations.length > 0 ? world.opLog.slice(-60) : undefined,
       },
     );
@@ -4646,26 +4643,20 @@ export async function runAllScenarios(
 /* ------------------------------------------------------------------------ */
 
 interface CliOptions {
-  watch: boolean;
-  intervalSeconds: number;
   seeds: number;
   seedStart: number;
   steps: number;
   json: boolean;
   chaosOnly: boolean;
-  allowGaps: boolean;
 }
 
 export function parseCliArgs(argv: readonly string[]): CliOptions {
   const options: CliOptions = {
-    watch: false,
-    intervalSeconds: 60,
     seeds: 5,
     seedStart: 1,
     steps: 60,
     json: false,
     chaosOnly: false,
-    allowGaps: false,
   };
   const requireNumber = (
     flag: string,
@@ -4689,19 +4680,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] as string;
-    if (arg === '--watch') options.watch = true;
-    else if (arg === '--json') options.json = true;
+    if (arg === '--json') options.json = true;
     else if (arg === '--chaos-only') options.chaosOnly = true;
-    else if (arg === '--allow-gaps') options.allowGaps = true;
-    else if (arg === '--interval') {
-      const value = requireNumber('--interval', argv[i + 1]);
-      if (value <= 0) {
-        throw new Error(`--interval value must be > 0 (got "${argv[i + 1]}")`);
-      }
-      options.intervalSeconds = value;
-      options.watch = true;
-      i += 1;
-    } else if (arg === '--seeds') {
+    else if (arg === '--seeds') {
       options.seeds = requireNumber('--seeds', argv[i + 1], {
         min: 1,
         integer: true,
@@ -4726,7 +4707,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   return options;
 }
 
-function printHumanReport(report: ScanReport, allowGaps: boolean): void {
+function printHumanReport(report: ScanReport): void {
   console.log('');
   console.log('=== Entei Freenet multi-device invariants scan ===');
   console.log(`generated: ${report.generatedAt}`);
@@ -4770,76 +4751,49 @@ function printHumanReport(report: ScanReport, allowGaps: boolean): void {
     `TOTAL: scenarios=${report.scenarios.length} chaos=${report.chaos.length} violations=${report.totalViolations} gapsDetected=${report.gapsDetected}`,
   );
   console.log(report.ok ? 'INVARIANTS: PASS' : 'INVARIANTS: FAIL');
-  const strictFail = !report.ok || (!allowGaps && report.gapsDetected > 0);
+  const strictFail = !report.ok || report.gapsDetected > 0;
   if (strictFail) {
     const reasons: string[] = [];
     if (!report.ok) reasons.push(`${report.totalViolations} invariant violation(s)`);
-    if (!allowGaps && report.gapsDetected > 0) {
-      reasons.push(
-        `${report.gapsDetected} known gap(s) detected (pass --allow-gaps to explicitly allow)`,
-      );
+    if (report.gapsDetected > 0) {
+      reasons.push(`${report.gapsDetected} known gap(s) detected`);
     }
     console.log(`RESULT: FAIL (${reasons.join('; ')})`);
   } else {
-    console.log(
-      report.gapsDetected > 0
-        ? `RESULT: PASS (--allow-gaps: ${report.gapsDetected} known gap(s) explicitly allowed)`
-        : 'RESULT: PASS',
-    );
+    console.log('RESULT: PASS');
   }
   console.log('');
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export async function main(argv: readonly string[]): Promise<number> {
   const options = parseCliArgs(argv);
-  let cycle = 0;
-  for (;;) {
-    const seedStart =
-      cycle === 0
-        ? options.seedStart
-        : (Math.floor(Math.random() * 1_000_000) + 1) & 0x7fffffff;
-    const report = await runAllScenarios({
-      seeds: options.seeds,
-      seedStart,
-      steps: options.steps,
-      chaosOnly: options.chaosOnly,
-    });
-    const strictFail =
-      !report.ok || (!options.allowGaps && report.gapsDetected > 0);
-    if (options.json) {
-      console.log(
-        JSON.stringify(
-          { cycle, allowGaps: options.allowGaps, strictFail, ...report },
-          null,
-          2,
-        ),
-      );
-    } else {
-      if (cycle > 0) console.log(`--- watch cycle ${cycle} (seedStart=${seedStart}) ---`);
-      printHumanReport(report, options.allowGaps);
-    }
-    if (strictFail) {
-      // Emit seeds + reproduction steps for every failing chaos case.
-      if (!options.json) {
-        for (const result of report.chaos) {
-          if (result.ok) continue;
-          const seed = (result.details as { seed?: number } | undefined)?.seed;
-          const reproduction = (
-            result.details as { reproduction?: string } | undefined
-          )?.reproduction;
-          console.error(`FAIL seed=${seed} reproduction=${reproduction}`);
-        }
-      }
-      return 1;
-    }
-    if (!options.watch) return 0;
-    cycle += 1;
-    await delay(options.intervalSeconds * 1000);
+  const report = await runAllScenarios({
+    seeds: options.seeds,
+    seedStart: options.seedStart,
+    steps: options.steps,
+    chaosOnly: options.chaosOnly,
+  });
+  const strictFail = !report.ok || report.gapsDetected > 0;
+  if (options.json) {
+    console.log(JSON.stringify({ strictFail, ...report }, null, 2));
+  } else {
+    printHumanReport(report);
   }
+  if (strictFail) {
+    // Emit seeds + reproduction steps for every failing chaos case.
+    if (!options.json) {
+      for (const result of report.chaos) {
+        if (result.ok) continue;
+        const seed = (result.details as { seed?: number } | undefined)?.seed;
+        const reproduction = (
+          result.details as { reproduction?: string } | undefined
+        )?.reproduction;
+        console.error(`FAIL seed=${seed} reproduction=${reproduction}`);
+      }
+    }
+    return 1;
+  }
+  return 0;
 }
 
 if (import.meta.main) {
