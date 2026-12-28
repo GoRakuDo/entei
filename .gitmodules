@@ -1,4 +1,0 @@
-[submodule "freenet-core"]
-	path = crates/freenet-core
-	url = https://github.com/GoRakuDo/entei-freenet.git
-	branch = gorakudo/android-target-os
