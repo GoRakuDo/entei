@@ -276,6 +276,11 @@ pub fn run() {
             // truth for retired-contract migration: the web layer keeps no
             // hardcoded copy).
             freenet_node::freenet_retired_timeline_contract_ids,
+            // Structural retired-id derivation from retired code-hash lists:
+            // any past-day chunk labels -> old chunk instances, and any author
+            // identity -> old profile instances (Wave 2 auto-migration).
+            freenet_node::freenet_timeline_retired_ids_for_labels,
+            freenet_node::freenet_profile_retired_instance_ids,
             // Lenient decode of a RETIRED contract's state bytes (old signing
             // domain / id rules accepted, delete+purge markers kept) for the
             // retired-contract migration.

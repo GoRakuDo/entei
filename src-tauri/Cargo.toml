@@ -91,6 +91,10 @@ entei-freenet-contract = { path = "../crates/entei-freenet-contract" }
 # Same version as the `freenet` dependency below, so the signer and the
 # contract verifier share one wire format (`KeySetId`, `VerifyingKeySet`).
 freenet-crypto = "=0.1.0"
+# Instance-id derivation for RETIRED contract code hashes (`base58(BLAKE3(code
+# hash ‖ parameters))`). Already in Cargo.lock (pulled by `freenet`), so this
+# only pins the version this crate compiles against.
+blake3 = "1"
 # The profile contract (docs §10.5): its signing payload, caps and instance-id
 # derivation are shared between this crate and the WASM, so a signer can never
 # produce a record the network refuses.
@@ -179,8 +183,7 @@ libc = "0.2"
 [profile.release]
 strip = true
 lto = "thin"
-# Single codegen unit so thin-LTO can optimise across the whole crate graph
-# instead of only within one CGU; the cost is a slower release build.
-# `panic = "abort"` is deliberately NOT set: Tauri's IPC/window panic
-# handling assumes unwinding.
-codegen-units = 1
+# Parallel codegen: 16 units keeps every core busy (CGU=1 left the build on
+# a single core at ~12% CPU). `panic = "abort"` is deliberately NOT set:
+# Tauri's IPC/window panic handling assumes unwinding.
+codegen-units = 16

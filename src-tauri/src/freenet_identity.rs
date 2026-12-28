@@ -42,8 +42,8 @@
 //!   record id and the canonical payload with `entei_freenet_contract`'s own
 //!   functions and re-verify the signed record with `record_is_valid`, so the
 //!   signer and the verifier can never disagree on what was signed.
-//! - `freenet_profile_publish` builds the profile payload (including the
-//!   append-only `history`) with
+//! - `freenet_profile_publish` builds the profile payload (including
+//!   the optional `history` list) with
 //!   `entei_freenet_profile_contract::profile_state_payload` for the same
 //!   reason. It SIGNS ONLY: the update travels over the web layer's profile
 //!   WebSocket client (docs §10.5), so the app keeps exactly one WS client.
@@ -828,6 +828,8 @@ fn status_for(app: &AppHandle) -> IdentityStatus {
 ///   no `reply_to_copy`;
 /// - `delete`: `parent` is a 64-lowercase-hex record id, `message == "delete"`
 ///   and no `reply_to_copy`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_record_with_seed(
     seed: &[u8; SEED_LEN],
     kind: RecordKind,
@@ -838,6 +840,37 @@ pub(crate) fn sign_record_with_seed(
     parent: Option<&str>,
     reply_to_copy: Option<ReplyToCopy>,
 ) -> Result<TimelineRecord, String> {
+    sign_record_with_options(
+        seed,
+        kind,
+        created_at,
+        name,
+        handle,
+        message,
+        parent,
+        reply_to_copy,
+        None,
+        None,
+    )
+}
+
+/// v4 signer accepting the optional contract fields `comments_enabled` and
+/// `extra`. `comments_enabled = Some(true)` is only valid on a `post`; the
+/// contract rejects it for reply/like/delete/purge, and this signer refuses it
+/// before spending a signature.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_record_with_options(
+    seed: &[u8; SEED_LEN],
+    kind: RecordKind,
+    created_at: u64,
+    name: &str,
+    handle: &str,
+    message: &str,
+    parent: Option<&str>,
+    reply_to_copy: Option<ReplyToCopy>,
+    comments_enabled: Option<bool>,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<TimelineRecord, String> {
     if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(format!("name must be 1..={MAX_NAME_BYTES} UTF-8 bytes"));
     }
@@ -845,6 +878,9 @@ pub(crate) fn sign_record_with_seed(
         return Err(format!(
             "handle must be 1..={MAX_HANDLE_BYTES} UTF-8 bytes"
         ));
+    }
+    if kind != RecordKind::Post && comments_enabled == Some(true) {
+        return Err("comments_enabled=true is only allowed on a post".to_string());
     }
     let message = match kind {
         RecordKind::Like => "like",
@@ -912,16 +948,8 @@ pub(crate) fn sign_record_with_seed(
     let author = author_id_for_keys(&verifying)
         .ok_or_else(|| "author id derivation failed".to_string())?;
     let pubkey_hex = hex_encode(&verifying.to_bytes());
-    let id = canonical_record_id(
-        kind,
-        &author,
-        name,
-        handle,
-        message,
-        created_at,
-        parent_text,
-        reply_to_copy.as_ref(),
-    );
+    // v4 canonical id: immutable logical id, excludes mutable/display fields.
+    let id = canonical_record_id(kind, &author, message, created_at, parent_text);
     let mut record = TimelineRecord {
         id,
         kind,
@@ -936,6 +964,8 @@ pub(crate) fn sign_record_with_seed(
             Some(parent_text.to_string())
         },
         reply_to_copy,
+        comments_enabled,
+        extra,
         pubkey: pubkey_hex,
         sig: String::new(),
     };
@@ -983,6 +1013,7 @@ pub(crate) fn sign_post_with_seed(
 
 /// Sign a `like` record (append-only, `parent` = target record id, message is
 /// the fixed `"like"`).
+#[cfg(test)]
 pub(crate) fn sign_like_with_seed(
     seed: &[u8; SEED_LEN],
     created_at: u64,
@@ -1005,6 +1036,7 @@ pub(crate) fn sign_like_with_seed(
 /// Sign a `delete` tombstone record (`parent` = target record id, message is
 /// the fixed `"delete"`). The contract accepts it only when the signer is the
 /// target's author or the embedded owner identity.
+#[cfg(test)]
 pub(crate) fn sign_delete_with_seed(
     seed: &[u8; SEED_LEN],
     created_at: u64,
@@ -1028,6 +1060,7 @@ pub(crate) fn sign_delete_with_seed(
 /// fixed `"purge"`). The contract accepts it only when the signer is the
 /// delete marker's author or the embedded owner identity; the app's signing
 /// command additionally requires the unlocked identity to be the owner.
+#[cfg(test)]
 pub(crate) fn sign_purge_with_seed(
     seed: &[u8; SEED_LEN],
     created_at: u64,
@@ -1050,8 +1083,8 @@ pub(crate) fn sign_purge_with_seed(
 /// Sign one profile state with the currently unlocked seed (docs §10.5).
 ///
 /// The payload comes from
-/// `entei_freenet_profile_contract::profile_state_payload` (which includes the
-/// append-only `history`) and the caps are checked with
+/// `entei_freenet_profile_contract::profile_state_payload` (which includes
+/// `history` when non-empty) and the caps are checked with
 /// `profile_fields_are_valid` — the same two functions the contract verifies
 /// with, so this signer cannot produce a record the network will refuse. An
 /// over-cap input is an error, never a truncation: the caller decides what to
@@ -1408,6 +1441,8 @@ pub fn freenet_timeline_sign_post(
     parent: Option<String>,
     reply_to_copy: Option<ReplyToCopy>,
     expected_author_id: Option<String>,
+    comments_enabled: Option<bool>,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<TimelineRecord, String> {
     let kind = match kind.as_str() {
         "post" => RecordKind::Post,
@@ -1428,9 +1463,20 @@ pub fn freenet_timeline_sign_post(
         if reply_to_copy.is_some() {
             return Err("a purge must not carry reply_to_copy".to_string());
         }
-        return sign_purge_with_seed(seed, created_at, &name, &handle, parent);
+        return sign_record_with_options(
+            seed,
+            RecordKind::Purge,
+            created_at,
+            &name,
+            &handle,
+            "purge",
+            Some(parent),
+            None,
+            comments_enabled,
+            extra,
+        );
     }
-    sign_record_with_seed(
+    sign_record_with_options(
         seed,
         kind,
         created_at,
@@ -1439,6 +1485,8 @@ pub fn freenet_timeline_sign_post(
         &message,
         parent.as_deref(),
         reply_to_copy,
+        comments_enabled,
+        extra,
     )
 }
 
@@ -1448,17 +1496,31 @@ pub fn freenet_timeline_sign_post(
 /// client as posts. `expected_author_id` (when given) must equal the unlocked
 /// identity's author id, otherwise this returns `Err` before signing.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn freenet_timeline_sign_like(
     created_at: u64,
     parent: String,
     name: String,
     handle: String,
     expected_author_id: Option<String>,
+    comments_enabled: Option<bool>,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<TimelineRecord, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     ensure_expected_author(seed, expected_author_id.as_deref())?;
-    sign_like_with_seed(seed, created_at, &name, &handle, &parent)
+    sign_record_with_options(
+        seed,
+        RecordKind::Like,
+        created_at,
+        &name,
+        &handle,
+        "like",
+        Some(&parent),
+        None,
+        comments_enabled,
+        extra,
+    )
 }
 
 /// Sign a `delete` tombstone record (`parent` = target record id) with the
@@ -1469,17 +1531,31 @@ pub fn freenet_timeline_sign_like(
 /// equal the unlocked identity's author id, otherwise this returns `Err`
 /// before signing.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn freenet_timeline_sign_delete(
     created_at: u64,
     parent: String,
     name: String,
     handle: String,
     expected_author_id: Option<String>,
+    comments_enabled: Option<bool>,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<TimelineRecord, String> {
     let guard = lock_slot();
     let seed = guard.as_ref().ok_or_else(|| "identity locked".to_string())?;
     ensure_expected_author(seed, expected_author_id.as_deref())?;
-    sign_delete_with_seed(seed, created_at, &name, &handle, &parent)
+    sign_record_with_options(
+        seed,
+        RecordKind::Delete,
+        created_at,
+        &name,
+        &handle,
+        "delete",
+        Some(&parent),
+        None,
+        comments_enabled,
+        extra,
+    )
 }
 
 /// The profile contract instance id for an arbitrary base58 identity id.
@@ -1545,10 +1621,11 @@ pub(crate) fn publish_profile_with_seed(
 /// `expected_author_id` (when given) must equal the unlocked identity's author
 /// id, otherwise this returns `Err` before signing.
 ///
-/// `history` is the append-only record-id list carried by the profile state
-/// (`ProfileState.history`); omitted/null means "no history". The contract
-/// itself refuses duplicates, empty entries and shrinking (append-only), so the
-/// caller must pass the previous list plus any newly authored record ids.
+/// `history` is the record-id list carried by the profile state
+/// (`ProfileState.history`); omitted/null means "no history" (empty `[]`).
+/// Within one state the contract refuses duplicates and empty entries, but it
+/// no longer requires cross-version append-only growth: a shorter or empty
+/// history is valid, so callers may omit `history` freely.
 ///
 /// `previous_updated_at` is the `updated_at` of the currently published profile
 /// state (from a GET). The signed `updated_at` is `max(updated_at,
@@ -1918,12 +1995,9 @@ mod tests {
             canonical_record_id(
                 RecordKind::Post,
                 &post.author,
-                &post.name,
-                &post.handle,
                 &post.message,
                 post.created_at,
-                "",
-                None
+                ""
             )
         );
         // Deterministic: the same input signs to the same id and author.
@@ -2098,6 +2172,8 @@ mod tests {
             created_at: 1_730_000_000_100,
             parent: Some(format!("{:064x}", 6)),
             reply_to_copy: None,
+            comments_enabled: None,
+            extra: None,
             pubkey: "00".to_string(),
             sig: "00".to_string(),
         };
@@ -2153,6 +2229,8 @@ mod tests {
             "@x".to_string(),
             "purge".to_string(),
             Some(format!("{:064x}", 1)),
+            None,
+            None,
             None,
             None,
         )
@@ -2212,6 +2290,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         )
         .unwrap_err();
         assert_eq!(err, "identity locked");
@@ -2221,6 +2301,8 @@ mod tests {
             "Yosia".to_string(),
             "@x".to_string(),
             None,
+            None,
+            None,
         )
         .unwrap_err();
         assert_eq!(err, "identity locked");
@@ -2229,6 +2311,8 @@ mod tests {
             format!("{:064x}", 1),
             "Yosia".to_string(),
             "@x".to_string(),
+            None,
+            None,
             None,
         )
         .unwrap_err();
@@ -2244,6 +2328,8 @@ mod tests {
             "Yosia".to_string(),
             "@x".to_string(),
             "hi".to_string(),
+            None,
+            None,
             None,
             None,
             None,
@@ -2472,6 +2558,124 @@ mod tests {
             &v1.history,
             &v2.history
         ));
+    }
+
+    /// Wave 1 profile contract: history is no longer required to be appended
+    /// across versions. Publishing with an empty history (the default when the
+    /// web omits it) is valid and signed normally.
+    #[test]
+    fn profile_publish_with_empty_history_is_valid_and_signable() {
+        let state = publish_profile_with_seed(
+            &SEED,
+            None,
+            "@yosia",
+            "Yosia",
+            "",
+            None,
+            "",
+            5,
+            1_730_000_000_000,
+            Some(1_730_000_000_000),
+            &[],
+        )
+        .expect("empty history must sign");
+        assert!(state.history.is_empty());
+        assert!(entei_freenet_profile_contract::profile_is_valid(
+            &state,
+            &identity_id()
+        ));
+        // Shrinking from a non-empty history to empty is also valid.
+        let v6 = publish_profile_with_seed(
+            &SEED,
+            None,
+            "@yosia",
+            "Yosia",
+            "",
+            None,
+            "",
+            6,
+            1_730_000_000_001,
+            Some(1_730_000_000_000),
+            &[],
+        )
+        .expect("shrinking history must sign");
+        assert!(v6.history.is_empty());
+        assert!(entei_freenet_profile_contract::profile_is_valid(
+            &v6,
+            &identity_id()
+        ));
+    }
+
+    /// v4 timeline records accept optional `comments_enabled` (post only allows
+    /// `Some(true)`) and `extra`, and the returned record passes the contract's
+    /// own validator.
+    #[test]
+    fn v4_signer_accepts_comments_enabled_and_extra_with_kind_rules() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("source".to_string(), serde_json::json!("entei"));
+        let post = sign_record_with_options(
+            &SEED,
+            RecordKind::Post,
+            100,
+            "Yosia",
+            "@yosia",
+            "hi",
+            None,
+            None,
+            Some(true),
+            Some(extra.clone()),
+        )
+        .expect("post with comments_enabled and extra must sign");
+        assert_eq!(post.comments_enabled, Some(true));
+        assert_eq!(post.extra.as_ref(), Some(&extra));
+        assert!(record_is_valid(&post));
+        assert_eq!(
+            post.id,
+            canonical_record_id(RecordKind::Post, &post.author, "hi", 100, "")
+        );
+        // A like/delete/reply cannot carry comments_enabled=true.
+        let parent = format!("{:064x}", 1);
+        assert!(sign_record_with_options(
+            &SEED,
+            RecordKind::Like,
+            100,
+            "Yosia",
+            "@yosia",
+            "like",
+            Some(&parent),
+            None,
+            Some(true),
+            None,
+        )
+        .is_err());
+        assert!(sign_record_with_options(
+            &SEED,
+            RecordKind::Delete,
+            100,
+            "Yosia",
+            "@yosia",
+            "delete",
+            Some(&parent),
+            None,
+            Some(true),
+            None,
+        )
+        .is_err());
+        // None comments_enabled with extra is fine on a like.
+        let like = sign_record_with_options(
+            &SEED,
+            RecordKind::Like,
+            100,
+            "Yosia",
+            "@yosia",
+            "like",
+            Some(&parent),
+            None,
+            None,
+            Some(extra),
+        )
+        .expect("like with extra must sign");
+        assert!(record_is_valid(&like));
     }
 
     #[test]

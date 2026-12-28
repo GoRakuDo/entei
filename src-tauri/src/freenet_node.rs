@@ -37,12 +37,12 @@
 //! ---------------------------------------------------------------------------
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -141,21 +141,27 @@ fn resolve_gateway_ipv4(host_port: &str) -> Vec<SocketAddr> {
     addrs
 }
 
-/// Resolve the public gateway host on the blocking pool (bounded by
-/// [`GATEWAY_DNS_TIMEOUT`]) so the async node-start path never performs a
-/// blocking DNS lookup on a runtime worker. Empty on timeout/failure so the
-/// LAN fallback still works.
-async fn resolve_gateway_ipv4_async(host_port: &str) -> Vec<SocketAddr> {
-    let host = host_port.to_string();
-    let task = tokio::task::spawn_blocking(move || resolve_gateway_ipv4(&host));
-    match tokio::time::timeout(GATEWAY_DNS_TIMEOUT, task).await {
-        Ok(Ok(addrs)) => addrs,
-        _ => Vec::new(),
-    }
-}
-
-/// Bound on the public-gateway DNS lookup at node start.
+/// Bound on each public-gateway DNS resolver attempt at node start.
 const GATEWAY_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Number of resolver attempts per node start (2 attempts × 2 s = 4 s max).
+const GATEWAY_DNS_ATTEMPTS: u8 = 2;
+
+/// Resolve the public gateway host on the blocking pool, retrying once before
+/// falling back to the LAN entry. Each attempt is bounded by
+/// [`GATEWAY_DNS_TIMEOUT`]. Empty on timeout/failure so the LAN fallback still
+/// works. Never cached: every node (re)start resolves the current public IP.
+async fn resolve_gateway_ipv4_async(host_port: &str) -> Vec<SocketAddr> {
+    for _ in 0..GATEWAY_DNS_ATTEMPTS {
+        let host = host_port.to_string();
+        let task = tokio::task::spawn_blocking(move || resolve_gateway_ipv4(&host));
+        if let Ok(Ok(addrs)) = tokio::time::timeout(GATEWAY_DNS_TIMEOUT, task).await {
+            if !addrs.is_empty() {
+                return addrs;
+            }
+        }
+    }
+    Vec::new()
+}
 
 /// Built-in kasou gateway entries for a node start: public DNS name resolved
 /// first, LAN fallback last.
@@ -1294,7 +1300,8 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 /// (`DYJf…` / `GT7n…` / `2cwE…`), the intermediate `CW7m…` / `2FxS…` /
 /// `Eype…` build and the `AA18…` / `7f5j…` / `5kK1…` build all stay here as
 /// read-only migration sources, together with the earlier `35ZF…` / `HLpt…`
-/// builds and `E6Zh…` (v3).
+/// builds and `E6Zh…` (v3), plus EVERY newer EB2 / v4 generation rotation
+/// through the pre-immutable-id v4 builds (`AhPk…` etc.).
 ///
 /// SINGLE SOURCE OF TRUTH: this list is exposed to the web layer by
 /// `freenet_retired_timeline_contract_ids` — the web migration reads EVERY id
@@ -1310,8 +1317,18 @@ const MODE_SPLIT_STORES: [&str; 4] = ["contracts", "delegates", "secrets", "db"]
 /// parameter, so they cannot share the old id; the day→chunk index is the
 /// per-day Board contract.
 const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
+    // v4 initial EB2 generation (code hash `ec46d971…`): old
+    // `2026-12-26 00:00:00.000` / `...001` / `2026-12-27 00:00:00.000`.
+    "9CuQuBYan5reLycoUwtyGPH8qV4yGMrMvJocn125GWae",
+    "6BcKxCLSPnLiQ7ouGiWe8ZvSokJN2Cwd3hTiZjz3pinu",
+    "4mtZALbmindBfpEF4vpNZdbrM3bmBuQrfL9kQLEpnZY8",
+    // v4 before immutable logical ids / strict label validation (code hash
+    // `0bf8c045…`): old `2026-12-26 00:00:00.000` / `...001` / `...000`.
+    "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7",
+    "64FaFRXQAL1kxPFhZdTpLNAL26bEKTxgzCUey9BJ88dV",
+    "3Hx5zi9gUpmDYEqLcHEac7oT8NEqVaEJP69Pic7S8XY9",
     // Chunk contract generation before the `purge` record kind (code hash
-    // `bbca…`): the old `"2026-12-26 00:00:00.000"` / `"...001"` /
+    // `bbca6ea2…`): the old `"2026-12-26 00:00:00.000"` / `"...001"` /
     // `"2026-12-27 00:00:00.000"` instances. Read-only migration sources.
     "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
     "Hjo17JwTuHsuidqK9ump3yWNMSSLPxwoFMi9jnxnj2hm",
@@ -1322,17 +1339,31 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "HLptwVeoccCEcVEsQRpv6yuZkPzLRH7rvnBK36xwBvT1",
     "E6ZhdbNVqbiRHgV77hxgo8jS49WNNB7SCQ147P9mXyoJ",
     // EB2-block generation before the delete-semantics / shared-budget review
-    // fixes: the old `"2026-12-26 00:00:00.000"` / `"...001"` /
-    // `"2026-12-27 00:00:00.000"` instances.
+    // fixes (code hash `97305d16…`): the old
+    // `"2026-12-26 00:00:00.000"` / `"...001"` / `"2026-12-27 00:00:00.000"`.
     "88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q",
     "Gn4oaGnZFPCb12neRJHXqGmgDAKp16BjeBLZ4D94urd",
     "FJCCaZ1jkYXGuJPh3t1wcRhX7fbwS8gminHqiqwunp6X",
-    // EB1-compressed chunk contract generation (before EB2 blocks): the old
-    // `"2026-12-26 00:00:00.000"` / `"...001"` / `"2026-12-27 00:00:00.000"`
-    // instances. Read-only migration sources like every other retired id.
+    // EB1-compressed chunk contract generation (before EB2 blocks; code hash
+    // `7b7d8bab…`): the old `"2026-12-26 00:00:00.000"` / `"...001"` /
+    // `"2026-12-27 00:00:00.000"` instances.
     "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
     "2vKH9kmjTow6ae8KvRyQmzkRnfX17fSZuVF8y3nfjM3R",
     "4GaWG4fhN5ppvx6reyF4Gobd4Kzwm3iPCtxWkBkiDavb",
+    // First EB1-compressed chunk generation (code hash `4279d244…`; the
+    // last example uses the old `T`-separated label).
+    "22zeSHBjX8ssMApfuhKyuKcwnmHHa2W7XTWLMfc2roK7",
+    "FLtoUhZVy82BGUpdMPXhaLvcnXhrk39FiEyZqwvZ1q2q",
+    "AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C",
+    // Chunk-label generation before EB1 compression (code hash `a2ef5595…`).
+    "DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm",
+    "6xTZ957icjpLXJXcMYR3jJRpFVfw35MwNKQ9piGzJSDo",
+    "54pmHYAe2ssBWtAX5SapMQm7wjuS23MZQ5Uui3eTEfn5",
+    // Pre-chunk date `"YYYYMMDD"` generation (code hash `939ba870…`).
+    "Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G",
+    "Hgju6KYARDrxbgGMFweTguBFuWogS841sQd1wHmRXMxr",
+    "B6JpU7DcTvhvEcVrZ4K4nJZUM9ADoV7yxfMaQM1m5YpE",
+    // Pre-chunk pinned timeline / shards and older generations.
     "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j",
     "E9wbp7DrGjqxeGpz1VkkWxbe6C6etdTUqAxiCYeQ9mHu",
     "2CPEvAEPAWFLcwFEyFynbLZB741qSPnUUugjghXbQLby",
@@ -1352,25 +1383,107 @@ const RETIRED_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "5kK13c5U2Lhp2nqAsREe5zJuENQdkVmzwjuaTWcw3yUX",
 ];
 
+/// Retired timeline CHUNK contract code hashes (hex, 32 bytes each), the
+/// structural counterpart to [`RETIRED_TIMELINE_CONTRACT_IDS`]. The fixed
+/// instance list can only name the days that existed at rotation time; this
+/// list lets `freenet_timeline_retired_ids_for_labels` derive the retired
+/// instance ids for ANY past-day chunk label (`base58(BLAKE3(code_hash ‖
+/// parameters))`) so a new day or branch label can never be missed by a
+/// hand-maintained instance list. Current code hash is deliberately absent.
+const RETIRED_TIMELINE_CODE_HASHES: &[&str] = &[
+    // v4 initial EB2 generation.
+    "ec46d97107b7f325ece96eedd07a9001cfe0f966bf358c5035ae182350fe2cad",
+    // v4 before immutable logical ids / strict label validation.
+    "0bf8c045377480667ae0772afce3f16ed2f03639275a0b81b62d2b2ea0938e2d",
+    // Before the `purge` record kind.
+    "bbca6ea2dd895ce440baec12e089370f2297b3c9cef19d24a12c0492d42df3ba",
+    // Before delete semantics / shared-budget fixes.
+    "97305d168639acaf89c6c61c5355dfdc9bf2e83374a073b6d685eb32162d98b8",
+    // Before EB1 blocks.
+    "7b7d8bab09c1c84628830479212a35400ecde7d7e847922482815eda5df6e8f7",
+    // First EB1-compressed generation.
+    "4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032",
+    // Chunk-label generation before EB1 compression.
+    "a2ef55950eeaded865018cdb6b3762828650fb348f7127053bc8920d4e30a23f",
+    // Pre-chunk `"YYYYMMDD"` generation.
+    "939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c",
+];
+
+/// Retired profile contract code hashes (hex, 32 bytes each). Used by
+/// `freenet_profile_retired_instance_ids` to derive every old profile
+/// instance id for an author (`base58(BLAKE3(code_hash ‖ identity_id))`) so
+/// Wave 2 profile auto-migration does not depend on handcopied instance ids.
+/// The current code hash is deliberately absent.
+const RETIRED_PROFILE_CODE_HASHES: &[&str] = &[
+    // Wave 1C直前 (history + presence integrated; base58
+    // `8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU`).
+    "6f92e6dd5bfdc8e4b440218f116b04309ce4db9553840306fbe3412b1f3ca591",
+    // Earlier decompressed cap 512 MiB generation (base58
+    // `BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw`).
+    "9a4113cce58426552452bf7e6b9e76a48fb7733b23a3bd778665c443328e845e",
+];
+
+/// Decode a 64-char **lowercase** hex code hash (`0-9a-f`) into its 32 bytes.
+/// Uppercase hex and any other character are refused fail-closed.
+fn decode_code_hash_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = text.as_bytes();
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// `base58(BLAKE3(code_hash ‖ parameters))` — the Freenet contract instance
+/// id derivation, used for retired code hashes whose WASM is no longer bundled.
+fn derive_instance_id_from_code_hash(code_hash: &[u8; 32], parameters: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(code_hash);
+    hasher.update(parameters);
+    entei_freenet_contract::base58_encode(hasher.finalize().as_bytes())
+}
+
 /// Retired instance ids / code ids of the OTHER Freenet contracts from the
-/// 2026-12 decompressed-cap rotation (512 MiB -> 128 MiB, directory -> 256 KiB).
-/// Kept as an explicit, documented record (each crate's `wasm/README.md` and
-/// `docs/FREENET_SOCIAL_TIMELINE.md` list the same values). These contracts are
-/// per-identity / per-day and were test-only at rotation time, so there is no
-/// automatic migration: old instances are simply abandoned. Pinned by
+/// 2026-12 decompressed-cap rotation (512 MiB -> 128 MiB, directory -> 256 KiB)
+/// plus the later Board / Profile / Directory rotations. Kept as an explicit,
+/// documented record (each crate's `wasm/README.md` and
+/// `docs/FREENET_SOCIAL_TIMELINE.md` list the same values). Pinned by
 /// `retired_non_timeline_contract_ids_are_recorded` (documentation record).
 #[allow(dead_code)]
 const RETIRED_NON_TIMELINE_CONTRACT_IDS: &[&str] = &[
-    // board: old code hash 4469b7… / base58 5c4Dnk… / example day instance.
+    // board: old code hash 4469b7… / base58 5c4Dnk… / example day instance,
+    // then the pre-CRDT generation bc41b5… / base58 Dfsm74… / D2GM7g….
     "T2AYVvJVj136wHGhcpyaDVJtewnKEHEUZgsNpyHVLkT",
     "5c4Dnk8zhY39jUTB2D4vWc5HwrEFS2hMMxNPs7eLiESs",
-    // directory: old base58 hash AhXM1Y… / old root instance.
+    "D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy",
+    "Dfsm74qyW5cp2Bx5fvsF842nGshBML89hnSEr27izZMY",
+    // directory: old base58 hash AhXM1Y… / old root instance, then v1
+    // (schema_version 1) code hash HfufJGR… / root instance 2HfCAjJ….
     "4TNBWeZ6uujxjfUbXGPM7KpMkBneZvQHG9hNv3hWDx1G",
     "AhXM1YEahWhsD5QciwW1zKFGs3BiCpap1H45wNZ9v5Bu",
-    // profile: old base58 hash BP9LjQ… / old test-author + 0x00..1f instances.
+    "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2",
+    "HfufJGR81xT26nHqbxuXywt3tCpCZ6GXLS9DkBvSMhyG",
+    // profile: old base58 hash BP9LjQ… / old test-author + 0x00..1f instances,
+    // then Wave 1C直前 8WYBAF7… / 29W7r7a… / DpDv8W….
     "Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC",
     "GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK",
     "BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw",
+    "29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK",
+    "DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud",
+    "8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU",
     // person: old base58 hash AUYZpp… / old 0x00..1f + 0x33*32 instances.
     "45vLbwtC3MrVg1576iS26JQquxQNgWkRtCeTn2wUqTpm",
     "8hJS6cPgCnSWgHmsj9m3i2To8UgypkRtm1Aknb5yhuuZ",
@@ -1381,10 +1494,12 @@ const RETIRED_NON_TIMELINE_CONTRACT_IDS: &[&str] = &[
     "CzD9pUQS2kKxsSuC3B87AwSwXKMmKfuBQf968ETyvTnP",
 ];
 
-/// The timeline chunk contract's initial state: an empty timeline
-/// (`schema_version: 1, records: []`), matching
-/// `crates/entei-freenet-contract/initial_state.json`.
-const TIMELINE_INITIAL_STATE: &[u8] = b"{\"schema_version\":1,\"records\":[]}";
+/// The timeline chunk contract's initial state: empty bytes / `null` both mean
+/// "this chunk has never been published to yet". The v4 EB2 contract accepts
+/// empty bytes and trimmed `null` as the initial empty state and rejects the
+/// legacy plain JSON initial state (rebuilds are new contract instances), so
+/// this MUST be `null`/empty rather than a JSON object.
+const TIMELINE_INITIAL_STATE: &[u8] = b"null";
 
 /// The bundled timeline (chunk) contract WASM. `build.rs` copies it to
 /// `OUT_DIR` and sets the cfg when the artifact is committed; without it the
@@ -1472,7 +1587,8 @@ const DIRECTORY_INITIAL_STATE: &[u8] = b"null";
 
 /// The directory (案内板) contract instance this app hosts. ONE fixed instance
 /// with EMPTY parameters (`crates/entei-freenet-directory-contract/wasm/README.md`).
-const DIRECTORY_CONTRACT_ID: &str = "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2";
+/// v2 root instance (`code hash F1zMCSKa…`, schema_version 2).
+const DIRECTORY_CONTRACT_ID: &str = "AZrTqkUeo3Kk1JqWB4fPDRtCpSYCKNA521a6B4m85UEJ";
 
 /// The identity id length: `parameters` of a profile instance.
 const IDENTITY_ID_LEN: usize = 32;
@@ -2656,7 +2772,9 @@ async fn retire_contracts_at_startup(
 pub fn freenet_retired_contract_purge(
     app: AppHandle,
     contract_id: String,
+    verified_migrated: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    ensure_purge_verified_migrated(verified_migrated)?;
     ensure_retireable_contract(&contract_id)?;
     let root = app
         .path()
@@ -2683,6 +2801,21 @@ pub fn freenet_retired_contract_purge(
         "contract_id": contract_id,
         "pending": pending,
     }))
+}
+
+/// Command-level guard for `freenet_retired_contract_purge`: refuse unless the
+/// caller explicitly confirmed a verified migration. This is fail-closed for
+/// omitted/false values so an unmigrated instance can never be queued for
+/// deletion by accident.
+fn ensure_purge_verified_migrated(verified_migrated: Option<bool>) -> Result<(), String> {
+    if verified_migrated == Some(true) {
+        Ok(())
+    } else {
+        Err(
+            "refusing to purge a retired contract without verified_migrated=true (migration not confirmed)"
+                .to_string(),
+        )
+    }
 }
 
 /// Command-level guard for `freenet_retired_contract_purge`: accepts only ids
@@ -2879,21 +3012,30 @@ pub(crate) fn directory_contract_id() -> Option<String> {
 /// Deliberately a plain `pub` function and NOT a Tauri command: the app holds
 /// NO directory signing key. An external signing tool signs this payload with
 /// an admin identity key; only the public state ever reaches the app.
+#[allow(clippy::too_many_arguments)]
 pub fn directory_signing_payload(
     admins: &[String],
-    timeline_default: &str,
-    timeline_shards: &[String],
-    timeline_retired: &[String],
-    presence_code: &str,
+    timeline_board_code: &str,
+    timeline_chunk_code: &str,
+    profile_code: &str,
+    identity_backup_code: &str,
+    retired_timeline_codes: &[String],
+    retired_board_codes: &[String],
+    retired_timeline_instances: &[String],
+    retired_profile_codes: &[String],
     version: u64,
-    updated_at: u64,
+    updated_at: i64,
 ) -> Vec<u8> {
     entei_freenet_directory_contract::directory_signing_payload(
         admins,
-        timeline_default,
-        timeline_shards,
-        timeline_retired,
-        presence_code,
+        timeline_board_code,
+        timeline_chunk_code,
+        profile_code,
+        identity_backup_code,
+        retired_timeline_codes,
+        retired_board_codes,
+        retired_timeline_instances,
+        retired_profile_codes,
         version,
         updated_at,
     )
@@ -2928,9 +3070,12 @@ fn validate_directory_state(
     }
 }
 
-/// GET one contract instance's state bytes over the loopback client API
-/// (native encoding). `Ok(None)` = node answered `NotFound` (instance unknown).
-async fn get_contract_state_over_ws(instance_id: &str) -> Result<Option<Vec<u8>>, String> {
+/// GET one contract instance's state bytes over the client API at `url`.
+/// `Ok(None)` = node answered `NotFound` (instance unknown).
+async fn get_contract_state_over_ws_at(
+    url: &str,
+    instance_id: &str,
+) -> Result<Option<Vec<u8>>, String> {
     use freenet_stdlib::client_api::{
         ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
     };
@@ -2939,7 +3084,7 @@ async fn get_contract_state_over_ws(instance_id: &str) -> Result<Option<Vec<u8>>
     let id: ContractInstanceId = instance_id
         .parse()
         .map_err(|error| format!("invalid instance id: {error}"))?;
-    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let connect = tokio_tungstenite::connect_async(url);
     let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
         return Err("node did not answer".to_string());
     };
@@ -2961,10 +3106,29 @@ async fn get_contract_state_over_ws(instance_id: &str) -> Result<Option<Vec<u8>>
             state, ..
         }))) => Ok(Some(state.as_ref().to_vec())),
         Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. }))) => Ok(None),
-        Ok(Err(error)) => Err(format!("node answered with an error: {error}")),
+        Ok(Err(error)) => {
+            // The local-mode executor reports an unknown instance as the
+            // explicit `MissingContract` error (`missing contract: <id>`)
+            // instead of the `NotFound` variant. Treat ONLY that exact
+            // instance-specific message as "not present"; every other error
+            // (timeout, transport, state failure) stays an Err so the GET-first
+            // guard fails closed and never sends an initial-state PUT.
+            let message = format!("{error}");
+            if message.ends_with(&format!("missing contract: {instance_id}")) {
+                Ok(None)
+            } else {
+                Err(format!("node answered with an error: {error}"))
+            }
+        }
         Ok(Ok(other)) => Err(format!("unexpected node response: {other:?}")),
         Err(_) => Err("node did not answer in time".to_string()),
     }
+}
+
+/// GET one contract instance's state bytes over the loopback client API
+/// (native encoding). `Ok(None)` = node answered `NotFound` (instance unknown).
+async fn get_contract_state_over_ws(instance_id: &str) -> Result<Option<Vec<u8>>, String> {
+    get_contract_state_over_ws_at(&node_ws_native_url(), instance_id).await
 }
 
 /// Read the directory contract's state through the local node and return it
@@ -3139,8 +3303,23 @@ pub fn freenet_timeline_chunk_contract_id(label: String) -> Result<String, Strin
 /// validation (no `records` field).
 #[tauri::command]
 pub fn freenet_timeline_state_decode(state: Vec<u8>) -> Result<String, String> {
-    let normalized = entei_freenet_contract::decode_state_canonical(&state)
-        .map_err(|error| format!("timeline state could not be decoded: {error}"))?;
+    let normalized = entei_freenet_contract::decode_state_canonical(&state).map_err(|error| {
+        if entei_freenet_contract::is_capacity_exceeded_error(&error) {
+            // Keep the structured marker (`CHUNK_CAPACITY_EXCEEDED`) intact so the
+            // web layer can distinguish capacity overflow from malformed state.
+            let message = error.to_string();
+            if message.contains(entei_freenet_contract::CAPACITY_EXCEEDED_CODE) {
+                message
+            } else {
+                format!(
+                    "{}: {message}",
+                    entei_freenet_contract::CAPACITY_EXCEEDED_CODE
+                )
+            }
+        } else {
+            format!("timeline state could not be decoded: {error}")
+        }
+    })?;
     serde_json::to_string(&normalized)
         .map_err(|error| format!("timeline state encode failed: {error}"))
 }
@@ -3157,6 +3336,108 @@ pub fn freenet_retired_timeline_contract_ids() -> Vec<String> {
         .iter()
         .map(|id| id.to_string())
         .collect()
+}
+
+/// Retired timeline CHUNK contract code hash whose `parameters` used the old
+/// `T` date/time separator (`YYYY-MM-DDTHH:MM:SS.MS`) instead of a space.
+const TIMELINE_CODE_HASH_T_SEPARATED: &str =
+    "4279d244c4b17599e9b79e1d22be2b3439b0e5ea0e1008e23d0e17e270352032";
+/// Retired timeline CHUNK contract code hash whose `parameters` was the bare
+/// `YYYYMMDD` date (no hyphens, no time).
+const TIMELINE_CODE_HASH_YYYYMMDD: &str =
+    "939ba87054a17476f97f1ef669ca5e285b3d016b641875da538d35289a04478c";
+/// Safety cap on the number of labels accepted by
+/// `freenet_timeline_retired_ids_for_labels` (an oversized input is refused
+/// fail-closed with an empty result).
+const MAX_RETIRED_LABEL_QUERY: usize = 1024;
+
+/// Derive the retired chunk contract instance ids for any set of past-day
+/// labels from [`RETIRED_TIMELINE_CODE_HASHES`].
+///
+/// Every label is validated with the current chunk-label rules (invalid labels
+/// are ignored fail-closed); inputs over [`MAX_RETIRED_LABEL_QUERY`] are
+/// refused fail-closed. All eight retired generations are covered:
+/// - six space-separated generations use the label as-is;
+/// - the old `T`-separated generation receives the label with the space at
+///   index 10 replaced by `T`;
+/// - the old `YYYYMMDD` generation receives the leading date with hyphens
+///   removed.
+/// Duplicate labels and duplicate derived ids are removed while preserving
+/// first-seen order.
+#[tauri::command]
+pub fn freenet_timeline_retired_ids_for_labels(labels: Vec<String>) -> Vec<String> {
+    if labels.len() > MAX_RETIRED_LABEL_QUERY {
+        return Vec::new();
+    }
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for label in labels {
+        if !entei_freenet_contract::is_valid_chunk_label(label.as_bytes()) {
+            continue;
+        }
+        if !seen_labels.insert(label.clone()) {
+            continue;
+        }
+        let label_bytes = label.as_bytes();
+        let t_separated: Vec<u8> = {
+            let mut bytes = label_bytes.to_vec();
+            if bytes.len() > 10 && bytes[10] == b' ' {
+                bytes[10] = b'T';
+            }
+            bytes
+        };
+        let yyyymmdd: Vec<u8> = label_bytes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 4 && *i != 7)
+            .take(8)
+            .map(|(_, b)| *b)
+            .collect();
+        for hash_hex in RETIRED_TIMELINE_CODE_HASHES {
+            let Some(code_hash) = decode_code_hash_hex(hash_hex) else {
+                continue;
+            };
+            let parameters: &[u8] = match *hash_hex {
+                TIMELINE_CODE_HASH_T_SEPARATED => &t_separated,
+                TIMELINE_CODE_HASH_YYYYMMDD => &yyyymmdd,
+                _ => label_bytes,
+            };
+            let id = derive_instance_id_from_code_hash(&code_hash, parameters);
+            if seen_ids.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Derive every retired profile contract instance id for `author_id` from
+/// [`RETIRED_PROFILE_CODE_HASHES`].
+///
+/// `author_id` must decode to a 32-byte identity id; anything else yields an
+/// empty list (fail-closed). Duplicate derived ids are removed while
+/// preserving first-seen order.
+#[tauri::command]
+pub fn freenet_profile_retired_instance_ids(author_id: String) -> Vec<String> {
+    let Some(parameters) = entei_freenet_profile_contract::base58_decode(&author_id) else {
+        return Vec::new();
+    };
+    if parameters.len() != IDENTITY_ID_LEN {
+        return Vec::new();
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for hash_hex in RETIRED_PROFILE_CODE_HASHES {
+        let Some(code_hash) = decode_code_hash_hex(hash_hex) else {
+            continue;
+        };
+        let id = derive_instance_id_from_code_hash(&code_hash, &parameters);
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Lenient decode of a RETIRED timeline contract's stored state bytes to its
@@ -3202,8 +3483,21 @@ pub fn freenet_timeline_record_is_valid(
 pub fn freenet_timeline_delta_encode(
     records: Vec<entei_freenet_contract::TimelineRecord>,
 ) -> Result<Vec<u8>, String> {
-    entei_freenet_contract::build_delta_bytes(&records)
-        .map_err(|error| format!("timeline delta encode failed: {error}"))
+    entei_freenet_contract::build_delta_bytes(&records).map_err(|error| {
+        if entei_freenet_contract::is_capacity_exceeded_error(&error) {
+            let message = error.to_string();
+            if message.contains(entei_freenet_contract::CAPACITY_EXCEEDED_CODE) {
+                message
+            } else {
+                format!(
+                    "{}: {message}",
+                    entei_freenet_contract::CAPACITY_EXCEEDED_CODE
+                )
+            }
+        } else {
+            format!("timeline delta encode failed: {error}")
+        }
+    })
 }
 
 /// Decode a Board contract's stored state bytes to its JSON text.
@@ -3240,16 +3534,48 @@ pub fn freenet_timeline_board_state_decode(state: Vec<u8>) -> Result<String, Str
 /// accepted too) and browsers have no brotli decoder. Enforced bounds: the raw
 /// stored bytes must fit the contract's own [`MAX_STATE_BYTES`] (50 MiB) and
 /// the decompressed JSON its [`MAX_DECOMPRESSED_BYTES`] (128 MiB), both checked
-/// inside `parse_profile`. Empty / `null` decode to `null` (unpublished).
+/// inside `parse_profile`/`decode_and_validate_profile_state`. Empty / `null`
+/// decode to `null` (unpublished).
 ///
-/// [`MAX_STATE_BYTES`]: entei_freenet_profile_contract::MAX_STATE_BYTES
-/// [`MAX_DECOMPRESSED_BYTES`]: entei_freenet_profile_contract::MAX_DECOMPRESSED_BYTES
+/// When `author_id` is given (Wave 2B call shape: `{ bytes, authorId }`), the
+/// bytes are validated with the contract's own
+/// `decode_and_validate_profile_state`, which runs the EXACT contract rules
+/// (caps, pubkey→parameters binding, strict avatar base64/MIME checks and the
+/// Ed25519 signature) before returning the state. The legacy call shape
+/// `{ state }` (without `author_id`) keeps the previous parse-only behaviour so
+/// the existing web caller continues to work until it switches.
 #[tauri::command]
-pub fn freenet_profile_state_decode(state: Vec<u8>) -> Result<String, String> {
-    if state.len() > entei_freenet_profile_contract::MAX_STATE_BYTES {
+pub fn freenet_profile_state_decode(
+    bytes: Option<Vec<u8>>,
+    author_id: Option<String>,
+    state: Option<Vec<u8>>,
+) -> Result<String, String> {
+    if bytes.is_some() && state.is_some() {
+        return Err(
+            "profile state decode takes either `bytes` or legacy `state`, not both"
+                .to_string(),
+        );
+    }
+    let data = bytes.or(state).unwrap_or_default();
+    if data.len() > entei_freenet_profile_contract::MAX_STATE_BYTES {
         return Err("profile state could not be decoded: stored state exceeds MAX_STATE_BYTES".to_string());
     }
-    let parsed = entei_freenet_profile_contract::parse_profile(&state)
+    if let Some(author_id) = author_id {
+        let parameters = entei_freenet_profile_contract::base58_decode(&author_id)
+            .filter(|decoded| decoded.len() == IDENTITY_ID_LEN)
+            .ok_or_else(|| {
+                "profile state author_id must be a base58 32-byte identity id".to_string()
+            })?;
+        let validated =
+            entei_freenet_profile_contract::decode_and_validate_profile_state(&data, &parameters)
+                .map_err(|error| format!("profile state failed validation: {error}"))?;
+        return match validated {
+            None => Ok("null".to_string()),
+            Some(profile) => serde_json::to_string(&profile.state)
+                .map_err(|error| format!("profile state encode failed: {error}")),
+        };
+    }
+    let parsed = entei_freenet_profile_contract::parse_profile(&data)
         .map_err(|error| format!("profile state could not be decoded: {error}"))?;
     serde_json::to_string(&parsed)
         .map_err(|error| format!("profile state encode failed: {error}"))
@@ -3534,12 +3860,13 @@ async fn update_contract_delta_over_ws(
 
 /// Append chunk labels to one day's Board (a network `Update` delta).
 ///
-/// `chunks` is the candidate FULL list (`current chunks` + the new labels).
-/// It is validated with the board contract's own `board_is_valid` BEFORE
-/// anything is sent: every label must be a `YYYY-MM-DD HH:MM:SS.MS` on `date`,
-/// unique (any order), and under the 10 MiB state cap.
-/// The contract then enforces append-only against the stored state (any
-/// deletion / rewrite is refused fail-closed with `InvalidDelta`).
+/// `chunks` is the candidate list to add to the Board's set-union CRDT. It is
+/// validated with the board contract's own `board_is_valid` BEFORE anything is
+/// sent: every label must be a `YYYY-MM-DD HH:MM:SS.MS` on `date`, unique (any
+/// order), and under the 10 MiB state cap.
+/// The contract merges a `UpdateData::Delta` as an additive label-set union
+/// (existing labels are never deleted, so concurrent appends converge without
+/// the ordering dependency of a whole-state payload).
 /// The Board is ensured present + subscribed first (full `subscribe: true` PUT
 /// once per process, lightweight re-subscribe after). Returns the same JSON
 /// shape as the other network commands; never throws.
@@ -3565,9 +3892,7 @@ pub async fn freenet_timeline_board_append_chunks(
             });
         }
     };
-    let board = entei_freenet_timeline_board_contract::BoardState {
-        chunks: chunks.clone(),
-    };
+    let board = entei_freenet_timeline_board_contract::BoardState::new(chunks.clone());
     if !entei_freenet_timeline_board_contract::board_is_valid(&board, &parameters) {
         let error = format!(
             "chunks must be unique \"YYYY-MM-DD HH:MM:SS.MS\" labels on {date} within the state cap"
@@ -4164,40 +4489,11 @@ const HOST_PUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connect + single request/response bound for the hosting probes.
 const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether the running node already hosts `instance_id`, asked over the same
-/// loopback client API the web layer uses.
-async fn node_instance_is_hosted(instance_id: &str) -> Result<bool, String> {
-    use freenet_stdlib::client_api::{
-        ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
-    };
-    use freenet_stdlib::prelude::ContractInstanceId;
-
-    let id: ContractInstanceId = instance_id
-        .parse()
-        .map_err(|error| format!("invalid instance id: {error}"))?;
-    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
-    let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
-        return Err("node did not answer".to_string());
-    };
-    let mut api = WebApi::start(stream);
-    let request = ClientRequest::ContractOp(ContractRequest::Get {
-        key: id,
-        return_contract_code: false,
-        subscribe: false,
-        blocking_subscribe: false,
-    });
-    if api.send(request).await.is_err() {
-        close_web_api(&mut api).await;
-        return Err("node did not accept the request".to_string());
-    }
-    let response = tokio::time::timeout(HOST_PUT_TIMEOUT, api.recv()).await;
-    close_web_api(&mut api).await;
-    match response {
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { .. }))) => Ok(true),
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. }))) => Ok(false),
-        Ok(Err(error)) => Err(format!("node answered with an error: {error}")),
-        Ok(Ok(other)) => Err(format!("unexpected node response: {other:?}")),
-        Err(_) => Err("node did not answer in time".to_string()),
+/// Whether the running node at `url` already hosts `instance_id` (a GET probe).
+async fn node_instance_is_hosted_at(url: &str, instance_id: &str) -> Result<bool, String> {
+    match get_contract_state_over_ws_at(url, instance_id).await? {
+        Some(_) => Ok(true),
+        None => Ok(false),
     }
 }
 
@@ -4210,7 +4506,8 @@ async fn node_instance_is_hosted(instance_id: &str) -> Result<bool, String> {
 /// subscription to the contract — that is what keeps the instance on the ring
 /// and gives later publishes a broadcast target. Failure reasons are the
 /// caller's to report; this only knows the wire.
-async fn put_contract_over_ws(
+async fn put_contract_over_ws_at(
+    url: &str,
     wasm: Vec<u8>,
     parameters: Vec<u8>,
     initial_state: Vec<u8>,
@@ -4219,7 +4516,7 @@ async fn put_contract_over_ws(
     use freenet_stdlib::client_api::{ContractResponse, HostResponse, WebApi};
 
     let (container, state) = contract_put_parts(wasm, parameters, initial_state, instance_id)?;
-    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let connect = tokio_tungstenite::connect_async(url);
     let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
         return Err("node did not answer".to_string());
     };
@@ -4236,7 +4533,7 @@ async fn put_contract_over_ws(
     }
     // The node may store the contract yet answer after the timeout (measured by
     // the web layer's handle PUT). Confirm with a GET before reporting failure.
-    match node_instance_is_hosted(instance_id).await {
+    match node_instance_is_hosted_at(url, instance_id).await {
         Ok(true) => Ok(()),
         _ => Err("node did not confirm the PUT".to_string()),
     }
@@ -4279,10 +4576,33 @@ fn forget_subscribed_instance(instance_id: &str) {
         .remove(instance_id);
 }
 
-/// Process-wide lock serializing `ensure_network_present` so two concurrent
-/// callers cannot both observe "not recorded yet" and send duplicate 486 KB
-/// full PUTs for the same instance.
-static NETWORK_HOST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Per-instance locks serializing `ensure_network_present` for the SAME
+/// contract id, without letting a 30 s timeout on one contract block PUTs or
+/// subscribes for other contracts. The map itself is only held briefly to
+/// look up/insert the `Arc<tokio::sync::Mutex<()>>`; the async lock is taken
+/// after the std mutex is released.
+fn network_host_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn network_host_lock_for(instance_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = network_host_locks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(lock) = map.get(instance_id) {
+        return Arc::clone(lock);
+    }
+    // Prune entries no caller holds any more. A caller that is currently
+    // awaiting or holding the async mutex keeps its own `Arc`, so its entry has
+    // strong_count > 1 and is never removed (same-key mutual exclusion stays
+    // intact). The map lock is held for this whole check+insert, so no other
+    // thread can race the prune.
+    map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(instance_id.to_string(), Arc::clone(&lock));
+    lock
+}
 
 /// Record the outcome of a full PUT attempt: ONLY success records the instance;
 /// a failed PUT never does (so the next call retries the full PUT).
@@ -4317,16 +4637,16 @@ fn contract_subscribe_request(
 }
 
 /// Send a lightweight `ContractRequest::Subscribe` for `instance_id` over the
-/// loopback client API (no WASM bytes). Returns `Ok(())` only when the node
+/// client API at `url` (no WASM bytes). Returns `Ok(())` only when the node
 /// answers `SubscribeResponse { subscribed: true }`.
-async fn subscribe_contract_over_ws(instance_id: &str) -> Result<(), String> {
+async fn subscribe_contract_over_ws_at(url: &str, instance_id: &str) -> Result<(), String> {
     use freenet_stdlib::client_api::{ContractResponse, HostResponse, WebApi};
     use freenet_stdlib::prelude::ContractInstanceId;
 
     let id: ContractInstanceId = instance_id
         .parse()
         .map_err(|error| format!("invalid instance id: {error}"))?;
-    let connect = tokio_tungstenite::connect_async(node_ws_native_url());
+    let connect = tokio_tungstenite::connect_async(url);
     let Ok(Ok((stream, _))) = tokio::time::timeout(HOST_PROBE_TIMEOUT, connect).await else {
         return Err("node did not answer".to_string());
     };
@@ -4355,41 +4675,145 @@ async fn subscribe_contract_over_ws(instance_id: &str) -> Result<(), String> {
 
 /// Ensure `instance_id` is distributed + subscribed on the running node.
 ///
-/// First call for an instance in this process → full `subscribe: true` PUT
-/// (carries the WASM bytes) and the instance is recorded ONLY AFTER the node
-/// confirms (a failed PUT stays unrecorded). Later calls → lightweight
-/// `ContractRequest::Subscribe` only (no 486 KB WASM per shard write /
-/// reconnect). If the re-subscribe FAILS, the record is dropped and a full PUT
-/// is attempted IMMEDIATELY in the same call; if that also fails, the instance
-/// stays unrecorded so the next call starts with a full PUT again. Calls are
-/// serialized by [`NETWORK_HOST_LOCK`] so concurrent callers cannot double-PUT.
-/// Returns `Ok(true)` when a full PUT ran, `Ok(false)` when only a re-subscribe
-/// ran.
+/// First call for an instance in this process → check via GET whether the
+/// contract ALREADY exists. ONLY an explicit `NotFound` sends the initial-state
+/// `subscribe: true` PUT (carrying the WASM bytes). If GET returns an existing
+/// state or any transport/timeout error, the initial PUT is NEVER sent: the
+/// existing state is protected from being overwritten by a cold initial state,
+/// and the caller gets a subscribe retry or an error instead. Later calls →
+/// lightweight `ContractRequest::Subscribe` only. If the re-subscribe fails,
+/// the record is dropped and the same GET-guarded path is attempted immediately;
+/// if that also fails, the instance stays unrecorded so the next call retries.
+/// Calls for the SAME instance id are serialized by its per-instance lock so
+/// concurrent callers cannot double-PUT, while different instances proceed in
+/// parallel. Returns `Ok(true)` when a full PUT ran, `Ok(false)` when only a
+/// re-subscribe/GET-confirm ran.
 async fn ensure_network_present(
     wasm: Vec<u8>,
     parameters: Vec<u8>,
     initial_state: Vec<u8>,
     instance_id: &str,
 ) -> Result<bool, String> {
-    let _host_guard = NETWORK_HOST_LOCK.lock().await;
+    ensure_network_present_at(
+        &node_ws_native_url(),
+        wasm,
+        parameters,
+        initial_state,
+        instance_id,
+    )
+    .await
+}
+
+/// [`ensure_network_present`] against an explicit client-API URL (used by the
+/// real-local-node E2E test to bind an ephemeral port without touching the
+/// process-global loopback URL).
+///
+/// NOTE: the GET→PUT presence check is not atomic with respect to an external
+/// WebSocket client that writes the same contract concurrently: the node has no
+/// conditional (compare-and-put) PUT, so that TOCTOU window remains. Initial
+/// publishes should therefore also go through the Rust path (or coordinate),
+/// and this guard is the last line of defense against a cold initial-state PUT
+/// overwriting an existing state.
+async fn ensure_network_present_at(
+    url: &str,
+    wasm: Vec<u8>,
+    parameters: Vec<u8>,
+    initial_state: Vec<u8>,
+    instance_id: &str,
+) -> Result<bool, String> {
+    let host_lock = network_host_lock_for(instance_id);
+    let _host_guard = host_lock.lock().await;
     if needs_full_network_put(instance_id) {
-        let result = put_contract_over_ws(wasm, parameters, initial_state, instance_id).await;
-        record_full_put_result(instance_id, result.is_ok());
-        result?;
-        Ok(true)
-    } else {
-        match subscribe_contract_over_ws(instance_id).await {
-            Ok(()) => Ok(false),
-            Err(_) => {
-                // The node lost the contract/subscription: forget and fall
-                // back to the full PUT now (same call).
-                record_resubscribe_result(instance_id, false);
-                let result =
-                    put_contract_over_ws(wasm, parameters, initial_state, instance_id).await;
-                record_full_put_result(instance_id, result.is_ok());
-                result?;
-                Ok(true)
+        return ensure_network_present_get_guarded_at(
+            url,
+            wasm,
+            parameters,
+            initial_state,
+            instance_id,
+        )
+        .await;
+    }
+    match subscribe_contract_over_ws_at(url, instance_id).await {
+        Ok(()) => Ok(false),
+        Err(_) => {
+            // The node lost the contract/subscription: forget and run the
+            // GET-guarded path now (same call). It will NOT send an initial
+            // PUT unless the node explicitly answers NotFound.
+            record_resubscribe_result(instance_id, false);
+            ensure_network_present_get_guarded_at(
+                url,
+                wasm,
+                parameters,
+                initial_state,
+                instance_id,
+            )
+            .await
+        }
+    }
+}
+
+/// Decision for the GET-first presence guard: ONLY `Ok(None)` (explicit
+/// `NotFound`) may send the initial-state PUT; an existing state subscribes
+/// only; any transport/error result fails closed.
+#[derive(Debug, PartialEq, Eq)]
+enum PresenceGuardAction {
+    PutInitial,
+    SubscribeOnly,
+    FailClosed,
+}
+
+fn presence_guard_action(get_result: &Result<Option<Vec<u8>>, String>) -> PresenceGuardAction {
+    match get_result {
+        Ok(Some(_)) => PresenceGuardAction::SubscribeOnly,
+        Ok(None) => PresenceGuardAction::PutInitial,
+        Err(_) => PresenceGuardAction::FailClosed,
+    }
+}
+
+/// GET-first presence check before any initial-state PUT. `Ok(None)` means the
+/// node explicitly answered `NotFound` (safe to send the cold initial state);
+/// `Ok(Some(_))` means the contract exists and must be subscribed without
+/// touching its state; `Err` is a transport/timeout/error and fails closed.
+async fn ensure_network_present_get_guarded_at(
+    url: &str,
+    wasm: Vec<u8>,
+    parameters: Vec<u8>,
+    initial_state: Vec<u8>,
+    instance_id: &str,
+) -> Result<bool, String> {
+    let get_result = get_contract_state_over_ws_at(url, instance_id).await;
+    match presence_guard_action(&get_result) {
+        PresenceGuardAction::SubscribeOnly => {
+            match subscribe_contract_over_ws_at(url, instance_id).await {
+                Ok(()) => {
+                    mark_network_put_subscribed(instance_id);
+                    Ok(false)
+                }
+                Err(error) => Err(format!(
+                    "contract exists but subscribe failed (initial state PUT suppressed): {error}"
+                )),
             }
+        }
+        PresenceGuardAction::PutInitial => {
+            let result = put_contract_over_ws_at(
+                url,
+                wasm,
+                parameters,
+                initial_state,
+                instance_id,
+            )
+            .await;
+            record_full_put_result(instance_id, result.is_ok());
+            result?;
+            Ok(true)
+        }
+        PresenceGuardAction::FailClosed => {
+            let detail = get_result
+                .err()
+                .unwrap_or_else(|| "unknown node error".to_string());
+            Err(format!(
+                "contract presence check failed (initial state PUT suppressed): {detail}"
+            ))
         }
     }
 }
@@ -5665,17 +6089,17 @@ mod tests {
 
     #[test]
     fn the_initial_state_is_an_empty_timeline() {
-        // `crates/entei-freenet-contract/initial_state.json` is
-        // `{"schema_version":1,"records":[]}`; the contract parses empty
-        // bytes as an empty state too.
-        assert_eq!(
-            TIMELINE_INITIAL_STATE,
-            b"{\"schema_version\":1,\"records\":[]}"
-        );
+        // The v4 EB2 contract accepts empty bytes / trimmed `null` as the
+        // initial (never-published) empty state; legacy plain JSON is rejected.
+        assert_eq!(TIMELINE_INITIAL_STATE, b"null");
+        assert!(entei_freenet_contract::parse_state(TIMELINE_INITIAL_STATE)
+            .expect("null must parse")
+            .records
+            .is_empty());
     }
 
     #[test]
-    fn the_state_decode_command_returns_json_for_eb2_eb1_and_legacy_json() {
+    fn the_state_decode_command_returns_json_for_eb2_and_rejects_legacy_eb1_and_json() {
         // EB2 (block list): the browser has no brotli decoder, so the web layer
         // hands the raw bytes to this command and gets JSON text.
         let empty = entei_freenet_contract::TimelineState::default();
@@ -5685,9 +6109,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["records"].as_array().map(Vec::len), Some(0));
-        // Legacy EB1 (`b"EB1"` + one brotli stream of the whole state) is still
-        // accepted: an empty EB2 state has no blocks, so build an EB1 from a
-        // one-record state's block payload.
         use entei_freenet_contract::{
             canonical_record_id, author_id_for_keys, hex_encode, record_signing_payload,
             RecordKind, TimelineRecord, RECORD_DOMAIN, REQUIRED_ALGS,
@@ -5698,12 +6119,9 @@ mod tests {
         let id = canonical_record_id(
             RecordKind::Post,
             &author,
-            "Yosia",
-            "@yosia",
             "hello",
             100,
             "",
-            None,
         );
         let mut record = TimelineRecord {
             id,
@@ -5715,6 +6133,8 @@ mod tests {
             created_at: 100,
             parent: None,
             reply_to_copy: None,
+            comments_enabled: None,
+            extra: None,
             pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
             sig: String::new(),
         };
@@ -5727,37 +6147,51 @@ mod tests {
         };
         let eb2_one = entei_freenet_contract::encode_state(&one).expect("encode");
         assert!(eb2_one.starts_with(b"EB2"));
-        // First block starts right after magic(3) + count(4): tag(1) + len(4).
+        // Legacy EB1 (`b"EB1"` + one brotli stream of the whole state) is
+        // REJECTED by the current EB2-only contract; only retired migration
+        // decoding accepts it.
         let block_len =
             u32::from_be_bytes([eb2_one[8], eb2_one[9], eb2_one[10], eb2_one[11]]) as usize;
         let mut eb1 = b"EB1".to_vec();
         eb1.extend_from_slice(&eb2_one[12..12 + block_len]);
-        let decoded_eb1 = freenet_timeline_state_decode(eb1).expect("legacy EB1 must decode");
-        let value: serde_json::Value = serde_json::from_str(&decoded_eb1).expect("JSON text");
-        assert_eq!(value["records"].as_array().map(Vec::len), Some(1));
-        // Legacy plain JSON is accepted too.
-        let legacy = freenet_timeline_state_decode(TIMELINE_INITIAL_STATE.to_vec())
-            .expect("legacy JSON must decode");
-        let value: serde_json::Value = serde_json::from_str(&legacy).expect("JSON text");
+        assert!(
+            freenet_timeline_state_decode(eb1).is_err(),
+            "legacy EB1 must be rejected by the current contract decoder"
+        );
+        // Legacy plain JSON is rejected too (empty/null is the initial state).
+        let null = freenet_timeline_state_decode(TIMELINE_INITIAL_STATE.to_vec())
+            .expect("null initial state must decode as empty");
+        let value: serde_json::Value = serde_json::from_str(&null).expect("JSON text");
         assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["records"].as_array().map(Vec::len), Some(0));
+        let old_json = br#"{"schema_version":1,"records":[]}"#.to_vec();
+        assert!(
+            freenet_timeline_state_decode(old_json).is_err(),
+            "legacy plain JSON must be rejected"
+        );
         // Empty bytes are the never-published empty state, not an error.
         let empty = freenet_timeline_state_decode(Vec::new()).expect("empty must decode");
         assert!(empty.contains("\"records\":[]"));
         // Unrecognized bytes fail closed (the web layer treats null as invalid,
         // never as an empty timeline).
         assert!(freenet_timeline_state_decode(b"not a state".to_vec()).is_err());
+        // Capacity overflow keeps the structured `CHUNK_CAPACITY_EXCEEDED` marker.
+        let over = vec![0u8; entei_freenet_contract::MAX_STATE_BYTES + 1];
+        let error = freenet_timeline_state_decode(over).unwrap_err();
+        assert!(
+            error.contains(entei_freenet_contract::CAPACITY_EXCEEDED_CODE),
+            "{error}"
+        );
     }
 
     #[test]
     fn the_board_state_decode_command_returns_chunks_json_for_eb1_and_legacy_json() {
         use entei_freenet_timeline_board_contract::{encode_state, BoardState};
 
-        let board = BoardState {
-            chunks: vec![
-                "2026-12-26 00:00:00.000".to_string(),
-                "2026-12-26 13:45:01.123".to_string(),
-            ],
-        };
+        let board = BoardState::new(vec![
+            "2026-12-26 00:00:00.000".to_string(),
+            "2026-12-26 13:45:01.123".to_string(),
+        ]);
         // EB1 (`b"EB1"` + brotli JSON): the real Board GET answer path.
         let eb1 = encode_state(&board).expect("encode");
         assert!(eb1.starts_with(b"EB1"));
@@ -5785,7 +6219,10 @@ mod tests {
         // fail closed here (this was the real bug: feeding it to the wrong
         // decoder dropped the board).
         assert!(
-            freenet_timeline_board_state_decode(TIMELINE_INITIAL_STATE.to_vec()).is_err(),
+            freenet_timeline_board_state_decode(
+                br#"{"schema_version":1,"records":[]}"#.to_vec()
+            )
+            .is_err(),
             "a chunk state must not decode as a board"
         );
         assert!(freenet_timeline_board_state_decode(b"not a state".to_vec()).is_err());
@@ -5810,21 +6247,21 @@ mod tests {
         };
         let eb1 = entei_freenet_profile_contract::encode_state(&profile).expect("encode");
         assert!(eb1.starts_with(b"EB1"));
-        let decoded = freenet_profile_state_decode(eb1).expect("profile EB1 must decode");
+        let decoded = freenet_profile_state_decode(Some(eb1), None, None).expect("profile EB1 must decode");
         let parsed: serde_json::Value = serde_json::from_str(&decoded).expect("JSON text");
         assert_eq!(parsed["handle"], "@yosia");
         let legacy = serde_json::to_vec(&profile).expect("legacy JSON");
-        let decoded = freenet_profile_state_decode(legacy).expect("profile legacy must decode");
+        let decoded = freenet_profile_state_decode(Some(legacy), None, None).expect("profile legacy must decode");
         assert!(decoded.contains("@yosia"));
         assert_eq!(
-            freenet_profile_state_decode(b"null".to_vec()).expect("null must decode"),
+            freenet_profile_state_decode(Some(b"null".to_vec()), None, None).expect("null must decode"),
             "null"
         );
         assert_eq!(
-            freenet_profile_state_decode(Vec::new()).expect("empty must decode"),
+            freenet_profile_state_decode(Some(Vec::new()), None, None).expect("empty must decode"),
             "null"
         );
-        assert!(freenet_profile_state_decode(b"not a state".to_vec()).is_err());
+        assert!(freenet_profile_state_decode(Some(b"not a state".to_vec()), None, None).is_err());
 
         let handle: entei_freenet_handle_contract::HandleState =
             serde_json::from_value(serde_json::json!({
@@ -5936,12 +6373,9 @@ mod tests {
         let id = canonical_record_id(
             RecordKind::Post,
             &author,
-            "Yosia",
-            "@yosia",
             "hello",
             100,
             "",
-            None,
         );
         let mut record = TimelineRecord {
             id,
@@ -5953,6 +6387,8 @@ mod tests {
             created_at: 100,
             parent: None,
             reply_to_copy: None,
+            comments_enabled: None,
+            extra: None,
             pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
             sig: String::new(),
         };
@@ -5992,20 +6428,19 @@ mod tests {
 
     #[test]
     fn the_chunk_and_board_ids_match_the_contract_pins() {
-        // parameters `"2026-12-26 00:00:00.000"` → `AhPk…` (chunk contract
-        // WASM, code hash `0bf8…`); `"2026-12-26"` → `D2GM…` (board contract
-        // WASM, code hash `bc41…`). Both are derived from the WASM this binary
-        // embeds — a rebuilt artifact changes them and this pin is the reminder
-        // that the web layer must follow.
+        // Current pins (Wave 1: v4 chunk code hash `1bf56d44…`, CRDT Board code
+        // hash `8a4e0e29…`). Both are derived from the WASM this binary embeds —
+        // a rebuilt artifact changes them and this pin is the reminder that the
+        // web layer must follow.
         #[cfg(entei_freenet_contract_wasm)]
         assert_eq!(
             freenet_timeline_chunk_contract_id("2026-12-26 00:00:00.000".to_string()).unwrap(),
-            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7"
+            "C3SnLm9ZiJHDp5S4XkRezFEmTYHVdM86oFGDZ5pZzxP8"
         );
         #[cfg(entei_timeline_board_contract_wasm)]
         assert_eq!(
             freenet_timeline_board_contract_id("2026-12-26".to_string()).unwrap(),
-            "D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy"
+            "FAyJgfEdrmogMcCA1DPxLPK9Q9LMN9NwePf7uG9GvF3z"
         );
         // Both ids must parse as the node's own key type.
         for id in [
@@ -6052,7 +6487,7 @@ mod tests {
         );
         assert_eq!(
             derived.to_string(),
-            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7",
+            "C3SnLm9ZiJHDp5S4XkRezFEmTYHVdM86oFGDZ5pZzxP8",
             "crates/entei-freenet-contract/wasm/entei_freenet_contract.wasm does not match \
              the pinned code hash — rebuild it (see that directory's README)"
         );
@@ -6111,7 +6546,7 @@ mod tests {
         // Frozen value: `base58(BLAKE3(code_hash ‖ parameters))` over the
         // committed WASM. It changes only when the profile WASM is rebuilt, and
         // then this pin is the reminder that every profile instance id moved.
-        assert_eq!(derived, "29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK");
+        assert_eq!(derived, "CiyZMqEdRw88wrBSs8Hvc6UPf7dEoGA1ZzaJq9LwKWR2");
 
         // A different identity is a different instance: that is what makes the
         // contract single-writer per user.
@@ -6245,7 +6680,7 @@ mod tests {
             assert_eq!(node_id.to_string(), derived, "label {label}");
             ids.push(derived);
         }
-        assert_eq!(ids[0], "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7");
+        assert_eq!(ids[0], "C3SnLm9ZiJHDp5S4XkRezFEmTYHVdM86oFGDZ5pZzxP8");
         // Every distinct start time is a distinct contract.
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[0], ids[2]);
@@ -6308,7 +6743,7 @@ mod tests {
     fn the_board_put_parts_carry_the_date_parameters_and_null_initial_state() {
         let parameters = timeline_board_parameters("2026-12-26").unwrap();
         let board_id = timeline_board_contract_id(&parameters).expect("bundled");
-        assert_eq!(board_id, "D2GM7g32H7iNpv35pt8mEGusaUozJ9AW4nqSPSWJGCzy");
+        assert_eq!(board_id, "FAyJgfEdrmogMcCA1DPxLPK9Q9LMN9NwePf7uG9GvF3z");
 
         let (container, state) = contract_put_parts(
             TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
@@ -6333,7 +6768,8 @@ mod tests {
 
     /// End-to-end Board proof against a REAL local-mode executor and the
     /// committed Board WASM: `null` → chunks appended → a second append is
-    /// accepted → a shrinking/reordering candidate is refused fail-closed.
+    /// accepted → a shrinking candidate sent as Delta is additive and can not
+    /// delete an existing label (state stays unchanged).
     #[cfg(entei_timeline_board_contract_wasm)]
     #[test]
     fn puts_a_board_instance_then_accepts_only_appending_chunks() {
@@ -6343,18 +6779,12 @@ mod tests {
 
         let parameters = timeline_board_parameters("2026-12-26").unwrap();
         let instance_id = timeline_board_contract_id(&parameters).expect("bundled");
-        let first = BoardState {
-            chunks: vec!["2026-12-26 00:00:00.000".to_string()],
-        };
-        let second = BoardState {
-            chunks: vec![
-                "2026-12-26 00:00:00.000".to_string(),
-                "2026-12-26 13:45:01.123".to_string(),
-            ],
-        };
-        let shrinking = BoardState {
-            chunks: vec!["2026-12-26 00:00:00.000".to_string()],
-        };
+        let first = BoardState::new(vec!["2026-12-26 00:00:00.000".to_string()]);
+        let second = BoardState::new(vec![
+            "2026-12-26 00:00:00.000".to_string(),
+            "2026-12-26 13:45:01.123".to_string(),
+        ]);
+        let shrinking = BoardState::new(vec!["2026-12-26 00:00:00.000".to_string()]);
         let first_bytes = serde_json::to_vec(&first).expect("encode");
         let second_bytes = serde_json::to_vec(&second).expect("encode");
         let shrinking_bytes = serde_json::to_vec(&shrinking).expect("encode");
@@ -6473,10 +6903,10 @@ mod tests {
         .expect("decode")
         .expect("a board must be stored");
         assert_eq!(stored_second.chunks.len(), 2);
-        assert!(
-            shrink_update.is_err(),
-            "a shrinking candidate must be refused fail-closed, got {shrink_update:?}"
-        );
+        // Board updates use UpdateData::Delta (additive set-union CRDT), so a
+        // candidate omitting an existing label cannot delete it; the state
+        // stays identical instead of shrinking.
+        shrink_update.expect("an additive delta that omits a label is a no-op");
         let after_shrink = entei_freenet_timeline_board_contract::parse_board(
             &after_shrink.expect("GET must succeed"),
         )
@@ -6485,6 +6915,129 @@ mod tests {
         assert_eq!(after_shrink, stored_second);
     }
 
+    /// Real local-node E2E for the GET-first guard: an existing Board state is
+    /// seeded over the client API, then `ensure_network_present_at` is called
+    /// with a different initial state (`null`) and must only subscribe — the
+    /// stored state must remain byte-for-byte unchanged.
+    #[cfg(entei_timeline_board_contract_wasm)]
+    #[test]
+    fn ensure_network_present_preserves_existing_state_in_real_local_node() {
+        use entei_freenet_timeline_board_contract::{encode_state, parse_board, BoardState};
+        use freenet::config::ConfigArgs;
+        use freenet::local_node::OperationMode;
+        use std::net::TcpListener;
+
+        let parameters = timeline_board_parameters("2026-12-26").unwrap();
+        let instance_id = timeline_board_contract_id(&parameters).expect("bundled");
+        let existing = encode_state(&BoardState::new(vec![
+            "2026-12-26 00:00:00.000".to_string(),
+        ]))
+        .expect("encode existing board");
+
+        let root = std::env::temp_dir().join(format!(
+            "entei-get-guard-e2e-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = NodeDirs::under(&root);
+        for dir in [&dirs.config, &dirs.data, &dirs.log] {
+            std::fs::create_dir_all(dir).expect("node dirs must be creatable");
+        }
+
+        let (returned, stored) = tauri::async_runtime::block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .expect("ephemeral loopback listener must bind");
+            let port = listener
+                .local_addr()
+                .expect("listener addr")
+                .port();
+            let mut args = ConfigArgs::default();
+            args.mode = Some(OperationMode::Local);
+            args.ws_api.address = Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+            args.ws_api.ws_api_port = Some(port);
+            args.config_paths.config_dir = Some(dirs.config.clone());
+            args.config_paths.data_dir = Some(dirs.data.clone());
+            args.config_paths.log_dir = Some(dirs.log.clone());
+            let config = args.build().await.expect("local config must build offline");
+            let socket = config.ws_api.clone();
+            let executor = freenet::local_node::Executor::from_config_local(
+                std::sync::Arc::new(config),
+            )
+            .await
+            .expect("local executor must build");
+            let server = tokio::spawn(async move {
+                let _ = freenet::run_local_node_with_listener(
+                    executor, socket, listener,
+                )
+                .await;
+            });
+            let url = format!(
+                "ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native"
+            );
+            // Wait for the client API to accept requests.
+            let mut ready = false;
+            let mut last = String::new();
+            for _ in 0..100 {
+                match get_contract_state_over_ws_at(&url, &instance_id).await {
+                    Ok(None) => {
+                        ready = true;
+                        break;
+                    }
+                    other => last = format!("{other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ready, "local node client API did not become ready: {last}");
+
+            // Seed an existing valid Board state.
+            put_contract_over_ws_at(
+                &url,
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                existing.clone(),
+                &instance_id,
+            )
+            .await
+            .expect("seed existing state must succeed");
+            // Force the full GET-first path for this instance.
+            forget_subscribed_instance(&instance_id);
+            let returned = ensure_network_present_at(
+                &url,
+                TIMELINE_BOARD_CONTRACT_WASM.to_vec(),
+                parameters.clone(),
+                TIMELINE_BOARD_INITIAL_STATE.to_vec(),
+                &instance_id,
+            )
+            .await;
+            let stored = get_contract_state_over_ws_at(&url, &instance_id).await;
+            server.abort();
+            let _ = server.await;
+            (returned, stored)
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            returned,
+            Ok(false),
+            "an existing contract must only subscribe, never PUT the initial state"
+        );
+        let stored = stored
+            .expect("GET must succeed")
+            .expect("existing state must remain present");
+        assert_eq!(
+            stored, existing,
+            "existing state must be preserved byte-for-byte (no initial-state overwrite)"
+        );
+        let board = parse_board(&stored)
+            .expect("stored state must decode")
+            .expect("board must be present");
+        assert_eq!(
+            board.chunks,
+            vec!["2026-12-26 00:00:00.000".to_string()]
+        );
+    }
 
     /// The per-identity PUTs (profile / person) must carry the identity id as
     /// parameters and derive the same instance ids the app computes.
@@ -8119,6 +8672,196 @@ mod tests {
         assert!(ensure_retireable_contract(&test_chunk_instance_id()).is_err());
     }
 
+    /// The purge guard is fail-closed unless the caller explicitly confirms a
+    /// verified migration (omitted / false are both refused).
+    #[test]
+    fn purge_refuses_unless_verified_migrated_is_explicitly_true() {
+        assert!(ensure_purge_verified_migrated(None).is_err());
+        assert!(ensure_purge_verified_migrated(Some(false)).is_err());
+        assert!(ensure_purge_verified_migrated(Some(true)).is_ok());
+    }
+
+    /// Dynamic retired chunk ids are derived for ANY valid label from the
+    /// retired code-hash list, validating labels strictly and deduplicating both
+    /// repeated labels and repeated derived ids. All eight retired generations
+    /// (including the old T-separated and YYYYMMDD parameter formats) match the
+    /// README example ids exactly.
+    #[test]
+    fn retired_timeline_ids_for_labels_derives_all_eight_generations_from_code_hashes() {
+        let label = "2026-12-26 00:00:00.000".to_string();
+        let ids = freenet_timeline_retired_ids_for_labels(vec![label.clone()]);
+        assert_eq!(ids.len(), RETIRED_TIMELINE_CODE_HASHES.len());
+        let mut actual = ids.clone();
+        actual.sort();
+        let mut expected: Vec<String> = [
+            // ec46d971 (v4 initial EB2)
+            "9CuQuBYan5reLycoUwtyGPH8qV4yGMrMvJocn125GWae",
+            // 0bf8c045 (v4 pre-immutable-id)
+            "AhPkw5wQaYcmpdS7TDv6YN68VcdmfFf2ZfPZkeXDw8Z7",
+            // bbca6ea2 (pre-purge)
+            "E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8",
+            // 97305d16 (pre-delete-semantics)
+            "88xruWehbXSEKAPik5zBNk8dmyrvP9DNyyPD5GQ3uR1Q",
+            // 7b7d8bab (pre-EB1-blocks)
+            "CUUoN4cYQSFrSUdsLEHFfvEqD91BWT3ogY76Y3FwAmrx",
+            // 4279d244 (old T-separated label)
+            "AtscK9Wi9ELMpnYGobsjuqqrTjWRP9EiGwByYRCsBC5C",
+            // a2ef5595 (pre-EB1 chunk label)
+            "DdzgryQCyjpT4pyZFEVQEvrNWQfCvhE1CeP2GPcZJKdm",
+            // 939ba870 (old YYYYMMDD date)
+            "Fx8CB3oE9fudSKwgVrGpb6wEekBf34a8XQu2nFKnQ78G",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        expected.sort();
+        assert_eq!(actual, expected, "all eight README example ids must match");
+        // Duplicate labels and invalid labels never add or change output.
+        let same = freenet_timeline_retired_ids_for_labels(vec![
+            label.clone(),
+            label.clone(),
+            "not-a-label".to_string(),
+            "2026-12-26".to_string(),
+        ]);
+        assert_eq!(same, ids);
+        // Invalid input list yields empty (fail-closed).
+        assert!(freenet_timeline_retired_ids_for_labels(vec!["bad".to_string()]).is_empty());
+        // Safety guard: more than 1024 labels is refused fail-closed.
+        let at_limit = vec![label.clone(); MAX_RETIRED_LABEL_QUERY];
+        assert_eq!(
+            freenet_timeline_retired_ids_for_labels(at_limit).len(),
+            RETIRED_TIMELINE_CODE_HASHES.len()
+        );
+        let over_limit = vec![label; MAX_RETIRED_LABEL_QUERY + 1];
+        assert!(freenet_timeline_retired_ids_for_labels(over_limit).is_empty());
+    }
+
+    /// Dynamic retired profile ids derive the documented old profile instances
+    /// for any author identity and fail closed on malformed authors.
+    #[test]
+    fn profile_retired_instance_ids_derive_from_code_hashes() {
+        // SEED_A identity id from the profile contract README.
+        let author_id = "54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4".to_string();
+        let ids = freenet_profile_retired_instance_ids(author_id);
+        assert_eq!(ids.len(), RETIRED_PROFILE_CODE_HASHES.len());
+        assert!(ids.contains(&"DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud".to_string()));
+        assert!(ids.contains(&"GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK".to_string()));
+        assert!(freenet_profile_retired_instance_ids("bad".to_string()).is_empty());
+        assert!(freenet_profile_retired_instance_ids(String::new()).is_empty());
+    }
+
+    /// Same-instance calls share one lock; different contract ids do not, and
+    /// unused entries are pruned once no caller holds them.
+    #[test]
+    fn network_host_locks_are_per_instance_key() {
+        let a1 = network_host_lock_for("instance-a");
+        let a2 = network_host_lock_for("instance-a");
+        let b = network_host_lock_for("instance-b");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+        drop(a1);
+        drop(a2);
+        drop(b);
+        // Inserting a new key prunes the now-unheld entries.
+        let c = network_host_lock_for("instance-c");
+        {
+            let map = network_host_locks()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert!(
+                map.contains_key("instance-c")
+                    && !map.contains_key("instance-a")
+                    && !map.contains_key("instance-b"),
+                "unused per-key locks must be pruned"
+            );
+        }
+        // A key with an outstanding caller Arc is never pruned.
+        let d = network_host_lock_for("instance-d");
+        let c_again = network_host_lock_for("instance-c");
+        assert!(Arc::ptr_eq(&c, &c_again));
+        drop(c);
+        drop(c_again);
+        drop(d);
+    }
+
+    /// `decode_code_hash_hex` accepts strictly lowercase hex only.
+    #[test]
+    fn decode_code_hash_hex_accepts_lowercase_only() {
+        assert_eq!(decode_code_hash_hex(&"0".repeat(64)), Some([0u8; 32]));
+        assert_eq!(
+            decode_code_hash_hex(&"ff".repeat(32)),
+            Some([0xffu8; 32])
+        );
+        assert!(decode_code_hash_hex(&"A".repeat(64)).is_none());
+        assert!(decode_code_hash_hex(&"g".repeat(64)).is_none());
+        assert!(decode_code_hash_hex(&"0".repeat(63)).is_none());
+    }
+
+    /// GET-first guard: initial-state PUT is allowed ONLY for explicit NotFound;
+    /// existing state and any transport error never overwrite state.
+    #[test]
+    fn presence_guard_only_puts_initial_state_on_explicit_not_found() {
+        assert_eq!(
+            presence_guard_action(&Ok(None)),
+            PresenceGuardAction::PutInitial
+        );
+        assert_eq!(
+            presence_guard_action(&Ok(Some(b"existing".to_vec()))),
+            PresenceGuardAction::SubscribeOnly
+        );
+        assert_eq!(
+            presence_guard_action(&Err("timeout".to_string())),
+            PresenceGuardAction::FailClosed
+        );
+    }
+
+    /// The strict `freenet_profile_state_decode` (with `author_id`) runs the
+    /// contract's own validator + avatar checks; the legacy parse-only shape
+    /// still works when `author_id` is omitted.
+    #[test]
+    fn profile_state_decode_with_author_id_validates_signature_and_avatar() {
+        const SEED: [u8; 32] = [0x5a; 32];
+        let keys = freenet_crypto::SigningKeySet::from_seed(
+            &SEED,
+            entei_freenet_profile_contract::REQUIRED_ALGS,
+        )
+        .unwrap();
+        let author = entei_freenet_profile_contract::identity_id_for_keys(&keys.verifying_keys())
+            .expect("identity id");
+        let author_id = entei_freenet_profile_contract::base58_encode(&author);
+        let state = crate::freenet_identity::sign_profile_with_seed(
+            &SEED,
+            1,
+            "@yosia",
+            "Yosia",
+            "",
+            None,
+            "",
+            1,
+            &[],
+        )
+        .expect("profile must sign with empty history");
+        let eb1 = entei_freenet_profile_contract::encode_state(&state).expect("encode");
+        let decoded = freenet_profile_state_decode(Some(eb1.clone()), Some(author_id.clone()), None)
+            .expect("valid signed profile must decode");
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).expect("JSON");
+        assert_eq!(parsed["handle"], "@yosia");
+        // Legacy call shape (no author_id) still parses.
+        assert!(freenet_profile_state_decode(None, None, Some(eb1.clone())).is_ok());
+        // Supplying BOTH `bytes` and legacy `state` is an explicit error.
+        assert!(freenet_profile_state_decode(Some(eb1.clone()), None, Some(eb1.clone())).is_err());
+        // Wrong author binding is refused by the contract validator.
+        let other = entei_freenet_profile_contract::base58_encode(&[0x22u8; 32]);
+        assert!(freenet_profile_state_decode(Some(eb1), Some(other), None).is_err());
+        // Avatar/MIME contradiction is refused by strict avatar validation even
+        // though the JSON parses and the signature is intact.
+        let mut bad_avatar = state.clone();
+        bad_avatar.avatar_mime = "image/png".to_string();
+        let bad_bytes = entei_freenet_profile_contract::encode_state(&bad_avatar).expect("encode");
+        assert!(freenet_profile_state_decode(Some(bad_bytes), Some(author_id), None).is_err());
+        assert!(freenet_profile_state_decode(Some(Vec::new()), Some("bad".to_string()), None).is_err());
+    }
+
     /// `merge_gateway_entries` caps the TOTAL at [`GATEWAY_LIST_MAX`] even when
     /// the primary list alone exceeds it (the old code let primary overflow the
     /// cap).
@@ -8145,8 +8888,8 @@ mod tests {
     /// directory updates.
     fn signed_directory_state() -> entei_freenet_directory_contract::DirectoryState {
         use entei_freenet_directory_contract::{
-            directory_state_payload, hex_encode, identity_id_for_keys, DirectoryPresence,
-            DirectoryState, DirectoryTimeline, DIRECTORY_DOMAIN, REQUIRED_ALGS, ROOT_ADMIN_ID,
+            directory_state_payload, hex_encode, identity_id_for_keys,
+            DirectoryState, DIRECTORY_DOMAIN, REQUIRED_ALGS, ROOT_ADMIN_ID,
             SCHEMA_VERSION,
         };
         use freenet_crypto::SigningKeySet;
@@ -8154,32 +8897,35 @@ mod tests {
         let admin = entei_freenet_directory_contract::base58_encode(
             &identity_id_for_keys(&keys.verifying_keys()).unwrap(),
         );
+        let identity_backup_code = {
+            #[cfg(entei_identity_backup_contract_wasm)]
+            {
+                use freenet_stdlib::prelude::ContractCode;
+                let code = ContractCode::from(IDENTITY_BACKUP_CONTRACT_WASM.to_vec());
+                let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
+                entei_freenet_directory_contract::base58_encode(&hash)
+            }
+            #[cfg(not(entei_identity_backup_contract_wasm))]
+            {
+                "BP9LjQ1HFc8Xms9HjabPP4SUGpphJVoaySgSNkhAi4jw".to_string()
+            }
+        };
         let mut state = DirectoryState {
             schema_version: SCHEMA_VERSION,
             version: 1,
             // ROOT_ADMIN_ID is mandatory in every valid directory state; the
             // test identity signs as an ordinary co-admin (never the root key).
             admins: vec![ROOT_ADMIN_ID.to_string(), admin],
-            timeline: DirectoryTimeline {
-                // A live timeline chunk (the board/chunk generation replaced
-                // the pinned "default"; the directory contract still validates
-                // ids only, so any live instance id is a valid pointer).
-                default: {
-                    #[cfg(entei_freenet_contract_wasm)]
-                    {
-                        test_chunk_instance_id()
-                    }
-                    #[cfg(not(entei_freenet_contract_wasm))]
-                    {
-                        "GhEZUH46iFuRVC1qMXrUr9MWaJX33bucazcq9coqoU8j".to_string()
-                    }
-                },
-                shards: vec![],
-                retired: vec!["AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6".to_string()],
-            },
-            presence: DirectoryPresence {
-                code: "HF2JTR4bbmGWQUnR4mXCvTcLaVbgXd3jqyc2uzJGLgQt".to_string(),
-            },
+            timeline_board_code: "AJtJ6m3WR42qAPwrJVySUSHHRRbEtAmqxsSykP4rU7Gi".to_string(),
+            timeline_chunk_code: "2t94kCewguTTJW67iVjKWoKC27NHudpMUriN8TF6nxbV".to_string(),
+            profile_code: "hXnGfoLPtZrThBgGURWatVFGz7Xpahpjk11J3Xv1Q96".to_string(),
+            identity_backup_code,
+            retired_timeline_codes: vec![],
+            retired_board_codes: vec![],
+            retired_timeline_instances: vec![
+                "AA18pHL1JrKqnX33t1ttrv8ZKUHgW3CdmJE5iaBjxiN6".to_string(),
+            ],
+            retired_profile_codes: vec![],
             updated_at: 1_790_000_000_000,
             pubkey: hex_encode(&keys.verifying_keys().to_bytes()),
             sig: String::new(),
@@ -8198,11 +8944,11 @@ mod tests {
         let hash: [u8; IDENTITY_ID_LEN] = **code.hash();
         assert_eq!(
             entei_freenet_directory_contract::base58_encode(&hash),
-            "HfufJGR81xT26nHqbxuXywt3tCpCZ6GXLS9DkBvSMhyG"
+            "F1zMCSKaDi1QYcRrEwJTAp9svivNBYYhz1A38yMgN9zw"
         );
         assert_eq!(
             DIRECTORY_CONTRACT_ID,
-            "2HfCAjJJEQmSoF8wuG5qzdBkfcrxWHC4HncC9y8xJzS2"
+            "AZrTqkUeo3Kk1JqWB4fPDRtCpSYCKNA521a6B4m85UEJ"
         );
         assert_eq!(
             directory_contract_id().as_deref(),
@@ -8298,11 +9044,14 @@ mod tests {
     }
 
     /// End-to-end directory proof against a REAL local-mode executor: the
-    /// committed WASM accepts `null`, the signed state is stored and read back
-    /// through the same validator the `freenet_directory_get` command uses.
+    /// committed v2 WASM accepts `null`, the fixed instance is reported hosted,
+    /// and a non-root first-publish update is refused fail-closed (v2 requires
+    /// the pinned ROOT_ADMIN_ID signature for the first publish). The signed
+    /// co-admin state itself already passed `directory_state_reads_are_validated`
+    /// via `validate_directory_state`.
     #[cfg(entei_directory_contract_wasm)]
     #[test]
-    fn puts_the_directory_contract_into_a_real_local_node_and_validates_its_state() {
+    fn puts_the_directory_contract_into_a_real_local_node_and_enforces_root_first_publish() {
         use freenet::config::ConfigArgs;
         use freenet::local_node::{get_contract_state, put_contract, update_contract};
         use freenet::local_node::OperationMode;
@@ -8367,14 +9116,17 @@ mod tests {
             matches!(host_outcome, HostOutcome::AlreadyHosted),
             "the fixed directory instance must be reported hosted after the PUT, got {host_outcome:?}"
         );
-        // First publish is accepted when the signer is in `admins` and `admins`
-        // contains ROOT_ADMIN_ID — this test state satisfies both.
-        update.expect("the signed directory state must be accepted");
+        // First publish (null -> state) requires the pinned ROOT_ADMIN_ID
+        // signature; a co-admin-signed state must be refused fail-closed.
+        assert!(
+            update.is_err(),
+            "v2 must refuse a non-root first publish, got {update:?}"
+        );
         let stored = stored.expect("GET must succeed");
         assert_eq!(
             validate_directory_state(&stored).unwrap(),
-            Some(valid),
-            "the stored directory state must pass directory_is_valid"
+            None,
+            "the refused first publish must leave the directory empty"
         );
     }
 }
