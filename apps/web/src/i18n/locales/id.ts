@@ -745,6 +745,15 @@ export const id: Dictionary = {
     backupRetry: 'Coba lagi',
     backupRetrying: 'Memeriksa…',
     backupContinueWithout: 'Lanjut tanpa cadangan',
+    backupContinueWarning:
+      'Jika Anda sudah memiliki akun di perangkat lain, melanjutkan akan membuat akun terpisah dan Anda tidak dapat memulihkan akun semula.',
+    discordAccountMismatch:
+      'Akun di perangkat ini terhubung ke akun Discord yang berbeda. Masuk dengan akun Discord semula.',
+    identityExistsError:
+      'Akun sudah ada di perangkat ini. Buka kunci akun yang ada dengan kata sandi alih-alih membuat akun baru.',
+    restoreNetworkFailed:
+      'Tidak dapat memeriksa cadangan akun. Periksa koneksi lalu coba lagi.',
+    signInInterrupted: 'Proses masuk terhenti. Silakan tekan lagi.',
     dictionaryConfirmTitle: 'Mau Import Kamus Yomitan untuk Pemula?',
     dictionaryConfirmYes: 'Ya',
     dictionaryConfirmSkip: 'Skip',

@@ -746,6 +746,15 @@ export const en: Dictionary = {
     backupRetry: 'Try again',
     backupRetrying: 'Checking…',
     backupContinueWithout: 'Continue without a backup',
+    backupContinueWarning:
+      'If you already have an account on another device, continuing will create a separate account and you will not be able to restore the original.',
+    discordAccountMismatch:
+      "This device's account is linked to a different Discord account. Sign in with the original Discord account.",
+    identityExistsError:
+      'An account already exists on this device. Unlock the existing account with your password instead of creating a new one.',
+    restoreNetworkFailed:
+      'Could not verify the account backup. Check your connection and try again.',
+    signInInterrupted: 'Sign-in was interrupted. Please tap again.',
     dictionaryConfirmTitle: 'Import the Yomitan dictionary for beginners?',
     dictionaryConfirmYes: 'Yes',
     dictionaryConfirmSkip: 'Skip',

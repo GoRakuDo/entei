@@ -101,6 +101,9 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
+  // Clear module-level latches (e.g. the once-per-session avatar adoption)
+  // so another test file in the same bun worker does not inherit this state.
+  vi.resetModules();
   globalThis.fetch = originalFetch;
   removeTauri();
   removeAndroidUserAgent();

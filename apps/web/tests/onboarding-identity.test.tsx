@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
 import {
+  PROFILE_AUTHOR_STORAGE_KEY,
   PROFILE_AUTO_ID_STORAGE_KEY,
   PROFILE_STORAGE_KEY,
   PROFILE_SYNC_STORAGE_KEY,
@@ -23,7 +24,9 @@ import {
 import {
   DISCORD_USER_ID_STORAGE_KEY,
   OWNER_DISCORD_USER_ID,
+  readDiscordUserBinding,
 } from '@/features/onboarding/discord-user-id';
+import { LOCAL_ONLY_BACKUP_STORAGE_KEY } from '@/features/onboarding/identity-backup-policy';
 import { resetTraceState } from '@/features/trace/trace-logger';
 
 const toast = vi.hoisted(() => ({
@@ -182,9 +185,9 @@ function submitAccountForm(password: string) {
   fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 }
 
-/** Assert `value` is the automatic profile ID shape (YYYYMMDD.NNNNNN). */
+/** Assert `value` is the automatic profile ID shape (YYYYMMDD.<6-char>). */
 function expectAutomaticId(value: string): string {
-  expect(value).toMatch(/^\d{8}\.\d{6}$/);
+  expect(value).toMatch(/^\d{8}\.[a-z0-9]{6}$/);
   expect(isAutoProfileId(value)).toBe(true);
   return value;
 }
@@ -223,7 +226,9 @@ afterEach(() => {
   localStorage.removeItem(PROFILE_STORAGE_KEY);
   localStorage.removeItem(PROFILE_SYNC_STORAGE_KEY);
   localStorage.removeItem(PROFILE_AUTO_ID_STORAGE_KEY);
+  localStorage.removeItem(PROFILE_AUTHOR_STORAGE_KEY);
   localStorage.removeItem(DISCORD_USER_ID_STORAGE_KEY);
+  localStorage.removeItem(LOCAL_ONLY_BACKUP_STORAGE_KEY);
   resetTraceState();
   removeTauri();
   removeAndroidUserAgent();
@@ -486,7 +491,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     expectAutomaticId(saved.username);
   });
 
-  it('assigns YYYYMMDD.NNNNNN and never claims a handle for a general user', async () => {
+  it('assigns an authorId-derived automatic profile ID and never claims a handle for a general user', async () => {
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => MISSING,
@@ -515,8 +520,10 @@ describe('onboarding identity (desktop Tauri)', () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
     const saved = readLocalProfile();
     expect(saved.name).toBe('Yoshia Kefasu');
-    expect(saved.username).toBe(prefilled);
+    // P2: the saved ID is derived from the authorId (not the .000001 preview),
+    // so same-day devices never collide.
     expectAutomaticId(saved.username);
+    expect(saved.username).not.toBe(prefilled);
     const upsert = calls
       .filter((call) => call.command === 'plugin:database|db_upsert_profile')
       .at(-1);
@@ -937,7 +944,10 @@ describe('onboarding identity (desktop Tauri)', () => {
     submitAccountForm('correct horse battery');
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
-    expect(localStorage.getItem(DISCORD_USER_ID_STORAGE_KEY)).toBe(DISCORD_IDENTITY.id);
+    expect(readDiscordUserBinding()).toEqual({
+      authorId: STATUS.authorId,
+      discordId: DISCORD_IDENTITY.id,
+    });
     expect(order).toEqual(['identity', 'publish']);
     expect(toast.error).not.toHaveBeenCalled();
   });
@@ -1282,7 +1292,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
   });
 
-  it('falls back to the new-account form when the backup disappears before submit', async () => {
+  it('stops on restore with an error when the backup disappears before submit (never falls into new-account creation)', async () => {
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
       freenet_identity_status: () => MISSING,
@@ -1308,13 +1318,14 @@ describe('onboarding identity (desktop Tauri)', () => {
     });
     fireEvent.click(screen.getByTestId('onboarding-submit-restore'));
 
-    await waitFor(() =>
-      expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    // P1: found → missing is an error on the restore step, retryable.
+    expect(toast.error.mock.calls[0]?.[0]).toBe(
+      'バックアップを確認できませんでした。接続を確認してもう一度お試しください。',
     );
     expect(navigate).not.toHaveBeenCalled();
-    expect(toast.error).not.toHaveBeenCalled();
-    // The same Discord profile seeds the account form.
-    expect(screen.getByLabelText('ニックネーム')).toHaveValue('Agent');
+    expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
+    expect(screen.queryByTestId('onboarding-step-account')).not.toBeInTheDocument();
   });
   /* -------------------------------------------------------------------- */
   /* Regression guards (audit: sync holes)                                 */
@@ -1351,7 +1362,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
   });
 
-  it('reuses an existing on-disk identity on a create retry and assigns the automatic ID', async () => {
+  it('refuses to create over an existing on-disk identity (switches to restore with an explicit error)', async () => {
     const profileUpserts: Array<Record<string, unknown>> = [];
     let identityOnDisk = false;
     const { calls } = installTauri({
@@ -1370,8 +1381,8 @@ describe('onboarding identity (desktop Tauri)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
-    // A previous attempt created the identity but stopped before saving the
-    // profile; create must reuse it instead of calling create again.
+    // A previous attempt created the identity: create must NOT silently reuse it
+    // and overwrite the existing profile with the new form values.
     identityOnDisk = true;
     fireEvent.change(screen.getByLabelText('ニックネーム'), { target: { value: 'Agent' } });
     fireEvent.change(screen.getByLabelText('パスワード'), {
@@ -1379,14 +1390,18 @@ describe('onboarding identity (desktop Tauri)', () => {
     });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error.mock.calls[0]?.[0]).toBe(
+      'この端末には既にアカウントが存在します。新規作成せず、既存のアカウントをパスワードでロック解除してください。',
+    );
+    expect(navigate).not.toHaveBeenCalled();
     expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
-    const saved = readLocalProfile();
-    expect(saved.name).toBe('Agent');
-    expectAutomaticId(saved.username);
-    expect(profileUpserts.at(-1)?.handle).toBe(`@${saved.username}`);
+    expect(profileUpserts).toHaveLength(0);
+    expect(readLocalProfile().name).toBe('');
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
-    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it('stays on restore when the account profile cannot be mirrored on a fresh device, and succeeds on retry', async () => {
@@ -1415,7 +1430,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     });
     backupProbe.probeIdentityBackup.mockImplementation(async () => ({
       status: 'found' as const,
-      state: { owner: 'OWNER', blob: 'aGVsbG8=', version: 1 },
+      state: { owner: STATUS.authorId, blob: 'aGVsbG8=', version: 1 },
     }));
     backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => {
       restored = true;
@@ -1479,8 +1494,9 @@ describe('onboarding identity (desktop Tauri)', () => {
   }, 20_000);
   it('does not skip the backup import for a pre-existing identity that this session did not restore', async () => {
     // Cloud restore is chosen on a fresh device (no local identity at the
-    // probe), then an identity appears on disk before submit (e.g. another
-    // flow): the backup import must still run so the password is verified.
+    // probe), then a matching identity appears on disk before submit (e.g.
+    // another flow): the backup import must still run so the password is
+    // verified.
     let identityExists = false;
     installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
@@ -1489,7 +1505,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     });
     backupProbe.probeIdentityBackup.mockImplementation(async () => ({
       status: 'found' as const,
-      state: { owner: 'OWNER', blob: 'aGVsbG8=', version: 1 },
+      state: { owner: STATUS.authorId, blob: 'aGVsbG8=', version: 1 },
     }));
     backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => ({
       status: 'failed' as const,
@@ -1559,7 +1575,7 @@ describe('onboarding identity (desktop Tauri)', () => {
 
     backupProbe.probeIdentityBackup.mockImplementation(async () => ({
       status: 'found' as const,
-      state: { owner: 'OWNER', blob: 'aGVsbG8=', version: 1 },
+      state: { owner: STATUS.authorId, blob: 'aGVsbG8=', version: 1 },
     }));
     backupRuntime.restoreIdentityFromBackup.mockImplementation(async () => {
       restored = true;
@@ -1609,9 +1625,7 @@ describe('onboarding identity (desktop Tauri)', () => {
     ).toHaveLength(2);
     expect(backupRuntime.restoreIdentityFromBackup).toHaveBeenCalledTimes(1);
   });
-  it('repins an existing stale handle pin to the automatic profile ID', async () => {
-    // An earlier attempt in this flow left another username behind. Create
-    // assigns the automatic ID and must replace it.
+  it('refuses to create over an existing on-disk identity and leaves the stale pin untouched', async () => {
     let identityOnDisk = false;
     const { calls } = installTauri({
       discord_oauth_start: () => DISCORD_IDENTITY,
@@ -1634,11 +1648,13 @@ describe('onboarding identity (desktop Tauri)', () => {
     });
     fireEvent.click(screen.getByTestId('onboarding-submit-account'));
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
-    const saved = readLocalProfile();
-    expectAutomaticId(saved.username);
-    // The existing identity was reused, not recreated.
+    await waitFor(() =>
+      expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument(),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+    // Existing identity is never recreated or silently overwritten.
     expect(calls.filter((call) => call.command === 'freenet_identity_create')).toHaveLength(0);
     expect(handleRuntime.claimFreenetHandle).not.toHaveBeenCalled();
+    expect(readLocalProfile().username).toBe('');
   });
 });

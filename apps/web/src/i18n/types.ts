@@ -849,6 +849,16 @@ export interface Dictionary {
     backupRetrying: string;
     /** Secondary action on the backup-failed step (open the new-account form). */
     backupContinueWithout: string;
+    /** Warning shown with continue-without-backup: a remote account will not be restorable. */
+    backupContinueWarning: string;
+    /** Toast when an existing identity is bound to a different Discord account. */
+    discordAccountMismatch: string;
+    /** Error when a local identity already exists (create / cloud-restore conflict). */
+    identityExistsError: string;
+    /** Cloud-restore could not verify/fetch the backup (network / missing / owner changed). */
+    restoreNetworkFailed: string;
+    /** Android cold-start OAuth callback arrived without an active session. */
+    signInInterrupted: string;
     /** Yomitan dictionary autodownload — confirmation heading. */
     dictionaryConfirmTitle: string;
     dictionaryConfirmYes: string;

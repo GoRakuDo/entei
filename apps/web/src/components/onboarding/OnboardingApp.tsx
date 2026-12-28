@@ -62,10 +62,16 @@ import {
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import {
+  bindDiscordUserIdToAuthor,
   isOwnerDiscordUserId,
+  normalizeDiscordUserId,
   readDiscordUserId,
-  saveDiscordUserId,
+  resolveDiscordBindingForSignIn,
 } from '@/features/onboarding/discord-user-id';
+import {
+  isLocalOnlyBackupBlocked,
+  markLocalOnlyBackupBlocked,
+} from '@/features/onboarding/identity-backup-policy';
 import {
   publishStoredIdentityBackup,
   restoreIdentityFromBackup,
@@ -76,10 +82,11 @@ import {
   fetchHandleOwnership,
 } from '@/features/timeline/freenet-handle-runtime';
 import {
-  deriveAutoProfileUsername,
+  bindLocalProfileAuthor,
   isAutoProfileId,
   isPlaceholderProfileName,
   normalizeProfileUsername,
+  peekAutoProfileUsername,
   readLocalProfile,
   reserveAutoProfileUsername,
   setLocalProfileAvatar,
@@ -248,6 +255,8 @@ export function OnboardingApp({
   dictionaryClient = dictionaryAutodownloadClient,
 }: OnboardingAppProps) {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
   const [step, setStep] = useState<Step>('welcome');
   const [mode, setMode] = useState<'new' | 'restore'>(getInitialMode);
   /**
@@ -266,6 +275,17 @@ export function OnboardingApp({
    * retry (the password is still verified by unlocking it).
    */
   const cloudRestoreOwnerRef = useRef<string | null>(null);
+  /**
+   * Probe result held for the cloud-restore submit: the re-GET must agree with
+   * it (owner unchanged, still `found`); a found→missing transition must stop
+   * with an error instead of silently falling into new-account creation.
+   */
+  const cloudRestoreProbeRef = useRef<{
+    owner: string;
+    version: number;
+    blob: string;
+    discordId: string;
+  } | null>(null);
   const [nickname, setNickname] = useState('');
   /** Profile ID input (auto ID for general users, editable for the owner). */
   const [username, setUsername] = useState('');
@@ -324,6 +344,58 @@ export function OnboardingApp({
   }, [step]);
 
   useEffect(() => {
+    // Android: the Discord redirect reopens Entei (App Link / `entei://`) and
+    // Kotlin forwards the full callback URL as a plugin event. A cold-start
+    // resume can arrive BEFORE the reader taps the Discord pill, so the listener
+    // is mounted with this screen (not only while the sign-in flow is open) and
+    // forwards the URL to Rust whenever it arrives.
+    if (!isTauri() || !isAndroid()) return;
+    let active = true;
+    let unregister: (() => Promise<void>) | null = null;
+    const showInterrupted = () => {
+      toast.error(getDictionary(localeRef.current).onboarding.signInInterrupted, {
+        id: 'onboarding-oauth-interrupted',
+        icon: <CircleAlert aria-hidden="true" />,
+      });
+    };
+    const forwardCallback = (url: string) => {
+      void invoke('discord_oauth_callback', { url }).catch((error: unknown) => {
+        const message =
+          error instanceof Error
+            ? error.message
+            : typeof error === 'string'
+              ? error
+              : String(error);
+        if (message.includes('OAUTH_SESSION_INTERRUPTED')) showInterrupted();
+      });
+    };
+    void (async () => {
+      try {
+        const listener = await addPluginListener<{ url?: unknown }>(
+          'modules',
+          'discord-oauth-callback',
+          (payload) => {
+            const url = payload?.url;
+            if (typeof url === 'string' && url.length > 0) forwardCallback(url);
+          },
+        );
+        if (!active) {
+          await listener.unregister().catch(() => {});
+          return;
+        }
+        unregister = () => listener.unregister();
+      } catch {
+        // No plugin listener bridge in this runtime: the native flow still has
+        // its own bounded timeout and reports its own failure.
+      }
+    })();
+    return () => {
+      active = false;
+      if (unregister !== null) void unregister().catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<LocaleChangeDetail>).detail;
       if (detail?.locale) setLocale(detail.locale);
@@ -340,7 +412,8 @@ export function OnboardingApp({
     const probe = identityRuntimeAvailable()
       ? fetchFreenetIdentityStatus()
       : Promise.resolve(null);
-    void probe.then(() => {
+    void probe.then((status) => {
+      if (active && status?.authorId) bindLocalProfileAuthor(status.authorId);
       if (!active || appReadySentRef.current) return;
       appReadySentRef.current = true;
       dispatchAppReady();
@@ -374,6 +447,7 @@ export function OnboardingApp({
     setPassword('');
     setAccountProcessing(false);
     setCloudRestore(fromBackup);
+    if (!fromBackup) cloudRestoreProbeRef.current = null;
     if (profile !== null) {
       setRestoreHandle(profile.username);
       setNickname(profile.globalName ?? profile.username);
@@ -391,7 +465,9 @@ export function OnboardingApp({
         setUsername(profile?.username ?? '');
         setUsernameLocked(false);
       } else {
-        setUsername(reserveAutoProfileUsername());
+        // Preview only: visiting and leaving the account step must not consume
+        // an automatic-ID reservation; the counter advances on submit.
+        setUsername(peekAutoProfileUsername());
         setUsernameLocked(true);
       }
     }
@@ -419,18 +495,36 @@ export function OnboardingApp({
    * (`FREENET_TIMELINE_CONNECT_TIMEOUT_MS`) bounds a dead node; a slow link
    * simply waits.
    */
-  const enterByIdentityStatus = async (profile: DiscordIdentity | null) => {
+  const enterByIdentityStatus = async (
+    profile: DiscordIdentity | null,
+  ): Promise<'ok' | 'mismatch'> => {
     const status = await fetchFreenetIdentityStatus();
-    if (status?.exists) {
-      pendingProfileRef.current = null;
-      enterAccountStep(profile, 'restore');
-      return;
+    let resolvedDiscordId: string | null = profile !== null ? null : readDiscordUserId();
+    if (profile !== null) {
+      const resolution = resolveDiscordBindingForSignIn(
+        profile.id,
+        status ? { exists: status.exists, authorId: status.authorId } : null,
+      );
+      if (resolution.status === 'mismatch') {
+        trace('identity', 'discord_binding_mismatch', {});
+        return 'mismatch';
+      }
+      resolvedDiscordId = resolution.discordId;
+      if (resolution.authorId !== null) bindLocalProfileAuthor(resolution.authorId);
     }
-    const discordUserId = readDiscordUserId();
+    if (status?.exists) {
+      if (status.authorId !== null) bindLocalProfileAuthor(status.authorId);
+      pendingProfileRef.current = null;
+      cloudRestoreProbeRef.current = null;
+      enterAccountStep(profile, 'restore');
+      return 'ok';
+    }
+    const discordUserId = resolvedDiscordId;
     if (discordUserId === null) {
       pendingProfileRef.current = null;
+      cloudRestoreProbeRef.current = null;
       enterAccountStep(profile, 'new');
-      return;
+      return 'ok';
     }
     setAccountProcessing(false);
     const token = ++backupProbeRef.current;
@@ -446,25 +540,35 @@ export function OnboardingApp({
       // account. The reader chooses retry or continue-without-backup instead.
       const probe = await probeIdentityBackup(discordUserId);
       // A newer sign-in owns the step now; leave its indicator alone.
-      if (token !== backupProbeRef.current) return;
+      if (token !== backupProbeRef.current) return 'ok';
       if (indicatorTimer !== null) clearTimeout(indicatorTimer);
       setAccountProcessing(false);
-      if (finishedRef.current || identityPendingRef.current) return;
+      if (finishedRef.current || identityPendingRef.current) return 'ok';
       if (probe.status === 'found') {
+        // Hold the probe's findings for the cloud-restore submit: the re-GET
+        // must agree (still found, same owner) or we stop with an error.
+        cloudRestoreProbeRef.current = {
+          owner: probe.state.owner,
+          version: probe.state.version,
+          blob: probe.state.blob,
+          discordId: discordUserId,
+        };
         pendingProfileRef.current = null;
         enterAccountStep(profile, 'restore', true);
-        return;
+        return 'ok';
       }
+      cloudRestoreProbeRef.current = null;
       if (probe.status === 'missing') {
         pendingProfileRef.current = null;
         enterAccountStep(profile, 'new');
-        return;
+        return 'ok';
       }
       pendingProfileRef.current = profile;
       clearErrors();
       setCloudRestore(false);
       setMode('new');
       setStep('backup-failed');
+      return 'ok';
     } finally {
       if (indicatorTimer !== null) clearTimeout(indicatorTimer);
     }
@@ -486,6 +590,12 @@ export function OnboardingApp({
     if (discordSignInRef.current) return;
     const profile = pendingProfileRef.current;
     pendingProfileRef.current = null;
+    // Local-only: this device (and its Discord account) must never attempt to
+    // publish over an existing / unknown backup slot after going online.
+    const normalizedProfileId = profile !== null ? normalizeDiscordUserId(profile.id) : '';
+    const blockedDiscordId =
+      normalizedProfileId.length > 0 ? normalizedProfileId : readDiscordUserId();
+    markLocalOnlyBackupBlocked({ discordId: blockedDiscordId });
     enterAccountStep(profile, 'new');
   };
 
@@ -536,6 +646,8 @@ export function OnboardingApp({
       handle?: string;
       /** Owner-only: check ownership and claim the handle in the contract. */
       claim?: boolean;
+      /** New-account general path: resolve the automatic ID from the authorId. */
+      autoHandle?: boolean;
     } = {},
   ) => {
     if (!identityRuntimeAvailable()) return false;
@@ -545,35 +657,53 @@ export function OnboardingApp({
     // bounces straight back to onboarding).
     if (identityPendingRef.current) return true;
     identityPendingRef.current = true;
-    let unlockingExisting = false;
+    let resolvedAuthorId: string | null = null;
     void (async () => {
       try {
         if (kind === 'create') {
           const handle = options.handle ?? '';
-          // 1. Owner-only taken pre-check BEFORE any disk write (identical to
-          //    the old onboarding flow). `null` is fail-soft (unknown/free).
+          // 1. Never create a new account over an existing identity: reusing it
+          //    and saving the new-account form values would LWW-overwrite the
+          //    existing profile. Switch to the restore step with a clear error.
+          const existing = await fetchFreenetIdentityStatus();
+          if (existing?.exists) {
+            trace('identity', 'create_refused_identity_exists', {});
+            pendingProfileRef.current = null;
+            cloudRestoreProbeRef.current = null;
+            setCloudRestore(false);
+            setPassword('');
+            clearErrors();
+            setMode('restore');
+            setStep('restore');
+            toast.error(t.identityExistsError, {
+              id: 'onboarding-identity-exists-error',
+              icon: <CircleAlert aria-hidden="true" />,
+            });
+            return;
+          }
+          // 2. Owner-only taken pre-check BEFORE any disk write. `null` is
+          //    fail-soft (unknown/free). No local identity exists yet, so any
+          //    claimed owner other than null conflicts.
           if (options.claim === true && handle.length > 0) {
             const holder = await fetchHandleOwnership(handle);
-            const self = (await fetchFreenetIdentityStatus())?.authorId ?? null;
-            if (holder !== null && holder.claimed && holder.owner !== self) {
+            if (holder !== null && holder.claimed) {
               setFieldError('username');
               setErrorKind('taken');
               return;
             }
           }
-          // 2. Key material. An identity is created at most once: a previous
-          // failed attempt already created it, so reuse that identity instead
-          // of calling create again (Rust refuses a second create and the
-          // reader would be stuck forever).
-          const existing = await fetchFreenetIdentityStatus();
-          if (existing?.exists) {
-            if (!existing.unlocked) {
-              unlockingExisting = true;
-              await unlockFreenetIdentity(password);
-              unlockingExisting = false;
+          // 3. Key material: a fresh identity for this device.
+          const created = await createFreenetIdentity(password);
+          resolvedAuthorId = created.authorId;
+          if (resolvedAuthorId !== null) {
+            bindLocalProfileAuthor(resolvedAuthorId);
+            bindDiscordUserIdToAuthor(resolvedAuthorId);
+            const blockedByDiscord = isLocalOnlyBackupBlocked({
+              discordId: readDiscordUserId(resolvedAuthorId),
+            });
+            if (blockedByDiscord) {
+              markLocalOnlyBackupBlocked({ authorId: resolvedAuthorId });
             }
-          } else {
-            await createFreenetIdentity(password);
           }
           // Host this identity's per-identity instances (profile + person box)
           // in the running node: a session that created/unlocked an identity
@@ -585,7 +715,7 @@ export function OnboardingApp({
             null,
             PROFILE_SYNC_TIMEOUT_MS,
           );
-          // 3. Owner-only claim (needs the seed created/unlocked above).
+          // 4. Owner-only claim (needs the seed created above).
           //    General automatic IDs are never registered in the contract.
           if (options.claim === true && handle.length > 0) {
             const outcome = await claimFreenetHandle(handle);
@@ -600,8 +730,16 @@ export function OnboardingApp({
               trace('profile', 'username_claimed', {});
             }
           }
-          // 4. Save the profile (name + ID + avatar).
-          const saved = persistChosenName(handle);
+          // 5. Save the profile (name + ID + avatar). The automatic profile ID
+          //    is derived from the authorId so two devices on the same day do
+          //    not collide on YYYYMMDD.000001.
+          const isAutoHandle =
+            options.autoHandle === true || (options.claim !== true && isAutoProfileId(handle));
+          const finalHandle =
+            isAutoHandle && resolvedAuthorId !== null
+              ? reserveAutoProfileUsername(Date.now(), resolvedAuthorId)
+              : handle;
+          const saved = persistChosenName(finalHandle);
           if (saved === null) {
             setFieldError('nickname');
             setErrorKind('empty');
@@ -634,6 +772,17 @@ export function OnboardingApp({
         } else {
           await options.prepareProfile?.();
           const unlocked = await unlockFreenetIdentity(password);
+          resolvedAuthorId = unlocked.authorId;
+          if (resolvedAuthorId !== null) {
+            bindLocalProfileAuthor(resolvedAuthorId);
+            bindDiscordUserIdToAuthor(resolvedAuthorId);
+            const blockedByDiscord = isLocalOnlyBackupBlocked({
+              discordId: readDiscordUserId(resolvedAuthorId),
+            });
+            if (blockedByDiscord) {
+              markLocalOnlyBackupBlocked({ authorId: resolvedAuthorId });
+            }
+          }
           // Host this identity's per-identity instances (profile + person box)
           // after unlock (idempotent, fail-soft, bounded).
           await withTimeout(
@@ -659,23 +808,38 @@ export function OnboardingApp({
         // Discord-linked: publish the encrypted identity to the backup contract
         // (once — an unchanged backup is skipped). Fail-soft and detached: the
         // runtime never throws, and onboarding never waits on a missing node
-        // to finish.
-        void publishStoredIdentityBackup().catch(() => undefined);
+        // to finish. A local-only / foreign-owner blocked identity never tries
+        // to overwrite another owner's backup slot.
+        const backupDiscordId =
+          resolvedAuthorId !== null ? readDiscordUserId(resolvedAuthorId) : readDiscordUserId();
+        const backupBlocked = isLocalOnlyBackupBlocked({
+          authorId: resolvedAuthorId,
+          discordId: backupDiscordId,
+        });
+        if (!backupBlocked) {
+          void publishStoredIdentityBackup()
+            .then((outcome) => {
+              if (outcome.status === 'foreign-owner') {
+                markLocalOnlyBackupBlocked({
+                  authorId: resolvedAuthorId,
+                  discordId: backupDiscordId ?? outcome.owner,
+                });
+              }
+            })
+            .catch(() => undefined);
+        }
         clearErrors();
         finishOnboarding();
       } catch {
         // No IPC detail in the toast (the password is never part of one).
-        // An unlock (restore, or reusing a locked identity on create) is a
-        // password problem: turn the label red (the toast alone was too easy
-        // to miss and the reader pressed again).
-        if (kind === 'unlock' || unlockingExisting) {
+        // An unlock is a password problem: turn the label red (the toast alone
+        // was too easy to miss and the reader pressed again).
+        if (kind === 'unlock') {
           setFieldError('password');
           setErrorKind('wrong');
         }
         toast.error(
-          kind === 'create' && !unlockingExisting
-            ? t.identityCreateFailed
-            : t.identityUnlockFailed,
+          kind === 'create' ? t.identityCreateFailed : t.identityUnlockFailed,
           { id: 'onboarding-identity-error', icon: <CircleAlert aria-hidden="true" /> },
         );
       } finally {
@@ -757,10 +921,10 @@ export function OnboardingApp({
     const name = nickname.trim();
     if (isPlaceholderProfileName(name)) return '';
     if (!accountOwner) {
-      return normalizeProfileUsername(username) || reserveAutoProfileUsername();
+      return normalizeProfileUsername(username) || peekAutoProfileUsername();
     }
     const typed = normalizeProfileUsername(username);
-    const raw = typed.length > 0 ? typed : deriveAutoProfileUsername();
+    const raw = typed.length > 0 ? typed : peekAutoProfileUsername();
     const handle = canonicalizeHandle(raw);
     if (handle !== raw) {
       trace('handle', 'onboarding_handle_canonicalized', {
@@ -791,10 +955,12 @@ export function OnboardingApp({
     // Owner-only claim: automatic IDs are never registered in the handle
     // contract (general users never even reach the ownership check).
     const claim = accountOwner && handle.length > 0 && !isAutoProfileId(handle);
-    if (submitIdentity('create', { handle, claim })) return;
+    if (submitIdentity('create', { handle, claim, autoHandle: !accountOwner })) return;
     // No identity runtime (plain browser): save the mock profile with the
-    // resolved profile ID and advance as before.
-    const saved = persistChosenName(handle);
+    // resolved profile ID and advance as before. The reservation happens only
+    // here (submit), never just by visiting the account step.
+    const savedHandle = accountOwner ? handle : reserveAutoProfileUsername();
+    const saved = persistChosenName(savedHandle);
     if (saved === null) {
       setFieldError('nickname');
       setErrorKind('empty');
@@ -805,10 +971,13 @@ export function OnboardingApp({
 
   /**
    * Cloud restore submit: unlock the Discord-keyed backup blob with the
-   * password, save it as this device's identity and unlock it. A wrong password
-   * shows the same unlock-failed toast as a local unlock. If the backup
-   * vanished between the pre-check and submit, fall back to the new-account
-   * form (same Discord profile, same password field).
+   * password, save it as this device's identity and unlock it.
+   *
+   * The probe result is held for the session and re-verified before importing:
+   * a found→missing transition, a network failure or an owner mismatch STOP on
+   * the restore step with an explicit error (retryable) — it must never fall
+   * into new-account creation. Wrong password, identity-exists (another local
+   * identity) and network-failed show distinct messages.
    *
    * The backup import is skipped ONLY when the on-disk identity is the exact
    * owner this session already restored (`cloudRestoreOwnerRef`, e.g. a retry
@@ -819,21 +988,68 @@ export function OnboardingApp({
    */
   const submitCloudRestore = () => {
     if (!identityRuntimeAvailable() || identityPendingRef.current) return;
-    const discordUserId = readDiscordUserId();
+    const notifyError = (
+      kind: 'wrong-password' | 'identity-exists' | 'network-failed',
+    ) => {
+      if (kind === 'wrong-password') {
+        setFieldError('password');
+        setErrorKind('wrong');
+        toast.error(t.identityUnlockFailed, {
+          id: 'onboarding-identity-error',
+          icon: <CircleAlert aria-hidden="true" />,
+        });
+        return;
+      }
+      setFieldError(null);
+      setErrorKind(null);
+      if (kind === 'identity-exists') {
+        toast.error(t.identityExistsError, {
+          id: 'onboarding-identity-exists-error',
+          icon: <CircleAlert aria-hidden="true" />,
+        });
+        return;
+      }
+      toast.error(t.restoreNetworkFailed, {
+        id: 'onboarding-restore-network-error',
+        icon: <CircleAlert aria-hidden="true" />,
+      });
+    };
+    const held = cloudRestoreProbeRef.current;
+    if (held === null) {
+      notifyError('network-failed');
+      return;
+    }
+    const discordUserId = held.discordId.length > 0 ? held.discordId : readDiscordUserId();
     if (discordUserId === null) {
-      setCloudRestore(false);
-      setMode('new');
-      setStep('account');
+      notifyError('network-failed');
       return;
     }
     identityPendingRef.current = true;
     void (async () => {
       try {
+        // Re-verify the probe result before any import/identity mutation: the
+        // backup must still exist with the SAME owner.
+        let recheck: Awaited<ReturnType<typeof probeIdentityBackup>>;
+        try {
+          recheck = await probeIdentityBackup(discordUserId);
+        } catch {
+          notifyError('network-failed');
+          return;
+        }
+        if (recheck.status !== 'found' || recheck.state.owner !== held.owner) {
+          notifyError('network-failed');
+          return;
+        }
+        const existing = await fetchFreenetIdentityStatus();
+        if (existing?.exists && existing.authorId !== held.owner) {
+          // `authorId === null` with an existing identity file is fail-closed too.
+          notifyError('identity-exists');
+          return;
+        }
         // Only reuse an on-disk identity that THIS session restored from the
         // backup (a previous attempt that failed at the profile mirror): any
         // other case goes through the backup import so the password is really
         // verified. A locked identity is always unlocked (with the password).
-        const existing = await fetchFreenetIdentityStatus();
         let authorId: string | null = null;
         const restoredOwner = cloudRestoreOwnerRef.current;
         if (
@@ -842,20 +1058,40 @@ export function OnboardingApp({
           restoredOwner !== null &&
           existing.authorId === restoredOwner
         ) {
-          authorId = existing.unlocked
-            ? existing.authorId
-            : (await unlockFreenetIdentity(password)).authorId;
+          if (existing.unlocked) {
+            authorId = existing.authorId;
+          } else {
+            try {
+              authorId = (await unlockFreenetIdentity(password)).authorId;
+            } catch {
+              notifyError('wrong-password');
+              return;
+            }
+          }
         } else {
-          const outcome = await restoreIdentityFromBackup(discordUserId, password);
-          if (outcome.status === 'missing') {
-            clearErrors();
-            setCloudRestore(false);
-            setMode('new');
-            setPassword('');
-            setStep('account');
+          let outcome: Awaited<ReturnType<typeof restoreIdentityFromBackup>>;
+          try {
+            outcome = await restoreIdentityFromBackup(discordUserId, password);
+          } catch {
+            notifyError('network-failed');
             return;
           }
-          if (outcome.status !== 'restored') throw new Error('identity backup restore failed');
+          if (outcome.status === 'missing') {
+            // A backup that was found at probe time cannot silently become
+            // "no backup" (new account) — stay retryable with an error.
+            notifyError('network-failed');
+            return;
+          }
+          if (outcome.status === 'failed') {
+            notifyError(
+              outcome.reason === 'import-failed' ? 'wrong-password' : 'network-failed',
+            );
+            return;
+          }
+          if (outcome.status !== 'restored' || outcome.owner !== held.owner) {
+            notifyError('network-failed');
+            return;
+          }
           // The backup owner IS the identity id; used when the status probe
           // cannot confirm it yet.
           cloudRestoreOwnerRef.current = outcome.owner;
@@ -863,6 +1099,10 @@ export function OnboardingApp({
           // the identity id too, but the status is the authority when present).
           authorId =
             (await fetchFreenetIdentityStatus())?.authorId ?? outcome.owner;
+        }
+        if (authorId !== null) {
+          bindLocalProfileAuthor(authorId);
+          bindDiscordUserIdToAuthor(authorId, discordUserId);
         }
         // Host this identity's per-identity instances after restore/unlock
         // (idempotent, fail-soft, bounded).
@@ -888,12 +1128,7 @@ export function OnboardingApp({
         clearErrors();
         finishOnboarding();
       } catch {
-        setFieldError('password');
-        setErrorKind('wrong');
-        toast.error(t.identityUnlockFailed, {
-          id: 'onboarding-identity-error',
-          icon: <CircleAlert aria-hidden="true" />,
-        });
+        notifyError('network-failed');
       } finally {
         identityPendingRef.current = false;
       }
@@ -944,38 +1179,17 @@ export function OnboardingApp({
     discordSignInRef.current = true;
     setDiscordPending(true);
     void (async () => {
-      let unregisterOAuthCallback: (() => Promise<void>) | null = null;
       try {
-        // Android: the Discord redirect reopens Entei (https App Link, or the
-        // `entei://` fallback) and Kotlin forwards the full callback URL as a
-        // plugin event. Hand it straight to Rust, which is awaiting it inside
-        // `discord_oauth_start`. Raw `invoke` (not `tracedInvoke`): the URL
-        // carries the short-lived authorization code and must not be journaled.
-        if (isAndroid()) {
-          try {
-            const listener = await addPluginListener<{ url?: unknown }>(
-              'modules',
-              'discord-oauth-callback',
-              (payload) => {
-                const url = payload?.url;
-                if (typeof url === 'string' && url.length > 0) {
-                  void invoke('discord_oauth_callback', { url }).catch(() => {});
-                }
-              },
-            );
-            unregisterOAuthCallback = () => listener.unregister();
-          } catch {
-            // No plugin listener bridge: let the native flow run; its own
-            // bounded timeout reports the failure instead of hanging here.
-          }
-        }
         const profile = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
         if (profile === null) throw new Error('discord_oauth_start returned no identity');
-        // Remember which Discord account this device is linked to: it is the
-        // identity backup key (publish after create/unlock, look up on a fresh
-        // device after the same Discord sign-in).
-        saveDiscordUserId(profile.id);
-        await enterByIdentityStatus(profile);
+        const result = await enterByIdentityStatus(profile);
+        if (result === 'mismatch') {
+          toast.error(t.discordAccountMismatch, {
+            id: 'onboarding-discord-binding-error',
+            icon: <CircleAlert aria-hidden="true" />,
+          });
+          return;
+        }
       } catch {
         // No IPC detail in the toast: the native error already reached the
         // trace journal (`onboarding/discord_oauth_failed`).
@@ -984,9 +1198,6 @@ export function OnboardingApp({
           icon: <CircleAlert aria-hidden="true" />,
         });
       } finally {
-        if (unregisterOAuthCallback !== null) {
-          await unregisterOAuthCallback().catch(() => {});
-        }
         discordSignInRef.current = false;
         setDiscordPending(false);
         setAccountProcessing(false);
@@ -1232,6 +1443,12 @@ export function OnboardingApp({
               >
                 {t.backupContinueWithout}
               </button>
+              <p
+                className="entei-onboarding-terms"
+                data-testid="onboarding-backup-continue-warning"
+              >
+                {t.backupContinueWarning}
+              </p>
             </div>
           </section>
         )}

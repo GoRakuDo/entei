@@ -743,6 +743,16 @@ export const ja: Dictionary = {
     backupRetry: 'もう一度試す',
     backupRetrying: '確認中…',
     backupContinueWithout: 'バックアップなしで新規作成に進む',
+    backupContinueWarning:
+      '別の端末にアカウントがある場合、このまま進めると別アカウントになり、元のアカウントを復元できなくなります。',
+    discordAccountMismatch:
+      'この端末のアカウントは別の Discord アカウントに紐付いています。元の Discord アカウントでサインインしてください。',
+    identityExistsError:
+      'この端末には既にアカウントが存在します。新規作成せず、既存のアカウントをパスワードでロック解除してください。',
+    restoreNetworkFailed:
+      'バックアップを確認できませんでした。接続を確認してもう一度お試しください。',
+    signInInterrupted:
+      'サインインが中断されました。もう一度ボタンを押してください。',
     dictionaryConfirmTitle: 'Yomitan 辞書をインストールしますか？',
     dictionaryConfirmYes: 'はい',
     dictionaryConfirmSkip: 'スキップ',

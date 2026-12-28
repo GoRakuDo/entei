@@ -58,7 +58,18 @@ import {
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
 import { decodeEb1StateBytes, isEb1State } from './freenet-eb1';
-import { discordIdIsCanonical, DISCORD_ID_MAX_BYTES } from '@/features/onboarding/discord-user-id';
+import {
+  bindDiscordUserIdToAuthor,
+  discordIdIsCanonical,
+  DISCORD_ID_MAX_BYTES,
+  hasLegacyUnboundDiscordUserId,
+  readDiscordUserBinding,
+  readDiscordUserId,
+} from '@/features/onboarding/discord-user-id';
+import {
+  isLocalOnlyBackupBlocked,
+  markLocalOnlyBackupBlocked,
+} from '@/features/onboarding/identity-backup-policy';
 
 /** Contract cap on the base64 blob (`MAX_BLOB_B64_BYTES`), in bytes. */
 export const FREENET_IDENTITY_BACKUP_MAX_BLOB_B64_BYTES = 8 * 1024;
@@ -201,7 +212,20 @@ export type IdentityBackupPublishOutcome =
   | { status: 'published'; owner: string; version: number }
   | { status: 'unchanged'; owner: string; version: number }
   | { status: 'foreign-owner'; owner: string }
+  | { status: 'local-only' }
   | { status: 'failed'; reason: string };
+
+export interface IdentityBackupPublishOptions {
+  /** Caller-fixed owner id resolved at flow start (binding check). */
+  expectedAuthorId?: string | null;
+}
+
+function discordBindingSnapshot(): string {
+  return JSON.stringify({
+    binding: readDiscordUserBinding(),
+    legacy: hasLegacyUnboundDiscordUserId(),
+  });
+}
 
 /**
  * Publish this device's encrypted identity under the Discord user id.
@@ -219,19 +243,80 @@ export type IdentityBackupPublishOutcome =
 export async function publishIdentityBackupWith(
   discordId: string,
   deps: IdentityBackupFlowDeps,
+  options: IdentityBackupPublishOptions = {},
 ): Promise<IdentityBackupPublishOutcome> {
   if (!discordIdIsCanonical(discordId)) {
     deps.trace('freenet_identity_backup_skipped', { reason: 'non-canonical-discord-id' });
     return { status: 'failed', reason: 'non-canonical' };
   }
+  // Freeze the 1:1 binding at call time. `discordId` is the argument; the
+  // bound author (when present) is captured here and must still match after
+  // every await — if the binding changes mid-flow, abort before any PUT/UPDATE.
+  const initialSnapshot = discordBindingSnapshot();
+  const initialBinding = readDiscordUserBinding();
+  const legacyUnbound = initialBinding === null && hasLegacyUnboundDiscordUserId();
+  const legacyDiscordId = legacyUnbound ? readDiscordUserId() : null;
+  let boundAuthorId = initialBinding?.authorId ?? null;
+  let baselineSnapshot = initialSnapshot;
+  const bindingUnchanged = (): boolean => discordBindingSnapshot() === baselineSnapshot;
+  const abortBinding = (instanceId?: string): IdentityBackupPublishOutcome => {
+    deps.trace('freenet_identity_backup_binding_changed', {
+      ...(instanceId !== undefined ? { instanceId } : {}),
+    });
+    return { status: 'failed', reason: 'binding-changed' };
+  };
+  if (initialBinding !== null && initialBinding.discordId !== discordId) {
+    return abortBinding();
+  }
+  if (legacyUnbound && legacyDiscordId !== discordId) {
+    return abortBinding();
+  }
+  if (
+    typeof options.expectedAuthorId === 'string' &&
+    options.expectedAuthorId.length > 0 &&
+    boundAuthorId !== null &&
+    options.expectedAuthorId !== boundAuthorId
+  ) {
+    return abortBinding();
+  }
+  if (isLocalOnlyBackupBlocked({ discordId })) {
+    deps.trace('freenet_identity_backup_skipped', { reason: 'local-only' });
+    return { status: 'local-only' };
+  }
   const instanceId = await deps.instanceIdFor(discordId);
+  if (!bindingUnchanged()) return abortBinding(instanceId ?? undefined);
   if (instanceId === null) return { status: 'failed', reason: 'no-contract' };
-  const owner = await deps.ownOwnerId();
+  const owner =
+    typeof options.expectedAuthorId === 'string' && options.expectedAuthorId.length > 0
+      ? options.expectedAuthorId
+      : await deps.ownOwnerId();
+  if (!bindingUnchanged()) return abortBinding(instanceId);
+  if (legacyUnbound) {
+    // Legacy device with an unbound raw Discord id: migrate it ONCE to the
+    // confirmed owner identity and continue publishing. Only when no owner can
+    // be confirmed do we fail closed.
+    if (owner === null) {
+      deps.trace('freenet_identity_backup_skipped', { reason: 'unbound-legacy-discord' });
+      return { status: 'failed', reason: 'unbound-discord' };
+    }
+    const migrated = bindDiscordUserIdToAuthor(owner, legacyDiscordId ?? discordId);
+    if (migrated === null) return abortBinding(instanceId);
+    boundAuthorId = owner;
+    baselineSnapshot = discordBindingSnapshot();
+  } else if (boundAuthorId !== null && owner !== boundAuthorId) {
+    return abortBinding(instanceId);
+  }
   if (owner === null) return { status: 'failed', reason: 'no-identity' };
+  if (isLocalOnlyBackupBlocked({ authorId: owner, discordId })) {
+    deps.trace('freenet_identity_backup_skipped', { reason: 'local-only' });
+    return { status: 'local-only' };
+  }
   const blob = await deps.exportBlob();
+  if (!bindingUnchanged()) return abortBinding(instanceId);
   if (blob === null) return { status: 'failed', reason: 'no-blob' };
 
   const current = await deps.getState(instanceId);
+  if (!bindingUnchanged()) return abortBinding(instanceId);
   let version = 1;
   if (current !== null) {
     if (current.owner !== owner) {
@@ -239,6 +324,12 @@ export async function publishIdentityBackupWith(
         instanceId,
         owner: current.owner,
       });
+      // Never retry overwriting another owner's slot: persist the local-only
+      // block for this bound identity/Discord so background retries stop
+      // issuing GET/PUT/UPDATE attempts.
+      if (boundAuthorId !== null) {
+        markLocalOnlyBackupBlocked({ authorId: owner, discordId });
+      }
       return { status: 'foreign-owner', owner: current.owner };
     }
     if (current.blob === blob) {
@@ -253,6 +344,7 @@ export async function publishIdentityBackupWith(
 
   const now = deps.now ?? Date.now;
   const signed = await deps.signBackup(discordId, blob, version, now(), owner);
+  if (!bindingUnchanged()) return abortBinding(instanceId);
   if (signed === null) {
     deps.trace('freenet_identity_backup_sign_failed', { instanceId });
     return { status: 'failed', reason: 'sign-failed' };
@@ -260,15 +352,18 @@ export async function publishIdentityBackupWith(
 
   if (current === null) {
     const wasm = await deps.contractWasm();
+    if (!bindingUnchanged()) return abortBinding(instanceId);
     if (wasm === null) return { status: 'failed', reason: 'no-contract-wasm' };
     const parameters = Array.from(new TextEncoder().encode(discordId));
     const put = await deps.putInstance(instanceId, wasm, parameters);
+    if (!bindingUnchanged()) return abortBinding(instanceId);
     if (!put) {
       deps.trace('freenet_identity_backup_put_failed', { instanceId });
       return { status: 'failed', reason: 'put-failed' };
     }
   }
 
+  if (!bindingUnchanged()) return abortBinding(instanceId);
   const published = await deps.publishState(instanceId, signed);
   if (!published) {
     deps.trace('freenet_identity_backup_publish_failed', { instanceId, version });
