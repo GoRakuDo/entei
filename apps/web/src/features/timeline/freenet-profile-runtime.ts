@@ -23,6 +23,7 @@
 import {
   dbGetFreenetProfileAvatars,
   dbGetFreenetProfiles,
+  dbListTimelineLikes,
   dbUpsertFreenetProfile,
   isTauri,
 } from '@/features/player/tauri-bridge';
@@ -32,7 +33,8 @@ import {
   identityRuntimeAvailable,
   isUnknownExpectedAuthorArg,
 } from './freenet-identity';
-import { readOwnRecordIds } from './freenet-timeline';
+import { deriveLastActivityFromRecords, type ActivityRecordLike } from './freenet-activity';
+import { loadTimelineState } from './timeline-store';
 import {
   applyCachedAvatars,
   avatarDataUrl,
@@ -62,7 +64,10 @@ import {
   accountAvatarSupersedesLocal,
   accountProfileName,
   chooseAccountAvatar,
+  migrateRetiredProfileWith,
   parseFreenetProfile,
+  parseFreenetProfileState,
+  profileLastActiveAt,
   publishOwnProfile,
   resolveFeedProfiles,
   resolvePublishHandle,
@@ -196,7 +201,8 @@ export async function loadFeedProfiles(
   return resolveFeedProfiles(authorIds, {
     readCache: async (ids) => [...(await readCachedProfiles(ids)).values()],
     contractIdFor: freenetProfileContractId,
-    getProfile: (instanceId) => profileClient().getProfile(instanceId),
+    getProfile: (instanceId, authorId) =>
+      profileClient().getProfile(instanceId, authorId),
     storeProfile: (row, profile) => storeProfile(row, profile),
     now: () => now,
   });
@@ -226,24 +232,179 @@ const avatarUrls = new FreenetAvatarUrls();
  */
 const avatarAttempted = new Set<string>();
 
-/** What [`loadFeedProfileAvatars`] found for the authors it was asked about. */
 /**
- * Resolve each author's profile `updated_at` (last activity) from the profile
- * contract. Missing/failed authors are simply absent (callers treat them as
- * Active, never dormant). Uses the same serialized profile WS client.
+ * `freenet_profile_retired_instance_ids` — every retired profile contract
+ * instance id for this identity, newest generation first (Rust owns the retired
+ * code-hash list so a rotation can never miss an old generation).
+ */
+export async function fetchRetiredProfileInstanceIds(
+  authorId: string,
+): Promise<string[]> {
+  if (!profileRuntimeAvailable() || authorId.length === 0) return [];
+  try {
+    const raw = await tracedInvoke('freenet_profile_retired_instance_ids', {
+      authorId,
+    });
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (item): item is string => typeof item === 'string' && item.length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** localStorage marker: authorId → retired-profile migration completed. */
+export const PROFILE_RETIRED_MIGRATION_KEY =
+  'entei.freenet.profile-retired-migration.v1';
+
+function readRetiredMigrationMap(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(PROFILE_RETIRED_MIGRATION_KEY);
+    if (raw === null) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (value === true) result[key] = true;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function isProfileRetiredMigrationDone(authorId: string): boolean {
+  return readRetiredMigrationMap()[authorId] === true;
+}
+
+function markProfileRetiredMigrationDone(authorId: string): void {
+  try {
+    const map = readRetiredMigrationMap();
+    if (map[authorId] === true) return;
+    map[authorId] = true;
+    localStorage.setItem(PROFILE_RETIRED_MIGRATION_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable: the current contract being non-empty is itself the
+    // idempotence guard on the next pass.
+  }
+}
+
+/**
+ * Auto-migrate this identity's profile across a profile-contract rotation.
+ *
+ * The current profile contract is GET first; only when it holds no profile do
+ * the retired generations get read (newest first) and a valid own profile is
+ * re-published to the current contract. Completion is marked only after the
+ * re-publish succeeded, so a failed attempt retries next time and never loses
+ * the old profile. Fail-soft: never throws.
+ */
+async function ensureOwnProfileMigratedFromRetired(authorId: string): Promise<void> {
+  if (!profileRuntimeAvailable() || !isTauri()) return;
+  try {
+    const currentInstanceId = await freenetProfileContractId(authorId);
+    if (currentInstanceId === null) return;
+    const outcome = await migrateRetiredProfileWith({
+      authorId,
+      currentInstanceId,
+      isAlreadyMigrated: isProfileRetiredMigrationDone,
+      markMigrated: markProfileRetiredMigrationDone,
+      retiredInstanceIds: fetchRetiredProfileInstanceIds,
+      getState: (instanceId, id) => profileClient().getState(instanceId, id),
+      publishProfile: (instanceId, profile, id) =>
+        profileClient().publishProfile(instanceId, profile, id),
+      trace: (event, data) => trace('profile', event, data ?? {}),
+    });
+    if (outcome === 'migrated') {
+      // The current contract now holds the profile: drop any cached avatar so
+      // the next avatar read picks up the migrated state.
+      invalidateFeedProfileAvatars([authorId]);
+    }
+  } catch {
+    // Best effort: a failed migration is retried on the next hydrate.
+  }
+}
+
+/**
+ * Resolve each author's last activity time from the profile contract
+ * `updated_at` combined with the newest timeline record (post / reply / like)
+ * for that author: `max(profile.updated_at, latestTimelineRecordAt)`.
+ *
+ * Timeline activity comes from local `timeline_posts` + `timeline_likes`
+ * (`createdAt` as `kind: 'like'`) plus any `remoteRecords` the caller passes
+ * (the feed's remote posts/replies/likes), so an author who posts daily but
+ * never edits their profile stays Active.
+ *
+ * `authorIds` is de-duplicated up front, and the FIRST transport/offline
+ * failure stops the serial loop (instead of paying a 5 s timeout per remaining
+ * author). Missing/failed authors are simply absent (callers treat them as
+ * Active, never dormant).
  */
 export async function loadFeedProfileLastActive(
   authorIds: readonly string[],
+  remoteRecords?: readonly ActivityRecordLike[],
 ): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (!profileRuntimeAvailable()) return out;
-  for (const authorId of authorIds) {
-    if (authorId.length === 0 || out.has(authorId)) continue;
+  const uniqueIds = [...new Set(authorIds.filter((id) => id.length > 0))];
+  if (uniqueIds.length === 0) return out;
+  const nowMs = Date.now();
+  let timelineActivity = new Map<string, number>();
+  try {
+    const state = await loadTimelineState();
+    let likeRecords: ActivityRecordLike[] = [];
+    try {
+      const likes = await dbListTimelineLikes();
+      likeRecords = likes.map((row) => ({
+        authorId: row.authorId,
+        created_at: row.createdAt,
+        kind: 'like',
+      }));
+    } catch {
+      likeRecords = [];
+    }
+    timelineActivity = deriveLastActivityFromRecords(
+      [
+        ...state.posts.map((post) => ({
+          authorId: post.authorId,
+          created_at: post.createdAt,
+          kind: post.parentId ? 'reply' : 'post',
+        })),
+        ...state.comments.map((comment) => ({
+          authorId: comment.authorId,
+          created_at: comment.createdAt,
+          kind: 'reply',
+        })),
+        ...likeRecords,
+        ...(remoteRecords ?? []),
+      ],
+      nowMs,
+    );
+  } catch {
+    // Timeline activity unavailable: fall back to the profile clock alone.
+    timelineActivity = new Map();
+  }
+  for (const authorId of uniqueIds) {
+    if (out.has(authorId)) continue;
     const instanceId = await freenetProfileContractId(authorId);
     if (instanceId === null) continue;
-    const profile = await profileClient().getProfile(instanceId);
+    const read = await profileClient().getState(instanceId, authorId);
+    if (!read.ok) {
+      if (read.reason !== 'invalid') {
+        // Transport/offline failure: stop instead of waiting on the serial
+        // 5 s timeout for every remaining author.
+        break;
+      }
+      continue;
+    }
+    const profile =
+      read.state === null ? null : parseFreenetProfileState(read.state);
+    // Unknown profile stays absent → fail-open (Active, never hidden).
     if (profile === null) continue;
-    out.set(authorId, profile.updated_at);
+    const lastActive = profileLastActiveAt(profile, timelineActivity.get(authorId));
+    if (lastActive !== null) out.set(authorId, lastActive);
   }
   return out;
 }
@@ -646,6 +807,12 @@ async function hydrateLocalProfileFromFreenetNow(
         authorId: resolvedAuthorId,
       });
     }
+    // Profile-contract rotation auto-migration: when the current contract holds
+    // no profile, carry the newest valid retired-generation profile forward to
+    // the current contract (idempotent, marker on success only).
+    if (resolvedAuthorId !== null) {
+      await ensureOwnProfileMigratedFromRetired(resolvedAuthorId);
+    }
     // Unpublished local edits win over a cache-first account value: try to
     // publish them once instead of rolling them back.
     if (hasUnpublishedLocalProfileChanges()) {
@@ -821,7 +988,8 @@ async function publishHandleFor(profile: {
         // local username can still fall back to the real contract handle.
         const instanceId = await freenetProfileContractId(authorId);
         if (instanceId !== null) {
-          contractHandle = (await profileClient().getProfile(instanceId))?.handle ?? null;
+          contractHandle =
+            (await profileClient().getProfile(instanceId, authorId))?.handle ?? null;
         }
       }
     }
@@ -845,12 +1013,16 @@ async function publishProfileNow(
   },
   publicAvatar?: string,
 ): Promise<PublishOwnProfileOutcome> {
-  // One GET per publish attempt: version / history / previous updated_at all
-  // come from the same contract state read.
+  // One GET per publish attempt: version / previous updated_at both come from
+  // the same contract state read (strictly validated with the author id).
+  let authorIdForPublish: string | null = null;
   let currentProfilePromise: Promise<FreenetProfile | null> | null = null;
   const readCurrentProfile = (instanceId: string): Promise<FreenetProfile | null> => {
     if (currentProfilePromise === null) {
-      currentProfilePromise = profileClient().getProfile(instanceId);
+      currentProfilePromise = profileClient().getProfile(
+        instanceId,
+        authorIdForPublish ?? undefined,
+      );
     }
     return currentProfilePromise;
   };
@@ -862,10 +1034,13 @@ async function publishProfileNow(
       // then yields no bytes instead of shipping something over the cap.
       avatar: publicAvatar ?? profile.avatar,
       handle: await publishHandleFor(profile),
-      historyIds: readOwnRecordIds(),
     },
     {
-      fetchStatus: fetchFreenetIdentityStatus,
+      fetchStatus: async () => {
+        const status = await fetchFreenetIdentityStatus();
+        authorIdForPublish = status?.authorId ?? null;
+        return status;
+      },
       signProfile: async (input, expectedAuthorId) => {
         // Traced: the profile fields are public by definition, and the trace
         // journal clips every string to 300 chars (so an 87 KB avatar base64
@@ -900,16 +1075,12 @@ async function publishProfileNow(
         const current = await readCurrentProfile(instanceId);
         return current?.version ?? null;
       },
-      readContractHistory: async (instanceId) => {
-        const current = await readCurrentProfile(instanceId);
-        return current?.history ?? null;
-      },
       readContractUpdatedAt: async (instanceId) => {
         const current = await readCurrentProfile(instanceId);
         return current?.updated_at ?? null;
       },
-      publish: (instanceId, signed) =>
-        profileClient().publishProfile(instanceId, signed),
+      publish: (instanceId, signed, authorId) =>
+        profileClient().publishProfile(instanceId, signed, authorId),
       cachedVersion,
       storeProfile: (row, signed) => storeProfile(row, signed),
       trace: (event, data) => trace('profile', event, data ?? {}),

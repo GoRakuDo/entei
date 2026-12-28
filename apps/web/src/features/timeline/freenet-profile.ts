@@ -35,6 +35,7 @@
  * ---------------------------------------------------------------------------
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import {
   ContractKey,
   DeltaUpdate,
@@ -58,7 +59,8 @@ import {
   utf8Length,
 } from './freenet-timeline';
 import { trace } from '@/features/trace/trace-logger';
-import { decodeEb1StateBytes, isEb1State } from './freenet-eb1';
+import { isTauri } from '@/features/player/tauri-bridge';
+import { isEb1State } from './freenet-eb1';
 import {
   isLegacyDerivedUsername,
   isPlaceholderProfileName,
@@ -73,6 +75,20 @@ export const FREENET_PROFILE_MAX_BIO_BYTES = 360;
 
 /** Contract cap for the DECODED avatar (`MAX_AVATAR_BYTES`). */
 export const FREENET_PROFILE_MAX_AVATAR_BYTES = FREENET_MAX_AVATAR_BYTES;
+
+/** Contract cap for the base64 TEXT of an avatar (`MAX_AVATAR_B64_BYTES`). */
+export const FREENET_PROFILE_MAX_AVATAR_B64_BYTES =
+  Math.ceil(FREENET_PROFILE_MAX_AVATAR_BYTES / 3) * 4;
+
+/** Contract cap for `avatar_mime` (`MAX_AVATAR_MIME_BYTES`). */
+export const FREENET_PROFILE_MAX_AVATAR_MIME_BYTES = 64;
+
+/** The ONLY MIME types the contract accepts (`ALLOWED_AVATAR_MIMES`). */
+export const FREENET_PROFILE_ALLOWED_AVATAR_MIMES: readonly string[] = [
+  'image/webp',
+  'image/png',
+  'image/jpeg',
+];
 
 /** How long a cached profile is used without asking the node again. */
 export const FREENET_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -136,6 +152,63 @@ function isLowerHex(value: string): boolean {
   return value.length > 0 && value.length % 2 === 0 && /^[0-9a-f]+$/.test(value);
 }
 
+/** Contract `u64`: a finite non-negative integer (serde rejects floats/negatives). */
+function isUnsignedInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
+}
+
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * Decoded byte length of strict canonical base64 text, or `null` when the text
+ * is malformed/non-canonical. Mirrors the contract's `base64_decode` byte for
+ * byte (length % 4, at most 2 padding chars, alphabet, zero spare bits).
+ */
+function canonicalBase64Bytes(text: string): number | null {
+  if (text.length === 0 || text.length % 4 !== 0) return null;
+  let padding = 0;
+  for (let i = text.length - 1; i >= 0 && text.charCodeAt(i) === 0x3d; i -= 1) {
+    padding += 1;
+  }
+  if (padding > 2) return null;
+  const bodyLength = text.length - padding;
+  let acc = 0;
+  let bits = 0;
+  let outBytes = 0;
+  for (let i = 0; i < bodyLength; i += 1) {
+    const value = BASE64_ALPHABET.indexOf(text[i] as string);
+    if (value < 0) return null;
+    acc = (acc << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      outBytes += 1;
+      acc &= (1 << bits) - 1;
+    }
+  }
+  // A padded group leaves 2 or 4 spare bits; they must be zero (canonical).
+  const expectedRemainder = (bodyLength * 6) % 8;
+  if (bits !== expectedRemainder || acc !== 0) return null;
+  return outBytes;
+}
+
+/**
+ * Validate an avatar pair with the exact rules of the contract's
+ * `decode_and_validate_avatar`: `null` requires an empty MIME, `Some("")` is
+ * invalid, and a non-null avatar needs an allowlisted MIME plus canonical
+ * base64 within the 64 KiB decoded cap.
+ */
+function avatarPairIsValid(avatar: string | null, avatarMime: string): boolean {
+  if (utf8Length(avatarMime) > FREENET_PROFILE_MAX_AVATAR_MIME_BYTES) return false;
+  if (avatar === null) return avatarMime.length === 0;
+  if (avatar.length === 0) return false;
+  if (!FREENET_PROFILE_ALLOWED_AVATAR_MIMES.includes(avatarMime)) return false;
+  if (utf8Length(avatar) > FREENET_PROFILE_MAX_AVATAR_B64_BYTES) return false;
+  const bytes = canonicalBase64Bytes(avatar);
+  return bytes !== null && bytes > 0 && bytes <= FREENET_PROFILE_MAX_AVATAR_BYTES;
+}
+
 /**
  * Narrow one wire profile; `null` when a field is missing or out of bounds.
  *
@@ -158,9 +231,12 @@ export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
   if (typeof bio !== 'string' || utf8Length(bio) > FREENET_PROFILE_MAX_BIO_BYTES) {
     return null;
   }
-  if (avatar !== null && avatar !== undefined && typeof avatar !== 'string') return null;
-  if (typeof avatar_mime !== 'string' || utf8Length(avatar_mime) > 64) return null;
-  if (typeof updated_at !== 'number' || !Number.isFinite(updated_at)) return null;
+  // Contract: `avatar` is a required `Option<String>` (`null` or a string;
+  // missing is invalid), and the pair must pass strict avatar validation.
+  if (avatar !== null && typeof avatar !== 'string') return null;
+  if (typeof avatar_mime !== 'string') return null;
+  if (!avatarPairIsValid(avatar, avatar_mime)) return null;
+  if (!isUnsignedInt(updated_at)) return null;
   if (typeof pubkey !== 'string' || !isLowerHex(pubkey) || pubkey.length > 128) return null;
   if (typeof sig !== 'string' || !isLowerHex(sig) || sig.length > 512) return null;
   const rawHistory = record.history;
@@ -179,7 +255,7 @@ export function parseFreenetProfile(raw: unknown): FreenetProfile | null {
     handle,
     display_name,
     bio,
-    avatar: typeof avatar === 'string' ? avatar : null,
+    avatar,
     avatar_mime,
     updated_at,
     history,
@@ -206,12 +282,41 @@ export function appendProfileHistory(
   return out;
 }
 
-/** A profile's last-activity time (presence is `updated_at` in the profile). */
+/**
+ * The latest known activity time: `max(profile.updated_at, latest timeline
+ * record created_at)`. Either side may be missing (unknown); both missing
+ * yields `null` so the caller keeps the author Active (fail-open).
+ */
+export function latestActivityAt(
+  profileUpdatedAt: number | null | undefined,
+  timelineLatestAt?: number | null,
+): number | null {
+  const profile =
+    typeof profileUpdatedAt === 'number' && Number.isFinite(profileUpdatedAt)
+      ? profileUpdatedAt
+      : null;
+  const timeline =
+    typeof timelineLatestAt === 'number' && Number.isFinite(timelineLatestAt)
+      ? timelineLatestAt
+      : null;
+  if (profile === null) return timeline;
+  if (timeline === null) return profile;
+  return Math.max(profile, timeline);
+}
+
+/**
+ * A profile's last-activity time: `max(updated_at, latestTimelineRecordAt)`.
+ * The optional second argument is the newest timeline record time (post /
+ * reply / like) for this author; without it this is the profile clock alone.
+ */
 export function profileLastActiveAt(
   profile: Pick<FreenetProfile, 'updated_at'> | null | undefined,
+  latestTimelineRecordAt?: number | null,
 ): number | null {
-  if (profile === null || profile === undefined) return null;
-  return Number.isFinite(profile.updated_at) ? profile.updated_at : null;
+  if (profile === null || profile === undefined) {
+    return latestActivityAt(null, latestTimelineRecordAt);
+  }
+  return latestActivityAt(profile.updated_at, latestTimelineRecordAt);
 }
 
 /** Dormant after 30 days without activity (docs FREENET_ACTIVITY_AND_DECAY). */
@@ -227,7 +332,10 @@ export function isAuthorDormant(
 ): boolean {
   if (lastActiveAt === null || lastActiveAt === undefined) return false;
   if (!Number.isFinite(lastActiveAt)) return false;
-  return nowMs - lastActiveAt > FREENET_AUTHOR_DORMANT_MS;
+  if (!Number.isFinite(nowMs)) return false;
+  // A future timestamp (clock skew) is clamped to `now`: never negative age.
+  const effective = Math.min(lastActiveAt, nowMs);
+  return nowMs - effective > FREENET_AUTHOR_DORMANT_MS;
 }
 
 /**
@@ -257,6 +365,69 @@ export function parseFreenetProfileState(
   if (text.length === 0 || text === 'null') return null;
   try {
     return parseFreenetProfile(JSON.parse(text) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the contract-held profile is the one we published: same `version`
+ * and the same accepted content fields (`display_name` / `handle` / `bio` /
+ * `avatar_mime` / `avatar`). A concurrent save loser or a rejected delta
+ * leaves a different state behind, so this must be `false` for it.
+ */
+export function profileAcceptedByContract(
+  stored: Pick<
+    FreenetProfile,
+    'version' | 'handle' | 'display_name' | 'bio' | 'avatar' | 'avatar_mime'
+  >,
+  expected: Pick<
+    FreenetProfile,
+    'version' | 'handle' | 'display_name' | 'bio' | 'avatar' | 'avatar_mime'
+  >,
+): boolean {
+  return (
+    stored.version === expected.version &&
+    stored.handle === expected.handle &&
+    stored.display_name === expected.display_name &&
+    stored.bio === expected.bio &&
+    stored.avatar === expected.avatar &&
+    stored.avatar_mime === expected.avatar_mime
+  );
+}
+
+function normalizeDecodedStateReply(raw: unknown): string | null {
+  if (typeof raw === 'string' && raw.length > 0) return raw;
+  if (Array.isArray(raw)) return textDecoder.decode(Uint8Array.from(raw as number[]));
+  if (raw instanceof Uint8Array) return textDecoder.decode(raw);
+  if (raw !== null && typeof raw === 'object') return JSON.stringify(raw);
+  return null;
+}
+
+/**
+ * Decode stored profile state bytes to JSON bytes through the contract's own
+ * validator (`freenet_profile_state_decode` → `decode_and_validate_profile_state`)
+ * whenever Tauri + an author id are available: signature, pubkey→parameters
+ * binding, strict avatar/MIME checks and the 64 KiB cap are all enforced by the
+ * contract crate itself, so JS can never drift from it.
+ *
+ * `null` means the bytes failed validation/decoding (fail-closed). Outside
+ * Tauri (pure browser/tests) the bytes are returned unchanged for the local
+ * parser. The IPC uses raw `invoke` so the avatar base64 never lands in the
+ * trace journal.
+ */
+export async function decodeFreenetProfileStateBytes(
+  bytes: number[] | Uint8Array,
+  authorId?: string,
+): Promise<number[] | null> {
+  if (!isTauri()) return Array.from(bytes);
+  try {
+    const args: Record<string, unknown> = { bytes: Array.from(bytes) };
+    if (typeof authorId === 'string' && authorId.length > 0) args.authorId = authorId;
+    const raw = await invoke<unknown>('freenet_profile_state_decode', args);
+    const text = normalizeDecodedStateReply(raw);
+    if (text === null) return null;
+    return Array.from(new TextEncoder().encode(text));
   } catch {
     return null;
   }
@@ -509,7 +680,7 @@ export interface FeedProfileDeps {
   /** `freenet_profile_contract_id` — JS cannot derive the instance id. */
   contractIdFor: (authorId: string) => Promise<string | null>;
   /** One serialized GET against the profile contract. */
-  getProfile: (instanceId: string) => Promise<FreenetProfile | null>;
+  getProfile: (instanceId: string, authorId?: string) => Promise<FreenetProfile | null>;
   /** Persist a fetched row (the display values are already normalized). */
   storeProfile: (row: CachedFreenetProfile, profile: FreenetProfile) => void | Promise<void>;
   now?: () => number;
@@ -538,7 +709,7 @@ export async function resolveFeedProfiles(
     if (!shouldFetchProfile(byAuthor.get(authorId), nowMs, deps.ttlMs)) continue;
     const instanceId = await deps.contractIdFor(authorId);
     if (instanceId === null) continue;
-    const profile = await deps.getProfile(instanceId);
+    const profile = await deps.getProfile(instanceId, authorId);
     if (profile === null) continue;
     const next = chooseNewerProfile(byAuthor.get(authorId) ?? null, profile, authorId, nowMs);
     if (next === null) continue;
@@ -555,7 +726,7 @@ export async function resolveFeedProfiles(
 /** Outcome of one raw contract state GET (see [`FreenetProfileClient.getState`]). */
 export type FreenetContractStateRead =
   | { ok: true; state: number[] | null }
-  | { ok: false };
+  | { ok: false; reason?: 'transport' | 'invalid' };
 
 /** The subset of `FreenetWsApi` this client drives (injectable for tests). */
 export type FreenetProfileConnection = Pick<FreenetWsApi, 'get' | 'update' | 'disconnect'>;
@@ -568,8 +739,18 @@ export type FreenetProfileConnectionFactory = (
 export interface FreenetProfileClientOptions {
   url?: string;
   createConnection?: FreenetProfileConnectionFactory;
-  /** Decode EB1 stored state bytes to JSON bytes (default: profile decoder). */
-  decodeState?: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
+  /** Decode stored state bytes to JSON bytes (default: strict profile decoder). */
+  decodeState?: (
+    bytes: number[] | Uint8Array,
+    authorId?: string,
+  ) => Promise<number[] | null>;
+  /**
+   * Route legacy (non-EB1) state bytes through `decodeState` too. Defaults to
+   * `true` when no custom `decodeState` is supplied (so Tauri validates legacy
+   * raw JSON with the contract's own signature/avatar rules); the person bundle
+   * client overrides `decodeState` and keeps raw JSON local.
+   */
+  decodeAllStates?: boolean;
 }
 
 const defaultConnectionFactory: FreenetProfileConnectionFactory = (url, handler) =>
@@ -587,7 +768,11 @@ const defaultConnectionFactory: FreenetProfileConnectionFactory = (url, handler)
 export class FreenetProfileClient {
   private readonly url: string;
   private readonly createConnection: FreenetProfileConnectionFactory;
-  private readonly decodeState: (bytes: number[] | Uint8Array) => Promise<number[] | null>;
+  private readonly decodeState: (
+    bytes: number[] | Uint8Array,
+    authorId?: string,
+  ) => Promise<number[] | null>;
+  private readonly decodeAllStates: boolean;
   private api: FreenetProfileConnection | null = null;
   private pendingSocket: FreenetProfileConnection | null = null;
   private settleOpen: ((opened: boolean) => void) | null = null;
@@ -600,7 +785,8 @@ export class FreenetProfileClient {
     this.createConnection = options.createConnection ?? defaultConnectionFactory;
     this.decodeState =
       options.decodeState ??
-      ((bytes) => decodeEb1StateBytes('freenet_profile_state_decode', bytes));
+      ((bytes, authorId) => decodeFreenetProfileStateBytes(bytes, authorId));
+    this.decodeAllStates = options.decodeAllStates ?? options.decodeState === undefined;
   }
 
   /** True once the socket is open. */
@@ -814,28 +1000,40 @@ export class FreenetProfileClient {
    * node answered and the instance has no state yet (unpublished) — the
    * distinction lets a caller that must not publish on stale version knowledge
    * (the person bundle) tell "empty" from "could not read".
+   *
+   * `authorId` is forwarded to the strict decoder (`freenet_profile_state_decode`
+   * with `{ bytes, authorId }`) so the contract crate validates the signature,
+   * pubkey binding and avatar rules.
    */
-  async getState(instanceId: string): Promise<FreenetContractStateRead> {
+  async getState(
+    instanceId: string,
+    authorId?: string,
+  ): Promise<FreenetContractStateRead> {
     const key = this.key(instanceId);
-    if (key === null) return { ok: false };
+    if (key === null) return { ok: false, reason: 'invalid' };
     const response = await this.enqueue('get', (api) =>
       api.get(new GetRequest(key, false)),
     );
-    if (response === null) return { ok: false };
+    if (response === null) return { ok: false, reason: 'transport' };
     const state = response.state;
     if (state === null || state === undefined || state.length === 0) {
       return { ok: true, state: null };
     }
     // Stored contract state is `b"EB1"` + brotli JSON; legacy raw JSON parses
-    // locally. An undecodable EB1 state is a failed read, not "unpublished".
-    if (!isEb1State(state)) return { ok: true, state };
-    const decoded = await this.decodeState(state);
-    if (decoded === null) return { ok: false };
+    // locally unless the strict decoder is active. An undecodable/invalid
+    // state is a failed read (`invalid`), not "unpublished".
+    if (!isEb1State(state) && !this.decodeAllStates) return { ok: true, state };
+    const decoded = await this.decodeState(state, authorId);
+    if (decoded === null) return { ok: false, reason: 'invalid' };
     return { ok: true, state: decoded };
   }
 
-  /** Send one JSON payload as a delta update. `false` means the write did not land. */
-  async publishState(instanceId: string, payloadText: string): Promise<boolean> {
+  /**
+   * Send one JSON payload as a delta update WITHOUT read-back verification.
+   * Only for non-profile contracts sharing this transport (the person bundle);
+   * profile publishes must use [`publishState`], which verifies acceptance.
+   */
+  async publishRawState(instanceId: string, payloadText: string): Promise<boolean> {
     const key = this.key(instanceId);
     if (key === null) return false;
     const payload = Array.from(new TextEncoder().encode(payloadText));
@@ -847,16 +1045,49 @@ export class FreenetProfileClient {
     return done === true;
   }
 
+  /**
+   * Send one signed profile payload as a delta update and VERIFY the contract
+   * accepted it: the node's `update` promise resolving does not prove the
+   * contract kept this state (a concurrent device may have won the same
+   * version, or the delta may be rejected). Re-GET and compare `version` plus
+   * the content fields (`display_name` / `handle` / `bio` / `avatar_mime` /
+   * `avatar`) before reporting success, so a loser never caches a fake profile.
+   */
+  async publishState(
+    instanceId: string,
+    payloadText: string,
+    authorId?: string,
+  ): Promise<boolean> {
+    const expected = parseFreenetProfileState(
+      Array.from(new TextEncoder().encode(payloadText)),
+    );
+    if (expected === null) return false;
+    const sent = await this.publishRawState(instanceId, payloadText);
+    if (!sent) return false;
+    const read = await this.getState(instanceId, authorId);
+    if (!read.ok || read.state === null) return false;
+    const stored = parseFreenetProfileState(read.state);
+    if (stored === null) return false;
+    return profileAcceptedByContract(stored, expected);
+  }
+
   /** Read one profile; `null` when it is not hosted, unreadable or offline. */
-  async getProfile(instanceId: string): Promise<FreenetProfile | null> {
-    const read = await this.getState(instanceId);
+  async getProfile(
+    instanceId: string,
+    authorId?: string,
+  ): Promise<FreenetProfile | null> {
+    const read = await this.getState(instanceId, authorId);
     if (!read.ok || read.state === null) return null;
     return parseFreenetProfileState(read.state);
   }
 
   /** Send one signed profile as a delta. `false` means the write did not land. */
-  async publishProfile(instanceId: string, profile: FreenetProfile): Promise<boolean> {
-    return this.publishState(instanceId, JSON.stringify(profile));
+  async publishProfile(
+    instanceId: string,
+    profile: FreenetProfile,
+    authorId?: string,
+  ): Promise<boolean> {
+    return this.publishState(instanceId, JSON.stringify(profile), authorId);
   }
 
   /** Close the socket (safe to call repeatedly). */
@@ -913,7 +1144,11 @@ export interface PublishOwnProfileDeps {
    * contract's strict monotonicity would then reject every later update for good.
    */
   readContractVersion: (instanceId: string) => Promise<number | null>;
-  publish: (instanceId: string, profile: FreenetProfile) => Promise<boolean>;
+  publish: (
+    instanceId: string,
+    profile: FreenetProfile,
+    authorId?: string,
+  ) => Promise<boolean>;
   cachedVersion: (authorId: string) => Promise<number | null>;
   /** Persist the state that was just published (its avatar included). */
   storeProfile: (row: CachedFreenetProfile, profile: FreenetProfile) => Promise<void>;
@@ -938,7 +1173,11 @@ export interface PublishOwnProfileInput {
   avatar: string;
   /** The handle candidate (derived from the name). */
   handle: string;
-  /** This device's own record ids to append to History on publish. */
+  /**
+   * This device's own record ids (legacy input, IGNORED): History is write-only
+   * on the wire and accumulated without bound, so publishes now always send
+   * `history: []`.
+   */
   historyIds?: readonly string[];
   /** Current profile `updated_at` (passed to Rust as `previous_updated_at`). */
   previousUpdatedAt?: number;
@@ -964,6 +1203,11 @@ export function publicAvatarPayload(avatar: string): {
   if (match === null) return { base64: null, mime: '' };
   const mime = match[1] as string;
   const base64 = match[2] as string;
+  // Fail-safe: a MIME outside the contract allowlist (e.g. image/gif) would
+  // make the whole signed profile fail validation, so drop only the avatar.
+  if (!FREENET_PROFILE_ALLOWED_AVATAR_MIMES.includes(mime)) {
+    return { base64: null, mime: '' };
+  }
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
   const bytes = Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
   if (bytes <= 0 || bytes > FREENET_PROFILE_MAX_AVATAR_BYTES) {
@@ -1010,13 +1254,10 @@ export async function publishOwnProfile(
   const contractVersion = await deps.readContractVersion(instanceId);
   const cached = await deps.cachedVersion(status.authorId);
   const version = Math.max(contractVersion ?? 0, cached ?? 0) + 1;
-  let existingHistory: string[] = [];
-  try {
-    existingHistory = (await deps.readContractHistory?.(instanceId)) ?? [];
-  } catch {
-    existingHistory = [];
-  }
-  const history = appendProfileHistory(existingHistory, input.historyIds ?? []);
+  // History is write-only on the wire (no reader consumes it) and used to grow
+  // the state without bound; publishes always send an empty History now (the
+  // contract accepts shrinking/clearing it since Wave 1C).
+  const history: string[] = [];
   let previousUpdatedAt = input.previousUpdatedAt;
   if (previousUpdatedAt === undefined && deps.readContractUpdatedAt !== undefined) {
     try {
@@ -1048,7 +1289,7 @@ export async function publishOwnProfile(
     deps.trace('freenet_profile_sign_failed', { authorId: status.authorId });
     return 'sign-failed';
   }
-  const published = await deps.publish(instanceId, signed);
+  const published = await deps.publish(instanceId, signed, status.authorId);
   if (!published) {
     deps.trace('freenet_profile_publish_failed', {
       authorId: status.authorId,
@@ -1074,4 +1315,141 @@ export async function publishOwnProfile(
     avatar: signed.avatar !== null,
   });
   return 'published';
+}
+
+/* ------------------------------------------------------------------------ */
+/* Retired profile contract auto-migration (contract rotation)              */
+/* ------------------------------------------------------------------------ */
+
+/** Ports for [`migrateRetiredProfileWith`], injected so the flow is testable. */
+export interface RetiredProfileMigrationDeps {
+  authorId: string;
+  /** The CURRENT profile contract instance id for `authorId`. */
+  currentInstanceId: string;
+  /** Whether a previous successful migration is already recorded for `authorId`. */
+  isAlreadyMigrated: (authorId: string) => boolean;
+  /** Record completion (only called AFTER the re-publish landed). */
+  markMigrated: (authorId: string) => void;
+  /** `freenet_profile_retired_instance_ids` — retired ids, newest generation first. */
+  retiredInstanceIds: (authorId: string) => Promise<readonly string[]>;
+  /** Strict GET outcome (ok:false + reason distinguishes transport vs invalid state). */
+  getState: (
+    instanceId: string,
+    authorId?: string,
+  ) => Promise<FreenetContractStateRead>;
+  /** Publish an already-signed profile state to the current contract. */
+  publishProfile: (
+    instanceId: string,
+    profile: FreenetProfile,
+    authorId?: string,
+  ) => Promise<boolean>;
+  trace: (event: string, data?: Record<string, unknown>) => void;
+}
+
+/** Why a retired-profile migration pass ended the way it did. */
+export type RetiredProfileMigrationOutcome =
+  | 'migrated'
+  | 'skipped-done'
+  | 'skipped-not-needed'
+  | 'no-retired-profile'
+  | 'read-failed'
+  | 'publish-failed';
+
+/**
+ * Carry this identity's profile across a profile-contract rotation
+ * (PROJECT_RULES #2979 / #2994):
+ *
+ * 1. If a previous migration is already marked done → skip.
+ * 2. GET the CURRENT profile contract; an `!ok` read (transport OR invalid)
+ *    ABORTS immediately (`read-failed`, no marker) instead of guessing. A
+ *    readable profile means nothing to do.
+ * 3. Otherwise walk the retired profile instance ids NEWEST FIRST. An `!ok`
+ *    read with `reason !== 'invalid'` (transport failure / timeout / offline)
+ *    ABORTS immediately WITHOUT falling through to older generations — a
+ *    transient failure must not publish an older profile or mark done. Only
+ *    an `invalid` retired state is skipped to the next generation (traced).
+ * 4. Only a successful re-publish sets the completion marker (idempotent;
+ *    a failed publish retries on the next pass and never loses old data).
+ */
+export async function migrateRetiredProfileWith(
+  deps: RetiredProfileMigrationDeps,
+): Promise<RetiredProfileMigrationOutcome> {
+  if (deps.isAlreadyMigrated(deps.authorId)) return 'skipped-done';
+  const currentRead = await deps.getState(deps.currentInstanceId, deps.authorId);
+  if (!currentRead.ok) {
+    deps.trace('freenet_profile_retired_migration_current_unreadable', {
+      authorId: deps.authorId,
+      reason: currentRead.reason ?? 'transport',
+    });
+    return 'read-failed';
+  }
+  const current =
+    currentRead.state === null ? null : parseFreenetProfileState(currentRead.state);
+  if (current !== null) return 'skipped-not-needed';
+  let retired: readonly string[];
+  try {
+    retired = await deps.retiredInstanceIds(deps.authorId);
+  } catch {
+    retired = [];
+  }
+  for (const instanceId of retired) {
+    if (
+      typeof instanceId !== 'string' ||
+      instanceId.length === 0 ||
+      instanceId === deps.currentInstanceId
+    ) {
+      continue;
+    }
+    const read = await deps.getState(instanceId, deps.authorId);
+    if (!read.ok) {
+      if (read.reason === 'invalid') {
+        // The generation's stored state is invalid/corrupt: skip to the next
+        // (older) generation, traced rather than silent.
+        deps.trace('freenet_profile_retired_migration_retired_invalid', {
+          authorId: deps.authorId,
+          retiredInstanceId: instanceId,
+        });
+        continue;
+      }
+      // Transport/offline failure: DO NOT fall through to an older generation.
+      deps.trace('freenet_profile_retired_migration_retired_unreadable', {
+        authorId: deps.authorId,
+        retiredInstanceId: instanceId,
+        reason: read.reason ?? 'transport',
+      });
+      return 'read-failed';
+    }
+    const profile =
+      read.state === null ? null : parseFreenetProfileState(read.state);
+    if (profile === null) {
+      if (read.state !== null) {
+        deps.trace('freenet_profile_retired_migration_retired_invalid', {
+          authorId: deps.authorId,
+          retiredInstanceId: instanceId,
+        });
+      }
+      continue;
+    }
+    const published = await deps.publishProfile(
+      deps.currentInstanceId,
+      profile,
+      deps.authorId,
+    );
+    if (!published) {
+      deps.trace('freenet_profile_retired_migration_publish_failed', {
+        authorId: deps.authorId,
+        retiredInstanceId: instanceId,
+        version: profile.version,
+      });
+      return 'publish-failed';
+    }
+    deps.markMigrated(deps.authorId);
+    deps.trace('freenet_profile_retired_migrated', {
+      authorId: deps.authorId,
+      retiredInstanceId: instanceId,
+      version: profile.version,
+    });
+    return 'migrated';
+  }
+  return 'no-retired-profile';
 }

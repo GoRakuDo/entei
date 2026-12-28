@@ -403,11 +403,14 @@ function validIdentityBackup(value: string | null): string | null {
     : null;
 }
 
-/** Canonical like id list: canonical 64-hex only, sorted unique, capped. */
+/**
+ * Canonical like id list: canonical 64-hex only, sorted unique. NOT capped
+ * here: a silent `.slice(0, 200)` would drop likes and the next publish would
+ * overwrite the box with the truncated list (other device data loss). The
+ * publish flow refuses an over-cap snapshot fail-closed instead.
+ */
 export function canonicalBundleLikeIds(ids: readonly string[]): string[] {
-  return [...new Set(ids.filter((id) => isCanonicalPostIdHex(id)))]
-    .sort()
-    .slice(0, PERSON_BUNDLE_MAX_LIKES);
+  return [...new Set(ids.filter((id) => isCanonicalPostIdHex(id)))].sort();
 }
 
 /**
@@ -457,6 +460,33 @@ export function bundlePostFromWire(post: FreenetPost): BundlePost | null {
   };
 }
 
+/** Canonical box posts: valid unique posts sorted newest-first (NOT truncated). */
+function canonicalBundlePosts(posts: readonly FreenetPost[]): BundlePost[] {
+  const byId = new Map<string, BundlePost>();
+  for (const post of posts) {
+    const boxed = bundlePostFromWire(post);
+    if (boxed === null) continue;
+    if (!byId.has(boxed.id)) byId.set(boxed.id, boxed);
+  }
+  return [...byId.values()].sort((a, b) => b.created_at - a.created_at);
+}
+
+/**
+ * Whether the snapshot exceeds a contract cap (posts / likes > 200). The
+ * publish flow checks this BEFORE signing and skips fail-closed, instead of
+ * silently truncating and overwriting the box with fewer entries.
+ */
+export function personBundleSnapshotOverCap(snapshot: PersonBundleLocalSnapshot): {
+  postsOverCap: boolean;
+  likesOverCap: boolean;
+} {
+  return {
+    postsOverCap: canonicalBundlePosts(snapshot.posts).length > PERSON_BUNDLE_MAX_POSTS,
+    likesOverCap:
+      canonicalBundleLikeIds(snapshot.likedPostIds).length > PERSON_BUNDLE_MAX_LIKES,
+  };
+}
+
 /**
  * Shape the local snapshot into the sign-input fields.
  *
@@ -470,15 +500,7 @@ export function buildPersonBundleSignInput(
   bundleVersion: number,
   updatedAt: number,
 ): PersonBundleSignInput {
-  const byId = new Map<string, BundlePost>();
-  for (const post of snapshot.posts) {
-    const boxed = bundlePostFromWire(post);
-    if (boxed === null) continue;
-    if (!byId.has(boxed.id)) byId.set(boxed.id, boxed);
-  }
-  const posts = [...byId.values()]
-    .sort((a, b) => b.created_at - a.created_at)
-    .slice(0, PERSON_BUNDLE_MAX_POSTS);
+  const posts = canonicalBundlePosts(snapshot.posts);
   const rawAvatar = snapshot.profile.avatar;
   const rawMime = snapshot.profile.avatarMime;
   const avatarValid =
@@ -670,10 +692,9 @@ export function applyOwnPersonBundle(
 /* ------------------------------------------------------------------------ */
 
 /**
- * Merge signed own wire posts, keeping unique ids and the newest `MAX_POSTS`.
- * These are the posts THIS device signed (published or queued) — the box's
- * posts section is built from them, since local timeline rows do not persist
- * the wire `sig`/`pubkey`.
+ * Merge signed own wire posts, keeping unique ids (newest first). NOT truncated
+ * here: the publish flow refuses an over-cap snapshot fail-closed rather than
+ * silently dropping posts; the runtime storage bounds its own copy separately.
  */
 export function mergeOwnSignedPosts(
   existing: readonly FreenetPost[],
@@ -686,9 +707,7 @@ export function mergeOwnSignedPosts(
   for (const post of incoming) {
     if (isCanonicalPostIdHex(post.id)) byId.set(post.id, post);
   }
-  return [...byId.values()]
-    .sort((a, b) => b.created_at - a.created_at)
-    .slice(0, PERSON_BUNDLE_MAX_POSTS);
+  return [...byId.values()].sort((a, b) => b.created_at - a.created_at);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -770,7 +789,7 @@ export interface PersonBundlePublishDeps {
     input: PersonBundleSignInput,
     expectedAuthorId?: string,
   ) => Promise<PersonBundleState | null>;
-  collect: (authorId: string) => Promise<PersonBundleLocalSnapshot>;
+  collect: (authorId: string) => Promise<PersonBundleLocalSnapshot | null>;
   localVersion: (instanceId: string) => number | null;
   recordVersion: (instanceId: string, version: number) => void;
   /**
@@ -792,6 +811,8 @@ export type PersonBundlePublishOutcome =
   | 'skipped-locked'
   | 'skipped-no-contract'
   | 'skipped-empty'
+  | 'skipped-identity-mismatch'
+  | 'skipped-over-cap'
   | 'state-unavailable'
   | 'sign-failed'
   | 'publish-failed';
@@ -843,12 +864,21 @@ export async function publishOwnPersonBundleWith(
   }
   const version = nextBundleVersion(contractVersion, deps.localVersion(instanceId));
   const now = deps.now ?? Date.now;
-  let snapshot: PersonBundleLocalSnapshot;
+  let snapshot: PersonBundleLocalSnapshot | null;
   try {
     snapshot = await deps.collect(status.authorId);
   } catch {
     deps.trace('person_bundle_collect_failed', { authorId: status.authorId });
     return 'state-unavailable';
+  }
+  if (snapshot === null) {
+    // The remembered likes belong to ANOTHER identity (or the snapshot could
+    // not be attributed safely): skip instead of publishing an empty/wrong
+    // liked list over the box.
+    deps.trace('person_bundle_publish_skipped_identity_mismatch', {
+      authorId: status.authorId,
+    });
+    return 'skipped-identity-mismatch';
   }
   if (isPersonBundleSnapshotEmpty(snapshot)) {
     // Explicit guard: an empty local snapshot must never replace the box with
@@ -860,6 +890,17 @@ export async function publishOwnPersonBundleWith(
     return 'skipped-empty';
   }
   const mergedSnapshot = mergePersonBundleSnapshot(snapshot, currentBundle);
+  const overflow = personBundleSnapshotOverCap(mergedSnapshot);
+  if (overflow.postsOverCap || overflow.likesOverCap) {
+    // Fail-closed: never silently truncate a >cap box (that would overwrite
+    // other devices' entries). Skip the publish and trace the overflow.
+    deps.trace('person_bundle_publish_skipped_over_cap', {
+      authorId: status.authorId,
+      postsOverCap: overflow.postsOverCap,
+      likesOverCap: overflow.likesOverCap,
+    });
+    return 'skipped-over-cap';
+  }
   const input = buildPersonBundleSignInput(mergedSnapshot, version, now());
   let signed: PersonBundleState | null = null;
   try {
@@ -935,9 +976,9 @@ export class PersonBundleClient {
     return this.publishState(instanceId, JSON.stringify(bundle));
   }
 
-  /** Send one JSON state payload as a delta update. */
+  /** Send one JSON state payload as a delta update (unverified raw transport). */
   publishState(instanceId: string, payloadText: string): Promise<boolean> {
-    return this.transport.publishState(instanceId, payloadText);
+    return this.transport.publishRawState(instanceId, payloadText);
   }
 
   disconnect(): void {

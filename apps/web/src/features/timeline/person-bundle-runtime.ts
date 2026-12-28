@@ -33,7 +33,7 @@ import {
   readLocalProfile,
   deriveAutoProfileUsername,
 } from '@/features/player/profile/profile-store';
-import { loadTimelineState } from './timeline-store';
+import { loadLikedIdsFromTimelineLikes } from './timeline-store';
 import {
   parseSignedFreenetPost,
   type FreenetPost,
@@ -44,6 +44,7 @@ import {
   setProfilePublishedHook,
 } from './freenet-profile-runtime';
 import {
+  PERSON_BUNDLE_MAX_POSTS,
   PersonBundleClient,
   applyOwnPersonBundle,
   fetchOwnPersonBundleWith,
@@ -270,7 +271,13 @@ function readOwnSignedPosts(): FreenetPost[] {
  */
 export function recordOwnSignedPost(post: FreenetPost): void {
   try {
-    const next = mergeOwnSignedPosts(readOwnSignedPosts(), [post]);
+    // Local storage copy is bounded to the contract cap (the box can never
+    // carry more than MAX_POSTS); the publish flow itself refuses over-cap
+    // snapshots fail-closed instead of truncating silently.
+    const next = mergeOwnSignedPosts(readOwnSignedPosts(), [post]).slice(
+      0,
+      PERSON_BUNDLE_MAX_POSTS,
+    );
     localStorage.setItem(OWN_SIGNED_POSTS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // Storage unavailable: the box simply misses this post until it echoes.
@@ -304,6 +311,37 @@ export function noteOwnLikedPostIds(
   lastKnownOwnLikes = { authorId: authorId ?? null, ids: [...ids] };
 }
 
+/** Outcome of looking up the remembered own liked ids for one identity. */
+export type OwnLikedIdsLookup =
+  | { status: 'ok'; ids: readonly string[] }
+  | { status: 'mismatch' }
+  | { status: 'absent' };
+
+/**
+ * The remembered likes for this author id, distinguishing:
+ * - `ok`: belongs to this identity (or was unbound and is now bound to it);
+ * - `mismatch`: belonged to a DIFFERENT identity (discarded — the caller must
+ *   SKIP the person-box publish instead of falling back to unscoped likes);
+ * - `absent`: nothing remembered yet.
+ */
+export function resolveLastKnownOwnLikedPostIdsResult(
+  authorId: string,
+): OwnLikedIdsLookup {
+  const known = lastKnownOwnLikes;
+  if (known === null) return { status: 'absent' };
+  if (known.authorId === null) {
+    // Bind the unbound report to the first identity that asks for it.
+    lastKnownOwnLikes = { authorId, ids: known.ids };
+    return { status: 'ok', ids: known.ids };
+  }
+  if (known.authorId !== authorId) {
+    // Identity switched: drop the old identity's value.
+    lastKnownOwnLikes = null;
+    return { status: 'mismatch' };
+  }
+  return { status: 'ok', ids: known.ids };
+}
+
 /**
  * The remembered likes for this author id, or `null` when the remembered
  * value belongs to another identity (discarded, never reused).
@@ -311,19 +349,8 @@ export function noteOwnLikedPostIds(
 export function resolveLastKnownOwnLikedPostIds(
   authorId: string,
 ): readonly string[] | null {
-  const known = lastKnownOwnLikes;
-  if (known === null) return null;
-  if (known.authorId === null) {
-    // Bind the unbound report to the first identity that asks for it.
-    lastKnownOwnLikes = { authorId, ids: known.ids };
-    return known.ids;
-  }
-  if (known.authorId !== authorId) {
-    // Identity switched: drop the old identity's value.
-    lastKnownOwnLikes = null;
-    return null;
-  }
-  return known.ids;
+  const result = resolveLastKnownOwnLikedPostIdsResult(authorId);
+  return result.status === 'ok' ? result.ids : null;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -333,7 +360,7 @@ export function resolveLastKnownOwnLikedPostIds(
 async function collectLocalBundleSnapshot(
   authorId: string,
   overrides?: { likedPostIds?: readonly string[] },
-): Promise<PersonBundleLocalSnapshot> {
+): Promise<PersonBundleLocalSnapshot | null> {
   const profile = readLocalProfile();
   // The handle mirror inside the box comes from the local profile cache, which
   // follows the profile contract (the single source of truth) — never from a
@@ -354,12 +381,19 @@ async function collectLocalBundleSnapshot(
   if (overrides?.likedPostIds !== undefined) {
     likedPostIds = overrides.likedPostIds;
   } else {
-    const known = resolveLastKnownOwnLikedPostIds(authorId);
-    if (known !== null) {
-      likedPostIds = known;
+    const known = resolveLastKnownOwnLikedPostIdsResult(authorId);
+    if (known.status === 'mismatch') {
+      // The remembered likes belong to ANOTHER identity: never fall back to
+      // unscoped likes (they would mix accounts) — skip the publish instead.
+      trace('profile', 'person_bundle_collect_identity_mismatch', {});
+      return null;
+    }
+    if (known.status === 'ok') {
+      likedPostIds = known.ids;
     } else {
       try {
-        likedPostIds = (await loadTimelineState()).likedIds;
+        // Strictly scoped to this author id (no unscoped legacy KV merge).
+        likedPostIds = await loadLikedIdsFromTimelineLikes(authorId);
       } catch {
         likedPostIds = [];
       }

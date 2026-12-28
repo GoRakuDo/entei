@@ -97,6 +97,44 @@ describe('parseFreenetProfile', () => {
     expect(parseFreenetProfileState(encode([profile()]))).toBeNull();
     expect(parseFreenetProfileState(Array.from(new TextEncoder().encode('{')))).toBeNull();
   });
+
+  it('rejects the strict avatar/MIME contradictions the contract refuses (fail-closed)', () => {
+    // `Some("")` is NOT "no avatar" — an empty string is invalid.
+    expect(parseFreenetProfile(profile({ avatar: '', avatar_mime: 'image/webp' }))).toBeNull();
+    expect(parseFreenetProfile(profile({ avatar: '' }))).toBeNull();
+    // `null` avatar requires an EMPTY mime.
+    expect(parseFreenetProfile(profile({ avatar: null, avatar_mime: 'image/webp' }))).toBeNull();
+    // Missing avatar field is invalid (contract Option is required).
+    const missingAvatar = { ...profile() } as Record<string, unknown>;
+    delete missingAvatar.avatar;
+    expect(parseFreenetProfile(missingAvatar)).toBeNull();
+    // Non-allowlisted or wrong-case MIME is rejected.
+    expect(
+      parseFreenetProfile(profile({ avatar: 'aGVsbG8=', avatar_mime: 'image/svg+xml' })),
+    ).toBeNull();
+    expect(
+      parseFreenetProfile(profile({ avatar: 'aGVsbG8=', avatar_mime: 'image/WebP' })),
+    ).toBeNull();
+    expect(
+      parseFreenetProfile(profile({ avatar: 'aGVsbG8=', avatar_mime: 'image/webp' }))?.avatar,
+    ).toBe('aGVsbG8=');
+    // Non-canonical base64 (non-zero spare bits) is rejected.
+    expect(
+      parseFreenetProfile(profile({ avatar: 'aGVsbG9=', avatar_mime: 'image/webp' })),
+    ).toBeNull();
+    // Over the 64 KiB decoded cap is rejected.
+    const tooBig = 'A'.repeat(87384 + 4);
+    expect(
+      parseFreenetProfile(profile({ avatar: tooBig, avatar_mime: 'image/webp' })),
+    ).toBeNull();
+    // An invalid record decodes as null (never cached as a good profile).
+    expect(
+      parseFreenetProfileState(encode(profile({ avatar: '', avatar_mime: 'image/webp' }))),
+    ).toBeNull();
+    // Non-integer / negative updated_at is rejected (contract u64).
+    expect(parseFreenetProfile(profile({ updated_at: -1 }))).toBeNull();
+    expect(parseFreenetProfile(profile({ updated_at: 1.5 }))).toBeNull();
+  });
 });
 
 /* ------------------------------------------------------------------------ */
@@ -444,6 +482,20 @@ describe('publicAvatarPayload', () => {
       mime: '',
     });
     expect(publicAvatarPayload('')).toEqual({ base64: null, mime: '' });
+  });
+
+  it('fails safe (drops only the avatar) for a MIME outside the contract allowlist', () => {
+    // image/gif parses as a data URL but the contract allowlist refuses it:
+    // keeping it would make the WHOLE profile fail to sign/validate.
+    expect(publicAvatarPayload('data:image/gif;base64,aGVsbG8=')).toEqual({
+      base64: null,
+      mime: '',
+    });
+    // Wrong casing is outside the allowlist too (contract is exact-match).
+    expect(publicAvatarPayload('data:image/PNG;base64,aGVsbG8=')).toEqual({
+      base64: null,
+      mime: '',
+    });
   });
 });
 
@@ -870,8 +922,12 @@ describe('FreenetProfileClient', () => {
   });
 
   /** A scripted node that answers GETs with `state` and records updates. */
-  function node(state: unknown, options: { open?: boolean } = {}) {
+  function node(
+    state: unknown,
+    options: { open?: boolean; afterUpdate?: unknown; rejectUpdate?: boolean } = {},
+  ) {
     const sockets: ScriptedSocket[] = [];
+    let current: unknown = state;
     const factory = (_url: string, handler: { onOpen: () => void }) => {
       const socket: ScriptedSocket = {
         getCalls: [],
@@ -884,10 +940,14 @@ describe('FreenetProfileClient', () => {
       return {
         get: async () => {
           socket.getCalls.push('get');
-          return { state: encode(state) };
+          return { state: encode(current) };
         },
         update: async () => {
           socket.updateCalls += 1;
+          if (options.rejectUpdate === true) {
+            throw new Error('node rejected the delta');
+          }
+          if (options.afterUpdate !== undefined) current = options.afterUpdate;
           return { summary: [] };
         },
         disconnect: async () => {
@@ -898,7 +958,10 @@ describe('FreenetProfileClient', () => {
     return { sockets, factory };
   }
 
-  function build(state: unknown, options: { open?: boolean } = {}) {
+  function build(
+    state: unknown,
+    options: { open?: boolean; afterUpdate?: unknown; rejectUpdate?: boolean } = {},
+  ) {
     const scripted = node(state, options);
     const client = new FreenetProfileClient({
       url: 'ws://127.0.0.1:7509/v1/contract/command',
@@ -930,6 +993,10 @@ describe('FreenetProfileClient', () => {
     const client = new FreenetProfileClient({ createConnection: factory as never });
     clients.push(client);
     expect(await client.getProfile(INSTANCE)).toBeNull();
+    expect(await client.getState(INSTANCE, AUTHOR)).toEqual({
+      ok: false,
+      reason: 'transport',
+    });
   });
 
   it('serializes GETs: a second read does not overtake the first', async () => {
@@ -945,10 +1012,69 @@ describe('FreenetProfileClient', () => {
     expect(sockets[0]?.getCalls).toHaveLength(2);
   });
 
-  it('sends a signed profile as one delta update', async () => {
-    const { client, sockets } = build(null);
-    expect(await client.publishProfile(INSTANCE, profile())).toBe(true);
+  it('sends a signed profile as one delta update and verifies acceptance by re-GET', async () => {
+    const published = profile({ version: 4, display_name: 'New Name' });
+    const { client, sockets } = build(null, { afterUpdate: published });
+    expect(await client.publishProfile(INSTANCE, published)).toBe(true);
     expect(sockets[0]?.updateCalls).toBe(1);
+    // The acceptance check re-read the contract after the update.
+    expect(sockets[0]?.getCalls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('reports a rejected/lost publish as false when the contract holds different content', async () => {
+    // The update promise resolved, but the contract kept another device's
+    // version-4 profile (concurrent save loser): must NOT report success.
+    const mine = profile({ version: 4, display_name: 'Loser', handle: '@loser' });
+    const winner = profile({ version: 4, display_name: 'Winner', handle: '@winner' });
+    const lost = build(null, { afterUpdate: winner });
+    expect(await lost.client.publishProfile(INSTANCE, mine)).toBe(false);
+    // A node that silently drops the update (state still unpublished) is false.
+    const dropped = build(null);
+    expect(await dropped.client.publishProfile(INSTANCE, mine)).toBe(false);
+    // A content mismatch on bio/avatar_mime is a rejection too.
+    const wrongBio = build(null, {
+      afterUpdate: profile({ version: 4, display_name: 'Loser', handle: '@loser', bio: 'other' }),
+    });
+    expect(await wrongBio.client.publishProfile(INSTANCE, mine)).toBe(false);
+  });
+
+  it('forwards the author id to the strict state decoder', async () => {
+    const calls: Array<{ bytes: number[]; authorId?: string }> = [];
+    const eb1 = [0x45, 0x42, 0x31, 0x00];
+    const client = new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: ((_url: string, handler: { onOpen: () => void }) => {
+        handler.onOpen();
+        return {
+          get: async () => ({ state: eb1 }),
+          update: async () => ({ summary: [] }),
+          disconnect: async () => undefined,
+        } as unknown as FreenetProfileConnection;
+      }) as never,
+      decodeState: async (bytes, authorId) => {
+        calls.push({ bytes: Array.from(bytes), authorId });
+        return encode(profile());
+      },
+    });
+    clients.push(client);
+    expect((await client.getProfile(INSTANCE, AUTHOR))?.version).toBe(3);
+    expect(calls[0]?.authorId).toBe(AUTHOR);
+    // A strict decoder refusal is a failed read (never "unpublished").
+    const rejecting = new FreenetProfileClient({
+      url: 'ws://127.0.0.1:7509/v1/contract/command',
+      createConnection: ((_url: string, handler: { onOpen: () => void }) => {
+        handler.onOpen();
+        return {
+          get: async () => ({ state: eb1 }),
+          update: async () => ({ summary: [] }),
+          disconnect: async () => undefined,
+        } as unknown as FreenetProfileConnection;
+      }) as never,
+      decodeState: async () => null,
+    });
+    clients.push(rejecting);
+    expect(await rejecting.getState(INSTANCE, AUTHOR)).toEqual({ ok: false, reason: 'invalid' });
+    expect(await rejecting.getProfile(INSTANCE, AUTHOR)).toBeNull();
   });
 
   it('reports a publish failure instead of throwing', async () => {
@@ -1097,7 +1223,7 @@ describe('presence via profile updated_at', () => {
     ]);
   });
 
-  it('publishOwnProfile passes contract history + new own ids to the signer', async () => {
+  it('publishOwnProfile always signs history: [] (no write-only History accumulation)', async () => {
     const signedInputs: Array<{
       history: string[];
       updatedAt: number;
@@ -1141,7 +1267,7 @@ describe('presence via profile updated_at', () => {
     );
     expect(outcome).toBe('published');
     expect(signedInputs[0]).toEqual({
-      history: ['old-1', 'old-2', 'new-1'],
+      history: [],
       updatedAt: 1_800_000_000_000,
       previousUpdatedAt: 1_700_000_000_000,
     });
@@ -1182,5 +1308,250 @@ describe('presence via profile updated_at', () => {
       ),
     ).toBe('published');
     expect(seen).toEqual([1234]);
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Wave 2B-2: retired profile auto-migration + verified acceptance           */
+/* ------------------------------------------------------------------------ */
+
+import {
+  latestActivityAt,
+  migrateRetiredProfileWith,
+  profileAcceptedByContract,
+} from '@/features/timeline/freenet-profile';
+import { deriveLastActivityFromRecords } from '@/features/timeline/freenet-activity';
+
+describe('profileAcceptedByContract', () => {
+  it('matches version + content fields and rejects any content divergence', () => {
+    const stored = profile({ version: 4, display_name: 'A', bio: 'b' });
+    expect(profileAcceptedByContract(stored, profile({ version: 4, display_name: 'A', bio: 'b' }))).toBe(true);
+    expect(profileAcceptedByContract(stored, profile({ version: 5, display_name: 'A', bio: 'b' }))).toBe(false);
+    expect(profileAcceptedByContract(stored, profile({ version: 4, display_name: 'B', bio: 'b' }))).toBe(false);
+    expect(profileAcceptedByContract(stored, profile({ version: 4, display_name: 'A', bio: 'c' }))).toBe(false);
+    expect(profileAcceptedByContract(stored, profile({ version: 4, handle: '@other' }))).toBe(false);
+    expect(
+      profileAcceptedByContract(stored, profile({ version: 4, avatar: 'aGVsbG8=', avatar_mime: 'image/webp' })),
+    ).toBe(false);
+  });
+});
+
+describe('migrateRetiredProfileWith (contract rotation auto-migration)', () => {
+  const CURRENT = 'CURRENT_INSTANCE';
+  const RETIRED_NEW = 'RETIRED_NEW';
+  const RETIRED_OLD = 'RETIRED_OLD';
+
+  function harness(options: {
+    current?: FreenetProfile | null;
+    retired?: Record<string, FreenetProfile | null>;
+    retiredIds?: string[];
+    alreadyMigrated?: boolean;
+    publishOk?: boolean;
+    /** Raw GET outcome overrides per instance id (for transport/invalid tests). */
+    readOverrides?: Record<
+      string,
+      { ok: true; state: number[] | null } | { ok: false; reason?: 'transport' | 'invalid' }
+    >;
+  }) {
+    const marked: string[] = [];
+    const published: Array<{ instanceId: string; profile: FreenetProfile; authorId?: string }> = [];
+    const reads: string[] = [];
+    const traces: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const deps = {
+      authorId: AUTHOR,
+      currentInstanceId: CURRENT,
+      isAlreadyMigrated: () => options.alreadyMigrated === true,
+      markMigrated: (id: string) => marked.push(id),
+      retiredInstanceIds: async () => options.retiredIds ?? [RETIRED_NEW, RETIRED_OLD],
+      getState: async (instanceId: string) => {
+        reads.push(instanceId);
+        const override = options.readOverrides?.[instanceId];
+        if (override !== undefined) return override;
+        if (instanceId === CURRENT) {
+          return {
+            ok: true as const,
+            state: options.current == null ? null : encode(options.current),
+          };
+        }
+        const profile = options.retired?.[instanceId] ?? null;
+        return {
+          ok: true as const,
+          state: profile === null ? null : encode(profile),
+        };
+      },
+      publishProfile: async (instanceId: string, value: FreenetProfile, authorId?: string) => {
+        published.push({ instanceId, profile: value, authorId });
+        return options.publishOk ?? true;
+      },
+      trace: (event: string, data?: Record<string, unknown>) => traces.push({ event, data }),
+    };
+    return { deps, marked, published, reads, traces };
+  }
+
+  it('does nothing when the current contract already holds a profile', async () => {
+    const h = harness({ current: profile({ version: 2 }) });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('skipped-not-needed');
+    expect(h.published).toHaveLength(0);
+    expect(h.marked).toHaveLength(0);
+    expect(h.reads).toEqual([CURRENT]);
+  });
+
+  it('re-publishes the newest valid retired profile to the current contract and marks on success', async () => {
+    const newest = profile({ version: 7, handle: '@migrated', display_name: 'Migrated' });
+    const oldest = profile({ version: 2, handle: '@old' });
+    const h = harness({
+      retired: { [RETIRED_NEW]: newest, [RETIRED_OLD]: oldest },
+    });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('migrated');
+    expect(h.published).toEqual([{ instanceId: CURRENT, profile: newest, authorId: AUTHOR }]);
+    expect(h.marked).toEqual([AUTHOR]);
+    expect(h.reads).toEqual([CURRENT, RETIRED_NEW]);
+    expect(h.traces.map((t) => t.event)).toContain('freenet_profile_retired_migrated');
+  });
+
+  it('falls through to an older retired generation when the newest is empty/invalid', async () => {
+    const oldest = profile({ version: 1, handle: '@oldest' });
+    const h = harness({
+      retired: { [RETIRED_NEW]: null, [RETIRED_OLD]: oldest },
+    });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('migrated');
+    expect(h.published[0]?.profile).toEqual(oldest);
+    expect(h.reads).toEqual([CURRENT, RETIRED_NEW, RETIRED_OLD]);
+  });
+
+  it('does not mark completion when the re-publish fails (retries next pass)', async () => {
+    const h = harness({
+      retired: { [RETIRED_NEW]: profile({ version: 5 }) },
+      publishOk: false,
+    });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('publish-failed');
+    expect(h.marked).toHaveLength(0);
+    expect(h.traces.map((t) => t.event)).toContain(
+      'freenet_profile_retired_migration_publish_failed',
+    );
+  });
+
+  it('skips immediately when a previous migration is already marked done', async () => {
+    const h = harness({ alreadyMigrated: true, retired: { [RETIRED_NEW]: profile() } });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('skipped-done');
+    expect(h.reads).toEqual([]);
+    expect(h.published).toHaveLength(0);
+  });
+
+  it('reports no-retired-profile without marking when no retired generation has a profile', async () => {
+    const h = harness({ retired: { [RETIRED_NEW]: null, [RETIRED_OLD]: null } });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('no-retired-profile');
+    expect(h.marked).toHaveLength(0);
+    expect(h.published).toHaveLength(0);
+  });
+
+  it('aborts fail-closed when the CURRENT contract GET fails (transport OR invalid)', async () => {
+    const transport = harness({
+      retired: { [RETIRED_NEW]: profile({ version: 5 }) },
+      readOverrides: { [CURRENT]: { ok: false, reason: 'transport' } },
+    });
+    expect(await migrateRetiredProfileWith(transport.deps)).toBe('read-failed');
+    expect(transport.published).toHaveLength(0);
+    expect(transport.marked).toHaveLength(0);
+    // Only the current contract was read: no retired GET after the failure.
+    expect(transport.reads).toEqual([CURRENT]);
+    expect(transport.traces.map((t) => t.event)).toContain(
+      'freenet_profile_retired_migration_current_unreadable',
+    );
+
+    const invalid = harness({
+      retired: { [RETIRED_NEW]: profile({ version: 5 }) },
+      readOverrides: { [CURRENT]: { ok: false, reason: 'invalid' } },
+    });
+    expect(await migrateRetiredProfileWith(invalid.deps)).toBe('read-failed');
+    expect(invalid.published).toHaveLength(0);
+    expect(invalid.marked).toHaveLength(0);
+  });
+
+  it('aborts WITHOUT falling through to an older generation when a retired GET has a transport failure', async () => {
+    // The newest retired generation fails with a transport error while an OLDER
+    // generation holds a valid profile: must NOT publish the older profile nor
+    // mark completion (a transient failure must retry next pass).
+    const h = harness({
+      retired: { [RETIRED_NEW]: null, [RETIRED_OLD]: profile({ version: 1 }) },
+      readOverrides: { [RETIRED_NEW]: { ok: false, reason: 'transport' } },
+    });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('read-failed');
+    expect(h.published).toHaveLength(0);
+    expect(h.marked).toHaveLength(0);
+    // Stopped at the failed newest generation: the older one was never read.
+    expect(h.reads).toEqual([CURRENT, RETIRED_NEW]);
+    expect(h.traces.map((t) => t.event)).toContain(
+      'freenet_profile_retired_migration_retired_unreadable',
+    );
+  });
+
+  it('skips only an INVALID retired generation and continues to the older one (traced)', async () => {
+    const oldest = profile({ version: 1, handle: '@oldest' });
+    const h = harness({
+      retired: { [RETIRED_NEW]: null, [RETIRED_OLD]: oldest },
+      readOverrides: { [RETIRED_NEW]: { ok: false, reason: 'invalid' } },
+    });
+    expect(await migrateRetiredProfileWith(h.deps)).toBe('migrated');
+    expect(h.published[0]?.profile).toEqual(oldest);
+    expect(h.marked).toEqual([AUTHOR]);
+    expect(h.reads).toEqual([CURRENT, RETIRED_NEW, RETIRED_OLD]);
+    expect(h.traces.map((t) => t.event)).toContain(
+      'freenet_profile_retired_migration_retired_invalid',
+    );
+  });
+});
+
+describe('activity decay: profile.updated_at vs timeline records', () => {
+  const now = 1_800_000_000_000;
+
+  it('latestActivityAt takes the max of both clocks and tolerates either being unknown', () => {
+    expect(latestActivityAt(1000, 2000)).toBe(2000);
+    expect(latestActivityAt(3000, 2000)).toBe(3000);
+    expect(latestActivityAt(null, 2000)).toBe(2000);
+    expect(latestActivityAt(1000, undefined)).toBe(1000);
+    expect(latestActivityAt(null, null)).toBeNull();
+    expect(latestActivityAt(Number.NaN, Number.NaN)).toBeNull();
+  });
+
+  it('profileLastActiveAt uses max(updated_at, latest timeline record)', () => {
+    // An author who never edits their profile but posts daily stays Active.
+    const staleProfile = profile({ updated_at: now - FREENET_AUTHOR_DORMANT_MS - 1000 });
+    const lastActive = profileLastActiveAt(staleProfile, now - 1000);
+    expect(lastActive).toBe(now - 1000);
+    expect(isAuthorDormant(lastActive, now)).toBe(false);
+    // A stale timeline record does not hide a fresh profile clock either.
+    const freshProfile = profile({ updated_at: now - 1000 });
+    expect(profileLastActiveAt(freshProfile, now - FREENET_AUTHOR_DORMANT_MS - 1000)).toBe(
+      now - 1000,
+    );
+    // Unknown timeline activity keeps the profile clock.
+    expect(profileLastActiveAt(staleProfile, undefined)).toBe(
+      now - FREENET_AUTHOR_DORMANT_MS - 1000,
+    );
+  });
+
+  it('clamps a future (clock-skewed) timestamp so it cannot pin an author Active', () => {
+    // A future timestamp clamps to now → age 0 → Active (never negative age),
+    // and a nonsense nowMs stays fail-open.
+    expect(isAuthorDormant(now + 60_000, now)).toBe(false);
+    expect(isAuthorDormant(now, Number.NaN)).toBe(false);
+  });
+
+  it('remote post/reply/like activity keeps a >30-day-unedited profile Active (not dormant)', () => {
+    // The profile was last edited 40 days ago, but the author is active on the
+    // timeline (remote post + reply + like): decay must use max(profile, timeline).
+    const staleProfile = profile({ updated_at: now - 40 * 24 * 60 * 60 * 1000 });
+    const remoteRecords = [
+      { author: AUTHOR, kind: 'post', created_at: now - 5 * 24 * 60 * 60 * 1000 },
+      { author: AUTHOR, kind: 'reply', created_at: now - 2 * 24 * 60 * 60 * 1000 },
+      { author: AUTHOR, kind: 'like', created_at: now - 1 * 24 * 60 * 60 * 1000 },
+    ];
+    const latestByAuthor = deriveLastActivityFromRecords(remoteRecords, now);
+    const lastActive = profileLastActiveAt(staleProfile, latestByAuthor.get(AUTHOR));
+    expect(lastActive).toBe(now - 1 * 24 * 60 * 60 * 1000);
+    expect(isAuthorDormant(lastActive, now)).toBe(false);
+    // Without the timeline records the same profile IS dormant.
+    expect(isAuthorDormant(profileLastActiveAt(staleProfile), now)).toBe(true);
   });
 });

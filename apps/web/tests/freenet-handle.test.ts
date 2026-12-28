@@ -539,3 +539,154 @@ describe('flow-start owner is the sign guard (no re-read before signing)', () =>
     expect(releaseExpected).toEqual([OWNER]);
   });
 });
+
+/* ------------------------------------------------------------------------ */
+/* Rename: claim new FIRST, release old only after the claim is confirmed   */
+/* ------------------------------------------------------------------------ */
+
+import { renameFreenetHandle } from '@/features/timeline/freenet-handle-runtime';
+
+describe('renameFreenetHandle', () => {
+  const OLD_HANDLE = 'oldname';
+  const NEW_HANDLE = 'newname';
+  const OLD_INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
+  const NEW_INSTANCE = '9HkQx6mKfJ4xN8vT2wYb3pR5sL7cD1eF6gU0aZiXoPtM';
+
+  function renameHarness(
+    options: {
+      oldState?: FreenetHandleState | null;
+      newState?: FreenetHandleState | null;
+      claimPublishOk?: boolean;
+      releasePublishOk?: boolean;
+    } = {},
+  ) {
+    const states = new Map<string, FreenetHandleState | null>([
+      [
+        OLD_INSTANCE,
+        options.oldState === undefined
+          ? state({ handle: OLD_HANDLE, owner: OWNER })
+          : options.oldState,
+      ],
+      [NEW_INSTANCE, options.newState === undefined ? null : options.newState],
+    ]);
+    const calls: string[] = [];
+    const signed: Array<{
+      kind: 'claim' | 'release';
+      handle: string;
+      expectedAuthorId: string;
+    }> = [];
+    const published: Array<{ instanceId: string; state: FreenetHandleState }> = [];
+    const deps: HandleFlowDeps = {
+      instanceIdFor: async (handle) =>
+        handle === OLD_HANDLE ? OLD_INSTANCE : handle === NEW_HANDLE ? NEW_INSTANCE : null,
+      ownOwnerId: async () => OWNER,
+      signClaim: async (handle, _claimedAt, expectedAuthorId) => {
+        signed.push({ kind: 'claim', handle, expectedAuthorId });
+        return state({ handle, owner: OWNER });
+      },
+      signRelease: async (handle, _claimedAt, expectedAuthorId) => {
+        signed.push({ kind: 'release', handle, expectedAuthorId });
+        return state({ handle, owner: OWNER, released: true });
+      },
+      contractWasm: async () => [0x00, 0x61, 0x73, 0x6d],
+      getState: async (instanceId) => states.get(instanceId) ?? null,
+      putInstance: async (instanceId) => {
+        calls.push(`put:${instanceId}`);
+        return true;
+      },
+      publishState: async (instanceId, next) => {
+        calls.push(`publish:${instanceId}`);
+        if (instanceId === NEW_INSTANCE && options.claimPublishOk === false) return false;
+        if (instanceId === OLD_INSTANCE && options.releasePublishOk === false) return false;
+        published.push({ instanceId, state: next });
+        states.set(instanceId, next);
+        return true;
+      },
+      trace: () => undefined,
+      now: () => 1_730_000_000_000,
+    };
+    return { deps, calls, signed, published };
+  }
+
+  it('claims the new handle first, then releases the old handle', async () => {
+    const h = renameHarness();
+    const outcome = await renameFreenetHandle(OLD_HANDLE, NEW_HANDLE, OWNER, h.deps);
+    expect(outcome).toEqual({
+      status: 'renamed',
+      previousHandle: OLD_HANDLE,
+      handle: NEW_HANDLE,
+      owner: OWNER,
+    });
+    // New claim (put + publish) must land BEFORE the old release publish.
+    expect(h.calls).toEqual([
+      `put:${NEW_INSTANCE}`,
+      `publish:${NEW_INSTANCE}`,
+      `publish:${OLD_INSTANCE}`,
+    ]);
+    expect(h.published[0]?.state.handle).toBe(NEW_HANDLE);
+    expect(h.published[0]?.state.released).toBe(false);
+    expect(h.published[1]?.state.handle).toBe(OLD_HANDLE);
+    expect(h.published[1]?.state.released).toBe(true);
+    // The flow-start authorId is the expected-author sign guard for both steps.
+    expect(h.signed).toEqual([
+      { kind: 'claim', handle: NEW_HANDLE, expectedAuthorId: OWNER },
+      { kind: 'release', handle: OLD_HANDLE, expectedAuthorId: OWNER },
+    ]);
+  });
+
+  it('NEVER releases the old handle when the new claim is taken', async () => {
+    const h = renameHarness({
+      newState: state({ handle: NEW_HANDLE, owner: OTHER_OWNER }),
+    });
+    const outcome = await renameFreenetHandle(OLD_HANDLE, NEW_HANDLE, OWNER, h.deps);
+    expect(outcome).toEqual({ status: 'taken', owner: OTHER_OWNER });
+    expect(h.calls).toEqual([]);
+    expect(h.published).toHaveLength(0);
+    expect(h.signed).toHaveLength(0);
+  });
+
+  it('NEVER releases the old handle when the new claim publish fails', async () => {
+    const h = renameHarness({ claimPublishOk: false });
+    const outcome = await renameFreenetHandle(OLD_HANDLE, NEW_HANDLE, OWNER, h.deps);
+    expect(outcome).toEqual({
+      status: 'failed',
+      reason: 'claim-update-failed',
+      previousHandlePreserved: true,
+    });
+    // Only the new-handle publish was attempted; the old handle is untouched.
+    expect(h.calls).toEqual([`put:${NEW_INSTANCE}`, `publish:${NEW_INSTANCE}`]);
+    expect(h.signed.some((entry) => entry.kind === 'release')).toBe(false);
+  });
+
+  it('reports partial success (claimedHandle) when the old release fails after the new claim landed', async () => {
+    const h = renameHarness({ releasePublishOk: false });
+    const outcome = await renameFreenetHandle(OLD_HANDLE, NEW_HANDLE, OWNER, h.deps);
+    expect(outcome).toEqual({
+      status: 'failed',
+      reason: 'release-update-failed',
+      previousHandlePreserved: true,
+      claimedHandle: NEW_HANDLE,
+    });
+    expect(h.calls).toEqual([
+      `put:${NEW_INSTANCE}`,
+      `publish:${NEW_INSTANCE}`,
+      `publish:${OLD_INSTANCE}`,
+    ]);
+  });
+
+  it('refuses non-canonical or identical handles without touching the network', async () => {
+    const h = renameHarness();
+    expect(await renameFreenetHandle('@Bad', NEW_HANDLE, OWNER, h.deps)).toEqual({
+      status: 'failed',
+      reason: 'non-canonical',
+      previousHandlePreserved: true,
+    });
+    expect(await renameFreenetHandle(OLD_HANDLE, OLD_HANDLE, OWNER, h.deps)).toEqual({
+      status: 'failed',
+      reason: 'same-handle',
+      previousHandlePreserved: true,
+    });
+    expect(h.calls).toEqual([]);
+    expect(h.signed).toHaveLength(0);
+  });
+});

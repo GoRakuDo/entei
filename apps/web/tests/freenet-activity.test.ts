@@ -117,3 +117,55 @@ describe('local activity record (fail-soft)', () => {
     ).toBe(false);
   });
 });
+
+import { deriveLastActivityFromRecords } from '@/features/timeline/freenet-activity';
+
+describe('deriveLastActivityFromRecords (timeline activity for 30-day decay)', () => {
+  const now = 1_800_000_000_000;
+
+  it('takes the newest created_at per author across posts, replies and likes', () => {
+    const map = deriveLastActivityFromRecords(
+      [
+        { author: 'a', kind: 'post', created_at: 1000 },
+        { author: 'a', kind: 'reply', created_at: 3000 },
+        { author: 'a', kind: 'like', created_at: 2000 },
+        { author: 'b', kind: 'post', created_at: 2500 },
+        // Web feed row shape (authorId / createdAt).
+        { authorId: 'c', createdAt: 4000 },
+      ],
+      now,
+    );
+    expect(map.get('a')).toBe(3000);
+    expect(map.get('b')).toBe(2500);
+    expect(map.get('c')).toBe(4000);
+    expect(map.size).toBe(3);
+  });
+
+  it('ignores delete/purge records, missing authors and invalid timestamps', () => {
+    const map = deriveLastActivityFromRecords(
+      [
+        { author: 'a', kind: 'delete', created_at: 9000 },
+        { author: 'a', kind: 'purge', created_at: 9500 },
+        { author: '', kind: 'post', created_at: 1000 },
+        { kind: 'post', created_at: 1000 },
+        { author: 'b', kind: 'post', created_at: Number.NaN },
+        { author: 'b', kind: 'like' },
+      ],
+      now,
+    );
+    expect(map.size).toBe(0);
+  });
+
+  it('clamps future (clock-skewed) timestamps to now so a skewed record cannot pin Active', () => {
+    const map = deriveLastActivityFromRecords(
+      [{ author: 'a', kind: 'post', created_at: now + 86_400_000 }],
+      now,
+    );
+    expect(map.get('a')).toBe(now);
+    // Without a clamp argument the raw timestamp is kept (no silent corruption).
+    const raw = deriveLastActivityFromRecords([
+      { author: 'a', kind: 'post', created_at: now + 86_400_000 },
+    ]);
+    expect(raw.get('a')).toBe(now + 86_400_000);
+  });
+});

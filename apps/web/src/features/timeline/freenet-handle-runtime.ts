@@ -191,3 +191,101 @@ export async function releaseFreenetHandle(handle: string): Promise<HandleReleas
   if (!handleRuntimeAvailable()) return { status: 'failed', reason: 'unavailable' };
   return releaseHandleWith(handle, realDeps());
 }
+
+/** Why a handle rename ended the way it did. */
+export type HandleRenameOutcome =
+  | { status: 'renamed'; previousHandle: string; handle: string; owner: string }
+  | { status: 'taken'; owner: string }
+  | {
+      status: 'failed';
+      reason: string;
+      previousHandlePreserved: boolean;
+      /** Set when the NEW handle was already claimed but the old release failed. */
+      claimedHandle?: string;
+    };
+
+/**
+ * Rename a handle: claim `newHandle` first, and only AFTER the claim is
+ * confirmed release `oldHandle`. A failed/taken claim returns an error and
+ * NEVER releases the old handle, so a rename can never leave the identity
+ * without a handle. `authorId` (when given) pins the owner used as the sign
+ * guard so an identity switch mid-flow is refused by Rust instead of
+ * retargeting.
+ *
+ * `depsOverride` exists for tests; production callers use `realDeps()`.
+ */
+export async function renameFreenetHandle(
+  oldHandle: string,
+  newHandle: string,
+  authorId?: string | null,
+  depsOverride?: HandleFlowDeps,
+): Promise<HandleRenameOutcome> {
+  if (depsOverride === undefined && !handleRuntimeAvailable()) {
+    return { status: 'failed', reason: 'unavailable', previousHandlePreserved: true };
+  }
+  if (!handleIsCanonical(oldHandle) || !handleIsCanonical(newHandle)) {
+    trace('handle', 'freenet_handle_rename_skipped', { reason: 'non-canonical' });
+    return { status: 'failed', reason: 'non-canonical', previousHandlePreserved: true };
+  }
+  if (oldHandle === newHandle) {
+    return { status: 'failed', reason: 'same-handle', previousHandlePreserved: true };
+  }
+  const ownerGuard = typeof authorId === 'string' && authorId.length > 0 ? authorId : null;
+  if (ownerGuard !== null && depsOverride === undefined) {
+    const status = await fetchFreenetIdentityStatus();
+    if (status === null || status.authorId !== ownerGuard) {
+      trace('handle', 'freenet_handle_rename_identity_mismatch', {});
+      return { status: 'failed', reason: 'identity-mismatch', previousHandlePreserved: true };
+    }
+    if (!status.unlocked) {
+      return { status: 'failed', reason: 'locked', previousHandlePreserved: true };
+    }
+  }
+  const baseDeps = depsOverride ?? realDeps();
+  const flowDeps: HandleFlowDeps =
+    ownerGuard !== null
+      ? { ...baseDeps, ownOwnerId: async () => ownerGuard }
+      : baseDeps;
+  const claim = await claimHandleWith(newHandle, flowDeps);
+  if (claim.status === 'taken') {
+    trace('handle', 'freenet_handle_rename_taken', { owner: claim.owner });
+    return { status: 'taken', owner: claim.owner };
+  }
+  if (claim.status !== 'claimed') {
+    trace('handle', 'freenet_handle_rename_claim_failed', { reason: claim.reason });
+    return {
+      status: 'failed',
+      reason: `claim-${claim.reason}`,
+      previousHandlePreserved: true,
+    };
+  }
+  const release = await releaseHandleWith(oldHandle, flowDeps);
+  if (
+    release.status === 'released' ||
+    (release.status === 'failed' && release.reason === 'not-claimed')
+  ) {
+    trace('handle', 'freenet_handle_rename', {
+      previousHandle: oldHandle,
+      handle: newHandle,
+      owner: claim.owner,
+    });
+    return {
+      status: 'renamed',
+      previousHandle: oldHandle,
+      handle: newHandle,
+      owner: claim.owner,
+    };
+  }
+  trace('handle', 'freenet_handle_rename_release_failed', {
+    reason: release.status === 'failed' ? release.reason : release.status,
+    claimedHandle: newHandle,
+  });
+  return {
+    status: 'failed',
+    reason: release.status === 'failed' ? `release-${release.reason}` : `release-${release.status}`,
+    previousHandlePreserved: true,
+    // Partial success: the caller must know the new handle is already claimed
+    // (so it is not left dangling/orphaned without attention).
+    claimedHandle: newHandle,
+  };
+}

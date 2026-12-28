@@ -30,6 +30,62 @@ export interface RecordReactionInput {
   createdAt?: number;
 }
 
+/**
+ * One timeline record shape accepted by [`deriveLastActivityFromRecords`].
+ * Supports wire records (`author` / `kind` / `created_at`) and web feed rows
+ * (`authorId` / `createdAt`) so both projections can feed the same rule.
+ */
+export interface TimelineActivityRecord {
+  author?: string | null;
+  authorId?: string | null;
+  kind?: string | null;
+  created_at?: number | null;
+  createdAt?: number | null;
+}
+
+/** Alias used by callers passing timeline records into activity derivation. */
+export type ActivityRecordLike = TimelineActivityRecord;
+
+/**
+ * Newest activity timestamp per author across timeline records (posts, replies
+ * and likes). `delete` / `purge` records are not activity and are skipped.
+ *
+ * - missing author id or non-finite timestamp → ignored;
+ * - a future timestamp (clock skew) is clamped to `nowMs` when provided, so a
+ *   skewed record can never pin an author Active forever;
+ * - an author with no usable record is simply absent from the map (the caller
+ *   treats unknown as Active, fail-open).
+ */
+export function deriveLastActivityFromRecords(
+  records: readonly TimelineActivityRecord[],
+  nowMs?: number,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  const clamp =
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : null;
+  for (const record of records) {
+    if (record.kind === 'delete' || record.kind === 'purge') continue;
+    const authorId =
+      typeof record.author === 'string' && record.author.length > 0
+        ? record.author
+        : typeof record.authorId === 'string' && record.authorId.length > 0
+          ? record.authorId
+          : '';
+    if (authorId.length === 0) continue;
+    const raw =
+      typeof record.created_at === 'number'
+        ? record.created_at
+        : typeof record.createdAt === 'number'
+          ? record.createdAt
+          : Number.NaN;
+    if (!Number.isFinite(raw)) continue;
+    const at = clamp !== null ? Math.min(raw, clamp) : raw;
+    const previous = out.get(authorId);
+    if (previous === undefined || at > previous) out.set(authorId, at);
+  }
+  return out;
+}
+
 export interface FreenetActivityDeps {
   /** Injectable `tracedInvoke` (tests). */
   invokeCommand?: (

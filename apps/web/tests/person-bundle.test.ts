@@ -32,6 +32,7 @@ import {
   parsePersonBundle,
   parsePersonBundleState,
   parsePersonBundleStateBytes,
+  personBundleSnapshotOverCap,
   publishOwnPersonBundleWith,
   type PersonBundleLocalSnapshot,
   type PersonBundleApplyDeps,
@@ -44,7 +45,9 @@ import type { FreenetPost } from '@/features/timeline/freenet-timeline';
 import {
   noteOwnLikedPostIds,
   resolveLastKnownOwnLikedPostIds,
+  resolveLastKnownOwnLikedPostIdsResult,
 } from '@/features/timeline/person-bundle-runtime';
+import { readFileSync } from 'node:fs';
 
 const AUTHOR = '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3';
 const INSTANCE = '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C';
@@ -342,17 +345,34 @@ describe('buildPersonBundleSignInput', () => {
     expect(bundlePostFromWire(post(POST_ID_A, { message: '   ' }))).toBeNull();
   });
 
-  it('caps like ids and posts', () => {
+  it('caps like ids and posts by refusing over-cap snapshots instead of silently truncating', () => {
     const liked = Array.from({ length: 250 }, (_, i) =>
       i.toString(16).padStart(64, '0'),
     );
     const posts = Array.from({ length: 250 }, (_, i) =>
       post(i.toString(16).padStart(64, '0'), { created_at: 1_730_000_000_000 + i }),
     );
-    const input = buildPersonBundleSignInput(snapshot({ likedPostIds: liked, posts }), 1, 1);
-    expect(input.likes.liked_post_ids).toHaveLength(200);
-    expect(input.posts).toHaveLength(PERSON_BUNDLE_MAX_POSTS);
+    const snap = snapshot({ likedPostIds: liked, posts });
+    // No silent `.slice(0, 200)`: canonicalisation keeps every entry and the
+    // over-cap guard reports the overflow fail-closed.
+    expect(canonicalBundleLikeIds(liked)).toHaveLength(250);
+    const input = buildPersonBundleSignInput(snap, 1, 1);
+    expect(input.likes.liked_post_ids).toHaveLength(250);
+    expect(input.posts).toHaveLength(250);
     expect(input.posts[0]?.created_at).toBe(1_730_000_000_000 + 249);
+    expect(personBundleSnapshotOverCap(snap)).toEqual({
+      postsOverCap: true,
+      likesOverCap: true,
+    });
+    // Within the caps nothing is reported.
+    expect(
+      personBundleSnapshotOverCap(
+        snapshot({
+          likedPostIds: [POST_ID_A],
+          posts: [post(POST_ID_A)],
+        }),
+      ),
+    ).toEqual({ postsOverCap: false, likesOverCap: false });
     expect(canonicalBundleLikeIds(['nope', POST_ID_A])).toEqual([POST_ID_A]);
   });
 });
@@ -403,7 +423,7 @@ describe('applyOwnPersonBundle (GET → reflect)', () => {
 });
 
 describe('mergeOwnSignedPosts', () => {
-  it('dedupes by id, keeps newest first and caps at MAX_POSTS', () => {
+  it('dedupes by id, keeps newest first and does not silently truncate', () => {
     const merged = mergeOwnSignedPosts(
       [post(POST_ID_A, { created_at: 10 }), post('not-canonical')],
       [post(POST_ID_A, { created_at: 10, message: 'updated' }), post(POST_ID_B, { created_at: 20 })],
@@ -414,7 +434,8 @@ describe('mergeOwnSignedPosts', () => {
     const many = Array.from({ length: 260 }, (_, i) =>
       post(i.toString(16).padStart(64, '0'), { created_at: i }),
     );
-    expect(mergeOwnSignedPosts([], many)).toHaveLength(PERSON_BUNDLE_MAX_POSTS);
+    // No silent truncation in the pure merge (the publish flow fails closed).
+    expect(mergeOwnSignedPosts([], many)).toHaveLength(260);
   });
 });
 
@@ -718,6 +739,59 @@ describe('publishOwnPersonBundleWith', () => {
     expect(publishedPayloads).toHaveLength(0);
     expect(events).toContain('person_bundle_publish_skipped_empty');
   });
+
+  it('fails closed (skips publish) when merged likes or posts exceed the contract cap', async () => {
+    const liked = Array.from({ length: 201 }, (_, i) =>
+      i.toString(16).padStart(64, '0'),
+    );
+    const overLikes = deps({
+      collect: async () => ({
+        ...snapshot(),
+        likedPostIds: liked,
+      }),
+    });
+    expect(await publishOwnPersonBundleWith(overLikes.value)).toBe('skipped-over-cap');
+    expect(overLikes.signedInputs).toHaveLength(0);
+    expect(overLikes.publishedPayloads).toHaveLength(0);
+    expect(overLikes.events).toContain('person_bundle_publish_skipped_over_cap');
+
+    const manyPosts = Array.from({ length: 201 }, (_, i) =>
+      post(i.toString(16).padStart(64, '0'), { created_at: 1_730_000_000_000 + i }),
+    );
+    const overPosts = deps({
+      collect: async () => ({
+        ...snapshot(),
+        posts: manyPosts,
+      }),
+    });
+    expect(await publishOwnPersonBundleWith(overPosts.value)).toBe('skipped-over-cap');
+    expect(overPosts.publishedPayloads).toHaveLength(0);
+
+    // A box whose merged union (current box likes + local likes) crosses the cap
+    // is refused too, instead of overwriting another device's entries.
+    const currentLikes = Array.from({ length: 200 }, (_, i) =>
+      i.toString(16).padStart(64, '0'),
+    ).sort();
+    const mergedOver = deps({
+      getState: async () => ({
+        ok: true,
+        state: encodeText(bundle({ likes: { liked_post_ids: currentLikes } })),
+      }),
+      collect: async () => ({ ...snapshot(), likedPostIds: [POST_ID_A] }),
+    });
+    expect(await publishOwnPersonBundleWith(mergedOver.value)).toBe('skipped-over-cap');
+    expect(mergedOver.publishedPayloads).toHaveLength(0);
+  });
+
+  it('skips publishing when the local snapshot cannot be attributed (identity mismatch)', async () => {
+    const { value, signedInputs, publishedPayloads, events } = deps({
+      collect: async () => null,
+    });
+    expect(await publishOwnPersonBundleWith(value)).toBe('skipped-identity-mismatch');
+    expect(signedInputs).toHaveLength(0);
+    expect(publishedPayloads).toHaveLength(0);
+    expect(events).toContain('person_bundle_publish_skipped_identity_mismatch');
+  });
 });
 
 describe('own likes identity memory', () => {
@@ -736,6 +810,87 @@ describe('own likes identity memory', () => {
     noteOwnLikedPostIds([POST_ID_B]);
     expect(resolveLastKnownOwnLikedPostIds(AUTHOR_B)).toEqual([POST_ID_B]);
     expect(resolveLastKnownOwnLikedPostIds(AUTHOR)).toBeNull();
+  });
+
+  it('reports a mismatch distinctly from absent so the box publish can skip', () => {
+    noteOwnLikedPostIds([POST_ID_A], AUTHOR);
+    // Same identity → ok.
+    expect(resolveLastKnownOwnLikedPostIdsResult(AUTHOR)).toEqual({
+      status: 'ok',
+      ids: [POST_ID_A],
+    });
+    // Another identity → mismatch (discarded, NOT reused, NOT treated as []).
+    expect(resolveLastKnownOwnLikedPostIdsResult(AUTHOR_B)).toEqual({ status: 'mismatch' });
+    // After the discard, the old identity sees absent (not the old value).
+    expect(resolveLastKnownOwnLikedPostIdsResult(AUTHOR)).toEqual({ status: 'absent' });
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Invariant: the profile contract is the ONLY profile source               */
+/* ------------------------------------------------------------------------ */
+
+describe('person bundle is never a profile source (profile contract is SSOT)', () => {
+  it('applyOwnPersonBundle projects only stale/likes/posts (no profile/handle)', () => {
+    const { deps } = applyDeps();
+    const applied = applyOwnPersonBundle(bundle(), AUTHOR, deps);
+    expect(Object.keys(applied).sort()).toEqual(['likes', 'posts', 'stale']);
+    expect('profile' in applied).toBe(false);
+    expect('handle' in applied).toBe(false);
+  });
+
+  it('mergePersonBundleSnapshot never adopts the box handle/profile', () => {
+    const box = bundle({
+      handle: '@stale_box_handle',
+      profile: {
+        display_name: 'Stale Box Name',
+        bio: 'stale box bio',
+        avatar: null,
+        avatar_mime: '',
+      },
+    });
+    const local: PersonBundleLocalSnapshot = {
+      handle: '@local_handle',
+      discordId: '',
+      identityBackup: null,
+      profile: { displayName: 'Local Name', bio: 'local bio', avatar: null, avatarMime: '' },
+      likedPostIds: [],
+      posts: [],
+    };
+    const merged = mergePersonBundleSnapshot(local, box);
+    expect(merged.handle).toBe('@local_handle');
+    expect(merged.profile.displayName).toBe('Local Name');
+    expect(merged.profile.bio).toBe('local bio');
+  });
+
+  it('person-bundle-runtime never writes the local profile/handle (read-only imports only)', () => {
+    const source = readFileSync(
+      new URL('../src/features/timeline/person-bundle-runtime.ts', import.meta.url),
+      'utf8',
+    );
+    // Only readLocalProfile / deriveAutoProfileUsername may be imported from the
+    // local profile store: the bundle mirrors them into the box but must never
+    // overwrite the profile contract's authoritative local cache.
+    const imports = [...source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'@\/features\/player\/profile\/profile-store'/g)];
+    const imported = imports.flatMap((match) =>
+      (match[1] ?? '')
+        .split(',')
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0),
+    );
+    expect(imported.sort()).toEqual(['deriveAutoProfileUsername', 'readLocalProfile']);
+    for (const forbidden of [
+      'applyHydratedLocalProfile',
+      'writeLocalProfile',
+      'syncLocalProfileUsername',
+      'setLocalProfileName',
+      'setLocalProfileNameAndUsername',
+      'setLocalProfileBio',
+      'setLocalProfileAvatar',
+      'replaceLegacyDerivedUsername',
+    ]) {
+      expect(source.includes(forbidden)).toBe(false);
+    }
   });
 });
 
@@ -824,7 +979,7 @@ describe('PersonBundleClient', () => {
     };
     const client = new PersonBundleClient({ createConnection: factory as never });
     clients.push(client);
-    expect(await client.getBundleState(INSTANCE)).toEqual({ ok: false });
+    expect(await client.getBundleState(INSTANCE)).toEqual({ ok: false, reason: 'transport' });
     expect(await client.getBundle(INSTANCE)).toBeNull();
     expect(await client.publishBundle(INSTANCE, bundle())).toBe(false);
   });
