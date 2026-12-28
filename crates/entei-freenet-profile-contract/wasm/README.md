@@ -12,11 +12,21 @@
 - `updated_at`（`#[serde(default)]`）: クライアント時刻 ms。**presence の最終活動時刻を兼ねる**
   （別途 presence 契約は使わない）。署名対象。
 - `history`（`#[serde(default)]`, `Vec<String>`）: その人の投稿・いいね・コメントの
-  レコード ID の追記専用リスト。更新は既存の前方一致（追記のみ）で、削除・並べ替え・
-  重複は拒否。**件数上限・1件サイズ上限は無し**（`2000` 等の任意上限は撤去）。
+  レコード ID のリスト。**1つの state 内では空要素・重複を拒否**するが、
+  **バージョン間で前方一致（追記のみ）を要求しない**: 新しい version は短い `history` や
+  空 `[]` でも受理される（GET 失敗や空 history でプロフィールが永久更新不能になる
+  ロックを根絶するため）。**件数上限・1件サイズ上限は無し**。
   上限は保存時（圧縮後）`MAX_STATE_BYTES = 50 MiB`（Freenet 本体の `MAX_STATE_SIZE`）
   と展開後 JSON `MAX_DECOMPRESSED_BYTES = 128 MiB`（bomb guard）。
   **超過は fail-closed で拒否（消さない）**。
+- `avatar` / `avatar_mime`: `avatar = None` は `avatar_mime == ""` のみ許可。
+  `avatar = Some("")` は不正。`avatar = Some(b64)` は `avatar_mime` が
+  `image/webp` / `image/png` / `image/jpeg` のいずれか、base64 は厳密（非正準拒否）、
+  デコード後は 1〜64 KiB（`MAX_AVATAR_BYTES`）を要求。
+  契約と同じ検証・デコードは公開関数 `decode_and_validate_avatar` /
+  `decode_and_validate_profile_state` で行える。
+- 更新規則: version が小さい replay は拒否、同じ version は内容が完全一致なら冪等 no-op
+  として受理（EB1 に正準化）、内容が異なる fork は拒否、より大きい version は受理。
 - 保存形式は `b"EB1"`（3バイトマジック）+ brotli(JSON)。圧縮は決定的
   （quality `5` / lgwin `22` / 単一スレッド / タイムスタンプ・乱数なし）。
   旧形式の非圧縮 JSON も読める（更新は常に EB1 を書き、no-op 更新でも legacy
@@ -48,19 +58,20 @@ identity id なので、**instance id は利用者ごとに違う**。それで�
   `the_profile_instance_id_matches_the_nodes_own_derivation` にピン留めしてある
   （parameters = `0x00..0x1f` の 32 バイト）。
 
-### このコミット済み WASM の固定値（History + presence 統合版）
+### このコミット済み WASM の固定値（Wave 1C: history ロック撤廃 + avatar 検証厳密化）
 
 テスト `the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author`
 （`tests/profile.rs`）が以下をピン留めしている:
 
-- WASM bytes: `1553034`
-- code hash (hex): `6f92e6dd5bfdc8e4b440218f116b04309ce4db9553840306fbe3412b1f3ca591`
-- code hash (base58, params 無しのコード id): `8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU`
+- WASM bytes: `1552718`
+- WASM sha256: `ed860cc2874d553bedf8014f520a3183b35092e1ec13648ae12e34528d758e90`
+- code hash (hex): `0a620937cecafb0ff7c3cfd344d30a5432b5068e878c19614ea065ae30e4b821`
+- code hash (base58, params 無しのコード id): `hXnGfoLPtZrThBgGURWatVFGz7Xpahpjk11J3Xv1Q96`
 - instance id（テスト author: seed `[0x11; 32]` の identity id
   `54xxZoR6F27WvmkYbrUfBnMLFstptYYfwkieB3eQCtN4`）:
-  `DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud`
+  `GqhfSvU74g8cgEXkEV9jyYbtPtK8BptPoeFpS4HZNvib`
 - instance id（parameters = `0x00..0x1f` の 32 バイト）:
-  `29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK`
+  `CiyZMqEdRw88wrBSs8Hvc6UPf7dEoGA1ZzaJq9LwKWR2`
 
 **WASM を再ビルドすると全員の instance id が変わる**（`code_hash` が変わるため）。
 既存のプロフィールは新キーでは読めない。
@@ -101,7 +112,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
   旧キーのプロフィールは新キーでは読めない（未取得扱いになり、署名済み `handle` 表示へ
   フォールバックする）。
 
-## retired（2026-12 cap 統一前のローテーション）
+## retired（ローテーション履歴）
+
+- **Wave 1C 直前（History + presence 統合版）**:
+  - code hash (hex): `6f92e6dd5bfdc8e4b440218f116b04309ce4db9553840306fbe3412b1f3ca591`
+  - code hash (base58): `8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU`
+  - 例: parameters = `0x00..0x1f` → `29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK`、
+    SEED_A (`[0x11; 32]`) → `DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud`
 
 旧世代（decompressed cap 512 MiB 時代）:
 - code hash (hex): `9a4113cce58426552452bf7e6b9e76a48fb7733b23a3bd778665c443328e845e`
@@ -109,4 +126,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib freenet_node
 - 例: parameters = `0x00..0x1f` → `Cz5t5Pt4BnAaCtBRSoEMc35NJ2xYxtmZi6aZ6Xb2kTTC`、
   SEED_A の identity → `GU5MujsfWHc7DWJMTsfKAta5qKYQ2JRqzAQSkjKJKgwK`
 
-`src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に同じ値を列挙している（自動移行なし）。
+旧々世代（512 MiB cap 時代）は `src-tauri` の `RETIRED_NON_TIMELINE_CONTRACT_IDS` に
+列挙済み（自動移行なし）。**Wave 1C の retired エントリ（旧 History + presence 統合版）
+はこの時点では `src-tauri` の同リストへ未同期**であり、Wave 2 でリスト同期と
+旧プロフィールの自動移行（旧契約の読み出し → 新契約へ再公開）を配線予定。

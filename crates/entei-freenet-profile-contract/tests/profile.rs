@@ -5,13 +5,15 @@
 //! need a WASM runtime.
 
 use entei_freenet_profile_contract::{
-    base58_decode, base58_encode, base64_decode, base64_encode, hex_encode, history_extends,
-    history_is_valid, identity_id_for_keys, profile_instance_id, profile_is_valid,
-    encode_state, parse_profile, profile_signing_payload, profile_signing_payload_len,
-    profile_signing_payload_with_history, profile_state_payload,
-    EnteiProfileContract, ProfileState, AUTHOR_DOMAIN, COMPRESSED_MAGIC, MAX_AVATAR_B64_BYTES,
-    MAX_AVATAR_BYTES, MAX_BIO_BYTES, MAX_DECOMPRESSED_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_HANDLE_BYTES, MAX_STATE_BYTES, PARAMETERS_LEN, PROFILE_DOMAIN, REQUIRED_ALGS,
+    base58_decode, base58_encode, base64_decode, base64_encode, decode_and_validate_avatar,
+    decode_and_validate_profile_state, encode_state, hex_encode, history_extends,
+    history_is_valid, identity_id_for_keys, parse_profile, profile_fields_are_valid,
+    profile_instance_id, profile_is_valid, profile_signing_payload, profile_signing_payload_len,
+    profile_signing_payload_with_history, profile_state_payload, EnteiProfileContract,
+    ProfileState, ALLOWED_AVATAR_MIMES, AUTHOR_DOMAIN, COMPRESSED_MAGIC, MAX_AVATAR_B64_BYTES,
+    MAX_AVATAR_BYTES, MAX_AVATAR_MIME_BYTES, MAX_BIO_BYTES, MAX_DECOMPRESSED_BYTES,
+    MAX_DISPLAY_NAME_BYTES, MAX_HANDLE_BYTES, MAX_STATE_BYTES, PARAMETERS_LEN, PROFILE_DOMAIN,
+    REQUIRED_ALGS,
 };
 use freenet_crypto::{key_set_id, SigningKeySet};
 use freenet_stdlib::prelude::{
@@ -274,7 +276,7 @@ fn a_strictly_newer_version_replaces_the_state() {
 }
 
 #[test]
-fn an_equal_version_is_rejected() {
+fn an_equal_version_with_different_content_is_rejected() {
     let current = profile(SEED_A, 2);
     // Same version, different body: a fork must not race the real record.
     let fork = sign_with(SEED_A, unsigned(SEED_A, 2, "Impostor"));
@@ -284,13 +286,30 @@ fn an_equal_version_is_rejected() {
         vec![delta_of(&fork)]
     )
     .is_err());
-    // Same version, same body: still refused (see the monotonicity contract).
-    assert!(update(
+}
+
+#[test]
+fn an_equal_version_with_identical_content_is_an_idempotent_noop() {
+    let current = profile(SEED_A, 2);
+    // Same version, same body: accepted as a no-op, converging on EB1.
+    let out = update(
         Some(&current),
         &params_of(SEED_A),
-        vec![delta_of(&current)]
+        vec![delta_of(&current)],
     )
-    .is_err());
+    .expect("re-sending the exact same state must be an accepted no-op");
+    let parsed: ProfileState = decode_state(&out);
+    assert_eq!(parsed, current);
+    assert!(out.starts_with(COMPRESSED_MAGIC));
+
+    // Once canonical EB1 is stored, a repeat is a byte-level no-op too.
+    let again = EnteiProfileContract::update_state(
+        parameters(&params_of(SEED_A)),
+        State::from(out.clone()),
+        vec![delta_of(&current)],
+    )
+    .expect("repeating the same state on canonical EB1 must succeed");
+    assert_eq!(again.new_state.expect("state present").as_ref(), out.as_slice());
 }
 
 #[test]
@@ -524,6 +543,146 @@ fn an_empty_avatar_shares_the_null_encoding_but_is_still_rejected() {
     let mut empty = unsigned(SEED_A, 1, "Yosia");
     empty.avatar = Some(String::new());
     assert!(!profile_is_valid(&sign_with(SEED_A, empty), &params_of(SEED_A)));
+    assert!(decode_and_validate_avatar(Some(""), "").is_err());
+    assert!(decode_and_validate_avatar(Some(""), "image/webp").is_err());
+}
+
+#[test]
+fn avatar_mime_rules_are_strict_and_fail_closed() {
+    let params = params_of(SEED_A);
+    let tiny_b64 = base64_encode(&[0x42u8; 16]);
+
+    // Every allowed MIME accepts a valid avatar and decodes to the same bytes.
+    for mime in ALLOWED_AVATAR_MIMES {
+        let mut state = unsigned(SEED_A, 1, "Yosia");
+        state.avatar = Some(tiny_b64.clone());
+        state.avatar_mime = (*mime).to_string();
+        let state = sign_with(SEED_A, state);
+        assert!(profile_is_valid(&state, &params), "mime {mime} must be valid");
+        assert_eq!(
+            decode_and_validate_avatar(Some(&tiny_b64), mime).ok().flatten(),
+            Some(vec![0x42u8; 16])
+        );
+    }
+    assert_eq!(
+        ALLOWED_AVATAR_MIMES,
+        &["image/webp", "image/png", "image/jpeg"][..]
+    );
+
+    // No avatar + non-empty MIME is a contradiction.
+    for mime in ["image/webp", "image/png", "text/plain", " "] {
+        let mut state = unsigned(SEED_A, 1, "Yosia");
+        state.avatar = None;
+        state.avatar_mime = mime.to_string();
+        assert!(!profile_fields_are_valid(&state, &params));
+        assert!(!profile_is_valid(&sign_with(SEED_A, state), &params));
+        assert!(decode_and_validate_avatar(None, mime).is_err());
+    }
+    assert!(decode_and_validate_avatar(None, "").expect("no avatar is valid").is_none());
+
+    // Avatar present with a disallowed / empty / differently-cased MIME.
+    for mime in ["", "image/gif", "image/svg+xml", "IMAGE/WEBP", "image/webp ", "text/html"] {
+        let mut state = unsigned(SEED_A, 1, "Yosia");
+        state.avatar = Some(tiny_b64.clone());
+        state.avatar_mime = mime.to_string();
+        assert!(
+            !profile_is_valid(&sign_with(SEED_A, state), &params),
+            "mime {mime:?} must be rejected"
+        );
+    }
+
+    // An over-long MIME string is rejected even before the allowlist.
+    let mut long_mime = unsigned(SEED_A, 1, "Yosia");
+    long_mime.avatar = Some(tiny_b64.clone());
+    long_mime.avatar_mime = "i".repeat(MAX_AVATAR_MIME_BYTES + 1);
+    assert!(!profile_is_valid(&long_mime, &params));
+
+    // Non-canonical base64 and 64 KiB + 1 must both be rejected fail-closed.
+    let mut bad_b64 = unsigned(SEED_A, 1, "Yosia");
+    bad_b64.avatar = Some("not base64!!".to_string());
+    bad_b64.avatar_mime = "image/png".to_string();
+    assert!(!profile_is_valid(&bad_b64, &params));
+
+    let over = base64_encode(&vec![0x42u8; MAX_AVATAR_BYTES + 1]);
+    let mut over_state = unsigned(SEED_A, 1, "Yosia");
+    over_state.avatar = Some(over.clone());
+    over_state.avatar_mime = "image/png".to_string();
+    assert!(!profile_is_valid(&over_state, &params));
+    assert!(decode_and_validate_avatar(Some(&over), "image/png").is_err());
+
+    // Base64 text longer than MAX_AVATAR_B64_BYTES is refused before decoding.
+    let too_long_text = base64_encode(&vec![0x42u8; MAX_AVATAR_BYTES + 3]);
+    assert!(too_long_text.len() > MAX_AVATAR_B64_BYTES);
+    assert!(decode_and_validate_avatar(Some(&too_long_text), "image/png").is_err());
+}
+
+#[test]
+fn decode_and_validate_profile_state_is_the_single_validated_entry_point() {
+    let params = params_of(SEED_A);
+
+    // Empty / null mean "not published yet", never an error.
+    assert!(decode_and_validate_profile_state(&[], &params)
+        .expect("empty state is valid")
+        .is_none());
+    assert!(decode_and_validate_profile_state(b"null", &params)
+        .expect("null state is valid")
+        .is_none());
+
+    // A valid EB1 state round-trips with its avatar decoded.
+    let mut state = unsigned(SEED_A, 3, "Yosia");
+    state.avatar = Some(base64_encode(&[0x7bu8; 32]));
+    state.avatar_mime = "image/jpeg".to_string();
+    let state = sign_with(SEED_A, state);
+    let stored = encode_state(&state).expect("encode");
+    let decoded = decode_and_validate_profile_state(&stored, &params)
+        .expect("valid state must decode")
+        .expect("state must be present");
+    assert_eq!(decoded.state, state);
+    assert_eq!(decoded.avatar_bytes, Some(vec![0x7bu8; 32]));
+
+    // Wrong parameters (foreign identity) is refused.
+    assert!(decode_and_validate_profile_state(&stored, &params_of(SEED_B)).is_err());
+    // Wrong parameter length is refused (both shorter and longer than 32B).
+    assert!(decode_and_validate_profile_state(&stored, &params[..PARAMETERS_LEN - 1]).is_err());
+    let mut too_long_params = params.clone();
+    too_long_params.push(0);
+    assert_eq!(too_long_params.len(), PARAMETERS_LEN + 1);
+    assert!(decode_and_validate_profile_state(&stored, &too_long_params).is_err());
+    // Tampered bytes are refused.
+    let mut tampered = state.clone();
+    tampered.bio = "tampered".to_string();
+    assert!(decode_and_validate_profile_state(
+        &serde_json::to_vec(&tampered).unwrap(),
+        &params
+    )
+    .is_err());
+    // Malformed bytes are refused.
+    assert!(decode_and_validate_profile_state(b"not a state", &params).is_err());
+
+    // Exactly 64 KiB is accepted and decoded; 64 KiB + 1 is refused.
+    let at_cap_bytes = vec![0x5au8; MAX_AVATAR_BYTES];
+    let mut at_cap = unsigned(SEED_A, 4, "Yosia");
+    at_cap.avatar = Some(base64_encode(&at_cap_bytes));
+    at_cap.avatar_mime = "image/png".to_string();
+    let at_cap = sign_with(SEED_A, at_cap);
+    let decoded = decode_and_validate_profile_state(
+        &encode_state(&at_cap).expect("encode"),
+        &params,
+    )
+    .expect("exactly 64 KiB avatar must decode")
+    .expect("state present");
+    assert_eq!(decoded.state, at_cap);
+    assert_eq!(decoded.avatar_bytes, Some(at_cap_bytes));
+
+    let mut over = unsigned(SEED_A, 4, "Yosia");
+    over.avatar = Some(base64_encode(&vec![0x5au8; MAX_AVATAR_BYTES + 1]));
+    over.avatar_mime = "image/png".to_string();
+    let over = sign_with(SEED_A, over);
+    assert!(decode_and_validate_profile_state(
+        &encode_state(&over).expect("encode"),
+        &params
+    )
+    .is_err());
 }
 
 /* ------------------------------------------------------------------------ */
@@ -564,19 +723,15 @@ fn signed_history_is_valid_and_tampering_it_is_invalid() {
 }
 
 #[test]
-fn history_is_append_only_across_updates() {
+fn history_is_append_only_within_a_state_and_never_blocks_newer_updates() {
     let params = params_of(SEED_A);
     let first = with_history(SEED_A, 1, vec![hex_id(1), hex_id(2)]);
     update(None, &params, vec![delta_of(&first)]).expect("first publish accepted");
 
     // Appending a new id with a strictly newer version is accepted.
     let second = with_history(SEED_A, 2, vec![hex_id(1), hex_id(2), hex_id(3)]);
-    let out = update(
-        Some(&first),
-        &params,
-        vec![delta_of(&second)],
-    )
-    .expect("append must be accepted");
+    let out = update(Some(&first), &params, vec![delta_of(&second)])
+        .expect("append must be accepted");
     let parsed: ProfileState = decode_state(&out);
     assert_eq!(parsed.history, second.history);
 
@@ -590,19 +745,52 @@ fn history_is_append_only_across_updates() {
     assert_eq!(parsed.display_name, "Yosia Renamed");
     assert_eq!(parsed.history, second.history);
 
-    // Dropping an entry fails closed (it is never pruned silently).
+    // Dropping entries or reordering/rewriting them is ACCEPTED in a newer,
+    // validly signed version: history must never permanently lock a profile.
     let shrunk = with_history(SEED_A, 4, vec![hex_id(1), hex_id(2)]);
-    assert!(update(Some(&second), &params, vec![delta_of(&shrunk)]).is_err());
+    let out = update(Some(&second), &params, vec![delta_of(&shrunk)])
+        .expect("a shorter history in a newer signed version must be accepted");
+    assert_eq!(decode_state(&out).history, shrunk.history);
 
-    // Reordering or rewriting old entries is rejected.
-    let reordered = with_history(SEED_A, 4, vec![hex_id(2), hex_id(1), hex_id(3)]);
-    assert!(update(Some(&second), &params, vec![delta_of(&reordered)]).is_err());
-    let rewritten = with_history(SEED_A, 4, vec![hex_id(1), hex_id(9), hex_id(3)]);
-    assert!(update(Some(&second), &params, vec![delta_of(&rewritten)]).is_err());
+    let reordered = with_history(SEED_A, 5, vec![hex_id(2), hex_id(1), hex_id(3)]);
+    update(Some(&shrunk), &params, vec![delta_of(&reordered)])
+        .expect("reordering history in a newer signed version must be accepted");
+
+    // The legacy prefix predicate still reports the narrower fact.
     assert!(!history_extends(
         &[hex_id(1), hex_id(2), hex_id(3)],
         &[hex_id(1), hex_id(2)]
     ));
+}
+
+#[test]
+fn an_empty_or_shrinking_history_never_permanently_locks_updates() {
+    let params = params_of(SEED_A);
+
+    // Existing state carries history ["a", "b"]...
+    let with_h = with_history(SEED_A, 1, vec!["a".to_string(), "b".to_string()]);
+    update(None, &params, vec![delta_of(&with_h)]).expect("first publish accepted");
+
+    // ...and a newer signed state with history [] is accepted, not rejected.
+    let cleared = sign_with(SEED_A, {
+        let mut s = unsigned(SEED_A, 2, "Yosia");
+        s.history = Vec::new();
+        s
+    });
+    let out = update(Some(&with_h), &params, vec![delta_of(&cleared)])
+        .expect("an empty history in a newer version must be accepted");
+    let parsed = decode_state(&out);
+    assert_eq!(parsed.version, 2);
+    assert!(parsed.history.is_empty());
+
+    // Growing history again is equally accepted, and repeated updates keep
+    // flowing indefinitely.
+    let mut next = with_history(SEED_A, 3, vec![hex_id(7)]);
+    next.display_name = "Again".to_string();
+    let next = sign_with(SEED_A, next);
+    let out = update(Some(&parsed), &params, vec![delta_of(&next)])
+        .expect("a later update after an empty-history version must be accepted");
+    assert_eq!(decode_state(&out).history, vec![hex_id(7)]);
 }
 
 #[test]
@@ -800,19 +988,19 @@ fn the_wasm_artifact_derives_the_documented_instance_id_for_the_test_author() {
     let code_hash = CodeHash::from_code(bytes);
     assert_eq!(
         hex_encode(&code_hash[..]),
-        "6f92e6dd5bfdc8e4b440218f116b04309ce4db9553840306fbe3412b1f3ca591"
+        "0a620937cecafb0ff7c3cfd344d30a5432b5068e878c19614ea065ae30e4b821"
     );
     assert_eq!(
         base58_encode(&code_hash[..]),
-        "8WYBAF7sqnj3UxoL6uhd1UBPVVWH12WLcFJKAVUUGqLU"
+        "hXnGfoLPtZrThBgGURWatVFGz7Xpahpjk11J3Xv1Q96"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &params_of(SEED_A)),
-        "DpDv8WSNrLWD4kKRmZKnmPt5ZThtEmMQ53sGbZhP5bud"
+        "GqhfSvU74g8cgEXkEV9jyYbtPtK8BptPoeFpS4HZNvib"
     );
     assert_eq!(
         profile_instance_id(&code_hash[..], &(0u8..32).collect::<Vec<u8>>()),
-        "29W7r7aRM3yc5UvSNDQkSUZaJ8H6FMVdWDkAacPyMLfK"
+        "CiyZMqEdRw88wrBSs8Hvc6UPf7dEoGA1ZzaJq9LwKWR2"
     );
 }
 

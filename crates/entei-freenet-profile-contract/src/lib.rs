@@ -43,12 +43,15 @@
 //! ## Presence and History
 //!
 //! `updated_at` doubles as the identity's last-activity time (presence): there
-//! is no separate presence contract for this flow. `history` is the
-//! append-only list of record ids (posts, likes, comments) owned by this
-//! identity — it grows only, duplicates are rejected, and the ONLY size bound
-//! is the whole-state byte cap [`MAX_STATE_BYTES`] (no entry-count cap); an
-//! over-cap update fails closed instead of pruning. Both fields are
-//! `#[serde(default)]` so a record written before they existed still decodes.
+//! is no separate presence contract for this flow. `history` is the list of
+//! record ids (posts, likes, comments) owned by this identity — each state's
+//! own `history` must contain no empty entries and no duplicates, and the ONLY
+//! size bound is the whole-state byte cap [`MAX_STATE_BYTES`] (no entry-count
+//! cap); an over-cap update fails closed instead of pruning. `history` is
+//! NOT required to extend the previous state's history: a newer signed state
+//! may shrink it or clear it, so a failed GET or an empty history can never
+//! lock a profile out of future updates. Both fields are `#[serde(default)]`
+//! so a record written before they existed still decodes.
 //!
 //! ## Signing
 //!
@@ -59,9 +62,15 @@
 //!
 //! ## Updates
 //!
-//! Single-writer last-write-wins with a **strictly increasing** `version`. A
-//! replayed older state is rejected by the monotonicity check, so a network
-//! observer cannot roll a profile back to a name its owner has already changed.
+//! Single-writer last-write-wins by `version`:
+//! - a lower version is a replay and rejected;
+//! - an equal version with identical content is an idempotent no-op (accepted
+//!   and canonicalised to EB1);
+//! - an equal version with different content is a fork and rejected;
+//! - a strictly higher version is accepted.
+//!
+//! So a network observer cannot roll a profile back to a name its owner has
+//! already changed, while retries converge without churn.
 
 use freenet_crypto::{key_set_id, AlgId, SignatureSet, VerifyingKeySet};
 use freenet_stdlib::prelude::*;
@@ -102,10 +111,14 @@ pub const MAX_AVATAR_BYTES: usize = 64 * 1024;
 /// Upper bound on the base64 TEXT of an avatar: `4 * ceil(65536 / 3)`. Checked
 /// before decoding so a hostile peer cannot make a replica allocate for a
 /// megabyte string that would be rejected anyway.
-pub const MAX_AVATAR_B64_BYTES: usize = (MAX_AVATAR_BYTES + 2) / 3 * 4;
+pub const MAX_AVATAR_B64_BYTES: usize = MAX_AVATAR_BYTES.div_ceil(3) * 4;
 
 /// Upper bound on `avatar_mime` (e.g. `image/webp`), in UTF-8 bytes.
 pub const MAX_AVATAR_MIME_BYTES: usize = 64;
+
+/// The ONLY MIME types an avatar may carry. Anything else (including an empty
+/// string or different casing) is rejected fail-closed.
+pub const ALLOWED_AVATAR_MIMES: &[&str] = &["image/webp", "image/png", "image/jpeg"];
 
 /// Upper bound on the hex-encoded verifying-key set (`pubkey`), in bytes.
 pub const MAX_PUBKEY_HEX_BYTES: usize = 128;
@@ -148,8 +161,7 @@ impl std::io::Write for SizeLimiter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.len = self.len.saturating_add(buf.len());
         if self.len > MAX_DECOMPRESSED_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "state exceeds MAX_DECOMPRESSED_BYTES",
             ));
         }
@@ -197,7 +209,8 @@ pub fn profile_signing_payload_len(
 /// One identity's profile, exactly as it travels over the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ProfileState {
-    /// Monotonic revision: an update is accepted only if this STRICTLY increases.
+    /// Monotonic revision: lower is rejected, equal requires identical content
+    /// (idempotent no-op), fatal forks are rejected, higher is accepted.
     pub version: u64,
     /// Signed display handle (`@yosia`), at most [`MAX_HANDLE_BYTES`] bytes.
     pub handle: String,
@@ -213,9 +226,10 @@ pub struct ProfileState {
     /// Also the identity's last-activity time (presence).
     #[serde(default)]
     pub updated_at: u64,
-    /// Append-only History of record ids (posts, likes, comments). No
-    /// duplicates; updates may only append. Bounded only by the whole-state
-    /// byte cap [`MAX_STATE_BYTES`] (no entry-count cap).
+    /// History of record ids (posts, likes, comments). No empty entries and
+    /// no duplicates WITHIN this state; a newer version may shrink or clear it
+    /// freely (there is no cross-version extension requirement). Bounded only
+    /// by the whole-state byte cap [`MAX_STATE_BYTES`] (no entry-count cap).
     #[serde(default)]
     pub history: Vec<String>,
     /// Hex of `VerifyingKeySet::to_bytes()` (canonical encoding).
@@ -324,7 +338,7 @@ const BASE64_ALPHABET: &[u8; 64] =
 /// Base64 (standard alphabet) encode. Self-contained for the same reason as
 /// [`base58_encode`]: no new dependency in the contract graph.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -435,6 +449,7 @@ pub fn profile_signing_payload(
 /// before History existed still verifies; a non-empty history appends
 /// `u32be count || each len-prefixed id`, which cannot collide with the empty
 /// suffix because the old payload has a fixed length.
+#[allow(clippy::too_many_arguments)]
 pub fn profile_signing_payload_with_history(
     handle: &str,
     display_name: &str,
@@ -507,6 +522,11 @@ pub fn history_is_valid(history: &[String]) -> bool {
 /// True when `candidate` only appends to `current` (same prefix, no removals
 /// or reordering).
 ///
+/// Legacy helper kept for callers that still want the prefix predicate; the
+/// contract's `update_state` NO LONGER uses it. Enforcing it permanently
+/// locked a profile whenever a GET failed or a history came back empty, so
+/// updates are now gated only on version + a valid signature.
+///
 /// Precondition: `candidate` has already passed [`history_is_valid`] (which
 /// rejects duplicates), so the appended tail cannot repeat an old id either.
 /// The prefix comparison alone is not a full History validation.
@@ -520,6 +540,49 @@ pub fn identity_id_for_keys(keys: &VerifyingKeySet) -> Option<[u8; 32]> {
     key_set_id(AUTHOR_DOMAIN, keys).ok()
 }
 
+/// Validate and decode a profile's avatar pair with the exact rules the
+/// contract enforces:
+///
+/// - `None` (no avatar) requires `avatar_mime` to be empty (`""`); any MIME
+///   with no avatar is a contradiction and fails closed.
+/// - `Some("")` is NOT "no avatar" — an empty string is invalid.
+/// - `Some(b64)` requires an `avatar_mime` in [`ALLOWED_AVATAR_MIMES`],
+///   base64 text within [`MAX_AVATAR_B64_BYTES`], strict canonical base64
+///   decoding, and decoded bytes of 1..=[`MAX_AVATAR_BYTES`] (64 KiB cap).
+///
+/// Returns the decoded avatar bytes (`None` when there is no avatar), so a
+/// caller (e.g. `src-tauri`) never has to re-implement these rules.
+pub fn decode_and_validate_avatar(
+    avatar: Option<&str>,
+    avatar_mime: &str,
+) -> Result<Option<Vec<u8>>, ContractError> {
+    if avatar_mime.len() > MAX_AVATAR_MIME_BYTES {
+        return Err(ContractError::InvalidState);
+    }
+    match avatar {
+        None => {
+            if !avatar_mime.is_empty() {
+                return Err(ContractError::InvalidState);
+            }
+            Ok(None)
+        }
+        Some("") => Err(ContractError::InvalidState),
+        Some(text) => {
+            if !ALLOWED_AVATAR_MIMES.contains(&avatar_mime) {
+                return Err(ContractError::InvalidState);
+            }
+            if text.len() > MAX_AVATAR_B64_BYTES {
+                return Err(ContractError::InvalidState);
+            }
+            let bytes = base64_decode(text).ok_or(ContractError::InvalidState)?;
+            if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+                return Err(ContractError::InvalidState);
+            }
+            Ok(Some(bytes))
+        }
+    }
+}
+
 /// The structural checks and the pubkey→parameters binding, WITHOUT the
 /// signature: caps (1, 2), `pubkey` decodes canonically, and its identity id
 /// equals `parameters` (3).
@@ -528,73 +591,59 @@ pub fn identity_id_for_keys(keys: &VerifyingKeySet) -> Option<[u8; 32]> {
 /// foreign record BEFORE it spends a signature on it — the same caps, one
 /// implementation, no second copy of the limits in `src-tauri`.
 pub fn profile_fields_are_valid(state: &ProfileState, parameters: &[u8]) -> bool {
+    profile_fields_and_avatar(state, parameters).is_ok()
+}
+
+/// One-pass implementation of [`profile_fields_are_valid`]: runs checks 1-3
+/// and returns the DECODED avatar bytes (so callers that need both the validity
+/// verdict and the avatar never decode it twice). Every failure maps to
+/// `ContractError::InvalidState` — the boolean wrapper only checks `.is_ok()`.
+fn profile_fields_and_avatar(
+    state: &ProfileState,
+    parameters: &[u8],
+) -> Result<Option<Vec<u8>>, ContractError> {
     // 1/2 — cheap structural checks first.
     if state.version == 0 {
-        return false;
+        return Err(ContractError::InvalidState);
     }
     if state.handle.trim().is_empty() || state.handle.len() > MAX_HANDLE_BYTES {
-        return false;
+        return Err(ContractError::InvalidState);
     }
     if state.display_name.len() > MAX_DISPLAY_NAME_BYTES || state.bio.len() > MAX_BIO_BYTES {
-        return false;
+        return Err(ContractError::InvalidState);
     }
-    if state.avatar_mime.len() > MAX_AVATAR_MIME_BYTES {
-        return false;
-    }
-    if let Some(avatar) = state.avatar.as_deref() {
-        if avatar.len() > MAX_AVATAR_B64_BYTES {
-            return false;
-        }
-        let Some(bytes) = base64_decode(avatar) else {
-            return false;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
-            return false;
-        }
-    }
+    // Avatar + MIME contract: None requires empty mime, Some("") is invalid,
+    // Some(b64) requires an allowed MIME and <= 64 KiB decoded bytes.
+    let avatar_bytes = decode_and_validate_avatar(state.avatar.as_deref(), &state.avatar_mime)?;
     if state.pubkey.is_empty() || state.pubkey.len() > MAX_PUBKEY_HEX_BYTES {
-        return false;
+        return Err(ContractError::InvalidState);
     }
     if state.sig.len() > MAX_SIG_HEX_BYTES {
-        return false;
+        return Err(ContractError::InvalidState);
     }
     if !history_is_valid(&state.history) {
-        return false;
+        return Err(ContractError::InvalidState);
     }
     // Whole-state byte budget (fail-closed, allocation-free probe): History
     // grows only up to this.
     if !state_size_is_valid(state) {
-        return false;
+        return Err(ContractError::InvalidState);
     }
     // 3 — pubkey decodes canonically and belongs to these parameters.
-    let Some(pubkey_bytes) = hex_decode(&state.pubkey) else {
-        return false;
-    };
-    let Ok(keys) = VerifyingKeySet::from_bytes(&pubkey_bytes) else {
-        return false;
-    };
+    let pubkey_bytes = hex_decode(&state.pubkey).ok_or(ContractError::InvalidState)?;
+    let keys = VerifyingKeySet::from_bytes(&pubkey_bytes).map_err(|_| ContractError::InvalidState)?;
     if hex_encode(&keys.to_bytes()) != state.pubkey {
-        return false;
+        return Err(ContractError::InvalidState);
     }
-    match identity_id_for_keys(&keys) {
-        Some(id) if &id[..] == parameters => true,
-        _ => false,
+    if !matches!(identity_id_for_keys(&keys), Some(id) if &id[..] == parameters) {
+        return Err(ContractError::InvalidState);
     }
+    Ok(avatar_bytes)
 }
 
-/// A state is well-formed and authentic iff [`profile_fields_are_valid`] holds
-/// and the signature verifies (4): `sig` decodes as a canonical `SignatureSet`
-/// and `verify_exact(REQUIRED_ALGS, PROFILE_DOMAIN, payload, sigs)` passes.
-///
-/// The cheap checks run first so a hostile peer cannot make a replica spend
-/// Ed25519 time on a malformed record.
-pub fn profile_is_valid(state: &ProfileState, parameters: &[u8]) -> bool {
-    // 1-3 — structural caps, History, size budget, pubkey→parameters binding.
-    if !profile_fields_are_valid(state, parameters) {
-        return false;
-    }
-    // 4 — signature decodes canonically and verifies exactly. All cheap checks
-    // ran first so no Ed25519 time is spent on a malformed record.
+/// Signature check (4) for a state that already passed the structural checks:
+/// `sig` decodes as a canonical `SignatureSet` and `verify_exact` passes.
+fn profile_signature_is_valid(state: &ProfileState) -> bool {
     if state.sig.is_empty() {
         return false;
     }
@@ -619,6 +668,22 @@ pub fn profile_is_valid(state: &ProfileState, parameters: &[u8]) -> bool {
         &sigs,
     )
     .is_ok()
+}
+
+/// A state is well-formed and authentic iff [`profile_fields_are_valid`] holds
+/// and the signature verifies (4): `sig` decodes as a canonical `SignatureSet`
+/// and `verify_exact(REQUIRED_ALGS, PROFILE_DOMAIN, payload, sigs)` passes.
+///
+/// The cheap checks run first so a hostile peer cannot make a replica spend
+/// Ed25519 time on a malformed record.
+pub fn profile_is_valid(state: &ProfileState, parameters: &[u8]) -> bool {
+    // 1-3 — structural caps, History, size budget, pubkey→parameters binding.
+    if profile_fields_and_avatar(state, parameters).is_err() {
+        return false;
+    }
+    // 4 — signature decodes canonically and verifies exactly. All cheap checks
+    // ran first so no Ed25519 time is spent on a malformed record.
+    profile_signature_is_valid(state)
 }
 
 /// The contract instance id for a set of parameters:
@@ -702,10 +767,12 @@ pub fn encode_state(state: &ProfileState) -> Result<Vec<u8>, ContractError> {
     if json.len() > MAX_DECOMPRESSED_BYTES {
         return Err(ContractError::InvalidState);
     }
-    let mut params = brotli::enc::BrotliEncoderParams::default();
-    params.quality = COMPRESSION_QUALITY as i32;
-    params.lgwin = COMPRESSION_LGWIN as i32;
-    params.size_hint = json.len();
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: COMPRESSION_QUALITY as i32,
+        lgwin: COMPRESSION_LGWIN as i32,
+        size_hint: json.len(),
+        ..Default::default()
+    };
     let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + json.len() / 2 + 64);
     out.extend_from_slice(COMPRESSED_MAGIC);
     let mut reader: &[u8] = &json;
@@ -728,6 +795,48 @@ pub fn parse_profile(bytes: &[u8]) -> Result<Option<ProfileState>, ContractError
     let parsed: Option<ProfileState> =
         serde_json::from_slice(&json).map_err(|e| ContractError::Deser(e.to_string()))?;
     Ok(parsed)
+}
+
+/// A profile decoded from stored state bytes and validated with the contract's
+/// own rules (including the signature and pubkey→parameters binding), with the
+/// avatar already base64-decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedProfile {
+    /// The validated profile state.
+    pub state: ProfileState,
+    /// The decoded avatar bytes (`None` when the profile has no avatar).
+    pub avatar_bytes: Option<Vec<u8>>,
+}
+
+/// Decode stored profile state bytes (`b"EB1"` + brotli JSON, legacy JSON, or
+/// empty/`null` for "not published yet") and validate them with EXACTLY the
+/// rules the contract enforces ([`profile_is_valid`]), returning the state
+/// plus the decoded avatar bytes.
+///
+/// `Ok(None)` means the instance has never been published to (`[]` or `null`);
+/// `Err` means the bytes are malformed or the record is invalid/forged/foreign.
+/// This is the one entry point `src-tauri` and tests should use so no second
+/// copy of the caps or avatar rules can drift from the contract.
+pub fn decode_and_validate_profile_state(
+    bytes: &[u8],
+    parameters: &[u8],
+) -> Result<Option<ValidatedProfile>, ContractError> {
+    if parameters.len() != PARAMETERS_LEN {
+        return Err(ContractError::InvalidState);
+    }
+    let Some(state) = parse_profile(bytes)? else {
+        return Ok(None);
+    };
+    // Single pass: checks 1-3 validate AND decode the avatar once, then the
+    // signature check runs. Same conditions and order as `profile_is_valid`.
+    let avatar_bytes = profile_fields_and_avatar(&state, parameters)?;
+    if !profile_signature_is_valid(&state) {
+        return Err(ContractError::InvalidState);
+    }
+    Ok(Some(ValidatedProfile {
+        state,
+        avatar_bytes,
+    }))
 }
 
 /// Decode an incoming update payload: a single profile object (the normal
@@ -818,19 +927,28 @@ impl ContractInterface for EnteiProfileContract {
                     if !profile_is_valid(&candidate, parameters) {
                         return Err(ContractError::InvalidDelta);
                     }
-                    // Single-writer last-write-wins with a STRICT increase. An
-                    // equal version is refused as well as a lower one: accepting
-                    // an equal version would let a forked record with the same
-                    // number race the real one, and a replay of an older record
-                    // (the attack this rule exists for) is exactly a lower one.
+                    // Single-writer last-write-wins:
+                    // - lower version: replay, rejected;
+                    // - equal version + identical content: idempotent no-op,
+                    //   accepted (so retries converge without churn);
+                    // - equal version + different content: fork, rejected;
+                    // - strictly higher version: accepted.
+                    // History is NEVER compared across versions: requiring an
+                    // extension permanently locked profiles after a single
+                    // failed GET or empty history.
                     match next.as_ref() {
-                        Some(best) if candidate.version <= best.version => {
+                        Some(best) if candidate.version < best.version => {
                             return Err(ContractError::InvalidDelta)
                         }
-                        Some(best) if !history_extends(&best.history, &candidate.history) => {
-                            return Err(ContractError::InvalidDelta)
+                        Some(best) if candidate.version == best.version => {
+                            if candidate != *best {
+                                // Same version, different body: a fork.
+                                return Err(ContractError::InvalidDelta);
+                            }
+                            // Same version, same content: idempotent no-op.
                         }
-                        _ => next = Some(candidate),
+                        Some(_) => next = Some(candidate),
+                        None => next = Some(candidate),
                     }
                 }
             }
