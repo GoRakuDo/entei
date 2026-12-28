@@ -7,16 +7,20 @@ import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
   ContractKey,
+  DeltaUpdate,
+  UpdateData,
+  UpdateDataType,
   type ResponseHandler,
   type GetRequest,
   type SubscribeRequest,
   type UpdateRequest,
   type DisconnectRequest,
-  type UpdateData,
 } from '@freenetorg/freenet-stdlib';
 import {
   FREENET_PENDING_PUBLISHES_KEY,
   FREENET_PENDING_PUBLISHES_QUARANTINE_KEY,
+  FREENET_TIMELINE_CURRENT_BOARD_CODE_HASH,
+  FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH,
   FREENET_TIMELINE_DEFAULT_RECENT_DAYS,
   FREENET_TIMELINE_MAX_STATE_BYTES,
   FreenetTimelineClient,
@@ -30,6 +34,7 @@ import {
   freenetReconnectDelay,
   freenetErrorReason,
   initialChunkLabel,
+  isChunkCapError,
   isValidChunkLabel,
   isValidDayLabel,
   mergeFeedPosts,
@@ -46,6 +51,7 @@ import {
   publishDelete,
   publishTimelineDelete,
   publishTimelineLike,
+  publishTimelinePost,
   publishTimelinePurge,
   freenetPurgeIsAuthorized,
   publishTimelineReply,
@@ -58,6 +64,12 @@ import {
   type FreenetTimelineRecord,
   type TimelineContractResolver,
 } from '@/features/timeline/freenet-timeline';
+import {
+  enqueueTimelineOutbox,
+  listTimelineOutbox,
+  TIMELINE_OUTBOX_FALLBACK_KEY,
+  updateTimelineOutboxState,
+} from '@/features/timeline/timeline-store';
 
 function rustConstant(name: string): number {
   const source = readFileSync(
@@ -79,6 +91,11 @@ function encode(value: unknown): number[] {
   return Array.from(new TextEncoder().encode(JSON.stringify(value)));
 }
 
+function isPublished(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  return (value as { published?: boolean }).published === true;
+}
+
 function record(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelineRecord {
   const kind = over.kind ?? 'post';
   return {
@@ -91,6 +108,10 @@ function record(over: Partial<FreenetTimelineRecord> = {}): FreenetTimelineRecor
     created_at: over.created_at ?? 1_766_100_000_000,
     parent: over.parent ?? null,
     reply_to_copy: over.reply_to_copy ?? null,
+    ...(over.comments_enabled !== undefined
+      ? { comments_enabled: over.comments_enabled }
+      : {}),
+    ...(over.extra !== undefined ? { extra: over.extra } : {}),
     pubkey: over.pubkey ?? PUBKEY,
     sig: over.sig ?? SIG,
   };
@@ -159,16 +180,52 @@ describe('UTC day + chunk label helpers', () => {
 
   it('next chunk label is strictly after the last label', () => {
     const now = Date.UTC(2026, 11, 26, 13, 45, 1, 123);
-    const next = nextChunkLabel('2026-12-26', '2026-12-26 13:45:01.123', now);
-    expect(next).toBe('2026-12-26 13:45:01.124');
-    // Past-day overflow uses that day's date with current time-of-day.
-    const past = nextChunkLabel('2026-12-25', '2026-12-25 23:59:59.999', now);
-    expect(past.startsWith('2026-12-25 ')).toBe(true);
+    // Same-millisecond collision uses the branch suffix `-1`, `-2`, ...
+    expect(nextChunkLabel('2026-12-26', '2026-12-26 13:45:01.123', now)).toBe(
+      '2026-12-26 13:45:01.123-1',
+    );
+    expect(
+      nextChunkLabel('2026-12-26', '2026-12-26 13:45:01.123-1', now),
+    ).toBe('2026-12-26 13:45:01.123-2');
+    // 23:59:59.999 saturation still produces a strictly later branch label.
+    expect(
+      nextChunkLabel(
+        '2026-12-25',
+        '2026-12-25 23:59:59.999',
+        Date.UTC(2026, 11, 26, 0, 0, 0, 0),
+      ),
+    ).toBe('2026-12-25 23:59:59.999-1');
+    expect(
+      nextChunkLabel(
+        '2026-12-25',
+        '2026-12-25 23:59:59.999-2',
+        Date.UTC(2026, 11, 26, 0, 0, 0, 0),
+      ),
+    ).toBe('2026-12-25 23:59:59.999-3');
+    // Branch labels validate strictly like the contract.
+    expect(isValidChunkLabel('2026-12-26 13:45:01.123-1')).toBe(true);
+    expect(isValidChunkLabel('2026-12-26 13:45:01.123-9999')).toBe(true);
+    expect(isValidChunkLabel('2026-12-26 13:45:01.123-0')).toBe(false);
+    expect(isValidChunkLabel('2026-12-26 13:45:01.123-01')).toBe(false);
+    expect(isValidChunkLabel('2026-12-26 13:45:01.123-10000')).toBe(false);
+    // Exhausting the last label of a UTC day fails explicitly (never same value).
+    expect(
+      nextChunkLabel(
+        '2026-12-25',
+        '2026-12-25 23:59:59.999-9999',
+        Date.UTC(2026, 11, 26, 0, 0, 0, 0),
+      ),
+    ).toBeNull();
   });
 
-  it('lists today and previous UTC days newest first', () => {
+  it('lists tomorrow (+1) plus today and previous UTC days newest first', () => {
     const now = Date.UTC(2026, 0, 1, 0, 30, 0);
-    expect(recentUtcDays(now, 3)).toEqual(['2026-01-01', '2025-12-31', '2025-12-30']);
+    expect(recentUtcDays(now, 3)).toEqual([
+      '2026-01-02',
+      '2026-01-01',
+      '2025-12-31',
+      '2025-12-30',
+    ]);
   });
 
   it('guard: top-level posts only allowed on today UTC day', () => {
@@ -737,6 +794,20 @@ function makeHarness(options: {
       events.push(`chunk-put:${label}`);
       return options.putHook?.('chunk', label);
     },
+    appendBoardChunks: async (day, labels) => {
+      events.push(`board-append:${day}`);
+      const current = boards.get(day)?.chunks ?? [];
+      const merged = [...new Set([...current, ...labels])].sort((a, b) => {
+        const ta = a.slice(0, 23);
+        const tb = b.slice(0, 23);
+        if (ta !== tb) return ta < tb ? -1 : 1;
+        const ba = a.includes('-') ? Number(a.slice(a.indexOf('-') + 1)) : 0;
+        const bb = b.includes('-') ? Number(b.slice(b.indexOf('-') + 1)) : 0;
+        return ba - bb;
+      });
+      boards.set(day, { chunks: merged });
+      return true;
+    },
   };
   const updates: Array<{ kind: 'board' | 'chunk'; id: string; payload: unknown }> = [];
   const rejectedOnce = new Set<string>();
@@ -796,7 +867,7 @@ function makeHarness(options: {
         return undefined as never;
       }
       if (options.failCapLabels?.has(target.id)) {
-        throw new Error('InvalidState: max_state_bytes exceeded');
+        throw new Error('InvalidState: CHUNK_CAPACITY_EXCEEDED: max_state_bytes exceeded');
       }
       const current = chunks.get(target.id) ?? [];
       const incoming: FreenetTimelineRecord[] = parsed.records;
@@ -868,17 +939,19 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     const { client, boards, chunks } = makeHarness({ now: NOW });
     await client.connect();
     const rec = record({ id: ID('f'), created_at: NOW });
-    expect(await client.publishRecord(rec)).toBe(true);
+    expect(isPublished(await client.publishRecord(rec))).toBe(true);
     expect(boards.get('2026-12-26')?.chunks).toEqual(['2026-12-26 00:00:00.000']);
     expect(chunks.get('2026-12-26 00:00:00.000')?.map((r) => r.id)).toEqual([ID('f')]);
   });
 
-  it('refuses a top-level post for a past UTC day (not queued)', async () => {
-    const { client, boards } = makeHarness({ now: NOW });
+  it('publishes a top-level post to its created_at day Board (never discarded)', async () => {
+    const { client, boards, chunks } = makeHarness({ now: NOW });
     await client.connect();
-    const rec = record({ id: ID('e'), created_at: Date.UTC(2026, 11, 25, 12, 0, 0) });
-    expect(await client.publishRecord(rec)).toBe(false);
-    expect(boards.size).toBe(0);
+    const past = Date.UTC(2026, 11, 25, 12, 0, 0);
+    const rec = record({ id: ID('e'), created_at: past });
+    expect(isPublished(await client.publishRecord(rec))).toBe(true);
+    expect(boards.get('2026-12-25')?.chunks).toEqual(['2026-12-25 00:00:00.000']);
+    expect(chunks.get('2026-12-25 00:00:00.000')?.map((r) => r.id)).toEqual([ID('e')]);
     expect(client.pendingPublishCount).toBe(0);
   });
 
@@ -888,15 +961,15 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     const { client, chunks } = makeHarness({ now: NOW, boards });
     await client.connect();
     const like = likeRecord({ id: ID('9'), created_at: NOW });
-    expect(await client.publishRecord(like, day)).toBe(true);
+    expect(isPublished(await client.publishRecord(like, day))).toBe(true);
     expect(chunks.get(`${day} 00:00:00.000`)?.map((r) => r.id)).toEqual([ID('9')]);
   });
 
-  it('10 MiB overflow rejection appends a new chunk label (now UTC) to Board and retries', async () => {
+  it('10 MiB overflow rejection re-GETs Board, appends a new branch-safe chunk label and retries', async () => {
     const day = '2026-12-26';
     const first = `${day} 00:00:00.000`;
     const boards = new Map([[day, { chunks: [first] }]]);
-    const { client, chunks, updates } = makeHarness({
+    const { client, chunks, events } = makeHarness({
       now: NOW,
       boards,
       chunks: new Map([[first, []]]),
@@ -904,11 +977,18 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     });
     await client.connect();
     const rec = record({ id: ID('7'), created_at: NOW });
-    expect(await client.publishRecord(rec)).toBe(true);
+    expect(isPublished(await client.publishRecord(rec))).toBe(true);
     const expectedNew = chunkLabelForMs(NOW);
     expect(boards.get(day)?.chunks).toEqual([first, expectedNew]);
     expect(chunks.get(expectedNew)?.map((r) => r.id)).toEqual([ID('7')]);
-    expect(updates.some((u) => u.kind === 'board')).toBe(true);
+    expect(events).toContain(`board-append:${day}`);
+    // Latest Board GET precedes the append command, which precedes the new chunk write.
+    const appendIdx = events.indexOf(`board-append:${day}`);
+    const getBeforeAppend = events.findIndex(
+      (event, index) => index < appendIdx && event.startsWith('board-get:'),
+    );
+    expect(getBeforeAppend).toBeGreaterThan(-1);
+    expect(events.indexOf(`chunk-update:${expectedNew}`)).toBeGreaterThan(appendIdx);
   });
 
   it('awaits Board PUT before any Board update (never updates while PUT pending)', async () => {
@@ -930,13 +1010,13 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     // No Board GET (which would subscribe/read) before the PUT resolved.
     expect(events.some((e) => e.startsWith('board-get'))).toBe(false);
     releasePut(true);
-    expect(await publishing).toBe(true);
-    expect(updates.some((u) => u.kind === 'board')).toBe(true);
+    expect(isPublished(await publishing)).toBe(true);
+    expect(updates.some((u) => u.kind === 'chunk')).toBe(true);
     expect(events.indexOf('board-put:2026-12-26')).toBeLessThan(
       events.indexOf('board-get:2026-12-26'),
     );
     expect(events.indexOf('board-get:2026-12-26')).toBeLessThan(
-      events.indexOf('board-update:2026-12-26'),
+      events.indexOf('board-append:2026-12-26'),
     );
   });
 
@@ -951,7 +1031,7 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     });
     await client.connect();
     const rec = record({ id: ID('9'), created_at: NOW });
-    expect(await client.publishRecord(rec)).toBe(true);
+    expect(isPublished(await client.publishRecord(rec))).toBe(true);
     expect(events).toContain(`chunk-put:${label}`);
     expect(events.indexOf(`chunk-put:${label}`)).toBeLessThan(
       events.indexOf(`chunk-update:${label}`),
@@ -973,7 +1053,9 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     });
     await boardFailed.client.connect();
     expect(
-      await boardFailed.client.publishRecord(record({ id: ID('6'), created_at: NOW })),
+      isPublished(
+        await boardFailed.client.publishRecord(record({ id: ID('6'), created_at: NOW })),
+      ),
     ).toBe(false);
     expect(boardFailed.updates).toHaveLength(0);
 
@@ -986,7 +1068,9 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     });
     await chunkFailed.client.connect();
     expect(
-      await chunkFailed.client.publishRecord(record({ id: ID('5'), created_at: NOW })),
+      isPublished(
+        await chunkFailed.client.publishRecord(record({ id: ID('5'), created_at: NOW })),
+      ),
     ).toBe(false);
     expect(chunkFailed.updates.filter((u) => u.kind === 'chunk')).toHaveLength(0);
   });
@@ -1045,7 +1129,7 @@ describe('FreenetTimelineClient — Board + chunks', () => {
   });
 
   it('write path treats an unhosted Board read error as empty and creates the first chunk', async () => {
-    const { client, boards, updates, events } = makeHarness({
+    const { client, boards, events } = makeHarness({
       now: NOW,
       boardErrorUntilPut: true,
     });
@@ -1053,21 +1137,20 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     const rec = record({ id: ID('3'), created_at: NOW });
     // Read path still reports the error distinctly.
     expect((await client.loadFullStateDetailed()).kind).toBe('error');
-    expect(await client.publishRecord(rec)).toBe(true);
+    expect(isPublished(await client.publishRecord(rec))).toBe(true);
     expect(boards.get('2026-12-26')?.chunks).toEqual(['2026-12-26 00:00:00.000']);
     // The read above happened first; inside the write, PUT precedes its GET,
-    // and that GET precedes the Board update (the later GET is post-update
-    // verification).
+    // and that GET precedes the Board append command.
     const putIdx = events.indexOf('board-put:2026-12-26');
-    const updateIdx = events.indexOf('board-update:2026-12-26');
+    const appendIdx = events.indexOf('board-append:2026-12-26');
     const getAfterPut = events.findIndex(
       (event, index) => index > putIdx && event.startsWith('board-get:'),
     );
     expect(putIdx).toBeGreaterThan(-1);
     expect(getAfterPut).toBeGreaterThan(putIdx);
-    expect(getAfterPut).toBeLessThan(updateIdx);
+    expect(getAfterPut).toBeLessThan(appendIdx);
     expect(boards.get('2026-12-26')?.chunks).toHaveLength(1);
-    expect(updates.some((u) => u.kind === 'board')).toBe(true);
+    expect(events).toContain('board-append:2026-12-26');
   });
 
   it('write path still rejects an invalid Board state (never appends)', async () => {
@@ -1077,7 +1160,9 @@ describe('FreenetTimelineClient — Board + chunks', () => {
     });
     await client.connect();
     expect(
-      await client.publishRecord(record({ id: ID('4'), created_at: NOW })),
+      isPublished(
+        await client.publishRecord(record({ id: ID('4'), created_at: NOW })),
+      ),
     ).toBe(false);
     expect(updates).toHaveLength(0);
     expect((await client.loadFullStateDetailed()).kind).toBe('invalid');
@@ -1312,7 +1397,7 @@ describe('EB2 chunk deltas (plugin-encoded brotli blocks)', () => {
       },
     });
     await client.connect();
-    expect(await client.publishRecord(rec)).toBe(true);
+    expect(isPublished(await client.publishRecord(rec))).toBe(true);
     expect(encodedInputs).toEqual([1]);
     expect(rawUpdates).toEqual([eb2]);
     expect(published.map((r) => r.id)).toEqual([rec.id]);
@@ -1405,7 +1490,7 @@ describe('delete targets the chunk that holds the target record', () => {
       parent: target.id,
       created_at: NOW,
     });
-    expect(await client.publishRecord(del)).toBe(true);
+    expect(isPublished(await client.publishRecord(del))).toBe(true);
     const chunkUpdates = updates.slice(before).filter((u) => u.kind === 'chunk');
     expect(chunkUpdates.map((u) => u.id)).toEqual([first]);
     expect(chunks.get(first)?.some((r) => r.id === del.id)).toBe(true);
@@ -1427,8 +1512,636 @@ describe('delete targets the chunk that holds the target record', () => {
       parent: ID('a'),
       created_at: NOW,
     });
-    expect(await client.publishRecord(del)).toBe(true);
+    expect(isPublished(await client.publishRecord(del))).toBe(true);
     const chunkUpdates = updates.filter((u) => u.kind === 'chunk');
     expect(chunkUpdates.map((u) => u.id)).toEqual([later]);
   });
 });
+
+describe('Wave 2B-1 regressions', () => {
+  const NOW = Date.UTC(2026, 11, 26, 12, 0, 0);
+
+  it('parses v4 comments_enabled and extra, and projects commentsEnabled correctly', () => {
+    const noFlag = parseFreenetTimelineRecord(record());
+    expect(noFlag?.comments_enabled).toBeUndefined();
+    expect(freenetRecordToTimelinePost(noFlag!).commentsEnabled).toBe(true);
+
+    const explicitFalse = parseFreenetTimelineRecordSafe(record({ comments_enabled: false }));
+    expect(explicitFalse?.comments_enabled).toBe(false);
+    expect(freenetRecordToTimelinePost(explicitFalse!).commentsEnabled).toBe(false);
+
+    const withExtra = parseFreenetTimelineRecord(
+      record({ extra: { source: 'entei', nested: { ok: true } } }),
+    );
+    expect(withExtra?.extra).toEqual({ source: 'entei', nested: { ok: true } });
+    // Non-post records may not carry comments_enabled=true.
+    expect(parseFreenetTimelineRecord(likeRecord({ comments_enabled: true }))).toBeNull();
+    // Extra keys must be printable non-space ASCII; an empty key is valid like the contract.
+    expect(parseFreenetTimelineRecord(record({ extra: { 'bad key': 1 } }))).toBeNull();
+    expect(parseFreenetTimelineRecord(record({ extra: { '': 1 } }))).not.toBeNull();
+  });
+
+  it('detects only the structured CHUNK_CAPACITY_EXCEEDED code', () => {
+    expect(isChunkCapError(new Error('InvalidState: CHUNK_CAPACITY_EXCEEDED: too big'))).toBe(true);
+    expect(isChunkCapError(new Error('InvalidState: max_state_bytes exceeded'))).toBe(false);
+  });
+
+  it('sorts Board labels by (time prefix, numeric branch) ascending', () => {
+    const parsed = parseFreenetBoardStateDetailed(
+      encode({
+        chunks: [
+          '2026-12-26 01:00:00.000-10',
+          '2026-12-26 01:00:00.000-2',
+          '2026-12-26 01:00:00.000',
+        ],
+      }),
+      '2026-12-26',
+    );
+    expect(parsed.kind).toBe('ok');
+    expect(parsed.state.chunks).toEqual([
+      '2026-12-26 01:00:00.000',
+      '2026-12-26 01:00:00.000-2',
+      '2026-12-26 01:00:00.000-10',
+    ]);
+  });
+
+  it('reads tomorrow (+1 day) and loads arbitrary past days on demand (union merge)', async () => {
+    const today = '2026-12-26';
+    const tomorrow = '2026-12-27';
+    const past = '2026-11-01';
+    const todayLabel = `${today} 00:00:00.000`;
+    const tomorrowLabel = `${tomorrow} 00:00:00.000`;
+    const pastLabel = `${past} 00:00:00.000`;
+    const boards = new Map([
+      [today, { chunks: [todayLabel] }],
+      [tomorrow, { chunks: [tomorrowLabel] }],
+      [past, { chunks: [pastLabel] }],
+    ]);
+    const chunks = new Map([
+      [todayLabel, [record({ id: ID('1'), created_at: NOW })]],
+      [tomorrowLabel, [record({ id: ID('2'), created_at: NOW + 86_400_000 })]],
+      [pastLabel, [record({ id: ID('3'), created_at: Date.UTC(2026, 10, 1, 5) })]],
+    ]);
+    const { client } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    const initial = await client.loadFullState();
+    expect(initial.records.map((r) => r.id).sort()).toEqual([ID('1'), ID('2')].sort());
+    const loaded = await client.loadDay(past);
+    expect(loaded.map((r) => r.id)).toEqual([ID('3')]);
+    // Union-merged into the client's accumulated state.
+    const all = await client.loadFullState();
+    expect(all.records.map((r) => r.id).sort()).toEqual([ID('1'), ID('2'), ID('3')].sort());
+    expect(await client.loadDay('bad-day')).toEqual([]);
+    const loadedAgain = await client.loadDays([past]);
+    expect(loadedAgain.map((r) => r.id)).toEqual([ID('3')]);
+  });
+
+  it('does not report published/cleared when verifySaved is unknown (GET error)', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const boardId = fakeInstanceId(`board:${day}`);
+    const chunkId = fakeInstanceId(`chunk:${label}`);
+    const keyToTarget = new Map<string, string>([
+      [hexKey(ContractKey.fromInstanceId(boardId)), 'board'],
+      [hexKey(ContractKey.fromInstanceId(chunkId)), 'chunk'],
+    ]);
+    let updated = false;
+    const connection: FreenetConnection = {
+      async get(req: GetRequest) {
+        const target = keyToTarget.get(hexKey((req as unknown as { key: ContractKey }).key));
+        if (target === 'board') {
+          return { state: encode({ chunks: [label] }) } as never;
+        }
+        if (updated) throw new Error('host error: get failed');
+        return { state: encode({ schema_version: 1, records: [] }) } as never;
+      },
+      async subscribe() { return undefined as never; },
+      async update() {
+        updated = true;
+        return undefined as never;
+      },
+      async disconnect() {},
+    } as FreenetConnection;
+    const resolver: TimelineContractResolver = {
+      async boardContractId(d) { return d === day ? boardId : null; },
+      async chunkContractId(l) { return l === label ? chunkId : null; },
+    };
+    const client = new FreenetTimelineClient({
+      createConnection: (_u: string, handler: ResponseHandler) => {
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+      recentDays: 1,
+    });
+    await client.connect();
+    const outcome = await client.publishRecord(record({ id: ID('8'), created_at: NOW }));
+    expect(typeof outcome).toBe('object');
+    expect(isPublished(outcome)).toBe(false);
+    expect((outcome as { queued?: boolean }).queued).toBe(true);
+    expect(client.pendingPublishCount).toBe(1);
+  });
+
+  it('retains previous records when a day/chunk read fails later (never empty wipe)', async () => {
+    const day = '2026-12-26';
+    const label = `${day} 00:00:00.000`;
+    const boards = new Map([[day, { chunks: [label] }]]);
+    const chunks = new Map([[label, [record({ id: ID('a'), created_at: NOW })]]]);
+    const { client } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    expect((await client.loadFullStateDetailed()).state.records).toHaveLength(1);
+    chunks.delete(label);
+    const afterFailure = await client.loadFullStateDetailed();
+    expect(afterFailure.kind).toBe('ok');
+    expect(afterFailure.state.records.map((r) => r.id)).toEqual([ID('a')]);
+  });
+
+  it('transparently propagates queued:true from publishRecord through wrappers', async () => {
+    const result = await publishTimelineDelete(
+      {
+        targetId: ID('a'),
+        targetCreatedAt: Date.UTC(2026, 11, 25, 10),
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: Date.UTC(2026, 11, 26, 10),
+      },
+      {
+        client: {
+          async publishRecord() {
+            return { published: false, queued: true, reason: 'offline' };
+          },
+        } as unknown as Pick<FreenetTimelineClient, 'publishRecord'>,
+        fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+        signRecord: async (input) =>
+          deleteRecord({
+            id: ID('e'),
+            created_at: input.created_at,
+            parent: input.parent ?? null,
+          }),
+      },
+    );
+    expect(result.published).toBe(false);
+    expect(result.queued).toBe(true);
+    expect(result.reason).toBe('queued');
+
+    const postResult = await publishTimelinePost(
+      { message: 'hello', name: 'Yosia', handle: '@yosia', createdAt: NOW },
+      {
+        client: {
+          async publishRecord() {
+            return { published: false, queued: true, reason: 'offline' };
+          },
+        } as unknown as Pick<FreenetTimelineClient, 'publishRecord'>,
+        fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+        signRecord: async (input) => record({ id: ID('9'), created_at: input.created_at }),
+      },
+    );
+    expect(postResult.published).toBe(false);
+    expect(postResult.queued).toBe(true);
+  });
+
+  it('quarantines a broken legacy queue and removes the source key', () => {
+    const storage = memoryStorage();
+    storage.setItem(FREENET_PENDING_PUBLISHES_KEY, '{broken');
+    const store = createLocalStoragePendingStore(storage);
+    expect(store?.load()).toEqual([]);
+    expect(storage.getItem(FREENET_PENDING_PUBLISHES_KEY)).toBeNull();
+    expect(storage.getItem(FREENET_PENDING_PUBLISHES_QUARANTINE_KEY)).toContain('{broken');
+  });
+
+  it('uses SQLite outbox, serializes flush, does not head-block, backs off, and cancels', async () => {
+    const storage = memoryStorage();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: storage,
+      configurable: true,
+    });
+    try {
+      const failedDay = '2026-12-24';
+      const okDay = '2026-12-25';
+      const { client, chunks } = makeHarness({
+        now: NOW,
+        putHook: (kind, id) => !(kind === 'board' && id === failedDay),
+      });
+      const first = record({ id: ID('1'), created_at: Date.UTC(2026, 11, 24, 12) });
+      const second = record({ id: ID('2'), created_at: Date.UTC(2026, 11, 25, 12) });
+      // Queue while offline.
+      await client.publishRecord(first);
+      await client.publishRecord(second);
+      expect(client.pendingPublishCount).toBe(2);
+      expect(await listTimelineOutbox({ includeFailedPermanent: true })).toHaveLength(2);
+
+      await client.connect();
+      // Two concurrent flushes must be serialized (one shared Promise).
+      await Promise.all([client.flushPending(), client.flushPending()]);
+      const rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.recordId).toBe(first.id);
+      expect(rows[0]?.state).toBe('pending');
+      expect(rows[0]?.attempts).toBe(1);
+      expect(rows[0]?.nextRetryAt).toBeGreaterThan(NOW);
+      // Second entry was not head-blocked by the first failure.
+      expect(chunks.get(`${okDay} 00:00:00.000`)?.map((r) => r.id)).toEqual([second.id]);
+
+      // cancelPendingRecord removes unsent queued rows immediately.
+      const canceled = await client.cancelPendingRecord(first.id);
+      expect(canceled).toBe(1);
+      expect(await listTimelineOutbox({ includeFailedPermanent: true })).toHaveLength(0);
+      expect(client.pendingPublishCount).toBe(0);
+      client.disconnect();
+      expect(TIMELINE_OUTBOX_FALLBACK_KEY.length).toBeGreaterThan(0);
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', previous);
+      }
+    }
+  });
+
+  it('decodes chunk notifications through the decoder and follows new chunks', async () => {
+    const day = '2026-12-26';
+    const first = `${day} 00:00:00.000`;
+    const next = `${day} 01:00:00.000`;
+    const boardId = fakeInstanceId(`board:${day}`);
+    const chunkId = fakeInstanceId(`chunk:${first}`);
+    const keyToTarget = new Map<string, string>([
+      [hexKey(ContractKey.fromInstanceId(boardId)), 'board'],
+      [hexKey(ContractKey.fromInstanceId(chunkId)), 'chunk'],
+    ]);
+    let capturedHandler: ResponseHandler | null = null;
+    const subscribeKeys: string[] = [];
+    const boards = new Map([[day, { chunks: [first] }]]);
+    const chunks = new Map([[first, [] as FreenetTimelineRecord[]]]);
+    const connection: FreenetConnection = {
+      async get(req: GetRequest) {
+        const target = keyToTarget.get(hexKey((req as unknown as { key: ContractKey }).key));
+        if (target === 'board') return { state: encode(boards.get(day)) } as never;
+        const records = chunks.get(first) ?? [];
+        return { state: encode({ schema_version: 1, records }) } as never;
+      },
+      async subscribe(req: SubscribeRequest) {
+        const key = (req as unknown as { key: ContractKey }).key;
+        subscribeKeys.push(hexKey(key));
+        return undefined as never;
+      },
+      async update() { return undefined as never; },
+      async disconnect() {},
+    } as FreenetConnection;
+    const resolver: TimelineContractResolver = {
+      async boardContractId(d) { return d === day ? boardId : null; },
+      async chunkContractId(l) {
+        return l === first ? chunkId : fakeInstanceId(`chunk:${l}`);
+      },
+    };
+    const eb2 = [0x45, 0x42, 0x32, 0, 0, 0, 1];
+    const decoded: number[] = [];
+    const client = new FreenetTimelineClient({
+      createConnection: (_u: string, handler: ResponseHandler) => {
+        capturedHandler = handler;
+        handler.onOpen();
+        return connection;
+      },
+      resolveContracts: resolver,
+      now: () => NOW,
+      recentDays: 1,
+      decodeStateBytes: async (bytes) => {
+        decoded.push(bytes.length);
+        return JSON.stringify({
+          schema_version: 1,
+          records: [record({ id: ID('7'), created_at: NOW })],
+        });
+      },
+    });
+    const emitted: FreenetTimelineRecord[][] = [];
+    await client.subscribe((records) => emitted.push([...records]));
+    expect(subscribeKeys).toContain(hexKey(ContractKey.fromInstanceId(chunkId)));
+    const notification = {
+      key: ContractKey.fromInstanceId(chunkId),
+      update: new UpdateData(
+        UpdateDataType.DeltaUpdate,
+        new DeltaUpdate(Array.from(eb2)),
+      ),
+    };
+    capturedHandler!.onContractUpdateNotification(notification as never);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(decoded.length).toBeGreaterThan(0);
+    expect(emitted.at(-1)?.map((r) => r.id)).toContain(ID('7'));
+    // Board notification with a new chunk label subscribes to that new chunk.
+    boards.set(day, { chunks: [first, next] });
+    capturedHandler!.onContractUpdateNotification({
+      key: ContractKey.fromInstanceId(boardId),
+      update: new UpdateData(
+        UpdateDataType.DeltaUpdate,
+        new DeltaUpdate(encode({ chunks: [first, next] })),
+      ),
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(subscribeKeys).toContain(hexKey(ContractKey.fromInstanceId(fakeInstanceId(`chunk:${next}`))));
+  });
+
+  it('converges same-id mutable metadata by contract record_order_key (order independent)', async () => {
+    const base = record({ id: ID('a'), name: 'Aosia' });
+    const renamed = record({ id: ID('a'), name: 'Zosia' });
+    const aThenB = mergeTimelineRecords([base], [renamed]);
+    const bThenA = mergeTimelineRecords([renamed], [base]);
+    expect(aThenB.map((r) => r.name)).toEqual(['Zosia']);
+    expect(bThenA.map((r) => r.name)).toEqual(['Zosia']);
+    // mergeKnownDay (client day merge) uses the same deterministic rule.
+    const day = '2026-12-26';
+    const first = `${day} 00:00:00.000`;
+    const later = `${day} 01:00:00.000`;
+    const boards = new Map([[day, { chunks: [first, later] }]]);
+    const chunks = new Map([
+      [first, [base]],
+      [later, [renamed]],
+    ]);
+    const { client } = makeHarness({ now: NOW, boards, chunks });
+    await client.connect();
+    const state = await client.loadFullState();
+    expect(state.records.map((r) => r.name)).toEqual(['Zosia']);
+  });
+
+  it('stores wireId in outbox rows and cancels by localId or wireId', async () => {
+    const storage = memoryStorage();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: storage,
+      configurable: true,
+    });
+    try {
+      const { client } = makeHarness({ now: NOW });
+      const rec = record({ id: ID('b'), created_at: NOW });
+      const localId = 'local-post-b';
+      await client.publishRecord(rec, undefined, localId);
+      const rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.recordId).toBe(localId);
+      expect(rows[0]?.wireId).toBe(rec.id);
+      expect(await client.cancelPendingRecord(localId)).toBe(1);
+      expect(await listTimelineOutbox({ includeFailedPermanent: true })).toEqual([]);
+
+      // Also cancel by canonical wireId.
+      await client.publishRecord(rec, undefined, localId);
+      expect(await client.cancelPendingRecord(rec.id)).toBe(1);
+      expect(await listTimelineOutbox({ includeFailedPermanent: true })).toEqual([]);
+      expect(client.pendingPublishCount).toBe(0);
+      client.disconnect();
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', previous);
+      }
+    }
+  });
+
+  it('resets a failed_permanent outbox row to pending on re-enqueue', async () => {
+    const storage = memoryStorage();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: storage,
+      configurable: true,
+    });
+    try {
+      const { client } = makeHarness({ now: NOW });
+      const rec = record({ id: ID('c'), created_at: NOW });
+      const localId = 'local-post-c';
+      await enqueueTimelineOutbox({
+        recordId: localId,
+        wireId: rec.id,
+        kind: rec.kind,
+        authorId: rec.author,
+        targetDay: '2026-12-26',
+        payloadJson: JSON.stringify(rec),
+        createdAt: NOW,
+      });
+      await updateTimelineOutboxState({
+        recordId: localId,
+        state: 'failed_permanent',
+        attempts: 3,
+        lastError: 'invalid',
+        nextRetryAt: 999,
+      });
+      await client.publishRecord(rec, undefined, localId);
+      const rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.state).toBe('pending');
+      expect(rows[0]?.attempts).toBe(0);
+      expect(rows[0]?.nextRetryAt).toBe(0);
+      expect(rows[0]?.wireId).toBe(rec.id);
+      client.disconnect();
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', previous);
+      }
+    }
+  });
+
+  it('passes dueBefore to outbox list and does not retry a backed-off row early', async () => {
+    const storage = memoryStorage();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: storage,
+      configurable: true,
+    });
+    try {
+      const failedDay = '2026-12-24';
+      const { client } = makeHarness({
+        now: NOW,
+        putHook: (kind, id) => !(kind === 'board' && id === failedDay),
+      });
+      const rec = record({ id: ID('d'), created_at: Date.UTC(2026, 11, 24, 12) });
+      await client.publishRecord(rec);
+      await client.connect();
+      await client.flushPending();
+      let rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows[0]?.attempts).toBe(1);
+      // Immediate second flush must skip the backed-off row (dueBefore=now).
+      await client.flushPending();
+      rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows[0]?.attempts).toBe(1);
+      client.disconnect();
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', previous);
+      }
+    }
+  });
+
+  it('forgetPending removes both wireId and localId outbox rows after online direct publish', async () => {
+    const storage = memoryStorage();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: storage,
+      configurable: true,
+    });
+    try {
+      const { client } = makeHarness({ now: NOW });
+      const rec = record({ id: ID('e'), created_at: NOW });
+      const day = '2026-12-26';
+      // Queue offline under a local row id.
+      await client.publishRecord(rec, day, 'local-1');
+      let rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.recordId).toBe('local-1');
+      expect(rows[0]?.wireId).toBe(rec.id);
+
+      // Online recovery publishes the same record directly (no localId).
+      await client.connect();
+      const outcome = await client.publishRecord(rec, day);
+      expect(isPublished(outcome)).toBe(true);
+      rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toEqual([]);
+      expect(client.pendingPublishCount).toBe(0);
+      client.disconnect();
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', previous);
+      }
+    }
+  });
+
+  it('cleans up the old wireId-keyed outbox row when re-enqueued under a localId', async () => {
+    const storage = memoryStorage();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: storage,
+      configurable: true,
+    });
+    try {
+      const { client } = makeHarness({ now: NOW });
+      const rec = record({ id: ID('f'), created_at: NOW });
+      await client.publishRecord(rec);
+      let rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.recordId).toBe(rec.id);
+
+      await client.publishRecord(rec, undefined, 'local-2');
+      rows = await listTimelineOutbox({ includeFailedPermanent: true });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.recordId).toBe('local-2');
+      expect(rows[0]?.wireId).toBe(rec.id);
+      client.disconnect();
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', previous);
+      }
+    }
+  });
+
+  it('forwards optional localId through publish wrappers to client.publishRecord', async () => {
+    const calls: Array<{ day?: string; localId?: string }> = [];
+    const client = {
+      async publishRecord(
+        _record: FreenetTimelineRecord,
+        day?: string,
+        localId?: string,
+      ) {
+        calls.push({ day, localId });
+        return true;
+      },
+    } as unknown as Pick<FreenetTimelineClient, 'publishRecord'>;
+    const status = async () => ({ unlocked: true, authorId: AUTHOR });
+
+    await publishTimelinePost(
+      {
+        message: 'hello',
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: NOW,
+        localId: 'local-post',
+      },
+      {
+        client,
+        fetchStatus: status,
+        signRecord: async (input) => record({ id: ID('1'), created_at: input.created_at }),
+      },
+    );
+    await publishTimelineReply(
+      {
+        parentCanonicalId: ID('a'),
+        replyToCopy: {
+          id: ID('a'),
+          author: AUTHOR,
+          name: 'Yosia',
+          handle: '@yosia',
+          message: 'hello',
+          created_at: NOW,
+        },
+        message: 'nice',
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: NOW,
+        localId: 'local-reply',
+      },
+      {
+        client,
+        fetchStatus: status,
+        signRecord: async (input) =>
+          replyRecord({
+            id: ID('2'),
+            parent: input.parent ?? ID('a'),
+            reply_to_copy: input.reply_to_copy ?? null,
+            created_at: input.created_at,
+          }),
+      },
+    );
+    await publishTimelineDelete(
+      {
+        targetId: ID('a'),
+        targetCreatedAt: NOW,
+        name: 'Yosia',
+        handle: '@yosia',
+        createdAt: NOW,
+        localId: 'local-delete',
+      },
+      {
+        client,
+        fetchStatus: status,
+        signRecord: async (input) =>
+          deleteRecord({
+            id: ID('3'),
+            parent: input.parent ?? ID('a'),
+            created_at: input.created_at,
+          }),
+      },
+    );
+    expect(calls.map((call) => call.localId)).toEqual([
+      'local-post',
+      'local-reply',
+      'local-delete',
+    ]);
+  });
+
+  it('pins the current v4 chunk/board code hashes', () => {
+    expect(FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH).toBe(
+      '1bf56d444b3d6c2fa393ecdd939bd8e70c50efc8b21eba837ecae5642a2aaaa4',
+    );
+    expect(FREENET_TIMELINE_CURRENT_BOARD_CODE_HASH).toBe(
+      '8a4e0e29bad16592888b9312c12d80ba55609f1f61e75d667e369cd8b5a1648f',
+    );
+  });
+});
+
+function memoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => void map.set(key, value),
+    removeItem: (key: string) => void map.delete(key),
+  };
+}
+
+function parseFreenetTimelineRecordSafe(value: unknown): FreenetTimelineRecord | null {
+  return parseFreenetTimelineRecord(value);
+}

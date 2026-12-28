@@ -19,11 +19,15 @@
  */
 
 import {
+  FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH,
+  fetchRetiredTimelineContractIdsForLabels,
   isCanonicalIdHex,
+  isValidChunkLabel,
   parseFreenetTimelineRecord,
   parseSignedFreenetPost,
   utcDayLabel,
   type FreenetPost,
+  type FreenetReplyToCopy,
   type FreenetTimelineRecord,
   type SignTimelineRecordInput,
 } from './freenet-timeline';
@@ -122,6 +126,10 @@ export interface MigrateLocalPostsDeps {
   resolveCanonicalId?: (
     localId: string,
   ) => string | null | undefined | Promise<string | null | undefined>;
+  /** Current chunk code hash for generation-scoped markers (defaults to pin). */
+  currentChunkCodeHash?: string;
+  /** Current contract records (canonical-id existence is the source of truth). */
+  readExistingRecords?: () => Promise<readonly FreenetTimelineRecord[] | null>;
   fetchStatus: () => Promise<{ unlocked: boolean; authorId: string | null } | null>;
   signRecord: (
     input: SignTimelineRecordInput,
@@ -135,6 +143,29 @@ export interface MigrateLocalPostsResult {
   migrated: number;
   failed: number;
   skipped: number;
+}
+
+function localMarkerKey(
+  authorId: string,
+  chunkCodeHash: string,
+  source: 'local-post' | 'local-reply',
+  day: string,
+  localId: string,
+): string {
+  return `${authorId}:${chunkCodeHash}:${source}:${day}:${localId}`;
+}
+
+const FREENET_CURRENT_GEN = FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH;
+
+function snapshotFromRecord(record: FreenetTimelineRecord): FreenetReplyToCopy {
+  return {
+    id: record.id,
+    author: record.author,
+    name: record.name,
+    handle: record.handle,
+    message: record.message,
+    created_at: record.created_at,
+  };
 }
 
 /**
@@ -166,6 +197,38 @@ export async function migrateLocalPostsToContract(
     }
     if (posts.length === 0 && replies.length === 0) return result;
 
+    let status: { unlocked: boolean; authorId: string | null } | null = null;
+    try {
+      status = await deps.fetchStatus();
+    } catch {
+      status = null;
+    }
+    if (status === null || !status.unlocked || status.authorId === null) {
+      result.skipped += posts.length + replies.length;
+      return result;
+    }
+    const authorId = status.authorId;
+    const codeHash = deps.currentChunkCodeHash ?? FREENET_CURRENT_GEN;
+
+    let existingRecords: readonly FreenetTimelineRecord[] | null = null;
+    if (deps.readExistingRecords !== undefined) {
+      try {
+        existingRecords = await deps.readExistingRecords();
+      } catch {
+        existingRecords = null;
+      }
+      if (existingRecords === null) {
+        // Fail closed: without the current contract state we cannot prove an
+        // id is absent, so do not re-sign or re-publish blindly.
+        result.skipped += posts.length + replies.length;
+        return result;
+      }
+    }
+    const existingIds = new Set((existingRecords ?? []).map((record) => record.id));
+    const existingById = new Map(
+      (existingRecords ?? []).map((record) => [record.id, record]),
+    );
+
     const stored = deps.markerStore?.read() ?? null;
     const already =
       stored !== null && stored.contractId === bucket
@@ -173,27 +236,43 @@ export async function migrateLocalPostsToContract(
         : new Set<string>();
     const doneIds: string[] = [];
 
-    let status: { unlocked: boolean; authorId: string | null } | null = null;
-    try {
-      status = await deps.fetchStatus();
-    } catch {
-      status = null;
-    }
-    if (status === null || !status.unlocked) {
-      // Locked identity: nothing can be signed or marked; retry later.
-      result.skipped += posts.length + replies.length;
-      return result;
-    }
-
     const postsByCanonical = new Map<string, TimelinePost>();
     for (const post of posts) {
       postsByCanonical.set(post.id, post);
       const canonical = await canonicalOrNull(post.id, deps.canonicalIds);
       if (canonical !== null) postsByCanonical.set(canonical, post);
+      if (typeof post.wireId === 'string' && isCanonicalIdHex(post.wireId)) {
+        postsByCanonical.set(post.wireId, post);
+      }
     }
 
+    const own = await deps.readOwnDisplay?.().catch(() => null);
+    const ownHandle = (own?.handle ?? '').trim() || '@unknown';
+    const ownName = (own?.name ?? '').trim() || ownHandle;
+
+    const postAlreadyExists = async (post: TimelinePost): Promise<boolean> => {
+      const candidates = new Set<string>();
+      if (isCanonicalIdHex(post.id)) candidates.add(post.id);
+      if (typeof post.wireId === 'string' && isCanonicalIdHex(post.wireId)) {
+        candidates.add(post.wireId);
+      }
+      const fromMap = deps.canonicalIds?.[post.id];
+      if (fromMap !== undefined && isCanonicalIdHex(fromMap)) candidates.add(fromMap);
+      const resolved = await canonicalOrNull(
+        post.id,
+        deps.canonicalIds,
+        deps.resolveCanonicalId,
+      );
+      if (resolved !== null) candidates.add(resolved);
+      for (const candidate of candidates) {
+        if (existingIds.has(candidate)) return true;
+      }
+      return false;
+    };
+
     for (const post of posts) {
-      const markerKey = `${utcDayLabel(post.createdAt)}:${post.id}`;
+      const day = utcDayLabel(post.createdAt);
+      const markerKey = localMarkerKey(authorId, codeHash, 'local-post', day, post.id);
       if (already.has(markerKey)) {
         result.skipped += 1;
         continue;
@@ -203,20 +282,46 @@ export async function migrateLocalPostsToContract(
         result.skipped += 1;
         continue;
       }
-      const own = await deps.readOwnDisplay?.().catch(() => null);
-      const handle =
-        (own?.handle ?? '').trim() || post.authorHandle.trim() || '@unknown';
-      const name = (own?.name ?? '').trim() || post.authorName.trim() || handle;
-      const parentCanonical = post.parentId
-        ? await canonicalOrNull(post.parentId, deps.canonicalIds, deps.resolveCanonicalId)
-        : null;
+      if (await postAlreadyExists(post)) {
+        // The canonical id already lives in the current contract state.
+        result.skipped += 1;
+        continue;
+      }
+      const handle = post.authorHandle.trim() || ownHandle;
+      const name = post.authorName.trim() || ownName || handle;
       let signed: FreenetTimelineRecord | null = null;
+      let targetDay = day;
       try {
         if (post.parentId !== undefined) {
-          const parent = parentCanonical
-            ? postsByCanonical.get(parentCanonical)
-            : undefined;
-          if (!parent || parentCanonical === null) {
+          const parentCanonical = await canonicalOrNull(
+            post.parentId,
+            deps.canonicalIds,
+            deps.resolveCanonicalId,
+          );
+          if (parentCanonical === null) {
+            result.skipped += 1;
+            continue;
+          }
+          const parentLocal = postsByCanonical.get(parentCanonical);
+          const parentExisting = existingById.get(parentCanonical);
+          let parentCopy: FreenetReplyToCopy | null = null;
+          if (parentLocal !== undefined) {
+            parentCopy = {
+              id: parentCanonical,
+              author: parentLocal.authorId ?? authorId,
+              name:
+                parentLocal.authorName.trim() ||
+                parentLocal.authorHandle.trim() ||
+                ownName,
+              handle: parentLocal.authorHandle.trim() || ownHandle,
+              message: parentLocal.message,
+              created_at: parentLocal.createdAt,
+            };
+            targetDay = utcDayLabel(parentLocal.createdAt);
+          } else if (parentExisting !== undefined) {
+            parentCopy = snapshotFromRecord(parentExisting);
+            targetDay = utcDayLabel(parentExisting.created_at);
+          } else {
             result.skipped += 1;
             continue;
           }
@@ -227,14 +332,7 @@ export async function migrateLocalPostsToContract(
             handle,
             message: body,
             parent: parentCanonical,
-            reply_to_copy: {
-              id: parentCanonical,
-              author: parent.authorId ?? status.authorId ?? '',
-              name: parent.authorName.trim() || parent.authorHandle.trim() || handle,
-              handle: parent.authorHandle.trim() || handle,
-              message: parent.message,
-              created_at: parent.createdAt,
-            },
+            reply_to_copy: parentCopy,
             ...(status.authorId !== null ? { expectedAuthorId: status.authorId } : {}),
           });
         } else {
@@ -256,10 +354,15 @@ export async function migrateLocalPostsToContract(
         result.failed += 1;
         continue;
       }
-      const day = utcDayLabel(post.createdAt);
+      if (existingIds.has(signed.id)) {
+        result.skipped += 1;
+        already.add(markerKey);
+        doneIds.push(markerKey);
+        continue;
+      }
       let ok = false;
       try {
-        ok = await deps.publishRecord(signed, day);
+        ok = await deps.publishRecord(signed, targetDay);
       } catch {
         ok = false;
       }
@@ -267,24 +370,16 @@ export async function migrateLocalPostsToContract(
         result.failed += 1;
         continue;
       }
+      existingIds.add(signed.id);
       already.add(markerKey);
       doneIds.push(markerKey);
       result.migrated += 1;
     }
 
     for (const comment of replies) {
-      const markerKey = `${utcDayLabel(comment.createdAt)}:reply:${comment.id}`;
+      const day = utcDayLabel(comment.createdAt);
+      const markerKey = localMarkerKey(authorId, codeHash, 'local-reply', day, comment.id);
       if (already.has(markerKey)) {
-        result.skipped += 1;
-        continue;
-      }
-      const parentCanonical = await canonicalOrNull(
-        comment.postId,
-        deps.canonicalIds,
-        deps.resolveCanonicalId,
-      );
-      const parent = parentCanonical ? postsByCanonical.get(parentCanonical) : undefined;
-      if (parentCanonical === null || !parent) {
         result.skipped += 1;
         continue;
       }
@@ -293,8 +388,71 @@ export async function migrateLocalPostsToContract(
         result.skipped += 1;
         continue;
       }
-      const name = comment.author.name.trim() || comment.author.handle.trim() || '@unknown';
-      const handle = comment.author.handle.trim() || '@unknown';
+      const replyCandidates = new Set<string>();
+      if (typeof comment.wireId === 'string' && isCanonicalIdHex(comment.wireId)) {
+        replyCandidates.add(comment.wireId);
+      }
+      if (isCanonicalIdHex(comment.id)) replyCandidates.add(comment.id);
+      const fromMap = deps.canonicalIds?.[comment.id];
+      if (fromMap !== undefined && isCanonicalIdHex(fromMap)) replyCandidates.add(fromMap);
+      const resolvedReply = await canonicalOrNull(
+        comment.id,
+        deps.canonicalIds,
+        deps.resolveCanonicalId,
+      );
+      if (resolvedReply !== null) replyCandidates.add(resolvedReply);
+      if ([...replyCandidates].some((candidate) => existingIds.has(candidate))) {
+        result.skipped += 1;
+        continue;
+      }
+      let parentCanonical = await canonicalOrNull(
+        comment.postId,
+        deps.canonicalIds,
+        deps.resolveCanonicalId,
+      );
+      if (
+        parentCanonical === null &&
+        comment.replyToCopy !== undefined &&
+        isCanonicalIdHex(comment.replyToCopy.id)
+      ) {
+        parentCanonical = comment.replyToCopy.id;
+      }
+      if (parentCanonical === null) {
+        result.skipped += 1;
+        continue;
+      }
+      const parentLocal = postsByCanonical.get(parentCanonical);
+      const parentExisting = existingById.get(parentCanonical);
+      let parentCopy: FreenetReplyToCopy | null = null;
+      let targetDay = day;
+      if (parentLocal !== undefined) {
+        parentCopy = {
+          id: parentCanonical,
+          author: parentLocal.authorId ?? authorId,
+          name:
+            parentLocal.authorName.trim() ||
+            parentLocal.authorHandle.trim() ||
+            ownName,
+          handle: parentLocal.authorHandle.trim() || ownHandle,
+          message: parentLocal.message,
+          created_at: parentLocal.createdAt,
+        };
+        targetDay = utcDayLabel(parentLocal.createdAt);
+      } else if (parentExisting !== undefined) {
+        parentCopy = snapshotFromRecord(parentExisting);
+        targetDay = utcDayLabel(parentExisting.created_at);
+      } else if (
+        comment.replyToCopy !== undefined &&
+        comment.replyToCopy.id === parentCanonical
+      ) {
+        parentCopy = { ...comment.replyToCopy };
+        targetDay = utcDayLabel(comment.replyToCopy.created_at);
+      } else {
+        result.skipped += 1;
+        continue;
+      }
+      const name = comment.author.name.trim() || ownName || ownHandle;
+      const handle = comment.author.handle.trim() || ownHandle;
       let signed: FreenetTimelineRecord | null = null;
       try {
         signed = await deps.signRecord({
@@ -304,14 +462,7 @@ export async function migrateLocalPostsToContract(
           handle,
           message: body,
           parent: parentCanonical,
-          reply_to_copy: {
-            id: parentCanonical,
-            author: parent.authorId ?? status.authorId ?? '',
-            name: parent.authorName.trim() || parent.authorHandle.trim() || handle,
-            handle: parent.authorHandle.trim() || handle,
-            message: parent.message,
-            created_at: parent.createdAt,
-          },
+          reply_to_copy: parentCopy,
           ...(status.authorId !== null ? { expectedAuthorId: status.authorId } : {}),
         });
       } catch {
@@ -321,10 +472,15 @@ export async function migrateLocalPostsToContract(
         result.failed += 1;
         continue;
       }
-      const day = utcDayLabel(parent.createdAt);
+      if (existingIds.has(signed.id)) {
+        result.skipped += 1;
+        already.add(markerKey);
+        doneIds.push(markerKey);
+        continue;
+      }
       let ok = false;
       try {
-        ok = await deps.publishRecord(signed, day);
+        ok = await deps.publishRecord(signed, targetDay);
       } catch {
         ok = false;
       }
@@ -332,6 +488,7 @@ export async function migrateLocalPostsToContract(
         result.failed += 1;
         continue;
       }
+      existingIds.add(signed.id);
       already.add(markerKey);
       doneIds.push(markerKey);
       result.migrated += 1;
@@ -340,7 +497,7 @@ export async function migrateLocalPostsToContract(
     if (doneIds.length > 0) {
       deps.markerStore?.write({
         contractId: bucket,
-        postIds: [...new Set([...already, ...doneIds])],
+        postIds: [...new Set([...already])],
       });
     }
   } catch (error) {
@@ -413,8 +570,12 @@ export function parseLegacyContractState(
 }
 
 /** Marker key recording that ONE retired contract instance was migrated. */
-export function retiredMigrationKey(retiredContractId: string): string {
-  return `retired:${retiredContractId}:done`;
+export function retiredMigrationKey(
+  retiredContractId: string,
+  authorId = '',
+  chunkCodeHash = '',
+): string {
+  return `retired:${authorId}:${chunkCodeHash}:${retiredContractId}:done`;
 }
 
 /** Raw-state read result of one retired contract instance. */
@@ -461,6 +622,16 @@ export interface MigrateRetiredContractsDeps {
   ) => Promise<FreenetTimelineRecord | null>;
   markerStore: FreenetMigrationStore | null;
   contractId?: string;
+  /** Current chunk code hash for generation-scoped markers (defaults to pin). */
+  currentChunkCodeHash?: string;
+  /** Existing chunk labels whose retired generations should also be derived. */
+  existingChunkLabels?: readonly string[];
+  /** Additional candidate chunk labels for dynamic retired id derivation. */
+  retiredLabelCandidates?: readonly string[];
+  /** Injectable dynamic retired id resolver (defaults to the Rust command). */
+  retiredIdsForLabels?: (
+    labels: readonly string[],
+  ) => Promise<readonly string[]>;
 }
 
 export interface MigrateRetiredContractsResult {
@@ -603,6 +774,45 @@ export async function migrateRetiredContractsToCurrent(
       return result;
     }
     const ownAuthorId = identity.authorId;
+    const codeHash = deps.currentChunkCodeHash ?? FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH;
+
+    // Dynamic retired derivation: every target-day label (plus explicit
+    // candidates) resolves old chunk generations through Rust's code-hash list.
+    const labelCandidates = new Set<string>();
+    for (const label of deps.existingChunkLabels ?? []) {
+      if (isValidChunkLabel(label)) labelCandidates.add(label);
+    }
+    for (const label of deps.retiredLabelCandidates ?? []) {
+      if (isValidChunkLabel(label)) labelCandidates.add(label);
+    }
+    for (const record of existingRecords) {
+      labelCandidates.add(`${utcDayLabel(record.created_at)} 00:00:00.000`);
+    }
+    let dynamicRetiredIds: string[] = [];
+    if (labelCandidates.size > 0) {
+      const resolver =
+        deps.retiredIdsForLabels ?? fetchRetiredTimelineContractIdsForLabels;
+      const allLabels = [...labelCandidates];
+      const DYNAMIC_ID_BATCH = 512;
+      for (let offset = 0; offset < allLabels.length; offset += DYNAMIC_ID_BATCH) {
+        const batch = allLabels.slice(offset, offset + DYNAMIC_ID_BATCH);
+        try {
+          const derived = await resolver(batch);
+          for (const id of derived) {
+            if (typeof id === 'string' && id.length > 0) dynamicRetiredIds.push(id);
+          }
+        } catch (error) {
+          trace('home', 'freenet_migrate_retired_dynamic_ids_failed', {
+            batch: batch.length,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      dynamicRetiredIds = [...new Set(dynamicRetiredIds)];
+    }
+    const allRetiredIds = [
+      ...new Set([...deps.retiredContractIds, ...dynamicRetiredIds]),
+    ];
 
     /* ---- read every not-yet-done retired instance ---- */
     const chunkSources: ChunkSource[] = [];
@@ -610,8 +820,8 @@ export async function migrateRetiredContractsToCurrent(
     const readableContracts: string[] = [];
     const failedContracts = new Set<string>();
 
-    for (const retiredId of deps.retiredContractIds) {
-      if (already.has(retiredMigrationKey(retiredId))) continue;
+    for (const retiredId of allRetiredIds) {
+      if (already.has(retiredMigrationKey(retiredId, ownAuthorId, codeHash))) continue;
       let read: RetiredStateRead;
       try {
         read = await deps.readContractState(retiredId);
@@ -698,16 +908,52 @@ export async function migrateRetiredContractsToCurrent(
 
     /* ---- classify chunk records ---- */
     const dayById = new Map<string, string>();
+    const recordsById = new Map<string, FreenetTimelineRecord>();
     const oldToNew = new Map<string, string>();
     const needsResign = new Set<string>();
     const plans: RetiredPlan[] = [];
     const resignQueue: ChunkSource[] = [];
+    const validQueue: ChunkSource[] = [];
+
+    for (const record of existingRecords) {
+      recordsById.set(record.id, record);
+      dayById.set(record.id, utcDayLabel(record.created_at));
+    }
+    for (const source of chunkSources) {
+      const { record } = source;
+      recordsById.set(record.id, record);
+      if (record.kind === 'post' && record.parent === null) {
+        dayById.set(record.id, utcDayLabel(record.created_at));
+      }
+    }
+
+    const resolveDay = (
+      record: FreenetTimelineRecord,
+      seen: Set<string> = new Set(),
+    ): string | null => {
+      if (record.kind === 'post' || record.parent === null) {
+        return utcDayLabel(record.created_at);
+      }
+      if (seen.has(record.id)) return null;
+      seen.add(record.id);
+      const mapped = oldToNew.get(record.parent) ?? record.parent;
+      const known = dayById.get(mapped) ?? dayById.get(record.parent);
+      if (known !== undefined) return known;
+      const parentRecord = recordsById.get(record.parent);
+      if (parentRecord !== undefined) {
+        const parentDay = resolveDay(parentRecord, seen);
+        if (parentDay !== null) {
+          dayById.set(record.parent, parentDay);
+          return parentDay;
+        }
+      }
+      return null;
+    };
 
     for (const source of chunkSources) {
       const { record } = source;
       if (existingIds.has(record.id)) {
         result.skipped += 1;
-        dayById.set(record.id, utcDayLabel(record.created_at));
         continue;
       }
       let valid = false;
@@ -717,46 +963,31 @@ export async function migrateRetiredContractsToCurrent(
         valid = false;
       }
       if (valid) {
-        const day = utcDayLabel(record.created_at);
-        if (record.kind === 'post') dayById.set(record.id, day);
-        plans.push({ contractId: source.contractId, record, day, mode: 'verbatim' });
+        validQueue.push(source);
         continue;
       }
       needsResign.add(record.id);
       resignQueue.push(source);
     }
 
-    // Seed parent days from the top-level posts first.
-    for (const source of chunkSources) {
-      if (source.record.kind === 'post') {
-        dayById.set(source.record.id, utcDayLabel(source.record.created_at));
-      }
-    }
-    const dayFor = (record: FreenetTimelineRecord): string => {
-      if (record.kind === 'post' || record.parent === null) {
-        return utcDayLabel(record.created_at);
-      }
-      const mapped = oldToNew.get(record.parent) ?? record.parent;
-      return (
-        dayById.get(mapped) ??
-        dayById.get(record.parent) ??
-        utcDayLabel(record.created_at)
-      );
-    };
-
-    const ownDisplay = await deps.readOwnDisplay().catch(() => null);
-    const ownName = (ownDisplay?.name ?? '').trim();
-    const ownHandle = (ownDisplay?.handle ?? '').trim();
-
     const resign = async (
       record: FreenetTimelineRecord,
       parentOut: string | null,
     ): Promise<FreenetTimelineRecord | null> => {
+      // Preserve the ORIGINAL name/handle/created_at/message/reply_to_copy:
+      // v4 ids are immutable logical ids, so re-signing must never rewrite the
+      // display fields to the current profile.
       const base = {
         created_at: record.created_at,
-        name: ownName || record.name,
-        handle: ownHandle || record.handle,
+        name: record.name,
+        handle: record.handle,
         expectedAuthorId: ownAuthorId,
+        ...(record.comments_enabled !== undefined && record.comments_enabled !== null
+          ? { commentsEnabled: record.comments_enabled }
+          : {}),
+        ...(record.extra !== undefined && record.extra !== null
+          ? { extra: record.extra }
+          : {}),
       };
       try {
         if (record.kind === 'post') {
@@ -805,6 +1036,8 @@ export async function migrateRetiredContractsToCurrent(
         if (record.author !== ownAuthorId) {
           result.lostOtherAuthors += 1;
           result.skipped += 1;
+          // Other-author invalid records stay unmigrated: do NOT mark done.
+          failedContracts.add(source.contractId);
           trace('home', 'freenet_migrate_retired_other_author_lost', {
             retiredContractId: source.contractId,
             wireId: record.id,
@@ -830,9 +1063,20 @@ export async function migrateRetiredContractsToCurrent(
           continue;
         }
         oldToNew.set(record.id, signed.id);
-        const day = dayFor(record);
+        const day = resolveDay(record);
+        if (day === null) {
+          result.failed += 1;
+          failedContracts.add(source.contractId);
+          continue;
+        }
         dayById.set(signed.id, day);
         dayById.set(record.id, day);
+        if (existingIds.has(signed.id)) {
+          // Canonical id already lives in the current contract state.
+          result.skipped += 1;
+          progressed = true;
+          continue;
+        }
         plans.push({ contractId: source.contractId, record: signed, day, mode: 'resigned' });
         progressed = true;
       }
@@ -844,6 +1088,102 @@ export async function migrateRetiredContractsToCurrent(
       failedContracts.add(source.contractId);
     }
 
+    // Valid records whose parent was re-signed must not be republished
+    // verbatim with the stale parent id: remap own records to the new parent
+    // (reply_to_copy.id included); trace other authors that cannot re-sign.
+    let pendingValid = validQueue;
+    let validProgressed = true;
+    while (validProgressed && pendingValid.length > 0) {
+      validProgressed = false;
+      const pendingIds = new Set(pendingValid.map((source) => source.record.id));
+      const next: ChunkSource[] = [];
+      for (const source of pendingValid) {
+        const { record } = source;
+        const parent = record.parent;
+        const remappedParent = parent !== null ? oldToNew.get(parent) : undefined;
+        if (remappedParent !== undefined) {
+          if (record.author !== ownAuthorId) {
+            trace('home', 'freenet_migrate_retired_parent_remap_other_author', {
+              retiredContractId: source.contractId,
+              wireId: record.id,
+              kind: record.kind,
+              parent,
+            });
+            const day = resolveDay(record);
+            if (day === null) {
+              result.failed += 1;
+              failedContracts.add(source.contractId);
+            } else {
+              plans.push({ contractId: source.contractId, record, day, mode: 'verbatim' });
+            }
+            validProgressed = true;
+            continue;
+          }
+          const signed = await resign(record, remappedParent);
+          if (signed === null) {
+            result.failed += 1;
+            failedContracts.add(source.contractId);
+            trace('home', 'freenet_migrate_retired_resign_failed', {
+              retiredContractId: source.contractId,
+              wireId: record.id,
+              kind: record.kind,
+            });
+            continue;
+          }
+          oldToNew.set(record.id, signed.id);
+          const day = resolveDay(record);
+          if (day === null) {
+            result.failed += 1;
+            failedContracts.add(source.contractId);
+            continue;
+          }
+          dayById.set(signed.id, day);
+          dayById.set(record.id, day);
+          if (existingIds.has(signed.id)) {
+            result.skipped += 1;
+            validProgressed = true;
+            continue;
+          }
+          plans.push({ contractId: source.contractId, record: signed, day, mode: 'resigned' });
+          validProgressed = true;
+          continue;
+        }
+        if (parent !== null && pendingIds.has(parent)) {
+          // Wait for the parent's remap decision first.
+          next.push(source);
+          continue;
+        }
+        const day = resolveDay(record);
+        if (day === null) {
+          // Unresolved parent: never fall back to the operation day.
+          result.failed += 1;
+          failedContracts.add(source.contractId);
+          continue;
+        }
+        if (record.kind === 'post') dayById.set(record.id, day);
+        plans.push({ contractId: source.contractId, record, day, mode: 'verbatim' });
+        validProgressed = true;
+      }
+      if (!validProgressed && next.length > 0) {
+        for (const source of next) {
+          const day = resolveDay(source.record);
+          if (day === null) {
+            result.failed += 1;
+            failedContracts.add(source.contractId);
+          } else {
+            plans.push({
+              contractId: source.contractId,
+              record: source.record,
+              day,
+              mode: 'verbatim',
+            });
+          }
+        }
+        break;
+      }
+      pendingValid = next;
+    }
+
     /* ---- legacy flat posts (old wire domain → always re-signed, own only) ---- */
     const legacyById = new Map<string, FreenetPost>();
     for (const source of legacySources) legacyById.set(source.post.id, source.post);
@@ -852,6 +1192,8 @@ export async function migrateRetiredContractsToCurrent(
       if (post.author !== ownAuthorId) {
         result.lostOtherAuthors += 1;
         result.skipped += 1;
+        // Unmigrated other-author record stays behind: never mark done.
+        failedContracts.add(source.contractId);
         trace('home', 'freenet_migrate_legacy_other_author_lost', {
           retiredContractId: source.contractId,
           wireId: post.id,
@@ -869,15 +1211,15 @@ export async function migrateRetiredContractsToCurrent(
           signed = await deps.signRecord({
             kind: 'reply',
             created_at: post.created_at,
-            name: ownName || post.handle,
-            handle: ownHandle || post.handle,
+            name: post.handle,
+            handle: post.handle,
             message: post.message,
             parent: post.parent,
             reply_to_copy: {
               id: parentPost.id,
               author: parentPost.author,
-              name: ownName || parentPost.handle,
-              handle: ownHandle || parentPost.handle,
+              name: parentPost.handle,
+              handle: parentPost.handle,
               message: parentPost.message,
               created_at: parentPost.created_at,
             },
@@ -887,8 +1229,8 @@ export async function migrateRetiredContractsToCurrent(
           signed = await deps.signRecord({
             kind: 'post',
             created_at: post.created_at,
-            name: ownName || post.handle,
-            handle: ownHandle || post.handle,
+            name: post.handle,
+            handle: post.handle,
             message: post.message,
             parent: null,
             reply_to_copy: null,
@@ -943,7 +1285,7 @@ export async function migrateRetiredContractsToCurrent(
     /* ---- per-retired-contract done markers (never on failure) ---- */
     for (const retiredId of readableContracts) {
       if (failedContracts.has(retiredId)) continue;
-      const key = retiredMigrationKey(retiredId);
+      const key = retiredMigrationKey(retiredId, ownAuthorId, codeHash);
       if (already.has(key)) continue;
       already.add(key);
       newMarkerKeys.push(key);

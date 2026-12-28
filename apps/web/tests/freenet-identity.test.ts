@@ -18,6 +18,7 @@ import {
   fetchFreenetIdentityStatus,
   hostFreenetIdentityContracts,
   identityRuntimeAvailable,
+  isUnknownExpectedAuthorArg,
   lockFreenetIdentity,
   parseHostedIdentityContracts,
   parseIdentityStatus,
@@ -441,5 +442,63 @@ describe('freenet_identity_host_contracts', () => {
         (entry) => entry.event === 'freenet_identity_contracts_host_failed',
       ),
     ).toBe(true);
+  });
+});
+
+describe('Wave 2B-1 identity regressions', () => {
+  const AUTHOR_ID = STATUS.authorId;
+
+  it('passes commentsEnabled and extra through to the v4 signer', async () => {
+    const { calls } = installTauri({ freenet_timeline_sign_post: () => SIGNED_POST });
+    const signed = await signFreenetTimelineRecord({
+      kind: 'post',
+      created_at: 1_730_000_000_000,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'hello',
+      commentsEnabled: false,
+      extra: { source: 'entei' },
+    });
+    expect(signed).not.toBeNull();
+    expect(calls[0]?.args.commentsEnabled).toBe(false);
+    expect(calls[0]?.args.extra).toEqual({ source: 'entei' });
+
+    const like = installTauri({ freenet_timeline_sign_like: () => ({ ...SIGNED_POST, kind: 'like', message: 'like', parent: 'a'.repeat(64) }) });
+    await signFreenetLikeRecord({
+      created_at: 1,
+      parent: 'a'.repeat(64),
+      name: 'Yosia',
+      handle: '@yosia',
+      commentsEnabled: false,
+      extra: { source: 'entei' },
+    });
+    expect(like.calls[0]?.args.commentsEnabled).toBe(false);
+    expect(like.calls[0]?.args.extra).toEqual({ source: 'entei' });
+  });
+
+  it('only treats an explicit expectedAuthorId unknown-arg error as legacy fallback', () => {
+    expect(isUnknownExpectedAuthorArg(new Error('invalid args `expectedAuthorId` for command'))).toBe(true);
+    expect(isUnknownExpectedAuthorArg(new Error('invalid args for command'))).toBe(false);
+    expect(isUnknownExpectedAuthorArg(new Error('identity mismatch'))).toBe(false);
+  });
+
+  it('fails closed when expectedAuthorId is given and the signer returns another author', async () => {
+    installTauri({
+      freenet_timeline_sign_post: (args) => {
+        if ('expectedAuthorId' in args) {
+          throw new Error('invalid args `expectedAuthorId` for command');
+        }
+        return { ...SIGNED_POST, author: '2bNn7B5kKGmcgMMC9XGRbEux3RMqo8NXxv1RcXD142L3' };
+      },
+    });
+    const signed = await signFreenetTimelineRecord({
+      kind: 'post',
+      created_at: 1,
+      name: 'Yosia',
+      handle: '@yosia',
+      message: 'm',
+      expectedAuthorId: AUTHOR_ID,
+    });
+    expect(signed).toBeNull();
   });
 });

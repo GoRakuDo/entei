@@ -17,10 +17,11 @@ import {
   type FreenetMigrationMarker,
   type FreenetMigrationStore,
 } from '@/features/timeline/freenet-migration';
-import type {
-  FreenetPost,
-  FreenetTimelineRecord,
-  SignTimelineRecordInput,
+import {
+  FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH,
+  type FreenetPost,
+  type FreenetTimelineRecord,
+  type SignTimelineRecordInput,
 } from '@/features/timeline/freenet-timeline';
 import type { TimelinePost } from '@/features/timeline/timeline-store';
 
@@ -109,7 +110,9 @@ describe('migrateLocalPostsToContract', () => {
     expect(published[0]?.day).toBe('2026-12-25');
     expect(store.saved.at(-1)).toEqual({
       contractId: FREENET_DAILY_MIGRATION_BUCKET,
-      postIds: ['2026-12-25:post_1'],
+      postIds: [
+        `${AUTHOR}:${FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH}:local-post:2026-12-25:post_1`,
+      ],
     });
 
     // Second run: marker skips (no re-sign/re-publish).
@@ -356,7 +359,8 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(result.reSigned).toBe(3);
     expect(result.lostOtherAuthors).toBe(1);
     expect(result.failed).toBe(0);
-    expect(result.contractsDone).toBe(1);
+    // Other-author invalid record remains unmigrated -> NOT marked done.
+    expect(result.contractsDone).toBe(0);
 
     // Nothing is lost: verbatim record + all three own records were published.
     const ids = h.published.map((p) => p.record.id);
@@ -375,8 +379,10 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(del?.parent).toBe(newPostId);
     expect(newPostId).not.toBe(newId(1));
 
-    // Per-retired-contract done marker is written.
-    expect(h.store.saved.at(-1)?.postIds).toContain(retiredMigrationKey(RETIRED));
+    // Unmigrated other-author record prevents the done marker.
+    expect(h.store.saved.at(-1)?.postIds ?? []).not.toContain(
+      retiredMigrationKey(RETIRED, AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
   });
 
   it('carries a reply and keeps its reply_to_copy id equal to the new parent id', async () => {
@@ -415,19 +421,21 @@ describe('migrateRetiredContractsToCurrent', () => {
 
   it('is idempotent: a done instance is never read or republished again', async () => {
     const store = memoryStore();
+    const validIds = new Set([newId(2), newId(3)]);
     const first = retiredHarness({
       retiredContractIds: [RETIRED],
       states: { [RETIRED]: retiredState() },
-      validIds: new Set([newId(2)]),
+      validIds,
       markerStore: store,
     });
-    await migrateRetiredContractsToCurrent(first.deps);
-    expect(first.published).toHaveLength(4);
+    const firstResult = await migrateRetiredContractsToCurrent(first.deps);
+    expect(first.published).toHaveLength(5);
+    expect(firstResult.contractsDone).toBe(1);
 
     const second = retiredHarness({
       retiredContractIds: [RETIRED],
       states: { [RETIRED]: retiredState() },
-      validIds: new Set([newId(2)]),
+      validIds,
       markerStore: store,
     });
     const again = await migrateRetiredContractsToCurrent(second.deps);
@@ -439,28 +447,31 @@ describe('migrateRetiredContractsToCurrent', () => {
 
   it('does not mark done when a publish fails, and retries on the next run', async () => {
     const store = memoryStore();
+    const validIds = new Set([newId(2), newId(3)]);
     const failing = retiredHarness({
       retiredContractIds: [RETIRED],
       states: { [RETIRED]: retiredState() },
-      validIds: new Set([newId(2)]),
+      validIds,
       publish: async () => false,
       markerStore: store,
     });
     const first = await migrateRetiredContractsToCurrent(failing.deps);
-    expect(first.failed).toBe(4);
+    expect(first.failed).toBe(5);
     expect(first.contractsDone).toBe(0);
     expect(store.saved).toEqual([]);
 
     const retry = retiredHarness({
       retiredContractIds: [RETIRED],
       states: { [RETIRED]: retiredState() },
-      validIds: new Set([newId(2)]),
+      validIds,
       markerStore: store,
     });
     const second = await migrateRetiredContractsToCurrent(retry.deps);
     expect(second.failed).toBe(0);
     expect(second.contractsDone).toBe(1);
-    expect(store.saved.at(-1)?.postIds).toContain(retiredMigrationKey(RETIRED));
+    expect(store.saved.at(-1)?.postIds).toContain(
+      retiredMigrationKey(RETIRED, AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
   });
 
   it('covers EVERY retired id it is given and keeps ids absent from the marker', async () => {
@@ -476,9 +487,15 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(h.readIds).toEqual(['A', 'B', 'C']);
     expect(result.contractsDone).toBe(2);
     const marker = h.store.saved.at(-1)?.postIds ?? [];
-    expect(marker).toContain(retiredMigrationKey('A'));
-    expect(marker).toContain(retiredMigrationKey('C'));
-    expect(marker).not.toContain(retiredMigrationKey('B'));
+    expect(marker).toContain(
+      retiredMigrationKey('A', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
+    expect(marker).toContain(
+      retiredMigrationKey('C', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
+    expect(marker).not.toContain(
+      retiredMigrationKey('B', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
   });
 
   it('replays a legacy flat v2/v3 state: own posts re-signed, others lost, likes unconvertible', async () => {
@@ -498,11 +515,15 @@ describe('migrateRetiredContractsToCurrent', () => {
     expect(result.reSigned).toBe(1);
     expect(result.lostOtherAuthors).toBe(1);
     expect(result.lostLikes).toBe(1);
+    expect(result.contractsDone).toBe(0);
     expect(h.published).toHaveLength(1);
     expect(h.published[0]?.day).toBe('2026-12-25');
-    expect(h.signedInputs[0]?.name).toBe('Yoshia Kefasu');
-    expect(h.signedInputs[0]?.handle).toBe('@yosiakefas');
-    expect(h.store.saved.at(-1)?.postIds).toContain(retiredMigrationKey('LEGACY'));
+    // Legacy posts have only `handle`: preserved verbatim, not profile-rewritten.
+    expect(h.signedInputs[0]?.name).toBe('@yosia');
+    expect(h.signedInputs[0]?.handle).toBe('@yosia');
+    expect(h.store.saved.at(-1)?.postIds ?? []).not.toContain(
+      retiredMigrationKey('LEGACY', AUTHOR, FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH),
+    );
   });
 
   it('aborts unmarked when the current state is unreadable', async () => {
@@ -581,5 +602,286 @@ describe('rotation guard: no one-off retired lists, migration path wired', () =>
     }
     // The immediately-previous chunk generation stays in the retired list.
     expect(node).toContain('E28QDNsZJdkT6q86YCHMHrqngJDHHdbMd11bYhaSTJa8');
+  });
+});
+
+describe('Wave 2B-1 migration regressions', () => {
+  it('skips local posts whose canonical id already exists in current state (no re-sign)', async () => {
+    const store = memoryStore();
+    const published: FreenetTimelineRecord[] = [];
+    const result = await migrateLocalPostsToContract({
+      readLocalPosts: async () => [localPost({ id: ID('a'), wireId: ID('a') })],
+      readExistingRecords: async () => [record(ID('a'))],
+      fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+      signRecord: async () => {
+        throw new Error('must not re-sign existing canonical id');
+      },
+      publishRecord: async (rec) => {
+        published.push(rec);
+        return true;
+      },
+      markerStore: store,
+    });
+    expect(result).toEqual({ migrated: 0, failed: 0, skipped: 1 });
+    expect(published).toEqual([]);
+  });
+
+  it('migrates a local reply to a remote parent using replyToCopy (no permanent skip)', async () => {
+    const store = memoryStore();
+    const parentId = ID('c');
+    const parentTime = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const published: Array<{ record: FreenetTimelineRecord; day: string }> = [];
+    const result = await migrateLocalPostsToContract({
+      readLocalPosts: async () => [],
+      readLocalReplies: async () => [
+        {
+          id: 'reply_remote',
+          postId: 'unknown-local-parent',
+          author: { name: 'Yosia', handle: '@yosia', avatar: '/avatars/1.webp' },
+          text: 'balasan remote',
+          createdAt: Date.UTC(2026, 11, 21, 11, 0, 0),
+          replyToCopy: {
+            id: parentId,
+            author: AUTHOR,
+            name: 'Other',
+            handle: '@other',
+            message: 'remote post',
+            created_at: parentTime,
+          },
+        },
+      ],
+      readExistingRecords: async () => [],
+      fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+      signRecord: async (input) => {
+        expect(input.kind).toBe('reply');
+        expect(input.parent).toBe(parentId);
+        expect(input.reply_to_copy?.id).toBe(parentId);
+        return record(ID('d'), {
+          kind: 'reply',
+          parent: parentId,
+          reply_to_copy: input.reply_to_copy ?? null,
+          created_at: input.created_at,
+        });
+      },
+      publishRecord: async (rec, day) => {
+        published.push({ record: rec, day });
+        return true;
+      },
+      markerStore: store,
+    });
+    expect(result.migrated).toBe(1);
+    expect(published[0]?.day).toBe('2026-12-20');
+  });
+
+  it('scopes local migration markers by identity (different author does not skip)', async () => {
+    const store = memoryStore();
+    const deps = {
+      readLocalPosts: async () => [localPost()],
+      readExistingRecords: async () => [],
+      signRecord: async () => record(ID('a')),
+      publishRecord: async () => true,
+      markerStore: store,
+    };
+    const first = await migrateLocalPostsToContract({
+      ...deps,
+      fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+    });
+    expect(first.migrated).toBe(1);
+    const second = await migrateLocalPostsToContract({
+      ...deps,
+      fetchStatus: async () => ({
+        unlocked: true,
+        authorId: '97mroJTMzT6Tew6j8YWKbmoqKSRo27QCKjGFPyh8i46C',
+      }),
+    });
+    expect(second.migrated).toBe(1);
+    expect(second.skipped).toBe(0);
+  });
+
+  it('re-signs retired records preserving original name/handle/message/reply_to_copy/comments/extra', async () => {
+    const parentOld = newId(21);
+    const replyOld = newId(22);
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: {
+        R: chunkState([
+          record(parentOld, {
+            name: 'Old Name',
+            handle: '@old_handle',
+            message: 'old body',
+            comments_enabled: false,
+            extra: { source: 'old' },
+            created_at: T,
+          }),
+          record(replyOld, {
+            kind: 'reply',
+            name: 'Old Replier',
+            handle: '@old_replier',
+            message: 'old reply',
+            parent: parentOld,
+            created_at: T + 100,
+            reply_to_copy: {
+              id: parentOld,
+              author: AUTHOR,
+              name: 'Copy Parent',
+              handle: '@copy_parent',
+              message: 'copy body',
+              created_at: T,
+            },
+          }),
+        ]),
+      },
+    });
+    await migrateRetiredContractsToCurrent(h.deps);
+    const postInput = h.signedInputs.find((i) => i.kind === 'post');
+    expect(postInput?.name).toBe('Old Name');
+    expect(postInput?.handle).toBe('@old_handle');
+    expect(postInput?.message).toBe('old body');
+    expect(postInput?.commentsEnabled).toBe(false);
+    expect(postInput?.extra).toEqual({ source: 'old' });
+    const replyInput = h.signedInputs.find((i) => i.kind === 'reply');
+    expect(replyInput?.name).toBe('Old Replier');
+    expect(replyInput?.handle).toBe('@old_replier');
+    expect(replyInput?.reply_to_copy?.name).toBe('Copy Parent');
+    expect(replyInput?.reply_to_copy?.handle).toBe('@copy_parent');
+    expect(replyInput?.reply_to_copy?.message).toBe('copy body');
+  });
+
+  it('derives dynamic retired ids for target-day labels and migrates them', async () => {
+    const seenLabels: string[][] = [];
+    const h = retiredHarness({
+      retiredContractIds: [],
+      states: {
+        DYN: chunkState([record(newId(31), { message: 'dynamic', created_at: T })]),
+      },
+      existing: [record(newId(32), { message: 'existing', created_at: T })],
+    });
+    const result = await migrateRetiredContractsToCurrent({
+      ...h.deps,
+      retiredIdsForLabels: async (labels) => {
+        seenLabels.push([...labels]);
+        return ['DYN'];
+      },
+    });
+    expect(seenLabels.length).toBeGreaterThan(0);
+    expect(h.readIds).toContain('DYN');
+    expect(result.reSigned).toBe(1);
+    expect(h.published.some((p) => p.record.message === 'dynamic')).toBe(true);
+  });
+
+  it('fails closed (does not fall back to operation day) when a retired parent is unresolved', async () => {
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: {
+        R: chunkState([
+          record(newId(41), {
+            kind: 'reply',
+            message: 'orphan reply',
+            parent: newId(77),
+            created_at: T,
+            reply_to_copy: {
+              id: newId(77),
+              author: AUTHOR,
+              name: 'Ghost',
+              handle: '@ghost',
+              message: 'missing',
+              created_at: T,
+            },
+          }),
+        ]),
+      },
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    expect(h.published).toEqual([]);
+    expect(result.failed).toBe(1);
+    expect(result.contractsDone).toBe(0);
+  });
+
+  it('re-signs valid own children when their parent was re-signed (remaps parent and reply_to_copy.id)', async () => {
+    const parentOld = newId(51);
+    const replyOld = newId(52);
+    const h = retiredHarness({
+      retiredContractIds: ['R'],
+      states: {
+        R: chunkState([
+          record(parentOld, { message: 'parent old', created_at: T }),
+          record(replyOld, {
+            kind: 'reply',
+            message: 'child valid',
+            parent: parentOld,
+            created_at: T + 500,
+            reply_to_copy: {
+              id: parentOld,
+              author: AUTHOR,
+              name: 'Parent',
+              handle: '@parent',
+              message: 'parent old',
+              created_at: T,
+            },
+          }),
+        ]),
+      },
+      // The child is valid under current rules, but its parent is re-signed.
+      validIds: new Set([replyOld]),
+    });
+    const result = await migrateRetiredContractsToCurrent(h.deps);
+    expect(result.reSigned).toBe(2);
+    expect(result.republishedVerbatim).toBe(0);
+    const newParentId = h.published.find((p) => p.record.message === 'parent old')?.record.id;
+    expect(newParentId).toBeDefined();
+    const replyInput = h.signedInputs.find((i) => i.kind === 'reply');
+    expect(replyInput?.parent).toBe(newParentId);
+    expect(replyInput?.reply_to_copy?.id).toBe(newParentId);
+    expect(h.published.some((p) => p.record.message === 'child valid')).toBe(true);
+  });
+
+  it('batches dynamic retired id derivation in 512-label chunks (1025 labels -> 512/512/1)', async () => {
+    const labels: string[] = [];
+    const start = Date.UTC(2020, 0, 1);
+    for (let i = 0; i < 1025; i += 1) {
+      const day = new Date(start + i * 86_400_000).toISOString().slice(0, 10);
+      labels.push(`${day} 00:00:00.000`);
+    }
+    const batchSizes: number[] = [];
+    const h = retiredHarness({
+      retiredContractIds: [],
+      states: {},
+      existing: [],
+    });
+    const result = await migrateRetiredContractsToCurrent({
+      ...h.deps,
+      retiredLabelCandidates: labels,
+      retiredIdsForLabels: async (batch) => {
+        batchSizes.push(batch.length);
+        return [];
+      },
+    });
+    expect(batchSizes).toEqual([512, 512, 1]);
+    expect(result.contractsDone).toBe(0);
+  });
+
+  it('uses resolveCanonicalId for local reply existing-id precheck (no wasted re-sign)', async () => {
+    const store = memoryStore();
+    const result = await migrateLocalPostsToContract({
+      readLocalPosts: async () => [],
+      readLocalReplies: async () => [
+        {
+          id: 'reply_local_1',
+          postId: ID('a'),
+          author: { name: 'Yosia', handle: '@yosia', avatar: '/avatars/1.webp' },
+          text: 'hello',
+          createdAt: T,
+        },
+      ],
+      readExistingRecords: async () => [record(ID('c'))],
+      resolveCanonicalId: async (localId) => (localId === 'reply_local_1' ? ID('c') : null),
+      fetchStatus: async () => ({ unlocked: true, authorId: AUTHOR }),
+      signRecord: async () => {
+        throw new Error('must not re-sign existing reply');
+      },
+      publishRecord: async () => true,
+      markerStore: store,
+    });
+    expect(result).toEqual({ migrated: 0, failed: 0, skipped: 1 });
   });
 });

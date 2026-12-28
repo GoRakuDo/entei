@@ -173,9 +173,29 @@ export function isUnknownExpectedAuthorArg(error: unknown): boolean {
         : error !== null && typeof error === 'object' && 'cause' in error
           ? String((error as { cause?: unknown }).cause)
           : String(error);
-  return /expectedAuthorId|expected_author_id|unknown (?:field|argument)|unexpected argument|invalid args/i.test(
-    text,
+  // Strict: only an error that explicitly names the new argument AND says it
+  // is unknown/unexpected/invalid may fall back to the legacy call shape.
+  return (
+    /expectedAuthorId|expected_author_id/i.test(text) &&
+    /unknown|unexpected|invalid args|unrecognized|no such/i.test(text)
   );
+}
+
+function parseSignedWithAuthorGuard(
+  raw: unknown,
+  expectedAuthorId: string | undefined,
+): FreenetTimelineRecord | null {
+  const parsed = parseFreenetTimelineRecord(raw);
+  if (parsed === null) return null;
+  if (
+    typeof expectedAuthorId === 'string' &&
+    expectedAuthorId.length > 0 &&
+    parsed.author !== expectedAuthorId
+  ) {
+    // Fail closed: never accept a signature made by a different key.
+    return null;
+  }
+  return parsed;
 }
 
 /** Inputs for one signed daily timeline record (post / reply / like / delete / purge). */
@@ -188,6 +208,8 @@ export interface SignTimelineRecordInput {
   parent?: string | null;
   reply_to_copy?: FreenetReplyToCopy | null;
   expectedAuthorId?: string;
+  commentsEnabled?: boolean;
+  extra?: Record<string, unknown> | null;
 }
 
 /**
@@ -215,6 +237,12 @@ export async function signFreenetTimelineRecord(
     parent: input.parent ?? null,
     replyToCopy: input.reply_to_copy ?? null,
   };
+  if (input.commentsEnabled !== undefined) {
+    baseArgs.commentsEnabled = input.commentsEnabled;
+  }
+  if (input.extra !== undefined && input.extra !== null) {
+    baseArgs.extra = input.extra;
+  }
   if (
     typeof input.expectedAuthorId === 'string' &&
     input.expectedAuthorId.length > 0
@@ -224,14 +252,14 @@ export async function signFreenetTimelineRecord(
         ...baseArgs,
         expectedAuthorId: input.expectedAuthorId,
       });
-      return parseFreenetTimelineRecord(raw);
+      return parseSignedWithAuthorGuard(raw, input.expectedAuthorId);
     } catch (error) {
       if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {
     const raw = await tracedInvoke('freenet_timeline_sign_post', baseArgs);
-    return parseFreenetTimelineRecord(raw);
+    return parseSignedWithAuthorGuard(raw, input.expectedAuthorId);
   } catch {
     return null;
   }
@@ -243,6 +271,8 @@ export interface SignTimelineLikeInput {
   name: string;
   handle: string;
   expectedAuthorId?: string;
+  commentsEnabled?: boolean;
+  extra?: Record<string, unknown> | null;
 }
 
 /**
@@ -262,6 +292,12 @@ export async function signFreenetLikeRecord(
     name,
     handle,
   };
+  if (input.commentsEnabled !== undefined) {
+    baseArgs.commentsEnabled = input.commentsEnabled;
+  }
+  if (input.extra !== undefined && input.extra !== null) {
+    baseArgs.extra = input.extra;
+  }
   if (
     typeof input.expectedAuthorId === 'string' &&
     input.expectedAuthorId.length > 0
@@ -271,14 +307,14 @@ export async function signFreenetLikeRecord(
         ...baseArgs,
         expectedAuthorId: input.expectedAuthorId,
       });
-      return parseFreenetTimelineRecord(raw);
+      return parseSignedWithAuthorGuard(raw, input.expectedAuthorId);
     } catch (error) {
       if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {
     const raw = await tracedInvoke('freenet_timeline_sign_like', baseArgs);
-    return parseFreenetTimelineRecord(raw);
+    return parseSignedWithAuthorGuard(raw, input.expectedAuthorId);
   } catch {
     return null;
   }
@@ -301,6 +337,12 @@ export async function signFreenetDeleteRecord(
     name,
     handle,
   };
+  if (input.commentsEnabled !== undefined) {
+    baseArgs.commentsEnabled = input.commentsEnabled;
+  }
+  if (input.extra !== undefined && input.extra !== null) {
+    baseArgs.extra = input.extra;
+  }
   if (
     typeof input.expectedAuthorId === 'string' &&
     input.expectedAuthorId.length > 0
@@ -310,14 +352,14 @@ export async function signFreenetDeleteRecord(
         ...baseArgs,
         expectedAuthorId: input.expectedAuthorId,
       });
-      return parseFreenetTimelineRecord(raw);
+      return parseSignedWithAuthorGuard(raw, input.expectedAuthorId);
     } catch (error) {
       if (!isUnknownExpectedAuthorArg(error)) return null;
     }
   }
   try {
     const raw = await tracedInvoke('freenet_timeline_sign_delete', baseArgs);
-    return parseFreenetTimelineRecord(raw);
+    return parseSignedWithAuthorGuard(raw, input.expectedAuthorId);
   } catch {
     return null;
   }
@@ -329,6 +371,8 @@ export interface SignTimelineDeleteInput {
   name: string;
   handle: string;
   expectedAuthorId?: string;
+  commentsEnabled?: boolean;
+  extra?: Record<string, unknown> | null;
 }
 
 /** Reply of `freenet_identity_host_contracts` (per-identity hosted instances). */

@@ -62,8 +62,13 @@ import {
   utf8Length,
 } from './freenet-limits';
 import {
+  cancelTimelineOutboxByTarget,
+  enqueueTimelineOutbox,
+  listTimelineOutbox,
   mergePostsById,
   mergeTimelinePosts,
+  removeTimelineOutbox,
+  updateTimelineOutboxState,
   type TimelineComment,
   type TimelinePost,
 } from './timeline-store';
@@ -224,6 +229,14 @@ function pad(value: number, width: number): string {
   return String(value).padStart(width, '0');
 }
 
+/** Current chunk contract code hash (v4 immutable logical id). */
+export const FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH =
+  '1bf56d444b3d6c2fa393ecdd939bd8e70c50efc8b21eba837ecae5642a2aaaa4';
+
+/** Current Board contract code hash (CRDT set-union, numeric branch order). */
+export const FREENET_TIMELINE_CURRENT_BOARD_CODE_HASH =
+  '8a4e0e29bad16592888b9312c12d80ba55609f1f61e75d667e369cd8b5a1648f';
+
 /** UTC day label `YYYY-MM-DD` for an epoch-ms timestamp. */
 export function utcDayLabel(ms: number): string {
   const date = new Date(ms);
@@ -283,56 +296,126 @@ export function isValidDayLabel(day: string): boolean {
   return date >= 1 && date <= daysInMonth(year, month);
 }
 
-/** True for a valid 23-char chunk label `YYYY-MM-DD HH:MM:SS.MS`. */
+/**
+ * True for a valid chunk label, matching the contract byte-for-byte:
+ * - `YYYY-MM-DD HH:MM:SS.mmm` (23 ASCII bytes), or
+ * - same-millisecond branch `YYYY-MM-DD HH:MM:SS.mmm-<N>` where `N` is
+ *   `1..=9999` with no leading zero (`-0`, `-01`, `-10000` rejected).
+ */
 export function isValidChunkLabel(label: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/.test(label)) return false;
-  if (!isValidDayLabel(label.slice(0, 10))) return false;
-  const hour = Number(label.slice(11, 13));
-  const minute = Number(label.slice(14, 16));
-  const second = Number(label.slice(17, 19));
-  return hour <= 23 && minute <= 59 && second <= 59;
+  if (label.length < 23 || label.length > 28) return false;
+  if (
+    label[4] !== '-' ||
+    label[7] !== '-' ||
+    label[10] !== ' ' ||
+    label[13] !== ':' ||
+    label[16] !== ':' ||
+    label[19] !== '.'
+  ) {
+    return false;
+  }
+  const date = label.slice(0, 10);
+  const hour = label.slice(11, 13);
+  const minute = label.slice(14, 16);
+  const second = label.slice(17, 19);
+  const ms = label.slice(20, 23);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  if (!/^\d{2}$/.test(hour) || !/^\d{2}$/.test(minute) || !/^\d{2}$/.test(second)) {
+    return false;
+  }
+  if (!/^\d{3}$/.test(ms)) return false;
+  if (!isValidDayLabel(date)) return false;
+  if (Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59) return false;
+  if (label.length === 23) return true;
+  if (label[23] !== '-') return false;
+  const suffix = label.slice(24);
+  if (suffix.length < 1 || suffix.length > 4) return false;
+  if (suffix[0] === '0' || !/^\d+$/.test(suffix)) return false;
+  const branch = Number(suffix);
+  return branch >= 1 && branch <= 9999;
+}
+
+/** Numeric branch of a label (0 for base, 1..=9999 for `-N`). */
+export function chunkLabelBranch(label: string): number {
+  if (label.length <= 23 || label[23] !== '-') return 0;
+  const suffix = label.slice(24);
+  if (!/^\d+$/.test(suffix)) return 0;
+  const value = Number(suffix);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 9999 ? value : 0;
+}
+
+function chunkLabelTimePrefix(label: string): string {
+  return label.length >= 23 ? label.slice(0, 23) : label;
+}
+
+/** Contract canonical label order: `(23-byte time prefix, numeric branch, raw)`. */
+export function compareChunkLabels(a: string, b: string): number {
+  const ta = chunkLabelTimePrefix(a);
+  const tb = chunkLabelTimePrefix(b);
+  if (ta !== tb) return ta < tb ? -1 : 1;
+  const ba = chunkLabelBranch(a);
+  const bb = chunkLabelBranch(b);
+  if (ba !== bb) return ba - bb;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Sort + dedupe labels in contract canonical ascending order (latest last). */
+export function sortChunkLabels(labels: readonly string[]): string[] {
+  return [...new Set(labels)].sort(compareChunkLabels);
 }
 
 function chunkLabelMs(label: string): number | null {
-  if (!isValidChunkLabel(label)) return null;
-  const parsed = Date.parse(`${label.replace(' ', 'T')}Z`);
+  const prefix = chunkLabelTimePrefix(label);
+  if (!isValidChunkLabel(prefix)) return null;
+  const parsed = Date.parse(`${prefix.replace(' ', 'T')}Z`);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
- * The next chunk label for `day`, strictly after `lastLabel`: the current UTC
- * time for today, or that time on `day` for a past-day overflow.
+ * The next chunk label for `day`, strictly after `lastLabel` in the contract's
+ * canonical order. Same-millisecond collisions and the `23:59:59.999`
+ * saturation use the `-1`, `-2`, ... branch suffix instead of sticking.
  */
 export function nextChunkLabel(
   day: string,
   lastLabel: string | null,
   nowMs: number,
-): string {
+): string | null {
   const baseMs = Math.floor(nowMs);
-  let candidate =
+  const candidate =
     utcDayLabel(baseMs) === day
       ? chunkLabelForMs(baseMs)
       : `${day} ${chunkLabelForMs(baseMs).slice(11)}`;
-  if (lastLabel === null || candidate > lastLabel) return candidate;
-  const lastMs = chunkLabelMs(lastLabel);
+  if (lastLabel === null || compareChunkLabels(candidate, lastLabel) > 0) {
+    return candidate;
+  }
+  const prefix = chunkLabelTimePrefix(lastLabel);
+  const branch = chunkLabelBranch(lastLabel);
+  if (branch < 9999) return `${prefix}-${branch + 1}`;
+  const lastMs = chunkLabelMs(prefix);
   if (lastMs !== null) {
     const nextMs = lastMs + 1;
     if (utcDayLabel(nextMs) === day) return chunkLabelForMs(nextMs);
   }
-  return `${day} 23:59:59.999`;
+  // 23:59:59.999-9999 is the final valid label of a UTC day: fail explicitly.
+  return null;
 }
 
-/** Today and the previous `count - 1` UTC days, newest first. */
+/**
+ * Read window: tomorrow (+1 for clock-skewed peers) down to `count - 1` days
+ * ago, newest first. Example for count 7: `[today+1, today, ..., today-6]`.
+ */
 export function recentUtcDays(nowMs: number, count: number): string[] {
   const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
   const days: string[] = [];
-  for (let offset = 0; offset < n; offset += 1) {
-    days.push(utcDayLabel(nowMs - offset * 24 * 60 * 60 * 1000));
+  const dayMs = 24 * 60 * 60 * 1000;
+  for (let offset = 1; offset >= -(n - 1); offset -= 1) {
+    days.push(utcDayLabel(nowMs + offset * dayMs));
   }
   return days;
 }
 
-/** Client-side guard: top-level posts may only target TODAY's UTC day. */
+/** Legacy exported guard kept for back-compat; publish no longer rejects past-day posts. */
 export function canPublishTopLevelPost(
   createdAtMs: number,
   nowMs: number = Date.now(),
@@ -371,6 +454,10 @@ export interface FreenetTimelineRecord {
   created_at: number;
   parent: string | null;
   reply_to_copy: FreenetReplyToCopy | null;
+  /** v4 optional comment toggle (missing = contract default open). */
+  comments_enabled?: boolean;
+  /** v4 optional forward-compatible extension bag (signed when present). */
+  extra?: Record<string, unknown>;
   pubkey: string;
   sig: string;
 }
@@ -405,6 +492,54 @@ export interface FreenetPost {
 
 function nonEmptyWithin(value: string, maxBytes: number): boolean {
   return value.trim().length > 0 && utf8Length(value) <= maxBytes;
+}
+
+const FREENET_MAX_EXTRA_BYTES = 4096;
+
+function extraKeysArePrintableAscii(value: unknown): boolean {
+  if (Array.isArray(value)) return value.every(extraKeysArePrintableAscii);
+  if (value !== null && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      // Mirror the contract's `key.bytes().all(...)`: an empty key passes.
+      for (const ch of key) {
+        const code = ch.codePointAt(0) ?? 0;
+        if (code < 0x21 || code > 0x7e) return false;
+      }
+      if (!extraKeysArePrintableAscii(child)) return false;
+    }
+  }
+  return true;
+}
+
+/** Canonical JSON (sorted object keys) for extra comparison/size checks. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    return `{${entries
+      .map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function parseExtraField(
+  value: unknown,
+): { ok: true; extra: Record<string, unknown> | undefined } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, extra: undefined };
+  if (typeof value !== 'object' || Array.isArray(value)) return { ok: false };
+  const candidate = value as Record<string, unknown>;
+  if (!extraKeysArePrintableAscii(candidate)) return { ok: false };
+  try {
+    if (utf8Length(canonicalJson(candidate)) > FREENET_MAX_EXTRA_BYTES) {
+      return { ok: false };
+    }
+  } catch {
+    return { ok: false };
+  }
+  return { ok: true, extra: candidate };
 }
 
 /** Narrow a `reply_to_copy` snapshot (shape only, mirroring the contract). */
@@ -482,6 +617,15 @@ export function parseFreenetTimelineRecord(
   if (raw.reply_to_copy !== undefined && raw.reply_to_copy !== null && replyToCopy === null) {
     return null;
   }
+  // v4 optional fields: comments_enabled (only `post` may be true) and extra.
+  let commentsEnabled: boolean | undefined;
+  if (raw.comments_enabled !== undefined && raw.comments_enabled !== null) {
+    if (typeof raw.comments_enabled !== 'boolean') return null;
+    if (raw.comments_enabled === true && kind !== 'post') return null;
+    commentsEnabled = raw.comments_enabled;
+  }
+  const parsedExtra = parseExtraField(raw.extra);
+  if (!parsedExtra.ok) return null;
   if (kind === 'post') {
     if (parent !== null || replyToCopy !== null) return null;
   } else if (kind === 'reply') {
@@ -496,7 +640,7 @@ export function parseFreenetTimelineRecord(
   } else {
     if (parent === null || replyToCopy !== null || message !== 'purge') return null;
   }
-  return {
+  const parsedRecord: FreenetTimelineRecord = {
     id,
     kind,
     author,
@@ -509,6 +653,9 @@ export function parseFreenetTimelineRecord(
     pubkey,
     sig,
   };
+  if (commentsEnabled !== undefined) parsedRecord.comments_enabled = commentsEnabled;
+  if (parsedExtra.extra !== undefined) parsedRecord.extra = parsedExtra.extra;
+  return parsedRecord;
 }
 
 export type FreenetTimelineStateKind = 'empty' | 'ok' | 'invalid';
@@ -656,7 +803,9 @@ export function parseFreenetBoardStateDetailed(
     seen.add(item);
     chunks.push(item);
   }
-  return { kind: 'ok', state: { chunks } };
+  // Board state order is free on read; expose the contract's canonical order
+  // `(23-byte time prefix, numeric branch)` so the latest label is last.
+  return { kind: 'ok', state: { chunks: sortChunkLabels(chunks) } };
 }
 
 /** Legacy v3/v2 wire post parser (person-box mirror + legacy migration). */
@@ -707,6 +856,77 @@ export function parseSignedFreenetPost(value: unknown): FreenetPost | null {
 /* Pure merging / projection                                                 */
 /* ------------------------------------------------------------------------ */
 
+function pushLenPrefixedBytes(out: number[], bytes: readonly number[]): void {
+  const len = bytes.length;
+  out.push((len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff);
+  for (const byte of bytes) out.push(byte);
+}
+
+function pushLenPrefixedText(out: number[], text: string): void {
+  pushLenPrefixedBytes(out, Array.from(textEncoder.encode(text)));
+}
+
+function pushU64Be(out: number[], value: number): void {
+  const v = BigInt(Math.max(0, Math.trunc(value)));
+  for (let shift = 56; shift >= 0; shift -= 8) {
+    out.push(Number((v >> BigInt(shift)) & 0xffn));
+  }
+}
+
+/** Contract `record_order_key`: signing_payload ‖ lp(pubkey) (content only). */
+export function freenetRecordOrderKey(record: FreenetTimelineRecord): number[] {
+  const out: number[] = [];
+  pushLenPrefixedText(out, record.id);
+  pushLenPrefixedText(out, record.kind);
+  pushLenPrefixedText(out, record.author);
+  pushLenPrefixedText(out, record.name);
+  pushLenPrefixedText(out, record.handle);
+  pushLenPrefixedText(out, record.message);
+  pushU64Be(out, record.created_at);
+  pushLenPrefixedText(out, record.parent ?? '');
+  const copy = record.reply_to_copy;
+  if (copy === null || copy === undefined) {
+    out.push(0);
+  } else {
+    out.push(1);
+    pushLenPrefixedText(out, copy.id);
+    pushLenPrefixedText(out, copy.author);
+    pushLenPrefixedText(out, copy.name);
+    pushLenPrefixedText(out, copy.handle);
+    pushLenPrefixedText(out, copy.message);
+    pushU64Be(out, copy.created_at);
+  }
+  out.push(
+    record.comments_enabled === false
+      ? 1
+      : record.comments_enabled === true
+        ? 2
+        : 0,
+  );
+  if (record.extra !== undefined && record.extra !== null) {
+    out.push(1);
+    pushLenPrefixedText(out, canonicalJson(record.extra));
+  } else {
+    out.push(0);
+  }
+  pushLenPrefixedText(out, record.pubkey);
+  return out;
+}
+
+/** Contract `record_wins`: same-id candidate replaces current iff key is larger. */
+export function freenetRecordWins(
+  candidate: FreenetTimelineRecord,
+  current: FreenetTimelineRecord,
+): boolean {
+  const a = freenetRecordOrderKey(candidate);
+  const b = freenetRecordOrderKey(current);
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i += 1) {
+    if (a[i] !== b[i]) return (a[i] as number) > (b[i] as number);
+  }
+  return a.length > b.length;
+}
+
 function recordEquals(
   a: FreenetTimelineRecord,
   b: FreenetTimelineRecord,
@@ -725,6 +945,8 @@ function recordEquals(
   ) {
     return false;
   }
+  if ((a.comments_enabled ?? null) !== (b.comments_enabled ?? null)) return false;
+  if (canonicalJson(a.extra ?? null) !== canonicalJson(b.extra ?? null)) return false;
   const x = a.reply_to_copy;
   const y = b.reply_to_copy;
   if (x === null || y === null) return x === y;
@@ -825,8 +1047,11 @@ export function mergeTimelineRecords(
   for (const record of current) byId.set(record.id, record);
   for (const record of incoming) {
     const existing = byId.get(record.id);
-    if (existing === undefined || recordEquals(existing, record)) {
-      if (existing === undefined) byId.set(record.id, record);
+    if (existing === undefined) {
+      byId.set(record.id, record);
+    } else if (!recordEquals(existing, record) && freenetRecordWins(record, existing)) {
+      // Same id, different mutable metadata: deterministic contract winner.
+      byId.set(record.id, record);
     }
   }
   const merged = [...byId.values()];
@@ -850,9 +1075,8 @@ export function freenetRecordToTimelinePost(
     message: record.message,
     createdAt: record.created_at,
     ...(record.parent !== null ? { parentId: record.parent } : {}),
-    // The daily record contract has no comments field, so comments are
-    // always open.
-    commentsEnabled: true,
+    // v4: explicit false disables comments; missing/null keeps the default open.
+    commentsEnabled: record.comments_enabled !== false,
     wireHandle: record.handle,
     sig: record.sig,
     pubkey: record.pubkey,
@@ -1179,11 +1403,14 @@ export interface FreenetKeyValueStorage {
 export interface PendingPublishEntry {
   record: FreenetTimelineRecord;
   day?: string;
+  /** Optional local row id for outbox cancellation (wire id is `record.id`). */
+  localId?: string;
 }
 
 export interface FreenetPendingStore {
   load(): PendingPublishEntry[];
   save(entries: readonly PendingPublishEntry[]): void;
+  clear?(): void;
 }
 
 function quarantinePendingRaw(
@@ -1219,7 +1446,13 @@ function parsePendingEntry(value: unknown): PendingPublishEntry | null {
   const record = parseFreenetTimelineRecord(recordCandidate);
   if (record === null) return null;
   const day = typeof raw.day === 'string' && isValidDayLabel(raw.day) ? raw.day : undefined;
-  return day !== undefined ? { record, day } : { record };
+  const localId =
+    typeof raw.localId === 'string' && raw.localId.length > 0 ? raw.localId : undefined;
+  return {
+    record,
+    ...(day !== undefined ? { day } : {}),
+    ...(localId !== undefined ? { localId } : {}),
+  };
 }
 
 function parsePendingArray(
@@ -1263,13 +1496,25 @@ export function createLocalStoragePendingStore(
         ? localStorage
         : null;
   if (resolved === null) return null;
+  const removeBrokenKey = (raw: string): void => {
+    quarantinePendingRaw(resolved, raw);
+    try {
+      resolved.removeItem?.(FREENET_PENDING_PUBLISHES_KEY);
+    } catch {
+      // Storage unavailable: nothing else to clean.
+    }
+  };
   return {
     load() {
       try {
         const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
         if (raw === null) return [];
         const parsed = parsePendingArray(raw, resolved);
-        return parsed.ok ? parsed.entries : [];
+        if (!parsed.ok) {
+          removeBrokenKey(raw);
+          return [];
+        }
+        return parsed.entries;
       } catch {
         return [];
       }
@@ -1278,21 +1523,24 @@ export function createLocalStoragePendingStore(
       try {
         const raw = resolved.getItem(FREENET_PENDING_PUBLISHES_KEY);
         if (raw !== null) {
-          let parsed: unknown;
+          let validArray = false;
           try {
-            parsed = JSON.parse(raw);
+            validArray = Array.isArray(JSON.parse(raw));
           } catch {
-            quarantinePendingRaw(resolved, raw);
-            return;
+            validArray = false;
           }
-          if (!Array.isArray(parsed)) {
-            quarantinePendingRaw(resolved, raw);
-            return;
-          }
+          if (!validArray) removeBrokenKey(raw);
         }
         resolved.setItem(FREENET_PENDING_PUBLISHES_KEY, JSON.stringify(entries));
       } catch {
         // Storage unavailable/full: memory only.
+      }
+    },
+    clear() {
+      try {
+        resolved.removeItem?.(FREENET_PENDING_PUBLISHES_KEY);
+      } catch {
+        // Storage unavailable: nothing else to clean.
       }
     },
   };
@@ -1350,6 +1598,8 @@ export const FREENET_TIMELINE_COMMANDS = {
   retiredContractIds: 'freenet_retired_timeline_contract_ids',
   recordValid: 'freenet_timeline_record_is_valid',
   deltaEncode: 'freenet_timeline_delta_encode',
+  boardAppendChunks: 'freenet_timeline_board_append_chunks',
+  retiredIdsForLabels: 'freenet_timeline_retired_ids_for_labels',
 } as const;
 
 /**
@@ -1460,6 +1710,32 @@ export async function fetchRetiredTimelineContractIds(): Promise<string[]> {
 }
 
 /**
+ * Derive the retired chunk instance ids for a set of chunk labels through
+ * `freenet_timeline_retired_ids_for_labels` (single source: Rust's retired
+ * code-hash list). Invalid labels are ignored fail-closed by Rust.
+ */
+export async function fetchRetiredTimelineContractIdsForLabels(
+  labels: readonly string[],
+): Promise<string[]> {
+  if (!isTauri() || labels.length === 0) return [];
+  try {
+    const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.retiredIdsForLabels, {
+      labels: [...labels],
+    });
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (item): item is string => typeof item === 'string' && item.length > 0,
+    );
+  } catch (error) {
+    trace('home', 'freenet_retired_ids_for_labels_failed', {
+      labels: labels.length,
+      reason: freenetErrorReason(error),
+    });
+    return [];
+  }
+}
+
+/**
  * Lenient decode of a RETIRED timeline contract's stored state to
  * `{schema_version: 1, records: [...]}` JSON text. Unlike
  * `decodeFreenetTimelineStateBytes` (current fail-closed rules) this accepts a
@@ -1517,6 +1793,14 @@ export interface TimelineContractResolver {
   requestChunkPut?: (
     label: string,
   ) => Promise<boolean | void> | boolean | void;
+  /**
+   * Board delta append (set-union CRDT) via `freenet_timeline_board_append_chunks`.
+   * Returns `false` on failure; `void`/`true` means the node accepted it.
+   */
+  appendBoardChunks?: (
+    day: string,
+    labels: readonly string[],
+  ) => Promise<boolean | void> | boolean | void;
 }
 
 const defaultContractResolver: TimelineContractResolver = {
@@ -1554,6 +1838,12 @@ const defaultContractResolver: TimelineContractResolver = {
       { label },
     );
   },
+  async appendBoardChunks(day, labels) {
+    return invokeContractPut(FREENET_TIMELINE_COMMANDS.boardAppendChunks, {
+      date: day,
+      chunks: [...labels],
+    });
+  },
 };
 
 /** Await one PUT command and interpret its `{ok, error}` reply fail-soft. */
@@ -1588,11 +1878,9 @@ async function invokeContractPut(
   }
 }
 
-/** True when an update rejection could mean the chunk's 10 MiB cap overflowed. */
+/** True when an update rejection is the structured chunk capacity overflow. */
 export function isChunkCapError(error: unknown): boolean {
-  return /invalid[-_ ]?state|max[_ ]?state|byte cap|capacity|too large|state (?:size )?(?:cap|limit|exceed)/i.test(
-    freenetErrorReason(error),
-  );
+  return freenetErrorReason(error).includes('CHUNK_CAPACITY_EXCEEDED');
 }
 
 /** True when a GET rejection means the contract is not (yet) hosted. */
@@ -1620,6 +1908,135 @@ export interface SignTimelineRecordInput {
   parent?: string | null;
   reply_to_copy?: FreenetReplyToCopy | null;
   expectedAuthorId?: string;
+  commentsEnabled?: boolean;
+  extra?: Record<string, unknown> | null;
+}
+
+export interface FreenetPublishRecordResult {
+  published: boolean;
+  queued: boolean;
+  reason?: string;
+  saved?: boolean | null;
+  day?: string;
+  chunk?: string;
+}
+
+type PublishCallableResult = boolean | FreenetPublishRecordResult;
+
+function interpretPublishResult(value: PublishCallableResult): {
+  published: boolean;
+  queued: boolean;
+  reason?: string;
+} {
+  if (typeof value === 'boolean') {
+    return value
+      ? { published: true, queued: false }
+      : { published: false, queued: false, reason: 'publish-failed' };
+  }
+  const published = value.published === true;
+  const queued = value.queued === true;
+  if (value.reason !== undefined) {
+    return { published, queued, reason: value.reason };
+  }
+  return published
+    ? { published, queued }
+    : queued
+      ? { published, queued, reason: 'queued' }
+      : { published, queued, reason: 'publish-failed' };
+}
+
+export interface PublishTimelinePostInput {
+  message: string;
+  name: string;
+  handle: string;
+  createdAt: number;
+  localId?: string;
+  commentsEnabled?: boolean;
+  extra?: Record<string, unknown> | null;
+}
+
+export interface PublishTimelinePostDeps {
+  client: Pick<FreenetTimelineClient, 'publishRecord'> | null;
+  fetchStatus: () => Promise<TimelinePublishIdentity | null>;
+  signRecord: (input: SignTimelineRecordInput) => Promise<FreenetTimelineRecord | null>;
+  queueRecord?: (entry: PendingPublishEntry) => boolean;
+}
+
+export interface PublishTimelinePostResult {
+  record: FreenetTimelineRecord | null;
+  published: boolean;
+  queued?: boolean;
+  reason?: string;
+}
+
+/** Sign and publish one top-level post to its created_at UTC day Board. */
+export async function publishTimelinePost(
+  input: PublishTimelinePostInput,
+  deps: PublishTimelinePostDeps,
+): Promise<PublishTimelinePostResult> {
+  const message = input.message.trim();
+  if (message.length === 0) {
+    return { record: null, published: false, reason: 'empty' };
+  }
+  const status = await deps.fetchStatus();
+  if (status === null || !status.unlocked || status.authorId === null) {
+    return { record: null, published: false, reason: 'no-identity' };
+  }
+  let signed: FreenetTimelineRecord | null = null;
+  try {
+    signed = await deps.signRecord({
+      kind: 'post',
+      created_at: input.createdAt,
+      name: input.name,
+      handle: input.handle,
+      message,
+      parent: null,
+      reply_to_copy: null,
+      expectedAuthorId: status.authorId,
+      ...(input.commentsEnabled !== undefined
+        ? { commentsEnabled: input.commentsEnabled }
+        : {}),
+      ...(input.extra !== undefined && input.extra !== null
+        ? { extra: input.extra }
+        : {}),
+    });
+  } catch {
+    signed = null;
+  }
+  if (signed === null) {
+    return { record: null, published: false, reason: 'sign-failed' };
+  }
+  const day = utcDayLabel(signed.created_at);
+  if (deps.client === null) {
+    const queued =
+      deps.queueRecord?.({
+        record: signed,
+        day,
+        ...(input.localId !== undefined ? { localId: input.localId } : {}),
+      }) ?? false;
+    return queued
+      ? { record: signed, published: false, queued: true, reason: 'queued' }
+      : { record: signed, published: false, reason: 'offline' };
+  }
+  let outcome: { published: boolean; queued: boolean; reason?: string };
+  try {
+    outcome = interpretPublishResult(
+      await deps.client.publishRecord(signed, day, input.localId),
+    );
+  } catch {
+    outcome = { published: false, queued: false, reason: 'publish-failed' };
+  }
+  if (outcome.published) {
+    return { record: signed, published: true, queued: false };
+  }
+  return {
+    record: signed,
+    published: false,
+    queued: outcome.queued === true,
+    ...(outcome.queued === true
+      ? { reason: 'queued' }
+      : { reason: outcome.reason ?? 'publish-failed' }),
+  };
 }
 
 export interface PublishTimelineReplyInput {
@@ -1629,6 +2046,7 @@ export interface PublishTimelineReplyInput {
   name: string;
   handle: string;
   createdAt: number;
+  localId?: string;
 }
 
 export interface PublishTimelineReplyDeps {
@@ -1684,20 +2102,33 @@ export async function publishTimelineReply(
   }
   const day = utcDayLabel(input.replyToCopy.created_at);
   if (deps.client === null) {
-    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    const queued =
+      deps.queueRecord?.({
+        record: signed,
+        day,
+        ...(input.localId !== undefined ? { localId: input.localId } : {}),
+      }) ?? false;
     return queued
       ? { signed, published: false, queued: true, reason: 'queued' }
       : { signed, published: false, reason: 'offline' };
   }
-  let published = false;
+  let outcome: { published: boolean; queued: boolean; reason?: string };
   try {
-    published = await deps.client.publishRecord(signed, day);
+    outcome = interpretPublishResult(
+      await deps.client.publishRecord(signed, day, input.localId),
+    );
   } catch {
-    published = false;
+    outcome = { published: false, queued: false, reason: 'publish-failed' };
   }
-  return published
-    ? { signed, published: true }
-    : { signed, published: false, reason: 'publish-failed' };
+  if (outcome.published) return { signed, published: true, queued: false };
+  return {
+    signed,
+    published: false,
+    queued: outcome.queued === true,
+    ...(outcome.queued === true
+      ? { reason: 'queued' }
+      : { reason: outcome.reason ?? 'publish-failed' }),
+  };
 }
 
 export interface PublishTimelineLikeInput {
@@ -1706,6 +2137,7 @@ export interface PublishTimelineLikeInput {
   name: string;
   handle: string;
   createdAt: number;
+  localId?: string;
 }
 
 export interface PublishTimelineLikeDeps {
@@ -1757,20 +2189,33 @@ export async function publishTimelineLike(
       ? utcDayLabel(input.targetCreatedAt)
       : utcDayLabel(input.createdAt);
   if (deps.client === null) {
-    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    const queued =
+      deps.queueRecord?.({
+        record: signed,
+        day,
+        ...(input.localId !== undefined ? { localId: input.localId } : {}),
+      }) ?? false;
     return queued
       ? { record: signed, published: false, queued: true, reason: 'queued' }
       : { record: signed, published: false, reason: 'offline' };
   }
-  let published = false;
+  let outcome: { published: boolean; queued: boolean; reason?: string };
   try {
-    published = await deps.client.publishRecord(signed, day);
+    outcome = interpretPublishResult(
+      await deps.client.publishRecord(signed, day, input.localId),
+    );
   } catch {
-    published = false;
+    outcome = { published: false, queued: false, reason: 'publish-failed' };
   }
-  return published
-    ? { record: signed, published: true }
-    : { record: signed, published: false, reason: 'publish-failed' };
+  if (outcome.published) return { record: signed, published: true, queued: false };
+  return {
+    record: signed,
+    published: false,
+    queued: outcome.queued === true,
+    ...(outcome.queued === true
+      ? { reason: 'queued' }
+      : { reason: outcome.reason ?? 'publish-failed' }),
+  };
 }
 
 export interface PublishTimelineDeleteInput {
@@ -1779,6 +2224,7 @@ export interface PublishTimelineDeleteInput {
   name: string;
   handle: string;
   createdAt: number;
+  localId?: string;
 }
 
 export interface PublishTimelineDeleteDeps {
@@ -1830,20 +2276,33 @@ export async function publishTimelineDelete(
       ? utcDayLabel(input.targetCreatedAt)
       : utcDayLabel(input.createdAt);
   if (deps.client === null) {
-    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    const queued =
+      deps.queueRecord?.({
+        record: signed,
+        day,
+        ...(input.localId !== undefined ? { localId: input.localId } : {}),
+      }) ?? false;
     return queued
       ? { record: signed, published: false, queued: true, reason: 'queued' }
       : { record: signed, published: false, reason: 'offline' };
   }
-  let published = false;
+  let outcome: { published: boolean; queued: boolean; reason?: string };
   try {
-    published = await deps.client.publishRecord(signed, day);
+    outcome = interpretPublishResult(
+      await deps.client.publishRecord(signed, day, input.localId),
+    );
   } catch {
-    published = false;
+    outcome = { published: false, queued: false, reason: 'publish-failed' };
   }
-  return published
-    ? { record: signed, published: true }
-    : { record: signed, published: false, reason: 'publish-failed' };
+  if (outcome.published) return { record: signed, published: true, queued: false };
+  return {
+    record: signed,
+    published: false,
+    queued: outcome.queued === true,
+    ...(outcome.queued === true
+      ? { reason: 'queued' }
+      : { reason: outcome.reason ?? 'publish-failed' }),
+  };
 }
 
 /** Short alias requested by the client API (`publishDelete(id)`). */
@@ -1857,6 +2316,7 @@ export interface PublishTimelinePurgeInput {
   name: string;
   handle: string;
   createdAt: number;
+  localId?: string;
 }
 
 export interface PublishTimelinePurgeDeps {
@@ -1917,20 +2377,33 @@ export async function publishTimelinePurge(
     return { record: null, published: false, reason: 'missing-day' };
   }
   if (deps.client === null) {
-    const queued = deps.queueRecord?.({ record: signed, day }) ?? false;
+    const queued =
+      deps.queueRecord?.({
+        record: signed,
+        day,
+        ...(input.localId !== undefined ? { localId: input.localId } : {}),
+      }) ?? false;
     return queued
       ? { record: signed, published: false, queued: true, reason: 'queued' }
       : { record: signed, published: false, reason: 'offline' };
   }
-  let published = false;
+  let outcome: { published: boolean; queued: boolean; reason?: string };
   try {
-    published = await deps.client.publishRecord(signed, day);
+    outcome = interpretPublishResult(
+      await deps.client.publishRecord(signed, day, input.localId),
+    );
   } catch {
-    published = false;
+    outcome = { published: false, queued: false, reason: 'publish-failed' };
   }
-  return published
-    ? { record: signed, published: true }
-    : { record: signed, published: false, reason: 'publish-failed' };
+  if (outcome.published) return { record: signed, published: true, queued: false };
+  return {
+    record: signed,
+    published: false,
+    queued: outcome.queued === true,
+    ...(outcome.queued === true
+      ? { reason: 'queued' }
+      : { reason: outcome.reason ?? 'publish-failed' }),
+  };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1972,6 +2445,47 @@ export interface FreenetTimelineClientOptions {
 const defaultConnectionFactory: FreenetConnectionFactory = (url, handler) =>
   new FreenetWsApi(new URL(url), handler, '');
 
+const OUTBOX_MAX_ATTEMPTS = 8;
+const OUTBOX_BACKOFF_BASE_MS = 5_000;
+const OUTBOX_BACKOFF_MAX_MS = 5 * 60_000;
+
+interface TimelineOutboxRow {
+  recordId: string;
+  wireId: string | null;
+  kind: string;
+  authorId: string;
+  targetDay: string;
+  payloadJson: string;
+  state: 'pending' | 'sent' | 'stored' | 'failed_permanent';
+  attempts: number;
+  lastError: string | null;
+  nextRetryAt: number;
+  createdAt: number;
+}
+
+function outboxBackoffMs(attempts: number): number {
+  const index = Math.max(0, attempts - 1);
+  return Math.min(OUTBOX_BACKOFF_BASE_MS * 2 ** Math.min(index, 12), OUTBOX_BACKOFF_MAX_MS);
+}
+
+function isPermanentPublishFailure(reason: string): boolean {
+  return /invalid|malformed|unauthorized|not authorized|not-a-|missing-day|bad-record|payload/i.test(
+    reason,
+  );
+}
+
+function keyBytesToHex(key: unknown): string | null {
+  if (key === null || key === undefined) return null;
+  try {
+    const raw = (key as { bytes?: () => unknown }).bytes?.();
+    if (raw === null || raw === undefined) return null;
+    const bytes = Array.from(raw as Iterable<number>);
+    return bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
 export class FreenetTimelineClient {
   private readonly url: string;
   private readonly createConnection: FreenetConnectionFactory;
@@ -2009,6 +2523,18 @@ export class FreenetTimelineClient {
   private disposed = false;
   /** record id → { day, chunk label } learned by reading/publishing. */
   private readonly recordChunk = new Map<string, { day: string; label: string }>();
+  /** Accumulated records per UTC day (retains previous data on read failures). */
+  private readonly knownByDay = new Map<string, FreenetTimelineRecord[]>();
+  private readonly readChunkLabels = new Set<string>();
+  private readonly pendingLocalIds = new Map<string, string>();
+  private readonly pendingNextRetry = new Map<string, number>();
+  private subscribedBoardDay: string | null = null;
+  private subscribedBoardKeyHex: string | null = null;
+  private readonly subscribedChunkKeys = new Map<string, { day: string; label: string }>();
+  private subscriptionTargetsPromise: Promise<void> | null = null;
+  private flushInFlight: Promise<void> | null = null;
+  private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private legacyMigrated = false;
 
   constructor(options: FreenetTimelineClientOptions = {}) {
     this.url = options.url ?? '';
@@ -2038,17 +2564,133 @@ export class FreenetTimelineClient {
     return out;
   }
 
-  private rememberPending(entry: PendingPublishEntry): void {
-    if (this.pendingPublishes.some((item) => item.record.id === entry.record.id)) return;
-    this.pendingPublishes = [...this.pendingPublishes, entry];
-    this.pendingStore?.save(this.pendingPublishes);
+  /** Migrate the legacy localStorage queue into the SQLite outbox once. */
+  private async migrateLegacyPending(): Promise<void> {
+    if (this.legacyMigrated) return;
+    this.legacyMigrated = true;
+    const legacy = this.pendingStore?.load() ?? [];
+    for (const entry of legacy) {
+      await this.rememberPending(entry, entry.localId);
+    }
+    if (legacy.length > 0) this.pendingStore?.clear?.();
   }
 
-  private forgetPending(recordId: string): void {
-    const next = this.pendingPublishes.filter((item) => item.record.id !== recordId);
-    if (next.length === this.pendingPublishes.length) return;
-    this.pendingPublishes = next;
-    this.pendingStore?.save(this.pendingPublishes);
+  private async rememberPending(
+    entry: PendingPublishEntry,
+    localId?: string,
+  ): Promise<void> {
+    if (!this.pendingPublishesHas(entry.record.id)) {
+      this.pendingPublishes = [...this.pendingPublishes, entry];
+    }
+    if (localId !== undefined && localId.length > 0) {
+      const previousLocalId = this.pendingLocalIds.get(entry.record.id);
+      this.pendingLocalIds.set(entry.record.id, localId);
+      if (previousLocalId !== undefined && previousLocalId !== localId) {
+        try {
+          await removeTimelineOutbox(previousLocalId);
+        } catch {
+          // Best effort: old row may already be gone.
+        }
+      }
+    }
+    this.pendingNextRetry.delete(entry.record.id);
+    const targetDay =
+      entry.day !== undefined && isValidDayLabel(entry.day)
+        ? entry.day
+        : utcDayLabel(entry.record.created_at);
+    const effectiveLocalId = localId ?? this.pendingLocalIds.get(entry.record.id);
+    const recordId =
+      effectiveLocalId !== undefined && effectiveLocalId.length > 0
+        ? effectiveLocalId
+        : entry.record.id;
+    if (recordId !== entry.record.id) {
+      // Clean up an older row keyed by the raw wire id to prevent duplicates.
+      try {
+        await removeTimelineOutbox(entry.record.id);
+      } catch {
+        // Best effort: old row may already be gone.
+      }
+    }
+    try {
+      const row = await enqueueTimelineOutbox({
+        recordId,
+        wireId: entry.record.id,
+        kind: entry.record.kind,
+        authorId: entry.record.author,
+        targetDay,
+        payloadJson: JSON.stringify(entry.record),
+        createdAt: this.now(),
+      });
+      if (row !== null && row !== undefined && row.state === 'failed_permanent') {
+        await updateTimelineOutboxState({
+          recordId: row.recordId,
+          state: 'pending',
+          attempts: 0,
+          lastError: null,
+          nextRetryAt: 0,
+        });
+      }
+    } catch {
+      // Outbox storage unavailable: keep the in-memory mirror.
+    }
+  }
+
+  private pendingPublishesHas(wireId: string): boolean {
+    return this.pendingPublishes.some((item) => item.record.id === wireId);
+  }
+
+  private async forgetPending(recordIdOrWireId: string): Promise<void> {
+    const wireIdsToRemove = new Set<string>();
+    const outboxIds = new Set<string>([recordIdOrWireId]);
+    if (this.pendingLocalIds.has(recordIdOrWireId)) {
+      const localId = this.pendingLocalIds.get(recordIdOrWireId);
+      wireIdsToRemove.add(recordIdOrWireId);
+      if (localId !== undefined) outboxIds.add(localId);
+      this.pendingLocalIds.delete(recordIdOrWireId);
+    }
+    for (const [wireId, localId] of this.pendingLocalIds.entries()) {
+      if (localId === recordIdOrWireId) {
+        wireIdsToRemove.add(wireId);
+        outboxIds.add(wireId);
+        outboxIds.add(localId);
+        this.pendingLocalIds.delete(wireId);
+      }
+    }
+    for (const wireId of wireIdsToRemove) outboxIds.add(wireId);
+    this.pendingPublishes = this.pendingPublishes.filter(
+      (item) =>
+        item.record.id !== recordIdOrWireId && !wireIdsToRemove.has(item.record.id),
+    );
+    for (const id of outboxIds) {
+      try {
+        await removeTimelineOutbox(id);
+      } catch {
+        // Best effort: row may already be gone / storage unavailable.
+      }
+    }
+  }
+
+  /** Cancel every unsent queued post/reply matching a local id or wire id. */
+  async cancelPendingRecord(recordIdOrLocalId: string): Promise<number> {
+    const before = this.pendingPublishes.length;
+    const matchingWireIds = new Set<string>();
+    for (const [wireId, localId] of this.pendingLocalIds.entries()) {
+      if (wireId === recordIdOrLocalId || localId === recordIdOrLocalId) {
+        matchingWireIds.add(wireId);
+        this.pendingLocalIds.delete(wireId);
+      }
+    }
+    this.pendingPublishes = this.pendingPublishes.filter(
+      (item) =>
+        item.record.id !== recordIdOrLocalId && !matchingWireIds.has(item.record.id),
+    );
+    const removedMirror = before - this.pendingPublishes.length;
+    try {
+      const canceled = await cancelTimelineOutboxByTarget(recordIdOrLocalId);
+      return canceled > 0 ? canceled : removedMirror;
+    } catch {
+      return removedMirror;
+    }
   }
 
   get pendingPublishCount(): number {
@@ -2088,21 +2730,7 @@ export class FreenetTimelineClient {
       onContractGet: () => {},
       onContractUpdate: () => {},
       onContractUpdateNotification: (notification) => {
-        const extracted = extractUpdateBytes(notification.update);
-        if (extracted === null) return;
-        const parsed = parseFreenetTimelineStateDetailed(extracted.bytes);
-        if (parsed.kind === 'ok') {
-          this.emit(parsed.state.records);
-          return;
-        }
-        // Board updates carry `{chunks:[...]}` rather than records: re-read the
-        // recent chunks so the new chunk's records can arrive.
-        const text = decodeBytes(extracted.bytes);
-        if (text.includes('"chunks"')) {
-          void this.readRecentStateDetailed().then((result) => {
-            if (result.kind === 'ok') this.emit(result.state.records);
-          });
-        }
+        void this.handleUpdateNotification(notification);
       },
       onContractNotFound: () => {},
       onDelegateResponse: () => {},
@@ -2120,13 +2748,183 @@ export class FreenetTimelineClient {
   }
 
   private emit(records: readonly FreenetTimelineRecord[]): void {
-    if (records.length === 0) return;
+    // Callers emit only on a successful read (`ok`/`empty`) or a decoded
+    // notification; failures retain `knownByDay` and never emit an empty wipe.
     this.listener?.(records);
+  }
+
+  private allKnownRecords(): FreenetTimelineRecord[] {
+    const flat: FreenetTimelineRecord[] = [];
+    for (const list of this.knownByDay.values()) flat.push(...list);
+    return mergeTimelineRecords([], flat);
+  }
+
+  private mergeKnownDay(day: string, records: readonly FreenetTimelineRecord[]): FreenetTimelineRecord[] {
+    const prev = this.knownByDay.get(day) ?? [];
+    const merged = mergeTimelineRecords(prev, records);
+    if (merged.length > 0 || records.length > 0 || this.knownByDay.has(day)) {
+      this.knownByDay.set(day, merged);
+    }
+    return merged;
+  }
+
+  private async decodeNotificationChunkState(
+    bytes: number[],
+  ): Promise<FreenetTimelineState | null> {
+    let parsedBytes = bytes;
+    if (isEbCompressedState(bytes)) {
+      const text = await this.decodeStateBytes(bytes);
+      if (text === null) return null;
+      parsedBytes = Array.from(textEncoder.encode(text));
+    }
+    const parsed = parseFreenetTimelineStateDetailed(parsedBytes);
+    if (parsed.kind === 'ok' || parsed.kind === 'empty') return parsed.state;
+    return null;
+  }
+
+  private async decodeNotificationBoardState(
+    bytes: number[],
+  ): Promise<FreenetBoardState | null> {
+    let parsedBytes = bytes;
+    if (isEbCompressedState(bytes)) {
+      const text = await this.decodeBoardStateBytes(bytes);
+      if (text === null) return null;
+      parsedBytes = Array.from(textEncoder.encode(text));
+    }
+    const parsed = parseFreenetBoardStateDetailed(parsedBytes);
+    if (parsed.kind === 'ok' || parsed.kind === 'empty') return parsed.state;
+    return null;
+  }
+
+  private async handleUpdateNotification(
+    notification: Parameters<ResponseHandler['onContractUpdateNotification']>[0],
+  ): Promise<void> {
+    const extracted = extractUpdateBytes(notification.update);
+    if (extracted === null) return;
+    const keyHex = keyBytesToHex(notification.key);
+    if (keyHex !== null && keyHex === this.subscribedBoardKeyHex) {
+      const board = await this.decodeNotificationBoardState(extracted.bytes);
+      if (board !== null) {
+        const day = this.subscribedBoardDay ?? utcDayLabel(this.now());
+        const labels = sortChunkLabels(board.chunks);
+        const latest = labels.at(-1);
+        if (typeof latest === 'string') await this.subscribeChunkLabel(day, latest);
+        // Lightweight: read ONLY unseen chunk labels from the notification
+        // instead of re-reading the full 8-day window on every burst.
+        const unseen = labels.filter((label) => !this.readChunkLabels.has(label));
+        if (unseen.length > 0) {
+          const collected: FreenetTimelineRecord[] = [];
+          for (const label of unseen) {
+            const chunk = await this.readChunkDetailed(label);
+            if (chunk.kind === 'invalid' || chunk.kind === 'error') continue;
+            this.readChunkLabels.add(label);
+            for (const record of chunk.records) {
+              this.recordChunk.set(record.id, { day, label });
+              collected.push(record);
+            }
+          }
+          if (collected.length > 0) {
+            this.mergeKnownDay(day, collected);
+            this.emit(this.allKnownRecords());
+          }
+        }
+      }
+      return;
+    }
+    const chunkInfo = keyHex !== null ? this.subscribedChunkKeys.get(keyHex) : undefined;
+    if (chunkInfo !== undefined) {
+      const state = await this.decodeNotificationChunkState(extracted.bytes);
+      if (state !== null) {
+        this.readChunkLabels.add(chunkInfo.label);
+        for (const record of state.records) {
+          this.recordChunk.set(record.id, { day: chunkInfo.day, label: chunkInfo.label });
+        }
+        this.mergeKnownDay(chunkInfo.day, state.records);
+        this.emit(this.allKnownRecords());
+        return;
+      }
+      const result = await this.readRecentStateDetailed();
+      if (result.kind === 'ok' || result.kind === 'empty') {
+        this.emit(result.state.records);
+      }
+      return;
+    }
+    if (keyHex !== null) return;
+    // Test doubles without a key: decode through the same Rust decoders by
+    // shape, never by string-sniffing `"chunks"`.
+    const chunkState = await this.decodeNotificationChunkState(extracted.bytes);
+    if (chunkState !== null) {
+      const day = utcDayLabel(this.now());
+      this.mergeKnownDay(day, chunkState.records);
+      this.emit(this.allKnownRecords());
+      return;
+    }
+    const boardState = await this.decodeNotificationBoardState(extracted.bytes);
+    if (boardState !== null) {
+      const result = await this.readRecentStateDetailed();
+      if (result.kind === 'ok' || result.kind === 'empty') {
+        this.emit(result.state.records);
+      }
+    }
+  }
+
+  private async subscribeChunkLabel(day: string, label: string): Promise<void> {
+    for (const info of this.subscribedChunkKeys.values()) {
+      if (info.label === label) return;
+    }
+    const chunkId = await this.resolveContracts.chunkContractId(label);
+    const chunkKey = chunkId === null ? null : this.keyFor(chunkId);
+    if (chunkKey === null) return;
+    try {
+      await this.enqueueSubscribe(chunkKey);
+      const hex = keyBytesToHex(chunkKey);
+      if (hex !== null) this.subscribedChunkKeys.set(hex, { day, label });
+    } catch {
+      // Best effort: refresh loop retries.
+    }
+  }
+
+  private async ensureSubscriptionTargets(): Promise<void> {
+    if (!this.isConnected || this.api === null) return;
+    if (this.subscriptionTargetsPromise !== null) return this.subscriptionTargetsPromise;
+    const run = this.ensureSubscriptionTargetsInternal();
+    const tracked = run.finally(() => {
+      if (this.subscriptionTargetsPromise === tracked) this.subscriptionTargetsPromise = null;
+    });
+    this.subscriptionTargetsPromise = tracked;
+    return tracked;
+  }
+
+  private async ensureSubscriptionTargetsInternal(): Promise<void> {
+    const today = utcDayLabel(this.now());
+    if (this.subscribedBoardDay !== today || this.subscribedBoardKeyHex === null) {
+      const boardId = await this.resolveContracts.boardContractId(today);
+      const boardKey = boardId === null ? null : this.keyFor(boardId);
+      if (boardKey === null) return;
+      try {
+        await this.enqueueSubscribe(boardKey);
+      } catch {
+        // Refresh loop retries.
+        return;
+      }
+      this.subscribedBoardDay = today;
+      this.subscribedBoardKeyHex = keyBytesToHex(boardKey);
+      this.subscribed = true;
+      this.attempt = 0;
+      this.markOnline();
+      this.startRefreshLoop();
+    }
+    const board = await this.readBoardDetailed(today);
+    if (board.kind === 'ok') {
+      const latest = sortChunkLabels(board.chunks).at(-1);
+      if (typeof latest === 'string') await this.subscribeChunkLabel(today, latest);
+    }
   }
 
   async connect(): Promise<boolean> {
     if (this.api !== null && this.connected) return true;
     if (this.connectPromise !== null) return this.connectPromise;
+    await this.migrateLegacyPending();
     const attempt = this.open();
     this.connectPromise = attempt;
     try {
@@ -2282,6 +3080,55 @@ export class FreenetTimelineClient {
     return { kind: 'ok', records: parsed.state.records };
   }
 
+  private async readDayIntoKnown(day: string): Promise<{
+    kind: 'ok' | 'empty' | 'invalid' | 'error';
+    records: FreenetTimelineRecord[];
+    chunksRead: number;
+  }> {
+    const board = await this.readBoardDetailed(day);
+    if (board.kind === 'invalid') {
+      return { kind: 'invalid', records: [], chunksRead: 0 };
+    }
+    if (board.kind === 'error') {
+      return { kind: 'error', records: [], chunksRead: 0 };
+    }
+    if (board.kind === 'empty') {
+      const prev = this.knownByDay.get(day) ?? [];
+      if (prev.length > 0) return { kind: 'ok', records: prev, chunksRead: 0 };
+      this.knownByDay.set(day, []);
+      return { kind: 'empty', records: [], chunksRead: 0 };
+    }
+    let anyInvalid = false;
+    let anyError = false;
+    let chunksRead = 0;
+    const collected: FreenetTimelineRecord[] = [];
+    for (const label of board.chunks) {
+      chunksRead += 1;
+      const chunk = await this.readChunkDetailed(label);
+      if (chunk.kind === 'invalid') {
+        anyInvalid = true;
+        continue;
+      }
+      if (chunk.kind === 'error') {
+        anyError = true;
+        continue;
+      }
+      this.readChunkLabels.add(label);
+      if (chunk.kind === 'empty') continue;
+      for (const record of chunk.records) {
+        this.recordChunk.set(record.id, { day, label });
+        collected.push(record);
+      }
+    }
+    const merged = this.mergeKnownDay(day, collected);
+    if (merged.length > 0) {
+      return { kind: 'ok', records: merged, chunksRead };
+    }
+    if (anyInvalid) return { kind: 'invalid', records: [], chunksRead };
+    if (anyError) return { kind: 'error', records: [], chunksRead };
+    return { kind: 'empty', records: [], chunksRead };
+  }
+
   private async readRecentStateDetailed(): Promise<{
     kind: 'ok' | 'empty' | 'invalid' | 'error';
     state: FreenetTimelineState;
@@ -2289,51 +3136,23 @@ export class FreenetTimelineClient {
     if (!this.isConnected) return { kind: 'error', state: EMPTY_STATE() };
     const startedAt = Date.now();
     const days = recentUtcDays(this.now(), this.recentDays);
-    const collected: FreenetTimelineRecord[] = [];
     let anyOk = false;
     let anyInvalid = false;
     let anyError = false;
     let chunksRead = 0;
     for (const day of days) {
-      const board = await this.readBoardDetailed(day);
-      if (board.kind === 'invalid') {
-        anyInvalid = true;
-        continue;
-      }
-      if (board.kind === 'error') {
-        anyError = true;
-        continue;
-      }
-      if (board.kind === 'empty') continue;
-      anyOk = true;
-      for (const label of board.chunks) {
-        chunksRead += 1;
-        const chunk = await this.readChunkDetailed(label);
-        if (chunk.kind === 'invalid') {
-          anyInvalid = true;
-          continue;
-        }
-        if (chunk.kind === 'error') {
-          anyError = true;
-          continue;
-        }
-        if (chunk.kind === 'empty') continue;
-        for (const record of chunk.records) {
-          this.recordChunk.set(record.id, { day, label });
-          collected.push(record);
-        }
-      }
+      const dayResult = await this.readDayIntoKnown(day);
+      chunksRead += dayResult.chunksRead;
+      if (dayResult.kind === 'ok' || dayResult.kind === 'empty') anyOk = true;
+      else if (dayResult.kind === 'invalid') anyInvalid = true;
+      else if (dayResult.kind === 'error') anyError = true;
     }
-    const records = mergeTimelineRecords([], collected);
+    const records = this.allKnownRecords();
     const state: FreenetTimelineState = {
       schema_version: FREENET_TIMELINE_SCHEMA_VERSION,
       records,
     };
     const hadFailure = anyInvalid || anyError;
-    // Partial success: when at least one day/chunk produced records, emit them
-    // instead of aborting the whole read because another day failed. Failures
-    // are still never reported as an empty success (no records → invalid or
-    // error), and the write path keeps its own fail-closed reads.
     const partial = hadFailure && records.length > 0;
     trace('home', 'freenet_ws_get', {
       ok: !hadFailure || partial,
@@ -2343,13 +3162,35 @@ export class FreenetTimelineClient {
       chunks: chunksRead,
       days: days.length,
     });
-    if (partial) return { kind: 'ok', state };
+    if (records.length > 0) return { kind: 'ok', state };
     if (anyInvalid) return { kind: 'invalid', state: EMPTY_STATE() };
     if (anyError) return { kind: 'error', state: EMPTY_STATE() };
-    return {
-      kind: records.length > 0 || anyOk ? 'ok' : 'empty',
-      state,
-    };
+    return { kind: anyOk ? 'empty' : 'empty', state };
+  }
+
+  /**
+   * On-demand read of one arbitrary UTC day (past or future). Records are
+   * union-merged into the client's accumulated state and emitted.
+   */
+  async loadDay(day: string): Promise<FreenetTimelineRecord[]> {
+    if (!this.isConnected || !isValidDayLabel(day)) return [];
+    const result = await this.readDayIntoKnown(day);
+    if (result.kind === 'ok') this.emit(this.allKnownRecords());
+    return result.records;
+  }
+
+  /** On-demand read of several UTC days; returns the union of their records. */
+  async loadDays(days: readonly string[]): Promise<FreenetTimelineRecord[]> {
+    if (!this.isConnected) return [];
+    const collected: FreenetTimelineRecord[] = [];
+    for (const day of days) {
+      if (!isValidDayLabel(day)) continue;
+      const result = await this.readDayIntoKnown(day);
+      collected.push(...result.records);
+    }
+    const merged = mergeTimelineRecords([], collected);
+    if (merged.length > 0) this.emit(this.allKnownRecords());
+    return merged;
   }
 
   async loadState(): Promise<FreenetTimelineRecord[]> {
@@ -2415,7 +3256,9 @@ export class FreenetTimelineClient {
     await this.flushPending();
     if (this.disposed) return false;
     const initial = await this.readRecentStateDetailed();
-    if (initial.kind === 'ok') this.emit(initial.state.records);
+    if (initial.kind === 'ok' || initial.kind === 'empty') {
+      this.emit(initial.state.records);
+    }
     return true;
   }
 
@@ -2438,7 +3281,9 @@ export class FreenetTimelineClient {
     await this.flushPending();
     if (this.disposed) return false;
     const refreshed = await this.readRecentStateDetailed();
-    if (refreshed.kind === 'ok') this.emit(refreshed.state.records);
+    if (refreshed.kind === 'ok' || refreshed.kind === 'empty') {
+      this.emit(refreshed.state.records);
+    }
     return true;
   }
 
@@ -2503,16 +3348,9 @@ export class FreenetTimelineClient {
     this.attempt = 0;
     this.markOnline();
     this.startRefreshLoop();
-    // Best-effort subscribe to today's last chunk so its notifications arrive.
-    const board = await this.readBoardDetailed(today);
-    const last = board.kind === 'ok' ? board.chunks.at(-1) : undefined;
-    if (typeof last === 'string') {
-      const chunkId = await this.resolveContracts.chunkContractId(last);
-      const chunkKey = chunkId === null ? null : this.keyFor(chunkId);
-      if (chunkKey !== null) {
-        void this.enqueueSubscribe(chunkKey).catch(() => undefined);
-      }
-    }
+    this.subscribedBoardDay = today;
+    this.subscribedBoardKeyHex = keyBytesToHex(boardKey);
+    await this.ensureSubscriptionTargets();
     return true;
   }
 
@@ -2521,6 +3359,9 @@ export class FreenetTimelineClient {
     this.api = null;
     this.connected = false;
     this.subscribed = false;
+    this.subscribedBoardDay = null;
+    this.subscribedBoardKeyHex = null;
+    this.subscribedChunkKeys.clear();
     this.stopRefreshLoop();
     this.settle(false);
     if (dropped !== null) {
@@ -2566,7 +3407,9 @@ export class FreenetTimelineClient {
     await this.flushPending();
     if (this.disposed) return;
     const state = await this.readRecentStateDetailed();
-    if (state.kind === 'ok') this.emit(state.state.records);
+    if (state.kind === 'ok' || state.kind === 'empty') {
+      this.emit(state.state.records);
+    }
   }
 
   private markOffline(): void {
@@ -2614,9 +3457,14 @@ export class FreenetTimelineClient {
   private startRefreshLoop(): void {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = setInterval(() => {
-      void this.readRecentStateDetailed().then((result) => {
-        if (result.kind === 'ok') this.emit(result.state.records);
-      });
+      void (async () => {
+        const result = await this.readRecentStateDetailed();
+        if (result.kind === 'ok' || result.kind === 'empty') {
+          this.emit(result.state.records);
+        }
+        await this.ensureSubscriptionTargets();
+        await this.flushPending();
+      })();
     }, FREENET_TIMELINE_REFRESH_MS);
   }
 
@@ -2639,82 +3487,113 @@ export class FreenetTimelineClient {
   /** Append one new chunk label to a day's Board (append-only prefix). */
   private async appendBoardLabel(
     day: string,
-    currentLabels: readonly string[],
-    label: string,
+    labels: readonly string[],
   ): Promise<boolean> {
     const api = this.api;
     if (api === null) return false;
-    const boardId = await this.resolveContracts.boardContractId(day);
-    const key = boardId === null ? null : this.keyFor(boardId);
-    if (key === null) return false;
-    const putOk = await this.resolveContracts.requestBoardPut?.(day);
-    if (putOk === false) {
-      trace('home', 'freenet_board_append', {
-        ok: false,
-        day,
-        label,
-        reason: 'board-put-failed',
-      });
-      return false;
-    }
-    const candidate = { chunks: [...currentLabels, label] };
-    const request = new UpdateRequest(key, this.encodeDelta(candidate));
-    let lastError: unknown = null;
-    let updated = false;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    const sortedLabels = sortChunkLabels(labels);
+    if (sortedLabels.length === 0) return false;
+    const append = this.resolveContracts.appendBoardChunks;
+    let accepted = false;
+    if (append !== undefined) {
       try {
-        await api.update(request);
-        updated = true;
-        break;
+        const result = await append(day, sortedLabels);
+        accepted = result !== false;
       } catch (error) {
-        lastError = error;
+        trace('home', 'freenet_board_append', {
+          ok: false,
+          day,
+          label: sortedLabels.join(','),
+          reason: freenetErrorReason(error),
+        });
+        return false;
+      }
+    } else {
+      // Legacy test doubles without the Rust append command: send the delta as
+      // a set-union of the latest board plus the new labels.
+      const boardId = await this.resolveContracts.boardContractId(day);
+      const key = boardId === null ? null : this.keyFor(boardId);
+      if (key === null) return false;
+      const current = await this.readBoardDetailed(day);
+      if (current.kind === 'invalid') return false;
+      const candidate = {
+        chunks: sortChunkLabels([
+          ...(current.kind === 'ok' ? current.chunks : []),
+          ...sortedLabels,
+        ]),
+      };
+      try {
+        await api.update(new UpdateRequest(key, this.encodeDelta(candidate)));
+        accepted = true;
+      } catch (error) {
+        trace('home', 'freenet_board_append', {
+          ok: false,
+          day,
+          label: sortedLabels.join(','),
+          reason: freenetErrorReason(error),
+        });
+        return false;
       }
     }
-    if (!updated) {
+    if (!accepted) {
       trace('home', 'freenet_board_append', {
         ok: false,
         day,
-        label,
-        reason: freenetErrorReason(lastError),
+        label: sortedLabels.join(','),
+        reason: 'append-command-failed',
       });
       return false;
     }
-    // Confirm the board now names the label.
+    // Confirm the board now names every label before any chunk write.
     const after = await this.readBoardDetailed(day);
-    const ok = after.kind === 'ok' && after.chunks.includes(label);
-    trace('home', 'freenet_board_append', { ok, day, label });
+    const ok =
+      after.kind === 'ok' &&
+      sortedLabels.every((label) => after.chunks.includes(label));
+    trace('home', 'freenet_board_append', { ok, day, label: sortedLabels.join(',') });
     return ok;
+  }
+
+  /**
+   * Create the next chunk for `day`: re-GET the latest Board, generate the
+   * candidate label (branch-safe), append via the CRDT delta command, and
+   * confirm before returning the label.
+   */
+  private async createNextChunk(day: string): Promise<string | null> {
+    let latest = await this.readBoardDetailed(day);
+    if (latest.kind === 'error') {
+      const putOk = await this.resolveContracts.requestBoardPut?.(day);
+      if (putOk === false) return null;
+      latest = await this.readBoardDetailed(day);
+    }
+    if (latest.kind === 'invalid') return null;
+    const labels = latest.kind === 'ok' ? sortChunkLabels(latest.chunks) : [];
+    const candidate = nextChunkLabel(day, labels.at(-1) ?? null, this.now());
+    if (candidate === null || !isValidChunkLabel(candidate)) return null;
+    const appended = await this.appendBoardLabel(day, [candidate]);
+    if (!appended) return null;
+    return candidate;
   }
 
   /** Last chunk label for `day`, creating the initial chunk on first write. */
   private async resolveWriteChunk(
     day: string,
   ): Promise<{ labels: string[]; label: string } | null> {
-    // Host/PUT the Board BEFORE any read/subscribe/update: the node rejects a
-    // subscribe/update for an unhosted Board WASM ("originator missing contract
-    // code" / "Cannot subscribe to contract ..."). `appendBoardLabel` also
-    // awaits the same idempotent PUT before its update.
     const prePutOk = await this.resolveContracts.requestBoardPut?.(day);
     if (prePutOk === false) return null;
     const board = await this.readBoardDetailed(day);
-    // An invalid Board state is fail-closed: never overwrite/append to it.
     if (board.kind === 'invalid') return null;
-    // On the WRITE path, a missing/unhosted Board (read `error`) is treated
-    // like `empty`: PUT the Board, append the initial chunk, and proceed.
-    // (The READ path still keeps `error` distinct from empty.)
     if (
       board.kind === 'error' ||
       board.kind === 'empty' ||
       board.chunks.length === 0
     ) {
       const label = initialChunkLabel(day);
-      const appended = await this.appendBoardLabel(day, [], label);
+      const appended = await this.appendBoardLabel(day, [label]);
       if (!appended) return null;
       return { labels: [label], label };
     }
-    const labels = board.chunks;
-    // Board order is free; the "last" chunk is the latest start-time label.
-    const label = [...labels].sort().at(-1) as string;
+    const labels = sortChunkLabels(board.chunks);
+    const label = labels.at(-1) as string;
     return { labels, label };
   }
 
@@ -2791,16 +3670,11 @@ export class FreenetTimelineClient {
     record: FreenetTimelineRecord,
     day: string,
   ): Promise<
-    | { ok: true; day: string; chunk: string; saved: boolean | null }
+    | { ok: true; day: string; chunk: string; saved: boolean }
     | { ok: false; reason: string }
   > {
-    const nowMs = this.now();
     const write = await this.resolveWriteChunk(day);
     if (write === null) return { ok: false, reason: 'board-unavailable' };
-    // Non-post records (delete / reply / like) target the chunk that HOLDS
-    // their parent record when it is known (`recordChunk`, learned from reads
-    // and publishes) — a day can have several chunks. Only when the parent's
-    // chunk is unknown do we fall back to the day's latest chunk.
     const knownChunk =
       record.kind === 'post' || record.parent === null
         ? undefined
@@ -2811,29 +3685,33 @@ export class FreenetTimelineClient {
         : write.label;
     let result = await this.updateChunkRecord(target, record);
     if (!result.ok && result.cap) {
-      // 10 MiB overflow: start a new chunk at this moment's UTC time and
-      // append it to the Board, then retry there.
-      const next = nextChunkLabel(day, write.label, nowMs);
-      if (next <= write.label) return { ok: false, reason: result.reason };
-      const appended = await this.appendBoardLabel(day, write.labels, next);
-      if (!appended) return { ok: false, reason: 'board-append-failed' };
+      const next = await this.createNextChunk(day);
+      if (next === null) return { ok: false, reason: 'board-append-failed' };
       target = next;
       result = await this.updateChunkRecord(target, record);
     }
     if (!result.ok) return { ok: false, reason: result.reason };
-    if (result.saved === false) {
-      return { ok: false, reason: 'not persisted' };
+    // Delivery is complete ONLY on an explicit `saved === true` verification;
+    // null/unknown (GET error or decode failure) must stay queued.
+    if (result.saved !== true) {
+      return {
+        ok: false,
+        reason: result.saved === false ? 'not persisted' : 'unverified',
+      };
     }
     this.recordChunk.set(record.id, { day, label: target });
-    return { ok: true, day, chunk: target, saved: result.saved };
+    this.readChunkLabels.add(target);
+    this.mergeKnownDay(day, [record]);
+    void this.subscribeChunkLabel(day, target);
+    return { ok: true, day, chunk: target, saved: true };
   }
 
   private targetDayFor(
     record: FreenetTimelineRecord,
     dayOverride?: string,
   ): string {
-    if (dayOverride !== undefined && isValidDayLabel(dayOverride)) return dayOverride;
     if (record.kind === 'post') return utcDayLabel(record.created_at);
+    if (dayOverride !== undefined && isValidDayLabel(dayOverride)) return dayOverride;
     const parentId = record.parent ?? '';
     const known = this.recordChunk.get(parentId);
     if (known !== undefined) return known.day;
@@ -2841,30 +3719,19 @@ export class FreenetTimelineClient {
   }
 
   /**
-   * Publish one signed record to its target day's last chunk. Top-level posts
-   * are refused (and NOT queued) when their UTC day is not today.
+   * Publish one signed record to its target day's Board+chunk. Top-level posts
+   * always go to their `created_at` UTC day (no past-day discard).
    */
   async publishRecord(
     record: FreenetTimelineRecord,
     dayOverride?: string,
-  ): Promise<boolean> {
+    localId?: string,
+  ): Promise<FreenetPublishRecordResult | boolean> {
     const startedAt = Date.now();
     const day = this.targetDayFor(record, dayOverride);
-    if (record.kind === 'post' && !canPublishTopLevelPost(record.created_at, this.now())) {
-      this.reportPublish({
-        postId: record.id,
-        ok: false,
-        queued: false,
-        flushed: false,
-        ms: Date.now() - startedAt,
-        reason: 'past-day',
-        day,
-      });
-      return false;
-    }
     const api = this.api;
     if (api === null || !this.connected) {
-      this.rememberPending({ record, day });
+      await this.rememberPending({ record, day }, localId);
       this.scheduleReconnect();
       this.reportPublish({
         postId: record.id,
@@ -2875,11 +3742,11 @@ export class FreenetTimelineClient {
         reason: 'offline',
         day,
       });
-      return false;
+      return { published: false, queued: true, reason: 'offline', day };
     }
     const result = await this.publishRecordToDay(record, day);
     if (!result.ok) {
-      this.rememberPending({ record, day });
+      await this.rememberPending({ record, day }, localId);
       this.scheduleReconnect();
       this.reportPublish({
         postId: record.id,
@@ -2890,9 +3757,9 @@ export class FreenetTimelineClient {
         reason: result.reason,
         day,
       });
-      return false;
+      return { published: false, queued: true, reason: result.reason, day };
     }
-    this.forgetPending(record.id);
+    await this.forgetPending(record.id);
     this.reportPublish({
       postId: record.id,
       ok: true,
@@ -2903,13 +3770,18 @@ export class FreenetTimelineClient {
       day: result.day,
       chunk: result.chunk,
     });
-    return true;
+    return {
+      published: true,
+      queued: false,
+      saved: result.saved,
+      day: result.day,
+      chunk: result.chunk,
+    };
   }
 
   /**
    * Publish one already-signed record WITHOUT queueing on failure (migration
-   * replay). Bypasses the past-day guard: migration explicitly targets the
-   * record's created_at day.
+   * replay).
    */
   async publishRecordNow(
     record: FreenetTimelineRecord,
@@ -2933,66 +3805,217 @@ export class FreenetTimelineClient {
     return ok;
   }
 
-  private async flushPending(): Promise<void> {
-    if (this.disposed || this.pendingPublishes.length === 0) return;
+  private async loadOutboxWorkItems(): Promise<
+    Array<{
+      recordId: string;
+      record: FreenetTimelineRecord;
+      day: string;
+      attempts: number;
+    }>
+  > {
+    const now = this.now();
+    const items: Array<{
+      recordId: string;
+      record: FreenetTimelineRecord;
+      day: string;
+      attempts: number;
+    }> = [];
+    const storageAvailable =
+      isTauri() || (typeof localStorage !== 'undefined' && localStorage !== null);
+    let outboxAvailable = false;
+    const pendingEntries: PendingPublishEntry[] = [];
+    const seenWireIds = new Set<string>();
+    if (storageAvailable) {
+      try {
+        const rows = (await listTimelineOutbox({
+          includeFailedPermanent: false,
+          dueBefore: now,
+          limit: 1000,
+        })) as TimelineOutboxRow[];
+        outboxAvailable = true;
+        for (const row of rows) {
+          if (row.state !== 'pending') continue;
+          let record: FreenetTimelineRecord | null = null;
+          try {
+            record = parseFreenetTimelineRecord(JSON.parse(row.payloadJson));
+          } catch {
+            record = null;
+          }
+          if (record === null) {
+            try {
+              await updateTimelineOutboxState({
+                recordId: row.recordId,
+                state: 'failed_permanent',
+                attempts: row.attempts + 1,
+                lastError: 'invalid-payload',
+                nextRetryAt: 0,
+              });
+            } catch {
+              // Row cleanup is best effort.
+            }
+            continue;
+          }
+          if (row.wireId !== null && row.wireId !== row.recordId) {
+            this.pendingLocalIds.set(row.wireId, row.recordId);
+          }
+          const day = isValidDayLabel(row.targetDay)
+            ? row.targetDay
+            : this.targetDayFor(record);
+          seenWireIds.add(record.id);
+          pendingEntries.push({ record, day });
+          if (row.nextRetryAt > now) {
+            this.pendingNextRetry.set(record.id, row.nextRetryAt);
+            continue;
+          }
+          this.pendingNextRetry.delete(record.id);
+          items.push({ recordId: row.recordId, record, day, attempts: row.attempts });
+        }
+      } catch {
+        outboxAvailable = false;
+      }
+    }
+    // Merge in-memory mirror entries not represented in the outbox list
+    // (e.g. outbox persistence failed) so they are never silently dropped.
+    for (const entry of this.pendingPublishes) {
+      if (seenWireIds.has(entry.record.id)) continue;
+      const day = this.targetDayFor(entry.record, entry.day);
+      pendingEntries.push({ record: entry.record, day });
+      const retryAt = this.pendingNextRetry.get(entry.record.id);
+      if (retryAt !== undefined && retryAt > now) continue;
+      items.push({
+        recordId: this.pendingLocalIds.get(entry.record.id) ?? entry.record.id,
+        record: entry.record,
+        day,
+        attempts: 0,
+      });
+    }
+    if (outboxAvailable) {
+      this.pendingPublishes = pendingEntries;
+      return items;
+    }
+    return this.pendingPublishes.map((entry) => ({
+      recordId: this.pendingLocalIds.get(entry.record.id) ?? entry.record.id,
+      record: entry.record,
+      day: this.targetDayFor(entry.record, entry.day),
+      attempts: 0,
+    }));
+  }
+
+  /** Fully serialized outbox flush (concurrent calls await one Promise). */
+  async flushPending(): Promise<void> {
+    if (this.disposed) return;
+    if (this.flushInFlight !== null) return this.flushInFlight;
+    const run = this.flushPendingInternal();
+    const tracked = run.finally(() => {
+      if (this.flushInFlight === tracked) this.flushInFlight = null;
+    });
+    this.flushInFlight = tracked;
+    return tracked;
+  }
+
+  private async flushPendingInternal(): Promise<void> {
+    if (this.disposed) return;
     const api = this.api;
     if (api === null || !this.connected) return;
-    while (this.pendingPublishes.length > 0) {
-      const entry = this.pendingPublishes[0];
-      if (entry === undefined) break;
+    await this.migrateLegacyPending();
+    const items = await this.loadOutboxWorkItems();
+    if (items.length === 0) return;
+    let earliestRetryMs: number | null = null;
+    for (const item of items) {
+      if (this.disposed || this.api === null || !this.connected) break;
       const startedAt = Date.now();
-      const day = this.targetDayFor(entry.record, entry.day);
-      if (
-        entry.record.kind === 'post' &&
-        !canPublishTopLevelPost(entry.record.created_at, this.now())
-      ) {
-        // A queued top-level post from a previous UTC day can never be
-        // published (past-day contract): drop it so it does not wedge the queue.
-        this.forgetPending(entry.record.id);
+      const record = item.record;
+      const day = this.targetDayFor(record, item.day);
+      const result = await this.publishRecordToDay(record, day);
+      if (result.ok) {
+        try {
+          await updateTimelineOutboxState({
+            recordId: item.recordId,
+            state: 'sent',
+            attempts: item.attempts,
+            lastError: null,
+            nextRetryAt: 0,
+          });
+        } catch {
+          // Row may not exist in storage-less fallback.
+        }
+        await this.forgetPending(item.recordId);
+        this.pendingNextRetry.delete(record.id);
         this.reportPublish({
-          postId: entry.record.id,
-          ok: false,
+          postId: record.id,
+          ok: true,
           queued: false,
           flushed: true,
           ms: Date.now() - startedAt,
-          reason: 'past-day',
-          day,
+          saved: result.saved,
+          day: result.day,
+          chunk: result.chunk,
         });
         continue;
       }
-      const result = await this.publishRecordToDay(entry.record, day);
-      if (!result.ok) {
-        this.reportPublish({
-          postId: entry.record.id,
-          ok: false,
-          queued: true,
-          flushed: true,
-          ms: Date.now() - startedAt,
-          reason: result.reason,
-          day,
+      const attempts = item.attempts + 1;
+      const permanent =
+        attempts >= OUTBOX_MAX_ATTEMPTS || isPermanentPublishFailure(result.reason);
+      const retryDelay = outboxBackoffMs(attempts);
+      const nextRetryAt = permanent ? 0 : this.now() + retryDelay;
+      try {
+        await updateTimelineOutboxState({
+          recordId: item.recordId,
+          state: permanent ? 'failed_permanent' : 'pending',
+          attempts,
+          lastError: result.reason,
+          nextRetryAt,
         });
-        this.scheduleReconnect();
-        return;
+      } catch {
+        // Storage-less fallback still updates the in-memory mirror.
       }
-      this.forgetPending(entry.record.id);
+      if (permanent) {
+        this.pendingPublishes = this.pendingPublishes.filter(
+          (entry) => entry.record.id !== record.id,
+        );
+        this.pendingNextRetry.delete(record.id);
+      } else {
+        this.pendingNextRetry.set(record.id, nextRetryAt);
+      }
+      if (!permanent && (earliestRetryMs === null || retryDelay < earliestRetryMs)) {
+        earliestRetryMs = retryDelay;
+      }
       this.reportPublish({
-        postId: entry.record.id,
-        ok: true,
-        queued: false,
+        postId: record.id,
+        ok: false,
+        queued: !permanent,
         flushed: true,
         ms: Date.now() - startedAt,
-        saved: result.saved,
-        day: result.day,
-        chunk: result.chunk,
+        reason: result.reason,
+        day,
       });
+      // Continue with the next entry: one failure must never head-block.
     }
+    if (earliestRetryMs !== null) this.scheduleOutboxRetry(earliestRetryMs);
+  }
+
+  private scheduleOutboxRetry(delayMs: number): void {
+    if (this.disposed || this.outboxRetryTimer !== null) return;
+    this.outboxRetryTimer = setTimeout(() => {
+      this.outboxRetryTimer = null;
+      if (this.disposed) return;
+      void this.flushPending();
+    }, Math.max(1, delayMs));
+    (this.outboxRetryTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   disconnect(): void {
     this.disposed = true;
     this.listener = null;
     this.subscribed = false;
+    this.subscribedBoardDay = null;
+    this.subscribedBoardKeyHex = null;
+    this.subscribedChunkKeys.clear();
     this.cancelReconnect();
+    if (this.outboxRetryTimer !== null) {
+      clearTimeout(this.outboxRetryTimer);
+      this.outboxRetryTimer = null;
+    }
     this.detachWakeListeners();
     this.stopRefreshLoop();
     const api = this.api;
