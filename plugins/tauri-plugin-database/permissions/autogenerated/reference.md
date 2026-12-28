@@ -26,6 +26,17 @@ Default permissions for the database plugin: embedded SQLite persistence for tim
 - `allow-db-list-reactions`
 - `allow-db-upsert-wire-id-map`
 - `allow-db-get-wire-id-map`
+- `allow-db-outbox-enqueue`
+- `allow-db-outbox-list`
+- `allow-db-outbox-update-state`
+- `allow-db-outbox-remove`
+- `allow-db-outbox-cancel-by-target`
+- `allow-db-delete-timeline-entry`
+- `allow-db-mark-tombstone-published`
+- `allow-db-rollback-tombstone`
+- `allow-db-list-timeline-tombstones`
+- `allow-db-upsert-timeline-like`
+- `allow-db-list-timeline-likes`
 - `allow-db-migrate-v1`
 
 ## Permission Table
@@ -59,6 +70,32 @@ Enables the db_create_timeline_post command without any pre-configured scope.
 <td>
 
 Denies the db_create_timeline_post command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-delete-timeline-entry`
+
+</td>
+<td>
+
+Enables the db_delete_timeline_entry command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-delete-timeline-entry`
+
+</td>
+<td>
+
+Denies the db_delete_timeline_entry command without any pre-configured scope.
 
 </td>
 </tr>
@@ -352,6 +389,58 @@ Denies the db_list_reactions command without any pre-configured scope.
 <tr>
 <td>
 
+`database:allow-db-list-timeline-likes`
+
+</td>
+<td>
+
+Enables the db_list_timeline_likes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-list-timeline-likes`
+
+</td>
+<td>
+
+Denies the db_list_timeline_likes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-list-timeline-tombstones`
+
+</td>
+<td>
+
+Enables the db_list_timeline_tombstones command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-list-timeline-tombstones`
+
+</td>
+<td>
+
+Denies the db_list_timeline_tombstones command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `database:allow-db-list-timeline-views`
 
 </td>
@@ -378,6 +467,32 @@ Denies the db_list_timeline_views command without any pre-configured scope.
 <tr>
 <td>
 
+`database:allow-db-mark-tombstone-published`
+
+</td>
+<td>
+
+Enables the db_mark_tombstone_published command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-mark-tombstone-published`
+
+</td>
+<td>
+
+Denies the db_mark_tombstone_published command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `database:allow-db-migrate-v1`
 
 </td>
@@ -397,6 +512,136 @@ Enables the db_migrate_v1 command without any pre-configured scope.
 <td>
 
 Denies the db_migrate_v1 command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-outbox-cancel-by-target`
+
+</td>
+<td>
+
+Enables the db_outbox_cancel_by_target command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-outbox-cancel-by-target`
+
+</td>
+<td>
+
+Denies the db_outbox_cancel_by_target command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-outbox-enqueue`
+
+</td>
+<td>
+
+Enables the db_outbox_enqueue command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-outbox-enqueue`
+
+</td>
+<td>
+
+Denies the db_outbox_enqueue command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-outbox-list`
+
+</td>
+<td>
+
+Enables the db_outbox_list command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-outbox-list`
+
+</td>
+<td>
+
+Denies the db_outbox_list command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-outbox-remove`
+
+</td>
+<td>
+
+Enables the db_outbox_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-outbox-remove`
+
+</td>
+<td>
+
+Denies the db_outbox_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-outbox-update-state`
+
+</td>
+<td>
+
+Enables the db_outbox_update_state command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-outbox-update-state`
+
+</td>
+<td>
+
+Denies the db_outbox_update_state command without any pre-configured scope.
 
 </td>
 </tr>
@@ -449,6 +694,32 @@ Enables the db_record_timeline_view command without any pre-configured scope.
 <td>
 
 Denies the db_record_timeline_view command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-rollback-tombstone`
+
+</td>
+<td>
+
+Enables the db_rollback_tombstone command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-rollback-tombstone`
+
+</td>
+<td>
+
+Denies the db_rollback_tombstone command without any pre-configured scope.
 
 </td>
 </tr>
@@ -579,6 +850,32 @@ Enables the db_upsert_profile command without any pre-configured scope.
 <td>
 
 Denies the db_upsert_profile command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:allow-db-upsert-timeline-like`
+
+</td>
+<td>
+
+Enables the db_upsert_timeline_like command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`database:deny-db-upsert-timeline-like`
+
+</td>
+<td>
+
+Denies the db_upsert_timeline_like command without any pre-configured scope.
 
 </td>
 </tr>

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-outbox-remove"
+description = "Enables the db_outbox_remove command without any pre-configured scope."
+commands.allow = ["db_outbox_remove"]
+
+[[permission]]
+identifier = "deny-db-outbox-remove"
+description = "Denies the db_outbox_remove command without any pre-configured scope."
+commands.deny = ["db_outbox_remove"]

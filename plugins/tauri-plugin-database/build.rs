@@ -21,6 +21,17 @@ const COMMANDS: &[&str] = &[
     "db_list_reactions",
     "db_upsert_wire_id_map",
     "db_get_wire_id_map",
+    "db_outbox_enqueue",
+    "db_outbox_list",
+    "db_outbox_update_state",
+    "db_outbox_remove",
+    "db_outbox_cancel_by_target",
+    "db_delete_timeline_entry",
+    "db_mark_tombstone_published",
+    "db_rollback_tombstone",
+    "db_list_timeline_tombstones",
+    "db_upsert_timeline_like",
+    "db_list_timeline_likes",
     "db_migrate_v1",
 ];
 

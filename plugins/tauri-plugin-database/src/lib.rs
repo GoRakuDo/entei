@@ -68,9 +68,16 @@ async fn db_get_timeline_posts(
     limit: Option<u32>,
     offset: Option<u32>,
     parent_id: Option<String>,
+    before_created_at: Option<i64>,
+    before_id: Option<String>,
 ) -> Result<Vec<TimelinePost>, String> {
-    with_db!(state, |conn| store::get_timeline_posts(
-        conn, limit, offset, parent_id
+    with_db!(state, |conn| store::get_timeline_posts_keyset(
+        conn,
+        limit,
+        offset,
+        parent_id,
+        before_created_at,
+        before_id
     )
     .map_err(|e| e.to_string()))
 }
@@ -155,8 +162,16 @@ async fn db_get_profile(state: State<'_, DbState>) -> Result<Option<UserProfile>
 async fn db_upsert_profile(
     state: State<'_, DbState>,
     profile: UserProfileInput,
+    allow_empty_overwrite: Option<bool>,
+    author_id: Option<String>,
 ) -> Result<UserProfile, String> {
-    with_db!(state, |conn| store::upsert_profile(conn, profile).map_err(|e| e.to_string()))
+    with_db!(state, |conn| store::upsert_profile_with_options(
+        conn,
+        profile,
+        author_id.as_deref(),
+        allow_empty_overwrite
+    )
+    .map_err(|e| e.to_string()))
 }
 
 // --- KV store --------------------------------------------------------------
@@ -277,6 +292,167 @@ async fn db_get_wire_id_map(
     with_db!(state, |conn| store::get_wire_id_map(conn, limit).map_err(|e| e.to_string()))
 }
 
+// --- Send queue (`timeline_outbox`) -----------------------------------------
+
+// The flat argument list mirrors the store function signature 1:1.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn db_outbox_enqueue(
+    state: State<'_, DbState>,
+    record_id: String,
+    wire_id: Option<String>,
+    kind: String,
+    author_id: String,
+    target_day: String,
+    payload_json: String,
+    created_at: Option<i64>,
+) -> Result<OutboxRow, String> {
+    with_db!(state, |conn| store::outbox_enqueue(
+        conn,
+        &record_id,
+        wire_id.as_deref(),
+        &kind,
+        &author_id,
+        &target_day,
+        &payload_json,
+        created_at
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_outbox_list(
+    state: State<'_, DbState>,
+    author_id: Option<String>,
+    include_failed_permanent: Option<bool>,
+    due_before: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Vec<OutboxRow>, String> {
+    with_db!(state, |conn| store::outbox_list(
+        conn,
+        author_id.as_deref(),
+        include_failed_permanent,
+        due_before,
+        limit
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_outbox_update_state(
+    db: State<'_, DbState>,
+    record_id: String,
+    state: String,
+    attempts: i64,
+    last_error: Option<String>,
+    next_retry_at: i64,
+) -> Result<OutboxRow, String> {
+    with_db!(db, |conn| store::outbox_update_state(
+        conn,
+        &record_id,
+        &state,
+        attempts,
+        last_error.as_deref(),
+        next_retry_at
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_outbox_remove(state: State<'_, DbState>, record_id: String) -> Result<bool, String> {
+    with_db!(state, |conn| store::outbox_remove(conn, &record_id).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_outbox_cancel_by_target(
+    state: State<'_, DbState>,
+    target_id: String,
+    kinds: Option<Vec<String>>,
+) -> Result<i64, String> {
+    with_db!(state, |conn| store::outbox_cancel_by_target(conn, &target_id, kinds)
+        .map_err(|e| e.to_string()))
+}
+
+// --- Delete ledger (`timeline_tombstones`) ----------------------------------
+
+#[tauri::command]
+async fn db_delete_timeline_entry(
+    state: State<'_, DbState>,
+    record_id: String,
+    wire_id: Option<String>,
+    author_id: String,
+    deleted_at: Option<i64>,
+) -> Result<TimelineTombstoneRow, String> {
+    with_db!(state, |conn| store::delete_timeline_entry(
+        conn,
+        &record_id,
+        wire_id.as_deref(),
+        &author_id,
+        deleted_at
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_mark_tombstone_published(
+    state: State<'_, DbState>,
+    record_id: String,
+) -> Result<TimelineTombstoneRow, String> {
+    with_db!(state, |conn| store::mark_tombstone_published(conn, &record_id)
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_rollback_tombstone(
+    state: State<'_, DbState>,
+    record_id: String,
+    author_id: String,
+) -> Result<bool, String> {
+    with_db!(state, |conn| store::rollback_tombstone(conn, &record_id, &author_id)
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_list_timeline_tombstones(
+    state: State<'_, DbState>,
+    author_id: Option<String>,
+) -> Result<Vec<TimelineTombstoneRow>, String> {
+    with_db!(state, |conn| store::list_timeline_tombstones(conn, author_id.as_deref())
+        .map_err(|e| e.to_string()))
+}
+
+// --- Normalized likes (`timeline_likes`) ------------------------------------
+
+#[tauri::command]
+async fn db_upsert_timeline_like(
+    state: State<'_, DbState>,
+    target_wire_id: String,
+    author_id: String,
+    created_at: Option<i64>,
+) -> Result<TimelineLikeRow, String> {
+    with_db!(state, |conn| store::upsert_timeline_like(
+        conn,
+        &target_wire_id,
+        &author_id,
+        created_at
+    )
+    .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+async fn db_list_timeline_likes(
+    state: State<'_, DbState>,
+    author_id: Option<String>,
+    target_wire_ids: Option<Vec<String>>,
+) -> Result<Vec<TimelineLikeRow>, String> {
+    with_db!(state, |conn| store::list_timeline_likes(
+        conn,
+        author_id.as_deref(),
+        target_wire_ids.as_deref()
+    )
+    .map_err(|e| e.to_string()))
+}
+
 // --- Migration -------------------------------------------------------------
 
 #[tauri::command]
@@ -318,6 +494,17 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             db_list_reactions,
             db_upsert_wire_id_map,
             db_get_wire_id_map,
+            db_outbox_enqueue,
+            db_outbox_list,
+            db_outbox_update_state,
+            db_outbox_remove,
+            db_outbox_cancel_by_target,
+            db_delete_timeline_entry,
+            db_mark_tombstone_published,
+            db_rollback_tombstone,
+            db_list_timeline_tombstones,
+            db_upsert_timeline_like,
+            db_list_timeline_likes,
             db_migrate_v1
         ])
         .setup(|app, _api| {

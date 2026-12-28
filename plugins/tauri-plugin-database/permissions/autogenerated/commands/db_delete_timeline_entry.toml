@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-delete-timeline-entry"
+description = "Enables the db_delete_timeline_entry command without any pre-configured scope."
+commands.allow = ["db_delete_timeline_entry"]
+
+[[permission]]
+identifier = "deny-db-delete-timeline-entry"
+description = "Denies the db_delete_timeline_entry command without any pre-configured scope."
+commands.deny = ["db_delete_timeline_entry"]

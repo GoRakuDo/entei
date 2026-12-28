@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the db_create_timeline_post command without any pre-configured scope."
         },
         {
+          "description": "Enables the db_delete_timeline_entry command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-delete-timeline-entry",
+          "markdownDescription": "Enables the db_delete_timeline_entry command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_delete_timeline_entry command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-delete-timeline-entry",
+          "markdownDescription": "Denies the db_delete_timeline_entry command without any pre-configured scope."
+        },
+        {
           "description": "Enables the db_get_freenet_profile_avatars command without any pre-configured scope.",
           "type": "string",
           "const": "allow-db-get-freenet-profile-avatars",
@@ -439,6 +451,30 @@
           "markdownDescription": "Denies the db_list_reactions command without any pre-configured scope."
         },
         {
+          "description": "Enables the db_list_timeline_likes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-list-timeline-likes",
+          "markdownDescription": "Enables the db_list_timeline_likes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_list_timeline_likes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-list-timeline-likes",
+          "markdownDescription": "Denies the db_list_timeline_likes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_list_timeline_tombstones command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-list-timeline-tombstones",
+          "markdownDescription": "Enables the db_list_timeline_tombstones command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_list_timeline_tombstones command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-list-timeline-tombstones",
+          "markdownDescription": "Denies the db_list_timeline_tombstones command without any pre-configured scope."
+        },
+        {
           "description": "Enables the db_list_timeline_views command without any pre-configured scope.",
           "type": "string",
           "const": "allow-db-list-timeline-views",
@@ -451,6 +487,18 @@
           "markdownDescription": "Denies the db_list_timeline_views command without any pre-configured scope."
         },
         {
+          "description": "Enables the db_mark_tombstone_published command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-mark-tombstone-published",
+          "markdownDescription": "Enables the db_mark_tombstone_published command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_mark_tombstone_published command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-mark-tombstone-published",
+          "markdownDescription": "Denies the db_mark_tombstone_published command without any pre-configured scope."
+        },
+        {
           "description": "Enables the db_migrate_v1 command without any pre-configured scope.",
           "type": "string",
           "const": "allow-db-migrate-v1",
@@ -461,6 +509,66 @@
           "type": "string",
           "const": "deny-db-migrate-v1",
           "markdownDescription": "Denies the db_migrate_v1 command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_outbox_cancel_by_target command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-outbox-cancel-by-target",
+          "markdownDescription": "Enables the db_outbox_cancel_by_target command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_outbox_cancel_by_target command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-outbox-cancel-by-target",
+          "markdownDescription": "Denies the db_outbox_cancel_by_target command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_outbox_enqueue command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-outbox-enqueue",
+          "markdownDescription": "Enables the db_outbox_enqueue command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_outbox_enqueue command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-outbox-enqueue",
+          "markdownDescription": "Denies the db_outbox_enqueue command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_outbox_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-outbox-list",
+          "markdownDescription": "Enables the db_outbox_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_outbox_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-outbox-list",
+          "markdownDescription": "Denies the db_outbox_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_outbox_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-outbox-remove",
+          "markdownDescription": "Enables the db_outbox_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_outbox_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-outbox-remove",
+          "markdownDescription": "Denies the db_outbox_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_outbox_update_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-outbox-update-state",
+          "markdownDescription": "Enables the db_outbox_update_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_outbox_update_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-outbox-update-state",
+          "markdownDescription": "Denies the db_outbox_update_state command without any pre-configured scope."
         },
         {
           "description": "Enables the db_record_reaction command without any pre-configured scope.",
@@ -485,6 +593,18 @@
           "type": "string",
           "const": "deny-db-record-timeline-view",
           "markdownDescription": "Denies the db_record_timeline_view command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the db_rollback_tombstone command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-rollback-tombstone",
+          "markdownDescription": "Enables the db_rollback_tombstone command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_rollback_tombstone command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-rollback-tombstone",
+          "markdownDescription": "Denies the db_rollback_tombstone command without any pre-configured scope."
         },
         {
           "description": "Enables the db_save_mining_card command without any pre-configured scope.",
@@ -547,6 +667,18 @@
           "markdownDescription": "Denies the db_upsert_profile command without any pre-configured scope."
         },
         {
+          "description": "Enables the db_upsert_timeline_like command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-db-upsert-timeline-like",
+          "markdownDescription": "Enables the db_upsert_timeline_like command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the db_upsert_timeline_like command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-db-upsert-timeline-like",
+          "markdownDescription": "Denies the db_upsert_timeline_like command without any pre-configured scope."
+        },
+        {
           "description": "Enables the db_upsert_watch_history command without any pre-configured scope.",
           "type": "string",
           "const": "allow-db-upsert-watch-history",
@@ -571,10 +703,10 @@
           "markdownDescription": "Denies the db_upsert_wire_id_map command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-get-freenet-profiles`\n- `allow-db-upsert-freenet-profile`\n- `allow-db-get-freenet-profile-avatars`\n- `allow-db-record-timeline-view`\n- `allow-db-list-timeline-views`\n- `allow-db-record-reaction`\n- `allow-db-list-reactions`\n- `allow-db-upsert-wire-id-map`\n- `allow-db-get-wire-id-map`\n- `allow-db-migrate-v1`",
+          "description": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-get-freenet-profiles`\n- `allow-db-upsert-freenet-profile`\n- `allow-db-get-freenet-profile-avatars`\n- `allow-db-record-timeline-view`\n- `allow-db-list-timeline-views`\n- `allow-db-record-reaction`\n- `allow-db-list-reactions`\n- `allow-db-upsert-wire-id-map`\n- `allow-db-get-wire-id-map`\n- `allow-db-outbox-enqueue`\n- `allow-db-outbox-list`\n- `allow-db-outbox-update-state`\n- `allow-db-outbox-remove`\n- `allow-db-outbox-cancel-by-target`\n- `allow-db-delete-timeline-entry`\n- `allow-db-mark-tombstone-published`\n- `allow-db-rollback-tombstone`\n- `allow-db-list-timeline-tombstones`\n- `allow-db-upsert-timeline-like`\n- `allow-db-list-timeline-likes`\n- `allow-db-migrate-v1`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-get-freenet-profiles`\n- `allow-db-upsert-freenet-profile`\n- `allow-db-get-freenet-profile-avatars`\n- `allow-db-record-timeline-view`\n- `allow-db-list-timeline-views`\n- `allow-db-record-reaction`\n- `allow-db-list-reactions`\n- `allow-db-upsert-wire-id-map`\n- `allow-db-get-wire-id-map`\n- `allow-db-migrate-v1`"
+          "markdownDescription": "Default permissions for the database plugin: embedded SQLite persistence for timeline, watch history/sessions, mining archive, profile and KV settings.\n#### This default permission set includes:\n\n- `allow-db-get-timeline-posts`\n- `allow-db-create-timeline-post`\n- `allow-db-toggle-like-post`\n- `allow-db-get-watch-history`\n- `allow-db-upsert-watch-history`\n- `allow-db-get-watch-sessions`\n- `allow-db-save-watch-session`\n- `allow-db-get-mining-archive`\n- `allow-db-save-mining-card`\n- `allow-db-get-profile`\n- `allow-db-upsert-profile`\n- `allow-db-kv-get`\n- `allow-db-kv-set`\n- `allow-db-get-freenet-profiles`\n- `allow-db-upsert-freenet-profile`\n- `allow-db-get-freenet-profile-avatars`\n- `allow-db-record-timeline-view`\n- `allow-db-list-timeline-views`\n- `allow-db-record-reaction`\n- `allow-db-list-reactions`\n- `allow-db-upsert-wire-id-map`\n- `allow-db-get-wire-id-map`\n- `allow-db-outbox-enqueue`\n- `allow-db-outbox-list`\n- `allow-db-outbox-update-state`\n- `allow-db-outbox-remove`\n- `allow-db-outbox-cancel-by-target`\n- `allow-db-delete-timeline-entry`\n- `allow-db-mark-tombstone-published`\n- `allow-db-rollback-tombstone`\n- `allow-db-list-timeline-tombstones`\n- `allow-db-upsert-timeline-like`\n- `allow-db-list-timeline-likes`\n- `allow-db-migrate-v1`"
         }
       ]
     }

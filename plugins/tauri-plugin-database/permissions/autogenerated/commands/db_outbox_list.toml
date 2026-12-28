@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-outbox-list"
+description = "Enables the db_outbox_list command without any pre-configured scope."
+commands.allow = ["db_outbox_list"]
+
+[[permission]]
+identifier = "deny-db-outbox-list"
+description = "Denies the db_outbox_list command without any pre-configured scope."
+commands.deny = ["db_outbox_list"]

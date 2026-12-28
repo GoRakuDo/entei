@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-rollback-tombstone"
+description = "Enables the db_rollback_tombstone command without any pre-configured scope."
+commands.allow = ["db_rollback_tombstone"]
+
+[[permission]]
+identifier = "deny-db-rollback-tombstone"
+description = "Denies the db_rollback_tombstone command without any pre-configured scope."
+commands.deny = ["db_rollback_tombstone"]

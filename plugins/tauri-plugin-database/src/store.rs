@@ -14,6 +14,10 @@ use crate::models::*;
 
 /// Full schema (§11.3). `IF NOT EXISTS` keeps every open idempotent.
 const SCHEMA_SQL: &str = r#"
+-- `parent_id` intentionally has NO foreign key: a reply may target a remote
+-- post whose canonical hex id has no local row, and an FK here would abort
+-- the whole reply/migration transaction. Deleting a parent never cascades
+-- deletes either; deletion is a soft-delete ledger (`timeline_tombstones`).
 CREATE TABLE IF NOT EXISTS timeline_posts (
     id TEXT PRIMARY KEY,
     author_handle TEXT NOT NULL,
@@ -25,7 +29,10 @@ CREATE TABLE IF NOT EXISTS timeline_posts (
     liked_by_me INTEGER NOT NULL DEFAULT 0,
     reply_count INTEGER NOT NULL DEFAULT 0,
     parent_id TEXT,
-    FOREIGN KEY(parent_id) REFERENCES timeline_posts(id) ON DELETE CASCADE
+    author_id TEXT,
+    wire_id TEXT,
+    comments_enabled INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_timeline_created ON timeline_posts(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_timeline_parent ON timeline_posts(parent_id);
@@ -76,7 +83,9 @@ CREATE TABLE IF NOT EXISTS user_profile (
     display_name TEXT NOT NULL,
     bio TEXT,
     avatar_url TEXT,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    author_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS kv_store (
@@ -127,6 +136,44 @@ CREATE TABLE IF NOT EXISTS wire_id_map (
     author_id TEXT,
     updated_at INTEGER NOT NULL
 );
+
+-- SQLite-only outbound send queue: one record per row so a single stuck
+-- entry can never block the whole queue.
+CREATE TABLE IF NOT EXISTS timeline_outbox (
+    record_id TEXT PRIMARY KEY,
+    wire_id TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('post','reply','like','delete','purge')),
+    author_id TEXT NOT NULL,
+    target_day TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','sent','stored','failed_permanent')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_author_state ON timeline_outbox(author_id, state);
+CREATE INDEX IF NOT EXISTS idx_outbox_wire ON timeline_outbox(wire_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_created ON timeline_outbox(created_at ASC);
+
+-- SQLite-only delete ledger: a reload can never resurrect a deleted entry.
+CREATE TABLE IF NOT EXISTS timeline_tombstones (
+    record_id TEXT PRIMARY KEY,
+    wire_id TEXT,
+    author_id TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    published INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_author ON timeline_tombstones(author_id);
+
+-- Normalized likes: no more JSON-array read-modify-write races.
+CREATE TABLE IF NOT EXISTS timeline_likes (
+    target_wire_id TEXT NOT NULL,
+    author_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (target_wire_id, author_id)
+);
+CREATE INDEX IF NOT EXISTS idx_timeline_likes_author ON timeline_likes(author_id);
 "#;
 
 /// Open (creating if needed) the on-disk database at `path`, enabling WAL and
@@ -156,6 +203,117 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     // ON DELETE CASCADE.
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.execute_batch(SCHEMA_SQL)?;
+    run_migrations(conn)?;
+    Ok(())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols)
+}
+
+/// True when `timeline_posts` still carries the old self-referencing
+/// `FOREIGN KEY(parent_id) REFERENCES timeline_posts(id)` constraint.
+fn timeline_posts_has_parent_fk(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_list(timeline_posts)")?;
+    // foreign_key_list columns: id, seq, table, from, to, on_update, on_delete, match
+    let mut rows = stmt.query_map([], |r| r.get::<_, String>(2))?;
+    for referenced in rows.by_ref() {
+        if referenced? == "timeline_posts" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Rebuild `timeline_posts` without the `parent_id` FK, preserving every row.
+///
+/// SQLite cannot `ALTER TABLE ... DROP CONSTRAINT`, so this is the documented
+/// table-rebuild migration: FK enforcement is turned off outside the
+/// transaction, the table is copied into the new shape, swapped in, and FK
+/// enforcement is restored.
+fn rebuild_timeline_posts_without_parent_fk(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE timeline_posts_new (
+                id TEXT PRIMARY KEY,
+                author_handle TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_avatar TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                likes INTEGER NOT NULL DEFAULT 0,
+                liked_by_me INTEGER NOT NULL DEFAULT 0,
+                reply_count INTEGER NOT NULL DEFAULT 0,
+                parent_id TEXT,
+                author_id TEXT,
+                wire_id TEXT,
+                comments_enabled INTEGER NOT NULL DEFAULT 1,
+                deleted_at INTEGER
+            );
+            INSERT INTO timeline_posts_new (
+                id, author_handle, author_name, author_avatar, content, created_at,
+                likes, liked_by_me, reply_count, parent_id,
+                author_id, wire_id, comments_enabled, deleted_at
+            )
+            SELECT
+                id, author_handle, author_name, author_avatar, content, created_at,
+                likes, liked_by_me, reply_count, parent_id,
+                author_id, wire_id, comments_enabled, deleted_at
+            FROM timeline_posts;
+            DROP TABLE timeline_posts;
+            ALTER TABLE timeline_posts_new RENAME TO timeline_posts;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    conn.pragma_update(None, "foreign_keys", true)?;
+    result
+}
+
+/// Idempotent schema migrations applied on every open.
+fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
+    // 1. `timeline_posts` new columns (old DBs lack them).
+    let post_cols = table_columns(conn, "timeline_posts")?;
+    let additions: [(&str, &str); 4] = [
+        ("author_id", "ALTER TABLE timeline_posts ADD COLUMN author_id TEXT"),
+        ("wire_id", "ALTER TABLE timeline_posts ADD COLUMN wire_id TEXT"),
+        (
+            "comments_enabled",
+            "ALTER TABLE timeline_posts ADD COLUMN comments_enabled INTEGER NOT NULL DEFAULT 1",
+        ),
+        ("deleted_at", "ALTER TABLE timeline_posts ADD COLUMN deleted_at INTEGER"),
+    ];
+    for (col, sql) in additions {
+        if !post_cols.iter().any(|c| c == col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    // 2. Drop the remote-reply-breaking `parent_id` FK via table rebuild.
+    if timeline_posts_has_parent_fk(conn)? {
+        rebuild_timeline_posts_without_parent_fk(conn)?;
+    }
+    // 3. Indexes that depend on the new columns.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_timeline_created ON timeline_posts(created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_timeline_parent ON timeline_posts(parent_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_timeline_wire_id
+             ON timeline_posts(wire_id) WHERE wire_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_timeline_deleted_at ON timeline_posts(deleted_at);",
+    )?;
+    // 4. `user_profile` revision / author_id columns.
+    let prof_cols = table_columns(conn, "user_profile")?;
+    if !prof_cols.iter().any(|c| c == "revision") {
+        conn.execute_batch("ALTER TABLE user_profile ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !prof_cols.iter().any(|c| c == "author_id") {
+        conn.execute_batch("ALTER TABLE user_profile ADD COLUMN author_id TEXT")?;
+    }
     Ok(())
 }
 
@@ -198,38 +356,136 @@ fn row_to_post(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelinePost> {
         liked_by_me: row.get::<_, i64>(7)? != 0,
         reply_count: row.get(8)?,
         parent_id: row.get(9)?,
+        author_id: row.get(10)?,
+        wire_id: row.get(11)?,
+        comments_enabled: row.get::<_, i64>(12)? != 0,
+        deleted_at: row.get(13)?,
     })
 }
 
-const POST_COLS: &str = "id, author_handle, author_name, author_avatar, content, created_at, likes, liked_by_me, reply_count, parent_id";
+const POST_COLS: &str = "id, author_handle, author_name, author_avatar, content, created_at, likes, liked_by_me, reply_count, parent_id, author_id, wire_id, comments_enabled, deleted_at";
 
-/// List posts. When `parent_id` is `Some`, return that post's replies ordered
-/// oldest-first; otherwise return top-level posts newest-first.
+/// List live (non-deleted) posts. When `parent_id` is `Some`, return that
+/// post's replies ordered oldest-first; otherwise return top-level posts
+/// newest-first. Kept as the original 4-argument entry point for callers that
+/// do not use keyset paging.
 pub fn get_timeline_posts(
     conn: &Connection,
     limit: Option<u32>,
     offset: Option<u32>,
     parent_id: Option<String>,
 ) -> rusqlite::Result<Vec<TimelinePost>> {
+    get_timeline_posts_keyset(conn, limit, offset, parent_id, None, None)
+}
+
+/// Keyset-paginated list of live (non-deleted) posts.
+///
+/// Ordering matches the original queries: top-level rows are
+/// `created_at DESC, id ASC`, replies are `created_at ASC, id ASC`.
+///
+/// Cursor handling:
+/// - both `before_created_at` and `before_id`: full composite keyset so a page
+///   boundary never loses or duplicates a row;
+/// - only `before_created_at`: strict comparison (`created_at <` for the DESC
+///   top-level feed, `created_at >` for ASC replies) — no empty-string id
+///   equality branch is appended, so a boundary row cannot be duplicated;
+/// - only `before_id`: falls back to the composite comparison with timestamp 0.
+/// - neither: `offset` applies exactly as before (backward compatible).
+pub fn get_timeline_posts_keyset(
+    conn: &Connection,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    parent_id: Option<String>,
+    before_created_at: Option<i64>,
+    before_id: Option<String>,
+) -> rusqlite::Result<Vec<TimelinePost>> {
     let limit = limit.unwrap_or(50).clamp(1, 500) as i64;
     let offset = offset.unwrap_or(0) as i64;
-    // Replies are returned oldest-first so a thread reads top-down; top-level
-    // posts are newest-first for the feed.
-    let mut stmt = if let Some(parent) = &parent_id {
+    let has_cursor = before_created_at.is_some() || before_id.is_some();
+    if let Some(parent) = &parent_id {
+        // Replies: oldest-first.
+        if has_cursor {
+            let out = match (before_created_at, before_id) {
+                (Some(at), Some(id)) => conn
+                    .prepare(&format!(
+                        "SELECT {POST_COLS} FROM timeline_posts \
+                         WHERE parent_id = ?1 AND deleted_at IS NULL \
+                           AND (created_at > ?2 OR (created_at = ?2 AND id > ?3)) \
+                         ORDER BY created_at ASC, id ASC LIMIT ?4"
+                    ))?
+                    .query_map(params![parent, at, id, limit], row_to_post)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                (Some(at), None) => conn
+                    .prepare(&format!(
+                        "SELECT {POST_COLS} FROM timeline_posts \
+                         WHERE parent_id = ?1 AND deleted_at IS NULL AND created_at > ?2 \
+                         ORDER BY created_at ASC, id ASC LIMIT ?3"
+                    ))?
+                    .query_map(params![parent, at, limit], row_to_post)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                (None, Some(id)) => conn
+                    .prepare(&format!(
+                        "SELECT {POST_COLS} FROM timeline_posts \
+                         WHERE parent_id = ?1 AND deleted_at IS NULL \
+                           AND (created_at > 0 OR (created_at = 0 AND id > ?2)) \
+                         ORDER BY created_at ASC, id ASC LIMIT ?3"
+                    ))?
+                    .query_map(params![parent, id, limit], row_to_post)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                (None, None) => unreachable!("has_cursor guards this"),
+            };
+            return Ok(out);
+        }
         let sql = format!(
-            "SELECT {POST_COLS} FROM timeline_posts WHERE parent_id = ?1 ORDER BY created_at ASC, id LIMIT ?2 OFFSET ?3"
+            "SELECT {POST_COLS} FROM timeline_posts \
+             WHERE parent_id = ?1 AND deleted_at IS NULL \
+             ORDER BY created_at ASC, id ASC LIMIT ?2 OFFSET ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
         let out = stmt
             .query_map(params![parent, limit, offset], row_to_post)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         return Ok(out);
-    } else {
-        let sql = format!(
-            "SELECT {POST_COLS} FROM timeline_posts WHERE parent_id IS NULL ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2"
-        );
-        conn.prepare(&sql)?
-    };
+    }
+    if has_cursor {
+        let out = match (before_created_at, before_id) {
+            (Some(at), Some(id)) => conn
+                .prepare(&format!(
+                    "SELECT {POST_COLS} FROM timeline_posts \
+                     WHERE parent_id IS NULL AND deleted_at IS NULL \
+                       AND (created_at < ?1 OR (created_at = ?1 AND id > ?2)) \
+                     ORDER BY created_at DESC, id ASC LIMIT ?3"
+                ))?
+                .query_map(params![at, id, limit], row_to_post)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            (Some(at), None) => conn
+                .prepare(&format!(
+                    "SELECT {POST_COLS} FROM timeline_posts \
+                     WHERE parent_id IS NULL AND deleted_at IS NULL \
+                       AND created_at < ?1 \
+                     ORDER BY created_at DESC, id ASC LIMIT ?2"
+                ))?
+                .query_map(params![at, limit], row_to_post)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            (None, Some(id)) => conn
+                .prepare(&format!(
+                    "SELECT {POST_COLS} FROM timeline_posts \
+                     WHERE parent_id IS NULL AND deleted_at IS NULL \
+                       AND (created_at < 0 OR (created_at = 0 AND id > ?1)) \
+                     ORDER BY created_at DESC, id ASC LIMIT ?2"
+                ))?
+                .query_map(params![id, limit], row_to_post)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            (None, None) => unreachable!("has_cursor guards this"),
+        };
+        return Ok(out);
+    }
+    let sql = format!(
+        "SELECT {POST_COLS} FROM timeline_posts \
+         WHERE parent_id IS NULL AND deleted_at IS NULL \
+         ORDER BY created_at DESC, id ASC LIMIT ?1 OFFSET ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let out = stmt
         .query_map(params![limit, offset], row_to_post)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -248,10 +504,11 @@ pub fn create_timeline_post(
     input: TimelinePostInput,
 ) -> rusqlite::Result<TimelinePost> {
     let id = new_id("post");
+    let comments_enabled = input.comments_enabled.unwrap_or(true);
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO timeline_posts (id, author_handle, author_name, author_avatar, content, created_at, likes, liked_by_me, reply_count, parent_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 0, ?7)",
+        "INSERT INTO timeline_posts (id, author_handle, author_name, author_avatar, content, created_at, likes, liked_by_me, reply_count, parent_id, author_id, wire_id, comments_enabled) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 0, ?7, ?8, ?9, ?10)",
         params![
             id,
             input.author_handle,
@@ -259,12 +516,18 @@ pub fn create_timeline_post(
             input.author_avatar,
             input.content,
             input.created_at,
-            input.parent_id
+            input.parent_id,
+            input.author_id,
+            input.wire_id,
+            comments_enabled as i64
         ],
     )?;
     if let Some(parent) = &input.parent_id {
+        // The parent may be a remote post with no local row: zero affected rows
+        // is expected and must not fail (`parent_id` has no FK).
         tx.execute(
-            "UPDATE timeline_posts SET reply_count = reply_count + 1 WHERE id = ?1",
+            "UPDATE timeline_posts SET reply_count = reply_count + 1 \
+             WHERE id = ?1 AND deleted_at IS NULL",
             params![parent],
         )?;
     }
@@ -275,7 +538,9 @@ pub fn create_timeline_post(
 }
 
 pub fn get_post_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<TimelinePost>> {
-    let sql = format!("SELECT {POST_COLS} FROM timeline_posts WHERE id = ?1");
+    let sql = format!(
+        "SELECT {POST_COLS} FROM timeline_posts WHERE id = ?1 AND deleted_at IS NULL"
+    );
     conn.query_row(&sql, params![id], row_to_post).optional()
 }
 
@@ -283,7 +548,7 @@ pub fn get_post_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Ti
 pub fn toggle_like_post(conn: &Connection, id: &str) -> rusqlite::Result<TimelinePost> {
     let liked = conn
         .query_row(
-            "SELECT liked_by_me FROM timeline_posts WHERE id = ?1",
+            "SELECT liked_by_me FROM timeline_posts WHERE id = ?1 AND deleted_at IS NULL",
             params![id],
             |r| r.get::<_, i64>(0),
         )
@@ -506,7 +771,7 @@ pub fn get_mining_archive(
 // Profile
 // ---------------------------------------------------------------------------
 
-const PROFILE_COLS: &str = "handle, display_name, bio, avatar_url, updated_at";
+const PROFILE_COLS: &str = "handle, display_name, bio, avatar_url, updated_at, revision, author_id";
 
 fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserProfile> {
     Ok(UserProfile {
@@ -515,6 +780,8 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserProfile> {
         bio: row.get(2)?,
         avatar_url: row.get(3)?,
         updated_at: row.get(4)?,
+        revision: row.get(5)?,
+        author_id: row.get(6)?,
     })
 }
 
@@ -523,22 +790,73 @@ pub fn get_profile(conn: &Connection) -> rusqlite::Result<Option<UserProfile>> {
     conn.query_row(&sql, [], row_to_profile).optional()
 }
 
+/// Original 2-argument entry point (no empty-overwrite override, no author id).
 pub fn upsert_profile(conn: &Connection, profile: UserProfileInput) -> rusqlite::Result<UserProfile> {
-    conn.execute(
-        "INSERT INTO user_profile (id, handle, display_name, bio, avatar_url, updated_at) \
-         VALUES (1, ?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT(id) DO UPDATE SET \
-           handle=excluded.handle, display_name=excluded.display_name, bio=excluded.bio, \
-           avatar_url=excluded.avatar_url, updated_at=excluded.updated_at",
-        params![
-            profile.handle,
-            profile.display_name,
-            profile.bio,
-            profile.avatar_url,
-            profile.updated_at
-        ],
-    )?;
-    get_profile(conn)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    upsert_profile_with_options(conn, profile, None, None)
+}
+
+/// Upsert the single profile row with two P0 guards:
+///
+/// 1. **Empty-overwrite guard**: when the stored row already has a non-empty
+///    `display_name` (after trim) and the incoming `display_name` is empty
+///    (after trim), the write is ignored and the existing row is returned
+///    unchanged — a blank localStorage bootstrap can no longer erase the
+///    SQLite source-of-truth profile. Passing `allow_empty_overwrite =
+///    Some(true)` opts in to an explicit clear.
+/// 2. **Monotonic revision**: every accepted update bumps `revision` by one.
+///    `author_id` is preserved unless a new value is supplied.
+pub fn upsert_profile_with_options(
+    conn: &Connection,
+    profile: UserProfileInput,
+    author_id: Option<&str>,
+    allow_empty_overwrite: Option<bool>,
+) -> rusqlite::Result<UserProfile> {
+    fn apply(
+        conn: &Connection,
+        profile: UserProfileInput,
+        author_id: Option<&str>,
+        allow_empty_overwrite: Option<bool>,
+    ) -> rusqlite::Result<UserProfile> {
+        let existing = get_profile(conn)?;
+        if let Some(ref existing) = existing {
+            let incoming_empty = profile.display_name.trim().is_empty();
+            let existing_non_empty = !existing.display_name.trim().is_empty();
+            if incoming_empty && existing_non_empty && allow_empty_overwrite != Some(true) {
+                return Ok(existing.clone());
+            }
+        }
+        let next_revision = existing.as_ref().map(|p| p.revision + 1).unwrap_or(1);
+        conn.execute(
+            "INSERT INTO user_profile (id, handle, display_name, bio, avatar_url, updated_at, revision, author_id) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET \
+               handle=excluded.handle, display_name=excluded.display_name, bio=excluded.bio, \
+               avatar_url=excluded.avatar_url, updated_at=excluded.updated_at, \
+               revision=excluded.revision, \
+               author_id=COALESCE(excluded.author_id, user_profile.author_id)",
+            params![
+                profile.handle,
+                profile.display_name,
+                profile.bio,
+                profile.avatar_url,
+                profile.updated_at,
+                next_revision,
+                author_id
+            ],
+        )?;
+        get_profile(conn)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    // `migrate_v1` calls this while already inside its own transaction; only
+    // open a new transaction when the connection is in autocommit mode.
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let row = apply(&tx, profile, author_id, allow_empty_overwrite)?;
+        tx.commit()?;
+        Ok(row)
+    } else {
+        apply(conn, profile, author_id, allow_empty_overwrite)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +1217,473 @@ pub fn get_wire_id_map(
 }
 
 // ---------------------------------------------------------------------------
+// Send queue (`timeline_outbox`)
+// ---------------------------------------------------------------------------
+
+fn row_to_outbox(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
+    Ok(OutboxRow {
+        record_id: row.get(0)?,
+        wire_id: row.get(1)?,
+        kind: row.get(2)?,
+        author_id: row.get(3)?,
+        target_day: row.get(4)?,
+        payload_json: row.get(5)?,
+        state: row.get(6)?,
+        attempts: row.get(7)?,
+        last_error: row.get(8)?,
+        next_retry_at: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+const OUTBOX_COLS: &str = "record_id, wire_id, kind, author_id, target_day, payload_json, state, attempts, last_error, next_retry_at, created_at";
+
+fn get_outbox_row(conn: &Connection, record_id: &str) -> rusqlite::Result<OutboxRow> {
+    let sql = format!("SELECT {OUTBOX_COLS} FROM timeline_outbox WHERE record_id = ?1");
+    conn.query_row(&sql, params![record_id], row_to_outbox)
+        .optional()?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Enqueue one outbound record idempotently.
+///
+/// On `record_id` collision the existing row is kept unless it is still
+/// `pending`, in which case its payload / target day / wire id are refreshed.
+/// Already `sent` / `stored` / `failed_permanent` rows are never reset.
+// The flat argument list mirrors the Tauri command boundary 1:1.
+#[allow(clippy::too_many_arguments)]
+pub fn outbox_enqueue(
+    conn: &Connection,
+    record_id: &str,
+    wire_id: Option<&str>,
+    kind: &str,
+    author_id: &str,
+    target_day: &str,
+    payload_json: &str,
+    created_at: Option<i64>,
+) -> rusqlite::Result<OutboxRow> {
+    let created_at = created_at.unwrap_or_else(now_ms);
+    conn.execute(
+        "INSERT INTO timeline_outbox (record_id, wire_id, kind, author_id, target_day, payload_json, state, attempts, last_error, next_retry_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, NULL, 0, ?7) \
+         ON CONFLICT(record_id) DO UPDATE SET \
+           wire_id = COALESCE(excluded.wire_id, timeline_outbox.wire_id), \
+           payload_json = excluded.payload_json, \
+           target_day = excluded.target_day \
+         WHERE timeline_outbox.state = 'pending'",
+        params![
+            record_id,
+            wire_id,
+            kind,
+            author_id,
+            target_day,
+            payload_json,
+            created_at
+        ],
+    )?;
+    get_outbox_row(conn, record_id)
+}
+
+/// List outbox rows in queue order (oldest first).
+///
+/// `include_failed_permanent` defaults to `false`, so permanently failed rows
+/// are isolated out of the normal queue. When `due_before` is `Some(ts)`, only
+/// rows whose `next_retry_at <= ts` are returned (a due-only view so the caller
+/// never sends a not-yet-due row or misses a due one). `limit` defaults to 100
+/// and clamps to 1..=1000.
+pub fn outbox_list(
+    conn: &Connection,
+    author_id: Option<&str>,
+    include_failed_permanent: Option<bool>,
+    due_before: Option<i64>,
+    limit: Option<i64>,
+) -> rusqlite::Result<Vec<OutboxRow>> {
+    let limit = limit.unwrap_or(100).clamp(1, 1000);
+    let include_failed = include_failed_permanent.unwrap_or(false);
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(author) = author_id {
+        bind.push(Box::new(author.to_string()));
+        clauses.push(format!("author_id = ?{}", bind.len()));
+    }
+    if !include_failed {
+        clauses.push("state <> 'failed_permanent'".to_string());
+    }
+    if let Some(due) = due_before {
+        bind.push(Box::new(due));
+        clauses.push(format!("next_retry_at <= ?{}", bind.len()));
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    bind.push(Box::new(limit));
+    let limit_idx = bind.len();
+    let sql = format!(
+        "SELECT {OUTBOX_COLS} FROM timeline_outbox {where_sql} \
+         ORDER BY created_at ASC, record_id ASC LIMIT ?{limit_idx}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter().map(|b| b.as_ref())), row_to_outbox)?;
+    rows.collect()
+}
+
+/// Update one outbox row's delivery state.
+pub fn outbox_update_state(
+    conn: &Connection,
+    record_id: &str,
+    state: &str,
+    attempts: i64,
+    last_error: Option<&str>,
+    next_retry_at: i64,
+) -> rusqlite::Result<OutboxRow> {
+    let changed = conn.execute(
+        "UPDATE timeline_outbox SET state = ?1, attempts = ?2, last_error = ?3, next_retry_at = ?4 \
+         WHERE record_id = ?5",
+        params![state, attempts.max(0), last_error, next_retry_at, record_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    get_outbox_row(conn, record_id)
+}
+
+/// Remove one outbox row. Returns `true` when a row was deleted.
+pub fn outbox_remove(conn: &Connection, record_id: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "DELETE FROM timeline_outbox WHERE record_id = ?1",
+        params![record_id],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Cancel every unsent row matching `target_id` as `record_id` or `wire_id`.
+///
+/// Only rows not yet handed off (`state NOT IN ('sent','stored')`) are
+/// deleted. `kinds` defaults to `["post","reply"]`; pass an explicit list to
+/// cancel other kinds. Returns the number of canceled rows.
+pub fn outbox_cancel_by_target(
+    conn: &Connection,
+    target_id: &str,
+    kinds: Option<Vec<String>>,
+) -> rusqlite::Result<i64> {
+    let kinds = kinds.unwrap_or_else(|| vec!["post".to_string(), "reply".to_string()]);
+    if kinds.is_empty() {
+        return Ok(0);
+    }
+    let kind_placeholders: Vec<String> = (0..kinds.len()).map(|_| "?".to_string()).collect();
+    let sql = format!(
+        "DELETE FROM timeline_outbox \
+         WHERE state NOT IN ('sent','stored') \
+           AND kind IN ({}) \
+           AND (record_id = ? OR wire_id = ?)",
+        kind_placeholders.join(", ")
+    );
+    let mut bind: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    for kind in &kinds {
+        bind.push(Box::new(kind.clone()));
+    }
+    bind.push(Box::new(target_id.to_string()));
+    bind.push(Box::new(target_id.to_string()));
+    let changed = conn.execute(
+        &sql,
+        rusqlite::params_from_iter(bind.iter().map(|b| b.as_ref())),
+    )?;
+    Ok(changed as i64)
+}
+
+// ---------------------------------------------------------------------------
+// Delete ledger (`timeline_tombstones`)
+// ---------------------------------------------------------------------------
+
+fn row_to_tombstone(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineTombstoneRow> {
+    Ok(TimelineTombstoneRow {
+        record_id: row.get(0)?,
+        wire_id: row.get(1)?,
+        author_id: row.get(2)?,
+        deleted_at: row.get(3)?,
+        published: row.get::<_, i64>(4)? != 0,
+    })
+}
+
+const TOMBSTONE_COLS: &str = "record_id, wire_id, author_id, deleted_at, published";
+
+fn get_tombstone_row(conn: &Connection, record_id: &str) -> rusqlite::Result<Option<TimelineTombstoneRow>> {
+    let sql = format!("SELECT {TOMBSTONE_COLS} FROM timeline_tombstones WHERE record_id = ?1");
+    conn.query_row(&sql, params![record_id], row_to_tombstone).optional()
+}
+
+/// Atomically delete one timeline entry in a single transaction:
+///
+/// 1. soft-delete the local `timeline_posts` row (`deleted_at` stamp) and safely
+///    decrement the parent's `reply_count` when it was a reply and the row
+///    actually transitioned from live to deleted;
+/// 2. upsert the `timeline_tombstones` ledger row so a reload can never
+///    resurrect the entry;
+/// 3. cancel unsent `post` / `reply` outbox rows targeting this record id or
+///    wire id.
+///
+/// Deleting a remote-only id (no local row) still records the tombstone.
+pub fn delete_timeline_entry(
+    conn: &Connection,
+    record_id: &str,
+    wire_id: Option<&str>,
+    author_id: &str,
+    deleted_at: Option<i64>,
+) -> rusqlite::Result<TimelineTombstoneRow> {
+    let deleted_at = deleted_at.unwrap_or_else(now_ms);
+    let tx = conn.unchecked_transaction()?;
+    let existing: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT parent_id, wire_id FROM timeline_posts WHERE id = ?1",
+            params![record_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let post_wire_id = existing.as_ref().and_then(|(_, w)| w.clone());
+    let resolved_wire_id: Option<String> = wire_id
+        .map(str::to_string)
+        .or_else(|| post_wire_id.clone());
+    if let Some((parent_id, _)) = &existing {
+        let changed = tx.execute(
+            "UPDATE timeline_posts SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            params![deleted_at, record_id],
+        )?;
+        if changed > 0 {
+            if let Some(parent) = parent_id {
+                tx.execute(
+                    "UPDATE timeline_posts SET reply_count = MAX(reply_count - 1, 0) \
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    params![parent],
+                )?;
+            }
+        }
+    }
+    // On conflict the first deletion's `deleted_at` and `published` flags are
+    // preserved: the local post already carries the first `deleted_at` (later
+    // calls do not change it), and a published tombstone must not become
+    // unpublished just because the caller deleted again.
+    tx.execute(
+        "INSERT INTO timeline_tombstones (record_id, wire_id, author_id, deleted_at, published) \
+         VALUES (?1, ?2, ?3, ?4, 0) \
+         ON CONFLICT(record_id) DO UPDATE SET \
+           wire_id = COALESCE(excluded.wire_id, timeline_tombstones.wire_id), \
+           author_id = excluded.author_id",
+        params![record_id, resolved_wire_id.as_deref(), author_id, deleted_at],
+    )?;
+    // Cancel unsent post/reply outbox rows matching the record id or either
+    // observed wire id (caller-supplied preferred, local row fallback).
+    tx.execute(
+        "DELETE FROM timeline_outbox \
+         WHERE state NOT IN ('sent','stored') \
+           AND kind IN ('post','reply') \
+           AND (record_id = ?1 \
+                OR (?2 IS NOT NULL AND wire_id = ?2) \
+                OR (?3 IS NOT NULL AND wire_id = ?3))",
+        params![record_id, resolved_wire_id.as_deref(), post_wire_id.as_deref()],
+    )?;
+    let row = get_tombstone_row(&tx, record_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(row)
+}
+
+/// Mark a tombstone as published to the network.
+pub fn mark_tombstone_published(
+    conn: &Connection,
+    record_id: &str,
+) -> rusqlite::Result<TimelineTombstoneRow> {
+    let changed = conn.execute(
+        "UPDATE timeline_tombstones SET published = 1 WHERE record_id = ?1",
+        params![record_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    get_tombstone_row(conn, record_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Roll back a tombstone when the network delete was explicitly rejected.
+///
+/// Only a tombstone owned by `author_id` is removed, and only when it has NOT
+/// been published (`published = 0`); a tombstone already announced to the
+/// network returns `Ok(false)` and is left untouched. If the local post was
+/// soft-deleted with the same `deleted_at` stamp, it is restored and its
+/// parent's `reply_count` is incremented back (only for a live parent, same
+/// condition as creation/deletion). Everything runs in one transaction.
+/// Returns `true` when a tombstone was rolled back.
+pub fn rollback_tombstone(
+    conn: &Connection,
+    record_id: &str,
+    author_id: &str,
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let tomb: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT deleted_at, published FROM timeline_tombstones WHERE record_id = ?1 AND author_id = ?2",
+            params![record_id, author_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((tomb_deleted_at, published)) = tomb else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    if published != 0 {
+        tx.commit()?;
+        return Ok(false);
+    }
+    tx.execute(
+        "DELETE FROM timeline_tombstones WHERE record_id = ?1 AND author_id = ?2",
+        params![record_id, author_id],
+    )?;
+    let restored = tx.execute(
+        "UPDATE timeline_posts SET deleted_at = NULL WHERE id = ?1 AND deleted_at = ?2",
+        params![record_id, tomb_deleted_at],
+    )?;
+    if restored > 0 {
+        let parent: Option<Option<String>> = tx
+            .query_row(
+                "SELECT parent_id FROM timeline_posts WHERE id = ?1",
+                params![record_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(Some(parent)) = parent {
+            tx.execute(
+                "UPDATE timeline_posts SET reply_count = reply_count + 1 \
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![parent],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// List tombstones, newest deletion first, optionally filtered by author.
+pub fn list_timeline_tombstones(
+    conn: &Connection,
+    author_id: Option<&str>,
+) -> rusqlite::Result<Vec<TimelineTombstoneRow>> {
+    let mut bind: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    let where_sql = if let Some(author) = author_id {
+        bind.push(Box::new(author.to_string()));
+        "WHERE author_id = ?1".to_string()
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT {TOMBSTONE_COLS} FROM timeline_tombstones {where_sql} \
+         ORDER BY deleted_at DESC, record_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(bind.iter().map(|b| b.as_ref())),
+        row_to_tombstone,
+    )?;
+    rows.collect()
+}
+
+// ---------------------------------------------------------------------------
+// Normalized likes (`timeline_likes`)
+// ---------------------------------------------------------------------------
+
+fn row_to_like(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineLikeRow> {
+    Ok(TimelineLikeRow {
+        target_wire_id: row.get(0)?,
+        author_id: row.get(1)?,
+        created_at: row.get(2)?,
+    })
+}
+
+/// Idempotent like insert (`INSERT OR IGNORE`): re-liking never duplicates or
+/// overwrites the original `created_at` (composite PK dedupes).
+pub fn upsert_timeline_like(
+    conn: &Connection,
+    target_wire_id: &str,
+    author_id: &str,
+    created_at: Option<i64>,
+) -> rusqlite::Result<TimelineLikeRow> {
+    let created_at = created_at.unwrap_or_else(now_ms);
+    conn.execute(
+        "INSERT OR IGNORE INTO timeline_likes (target_wire_id, author_id, created_at) \
+         VALUES (?1, ?2, ?3)",
+        params![target_wire_id, author_id, created_at],
+    )?;
+    conn.query_row(
+        "SELECT target_wire_id, author_id, created_at FROM timeline_likes \
+         WHERE target_wire_id = ?1 AND author_id = ?2",
+        params![target_wire_id, author_id],
+        row_to_like,
+    )
+}
+
+/// List likes, optionally filtered by author and/or a set of target wire ids.
+/// An explicit empty `target_wire_ids` list returns nothing.
+///
+/// `target_wire_ids` is queried in chunks of 100 (same reason as
+/// `get_freenet_profile_avatars`: SQLite binds at most 999 parameters by
+/// default, and a long feed page would fail to prepare the statement).
+/// The merged result keeps the global `created_at DESC, target_wire_id ASC,
+/// author_id ASC` order.
+pub fn list_timeline_likes(
+    conn: &Connection,
+    author_id: Option<&str>,
+    target_wire_ids: Option<&[String]>,
+) -> rusqlite::Result<Vec<TimelineLikeRow>> {
+    const LIKES_QUERY_CHUNK: usize = 100;
+    let collect_chunk = |ids: Option<&[String]>| -> rusqlite::Result<Vec<TimelineLikeRow>> {
+        let mut bind: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(author) = author_id {
+            bind.push(Box::new(author.to_string()));
+            clauses.push(format!("author_id = ?{}", bind.len()));
+        }
+        if let Some(chunk) = ids {
+            let mut placeholders = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                bind.push(Box::new(id.clone()));
+                placeholders.push(format!("?{}", bind.len()));
+            }
+            clauses.push(format!("target_wire_id IN ({})", placeholders.join(", ")));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT target_wire_id, author_id, created_at FROM timeline_likes {where_sql} \
+             ORDER BY created_at DESC, target_wire_id ASC, author_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(bind.iter().map(|b| b.as_ref())),
+            row_to_like,
+        )?;
+        rows.collect()
+    };
+    match target_wire_ids {
+        None => collect_chunk(None),
+        Some([]) => Ok(Vec::new()),
+        Some(ids) => {
+            let mut merged = Vec::new();
+            for chunk in ids.chunks(LIKES_QUERY_CHUNK) {
+                merged.extend(collect_chunk(Some(chunk))?);
+            }
+            merged.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.target_wire_id.cmp(&b.target_wire_id))
+                    .then_with(|| a.author_id.cmp(&b.author_id))
+            });
+            Ok(merged)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // One-shot migration
 // ---------------------------------------------------------------------------
 
@@ -911,14 +1696,18 @@ pub fn migrate_v1(conn: &mut Connection, payload: MigrationPayloadV1) -> rusqlit
     let tx = conn.transaction()?;
     for post in payload.posts {
         tx.execute(
-            "INSERT INTO timeline_posts (id, author_handle, author_name, author_avatar, content, created_at, likes, liked_by_me, reply_count, parent_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+            "INSERT INTO timeline_posts (id, author_handle, author_name, author_avatar, content, created_at, likes, liked_by_me, reply_count, parent_id, author_id, wire_id, comments_enabled, deleted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
              ON CONFLICT(id) DO UPDATE SET \
                author_handle=excluded.author_handle, author_name=excluded.author_name, \
                author_avatar=excluded.author_avatar, content=excluded.content, \
                created_at=excluded.created_at, likes=excluded.likes, \
                liked_by_me=excluded.liked_by_me, reply_count=excluded.reply_count, \
-               parent_id=excluded.parent_id",
+               parent_id=excluded.parent_id, \
+               author_id=COALESCE(excluded.author_id, timeline_posts.author_id), \
+               wire_id=COALESCE(excluded.wire_id, timeline_posts.wire_id), \
+               comments_enabled=excluded.comments_enabled, \
+               deleted_at=COALESCE(excluded.deleted_at, timeline_posts.deleted_at)",
             params![
                 post.id,
                 post.author_handle,
@@ -929,7 +1718,11 @@ pub fn migrate_v1(conn: &mut Connection, payload: MigrationPayloadV1) -> rusqlit
                 post.likes,
                 post.liked_by_me as i64,
                 post.reply_count,
-                post.parent_id
+                post.parent_id,
+                post.author_id,
+                post.wire_id,
+                post.comments_enabled as i64,
+                post.deleted_at
             ],
         )?;
     }

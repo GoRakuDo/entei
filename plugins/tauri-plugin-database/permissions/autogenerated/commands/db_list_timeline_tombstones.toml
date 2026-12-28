@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-db-list-timeline-tombstones"
+description = "Enables the db_list_timeline_tombstones command without any pre-configured scope."
+commands.allow = ["db_list_timeline_tombstones"]
+
+[[permission]]
+identifier = "deny-db-list-timeline-tombstones"
+description = "Denies the db_list_timeline_tombstones command without any pre-configured scope."
+commands.deny = ["db_list_timeline_tombstones"]
