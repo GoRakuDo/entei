@@ -4,6 +4,7 @@
  * identity's posts can be re-signed, others are counted/traced.
  */
 import { describe, expect, it } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import {
   FREENET_DAILY_MIGRATION_BUCKET,
@@ -13,6 +14,7 @@ import {
   migrateRetiredContractsToCurrent,
   parseLegacyContractState,
   parseRetiredChunkState,
+  retiredChunkLabelCandidates,
   retiredMigrationKey,
   type FreenetMigrationMarker,
   type FreenetMigrationStore,
@@ -27,6 +29,25 @@ import type { TimelinePost } from '@/features/timeline/timeline-store';
 
 const AUTHOR = '63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr';
 const ID = (c: string) => c.repeat(64);
+
+/**
+ * Deterministic v4 logical id mirroring the Rust `canonical_record_id`
+ * contract: the id is derived ONLY from immutable fields (kind, author,
+ * parent, created_at, message) and never from display fields (name/handle).
+ */
+function canonicalIdForTest(input: SignTimelineRecordInput): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.kind,
+        input.expectedAuthorId ?? AUTHOR,
+        input.parent ?? '',
+        input.created_at,
+        input.message,
+      ]),
+    )
+    .digest('hex');
+}
 
 function localPost(over: Partial<TimelinePost> = {}): TimelinePost {
   return {
@@ -536,6 +557,9 @@ describe('migrateRetiredContractsToCurrent', () => {
       readExistingRecords: async () => null,
     });
     expect(aborted.recordsRead).toBe(0);
+    expect(aborted.existingUnavailable).toBe(true);
+    expect(aborted.locked).toBe(false);
+    expect(aborted.readErrors).toBe(0);
     expect(h.published).toEqual([]);
     expect(h.readIds).toEqual([]);
     expect(h.store.saved).toEqual([]);
@@ -551,8 +575,245 @@ describe('migrateRetiredContractsToCurrent', () => {
       fetchStatus: async () => ({ unlocked: false, authorId: AUTHOR }),
     });
     expect(locked.recordsRead).toBe(0);
+    expect(locked.locked).toBe(true);
+    expect(locked.existingUnavailable).toBe(false);
     expect(h.published).toEqual([]);
     expect(h.store.saved).toEqual([]);
+  });
+
+  it('retries after existingUnavailable and restores 2026-12-23 dynamically exactly once', async () => {
+    const store = memoryStore();
+    const oldPost = record(newId(61), {
+      message: 'pulih dari 23 Des',
+      created_at: Date.UTC(2026, 11, 23, 12, 34, 5),
+    });
+    const labels = retiredChunkLabelCandidates(Date.UTC(2026, 11, 28, 14, 0, 0));
+    expect(labels).toContain('2026-12-23 00:00:00.000');
+    const seenLabels: string[][] = [];
+    const newRetiredIds = async (batch: readonly string[]): Promise<string[]> => {
+      seenLabels.push([...batch]);
+      return batch.includes('2026-12-23 00:00:00.000') ? ['DYN_2026_12_23'] : [];
+    };
+    const states: Record<string, number[] | null> = {
+      DYN_2026_12_23: chunkState([oldPost]),
+    };
+
+    // First pass (peers 0): current state unreadable → aborts before deriving.
+    const first = retiredHarness({
+      retiredContractIds: ['RETIRED_STATIC'],
+      states,
+      markerStore: store,
+    });
+    const aborted = await migrateRetiredContractsToCurrent({
+      ...first.deps,
+      retiredLabelCandidates: labels,
+      retiredIdsForLabels: newRetiredIds,
+      readExistingRecords: async () => null,
+    });
+    expect(aborted.existingUnavailable).toBe(true);
+    expect(seenLabels).toEqual([]);
+    expect(first.published).toEqual([]);
+    expect(store.saved).toEqual([]);
+
+    // Retry after a successful sync: derives 2026-12-23 and publishes once.
+    const retry = retiredHarness({
+      retiredContractIds: ['RETIRED_STATIC'],
+      states,
+      markerStore: store,
+    });
+    const second = await migrateRetiredContractsToCurrent({
+      ...retry.deps,
+      retiredLabelCandidates: labels,
+      retiredIdsForLabels: newRetiredIds,
+    });
+    expect(second.existingUnavailable).toBe(false);
+    expect(retry.readIds).toContain('RETIRED_STATIC');
+    expect(retry.readIds).toContain('DYN_2026_12_23');
+    expect(retry.published).toHaveLength(1);
+    expect(retry.published[0]?.day).toBe('2026-12-23');
+    expect(retry.published[0]?.record.message).toBe('pulih dari 23 Des');
+
+    // A later pass with the recovered record already current: no duplicate.
+    const later = retiredHarness({
+      retiredContractIds: ['RETIRED_STATIC'],
+      states,
+      existing: retry.published.map((entry) => entry.record),
+      markerStore: memoryStore(),
+    });
+    const third = await migrateRetiredContractsToCurrent({
+      ...later.deps,
+      retiredLabelCandidates: labels,
+      retiredIdsForLabels: newRetiredIds,
+    });
+    expect(third.existingUnavailable).toBe(false);
+    expect(later.published).toEqual([]);
+    expect(third.skipped).toBeGreaterThanOrEqual(1);
+  });
+
+  it('publishes one v4 record when two old blocks share author/created_at/message', async () => {
+    const sameCreatedAt = 1798052781116;
+    const sameMessage = 'kasou duplicate proof';
+    const blockA = record(newId(71), {
+      name: 'Yoshia Kefasu',
+      handle: '@yosiakefas',
+      message: sameMessage,
+      created_at: sameCreatedAt,
+    });
+    const blockB = record(newId(72), {
+      name: 'Kitsune-LJSV',
+      handle: '@kitsune_ljsv',
+      message: sameMessage,
+      created_at: sameCreatedAt,
+    });
+    const h = retiredHarness({
+      retiredContractIds: ['OLD_GEN_A', 'OLD_GEN_B'],
+      states: {
+        OLD_GEN_A: chunkState([blockA]),
+        OLD_GEN_B: chunkState([blockB]),
+      },
+    });
+    const result = await migrateRetiredContractsToCurrent({
+      ...h.deps,
+      // v4 immutable logical ids ignore the display name/handle: both old
+      // blocks re-sign to the same canonical id for this identity + created_at
+      // + message, so only one of them may be published.
+      signRecord: async (input) => {
+        h.signedInputs.push(input);
+        return record(canonicalIdForTest(input), {
+          kind: input.kind,
+          author: AUTHOR,
+          name: input.name,
+          handle: input.handle,
+          message: input.message,
+          created_at: input.created_at,
+          parent: input.parent ?? null,
+          reply_to_copy: input.reply_to_copy ?? null,
+        });
+      },
+    });
+    expect(h.signedInputs).toHaveLength(2);
+    expect(h.signedInputs[0]?.created_at).toBe(sameCreatedAt);
+    expect(h.signedInputs[1]?.created_at).toBe(sameCreatedAt);
+    expect(h.signedInputs[0]?.name).toBe('Yoshia Kefasu');
+    expect(h.signedInputs[1]?.name).toBe('Kitsune-LJSV');
+    const idA = canonicalIdForTest(h.signedInputs[0]!);
+    const idB = canonicalIdForTest(h.signedInputs[1]!);
+    expect(idA).toBe(idB);
+    expect(h.published).toHaveLength(1);
+    expect(h.published[0]?.record.id).toBe(idA);
+    expect(h.published[0]?.day).toBe('2026-12-23');
+    expect(result.reSigned).toBe(1);
+    expect(result.skipped).toBeGreaterThanOrEqual(1);
+  });
+
+  it('never duplicates a post older than 7 days on a later pass', async () => {
+    const old = record(newId(81), {
+      message: 'lebih dari 7 hari',
+      created_at: Date.UTC(2026, 11, 18, 9, 0, 0),
+    });
+    const first = retiredHarness({
+      retiredContractIds: ['R_OLD'],
+      states: { R_OLD: chunkState([old]) },
+    });
+    const firstResult = await migrateRetiredContractsToCurrent(first.deps);
+    expect(firstResult.reSigned).toBe(1);
+    expect(first.published).toHaveLength(1);
+    expect(first.published[0]?.day).toBe('2026-12-18');
+
+    // A later pass with the recovered record already current: no duplicate.
+    const later = retiredHarness({
+      retiredContractIds: ['R_OLD'],
+      states: { R_OLD: chunkState([old]) },
+      existing: first.published.map((entry) => entry.record),
+    });
+    const laterResult = await migrateRetiredContractsToCurrent(later.deps);
+    expect(later.published).toEqual([]);
+    expect(laterResult.reSigned).toBe(0);
+    expect(laterResult.skipped).toBeGreaterThanOrEqual(1);
+  });
+
+  it('flags dynamicIdsUnavailable when the label resolver throws', async () => {
+    const h = retiredHarness({ retiredContractIds: [], states: {}, existing: [] });
+    const result = await migrateRetiredContractsToCurrent({
+      ...h.deps,
+      retiredLabelCandidates: ['2026-12-23 00:00:00.000'],
+      retiredIdsForLabels: async () => {
+        throw new Error('ipc unavailable');
+      },
+    });
+    expect(result.dynamicIdsUnavailable).toBe(true);
+    expect(result.contractsRead).toBe(0);
+  });
+
+  it('flags dynamicIdsUnavailable through the real default resolver when invoke rejects', async () => {
+    const win = window as unknown as Record<string, unknown>;
+    const had = Object.prototype.hasOwnProperty.call(window, '__TAURI_INTERNALS__');
+    const previous = win.__TAURI_INTERNALS__;
+    win.__TAURI_INTERNALS__ = {
+      invoke: async () => {
+        throw new Error('ipc rejected by test');
+      },
+    };
+    try {
+      const h = retiredHarness({ retiredContractIds: [], states: {}, existing: [] });
+      const result = await migrateRetiredContractsToCurrent({
+        ...h.deps,
+        retiredLabelCandidates: ['2026-12-23 00:00:00.000'],
+        // No retiredIdsForLabels override: exercises the production default.
+      });
+      expect(result.dynamicIdsUnavailable).toBe(true);
+      expect(result.contractsRead).toBe(0);
+    } finally {
+      if (had) win.__TAURI_INTERNALS__ = previous;
+      else delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it('caches NotFound ids only when the ring answered, and skips them on the next pass', async () => {
+    const store = memoryStore();
+    const recorded: string[][] = [];
+    const states = {
+      EMPTY_1: null,
+      REAL_1: chunkState([record(newId(91), { created_at: T })]),
+    };
+    const first = retiredHarness({
+      retiredContractIds: ['EMPTY_1', 'REAL_1'],
+      states,
+      markerStore: store,
+    });
+    const firstResult = await migrateRetiredContractsToCurrent({
+      ...first.deps,
+      recordEmptyRetiredIds: (ids) => recorded.push([...ids]),
+    });
+    expect(firstResult.contractsRead).toBe(1);
+    expect(recorded).toEqual([['EMPTY_1']]);
+
+    // With the reachable-ring empty cache, EMPTY_1 is not GET again.
+    const second = retiredHarness({
+      retiredContractIds: ['EMPTY_1', 'REAL_1'],
+      states,
+      markerStore: store,
+    });
+    await migrateRetiredContractsToCurrent({
+      ...second.deps,
+      knownEmptyRetiredIds: new Set(['EMPTY_1']),
+    });
+    expect(second.readIds).not.toContain('EMPTY_1');
+
+    // Nothing readable this pass -> NotFound ids are NOT cached yet.
+    const nothing = retiredHarness({
+      retiredContractIds: ['EMPTY_1'],
+      states: { EMPTY_1: null },
+      existing: [],
+    });
+    const recordedEmpty: string[][] = [];
+    const nothingResult = await migrateRetiredContractsToCurrent({
+      ...nothing.deps,
+      recordEmptyRetiredIds: (ids) => recordedEmpty.push([...ids]),
+    });
+    expect(nothingResult.contractsRead).toBe(0);
+    expect(nothingResult.skipped).toBeGreaterThan(0);
+    expect(recordedEmpty).toEqual([]);
   });
 });
 

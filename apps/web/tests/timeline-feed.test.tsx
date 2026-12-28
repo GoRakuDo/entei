@@ -2066,30 +2066,20 @@ describe('TimelineFeed — Wave 2D-2 wiring (offline reply / older days)', () =>
     expect(map[localId]).toBe(REPLY_WIRE_ID);
   });
 
-  it('loads older UTC days when the load-older-posts button is pressed', async () => {
+  it('never renders the removed manual load-older-posts pill and does not fetch older days', async () => {
     stubRemote([]);
-    const olderDay = utcDayLabel(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    const olderPost = {
-      ...remotePost,
-      id: '9'.repeat(64),
-      message: '10日前の投稿',
-      created_at: Date.now() - 10 * 24 * 60 * 60 * 1000,
-    };
     const loadDaysSpy = vi
       .spyOn(FreenetTimelineClient.prototype, 'loadDays')
-      .mockResolvedValue([olderPost]);
+      .mockResolvedValue([]);
 
     renderFeed();
     await screen.findAllByRole('listitem');
-    fireEvent.click(screen.getByRole('button', { name: 'Muat pos yang lebih lama' }));
 
-    await waitFor(() => {
-      expect(loadDaysSpy).toHaveBeenCalledTimes(1);
-    });
-    const days = loadDaysSpy.mock.calls[0]![0] as string[];
-    expect(days.length).toBeGreaterThan(0);
-    for (const day of days) expect(day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    expect(olderDay).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    expect(await screen.findByText('10日前の投稿')).toBeTruthy();
+    expect(
+      screen.queryByRole('button', { name: 'Muat pos yang lebih lama' }),
+    ).toBeNull();
+    expect(screen.queryByText('Muat pos yang lebih lama')).toBeNull();
+    expect(screen.getByText('Tidak ada pos lain')).toBeTruthy();
+    expect(loadDaysSpy).not.toHaveBeenCalled();
   });
 });

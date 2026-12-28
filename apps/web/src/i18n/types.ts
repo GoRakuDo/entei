@@ -809,8 +809,6 @@ export interface Dictionary {
     loadFailed: string;
     /** Retry control for a failed timeline read. */
     retry: string;
-    /** Load posts older than the default read window. */
-    loadOlderPosts: string;
   };
   onboarding: {
     /** "ENTEI" wordmark credit line under the logo. */

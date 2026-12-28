@@ -719,7 +719,6 @@ export const en: Dictionary = {
     deleteFailed: 'Could not delete. Please try again.',
     loadFailed: 'Could not load the timeline.',
     retry: 'Retry',
-    loadOlderPosts: 'Load older posts',
   },
   onboarding: {
     brandCredit: 'by GoRakuDo',

@@ -35,6 +35,7 @@ import {
   freenetErrorReason,
   initialChunkLabel,
   isChunkCapError,
+  isContractMissingError,
   isValidChunkLabel,
   isValidDayLabel,
   mergeFeedPosts,
@@ -1544,6 +1545,21 @@ describe('Wave 2B-1 regressions', () => {
   it('detects only the structured CHUNK_CAPACITY_EXCEEDED code', () => {
     expect(isChunkCapError(new Error('InvalidState: CHUNK_CAPACITY_EXCEEDED: too big'))).toBe(true);
     expect(isChunkCapError(new Error('InvalidState: max_state_bytes exceeded'))).toBe(false);
+  });
+
+  it('never classifies EmptyRing / peer-not-joined errors as contract-missing', () => {
+    expect(isContractMissingError(new Error('EmptyRing'))).toBe(false);
+    expect(isContractMissingError(new Error('PeerNotJoined'))).toBe(false);
+    expect(
+      isContractMissingError(new Error('peer has not joined the network yet')),
+    ).toBe(false);
+    expect(
+      isContractMissingError(
+        new Error('EmptyRing: contract not found (ring not ready)'),
+      ),
+    ).toBe(false);
+    expect(isContractMissingError(new Error('contract not found'))).toBe(true);
+    expect(isContractMissingError(new Error('contract is not hosted'))).toBe(true);
   });
 
   it('sorts Board labels by (time prefix, numeric branch) ascending', () => {

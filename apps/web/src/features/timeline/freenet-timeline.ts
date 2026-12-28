@@ -1709,30 +1709,54 @@ export async function fetchRetiredTimelineContractIds(): Promise<string[]> {
   }
 }
 
+export interface RetiredTimelineIdsResult {
+  ids: string[];
+  /** False when the Rust command failed / returned an unexpected shape. */
+  ok: boolean;
+}
+
 /**
  * Derive the retired chunk instance ids for a set of chunk labels through
- * `freenet_timeline_retired_ids_for_labels` (single source: Rust's retired
- * code-hash list). Invalid labels are ignored fail-closed by Rust.
+ * `freenet_timeline_retired_ids_for_labels` and REPORT whether the command
+ * succeeded (fail-closed distinction: an invoke failure must not look like a
+ * "no retired ids" answer).
  */
-export async function fetchRetiredTimelineContractIdsForLabels(
+export async function resolveRetiredTimelineContractIdsForLabels(
   labels: readonly string[],
-): Promise<string[]> {
-  if (!isTauri() || labels.length === 0) return [];
+): Promise<RetiredTimelineIdsResult> {
+  if (!isTauri()) return { ids: [], ok: true };
+  if (labels.length === 0) return { ids: [], ok: true };
   try {
     const raw = await invoke<unknown>(FREENET_TIMELINE_COMMANDS.retiredIdsForLabels, {
       labels: [...labels],
     });
-    if (!Array.isArray(raw)) return [];
-    return raw.filter(
+    if (!Array.isArray(raw)) return { ids: [], ok: false };
+    const ids = raw.filter(
       (item): item is string => typeof item === 'string' && item.length > 0,
     );
+    return { ids, ok: true };
   } catch (error) {
     trace('home', 'freenet_retired_ids_for_labels_failed', {
       labels: labels.length,
       reason: freenetErrorReason(error),
     });
-    return [];
+    return { ids: [], ok: false };
   }
+}
+
+/**
+ * Derive the retired chunk instance ids for a set of chunk labels through
+ * `freenet_timeline_retired_ids_for_labels` (single source: Rust's retired
+ * code-hash list). Invalid labels are ignored fail-closed by Rust.
+ *
+ * Returns only the ids (empty on failure); migration uses
+ * `resolveRetiredTimelineContractIdsForLabels` so an invoke failure surfaces
+ * as `dynamicIdsUnavailable`.
+ */
+export async function fetchRetiredTimelineContractIdsForLabels(
+  labels: readonly string[],
+): Promise<string[]> {
+  return (await resolveRetiredTimelineContractIdsForLabels(labels)).ids;
 }
 
 /**
@@ -1885,8 +1909,15 @@ export function isChunkCapError(error: unknown): boolean {
 
 /** True when a GET rejection means the contract is not (yet) hosted. */
 export function isContractMissingError(error: unknown): boolean {
+  const reason = freenetErrorReason(error);
+  // The ring not being ready is transport-level, never "contract missing": a
+  // peer-less node returns EmptyRing / "peer has not joined the network yet"
+  // even when the contract exists on the network.
+  if (/EmptyRing|PeerNotJoined|peer has not joined/i.test(reason)) {
+    return false;
+  }
   return /not found|unknown contract|no such contract|not hosted|does not exist/i.test(
-    freenetErrorReason(error),
+    reason,
   );
 }
 

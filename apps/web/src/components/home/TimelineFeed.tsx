@@ -160,6 +160,7 @@ import {
   createLocalStorageMigrationStore,
   migrateLocalPostsToContract,
   migrateRetiredContractsToCurrent,
+  retiredChunkLabelCandidates,
 } from '@/features/timeline/freenet-migration';
 import { applyFreenetPublishOutcome } from '@/features/timeline/freenet-transport-status';
 import {
@@ -244,9 +245,11 @@ export const NEW_POSTS_POLL_INTERVAL_MS = 30_000;
 /** Retry delay for the durable pending-like queue after a failed flush. */
 export const PENDING_LIKE_FLUSH_RETRY_MS = 30_000;
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-/** Days read per "load older posts" batch outside the default window. */
-const PAST_LOAD_BATCH_DAYS = 5;
+/**
+ * Session cap on automatic retired-migration attempts (initial pass + two
+ * retries). Bounds network GETs if the node never reaches the ring.
+ */
+const MAX_RETIRED_MIGRATION_ATTEMPTS = 3;
 
 /** Matches the `(min-width: 768px)` desktop breakpoint in `styles/timeline.css`. */
 const DESKTOP_MEDIA_QUERY = '(min-width: 768px)';
@@ -586,7 +589,6 @@ export default function TimelineFeed({
   const [localLoadFailed, setLocalLoadFailed] = useState(false);
   const [remoteFirstReadSettled, setRemoteFirstReadSettled] = useState(false);
   const [remoteLoadFailed, setRemoteLoadFailed] = useState(false);
-  const [pastLoading, setPastLoading] = useState(false);
   // First load in progress: the local store read has not settled yet, or it
   // came back empty and the first Freenet read is still in flight. When the
   // cache already holds posts we show them at once — no skeleton, no waiting
@@ -605,10 +607,16 @@ export default function TimelineFeed({
   // deferred attempt (locked identity / offline) may retry on unlock/online.
   const migrationInFlightRef = useRef(false);
   const startMigrationRef = useRef<(() => void) | null>(null);
-  // Cursor for "load older posts": starts just before the default read window.
-  const pastCursorMsRef = useRef<number>(
-    Date.now() - (FREENET_TIMELINE_DEFAULT_RECENT_DAYS - 1) * DAY_MS,
-  );
+  // Set when a retired-contract migration pass aborted before doing its work
+  // (node not ready / peers 0 / unlocked identity later / transient read or
+  // publish failure). The next successful remote sync retries it.
+  const retiredMigrationNeedsRetryRef = useRef(false);
+  // Session attempt counter (initial pass = 1) and a session cache of retired
+  // ids already confirmed NotFound while the ring was reachable (never re-GET
+  // them this session: no GET amplification on retries).
+  const retiredMigrationAttemptsRef = useRef(0);
+  const retiredMigrationExhaustedRef = useRef(false);
+  const sessionEmptyRetiredIdsRef = useRef<Set<string>>(new Set());
   const loadedPastDaysRef = useRef<Set<string>>(new Set());
   // Serializes local fallback like writes so rapid presses cannot race.
   const fallbackLikeQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -776,6 +784,10 @@ export default function TimelineFeed({
                 avatar: hydrated.avatar,
               },
         );
+        // Identity is now unlocked/known: locked passes never consumed retry
+        // budget, and this is a fresh chance to run the retired migration.
+        retiredMigrationAttemptsRef.current = 0;
+        retiredMigrationExhaustedRef.current = false;
         startMigrationRef.current?.();
       }
       try {
@@ -1110,6 +1122,13 @@ export default function TimelineFeed({
   /** Fold incoming timeline records into the local remote state (deduped). */
   const adoptRemoteRecords = useCallback(
     (incoming: readonly FreenetTimelineRecord[]) => {
+      // Any successful remote read (initial subscribe, pull refresh, periodic
+      // refresh loop, reconnect) proves the node can serve contract GETs: a
+      // retired migration that aborted while peers were still 0 is retried
+      // here. Once every instance is handled the flag stays false (no re-run).
+      if (retiredMigrationNeedsRetryRef.current) {
+        startMigrationRef.current?.();
+      }
       if (incoming.length === 0) return;
       // Records just arrived from a peer: drop the skeleton now rather than
       // waiting for the whole multi-day read to finish.
@@ -1200,16 +1219,33 @@ export default function TimelineFeed({
           }).then(async (result) => {
             trace('home', 'freenet_migrate_local_posts', { ...result });
             if (live === null) return undefined;
+            if (retiredMigrationExhaustedRef.current) return undefined;
             // The retired id list comes from Rust (single source of truth): every
             // retired contract is migrated generically, so a rotation only needs
             // its new retired id appended there.
             const retiredContractIds = await fetchRetiredTimelineContractIds();
             if (retiredContractIds.length === 0) {
               trace('home', 'freenet_migrate_retired_list_unavailable', {});
-              return undefined;
             }
+            // Dynamic derivation needs past-day labels: on an empty device the
+            // current state has no dates yet, so scan a fixed lookback window
+            // plus any day already known locally (local posts / loaded days).
+            const knownDays = new Set<string>(loadedPastDaysRef.current);
+            for (const post of localPostsRef.current) {
+              knownDays.add(utcDayLabel(post.createdAt));
+            }
+            const retiredLabelCandidates = retiredChunkLabelCandidates(
+              Date.now(),
+              knownDays,
+            );
+            const nextAttempt = retiredMigrationAttemptsRef.current + 1;
             return migrateRetiredContractsToCurrent({
               retiredContractIds,
+              retiredLabelCandidates,
+              knownEmptyRetiredIds: sessionEmptyRetiredIdsRef.current,
+              recordEmptyRetiredIds: (ids) => {
+                for (const id of ids) sessionEmptyRetiredIdsRef.current.add(id);
+              },
               readOwnDisplay,
               readContractState: (id) => live.getContractRawState(id),
               decodeRetiredStateBytes: (bytes) =>
@@ -1230,7 +1266,54 @@ export default function TimelineFeed({
                 FREENET_LEGACY_MIGRATION_KEY,
               ),
             }).then((retired) => {
-              trace('home', 'freenet_migrate_retired_done', { ...retired });
+              // A locked identity did no GETs: never let it consume the retry
+              // budget (an unlock later must still be able to migrate).
+              const locked = retired.locked === true;
+              const attempt = locked
+                ? retiredMigrationAttemptsRef.current
+                : nextAttempt;
+              if (!locked) retiredMigrationAttemptsRef.current = attempt;
+              trace('home', 'freenet_migrate_retired_done', {
+                ...retired,
+                attempt,
+              });
+              const needsRetry =
+                retired.existingUnavailable === true ||
+                retired.locked === true ||
+                retired.failed > 0 ||
+                retired.readErrors > 0 ||
+                retired.dynamicIdsUnavailable === true ||
+                // NotFound-only pass (ring may still be partially connected):
+                // nothing was read but skipped instances exist.
+                (retired.contractsRead === 0 && retired.skipped > 0);
+              if (
+                needsRetry &&
+                !locked &&
+                attempt >= MAX_RETIRED_MIGRATION_ATTEMPTS
+              ) {
+                retiredMigrationNeedsRetryRef.current = false;
+                retiredMigrationExhaustedRef.current = true;
+                trace('home', 'freenet_migrate_retired_retry_exhausted', {
+                  attempt,
+                });
+                return;
+              }
+              retiredMigrationNeedsRetryRef.current = needsRetry;
+              if (needsRetry) {
+                trace('home', 'freenet_migrate_retired_retry_pending', {
+                  attempt,
+                });
+                return;
+              }
+              // Completed pass: the retry chain ends and the budget resets for
+              // any future (reconnect / explicit refresh) migration chain.
+              retiredMigrationAttemptsRef.current = 0;
+              retiredMigrationExhaustedRef.current = false;
+              if (retired.republishedVerbatim + retired.reSigned > 0) {
+                // Recovered records now live in the current contract: re-read
+                // so the feed shows them without waiting for the next poll.
+                void live.refresh();
+              }
             });
           });
         } finally {
@@ -1286,6 +1369,10 @@ export default function TimelineFeed({
       });
     return () => {
       disposed = true;
+      retiredMigrationNeedsRetryRef.current = false;
+      retiredMigrationAttemptsRef.current = 0;
+      retiredMigrationExhaustedRef.current = false;
+      sessionEmptyRetiredIdsRef.current.clear();
       startMigrationRef.current = null;
       freenetRef.current = null;
       client.disconnect();
@@ -1708,6 +1795,11 @@ export default function TimelineFeed({
     refreshingRef.current = true;
     setIsRefreshing(true);
     void syncFromStorage();
+    // Explicit pull-to-refresh re-arms the retired migration even after the
+    // session auto-retry cap was reached.
+    retiredMigrationAttemptsRef.current = 0;
+    retiredMigrationExhaustedRef.current = false;
+    startMigrationRef.current?.();
     // A pull is also the reader saying "try the network again": a disconnected
     // Freenet client retries IMMEDIATELY (the backoff is reset) instead of
     // waiting out its timer, and a connected one re-GETs the contract. Both
@@ -1728,31 +1820,6 @@ export default function TimelineFeed({
       setIsRefreshing(false);
     }, REFRESH_SETTLE_MS);
   }, [syncFromStorage]);
-
-  /** Load one older batch of UTC days (past the default 7-day window). */
-  const loadOlderPosts = useCallback(() => {
-    const client = freenetRef.current;
-    if (client === null || pastLoading) return;
-    const days = recentUtcDays(
-      pastCursorMsRef.current - 2 * DAY_MS,
-      PAST_LOAD_BATCH_DAYS,
-    );
-    setPastLoading(true);
-    void client
-      .loadDays(days)
-      .then((records) => {
-        // Advance only after a successful batch so a failed read never skips
-        // those 5 days permanently.
-        pastCursorMsRef.current -= PAST_LOAD_BATCH_DAYS * DAY_MS;
-        if (records.length > 0) adoptRemoteRecords(records);
-        trace('home', 'load_older_posts', {
-          days: days.length,
-          records: records.length,
-        });
-      })
-      .catch(() => undefined)
-      .finally(() => setPastLoading(false));
-  }, [adoptRemoteRecords, pastLoading]);
 
   // Opening a thread for a post older than the default window fetches that
   // UTC day on demand so its remote replies/parent load too.
@@ -3375,20 +3442,7 @@ export default function TimelineFeed({
                   aria-hidden="true"
                 />
               ) : (
-                <>
-                  <p className="entei-timeline-end">{t.endOfFeed}</p>
-                  <div className="entei-timeline-new-posts-wrap">
-                    <button
-                      type="button"
-                      className="entei-timeline-new-posts"
-                      onClick={loadOlderPosts}
-                      disabled={pastLoading}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" />
-                      <span>{t.loadOlderPosts}</span>
-                    </button>
-                  </div>
-                </>
+                <p className="entei-timeline-end">{t.endOfFeed}</p>
               )}
             </>
           )}

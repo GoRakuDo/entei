@@ -718,7 +718,6 @@ export const id: Dictionary = {
     deleteFailed: 'Gagal menghapus. Silakan coba lagi.',
     loadFailed: 'Gagal memuat timeline.',
     retry: 'Coba lagi',
-    loadOlderPosts: 'Muat pos yang lebih lama',
   },
   onboarding: {
     brandCredit: 'oleh GoRakuDo',

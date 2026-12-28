@@ -716,7 +716,6 @@ export const ja: Dictionary = {
     deleteFailed: '削除できませんでした。もう一度お試しください。',
     loadFailed: 'タイムラインを取得できませんでした。',
     retry: '再試行',
-    loadOlderPosts: 'さらに前の投稿を読み込む',
   },
   onboarding: {
     brandCredit: 'GoRakuDo 作',

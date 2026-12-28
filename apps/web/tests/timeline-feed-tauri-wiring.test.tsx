@@ -140,6 +140,7 @@ vi.mock('@/features/timeline/freenet-migration', () => ({
   createLocalStorageMigrationStore: () => ({}),
   migrateLocalPostsToContract: async () => ({}),
   migrateRetiredContractsToCurrent: async () => ({}),
+  retiredChunkLabelCandidates: () => [],
 }));
 
 vi.mock('@/features/timeline/person-bundle-runtime', () => ({

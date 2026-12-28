@@ -20,11 +20,13 @@
 
 import {
   FREENET_TIMELINE_CURRENT_CHUNK_CODE_HASH,
-  fetchRetiredTimelineContractIdsForLabels,
+  resolveRetiredTimelineContractIdsForLabels,
   isCanonicalIdHex,
   isValidChunkLabel,
+  isValidDayLabel,
   parseFreenetTimelineRecord,
   parseSignedFreenetPost,
+  recentUtcDays,
   utcDayLabel,
   type FreenetPost,
   type FreenetReplyToCopy,
@@ -578,6 +580,34 @@ export function retiredMigrationKey(
   return `retired:${authorId}:${chunkCodeHash}:${retiredContractId}:done`;
 }
 
+/**
+ * Days of past-date chunk labels scanned on every retired migration pass.
+ * 14 days = 2× the 7-day default display window (plus room for older days via
+ * `extraDays`: local post dates and explicitly opened past days), keeping the
+ * derived-id GET count bounded (~14 days × 9 generations) on the 60s retry
+ * path instead of scanning 60 days at once.
+ */
+export const RETIRED_MIGRATION_LOOKBACK_DAYS = 14;
+
+/**
+ * Chunk-label candidates for dynamic retired-contract derivation: the first
+ * chunk (`YYYY-MM-DD 00:00:00.000`) of every UTC day in the lookback window plus
+ * any extra days (local post dates, explicitly loaded days). Rust's
+ * `freenet_timeline_retired_ids_for_labels` maps each label to every retired
+ * generation, including the old `T`-separated and `YYYYMMDD` parameter formats.
+ */
+export function retiredChunkLabelCandidates(
+  nowMs: number,
+  extraDays: Iterable<string> = [],
+  lookbackDays: number = RETIRED_MIGRATION_LOOKBACK_DAYS,
+): string[] {
+  const days = new Set<string>(recentUtcDays(nowMs, lookbackDays));
+  for (const day of extraDays) {
+    if (isValidDayLabel(day)) days.add(day);
+  }
+  return [...days].map((day) => `${day} 00:00:00.000`);
+}
+
 /** Raw-state read result of one retired contract instance. */
 export type RetiredStateRead =
   | { kind: 'ok'; bytes: number[] }
@@ -624,14 +654,26 @@ export interface MigrateRetiredContractsDeps {
   contractId?: string;
   /** Current chunk code hash for generation-scoped markers (defaults to pin). */
   currentChunkCodeHash?: string;
-  /** Existing chunk labels whose retired generations should also be derived. */
-  existingChunkLabels?: readonly string[];
-  /** Additional candidate chunk labels for dynamic retired id derivation. */
+  /** Candidate chunk labels for dynamic retired id derivation. */
   retiredLabelCandidates?: readonly string[];
   /** Injectable dynamic retired id resolver (defaults to the Rust command). */
   retiredIdsForLabels?: (
     labels: readonly string[],
   ) => Promise<readonly string[]>;
+  /**
+   * Retired ids already confirmed NotFound/empty in this session while the ring
+   * was reachable: skip re-GETting them (prevents GET amplification on retry).
+   * Trade-off: session-only — a device that later gains older history must
+   * remount to re-check these ids, which is cheaper than re-GETting 100+
+   * missing contracts on every retry.
+   */
+  knownEmptyRetiredIds?: ReadonlySet<string>;
+  /**
+   * Invoked once per pass with the retired ids observed NotFound/empty, ONLY
+   * when this pass read at least one retired contract (the ring answered, so
+   * the NotFound results can be trusted for the rest of the session).
+   */
+  recordEmptyRetiredIds?: (ids: readonly string[]) => void;
 }
 
 export interface MigrateRetiredContractsResult {
@@ -653,6 +695,17 @@ export interface MigrateRetiredContractsResult {
   lostOtherAuthors: number;
   /** Legacy v3 LikeSet entries (no per-like timestamp: unconvertible). */
   lostLikes: number;
+  /**
+   * True when the current-state read failed (node not ready / peers still 0):
+   * nothing was read or marked, so the caller must retry on the next sync.
+   */
+  existingUnavailable: boolean;
+  /** True when the identity was locked: nothing was attempted, retry later. */
+  locked: boolean;
+  /** Retired-instance reads that failed transiently (retried on the next sync). */
+  readErrors: number;
+  /** True when dynamic retired-id derivation failed (retry on the next sync). */
+  dynamicIdsUnavailable: boolean;
 }
 
 interface ChunkSource {
@@ -739,6 +792,10 @@ export async function migrateRetiredContractsToCurrent(
     failed: 0,
     lostOtherAuthors: 0,
     lostLikes: 0,
+    existingUnavailable: false,
+    locked: false,
+    readErrors: 0,
+    dynamicIdsUnavailable: false,
   };
   const bucket = deps.contractId ?? FREENET_DAILY_MIGRATION_BUCKET;
   try {
@@ -756,6 +813,7 @@ export async function migrateRetiredContractsToCurrent(
       existingRecords = null;
     }
     if (existingRecords === null) {
+      result.existingUnavailable = true;
       trace('home', 'freenet_migrate_retired_existing_unavailable', {});
       return result;
     }
@@ -770,6 +828,7 @@ export async function migrateRetiredContractsToCurrent(
     if (identity === null || !identity.unlocked || identity.authorId === null) {
       // Locked identity: nothing can be validated as own or re-signed, and no
       // instance may be marked done. Retry on a later launch.
+      result.locked = true;
       trace('home', 'freenet_migrate_retired_locked', {});
       return result;
     }
@@ -779,9 +838,6 @@ export async function migrateRetiredContractsToCurrent(
     // Dynamic retired derivation: every target-day label (plus explicit
     // candidates) resolves old chunk generations through Rust's code-hash list.
     const labelCandidates = new Set<string>();
-    for (const label of deps.existingChunkLabels ?? []) {
-      if (isValidChunkLabel(label)) labelCandidates.add(label);
-    }
     for (const label of deps.retiredLabelCandidates ?? []) {
       if (isValidChunkLabel(label)) labelCandidates.add(label);
     }
@@ -790,22 +846,35 @@ export async function migrateRetiredContractsToCurrent(
     }
     let dynamicRetiredIds: string[] = [];
     if (labelCandidates.size > 0) {
-      const resolver =
-        deps.retiredIdsForLabels ?? fetchRetiredTimelineContractIdsForLabels;
       const allLabels = [...labelCandidates];
       const DYNAMIC_ID_BATCH = 512;
+      const logDynamicFailure = (batchSize: number, error: unknown): void => {
+        trace('home', 'freenet_migrate_retired_dynamic_ids_failed', {
+          batch: batchSize,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      };
       for (let offset = 0; offset < allLabels.length; offset += DYNAMIC_ID_BATCH) {
         const batch = allLabels.slice(offset, offset + DYNAMIC_ID_BATCH);
         try {
-          const derived = await resolver(batch);
+          let derived: readonly string[];
+          if (deps.retiredIdsForLabels !== undefined) {
+            derived = await deps.retiredIdsForLabels(batch);
+          } else {
+            const resolved = await resolveRetiredTimelineContractIdsForLabels(batch);
+            if (!resolved.ok) {
+              result.dynamicIdsUnavailable = true;
+              logDynamicFailure(batch.length, new Error('retired ids command failed'));
+              continue;
+            }
+            derived = resolved.ids;
+          }
           for (const id of derived) {
             if (typeof id === 'string' && id.length > 0) dynamicRetiredIds.push(id);
           }
         } catch (error) {
-          trace('home', 'freenet_migrate_retired_dynamic_ids_failed', {
-            batch: batch.length,
-            reason: error instanceof Error ? error.message : String(error),
-          });
+          result.dynamicIdsUnavailable = true;
+          logDynamicFailure(batch.length, error);
         }
       }
       dynamicRetiredIds = [...new Set(dynamicRetiredIds)];
@@ -819,9 +888,12 @@ export async function migrateRetiredContractsToCurrent(
     const legacySources: LegacySource[] = [];
     const readableContracts: string[] = [];
     const failedContracts = new Set<string>();
+    const knownEmpty = deps.knownEmptyRetiredIds;
+    const emptyRetiredIds: string[] = [];
 
     for (const retiredId of allRetiredIds) {
       if (already.has(retiredMigrationKey(retiredId, ownAuthorId, codeHash))) continue;
+      if (knownEmpty?.has(retiredId) === true) continue;
       let read: RetiredStateRead;
       try {
         read = await deps.readContractState(retiredId);
@@ -835,7 +907,10 @@ export async function migrateRetiredContractsToCurrent(
         // Missing / unreadable instance: never marked done, so a fresh device
         // can still migrate it later.
         result.skipped += 1;
-        if (read.kind === 'error') {
+        if (read.kind === 'empty') {
+          emptyRetiredIds.push(retiredId);
+        } else {
+          result.readErrors += 1;
           trace('home', 'freenet_migrate_retired_read_failed', {
             retiredContractId: retiredId,
             reason: read.reason ?? 'unknown',
@@ -845,6 +920,7 @@ export async function migrateRetiredContractsToCurrent(
       }
       if (read.bytes.length === 0) {
         result.skipped += 1;
+        emptyRetiredIds.push(retiredId);
         continue;
       }
       result.contractsRead += 1;
@@ -902,6 +978,10 @@ export async function migrateRetiredContractsToCurrent(
       for (const record of parsed.records) {
         chunkSources.push({ contractId: retiredId, record });
       }
+    }
+
+    if (result.contractsRead > 0 && emptyRetiredIds.length > 0) {
+      deps.recordEmptyRetiredIds?.(emptyRetiredIds);
     }
 
     result.recordsRead = chunkSources.length + legacySources.length;
