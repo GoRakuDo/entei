@@ -1544,33 +1544,46 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
       'padding-inline-start: calc(var(--entei-timeline-avatar-column) + var(--entei-timeline-row-gap))',
     );
 
-    // First action flush left, last action flush right, icon-only share keeps
-    // a 36px hit square with the SVG on the right edge.
+    // Leading action drops its start padding only on mobile (no hover pill),
+    // so desktop pills stay symmetric.
     const firstAction = rule(
       '.entei-timeline-post-actions > .entei-timeline-action:first-child',
     );
     expect(firstAction).toContain('padding-inline-start: 0');
-    const lastAction = rule(
+    expect(
+      raw,
+      'first-child flush-left rule must live inside the mobile media query',
+    ).toMatch(
+      /@media \(max-width: 767px\) \{[\s\S]*\.entei-timeline-post-actions > \.entei-timeline-action:first-child\s*\{\s*padding-inline-start: 0;\s*\}/,
+    );
+    expect(raw).not.toContain(
       '.entei-timeline-post-actions > .entei-timeline-action:last-child',
     );
-    expect(lastAction).toContain('padding-inline-end: 0');
+
+    // Icon-only share is a symmetric 36px round button (no flex-end hack).
     const iconOnly = rule(
       '.entei-timeline-post-actions > .entei-timeline-action.entei-timeline-action--icon-only',
     );
-    expect(iconOnly).toContain('min-width: var(--entei-timeline-avatar-column)');
-    expect(iconOnly).toContain('justify-content: flex-end');
-    expect(iconOnly).toContain('padding-inline: 0');
+    expect(iconOnly).toContain('width: var(--entei-timeline-avatar-column)');
+    expect(iconOnly).toContain('height: var(--entei-timeline-avatar-column)');
+    expect(iconOnly).toContain('justify-content: center');
+    expect(iconOnly).toContain('align-items: center');
+    expect(iconOnly).toContain('padding: 0');
+    expect(iconOnly).not.toContain('flex-end');
 
-    // Overflow menu trigger sits on the column's right edge (mobile 0, desktop
-    // mirrors the row's 24px inline padding).
+    // Overflow menu trigger: symmetric 36px round button aligned with the
+    // card's top padding (16px), flush right with the content column.
     const menu = rule('.entei-timeline-menu');
+    expect(menu).toContain('inset-block-start: var(--entei-space-16)');
     expect(menu).toContain('inset-inline-end: 0');
     expect(raw).toMatch(
       /\.entei-timeline-menu\s*\{\s*inset-inline-end:\s*var\(--entei-space-24\)\s*;/,
     );
     const menuTrigger = rule('.entei-timeline-menu-trigger');
-    expect(menuTrigger).toContain('justify-content: flex-end');
-    expect(menuTrigger).toContain('padding-inline: 0');
+    expect(menuTrigger).toContain('justify-content: center');
+    expect(menuTrigger).toContain('align-items: center');
+    expect(menuTrigger).toContain('padding: 0');
+    expect(menuTrigger).not.toContain('flex-end');
 
     // Composer addon: counter flush left, Publish/Balas flush right.
     const addon = rule('.entei-timeline-input-group-addon');

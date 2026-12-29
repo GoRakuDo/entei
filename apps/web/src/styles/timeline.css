@@ -741,23 +741,16 @@
   margin-top: var(--entei-space-12);
 }
 
-/* Flush against both column edges: the first action's icon touches the left
-   line, the last action's icon touches the right line. */
-.entei-timeline-post-actions > .entei-timeline-action:first-child {
-  padding-inline-start: 0;
-}
-
-.entei-timeline-post-actions > .entei-timeline-action:last-child {
-  padding-inline-end: 0;
-}
-
-/* Icon-only share: keeps a 36px square hit area while the SVG right edge stays
-   flush with the column edge. */
+/* Icon-only share: symmetric 36px round button matching the overflow trigger,
+   so both icons' vertical centerlines (18px from the right edge) line up. */
 .entei-timeline-post-actions
   > .entei-timeline-action.entei-timeline-action--icon-only {
+  width: var(--entei-timeline-avatar-column);
+  height: var(--entei-timeline-avatar-column);
   min-width: var(--entei-timeline-avatar-column);
-  justify-content: flex-end;
-  padding-inline: 0;
+  justify-content: center;
+  align-items: center;
+  padding: 0;
 }
 
 .entei-timeline-action {
@@ -826,7 +819,7 @@
 
 .entei-timeline-menu {
   position: absolute;
-  inset-block-start: var(--entei-space-12);
+  inset-block-start: var(--entei-space-16);
   /* Flush with the content column's right edge on mobile (desktop rows add
      24px inline padding, which the media block below mirrors). */
   inset-inline-end: 0;
@@ -844,11 +837,10 @@
 .entei-timeline-menu-trigger {
   display: inline-flex;
   align-items: center;
-  /* 36px hit square, icon flush with the column's right edge. */
-  justify-content: flex-end;
-  width: 2.25rem;
-  height: 2.25rem;
-  padding-inline: 0;
+  justify-content: center;
+  width: var(--entei-timeline-avatar-column);
+  height: var(--entei-timeline-avatar-column);
+  padding: 0;
   border: none;
   border-radius: var(--entei-radius-pill);
   background-color: transparent;
@@ -1108,6 +1100,12 @@
 
   .entei-timeline-post-actions > .entei-timeline-action {
     font-size: 0.8125rem;
+  }
+
+  /* Mobile has no hover pill background, so the leading action (Komentar) can
+     drop its start padding to align its label edge with the post body. */
+  .entei-timeline-post-actions > .entei-timeline-action:first-child {
+    padding-inline-start: 0;
   }
 }
 
