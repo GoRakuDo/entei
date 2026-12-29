@@ -24,6 +24,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
+import { DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND } from '@/features/onboarding/dictionary-autodownload';
 
 const toast = vi.hoisted(() => ({
   error: vi.fn(),
@@ -63,6 +64,7 @@ function installTauri(handlers: Record<string, (args: Record<string, unknown>) =
   const defaults: Record<string, (args: Record<string, unknown>) => unknown> = {
     'plugin:entei-nakama|nakama_sync_now': () => [SYNC_REPORT],
     'plugin:entei-nakama|nakama_backup_fetch': () => null,
+    [DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND]: () => ({ ok: false }),
   };
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     const payload = args ?? {};
@@ -148,11 +150,13 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
-    // The mount-time boot-cover identity probe runs first (fail-soft), then
-    // the sign-in flow: OAuth and the auto-detect status probe. The fresh
-    // device then syncs once and probes the Discord-keyed backup (no-backup).
+    // The welcome-screen dictionary probe starts right on mount, alongside
+    // the boot-cover identity probe (fail-soft), then the sign-in flow: OAuth
+    // and the auto-detect status probe. The fresh device then syncs once and
+    // probes the Discord-keyed backup (no-backup).
     await waitFor(() =>
       expect(calls).toEqual([
+        { command: DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND, args: {} },
         { command: 'freenet_identity_status', args: {} },
         { command: 'discord_oauth_start', args: {} },
         { command: 'freenet_identity_status', args: {} },
@@ -306,8 +310,9 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     expect(button).toHaveTextContent('Discord で確認中…');
 
     fireEvent.click(button);
-    // 1 = the mount-time boot-cover status probe, 1 = this click's OAuth start.
-    expect(calls).toHaveLength(2);
+    // 1 = the mount-time boot-cover status probe, 1 = the dictionary probe
+    // prefetched on the welcome screen, 1 = this click's OAuth start.
+    expect(calls).toHaveLength(3);
 
     await act(async () => {
       deferred.resolve(IDENTITY);
@@ -371,8 +376,15 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     clickDiscord();
 
     expect(screen.getByTestId('onboarding-step-restore')).toBeInTheDocument();
-    // Only the mount-time boot-cover status probe ran — no OAuth start.
-    expect(calls.filter((call) => call.command !== 'freenet_identity_status')).toHaveLength(0);
+    // Only the mount-time boot-cover status probe and the welcome-screen
+    // dictionary prefetch ran — no OAuth start.
+    expect(
+      calls.filter(
+        (call) =>
+          call.command !== 'freenet_identity_status' &&
+          call.command !== DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND,
+      ),
+    ).toHaveLength(0);
   });
 });
 

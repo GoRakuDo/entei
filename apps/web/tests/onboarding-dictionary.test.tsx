@@ -16,9 +16,14 @@ import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
 import { getDictionary } from '@i18n/index';
 import type {
   DictionaryAutodownloadClient,
+  DictionaryProbeResult,
   DictionarySetupProgress,
 } from '@/features/onboarding/dictionary-autodownload';
 import { PROFILE_STORAGE_KEY } from '@/features/player/profile/profile-store';
+
+vi.mock('sonner', () => ({
+  toast: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() },
+}));
 
 function makeClient(
   options: { available?: boolean; hasDictionary?: boolean; failStart?: boolean } = {},
@@ -228,5 +233,179 @@ describe('onboarding flow with the dictionary step', () => {
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
     expect(screen.queryByText('Mau Import Kamus Yomitan untuk Pemula?')).not.toBeInTheDocument();
+  });
+});
+
+describe('onboarding dictionary probe prefetch', () => {
+  function advanceAccountStep() {
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    fireEvent.change(screen.getByLabelText('Nama Panggilan'), { target: { value: 'Agen' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+  }
+
+  it('starts the dictionary probe as soon as the first screen (Discord pill) is shown', () => {
+    const client = makeClient();
+    render(<OnboardingApp onNavigate={vi.fn()} dictionaryClient={client} />);
+
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-discord-button')).toBeInTheDocument();
+    expect(client.probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the settled prefetched probe with no second call after Lanjutkan', async () => {
+    const client = makeClient();
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} dictionaryClient={client} />);
+    expect(client.probe).toHaveBeenCalledTimes(1);
+
+    advanceAccountStep();
+
+    expect(await screen.findByTestId('onboarding-dictionary-yes')).toBeInTheDocument();
+    expect(screen.getByText('Mau Import Kamus Yomitan untuk Pemula?')).toBeInTheDocument();
+    expect(client.probe).toHaveBeenCalledTimes(1);
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('resolves the confirm screen with zero wait when the probe finishes while typing', async () => {
+    const client = makeClient();
+    let resolveProbe: (result: DictionaryProbeResult) => void = () => {};
+    client.probe.mockImplementation(
+      () =>
+        new Promise<DictionaryProbeResult>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    render(<OnboardingApp onNavigate={vi.fn()} dictionaryClient={client} />);
+    expect(client.probe).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    // Still in flight: pressing the pill never starts a second probe.
+    expect(client.probe).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText('Nama Panggilan'), { target: { value: 'Agen' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } });
+
+    // The prefetched probe settles before the password submit.
+    await act(async () => {
+      resolveProbe({ available: true, hasDictionary: false });
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByTestId('onboarding-submit-account'));
+
+    expect(await screen.findByTestId('onboarding-dictionary-yes')).toBeInTheDocument();
+    expect(client.probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips straight home when the prefetched probe already found a dictionary', async () => {
+    const client = makeClient({ hasDictionary: true });
+    const navigate = vi.fn();
+    render(<OnboardingApp onNavigate={navigate} dictionaryClient={client} />);
+    expect(client.probe).toHaveBeenCalledTimes(1);
+
+    advanceAccountStep();
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(screen.queryByTestId('onboarding-dictionary-yes')).not.toBeInTheDocument();
+    expect(client.probe).toHaveBeenCalledTimes(1);
+    expect(client.start).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the prefetched probe once on the Discord pill after a transient failure', async () => {
+    const client = makeClient({ available: false });
+    render(<OnboardingApp onNavigate={vi.fn()} dictionaryClient={client} />);
+    expect(client.probe).toHaveBeenCalledTimes(1);
+
+    // Let the mount probe settle as a transient failure first.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+    expect(client.probe).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not start overlapping probes on repeated Discord presses and keeps the newer success', async () => {
+    const client = makeClient();
+    let probeCalls = 0;
+    let resolveSecond: (result: DictionaryProbeResult) => void = () => {};
+    client.probe.mockImplementation(() => {
+      probeCalls += 1;
+      if (probeCalls === 1) return Promise.resolve({ available: false, hasDictionary: false });
+      return new Promise<DictionaryProbeResult>((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+
+    // Tauri runtime with a failing OAuth keeps the Discord pill on welcome so
+    // the reader can press it again while the retried probe is still in flight.
+    const internals = window as unknown as Record<string, unknown>;
+    internals.__TAURI_INTERNALS__ = {
+      invoke: vi.fn(async (command: string) => {
+        if (command === 'freenet_identity_status') return null;
+        if (command === 'discord_oauth_start') throw new Error('access_denied');
+        return null;
+      }),
+    };
+    try {
+      render(<OnboardingApp onNavigate={vi.fn()} dictionaryClient={client} />);
+      expect(client.probe).toHaveBeenCalledTimes(1);
+      // Let the mount probe settle as a transient failure.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      // First press: restarts the probe once, OAuth then fails and stays on welcome.
+      fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+      await waitFor(() => expect(client.probe).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(screen.getByTestId('onboarding-discord-button')).not.toBeDisabled(),
+      );
+
+      // Second press while probe #2 is still in flight: never starts probe #3.
+      fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(client.probe).toHaveBeenCalledTimes(2);
+      await waitFor(() =>
+        expect(screen.getByTestId('onboarding-discord-button')).not.toBeDisabled(),
+      );
+
+      // A late older result cannot overwrite the newer success: once probe #2
+      // settles as available, another press keeps the settled success.
+      await act(async () => {
+        resolveSecond({ available: true, hasDictionary: false });
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByTestId('onboarding-discord-button'));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(client.probe).toHaveBeenCalledTimes(2);
+    } finally {
+      delete internals.__TAURI_INTERNALS__;
+    }
+  });
+
+  it('shows a loading state instead of a blank screen when the probe is slow', async () => {
+    const client = makeClient();
+    client.probe.mockImplementation(() => new Promise<DictionaryProbeResult>(() => {}));
+    render(
+      <DictionarySetupStep
+        copy={idCopy}
+        client={client}
+        prefetchedProbe={Promise.resolve({ available: true, hasDictionary: false }).then(
+          () => new Promise<DictionaryProbeResult>(() => {}),
+        )}
+        onFinish={vi.fn()}
+      />,
+    );
+
+    // Fast path: no indicator on the first render.
+    expect(screen.queryByTestId('onboarding-step-dictionary')).not.toBeInTheDocument();
+    // After 300ms the slow probe shows the onboarding loading state.
+    const probing = await screen.findByTestId('onboarding-step-dictionary', {}, { timeout: 1500 });
+    expect(probing).toHaveAttribute('data-state', 'probing');
+    expect(probing).toHaveTextContent('Setup Kamus Yomitan Sedang di-proses...');
+    expect(probing).toHaveAttribute('aria-busy', 'true');
   });
 });

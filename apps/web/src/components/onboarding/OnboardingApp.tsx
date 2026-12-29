@@ -79,6 +79,7 @@ import { DictionarySetupStep } from '@/components/onboarding/DictionarySetupStep
 import {
   dictionaryAutodownloadClient,
   type DictionaryAutodownloadClient,
+  type DictionaryProbeResult,
 } from '@/features/onboarding/dictionary-autodownload';
 import '@styles/onboarding.css';
 
@@ -256,6 +257,48 @@ export function OnboardingApp({
   const appReadySentRef = useRef(false);
   /** Set once onboarding has left for Home (a late probe must not touch the step). */
   const finishedRef = useRef(false);
+  /**
+   * In-flight Yomitan dictionary probe started on the very first screen. It is
+   * handed to DictionarySetupStep so the confirm screen appears without a new
+   * round trip once the password step advances.
+   */
+  const dictionaryProbeRef = useRef<Promise<DictionaryProbeResult> | null>(null);
+  /** Last settled dictionary probe result (`null` while none / in flight). */
+  const dictionaryProbeResultRef = useRef<DictionaryProbeResult | null>(null);
+  /** Bumped per probe start so a stale probe never overwrites a newer result. */
+  const dictionaryProbeGenRef = useRef(0);
+
+  const startDictionaryProbe = (): Promise<DictionaryProbeResult> | null => {
+    if (!dictionaryClient.supported()) return null;
+    const gen = ++dictionaryProbeGenRef.current;
+    dictionaryProbeResultRef.current = null;
+    const promise = dictionaryClient
+      .probe()
+      .catch((): DictionaryProbeResult => ({ available: false, hasDictionary: false }))
+      .then((result) => {
+        if (gen === dictionaryProbeGenRef.current) {
+          dictionaryProbeResultRef.current = result;
+        }
+        return result;
+      });
+    dictionaryProbeRef.current = promise;
+    return promise;
+  };
+
+  /**
+   * Warm the dictionary probe: start it when it never ran, or restart it once
+   * after a settled transient failure (`{ available: false, hasDictionary: false }`).
+   * A probe still in flight is never restarted.
+   */
+  const refreshDictionaryProbeIfNeeded = (): void => {
+    if (!dictionaryClient.supported()) return;
+    const inFlight =
+      dictionaryProbeRef.current !== null && dictionaryProbeResultRef.current === null;
+    if (inFlight) return;
+    const last = dictionaryProbeResultRef.current;
+    const transientFailure = last !== null && !last.available && !last.hasDictionary;
+    if (dictionaryProbeRef.current === null || transientFailure) startDictionaryProbe();
+  };
 
   useEffect(() => {
     // The step change replaces the button that was pressed, so focus would fall
@@ -322,6 +365,18 @@ export function OnboardingApp({
     };
     window.addEventListener(LOCALE_CHANGE_EVENT, handler);
     return () => window.removeEventListener(LOCALE_CHANGE_EVENT, handler);
+  }, []);
+
+  // Yomitan dictionary probe: start it as soon as the first screen (the
+  // Discord sign-in pill) is on screen, so the result is already waiting when
+  // the password step advances to the dictionary step — no wait after
+  // "Lanjutkan". Guarded by the ref so a re-run never starts a second probe.
+  useEffect(() => {
+    if (dictionaryProbeRef.current !== null) return;
+    startDictionaryProbe();
+    // Probe once on mount; the client is a prop that stays stable for the
+    // lifetime of this screen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Boot cover: wait for the identity judgement (desktop status probe, fail-soft
@@ -696,6 +751,7 @@ export function OnboardingApp({
     finishedRef.current = true;
     clearErrors();
     if (dictionaryClient.supported()) {
+      if (dictionaryProbeRef.current === null) startDictionaryProbe();
       setStep('dictionary');
       return;
     }
@@ -800,6 +856,10 @@ export function OnboardingApp({
    * `discord_oauth_callback` while `discord_oauth_start` is still awaiting.
    */
   const startDiscordSignIn = () => {
+    // Warm the dictionary probe while the reader goes through Discord OAuth and
+    // the password form. A probe already in flight or settled OK is kept as is;
+    // a transient failure is retried once from this point.
+    refreshDictionaryProbeIfNeeded();
     if (mode === 'restore') {
       goToRestore();
       return;
@@ -1089,6 +1149,7 @@ export function OnboardingApp({
           <DictionarySetupStep
             copy={t}
             client={dictionaryClient}
+            prefetchedProbe={dictionaryProbeRef.current}
             onFinish={() => onNavigate('/')}
           />
         )}
