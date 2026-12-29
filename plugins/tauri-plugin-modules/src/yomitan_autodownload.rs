@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,14 @@ pub const EXTRACTED_FILE_NAME: &str = "dictionary.json";
 
 /// Probe timeout: a reachable host answers in well under this; an offline or
 /// black-holed network fails the check instead of stalling onboarding.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Measured: Google Drive's slow tail was 12.8 s, so 6 s timed out spuriously.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Probe connect timeout, capped by the caller's overall `timeout`.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Delay before the single retry after a transport error / timeout.
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 /// Download timeouts: connect must be quick, the whole 40 MB transfer gets a
 /// generous ceiling so a stalled connection still fails instead of pinning.
@@ -255,46 +262,111 @@ pub async fn probe_for_onboarding(has_existing_dictionary: bool) -> Autodownload
     probe().await
 }
 
-/// Probe `url` with HEAD, falling back to a 1-byte Range GET only when the
-/// server rejects HEAD itself (405/501). A real 4xx/5xx is `ok: false`.
+/// Probe `url` with a single 1-byte Range GET. Google Drive answers that
+/// directly with `206` + `Content-Range` + `Content-Disposition`. The body is
+/// never consumed: the connection is dropped right after the headers, so the
+/// transfer stops without downloading the bundle.
+///
+/// - `2xx` → `ok: true` with the total length and filename from the headers.
+/// - explicit `4xx`/`5xx` → `ok: false` immediately, no retry (fail-closed),
+///   except `416`/`405`/`501` which fall back to one legacy HEAD probe.
+/// - transport error / timeout → retried once after [`PROBE_RETRY_DELAY`].
+///
+/// `timeout` is a single overall deadline shared by every attempt (retry and
+/// HEAD fallback included), so the total wait never exceeds it.
 pub async fn probe_url(url: &str, timeout: Duration) -> AutodownloadProbe {
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
+    let client = match reqwest::Client::builder()
+        .connect_timeout(PROBE_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
+        .build()
+    {
         Ok(client) => client,
         Err(_) => return AutodownloadProbe::unavailable(),
     };
+    let deadline = std::time::Instant::now() + timeout;
 
-    if let Ok(response) = client.head(url).send().await {
-        let status = response.status();
-        if status.is_success() {
-            return AutodownloadProbe {
-                ok: true,
-                content_length: response.content_length(),
-                filename: filename_from_headers(response.headers()),
-                has_dictionary: false,
-            };
-        }
-        if !matches!(status, StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED) {
+    for attempt in 0..2 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return AutodownloadProbe::unavailable();
         }
+        match client
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .timeout(remaining)
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    let total = response
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_content_range_total);
+                    return AutodownloadProbe {
+                        ok: true,
+                        content_length: total
+                            .or_else(|| content_length_from_headers(response.headers())),
+                        filename: filename_from_headers(response.headers()),
+                        has_dictionary: false,
+                    };
+                }
+                if matches!(
+                    status,
+                    StatusCode::RANGE_NOT_SATISFIABLE
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    return probe_with_head(&client, url, deadline).await;
+                }
+                return AutodownloadProbe::unavailable();
+            }
+            Err(err) => {
+                // Only transient transport/timeout errors are worth one retry;
+                // builder/redirect errors would fail identically again.
+                if attempt == 0 && !err.is_builder() && !err.is_redirect() {
+                    let remaining =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining <= PROBE_RETRY_DELAY {
+                        return AutodownloadProbe::unavailable();
+                    }
+                    tokio::time::sleep(PROBE_RETRY_DELAY).await;
+                } else {
+                    return AutodownloadProbe::unavailable();
+                }
+            }
+        }
     }
 
-    if let Ok(response) = client.get(url).header(RANGE, "bytes=0-0").send().await {
+    AutodownloadProbe::unavailable()
+}
+
+/// Legacy fallback for servers that reject Range requests (416/405/501).
+/// Shares the caller's deadline so it cannot extend the probe's total wait.
+async fn probe_with_head(
+    client: &reqwest::Client,
+    url: &str,
+    deadline: std::time::Instant,
+) -> AutodownloadProbe {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return AutodownloadProbe::unavailable();
+    }
+    if let Ok(response) = client.head(url).timeout(remaining).send().await {
         let status = response.status();
         if status.is_success() {
-            let total = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_content_range_total);
             return AutodownloadProbe {
                 ok: true,
-                content_length: total.or_else(|| response.content_length()),
+                // A HEAD response has an empty body, so `response.content_length()`
+                // reports 0; read the Content-Length header directly instead.
+                content_length: content_length_from_headers(response.headers()),
                 filename: filename_from_headers(response.headers()),
                 has_dictionary: false,
             };
         }
     }
-
     AutodownloadProbe::unavailable()
 }
 
@@ -303,6 +375,14 @@ fn filename_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String>
         .get(CONTENT_DISPOSITION)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_content_disposition_filename)
+}
+
+/// Parse the `Content-Length` header as a number (`None` when absent/invalid).
+fn content_length_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
 }
 
 /// Extract the plain `filename` parameter from a `Content-Disposition` value.
@@ -694,8 +774,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_answers_ok_false_for_a_server_error() {
-        // A local server answering 500 must map to ok:false.
+    async fn probe_answers_ok_false_for_a_server_error_without_retry() {
+        // A local server answering 500 must map to ok:false after ONE request.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -707,10 +787,195 @@ mod tests {
             let _ = socket
                 .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
                 .await;
+            // A retry would open a second connection; none may arrive.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "explicit 500 must not be retried"
+            );
         });
         let probe = probe_url(&format!("http://{addr}/x"), Duration::from_secs(2)).await;
         assert!(!probe.ok);
-        server.abort();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_answers_ok_false_for_a_not_found_without_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            use tokio::io::AsyncReadExt;
+            let _ = socket.read(&mut buf).await;
+            use tokio::io::AsyncWriteExt;
+            let _ = socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "explicit 404 must not be retried"
+            );
+        });
+        let probe = probe_url(&format!("http://{addr}/x"), Duration::from_secs(2)).await;
+        assert!(!probe.ok);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_reads_range_get_206_headers_in_one_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            use tokio::io::AsyncReadExt;
+            let read = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
+            assert!(
+                request.starts_with("get "),
+                "probe must use GET, got: {request}"
+            );
+            assert!(
+                request.contains("range: bytes=0-0"),
+                "probe must send Range: bytes=0-0, got: {request}"
+            );
+            use tokio::io::AsyncWriteExt;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\n\
+Content-Range: bytes 0-0/40327797\r\n\
+Content-Disposition: attachment; filename=\"yomitan-dictionaries-2026-12-23-09-37-19-2.7z\"\r\n\
+Content-Length: 1\r\n\
+Connection: close\r\n\r\nX",
+                )
+                .await;
+        });
+        let probe = probe_url(&format!("http://{addr}/x"), Duration::from_secs(2)).await;
+        assert!(probe.ok);
+        assert_eq!(probe.content_length, Some(40327797));
+        assert_eq!(
+            probe.filename.as_deref(),
+            Some("yomitan-dictionaries-2026-12-23-09-37-19-2.7z")
+        );
+        assert!(!probe.has_dictionary);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_retries_once_after_a_transport_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // First attempt: drop the connection without answering.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            drop(socket);
+            // Second attempt: answer with a valid 206.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\n\
+Content-Range: bytes 0-0/1234\r\n\
+Content-Disposition: attachment; filename=\"bundle.7z\"\r\n\
+Content-Length: 1\r\n\
+Connection: close\r\n\r\nX",
+                )
+                .await;
+        });
+        let probe = probe_url(&format!("http://{addr}/x"), Duration::from_secs(2)).await;
+        assert!(probe.ok);
+        assert_eq!(probe.content_length, Some(1234));
+        assert_eq!(probe.filename.as_deref(), Some("bundle.7z"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_gives_up_after_two_consecutive_transport_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 1024];
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut buf).await;
+                drop(socket);
+            }
+            // Exactly two attempts: a third connection must never arrive.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), listener.accept())
+                    .await
+                    .is_err(),
+                "probe must not make a third attempt"
+            );
+        });
+        let probe = probe_url(&format!("http://{addr}/x"), Duration::from_secs(2)).await;
+        assert!(!probe.ok);
+        assert_eq!(probe.content_length, None);
+        assert_eq!(probe.filename, None);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_falls_back_to_head_after_a_range_rejection() {
+        for status_line in [
+            "HTTP/1.1 416 Range Not Satisfiable\r\n",
+            "HTTP/1.1 405 Method Not Allowed\r\n",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                // 1st request: GET Range rejected by the server.
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let read = socket.read(&mut buf).await.unwrap();
+                let first = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
+                assert!(first.starts_with("get "), "1st must be GET: {first}");
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "{status_line}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                drop(socket);
+                // 2nd request: single HEAD fallback must answer ok.
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let read = socket.read(&mut buf).await.unwrap();
+                let second = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
+                assert!(second.starts_with("head "), "2nd must be HEAD: {second}");
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+Content-Length: 40327797\r\n\
+Content-Disposition: attachment; filename=\"bundle.7z\"\r\n\
+Connection: close\r\n\r\n",
+                    )
+                    .await;
+                drop(socket);
+                // No further request may follow the HEAD fallback.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                        .await
+                        .is_err(),
+                    "HEAD fallback must happen only once"
+                );
+            });
+            let probe = probe_url(&format!("http://{addr}/x"), Duration::from_secs(2)).await;
+            assert!(probe.ok, "status {status_line:?} must fall back to HEAD");
+            assert_eq!(probe.content_length, Some(40327797));
+            assert_eq!(probe.filename.as_deref(), Some("bundle.7z"));
+            server.await.unwrap();
+        }
     }
 
     #[test]
