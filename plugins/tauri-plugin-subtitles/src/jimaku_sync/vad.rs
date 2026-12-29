@@ -87,6 +87,8 @@ impl Vad for EnergyVad {
         self.detect_with_progress(samples, sample_rate, &mut |_| {})
     }
 
+    // Hot numeric loop: keep speed optimization even under release opt-level = "s".
+    #[optimize(speed)]
     fn detect_with_progress(
         &self,
         samples: &[f32],
@@ -248,6 +250,8 @@ impl Vad for EarshotVad {
 /// non-finite samples and clamping to `[-1, 1]` (earshot's required range).
 /// Quality is intentionally modest: a VAD only needs the speech envelope.
 #[cfg(feature = "earshot")]
+// Hot numeric loop: keep speed optimization even under release opt-level = "s".
+#[optimize(speed)]
 fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     const TARGET: f64 = 16_000.0;
     let sanitize = |s: f32| {

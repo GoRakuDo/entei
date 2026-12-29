@@ -152,6 +152,8 @@ impl Coverage {
     }
 
     /// Total reference length lying strictly before `t`.
+    // Hot numeric loop: keep speed optimization even under release opt-level = "s".
+    #[optimize(speed)]
     fn covered(&self, t: i64) -> i64 {
         // Intervals whose start precedes `t`. Since they're sorted and disjoint,
         // all but the last also *end* before `t` (their full length is
@@ -164,6 +166,8 @@ impl Coverage {
     }
 
     /// Exact total overlap between `span` and the reference union.
+    // Hot numeric loop: keep speed optimization even under release opt-level = "s".
+    #[optimize(speed)]
     fn overlap(&self, span: JimakuSyncSpan) -> i64 {
         (self.covered(span.end) - self.covered(span.start)).max(0)
     }
@@ -180,6 +184,8 @@ fn overlap_at(reference: &[JimakuSyncSpan], cue: JimakuSyncSpan, delta: i64) -> 
 
 /// Index of the highest score, breaking ties toward the offset closest to zero
 /// so a no-evidence (all-equal) result lands on the smallest shift.
+// Hot numeric loop: keep speed optimization even under release opt-level = "s".
+#[optimize(speed)]
 fn best_index(scores: &[i64], deltas: &[i64]) -> usize {
     let mut best = 0usize;
     for (i, (&score, &delta)) in scores.iter().zip(deltas).enumerate() {
@@ -200,6 +206,8 @@ fn best_index(scores: &[i64], deltas: &[i64]) -> usize {
 ///
 /// Returns the per-cue offsets and the alignment's score (total overlap minus
 /// split penalties). See the module docs for the `split_penalty` knob.
+// Hot numeric loop: keep speed optimization even under release opt-level = "s".
+#[optimize(speed)]
 pub(crate) fn align_offsets_with_progress(
     reference: &[JimakuSyncSpan],
     cues: &[JimakuSyncSpan],
