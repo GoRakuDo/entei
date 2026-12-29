@@ -237,6 +237,15 @@ fn lock_slot() -> MutexGuard<'static, Option<Zeroizing<[u8; SEED_LEN]>>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Copy of the unlocked 32-byte master seed, if the identity is unlocked.
+///
+/// Used only by `nakama_runtime` to derive the Nakama signing key when the
+/// identity is unlocked at startup. Never handed to JS. The returned value is
+/// `Zeroizing`, so the caller's copy is wiped when it drops.
+pub(crate) fn unlocked_seed_copy() -> Option<Zeroizing<[u8; SEED_LEN]>> {
+    lock_slot().as_ref().map(|seed| Zeroizing::new(**seed))
+}
+
 fn identity_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let root = app
         .path()
@@ -259,7 +268,7 @@ fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
 /// Matches the legacy `freenet-crypto` derivation exactly: the first 32 bytes
 /// of the 48-byte BLAKE3 XOF output for
 /// `derive_key("freenet-crypto v1 2026-12 signing-key seed", u16be(0x0001) || seed)`.
-fn signing_key_from_seed(seed: &[u8; SEED_LEN]) -> SigningKey {
+pub(crate) fn signing_key_from_seed(seed: &[u8; SEED_LEN]) -> SigningKey {
     let mut hasher = blake3::Hasher::new_derive_key(SIGNING_SEED_CONTEXT);
     hasher.update(&ED25519_ALG_ID.to_be_bytes());
     hasher.update(seed);
@@ -549,7 +558,12 @@ pub(crate) fn import_identity_blob(
 /// reader is asked for the password (fallback, never a hard failure).
 ///
 /// Never logs the password and never writes it to a file on disk.
-fn store_identity_password(app: &AppHandle, password: &str) {
+///
+/// Async on purpose: the Android branch awaits the Kotlin secure-store bridge
+/// directly, so it can be called from inside an async command (on the tokio
+/// runtime) without `block_on` panicking with "Cannot start a runtime from
+/// within a runtime".
+async fn store_identity_password(app: &AppHandle, password: &str) {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         let _ = app;
@@ -559,13 +573,12 @@ fn store_identity_password(app: &AppHandle, password: &str) {
     }
     #[cfg(target_os = "android")]
     {
-        let _ = tauri::async_runtime::block_on(
-            tauri_plugin_modules::ankidroid::secure_store_set(
-                app,
-                ANDROID_SECURE_STORE_KEY.to_string(),
-                password.to_string(),
-            ),
-        );
+        let _ = tauri_plugin_modules::ankidroid::secure_store_set(
+            app,
+            ANDROID_SECURE_STORE_KEY.to_string(),
+            password.to_string(),
+        )
+        .await;
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
@@ -605,7 +618,11 @@ fn load_identity_password(app: &AppHandle) -> Option<String> {
 }
 
 /// Remove the stored identity password from the OS secure store (explicit lock).
-fn clear_identity_password(app: &AppHandle) {
+///
+/// Async for the same reason as [`store_identity_password`]: the Android
+/// branch awaits the Kotlin bridge instead of calling `block_on` inside the
+/// tokio runtime.
+async fn clear_identity_password(app: &AppHandle) {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         let _ = app;
@@ -615,12 +632,11 @@ fn clear_identity_password(app: &AppHandle) {
     }
     #[cfg(target_os = "android")]
     {
-        let _ = tauri::async_runtime::block_on(
-            tauri_plugin_modules::ankidroid::secure_store_delete(
-                app,
-                ANDROID_SECURE_STORE_KEY.to_string(),
-            ),
-        );
+        let _ = tauri_plugin_modules::ankidroid::secure_store_delete(
+            app,
+            ANDROID_SECURE_STORE_KEY.to_string(),
+        )
+        .await;
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
@@ -671,7 +687,9 @@ pub fn auto_unlock(app: &AppHandle) -> bool {
         }
         Err(_) => {
             if stored.is_some() {
-                clear_identity_password(app);
+                // `auto_unlock` runs synchronously from `.setup`, outside the
+                // tokio runtime context, so `block_on` is safe here.
+                let _ = tauri::async_runtime::block_on(clear_identity_password(app));
             }
             false
         }
@@ -721,7 +739,7 @@ pub fn freenet_identity_status(app: AppHandle) -> IdentityStatus {
 /// **Password-bearing command**: call through the raw `invoke`, not
 /// `tracedInvoke`, and never log the argument here.
 #[tauri::command]
-pub fn freenet_identity_create(
+pub async fn freenet_identity_create(
     app: AppHandle,
     password: String,
 ) -> Result<IdentityStatus, String> {
@@ -742,7 +760,10 @@ pub fn freenet_identity_create(
     let file = seal_identity(&seed, &password, created_at)?;
     write_identity_file(&dir, &path, &file)?;
     *lock_slot() = Some(seed);
-    store_identity_password(&app, &password);
+    store_identity_password(&app, &password).await;
+    if let Some(seed) = unlocked_seed_copy() {
+        crate::nakama_runtime::sync_identity_unlocked(&app, &seed).await;
+    }
     Ok(status_for(&app))
 }
 
@@ -752,7 +773,7 @@ pub fn freenet_identity_create(
 /// **Password-bearing command**: call through the raw `invoke`, not
 /// `tracedInvoke`, and never log the argument here.
 #[tauri::command]
-pub fn freenet_identity_unlock(
+pub async fn freenet_identity_unlock(
     app: AppHandle,
     password: String,
 ) -> Result<IdentityStatus, String> {
@@ -766,16 +787,23 @@ pub fn freenet_identity_unlock(
     let file = read_identity_file(&path)?;
     let seed = open_identity(&file, &password)?;
     *lock_slot() = Some(seed);
-    store_identity_password(&app, &password);
+    store_identity_password(&app, &password).await;
+    if let Some(seed) = unlocked_seed_copy() {
+        crate::nakama_runtime::sync_identity_unlocked(&app, &seed).await;
+    }
     Ok(status_for(&app))
 }
 
 /// Lock: wipe the unlocked seed from memory (`Zeroizing` zeroizes on drop) and
 /// remove the stored password so the next launch asks for it again.
 #[tauri::command]
-pub fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
-    clear_identity_password(&app);
+pub async fn freenet_identity_lock(app: AppHandle) -> IdentityStatus {
+    clear_identity_password(&app).await;
     *lock_slot() = None;
+    // The unlocked seed is gone from memory: replace the identity-backed
+    // Nakama service with an ephemeral read-only one as well, and wait for
+    // the switch so no write can slip through after the lock resolves.
+    crate::nakama_runtime::sync_identity_locked(&app).await;
     status_for(&app)
 }
 
@@ -805,7 +833,7 @@ pub fn freenet_identity_export_backup(app: AppHandle) -> Result<String, String> 
 /// **Password-bearing command**: call through the raw `invoke`, not
 /// `tracedInvoke`, and never log the argument here.
 #[tauri::command]
-pub fn freenet_identity_import_backup(
+pub async fn freenet_identity_import_backup(
     app: AppHandle,
     blob: String,
     password: String,
@@ -817,7 +845,10 @@ pub fn freenet_identity_import_backup(
     let path = dir.join(IDENTITY_FILE);
     let seed = import_identity_blob(&dir, &path, &blob, &password)?;
     *lock_slot() = Some(seed);
-    store_identity_password(&app, &password);
+    store_identity_password(&app, &password).await;
+    if let Some(seed) = unlocked_seed_copy() {
+        crate::nakama_runtime::sync_identity_unlocked(&app, &seed).await;
+    }
     Ok(status_for(&app))
 }
 

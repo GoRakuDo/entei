@@ -35,29 +35,74 @@ pub const EVENT_MASTER_DROP: &str = "entei-nakama:master-drop";
 /* ------------------------------------------------------------------------ */
 
 /// Managed Tauri state holding the running service. Installed via
-/// [`install_service`] or [`init_with_service`] once the app's identity seed
-/// and data directory are resolved.
+/// [`install_service`] / [`install_service_with_mode`] or
+/// [`init_with_service`] once the app's identity seed and data directory are
+/// resolved.
+///
+/// The state also records whether the installed service is writable: while
+/// Entei runs with an ephemeral read-only seed (identity locked), every write
+/// command fails closed through [`NakamaState::get_writable`].
 #[derive(Default)]
 pub struct NakamaState {
-    service: Mutex<Option<Arc<EnteiNakamaService>>>,
+    service: Mutex<Option<InstalledService>>,
+}
+
+struct InstalledService {
+    service: Arc<EnteiNakamaService>,
+    writable: bool,
 }
 
 impl NakamaState {
     pub fn install(&self, service: Arc<EnteiNakamaService>) {
-        *self.service.lock().unwrap_or_else(|p| p.into_inner()) = Some(service);
+        self.install_with_mode(service, true);
     }
 
+    pub fn install_with_mode(&self, service: Arc<EnteiNakamaService>, writable: bool) {
+        *self.service.lock().unwrap_or_else(|p| p.into_inner()) = Some(InstalledService {
+            service,
+            writable,
+        });
+    }
+
+    /// Drop the installed service so no IPC command can observe a node that is
+    /// being shut down or replaced.
+    pub fn clear(&self) {
+        *self.service.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Read access: allowed for both the identity-backed service and the
+    /// read-only ephemeral service (status, timeline, profiles, blobs, backup
+    /// fetch, peer sync).
     pub fn get(&self) -> Result<Arc<EnteiNakamaService>, String> {
         self.service
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .as_ref()
+            .map(|installed| installed.service.clone())
             .ok_or_else(|| "entei-nakama service is not initialized".to_string())
+    }
+
+    /// Write access: fails closed while the service runs with an ephemeral
+    /// seed (identity locked) so nothing can be published under a throwaway
+    /// identity.
+    pub fn get_writable(&self) -> Result<Arc<EnteiNakamaService>, String> {
+        let guard = self.service.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(installed) = guard.as_ref() else {
+            return Err("entei-nakama service is not initialized".to_string());
+        };
+        if !installed.writable {
+            return Err("entei-nakama: identity is locked (read-only ephemeral mode)".to_string());
+        }
+        Ok(installed.service.clone())
     }
 }
 
 fn get_service(state: &State<'_, NakamaState>) -> Result<Arc<EnteiNakamaService>, String> {
     state.get()
+}
+
+fn get_writable_service(state: &State<'_, NakamaState>) -> Result<Arc<EnteiNakamaService>, String> {
+    state.get_writable()
 }
 
 fn err_str<E: std::fmt::Display>(err: E) -> String {
@@ -217,7 +262,7 @@ async fn nakama_publish_post(
     message: String,
     comments_enabled: Option<bool>,
 ) -> Result<PublishedFileView, String> {
-    let service = get_service(&state)?;
+    let service = get_writable_service(&state)?;
     service
         .publish_post(&message, comments_enabled.unwrap_or(true))
         .await
@@ -232,7 +277,7 @@ async fn nakama_publish_comment(
     message: String,
     reply_to_copy: Option<String>,
 ) -> Result<PublishedFileView, String> {
-    let service = get_service(&state)?;
+    let service = get_writable_service(&state)?;
     service
         .publish_comment(&parent_post_id, &message, reply_to_copy.as_deref())
         .await
@@ -245,7 +290,7 @@ async fn nakama_toggle_like(
     state: State<'_, NakamaState>,
     target_id: String,
 ) -> Result<PublishedFileView, String> {
-    let service = get_service(&state)?;
+    let service = get_writable_service(&state)?;
     service
         .toggle_like(&target_id)
         .await
@@ -271,7 +316,7 @@ async fn nakama_publish_profile(
     bio: Option<String>,
     avatar_webp: Option<Vec<u8>>,
 ) -> Result<PublishedFileView, String> {
-    let service = get_service(&state)?;
+    let service = get_writable_service(&state)?;
     service
         .publish_profile(
             &display_name,
@@ -307,7 +352,7 @@ async fn nakama_master_drop(
     scope: String,
     target: String,
 ) -> Result<MasterDropReport, String> {
-    let service = get_service(&state)?;
+    let service = get_writable_service(&state)?;
     let report = match scope.as_str() {
         "file" => service.master_drop_file(&target).await,
         "binder" => service.master_drop_binder(&target).await,
@@ -324,7 +369,7 @@ async fn nakama_backup_export_publish(
     discord_id: String,
     encrypted_blob_b64: String,
 ) -> Result<PublishedFileView, String> {
-    let service = get_service(&state)?;
+    let service = get_writable_service(&state)?;
     service
         .backup_export_publish(&discord_id, &encrypted_blob_b64)
         .await
@@ -461,18 +506,38 @@ fn spawn_event_forwarder<R: Runtime>(app: AppHandle<R>, service: Arc<EnteiNakama
     });
 }
 
-/// Install the running service into the plugin state and start forwarding
-/// node events to the webview.
+/// Install the running service into the plugin state (writable) and start
+/// forwarding node events to the webview.
 pub fn install_service<R: Runtime>(
     app: &AppHandle<R>,
     service: Arc<EnteiNakamaService>,
 ) -> Result<(), String> {
+    install_service_with_mode(app, service, true)
+}
+
+/// Install the running service into the plugin state with an explicit
+/// writable flag and start forwarding node events to the webview. Read-only
+/// (ephemeral) services reject every write command through
+/// [`NakamaState::get_writable`].
+pub fn install_service_with_mode<R: Runtime>(
+    app: &AppHandle<R>,
+    service: Arc<EnteiNakamaService>,
+    writable: bool,
+) -> Result<(), String> {
     let state = app
         .try_state::<NakamaState>()
         .ok_or_else(|| "entei-nakama state is not managed".to_string())?;
-    state.install(service.clone());
+    state.install_with_mode(service.clone(), writable);
     spawn_event_forwarder(app.clone(), service);
     Ok(())
+}
+
+/// Clear the installed service so no IPC command can reach a node that is
+/// being shut down or replaced. No-op when the plugin state is absent.
+pub fn clear_service<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(state) = app.try_state::<NakamaState>() {
+        state.clear();
+    }
 }
 
 fn build_plugin<R: Runtime>() -> Builder<R> {
@@ -614,5 +679,53 @@ mod tests {
         .unwrap();
         assert_eq!(blob["byteLen"], 16);
         assert!(blob.get("dataBase64").is_some());
+    }
+
+    /// Read-only (ephemeral) state: read paths work through `get()`, while
+    /// every write command's `get_writable()` fails closed. A writable install
+    /// flips the same slot, and `clear()` drops it completely.
+    #[tokio::test]
+    async fn ephemeral_state_allows_reads_and_rejects_writes() {
+        use nakama::node::NodeRole;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let config = EnteiServiceConfig::new(
+            dir.path(),
+            "entei-nakama-state-test",
+            NodeRole::Peer,
+            key,
+            "owner-root",
+        )
+        .with_relay_mode(iroh::RelayMode::Disabled);
+        let service = EnteiNakamaService::spawn(config).await.unwrap();
+
+        let state = NakamaState::default();
+        // Nothing installed yet: both paths fail.
+        assert!(state.get().is_err());
+        assert!(state.get_writable().is_err());
+
+        // Ephemeral install: read-only.
+        state.install_with_mode(service.clone(), false);
+        let read_service = state.get().expect("reads must be allowed when locked");
+        assert!(read_service.status().is_ok());
+        assert!(read_service.resolve_feed_view(7, 10).is_ok());
+        assert!(read_service.get_profile(None).unwrap().is_none());
+        assert!(read_service.backup_fetch("12345").unwrap().is_none());
+        assert_eq!(
+            state.get_writable().err().as_deref(),
+            Some("entei-nakama: identity is locked (read-only ephemeral mode)")
+        );
+
+        // Identity-backed (writable) install allows writes.
+        state.install_with_mode(service.clone(), true);
+        assert!(state.get_writable().is_ok());
+
+        // clear() removes the slot so a stopping node is never observable.
+        state.clear();
+        assert!(state.get().is_err());
+        assert!(state.get_writable().is_err());
+
+        service.node().shutdown().await;
     }
 }

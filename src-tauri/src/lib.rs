@@ -4,6 +4,7 @@
 
 mod discord_oauth;
 mod freenet_identity;
+mod nakama_runtime;
 mod trace;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,6 +140,11 @@ pub fn run() {
         .plugin(tauri_plugin_anki::init())
         // Embedded SQLite (`entei.db`): single source of truth for user data.
         .plugin(tauri_plugin_database::init())
+        // Entei Nakama P2P social plugin. The service itself is installed in
+        // `.setup` (and re-installed whenever the identity seed changes) by
+        // `nakama_runtime`; this registers the plugin state and the 12 IPC
+        // commands (ACL: `entei-nakama:default` in capabilities/default.json).
+        .plugin(tauri_plugin_entei_nakama::init())
         // Native file dialog: the only way to obtain an absolute path for a
         // "choose media" click, because WebView2 never exposes `File.path`.
         .plugin(tauri_plugin_dialog::init())
@@ -228,6 +234,13 @@ pub fn run() {
             // password screen), and it runs before the window is built so
             // the first status probe already sees `unlocked: true`.
             freenet_identity::auto_unlock(app.handle());
+
+            // Start the Nakama P2P service in the background: with the unlocked
+            // identity seed when auto-unlock succeeded, otherwise with an
+            // ephemeral read-only seed so onboarding can fetch Discord backups
+            // before an identity exists. Identity commands later swap the
+            // service in place (`nakama_runtime::on_identity_unlocked`).
+            nakama_runtime::bootstrap(app.handle());
 
             // Build the main window in code so the window-controls plugin's
             // `WebviewWindowBuilder` extension can run: tauri.conf.json only
@@ -367,6 +380,9 @@ pub fn run() {
                 // When the main window is closed/destroyed, terminate the process immediately
                 // so background listener tasks (MCP server, relays, mpv) do not hang or zombie.
                 if window.label() == "main" {
+                    // Give the Nakama node a bounded (2 s) clean shutdown first.
+                    use tauri::Manager as _;
+                    nakama_runtime::shutdown_blocking(window.app_handle());
                     std::process::exit(0);
                 }
             }

@@ -29,6 +29,14 @@ tauri-plugin-anki = { path = "../plugins/tauri-plugin-anki" }
 # IndexedDB / localStorage stores (timeline, history, sessions, archive,
 # profile, KV settings).
 tauri-plugin-database = { path = "../plugins/tauri-plugin-database" }
+# Entei Nakama P2P social plugin (profiles, timeline boards, avatar blobs,
+# MasterControl drop and Discord identity backup) — wired in `src/nakama_runtime.rs`.
+tauri-plugin-entei-nakama = { path = "../plugins/tauri-plugin-entei-nakama" }
+# Generic Nakama core + iroh address types used by the runtime wiring
+# (`EnteiServiceConfig`, `JoinGateConfig`, `EndpointAddr`). Same crates the
+# plugin depends on, so Cargo unifies them.
+nakama = { path = "../../nakama/crates/nakama" }
+iroh = "1.7.0"
 tauri-plugin-mcp-bridge = "0.13.2"
 tauri-plugin-dialog = "2"
 open = "5.4"
@@ -78,6 +86,11 @@ keyring = { version = "3.6", default-features = false, features = [
 blake3 = "1"
 ed25519-dalek = "2"
 bs58 = "0.5"
+
+# Unix free-disk-space probe for the Nakama storage budget (`statvfs`).
+# Already in Cargo.lock via Tauri's dependency graph; Android also uses it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Android only: route the Rust `log` facade (and every `log::error!` the app
 # and its plugins emit) to logcat, so `adb logcat -s EnteiTrace` shows the
