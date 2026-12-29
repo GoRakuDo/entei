@@ -290,4 +290,62 @@ describe('TimelineFeed — Nakama feed (Tauri)', () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('失敗する削除')).toBeTruthy();
   });
+
+  it('falls back to the local avatar only for own posts with an empty Nakama avatar', async () => {
+    localStorage.setItem('entei.profile.v1', JSON.stringify({
+      schemaVersion: 1,
+      name: 'Yosia',
+      username: 'yosia',
+      bio: '',
+      avatar: '/avatars/9.webp',
+    }));
+    installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => ({
+        generatedAtMs: 1000,
+        days: 14,
+        posts: [
+          post('post-own', profile('author-a', 'Yosia', '@yosia', null), '自投稿'),
+          post('post-other', profile('author-b', 'Bob', '@bob', null), '他人投稿'),
+        ],
+      }),
+    });
+    render(<TimelineFeed />);
+    const ownRow = (await screen.findByText('自投稿')).closest('li') as HTMLElement;
+    const otherRow = (await screen.findByText('他人投稿')).closest('li') as HTMLElement;
+    expect(ownRow.querySelector('img')?.getAttribute('src')).toBe('/avatars/9.webp');
+    expect(otherRow.querySelector('img')).toBeNull();
+  });
+
+  it('prefers a resolved Nakama avatar over the local avatar for own posts', async () => {
+    localStorage.setItem('entei.profile.v1', JSON.stringify({
+      schemaVersion: 1,
+      name: 'Yosia',
+      username: 'yosia',
+      bio: '',
+      avatar: '/avatars/9.webp',
+    }));
+    installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => ({
+        generatedAtMs: 1000,
+        days: 14,
+        posts: [post('post-own', profile('author-a', 'Yosia', '@yosia', 'hash-me'), '自投稿')],
+      }),
+      'plugin:entei-nakama|nakama_get_blob': () => ({
+        hash: 'hash-me',
+        byteLen: 4,
+        dataBase64: 'UklGRg==',
+      }),
+    });
+    render(<TimelineFeed />);
+    const ownRow = (await screen.findByText('自投稿')).closest('li') as HTMLElement;
+    await waitFor(() => {
+      expect(ownRow.querySelector('img')?.getAttribute('src')).toBe(
+        'data:image/webp;base64,UklGRg==',
+      );
+    });
+  });
 });

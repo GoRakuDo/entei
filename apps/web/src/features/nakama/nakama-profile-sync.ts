@@ -17,6 +17,7 @@
 import { isTauri } from '@/features/player/tauri-bridge';
 import { trace } from '@/features/trace/trace-logger';
 import {
+  activeLocalProfileAuthor,
   clearLocalProfileDirty,
   hasUnpublishedLocalProfileChanges,
   isPlaceholderProfileName,
@@ -26,6 +27,10 @@ import {
   writeLocalProfile,
   type LocalProfile,
 } from '@/features/player/profile/profile-store';
+import {
+  shareLocalAvatar,
+  type AvatarShareResult,
+} from '@/features/player/profile/avatar-image';
 import { exportFreenetIdentityBackup } from '@/features/timeline/freenet-identity';
 import {
   discordIdIsCanonical,
@@ -108,46 +113,127 @@ function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
-/** Build the exact `nakama_publish_profile` argument payload, or null if invalid. */
-export function localProfileToNakamaPayload(
+/** Encoder shape accepted by [`encodeAvatarForNakama`] (DI for tests). */
+export type NakamaAvatarEncoder = (
+  avatar: string,
+  maxBytes?: number,
+) => Promise<AvatarShareResult>;
+
+/**
+ * Produce raw WebP bytes for `nakama_publish_profile` from any local avatar.
+ *
+ * A small, already-valid WebP data URL is returned directly (no canvas).
+ * Anything else that is a `data:image/*` (Discord OAuth PNG, large WebP,
+ * JPEG) is re-encoded through [`shareLocalAvatar`] under the 64 KiB Nakama
+ * cap. Failures are traced once and yield `undefined` so the text profile
+ * still publishes.
+ */
+export async function encodeAvatarForNakama(
+  avatar: string,
+  encodeFn: NakamaAvatarEncoder = shareLocalAvatar,
+): Promise<number[] | undefined> {
+  if (typeof avatar !== 'string') return undefined;
+  const direct = avatarDataUrlToWebpBytes(avatar);
+  if (direct !== undefined) return direct;
+  if (!avatar.trim().toLowerCase().startsWith('data:image/')) {
+    return undefined;
+  }
+  let result: AvatarShareResult;
+  try {
+    result = await encodeFn(avatar, MAX_AVATAR_WEBP_BYTES);
+  } catch (error) {
+    trace('profile', 'nakama_avatar_encode_failed', {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  }
+  if (result.kind !== 'shared') {
+    trace('profile', 'nakama_avatar_encode_failed', {
+      reason: result.kind === 'failed' ? result.reason : result.kind,
+    });
+    return undefined;
+  }
+  const encoded = avatarDataUrlToWebpBytes(result.dataUrl);
+  if (encoded === undefined) {
+    trace('profile', 'nakama_avatar_encode_failed', { reason: 'invalid-webp' });
+  }
+  return encoded;
+}
+
+/** Validated text fields shared by profile payload building and publishing. */
+interface ValidatedProfileText {
+  displayName: string;
+  handle: string;
+  bio?: string;
+}
+
+/** Validate only the text fields (name / @uid / bio); no avatar decoding. */
+function validateProfileTextFields(
   profile: LocalProfile,
-): NakamaPublishProfileArgs | null {
+): ValidatedProfileText | null {
   const displayName = profile.name.trim();
   if (displayName.length === 0 || isPlaceholderProfileName(displayName)) return null;
   if (utf8ByteLength(displayName) > MAX_DISPLAY_NAME_BYTES) return null;
   const uid = normalizeProfileUsername(profile.username);
   if (uid.length === 0 || utf8ByteLength(uid) > MAX_UID_BYTES) return null;
   if (!/^[a-z0-9_.]+$/.test(uid)) return null;
-  const handle = `@${uid}`;
-  const avatarWebp = avatarDataUrlToWebpBytes(profile.avatar);
   return {
     displayName,
-    handle,
+    handle: `@${uid}`,
     ...(profile.bio.length > 0 ? { bio: truncateProfileBio(profile.bio) } : {}),
+  };
+}
+
+function buildNakamaProfilePayload(
+  text: ValidatedProfileText,
+  avatarWebp: number[] | undefined,
+): NakamaPublishProfileArgs {
+  return {
+    ...text,
     ...(avatarWebp !== undefined ? { avatarWebp } : {}),
   };
 }
 
-let profilePublishInflight: Promise<boolean> | null = null;
+/** Build the exact `nakama_publish_profile` argument payload, or null if invalid. */
+export function localProfileToNakamaPayload(
+  profile: LocalProfile,
+): NakamaPublishProfileArgs | null {
+  const text = validateProfileTextFields(profile);
+  if (text === null) return null;
+  return buildNakamaProfilePayload(text, avatarDataUrlToWebpBytes(profile.avatar));
+}
+
+/** Serializes every `nakama_publish_profile` so LWW writes cannot overtake. */
+let profilePublishChain: Promise<unknown> = Promise.resolve();
+
+function enqueueProfilePublish<T>(task: () => Promise<T>): Promise<T> {
+  const previous = profilePublishChain;
+  const run = (async () => {
+    await previous.catch(() => undefined);
+    return task();
+  })();
+  profilePublishChain = run.catch(() => undefined);
+  return run;
+}
 
 /**
- * Publish one local profile to the Nakama network. Concurrent callers join the
- * same in-flight request (Home retry + onboarding background never double
- * publish). Marks/clears the local retry flag; never throws.
+ * Publish one local profile to the Nakama network. Every publish (explicit save
+ * + background avatar repair) runs through one serial chain. Marks/clears the
+ * local retry flag; never throws.
  */
 export function publishLocalProfileToNakama(profile: LocalProfile): Promise<boolean> {
   if (!isTauri()) return Promise.resolve(false);
-  const args = localProfileToNakamaPayload(profile);
-  if (args === null) {
-    // Permanently invalid profile (placeholder/empty/oversize): never raise a
-    // retry flag that could loop forever on every Home mount.
+  // Validate the text fields synchronously so a permanently invalid profile
+  // (placeholder/empty/oversize) never raises a flag that could loop forever.
+  const text = validateProfileTextFields(profile);
+  if (text === null) {
     clearPendingFlag(PENDING_PROFILE_PUBLISH_KEY);
     return Promise.resolve(false);
   }
   setPendingFlag(PENDING_PROFILE_PUBLISH_KEY);
-  const previous = profilePublishInflight;
-  const run = (async () => {
-    if (previous !== null) await previous.catch(() => false);
+  return enqueueProfilePublish(async () => {
+    const avatarWebp = await encodeAvatarForNakama(profile.avatar);
+    const args = buildNakamaProfilePayload(text, avatarWebp);
     try {
       await nakamaPublishProfile(args);
       clearPendingFlag(PENDING_PROFILE_PUBLISH_KEY);
@@ -159,12 +245,7 @@ export function publishLocalProfileToNakama(profile: LocalProfile): Promise<bool
       });
       return false;
     }
-  })();
-  profilePublishInflight = run;
-  void run.then(() => {
-    if (profilePublishInflight === run) profilePublishInflight = null;
   });
-  return run;
 }
 
 let backupPublishInflight = new Map<string, Promise<boolean>>();
@@ -246,6 +327,62 @@ export interface SyncLocalProfileOptions {
 }
 
 /**
+ * Profiles whose missing remote avatar already triggered a background repair
+ * publish this session. Keys are short digests, never the raw data URL, and
+ * the set is bounded so a session cannot grow memory without limit.
+ */
+const nakamaAvatarRepairAttempted = new Set<string>();
+const MAX_AVATAR_REPAIR_KEYS = 16;
+
+/** Short deterministic digest (length + sampled 32-bit×2 FNV/mix) for the guard. */
+function avatarRepairKey(authorId: string, avatar: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const step = avatar.length > 512 ? Math.floor(avatar.length / 256) : 1;
+  for (let index = 0; index < avatar.length; index += step) {
+    const code = avatar.charCodeAt(index);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b);
+  }
+  const tail = avatar.length > 0 ? avatar.charCodeAt(avatar.length - 1) : 0;
+  h1 = Math.imul(h1 ^ (tail + avatar.length), 0x01000193);
+  h2 = Math.imul(h2 ^ (tail ^ avatar.length), 0xc2b2ae35);
+  return `${authorId}|${avatar.length}|${(h1 >>> 0).toString(16)}${(h2 >>> 0).toString(16)}`;
+}
+
+/** Test-only hook: allow a fresh background repair trigger. */
+export function resetNakamaProfileRepairStateForTest(): void {
+  nakamaAvatarRepairAttempted.clear();
+}
+
+/**
+ * Re-publish only the avatar: encode first and skip the network call entirely
+ * when no valid WebP bytes are produced (never bump LWW with text only). Runs
+ * in the same publish chain as explicit saves so the two can never overtake.
+ */
+async function repairMissingRemoteAvatar(profile: LocalProfile): Promise<boolean> {
+  const text = validateProfileTextFields(profile);
+  if (text === null) return false;
+  const avatarWebp = await encodeAvatarForNakama(profile.avatar);
+  if (avatarWebp === undefined) return false;
+  return enqueueProfilePublish(async () => {
+    // A fresh local edit arrived while waiting: let that save publish instead.
+    if (hasUnpublishedLocalProfileChanges()) return false;
+    setPendingFlag(PENDING_PROFILE_PUBLISH_KEY);
+    try {
+      await nakamaPublishProfile(buildNakamaProfilePayload(text, avatarWebp));
+      clearPendingFlag(PENDING_PROFILE_PUBLISH_KEY);
+      return true;
+    } catch (error) {
+      trace('profile', 'nakama_profile_publish_failed', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  });
+}
+
+/**
  * Pull the latest remote `profile.core` and hydrate the local profile when it
  * differs. Skips real unpublished local edits (unless `ignoreDirty`), keeps
  * the local avatar when the remote blob is missing or rejected, and returns the
@@ -272,6 +409,7 @@ export async function syncLocalProfileFromNakama(
   );
   if (remote === null) return null;
 
+  const remoteBlobHash = typeof remote.blobHash === 'string' ? remote.blobHash : '';
   const remoteName = remote.displayName.trim();
   const remoteUid = normalizeProfileUsername(remote.handle.replace(/^@+/, ''));
   const name =
@@ -285,6 +423,35 @@ export async function syncLocalProfileFromNakama(
       ? await resolveNakamaAvatar(remote.blobHash)
       : '';
   const avatar = remoteAvatar.length > 0 ? remoteAvatar : current.avatar;
+
+  const boundAuthorId = activeLocalProfileAuthor();
+  const isSelfProfileSync =
+    options.authorId === undefined ||
+    options.authorId.length === 0 ||
+    (boundAuthorId !== null && options.authorId === boundAuthorId);
+  if (
+    isSelfProfileSync &&
+    remoteBlobHash.length === 0 &&
+    current.avatar.trim().toLowerCase().startsWith('data:image/')
+  ) {
+    const repairKey = avatarRepairKey(options.authorId ?? '', current.avatar);
+    if (!nakamaAvatarRepairAttempted.has(repairKey)) {
+      if (nakamaAvatarRepairAttempted.size >= MAX_AVATAR_REPAIR_KEYS) {
+        const oldest = nakamaAvatarRepairAttempted.values().next().value;
+        if (oldest !== undefined) nakamaAvatarRepairAttempted.delete(oldest);
+      }
+      nakamaAvatarRepairAttempted.add(repairKey);
+      // Publish the resolved remote text (never an older local copy) with the
+      // missing local avatar so LWW cannot roll back another device's edit.
+      void repairMissingRemoteAvatar({
+        ...current,
+        name,
+        username,
+        bio,
+        avatar: current.avatar,
+      }).catch(() => false);
+    }
+  }
   if (
     name === current.name &&
     username === current.username &&

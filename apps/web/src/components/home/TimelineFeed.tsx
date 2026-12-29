@@ -715,17 +715,20 @@ export default function TimelineFeed({
    */
   const avatarFor = useCallback(
     (post: { authorId?: string | null; avatar: string }): string => {
-      // Nakama rows already carry the latest profile's avatar (blob cache);
-      // never replace it with a stale local guess.
-      if (nakamaActive) return post.avatar;
-      if (
+      const isOwnPost =
         author !== null &&
         typeof post.authorId === 'string' &&
         post.authorId.length > 0 &&
-        post.authorId === author.authorId
-      ) {
-        return author.avatar;
+        post.authorId === author.authorId;
+      // Nakama rows already carry the latest profile's avatar (blob cache);
+      // never replace a resolved one with a stale local guess. Only an empty
+      // remote avatar (blob missing / not yet resolved) falls back to the local
+      // picture on our own rows so the card never renders an empty hexagon.
+      if (nakamaActive) {
+        if (post.avatar.length > 0) return post.avatar;
+        return isOwnPost ? author.avatar : post.avatar;
       }
+      if (isOwnPost) return author.avatar;
       return post.avatar;
     },
     [author, nakamaActive],
