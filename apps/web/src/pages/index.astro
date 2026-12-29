@@ -44,7 +44,7 @@ const dictionary = getDictionary('id');
   <div class="entei-home-shell">
     <HomeSidebar dictionary={dictionary} currentPath="/" />
     <div class="entei-home-timeline">
-      <TimelineFeed client:load />
+      <TimelineFeed client:only="react" />
     </div>
   </div>
 </BaseLayout>

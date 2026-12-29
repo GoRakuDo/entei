@@ -11,7 +11,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { renderToString } from 'react-dom/server';
-import TimelineFeed from '@/components/home/TimelineFeed';
+import TimelineFeed, {
+  resetTimelineSessionCacheForTest,
+} from '@/components/home/TimelineFeed';
 import {
   ONBOARDING_PATH,
   resolveOnboardingRedirect,
@@ -96,6 +98,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetTimelineSessionCacheForTest();
   removeTauri();
   removeAndroidUserAgent();
   vi.restoreAllMocks();
@@ -238,6 +241,47 @@ describe('TimelineFeed — first-run gate (desktop Tauri)', () => {
 
     expect(await screen.findByText('ローカル投稿')).toBeTruthy();
     expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('still redirects to onboarding when a cached Home remount finds the identity gone', async () => {
+    const postRow = {
+      id: 'local-1',
+      authorHandle: '@yosia',
+      authorName: 'Yosia',
+      authorAvatar: '/avatars/1.webp',
+      content: 'ローカル投稿',
+      createdAt: Date.now(),
+      likes: 0,
+      likedByMe: false,
+      replyCount: 0,
+      parentId: null,
+      authorId: null,
+      wireId: null,
+      commentsEnabled: true,
+    };
+    installTauri({
+      freenet_identity_status: () => EXISTS,
+      'plugin:database|db_get_timeline_posts': (args) =>
+        typeof args.parentId === 'string' ? [] : [postRow],
+      'plugin:database|db_kv_get': () => null,
+      'plugin:database|db_kv_set': () => undefined,
+      'plugin:database|db_migrate_v1': () => undefined,
+      'plugin:database|db_get_profile': () => null,
+      'plugin:database|db_get_wire_id_map': () => [],
+      'plugin:database|db_list_timeline_tombstones': () => [],
+      'plugin:database|db_list_timeline_likes': () => [],
+    });
+    const first = render(<TimelineFeed onRedirectToOnboarding={() => {}} />);
+    expect(await screen.findByText('ローカル投稿')).toBeTruthy();
+    first.unmount();
+
+    installTauri({ freenet_identity_status: () => MISSING });
+    const redirect = vi.fn();
+    const { container } = render(<TimelineFeed onRedirectToOnboarding={redirect} />);
+
+    await waitFor(() => expect(redirect).toHaveBeenCalledTimes(1));
+    expect(redirect).toHaveBeenCalledWith(ONBOARDING_PATH);
+    expect(container.querySelector('.entei-timeline-root')).toBeNull();
   });
 });
 

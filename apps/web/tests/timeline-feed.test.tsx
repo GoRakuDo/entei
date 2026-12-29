@@ -20,6 +20,7 @@ import TimelineFeed, {
   NEW_POSTS_POLL_INTERVAL_MS,
   PULL_REFRESH_MAX,
   PULL_REFRESH_THRESHOLD,
+  resetTimelineSessionCacheForTest,
   threadHistoryAction,
   timelinePostFromState,
 } from '@/components/home/TimelineFeed';
@@ -147,6 +148,7 @@ class FakeIntersectionObserver {
 }
 
 beforeEach(() => {
+  resetTimelineSessionCacheForTest();
   localStorage.clear();
   document.documentElement.lang = 'id';
   FakeIntersectionObserver.instances = [];
@@ -160,6 +162,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetTimelineSessionCacheForTest();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

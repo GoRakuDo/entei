@@ -12,7 +12,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
-import TimelineFeed from '@/components/home/TimelineFeed';
+import TimelineFeed, {
+  resetTimelineSessionCacheForTest,
+} from '@/components/home/TimelineFeed';
 import {
   setLocalProfileAvatar,
   setLocalProfileNameAndUsername,
@@ -71,6 +73,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetTimelineSessionCacheForTest();
   vi.clearAllMocks();
   localStorage.clear();
   document.documentElement.lang = '';

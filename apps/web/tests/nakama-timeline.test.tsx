@@ -14,7 +14,9 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import TimelineFeed from '@/components/home/TimelineFeed';
+import TimelineFeed, {
+  resetTimelineSessionCacheForTest,
+} from '@/components/home/TimelineFeed';
 import { OWNER_AUTHOR_ID } from '@/features/onboarding/discord-user-id';
 import { resetNakamaAvatarCacheForTest } from '@/features/nakama/entei-nakama-client';
 
@@ -105,6 +107,7 @@ function installTauri(handlers: Record<string, (args: Record<string, unknown>) =
 }
 
 beforeEach(() => {
+  resetTimelineSessionCacheForTest();
   localStorage.clear();
   localStorage.setItem('entei.profile.v1', JSON.stringify({
     schemaVersion: 1,
@@ -128,6 +131,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetTimelineSessionCacheForTest();
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   vi.clearAllMocks();
   localStorage.clear();
@@ -347,5 +351,177 @@ describe('TimelineFeed — Nakama feed (Tauri)', () => {
         'data:image/webp;base64,UklGRg==',
       );
     });
+  });
+
+  it('shows the skeleton on the very first mount until the first FeedView lands', async () => {
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => pending,
+    });
+    const { container } = render(<TimelineFeed />);
+
+    await waitFor(() =>
+      expect(container.querySelector('.entei-timeline-skeleton')).not.toBeNull(),
+    );
+    release({
+      generatedAtMs: 1000,
+      days: 14,
+      posts: [post('post-1', profile('author-b', 'Bob', '@bob'), '初回の投稿')],
+    });
+    expect(await screen.findByText('初回の投稿')).toBeTruthy();
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+  });
+
+  it('restores the cached feed on remount with no skeleton while refreshing in the background', async () => {
+    installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => ({
+        generatedAtMs: 1000,
+        days: 14,
+        posts: [post('post-1', profile('author-b', 'Bob', '@bob'), 'キャッシュ済み投稿')],
+      }),
+    });
+    const first = render(<TimelineFeed />);
+    await screen.findByText('キャッシュ済み投稿');
+    first.unmount();
+
+    // Remount (ClientRouter page swap / back from a thread) with the refresh
+    // still pending: the cached rows must paint at once, without a skeleton.
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const second = installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => pending,
+    });
+    const { container } = render(<TimelineFeed />);
+
+    expect(screen.getByText('キャッシュ済み投稿')).toBeTruthy();
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+
+    await waitFor(() =>
+      expect(second.calls).toContainEqual({
+        command: 'plugin:entei-nakama|nakama_list_timeline',
+        args: { days: 14, limit: 200 },
+      }),
+    );
+    // Still no skeleton while the background refresh is in flight.
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+
+    release({
+      generatedAtMs: 2000,
+      days: 14,
+      posts: [
+        post('post-2', profile('author-b', 'Bob', '@bob'), '裏で届いた新投稿'),
+        post('post-1', profile('author-b', 'Bob', '@bob'), 'キャッシュ済み投稿'),
+      ],
+    });
+    expect(await screen.findByText('裏で届いた新投稿')).toBeTruthy();
+    expect(screen.getByText('キャッシュ済み投稿')).toBeTruthy();
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+  });
+
+  it('drops the cached session when the identity switches to another account', async () => {
+    installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => ({
+        generatedAtMs: 1000,
+        days: 14,
+        posts: [post('post-a', profile('author-a', 'Yosia', '@yosia'), '旧アカウントの投稿')],
+      }),
+    });
+    const first = render(<TimelineFeed />);
+    await screen.findByText('旧アカウントの投稿');
+    first.unmount();
+
+    // The second mount's feed refresh stays pending so the assertion below
+    // proves the cached rows are dropped by the identity guard itself, not
+    // merely overwritten later by the new account's feed.
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const second = installTauri({
+      freenet_identity_status: () => ({ ...IDENTITY, authorId: 'author-b' }),
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => pending,
+    });
+    const { container } = render(<TimelineFeed />);
+
+    // First paint comes from the cached session (old account's row).
+    expect(screen.getByText('旧アカウントの投稿')).toBeTruthy();
+
+    // Once the identity resolves to another account, the old row is gone
+    // while the new account's feed is still unresolved.
+    await waitFor(() => {
+      expect(screen.queryByText('旧アカウントの投稿')).toBeNull();
+    });
+    await waitFor(() =>
+      expect(second.calls).toContainEqual({
+        command: 'plugin:entei-nakama|nakama_list_timeline',
+        args: { days: 14, limit: 200 },
+      }),
+    );
+    expect(screen.queryByText('旧アカウントの投稿')).toBeNull();
+    expect(container.querySelector('.entei-timeline-skeleton')).not.toBeNull();
+
+    release({
+      generatedAtMs: 2000,
+      days: 14,
+      posts: [post('post-b', profile('author-b', 'Bob', '@bob'), '新しいアカウントの投稿')],
+    });
+    expect(await screen.findByText('新しいアカウントの投稿')).toBeTruthy();
+    expect(screen.queryByText('旧アカウントの投稿')).toBeNull();
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+  });
+
+  it('keeps the cached feed when the identity probe fails transiently (status null)', async () => {
+    installTauri({
+      freenet_identity_status: () => IDENTITY,
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => ({
+        generatedAtMs: 1000,
+        days: 14,
+        posts: [post('post-1', profile('author-b', 'Bob', '@bob'), 'キャッシュ維持の投稿')],
+      }),
+    });
+    const first = render(<TimelineFeed />);
+    await screen.findByText('キャッシュ維持の投稿');
+    first.unmount();
+
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const second = installTauri({
+      freenet_identity_status: () => {
+        throw new Error('ipc down');
+      },
+      'plugin:entei-nakama|nakama_get_profile': () => null,
+      'plugin:entei-nakama|nakama_list_timeline': () => pending,
+    });
+    const { container } = render(<TimelineFeed />);
+
+    // The mount effect settled past the failed identity probe (the refresh is
+    // in flight) and the cached row must still be painted: a transient IPC
+    // failure never drops the session.
+    await waitFor(() =>
+      expect(second.calls).toContainEqual({
+        command: 'plugin:entei-nakama|nakama_list_timeline',
+        args: { days: 14, limit: 200 },
+      }),
+    );
+    expect(screen.getByText('キャッシュ維持の投稿')).toBeTruthy();
+    expect(container.querySelector('.entei-timeline-skeleton')).toBeNull();
+    release({ generatedAtMs: 2000, days: 14, posts: [] });
   });
 });

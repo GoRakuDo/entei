@@ -116,10 +116,14 @@ import {
   type TimelineState,
 } from '@/features/timeline/timeline-store';
 import { utf8Length } from '@/features/timeline/freenet-limits';
-import { fetchFreenetIdentityStatus } from '@/features/timeline/freenet-identity';
+import {
+  fetchFreenetIdentityStatus,
+  identityRuntimeAvailable,
+} from '@/features/timeline/freenet-identity';
 import {
   ONBOARDING_PATH,
   resolveOnboardingRedirect,
+  shouldRedirectToOnboarding,
 } from '@/features/onboarding/first-run';
 import { OWNER_AUTHOR_ID } from '@/features/onboarding/discord-user-id';
 import {
@@ -349,6 +353,39 @@ function defaultOnboardingRedirect(path: string): void {
   window.location.replace(path);
 }
 
+/**
+ * Last painted feed session, kept in module memory so a remount can paint it
+ * at once.
+ *
+ * Astro's `<ClientRouter />` re-swaps the Home page on every `popstate` —
+ * closing a post thread (`history.back()`), or coming back from settings or
+ * profile — which remounts this island. Without a snapshot the fresh state
+ * starts empty and the already-loaded feed flashes the skeleton for ~1s.
+ *
+ * Browser-only: on the server (`typeof window === 'undefined'`) the cache is
+ * never read or written, so the prerendered HTML and the first hydration stay
+ * byte-identical and the very first launch still shows the skeleton.
+ */
+interface TimelineSessionSnapshot {
+  posts: TimelinePost[];
+  comments: TimelineComment[];
+  likedIds: string[];
+  nakamaActive: boolean;
+  nakamaLikeCounts: Record<string, number>;
+  nakamaFeed: NakamaFeedView | null;
+  author: LocalAuthor | null;
+  authorId: string | undefined;
+  onboardingPassed: boolean;
+  now: number;
+}
+
+let timelineSessionCache: TimelineSessionSnapshot | null = null;
+
+/** Drop the cached session (account switch / test isolation). */
+export function resetTimelineSessionCacheForTest(): void {
+  timelineSessionCache = null;
+}
+
 export interface TimelineFeedProps {
   /** Redirect hook (defaults to `location.replace`); tests inject a spy. */
   onRedirectToOnboarding?: (path: string) => void;
@@ -357,23 +394,40 @@ export interface TimelineFeedProps {
 export default function TimelineFeed({
   onRedirectToOnboarding = defaultOnboardingRedirect,
 }: TimelineFeedProps = {}) {
+  // Snapshot of the previous mount's painted feed, captured once per mount.
+  // `null` on SSR and on the very first launch, so the skeleton still shows
+  // only when no data has ever been loaded.
+  const [restoredSession] = useState<TimelineSessionSnapshot | null>(() =>
+    typeof window === 'undefined' ? null : timelineSessionCache,
+  );
   // First-run gate: desktop Tauri with no identity cannot stay on Home.
-  const [onboardingGate, setOnboardingGate] =
-    useState<OnboardingGate>(INITIAL_ONBOARDING_GATE);
+  const [onboardingGate, setOnboardingGate] = useState<OnboardingGate>(() =>
+    restoredSession !== null && restoredSession.onboardingPassed
+      ? 'show'
+      : INITIAL_ONBOARDING_GATE,
+  );
   // The Home page is prerendered, so the initial locale must match the server
   // HTML. The mount effect below adopts the stored locale.
   const [locale, setLocale] = useState<Locale>('id');
-  const [author, setAuthor] = useState<LocalAuthor | null>(null);
-  const [localPosts, setLocalPosts] = useState<TimelinePost[]>([]);
+  const [author, setAuthor] = useState<LocalAuthor | null>(
+    () => restoredSession?.author ?? null,
+  );
+  const [localPosts, setLocalPosts] = useState<TimelinePost[]>(
+    () => restoredSession?.posts ?? [],
+  );
   // Ids this device deleted (posts and replies). Tombstones hide the row
   // immediately and survive a reload.
   const [deletedIds, setDeletedIds] = useState<string[]>(() =>
     readDeletedTimelineIds(),
   );
   const deletedIdsRef = useRef<string[]>(deletedIds);
-  const [likedIds, setLikedIds] = useState<string[]>([]);
-  const likedIdsRef = useRef<string[]>([]);
-  const [comments, setComments] = useState<TimelineComment[]>([]);
+  const [likedIds, setLikedIds] = useState<string[]>(
+    () => restoredSession?.likedIds ?? [],
+  );
+  const likedIdsRef = useRef<string[]>(restoredSession?.likedIds ?? []);
+  const [comments, setComments] = useState<TimelineComment[]>(
+    () => restoredSession?.comments ?? [],
+  );
   // Post detail view: `null` is the feed, an id is that post's thread.
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
@@ -381,19 +435,30 @@ export default function TimelineFeed({
   // Per-post comment opt-in while composing. Default OFF and never persisted:
   // the toggle resets to OFF after the post is sent.
   const [commentsOptIn, setCommentsOptIn] = useState(false);
-  const [now, setNow] = useState<number | null>(null);
+  const [now, setNow] = useState<number | null>(
+    () => restoredSession?.now ?? null,
+  );
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_POSTS);
   const [pullDistance, setPullDistance] = useState(0);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
-  // First-load gate (skeleton): the local store read is still in flight.
-  const [localLoaded, setLocalLoaded] = useState(false);
+  // First-load gate (skeleton): a restored session already has its rows, so it
+  // paints immediately instead of flashing the skeleton.
+  const [localLoaded, setLocalLoaded] = useState<boolean>(
+    () => restoredSession !== null,
+  );
   const [localLoadFailed, setLocalLoadFailed] = useState(false);
   // Nakama P2P state (Tauri only; the plain browser never flips this on).
-  const [nakamaActive, setNakamaActive] = useState(false);
-  const [nakamaLikeCounts, setNakamaLikeCounts] = useState<Record<string, number>>({});
-  const nakamaActiveRef = useRef(false);
-  const nakamaFeedRef = useRef<NakamaFeedView | null>(null);
+  const [nakamaActive, setNakamaActive] = useState<boolean>(
+    () => restoredSession?.nakamaActive ?? false,
+  );
+  const [nakamaLikeCounts, setNakamaLikeCounts] = useState<Record<string, number>>(
+    () => restoredSession?.nakamaLikeCounts ?? {},
+  );
+  const nakamaActiveRef = useRef(restoredSession?.nakamaActive ?? false);
+  const nakamaFeedRef = useRef<NakamaFeedView | null>(
+    restoredSession?.nakamaFeed ?? null,
+  );
   const nakamaRequestSeqRef = useRef(0);
   const nakamaRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // First load in progress: the local store read has not settled yet.
@@ -409,10 +474,22 @@ export default function TimelineFeed({
   // made while the pill was waiting is never dropped.
   const pendingSnapshotRef = useRef<TimelinePost[] | null>(null);
   const pendingLikesRef = useRef<string[]>([]);
-  const localPostsRef = useRef<TimelinePost[]>([]);
-  const commentsRef = useRef<TimelineComment[]>([]);
+  const localPostsRef = useRef<TimelinePost[]>(
+    restoredSession?.posts ?? [],
+  );
+  const commentsRef = useRef<TimelineComment[]>(
+    restoredSession?.comments ?? [],
+  );
   // Identity id, readable after awaits.
-  const authorIdRef = useRef<string | undefined>(author?.authorId);
+  const authorIdRef = useRef<string | undefined>(
+    restoredSession?.authorId ?? author?.authorId,
+  );
+  // The onboarding redirect hook, readable from the long-lived mount effect
+  // without making that effect re-run when a parent passes a new closure.
+  const onRedirectRef = useRef(onRedirectToOnboarding);
+  useEffect(() => {
+    onRedirectRef.current = onRedirectToOnboarding;
+  }, [onRedirectToOnboarding]);
   // Touch tracking lives in refs: the native listeners must see the current
   // values without being re-bound on every pointer move.
   const pullStartYRef = useRef<number | null>(null);
@@ -570,6 +647,42 @@ export default function TimelineFeed({
       const status = await fetchFreenetIdentityStatus();
       if (cancelled) return;
       const authorId = status?.authorId ?? undefined;
+      // Restored-session guard: a cached mount skips the onboarding probe
+      // effect, so re-check the identity here. A missing/locked identity still
+      // redirects before Home stays painted; a different account discards the
+      // cache so no rows from the old account can linger.
+      if (restoredSession !== null) {
+        if (
+          restoredSession.onboardingPassed &&
+          shouldRedirectToOnboarding({
+            runtimeAvailable: identityRuntimeAvailable(),
+            status,
+          })
+        ) {
+          setOnboardingGate('redirecting');
+          timelineSessionCache = null;
+          trace('home', 'onboarding_redirect', {});
+          onRedirectRef.current(ONBOARDING_PATH);
+          return;
+        }
+        // A transient IPC failure (`status === null`) must never drop the
+        // cached session: only a CONFIRMED different identity discards it.
+        if (status !== null && restoredSession.authorId !== authorId) {
+          timelineSessionCache = null;
+          authorIdRef.current = authorId;
+          localPostsRef.current = [];
+          commentsRef.current = [];
+          likedIdsRef.current = [];
+          nakamaActiveRef.current = false;
+          nakamaFeedRef.current = null;
+          setLocalPosts([]);
+          setComments([]);
+          setLikedIds([]);
+          setNakamaActive(false);
+          setNakamaLikeCounts({});
+          setLocalLoaded(false);
+        }
+      }
       if (authorId !== undefined) {
         bindLocalProfileAuthor(authorId);
         authorIdRef.current = authorId;
@@ -708,6 +821,40 @@ export default function TimelineFeed({
   useEffect(() => {
     likedIdsRef.current = likedIds;
   }, [likedIds]);
+  // Mirror every painted state change into the cross-remount snapshot so the
+  // next mount (ClientRouter page swap / back from a thread) has the latest
+  // feed ready before its first paint.
+  useEffect(() => {
+    if (
+      !localLoaded ||
+      typeof window === 'undefined' ||
+      onboardingGate === 'redirecting'
+    ) {
+      return;
+    }
+    timelineSessionCache = {
+      posts: localPosts,
+      comments,
+      likedIds,
+      nakamaActive,
+      nakamaLikeCounts,
+      nakamaFeed: nakamaFeedRef.current,
+      author,
+      authorId: author?.authorId ?? authorIdRef.current,
+      onboardingPassed: onboardingGate === 'show',
+      now: now ?? Date.now(),
+    };
+  }, [
+    localLoaded,
+    localPosts,
+    comments,
+    likedIds,
+    nakamaActive,
+    nakamaLikeCounts,
+    author,
+    onboardingGate,
+    now,
+  ]);
 
   /**
    * The picture to show for one post: our own rows follow the LOCAL picture so
