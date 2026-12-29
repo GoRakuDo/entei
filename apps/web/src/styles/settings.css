@@ -2894,20 +2894,64 @@
     border-radius: 0;
   }
 
-  /* On a phone the dock gains a gradient band that fades the scrolling
+  /* On a phone the dock gains a tall gradient band that fades the scrolling
      content out above it (the reference `[ Tutup ]` pill over the "Grad
-     Layer") and respects the bottom safe area. */
+     Layer") and respects the bottom safe area. The opaque stop sits behind
+     the pill so its label stays legible; the fade reaches high above it. */
   .entei-player-settings-dialog .entei-dialog-close-dock {
-    padding: var(--entei-space-48) var(--entei-gutter)
+    padding: var(--entei-space-96) var(--entei-gutter)
       calc(var(--entei-safe-bottom) + var(--entei-space-16));
-    background: linear-gradient(to top, var(--entei-surface) 0%, transparent 100%);
+    background: linear-gradient(
+      to top,
+      var(--entei-surface) 0%,
+      var(--entei-surface) 42%,
+      color-mix(in oklch, var(--entei-surface) 60%, transparent) 72%,
+      transparent 100%
+    );
   }
 
-  /* The dock overlays the bottom of the pane: pad the scrollable content so
-     the last row can still be scrolled clear of the pill. */
+  /* Mobile close pill stretches edge-to-edge between the gutter insets;
+     colour, type, surface fill, border and touch height stay untouched. */
+  .entei-player-settings-dialog
+    .entei-dialog-close-dock
+    .entei-dialog-close--labelled {
+    width: 100%;
+    justify-content: center;
+  }
+
+  /* Embedded shell fills the bounded dialog: the shell and its panes own the
+     scrollport (the dialog clips with `overflow: hidden`). Without the
+     `min-height: 0` + `overflow-y: auto` chain the menu / detail panes grew
+     past the dialog and were clipped with no way to scroll. */
+  .entei-settings-shell--embedded {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .entei-settings-shell--embedded .entei-settings-mobile-header {
+    flex: 0 0 auto;
+  }
+
+  .entei-settings-shell--embedded .entei-settings-nav,
+  .entei-settings-shell--embedded .entei-settings-content {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* The dock overlays the bottom of the pane: pad both scrollable panes so
+     the last row (menu or detail) can still be scrolled clear of the tall
+     gradient band and the pill. */
+  .entei-settings-shell--embedded .entei-settings-nav,
   .entei-settings-shell--embedded .entei-settings-content {
     padding-bottom: calc(
-      var(--entei-space-48) + var(--entei-touch-min) +
+      var(--entei-space-96) + var(--entei-touch-min) +
         var(--entei-safe-bottom) + var(--entei-space-16)
     );
   }
