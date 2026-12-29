@@ -76,10 +76,27 @@ const OWNER_DISCORD_IDENTITY = {
 /** Fake Tauri runtime: records every command the page invokes. */
 function installTauri(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const defaults: Record<string, (args: Record<string, unknown>) => unknown> = {
+    'plugin:entei-nakama|nakama_sync_now': () => [
+      {
+        peerId: 'peer-1',
+        masterControlVersion: 0,
+        casesReceived: 0,
+        bindersReceived: 0,
+        filesReceived: 0,
+        blobsReceived: 0,
+        casesSent: 0,
+        bindersSent: 0,
+        filesSent: 0,
+        blobsSent: 0,
+      },
+    ],
+    'plugin:entei-nakama|nakama_backup_fetch': () => null,
+  };
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     const payload = args ?? {};
     calls.push({ command, args: payload });
-    const handler = handlers[command];
+    const handler = handlers[command] ?? defaults[command];
     if (!handler) throw new Error(`unexpected command ${command}`);
     return handler(payload);
   });

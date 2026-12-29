@@ -507,10 +507,11 @@ export const id: Dictionary = {
     comboboxLabel: 'Pilih bahasa',
   },
   freenetShare: {
-    title: 'Berbagi Freenet',
-    sizeLabel: 'Ukuran berbagi Freenet',
+    title: 'Berbagi Nakama',
+    sizeLabel: 'Ukuran berbagi Nakama',
     sizeDescription:
-      'Persentase ruang penyimpanan kosong yang dibagikan ke jaringan P2P. Minimal 0,1%, bawaan 0,25%.',
+      'Persentase ruang penyimpanan kosong yang dibagikan ke jaringan P2P Nakama. Minimal 0,1%, bawaan 0,25%.',
+    statusLine: 'Nakama P2P: {peers} peer · {storage} terpakai',
   },
   playerPage: {
     title: 'Player — Tahap berikutnya',

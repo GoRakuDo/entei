@@ -25,11 +25,33 @@ import {
   readFreenetSharePct,
   writeFreenetSharePct,
 } from '@/features/settings/freenet-share-prefs';
+import {
+  nakamaStatus,
+  type NakamaStatus,
+} from '@/features/nakama/entei-nakama-client';
 
 export interface FreenetShareCopy {
   title: string;
   sizeLabel: string;
   sizeDescription: string;
+  statusLine: string;
+}
+
+/** Compact byte label for the Nakama storage line (no new design tokens). */
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const text =
+    unitIndex === 0
+      ? String(Math.round(value))
+      : value.toFixed(1).replace(/\.0$/, '');
+  return `${text} ${units[unitIndex]}`;
 }
 
 export function FreenetShareCard({ dict }: { dict: FreenetShareCopy }) {
@@ -37,12 +59,24 @@ export function FreenetShareCard({ dict }: { dict: FreenetShareCopy }) {
   const hintId = `${inputId}-hint`;
   const [value, setValue] = useState<number>(FREENET_SHARE_PCT_DEFAULT);
   const [draft, setDraft] = useState<string>(String(FREENET_SHARE_PCT_DEFAULT));
+  const [status, setStatus] = useState<NakamaStatus | null>(null);
 
   /* Seed the persisted value on mount (web cache / desktop DB-seeded cache). */
   useEffect(() => {
     const saved = readFreenetSharePct();
     setValue(saved);
     setDraft(String(saved));
+  }, []);
+
+  /* Live Nakama summary (connected peers + storage in use). Null in browser. */
+  useEffect(() => {
+    let active = true;
+    void nakamaStatus().then((next) => {
+      if (active && next !== null) setStatus(next);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   /**
@@ -114,6 +148,14 @@ export function FreenetShareCard({ dict }: { dict: FreenetShareCopy }) {
           />
         </div>
       </div>
+
+      {status !== null && (
+        <p className="entei-module-field-description" data-testid="freenet-share-nakama-status">
+          {dict.statusLine
+            .replace('{peers}', String(status.knownPeerCount))
+            .replace('{storage}', formatStorageBytes(status.storageUsageBytes))}
+        </p>
+      )}
     </section>
   );
 }

@@ -505,10 +505,11 @@ export const ja: Dictionary = {
     comboboxLabel: '言語を選択',
   },
   freenetShare: {
-    title: 'Freenet 共有',
-    sizeLabel: 'Freenet 共有サイズ',
+    title: 'Nakama 共有',
+    sizeLabel: 'Nakama 共有サイズ',
     sizeDescription:
-      'ストレージの空き容量のうち P2P ネットワークと共有する割合（%）。最小 0.1%、デフォルト 0.25%。',
+      'ストレージの空き容量のうち Nakama P2P ネットワークと共有する割合（%）。最小 0.1%、デフォルト 0.25%。',
+    statusLine: 'Nakama P2P: {peers} ピア · {storage} 使用中',
   },
   playerPage: {
     title: 'Player — 次のPhase',

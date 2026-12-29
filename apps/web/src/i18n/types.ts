@@ -584,6 +584,7 @@ export interface Dictionary {
     title: string;
     sizeLabel: string;
     sizeDescription: string;
+    statusLine: string;
   };
   playerPage: {
     title: string;

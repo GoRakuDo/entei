@@ -44,14 +44,21 @@ import {
   createFreenetIdentity,
   fetchFreenetIdentityStatus,
   identityRuntimeAvailable,
+  importFreenetIdentityBackup,
   unlockFreenetIdentity,
 } from '@/features/timeline/freenet-identity';
 import {
   bindDiscordUserIdToAuthor,
+  discordIdIsCanonical,
   isOwnerDiscordUserId,
   readDiscordUserId,
   resolveDiscordBindingForSignIn,
 } from '@/features/onboarding/discord-user-id';
+import { nakamaBackupFetch, nakamaSyncNow, type NakamaBackupFetchResult } from '@/features/nakama/entei-nakama-client';
+import {
+  beginOnboardingNakamaPublish,
+  syncLocalProfileFromNakama,
+} from '@/features/nakama/nakama-profile-sync';
 import {
   bindLocalProfileAuthor,
   canonicalizeHandle,
@@ -75,7 +82,12 @@ import {
 } from '@/features/onboarding/dictionary-autodownload';
 import '@styles/onboarding.css';
 
-type Step = 'welcome' | 'account' | 'restore' | 'dictionary';
+type Step = 'welcome' | 'account' | 'restore' | 'dictionary' | 'backup-failed';
+
+/** Delay before the Discord pill is swapped for the processing indicator while
+ * the fresh-device backup probe runs. A probe that settles faster than this
+ * never shows the indicator (no flash). */
+const BACKUP_PROBE_INDICATOR_DELAY_MS = 1000;
 
 const MIN_PASSWORD_LENGTH = 8;
 const BRAND_NAME = 'ENTEI';
@@ -202,8 +214,30 @@ export function OnboardingApp({
    * local profile on account creation.
    */
   const [discordAvatarPath, setDiscordAvatarPath] = useState('');
+  /**
+   * Encrypted identity backup found on the network for the signed-in Discord
+   * account (fresh device). Its presence routes the password step through
+   * `freenet_identity_import_backup` instead of a local unlock.
+   */
+  const [pendingBackupBlob, setPendingBackupBlob] = useState<string | null>(null);
   /** True while the native OAuth flow is open — the pill is disabled, not hidden. */
   const [discordPending, setDiscordPending] = useState(false);
+  /**
+   * Only after one second of post-sign-in backup probe does the Discord pill
+   * get swapped for the processing indicator (fast paths never flash it).
+   */
+  const [accountProcessing, setAccountProcessing] = useState(false);
+  /** True while a retry of the failed backup probe is in flight. */
+  const [backupRetrying, setBackupRetrying] = useState(false);
+  /** Discord profile kept for the retry / continue-without-backup actions. */
+  const pendingProfileRef = useRef<DiscordIdentity | null>(null);
+  /** Bumped per fresh-device backup probe so a stale answer never owns the step. */
+  const backupProbeRef = useRef(0);
+  /**
+   * Set when the reader explicitly continues without a backup: this session
+   * must not publish a new backup over a possibly existing (unverified) slot.
+   */
+  const skipBackupPublishRef = useRef(false);
   /**
    * Double-start guard for the sign-in. A ref (not the state above): the state
    * update is asynchronous, so two clicks landing in the same tick would both
@@ -318,6 +352,22 @@ export function OnboardingApp({
   };
 
   /**
+   * Look up the Discord-keyed identity backup: one sync pass first so a fresh
+   * device pulls the latest backup from kasou/peers, then the local lookup.
+   * A failed / zero-peer sync with no local backup is a three-way `error` — it
+   * is NEVER misread as `none` (which would mint a second account).
+   */
+  const probeDiscordBackup = async (discordId: string): Promise<NakamaBackupFetchResult> => {
+    const syncReports = await nakamaSyncNow();
+    const backup = await nakamaBackupFetch({ discordId });
+    if (backup.status !== 'none') return backup;
+    if (syncReports.length === 0) {
+      return { status: 'error', reason: 'no-peers-reached' };
+    }
+    return backup;
+  };
+
+  /**
    * Enter the step that matches the local identity state: an existing identity
    * asks for the password (restore / "Welcome back"), a missing one creates a
    * new account. The signed-in Discord profile seeds both variants so the
@@ -370,6 +420,7 @@ export function OnboardingApp({
     profile: DiscordIdentity | null,
   ): Promise<'ok' | 'mismatch'> => {
     const status = await fetchFreenetIdentityStatus();
+    let resolvedDiscordId: string | null = null;
     if (profile !== null) {
       const resolution = resolveDiscordBindingForSignIn(
         profile.id,
@@ -379,15 +430,100 @@ export function OnboardingApp({
         trace('identity', 'discord_binding_mismatch', {});
         return 'mismatch';
       }
+      resolvedDiscordId = resolution.discordId;
       if (resolution.authorId !== null) bindLocalProfileAuthor(resolution.authorId);
     }
     if (status?.exists) {
       if (status.authorId !== null) bindLocalProfileAuthor(status.authorId);
+      pendingProfileRef.current = null;
+      setPendingBackupBlob(null);
       enterAccountStep(profile, 'restore');
       return 'ok';
     }
+    // Fresh device: sync once and look up the Discord-keyed encrypted identity
+    // backup so the same account can be restored with the password on another
+    // device. A failed probe must never silently fall into new-account creation.
+    if (
+      profile !== null &&
+      isTauri() &&
+      identityRuntimeAvailable() &&
+      resolvedDiscordId !== null &&
+      discordIdIsCanonical(resolvedDiscordId)
+    ) {
+      setAccountProcessing(false);
+      const token = ++backupProbeRef.current;
+      let indicatorTimer: ReturnType<typeof setTimeout> | null = null;
+      indicatorTimer = setTimeout(() => {
+        if (token !== backupProbeRef.current) return;
+        setAccountProcessing(true);
+      }, BACKUP_PROBE_INDICATOR_DELAY_MS);
+      try {
+        const probe = await probeDiscordBackup(resolvedDiscordId);
+        if (token !== backupProbeRef.current) return 'ok';
+        if (indicatorTimer !== null) clearTimeout(indicatorTimer);
+        setAccountProcessing(false);
+        if (finishedRef.current || identityPendingRef.current) return 'ok';
+        if (probe.status === 'found') {
+          if (probe.backup.encryptedBlobB64.length === 0) {
+            pendingProfileRef.current = profile;
+            clearErrors();
+            setPendingBackupBlob(null);
+            setMode('new');
+            setStep('backup-failed');
+            trace('identity', 'nakama_backup_probe_failed', { reason: 'empty-backup' });
+            return 'ok';
+          }
+          trace('identity', 'nakama_backup_found', { version: probe.backup.version });
+          pendingProfileRef.current = null;
+          setPendingBackupBlob(probe.backup.encryptedBlobB64);
+          enterAccountStep(profile, 'restore');
+          return 'ok';
+        }
+        if (probe.status === 'error') {
+          pendingProfileRef.current = profile;
+          clearErrors();
+          setPendingBackupBlob(null);
+          setMode('new');
+          setStep('backup-failed');
+          trace('identity', 'nakama_backup_probe_failed', { reason: probe.reason });
+          return 'ok';
+        }
+        pendingProfileRef.current = null;
+        setPendingBackupBlob(null);
+        enterAccountStep(profile, 'new');
+        return 'ok';
+      } finally {
+        if (indicatorTimer !== null) clearTimeout(indicatorTimer);
+      }
+    }
+    pendingProfileRef.current = null;
+    setPendingBackupBlob(null);
     enterAccountStep(profile, 'new');
     return 'ok';
+  };
+
+  /** Re-run the backup probe after a transient failure (same Discord profile). */
+  const retryBackupProbe = () => {
+    if (discordSignInRef.current) return;
+    discordSignInRef.current = true;
+    setBackupRetrying(true);
+    void enterByIdentityStatus(pendingProfileRef.current)
+      .catch(() => {})
+      .finally(() => {
+        discordSignInRef.current = false;
+        setBackupRetrying(false);
+        setAccountProcessing(false);
+      });
+  };
+
+  /** Explicitly choose the new-account form without a backup lookup. */
+  const continueWithoutBackup = () => {
+    if (discordSignInRef.current) return;
+    const profile = pendingProfileRef.current;
+    pendingProfileRef.current = null;
+    setPendingBackupBlob(null);
+    skipBackupPublishRef.current = true;
+    enterAccountStep(profile, 'new');
   };
 
   /**
@@ -463,14 +599,40 @@ export function OnboardingApp({
             return;
           }
           await persistDiscordAvatar();
+          // Non-blocking: publish profile + encrypted identity backup keyed by
+          // Discord id; failures stay queued for the Home retry pass.
+          if (isTauri()) {
+            const discordId =
+              (resolvedAuthorId !== null
+                ? readDiscordUserId(resolvedAuthorId)
+                : null) ?? readDiscordUserId();
+            // Explicit "continue without backup" must never overwrite a
+            // possibly existing backup slot for that Discord account.
+            beginOnboardingNakamaPublish(
+              skipBackupPublishRef.current ? null : discordId,
+            );
+          }
         } else {
           await options.prepareProfile?.();
-          const unlocked = await unlockFreenetIdentity(password);
+          const unlocked =
+            pendingBackupBlob !== null
+              ? await importFreenetIdentityBackup(pendingBackupBlob, password)
+              : await unlockFreenetIdentity(password);
           resolvedAuthorId = unlocked.authorId;
           if (resolvedAuthorId !== null) {
             bindLocalProfileAuthor(resolvedAuthorId);
             bindDiscordUserIdToAuthor(resolvedAuthorId);
           }
+          // Restore flow: fetch the latest name / @uid / avatar right away.
+          try {
+            await syncLocalProfileFromNakama({
+              ...(resolvedAuthorId !== null ? { authorId: resolvedAuthorId } : {}),
+              ignoreDirty: pendingBackupBlob !== null,
+            });
+          } catch {
+            // Fail-soft: the identity itself is already restored.
+          }
+          if (pendingBackupBlob !== null) setPendingBackupBlob(null);
         }
         clearErrors();
         finishOnboarding();
@@ -653,6 +815,7 @@ export function OnboardingApp({
       try {
         const profile = parseDiscordIdentity(await tracedInvoke('discord_oauth_start'));
         if (profile === null) throw new Error('discord_oauth_start returned no identity');
+        setAccountProcessing(false);
         const result = await enterByIdentityStatus(profile);
         if (result === 'mismatch') {
           toast.error(t.discordAccountMismatch, {
@@ -669,6 +832,7 @@ export function OnboardingApp({
           icon: <CircleAlert aria-hidden="true" />,
         });
       } finally {
+        setAccountProcessing(false);
         discordSignInRef.current = false;
         setDiscordPending(false);
       }
@@ -724,20 +888,33 @@ export function OnboardingApp({
             </div>
 
             <div className="entei-onboarding-welcome-body">
-              <button
-                type="button"
-                className="entei-onboarding-discord"
-                data-testid="onboarding-discord-button"
-                disabled={discordPending}
-                aria-busy={discordPending}
-                onClick={startDiscordSignIn}
-              >
-                <span className="entei-onboarding-discord-text">
-                  {discordPending ? t.discordSignInWaiting : t.discordSignIn}
-                </span>
-                <DiscordIcon />
-                <span className="entei-onboarding-discord-brand">Discord</span>
-              </button>
+              {accountProcessing ? (
+                <div
+                  className="entei-onboarding-discord entei-onboarding-discord-processing"
+                  data-testid="onboarding-account-processing"
+                  role="status"
+                  aria-live="polite"
+                  aria-busy="true"
+                >
+                  <span className="entei-onboarding-spinner" aria-hidden="true" />
+                  <span className="entei-onboarding-discord-text">{t.accountProcessing}</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="entei-onboarding-discord"
+                  data-testid="onboarding-discord-button"
+                  disabled={discordPending}
+                  aria-busy={discordPending}
+                  onClick={startDiscordSignIn}
+                >
+                  <span className="entei-onboarding-discord-text">
+                    {discordPending ? t.discordSignInWaiting : t.discordSignIn}
+                  </span>
+                  <DiscordIcon />
+                  <span className="entei-onboarding-discord-brand">Discord</span>
+                </button>
+              )}
               <p className="entei-onboarding-terms">{t.discordTerms}</p>
             </div>
           </section>
@@ -866,6 +1043,45 @@ export function OnboardingApp({
                 {t.continueLabel}
               </button>
             </form>
+          </section>
+        )}
+
+        {step === 'backup-failed' && (
+          <section
+            key="backup-failed"
+            className="entei-onboarding-section entei-onboarding-form-step"
+            data-testid="onboarding-step-backup-failed"
+          >
+            <div className="entei-onboarding-form">
+              <p className="entei-onboarding-terms" role="alert">
+                {t.backupCheckFailed}
+              </p>
+              <button
+                type="button"
+                className="entei-onboarding-submit"
+                data-testid="onboarding-backup-retry"
+                disabled={backupRetrying}
+                aria-busy={backupRetrying}
+                onClick={retryBackupProbe}
+              >
+                {backupRetrying ? t.backupRetrying : t.backupRetry}
+              </button>
+              <button
+                type="button"
+                className="entei-onboarding-outline-button"
+                data-testid="onboarding-backup-continue"
+                disabled={backupRetrying}
+                onClick={continueWithoutBackup}
+              >
+                {t.backupContinueWithout}
+              </button>
+              <p
+                className="entei-onboarding-terms"
+                data-testid="onboarding-backup-continue-warning"
+              >
+                {t.backupContinueWarning}
+              </p>
+            </div>
           </section>
         )}
 

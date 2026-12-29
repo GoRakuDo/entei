@@ -127,6 +127,26 @@ import {
   postDisplay,
   type ProfileDisplay,
 } from '@/features/timeline/profile-display';
+import {
+  listenNakamaMasterDrop,
+  listenNakamaUpdated,
+  nakamaListTimeline,
+  nakamaMasterDrop,
+  nakamaPublishComment,
+  nakamaPublishPost,
+  nakamaSyncNow,
+  nakamaToggleLike,
+  prefetchNakamaAvatars,
+  type FeedView as NakamaFeedView,
+} from '@/features/nakama/entei-nakama-client';
+import {
+  mapNakamaFeed,
+  timelinePostFromPublished,
+} from '@/features/nakama/nakama-feed-mapping';
+import {
+  retryPendingNakamaPublishes,
+  syncLocalProfileFromNakama,
+} from '@/features/nakama/nakama-profile-sync';
 
 /** Posts rendered before the user scrolls (the feed grows from here). */
 export const INITIAL_VISIBLE_POSTS = 5;
@@ -369,6 +389,13 @@ export default function TimelineFeed({
   // First-load gate (skeleton): the local store read is still in flight.
   const [localLoaded, setLocalLoaded] = useState(false);
   const [localLoadFailed, setLocalLoadFailed] = useState(false);
+  // Nakama P2P state (Tauri only; the plain browser never flips this on).
+  const [nakamaActive, setNakamaActive] = useState(false);
+  const [nakamaLikeCounts, setNakamaLikeCounts] = useState<Record<string, number>>({});
+  const nakamaActiveRef = useRef(false);
+  const nakamaFeedRef = useRef<NakamaFeedView | null>(null);
+  const nakamaRequestSeqRef = useRef(0);
+  const nakamaRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // First load in progress: the local store read has not settled yet.
   const firstLoadPending = !localLoaded;
 
@@ -411,6 +438,81 @@ export default function TimelineFeed({
     setVisibleCount(INITIAL_VISIBLE_POSTS);
     return result.state;
   }, []);
+
+  /** Map one resolved Nakama feed into the existing timeline state shapes. */
+  // SOURCE OF TRUTH (Tauri/Nakama): `nakama.db` via the plugin is the ONLY
+  // timeline source of truth. The old local `entei.db` timeline store is a
+  // browser-only fallback (never a second source of truth); a failed Nakama
+  // read keeps the current Nakama view and never merges local rows back in.
+  const applyNakamaFeed = useCallback((feed: NakamaFeedView) => {
+    const mapped = mapNakamaFeed(feed);
+    setLocalPosts(mapped.posts);
+    setComments(mapped.comments);
+    setLikedIds(mapped.likedIds);
+    likedIdsRef.current = mapped.likedIds;
+    setNakamaLikeCounts(mapped.likeCounts);
+    setLocalLoadFailed(false);
+    setNow(Date.now());
+    return mapped;
+  }, []);
+
+  /**
+   * Reload the Nakama feed (Tauri only). Returns true when a FeedView arrived;
+   * a failed request keeps the current view and reports false so callers can
+   * keep the local fallback untouched.
+   */
+  const refreshFromNakamaFeed = useCallback(async (): Promise<boolean> => {
+    if (!isTauri()) return false;
+    const seq = ++nakamaRequestSeqRef.current;
+    const feed = await nakamaListTimeline({ days: 14, limit: 200 });
+    if (feed === null) {
+      trace('home', 'nakama_timeline_load_failed', {});
+      return false;
+    }
+    if (seq !== nakamaRequestSeqRef.current) return true;
+    nakamaActiveRef.current = true;
+    setNakamaActive(true);
+    nakamaFeedRef.current = feed;
+    const mapped = applyNakamaFeed(feed);
+    void prefetchNakamaAvatars(mapped.avatarHashes).then((updated) => {
+      if (!updated || nakamaFeedRef.current !== feed) return;
+      applyNakamaFeed(feed);
+    });
+    return true;
+  }, [applyNakamaFeed]);
+
+  /** Debounced realtime refresh for `entei-nakama:updated` / `master-drop`. */
+  const scheduleNakamaRefresh = useCallback(() => {
+    if (nakamaRefreshTimerRef.current !== null) {
+      clearTimeout(nakamaRefreshTimerRef.current);
+    }
+    nakamaRefreshTimerRef.current = setTimeout(() => {
+      nakamaRefreshTimerRef.current = null;
+      void refreshFromNakamaFeed().then((ok) => {
+        if (ok) setLocalLoaded(true);
+      });
+    }, 250);
+  }, [refreshFromNakamaFeed]);
+
+  useEffect(() => {
+    nakamaActiveRef.current = nakamaActive;
+  }, [nakamaActive]);
+
+  // Realtime Nakama events (Tauri only): both update events and Owner
+  // master-drop orders reload the feed after a short debounce.
+  useEffect(() => {
+    if (!isTauri()) return;
+    const offUpdated = listenNakamaUpdated(() => scheduleNakamaRefresh());
+    const offMasterDrop = listenNakamaMasterDrop(() => scheduleNakamaRefresh());
+    return () => {
+      offUpdated();
+      offMasterDrop();
+      if (nakamaRefreshTimerRef.current !== null) {
+        clearTimeout(nakamaRefreshTimerRef.current);
+        nakamaRefreshTimerRef.current = null;
+      }
+    };
+  }, [scheduleNakamaRefresh]);
 
   // First-run gate (Tauri: desktop and Android): resolve the gate once per
   // mount before the feed can paint. `resolveOnboardingRedirect` returns `false`
@@ -492,6 +594,12 @@ export default function TimelineFeed({
                 avatar: hydrated.avatar,
               },
         );
+        if (isTauri()) {
+          // Retry any onboarding publish that did not finish, then reconcile the
+          // local profile with the latest network profile (skips unsaved edits).
+          void retryPendingNakamaPublishes();
+          void syncLocalProfileFromNakama();
+        }
       }
       try {
         const deleted = await loadDeletedTimelineIds();
@@ -503,19 +611,34 @@ export default function TimelineFeed({
       }
       const state = await syncFromStorage();
       if (cancelled) return;
+      const hasLocalContent =
+        state !== null && (state.posts.length > 0 || state.comments.length > 0);
+      if (isTauri()) {
+        // Cached/local rows show immediately; a blank device keeps the skeleton
+        // until the first Nakama FeedView (or its failure) settles.
+        if (hasLocalContent) setLocalLoaded(true);
+        await refreshFromNakamaFeed();
+        if (cancelled) return;
+      }
       setLocalLoaded(true);
       // Restore the view the CURRENT history entry describes.
       const marker = readTimelinePostMarker();
-      if (
+      const markerInNakama =
+        marker !== null &&
+        (nakamaFeedRef.current?.posts.some((post) => post.id === marker) ?? false);
+      const markerInLocal =
         marker !== null &&
         state !== null &&
-        mergeTimelinePosts(state.posts).some((post) => post.id === marker)
-      ) {
+        mergeTimelinePosts(state.posts).some((post) => post.id === marker);
+      if (marker !== null && (markerInNakama || markerInLocal)) {
         setSelectedPostId(marker);
       }
       trace('home', 'feed_ready', {
-        posts: state?.posts.length ?? 0,
-        likes: state?.likedIds.length ?? 0,
+        posts: nakamaFeedRef.current?.posts.length ?? state?.posts.length ?? 0,
+        likes:
+          nakamaFeedRef.current !== null
+            ? nakamaFeedRef.current.posts.filter((post) => post.likedByMe).length
+            : (state?.likedIds.length ?? 0),
         comments: state?.comments.length ?? 0,
         hasProfileName: profile.name.trim().length > 0,
       });
@@ -523,7 +646,7 @@ export default function TimelineFeed({
     return () => {
       cancelled = true;
     };
-  }, [syncFromStorage]);
+  }, [syncFromStorage, refreshFromNakamaFeed]);
 
   // Boot cover: release only after the identity gate settled on 'show' AND the
   // initial feed state has been read. A redirect keeps the cover up.
@@ -592,6 +715,9 @@ export default function TimelineFeed({
    */
   const avatarFor = useCallback(
     (post: { authorId?: string | null; avatar: string }): string => {
+      // Nakama rows already carry the latest profile's avatar (blob cache);
+      // never replace it with a stale local guess.
+      if (nakamaActive) return post.avatar;
       if (
         author !== null &&
         typeof post.authorId === 'string' &&
@@ -602,15 +728,17 @@ export default function TimelineFeed({
       }
       return post.avatar;
     },
-    [author],
+    [author, nakamaActive],
   );
 
   /**
    * The display name + handle to show for one post: this device's own rows use
    * the current local profile, everything else uses the post's own values.
+   * In Nakama mode every row follows the feed's latest `profile.core`.
    */
   const displayFor = useCallback(
     (post: { authorId?: string | null; authorName: string; authorHandle: string }): ProfileDisplay => {
+      if (nakamaActive) return postDisplay(post);
       if (
         author !== null &&
         typeof post.authorId === 'string' &&
@@ -622,7 +750,7 @@ export default function TimelineFeed({
       }
       return postDisplay(post);
     },
-    [author],
+    [author, nakamaActive],
   );
 
   const t = getDictionary(locale).timeline;
@@ -720,16 +848,24 @@ export default function TimelineFeed({
    */
   const derivedLikeState = useCallback(
     (postId: string): { liked: boolean; count: number } => {
+      const localLiked = likedIds.includes(postId);
+      if (nakamaActive) {
+        // Real unique like count from the latest FeedView; our own gold Active
+        // state comes from `likedByMe` (mirrored into `likedIds`).
+        return {
+          liked: localLiked,
+          count: nakamaLikeCounts[postId] ?? (localLiked ? 1 : 0),
+        };
+      }
       const seedBaseline = timelineSeedsEnabled()
         ? (TIMELINE_SEED_LIKE_COUNTS[postId] ?? 0)
         : 0;
-      const localLiked = likedIds.includes(postId);
       return {
         liked: localLiked,
         count: seedBaseline + (localLiked ? 1 : 0),
       };
     },
-    [likedIds],
+    [likedIds, nakamaActive, nakamaLikeCounts],
   );
   /** Display like state for a post. */
   const postLikeState = useCallback(
@@ -764,6 +900,9 @@ export default function TimelineFeed({
    */
   const checkForNewPosts = useCallback(async () => {
     if (typeof window === 'undefined') return;
+    // In Nakama mode realtime events reload the feed directly (no local poll
+    // pill), so the SQLite diff must stay quiet.
+    if (nakamaActiveRef.current) return;
     const isDesktop =
       typeof window.matchMedia === 'function'
         ? window.matchMedia(DESKTOP_MEDIA_QUERY).matches
@@ -844,7 +983,15 @@ export default function TimelineFeed({
   const triggerRefresh = useCallback(() => {
     refreshingRef.current = true;
     setIsRefreshing(true);
-    void syncFromStorage();
+    void (async () => {
+      if (isTauri() && nakamaActiveRef.current) {
+        // Pull-to-refresh: ask Nakama to sync with peers, then reload feed.
+        await nakamaSyncNow();
+        const refreshed = await refreshFromNakamaFeed();
+        if (refreshed) return;
+      }
+      await syncFromStorage();
+    })();
     trace('home', 'refresh', { posts: localPostsRef.current.length });
     if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
     settleTimerRef.current = setTimeout(() => {
@@ -852,7 +999,7 @@ export default function TimelineFeed({
       refreshingRef.current = false;
       setIsRefreshing(false);
     }, REFRESH_SETTLE_MS);
-  }, [syncFromStorage]);
+  }, [syncFromStorage, refreshFromNakamaFeed]);
 
   // Pull to refresh. Native (non-passive) touch listeners so the drag can call
   // `preventDefault()` and stop the browser's own overscroll/refresh gesture.
@@ -955,6 +1102,52 @@ export default function TimelineFeed({
       event.preventDefault();
       if (author === null) return;
       const postAuthor = storableAuthor(author);
+      if (isTauri() && nakamaActiveRef.current) {
+        const message = clampTimelineMessage(draft);
+        if (message.length === 0) return;
+        const commentsEnabled = commentsOptIn === true;
+        void (async () => {
+          try {
+            const published = await nakamaPublishPost({
+              message,
+              commentsEnabled,
+            });
+            setDraft('');
+            setCommentsOptIn(false);
+            pendingSnapshotRef.current = null;
+            pendingLikesRef.current = [];
+            setPendingCount(0);
+            setVisibleCount((count) => count + 1);
+            const refreshed = await refreshFromNakamaFeed();
+            if (!refreshed) {
+              const optimistic = timelinePostFromPublished(
+                published,
+                {
+                  name: postAuthor.name,
+                  handle: postAuthor.handle,
+                  avatar: postAuthor.avatar,
+                  authorId: author.authorId,
+                },
+                commentsEnabled,
+              );
+              setLocalPosts((current) => mergePostsById([optimistic], current));
+            }
+            trace('home', 'post_publish', {
+              postId: published.id,
+              length: message.length,
+              author: postAuthor.name,
+              commentsEnabled,
+              totalPosts: localPostsRef.current.length + 1,
+            });
+          } catch (error) {
+            trace('home', 'post_publish_failed', {
+              length: message.length,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        })();
+        return;
+      }
       if (isTauri()) {
         // Desktop: persist to SQLite and adopt the DB-assigned id so likes and
         // the detail view stay keyed to the persisted row.
@@ -1021,7 +1214,16 @@ export default function TimelineFeed({
         totalPosts: next.length,
       });
     },
-    [author, draft, localPosts, likedIds, comments, persist, commentsOptIn],
+    [
+      author,
+      draft,
+      localPosts,
+      likedIds,
+      comments,
+      persist,
+      commentsOptIn,
+      refreshFromNakamaFeed,
+    ],
   );
 
   /**
@@ -1095,9 +1297,42 @@ export default function TimelineFeed({
         trace('home', 'like_already_active', { postId });
         return;
       }
+      if (isTauri() && nakamaActiveRef.current) {
+        const run = likeQueueRef.current.then(async () => {
+          try {
+            await nakamaToggleLike({ targetId: postId });
+            const nextLiked = likedIdsRef.current.includes(postId)
+              ? likedIdsRef.current
+              : [...likedIdsRef.current, postId];
+            likedIdsRef.current = nextLiked;
+            setLikedIds(nextLiked);
+            setNakamaLikeCounts((current) => ({
+              ...current,
+              [postId]: (current[postId] ?? 0) + 1,
+            }));
+            pendingSnapshotRef.current = null;
+            pendingLikesRef.current = [];
+            setPendingCount(0);
+            trace('home', 'like_toggle', {
+              postId,
+              liked: true,
+              likes: nextLiked.length,
+              transport: 'nakama',
+            });
+            await refreshFromNakamaFeed();
+          } catch (error) {
+            trace('home', 'like_toggle_failed', {
+              postId,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        });
+        likeQueueRef.current = run.catch(() => undefined);
+        return;
+      }
       void toggleFallbackLike(postId, true);
     },
-    [derivedLikeState, toggleFallbackLike],
+    [derivedLikeState, toggleFallbackLike, refreshFromNakamaFeed],
   );
 
   /**
@@ -1140,6 +1375,30 @@ export default function TimelineFeed({
         canonicalId: entry.canonicalId,
       });
       void (async () => {
+        // Nakama mode: Owner MasterControl physical drop of the file (the
+        // service also drops its children/history while profile.core stays).
+        if (isTauri() && nakamaActiveRef.current) {
+          const target = wireId ?? localId ?? entry.ids[0] ?? '';
+          try {
+            await nakamaMasterDrop({ scope: 'file', target });
+          } catch (error) {
+            trace('home', 'timeline_delete_failed', {
+              canonicalId: target,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+            applyDeleted(false);
+            toast.error(t.deleteFailed);
+            return;
+          }
+          setLocalPosts((current) => current.filter((p) => !tombstone.includes(p.id)));
+          setComments((current) => current.filter((c) => !tombstone.includes(c.id)));
+          trace('home', 'timeline_delete_complete', {
+            canonicalId: target,
+            transport: 'nakama',
+          });
+          await refreshFromNakamaFeed();
+          return;
+        }
         // Local row: SQLite soft delete + tombstone in one tx.
         if (isTauri() && localId !== null && selfAuthorId !== null) {
           try {
@@ -1178,7 +1437,7 @@ export default function TimelineFeed({
         });
       })();
     },
-    [author, persist, t.deleteFailed],
+    [author, persist, t.deleteFailed, refreshFromNakamaFeed],
   );
 
   const handleDeletePost = useCallback(
@@ -1273,6 +1532,42 @@ export default function TimelineFeed({
       // Comments are open by default; only an explicit `false` closes a post.
       if (selectedPost.commentsEnabled === false) return;
       const replyAuthor = storableAuthor(author);
+      if (isTauri() && nakamaActiveRef.current) {
+        const message = clampTimelineComment(replyDraft);
+        if (message.length === 0) return;
+        const replyToCopy = clampTimelineMessage(selectedPost.message);
+        void (async () => {
+          try {
+            await nakamaPublishComment({
+              parentPostId: selectedPostId,
+              message,
+              ...(replyToCopy.length > 0 ? { replyToCopy } : {}),
+            });
+            setReplyDraft('');
+            setNow(Date.now());
+            const refreshed = await refreshFromNakamaFeed();
+            if (!refreshed) {
+              const comment = createTimelineComment(selectedPostId, message, replyAuthor);
+              if (comment !== null) {
+                setComments((current) => mergeCommentsById(current, [], comment));
+              }
+            }
+            trace('home', 'comment_publish', {
+              postId: selectedPostId,
+              length: message.length,
+              replies:
+                commentsRef.current.filter((item) => item.postId === selectedPostId).length +
+                1,
+            });
+          } catch (error) {
+            trace('home', 'comment_publish_failed', {
+              postId: selectedPostId,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        })();
+        return;
+      }
       if (isTauri()) {
         void (async () => {
           let comment = await createReplyDb(selectedPostId, replyDraft, replyAuthor);
@@ -1320,6 +1615,7 @@ export default function TimelineFeed({
       localPosts,
       likedIds,
       persist,
+      refreshFromNakamaFeed,
     ],
   );
 
@@ -1545,8 +1841,10 @@ export default function TimelineFeed({
             <ul className="entei-timeline-comments" role="list">
               {thread.map((comment) => {
                 // "Ours" is either the local store (this device's replies) or a
-                // row signed by this identity.
+                // row signed by this identity. Nakama rows already carry the
+                // latest profile, so they never use the local override.
                 const own =
+                  !nakamaActive &&
                   author !== null &&
                   (localCommentIds.has(comment.id) ||
                     (author.authorId !== undefined &&

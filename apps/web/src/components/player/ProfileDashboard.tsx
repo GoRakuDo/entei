@@ -60,6 +60,11 @@ import {
   type ProfileDisplay,
 } from '@/features/timeline/profile-display';
 import { isOwnerDiscordUserId, readDiscordUserId } from '@/features/onboarding/discord-user-id';
+import { isTauri } from '@/features/player/tauri-bridge';
+import {
+  publishLocalProfileToNakama,
+  syncLocalProfileFromNakama,
+} from '@/features/nakama/nakama-profile-sync';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -286,6 +291,10 @@ function ProfileHeader({
         avatar: avatarDraft || namedProfile.avatar,
       };
       onProfileChange(next);
+      if (isTauri()) {
+        // Broadcast the saved display name / @uid / bio / WebP avatar to peers.
+        void publishLocalProfileToNakama(next);
+      }
       setIsEditing(false);
     } finally {
       setSaving(false);
@@ -842,6 +851,12 @@ export default function ProfileDashboard() {
     void (async () => {
       const hydrated = await loadLocalProfile();
       if (!cancelled && !localEditedRef.current) setProfile(hydrated);
+      if (!isTauri() || cancelled || localEditedRef.current) return;
+      // Reconcile with the latest network profile; skips unsaved local edits.
+      const synced = await syncLocalProfileFromNakama();
+      if (!cancelled && synced !== null && !localEditedRef.current) {
+        setProfile(synced);
+      }
     })();
     return () => {
       cancelled = true;

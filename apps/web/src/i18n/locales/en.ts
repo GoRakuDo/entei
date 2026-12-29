@@ -508,10 +508,11 @@ export const en: Dictionary = {
     comboboxLabel: 'Select language',
   },
   freenetShare: {
-    title: 'Freenet sharing',
-    sizeLabel: 'Freenet share size',
+    title: 'Nakama sharing',
+    sizeLabel: 'Nakama share size',
     sizeDescription:
-      'Percentage of free storage shared with the P2P network. Minimum 0.1%, default 0.25%.',
+      'Percentage of free storage shared with the Nakama P2P network. Minimum 0.1%, default 0.25%.',
+    statusLine: 'Nakama P2P: {peers} peers · {storage} used',
   },
   playerPage: {
     title: 'Player — Next phase',

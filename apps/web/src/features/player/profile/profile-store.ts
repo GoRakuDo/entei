@@ -647,6 +647,11 @@ export function markLocalProfileDirty(): void {
   setProfileDirty(true);
 }
 
+/** Clear the unpublished-edit marker once the profile publish succeeded. */
+export function clearLocalProfileDirty(): void {
+  setProfileDirty(false);
+}
+
 /**
  * Restore a pre-edit snapshot (the profile editor's cancel path).
  *

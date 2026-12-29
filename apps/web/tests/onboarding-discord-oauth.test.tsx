@@ -44,14 +44,30 @@ const IDENTITY = {
 };
 const AUTH_FAILED = 'Discord でのログインに失敗しました。もう一度お試しください。';
 const AVATAR_ALT = 'プロフィール画像のプレースホルダー';
+const SYNC_REPORT = {
+  peerId: 'peer-1',
+  masterControlVersion: 0,
+  casesReceived: 0,
+  bindersReceived: 0,
+  filesReceived: 0,
+  blobsReceived: 0,
+  casesSent: 0,
+  bindersSent: 0,
+  filesSent: 0,
+  blobsSent: 0,
+};
 
 /** Fake Tauri runtime: records every command the page invokes. */
 function installTauri(handlers: Record<string, (args: Record<string, unknown>) => unknown>) {
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const defaults: Record<string, (args: Record<string, unknown>) => unknown> = {
+    'plugin:entei-nakama|nakama_sync_now': () => [SYNC_REPORT],
+    'plugin:entei-nakama|nakama_backup_fetch': () => null,
+  };
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     const payload = args ?? {};
     calls.push({ command, args: payload });
-    const handler = handlers[command];
+    const handler = handlers[command] ?? defaults[command];
     if (!handler) throw new Error(`unexpected command ${command}`);
     return handler(payload);
   });
@@ -133,13 +149,20 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
     // The mount-time boot-cover identity probe runs first (fail-soft), then
-    // the sign-in flow: OAuth and the auto-detect status probe. The
-    // Discord-keyed backup probe is scripted (no-backup) in this suite.
-    expect(calls).toEqual([
-      { command: 'freenet_identity_status', args: {} },
-      { command: 'discord_oauth_start', args: {} },
-      { command: 'freenet_identity_status', args: {} },
-    ]);
+    // the sign-in flow: OAuth and the auto-detect status probe. The fresh
+    // device then syncs once and probes the Discord-keyed backup (no-backup).
+    await waitFor(() =>
+      expect(calls).toEqual([
+        { command: 'freenet_identity_status', args: {} },
+        { command: 'discord_oauth_start', args: {} },
+        { command: 'freenet_identity_status', args: {} },
+        { command: 'plugin:entei-nakama|nakama_sync_now', args: {} },
+        {
+          command: 'plugin:entei-nakama|nakama_backup_fetch',
+          args: { discordId: '80351110224678912' },
+        },
+      ]),
+    );
     expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('readonly');
     expect(screen.getByLabelText('ユーザー名')).toHaveAttribute('data-locked', 'true');
     expect(fieldValue('ニックネーム')).toBe('Yosia Kefas');
