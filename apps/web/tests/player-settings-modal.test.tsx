@@ -327,3 +327,112 @@ describe('the /settings/ page state survives a modal session', () => {
     expect(window.history.length).toBe(historyBefore);
   });
 });
+
+describe('Android status bar — modal shows it, restores the player hidden state only on /player/', () => {
+  const ANDROID_UA =
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/151.0.0.0 Mobile Safari/537.36';
+  const STATUS_BAR_COMMAND =
+    'plugin:modules|modules_android_set_status_bar_visible';
+
+  interface InternalsWindow {
+    __TAURI_INTERNALS__?: {
+      invoke: (
+        command: string,
+        args?: Record<string, unknown>,
+      ) => Promise<unknown>;
+    };
+  }
+
+  let statusBarCalls: boolean[];
+
+  function installAndroidTauri(): boolean[] {
+    const calls: boolean[] = [];
+    Object.defineProperty(navigator, 'userAgent', {
+      value: ANDROID_UA,
+      configurable: true,
+    });
+    (window as unknown as InternalsWindow).__TAURI_INTERNALS__ = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        if (command === STATUS_BAR_COMMAND) {
+          calls.push(args?.visible === true);
+        }
+        return null;
+      },
+    };
+    return calls;
+  }
+
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  beforeEach(() => {
+    statusBarCalls = installAndroidTauri();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as InternalsWindow).__TAURI_INTERNALS__;
+    delete (navigator as unknown as Record<string, unknown>).userAgent;
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('never touches the status bar on initial mount (closed)', async () => {
+    renderModal();
+    await flush();
+    expect(statusBarCalls).toEqual([]);
+  });
+
+  it('on /player/: shows the bar on open and hides it again on close', async () => {
+    window.history.replaceState({}, '', '/player/');
+    renderModal();
+    await flush();
+    expect(statusBarCalls).toEqual([]);
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await flush();
+    await flush();
+    expect(body().queryByRole('dialog')).toBeNull();
+    expect(statusBarCalls).toEqual([true, false]);
+  });
+
+  it('on /player/: restores the hidden bar when unmounted while open', async () => {
+    window.history.replaceState({}, '', '/player/');
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    view?.unmount();
+    view = null;
+    await flush();
+    expect(statusBarCalls).toEqual([true, false]);
+  });
+
+  it('on /audio-player/: shows the bar on open but never hides it on close', async () => {
+    window.history.replaceState({}, '', '/audio-player/');
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await flush();
+    await flush();
+    expect(body().queryByRole('dialog')).toBeNull();
+    expect(statusBarCalls).toEqual([true]);
+  });
+});

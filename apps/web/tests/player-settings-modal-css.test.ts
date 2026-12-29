@@ -219,3 +219,68 @@ describe('player settings modal mobile — taller OKLCH dock gradient', () => {
     expect(mobile).not.toContain('!important');
   });
 });
+
+describe('player settings modal mobile — 24px header/content rhythm + surface backdrop', () => {
+  /** The mobile block that carries the settings header / nav / content padding. */
+  function settingsMobileBlock(): string {
+    const block = mobileBlocks(settingsCss).find(
+      (candidate) =>
+        candidate.includes('.entei-settings-mobile-header') &&
+        candidate.includes('.entei-settings-content'),
+    );
+    if (block === undefined) {
+      throw new Error('no mobile block for the settings header/content padding');
+    }
+    return block;
+  }
+
+  it('tokens used by the rhythm exist (12 / 16 / 24 / 32)', () => {
+    for (const token of [
+      '--entei-space-12: 0.75rem;',
+      '--entei-space-16: 1rem;',
+      '--entei-space-24: 1.5rem;',
+      '--entei-space-32: 2rem;',
+    ]) {
+      expect(tokensCss).toContain(token);
+    }
+  });
+
+  it('the detail header finishes with 12px bottom padding', () => {
+    const body = ruleBody(settingsMobileBlock(), '.entei-settings-mobile-header');
+    expect(body).toMatch(
+      /padding:\s*calc\(var\(--entei-safe-top\) \+ var\(--entei-space-16\)\)\s+var\(--entei-gutter\)\s+var\(--entei-space-12\);/,
+    );
+  });
+
+  it('content and nav start with 12px top padding (12 + 12 = 24px card rhythm)', () => {
+    const block = settingsMobileBlock();
+    // The block also carries the data-depth `display: none` rules for both
+    // panes; join every body so the padding declaration is the one checked.
+    const content = ruleBodies(block, '.entei-settings-content').join('\n');
+    expect(content).toMatch(
+      /padding:\s*var\(--entei-space-12\)\s+var\(--entei-gutter\)/,
+    );
+    const nav = ruleBodies(block, '.entei-settings-nav').join('\n');
+    expect(nav).toMatch(
+      /padding:\s*var\(--entei-space-12\)\s+var\(--entei-gutter\)/,
+    );
+  });
+
+  it('the mobile player dialog paints the surface colour edge to edge', () => {
+    const body = ruleBody(
+      mobile,
+      '.entei-dialog-content.entei-player-settings-dialog',
+    );
+    expect(body).toMatch(/inset:\s*0;/);
+    expect(body).toMatch(/top:\s*0;/);
+    expect(body).toMatch(/height:\s*100dvh;/);
+    expect(body).toMatch(/background-color:\s*var\(--entei-surface\);/);
+  });
+
+  it('desktop content padding keeps its 24px rhythm untouched', () => {
+    const bodies = ruleBodies(desktopCss, '.entei-settings-content').join('\n');
+    expect(bodies).toMatch(
+      /padding:\s*var\(--entei-space-24\)\s+var\(--entei-gutter\)/,
+    );
+  });
+});

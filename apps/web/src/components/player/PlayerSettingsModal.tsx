@@ -28,7 +28,8 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -77,6 +78,26 @@ function isPlainClick(event: MouseEvent): boolean {
   );
 }
 
+/**
+ * On Android the immersive `/player/` route hides the system status bar
+ * (`PlayerApp` mount effect), which leaves a solid black band above the modal
+ * while it is open. Opening the settings modal restores the transparent
+ * status bar so the dialog's `--entei-surface` background reaches the very top
+ * of the screen; closing restores the player's hidden state ONLY on `/player/`
+ * (`/audio-player/` already shows the bar and must not be hidden).
+ */
+function isVideoPlayerRoute(): boolean {
+  return (
+    typeof window !== 'undefined' && /^\/player(?:\/|$)/.test(window.location.pathname)
+  );
+}
+
+function restoreVideoPlayerStatusBar(): void {
+  if (isVideoPlayerRoute()) {
+    void setAndroidStatusBarVisibleDirect(false);
+  }
+}
+
 export interface PlayerSettingsModalProps {
   /** Static-page locale; the modal follows `entei:locale-change` like the page. */
   locale: Locale;
@@ -87,6 +108,8 @@ export function PlayerSettingsModal({
 }: PlayerSettingsModalProps) {
   const [open, setOpen] = useState(false);
   const [locale, setLocale] = useState<Locale>(initialLocale);
+  /** True only while THIS modal is the one that showed the status bar. */
+  const wasOpenRef = useRef(false);
   /* Only the dialog's own chrome (title / close label) is read from this
      dictionary — `SettingsApp` re-derives its own from the same locale. */
   const dict = useMemo(() => getDictionary(locale), [locale]);
@@ -102,6 +125,27 @@ export function PlayerSettingsModal({
     window.addEventListener(LOCALE_CHANGE_EVENT, handler);
     return () => window.removeEventListener(LOCALE_CHANGE_EVENT, handler);
   }, []);
+
+  /* Show the Android status bar while the modal is open; restore the
+     immersive /player/ hidden state when it closes or unmounts open. */
+  useEffect(() => {
+    if (open) {
+      wasOpenRef.current = true;
+      void setAndroidStatusBarVisibleDirect(true);
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      restoreVideoPlayerStatusBar();
+    }
+  }, [open]);
+
+  useEffect(
+    () => () => {
+      if (!wasOpenRef.current) return;
+      wasOpenRef.current = false;
+      restoreVideoPlayerStatusBar();
+    },
+    [],
+  );
 
   /**
    * Take over the settings nav click: open the dialog instead of navigating.

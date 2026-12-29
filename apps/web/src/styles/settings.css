@@ -2032,10 +2032,12 @@
     min-height: none;
   }
 
-  /* The left nav IS the mobile menu / submenu list. */
+  /* The left nav IS the mobile menu / submenu list. The mobile header renders
+     above both menu and detail views with 12px bottom padding, so this 12px
+     top padding completes a 24px gap matching the 24px card rhythm. */
   .entei-settings-nav {
     gap: var(--entei-space-16);
-    padding: var(--entei-space-16) var(--entei-gutter)
+    padding: var(--entei-space-12) var(--entei-gutter)
       calc(var(--entei-space-32) + var(--entei-dock-height));
   }
 
@@ -2122,11 +2124,13 @@
   .entei-settings-mobile-header {
     margin: 0;
     padding: calc(var(--entei-safe-top) + var(--entei-space-16))
-      var(--entei-gutter) 0;
+      var(--entei-gutter) var(--entei-space-12);
   }
 
+  /* 12px top + the header's 12px bottom = 24px, the same gap the cards use
+     between themselves (and the same gap stays visible while scrolling). */
   .entei-settings-content {
-    padding: var(--entei-space-16) var(--entei-gutter)
+    padding: var(--entei-space-12) var(--entei-gutter)
       calc(var(--entei-space-32) + var(--entei-dock-height));
   }
 
@@ -2892,6 +2896,10 @@
     max-height: none;
     border: none;
     border-radius: 0;
+    /* Explicit surface fill: with the status bar shown while the modal is
+       open, this background reaches the very top of the screen (no black
+       band above the dialog). */
+    background-color: var(--entei-surface);
   }
 
   /* On a phone the dock gains a tall gradient band that fades the scrolling
