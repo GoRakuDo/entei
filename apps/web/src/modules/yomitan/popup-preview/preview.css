@@ -73,15 +73,9 @@
      theme decides it — `iframe.yomitan-popup { box-shadow: 0 0 10em rgba(0,0,0,.5) }`,
      `[data-outer-theme=dark]` swaps the halo for a white one, `[data-outer-theme=none]`
      drops it. Two layers here: the app's own elevation (so the card sits OVER the
-     settings panel) and upstream's halo on top of it. OKLCH only (rule #1621). */
-  /* Dark (default): dark shadow */
-  box-shadow:
-    0 8px 24px oklch(0% 0 0deg / 0.45),
-    0 0 24px oklch(0% 0 0deg / 0.5);
-}
-
-/* Dark: dark shadow */
-.entei-yomitan-popup-preview-stage > iframe[data-outer-theme='dark'] {
+     settings panel) and upstream's halo on top of it. OKLCH only (rule #1621).
+     Dark is the default and the base rule already carries it — no separate
+     `[data-outer-theme='dark']` override is needed. */
   box-shadow:
     0 8px 24px oklch(0% 0 0deg / 0.45),
     0 0 24px oklch(0% 0 0deg / 0.5);
@@ -107,8 +101,5 @@
   line-height: 1.5;
   color: var(--entei-text-muted);
   text-wrap: pretty;
-}
-
-.entei-yomitan-popup-preview-stage > .entei-yomitan-popup-preview-note {
   text-align: center;
 }

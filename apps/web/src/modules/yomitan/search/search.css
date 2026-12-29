@@ -141,12 +141,33 @@
    extension's own window chrome; without this the box would still span the whole
    window while the results stayed in the column. box-sizing is restated because
    the inset below is inside the measured width, and max-width is what applies on
-   a narrow window, where a fixed column would otherwise touch both edges. */
+   a narrow window, where a fixed column would otherwise touch both edges.
+
+   One block, not two: the layout declarations and the stacking/padding ones used
+   to be split across two identical selectors in this sheet. */
 .entei-yomitan-search .entei-yomitan-search-header {
   width: var(--content-width);
   max-width: calc(100% - var(--search-page-gutter) * 2);
   margin-inline: auto;
   box-sizing: border-box;
+  padding-inline: var(--search-horizontal-padding);
+  /* Upstream stacks this block as a column (`ext/css/display.css`: `.search-header { display:
+     flex; flex-flow: column nowrap }`): the heading, the progress bar, the search
+     box, and the furigana header underneath. Restated because the vendored rule
+     targets its own `.search-header` class, which this page's element does not
+     carry. */
+  display: flex;
+  flex-flow: column nowrap;
+  /* Mobile: the sticky TopBar occupies the top of the viewport in normal flow,
+     so this block only needs its own air above the title (16px). The mobile
+     sticky header pins BELOW the TopBar via `top: topbar-height + safe-top`
+     (see the `[data-sticky-search-header]` rule below), so no chrome clearance
+     is spent here on mobile.
+
+     Desktop (overridden in the @media block below): the floating pill zone is
+     `position: fixed` and overlays the top of the viewport, so this block must
+     carry the pill's height as its own top padding to stay clear of it. */
+  padding-block-start: var(--entei-space-16);
 }
 
 /* The page's own H1, first child of the header block.
@@ -176,27 +197,6 @@
      at the h2 size); the search page's heading is one step larger, so only the
      size differs. */
   border-bottom: calc(1em / (var(--font-size-no-units) * 2)) solid var(--medium-border-color);
-}
-
-.entei-yomitan-search .entei-yomitan-search-header {
-  padding-inline: var(--search-horizontal-padding);
-  /* Upstream stacks this block as a column (`ext/css/display.css`: `.search-header { display:
-     flex; flex-flow: column nowrap }`): the heading, the progress bar, the search
-     box, and the furigana header underneath. Restated because the vendored rule
-     targets its own `.search-header` class, which this page's element does not
-     carry. */
-  display: flex;
-  flex-flow: column nowrap;
-  /* Mobile: the sticky TopBar occupies the top of the viewport in normal flow,
-     so this block only needs its own air above the title (16px). The mobile
-     sticky header pins BELOW the TopBar via `top: topbar-height + safe-top`
-     (see the `[data-sticky-search-header]` rule below), so no chrome clearance
-     is spent here on mobile.
-
-     Desktop (overridden in the @media block below): the floating pill zone is
-     `position: fixed` and overlays the top of the viewport, so this block must
-     carry the pill's height as its own top padding to stay clear of it. */
-  padding-block-start: var(--entei-space-16);
 }
 
 @media (min-width: 768px) {
@@ -382,11 +382,19 @@
   transition: background-color var(--animation-duration) ease-in-out;
 }
 
-.entei-yomitan-search .search-button:hover,
 .entei-yomitan-search .search-button:focus,
-.entei-yomitan-search .clear-button:hover,
 .entei-yomitan-search .clear-button:focus {
   background-color: var(--input-background-color-dark);
+}
+
+/* Pointer hover is gated to hover-capable devices (rule #2695): on touch the
+   background would otherwise stay lit after the tap. Keyboard `:focus` above
+   stays unconditional so tabbing keeps its feedback. */
+@media (hover: hover) {
+  .entei-yomitan-search .search-button:hover,
+  .entei-yomitan-search .clear-button:hover {
+    background-color: var(--input-background-color-dark);
+  }
 }
 
 .entei-yomitan-search .search-button:active,
@@ -420,7 +428,13 @@
   right: 0;
   bottom: 0;
   background-color: var(--button-default-icon-color);
-  --icon-size: 16px 16px;
+  /* Upstream's em form (`material.css`: `calc(16em / var(--font-size-no-units))`)
+     only lands on 16px when the element's own font-size is `--font-size` (14px).
+     This page's root carries the user's inline `font-size` (general.fontSize ×
+     scale, 18px by default), so pinning `font-size` here keeps the glyph at
+     exactly 16px while still tracking `--font-size-no-units` if Yomitan changes it. */
+  font-size: var(--font-size);
+  --icon-size: calc(16em / var(--font-size-no-units)) calc(16em / var(--font-size-no-units));
 }
 
 /* ==========================================================================
@@ -520,6 +534,7 @@
    the last card needs the clearance the layout shell used to provide. */
 @media (max-width: 767px) {
   :root .entei-yomitan-search {
-    padding-bottom: calc(var(--entei-space-64) + var(--entei-dock-height));
+    /* Same logical property as the base rule's `padding-block-end`. */
+    padding-block-end: calc(var(--entei-space-64) + var(--entei-dock-height));
   }
 }

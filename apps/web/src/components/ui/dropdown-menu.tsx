@@ -90,7 +90,11 @@ function DropdownMenuItem({
       data-slot="dropdown-menu-item"
       data-variant={variant}
       className={cn(
-        "relative flex w-full cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-[var(--entei-text-secondary)] outline-hidden select-none hover:bg-[var(--entei-btn-color)] hover:text-[var(--entei-status-locked)] focus:bg-[var(--entei-btn-color)] focus:text-[var(--entei-status-locked)] data-[highlighted]:bg-[var(--entei-btn-color)] data-[highlighted]:text-[var(--entei-status-locked)] data-[variant='destructive']:text-[var(--entei-danger-text)] data-[variant='destructive']:hover:text-[var(--entei-danger-text)] data-[variant='destructive']:focus:text-[var(--entei-danger-text)] data-[variant='destructive']:data-[highlighted]:text-[var(--entei-danger-text)] data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
+        // Menu-item glyphs carry their own size (e.g. `<Trash2 size={14} />` or an
+        // explicit `size-*` class). No `[&_svg:not([class*='size-'])]` fallback: a
+        // class-name substring match is brittle and would also out-rank a glyph's
+        // own `size-*` utility through descendant specificity.
+        "relative flex w-full cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-[var(--entei-text-secondary)] outline-hidden select-none hover:bg-[var(--entei-btn-color)] hover:text-[var(--entei-status-locked)] focus:bg-[var(--entei-btn-color)] focus:text-[var(--entei-status-locked)] data-[highlighted]:bg-[var(--entei-btn-color)] data-[highlighted]:text-[var(--entei-status-locked)] data-[variant='destructive']:text-[var(--entei-danger-text)] data-[variant='destructive']:hover:text-[var(--entei-danger-text)] data-[variant='destructive']:focus:text-[var(--entei-danger-text)] data-[variant='destructive']:data-[highlighted]:text-[var(--entei-danger-text)] data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
         className,
       )}
       {...props}
