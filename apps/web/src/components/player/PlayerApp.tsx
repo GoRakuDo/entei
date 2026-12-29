@@ -174,6 +174,7 @@ import {
   resolveContentUriNameDirect,
   serveContentUriDirect,
   setAndroidStatusBarVisibleDirect,
+  setAndroidAllowLandscapeDirect,
   setWebviewTransparent,
   isAndroid,
   isTauri,
@@ -5891,6 +5892,19 @@ export default function PlayerApp() {
       root.classList.remove('entei-video-loaded');
     };
   }, [hasLoadedMedia]);
+
+  // Android only: allow landscape rotation while the Player route is active
+  // AND video media is actually loaded (local video file, YouTube, or torrent).
+  // Audio-only playback, the empty entry state, modal input before load, and
+  // unmount all lock portrait again.
+  // Fail-soft no-op outside Android (see `setAndroidAllowLandscapeDirect`).
+  const allowLandscape = hasLoadedMedia && displayMediaType === 'video';
+  useEffect(() => {
+    void setAndroidAllowLandscapeDirect(allowLandscape);
+    return () => {
+      void setAndroidAllowLandscapeDirect(false);
+    };
+  }, [allowLandscape]);
 
   // --- Layout class ---
   // In landscape immersive mode the RightPanel is hidden by CSS

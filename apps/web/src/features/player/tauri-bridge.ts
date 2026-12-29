@@ -677,6 +677,31 @@ export async function setAndroidStatusBarVisibleDirect(
 }
 
 /**
+ * Allow or lock landscape orientation on Android.
+ *
+ * `/player/` unlocks landscape only once media is actually loaded (the empty
+ * entry state stays portrait-locked); every other page keeps portrait lock.
+ * Matches `setAndroidStatusBarVisibleDirect`: a no-op returning `false` outside
+ * Android Tauri (desktop / standalone browser) and never rejects — an older
+ * build without the plugin or a refused command just keeps the current
+ * orientation. Returns `true` only when the IPC call succeeded.
+ */
+export async function setAndroidAllowLandscapeDirect(
+  allow: boolean,
+): Promise<boolean> {
+  if (!isAndroid()) return false;
+  try {
+    await invokePluginCommand<void>(
+      'plugin:modules|modules_android_set_allow_landscape',
+      { allow },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Resolve the display name of a picked Android `content://` URI.
  *
  * Android's file dialog answers a `content://…/document/primary%3A…` URI rather

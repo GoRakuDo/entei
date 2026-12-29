@@ -100,9 +100,10 @@ const { locale = 'id', path = '/onboarding/', noindex = true } = Astro.props;
       import '../scripts/locale-switcher.ts';
     </script>
     <script>
-      import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+      import { setAndroidStatusBarVisibleDirect, setAndroidAllowLandscapeDirect } from '@/features/player/tauri-bridge';
 
       void setAndroidStatusBarVisibleDirect(true);
+      void setAndroidAllowLandscapeDirect(false);
     </script>
     <script>
       import { revealWindowAfterFirstPaint } from '@/features/window/reveal-window';

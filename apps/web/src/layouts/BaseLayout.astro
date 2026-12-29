@@ -245,10 +245,11 @@ const dictionary: Dictionary = getDictionary(locale);
         outside Android, so desktop / browser builds never touch IPC. */
     }
     <script>
-      import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+      import { setAndroidStatusBarVisibleDirect, setAndroidAllowLandscapeDirect } from '@/features/player/tauri-bridge';
 
       const showAndroidStatusBar = () => {
         void setAndroidStatusBarVisibleDirect(true);
+        void setAndroidAllowLandscapeDirect(false);
       };
       document.addEventListener('astro:page-load', showAndroidStatusBar);
     </script>

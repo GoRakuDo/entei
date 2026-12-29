@@ -168,11 +168,12 @@ const dictionary: Dictionary = getDictionary(locale);
         effect hides the bar again right after hydration. */
     }
     <script>
-      import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+      import { setAndroidStatusBarVisibleDirect, setAndroidAllowLandscapeDirect } from '@/features/player/tauri-bridge';
 
       const pathname = window.location.pathname;
       if (pathname !== '/player/' && pathname !== '/player') {
         void setAndroidStatusBarVisibleDirect(true);
+        void setAndroidAllowLandscapeDirect(false);
       }
     </script>
     {
