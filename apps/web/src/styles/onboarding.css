@@ -340,8 +340,11 @@
   }
 }
 
-.entei-onboarding-submit {
-  margin-top: auto;
+/* Primary action look (filled button). Shared by the account forms'
+   submit buttons and the dictionary step's Ya / Lanjutkan buttons. Bottom
+   pinning is a separate layout concern below so no caller has to undo it. */
+.entei-onboarding-submit,
+.entei-onboarding-primary-button {
   width: 100%;
   min-height: var(--entei-touch-min);
   padding: var(--entei-space-12) var(--entei-space-16);
@@ -359,13 +362,20 @@
     transform var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
+/* Layout only: the form submit claims the leftover height of the column. */
+.entei-onboarding-submit {
+  margin-top: auto;
+}
+
 @media (hover: hover) {
-  .entei-onboarding-submit:hover {
+  .entei-onboarding-submit:hover,
+  .entei-onboarding-primary-button:hover {
     color: var(--entei-status-locked);
   }
 }
 
-.entei-onboarding-submit:active {
+.entei-onboarding-submit:active,
+.entei-onboarding-primary-button:active {
   transform: scale(0.99);
 }
 
@@ -478,6 +488,7 @@
   .entei-onboarding-label,
   .entei-onboarding-input,
   .entei-onboarding-submit,
+  .entei-onboarding-primary-button,
   .entei-onboarding-outline-button {
     transition: none;
   }

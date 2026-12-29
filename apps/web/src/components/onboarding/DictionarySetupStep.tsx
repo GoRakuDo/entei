@@ -173,7 +173,7 @@ export function DictionarySetupStep({
           <div className="entei-onboarding-dictionary-actions">
             <button
               type="button"
-              className="entei-onboarding-outline-button"
+              className="entei-onboarding-primary-button"
               data-testid="onboarding-dictionary-yes"
               onClick={handleStart}
             >
@@ -204,7 +204,7 @@ export function DictionarySetupStep({
       {(state === 'done' || state === 'error') && (
         <button
           type="button"
-          className="entei-onboarding-outline-button entei-onboarding-dictionary-continue"
+          className="entei-onboarding-primary-button entei-onboarding-dictionary-continue"
           data-testid="onboarding-dictionary-continue"
           onClick={finishOnce}
         >

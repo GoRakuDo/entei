@@ -184,6 +184,35 @@ describe('dictionary setup step', () => {
     expect(container).toBeEmptyDOMElement();
     expect(client.start).not.toHaveBeenCalled();
   });
+
+  it('left-aligns the progress label so it sits at the bar edge even when the step centres text', async () => {
+    const client = makeClient();
+    render(<DictionarySetupStep copy={idCopy} client={client} onFinish={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('onboarding-dictionary-yes'));
+
+    const label = document.querySelector('[data-slot="progress-label"]');
+    expect(label).not.toBeNull();
+    expect(label).toHaveClass('text-left');
+  });
+
+  it('uses the filled primary button for Ya and Lanjutkan while Skip stays outlined', async () => {
+    const client = makeClient();
+    render(<DictionarySetupStep copy={idCopy} client={client} onFinish={vi.fn()} />);
+
+    const yes = await screen.findByTestId('onboarding-dictionary-yes');
+    const skip = screen.getByTestId('onboarding-dictionary-skip');
+    expect(yes).toHaveClass('entei-onboarding-primary-button');
+    expect(yes).not.toHaveClass('entei-onboarding-outline-button');
+    expect(skip).toHaveClass('entei-onboarding-outline-button');
+    expect(skip).not.toHaveClass('entei-onboarding-primary-button');
+
+    fireEvent.click(yes);
+    act(() => client.emit({ phase: 'done', percent: 100 }));
+    const continueButton = await screen.findByTestId('onboarding-dictionary-continue');
+    expect(continueButton).toHaveClass('entei-onboarding-primary-button');
+    expect(continueButton).toHaveClass('entei-onboarding-dictionary-continue');
+    expect(continueButton).not.toHaveClass('entei-onboarding-outline-button');
+  });
 });
 
 describe('onboarding flow with the dictionary step', () => {

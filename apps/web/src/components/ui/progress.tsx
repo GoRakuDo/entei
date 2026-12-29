@@ -76,7 +76,7 @@ function ProgressLabel({ className, ...props }: React.ComponentProps<'span'>) {
   return (
     <span
       data-slot="progress-label"
-      className={cn('truncate text-sm font-medium text-foreground', className)}
+      className={cn('truncate text-left text-sm font-medium text-foreground', className)}
       {...props}
     />
   );
