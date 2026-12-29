@@ -179,8 +179,8 @@
   align-items: center;
   justify-content: center;
   /* Compact 36px square matching the Publish pill height. */
-  width: 2.25rem;
-  height: 2.25rem;
+  width: var(--entei-space-36);
+  height: var(--entei-space-36);
   padding: 0;
   border: none;
   border-radius: var(--entei-radius-pill);
@@ -260,7 +260,7 @@
   /* Compact 36px pill (the 44px touch minimum felt oversized here).
      Vertical padding is 0 so the fixed height drives the box and the
      label stays optically centered. */
-  min-height: 2.25rem;
+  min-height: var(--entei-space-36);
   /* Ample, symmetric horizontal breathing room — never a cramped box. */
   padding: 0 var(--entei-space-16);
   border: none;
@@ -370,7 +370,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--entei-space-8);
-  min-height: 2.25rem;
+  min-height: var(--entei-space-36);
   padding: 0 var(--entei-space-24);
   border: none;
   border-radius: var(--entei-radius-pill);
@@ -420,7 +420,9 @@
   list-style: none;
   display: flex;
   flex-direction: column;
-  padding-bottom: calc(var(--entei-space-32) + var(--entei-dock-height));
+  /* #entei-main already reserves --entei-dock-height on mobile (index.astro),
+     so the feed adds only its own 32px tail — no double dock clearance. */
+  padding-bottom: var(--entei-space-32);
 }
 
 /* Infinite-scroll sentinel: a zero-height hook for the IntersectionObserver
@@ -474,9 +476,9 @@
   flex-direction: column;
 }
 
-/* Same bottom clearance as the real feed so the last block clears the dock. */
+/* Same bottom clearance as the real feed (the page already owns the dock gap). */
 .entei-timeline-skeleton-list {
-  padding-bottom: calc(var(--entei-space-32) + var(--entei-dock-height));
+  padding-bottom: var(--entei-space-32);
 }
 
 .entei-timeline-skeleton-comments {
@@ -564,7 +566,6 @@
   padding-inline-start: calc(
     var(--entei-timeline-skeleton-avatar) + var(--entei-timeline-row-gap)
   );
-  margin-top: var(--entei-space-4);
 }
 
 .entei-timeline-skeleton-bar--action {
@@ -748,8 +749,8 @@
   margin-top: var(--entei-space-12);
 }
 
-/* Icon-only share: symmetric 36px round button matching the overflow trigger,
-   so both icons' vertical centerlines (18px from the right edge) line up. */
+/* Icon-only share: symmetric 44px round button matching the overflow trigger,
+   so both icons' vertical centerlines (22px from the right edge) line up. */
 .entei-timeline-post-actions
   > .entei-timeline-action.entei-timeline-action--icon-only {
   width: var(--entei-timeline-avatar-column);
@@ -766,7 +767,7 @@
   justify-content: center;
   gap: var(--entei-space-8);
   /* Compact 36px pill, matching the Publish button height. */
-  min-height: 2.25rem;
+  min-height: var(--entei-space-36);
   /* Symmetric 12px inline padding (DESIGN.md §8.1 25% gap rule with 0.875rem font). */
   padding: 0 var(--entei-space-12);
   border: none;
@@ -905,8 +906,8 @@
   background: transparent;
 }
 
-/* Back control: 44px card button on mobile matching settings back button.
-   Desktop overrides this to 36px bare icon matching the avatar column. */
+/* Back control: 44px card button matching the settings back button and the
+   timeline avatar column at every width. */
 .entei-timeline-back {
   display: inline-flex;
   align-items: center;
@@ -1037,6 +1038,7 @@
   .entei-timeline-detail-post,
   .entei-timeline-reply,
   .entei-timeline-comment,
+  .entei-timeline-detail-head,
   .entei-timeline-skeleton-post,
   .entei-timeline-skeleton-comment {
     padding-inline: var(--entei-space-24);
@@ -1109,6 +1111,25 @@
      drop its start padding to align its label edge with the post body. */
   .entei-timeline-post-actions > .entei-timeline-action:first-child {
     padding-inline-start: 0;
+  }
+
+  /* The composer/reply textarea sits on the content column (avatar 44px +
+     12px gap = 56px). Its inline padding is already 0 in the addon row below,
+     so the input text must start on the same line instead of 16px to the
+     right; only the vertical padding stays. */
+  .entei-timeline-input-group > textarea {
+    padding-inline: 0;
+  }
+
+  /* Thread rhythm on mobile matches the feed: reply composer uses the same
+     16px block padding as posts/comments, and comment content stacks its
+     author and body with the post card's 12px gap. */
+  .entei-timeline-reply {
+    padding-block: var(--entei-space-16);
+  }
+
+  .entei-timeline-comment-main {
+    gap: var(--entei-space-12);
   }
 }
 

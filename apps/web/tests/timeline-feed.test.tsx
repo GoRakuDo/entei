@@ -1580,7 +1580,7 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
       '.entei-timeline-post-actions > .entei-timeline-action:last-child',
     );
 
-    // Icon-only share is a symmetric 36px round button (no flex-end hack).
+    // Icon-only share is a symmetric 44px round button (no flex-end hack).
     const iconOnly = rule(
       '.entei-timeline-post-actions > .entei-timeline-action.entei-timeline-action--icon-only',
     );
@@ -1591,7 +1591,7 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
     expect(iconOnly).toContain('padding: 0');
     expect(iconOnly).not.toContain('flex-end');
 
-    // Overflow menu trigger: symmetric 36px round button aligned with the
+    // Overflow menu trigger: symmetric 44px round button aligned with the
     // card's top padding (16px), flush right with the content column.
     const menu = rule('.entei-timeline-menu');
     expect(menu).toContain('inset-block-start: var(--entei-space-16)');
@@ -1616,6 +1616,57 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
     expect(skeletonActions).toContain('justify-content: space-between');
     expect(skeletonActions).toContain(
       'padding-inline-start: calc(var(--entei-timeline-skeleton-avatar) + var(--entei-timeline-row-gap))',
+    );
+    // The parent column already owns the 12px gap between blocks; no extra
+    // margin-top on the action row (it stacked into 16px).
+    expect(skeletonActions).not.toContain('margin-top');
+
+    // No raw 2.25rem pills: the 36px size comes from the spacing token.
+    expect(raw).not.toContain('2.25rem');
+    expect(rule('.entei-timeline-action')).toContain(
+      'min-height: var(--entei-space-36)',
+    );
+    expect(rule('.entei-timeline-comment-toggle')).toContain(
+      'width: var(--entei-space-36)',
+    );
+
+    // Home bottom clearance: #entei-main (index.astro) already reserves the
+    // dock height, so the feed/skeleton add only their own 32px tail — no
+    // second --entei-dock-height.
+    expect(rule('.entei-timeline-feed')).toContain(
+      'padding-bottom: var(--entei-space-32)',
+    );
+    expect(rule('.entei-timeline-feed')).not.toContain('--entei-dock-height');
+    expect(rule('.entei-timeline-skeleton-list')).toContain(
+      'padding-bottom: var(--entei-space-32)',
+    );
+
+    // Mobile composer/reply textarea starts on the 56px content column line
+    // (vertical padding only) so placeholder and typed text align with the
+    // author/action column.
+    const mobileBlock = raw.match(
+      /@media \(max-width: 767px\) \{[\s\S]*?\n\}/,
+    )?.[0];
+    expect(mobileBlock, 'mobile media block').toBeDefined();
+    expect(mobileBlock).toMatch(
+      /\.entei-timeline-input-group > textarea\s*\{\s*padding-inline: 0;\s*\}/,
+    );
+    // Mobile thread rhythm matches the feed: reply composer 16px block
+    // padding, comment author→body gap 12px.
+    expect(mobileBlock).toMatch(
+      /\.entei-timeline-reply\s*\{\s*padding-block: var\(--entei-space-16\);\s*\}/,
+    );
+    expect(mobileBlock).toMatch(
+      /\.entei-timeline-comment-main\s*\{\s*gap: var\(--entei-space-12\);\s*\}/,
+    );
+
+    // Desktop browser thread header joins the 24px inline padding transfer.
+    const desktopBlock = raw.match(
+      /@media \(min-width: 768px\) \{[\s\S]*?\n\}/,
+    )?.[0];
+    expect(desktopBlock, 'desktop media block').toBeDefined();
+    expect(desktopBlock).toMatch(
+      /\.entei-timeline-detail-head,[\s\S]*?padding-inline: var\(--entei-space-24\);/,
     );
   });
 });
