@@ -78,6 +78,8 @@ impl UnitSet {
     /// covered by an aligned write, but the bytes after it do not exist, so a write
     /// to the end of the piece completes it. Units that are only partially written
     /// are left clear, so a read touching them fails fast.
+    // Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+    #[optimize(speed)]
     pub fn mark_range(&mut self, start: usize, end: usize) {
         let end = end.min(self.piece_len);
         if start >= end || self.num_units == 0 {

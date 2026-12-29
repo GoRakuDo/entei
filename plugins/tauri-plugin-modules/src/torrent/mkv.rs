@@ -212,6 +212,8 @@ pub fn is_japanese_tag(value: &str) -> bool {
 /// `data` may be any prefix of the file: when the `Tracks` payload is not fully
 /// present yet, [`MkvError::Truncated`] is returned and the caller should read
 /// more bytes. A document with no `Tracks` element at all yields an empty list.
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 pub fn parse_tracks(data: &[u8]) -> Result<Vec<MkvTrackInfo>, MkvError> {
     let (id, _size, _payload_start) = element_at(data, 0).ok_or(MkvError::Truncated)?;
     if id != ID_EBML {
@@ -275,6 +277,8 @@ pub(crate) enum AttachmentsVerdict {
 /// that is not yet fully present is *not* an error — only its header (ID +
 /// size VINT) must be within `data`, since the whole point is to avoid reading
 /// the payload at all.
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 pub(crate) fn detect_large_attachments(prefix: &[u8], file_len: u64) -> AttachmentsVerdict {
     let Some((id, ebml_size, ebml_payload)) = element_at(prefix, 0) else {
         return AttachmentsVerdict::NeedMore;
@@ -415,6 +419,8 @@ fn attachments_range(start: usize, end: usize, file_len: u64) -> Option<VirtualV
 }
 
 /// Read an element ID (marker bits kept, as Matroska IDs are written that way).
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 fn read_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
     let first = *data.get(pos)?;
     if first == 0 {
@@ -433,6 +439,8 @@ fn read_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
 
 /// Read an element size VINT. `None` size means "unknown length" (all data bits
 /// set), which is legal for `Segment` and live-streamed `Cluster`s.
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 fn read_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
     let first = *data.get(pos)?;
     if first == 0 {
@@ -465,6 +473,8 @@ fn read_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
 }
 
 /// Resolve the element starting at `pos` into `(id, size, payload_start)`.
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 fn element_at(data: &[u8], pos: usize) -> Option<(u32, Option<u64>, usize)> {
     let (id, after_id) = read_id(data, pos)?;
     let (size, payload_start) = read_size(data, after_id)?;
@@ -513,6 +523,8 @@ fn payload_end(
 }
 
 /// Walk master elements, descending into `Segment` and stopping at `Tracks`.
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 fn walk(
     data: &[u8],
     start: usize,
@@ -558,6 +570,8 @@ fn walk(
 }
 
 /// Parse every `TrackEntry` inside the `Tracks` payload.
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 fn parse_tracks_payload(
     data: &[u8],
     start: usize,
@@ -583,6 +597,8 @@ fn parse_tracks_payload(
 
 /// Parse one `TrackEntry`. Returns `None` for entries without a usable
 /// `TrackNumber` (e.g. a partially downloaded header).
+// Hot parsing/bitmap loop: keep speed optimization under release opt-level = "s".
+#[optimize(speed)]
 fn parse_track_entry(
     data: &[u8],
     start: usize,
