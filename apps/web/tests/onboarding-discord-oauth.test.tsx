@@ -19,6 +19,10 @@
  *   the native return code opens the authorize URL in the system browser via
  *   the modules plugin's Intent bridge, and the web layer calls
  *   `discord_oauth_start` exactly like desktop
+ * - Android cold-start resume: the orphaned native OAuth callback is consumed
+ *   once on mount (`discord_oauth_consume_orphaned_callback`) and reported with
+ *   the interrupted toast; false / missing command stays silent, desktop never
+ *   calls it
  * - `?mode=restore` never starts OAuth
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
@@ -65,6 +69,7 @@ function installTauri(handlers: Record<string, (args: Record<string, unknown>) =
     'plugin:entei-nakama|nakama_sync_now': () => [SYNC_REPORT],
     'plugin:entei-nakama|nakama_backup_fetch': () => null,
     [DICTIONARY_AUTODOWNLOAD_PROBE_COMMAND]: () => ({ ok: false }),
+    discord_oauth_consume_orphaned_callback: () => false,
   };
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     const payload = args ?? {};
@@ -366,6 +371,90 @@ describe('onboarding Discord OAuth (Tauri runtime)', () => {
     expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
     expect(screen.getByTestId('onboarding-discord-button')).toBeInTheDocument();
     expect(screen.queryByTestId('onboarding-continue-button')).not.toBeInTheDocument();
+  });
+
+  it('shows the interrupted toast on Android when an orphaned callback was consumed', async () => {
+    installAndroidUserAgent();
+    const { calls } = installTauri({
+      discord_oauth_consume_orphaned_callback: () => true,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    render(<OnboardingApp />);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error.mock.calls[0]?.[0]).toBe(
+      'サインインが中断されました。もう一度ボタンを押してください。',
+    );
+    expect(toast.error.mock.calls[0]?.[1]).toMatchObject({ id: 'onboarding-oauth-interrupted' });
+    expect(calls.filter((c) => c.command === 'discord_oauth_consume_orphaned_callback')).toHaveLength(
+      1,
+    );
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+  });
+
+  it('shows no toast on Android when no orphaned callback exists', async () => {
+    installAndroidUserAgent();
+    const { calls } = installTauri({
+      discord_oauth_consume_orphaned_callback: () => false,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    render(<OnboardingApp />);
+
+    await waitFor(() =>
+      expect(calls.some((c) => c.command === 'discord_oauth_consume_orphaned_callback')).toBe(true),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+  });
+
+  it('shows no toast on Android when the orphaned-callback command is unavailable', async () => {
+    installAndroidUserAgent();
+    const { calls } = installTauri({
+      discord_oauth_consume_orphaned_callback: () => {
+        throw new Error('Command not found');
+      },
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    render(<OnboardingApp />);
+
+    await waitFor(() =>
+      expect(calls.some((c) => c.command === 'discord_oauth_consume_orphaned_callback')).toBe(true),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+  });
+
+  it('suppresses the orphaned-callback toast when unmounted before the reply lands', async () => {
+    installAndroidUserAgent();
+    const deferred: { resolve: (value: unknown) => void } = { resolve: () => {} };
+    installTauri({
+      discord_oauth_consume_orphaned_callback: () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    const { unmount } = render(<OnboardingApp />);
+    unmount();
+
+    await act(async () => {
+      deferred.resolve(true);
+      await Promise.resolve();
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('never calls discord_oauth_consume_orphaned_callback on desktop', async () => {
+    const { calls } = installTauri({
+      discord_oauth_start: () => IDENTITY,
+      freenet_identity_status: () => IDENTITY_MISSING,
+    });
+    render(<OnboardingApp />);
+
+    await waitFor(() =>
+      expect(calls.some((c) => c.command === 'freenet_identity_status')).toBe(true),
+    );
+    expect(calls.some((c) => c.command === 'discord_oauth_consume_orphaned_callback')).toBe(false);
   });
 
   it('never starts OAuth from the restore variant', () => {

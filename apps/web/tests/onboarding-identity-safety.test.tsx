@@ -1,11 +1,11 @@
 /**
  * Onboarding identity-safety regressions:
  * 1. Existing identity bound to Discord A refuses a Discord B sign-in.
- * 2. Android cold-start OAuth callback is registered on mount and reports
- *    `OAUTH_SESSION_INTERRUPTED` instead of swallowing it.
+ * 2. Android cold-start orphaned OAuth callback is consumed on mount and
+ *    reports `signInInterrupted` instead of being swallowed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OnboardingApp } from '@/components/onboarding/OnboardingApp';
 import { getDictionary } from '@i18n/index';
 import {
@@ -24,18 +24,6 @@ const toast = vi.hoisted(() => ({
 vi.mock('sonner', () => ({ toast }));
 
 const coreMock = vi.hoisted(() => ({
-  listeners: [] as Array<(payload: { url?: unknown }) => void>,
-  unregister: vi.fn(async () => undefined),
-  addPluginListener: vi.fn(
-    async (
-      _plugin: string,
-      _event: string,
-      cb: (payload: { url?: unknown }) => void,
-    ) => {
-      coreMock.listeners.push(cb);
-      return { unregister: coreMock.unregister };
-    },
-  ),
   invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
     const internal = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ as
       | { invoke?: (cmd: string, a?: Record<string, unknown>) => Promise<unknown> }
@@ -45,7 +33,6 @@ const coreMock = vi.hoisted(() => ({
   }),
 }));
 vi.mock('@tauri-apps/api/core', () => ({
-  addPluginListener: coreMock.addPluginListener,
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
   invoke: coreMock.invoke,
 }));
@@ -91,6 +78,7 @@ function installTauri(handlers: Record<string, (args: Record<string, unknown>) =
       },
     ],
     'plugin:entei-nakama|nakama_backup_fetch': () => null,
+    discord_oauth_consume_orphaned_callback: () => false,
   };
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     const payload = args ?? {};
@@ -116,9 +104,6 @@ function installAndroidUserAgent() {
 beforeEach(() => {
   document.documentElement.lang = 'ja';
   window.history.replaceState({}, '', '/onboarding/');
-  coreMock.listeners.length = 0;
-  coreMock.unregister.mockClear();
-  coreMock.addPluginListener.mockClear();
   coreMock.invoke.mockClear();
 });
 
@@ -159,56 +144,64 @@ describe('Wave 2C-1 onboarding identity safety', () => {
     }
   });
 
-  it('Android cold-start OAuth callback is registered on mount and reports OAUTH_SESSION_INTERRUPTED', async () => {
+  it('Android cold-start orphaned OAuth callback shows the interrupted toast once', async () => {
     installAndroidUserAgent();
     installTauri({
       discord_oauth_start: () => discordIdentity(DISCORD_A),
       freenet_identity_status: () => MISSING,
-      'plugin:database|db_upsert_profile': () => null,
-      discord_oauth_callback: () => {
-        throw new Error('OAUTH_SESSION_INTERRUPTED');
-      },
+      discord_oauth_consume_orphaned_callback: () => true,
     });
     render(<OnboardingApp onNavigate={vi.fn()} />);
-
-    await waitFor(() => expect(coreMock.addPluginListener).toHaveBeenCalledTimes(1));
-    expect(coreMock.addPluginListener.mock.calls[0]?.[1]).toBe('discord-oauth-callback');
-    const listener = coreMock.listeners[0];
-    expect(listener).toBeDefined();
-
-    await act(async () => {
-      listener?.({ url: 'entei://oauth?code=stale' });
-      await Promise.resolve();
-    });
 
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(toast.error.mock.calls[0]?.[0]).toBe(
       'サインインが中断されました。もう一度ボタンを押してください。',
     );
-    expect(coreMock.invoke).toHaveBeenCalledWith('discord_oauth_callback', {
-      url: 'entei://oauth?code=stale',
-    });
+    expect(coreMock.invoke).toHaveBeenCalledWith('discord_oauth_consume_orphaned_callback');
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
     for (const locale of ['ja', 'en', 'id'] as const) {
       expect(getDictionary(locale).onboarding.signInInterrupted.length).toBeGreaterThan(0);
     }
 
-    // Pressing the sign-in button does not register a second listener.
+    // Pressing the sign-in button never re-checks the orphaned callback.
     fireEvent.click(screen.getByTestId('onboarding-discord-button'));
     await waitFor(() =>
       expect(screen.getByTestId('onboarding-step-account')).toBeInTheDocument(),
     );
-    expect(coreMock.addPluginListener).toHaveBeenCalledTimes(1);
+    expect(
+      coreMock.invoke.mock.calls.filter(
+        (call) => call[0] === 'discord_oauth_consume_orphaned_callback',
+      ),
+    ).toHaveLength(1);
   });
 
-  it('unregisters the Android persistent OAuth listener on unmount', async () => {
+  it('Android mount stays silent when there is no orphaned callback or the command is missing', async () => {
     installAndroidUserAgent();
-    installTauri({ freenet_identity_status: () => MISSING });
-    const { unmount } = render(<OnboardingApp onNavigate={vi.fn()} />);
+    installTauri({
+      freenet_identity_status: () => MISSING,
+      discord_oauth_consume_orphaned_callback: () => {
+        throw new Error('Command not found');
+      },
+    });
+    render(<OnboardingApp onNavigate={vi.fn()} />);
 
-    await waitFor(() => expect(coreMock.addPluginListener).toHaveBeenCalledTimes(1));
-    expect(coreMock.unregister).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(coreMock.invoke).toHaveBeenCalledWith('discord_oauth_consume_orphaned_callback'),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByTestId('onboarding-step-welcome')).toBeInTheDocument();
+  });
 
-    unmount();
-    expect(coreMock.unregister).toHaveBeenCalledTimes(1);
+  it('desktop mount never calls discord_oauth_consume_orphaned_callback', async () => {
+    const { calls } = installTauri({ freenet_identity_status: () => MISSING });
+    render(<OnboardingApp onNavigate={vi.fn()} />);
+
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === 'freenet_identity_status')).toBe(true),
+    );
+    expect(
+      calls.some((call) => call.command === 'discord_oauth_consume_orphaned_callback'),
+    ).toBe(false);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

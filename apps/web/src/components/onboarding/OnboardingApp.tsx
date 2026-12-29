@@ -35,7 +35,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleAlert, Eye, EyeOff } from 'lucide-react';
 import { toast } from 'sonner';
-import { addPluginListener, convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { HexAvatar } from '@/components/ui/hex-avatar';
 import { isAndroid, isTauri } from '@/features/player/tauri-bridge';
 import { tracedInvoke, trace } from '@/features/trace/trace-logger';
@@ -306,55 +306,25 @@ export function OnboardingApp({
     firstFieldRef.current?.focus();
   }, [step]);
 
+  // Android: the Discord redirect reopens Entei. Cold-start resume after the OS
+  // killed the backgrounded app can leave an orphaned OAuth callback on the
+  // native side (arrived before any `discord_oauth_start` was awaiting). Rust
+  // consumes it exactly once and tells us here so the reader gets the
+  // "sign-in was interrupted" toast instead of a silent welcome screen.
   useEffect(() => {
-    // Android: the Discord redirect reopens Entei (App Link / `entei://`) and
-    // Kotlin forwards the full callback URL as a plugin event. A cold-start
-    // resume can arrive BEFORE the reader taps the Discord pill, so the listener
-    // is mounted with this screen (not only while the sign-in flow is open) and
-    // forwards the URL to Rust whenever it arrives.
     if (!isTauri() || !isAndroid()) return;
     let active = true;
-    let unregister: (() => Promise<void>) | null = null;
-    const showInterrupted = () => {
-      toast.error(getDictionary(localeRef.current).onboarding.signInInterrupted, {
-        id: 'onboarding-oauth-interrupted',
-        icon: <CircleAlert aria-hidden="true" />,
+    void invoke<boolean>('discord_oauth_consume_orphaned_callback')
+      .catch(() => false)
+      .then((consumed) => {
+        if (!active || consumed !== true) return;
+        toast.error(getDictionary(localeRef.current).onboarding.signInInterrupted, {
+          id: 'onboarding-oauth-interrupted',
+          icon: <CircleAlert aria-hidden="true" />,
+        });
       });
-    };
-    const forwardCallback = (url: string) => {
-      void invoke('discord_oauth_callback', { url }).catch((error: unknown) => {
-        const message =
-          error instanceof Error
-            ? error.message
-            : typeof error === 'string'
-              ? error
-              : String(error);
-        if (message.includes('OAUTH_SESSION_INTERRUPTED')) showInterrupted();
-      });
-    };
-    void (async () => {
-      try {
-        const listener = await addPluginListener<{ url?: unknown }>(
-          'modules',
-          'discord-oauth-callback',
-          (payload) => {
-            const url = payload?.url;
-            if (typeof url === 'string' && url.length > 0) forwardCallback(url);
-          },
-        );
-        if (!active) {
-          await listener.unregister().catch(() => {});
-          return;
-        }
-        unregister = () => listener.unregister();
-      } catch {
-        // No plugin listener bridge in this runtime: the native flow still has
-        // its own bounded timeout and reports its own failure.
-      }
-    })();
     return () => {
       active = false;
-      if (unregister !== null) void unregister().catch(() => {});
     };
   }, []);
 
@@ -850,10 +820,9 @@ export function OnboardingApp({
    * step — falling back to the mock would silently pretend a sign-in worked.
    *
    * Android runs the same native flow as desktop: the Rust command opens the
-   * authorize URL (Intent on Android, `open::that` on desktop). The one
-   * platform difference lives here: on Android the redirect reopens Entei and
-   * the callback URL arrives as a plugin event, which this screen forwards to
-   * `discord_oauth_callback` while `discord_oauth_start` is still awaiting.
+   * authorize URL (Intent on Android, `open::that` on desktop) and the Android
+   * side hands the callback URL straight back to `discord_oauth_start` — the
+   * web layer does nothing extra.
    */
   const startDiscordSignIn = () => {
     // Warm the dictionary probe while the reader goes through Discord OAuth and
