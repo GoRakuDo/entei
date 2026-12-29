@@ -123,7 +123,7 @@ pub struct ContractFile {
 ## 4. Master Node Governance & Physical Erasure ("跡形もなく落とす")
 
 ### 4.1 Authority Rule
-- Hardcoded **Owner Root Identity** (`OWNER_ROOT_PUBKEY` = Yosia's existing Ed25519 identity `63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr`, matching Discord OAuth owner `209310690643673088`).
+- Hardcoded **Owner Root Identity** (`OWNER_ROOT_PUBKEY` = Yosia's existing Ed25519 identity `BNwTnAmE32gsbvEDjS91te9C6PX3dWW6MNksPF2YKhdK`, matching Discord OAuth owner `209310690643673088`).
 - **ONLY** a `MasterControl` file signed by `OWNER_ROOT_PUBKEY` is accepted by Master Nodes and user devices. Any unsigned or third-party command is cryptographically rejected.
 - `MasterControl` can list **1 or more Master Node peer IDs** (e.g. `kasou` + future backup Master Nodes), so adding/rotating Master Nodes requires **zero app rebuild**.
 

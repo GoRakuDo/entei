@@ -52,7 +52,7 @@ use zeroize::Zeroizing;
 /// Application network id shared by every Entei peer and the kasou Master.
 pub const NAKAMA_NETWORK_ID: &str = "gorakudo-entei-v1";
 /// Owner root author id (signs `MasterControl` drop orders).
-pub const NAKAMA_OWNER_ROOT_AUTHOR_ID: &str = "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr";
+pub const NAKAMA_OWNER_ROOT_AUTHOR_ID: &str = "BNwTnAmE32gsbvEDjS91te9C6PX3dWW6MNksPF2YKhdK";
 /// Direct host:port candidates for the kasou Master. Resolved once per process
 /// on the blocking pool with a 2-second cap and cached (`MASTER_ADDR_CACHE`),
 /// so later identity switches never wait on DNS again.

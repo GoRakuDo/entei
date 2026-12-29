@@ -39,7 +39,7 @@ export const OWNER_DISCORD_USER_ID = '209310690643673088';
  * Embedded app-owner identity id (the owner's local identity `authorId`).
  * Used to gate owner-only moderation (delete) in the local timeline.
  */
-export const OWNER_AUTHOR_ID = '63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuEGYb4EDvygyr';
+export const OWNER_AUTHOR_ID = 'BNwTnAmE32gsbvEDjS91te9C6PX3dWW6MNksPF2YKhdK';
 
 /** True when `id` is the Discord OAuth application owner. */
 export function isOwnerDiscordUserId(id: string | null | undefined): boolean {
