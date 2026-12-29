@@ -895,9 +895,9 @@ impl TorrentStateLive {
 
         if applied {
             let piece_len = self.lengths.piece_length(piece_id) as u64;
-            // The closure always returns `Some(...)`, so `fetch_update` cannot fail;
+            // The closure always returns `Some(...)`, so `try_update` cannot fail;
             // `let _` makes the intentional saturating-sub discard explicit.
-            let _ = self.stats.have_bytes.fetch_update(
+            let _ = self.stats.have_bytes.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |v| Some(v.saturating_sub(piece_len)),

@@ -196,7 +196,7 @@ impl GlobalRamBudget {
             prev >= n,
             "GlobalRamBudget underflow: filled={prev} < sub={n} (add/sub unit mismatch)"
         );
-        let _ = self.filled.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        let _ = self.filled.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
             Some(v.saturating_sub(n))
         });
     }
