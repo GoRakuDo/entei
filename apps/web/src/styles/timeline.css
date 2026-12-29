@@ -14,13 +14,13 @@
  * ---------------------------------------------------------------------------
  * Every row of the timeline is the same two-column grid:
  *
- *     | avatar 44px | 16px gap | content ............................. |
+ *     | avatar 44px | 12px gap | content ............................. |
  *     ^ x = 0 of `.entei-timeline-root` (the 42rem reading column)
  *
  * Composer, feed post, thread header, focused post, reply composer and reply
  * all share it, so nothing shifts sideways when the feed is replaced by the
  * thread: the avatar stays at 0 and the author / body / action row all start
- * on the same vertical line (44 + 16 = 60px).
+ * on the same vertical line (44 + 12 = 56px), matching the 44px back button.
  *
  * Mobile-first: the base rules ARE the phone layout, and the single
  * `@media (min-width: 768px)` block at the end adds the desktop refinements.
@@ -32,7 +32,7 @@
 .entei-timeline-root {
   /* The two tracks shared by every row below. Declared once here so the avatar
      column can never drift between composer, feed and thread. */
-  --entei-timeline-avatar-column: 2.25rem; /* 36px */
+  --entei-timeline-avatar-column: var(--entei-touch-min); /* 44px */
   --entei-timeline-row-gap: var(--entei-space-12);
 
   width: 100%;
@@ -61,7 +61,7 @@
 
 /* ===== SHARED ROW GRID =====
  * One rule for every row: the avatar is always track 1 (44px) and the content
- * always track 2, separated by the same 16px gap. `minmax(0, 1fr)` keeps a long
+ * always track 2, separated by the same 12px gap. `minmax(0, 1fr)` keeps a long
  * unbroken word from widening the row. Each row declares its own `align-items`
  * where it needs to differ. */
 .entei-timeline-composer-row,
@@ -445,7 +445,7 @@
  * never an opaque grey block. Dividers use the same muted token so the
  * skeleton reads as part of the feed, not a separate surface. */
 .entei-timeline-skeleton {
-  --entei-timeline-skeleton-avatar: 3rem; /* 48px */
+  --entei-timeline-skeleton-avatar: var(--entei-timeline-avatar-column); /* 44px */
   --entei-timeline-skeleton-base: color-mix(
     in oklch,
     var(--entei-text-muted) 22%,
@@ -498,7 +498,7 @@
   grid-template-columns:
     var(--entei-timeline-skeleton-avatar)
     minmax(0, 1fr);
-  column-gap: var(--entei-space-16);
+  column-gap: var(--entei-timeline-row-gap);
   align-items: center;
 }
 
@@ -562,7 +562,7 @@
   justify-content: space-between;
   gap: var(--entei-space-8);
   padding-inline-start: calc(
-    var(--entei-timeline-skeleton-avatar) + var(--entei-space-16)
+    var(--entei-timeline-skeleton-avatar) + var(--entei-timeline-row-gap)
   );
   margin-top: var(--entei-space-4);
 }
@@ -572,7 +572,7 @@
   max-width: 28%;
 }
 
-/* Thread (comment) block: shares the 36px avatar column of the real comment
+/* Thread (comment) block: shares the 44px avatar column of the real comment
    rows so opening a post never shifts the grid. */
 .entei-timeline-skeleton-comment {
   display: grid;
@@ -679,16 +679,17 @@
 .entei-timeline-author {
   display: flex;
   flex-direction: column;
-  /* Name sits on the avatar's top edge and @handle · time on its bottom edge,
-     with the free space between them. */
-  justify-content: space-between;
+  /* Name and @handle · time stack tightly (4px gap) and sit vertically centred
+     in the 44px avatar column. */
+  justify-content: center;
+  gap: var(--entei-space-4);
   min-height: var(--entei-timeline-avatar-column);
   min-width: 0;
-  line-height: 1.1;
+  line-height: 1.2;
 }
 
 .entei-timeline-author-name {
-  font-size: 0.9375rem;
+  font-size: 1rem;
   font-weight: 600;
   color: var(--entei-text);
   overflow-wrap: anywhere;
@@ -837,7 +838,7 @@
 .entei-timeline-post:has(.entei-timeline-menu) .entei-timeline-author,
 .entei-timeline-detail-post:has(.entei-timeline-menu) .entei-timeline-author,
 .entei-timeline-comment:has(.entei-timeline-menu) .entei-timeline-author {
-  padding-inline-end: var(--entei-space-36);
+  padding-inline-end: var(--entei-timeline-avatar-column);
 }
 
 .entei-timeline-menu-trigger {

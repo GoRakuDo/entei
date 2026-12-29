@@ -1531,10 +1531,30 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
       return '';
     };
 
-    // Author block: name on the avatar's top edge, meta on its bottom edge.
+    // Author block: name and meta stack 4px apart, vertically centred in the
+    // 44px avatar column.
     const author = rule('.entei-timeline-author');
-    expect(author).toContain('justify-content: space-between');
+    expect(author).toContain('justify-content: center');
+    expect(author).toContain('gap: var(--entei-space-4)');
     expect(author).toContain('min-height: var(--entei-timeline-avatar-column)');
+    expect(author).toContain('line-height: 1.2');
+
+    // Author name balances the 44px avatar.
+    const authorName = rule('.entei-timeline-author-name');
+    expect(authorName).toContain('font-size: 1rem');
+
+    // Shared avatar column is the 44px touch target (matches the back button).
+    expect(raw).toContain(
+      '--entei-timeline-avatar-column: var(--entei-touch-min)',
+    );
+    expect(raw).toContain(
+      '--entei-timeline-skeleton-avatar: var(--entei-timeline-avatar-column)',
+    );
+
+    // Overflow menu reserves one 44px trigger width on the author line.
+    expect(raw).toMatch(
+      /\.entei-timeline-post:has\(\.entei-timeline-menu\) \.entei-timeline-author,[\s\S]*?padding-inline-end: var\(--entei-timeline-avatar-column\);/,
+    );
 
     // Action row: starts on the content column (SSOT row gap) and spreads
     // Comment / Like / Share between the two column edges.
@@ -1595,7 +1615,7 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
     const skeletonActions = rule('.entei-timeline-skeleton-actions');
     expect(skeletonActions).toContain('justify-content: space-between');
     expect(skeletonActions).toContain(
-      'padding-inline-start: calc(var(--entei-timeline-skeleton-avatar) + var(--entei-space-16))',
+      'padding-inline-start: calc(var(--entei-timeline-skeleton-avatar) + var(--entei-timeline-row-gap))',
     );
   });
 });
