@@ -98,9 +98,13 @@
   min-width: 0;
 }
 
-.entei-settings-nav-item:hover {
-  color: var(--entei-status-locked);
-  background-color: var(--entei-btn-color);
+/* Desktop pointer only (rule #2695): a touch tap leaves a sticky :hover
+   behind. Mobile nav items use their own surface/border skin below. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-settings-nav-item:hover {
+    color: var(--entei-status-locked);
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-settings-nav-item:focus-visible {
@@ -181,9 +185,11 @@
   margin-inline-start: 0;
 }
 
-.entei-settings-nav-chevron-toggle:hover {
-  color: var(--entei-status-locked);
-  background-color: var(--entei-btn-color);
+@media (hover: hover) and (min-width: 768px) {
+  .entei-settings-nav-chevron-toggle:hover {
+    color: var(--entei-status-locked);
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-settings-nav-chevron-toggle:focus-visible {
@@ -317,15 +323,18 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-module-section-toggle:hover {
-  color: var(--entei-status-locked);
-}
+/* Hover is desktop-pointer only (rule #2695). */
+@media (hover: hover) {
+  .entei-module-section-toggle:hover {
+    color: var(--entei-status-locked);
+  }
 
-/* Chevron and section icon follow the label to gold on card hover (muted at
-   rest) so the row reads as one unit. */
-.entei-module-section-toggle:hover .entei-module-section-chevron,
-.entei-module-section-toggle:hover .entei-module-section-icon {
-  color: var(--entei-status-locked);
+  /* Chevron and section icon follow the label to gold on card hover (muted at
+     rest) so the row reads as one unit. */
+  .entei-module-section-toggle:hover .entei-module-section-chevron,
+  .entei-module-section-toggle:hover .entei-module-section-icon {
+    color: var(--entei-status-locked);
+  }
 }
 
 /* Header stack: title row on top, description under it. Both live inside the
@@ -530,13 +539,13 @@
 /* Invalid select or input (e.g. deck/model missing in Anki) shows red border matching Yomitan upstream. */
 .entei-module-select[aria-invalid='true'],
 .entei-module-select[data-invalid='true'] {
-  border-color: var(--color-destructive) !important;
+  border-color: var(--color-destructive);
 }
 
 .entei-module-select[aria-invalid='true']:focus-visible,
 .entei-module-select[data-invalid='true']:focus-visible {
-  outline-color: var(--color-destructive) !important;
-  border-color: var(--color-destructive) !important;
+  outline-color: var(--color-destructive);
+  border-color: var(--color-destructive);
 }
 
 /* ==========================================================================
@@ -589,15 +598,6 @@
   flex-shrink: 0;
   /* Inherit the status color from the `data-status` rule above. */
   color: inherit;
-}
-
-/* The Force-sync switch docks to the right edge of the control column on
-   desktop, matching the right-aligned inputs above it (hand-drawn spec).
-   Mobile stays left-aligned with the stacked rows. */
-@media (min-width: 768px) {
-  .entei-anki-connection-card .entei-module-field--switch .entei-module-field-control {
-    justify-content: flex-end;
-  }
 }
 
 .entei-module-textarea {
@@ -739,9 +739,12 @@
     color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-module-tag-select-trigger:hover {
-  border-color: oklch(100% 0 0deg / 0.15);
-  color: var(--entei-status-locked);
+/* Hover is desktop-pointer only (rule #2695). */
+@media (hover: hover) {
+  .entei-module-tag-select-trigger:hover {
+    border-color: oklch(100% 0 0deg / 0.15);
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-module-tag-select-trigger:focus-visible {
@@ -754,8 +757,10 @@
   flex-shrink: 0;
 }
 
-.entei-module-tag-select-trigger:hover .entei-module-tag-select-chevron {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-module-tag-select-trigger:hover .entei-module-tag-select-chevron {
+    color: var(--entei-status-locked);
+  }
 }
 
 /* The popup takes the trigger's width (`--radix-popover-trigger-width`, the combobox
@@ -841,7 +846,6 @@
   justify-content: center;
   width: 1rem;
   height: 1rem;
-  margin-left: var(--entei-space-2);
   flex-shrink: 0;
   padding: 0;
   border: none;
@@ -851,8 +855,10 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-module-tag-remove:hover {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-module-tag-remove:hover {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-module-tag-remove:focus-visible {
@@ -1052,10 +1058,15 @@
   color: oklch(75% 0.22 25deg);
 }
 
-.entei-module-backup-reset-btn:hover,
 .entei-module-backup-reset-btn:focus-visible,
 .entei-module-backup-reset-btn:active {
   color: oklch(75% 0.22 25deg);
+}
+
+@media (hover: hover) {
+  .entei-module-backup-reset-btn:hover {
+    color: oklch(75% 0.22 25deg);
+  }
 }
 
 .entei-module-backup-reset-btn:disabled {
@@ -1278,8 +1289,10 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-module-list-handle:hover {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-module-list-handle:hover {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-module-list-handle:active {
@@ -1515,8 +1528,10 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-module-list-remove:hover {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-module-list-remove:hover {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-module-list-remove:focus-visible {
@@ -1539,9 +1554,10 @@
   border-color: color-mix(in oklch, var(--entei-status-locked) 40%, transparent);
 }
 
-/* The handle is a span here (nothing to drag): same column, no grab cursor. */
-.entei-module-list-row--importing .entei-module-list-handle,
-.entei-module-list-row--importing .entei-module-list-handle:hover {
+/* The handle is a span here (nothing to drag): same column, no grab cursor.
+   This base rule (0,2,0) ties with `.entei-module-list-handle:hover` (0,2,0)
+   and wins by source order, so a hovered placeholder handle never turns gold. */
+.entei-module-list-row--importing .entei-module-list-handle {
   color: var(--entei-text-muted);
   cursor: default;
 }
@@ -1629,9 +1645,10 @@
 }
 
 .entei-choice-group [data-slot='toggle-group-item'] {
-  /* !important overrides Tailwind `shrink-0` on ToggleGroupItem so 3 items split evenly */
-  flex: 1 1 0 !important;
-  flex-shrink: 1 !important;
+  /* Unlayered stylesheet: wins over Tailwind `shrink-0` on ToggleGroupItem
+     without !important, so the items split the row evenly. */
+  flex: 1 1 0;
+  flex-shrink: 1;
   min-width: 0;
   width: auto;
   height: 100%;
@@ -1660,14 +1677,16 @@
   color: var(--entei-text-secondary);
 }
 
-.entei-choice-group [data-slot='toggle-group-item'][data-state='off']:hover:not(:disabled),
-.entei-choice-group [data-slot='toggle-group-item'][data-state='on']:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
-}
+@media (hover: hover) {
+  .entei-choice-group [data-slot='toggle-group-item'][data-state='off']:hover:not(:disabled),
+  .entei-choice-group [data-slot='toggle-group-item'][data-state='on']:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 
-.entei-choice-group [data-slot='toggle-group-item']:hover:not(:disabled) svg {
-  color: var(--entei-status-locked);
+  .entei-choice-group [data-slot='toggle-group-item']:hover:not(:disabled) svg {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-module-input-cards {
@@ -1743,8 +1762,10 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-module-input-card-record:hover {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-module-input-card-record:hover {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-module-input-card-record[aria-pressed='true'] {
@@ -1767,10 +1788,6 @@
     justify-self: end;
   }
 
-  .entei-module-field--switch .entei-module-field-control {
-    justify-content: flex-end;
-  }
-
   /* Controls that are not a plain field input take the same 15rem, so their
      left edges line up with the inputs, selects and toggles above and below. */
   .entei-module-usage-btn,
@@ -1787,20 +1804,6 @@
     gap: var(--entei-space-8);
     align-items: flex-end;
     width: auto;
-  }
-
-  .entei-module-field--textarea {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: var(--entei-space-12);
-    width: 100%;
-    grid-template-columns: none;
-  }
-
-  .entei-module-field--textarea .entei-module-field-control {
-    justify-self: stretch;
-    width: 100%;
   }
 
   /* The token field + record button and choice buttongroups fill the 15rem control column. */
@@ -1953,9 +1956,14 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-settings-breadcrumb-link:hover,
 .entei-settings-breadcrumb-link:focus-visible {
   color: var(--entei-text-secondary);
+}
+
+@media (hover: hover) {
+  .entei-settings-breadcrumb-link:hover {
+    color: var(--entei-text-secondary);
+  }
 }
 
 .entei-settings-breadcrumb-link:focus-visible {
@@ -2049,16 +2057,12 @@
     gap: var(--entei-space-16);
   }
 
-  /* Mobile menu item buttons: filled with --entei-surface background and border. */
+  /* Mobile menu item buttons: filled with --entei-surface background and border.
+     No :hover override is needed here: the desktop hover rule is gated to
+     hover-capable >=768px (rule #2695), so a tap never leaves a sticky state. */
   .entei-settings-nav-item {
     background-color: var(--entei-surface);
     border: 1px solid oklch(100% 0 0deg / 0.08);
-  }
-
-  .entei-settings-nav-item:hover {
-    background-color: var(--entei-surface);
-    color: var(--entei-text-secondary);
-    border-color: oklch(100% 0 0deg / 0.08);
   }
 
   /* On mobile the children expand INLINE under the Modul row (the nav is the
@@ -2088,16 +2092,6 @@
 
   .entei-settings-nav-row .entei-settings-nav-chevron-toggle {
     border-radius: 0 var(--entei-radius-pill) var(--entei-radius-pill) 0;
-  }
-
-  .entei-settings-nav-row .entei-settings-nav-item:hover {
-    background: none;
-    color: var(--entei-text-secondary);
-  }
-
-  .entei-settings-nav-chevron-toggle:hover {
-    color: var(--entei-text-secondary);
-    background: none;
   }
 
   /* Nothing is "current" on the top-level menu screen: every row is a flat
@@ -2661,7 +2655,7 @@
   background: var(--entei-surface);
   padding-left: var(--entei-space-12);
   padding-right: var(--entei-space-8);
-  transition: border-color 120ms ease;
+  transition: border-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 .entei-anki-marker-combobox-input {
   flex: 1 1 auto;
@@ -2698,11 +2692,15 @@
   cursor: pointer;
   border-radius: var(--entei-radius-sm);
   opacity: 0.5;
-  transition: opacity 120ms ease, color 120ms ease;
+  transition:
+    opacity var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive);
 }
-.entei-anki-marker-combobox-chevron:hover {
-  opacity: 1;
-  color: var(--entei-text);
+@media (hover: hover) {
+  .entei-anki-marker-combobox-chevron:hover {
+    opacity: 1;
+    color: var(--entei-text);
+  }
 }
 .entei-anki-marker-combobox-chevron:focus-visible {
   outline: 2px solid var(--entei-focus-ring);
@@ -2712,9 +2710,9 @@
 
 /* Marker selection popover (Yomitan-style dropdown). */
 .entei-anki-marker-popover {
-  width: 15rem !important;
-  min-width: 15rem !important;
-  max-width: 15rem !important;
+  width: 15rem;
+  min-width: 15rem;
+  max-width: 15rem;
   box-sizing: border-box;
   padding: var(--entei-space-4);
   border: 1px solid oklch(100% 0 0deg / 0.08);
@@ -2751,14 +2749,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: background-color 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--entei-duration-fast) var(--entei-ease-productive),
+    color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-anki-marker-item:hover,
 .entei-anki-marker-item:focus-visible {
-  background: var(--entei-btn-color) !important;
-  color: var(--entei-status-locked) !important;
-  outline: none !important;
+  background: var(--entei-btn-color);
+  color: var(--entei-status-locked);
+  outline: none;
+}
+
+@media (hover: hover) {
+  .entei-anki-marker-item:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-anki-marker-code {

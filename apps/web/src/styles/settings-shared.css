@@ -103,8 +103,10 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-dialog-close:hover {
-  color: var(--entei-text);
+@media (hover: hover) {
+  .entei-dialog-close:hover {
+    color: var(--entei-text);
+  }
 }
 
 .entei-dialog-close:focus-visible {
@@ -114,12 +116,6 @@
 
 .entei-dialog-header {
   padding: var(--entei-space-16) var(--entei-space-24);
-}
-
-@media (min-width: 768px) {
-  .entei-dialog-header {
-    padding: var(--entei-space-16) var(--entei-space-24);
-  }
 }
 
 /* Settings dialog shell (full-viewport mobile, modal tablet/desktop) */
@@ -190,13 +186,6 @@
   letter-spacing: 0.02em;
 }
 
-.entei-settings-panel {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--entei-space-24);
-}
-
 .entei-settings-section {
   display: flex;
   flex-direction: column;
@@ -253,8 +242,10 @@
     background-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-desktop-pill .entei-nav-settings-trigger:hover {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-desktop-pill .entei-nav-settings-trigger:hover {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-desktop-pill .entei-nav-settings-trigger:focus-visible {
@@ -415,8 +406,10 @@
     var(--entei-ease-productive);
 }
 
-.entei-settings-shortcut-row:hover {
-  background-color: oklch(100% 0 0deg / 0.04);
+@media (hover: hover) {
+  .entei-settings-shortcut-row:hover {
+    background-color: oklch(100% 0 0deg / 0.04);
+  }
 }
 
 .entei-settings-shortcut-row kbd.entei-shortcut-key {
@@ -640,8 +633,8 @@
   margin: 0;
 }
 
-.entei-anki-error-cors {
-  margin-top: var(--entei-space-8) !important;
+.entei-anki-error p.entei-anki-error-cors {
+  margin-top: var(--entei-space-8);
   color: var(--entei-text-muted);
   font-size: 0.75rem;
 }
@@ -808,12 +801,6 @@
   color: var(--entei-text-secondary);
 }
 
-/* Every Select trigger reads at the secondary text level: the displayed value
-   ("Bahasa Indonesia", "Pilih dek", …) is a field value, not a heading. */
-[data-slot='select-trigger'] {
-  color: var(--entei-text-secondary);
-}
-
 .entei-subtitle-appearance-tab {
   display: flex;
   flex-direction: column;
@@ -908,16 +895,22 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-/* Hovering or interacting with the slider highlights the value display in gold */
-.entei-subtitle-slider:hover ~ .entei-subtitle-value-display,
-.entei-subtitle-control-input:has(.entei-subtitle-slider:hover)
-  .entei-subtitle-value-display,
-.entei-subtitle-control-row:hover .entei-subtitle-value-display,
+/* Hovering or interacting with the slider highlights the value display in gold.
+   Hover is desktop-pointer only (rule #2695); focus-visible stays ungated. */
 .entei-subtitle-control-input:has(
     .entei-subtitle-slider [role='slider']:focus-visible
   )
   .entei-subtitle-value-display {
   color: var(--entei-status-locked);
+}
+
+@media (hover: hover) {
+  .entei-subtitle-slider:hover ~ .entei-subtitle-value-display,
+  .entei-subtitle-control-input:has(.entei-subtitle-slider:hover)
+    .entei-subtitle-value-display,
+  .entei-subtitle-control-row:hover .entei-subtitle-value-display {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-subtitle-color-input {
@@ -1031,8 +1024,10 @@
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-nadeshiko-search-btn:hover > svg {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-nadeshiko-search-btn:hover > svg {
+    color: var(--entei-status-locked);
+  }
 }
 
 /* JIMAKU.CC settings (P2) — mirror of player.css */
@@ -1105,22 +1100,14 @@
   }
 }
 
-/* Viewport: bounded scroll for long lists, natural height for short lists */
-[data-slot='select-viewport'] {
-  max-height: min(20rem, calc(100dvh - 4rem));
-  overflow-y: auto;
-}
-
+/* Viewport bounds now live on the Select component itself (select.tsx).
+   player.css still carries the same mirrored rule for the player surface. */
 /* ToggleGroup in settings — background uses --entei-btn-color. The label (and
    its icons) go gold on hover and while latched on: the shared rule set lives
-   in global.css, so only the fill and the resting tone are stated here. */
+   in global.css, so only the fill and the resting tone are stated here.
+   Hover is desktop-pointer only (rule #2695). */
 [data-slot='toggle-group'] button {
   color: var(--entei-text-secondary);
-}
-
-[data-slot='toggle-group'] button[data-state='off']:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
 }
 
 [data-slot='toggle-group'] button[data-state='on'] {
@@ -1128,7 +1115,14 @@
   color: var(--entei-text-secondary);
 }
 
-[data-slot='toggle-group'] button[data-state='on']:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  [data-slot='toggle-group'] button[data-state='off']:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
+
+  [data-slot='toggle-group'] button[data-state='on']:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 }

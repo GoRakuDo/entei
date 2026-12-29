@@ -899,8 +899,12 @@ export default function ProfileDashboard() {
         onValueChange={(value) => trace('profile', 'tab_change', { tab: value })}
       >
         <TabsList className="entei-profile-tabs-list" aria-label={t.tabsLabel}>
-          <TabsTrigger value="stats">{t.immersionStats}</TabsTrigger>
-          <TabsTrigger value="history">{t.contentHistory}</TabsTrigger>
+          <TabsTrigger value="stats" variant="segmented">
+            {t.immersionStats}
+          </TabsTrigger>
+          <TabsTrigger value="history" variant="segmented">
+            {t.contentHistory}
+          </TabsTrigger>
         </TabsList>
         <TabsContent value="stats" className="entei-profile-tab-content">
           <TrackerDashboard />
