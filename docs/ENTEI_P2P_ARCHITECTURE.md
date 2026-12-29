@@ -173,7 +173,7 @@ pub struct DropOrder {
 1. **Local peer cache** (recently seen online peers in SQLite) — tried immediately in parallel.
 2. **Supabase Online Peer Directory** (`gateways` table, signed Ed25519 presence rows with `iroh` NodeAddr, gzip, 800ms timeout) — peer-to-peer exchange first!
 3. **Gossip Peer Exchange (PEX)** — peers share active neighbors automatically.
-4. **Master Node(s) (`kasou` at `entei-fn.gorakudo.org`)** — built-in final rescue when no other peer is online (or for MasterControl updates).
+4. **Master Node(s) (`kasou` at `entei-nakama.gorakudo.org`)** — built-in final rescue when no other peer is online (or for MasterControl updates).
 
 ---
 

@@ -57,7 +57,7 @@ pub const NAKAMA_OWNER_ROOT_AUTHOR_ID: &str = "63iTh6HKfjp9i2XFbmKauPLzU2wyFEQuE
 /// on the blocking pool with a 2-second cap and cached (`MASTER_ADDR_CACHE`),
 /// so later identity switches never wait on DNS again.
 pub const NAKAMA_MASTER_DIRECT_ADDRS: &[&str] = &[
-    "entei-fn.gorakudo.org:33702",
+    "entei-nakama.gorakudo.org:33702",
     "192.168.100.46:33702",
 ];
 /// iroh `EndpointId` of the kasou Master.
