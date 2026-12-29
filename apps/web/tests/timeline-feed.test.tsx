@@ -4,6 +4,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   act,
   fireEvent,
@@ -1475,5 +1477,112 @@ describe('TimelineFeed — owner-only delete menu', () => {
     await openDeleteMenu(trigger);
     fireEvent.click(trigger);
     expect(document.querySelector('.entei-timeline-detail-post')).toBeNull();
+  });
+});
+
+describe('TimelineFeed — layout contracts (share icon + column alignment)', () => {
+  it('renders share as an icon-only button: no visible label, aria-label/title/disabled kept', async () => {
+    renderFeed();
+    await screen.findAllByRole('listitem');
+
+    const shareButtons = screen.getAllByRole('button', { name: 'Bagikan' });
+    expect(shareButtons.length).toBeGreaterThan(0);
+    for (const button of shareButtons) {
+      expect(button.textContent).toBe('');
+      expect(button.getAttribute('aria-label')).toBe('Bagikan');
+      expect(button.getAttribute('title')).toBe('Bagikan');
+      expect(button.hasAttribute('disabled')).toBe(true);
+      expect(button.classList.contains('entei-timeline-action--icon-only')).toBe(
+        true,
+      );
+      expect(button.querySelector('svg')).toBeTruthy();
+    }
+
+    // Detail thread's own share button keeps the same icon-only contract.
+    fireEvent.click(screen.getByText(TIMELINE_SEED_POSTS[0]!.message));
+    const detailShare = await screen.findByRole('button', { name: 'Bagikan' });
+    expect(detailShare.textContent).toBe('');
+    expect(detailShare.getAttribute('aria-label')).toBe('Bagikan');
+    expect(detailShare.getAttribute('title')).toBe('Bagikan');
+    expect(detailShare.hasAttribute('disabled')).toBe(true);
+    expect(
+      detailShare.classList.contains('entei-timeline-action--icon-only'),
+    ).toBe(true);
+  });
+
+  it('pins the timeline CSS column-alignment contract', () => {
+    const raw = readFileSync(
+      resolve(process.cwd(), 'src/styles/timeline.css'),
+      'utf8',
+    ).replace(/\r\n/g, '\n')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    const normalize = (value: string): string =>
+      value
+        .replace(/\s+/g, ' ')
+        .replace(/\(\s+/g, '(')
+        .replace(/\s+\)/g, ')')
+        .trim();
+    /** Normalised declaration body of the first rule matching `selector`. */
+    const rule = (selector: string): string => {
+      const wanted = normalize(selector);
+      for (const match of raw.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (normalize(match[1]!) === wanted) return normalize(match[2]!);
+      }
+      return '';
+    };
+
+    // Author block: name on the avatar's top edge, meta on its bottom edge.
+    const author = rule('.entei-timeline-author');
+    expect(author).toContain('justify-content: space-between');
+    expect(author).toContain('min-height: var(--entei-timeline-avatar-column)');
+
+    // Action row: starts on the content column (SSOT row gap) and spreads
+    // Comment / Like / Share between the two column edges.
+    const actions = rule('.entei-timeline-post-actions');
+    expect(actions).toContain('justify-content: space-between');
+    expect(actions).toContain(
+      'padding-inline-start: calc(var(--entei-timeline-avatar-column) + var(--entei-timeline-row-gap))',
+    );
+
+    // First action flush left, last action flush right, icon-only share keeps
+    // a 36px hit square with the SVG on the right edge.
+    const firstAction = rule(
+      '.entei-timeline-post-actions > .entei-timeline-action:first-child',
+    );
+    expect(firstAction).toContain('padding-inline-start: 0');
+    const lastAction = rule(
+      '.entei-timeline-post-actions > .entei-timeline-action:last-child',
+    );
+    expect(lastAction).toContain('padding-inline-end: 0');
+    const iconOnly = rule(
+      '.entei-timeline-post-actions > .entei-timeline-action.entei-timeline-action--icon-only',
+    );
+    expect(iconOnly).toContain('min-width: var(--entei-timeline-avatar-column)');
+    expect(iconOnly).toContain('justify-content: flex-end');
+    expect(iconOnly).toContain('padding-inline: 0');
+
+    // Overflow menu trigger sits on the column's right edge (mobile 0, desktop
+    // mirrors the row's 24px inline padding).
+    const menu = rule('.entei-timeline-menu');
+    expect(menu).toContain('inset-inline-end: 0');
+    expect(raw).toMatch(
+      /\.entei-timeline-menu\s*\{\s*inset-inline-end:\s*var\(--entei-space-24\)\s*;/,
+    );
+    const menuTrigger = rule('.entei-timeline-menu-trigger');
+    expect(menuTrigger).toContain('justify-content: flex-end');
+    expect(menuTrigger).toContain('padding-inline: 0');
+
+    // Composer addon: counter flush left, Publish/Balas flush right.
+    const addon = rule('.entei-timeline-input-group-addon');
+    expect(addon).toContain('padding: var(--entei-space-8) 0');
+    const addonText = rule('.entei-timeline-input-group-text');
+    expect(addonText).toContain('padding-inline: 0 var(--entei-space-8)');
+
+    // Skeleton action row mirrors the skeleton header's own avatar track.
+    const skeletonActions = rule('.entei-timeline-skeleton-actions');
+    expect(skeletonActions).toContain('justify-content: space-between');
+    expect(skeletonActions).toContain(
+      'padding-inline-start: calc(var(--entei-timeline-skeleton-avatar) + var(--entei-space-16))',
+    );
   });
 });

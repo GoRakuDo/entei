@@ -1769,11 +1769,12 @@ export default function TimelineFeed({
                 {/* Sharing has no link mechanism yet — inert until it does. */}
                 <button
                   type="button"
-                  className="entei-timeline-action"
+                  className="entei-timeline-action entei-timeline-action--icon-only"
+                  aria-label={t.actionShare}
+                  title={t.actionShare}
                   disabled
                 >
                   <Share2 size={14} aria-hidden="true" />
-                  <span>{t.actionShare}</span>
                 </button>
             </div>
           </article>
@@ -2177,11 +2178,12 @@ export default function TimelineFeed({
                     {/* Sharing has no link mechanism yet — inert until it does. */}
                     <button
                       type="button"
-                      className="entei-timeline-action"
+                      className="entei-timeline-action entei-timeline-action--icon-only"
+                      aria-label={t.actionShare}
+                      title={t.actionShare}
                       disabled
                     >
                       <Share2 size={14} aria-hidden="true" />
-                      <span>{t.actionShare}</span>
                     </button>
                   </div>
                 </li>
