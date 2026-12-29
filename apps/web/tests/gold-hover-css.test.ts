@@ -48,8 +48,9 @@ const TOGGLE_ITEM_HOVER =
   "[data-slot='toggle-group'] [data-slot='toggle-group-item']:hover:not(:disabled)";
 const TOGGLE_ON_RESTING = "[data-slot='toggle-group'] button[data-state='on']";
 const SELECT_TRIGGER_HOVER = "[data-slot='select-trigger']:hover:not(:disabled)";
-const FIELD_HOVER_FOCUS = 'input:is(:hover, :focus, :focus-visible)';
-const TEXTAREA_HOVER_FOCUS = 'textarea:is(:hover, :focus, :focus-visible)';
+const FIELD_HOVER = "input:hover:not([type='range'])";
+const TEXTAREA_HOVER = 'textarea:hover:not(:disabled)';
+const FIELD_FOCUS = 'input:is(:focus, :focus-visible):where(';
 
 /** Declaration body of the rule whose selector list starts with `selector`. */
 function block(css: string, selector: string): string {
@@ -144,9 +145,11 @@ describe('gold hover for buttongroups, comboboxes and text fields', () => {
   });
 
   it('inputs and textareas go gold on hover and focus, non-text types exempt', () => {
-    const fieldRule = rule(globalCss, FIELD_HOVER_FOCUS);
+    // Hover rule: pointer-only, carries the full :not() chain, no :focus in it.
+    const fieldRule = rule(globalCss, FIELD_HOVER);
     expect(fieldRule).toContain(GOLD);
-    expect(rule(globalCss, TEXTAREA_HOVER_FOCUS)).toContain(GOLD);
+    expect(fieldRule).not.toContain(':focus');
+    expect(rule(globalCss, TEXTAREA_HOVER)).toContain(GOLD);
 
     for (const type of ['range', 'checkbox', 'radio', 'color', 'file']) {
       expect(fieldRule, `excludes input[type=${type}]`).toContain(
@@ -154,6 +157,14 @@ describe('gold hover for buttongroups, comboboxes and text fields', () => {
       );
     }
     expect(fieldRule).toContain(':not(:disabled)');
+
+    // Focus rule: the single focus-gold source, trimmed with :where() to (0,1,1).
+    const focusRule = rule(globalCss, FIELD_FOCUS);
+    expect(focusRule).toContain(GOLD);
+    expect(focusRule).toContain(
+      ":where(:not([type='range']):not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']):not([type='button']):not([type='submit']):not(:disabled)),",
+    );
+    expect(focusRule).toContain('textarea:is(:focus, :focus-visible):where(:not(:disabled))');
     expect(globalCss).not.toMatch(/::placeholder\s*\{[^}]*status-locked/s);
   });
 
@@ -177,8 +188,9 @@ describe('gold hover for buttongroups, comboboxes and text fields', () => {
       `${TOGGLE_HOVER},\n${TOGGLE_ITEM_HOVER}`,
       `${TOGGLE_HOVER} svg,\n${TOGGLE_ITEM_HOVER} svg`,
       `${SELECT_TRIGGER_HOVER} {`,
-      FIELD_HOVER_FOCUS,
-      TEXTAREA_HOVER_FOCUS,
+      FIELD_HOVER,
+      TEXTAREA_HOVER,
+      FIELD_FOCUS,
     ].map((selector) => block(globalCss, selector).trim());
     for (const declarations of rules) {
       expect(declarations).toBe(GOLD);
@@ -188,12 +200,17 @@ describe('gold hover for buttongroups, comboboxes and text fields', () => {
   it('the shared rule set outranks later single-class base colours', () => {
     // Unlayered source order: settings-shared.css (imported at the top of
     // global.css) → global.css → player.css / settings.css / profile.css.
-    // The field selector therefore has to carry element + pseudo-class
-    // specificity instead of a single class or :where().
-    const fieldRuleText = rule(globalCss, FIELD_HOVER_FOCUS);
+    // The hover rule carries element + :hover + attribute chain specificity;
+    // the focus rule intentionally stays low-specificity (0,1,1) via :where()
+    // so a single page-level class (onboarding's input :focus) can outrank it.
+    const fieldRuleText = rule(globalCss, FIELD_HOVER);
     expect(
-      fieldRuleText.startsWith(
-        "input:is(:hover, :focus, :focus-visible):not([type='range'])",
+      fieldRuleText.startsWith("input:hover:not([type='range'])"),
+    ).toBe(true);
+    const focusRuleText = rule(globalCss, FIELD_FOCUS);
+    expect(
+      focusRuleText.startsWith(
+        'input:is(:focus, :focus-visible):where(',
       ),
     ).toBe(true);
     expect(globalCss).not.toContain(':where(input, textarea):is(:hover');

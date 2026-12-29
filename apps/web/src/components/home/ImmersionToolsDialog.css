@@ -190,7 +190,6 @@
   display: flex;
   align-items: center;
   gap: var(--entei-space-16);
-  box-sizing: border-box;
   height: 6.25rem;
   padding: var(--entei-space-16);
   overflow: hidden;
@@ -204,10 +203,14 @@
     background-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-tools-card:hover {
-  color: inherit;
-  background-color: var(--entei-btn-color);
-  border-color: transparent;
+/* Desktop pointer only (rule #2695): a touch tap must not leave the card
+   tinted until the user taps elsewhere. */
+@media (hover: hover) and (min-width: 768px) {
+  .entei-tools-card:hover {
+    color: inherit;
+    background-color: var(--entei-btn-color);
+    border-color: transparent;
+  }
 }
 
 .entei-tools-card:focus-visible {

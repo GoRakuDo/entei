@@ -28,9 +28,12 @@
     overflow: hidden;
   }
 
-  /* When native mpv video is playing, hide the interactive layer so it never paints over the video hole */
+  /* When native mpv video is playing, hide the interactive layer so it never
+     paints over the video hole. Specificity: :global(html.entei-native-video)
+     (0,1,1) + scoped .entei-interactive-bg (0,2,0) = (0,3,1) beats the base
+     .entei-interactive-bg (0,2,0) without !important. */
   :global(html.entei-native-video) .entei-interactive-bg {
-    display: none !important;
+    display: none;
   }
 
   #entei-star-canvas {

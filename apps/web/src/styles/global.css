@@ -498,6 +498,10 @@ select:focus-visible[aria-invalid='true'] {
  * which a bare item selector would only tie with — and lose to on source
  * order. Non-text input types (range/checkbox/radio/colour/file/button) keep
  * their own treatment. OKLCH only — no hex/rgb/hsl/named colours (rule #1621). */
+/* Hover paints gold only where a real pointer exists (#2695): touch devices
+ * never match these hover rules, so a tap cannot leave a sticky gold label.
+ * The focus/resting behaviour is separate below and stays ungated. */
+@media (hover: hover) {
 [data-slot='toggle-group'] button:hover:not(:disabled),
 [data-slot='toggle-group'] [data-slot='toggle-group-item']:hover:not(:disabled) {
   color: var(--entei-status-locked);
@@ -517,8 +521,21 @@ select:focus-visible[aria-invalid='true'] {
   color: var(--entei-status-locked);
 }
 
-input:is(:hover, :focus, :focus-visible):not([type='range']):not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']):not([type='button']):not([type='submit']):not(:disabled),
-textarea:is(:hover, :focus, :focus-visible):not(:disabled) {
+/* Hover-only field rule (pointer devices only, rule #2695): the full :not()
+   chain lives here; gold on :focus is owned ONLY by the :where() rule below. */
+input:hover:not([type='range']):not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']):not([type='button']):not([type='submit']):not(:disabled),
+textarea:hover:not(:disabled) {
+  color: var(--entei-status-locked);
+}
+}
+
+/* Focus keeps the gold label on every device (including hover: none) — this is
+ * the single focus-gold rule. The :not() chain is wrapped in :where() so the
+ * rule stays at (0,1,1): a single page-level class (e.g. onboarding's
+ * `.entei-onboarding-input:focus` at (0,2,0)) can outrank it on desktop and
+ * touch alike, without a two-class specificity patch. */
+input:is(:focus, :focus-visible):where(:not([type='range']):not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']):not([type='button']):not([type='submit']):not(:disabled)),
+textarea:is(:focus, :focus-visible):where(:not(:disabled)) {
   color: var(--entei-status-locked);
 }
 
@@ -788,14 +805,16 @@ svg {
     background-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-combobox-trigger:hover {
-  border-color: oklch(100% 0 0deg / 0.08);
-  background-color: var(--entei-surface);
-  color: var(--entei-status-locked);
-}
+@media (hover: hover) {
+  .entei-combobox-trigger:hover {
+    border-color: oklch(100% 0 0deg / 0.08);
+    background-color: var(--entei-surface);
+    color: var(--entei-status-locked);
+  }
 
-.entei-combobox-trigger:hover .entei-combobox-trigger-chevron {
-  color: var(--entei-status-locked);
+  .entei-combobox-trigger:hover .entei-combobox-trigger-chevron {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-combobox-trigger:focus-visible {

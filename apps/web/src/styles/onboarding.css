@@ -280,17 +280,16 @@
   display: none;
 }
 
-/* Onboarding-only override: the global `input:is(:hover, :focus, :focus-visible)`
-   rule (global.css) turns typed text gold the moment the field is focused. On
-   this screen the text stays off-white and goes gold only on hover, so the
-   global rule is left untouched (settings inputs keep their behaviour).
-   The two-class prefix beats that rule's specificity without `!important`. */
-.entei-onboarding-form .entei-onboarding-input:is(:hover, :focus, :focus-visible) {
+/* Onboarding-only override: the global gold text-field rule is split into a
+   hover: hover rule and a :where()-trimmed focus rule (0,1,1). On this screen
+   the text stays off-white on focus and goes gold only on pointer hover, so
+   one class + :focus outranks the global focus rule without !important. */
+.entei-onboarding-input:focus {
   color: var(--entei-text-secondary);
 }
 
 @media (hover: hover) {
-  .entei-onboarding-form .entei-onboarding-input:hover {
+  .entei-onboarding-input:hover {
     color: var(--entei-status-locked);
   }
 }

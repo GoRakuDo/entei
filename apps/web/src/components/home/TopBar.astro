@@ -321,20 +321,15 @@ const mobileTitle = resolveMobileTitle();
 
     /* Auto-hide state: slide down and fade out when scrolling down or idle 6s.
        Uses :global() so Astro's scoped CSS compiler does not tree-shake the
-       dynamically added data-hidden attribute. */
-    :global(.entei-mobile-dock[data-hidden='true']) {
-      opacity: 0 !important;
-      visibility: hidden !important;
-      transform: translate(-50%, calc(100% + var(--entei-space-24))) !important;
-      pointer-events: none !important;
-    }
-
-    /* Force visible while any control inside the dock holds focus */
-    .entei-mobile-dock:focus-within {
-      opacity: 1 !important;
-      visibility: visible !important;
-      transform: translateX(-50%) !important;
-      pointer-events: auto !important;
+       dynamically added data-hidden attribute. `:not(:focus-within)` is the
+       single state gate: while any control inside the dock holds focus the
+       base `.entei-mobile-dock` values (visible, translateX(-50%)) simply
+       stay in effect — no competing `:focus-within` override, no `!important`. */
+    :global(.entei-mobile-dock[data-hidden='true']):not(:focus-within) {
+      opacity: 0;
+      visibility: hidden;
+      transform: translate(-50%, calc(100% + var(--entei-space-24)));
+      pointer-events: none;
     }
 
     .entei-mobile-dock-link {
@@ -393,8 +388,8 @@ const mobileTitle = resolveMobileTitle();
       .entei-mobile-dock {
         transition: opacity var(--entei-duration-fast) linear;
       }
-      :global(.entei-mobile-dock[data-hidden='true']) {
-        transform: translateX(-50%) !important;
+      :global(.entei-mobile-dock[data-hidden='true']):not(:focus-within) {
+        transform: translateX(-50%);
       }
       .entei-mobile-dock-link {
         transition: none;
