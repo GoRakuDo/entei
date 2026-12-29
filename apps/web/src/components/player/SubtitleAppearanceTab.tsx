@@ -212,7 +212,7 @@ function getPreviewStyle(
     padding: `${settings.backgroundPadding}px ${settings.backgroundPadding * 2}px`,
     borderRadius: '4px',
     display: 'inline-block',
-    fontFamily: 'var(--entei-font-ui), system-ui, sans-serif',
+    fontFamily: 'var(--entei-font-body), system-ui, sans-serif',
     lineHeight: 1.5,
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',

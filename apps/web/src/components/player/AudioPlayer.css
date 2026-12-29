@@ -116,9 +116,11 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
     transform var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.audio-player__youtube-button:hover {
-  background: var(--entei-btn-color);
-  color: var(--entei-accent-hover);
+@media (hover: hover) {
+  .audio-player__youtube-button:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-accent-hover);
+  }
 }
 
 .audio-player__youtube-button:disabled {
@@ -126,16 +128,20 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   opacity: 0.45;
 }
 
-.audio-player__open-button:hover {
-  background: var(--entei-btn-color);
-  color: var(--entei-accent-hover);
+@media (hover: hover) {
+  .audio-player__open-button:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-accent-hover);
+  }
 }
 
-.audio-player__control:hover,
-.audio-player__skip:hover,
-.audio-player__tab:hover {
-  background: var(--entei-btn-color);
-  color: var(--entei-accent-hover);
+@media (hover: hover) {
+  .audio-player__control:hover,
+  .audio-player__skip:hover,
+  .audio-player__tab:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-accent-hover);
+  }
 }
 
 .audio-player__open-button:active,
@@ -182,9 +188,6 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-}
-
-.audio-player__media-panel {
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -364,9 +367,14 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   );
 }
 
-.audio-player__seek:hover::-webkit-slider-runnable-track,
 .audio-player__seek:focus-within::-webkit-slider-runnable-track {
   height: 6px;
+}
+
+@media (hover: hover) {
+  .audio-player__seek:hover::-webkit-slider-runnable-track {
+    height: 6px;
+  }
 }
 
 .audio-player__seek::-webkit-slider-thumb {
@@ -384,10 +392,15 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
 
 /* Reveal on hover, pointer drag (:active also covers touch), or keyboard
    focus — matching the video player's thumb reveal. */
-.audio-player__seek:hover::-webkit-slider-thumb,
 .audio-player__seek:active::-webkit-slider-thumb,
 .audio-player__seek:focus-visible::-webkit-slider-thumb {
   opacity: 1;
+}
+
+@media (hover: hover) {
+  .audio-player__seek:hover::-webkit-slider-thumb {
+    opacity: 1;
+  }
 }
 
 /* Firefox paints the accent fill natively with `::-moz-range-progress` and
@@ -404,11 +417,16 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   background-color: var(--audio-player-seek-thumb);
 }
 
-.audio-player__seek:hover::-moz-range-track,
 .audio-player__seek:focus-within::-moz-range-track,
-.audio-player__seek:hover::-moz-range-progress,
 .audio-player__seek:focus-within::-moz-range-progress {
   height: 6px;
+}
+
+@media (hover: hover) {
+  .audio-player__seek:hover::-moz-range-track,
+  .audio-player__seek:hover::-moz-range-progress {
+    height: 6px;
+  }
 }
 
 .audio-player__control-row {
@@ -438,9 +456,11 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   color: var(--entei-text);
 }
 
-.audio-player__control--primary:hover {
-  background: var(--entei-btn-color);
-  color: var(--entei-text);
+@media (hover: hover) {
+  .audio-player__control--primary:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
 }
 
 .audio-player__skip {
@@ -468,9 +488,11 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   pointer-events: none;
 }
 
-.audio-player__skip--overlay:hover {
-  background: transparent;
-  color: var(--entei-btn-color);
+@media (hover: hover) {
+  .audio-player__skip--overlay:hover {
+    background: transparent;
+    color: var(--entei-btn-color);
+  }
 }
 
 .audio-player__control:disabled,
@@ -503,9 +525,11 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
     transform var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.audio-player__speed-button:hover {
-  background: var(--entei-btn-color);
-  color: var(--entei-accent-hover);
+@media (hover: hover) {
+  .audio-player__speed-button:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-accent-hover);
+  }
 }
 
 .audio-player__speed-button:active {
@@ -527,9 +551,11 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   font-size: 0.75rem;
 }
 
-.audio-player__speed-button--overlay:hover {
-  background: oklch(0% 0 0 / 0.55);
-  color: var(--entei-text);
+@media (hover: hover) {
+  .audio-player__speed-button--overlay:hover {
+    background: oklch(0% 0 0 / 0.55);
+    color: var(--entei-text);
+  }
 }
 
 /*
@@ -578,10 +604,16 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   text-align: start;
 }
 
-.audio-player__speed-option:hover,
 .audio-player__speed-option--active {
   background: var(--entei-btn-color);
   color: var(--entei-text);
+}
+
+@media (hover: hover) {
+  .audio-player__speed-option:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
 }
 
 /* Selected rate: accent border on the reserved transparent border box, so the
@@ -607,7 +639,7 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   align-items: center;
   align-self: center;
   justify-content: center;
-  padding-inline: 16px;
+  padding-inline: var(--entei-space-16);
   border: 1px solid transparent;
   border-radius: 50%;
   background: transparent;
@@ -615,9 +647,11 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   cursor: pointer;
 }
 
-.audio-player__source-button:hover {
-  background: var(--entei-btn-color);
-  color: var(--entei-text);
+@media (hover: hover) {
+  .audio-player__source-button:hover {
+    background: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
 }
 
 .audio-player__source-button:disabled {
@@ -692,11 +726,18 @@ mirroring the video player's `.entei-player-empty-title` desktop rule. */
   text-align: start;
 }
 
-.audio-player__cue-button:hover,
 .audio-player__cue-button[aria-current='true'] {
   border-color: var(--entei-accent);
   background: var(--entei-btn-color);
   color: var(--entei-text);
+}
+
+@media (hover: hover) {
+  .audio-player__cue-button:hover {
+    border-color: var(--entei-accent);
+    background: var(--entei-btn-color);
+    color: var(--entei-text);
+  }
 }
 
 .audio-player__cue-button:focus-visible {

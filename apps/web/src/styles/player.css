@@ -421,9 +421,14 @@ html.entei-player-immersive.entei-native-video
    Hovered/active source pickers (local media, Magnet, YouTube) turn the same
    gold system-highlight as every other interactive control in the app
    (`--entei-status-locked`), not the purple `--entei-accent-hover` accent. */
-.entei-player-pickers .entei-picker-btn:hover,
-.entei-player-pickers .entei-player-magnet-icon-btn:hover,
-.entei-player-pickers .entei-player-youtube-icon-btn:hover,
+@media (hover: hover) {
+  .entei-player-pickers .entei-picker-btn:hover,
+  .entei-player-pickers .entei-player-magnet-icon-btn:hover,
+  .entei-player-pickers .entei-player-youtube-icon-btn:hover {
+    color: var(--entei-status-locked);
+  }
+}
+
 .entei-player-pickers .entei-picker-btn:focus-visible,
 .entei-player-pickers .entei-player-magnet-icon-btn:focus-visible,
 .entei-player-pickers .entei-player-youtube-icon-btn:focus-visible {
@@ -562,8 +567,10 @@ html.entei-player-immersive.entei-native-video
     border-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-player-btn:hover {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-player-btn:hover {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-player-btn:focus-visible {
@@ -597,9 +604,11 @@ html.entei-player-immersive.entei-native-video
     border-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-player-shortcuts-btn:hover {
-  color: var(--entei-text-secondary);
-  border-color: var(--entei-text-secondary);
+@media (hover: hover) {
+  .entei-player-shortcuts-btn:hover {
+    color: var(--entei-text-secondary);
+    border-color: var(--entei-text-secondary);
+  }
 }
 
 .entei-player-shortcuts-btn:focus-visible {
@@ -750,7 +759,7 @@ html.entei-player-immersive.entei-native-video
 .entei-subtitle-overlay-text {
   margin: 0;
   padding: 0;
-  font-family: var(--entei-font-ui);
+  font-family: var(--entei-font-body);
   font-size: var(--entei-subtitle-font-size, 1.125rem); /* fallback; inline custom property overrides */
   line-height: 1.5;
   color: oklch(98% 0 0deg); /* fallback; inline style overrides */
@@ -998,27 +1007,42 @@ html.entei-player-immersive.entei-native-video
     background-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-subtitle-cue-row:hover {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-subtitle-cue-row:hover {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-subtitle-cue-row--active {
   background-color: var(--entei-btn-color);
 }
 
-.entei-subtitle-cue-row--active:hover {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-subtitle-cue-row--active:hover {
+    background-color: var(--entei-btn-color);
+  }
 }
 
-.entei-subtitle-cue-row--active .entei-subtitle-cue,
-.entei-subtitle-cue-row--active:hover .entei-subtitle-cue {
+.entei-subtitle-cue-row--active .entei-subtitle-cue {
   color: var(--entei-status-locked);
 }
 
-.entei-subtitle-cue-row--active .entei-subtitle-cue-time,
-.entei-subtitle-cue-row--active:hover .entei-subtitle-cue-time {
+@media (hover: hover) {
+  .entei-subtitle-cue-row--active:hover .entei-subtitle-cue {
+    color: var(--entei-status-locked);
+  }
+}
+
+.entei-subtitle-cue-row--active .entei-subtitle-cue-time {
   color: var(--entei-status-locked);
   opacity: 0.85;
+}
+
+@media (hover: hover) {
+  .entei-subtitle-cue-row--active:hover .entei-subtitle-cue-time {
+    color: var(--entei-status-locked);
+    opacity: 0.85;
+  }
 }
 
 /* Seek button fills remaining space */
@@ -1049,11 +1073,13 @@ html.entei-player-immersive.entei-native-video
     filter var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-subtitle-cue-mine:hover {
-  color: var(--entei-status-locked);
-  background: transparent;
-  border: none;
-  filter: var(--entei-gold-glow);
+@media (hover: hover) {
+  .entei-subtitle-cue-mine:hover {
+    color: var(--entei-status-locked);
+    background: transparent;
+    border: none;
+    filter: var(--entei-gold-glow);
+  }
 }
 
 .entei-subtitle-cue-mine:focus-visible {
@@ -1066,11 +1092,13 @@ html.entei-player-immersive.entei-native-video
   cursor: not-allowed;
 }
 
-.entei-subtitle-cue-mine:disabled:hover {
-  color: var(--entei-text-muted);
-  background: transparent;
-  border: none;
-  filter: none;
+@media (hover: hover) {
+  .entei-subtitle-cue-mine:disabled:hover {
+    color: var(--entei-text-muted);
+    background: transparent;
+    border: none;
+    filter: none;
+  }
 }
 
 /* --- Loading State (skeleton placeholder) --- */
@@ -1322,8 +1350,10 @@ html.entei-player-immersive.entei-native-video
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-dialog-close:hover {
-  color: var(--entei-text);
+@media (hover: hover) {
+  .entei-dialog-close:hover {
+    color: var(--entei-text);
+  }
 }
 
 .entei-dialog-close:focus-visible {
@@ -1489,9 +1519,6 @@ html.entei-player-immersive.entei-native-video
 }
 
 /* For audio, surface is the whole audio area (not relative on wrapper). */
-.entei-player-audio-area {
-  position: relative;
-}
 
 /* --- Portrait: video edge-to-edge ---
    Positioned AFTER the base .entei-player-surface rules so the no-radius
@@ -1543,15 +1570,30 @@ html.entei-player-immersive.entei-native-video
   .entei-topbar-mobile,
   .entei-player-empty,
   .entei-player-subtitle-row,
+  .entei-player-errors {
+    display: none;
+  }
+
+  /* The timeline toggle also carries `.entei-controls-btn` (display:
+     inline-flex, 0,1,0, later in this file). Doubling the class outranks that
+     base rule by specificity without adding another !important. */
+  .entei-controls-btn.entei-controls-timeline-btn {
+    display: none;
+  }
+
+  /* These three DO have a higher-or-later competing rule: the right panel
+     (base + <768px), subtitle panel (<768px) and mobile dock (TopBar.astro
+     scoped styles) all declare display again later, so !important is the
+     only way to keep them hidden in landscape immersive. */
   .entei-right-panel-inner,
   .entei-subtitle-panel,
-  .entei-player-errors,
-  .entei-controls-timeline-btn,
   .entei-mobile-dock {
     display: none !important;
   }
 
-  /* Remove all main padding — video goes fully edge-to-edge. */
+  /* Remove all main padding — video goes fully edge-to-edge. `!important`
+     is required to beat PlayerLayout.astro's scoped `.entei-player-main`
+     (class + Astro scope attribute = higher specificity). */
   .entei-player-main {
     padding: 0 !important;
     overflow: hidden;
@@ -1778,10 +1820,12 @@ html.entei-player-immersive.entei-native-video
   flex-shrink: 0;
 }
 
-.entei-controls-btn:hover {
-  color: var(--entei-status-locked);
-  /* Semi-transparent pill — fades back to zero on the same round shape. */
-  background-color: var(--entei-btn-hover-bg);
+@media (hover: hover) {
+  .entei-controls-btn:hover {
+    color: var(--entei-status-locked);
+    /* Semi-transparent pill — fades back to zero on the same round shape. */
+    background-color: var(--entei-btn-hover-bg);
+  }
 }
 
 /* The gold glow (tokens.css --entei-gold-glow) belongs to the ICON, not to the
@@ -1841,8 +1885,10 @@ html.entei-player-immersive.entei-native-video
   color: var(--entei-text-secondary);
 }
 
-.entei-controls-play-btn:hover {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-controls-play-btn:hover {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-controls-time {
@@ -1882,7 +1928,7 @@ html.entei-player-immersive.entei-native-video
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 44px;
+  min-height: var(--entei-touch-min);
 }
 
 /* Req 4: Thinner seek track — 4px default, 6px on hover/focus. */
@@ -1909,9 +1955,14 @@ html.entei-player-immersive.entei-native-video
   pointer-events: none;
 }
 
-.entei-controls-seek-slider:hover > span:first-child,
 .entei-controls-seek-slider:focus-within > span:first-child {
   height: 6px;
+}
+
+@media (hover: hover) {
+  .entei-controls-seek-slider:hover > span:first-child {
+    height: 6px;
+  }
 }
 
 /* Seek thumb: hidden until hover / touch-drag / keyboard focus. The visual
@@ -1938,8 +1989,10 @@ html.entei-player-immersive.entei-native-video
 }
 
 /* Reveal on desktop hover anywhere over the seek slider. */
-.entei-controls-seek-slider:hover [role='slider'] {
-  opacity: 1;
+@media (hover: hover) {
+  .entei-controls-seek-slider:hover [role='slider'] {
+    opacity: 1;
+  }
 }
 
 /* Reveal while dragging (pointer down on the thumb) — covers touch
@@ -2001,7 +2054,6 @@ html.entei-player-immersive.entei-native-video
 }
 
 .entei-controls-volume-popup--open,
-.entei-controls-volume-group:hover .entei-controls-volume-popup,
 .entei-controls-volume-group:focus-within .entei-controls-volume-popup {
   opacity: 1;
   visibility: visible;
@@ -2011,6 +2063,19 @@ html.entei-player-immersive.entei-native-video
     opacity var(--entei-duration-normal) var(--entei-ease-productive),
     transform var(--entei-duration-normal) var(--entei-ease-productive),
     visibility 0s 0s;
+}
+
+@media (hover: hover) {
+  .entei-controls-volume-group:hover .entei-controls-volume-popup {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(-50%) scaleX(1);
+    pointer-events: auto;
+    transition:
+      opacity var(--entei-duration-normal) var(--entei-ease-productive),
+      transform var(--entei-duration-normal) var(--entei-ease-productive),
+      visibility 0s 0s;
+  }
 }
 
 /* Volume slider — 2px track (3px on hover/focus), thumb fully visible.
@@ -2025,11 +2090,16 @@ html.entei-player-immersive.entei-native-video
   height: 2px;
 }
 
-.entei-controls-volume-group:hover
-  .entei-controls-volume-slider
-  > span:first-child,
 .entei-controls-volume-slider:focus-within > span:first-child {
   height: 3px;
+}
+
+@media (hover: hover) {
+  .entei-controls-volume-group:hover
+    .entei-controls-volume-slider
+    > span:first-child {
+    height: 3px;
+  }
 }
 
 /* Volume thumb hit target: the visual knob matches the seek thumb
@@ -2245,8 +2315,10 @@ html.entei-player-immersive.entei-native-video
     var(--entei-ease-productive);
 }
 
-.entei-settings-shortcut-row:hover {
-  background-color: oklch(100% 0 0deg / 0.04);
+@media (hover: hover) {
+  .entei-settings-shortcut-row:hover {
+    background-color: oklch(100% 0 0deg / 0.04);
+  }
 }
 
 .entei-settings-shortcut-row kbd.entei-shortcut-key {
@@ -2469,8 +2541,8 @@ html.entei-player-immersive.entei-native-video
   margin: 0;
 }
 
-.entei-anki-error-cors {
-  margin-top: var(--entei-space-8) !important;
+.entei-anki-error p.entei-anki-error-cors {
+  margin-top: var(--entei-space-8);
   color: var(--entei-text-muted);
   font-size: 0.75rem;
 }
@@ -2751,10 +2823,6 @@ html.entei-player-immersive.entei-native-video
 }
 
 /* Hovering or interacting with the slider highlights the value display in gold */
-.entei-subtitle-slider:hover ~ .entei-subtitle-value-display,
-.entei-subtitle-control-input:has(.entei-subtitle-slider:hover)
-  .entei-subtitle-value-display,
-.entei-subtitle-control-row:hover .entei-subtitle-value-display,
 .entei-subtitle-control-input:has(
     .entei-subtitle-slider [role='slider']:focus-visible
   )
@@ -2762,12 +2830,13 @@ html.entei-player-immersive.entei-native-video
   color: var(--entei-status-locked);
 }
 
-.entei-subtitle-value-display {
-  font-family: var(--entei-font-system);
-  font-size: 0.8125rem;
-  color: var(--entei-text-secondary);
-  min-width: 50px;
-  text-align: right;
+@media (hover: hover) {
+  .entei-subtitle-slider:hover ~ .entei-subtitle-value-display,
+  .entei-subtitle-control-input:has(.entei-subtitle-slider:hover)
+    .entei-subtitle-value-display,
+  .entei-subtitle-control-row:hover .entei-subtitle-value-display {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-subtitle-color-input {
@@ -3340,8 +3409,8 @@ html.entei-player-immersive.entei-native-video
   margin: 0;
 }
 
-.entei-screenshot-error-detail {
-  margin-top: var(--entei-space-4) !important;
+.entei-screenshot-error .entei-screenshot-error-detail {
+  margin-top: var(--entei-space-4);
   font-size: 0.8125rem;
   color: var(--entei-text-muted);
 }
@@ -3372,8 +3441,10 @@ html.entei-player-immersive.entei-native-video
     opacity var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-dialog-footer-btn:hover {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-dialog-footer-btn:hover {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-dialog-footer-btn:focus-visible {
@@ -3387,8 +3458,10 @@ html.entei-player-immersive.entei-native-video
   border-color: var(--entei-accent);
 }
 
-.entei-dialog-footer-btn--primary:hover {
-  opacity: 0.92;
+@media (hover: hover) {
+  .entei-dialog-footer-btn--primary:hover {
+    opacity: 0.92;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3541,8 +3614,10 @@ html.entei-player-immersive.entei-native-video
   flex-shrink: 0;
 }
 
-.entei-audio-clip-play-btn:hover {
-  opacity: 0.92;
+@media (hover: hover) {
+  .entei-audio-clip-play-btn:hover {
+    opacity: 0.92;
+  }
 }
 
 .entei-audio-clip-play-btn:focus-visible {
@@ -4044,8 +4119,10 @@ html.entei-player-immersive .entei-player-audio-area {
   flex-shrink: 0;
 }
 
-.entei-mining-audio-play-btn:hover {
-  opacity: 0.92;
+@media (hover: hover) {
+  .entei-mining-audio-play-btn:hover {
+    opacity: 0.92;
+  }
 }
 
 .entei-mining-audio-play-btn:focus-visible {
@@ -4104,8 +4181,10 @@ html.entei-player-immersive .entei-player-audio-area {
     opacity var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-mining-zoom-btn:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-mining-zoom-btn:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-mining-zoom-btn:focus-visible {
@@ -4283,14 +4362,16 @@ html.entei-player-immersive .entei-player-audio-area {
   color: var(--entei-text-secondary);
 }
 
-[data-slot='toggle-group'] button[data-state='off']:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
-}
+@media (hover: hover) {
+  [data-slot='toggle-group'] button[data-state='off']:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 
-[data-slot='toggle-group'] button[data-state='on']:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
+  [data-slot='toggle-group'] button[data-state='on']:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 }
 
 [data-slot='toggle-group'] button[data-state='on'] {
@@ -4356,10 +4437,8 @@ html.entei-player-immersive .entei-player-audio-area {
   flex: 1;
   min-width: 0;
   height: 36px;
+  padding-inline: var(--entei-space-12);
   font-size: 0.8125rem;
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
 }
 
 .entei-append-panel-search-btn {
@@ -4378,9 +4457,11 @@ html.entei-player-immersive .entei-player-audio-area {
     background-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-append-panel-search-btn:hover:not(:disabled) {
-  color: var(--entei-accent);
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-append-panel-search-btn:hover:not(:disabled) {
+    color: var(--entei-accent);
+    background-color: var(--entei-btn-color);
+  }
 }
 
 .entei-append-panel-search-btn:disabled {
@@ -4441,8 +4522,10 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 /* Accent-tinted hover */
-.entei-data-table tbody tr:hover {
-  background-color: color-mix(in oklch, var(--entei-accent) 5%, transparent);
+@media (hover: hover) {
+  .entei-data-table tbody tr:hover {
+    background-color: color-mix(in oklch, var(--entei-accent) 5%, transparent);
+  }
 }
 
 /* Selected row: accent tint + left accent bar */
@@ -4547,13 +4630,15 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 /* Hover: subtle fill inside hit area */
-.entei-data-table [data-slot='checkbox']:hover::before {
-  background-color: oklch(100% 0 0deg / 0.08);
-}
-/* Checked/indeterminate keep the shared fill on hover — no purple flash */
-.entei-data-table [data-slot='checkbox'][data-state='checked']:hover::before,
-.entei-data-table [data-slot='checkbox'][data-state='indeterminate']:hover::before {
-  background-color: var(--entei-btn-color);
+@media (hover: hover) {
+  .entei-data-table [data-slot='checkbox']:hover::before {
+    background-color: oklch(100% 0 0deg / 0.08);
+  }
+  /* Checked/indeterminate keep the shared fill on hover — no purple flash */
+  .entei-data-table [data-slot='checkbox'][data-state='checked']:hover::before,
+  .entei-data-table [data-slot='checkbox'][data-state='indeterminate']:hover::before {
+    background-color: var(--entei-btn-color);
+  }
 }
 
 /* Indicator (check/minus icon): optically centered on the 16px visual box */
@@ -5266,9 +5351,14 @@ html.entei-player-immersive .entei-player-audio-area {
   transition: opacity var(--entei-duration-fast);
 }
 
-.entei-resizable-handle:hover::after,
 .entei-resizable-handle:active::after {
   opacity: 1;
+}
+
+@media (hover: hover) {
+  .entei-resizable-handle:hover::after {
+    opacity: 1;
+  }
 }
 
 .entei-resizable-handle[data-entei-resize-active='true']::after {
@@ -5323,7 +5413,7 @@ html.entei-player-immersive .entei-player-audio-area {
   color: var(--entei-status-locked);
   font-family: var(--entei-font-system);
   letter-spacing: 0.02em;
-  margin-bottom: calc(var(--entei-space-24) - var(--entei-space-16));
+  margin-bottom: var(--entei-space-8);
 }
 
 .entei-spin {
@@ -5488,9 +5578,6 @@ html.entei-player-immersive .entei-player-audio-area {
   height: auto;
   min-height: calc(var(--entei-touch-min) - 2px);
   padding-inline: var(--entei-space-16);
-  background-color: transparent;
-  border: none;
-  box-shadow: none;
   color: var(--entei-status-locked);
   font-family: var(--entei-font-system);
   font-size: 0.9375rem;
@@ -5529,10 +5616,12 @@ html.entei-player-immersive .entei-player-audio-area {
     color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-magnet-add-btn:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
-  filter: brightness(1.12);
+@media (hover: hover) {
+  .entei-magnet-add-btn:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+    filter: brightness(1.12);
+  }
 }
 
 .entei-magnet-add-btn:disabled {
@@ -5586,8 +5675,10 @@ html.entei-player-immersive .entei-player-audio-area {
   transition: color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-magnet-crumb:hover:not(:disabled) {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-magnet-crumb:hover:not(:disabled) {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-magnet-crumb:focus-visible {
@@ -5653,8 +5744,10 @@ html.entei-player-immersive .entei-player-audio-area {
     var(--entei-ease-productive);
 }
 
-.entei-magnet-item:hover {
-  background-color: oklch(100% 0 0deg / 0.04);
+@media (hover: hover) {
+  .entei-magnet-item:hover {
+    background-color: oklch(100% 0 0deg / 0.04);
+  }
 }
 
 .entei-magnet-item--folder {
@@ -5740,9 +5833,11 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 /* Rest-state hover only. A checked box must not lose its shared fill. */
-.entei-magnet-item-check:hover:not(:disabled):not([data-state='checked']):not([data-state='indeterminate']) {
-  border-color: oklch(100% 0 0deg / 0.45);
-  background-color: oklch(100% 0 0deg / 0.08);
+@media (hover: hover) {
+  .entei-magnet-item-check:hover:not(:disabled):not([data-state='checked']):not([data-state='indeterminate']) {
+    border-color: oklch(100% 0 0deg / 0.45);
+    background-color: oklch(100% 0 0deg / 0.08);
+  }
 }
 
 .entei-magnet-item-check[data-state='checked'],
@@ -5861,11 +5956,18 @@ html.entei-player-immersive .entei-player-audio-area {
     filter var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-magnet-select-play:hover:not(:disabled),
 .entei-magnet-select-play:active:not(:disabled) {
   background-color: var(--entei-btn-color);
   color: var(--entei-status-locked);
   filter: brightness(1.12);
+}
+
+@media (hover: hover) {
+  .entei-magnet-select-play:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+    filter: brightness(1.12);
+  }
 }
 
 .entei-magnet-select-play:disabled {
@@ -5887,10 +5989,12 @@ html.entei-player-immersive .entei-player-audio-area {
     border-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-magnet-cancel:hover {
-  background-color: var(--entei-btn-color);
-  border-color: oklch(100% 0 0deg / 0.16);
-  color: var(--entei-text);
+@media (hover: hover) {
+  .entei-magnet-cancel:hover {
+    background-color: var(--entei-btn-color);
+    border-color: oklch(100% 0 0deg / 0.16);
+    color: var(--entei-text);
+  }
 }
 
 /* Desktop: right-aligned joined pair. DOM order is Stream Now → Cancel, so
@@ -6017,11 +6121,18 @@ html.entei-player-immersive .entei-player-audio-area {
     filter var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-youtube-form-submit:hover:not(:disabled),
 .entei-youtube-form-submit:active:not(:disabled) {
   background-color: var(--entei-btn-color);
   color: var(--entei-status-locked);
   filter: brightness(1.12);
+}
+
+@media (hover: hover) {
+  .entei-youtube-form-submit:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+    filter: brightness(1.12);
+  }
 }
 
 .entei-youtube-form-submit:disabled {
@@ -6049,10 +6160,12 @@ html.entei-player-immersive .entei-player-audio-area {
     border-color var(--entei-duration-fast) var(--entei-ease-productive);
 }
 
-.entei-youtube-cancel:hover {
-  background-color: var(--entei-btn-color);
-  border-color: oklch(100% 0 0deg / 0.16);
-  color: var(--entei-text);
+@media (hover: hover) {
+  .entei-youtube-cancel:hover {
+    background-color: var(--entei-btn-color);
+    border-color: oklch(100% 0 0deg / 0.16);
+    color: var(--entei-text);
+  }
 }
 
 /* --- YouTube dialog layout --- */
@@ -6063,7 +6176,7 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-youtube-dialog-title {
   color: var(--entei-status-locked);
   font-family: var(--entei-font-system);
-  margin-bottom: calc(var(--entei-space-24) - var(--entei-space-16));
+  margin-bottom: var(--entei-space-8);
 }
 
 /* Visible field label above the URL row. */
@@ -6092,9 +6205,6 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-youtube-input-group .entei-youtube-quality {
   height: auto;
   min-height: calc(var(--entei-touch-min) - 2px);
-  background-color: transparent;
-  border: none;
-  box-shadow: none;
   color: var(--entei-status-locked);
   font-family: var(--entei-font-system);
   font-size: 0.9375rem;
@@ -6127,6 +6237,9 @@ html.entei-player-immersive .entei-player-audio-area {
   flex-shrink: 0;
   width: calc(12rem - 1px);
   padding-inline: var(--entei-space-12);
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
   border-left: 1px solid oklch(100% 0 0deg / 0.08);
   color: var(--entei-text-secondary);
 }
@@ -6143,14 +6256,16 @@ html.entei-player-immersive .entei-player-audio-area {
    tone (the joined input group must never flash gold as a whole). The doubled
    class + :not(:disabled) outranks global.css's
    `[data-slot='select-trigger']:hover` gold so the value text stays neutral. */
-.entei-youtube-input-group .entei-youtube-quality:hover:not(:disabled) {
-  background-color: transparent;
-  color: var(--entei-text-secondary);
-}
+@media (hover: hover) {
+  .entei-youtube-input-group .entei-youtube-quality:hover:not(:disabled) {
+    background-color: transparent;
+    color: var(--entei-text-secondary);
+  }
 
-.entei-youtube-input-group .entei-youtube-quality:hover:not(:disabled) svg {
-  color: var(--entei-status-locked);
-  opacity: 1;
+  .entei-youtube-input-group .entei-youtube-quality:hover:not(:disabled) svg {
+    color: var(--entei-status-locked);
+    opacity: 1;
+  }
 }
 
 /* Actions row: right-aligned joined pair on desktop; separate stacked
@@ -6216,10 +6331,8 @@ html.entei-player-immersive .entei-player-audio-area {
   .entei-youtube-input-group > .entei-youtube-url-input {
     width: 100%;
     min-height: var(--entei-touch-min);
-    border: none;
     border-bottom: 1px solid oklch(100% 0 0deg / 0.08);
     border-radius: 0;
-    background-color: transparent;
   }
 
   .entei-youtube-input-group > .entei-youtube-quality {
@@ -6921,8 +7034,18 @@ html.entei-player-immersive .entei-player-audio-area {
 }
 
 .entei-jimaku-input-group > input,
+.entei-jimaku-key-group > input {
+  height: auto;
+  min-height: calc(var(--entei-touch-min) - 2px);
+  color: var(--entei-text);
+  font-family: var(--entei-font-system);
+  font-size: 0.9375rem;
+  transition-property: background-color, color;
+  transition-duration: var(--entei-duration-fast);
+  transition-timing-function: var(--entei-ease-productive);
+}
+
 .entei-jimaku-input-group > button,
-.entei-jimaku-key-group > input,
 .entei-jimaku-key-group > button {
   height: auto;
   min-height: calc(var(--entei-touch-min) - 2px);
@@ -6969,10 +7092,12 @@ html.entei-player-immersive .entei-player-audio-area {
   transition-property: background-color, color, filter;
 }
 
-.entei-jimaku-input-group > .entei-jimaku-search-btn:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
-  filter: brightness(1.12);
+@media (hover: hover) {
+  .entei-jimaku-input-group > .entei-jimaku-search-btn:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+    filter: brightness(1.12);
+  }
 }
 
 .entei-jimaku-input-group > .entei-jimaku-search-btn:disabled {
@@ -6990,10 +7115,12 @@ html.entei-player-immersive .entei-player-audio-area {
   box-shadow: none;
 }
 
-.entei-jimaku-input-group > button:hover:not(:disabled),
-.entei-jimaku-key-group > button:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-jimaku-input-group > button:hover:not(:disabled),
+  .entei-jimaku-key-group > button:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-jimaku-input-group > button:disabled,
@@ -7067,16 +7194,27 @@ html.entei-player-immersive .entei-player-audio-area {
   border-bottom: none;
 }
 
-.entei-jimaku-row:hover:not(:disabled),
 .entei-jimaku-row:focus-visible:not(:disabled) {
   background-color: var(--entei-btn-color);
   color: var(--entei-status-locked);
 }
 
+@media (hover: hover) {
+  .entei-jimaku-row:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
+}
+
 /* The leading icon follows the label into gold on hover or keyboard focus. */
-.entei-jimaku-row:hover:not(:disabled) .entei-jimaku-file-icon,
 .entei-jimaku-row:focus-visible:not(:disabled) .entei-jimaku-file-icon {
   color: var(--entei-status-locked);
+}
+
+@media (hover: hover) {
+  .entei-jimaku-row:hover:not(:disabled) .entei-jimaku-file-icon {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-jimaku-row[aria-current='true'],
@@ -7165,9 +7303,14 @@ html.entei-player-immersive .entei-player-audio-area {
   white-space: nowrap;
 }
 
-.entei-jimaku-row:hover .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track,
 .entei-jimaku-row:focus-visible .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track {
   animation: entei-marquee 12s linear infinite;
+}
+
+@media (hover: hover) {
+  .entei-jimaku-row:hover .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track {
+    animation: entei-marquee 12s linear infinite;
+  }
 }
 
 @keyframes entei-marquee {
@@ -7259,8 +7402,10 @@ html.entei-player-immersive .entei-player-audio-area {
   transition-timing-function: var(--entei-ease-productive);
 }
 
-.entei-jimaku-crumb-back:hover:not(:disabled) {
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-jimaku-crumb-back:hover:not(:disabled) {
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-jimaku-crumb-back:focus-visible {
@@ -7314,20 +7459,29 @@ html.entei-player-immersive .entei-player-audio-area {
   transition-property: background-color, color, filter;
 }
 
-.entei-jimaku-actions > .entei-jimaku-load:hover:not(:disabled),
 .entei-jimaku-actions > .entei-jimaku-load:active:not(:disabled) {
   background-color: var(--entei-btn-color);
   color: var(--entei-status-locked);
   filter: brightness(1.12);
 }
 
+@media (hover: hover) {
+  .entei-jimaku-actions > .entei-jimaku-load:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+    filter: brightness(1.12);
+  }
+}
+
 .entei-jimaku-cancel {
   width: 7rem;
 }
 
-.entei-jimaku-actions > button:hover:not(:disabled) {
-  background-color: var(--entei-btn-color);
-  color: var(--entei-status-locked);
+@media (hover: hover) {
+  .entei-jimaku-actions > button:hover:not(:disabled) {
+    background-color: var(--entei-btn-color);
+    color: var(--entei-status-locked);
+  }
 }
 
 .entei-jimaku-actions > button:disabled {
@@ -7437,9 +7591,14 @@ html.entei-player-immersive .entei-player-audio-area {
   }
 
   /* No motion: the long name falls back to a static ellipsis. */
-  .entei-jimaku-row:hover .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track,
   .entei-jimaku-row:focus-visible .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track {
     animation: none;
+  }
+
+  @media (hover: hover) {
+    .entei-jimaku-row:hover .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track {
+      animation: none;
+    }
   }
 
   .entei-jimaku-row-text--marquee .entei-jimaku-marquee-track {
@@ -7519,7 +7678,7 @@ html.entei-player-immersive .entei-player-audio-area {
 .entei-nadeshiko-key-error {
   margin: 0;
   font-size: 0.75rem;
-  color: var(--destructive);
+  color: var(--color-destructive);
 }
 
 .entei-nadeshiko-results {
@@ -7589,7 +7748,7 @@ html.entei-player-immersive .entei-player-audio-area {
   margin: 0;
   text-align: center;
   font-size: 0.8125rem;
-  color: var(--destructive);
+  color: var(--color-destructive);
 }
 
 .entei-nadeshiko-retry-btn {

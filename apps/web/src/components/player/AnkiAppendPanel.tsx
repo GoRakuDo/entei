@@ -444,6 +444,7 @@ export function AnkiAppendPanel({
               }
             }}
             disabled={isSearching}
+            variant="borderless"
             className="entei-append-panel-search-input"
           />
           <Button

@@ -504,12 +504,15 @@ describe('JimakuSearchDialog', () => {
     expect(reducedMotion).toContain('text-overflow: ellipsis;');
 
     // MED: keyboard focus lights the label and icon exactly like hover.
-    expect(section).toContain('.entei-jimaku-row:hover:not(:disabled),');
+    // Hover is gated to hover-capable pointers (rule #2695); focus stays ungated.
+    expect(section).toMatch(
+      /@media\s*\(hover:\s*hover\)\s*\{\s*\.entei-jimaku-row:hover:not\(:disabled\)\s*\{/,
+    );
     const goldRow = block('.entei-jimaku-row:focus-visible:not(:disabled)');
     expect(goldRow).toContain('background-color: var(--entei-btn-color);');
     expect(goldRow).toContain('color: var(--entei-status-locked);');
-    expect(section).toContain(
-      '.entei-jimaku-row:hover:not(:disabled) .entei-jimaku-file-icon,',
+    expect(section).toMatch(
+      /\.entei-jimaku-row:hover:not\(:disabled\)\s+\.entei-jimaku-file-icon\s*\{/,
     );
     const goldIcon = block(
       '.entei-jimaku-row:focus-visible:not(:disabled) .entei-jimaku-file-icon',

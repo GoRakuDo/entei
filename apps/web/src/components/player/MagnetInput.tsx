@@ -599,6 +599,7 @@ export function MagnetInput({ open, onOpenChange, onJobAccepted, dict }: MagnetI
           <ButtonGroup orientation="horizontal" className="entei-magnet-input-row">
             <Input
               id="entei-magnet-input"
+              variant="borderless"
               className="entei-magnet-input"
               placeholder={dict.magnetInputPlaceholder}
               aria-invalid={error === 'invalid'}

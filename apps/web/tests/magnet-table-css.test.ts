@@ -105,8 +105,16 @@ describe('Magnet dialog CSS contract (mockup shell)', () => {
     expect(group).toContain('border-radius: var(--entei-radius-md)');
     expect(group).toContain('overflow: hidden');
     const input = ruleBlock('.entei-magnet-input-row .entei-magnet-input');
-    expect(input).toContain('background-color: transparent');
-    expect(input).toContain('border: none');
+    // Borderless surface comes from the shared <Input variant="borderless">
+    // (MagnetInput.tsx) instead of a CSS stripping patch; the group CSS only
+    // owns layout/typography.
+    expect(input).toContain('padding-inline: var(--entei-space-16)');
+    expect(input).not.toContain('border: none');
+    const magnetTsx = readFileSync(
+      resolve(process.cwd(), 'src/components/player/MagnetInput.tsx'),
+      'utf8',
+    );
+    expect(magnetTsx).toContain('variant="borderless"');
     const focus = ruleBlock('.entei-magnet-input-row .entei-magnet-input:focus-visible,\n.entei-magnet-input-row .entei-magnet-add-btn:focus-visible');
     expect(focus).toContain('outline-offset: -2px');
   });

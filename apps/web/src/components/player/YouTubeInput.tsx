@@ -288,6 +288,7 @@ export function YouTubeInput({
           >
             <Input
               id="entei-youtube-url-input"
+              variant="borderless"
               className="entei-youtube-url-input"
               type="url"
               inputMode="url"

@@ -446,6 +446,7 @@ export function JimakuSearchDialog({
               <ButtonGroup className="entei-jimaku-input-group">
                 <Input
                   id="jimaku-search-title"
+                  variant="borderless"
                   className="entei-jimaku-title-input"
                   type="text"
                   value={title}
@@ -496,6 +497,7 @@ export function JimakuSearchDialog({
               >
                 <ButtonGroup className="entei-jimaku-key-group">
                   <Input
+                    variant="borderless"
                     type="password"
                     autoFocus
                     value={keyDraft}
