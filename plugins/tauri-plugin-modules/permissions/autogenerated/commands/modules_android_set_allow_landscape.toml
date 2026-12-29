@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-modules-android-set-allow-landscape"
+description = "Enables the modules_android_set_allow_landscape command without any pre-configured scope."
+commands.allow = ["modules_android_set_allow_landscape"]
+
+[[permission]]
+identifier = "deny-modules-android-set-allow-landscape"
+description = "Denies the modules_android_set_allow_landscape command without any pre-configured scope."
+commands.deny = ["modules_android_set_allow_landscape"]

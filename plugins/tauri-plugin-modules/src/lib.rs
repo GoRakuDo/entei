@@ -626,6 +626,27 @@ async fn modules_android_set_status_bar_visible<R: Runtime>(
     }
 }
 
+/// Allow or lock device rotation for the player (Android).
+///
+/// Non-Android: silent no-op returning `false`, so the frontend can call this
+/// unconditionally.
+#[tauri::command]
+async fn modules_android_set_allow_landscape<R: Runtime>(
+    app: AppHandle<R>,
+    allow: bool,
+) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        ankidroid::android_set_allow_landscape(&app, allow).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, allow);
+        Ok(false)
+    }
+}
+
 /// Resolve a picked `content://` URI to a human-readable display name (Android).
 #[tauri::command]
 async fn modules_android_resolve_content_uri_name<R: Runtime>(
@@ -1211,6 +1232,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             modules_android_write_text_to_uri,
             modules_android_read_text_from_uri,
             modules_android_set_status_bar_visible,
+            modules_android_set_allow_landscape,
             modules_android_resolve_content_uri_name,
             modules_android_serve_content_uri
         ])

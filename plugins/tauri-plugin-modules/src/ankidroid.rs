@@ -74,6 +74,7 @@ pub const IMPORT_TMP_DIR_NAME: &str = "yomitan_import_tmp";
 /// Kotlin `@Command` names for the Android video/status-bar support commands.
 /// These must match the `@Command` method names in `AnkiDroidModule.kt` verbatim.
 pub const SET_STATUS_BAR_VISIBLE_COMMAND: &str = "set_status_bar_visible";
+pub const SET_ALLOW_LANDSCAPE_COMMAND: &str = "set_allow_landscape";
 pub const RESOLVE_CONTENT_URI_NAME_COMMAND: &str = "resolve_content_uri_name";
 pub const SERVE_CONTENT_URI_COMMAND: &str = "serve_content_uri";
 
@@ -448,6 +449,23 @@ pub async fn set_status_bar_visible<R: Runtime>(
     .map(|_| ())
 }
 
+/// Call the Kotlin `set_allow_landscape` command to allow/lock rotation.
+///
+/// `true` hands orientation back to the system (portrait still applies when
+/// the device's auto-rotate is off); `false` locks to portrait.
+pub async fn android_set_allow_landscape<R: Runtime>(
+    app: &AppHandle<R>,
+    allow: bool,
+) -> Result<bool, String> {
+    let reply = saf_bridge_command(
+        app,
+        SET_ALLOW_LANDSCAPE_COMMAND,
+        serde_json::json!({ "allow": allow }),
+    )
+    .await?;
+    Ok(reply.as_bool().unwrap_or(false))
+}
+
 /// Call the Kotlin `resolve_content_uri_name` command and return the display name.
 pub async fn resolve_content_uri_name<R: Runtime>(
     app: &AppHandle<R>,
@@ -736,20 +754,48 @@ mod tests {
         );
     }
 
-    /// The three video/status-bar support commands must exist as Kotlin
+    /// The video/status-bar/orientation support commands must exist as Kotlin
     /// `@Command` methods — same name-based contract as every other mobile
     /// command: a mismatch only fails at runtime on a device.
     #[test]
-    fn the_three_video_support_commands_exist_as_kotlin_methods() {
+    fn the_video_support_commands_exist_as_kotlin_methods() {
         let source = kotlin_source();
         for command in [
             SET_STATUS_BAR_VISIBLE_COMMAND,
+            SET_ALLOW_LANDSCAPE_COMMAND,
             RESOLVE_CONTENT_URI_NAME_COMMAND,
             SERVE_CONTENT_URI_COMMAND,
         ] {
             assert!(
                 source.contains(&format!("fun {command}(invoke: Invoke)")),
                 "AnkiDroidModule.kt must declare `fun {command}(invoke: Invoke)`"
+            );
+        }
+    }
+
+    /// Rotation contract: the manifest locks MainActivity to portrait at cold
+    /// start (0 ms, before any JS runs) and the Kotlin command flips between
+    /// portrait lock and system default via the standard ActivityInfo values.
+    #[test]
+    fn the_manifest_starts_portrait_and_the_command_switches_orientation() {
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src-tauri/gen/android/app/src/main/AndroidManifest.xml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|err| panic!("could not read {}: {err}", manifest_path.display()));
+        assert!(
+            manifest.contains("android:screenOrientation=\"portrait\""),
+            "AndroidManifest.xml must pin MainActivity to `android:screenOrientation=\"portrait\"`"
+        );
+        let source = kotlin_source();
+        for needle in [
+            "activity.requestedOrientation =",
+            "SCREEN_ORIENTATION_UNSPECIFIED",
+            "SCREEN_ORIENTATION_PORTRAIT",
+            "optBoolean(\"allow\", false)",
+        ] {
+            assert!(
+                source.contains(needle),
+                "AnkiDroidModule.kt set_allow_landscape must contain `{needle}`"
             );
         }
     }

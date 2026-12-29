@@ -52,6 +52,7 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-modules-android-write-text-to-uri`
 - `allow-modules-android-read-text-from-uri`
 - `allow-modules-android-set-status-bar-visible`
+- `allow-modules-android-set-allow-landscape`
 - `allow-modules-android-resolve-content-uri-name`
 - `allow-modules-android-serve-content-uri`
 
@@ -346,6 +347,32 @@ Enables the modules_android_serve_content_uri command without any pre-configured
 <td>
 
 Denies the modules_android_serve_content_uri command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-modules-android-set-allow-landscape`
+
+</td>
+<td>
+
+Enables the modules_android_set_allow_landscape command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-modules-android-set-allow-landscape`
+
+</td>
+<td>
+
+Denies the modules_android_set_allow_landscape command without any pre-configured scope.
 
 </td>
 </tr>

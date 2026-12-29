@@ -596,6 +596,31 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
+     * Allow or lock device rotation (the `/player/` landscape toggle).
+     *
+     * Args: `allow: Boolean`. `true` hands orientation back to the system so the
+     * device's auto-rotate setting decides (landscape allowed); `false` locks
+     * to portrait. Runs on the UI thread because requestedOrientation is a
+     * window property. API 26+ standard.
+     */
+    @Command
+    fun set_allow_landscape(invoke: Invoke) {
+        val allow = invoke.getArgs().optBoolean("allow", false)
+        activity.runOnUiThread {
+            try {
+                activity.requestedOrientation = if (allow) {
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                } else {
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                invoke.resolve(successEnvelope(true))
+            } catch (error: Throwable) {
+                invoke.resolve(errorEnvelope(error.message ?: error.toString()))
+            }
+        }
+    }
+
+    /**
      * Resolve a picked `content://` URI to a human-readable display name.
      *
      * Args: `uri: String`. Returns the file's display name (e.g.

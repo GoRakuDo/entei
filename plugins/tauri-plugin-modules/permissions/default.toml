@@ -51,6 +51,7 @@ permissions = [
   "allow-modules-android-write-text-to-uri",
   "allow-modules-android-read-text-from-uri",
   "allow-modules-android-set-status-bar-visible",
+  "allow-modules-android-set-allow-landscape",
   "allow-modules-android-resolve-content-uri-name",
   "allow-modules-android-serve-content-uri",
 ]
