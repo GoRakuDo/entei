@@ -4,7 +4,7 @@ links = "tauri-plugin-modules"
 version = "0.1.0"
 description = "Unified native Entei Modules plugin for yt-dlp, torrent, Jimaku, Nadeshiko, and Yomitan"
 authors = ["GoRakuDo"]
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "tauri_plugin_modules"

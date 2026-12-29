@@ -942,7 +942,7 @@ fn load_library() -> Result<Library, MpvError> {
 /// Bind one symbol from the library, keeping the C type at the call site.
 #[cfg(not(target_os = "android"))]
 unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, MpvError> {
-    let symbol = library.get::<T>(name).map_err(|_| {
+    let symbol = unsafe { library.get::<T>(name) }.map_err(|_| {
         MpvError::MissingSymbol(
             String::from_utf8_lossy(name)
                 .trim_end_matches('\0')

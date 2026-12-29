@@ -4,7 +4,7 @@ links = "tauri-plugin-entei-nakama"
 version = "0.1.0"
 description = "Entei Nakama P2P social plugin: 3-tier profiles, daily timeline boards, P2P avatar blobs, MasterControl physical drop and Discord identity backup"
 authors = ["GoRakuDo"]
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "tauri_plugin_entei_nakama"

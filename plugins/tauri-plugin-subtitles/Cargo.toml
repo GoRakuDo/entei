@@ -4,7 +4,7 @@ links = "tauri-plugin-subtitles"
 version = "0.1.0"
 description = "Native subtitle parsing, media filename parsing and LazySync offset estimation for Entei"
 authors = ["GoRakuDo"]
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "tauri_plugin_subtitles"

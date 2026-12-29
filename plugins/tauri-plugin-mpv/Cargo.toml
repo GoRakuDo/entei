@@ -4,7 +4,7 @@ links = "tauri-plugin-mpv"
 version = "0.1.0"
 description = "libmpv dynamic-loading playback bridge for Entei"
 authors = ["GoRakuDo"]
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "tauri_plugin_mpv"

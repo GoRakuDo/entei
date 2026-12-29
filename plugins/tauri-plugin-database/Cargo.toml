@@ -4,7 +4,7 @@ links = "tauri-plugin-database"
 version = "0.1.0"
 description = "Embedded SQLite persistence for Entei: timeline, watch history/sessions, mining archive, profile and KV settings"
 authors = ["GoRakuDo"]
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "tauri_plugin_database"

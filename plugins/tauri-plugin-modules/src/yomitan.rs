@@ -1022,7 +1022,7 @@ fn windows_available_bytes(path: &Path) -> u64 {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetDiskFreeSpaceExW(
             directory: *const u16,
             free_bytes_available_to_caller: *mut u64,

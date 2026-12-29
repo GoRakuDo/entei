@@ -79,7 +79,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn install_console_ctrl_handler() {
     unsafe {
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn SetConsoleCtrlHandler(
                 handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
                 add: i32,
