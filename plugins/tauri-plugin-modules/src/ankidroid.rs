@@ -91,6 +91,10 @@ pub const OPEN_APKG_COMMAND: &str = "open_apkg";
 /// external links (the Discord OAuth authorize page) cross this bridge instead.
 pub const OPEN_EXTERNAL_URL_COMMAND: &str = "open_external_url";
 
+/// Take the buffered Discord OAuth callback URL (`takePendingOAuthCallback` in
+/// `AnkiDroidModule.kt`). Answers `{ result: url | null, error }`.
+pub const TAKE_PENDING_OAUTH_CALLBACK_COMMAND: &str = "takePendingOAuthCallback";
+
 /// What both commands answer on a target with no AnkiDroid ContentProvider.
 pub const UNSUPPORTED_PLATFORM: &str = "the ankidroid module is only available on Android";
 
@@ -175,6 +179,36 @@ pub async fn open_external_url<R: Runtime>(
     match envelope_error(&reply) {
         Some(message) => Err(message),
         None => Ok(()),
+    }
+}
+
+/// Take the buffered Android OAuth callback URL, if one is pending.
+///
+/// The Kotlin side buffers the App Link / deep-link URL captured from the
+/// Intent (`load` for a cold start, `onNewIntent` for a warm one) and answers
+/// `{ result: url | null, error }`. `Value::String` → `Some(url)`, `Null` →
+/// `None`. Non-Android targets have no pending callback: `Ok(None)`.
+pub async fn android_take_oauth_callback<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let reply = saf_bridge_command(
+            app,
+            TAKE_PENDING_OAUTH_CALLBACK_COMMAND,
+            serde_json::json!({}),
+        )
+        .await?;
+        Ok(match reply {
+            serde_json::Value::String(url) => Some(url),
+            _ => None,
+        })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(None)
     }
 }
 
@@ -731,27 +765,45 @@ mod tests {
         );
     }
 
-    /// The Android OAuth callback contract: `onNewIntent` must exist and only
-    /// forward Entei's https App Link / `entei://oauth/callback` fallback as the
-    /// `discord-oauth-callback` plugin event the onboarding listener awaits.
+    /// The Android OAuth callback contract: the Intent is captured on both
+    /// cold (`load`) and warm (`onNewIntent`) starts and handed to Rust through
+    /// the plain `takePendingOAuthCallback` command — no plugin event / web
+    /// listener sits in between, and the https App Link path is
+    /// `/oauth/callback` (not the fallback's `/callback`).
     #[test]
-    fn the_oauth_callback_intent_filter_is_forwarded_as_a_plugin_event() {
+    fn the_oauth_callback_intent_is_captured_and_polled_from_rust() {
         let source = kotlin_source();
         assert!(
             source.contains("override fun onNewIntent(intent: Intent)"),
             "AnkiDroidModule.kt must override onNewIntent(intent: Intent)"
         );
         assert!(
-            source.contains("OAUTH_CALLBACK_EVENT = \"discord-oauth-callback\""),
-            "the plugin event name must match the onboarding listener"
+            source.contains(&format!(
+                "fun {TAKE_PENDING_OAUTH_CALLBACK_COMMAND}(invoke: Invoke)"
+            )),
+            "AnkiDroidModule.kt must declare `fun {TAKE_PENDING_OAUTH_CALLBACK_COMMAND}(invoke: Invoke)`"
+        );
+        let matcher_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "android/src/main/java/org/gorakudo/entei/modules/ankidroid/OAuthCallbackUri.kt",
+        );
+        let matcher = std::fs::read_to_string(&matcher_path).unwrap_or_else(|err| {
+            panic!("could not read {}: {err}", matcher_path.display())
+        });
+        assert!(
+            matcher.contains("const val HTTPS_HOST = \"entei.gorakudo.org\"")
+                && matcher.contains("const val HTTPS_PATH = \"/oauth/callback\"")
+                && matcher.contains("const val FALLBACK_HOST = \"oauth\"")
+                && matcher.contains("const val FALLBACK_PATH = \"/callback\""),
+            "the https and fallback callback hosts/paths must be separate constants"
         );
         assert!(
-            source.contains("OAUTH_CALLBACK_HOST = \"entei.gorakudo.org\""),
-            "the https App Link host must match the Discord redirect URI"
+            source.contains("OAuthCallbackUri.matches(uri.scheme, uri.host, uri.path)"),
+            "AnkiDroidModule.kt must delegate callback URI matching to OAuthCallbackUri"
         );
         assert!(
-            source.contains("trigger(OAUTH_CALLBACK_EVENT, payload)"),
-            "onNewIntent must trigger the plugin event with the callback URL"
+            !source.contains("discord-oauth-callback")
+                && !source.contains("flushPendingOAuthCallback"),
+            "the broken plugin-event relay must be gone"
         );
     }
 

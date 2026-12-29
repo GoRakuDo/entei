@@ -74,14 +74,14 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     private data class PendingOAuthCallback(val url: String, val capturedAtMs: Long)
 
     /**
-     * OAuth callback URL captured before the web listener could receive it.
+     * OAuth callback URL captured from the Intent, waiting for Rust to take it.
      *
      * On a cold start (the OS killed Entei while the browser was approving) the
-     * App Link only reaches `onCreate`; `onNewIntent` is never called and
-     * `trigger` would drop the event because no listener exists yet. The URL is
-     * buffered here instead and flushed as soon as the listener registers; an
-     * entry older than [OAUTH_PENDING_TTL_MS] is discarded instead of being
-     * delivered hours later.
+     * App Link only reaches `onCreate`; `onNewIntent` is never called. On both
+     * cold and warm starts the URL is buffered here and Rust polls
+     * [takePendingOAuthCallback] while its sign-in wait is running. An entry
+     * older than [OAUTH_PENDING_TTL_MS] is discarded instead of being taken
+     * hours later.
      */
     private var pendingOAuthCallback: PendingOAuthCallback? = null
 
@@ -151,16 +151,15 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         super.load(webView)
         webView.overScrollMode = View.OVER_SCROLL_NEVER
         // Cold start: the App Link that launched Entei arrives only on the
-        // activity's launch intent, never through onNewIntent. Read and mark
-        // the launch intent on the UI thread so it cannot race the activity.
-        activity.runOnUiThread {
-            takeOAuthCallbackUrl(activity.intent)?.let { url ->
-                synchronized(oauthCallbackLock) {
-                    pendingOAuthCallback = PendingOAuthCallback(
-                        url,
-                        SystemClock.elapsedRealtime(),
-                    )
-                }
+        // activity's launch intent, never through onNewIntent. `load` already
+        // runs on the UI thread, so capture the intent right here (no extra
+        // posted runnable that could race an early `takePendingOAuthCallback`).
+        takeOAuthCallbackUrl(activity.intent)?.let { url ->
+            synchronized(oauthCallbackLock) {
+                pendingOAuthCallback = PendingOAuthCallback(
+                    url,
+                    SystemClock.elapsedRealtime(),
+                )
             }
         }
     }
@@ -181,7 +180,7 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
-     * Forward a Discord OAuth callback that reopened Entei to the Rust sign-in.
+     * Capture a Discord OAuth callback that reopened Entei for the Rust sign-in.
      *
      * The redirect URI registered on the Discord application is the https App
      * Link `https://entei.gorakudo.org/oauth/callback`; when App Links
@@ -189,12 +188,11 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
      * `entei://oauth/callback`. Both arrive here via `TauriActivity` →
      * `PluginManager.onNewIntent` (singleTask activity, so the running instance
      * gets `onNewIntent` instead of a second activity). Only those two Entei
-     * redirect shapes are forwarded — the raw intent URL is otherwise ignored.
+     * redirect shapes are captured — the raw intent URL is otherwise ignored.
      *
-     * The URL (which carries the short-lived `code`) is handed to the web layer
-     * as the `discord-oauth-callback` plugin event; the onboarding listener
-     * immediately passes it to the Rust `discord_oauth_callback` command, where
-     * the awaiting sign-in verifies `state` and completes the token exchange.
+     * The URL (which carries the short-lived `code`) is buffered for Rust to
+     * pull through [takePendingOAuthCallback]; no plugin event / web listener
+     * sits between them.
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -202,19 +200,6 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
         synchronized(oauthCallbackLock) {
             pendingOAuthCallback = PendingOAuthCallback(url, SystemClock.elapsedRealtime())
         }
-        flushPendingOAuthCallback()
-    }
-
-    /**
-     * Deliver a buffered OAuth callback as soon as the web layer attaches the
-     * `discord-oauth-callback` listener. `trigger` silently drops events when no
-     * listener is registered, so a cold-start callback captured in [load] waits
-     * here instead of disappearing.
-     */
-    @Command
-    override fun registerListener(invoke: Invoke) {
-        super.registerListener(invoke)
-        activity.runOnUiThread { flushPendingOAuthCallback() }
     }
 
     /**
@@ -231,41 +216,31 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
-     * Send the buffered callback URL once the web layer has a listener.
+     * Hand the buffered OAuth callback URL to the Rust sign-in, if any.
      *
-     * Listener check, TTL check and buffer take happen in one locked section:
-     * an unregistered listener leaves the buffer intact, and a stale entry
-     * (older than [OAUTH_PENDING_TTL_MS]) is discarded rather than delivered.
+     * Answers the same `{ result, error }` envelope as the SAF commands:
+     * `result` is the URL string, or `null` when nothing is pending (or the
+     * buffered entry is older than [OAUTH_PENDING_TTL_MS]). Taking clears the
+     * buffer so one callback is never delivered twice; calling it before a new
+     * sign-in also discards a stale callback from an earlier attempt.
      */
-    private fun flushPendingOAuthCallback() {
+    @Command
+    fun takePendingOAuthCallback(invoke: Invoke) {
         val url = synchronized(oauthCallbackLock) {
-            if (!hasListener(OAUTH_CALLBACK_EVENT)) return
-            val pending = pendingOAuthCallback ?: return
-            if (SystemClock.elapsedRealtime() - pending.capturedAtMs >= OAUTH_PENDING_TTL_MS) {
-                pendingOAuthCallback = null
-                return
-            }
+            val pending = pendingOAuthCallback ?: return@synchronized null
             pendingOAuthCallback = null
-            pending.url
+            if (SystemClock.elapsedRealtime() - pending.capturedAtMs >= OAUTH_PENDING_TTL_MS) {
+                null
+            } else {
+                pending.url
+            }
         }
-        val payload = JSObject()
-        payload.put("url", url)
-        trigger(OAUTH_CALLBACK_EVENT, payload)
+        invoke.resolve(successEnvelope(url))
     }
 
     /** True only for Entei's https App Link or the `entei://oauth/callback` fallback. */
-    private fun isOAuthCallbackUri(uri: Uri): Boolean {
-        val scheme = uri.scheme?.lowercase() ?: return false
-        val host = uri.host?.lowercase() ?: return false
-        val path = uri.path ?: return false
-        if (scheme == "https") {
-            return host == OAUTH_CALLBACK_HOST && path == OAUTH_CALLBACK_PATH
-        }
-        if (scheme == "entei") {
-            return host == OAUTH_FALLBACK_HOST && path == OAUTH_CALLBACK_PATH
-        }
-        return false
-    }
+    private fun isOAuthCallbackUri(uri: Uri): Boolean =
+        OAuthCallbackUri.matches(uri.scheme, uri.host, uri.path)
 
     /**
      * Route one decoded action to its API object.
@@ -929,18 +904,6 @@ class AnkiDroidModule(private val activity: Activity) : Plugin(activity) {
 
         /** Authorize path the Discord app's https intent-filter registers. */
         const val CONNECT_AUTHORIZE_PATH = "/connect/authorize"
-
-        /** Plugin event carrying the Android OAuth callback URL to the web layer. */
-        const val OAUTH_CALLBACK_EVENT = "discord-oauth-callback"
-
-        /** Host of the https App Link redirect URI registered on Discord. */
-        const val OAUTH_CALLBACK_HOST = "entei.gorakudo.org"
-
-        /** Host of the `entei://oauth/callback` fallback deep link. */
-        const val OAUTH_FALLBACK_HOST = "oauth"
-
-        /** Path shared by both OAuth callback shapes. */
-        const val OAUTH_CALLBACK_PATH = "/callback"
 
         /** Intent extra marking an OAuth callback intent as already consumed. */
         const val OAUTH_CALLBACK_CONSUMED_EXTRA =

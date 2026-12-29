@@ -46,4 +46,6 @@ dependencies {
     // FlashCardsContract + AddContentApi, so the module never hand-rolls the
     // ContentProvider URIs or the provider-spec handshake.
     implementation("com.github.ankidroid:Anki-Android:api-v1.1.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -19,6 +19,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Already in the graph through tauri; features made explicit for the Discord
+# OAuth Android wait (`sync::Mutex` serializing the callback slot/stale discard
+# and `time::sleep` for the 150 ms poll tick).
+tokio = { version = "1", features = ["sync", "time"] }
 tauri-plugin-modules = { path = "../plugins/tauri-plugin-modules" }
 tauri-plugin-mpv = { path = "../plugins/tauri-plugin-mpv" }
 # Native subtitle parsing, media filename parsing and LazySync offset

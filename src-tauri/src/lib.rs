@@ -194,6 +194,9 @@ pub fn run() {
         // URL here after `onNewIntent`; never traced (the URL carries the
         // short-lived authorization code).
         discord_oauth::discord_oauth_callback,
+            // Detect an orphaned Android OAuth callback after a cold start (no
+            // sign-in waiting): the web layer shows the interrupted state.
+            discord_oauth::discord_oauth_consume_orphaned_callback,
             // Latest locally saved Discord avatar (one-time startup migration).
             // No arguments and no trace entry: the returned local path never
             // reaches the log file.
