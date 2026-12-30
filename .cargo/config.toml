@@ -27,3 +27,14 @@ target-dir = "target"
 #
 # Cargo does not remove these itself, and leaving them only wastes disk
 # (each holds a full copy of the dependency tree).
+
+# Use the LLVM linker bundled with the Rust toolchain instead of MSVC's
+# link.exe. lld is dramatically faster at linking the Tauri app + plugins.
+#
+# `rust-lld` ships inside every rustup toolchain (no external LLVM/WinLibs
+# install needed) and rustc resolves the bare name from
+# <sysroot>/lib/rustlib/x86_64-pc-windows-msvc/bin, so this stays portable
+# across machines. Scope it to the Windows MSVC target only: Android
+# (aarch64-linux-android) keeps its NDK linker untouched.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
