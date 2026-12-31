@@ -295,10 +295,17 @@ describe('controls layer padding CSS contract', () => {
   const webRoot = fileURLToPath(new URL('..', import.meta.url));
   const css = readFileSync(join(webRoot, 'src/styles/player.css'), 'utf8');
 
-  it('keeps the controls layer inset uniform at 16px on all four sides', () => {
+  it('keeps the base controls layer inset at 16px on all four sides', () => {
     expect(css).toMatch(
       /\.entei-controls-layer \{[^}]*padding: var\(--entei-space-16\);/,
     );
+  });
+
+  it('tightens only block padding to 8px in mobile portrait', () => {
+    expect(css).toMatch(
+      /@media \(max-width: 767px\) and \(orientation: portrait\) \{\s*\.entei-controls-layer \{[^}]*padding-block: var\(--entei-space-8\);/,
+    );
+    expect(css).not.toMatch(/\.entei-controls-layer \{[^}]*padding-inline:/);
   });
 
   it('has no portrait-safe-top padding-top override on the controls layer', () => {

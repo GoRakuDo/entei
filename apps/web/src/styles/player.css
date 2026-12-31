@@ -1651,10 +1651,9 @@ html.entei-player-immersive.entei-native-video
   flex-direction: column;
   justify-content: space-between;
   /* Uniform inset: all four edges share one 16px value (user: "desktop is 16
-     on every side"). This single base value also covers mobile portrait — the
-     former 640px override duplicated it and was dropped. Only landscape
-     immersive scales further down to 8px below — one value applied to all
-     four sides in every mode, never an L-shaped mix. */
+     on every side"). Mobile portrait keeps the 16px sides but tightens the
+     block padding to 8px (media query below). Only landscape immersive
+     scales all four sides down to 8px. */
   padding: var(--entei-space-16);
   pointer-events: none;
   z-index: 10;
@@ -1662,6 +1661,14 @@ html.entei-player-immersive.entei-native-video
   transition:
     opacity var(--entei-duration-normal) var(--entei-ease-productive),
     transform var(--entei-duration-normal) var(--entei-ease-productive);
+}
+
+/* Mobile portrait: tighten block padding to 8px while keeping the 16px side
+   inset from the base rule. Desktop and landscape immersive are untouched. */
+@media (max-width: 767px) and (orientation: portrait) {
+  .entei-controls-layer {
+    padding-block: var(--entei-space-8);
+  }
 }
 
 /* Interactive children of the controls layer must be clickable. */

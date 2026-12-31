@@ -917,7 +917,7 @@
   padding: 0;
   border: 1px solid oklch(100% 0 0deg / 0.08);
   border-radius: var(--entei-radius-card);
-  background-color: var(--entei-surface);
+  background-color: transparent;
   color: var(--entei-text-secondary);
   cursor: pointer;
   transition:
@@ -948,7 +948,7 @@
   padding: 0 var(--entei-space-16);
   border: 1px solid oklch(100% 0 0deg / 0.08);
   border-radius: var(--entei-radius-card);
-  background-color: var(--entei-surface);
+  background-color: transparent;
   color: var(--entei-text-secondary);
   font-size: 1.125rem;
   font-weight: 600;

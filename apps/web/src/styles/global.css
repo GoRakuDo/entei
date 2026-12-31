@@ -726,7 +726,7 @@ svg {
   }
 
   .entei-settings-back:hover {
-    background-color: var(--entei-surface) !important;
+    background-color: transparent !important;
     color: var(--entei-text-secondary) !important;
     border-color: oklch(100% 0 0deg / 0.08) !important;
   }
