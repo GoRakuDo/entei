@@ -1233,6 +1233,19 @@ export const PlayerControls = forwardRef<
         </div>
       </div>
 
+      {/* --- Touch: centered transparent play/pause hit area ---
+          Visible overlay only: a tap on the middle toggles playback, while a
+          tap anywhere else on the surface hides the overlay (surfaceClickEffect). */}
+      {isTouchDevice && (
+        <button
+          type="button"
+          className="entei-controls-center-hit"
+          data-entei-center-hit=""
+          onClick={handlePlayPause}
+          aria-label={isPlaying ? dict.pauseLabel : dict.playLabel}
+        />
+      )}
+
       {/* --- Fullscreen error feedback --- */}
       {fullscreenError && (
         <div className="entei-controls-feedback" role="alert">

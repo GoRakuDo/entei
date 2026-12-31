@@ -444,9 +444,9 @@ export function shouldScheduleAutoHide(
 
 /**
  * Determine the effect of a bare media surface click.
- * Touch + controls hidden: reveal controls only (no play/pause toggle), so a
- *  tap on a clean video surface never surprises the viewer by pausing playback.
- * Touch + controls visible: reveal controls AND toggle play/pause.
+ * Touch: surface taps never toggle play/pause. Hidden → reveal controls only;
+ * visible → hide the controls overlay (play/pause lives on the centered
+ * transparent hit area that only the visible controls layer carries).
  * Desktop: reveal controls AND toggle play/pause (unchanged).
  */
 export function surfaceClickEffect(
@@ -456,8 +456,10 @@ export function surfaceClickEffect(
   togglePlay: boolean;
   setVisibility: 'show' | 'hide' | null;
 } {
-  if (isTouchDevice && !isVisible) {
-    return { togglePlay: false, setVisibility: 'show' };
+  if (isTouchDevice) {
+    return isVisible
+      ? { togglePlay: false, setVisibility: 'hide' }
+      : { togglePlay: false, setVisibility: 'show' };
   }
   return { togglePlay: true, setVisibility: 'show' };
 }

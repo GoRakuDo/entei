@@ -254,16 +254,24 @@ describe('isDocumentFullscreen', () => {
 // ---------------------------------------------------------------------------
 
 describe('surfaceClickEffect', () => {
-  it('touch + controls visible: shows controls AND toggles play', () => {
+  it('touch + controls visible: hides controls, does NOT toggle play', () => {
     const effect = surfaceClickEffect(true, true);
-    expect(effect.togglePlay).toBe(true);
-    expect(effect.setVisibility).toBe('show');
+    expect(effect.togglePlay).toBe(false);
+    expect(effect.setVisibility).toBe('hide');
   });
 
   it('touch + controls hidden: shows controls, does NOT toggle play', () => {
     const effect = surfaceClickEffect(true, false);
     expect(effect.togglePlay).toBe(false);
     expect(effect.setVisibility).toBe('show');
+  });
+
+  it('touch: surface tap never toggles play in either visibility state', () => {
+    for (const visible of [true, false]) {
+      const effect = surfaceClickEffect(true, visible);
+      expect(effect.togglePlay).toBe(false);
+      expect(effect.setVisibility).toBe(visible ? 'hide' : 'show');
+    }
   });
 
   it('desktop + controls visible: shows controls AND toggles play', () => {

@@ -5798,8 +5798,9 @@ export default function PlayerApp() {
         controlsHandleRef.current?.hide();
       }
 
-      // Desktop click toggles play/pause, and touch tap toggles it only while
-      // the controls are already revealed; a hidden-UI touch tap just reveals.
+      // Desktop click toggles play/pause. Touch surface taps never toggle:
+      // hidden → reveal the overlay, visible → hide it (play/pause on touch
+      // lives on the centered transparent hit area in PlayerControls).
       if (effect.togglePlay) {
         // Delegated, never `media.play()`: in native mode the element cannot
         // decode the source, so it would leave libmpv paused forever.

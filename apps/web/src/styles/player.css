@@ -1704,6 +1704,30 @@ html.entei-player-immersive.entei-native-video
   z-index: 1;
 }
 
+/* Touch: invisible play/pause hit area in the exact center of the media
+   surface. Only rendered on touch devices while the overlay is visible;
+   it carries no visual (no icon, transparent) so the frame stays clean. */
+.entei-controls-layer .entei-controls-center-hit {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 104px;
+  height: 104px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  pointer-events: auto;
+}
+
+/* While the overlay is hidden the hit area must never swallow a tap: the
+   layer's pointer-events:none is otherwise overridden by the button rule. */
+.entei-controls-layer--hidden .entei-controls-center-hit {
+  pointer-events: none;
+}
+
 /* --- Top Bar --- */
 .entei-controls-top {
   display: flex;
