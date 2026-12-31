@@ -394,18 +394,13 @@ export default function PlayerApp() {
   // `Z:\...` paths. Subscribe once, for the lifetime of the Player.
   useEffect(() => installTauriDragDropPaths(), []);
 
-  // Android only: the Player route keeps the system status bar visible in
-  // portrait, but hides it in landscape rotation and document fullscreen
-  // (immersive playback). Re-evaluate on orientation / fullscreen changes and
-  // restore the bar on unmount so every other page keeps its clock /
-  // camera-cutout bar. All calls are fail-soft no-ops on desktop and in the
-  // standalone browser build (see `setAndroidStatusBarVisibleDirect`).
+  // Android only: restore the system status bar on unmount so every other
+  // page keeps its clock / camera-cutout bar. The player-state binding lives
+  // below where `hasLoadedMedia` is derived. All calls are fail-soft no-ops on
+  // desktop and in the standalone browser build (see
+  // `setAndroidStatusBarVisibleDirect`).
   useEffect(() => {
-    const unbind = bindPlayerStatusBar((visible) => {
-      void setAndroidStatusBarVisibleDirect(visible);
-    });
     return () => {
-      unbind();
       void setAndroidStatusBarVisibleDirect(true);
     };
   }, []);
@@ -5898,6 +5893,22 @@ export default function PlayerApp() {
     return () => {
       root.classList.remove('entei-video-loaded');
     };
+  }, [hasLoadedMedia]);
+
+  // Android only: the Player route keeps the system status bar visible only
+  // while the video is empty in portrait. Loaded media hides it in portrait
+  // and landscape alike; orientation / fullscreen changes re-evaluate. The
+  // effect re-binds when `hasLoadedMedia` flips so loading immediately hides
+  // the bar and clearing media restores the portrait default.
+  useEffect(() => {
+    const unbind = bindPlayerStatusBar(
+      (visible) => {
+        void setAndroidStatusBarVisibleDirect(visible);
+      },
+      undefined,
+      hasLoadedMedia,
+    );
+    return unbind;
   }, [hasLoadedMedia]);
 
   // Android only: allow landscape rotation while the Player route is active

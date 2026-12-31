@@ -333,14 +333,17 @@ function resolveStatusBarEnvironment(
 /**
  * Whether the Android system status bar should be visible for the player.
  *
- * Portrait playback keeps the status bar (so the clock / battery / cutout bar
- * stays reachable); landscape rotation and document fullscreen treat the
- * player as immersive and hide it. Outside a window (SSR / node test) the
- * portrait default is returned.
+ * A loaded video is always immersive: the status bar is hidden in both
+ * portrait and landscape. When no media is loaded (empty entry state) the bar
+ * is shown in portrait (so the clock / battery / cutout bar stays reachable)
+ * and hidden in landscape rotation / document fullscreen. Outside a window
+ * (SSR / node test) the portrait default is returned.
  */
 export function shouldShowPlayerStatusBar(
   env?: PlayerStatusBarEnvironment,
+  hasMedia = false,
 ): boolean {
+  if (hasMedia) return false;
   const { matchMediaFn, doc } = resolveStatusBarEnvironment(env);
   const landscape = matchMediaFn
     ? matchMediaFn('(orientation: landscape)').matches === true
@@ -350,16 +353,24 @@ export function shouldShowPlayerStatusBar(
 
 /**
  * Bind the Android player status bar to the current orientation/fullscreen
- * state. Calls `setVisible` immediately, again whenever the landscape media
- * query or fullscreen state changes, and returns an unbind function that
- * removes every listener.
+ * state (and whether media is loaded). Calls `setVisible` immediately, again
+ * whenever the landscape media query or fullscreen state changes, and returns
+ * an unbind function that removes every listener. Callers re-bind when
+ * `hasMedia` changes so a loaded video immediately hides the bar.
  */
 export function bindPlayerStatusBar(
   setVisible: (visible: boolean) => void,
   env?: PlayerStatusBarEnvironment,
+  hasMedia = false,
 ): () => void {
   const { matchMediaFn, doc } = resolveStatusBarEnvironment(env);
-  const apply = () => setVisible(shouldShowPlayerStatusBar({ matchMedia: matchMediaFn, document: doc }));
+  const apply = () =>
+    setVisible(
+      shouldShowPlayerStatusBar(
+        { matchMedia: matchMediaFn, document: doc },
+        hasMedia,
+      ),
+    );
   apply();
 
   let landscapeMql: MediaQueryList | null = null;

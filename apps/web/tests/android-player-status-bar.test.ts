@@ -1,11 +1,12 @@
 /**
  * Android Player status-bar contract.
  * ---------------------------------------------------------------------------
- * `/player/` keeps the Android system status bar visible in portrait, and
- * hides it only while the viewport is landscape or the document is in
- * fullscreen (immersive playback). `bindPlayerStatusBar` wires that state to
- * a `setVisible` callback and re-applies it on orientation / fullscreen
- * changes; closing the settings modal restores that same current state.
+ * `/player/` keeps the Android system status bar visible only when the video
+ * is empty in portrait; loaded media hides it in portrait and landscape alike,
+ * as do landscape rotation and document fullscreen (immersive playback).
+ * `bindPlayerStatusBar` wires that state to a `setVisible` callback and
+ * re-applies it on orientation / fullscreen changes; closing the settings
+ * modal restores that same current state.
  */
 import './jsdom-host';
 
@@ -132,6 +133,39 @@ describe('shouldShowPlayerStatusBar', () => {
       }),
     ).toBe(false);
   });
+
+  it('is false in portrait when media is loaded', () => {
+    const { matchMedia } = makeFakeMatchMedia(false);
+    const doc = makeFakeDocument();
+    expect(
+      shouldShowPlayerStatusBar(
+        { matchMedia, document: doc as unknown as Document },
+        true,
+      ),
+    ).toBe(false);
+  });
+
+  it('is false in landscape when media is loaded', () => {
+    const { matchMedia } = makeFakeMatchMedia(true);
+    const doc = makeFakeDocument();
+    expect(
+      shouldShowPlayerStatusBar(
+        { matchMedia, document: doc as unknown as Document },
+        true,
+      ),
+    ).toBe(false);
+  });
+
+  it('returns to the portrait default when media is cleared', () => {
+    const { matchMedia } = makeFakeMatchMedia(false);
+    const doc = makeFakeDocument();
+    expect(
+      shouldShowPlayerStatusBar(
+        { matchMedia, document: doc as unknown as Document },
+        false,
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('bindPlayerStatusBar', () => {
@@ -199,6 +233,38 @@ describe('bindPlayerStatusBar', () => {
     expect(calls).toEqual([true, false]);
   });
 
+  it('hides the bar immediately in portrait when media is loaded', () => {
+    const { matchMedia } = makeFakeMatchMedia(false);
+    const doc = makeFakeDocument();
+    const calls: boolean[] = [];
+
+    const unbind = bindPlayerStatusBar(
+      (v) => calls.push(v),
+      { matchMedia, document: doc as unknown as Document },
+      true,
+    );
+    unbind();
+
+    expect(calls).toEqual([false]);
+  });
+
+  it('hides the bar on orientation changes while media stays loaded', () => {
+    const { matchMedia, setLandscape } = makeFakeMatchMedia(false);
+    const doc = makeFakeDocument();
+    const calls: boolean[] = [];
+
+    const unbind = bindPlayerStatusBar(
+      (v) => calls.push(v),
+      { matchMedia, document: doc as unknown as Document },
+      true,
+    );
+    setLandscape(true);
+    setLandscape(false);
+    unbind();
+
+    expect(calls).toEqual([false, false, false]);
+  });
+
   it('removes every listener when unbound', () => {
     const { matchMedia, setLandscape, listenerCount } =
       makeFakeMatchMedia(false);
@@ -225,13 +291,22 @@ describe('bindPlayerStatusBar', () => {
   });
 });
 
-describe('portrait player safe-area CSS contract', () => {
+describe('controls layer padding CSS contract', () => {
   const webRoot = fileURLToPath(new URL('..', import.meta.url));
   const css = readFileSync(join(webRoot, 'src/styles/player.css'), 'utf8');
 
-  it('applies --entei-safe-top to the controls layer in portrait only', () => {
+  it('keeps the controls layer inset uniform at 16px on all four sides', () => {
     expect(css).toMatch(
-      /@media \(orientation: portrait\) \{\s*body:not\(\.entei-fullscreen-active\) \.entei-controls-layer \{\s*padding-top:\s*calc\(var\(--entei-space-16\) \+ var\(--entei-safe-top\)\);/,
+      /\.entei-controls-layer \{[^}]*padding: var\(--entei-space-16\);/,
+    );
+  });
+
+  it('has no portrait-safe-top padding-top override on the controls layer', () => {
+    expect(css).not.toMatch(
+      /\.entei-controls-layer \{\s*padding-top:/,
+    );
+    expect(css).not.toMatch(
+      /@media \(orientation: portrait\) \{\s*body:not\(\.entei-fullscreen-active\) \.entei-controls-layer/,
     );
   });
 });

@@ -454,6 +454,7 @@ describe('Android status bar — modal shows it, restores the player state only 
   });
 
   afterEach(() => {
+    document.documentElement.classList.remove('entei-video-loaded');
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       writable: true,
@@ -471,7 +472,62 @@ describe('Android status bar — modal shows it, restores the player state only 
     expect(statusBarCalls).toEqual([]);
   });
 
-  it('on /player/ portrait: shows the bar on open and keeps it visible on close', async () => {
+  it('on /player/ portrait with loaded video: shows the bar on open and hides it again on close', async () => {
+    window.history.replaceState({}, '', '/player/');
+    document.documentElement.classList.add('entei-video-loaded');
+    renderModal();
+    await flush();
+    expect(statusBarCalls).toEqual([]);
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await flush();
+    await flush();
+    expect(body().queryByRole('dialog')).toBeNull();
+    expect(statusBarCalls).toEqual([true, false]);
+  });
+
+  it('on /player/ portrait with loaded video: restores the hidden bar when unmounted while open', async () => {
+    window.history.replaceState({}, '', '/player/');
+    document.documentElement.classList.add('entei-video-loaded');
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    view?.unmount();
+    view = null;
+    await flush();
+    expect(statusBarCalls).toEqual([true, false]);
+  });
+
+  it('on /player/ landscape with loaded video: still hides the bar on close', async () => {
+    window.history.replaceState({}, '', '/player/');
+    setLandscape(true);
+    document.documentElement.classList.add('entei-video-loaded');
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await flush();
+    await flush();
+    expect(body().queryByRole('dialog')).toBeNull();
+    expect(statusBarCalls).toEqual([true, false]);
+  });
+
+  it('on /player/ portrait (empty player): shows the bar on open and keeps it visible on close', async () => {
     window.history.replaceState({}, '', '/player/');
     renderModal();
     await flush();

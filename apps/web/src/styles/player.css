@@ -1704,18 +1704,6 @@ html.entei-player-immersive.entei-native-video
   z-index: 1;
 }
 
-/* --- Portrait player: keep the top chrome clear of the Android status bar ---
-   The Player route shows the system status bar in portrait (and hides it in
-   landscape / fullscreen). Reserve `--entei-safe-top` above the controls top
-   row (media name + icon buttons) so it never sits under the clock / camera
-   cutout bar. Landscape and fullscreen keep ZERO extra inset — the picture
-   stays edge-to-edge full screen. */
-@media (orientation: portrait) {
-  body:not(.entei-fullscreen-active) .entei-controls-layer {
-    padding-top: calc(var(--entei-space-16) + var(--entei-safe-top));
-  }
-}
-
 /* --- Top Bar --- */
 .entei-controls-top {
   display: flex;

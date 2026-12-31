@@ -80,12 +80,13 @@ function isPlainClick(event: MouseEvent): boolean {
 }
 
 /**
- * On Android the Player route keeps the system status bar in portrait but hides
- * it in landscape rotation / fullscreen (`PlayerApp`). Opening the settings
- * modal always shows the bar so the dialog background reaches the top; closing
- * restores the current player state ONLY on `/player/` (portrait → visible,
- * landscape/fullscreen → hidden). `/audio-player/` already shows the bar and
- * must not be touched.
+ * On Android the Player route keeps the system status bar only while the video
+ * is empty in portrait; loaded media hides it in portrait and landscape, and
+ * landscape rotation / fullscreen (`PlayerApp`) always hide it. Opening the
+ * settings modal always shows the bar so the dialog background reaches the
+ * top; closing restores the current player state ONLY on `/player/`
+ * (loaded media → hidden, empty portrait → visible, landscape/fullscreen →
+ * hidden). `/audio-player/` already shows the bar and must not be touched.
  */
 function isVideoPlayerRoute(): boolean {
   return (
@@ -93,9 +94,19 @@ function isVideoPlayerRoute(): boolean {
   );
 }
 
+/** `PlayerApp` marks `<html>` with `entei-video-loaded` once media is loaded. */
+function isVideoMediaLoaded(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    document.documentElement.classList.contains('entei-video-loaded')
+  );
+}
+
 function restoreVideoPlayerStatusBar(): void {
   if (isVideoPlayerRoute()) {
-    void setAndroidStatusBarVisibleDirect(shouldShowPlayerStatusBar());
+    void setAndroidStatusBarVisibleDirect(
+      shouldShowPlayerStatusBar(undefined, isVideoMediaLoaded()),
+    );
   }
 }
 
