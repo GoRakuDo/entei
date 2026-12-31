@@ -608,12 +608,19 @@ export const PlayerControls = forwardRef<
   );
 
   // --- Fix #6: Throttled pointer move (~100ms) ---
-  const handlePointerMove = useCallback(() => {
-    const now = Date.now();
-    if (now - lastPointerMoveRef.current < 100) return;
-    lastPointerMoveRef.current = now;
-    showControls({ type: 'pointer-move' });
-  }, [showControls]);
+  // Touch is ignored: a finger slip during a tap emits pointermove before
+  // `click`, which would reveal the controls early and make a hidden-UI touch
+  // tap toggle play/pause instead of just showing the overlay.
+  const handlePointerMove = useCallback(
+    (event: Pick<PointerEvent, 'pointerType'>) => {
+      if (event.pointerType === 'touch') return;
+      const now = Date.now();
+      if (now - lastPointerMoveRef.current < 100) return;
+      lastPointerMoveRef.current = now;
+      showControls({ type: 'pointer-move' });
+    },
+    [showControls],
+  );
 
   // --- Companion fix: surface-level pointer move ---
   // While auto-hidden the controls layer carries pointer-events: none, so

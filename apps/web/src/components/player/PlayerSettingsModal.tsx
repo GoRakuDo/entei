@@ -30,6 +30,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { setAndroidStatusBarVisibleDirect } from '@/features/player/tauri-bridge';
+import { shouldShowPlayerStatusBar } from '@/features/player/control-helpers';
 import {
   LOCALE_CHANGE_EVENT,
   type LocaleChangeDetail,
@@ -79,12 +80,12 @@ function isPlainClick(event: MouseEvent): boolean {
 }
 
 /**
- * On Android the immersive `/player/` route hides the system status bar
- * (`PlayerApp` mount effect), which leaves a solid black band above the modal
- * while it is open. Opening the settings modal restores the transparent
- * status bar so the dialog's `--entei-surface` background reaches the very top
- * of the screen; closing restores the player's hidden state ONLY on `/player/`
- * (`/audio-player/` already shows the bar and must not be hidden).
+ * On Android the Player route keeps the system status bar in portrait but hides
+ * it in landscape rotation / fullscreen (`PlayerApp`). Opening the settings
+ * modal always shows the bar so the dialog background reaches the top; closing
+ * restores the current player state ONLY on `/player/` (portrait → visible,
+ * landscape/fullscreen → hidden). `/audio-player/` already shows the bar and
+ * must not be touched.
  */
 function isVideoPlayerRoute(): boolean {
   return (
@@ -94,7 +95,7 @@ function isVideoPlayerRoute(): boolean {
 
 function restoreVideoPlayerStatusBar(): void {
   if (isVideoPlayerRoute()) {
-    void setAndroidStatusBarVisibleDirect(false);
+    void setAndroidStatusBarVisibleDirect(shouldShowPlayerStatusBar());
   }
 }
 
@@ -188,7 +189,7 @@ export function PlayerSettingsModal({
         {/* Radix unmounts the content when closed, so every open starts from a
             freshly mounted settings tree (its selection resets to the menu /
             General — never a stale pane from the previous visit). */}
-        <SettingsApp embedded locale={locale} />
+        <SettingsApp embedded locale={locale} onClose={() => setOpen(false)} />
       </DialogContent>
     </Dialog>
   );

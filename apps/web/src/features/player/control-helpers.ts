@@ -286,11 +286,97 @@ export function isFullscreenAvailable(el?: Element | null): boolean {
  */
 export function isDocumentFullscreen(): boolean {
   if (typeof document === 'undefined') return false;
+  return isDocumentFullscreenIn(document);
+}
+
+function isDocumentFullscreenIn(doc: Document | null | undefined): boolean {
+  if (!doc) return false;
   return (
-    document.fullscreenElement != null ||
-    (document as unknown as { webkitFullscreenElement?: Element | null })
+    doc.fullscreenElement != null ||
+    (doc as unknown as { webkitFullscreenElement?: Element | null })
       .webkitFullscreenElement != null
   );
+}
+
+/**
+ * Ambient dependencies for the player status-bar contract. Tests pass a fake
+ * `matchMedia` / `document`; production code leaves it undefined and uses the
+ * real window/document.
+ */
+export interface PlayerStatusBarEnvironment {
+  matchMedia?: ((query: string) => MediaQueryList) | null;
+  document?: Document | null;
+}
+
+function resolveStatusBarEnvironment(
+  env?: PlayerStatusBarEnvironment,
+): {
+  matchMediaFn: ((query: string) => MediaQueryList) | null;
+  doc: Document | null;
+} {
+  const matchMediaFn =
+    env && 'matchMedia' in env
+      ? (env.matchMedia ?? null)
+      : typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function'
+        ? (query: string) => window.matchMedia(query)
+        : null;
+  const doc =
+    env && 'document' in env
+      ? (env.document ?? null)
+      : typeof document === 'undefined'
+        ? null
+        : document;
+  return { matchMediaFn, doc };
+}
+
+/**
+ * Whether the Android system status bar should be visible for the player.
+ *
+ * Portrait playback keeps the status bar (so the clock / battery / cutout bar
+ * stays reachable); landscape rotation and document fullscreen treat the
+ * player as immersive and hide it. Outside a window (SSR / node test) the
+ * portrait default is returned.
+ */
+export function shouldShowPlayerStatusBar(
+  env?: PlayerStatusBarEnvironment,
+): boolean {
+  const { matchMediaFn, doc } = resolveStatusBarEnvironment(env);
+  const landscape = matchMediaFn
+    ? matchMediaFn('(orientation: landscape)').matches === true
+    : false;
+  return !landscape && !isDocumentFullscreenIn(doc);
+}
+
+/**
+ * Bind the Android player status bar to the current orientation/fullscreen
+ * state. Calls `setVisible` immediately, again whenever the landscape media
+ * query or fullscreen state changes, and returns an unbind function that
+ * removes every listener.
+ */
+export function bindPlayerStatusBar(
+  setVisible: (visible: boolean) => void,
+  env?: PlayerStatusBarEnvironment,
+): () => void {
+  const { matchMediaFn, doc } = resolveStatusBarEnvironment(env);
+  const apply = () => setVisible(shouldShowPlayerStatusBar({ matchMedia: matchMediaFn, document: doc }));
+  apply();
+
+  let landscapeMql: MediaQueryList | null = null;
+  try {
+    landscapeMql = matchMediaFn ? matchMediaFn('(orientation: landscape)') : null;
+  } catch {
+    landscapeMql = null;
+  }
+  landscapeMql?.addEventListener('change', apply);
+  doc?.addEventListener('fullscreenchange', apply);
+  doc?.addEventListener('webkitfullscreenchange', apply);
+
+  return () => {
+    landscapeMql?.removeEventListener('change', apply);
+    doc?.removeEventListener('fullscreenchange', apply);
+    doc?.removeEventListener('webkitfullscreenchange', apply);
+  };
 }
 
 // --- Fullscreen request with webkit fallback ---
@@ -347,17 +433,21 @@ export function shouldScheduleAutoHide(
 
 /**
  * Determine the effect of a bare media surface click.
- * Touch: reveal controls AND toggle play/pause.
- * Desktop: reveal controls AND toggle play/pause.
- * Both tap and click toggle playback; controls reveal then auto-hide during playback.
+ * Touch + controls hidden: reveal controls only (no play/pause toggle), so a
+ *  tap on a clean video surface never surprises the viewer by pausing playback.
+ * Touch + controls visible: reveal controls AND toggle play/pause.
+ * Desktop: reveal controls AND toggle play/pause (unchanged).
  */
 export function surfaceClickEffect(
-  _isTouchDevice: boolean,
-  _isVisible: boolean,
+  isTouchDevice: boolean,
+  isVisible: boolean,
 ): {
   togglePlay: boolean;
   setVisibility: 'show' | 'hide' | null;
 } {
+  if (isTouchDevice && !isVisible) {
+    return { togglePlay: false, setVisibility: 'show' };
+  }
   return { togglePlay: true, setVisibility: 'show' };
 }
 

@@ -191,7 +191,10 @@ import { YouTubeMark } from '@/components/player/YouTubeMark';
 import { YouTubeInput } from '@/components/player/YouTubeInput';
 import { TypewriterLoading } from '@/components/player/TypewriterLoading';
 import { Music, Magnet } from 'lucide-react';
-import { formatTime } from '@/features/player/control-helpers';
+import {
+  bindPlayerStatusBar,
+  formatTime,
+} from '@/features/player/control-helpers';
 import { MiningPreviewDialog } from '@/components/player/MiningPreviewDialog';
 import {
   readAnkiMinerPreferences,
@@ -391,14 +394,18 @@ export default function PlayerApp() {
   // `Z:\...` paths. Subscribe once, for the lifetime of the Player.
   useEffect(() => installTauriDragDropPaths(), []);
 
-  // Android only: hide the system status bar while the immersive Player route
-  // is active (the transparent bar otherwise overlaps the top video overlay),
-  // and restore it when the Player unmounts so every other page keeps its
-  // clock / camera-cutout bar. Both calls are fail-soft no-ops on desktop and
-  // in the standalone browser build (see `setAndroidStatusBarVisibleDirect`).
+  // Android only: the Player route keeps the system status bar visible in
+  // portrait, but hides it in landscape rotation and document fullscreen
+  // (immersive playback). Re-evaluate on orientation / fullscreen changes and
+  // restore the bar on unmount so every other page keeps its clock /
+  // camera-cutout bar. All calls are fail-soft no-ops on desktop and in the
+  // standalone browser build (see `setAndroidStatusBarVisibleDirect`).
   useEffect(() => {
-    void setAndroidStatusBarVisibleDirect(false);
+    const unbind = bindPlayerStatusBar((visible) => {
+      void setAndroidStatusBarVisibleDirect(visible);
+    });
     return () => {
+      unbind();
       void setAndroidStatusBarVisibleDirect(true);
     };
   }, []);
@@ -5796,8 +5803,8 @@ export default function PlayerApp() {
         controlsHandleRef.current?.hide();
       }
 
-      // Both desktop click and touch tap on the bare center surface toggle
-      // play/pause (controls reveal then auto-hide during playback)
+      // Desktop click toggles play/pause, and touch tap toggles it only while
+      // the controls are already revealed; a hidden-UI touch tap just reveals.
       if (effect.togglePlay) {
         // Delegated, never `media.play()`: in native mode the element cannot
         // decode the source, so it would leave libmpv paused forever.

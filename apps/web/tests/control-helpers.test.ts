@@ -260,9 +260,9 @@ describe('surfaceClickEffect', () => {
     expect(effect.setVisibility).toBe('show');
   });
 
-  it('touch + controls hidden: shows controls AND toggles play', () => {
+  it('touch + controls hidden: shows controls, does NOT toggle play', () => {
     const effect = surfaceClickEffect(true, false);
-    expect(effect.togglePlay).toBe(true);
+    expect(effect.togglePlay).toBe(false);
     expect(effect.setVisibility).toBe('show');
   });
 

@@ -290,8 +290,8 @@ export interface SettingsAppProps {
    *   `/settings/` URL: the player's own route stays untouched, and the
    *   browser Back button keeps meaning what it meant before the modal opened.
    * - `popstate` is not observed (this island wrote no history entries).
-   * - The root "←" cannot leave the surface (there is no page to leave), so
-   *   it walks up to the modal's own menu and never closes the dialog.
+   * - The top-level "←" closes the modal via `onClose` (there is no page
+   *   to leave); deeper levels still walk up to the modal's own menu.
    * - The desktop sidebar rail and the Modul accordion are never persisted:
    *   `entei.settings.sidebarCollapsed` / `entei.settings.moduleExpanded`
    *   belong to `/settings/`, and opening the modal there must not change
@@ -301,11 +301,17 @@ export interface SettingsAppProps {
    * Default `false` = the `/settings/` page, whose behaviour is unchanged.
    */
   embedded?: boolean;
+  /**
+   * Called when the top-level "←" is pressed in embedded mode (closes the
+   * hosting modal). Ignored outside embedded mode.
+   */
+  onClose?: () => void;
 }
 
 export function SettingsApp({
   locale: initialLocale,
   embedded = false,
+  onClose,
 }: SettingsAppProps) {
   const [selection, setSelection] = useState<SettingsSelection>(() =>
     readSelectionFromUrl(),
@@ -661,11 +667,20 @@ export function SettingsApp({
       data-collapsed={sidebarCollapsed ? 'true' : undefined}
     >
       {/* Mobile drill-down back control (hidden on desktop via CSS).
-          Embedded at the modal's top level there is nothing above the menu to
-          go back to (the dialog must not close itself), so the button is not
-          drawn at all rather than left as a dead control. */}
+          Embedded at the modal's top level the button closes the dialog via
+          `onClose`; deeper levels (and the standalone `/settings/` page) walk
+          up the drill-down with `backToMenu`. */}
       <div className="entei-settings-mobile-header">
-        {(embedded && selection.group === null) ? null : (
+        {embedded && selection.group === null ? (
+          <button
+            type="button"
+            className="entei-settings-back"
+            onClick={() => onClose?.()}
+            aria-label={settings.back}
+          >
+            <ArrowLeft className="entei-settings-back-icon" aria-hidden="true" />
+          </button>
+        ) : (
           <button
             type="button"
             className="entei-settings-back"
@@ -997,8 +1012,8 @@ export function SettingsApp({
 
   function backToMenu() {
     /* EMBEDDED (player modal): there is no history of our own to walk and no
-       page to leave — "back" climbs to the modal's menu and stops there. The
-       dialog is closed only by its own ×, Escape, or a backdrop click. */
+       page to leave — deeper levels climb to the modal's menu; the top-level
+       button closes the dialog through `onClose` (see the header). */
     if (embedded) {
       if (selection.group === 'module' && selection.item !== null) {
         navigate('module', null);

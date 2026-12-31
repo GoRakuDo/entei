@@ -160,12 +160,12 @@ const dictionary: Dictionary = getDictionary(locale);
     </script>
     {
       /* Android status-bar restore — the audio-player route is served by this
-        same layout, so leaving the immersive /player/ (which is a full page
-        load across layouts) would otherwise keep the clock / camera-cutout bar
-        hidden. Restore it on every load that is NOT the immersive video
-        player. Fail-soft no-op outside Android (see
-        `setAndroidStatusBarVisibleDirect`); for /player/ the PlayerApp mount
-        effect hides the bar again right after hydration. */
+        same layout, so leaving the portrait /player/ (which is a full page
+        load across layouts) would otherwise keep its status-bar state. Show
+        the bar (and lock portrait) on every load that is NOT the immersive
+        video player. Fail-soft no-op outside Android (see
+        `setAndroidStatusBarVisibleDirect`); for /player/ the PlayerApp effect
+        owns the bar: visible in portrait, hidden in landscape/fullscreen. */
     }
     <script>
       import { setAndroidStatusBarVisibleDirect, setAndroidAllowLandscapeDirect } from '@/features/player/tauri-bridge';

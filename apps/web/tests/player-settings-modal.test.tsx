@@ -213,6 +213,58 @@ describe('other nav controls are untouched', () => {
   });
 });
 
+describe('back button — embedded top level closes the modal', () => {
+  function backButton(): HTMLElement | null {
+    return document.querySelector<HTMLElement>(
+      '.entei-settings-shell--embedded .entei-settings-back',
+    );
+  }
+
+  it('renders the ← back button at the embedded top level', async () => {
+    renderModal();
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+
+    const back = backButton();
+    expect(back).not.toBeNull();
+    expect(back?.getAttribute('aria-label')).toBe(en.settingsPage.back);
+  });
+
+  it('closes the dialog when ← is clicked at the top level', async () => {
+    renderModal();
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+
+    const back = backButton();
+    expect(back).not.toBeNull();
+    fireEvent.click(back as HTMLElement);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(body().queryByRole('dialog')).toBeNull();
+  });
+
+  it('deeper levels still walk back to the menu instead of closing', async () => {
+    renderModal();
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+
+    await act(async () => {
+      fireEvent.click(settingsRow(en.settingsPage.appearance));
+    });
+    expect(backButton()).not.toBeNull();
+
+    fireEvent.click(backButton() as HTMLElement);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(body().queryByRole('dialog')).not.toBeNull();
+    expect(settingsShell()?.getAttribute('data-depth')).toBe('menu');
+  });
+});
+
 describe('close button — labelled pill in the close dock', () => {
   it('renders the locale label visibly (no × icon) inside the close dock', async () => {
     renderModal();
@@ -328,7 +380,7 @@ describe('the /settings/ page state survives a modal session', () => {
   });
 });
 
-describe('Android status bar — modal shows it, restores the player hidden state only on /player/', () => {
+describe('Android status bar — modal shows it, restores the player state only on /player/', () => {
   const ANDROID_UA =
     'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/151.0.0.0 Mobile Safari/537.36';
   const STATUS_BAR_COMMAND =
@@ -344,6 +396,33 @@ describe('Android status bar — modal shows it, restores the player hidden stat
   }
 
   let statusBarCalls: boolean[];
+  let originalMatchMedia: typeof window.matchMedia;
+
+  /** Make `(orientation: landscape)` report the given state. */
+  function setLandscape(landscape: boolean): void {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: landscape && query.includes('orientation: landscape'),
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+
+  /** Simulate document fullscreen state for the close-time restore check. */
+  function setFullscreen(element: Element | null): void {
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => element,
+    });
+  }
 
   function installAndroidTauri(): boolean[] {
     const calls: boolean[] = [];
@@ -371,9 +450,16 @@ describe('Android status bar — modal shows it, restores the player hidden stat
 
   beforeEach(() => {
     statusBarCalls = installAndroidTauri();
+    originalMatchMedia = window.matchMedia;
   });
 
   afterEach(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: originalMatchMedia,
+    });
+    delete (document as unknown as Record<string, unknown>).fullscreenElement;
     delete (window as unknown as InternalsWindow).__TAURI_INTERNALS__;
     delete (navigator as unknown as Record<string, unknown>).userAgent;
     window.history.replaceState({}, '', '/');
@@ -385,7 +471,7 @@ describe('Android status bar — modal shows it, restores the player hidden stat
     expect(statusBarCalls).toEqual([]);
   });
 
-  it('on /player/: shows the bar on open and hides it again on close', async () => {
+  it('on /player/ portrait: shows the bar on open and keeps it visible on close', async () => {
     window.history.replaceState({}, '', '/player/');
     renderModal();
     await flush();
@@ -400,11 +486,65 @@ describe('Android status bar — modal shows it, restores the player hidden stat
     await flush();
     await flush();
     expect(body().queryByRole('dialog')).toBeNull();
+    // Portrait player shows the status bar, so closing keeps it visible.
+    expect(statusBarCalls).toEqual([true, true]);
+  });
+
+  it('on /player/ landscape: shows the bar on open and hides it again on close', async () => {
+    window.history.replaceState({}, '', '/player/');
+    setLandscape(true);
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await flush();
+    await flush();
+    expect(body().queryByRole('dialog')).toBeNull();
     expect(statusBarCalls).toEqual([true, false]);
   });
 
-  it('on /player/: restores the hidden bar when unmounted while open', async () => {
+  it('on /player/ fullscreen: shows the bar on open and hides it again on close', async () => {
     window.history.replaceState({}, '', '/player/');
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    setFullscreen(document.body);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await flush();
+    await flush();
+    expect(body().queryByRole('dialog')).toBeNull();
+    expect(statusBarCalls).toEqual([true, false]);
+  });
+
+  it('on /player/ portrait: restores the visible bar when unmounted while open', async () => {
+    window.history.replaceState({}, '', '/player/');
+    renderModal();
+    await flush();
+
+    fireEvent.click(chromeEl('chrome-settings-desktop'));
+    await body().findByRole('dialog');
+    await flush();
+    expect(statusBarCalls).toEqual([true]);
+
+    view?.unmount();
+    view = null;
+    await flush();
+    expect(statusBarCalls).toEqual([true, true]);
+  });
+
+  it('on /player/ landscape: restores the hidden bar when unmounted while open', async () => {
+    window.history.replaceState({}, '', '/player/');
+    setLandscape(true);
     renderModal();
     await flush();
 

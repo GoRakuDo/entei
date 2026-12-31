@@ -80,6 +80,23 @@ describe('Settings mobile drill-down — selection state', () => {
 describe('Settings mobile drill-down — back navigation', () => {
   const back = appSource.slice(appSource.indexOf('function backToMenu()'));
 
+  it('embedded top-level ← closes the modal via onClose', () => {
+    // The top-level `Pengaturan` screen inside the player modal shows the
+    // same ← control, wired to `onClose` (the dialog's close callback).
+    expect(appSource).toContain(
+      'embedded && selection.group === null ? (',
+    );
+    expect(appSource).toContain('onClick={() => onClose?.()}');
+  });
+
+  it('standalone /settings/ top level keeps its leave-page back path', () => {
+    // Outside embedded mode the header falls through to `backToMenu` (the
+    // page-leaving path), never to `onClose`.
+    expect(appSource).toMatch(
+      /\)\s*:\s*\(\s*<button[\s\S]*?onClick=\{backToMenu\}/,
+    );
+  });
+
   it('a module settings page backs out to the Modules grid', () => {
     expect(back).toContain("navigate('module', null, { replace: true, fromMenu })");
   });

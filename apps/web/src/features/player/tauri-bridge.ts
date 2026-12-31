@@ -654,9 +654,9 @@ export async function stageContentUriDirect(uri: string): Promise<string> {
 /**
  * Show or hide the Android system status bar.
  *
- * `/player/` hides the bar while it is the active route so the immersive video
- * area is not overlapped by the transparent clock/camera-cutout bar; every other
- * page restores it. The call is a no-op outside Android (desktop and the
+ * `/player/` keeps the bar in portrait (PlayerApp binds it to orientation and
+ * fullscreen state: hidden only in landscape or document fullscreen); every
+ * other page shows it. The call is a no-op outside Android (desktop and the
  * standalone browser build have no system status bar to toggle) and never
  * rejects: a missing `modules` plugin or a refused command is a cosmetic no-op,
  * not a playback failure.
