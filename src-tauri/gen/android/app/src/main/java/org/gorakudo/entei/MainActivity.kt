@@ -6,6 +6,7 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.view.ViewCompat
@@ -38,6 +39,15 @@ class MainActivity : TauriActivity() {
     // padding on every OS version (Android 11–17). The bars themselves are transparent, so
     // the WebView (extended to y = 0 below) shows the starfield / content behind them.
     WindowCompat.setDecorFitsSystemWindows(window, false)
+
+    // Allow drawing into the display cutout (camera hole) area on the short edges, so hiding
+    // the status bar no longer leaves a black cutout band pushing the video down.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode =
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
 
     // Dark window background: no white flash before the WebView paints.
     window.setBackgroundDrawable(ColorDrawable(enteiBackground))
