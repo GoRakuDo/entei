@@ -337,4 +337,32 @@ describe('Settings mobile drill-down — breadcrumb header', () => {
       '<span className="entei-settings-breadcrumb-link-text">',
     );
   });
+
+  it('the mobile header is one unified pill with a truly centred title', () => {
+    const bar = ruleBody('.entei-settings-mobile-bar');
+    expect(bar).toMatch(/display:\s*grid;/);
+    expect(bar).toMatch(
+      /grid-template-columns:\s*var\(--entei-touch-min\)\s+minmax\(0,\s*1fr\)\s+var\(--entei-touch-min\);/,
+    );
+    expect(bar).toMatch(/height:\s*var\(--entei-touch-min\);/);
+    expect(bar).toMatch(/border:\s*none;/);
+    expect(bar).toMatch(
+      /box-shadow:\s*inset 0 0 0 1px oklch\(100% 0 0deg \/ 0\.08\);/,
+    );
+    expect(bar).toMatch(/border-radius:\s*var\(--entei-radius-pill\);/);
+    expect(bar).toMatch(/background-color:\s*transparent;/);
+
+    // The title sits in the middle track, so the 44px back button does not
+    // push it off-centre; it no longer carries its own border.
+    const title = ruleBody('.entei-settings-mobile-title');
+    expect(title).toMatch(/grid-column:\s*2;/);
+    expect(title).toMatch(/justify-content:\s*center;/);
+    expect(title).toMatch(/border:\s*none;/);
+
+    // The back button keeps its 44px touch target without its own frame.
+    const back = ruleBody('.entei-settings-back');
+    expect(back).toMatch(/width:\s*var\(--entei-touch-min\);/);
+    expect(back).toMatch(/height:\s*100%;/);
+    expect(back).toMatch(/border:\s*none;/);
+  });
 });

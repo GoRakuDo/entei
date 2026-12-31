@@ -1858,16 +1858,36 @@
   padding: 0 var(--entei-gutter);
 }
 
+/* Unified mobile bar: back arrow + title/breadcrumb inside one frame.
+   The 3-column grid reserves a 44px track on both sides so the centred title
+   is truly centred regardless of the left back button's width. */
+.entei-settings-mobile-bar {
+  display: grid;
+  grid-template-columns:
+    var(--entei-touch-min)
+    minmax(0, 1fr)
+    var(--entei-touch-min);
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--entei-touch-min);
+  background-color: transparent;
+  border: none;
+  box-shadow: inset 0 0 0 1px oklch(100% 0 0deg / 0.08);
+  border-radius: var(--entei-radius-pill);
+}
+
 .entei-settings-mobile-title {
   display: flex;
   align-items: center;
-  flex: 1 1 auto;
-  height: var(--entei-touch-min);
-  min-height: var(--entei-touch-min);
+  justify-content: center;
+  grid-column: 2;
+  min-width: 0;
+  height: 100%;
   padding: 0 var(--entei-space-16);
   background-color: transparent;
-  border: 1px solid oklch(100% 0 0deg / 0.08);
-  border-radius: var(--entei-radius-card);
+  border: none;
+  border-radius: 0;
   font-family: var(--entei-font-body);
   /* 1rem (not 1.125rem) keeps the breadcrumb trail vertically centred inside
      the 44px pill — a 14px chevron beside an 18px title broke the baseline. */
@@ -1876,7 +1896,6 @@
   color: var(--entei-text-secondary);
   line-height: 1;
   /* Long module names ellipsis on the trailing crumb, never wrap. */
-  min-width: 0;
   overflow: hidden;
 }
 
@@ -1893,6 +1912,7 @@
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
+  justify-content: center;
   gap: var(--entei-space-8);
   min-width: 0;
   margin: 0;
@@ -1943,7 +1963,7 @@
   max-width: 100%;
   min-width: 0;
   height: 100%;
-  min-height: var(--entei-touch-min);
+  min-height: 0;
   padding: 0;
   background: none;
   border: none;
@@ -2011,12 +2031,11 @@
   align-items: center;
   justify-content: center;
   width: var(--entei-touch-min);
-  height: var(--entei-touch-min);
-  min-height: var(--entei-touch-min);
+  height: 100%;
   padding: 0;
   background-color: transparent;
-  border: 1px solid oklch(100% 0 0deg / 0.08);
-  border-radius: var(--entei-radius-card);
+  border: none;
+  border-radius: var(--entei-radius-pill);
   color: var(--entei-text-secondary);
   cursor: pointer;
 }
@@ -2117,7 +2136,7 @@
 
   .entei-settings-mobile-header {
     margin: 0;
-    padding: calc(var(--entei-safe-top) + var(--entei-space-16))
+    padding: calc(var(--entei-safe-top) + var(--entei-space-12))
       var(--entei-gutter) var(--entei-space-12);
   }
 

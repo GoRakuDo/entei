@@ -248,7 +248,7 @@ describe('player settings modal mobile — 24px header/content rhythm + surface 
   it('the detail header finishes with 12px bottom padding', () => {
     const body = ruleBody(settingsMobileBlock(), '.entei-settings-mobile-header');
     expect(body).toMatch(
-      /padding:\s*calc\(var\(--entei-safe-top\) \+ var\(--entei-space-16\)\)\s+var\(--entei-gutter\)\s+var\(--entei-space-12\);/,
+      /padding:\s*calc\(var\(--entei-safe-top\) \+ var\(--entei-space-12\)\)\s+var\(--entei-gutter\)\s+var\(--entei-space-12\);/,
     );
   });
 

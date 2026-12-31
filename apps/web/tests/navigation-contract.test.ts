@@ -627,6 +627,45 @@ describe('Mobile TopBar unified back control', () => {
     expect(back!.getAttribute('data-i18n-aria-label')).toBe('modulesPage.back');
   });
 
+  it('mobile header is one unified pill with 12px top padding and a centred title', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/home/TopBar.astro'),
+      'utf-8',
+    );
+    expect(src).toMatch(
+      /\.entei-topbar-mobile-inner\s*\{[^}]*padding:\s*calc\(var\(--entei-safe-top\) \+ var\(--entei-space-12\)\)\s+var\(--entei-gutter\)\s+var\(--entei-space-12\);/,
+    );
+    expect(src).toMatch(
+      /\.entei-topbar-mobile-back-group\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*var\(--entei-touch-min\)\s+minmax\(0,\s*1fr\)\s+var\(--entei-touch-min\);/,
+    );
+    expect(src).toMatch(
+      /\.entei-topbar-mobile-back-group\s*\{[^}]*height:\s*var\(--entei-touch-min\);/,
+    );
+    expect(src).toMatch(
+      /\.entei-topbar-mobile-back-group\s*\{[^}]*border:\s*none;[^}]*box-shadow:\s*inset 0 0 0 1px oklch\(100% 0 0deg \/ 0\.08\);[^}]*border-radius:\s*var\(--entei-radius-pill\);/,
+    );
+    expect(src).toMatch(
+      /\.entei-topbar-mobile-title\s*\{[^}]*height:\s*100%;[^}]*border:\s*none;[^}]*text-align:\s*center;/,
+    );
+    expect(src).toMatch(/\.[^\n]*entei-mobile-back\s*\{[^}]*height:\s*100%;[^}]*border:\s*none;/);
+  });
+
+  it('tokens pin the 44px pill height and the 68px TopBar height', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const tokens = fs.readFileSync(
+      path.resolve(__dirname, '../src/styles/tokens.css'),
+      'utf-8',
+    );
+    expect(tokens).toContain('--entei-touch-min: 44px;');
+    expect(tokens).toContain('--entei-space-12: 0.75rem;');
+    expect(tokens).toContain(
+      '--entei-topbar-height: calc(var(--entei-touch-min) + 2 * var(--entei-space-12));',
+    );
+  });
+
   it('mobile back button uses history.back() when history exists, falls back to href="/"', () => {
     const html = renderTopBarHtml({ currentPath: '/modules/' });
     const root = parseHtml(html);

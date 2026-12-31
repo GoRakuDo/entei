@@ -1644,6 +1644,30 @@ describe('TimelineFeed — layout contracts (share icon + column alignment)', ()
       'padding-bottom: var(--entei-space-32)',
     );
 
+    // Unified mobile thread bar: back arrow + centred title in one pill.
+    expect(rule('.entei-timeline-detail-head')).toContain(
+      'padding: var(--entei-space-12) 0 0',
+    );
+    const detailBar = rule('.entei-timeline-detail-bar');
+    expect(detailBar).toContain('display: grid');
+    expect(detailBar).toContain(
+      'grid-template-columns: var(--entei-touch-min) minmax(0, 1fr) var(--entei-touch-min)',
+    );
+    expect(detailBar).toContain('height: var(--entei-touch-min)');
+    expect(detailBar).not.toContain('min-height');
+    expect(detailBar).toContain('border: none');
+    expect(detailBar).toContain(
+      'box-shadow: inset 0 0 0 1px oklch(100% 0 0deg / 0.08)',
+    );
+    expect(detailBar).toContain('border-radius: var(--entei-radius-pill)');
+    expect(detailBar).toContain('background-color: transparent');
+    expect(rule('.entei-timeline-detail-title')).toContain('grid-column: 2');
+    expect(rule('.entei-timeline-detail-title')).toContain('height: 100%');
+    expect(rule('.entei-timeline-detail-title')).toContain('text-align: center');
+    expect(rule('.entei-timeline-detail-title')).toContain('border: none');
+    expect(rule('.entei-timeline-back')).toContain('height: 100%');
+    expect(rule('.entei-timeline-back')).toContain('border: none');
+
     // Mobile composer/reply textarea starts on the 56px content column line
     // (vertical padding only) so placeholder and typed text align with the
     // author/action column.

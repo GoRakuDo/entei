@@ -896,27 +896,44 @@
 }
 
 /* Mobile thread header: matches .entei-settings-mobile-header structure exactly
-   (top padding 16px, 44px back card button + 44px title card, gap 12px). */
+   (top padding 12px, unified pill bar with 44px back control + centred title). */
 .entei-timeline-detail-head {
   display: flex;
   align-items: center;
   gap: var(--entei-space-12);
-  padding: var(--entei-space-16) 0 0;
+  padding: var(--entei-space-12) 0 0;
   margin: 0;
   background: transparent;
 }
 
-/* Back control: 44px card button matching the settings back button and the
-   timeline avatar column at every width. */
+/* Unified mobile bar: back arrow + title inside one frame. The 3-column grid
+   reserves a 44px track on both sides so the centred title is truly centred. */
+.entei-timeline-detail-bar {
+  display: grid;
+  grid-template-columns:
+    var(--entei-touch-min)
+    minmax(0, 1fr)
+    var(--entei-touch-min);
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--entei-touch-min);
+  background-color: transparent;
+  border: none;
+  box-shadow: inset 0 0 0 1px oklch(100% 0 0deg / 0.08);
+  border-radius: var(--entei-radius-pill);
+}
+
+/* Back control: 44px touch target inside the unified bar (no own frame). */
 .entei-timeline-back {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: var(--entei-touch-min);
-  height: var(--entei-touch-min);
+  height: 100%;
   padding: 0;
-  border: 1px solid oklch(100% 0 0deg / 0.08);
-  border-radius: var(--entei-radius-card);
+  border: none;
+  border-radius: var(--entei-radius-pill);
   background-color: transparent;
   color: var(--entei-text-secondary);
   cursor: pointer;
@@ -937,22 +954,26 @@
   color: var(--entei-accent-light);
 }
 
-/* Thread title: its own card on mobile, paired with the Back card. */
+/* Thread title: centred inside the unified bar (no own frame). */
 .entei-timeline-detail-title {
   display: flex;
   align-items: center;
-  flex: 1 1 auto;
+  justify-content: center;
+  grid-column: 2;
   min-width: 0;
-  height: var(--entei-touch-min);
+  height: 100%;
   margin: 0;
   padding: 0 var(--entei-space-16);
-  border: 1px solid oklch(100% 0 0deg / 0.08);
-  border-radius: var(--entei-radius-card);
+  border: none;
   background-color: transparent;
   color: var(--entei-text-secondary);
   font-size: 1.125rem;
   font-weight: 600;
   line-height: 1;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* The focused post is already open: it inherits the feed card's grid and

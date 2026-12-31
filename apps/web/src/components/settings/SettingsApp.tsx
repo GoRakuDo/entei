@@ -671,6 +671,7 @@ export function SettingsApp({
           `onClose`; deeper levels (and the standalone `/settings/` page) walk
           up the drill-down with `backToMenu`. */}
       <div className="entei-settings-mobile-header">
+        <div className="entei-settings-mobile-bar">
         {embedded && selection.group === null ? (
           <button
             type="button"
@@ -727,6 +728,7 @@ export function SettingsApp({
             </Breadcrumb>
           </div>
         )}
+        </div>
       </div>
 
       {/* ------------------------------------------------------------------

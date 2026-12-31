@@ -1801,19 +1801,20 @@ export default function TimelineFeed({
       {isDetail && selectedPost !== null ? (
         /* ===== POST DETAIL (thread) ===== */
         <div className="entei-timeline-detail">
-          {/* Sticky thread header: the Back card fills the 44px avatar column
-              and the title starts on the content column, so the header reads
-              as part of the same grid as the post below it. */}
+          {/* Thread header: one unified bar (back arrow + centred title)
+              spanning the reading column. */}
           <div className="entei-timeline-detail-head">
-            <button
-              type="button"
-              className="entei-timeline-back"
-              onClick={closePost}
-              aria-label={t.backAriaLabel}
-            >
-              <ArrowLeft size={18} aria-hidden="true" />
-            </button>
-            <h2 className="entei-timeline-detail-title">{t.postTitle}</h2>
+            <div className="entei-timeline-detail-bar">
+              <button
+                type="button"
+                className="entei-timeline-back"
+                onClick={closePost}
+                aria-label={t.backAriaLabel}
+              >
+                <ArrowLeft size={18} aria-hidden="true" />
+              </button>
+              <h2 className="entei-timeline-detail-title">{t.postTitle}</h2>
+            </div>
           </div>
 
           {/* The focused post reuses the feed card DOM verbatim
