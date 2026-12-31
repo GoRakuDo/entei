@@ -609,6 +609,21 @@ export function yomitanImportDictionaryDirect(args: {
 }
 
 /**
+ * Download and import the fixed `漢字遣い参考` Yomitan dictionary archive.
+ *
+ * Native side owns the download (the webview's `fetch` is subject to CORS and
+ * cannot write the archive to disk), reuses the same ZIP importer the file
+ * picker calls, and returns the existing summary without touching the network
+ * when the dictionary is already installed. Rejects outside Tauri.
+ */
+export function yomitanKanjiRelatedTermsInstallDirect(): Promise<YomitanDictionarySummary> {
+  return invokePluginCommand<YomitanDictionarySummary>(
+    'plugin:modules|yomitan_kanji_related_terms_install',
+    {},
+  );
+}
+
+/**
  * Import a Yomitan "Export Database" backup (Dexie JSON) from an absolute
  * path the user picked. Streams the whole file off disk and returns every
  * dictionary the backup carried. Rejects outside Tauri.

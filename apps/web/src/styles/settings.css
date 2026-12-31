@@ -496,6 +496,12 @@
   min-width: 0;
 }
 
+/* The Kanji related-terms action button: while the download/import runs, its
+   leading icon spins (the button itself is disabled and stays labelled). */
+.entei-module-kanji-related-terms-btn[data-busy='true'] .entei-action-btn-icon {
+  animation: entei-spin 1s linear infinite;
+}
+
 .entei-anki-profiles-toolbar .entei-module-field-control {
   display: flex;
   flex-direction: column;

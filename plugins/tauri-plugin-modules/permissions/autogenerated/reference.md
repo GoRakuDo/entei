@@ -18,6 +18,7 @@ Default permissions for unified Entei Modules: yt-dlp, torrent, Jimaku, Nadeshik
 - `allow-modules-open-apkg`
 - `allow-yomitan-import-dictionary`
 - `allow-yomitan-import-dictionary-dexie`
+- `allow-yomitan-kanji-related-terms-install`
 - `allow-yomitan-autodownload-probe`
 - `allow-yomitan-autodownload-install`
 - `allow-yomitan-export-dictionary-dexie`
@@ -1335,6 +1336,32 @@ Enables the yomitan_import_dictionary_dexie command without any pre-configured s
 <td>
 
 Denies the yomitan_import_dictionary_dexie command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:allow-yomitan-kanji-related-terms-install`
+
+</td>
+<td>
+
+Enables the yomitan_kanji_related_terms_install command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`modules:deny-yomitan-kanji-related-terms-install`
+
+</td>
+<td>
+
+Denies the yomitan_kanji_related_terms_install command without any pre-configured scope.
 
 </td>
 </tr>

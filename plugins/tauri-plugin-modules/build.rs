@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "modules_open_apkg",
     "yomitan_import_dictionary",
     "yomitan_import_dictionary_dexie",
+    "yomitan_kanji_related_terms_install",
     "yomitan_autodownload_probe",
     "yomitan_autodownload_install",
     "yomitan_export_dictionary_dexie",

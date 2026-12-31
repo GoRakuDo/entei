@@ -31,7 +31,8 @@
  */
 
 import { useCallback, useRef, useState, useId, type ComponentType } from 'react';
-import { FileHeadphone, GripVertical, Trash2 } from 'lucide-react';
+import { Download, FileHeadphone, GripVertical, Loader2, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
 import type {
   AudioSource,
   AudioSourceType,
@@ -51,9 +52,20 @@ import {
 } from '@/components/settings/ScanningInputManager';
 import {
   frequencyDictionaryNames,
+  invalidateInstalledDictionaries,
   listInstalledDictionaries,
   readDictionaryStorageUsage,
+  toggleDictionary,
 } from '@/modules/yomitan/dictionary-store';
+import {
+  applyKanjiRelatedTermsGrouping,
+  findKanjiRelatedTermsDictionaryName,
+  KANJI_RELATED_TERMS_DICTIONARY_NAME,
+} from '@/modules/yomitan/kanji-related-terms';
+import {
+  isTauri,
+  yomitanKanjiRelatedTermsInstallDirect,
+} from '@/features/player/tauri-bridge';
 import {
   readOptionPath,
   writeOptionPath,
@@ -276,6 +288,95 @@ const NADESHIKO_API_KEY_FIELD = createSecretField({
   },
   syncEvents: [NADESHIKO_KEY_CHANGED_EVENT],
 });
+
+/* ---------------------------------------------------------------------------
+ * Yomitan Kanji Related Terms grouping action
+ * -------------------------------------------------------------------------
+ * One button: download the fixed `漢字遣い参考` dictionary through the native
+ * command (which skips the network when it is already installed), mirror it
+ * into the options tree, then apply `resultOutputMode: merge` with that
+ * dictionary as the related-term grouping target. All feedback goes through
+ * `toast`; the row itself never draws inline errors.
+ * ------------------------------------------------------------------------- */
+
+function YomitanKanjiRelatedTermsField({
+  label,
+  description,
+  options,
+  onChange,
+}: ModuleFieldSourceProps) {
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+
+  async function handleDownloadAndApply(): Promise<void> {
+    if (busyRef.current) return;
+    if (!isTauri()) {
+      toast.error('Download & Apply requires the desktop app.');
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const installed = await listInstalledDictionaries();
+      let dictionaryName = findKanjiRelatedTermsDictionaryName(
+        installed.map((entry) => entry.name),
+      );
+      let downloaded = false;
+      if (dictionaryName !== null) {
+        const existing = installed.find((entry) => entry.name === dictionaryName);
+        // The grouping target must be enabled for lookups; a dictionary the
+        // user switched off earlier is switched back on as part of "apply".
+        if (existing !== undefined && !existing.enabled) {
+          await toggleDictionary(existing.id, true);
+        }
+      } else {
+        const summary = await yomitanKanjiRelatedTermsInstallDirect();
+        dictionaryName =
+          summary.title.trim() || KANJI_RELATED_TERMS_DICTIONARY_NAME;
+        invalidateInstalledDictionaries();
+        downloaded = true;
+      }
+      onChange(applyKanjiRelatedTermsGrouping(options, dictionaryName));
+      toast.success(
+        downloaded
+          ? `Downloaded ${dictionaryName} and applied related-term grouping.`
+          : `Applied related-term grouping with ${dictionaryName}.`,
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : 'Download & Apply failed.',
+      );
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="entei-module-field entei-module-field--kanji-related-terms">
+      <div className="entei-module-field-text">
+        {label !== undefined && label !== '' && (
+          <span className="entei-module-field-label">{label}</span>
+        )}
+        {description !== undefined && description !== '' && (
+          <p className="entei-module-field-description">{description}</p>
+        )}
+      </div>
+      <div className="entei-module-field-control">
+        <SettingsButton
+          icon={busy ? Loader2 : Download}
+          className="entei-module-kanji-related-terms-btn"
+          disabled={busy}
+          data-busy={busy ? 'true' : undefined}
+          aria-busy={busy}
+          onClick={() => void handleDownloadAndApply()}
+        >
+          Download &amp; Apply
+        </SettingsButton>
+      </div>
+    </div>
+  );
+}
 
 /* ---------------------------------------------------------------------------
  * Yomitan Audio Sources
@@ -558,6 +659,7 @@ const MODULE_DATA_SOURCES: Readonly<Record<string, ModuleDataSource>> = {
   'yomitan-scan-inputs': { inputs: ScanningInputManager },
   'yomitan-popup-preview': { field: YomitanPopupPreview },
   'yomitan-related-dictionaries': { field: ModuleRelatedDictionariesSelect },
+  'yomitan-kanji-related-terms': { field: YomitanKanjiRelatedTermsField },
   'yomitan-audio-sources': { field: YomitanAudioSourcesManager },
   'jimaku-api-key': { field: JIMAKU_API_KEY_FIELD },
   'jimaku-auto-load': { field: JimakuAutoLoadField },

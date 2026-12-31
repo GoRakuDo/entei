@@ -773,6 +773,83 @@ async fn yomitan_import_dictionary_dexie<R: Runtime>(
     ))
 }
 
+/// Fixed source of the `漢字遣い参考` Yomitan dictionary archive (Yosia-
+/// designated). Measured: HTTP 200, `Content-Length: 4919823`, `index.json`
+/// title `漢字遣い参考`.
+pub const KANJI_RELATED_TERMS_DICTIONARY_URL: &str = "https://drive.usercontent.google.com/download?id=1L18fSA2F7iexaYI1atq6Mhjyh0rBzDuJ&export=download";
+
+/// The `index.json` title the archive declares; used to detect an existing
+/// install and skip a redundant download.
+const KANJI_RELATED_TERMS_DICTIONARY_TITLE: &str = "漢字遣い参考";
+
+/// Size ceiling for that archive (4.9 MB measured; generous headroom, still
+/// bounded so a swapped/corrupted response cannot fill the disk).
+const KANJI_RELATED_TERMS_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Install the fixed `漢字遣い参考` Yomitan dictionary archive: download the ZIP
+/// into a private temp directory, import it through the same engine importer the
+/// file picker uses, and remove the temp directory whichever way it resolves.
+///
+/// Idempotent: when the dictionary is already in the DB, the existing summary is
+/// returned without touching the network.
+#[tauri::command]
+async fn yomitan_kanji_related_terms_install<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, YomitanDbState>,
+) -> Result<DictionarySummary, String> {
+    // Serialise with the onboarding autodownload (and any second press): both
+    // share the same dictionary DB and scratch directory conventions, so a
+    // concurrent call must wait for the first to settle instead of racing the
+    // temp directory cleanup.
+    let _guard = yomitan_autodownload::install_lock().lock().await;
+
+    let existing = with_yomitan_db!(state, |conn| yomitan::list_dictionaries(conn))?;
+    if let Some(found) = existing
+        .into_iter()
+        .find(|entry| entry.title == KANJI_RELATED_TERMS_DICTIONARY_TITLE)
+    {
+        return Ok(found);
+    }
+
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("failed to resolve app_cache_dir: {err}"))?;
+    let temp_dir = cache_dir.join("yomitan-kanji-related-terms-tmp");
+    if temp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|err| format!("failed to create {}: {err}", temp_dir.display()))?;
+
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TempDirCleanup(temp_dir.clone());
+
+    let zip_path = temp_dir.join("kanji-usage-reference.zip");
+    yomitan_autodownload::download_to_file_with_limit(
+        KANJI_RELATED_TERMS_DICTIONARY_URL,
+        &zip_path,
+        KANJI_RELATED_TERMS_MAX_BYTES,
+        &mut |_| {},
+    )
+    .await
+    .map_err(|err| format!("download failed: {err}"))?;
+
+    with_yomitan_db!(state, |conn| yomitan::import_dictionary_from_path_with_progress(
+        conn,
+        &zip_path,
+        &mut |report: ImportProgress| {
+            let _ = app.emit(YOMITAN_IMPORT_PROGRESS_EVENT, report.clone());
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, YOMITAN_IMPORT_PROGRESS_EVENT, report);
+        },
+    ))
+}
+
 /// Onboarding: check whether the fixed Yomitan dictionary bundle URL answers,
 /// without throwing. Offline, 4xx, 5xx and timeouts answer `{ ok: false }`.
 /// When a dictionary already exists (DB row or done marker), the network probe
@@ -1198,6 +1275,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             modules_open_apkg,
             yomitan_import_dictionary,
             yomitan_import_dictionary_dexie,
+            yomitan_kanji_related_terms_install,
             yomitan_autodownload_probe,
             yomitan_autodownload_install,
             yomitan_export_dictionary_dexie,

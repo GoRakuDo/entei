@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-yomitan-kanji-related-terms-install"
+description = "Enables the yomitan_kanji_related_terms_install command without any pre-configured scope."
+commands.allow = ["yomitan_kanji_related_terms_install"]
+
+[[permission]]
+identifier = "deny-yomitan-kanji-related-terms-install"
+description = "Denies the yomitan_kanji_related_terms_install command without any pre-configured scope."
+commands.deny = ["yomitan_kanji_related_terms_install"]

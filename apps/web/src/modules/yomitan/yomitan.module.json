@@ -823,6 +823,12 @@
         },
         {
           "layout": "field",
+          "source": "yomitan-kanji-related-terms",
+          "label": "Grouping based on Kanji Related terms",
+          "description": "Download the 漢字遣い参考 dictionary and set Result grouping mode to Group related terms."
+        },
+        {
+          "layout": "field",
           "field": "general.averageFrequency",
           "label": "Average frequencies",
           "description": "Compress frequency tags into one \"Average\" frequency tag based on the harmonic mean."
