@@ -1422,7 +1422,7 @@ describe('ModuleSettingsRenderer — the shipped Result Display layout', () => {
    * real session would hold. A test run has no dictionary engine, which is why the
    * offered choices come from the options tree itself.
    */
-  function storeMergeOptions(): void {
+  function storeMergeOptions(resultOutputMode: 'merge' | 'group' = 'merge'): void {
     const base = createDefaultOptions();
     const profile = base.profiles[base.profileCurrent]!;
     const options: Options = {
@@ -1435,7 +1435,7 @@ describe('ModuleSettingsRenderer — the shipped Result Display layout', () => {
                 ...profile.options,
                 general: {
                   ...profile.options.general,
-                  resultOutputMode: 'merge',
+                  resultOutputMode,
                 },
                 dictionaries: [
                   createDictionaryOptionEntry('JMdict'),
@@ -1491,14 +1491,8 @@ describe('ModuleSettingsRenderer — the shipped Result Display layout', () => {
   });
 
   it('offers the dictionary picker only for Group related terms', async () => {
-    // The default grouping (`group`) ignores both merge settings, so the row would
-    // be a control that changes nothing.
-    const grouped = renderShipped();
-    openSection(/Result Display/i);
-    expect(screen.queryByText(PICKER)).toBeNull();
-    grouped.unmount();
-
-    storeMergeOptions();
+    // The host's shipped default grouping is `merge` (Group related terms), so the
+    // picker shows on a fresh tree…
     const merged = renderShipped();
     openSection(/Result Display/i);
     /* Awaited: the row reads the installed dictionary list once on mount, and that
@@ -1507,6 +1501,15 @@ describe('ModuleSettingsRenderer — the shipped Result Display layout', () => {
     expect(
       merged.container.querySelectorAll('.entei-module-tag-select'),
     ).toHaveLength(1);
+    merged.unmount();
+
+    // …and a non-merge grouping ignores both merge settings, so the row would be
+    // a control that changes nothing.
+    storeMergeOptions('group');
+    const grouped = renderShipped();
+    openSection(/Result Display/i);
+    expect(screen.queryByText(PICKER)).toBeNull();
+    grouped.unmount();
   });
 
   it('writes the primary dictionary and the secondary-search flags from one control', async () => {

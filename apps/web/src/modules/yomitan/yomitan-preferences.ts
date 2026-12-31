@@ -435,8 +435,13 @@ export const YOMITAN_OPTIONS_KEY = 'entei.yomitan.options.v1';
  * below it was stored by a build that shipped them OFF, and the user of such a
  * build never had a Search window of their own to turn them on in — so the pair
  * is switched on once on the way in (see [`migrateLegacySearchDefaults`]).
+ *
+ * `4` is the payload that carries this host's popup defaults (popup content
+ * scanning + tag scanning + compact glossaries + compact tags + related-term
+ * grouping): anything below it that still sits on upstream's defaults is
+ * switched over once on the way in (see [`migrateLegacyPopupDefaults`]).
  */
-export const YOMITAN_OPTIONS_SCHEMA_VERSION = 3;
+export const YOMITAN_OPTIONS_SCHEMA_VERSION = 4;
 
 /**
  * The first payload version that already carries the corrected mouse token.
@@ -448,6 +453,12 @@ const SCAN_MOUSE_TOKEN_FIX_VERSION = 2;
  * defaults (the pinned box and the clipboard monitor, both on).
  */
 const SEARCH_DEFAULTS_VERSION = 3;
+
+/**
+ * The first payload version that already carries this host's popup defaults
+ * (popup search / search tags / compact glossaries / compact tags / merge).
+ */
+const POPUP_DEFAULTS_VERSION = 4;
 
 /** Debounce window for autosave (one write per burst of edits). */
 const SAVE_DEBOUNCE_MS = 400;
@@ -594,6 +605,42 @@ function migrateLegacySearchDefaults(options: Options): Options {
 }
 
 /**
+ * Switch this host's popup defaults on across every profile that is still on
+ * upstream's value.
+ *
+ * Only a field that STILL carries upstream's default is switched: a user who
+ * deliberately chose a different grouping, glossary layout or toggle keeps
+ * their choice. Gated on the persisted payload's version, so a v4 payload —
+ * where those values are the user's own — is never rewritten.
+ */
+function migrateLegacyPopupDefaults(options: Options): Options {
+  /** `[path, upstream default, this host's default]` triples. */
+  const rows: readonly [string, unknown, unknown][] = [
+    ['scanning.enablePopupSearch', false, true],
+    ['general.glossaryLayoutMode', 'default', 'compact'],
+    ['general.compactTags', false, true],
+    ['scanning.enableSearchTags', false, true],
+    ['general.resultOutputMode', 'group', 'merge'],
+  ];
+  let changed = false;
+  const profiles = options.profiles.map((profile) => {
+    let next = profile.options;
+    for (const [path, upstream, hostDefault] of rows) {
+      if (getPathValue(next, path) !== upstream) continue;
+      next = setPathValue(next, path, hostDefault) as ProfileOptions;
+    }
+    if (next === profile.options) return profile;
+    changed = true;
+    return { ...profile, options: next };
+  });
+  if (!changed) return options;
+  traceYomitan('settings_popup_defaults_migrated', {
+    version: YOMITAN_OPTIONS_SCHEMA_VERSION,
+  });
+  return { ...options, profiles } as Options;
+}
+
+/**
  * Apply the pre-`3` migrations to a payload written before them.
  *
  * Gated on the PERSISTED payload's own version, not on the tree: the same values
@@ -619,6 +666,12 @@ function migrateLegacyPayload(
     payloadVersion < SEARCH_DEFAULTS_VERSION
   ) {
     migrated = migrateLegacySearchDefaults(migrated);
+  }
+  if (
+    typeof payloadVersion !== 'number' ||
+    payloadVersion < POPUP_DEFAULTS_VERSION
+  ) {
+    migrated = migrateLegacyPopupDefaults(migrated);
   }
   // Seed the host default audio source into every profile that has no sources
   // yet, so pre-existing payloads also start on JapanesePod101.
@@ -728,6 +781,15 @@ function createHostProfileOptions(): ProfileOptions {
   // rows, so a user who wants either off can turn it off.
   opts = setPathValue(opts, 'general.stickySearchHeader', true);
   opts = setPathValue(opts, 'clipboard.enableSearchPageMonitor', true);
+  // Popup content scanning + tag scanning + compact display + related-term
+  // grouping (Entei host defaults). `general.mainDictionary` is NOT set here:
+  // naming a dictionary before it is installed would draw a ghost primary chip;
+  // the download/apply flow sets it once the dictionary actually exists.
+  opts = setPathValue(opts, 'scanning.enablePopupSearch', true);
+  opts = setPathValue(opts, 'scanning.enableSearchTags', true);
+  opts = setPathValue(opts, 'general.glossaryLayoutMode', 'compact');
+  opts = setPathValue(opts, 'general.compactTags', true);
+  opts = setPathValue(opts, 'general.resultOutputMode', 'merge');
   return opts as ProfileOptions;
 }
 

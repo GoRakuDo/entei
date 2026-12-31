@@ -81,6 +81,27 @@ describe('yomitan-preferences — defaults', () => {
     ).toBe(false);
   });
 
+  it('seeds the popup scanning and display defaults this host ships', () => {
+    const options = readYomitanOptions();
+    const profile = activeProfileOptions(options);
+    expect(profile.scanning.enablePopupSearch).toBe(true);
+    expect(profile.scanning.enableSearchTags).toBe(true);
+    expect(profile.general.glossaryLayoutMode).toBe('compact');
+    expect(profile.general.compactTags).toBe(true);
+    expect(profile.general.resultOutputMode).toBe('merge');
+    // No dictionary is named by default: the download/apply flow sets it once
+    // the dictionary actually exists, so no ghost primary chip can appear.
+    expect(profile.general.mainDictionary).toBe('');
+    // Host defaults, not locks: every row stays editable.
+    expect(isLockedOptionPath('scanning.enablePopupSearch')).toBe(false);
+    expect(isLockedOptionPath('scanning.enableSearchTags')).toBe(false);
+    expect(isLockedOptionPath('general.glossaryLayoutMode')).toBe(false);
+    expect(isLockedOptionPath('general.compactTags')).toBe(false);
+    expect(isLockedOptionPath('general.resultOutputMode')).toBe(false);
+    const next = writeOptionPath(options, 'general.resultOutputMode', 'group');
+    expect(activeProfileOptions(next).general.resultOutputMode).toBe('group');
+  });
+
   it('seeds JapanesePod101 as the default audio source', () => {
     const options = readYomitanOptions();
     const profile = activeProfileOptions(options);
@@ -396,6 +417,127 @@ describe('yomitan-preferences — legacy search-page defaults (v2 → v3)', () =
     const profile = activeProfileOptions(readYomitanOptions());
     expect(profile.general.stickySearchHeader).toBe(true);
     expect(profile.clipboard.enableSearchPageMonitor).toBe(true);
+  });
+});
+
+describe('yomitan-preferences — legacy popup defaults (v3 → v4)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  /** A profile sitting on upstream's defaults for the five popup rows. */
+  const upstreamPopupProfile = (): ReturnType<
+    typeof createDefaultProfileOptions
+  > => {
+    const base = createDefaultProfileOptions();
+    return {
+      ...base,
+      general: {
+        ...base.general,
+        glossaryLayoutMode: 'default',
+        compactTags: false,
+        resultOutputMode: 'group',
+      },
+      scanning: {
+        ...base.scanning,
+        enablePopupSearch: false,
+        enableSearchTags: false,
+      },
+    };
+  };
+
+  /** Store profiles under `version`, as an older build wrote them. */
+  const storePopupProfiles = (version: unknown): void => {
+    localStorage.setItem(
+      YOMITAN_OPTIONS_KEY,
+      JSON.stringify({
+        ...(typeof version === 'number' ? { version } : {}),
+        options: {
+          ...createDefaultOptions(),
+          profiles: [
+            {
+              name: 'Default',
+              conditionGroups: [],
+              options: upstreamPopupProfile(),
+            },
+          ],
+        },
+      }),
+    );
+  };
+
+  it('applies the five host popup defaults to a v3 payload', () => {
+    storePopupProfiles(3);
+
+    const profile = activeProfileOptions(readYomitanOptions());
+    expect(profile.scanning.enablePopupSearch).toBe(true);
+    expect(profile.scanning.enableSearchTags).toBe(true);
+    expect(profile.general.glossaryLayoutMode).toBe('compact');
+    expect(profile.general.compactTags).toBe(true);
+    expect(profile.general.resultOutputMode).toBe('merge');
+    expect(profile.general.mainDictionary).toBe('');
+    for (const path of [
+      'scanning.enablePopupSearch',
+      'scanning.enableSearchTags',
+      'general.glossaryLayoutMode',
+      'general.compactTags',
+      'general.resultOutputMode',
+    ]) {
+      expect(isLockedOptionPath(path)).toBe(false);
+    }
+  });
+
+  it('keeps a pre-v4 choice the user made away from upstream defaults', () => {
+    const options = createDefaultOptions();
+    const base = upstreamPopupProfile();
+    localStorage.setItem(
+      YOMITAN_OPTIONS_KEY,
+      JSON.stringify({
+        version: 3,
+        options: {
+          ...options,
+          profiles: [
+            {
+              name: 'Default',
+              conditionGroups: [],
+              options: {
+                ...base,
+                general: {
+                  ...base.general,
+                  glossaryLayoutMode: 'compact-popup-anki',
+                  compactTags: true,
+                  resultOutputMode: 'split',
+                },
+                scanning: {
+                  ...base.scanning,
+                  enablePopupSearch: true,
+                  enableSearchTags: false,
+                },
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const profile = activeProfileOptions(readYomitanOptions());
+    expect(profile.general.glossaryLayoutMode).toBe('compact-popup-anki');
+    expect(profile.general.compactTags).toBe(true);
+    expect(profile.general.resultOutputMode).toBe('split');
+    expect(profile.scanning.enablePopupSearch).toBe(true);
+    // Still at upstream default: the one untouched row is switched on.
+    expect(profile.scanning.enableSearchTags).toBe(true);
+  });
+
+  it('leaves a current v4 payload alone', () => {
+    storePopupProfiles(YOMITAN_OPTIONS_SCHEMA_VERSION);
+
+    const profile = activeProfileOptions(readYomitanOptions());
+    expect(profile.scanning.enablePopupSearch).toBe(false);
+    expect(profile.scanning.enableSearchTags).toBe(false);
+    expect(profile.general.glossaryLayoutMode).toBe('default');
+    expect(profile.general.compactTags).toBe(false);
+    expect(profile.general.resultOutputMode).toBe('group');
   });
 });
 
